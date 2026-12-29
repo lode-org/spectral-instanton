@@ -927,6 +927,18 @@ fn rests_on_uniform(row: &RateRecord) -> bool {
     })
 }
 
+/// What the bar of the recommended rate needs for the soft modes. `None` where the
+/// rate rests on neither the uniform one nor the integral over a rotation.
+fn needed_part(row: &RateRecord) -> Option<Result<f64, &str>> {
+    if rests_on_uniform(row) {
+        soft_part(row)
+    } else if rests_on_rotation(row) {
+        row.uniform.as_ref()?.beside_rotation.as_ref().map(borrowed)
+    } else {
+        None
+    }
+}
+
 /// Put what the soft modes do at the saddle into the bar of the recommended rate
 /// where it rests on the uniform one. Where it is unknown [`mark_uncertain`] has the
 /// bar and the warning. A rate with the integral over a bend or an internal
@@ -938,15 +950,7 @@ fn rests_on_uniform(row: &RateRecord) -> bool {
 /// it, so the part of that mode would count twice. The other soft modes are as
 /// harmonic in it as in any other rate, and their part is in its bar.
 fn charge_soft_modes(row: &mut RateRecord) {
-    let beside = || (row.uniform.as_ref()?.beside_rotation.as_ref()).map(borrowed);
-    let size = if rests_on_uniform(row) {
-        soft_part(row)
-    } else if rests_on_rotation(row) {
-        beside()
-    } else {
-        None
-    };
-    let Some(size) = size else {
+    let Some(size) = needed_part(row) else {
         return;
     };
     let part = size.ok();
@@ -975,6 +979,8 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     let uniform = row.uniform.as_ref();
     let at_saddle = uniform.and_then(|own| own.at_saddle.clone().or(own.soft_modes.clone()));
     let harmonic = row.unsettled.as_ref().map(|best| best.ln_kappa);
+    // `forget_bar` takes the bar away then, and says so.
+    let forgotten = row.stopping_bar.products_failure.is_some();
     // The uniform rate of the own orbit has these two for its first bar.
     let along = (uniform.and_then(|own| own.own.as_ref()))
         .map(|orbit| orbit.next_order.abs() + orbit.next_order_here.abs())
@@ -993,14 +999,17 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     let bar = match at_saddle {
         Some(Ok(part)) => {
             best.bar = Some(best.ln_kappa.abs().max(moved) + part + along);
-            "The bar is no error estimate: it reaches to the rate without tunnelling, or past it"
+            (!forgotten).then(|| {
+                "The bar is no error estimate: it reaches to the rate without tunnelling, or past \
+                 it"
                 .to_string()
+            })
         }
-        Some(Err(reason)) => format!("It has no bar either: {reason}"),
-        None => "It has no bar either".to_string(),
+        Some(Err(reason)) => Some(format!("It has no bar either: {reason}")),
+        None => Some("It has no bar either".to_string()),
     };
-    let uncertain = format!("this rate is uncertain: {missing}. {bar}");
-    let mut warnings: Vec<String> = [uncertain].into_iter().chain(kept).collect();
+    let uncertain = format!("this rate is uncertain: {missing}");
+    let mut warnings: Vec<String> = [uncertain].into_iter().chain(bar).chain(kept).collect();
     let named = |reason: &String| warnings.iter().any(|warning| warning.contains(reason));
     if let Some(reason) = unfinished.as_ref().filter(|reason| !named(reason)) {
         warnings.push(format!(
@@ -1031,7 +1040,7 @@ fn missing_error(row: &RateRecord) -> Option<String> {
             "{too_high}. The integral over the bend was refused: {reason}"
         ));
     }
-    if let Some(Err(reason)) = soft_part(row).filter(|_| rests_on_uniform(row)) {
+    if let Some(Err(reason)) = needed_part(row) {
         return Some(format!(
             "it can be far too high, because what the soft modes across the path do to it is \
              unknown: {reason}"
@@ -1985,6 +1994,13 @@ pub(super) mod tests {
         assert_eq!(seen(&blind), (UNCERTAIN, 4.5, None));
         assert!(blind.warning.expect("a warning").contains("not finite"));
 
+        let mut lost = alone(4.5, &shape, Ok(0.25));
+        lost.stopping_bar.products_failure = Some("no products".to_string());
+        settle(&config, &mut lost);
+        assert_eq!(seen(&lost), (UNCERTAIN, 4.5, None));
+        let warning = lost.warning.expect("a warning");
+        assert!(warning.contains("no products") && !warning.contains("reaches"));
+
         let mut noisy = alone(4.5, &shape, Ok(0.25));
         noisy.status = NOISE_LIMITED;
         settle(&config, &mut noisy);
@@ -2391,21 +2407,30 @@ pub(super) mod tests {
             row.recommended = Some(best(formula, 1.5));
             settle(&config, &mut row);
             let turn = row.internal_rotation.expect("the integral");
-            let bar = row.recommended.expect("a rate").bar;
-            (bar, turn.other_soft_modes, row.warning)
+            let best = row.recommended.expect("a rate");
+            let of_soft = best.bar.map(|bar| bar - best.ln_kappa.abs());
+            (
+                best.bar,
+                turn.other_soft_modes,
+                row.warning,
+                row.status,
+                of_soft,
+            )
         };
         let own = settled(Formula::Plain, Ok(0.2)).0.expect("a bar");
         for (formula, part) in [
             (Formula::RotationIntegrated, 0.2),
             (Formula::UniformRotationIntegrated, 0.7),
         ] {
-            let (bar, other, _) = settled(formula, Ok(0.2));
+            let (bar, other, _, status, _) = settled(formula, Ok(0.2));
+            assert_eq!(status, "ok");
             assert!((bar.expect("a bar") - own - part).abs() < 1e-12, "{bar:?}");
             assert_eq!(other, Some(0.2));
         }
-        let (bar, other, warning) =
+        let (_, other, warning, status, of_soft) =
             settled(Formula::RotationIntegrated, Err("no gradient".to_string()));
-        assert_eq!((bar, other), (None, None));
+        assert_eq!((other, status), (None, UNCERTAIN));
+        assert!((of_soft.expect("a bar") - 0.7).abs() < 1e-12, "{of_soft:?}");
         assert!(warning.expect("a reason").contains("no gradient"));
     }
 

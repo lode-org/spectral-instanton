@@ -7,6 +7,7 @@
 
 use super::super::correlation::{within, Behaviour, Correlation, FreeRotation, Settled};
 use super::super::hop_time::{hop_time, reached, Lifted, Polynomial};
+use super::super::miss::USELESS;
 use super::super::near_line::axis_of;
 use super::*;
 use crate::spectral::inertia_tensor;
@@ -53,6 +54,9 @@ pub(super) struct Beyond {
     /// Standard deviation of the logarithm of the rate by the noise of all paths. `None` for
     /// the instanton alone and without noise.
     pub deviation: Option<f64>,
+    /// Logarithm of the integral of the quadratic surfaces over the part of it that belongs to the
+    /// crossing of the path. From [`LARGE_ERROR`] on the rate does not have this integral.
+    pub others: f64,
     pub calls: SurfaceCalls,
 }
 
@@ -268,9 +272,16 @@ impl Channel<'_> {
     /// The integral has every crossing of these surfaces. They are the molecule only near the
     /// crossing point, so another crossing is mostly not one of the molecule, and its part is an
     /// error. Leading orders say how large it is.
+    ///
+    /// In the cold another path can have a large leading order and no part in the integral, whose
+    /// contour does not go through it. The integral is then far smaller than this path alone.
     fn of_other_crossings(&self, beta: f64, has_bend: bool) -> f64 {
-        self.fixed_correlation(beta, has_bend)
-            .and_then(|(correlation, time)| correlation.other_paths(time))
+        let share = self
+            .fixed_correlation(beta, has_bend)
+            .and_then(|(correlation, time)| correlation.other_paths(time));
+        let whole = self.fixed_factor(beta, has_bend).map(exp_certified);
+        share
+            .filter(|share| whole.is_none_or(|whole| *share < USELESS * whole))
             .map_or(0.0, |share| ln_certified(1.0 + share))
     }
 
@@ -298,7 +309,7 @@ impl Channel<'_> {
             self.fixed_factor(beta, has_bend)
                 .filter(|_| distance < SAME_PATH)
         });
-        let error = log.map(|log| log.abs() + others);
+        let error = log.map(|log| (log - others).abs() + others);
         let log = log.unwrap_or(0.0);
         Beyond {
             log: log - self.twice(ln_bend, log)[0],
@@ -307,6 +318,7 @@ impl Channel<'_> {
             returned: None,
             settled: false,
             deviation: None,
+            others,
             calls: SurfaceCalls::default(),
         }
     }
@@ -380,8 +392,8 @@ impl Channel<'_> {
             beyond.error = None;
             return beyond;
         }
-        let later = || -> Option<f64> {
-            let (correlation, time) = self.fixed_correlation(beta, has_bend)?;
+        let later = |surfaces| -> Option<f64> {
+            let (correlation, time) = self.fixed(surfaces, beta, has_bend)?;
             let rotation = self.free_rotation()?;
             let change = |turning: Option<&Polynomial>| -> Option<f64> {
                 let one = Carried::new(&correlation, time, turning)?;
@@ -393,14 +405,22 @@ impl Channel<'_> {
                 Some(furthest[0].max(furthest[1]) + all.spread)
             };
             let fixed = change(None)?;
-            match beyond_harmonic(points, &correlation).filter(|_| points.len() > 1) {
+            let turning = (points.len() > 1).then(|| beyond_harmonic(points, &correlation));
+            match turning.flatten() {
                 Some(turning) => Some(fixed.max(change(Some(&turning))?)),
                 None => Some(fixed),
             }
         };
+        // The phase depends on the steps of the atoms too.
+        let other = match self.molecule.engines {
+            Some(_) => self.surfaces(),
+            None => self.best_surfaces(),
+        };
+        let other = self.takes_bonds().then(|| later(other)).flatten();
+        let unseen = unseen.max(other.unwrap_or(0.0));
         beyond.error = beyond
             .error
-            .zip(later())
+            .zip(later(self.surfaces_of_the_paths()))
             .map(|(first, later)| first + later.max(unseen));
         beyond
     }
@@ -634,6 +654,7 @@ impl Channel<'_> {
                 returned: None,
                 settled: false,
                 deviation: deviation_by_paths(points, drawn),
+                others,
                 calls,
             };
             return self.with_later_passes(beyond, points, check, beta, has_bend);
@@ -661,6 +682,7 @@ impl Channel<'_> {
             returned,
             settled: false,
             deviation: None,
+            others,
             calls,
         };
         let much = check.returns() || returned.is_some_and(|share| share > DOUBTFUL_RETURN);

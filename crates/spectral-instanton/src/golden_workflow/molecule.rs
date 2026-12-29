@@ -2906,7 +2906,17 @@ impl Molecule {
             ));
         }
         let unknown_first = |beyond: &Beyond| beyond.first_pass.is_none();
-        if factors().any(|one| one.beyond.as_ref().is_some_and(unknown_first)) {
+        let of_others = factors()
+            .filter_map(|one| Some(one.beyond?.others))
+            .fold(0.0, f64::max);
+        if of_others >= LARGE_ERROR {
+            warnings.push(format!(
+                "the quadratic surfaces cross a second time, and {:.0} % of their integral over the \
+                 time belong to that crossing. The molecule need not have it, so the rate does not \
+                 have this integral, and nothing checks how far it is from the exact one",
+                100.0 * (1.0 - exp_certified(-of_others))
+            ));
+        } else if factors().any(|one| one.beyond.as_ref().is_some_and(unknown_first)) {
             warnings.push(
                 "nothing checks how far this is from the integral over the time: no path at \
                  another time on the product was found, and the integral of the harmonic surfaces \
@@ -5940,6 +5950,7 @@ mod tests {
         for temperature in [500.0, 1000.0, 2000.0] {
             let row = molecule.thermal_row(temperature, 1e-4);
             assert_eq!(row.integral_over_leading, Some(1.0), "{temperature}");
+            assert!(row.warning.unwrap().contains("cross a second time"));
             assert_eq!(row.status, "approximate");
             assert_eq!(row.ln_rate_error, None);
         }
@@ -6023,8 +6034,8 @@ mod tests {
 
     /// The product falls so steeply at a curvature of 1.6 that it meets the reactant again close
     /// to its minimum. The integral over the time belongs to that crossing and is ten times as
-    /// large. The path of the crossing in the file hardly changes. No path at another time is
-    /// found at either curvature, so the rates have no more than what the harmonic surfaces say.
+    /// large. At 1.3 half of it does. The path of the crossing in the file hardly changes, and
+    /// neither rate has the integral.
     #[test]
     fn a_rate_stays_at_its_crossing_where_the_surfaces_cross_again() {
         let [once, twice] = [1.3, 1.6].map(|curvature| {
@@ -6035,11 +6046,10 @@ mod tests {
             (leading, factor, row.ln_rate_error, row.warning.unwrap())
         });
         assert!((once.0 - twice.0).abs() < 0.01, "{} {}", once.0, twice.0);
-        let error = once.2.unwrap();
-        assert!(error >= ln_certified(once.1).abs(), "{once:?}");
-        assert_eq!((twice.1, twice.2), (1.0, None));
-        let within = format!("within a factor of {:.1}", error.exp());
-        assert!(once.3.contains(&within), "{}", once.3);
+        for (_, factor, error, warning) in [&once, &twice] {
+            assert_eq!((*factor, *error), (1.0, None));
+            assert!(warning.contains("cross a second time"), "{warning}");
+        }
         assert!(!once.3.contains("second crossing"), "{}", once.3);
         assert!(twice.3.contains("second crossing"), "{}", twice.3);
     }
@@ -7538,8 +7548,13 @@ mod tests {
         ] {
             let row = row(bond, engines);
             assert_eq!(row.status, status, "{:?} {:?}", row.refusal, row.warning);
-            assert!(row.ln_rate_error.is_some());
-            assert!(!row.warning.unwrap_or_default().contains("comes back"));
+            let (error, warning) = (row.ln_rate_error.unwrap(), row.warning.unwrap_or_default());
+            assert!(!warning.contains("comes back"));
+            if !engines {
+                // The row has 0.07 for the rest, which the warning leaves out.
+                let within = format!("within a factor of {:.1}", (error - 0.07).exp());
+                assert!(warning.contains(&within), "{warning}");
+            }
         }
     }
 
@@ -8488,9 +8503,10 @@ mod tests {
             !returned.is_some_and(|share| share > DOUBTFUL_RETURN),
             "{returned:?}"
         );
-        assert!(row.ln_rate_error.is_some(), "{:?}", row.warning);
+        let error = row.ln_rate_error.unwrap();
+        // The surfaces are harmonic in the bonds and the angle, and the integral has straight steps.
         let off = (row.rate_per_s.unwrap() / expected).ln();
-        assert!(off.abs() < 0.07, "{off}");
+        assert!(off.abs() < 0.3 && off.abs() < error, "{off} {error}");
     }
 
     /// The integral over the bonds and the angle, with the crossing as a delta function, from an

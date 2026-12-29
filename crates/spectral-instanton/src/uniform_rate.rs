@@ -779,6 +779,12 @@ fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
 }
 
 impl OwnOrbit {
+    /// Whether this is the orbit at `ratio`. Its own ratio went through a
+    /// temperature, and came back with the rounding of that.
+    fn is_at(&self, ratio: f64) -> bool {
+        (self.ratio - ratio).abs() < 1.0e-9
+    }
+
     /// Hessian products that [`OwnOrbit::with_rate`] takes, each with an energy.
     pub(crate) const PRODUCTS: u64 = CURVATURE_NODES as u64;
 
@@ -1117,7 +1123,7 @@ impl CrossoverFamily {
         let mut ladder = None;
         let mut paths = vec![];
         for delta in family {
-            if let Some(orbit) = known.iter().find(|orbit| orbit.ratio == 1.0 + delta) {
+            if let Some(orbit) = known.iter().find(|orbit| orbit.is_at(1.0 + delta)) {
                 orbits.push(*orbit);
                 continue;
             }
@@ -1269,7 +1275,7 @@ impl CrossoverFamily {
         let mut found = rate(self, ratio)?;
         let end = Self::OWN_ORBIT_FROM;
         if ratio > 1.0 && ratio < end {
-            let own = self.orbits.iter().find(|orbit| orbit.ratio == end);
+            let own = self.orbits.iter().find(|orbit| orbit.is_at(end));
             let colder = match own.map(OwnOrbit::uniform) {
                 Some(Ok(own)) => Ok(own),
                 _ => self.colder(end),

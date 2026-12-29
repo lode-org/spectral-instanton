@@ -1138,6 +1138,22 @@ fn the_usual_orbits_hand_over_to_the_orbit_of_the_temperature_without_a_step() {
     }
 }
 
+/// Also where the orbit at 1.22 comes back with a ratio that is rounded.
+#[test]
+fn both_families_meet_the_orbit_of_the_temperature() {
+    let at = CrossoverFamily::OWN_ORBIT_FROM;
+    for beta_c in [13.8, 29.0, 30.0] {
+        let own = Stiffer::new(beta_c, 30.0, 14.0).alone(beta_c, at).ln_kappa;
+        for family in Stiffer::new(beta_c, 30.0, 14.0).families(beta_c) {
+            let near = family.uniform((at - 1e-9) * beta_c).expect("uniform");
+            assert!(
+                (near.ln_kappa - own).abs() < 1e-6,
+                "{beta_c}: {near:?} {own}"
+            );
+        }
+    }
+}
+
 /// The integral over the energies takes over gradually.
 #[test]
 fn the_rate_of_a_stiffening_mode_has_no_step_in_the_temperature() {

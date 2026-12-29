@@ -52,15 +52,20 @@ const SHORT: f64 = 0.1;
 /// A shift from such a look may be off by this factor.
 const ROUGH: f64 = 2.0;
 
-/// Whether the orbit at `coeff` is so near a line that a bend can straighten it.
-/// This makes no call of the surface.
-pub(crate) fn is_near_a_line(
-    masses: &[f64],
+/// Whether the orbit at `coeff` is that of a free molecule and so near a line that
+/// a bend can straighten it. This makes no call of the surface.
+pub(crate) fn is_near_a_line<P: Pes>(
+    pes: &P,
+    system: &ColdSystem<'_>,
     beta: f64,
     coeff: &[f64],
     k_count: usize,
     map: ChirpMap,
 ) -> Result<bool, SiError> {
+    if system_rotor_for(pes, system)?.is_none() {
+        return Ok(false);
+    }
+    let masses = system.masses;
     let grid = ChirpGrid::new(map, beta, dealias_m(k_count))?;
     let path = chirp::grid_series(coeff, k_count, masses.len(), &grid, 0)?;
     let (moments, _) = moments_of(&path, &grid, masses, beta)?;

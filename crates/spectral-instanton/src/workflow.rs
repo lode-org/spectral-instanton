@@ -3152,8 +3152,7 @@ fn run_rows<P: Pes>(
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }
             if same_shape {
-                let masses = &geometry.masses_au;
-                if crate::cold::leave::is_near_a_line(masses, beta, coeff, *k_count, *map)
+                if crate::cold::leave::is_near_a_line(pes, &system, beta, coeff, *k_count, *map)
                     .unwrap_or(false)
                 {
                     let hessians = solved.as_ref().and_then(|rate| rate.at_nodes.0.clone());

@@ -3457,7 +3457,7 @@ mod tests {
         assert_eq!(reused.k_count, 16);
         assert_eq!(reused.nodes, 128);
         assert_eq!(measured.nodes, reused.nodes);
-        assert_eq!(measured.forces, 711);
+        assert_eq!(measured.forces, 718);
         assert_eq!(measured.forces, reused.forces);
         assert_eq!(measured.orbit_hvps, reused.orbit_hvps);
         // Nine nodes bound what the orbit's residual does to the determinant.

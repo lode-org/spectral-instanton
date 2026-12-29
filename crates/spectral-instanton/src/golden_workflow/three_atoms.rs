@@ -930,14 +930,14 @@ fn momenta(
         let own: Vec<(usize, Option<Flux>)> = (group.par_iter())
             .map(|j| Ok((*j, flux(*j)?)))
             .collect::<Result<_, SiError>>()?;
-        let ended = own.iter().all(|(_, flux)| flux.is_none());
         found.extend(own);
         let known: Vec<(usize, Flux)> = (found.iter())
             .filter_map(|(j, flux)| Some((*j, (*flux)?)))
             .collect();
-        if ended {
+        if known.is_empty() {
             break;
         }
+        // A whole group without a flux can be a gap too, so only a small share ends the list.
         if known.len() < 2 {
             continue;
         }
@@ -1790,10 +1790,15 @@ mod tests {
             })
             .unwrap()
         };
-        let whole = of(&[], 0.01);
-        assert!(whole.lost.is_none() && whole.fluxes.len() > 8);
-        for gap in [&[3][..], &[8, 11], &[0]] {
-            let known = of(gap, 0.01);
+        for (gap, fall) in [
+            (&[3][..], 0.01),
+            (&[8, 11], 0.01),
+            (&[0], 0.01),
+            (&[15, 20], 1e-3),
+        ] {
+            let whole = of(&[], fall);
+            assert!(whole.lost.is_none() && whole.fluxes.len() > 8);
+            let known = of(gap, fall);
             let next = MOMENTA.iter().position(|j| *j == gap[0]).unwrap();
             assert_eq!(known.fluxes.len(), next);
             let log = Flux::added(&whole.fluxes, &over_momenta).log();

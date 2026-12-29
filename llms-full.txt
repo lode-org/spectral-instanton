@@ -721,7 +721,7 @@ frame = [2, 3, 4]
 The symmetry number of the turn is found, not given: it follows from the atoms of each group that a turn exchanges, and each exchange is tested on the surface. See [[file:method.org][the method page]].
 
 ** =uniform=
-With =true= the =rate= and =scan= commands print a second rate beside the plain one of the single orbit. It holds just below, at and above the crossover temperature, and the report says which of the two to use. A temperature at least 22 % in =β= below the crossover costs 32 more gradients and 32 more products. The =eckart= surface solves the orbit a second time instead. Every other temperature is read from four orbits below the crossover, which are solved once per run. On H + CH4 they take 227 gradients and about 820 products. With a =determinant=, =strictness= or =route= other than the default, each of them is solved on its own from the saddle, which takes ten times as many calls or more. An orbit that the short way refuses, as on a barrier with a sharp corner at its top, is solved on its own as well. Set =uniform = false= to leave this out when a surface is expensive. The plain rate does not change.
+With =true= the =rate= and =scan= commands print a second rate beside the plain one of the single orbit. It holds just below, at and above the crossover temperature, and the report says which of the two to use. A temperature at least 22 % in =β= below the crossover costs 32 more gradients and 32 more products. The =eckart= surface solves the orbit a second time instead. Every other temperature is read from four orbits below the crossover, which are solved once per run. On H + CH4 they take 227 gradients and about 820 products. With a =determinant=, =strictness= or =route= other than the default, each of them is solved on its own from the saddle, which takes ten times as many calls or more. An orbit that the short way refuses, as on a barrier with a sharp corner at its top, is solved on its own as well. Within 1 % below the crossover temperature most runs leave out the plain rate, which costs far more there and is wrong, see [[file:output.org][=plain_refusal=]]. Set =uniform = false= to leave the second rate out when a surface is expensive. The plain rate does not change.
 
 The default is =true= with =route = "chirped"= and =false= with =route = "uniform"=. The two names are not related: =route= places the time steps of one orbit, and this key adds a second formula. The formula reads orbits of the chirped route, so with =route = "uniform"= every row solves its orbit a second time.
 
@@ -4219,8 +4219,18 @@ Where the plain rate was refused each of these fields is null.
 ** =refusal= and =plain_refusal=
 | Field    | Meaning                                                                                                                                                      |
 |----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =insufficient-memory=, =force-noise=, =numerical-refusal=. |
+| =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =insufficient-memory=, =force-noise=, =numerical-refusal=, and in =plain_refusal= also =not-searched=. |
 | =reason= | The message of the underlying error.                                                                                                                         |
+
+=not-searched= is not an error. Within 1 % below the crossover temperature the plain rate breaks down, and its orbit takes more calls the closer the temperature is. The =rate= and =scan= commands therefore solve the orbits of =crossover.orbits_at= first. Where these give the uniform rate, the row goes without an orbit of its own. With differenced products the error of the products in its bar is then the one along the nearest of these orbits, the larger one where two enclose the temperature. An error along the orbit of the row itself would grow without limit towards the crossover, and the recommended rate does not have it.
+
+The orbit of the row is still solved:
+- where these orbits give no uniform rate, or one of them is straight beside a bent saddle or bent beside a straight one,
+- with =uniform = false= or =route = "uniform"=,
+- for the =orbit= command and with an orbit file,
+- where the bend is integrated: on the =cbe= surface by default, and with =bend_integral = true=,
+- with =[internal_rotation]= or =[rate_constant]=,
+- on the =gpridge= surface, which learns from its own calls.
 
 * Rate constants
 Each =ok= row has a =rate_constant= with =unit= (=cm3/s= or =1/s=) and up to three rate constants:

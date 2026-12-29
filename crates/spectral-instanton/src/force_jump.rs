@@ -739,6 +739,14 @@ impl Follow<'_> {
     }
 }
 
+/// The mass-weighted Hessian of the saddle as [`ln_kappa_force_jump`] measures it.
+pub(crate) fn saddle_hessian<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+) -> Result<Vec<f64>, SiError> {
+    Surface::new(pes).hessian(system.x_ts, system.masses)
+}
+
 /// Estimated size of the part that a jump of the force has in `ln κ` and the
 /// determinant leaves out, with its margin, and the calls that it took. The
 /// part is zero without a jump. `products` is what the Hessians along the orbit

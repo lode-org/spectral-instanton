@@ -24,6 +24,10 @@ use crate::{
     ForceNoise, OwnOrbit, Pes, SiError, KB_DEFAULT,
 };
 
+pub(super) mod first;
+
+use first::{Shared, NOT_SEARCHED};
+
 /// Part of the bar below which the plain and the uniform rate count as one.
 const SAME_RATE: f64 = 0.1;
 /// Widest bar of a rate that is `ok`, a factor of 150. The plain and the uniform
@@ -468,6 +472,12 @@ impl Neighbours {
             .sort_by(|(a, _), (b, _)| a.ratio.total_cmp(&b.ratio));
     }
 
+    /// The orbits on either side of `ratio`, or the warmest one above it.
+    fn around(&self, ratio: f64) -> std::ops::Range<usize> {
+        let colder = self.orbits.partition_point(|(at, _)| at.ratio < ratio);
+        colder.saturating_sub(1)..self.orbits.len().min(colder + 1)
+    }
+
     /// The larger of the parts at the orbits on either side of `ratio`, that of
     /// the warmest orbit above it. Only these two orbits are searched, once each.
     fn jump<P: Pes>(
@@ -479,10 +489,9 @@ impl Neighbours {
         monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
         mut count: impl FnMut(UniformCalls),
     ) -> Result<f64, String> {
-        let colder = self.orbits.partition_point(|(at, _)| at.ratio < ratio);
-        let end = self.orbits.len().min(colder + 1);
+        let around = self.around(ratio);
         let mut part = 0.0_f64;
-        for (at, known) in &mut self.orbits[colder.saturating_sub(1)..end] {
+        for (at, known) in &mut self.orbits[around] {
             let found = known.get_or_insert_with(|| {
                 let budget = (FORCE_JUMP_SHARE * at.hvps as f64) as u64;
                 let saddle = &mut self.saddle;
@@ -515,6 +524,8 @@ impl Neighbours {
 /// `lost_to_noise` marks the rows whose own search ended in noise of the forces.
 /// The orbits near the crossover are searched for on the same forces, and took
 /// five times the calls to end the same way.
+///
+/// `shared` has what was searched for before the rows.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn add_uniform<P: Pes>(
     config: &WorkflowConfig,
@@ -524,6 +535,7 @@ pub(super) fn add_uniform<P: Pes>(
     options: impl Fn() -> ColdOptions<'static>,
     mut orbits: Vec<Option<ColdRate>>,
     lost_to_noise: &[bool],
+    shared: Shared,
     saddle: &mut Option<Vec<f64>>,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
@@ -535,6 +547,8 @@ pub(super) fn add_uniform<P: Pes>(
     let mut summary = CrossoverSummary::default();
     let (found, calls) = counted(pes, monitor, |pes| known_saddle(pes, system, saddle));
     summary.evaluations = calls;
+    shared.add_to(&mut summary);
+    let before = shared.seconds();
     let found = found.and_then(|modes| Ok((crossover_beta_of(&modes)?, modes)));
     let (beta_c, modes) = match found {
         Ok(found) => found,
@@ -544,7 +558,7 @@ pub(super) fn add_uniform<P: Pes>(
                 row.recommended = plain_alone(row, &reason);
             }
             summary.refusal = Some(reason);
-            summary.wall_seconds = started.elapsed().as_secs_f64();
+            summary.wall_seconds = before + started.elapsed().as_secs_f64();
             report.crossover = Some(summary);
             return;
         }
@@ -555,7 +569,7 @@ pub(super) fn add_uniform<P: Pes>(
     let is_lost = |at: usize, ratio: f64| {
         lost_to_noise.get(at) == Some(&true) && ratio >= CrossoverFamily::OWN_ORBIT_CAN
     };
-    let family = report
+    let wanted = report
         .results
         .iter()
         .enumerate()
@@ -567,14 +581,16 @@ pub(super) fn add_uniform<P: Pes>(
             }
             ratio < CrossoverFamily::OWN_ORBIT_FROM
                 || (row.ln_kappa.is_none() && ratio <= CrossoverFamily::COLDEST)
-        })
-        .then(|| {
+        });
+    let family = shared.family.or_else(|| {
+        wanted.then(|| {
             let (family, calls) = counted(pes, monitor, |pes| {
                 CrossoverFamily::of_saddle(pes, system, &modes, &options, None)
             });
             summary.count(calls);
             family.map_err(|error| error.to_string())
-        });
+        })
+    });
     let mut neighbours = Neighbours::default();
     match &family {
         Some(Ok(family)) => {
@@ -584,7 +600,12 @@ pub(super) fn add_uniform<P: Pes>(
         Some(Err(reason)) => summary.refusal = Some(reason.clone()),
         None => {}
     }
-    let mut closer: Option<Option<CrossoverFamily>> = None;
+    let mut closer = shared.closer;
+    if let Some(Some(closer)) = &closer {
+        summary.list(closer);
+        neighbours.add(closer);
+        summary.refusal = None;
+    }
     for (at, (row, orbit)) in report.results.iter_mut().zip(orbits).enumerate() {
         let beta = beta_of(row);
         let ratio = beta / beta_c;
@@ -615,12 +636,7 @@ pub(super) fn add_uniform<P: Pes>(
             };
             let products = products.map_or_else(|| left.error(beta), Ok);
             let of_family = |family: &CrossoverFamily, bounded: bool| {
-                let rate = if bounded {
-                    family.bounded(beta)?
-                } else {
-                    family.uniform(beta)?
-                };
-                let mut rate = rate;
+                let mut rate = first::rate_of(family, beta, bounded)?;
                 let products = products.as_ref().map_err(|error| error.to_string());
                 let products = *products.map_err(SiError::runtime)?;
                 rate.bar.numerical += jump;
@@ -680,14 +696,9 @@ pub(super) fn add_uniform<P: Pes>(
                     closer
                 });
                 let usual = family.as_ref().and_then(|family| family.as_ref().ok());
-                let tries = [
-                    (closer.as_ref(), false),
-                    (closer.as_ref(), true),
-                    (usual, true),
-                ];
-                let read = tries
-                    .into_iter()
-                    .find_map(|(family, bounded)| of_family(family?, bounded).ok());
+                let read = first::read_closer(usual, closer.as_ref(), |family, bounded| {
+                    of_family(family, bounded).ok()
+                });
                 if let Some(read) = read {
                     rate = Ok(read);
                 }
@@ -744,7 +755,7 @@ pub(super) fn add_uniform<P: Pes>(
             }
         }
     }
-    summary.wall_seconds = started.elapsed().as_secs_f64();
+    summary.wall_seconds = before + started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
 }
 
@@ -1620,11 +1631,13 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
              temperature"
                 .to_string()
         } else {
-            let why = row
-                .refusal
-                .as_ref()
-                .map_or("", |Refusal { reason, .. }| reason);
-            format!("the plain rate was refused at this temperature: {why}")
+            match &row.refusal {
+                Some(Refusal { kind, reason }) if kind == NOT_SEARCHED => reason.clone(),
+                refusal => {
+                    let why = refusal.as_ref().map_or("", |refusal| &refusal.reason);
+                    format!("the plain rate was refused at this temperature: {why}")
+                }
+            }
         });
     };
     let gap = (plain - rate.ln_kappa).abs();

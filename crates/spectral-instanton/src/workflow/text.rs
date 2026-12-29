@@ -5,7 +5,10 @@ use std::fmt::Write;
 
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
-use super::{above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, NOISE_LIMITED};
+use super::{
+    above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, BEND_UNFINISHED,
+    NOISE_LIMITED, UNCERTAIN,
+};
 
 const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
                       calculation, not a bound. Where they are missing, nothing here estimates \
@@ -66,7 +69,12 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 let error = best.bar.map(|bar| format!(" ± {bar:.2}"));
                 let error = error.unwrap_or_default();
                 let carried = (row.resonance.as_ref()).is_some_and(|check| check.approximate);
-                let mark = if carried { " (approximate)" } else { "" };
+                let mark = match row.status {
+                    UNCERTAIN => " (uncertain)",
+                    BEND_UNFINISHED => " (bend-unfinished)",
+                    _ if carried => " (approximate)",
+                    _ => "",
+                };
                 cells.push(format!("{:.6}{error}{mark}", best.ln_kappa));
                 let above = best
                     .numerical

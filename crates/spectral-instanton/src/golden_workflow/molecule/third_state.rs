@@ -337,4 +337,27 @@ mod tests {
             assert!(warning.contains(text), "{warning}");
         }
     }
+
+    #[test]
+    fn a_first_step_far_from_the_crossing_point_is_not_known() {
+        // The bridge has the slopes of the product, so it meets the reactant close by. The atoms
+        // swing the farther around that place the hotter they are.
+        let mut molecule = bridged(pyramid([LIGHT; 3], true));
+        molecule.bridge.energy = molecule.molecule.crossed[0].energy + 0.01;
+        molecule.bridge.gradient = molecule.molecule.crossed[1].gradient.clone();
+        let near = molecule.thermal_row(1_000.0);
+        assert!(near.first_step_rate_per_s.is_some(), "{:?}", near.warning);
+        assert!(!near.warning.unwrap_or_default().contains("first step to"));
+        let far = molecule.thermal_row(4_000.0);
+        assert_eq!(far.status, "approximate");
+        assert_eq!(
+            (far.first_step_rate_per_s, far.two_step_rate_per_s),
+            (None, None)
+        );
+        assert!(far.through_bridge_per_s.is_some());
+        let warning = far.warning.unwrap();
+        for text in ["too far from the crossing", "not known whether the bridge"] {
+            assert!(warning.contains(text), "{warning}");
+        }
+    }
 }

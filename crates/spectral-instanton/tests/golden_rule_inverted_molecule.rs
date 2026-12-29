@@ -378,3 +378,85 @@ fn a_bond_in_the_cold_has_the_ratio_of_warmer_temperatures() {
         assert!(warning.contains("1.33 times the exact rate"), "{warning}");
     }
 }
+
+/// Springs between all atoms of a methyl group on an oxygen, which are the same in both states and
+/// for all hydrogens. The bond to the oxygen breaks in the product.
+const METHYL: &str = "spring 0 2 0.35 2.071834935510070\n\
+    spring 0 3 0.35 2.071834935510070\n\
+    spring 0 4 0.35 2.071834935510070\n\
+    spring 1 2 0.004 3.747332384510350\n\
+    spring 1 3 0.004 3.747332384510350\n\
+    spring 1 4 0.004 3.747332384510350\n\
+    spring 2 3 0.05 3.377499074759310\n\
+    spring 2 4 0.05 3.377499074759310\n\
+    spring 3 4 0.05 3.377499074759310\n";
+
+/// The row of a methyl group whose minimum has its hydrogens in this order.
+fn methyl(name: &str, order: [usize; 3]) -> Value {
+    let place = directory(name);
+    let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
+    let library = place.join("springs.so");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgpot_springs.c");
+    let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-shared", "-fPIC", "-O1", "-o"])
+        .arg(&library)
+        .arg(&source)
+        .arg("-lm")
+        .status()
+        .expect("run the C compiler");
+    assert!(built.success());
+    let atoms = |oxygen: f64, hydrogens: [f64; 2], order: [usize; 3]| {
+        let mut text = format!("5\n\nC 0 0 0\nO 0 0 {oxygen}\n");
+        for k in order {
+            let angle = std::f64::consts::TAU * k as f64 / 3.0;
+            let [radius, height] = hydrogens;
+            let (x, y) = (radius * angle.cos(), radius * angle.sin());
+            text += &format!("H {x:.10} {y:.10} {height}\n");
+        }
+        text
+    };
+    let minimum = [1.031_895_561_3, -0.370_424_047_6];
+    write("minimum.xyz", atoms(1.322_943_027_3, minimum, order));
+    let crossing = [1.039_968_594_2, -0.332_825_034_8];
+    write("crossing.xyz", atoms(1.513_136_942_2, crossing, [0, 1, 2]));
+    write("reactant.txt", format!("{METHYL}morse 0 1 0.05 2.6 2.5\n"));
+    write(
+        "product.txt",
+        format!("{METHYL}pull 0 1 -0.06 2.5\nenergy 0.04\n"),
+    );
+    write(
+        "config.toml",
+        r#"
+            schema_version = 1
+            temperatures = [120.0]
+            [system]
+            name = "methyl group"
+            [model]
+            kind = "molecule"
+            masses_amu = [12.0, 15.9949146, 1.00782503, 1.00782503, 1.00782503]
+            coupling_cm1 = 50.0
+            [model.surfaces]
+            kind = "rgpot"
+            minimum = "minimum.xyz"
+            crossing = "crossing.xyz"
+            reactant = { engine = "./springs.so", config = "reactant.txt" }
+            product = { engine = "./springs.so", config = "product.txt" }
+        "#
+        .to_string(),
+    );
+    golden_rule(&place.join("config.toml"))["results"][0].clone()
+}
+
+/// The hydrogens of a methyl group have their numbers by chance. In the other order two of them
+/// would go through each other on the way from the minimum to the hop.
+#[test]
+fn the_order_of_equal_atoms_does_not_change_the_check_on_the_line() {
+    let [same, other] = [("methyl", [0, 1, 2]), ("methyl-exchanged", [0, 2, 1])]
+        .map(|(name, order)| methyl(name, order));
+    let ratio = |row: &Value| number(&row["channels"][0], "instanton_over_exact_on_line");
+    assert!((ratio(&same) - 1.47).abs() < 0.02, "{same}");
+    assert!((ratio(&other) / ratio(&same) - 1.0).abs() < 1e-6, "{other}");
+    for row in [&same, &other] {
+        assert_eq!(row["status"], "approximate", "{row}");
+    }
+}

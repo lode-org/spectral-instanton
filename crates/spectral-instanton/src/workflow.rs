@@ -64,6 +64,7 @@ mod uniform;
 pub use anharmonic::{
     AnharmonicBar, AnharmonicCalls, AnharmonicConfig, AnharmonicSummary, ReactantTerm,
 };
+pub use coupling::CouplingSummary;
 pub use crossover::{
     CrossoverSummary, FailedOrbit, Formula, Recommendation, UniformBar, UniformCalls,
     UniformSummary,
@@ -73,7 +74,6 @@ pub use rate_constant::{
     RowRateConstants, SpeciesSummary,
 };
 pub use reactant_level::{LevelBar, LevelSummary};
-pub use coupling::CouplingSummary;
 pub use resonance::ResonanceSummary;
 pub use saddle::StationaryPoint;
 use remedy::{Remedies, JUMPING_ERROR, START_AGAIN, STEP_TOO_LONG, THE_DETERMINANT_NEEDS};
@@ -8485,7 +8485,9 @@ mod tests {
                 let uniform = row.uniform.as_ref().and_then(|uniform| uniform.ln_kappa);
                 let gap = (best.ln_kappa - uniform.expect("a rate")).abs();
                 let bar = best.bar.expect("a bar");
-                assert!((bar - sum - gap).abs() < 1.0e-12, "{bar} {sum} {gap}");
+                let bent = (row.path_coupling.as_ref()).and_then(|coupling| coupling.bar);
+                let sum = sum + gap + bent.unwrap_or(0.0);
+                assert!((bar - sum).abs() < 1.0e-12, "{bar} {sum}");
             }
             assert_eq!(report.results.len(), 2);
         }

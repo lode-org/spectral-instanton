@@ -232,7 +232,7 @@ It is zero where =ln_kappa= is the larger one. From 0.25 on the row has a =warni
 ** =path_coupling=
 The plain rate takes the vibrations across the path as harmonic, with the frequencies that they have on it. Where the path bends or these frequencies change along it, the motion along the path and the one across it push each other, and the plain rate leaves that out. This object has the first order of it, and the bar of the recommended rate contains its size. The rate itself does not change.
 
-It is absent where another rate than the plain one is recommended, where =resonance.ln_kappa= is known, because =resonance.curvature= then takes its place, and on a path of one coordinate.
+It is absent where the recommended rate is not the plain one, with or without the energies that =reactant_level= leaves out, where =resonance.ln_kappa= is known, because =resonance.curvature= then takes its place, and on a path of one coordinate.
 
 | Field         | Meaning                                                                                                             |
 |---------------+---------------------------------------------------------------------------------------------------------------------|

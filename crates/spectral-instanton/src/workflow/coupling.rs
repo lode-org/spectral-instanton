@@ -140,7 +140,7 @@ mod tests {
             spring: 0.05,
             swell: 0.0,
         };
-        let masses = [20.0 * 1822.888_486_209; 3];
+        let masses = [20.0 * 1_822.888_486_209; 3];
         let x_ts = tube.top();
         let system = ColdSystem {
             masses: &masses,

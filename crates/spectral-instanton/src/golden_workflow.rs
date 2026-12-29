@@ -21,6 +21,7 @@ mod diabatic;
 mod effective;
 mod fitted_surfaces;
 mod fixed_energy;
+mod fourth_order;
 mod harmonic_orders;
 mod input_range;
 mod line_check;
@@ -76,6 +77,7 @@ pub use molecule::{
     ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource, SurfaceFitRecord,
     SurfacesConfig,
 };
+pub use fourth_order::FourthOrders;
 pub use near_line::{AlmostStraight, NearLine};
 pub use on_line::{MovedOntoLine, OntoLine};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};

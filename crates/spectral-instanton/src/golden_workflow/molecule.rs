@@ -35,6 +35,7 @@ use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
 use super::on_line::{Moved, OntoLine};
 use super::reach::{Around, ReachRecord, Vibrations};
+use super::three_atoms::{StateSum, ThreeAtoms};
 use super::turning::{turned_hessian, turned_vector, Frame, Turning};
 use super::valence::{self, point_behind, vibrations_without_point, Behind, Doubted};
 use super::{
@@ -47,6 +48,7 @@ use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S};
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
+use crate::hpc::BlasThreadScope;
 use crate::laplace_inversion::{AtEnergy, WithoutNoise, INTERVALS};
 use crate::linalg;
 use crate::line::{self, straighten};
@@ -943,6 +945,8 @@ struct Engines {
     coupling: Option<StatesReader>,
     /// The same coupling as an engine, for its second derivatives.
     coupling_engine: Option<RefCell<EngineGate>>,
+    /// Whether three atoms get the sum over their quantum states.
+    sums_states: bool,
     /// Energy of the reactant minimum.
     zero: f64,
     /// The minimum where it is not the geometry of the file, and what noise leaves of the way
@@ -973,6 +977,7 @@ impl Engines {
             states,
             coupling: None,
             coupling_engine: None,
+            sums_states: false,
             zero,
             minimum: None,
             crossing: None,
@@ -1426,6 +1431,7 @@ impl Molecule {
         let engines = Engines {
             coupling: Some(reader),
             coupling_engine: Some(RefCell::new(third)),
+            sums_states: config.state_sum,
             ..Engines::new([first, second].map(RefCell::new), well.energy, 0)
         };
         let mut molecule = Self::new(
@@ -1897,7 +1903,30 @@ impl Molecule {
     }
 
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {
-        self.thermal(temperature, coupling).0
+        let started = Instant::now();
+        let beta = 1.0 / (KB_HARTREE * temperature);
+        let (record, _) = self.thermal(temperature, coupling);
+        record.with_state_sum(self.state_sum(beta), started)
+    }
+
+    /// The sum over the quantum states of three atoms.
+    fn state_sum(&self, beta: f64) -> Option<Result<StateSum, SiError>> {
+        let engines = self.engines.as_ref()?;
+        let (coupling, true) = (engines.coupling.as_ref()?, engines.sums_states) else {
+            return None;
+        };
+        let masses = <[f64; 3]>::try_from(&self.masses_amu[..]).ok()?;
+        let molecule = ThreeAtoms {
+            elements: &self.elements,
+            masses: masses.map(|mass| mass * AMU_TO_AU),
+            minimum: &self.minimum,
+            crossing: &self.crossing,
+            frequencies: &self.frequencies,
+            zero: engines.zero,
+            states: &|geometries| coupling.energies(geometries),
+        };
+        let _one_thread = BlasThreadScope::new(1);
+        Some(molecule.rate(beta))
     }
 
     /// The row of a temperature with the paths that it is from. A crossing whose product has no
@@ -2120,6 +2149,7 @@ impl Molecule {
             target_met: unknown.as_ref().map(|_| false),
             time_integral: unknown.map(|unsure| TimeIntegralRecord::new(&Err(unsure), None, beta)),
             reach,
+            state_sum: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
         let crossed = match (record.refusal.is_none(), prepared, solved) {

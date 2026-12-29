@@ -368,6 +368,7 @@ impl Molecule {
             paths: None,
             time_integral: Some(found.record),
             reach: None,
+            state_sum: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
         .with_a_number()

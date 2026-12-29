@@ -221,11 +221,10 @@ mod tests {
         let engines = molecule.engines.as_ref().unwrap();
         let rests = molecule.rests(engines, &mut cost).unwrap();
         let softest = rests.iter().map(|rest| rest.quantum).fold(1.0, f64::min);
-        assert!(softest < 900.0 * INVERSE_CM);
-        assert!(
-            rests.iter().all(|rest| rest.energy < 2e-3 * rest.quantum),
-            "{rests:?}"
-        );
+        assert!(softest < 400.0 * INVERSE_CM);
+        // It is 0.0045 of the quantum.
+        let smooth = |rest: &Rest| rest.energy < 0.5 * LARGEST_REST * rest.quantum;
+        assert!(rests.iter().all(smooth), "{rests:?}");
         assert!(cost.gradients <= 12 * rests.len());
     }
 

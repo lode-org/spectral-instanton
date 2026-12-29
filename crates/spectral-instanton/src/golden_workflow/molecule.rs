@@ -6684,14 +6684,23 @@ mod tests {
         }
     }
 
+    /// Whether the rest of a warning has nothing but the ratio to the first pass.
+    fn only_of_first_pass((_, rest): (&str, &str)) -> bool {
+        !rest.contains(';') && rest.ends_with("times the first pass of the integral over the time")
+    }
+
     /// The integral of a function that comes back depends on where it ends, so the row in the cold
-    /// has the return as its only warning.
+    /// has the return as its first warning, and the instanton over the first pass where they
+    /// differ.
     #[test]
     fn a_rate_far_from_its_integral_over_the_time_has_a_warning() {
         let row = |kelvin: f64| pyramid([LIGHT; 3], false).thermal_row(kelvin, 1e-4);
         let cold = row(100.0).warning.unwrap();
         assert!(cold.contains("comes back"), "{cold}");
-        assert!(!cold.contains(';'), "{cold}");
+        assert!(
+            cold.split_once("; ").is_none_or(only_of_first_pass),
+            "{cold}"
+        );
         let warning = row(8_000.0).warning.unwrap();
         assert!(
             warning.contains("times the integral over the time"),
@@ -6721,10 +6730,15 @@ mod tests {
             assert!(row.correlation_return.unwrap() > 0.5);
             let warning = row.warning.unwrap();
             assert!(warning.contains("comes back"), "{warning}");
-            assert!(!warning.contains(';'), "{warning}");
+            assert!(
+                warning.split_once("; ").is_none_or(only_of_first_pass),
+                "{warning}"
+            );
         }
         let open = molecule(0.0, true);
-        assert_eq!(open.status, "ok", "{:?}", open.refusal);
+        // On its harmonic surfaces the instanton is 2.1 times the integral, and the error has that.
+        assert_eq!(open.status, "approximate", "{:?}", open.refusal);
+        assert!((open.ln_rate_error.unwrap() - 0.81).abs() < 0.02);
         assert!(open
             .correlation_return
             .is_none_or(|share| share < DOUBTFUL_RETURN));

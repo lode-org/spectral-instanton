@@ -281,11 +281,11 @@ impl Molecule {
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {
         let started = Instant::now();
         let calls_before = self.engine_calls();
-        let row = (self.row_of_paths(temperature, coupling, self.modes() != 1)).0;
+        let row = |check| self.row_of_paths(temperature, coupling, check).0;
         let beta = 1.0 / (KB_HARTREE * temperature);
         // The quadratic surfaces of files have the exact rate of their own beside the instanton.
         if self.modes() != 1 || self.engines.is_none() {
-            return row.with_state_sum(self.state_sum(beta), started);
+            return row(self.modes() != 1).with_state_sum(self.state_sum(beta), started);
         }
         let mut cost = Cost::default();
         let found = match self.over_levels(beta, &mut cost) {
@@ -294,8 +294,15 @@ impl Molecule {
         };
         let (mean, noise) = match found {
             OverLevels::Rate { mean, noise } => (mean, noise),
-            OverLevels::Unknown(reason) => return row.without_levels(&reason),
+            OverLevels::Unknown(reason) => {
+                let row = row(true).without_levels(&reason);
+                return GoldenRecord {
+                    engine_calls: self.engine_calls_since(calls_before),
+                    ..row
+                };
+            }
         };
+        let row = row(false);
         let count = self.crossings.kinds[0].count as f64;
         let log = mean.log + ln_certified(count) + 2.0 * ln_certified(coupling.abs())
             - ln_certified(AU_TIME_S);
@@ -465,12 +472,18 @@ impl GoldenRecord {
             return self;
         }
         let no_mean = format!("the mean over the levels of the bond has no result: {reason}");
-        let (missing, ln_rate_error) = match self.time_integral {
-            Some(_) => (
-                format!("the rate is that of an integral over real time, because {no_mean}"),
-                self.ln_rate_error,
+        let channels = self.channels.iter().flatten();
+        let on_line = channels.filter_map(|channel| channel.instanton_over_exact_on_line);
+        let (missing, ln_rate_error) = match (&self.time_integral, on_line.count()) {
+            (Some(_), _) => (no_mean, self.ln_rate_error),
+            (None, 1..) => (
+                format!(
+                    "the rate is checked on the line to the hop only, where the bond does not \
+                     turn, because {no_mean}"
+                ),
+                None,
             ),
-            None => (
+            (None, 0) => (
                 format!(
                     "the rate is that of an instanton, which can be wrong by any factor for two \
                      atoms, because {no_mean}"

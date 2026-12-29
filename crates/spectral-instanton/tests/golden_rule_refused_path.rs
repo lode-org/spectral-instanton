@@ -293,21 +293,22 @@ fn another_path_still_gives_the_rate_after_a_refused_one() {
     };
     // It took 5 623 calls from the crossing point. The product has a shallow well there, and up to
     // 400 calls show whether it falls apart behind it.
-    assert_rate(&light(1.1), 600.0, 26.494_973_11, 1_000);
+    assert_rate(&light(1.1), 600.0, 26.494_973_11, 1_480);
     // It took 5 793 calls from the crossing point, and has the same shallow well.
-    assert_rate(&light(1.01), 900.0, 26.598_748_50, 1_000);
+    assert_rate(&light(1.01), 900.0, 26.598_748_50, 1_580);
 }
 
+/// The calls include 300 to 550 for the exact rate on the line to the hop.
 #[test]
 fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
     // Up to 24 of the calls look for a narrow feature next to the minimum.
     for (molecule, temperature, ln_rate, calls) in [
-        (M05, 1300.0, 22.869_332_10, 556),
-        (M09, 1000.0, 23.207_994_73, 556),
-        (M10, 1000.0, 24.613_266_61, 446),
-        (M11, 1520.0, 24.673_846_97, 448),
-        (M12, 1300.0, 23.417_442_07, 413),
-        (M13, 1000.0, 23.670_178_02, 450),
+        (M05, 1300.0, 22.869_332_10, 866),
+        (M09, 1000.0, 23.207_994_73, 854),
+        (M10, 1000.0, 24.613_266_61, 996),
+        (M11, 1520.0, 24.673_846_97, 798),
+        (M12, 1300.0, 23.417_442_07, 951),
+        (M13, 1000.0, 23.670_178_02, 900),
         (SPRINGS, 1000.0, 22.931_765_60, 69),
     ] {
         assert_rate(&molecule, temperature, ln_rate, calls);

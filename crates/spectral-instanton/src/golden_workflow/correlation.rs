@@ -237,9 +237,9 @@ impl Correlation {
         self.beta
     }
 
-    /// Whether the reactant bends down in a direction. It then has no levels.
-    pub fn reactant_bends_down(&self) -> bool {
-        self.states[0].frequencies.iter().any(|w| w.im > 0.0)
+    /// Whether a state bends down in a direction. It then has no levels.
+    pub fn bends_down(&self, state: usize) -> bool {
+        self.states[state].frequencies.iter().any(|w| w.im > 0.0)
     }
 
     /// `ln C(s + i t)`, in the vibrations of the reactant.

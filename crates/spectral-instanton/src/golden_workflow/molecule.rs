@@ -2096,7 +2096,7 @@ impl Molecule {
                     "approximate"
                 }
                 Some(_) if open_bends(&solved).is_some() => "approximate",
-                Some(_) if misses(&solved) => "approximate",
+                Some(_) if misses(&solved, error) => "approximate",
                 Some(_) if self.is_doubtful(1.0, beta) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) => "ok",
@@ -3080,11 +3080,30 @@ fn no_exact_result() -> NoResult {
     )
 }
 
-/// Whether the error with what an instanton misses is above a factor of 2.
-fn misses(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
-    let far = |error: f64| error > valence::LARGEST_ERROR;
-    let mut solved = solved.iter().flatten().flatten();
-    solved.any(|own| own.miss.is_some() && own.error.is_some_and(far))
+/// The share that comes back with bonds and angles as coordinates, where a return is doubtful with
+/// straight steps and not with them. The integral over the time then has a return that the
+/// molecule does not have.
+fn return_only_in_straight_steps(
+    straight: Option<f64>,
+    with_bends: impl FnOnce() -> Option<f64>,
+) -> Option<f64> {
+    straight
+        .filter(|share| *share > DOUBTFUL_RETURN)
+        .and_then(|_| with_bends())
+        .filter(|share| *share <= DOUBTFUL_RETURN)
+}
+
+/// Whether the `error` of a row that has what an instanton misses is above a factor of 2. Where
+/// one crossing point does not know its miss, the error of the row is too small, and each of the
+/// others counts alone.
+fn misses(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>, error: Option<f64>) -> bool {
+    let far = |error: Option<f64>| error.is_some_and(|error| error > valence::LARGEST_ERROR);
+    let with_miss = || {
+        let solved = solved.iter().flatten().flatten();
+        solved.filter_map(|own| own.miss.map(|miss| (miss, own.error)))
+    };
+    let known = with_miss().all(|(miss, _)| miss.log_ratio.is_some());
+    with_miss().next().is_some() && far(error) || !known && with_miss().any(|(_, error)| far(error))
 }
 
 /// Whether a path is not the lowest one, and the product rests above the reactant.
@@ -4830,20 +4849,28 @@ impl<'a> Channel<'a> {
                 engines.product_falls_apart(&self.molecule.crossing, &masses, cost)
             })
         };
-        let comes_back = returned.is_some_and(|share| share > DOUBTFUL_RETURN);
-        let open = behaviour.filter(|own| comes_back || own.log_integral.is_none());
+        let with_bends = return_only_in_straight_steps(returned, || {
+            self.return_with_bends(beta)
+                .filter(|_| correlation.bends_down(1))
+        });
+        let doubtful = |share: Option<f64>| share.is_some_and(|share| share > DOUBTFUL_RETURN);
+        let open = behaviour.filter(|own| doubtful(returned) || own.log_integral.is_none());
+        let returned = with_bends.or(returned);
+        let comes_back = doubtful(returned);
         Ok(QuadraticCheck {
             log_first_pass: open.and_then(|_| correlation.log_first_pass()),
             returned,
             falls_apart: comes_back && falls_apart(),
             integral: match behaviour {
-                Some(behaviour) => Integral::OfPath(behaviour.log_integral),
+                Some(behaviour) => {
+                    Integral::OfPath(behaviour.log_integral.filter(|_| with_bends.is_none()))
+                }
                 None => self
                     .other_crossing(&correlation)
                     .unwrap_or(Integral::Unknown),
             },
             log_leading: correlation.log_leading(time),
-            reactant_bends_down: correlation.reactant_bends_down(),
+            reactant_bends_down: correlation.bends_down(0),
         })
     }
 }
@@ -5549,6 +5576,43 @@ mod tests {
         let warning = twice.warning.unwrap();
         assert_eq!(twice.status, "ok", "{warning}");
         assert!(warning.contains("second crossing"), "{warning}");
+    }
+
+    /// The light atom in the bond that breaks and a heavy one there have different errors. At a
+    /// curvature of 1.276 only the one of a heavy atom is above a factor of 2, and that of the
+    /// row is not. At 1.3 the harmonic surfaces of a heavy atom cross again, so its miss is not
+    /// known, and the light atom is above a factor of 2 alone.
+    #[test]
+    fn the_status_follows_the_error_of_all_crossings_together() {
+        for (curvature, status, second) in [
+            (1.276, "ok", false),
+            (1.28, "approximate", false),
+            (1.3, "approximate", true),
+        ] {
+            let mut molecule = pyramid([LIGHT, HEAVY, HEAVY], false);
+            let along = molecule.crossed[1].gradient.clone();
+            curve_down(&mut molecule.crossed[1], &along, curvature);
+            let row = molecule.thermal_row(300.0, 1e-4);
+            let channels = row.channels.unwrap();
+            let far = |error: f64| error > valence::LARGEST_ERROR;
+            let above = channels.iter().filter(|own| far(own.ln_error.unwrap()));
+            assert_eq!(above.count(), 1, "{curvature}");
+            let warning = row.warning.unwrap();
+            assert_eq!(row.status, status, "{curvature}: {warning}");
+            assert_eq!(warning.contains("second crossing"), second, "{warning}");
+            let error = row.ln_rate_error.unwrap();
+            assert_eq!(far(error), curvature == 1.28, "{curvature}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_return_of_straight_steps_only_is_none() {
+        let share = |straight, curved| return_only_in_straight_steps(straight, || curved);
+        assert_eq!(share(Some(0.4), Some(0.01)), Some(0.01));
+        assert_eq!(share(Some(0.4), Some(0.3)), None);
+        assert_eq!(share(Some(0.4), None), None);
+        assert_eq!(share(Some(0.04), Some(0.01)), None);
+        assert_eq!(share(None, Some(0.01)), None);
     }
 
     /// The moments are the second derivatives of the action of a separate closed path by the

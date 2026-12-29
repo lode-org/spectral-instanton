@@ -2971,12 +2971,9 @@ where
         p0: Vec<Vec<f64>>,
         dirichlet: bool,
     ) -> Result<LegFrameWithInverse, SiError> {
-        let &[
-            Stretch {
-                start, h, steps, ..
-            },
-            ref more @ ..,
-        ] = leg
+        let &[Stretch {
+            start, h, steps, ..
+        }, ref more @ ..] = leg
         else {
             return Err(SiError::value("a sector leg needs at least one step"));
         };
@@ -6349,7 +6346,11 @@ fn diagonal_gap_floor(previous: &[f64]) -> Option<f64> {
         return None;
     }
     let floor = floor_ratio * latest;
-    if floor.is_finite() { Some(floor) } else { None }
+    if floor.is_finite() {
+        Some(floor)
+    } else {
+        None
+    }
 }
 
 /// Largest of the last [`CERTIFYING_RATIOS`] successive gap ratios, when
@@ -8918,7 +8919,11 @@ struct NoisyTable<'t> {
 /// quotes a remainder below the tail.
 fn advertised_gap_bar(tail: f64, gap: f64) -> f64 {
     let half = 0.5 * gap;
-    if tail > half { tail } else { half }
+    if tail > half {
+        tail
+    } else {
+        half
+    }
 }
 
 /// The Hill ratio of [`crate::hill::hill_log_ratio`] to `±tol`.
@@ -10283,7 +10288,11 @@ mod tests {
 
     fn advertised(tail: f64, gap: f64) -> f64 {
         let half = 0.5 * gap;
-        if tail > half { tail } else { half }
+        if tail > half {
+            tail
+        } else {
+            half
+        }
     }
 
     fn drive_with(mut watch: DiagonalGaps, gaps: &[f64], tol: f64) -> DiagonalStep {
@@ -12279,11 +12288,9 @@ mod tests {
                 &zeros,
             )),
         ];
-        assert!(
-            refused.iter().all(|result| {
-                matches!(result, Err(SiError::Value(_)) | Err(SiError::Runtime(_)))
-            })
-        );
+        assert!(refused
+            .iter()
+            .all(|result| { matches!(result, Err(SiError::Value(_)) | Err(SiError::Runtime(_))) }));
     }
 
     #[test]
@@ -12690,12 +12697,11 @@ mod tests {
         ));
         let got = segment_monodromy(&|u| vec![u / 1.5], &[1.0], 1.5, 1.6, &mut pes, 5.0e-8)
             .expect("finite orbit");
-        assert!(
-            got.a
-                .iter()
-                .chain(got.b.iter())
-                .all(|value| value.is_finite())
-        );
+        assert!(got
+            .a
+            .iter()
+            .chain(got.b.iter())
+            .all(|value| value.is_finite()));
         assert!(got.level >= 2, "level {}", got.level);
     }
 

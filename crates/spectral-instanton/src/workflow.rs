@@ -7353,6 +7353,25 @@ mod tests {
         }
     }
 
+    /// What the fit of the Hessians misses at a kink makes the gaps of the determinant rise and
+    /// passes for noise, but the products of the fit are smooth and the table still converges.
+    #[test]
+    fn a_kink_in_the_fit_of_the_hessians_is_no_noise() {
+        quartic::JUMP.set([0.0150, 1.02e-3, 0.0]);
+        quartic::WIDER.set(0.0199 / quartic::NARROW[1]);
+        let mut config = narrow_config(&[274.8], Strictness::Production);
+        config.determinant = crate::DeterminantRoute::Interpolated;
+        let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+        quartic::JUMP.set([0.0; 3]);
+        quartic::WIDER.set(1.0);
+        let value = row.ln_kappa.expect("a rate");
+        let bar = row.stopping_bar.total.expect("a bar");
+        // The integral over the barrier, without a determinant.
+        let exact = 24.568_244;
+        assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
+        assert!(bar < 3.0e-3, "{bar:e}");
+    }
+
     /// The energies fit with no step here, on either side of the barrier.
     #[test]
     fn only_a_kink_is_kept_where_no_step_fits() {

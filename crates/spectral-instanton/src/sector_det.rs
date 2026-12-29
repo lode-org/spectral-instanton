@@ -8760,13 +8760,16 @@ where
                         // it better. Elsewhere the draws cost products: the gap
                         // after a dip is large by chance and the next one falls
                         // again, while noise grows with every level. A strict table
-                        // is refused for noise, so it goes on.
+                        // is refused for noise, so it goes on. So does one on smooth
+                        // products, whose gaps rise for another reason.
                         let rises = |gaps: usize| {
                             let pairs = levels[1..].windows(2).rev().take(gaps);
                             pairs.filter(|pair| pair[1].gap > pair[0].gap).count() == gaps
                         };
-                        let stored = prop.pes.redraw_noise(1);
+                        let smooth = prop.pes.products_are_smooth();
+                        let stored = !smooth && prop.pes.redraw_noise(1);
                         let asks = fallback.is_none()
+                            && !smooth
                             && if stored {
                                 !problem.precise && !jump_shows && rises(1)
                             } else {

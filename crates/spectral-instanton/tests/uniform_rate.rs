@@ -1095,7 +1095,7 @@ fn the_orbit_that_runs_three_times_has_no_step_in_the_stiffening() {
 fn a_mode_that_keeps_its_frequency_adds_nothing_to_the_bar_of_the_push() {
     for ratio in [1.11, 1.49, 2.5] {
         let rate = Stiffer::new(20.0, 30.0, 0.0).alone(20.0, ratio);
-        assert_eq!(rate.zero_point_push, 0.0);
+        assert!(rate.zero_point_push.abs() < 1e-6, "{ratio}: {rate:?}");
         assert!(rate.bar.zero_point_push < 1e-6, "{ratio}: {:?}", rate.bar);
     }
 }

@@ -543,7 +543,7 @@ times \(\varepsilon_i\) at the crossover, and \(-0.14\), \(1.00\), \(-0.27\) and
 squares. The tolerance of the orbit search, which all orbits share, is added once.
 The bar is not below the largest one of the orbits. An orbit of the four may carry
 noise of up to 0.1 and not 0.01 as a single one: without one of them the rate at
-300 K moves by 0.005, and with the orbit of the temperature alone by 0.04.
+300 K moves by 0.009.
 
 Where a model changes \(\ln\kappa\) by more than 0.3 the rate is refused. Of the
 anharmonicity of the modes across the path the bar has only \(s\).
@@ -558,9 +558,9 @@ anharmonicity of the modes across the path the bar has only \(s\).
 | 270 | 2.280 | 2.102 | 0.41 | 2.589 |
 | 240 | 2.956 | 2.768 | 0.41 | 2.996 |
 
-H + CH4 has its crossover at 340.7 K. At 300 K the uniform rate is 1.693 with a
-bar of 0.40, the plain one is 2.273, and MCTDH on the same surface gives 1.486.
-At 250 K the three are 2.736 with a bar of 0.31, 2.933 and 2.623.
+H + CH4 has its crossover at 340.7 K. At 300 K the uniform rate is 1.658 with a
+bar of 0.46, the plain one is 2.273, and MCTDH on the same surface gives 1.486.
+At 250 K the three are 2.737 with a bar of 0.31, 2.933 and 2.623.
 
 On an Eckart barrier with \(\gamma=12\) and a mode of frequency
 \((17.6-8.6\operatorname{sech}^2x)/\beta_c\) across it, against two-dimensional
@@ -573,7 +573,7 @@ scattering:
 | 1.5 | 0.509 | 2.022 | 0.434 | 0.37 |
 | 1.25 | 0.715 | 1.944 | 0.638 | 0.40 |
 | 1 | 1.096 | 1.862 | 1.020 | 0.41 |
-| 0.91 | 1.320 | 1.854 | 1.584 | 0.99 |
+| 0.91 | 1.320 | 1.854 | 1.430 | 0.99 |
 
 The same with \(\gamma=30\) and a mode of frequency
 \((30-14\operatorname{sech}^2x)/\beta_c\), below the crossover:
@@ -581,9 +581,9 @@ The same with \(\gamma=30\) and a mode of frequency
 | \(\beta/\beta_c\) | exact | formula | uniform | bar |
 |---|---|---|---|---|
 | 1.11 | 2.011 | 1.995 | 1.995 | 0.37 |
-| 1.22 | 2.594 | 3.226 | 2.495 | 0.57 |
-| 1.35 | 3.468 | 3.426 | 3.426 | 0.24 |
-| 1.49 | 4.670 | 4.254 | 4.457 | 0.54 |
+| 1.22 | 2.594 | 3.226 | 2.592 | 0.57 |
+| 1.35 | 3.468 | 3.426 | 3.495 | 0.57 |
+| 1.49 | 4.670 | 4.254 | 4.739 | 0.57 |
 
 On \(e^{-x^2-0.45x^4}\), smooth and narrower than its parabola, with
 \(\gamma=12\):
@@ -602,16 +602,16 @@ in cm³/s:
 
 | \(T\) (K) | exact | uniform | bar on \(\ln\kappa\) |
 |---|---|---|---|
-| 200 | 2.01e-18 | 2.11e-18 | 0.35 |
-| 250 | 3.67e-17 | 3.37e-17 | 0.66 |
-| 300 | 3.24e-16 | 2.60e-16 | 0.99 |
-| 400 | 6.30e-15 | 5.55e-15 | 0.79 |
-| 600 | 1.57e-13 | 1.32e-13 | 0.59 |
-| 1000 | 2.69e-12 | 2.25e-12 | 0.42 |
+| 200 | 2.01e-18 | 2.24e-18 | 0.37 |
+| 250 | 3.67e-17 | 3.60e-17 | 0.69 |
+| 300 | 3.24e-16 | 2.75e-16 | 1.06 |
+| 400 | 6.30e-15 | 5.54e-15 | 0.89 |
+| 600 | 1.57e-13 | 1.32e-13 | 0.72 |
+| 1000 | 2.69e-12 | 2.25e-12 | 0.62 |
 
 On the same surface D + D\(_2\), H + DH and H + HD \(\to\) H\(_2\) + D were
 compared at ten temperatures each from 200 K to 1000 K. Every exact value lies
-inside the bar, and the largest difference in \(\ln\kappa\) is 0.22.
+inside the bar, and the largest difference in \(\ln\kappa\) is 0.19.
 
 ## Energies from the reactant level up
 

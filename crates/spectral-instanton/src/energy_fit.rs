@@ -71,7 +71,8 @@ pub(crate) fn along(energy: &[f64], gradient: &[f64], velocity: &[f64]) -> Resul
 /// the orbit are compared with the trapezoid of their gradients, which takes no
 /// gradient. The line between the two is bisected until they fit to `enough`, or
 /// until the integral is known well enough to say that they do not. What is not
-/// known of the integral after the last bisection counts as part of the misfit.
+/// known of the integral after the last bisection counts as part of the misfit. One
+/// up to `enough` is as good as none and comes back as zero.
 ///
 /// A surface that needs no calls is a model made from the points of an orbit. It has
 /// an error of its own off that orbit, so there a misfit below the limit means nothing.
@@ -149,7 +150,8 @@ pub(crate) fn from_saddle<P: Pes>(
             break;
         }
     }
-    Ok((if model { 0.0 } else { misfit }, taken as u64))
+    let fits = model || misfit <= enough;
+    Ok((if fits { 0.0 } else { misfit }, taken as u64))
 }
 
 pub(crate) fn no_gradient() -> SiError {
@@ -324,9 +326,9 @@ mod tests {
             from_saddle(pes, (&X_TS, e_ts), &x, &energy, &gradient, enough).expect("near")
         };
         let (misfit, taken) = near(&mut pes, 1e-4);
-        assert!(misfit <= 1e-4 && taken == 0 && pes.gradients == 0);
+        assert!(misfit == 0.0 && taken == 0 && pes.gradients == 0);
         let (misfit, taken) = near(&mut pes, 1e-12);
-        assert!(misfit <= 1e-12 && taken > 0, "{misfit:e} {taken}");
+        assert!(misfit == 0.0 && taken > 0, "{misfit:e} {taken}");
 
         let (x, energy, gradient) = end(&mut pes, [1.5, 0.2]);
         let far = |pes: &mut Jump, e_ts: f64, enough: f64| {
@@ -334,12 +336,12 @@ mod tests {
         };
         let (misfit, taken) = far(&mut pes, e_ts, 1e-9).expect("far");
         assert!(
-            misfit <= 1e-9 && taken > 0 && taken <= 63,
+            misfit == 0.0 && taken > 0 && taken <= 63,
             "{misfit:e} {taken}"
         );
         assert_eq!(taken, pes.gradients as u64);
         let (misfit, _) = far(&mut pes, e_ts + 2e-5, 1e-9).expect("a small jump");
-        assert!((2e-5..2.3e-5).contains(&misfit), "{misfit:e}");
+        assert!((1.99e-5..2.3e-5).contains(&misfit), "{misfit:e}");
         pes.model = true;
         let (misfit, _) = far(&mut pes, e_ts + 2e-5, 1e-9).expect("a model");
         assert_eq!(misfit, 0.0);

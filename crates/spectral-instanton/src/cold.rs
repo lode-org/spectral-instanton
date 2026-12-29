@@ -30710,7 +30710,12 @@ pub(crate) mod tests {
             let kelvin = spectral::pre_codata_kelvin(temp);
             let rate = proton_rate_at(kelvin, None);
             assert_referee(&rate, referee, 1);
-            assert!(rate.bar <= crate::hill::LN_KAPPA_TARGET);
+            assert!(
+                rate.bar <= crate::hill::LN_KAPPA_TARGET,
+                "proton {temp} K: {:e} with {:?} from the energies",
+                rate.bar,
+                rate.energy_bar
+            );
             let started = std::time::Instant::now();
             let (negative, oscillations, maslov) = proton_periodic_index(&rate, kelvin);
             let wall_s = started.elapsed().as_secs_f64();

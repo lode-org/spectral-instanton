@@ -14,6 +14,7 @@
 
 use ndarray::Array2;
 
+use super::guided::{guided_start, Guide};
 use super::mesh::{
     assemble_hessian, surface, surface_hessians, weighted_square, LobattoAction, OrbitSamples,
     PanelMesh, SurfaceCalls,
@@ -524,7 +525,8 @@ impl Sparse<'_> {
 /// is the error of a component of a gradient of the surfaces. The search ends when it comes to
 /// a path that is `refused` already, and adds those that it finds. `thorough` allows a search with
 /// the Hessians at every node of each step where the others find no path, which takes about a
-/// hundred times their calls.
+/// hundred times their calls. Next to the path of a `guide` only the iteration of all variables is
+/// tried, because a search can leave this path for another one.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     pair: &mut DiabaticPair<R, P>,
@@ -535,10 +537,11 @@ pub(crate) fn lobatto_golden_rule_sparse_rate<R: Pes, P: Pes>(
     noise: f64,
     refused: &mut RefusedPaths,
     thorough: bool,
+    guide: Option<&Guide<'_>>,
 ) -> Result<LobattoGoldenRate, SiError> {
     refused.during(|refused| {
         search_sparse_rate(
-            pair, seed, options, refinement, nearby, noise, refused, thorough,
+            pair, seed, options, refinement, nearby, noise, refused, thorough, guide,
         )
     })
 }
@@ -553,6 +556,7 @@ fn search_sparse_rate<R: Pes, P: Pes>(
     noise: f64,
     refused: &mut RefusedPaths,
     thorough: bool,
+    guide: Option<&Guide<'_>>,
 ) -> Result<LobattoGoldenRate, SiError> {
     options.validate()?;
     let mesh = options.mesh(pair.masses.len())?;
@@ -561,7 +565,10 @@ fn search_sparse_rate<R: Pes, P: Pes>(
         options,
         refinement,
         noise,
-        start: mesh.seed(seed, pair.period, 0.0)?,
+        start: match guide {
+            Some(guide) => guided_start(&mesh, guide, seed.tau),
+            None => mesh.seed(seed, pair.period, 0.0)?,
+        },
         mesh,
     };
     let trace = options.newton().trace;
@@ -574,7 +581,10 @@ fn search_sparse_rate<R: Pes, P: Pes>(
             sparse
                 .along_start(pair, &mut calls)
                 .and_then(|along| sparse.orbit(pair, &along, along_split, &mut calls))
-        } else if split_allowed(seed.tau, pair.period, options.min_split) || along_split {
+        } else if guide.is_some()
+            || along_split
+            || split_allowed(seed.tau, pair.period, options.min_split)
+        {
             sparse.orbit(pair, nearby, along_split, &mut calls)
         } else {
             continue;
@@ -603,6 +613,9 @@ fn search_sparse_rate<R: Pes, P: Pes>(
             (Err(error), _) => {
                 if let Some(label) = trace {
                     eprintln!("[{label}] no path on the model: {error}");
+                }
+                if guide.is_some() {
+                    return Err(error);
                 }
                 let coarse = matches!(error, SiError::Golden(GoldenRefusal::CoarsePath { .. }));
                 last = Some(error);

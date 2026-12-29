@@ -437,13 +437,15 @@ fn corner_near(
     let points = around_the_turns(course, half)?;
     let mut near: Vec<usize> = (0..pieces.len())
         .filter(|other| other.abs_diff(at) <= NEAR)
+        .filter(|other| !differences.crosses(pieces[*other].0, pieces[*other].1, known))
         .collect();
     near.sort_by_key(|other| other.abs_diff(at));
     // The worst of even noise is among the others too. It is no corner, and jumps
     // there leave a window too few points.
     let beside_which = [others, known];
     let around = |at: usize, others: usize, sizes| {
-        Window::around(&points, half, pieces[at], beside_which[others], sizes)
+        let others = [beside_which[others], known];
+        Window::around(&points, half, pieces[at], others, sizes)
     };
     let shaped = near.iter().copied().find(|&at| {
         let noise = beside(at).max(exact);
@@ -517,8 +519,9 @@ fn around_the_turns<'h>(course: &[(f64, &'h [f64])], half: f64) -> Option<Vec<(f
 struct Window<'c> {
     points: &'c [(f64, &'c [f64])],
     degree: usize,
-    /// Between which times the corner is, and one more of them or of their images.
-    corners: Vec<(f64, f64)>,
+    /// Between which times the corner is, and one more of them or of their images,
+    /// each with the lowest derivative that jumps there.
+    corners: Vec<((f64, f64), i32)>,
     /// Orthonormal polynomials up to `degree`.
     smooth: Vec<Vec<f64>>,
     /// What they leave of each entry.
@@ -526,16 +529,21 @@ struct Window<'c> {
 }
 
 impl<'c> Window<'c> {
-    /// The windows of `sizes` around a corner in `place`, beside `others`.
+    /// The windows of `sizes` around a corner in `place`, beside `others`. The
+    /// Hessians themselves may jump at those of them that are `known`.
     fn around<'a>(
         points: &'c [(f64, &'c [f64])],
         half: f64,
         place: (f64, f64),
-        others: &[(f64, f64)],
+        [others, known]: [&[(f64, f64)]; 2],
         sizes: &'a [(usize, usize)],
     ) -> impl Iterator<Item = Self> + use<'a, 'c> {
-        let images: Vec<(f64, f64)> = (others.iter().chain([&place]))
-            .flat_map(|(a, b)| [(*a, *b), (-b, -a), (2.0 * half - b, 2.0 * half - a)])
+        let images: Vec<((f64, f64), i32)> = (others.iter().chain([&place]))
+            .flat_map(|other| {
+                let (a, b) = *other;
+                let lowest = i32::from(!known.contains(other));
+                [(a, b), (-b, -a), (2.0 * half - b, 2.0 * half - a)].map(|image| (image, lowest))
+            })
             .collect();
         let after = points.partition_point(|(time, _)| *time < place.1);
         sizes.iter().filter_map(move |(side, degree)| {
@@ -549,13 +557,13 @@ impl<'c> Window<'c> {
         points: &'c [(f64, &'c [f64])],
         degree: usize,
         corner: &(f64, f64),
-        images: &[(f64, f64)],
+        images: &[((f64, f64), i32)],
     ) -> Option<Self> {
         let (first, last) = (points.first()?.0, points.last()?.0);
-        let mut corners = vec![*corner];
+        let mut corners = vec![(*corner, 1)];
         corners.extend(
             (images.iter())
-                .filter(|other| *other != corner && other.0 < last && other.1 > first)
+                .filter(|(other, _)| other != corner && other.0 < last && other.1 > first)
                 .copied(),
         );
         if corners.len() > 2 {
@@ -615,11 +623,15 @@ impl<'c> Window<'c> {
     }
 
     /// Jumps of the first derivatives between the two times of a corner.
-    fn jumps(&self, (a, b): (f64, f64), at: usize) -> Vec<Vec<f64>> {
+    fn jumps(&self, ((a, b), lowest): ((f64, f64), i32), at: usize) -> Vec<Vec<f64>> {
         let corner = self.along(a + (b - a) * at as f64 / (TIMES - 1) as f64);
-        (1..=JUMPS)
-            .map(|power| self.column(|time| (self.along(time) - corner).max(0.0).powi(power)))
-            .collect()
+        let beyond = |power: i32| {
+            self.column(|time| match self.along(time) - corner {
+                beyond if beyond > 0.0 => beyond.powi(power),
+                _ => 0.0,
+            })
+        };
+        (lowest..=JUMPS).map(beyond).collect()
     }
 
     /// The jumps at each place of the other corner. One set of none without it.
@@ -693,10 +705,11 @@ impl<'c> Window<'c> {
         let Some(other) = self.corners.get(1) else {
             return usize::MAX;
         };
-        let (first, last) = if other.0 < self.corners[0].0 {
-            (other.1, self.corners[0].0)
+        let ((other, _), (corner, _)) = (other, self.corners[0]);
+        let (first, last) = if other.0 < corner.0 {
+            (other.1, corner.0)
         } else {
-            (self.corners[0].1, other.0)
+            (corner.1, other.0)
         };
         let between = |(time, _): &&(f64, &[f64])| first <= *time && *time <= last;
         self.points.iter().filter(between).count()
@@ -708,7 +721,7 @@ impl<'c> Window<'c> {
         if self.points_to_the_other() < self.degree + 2 {
             return false;
         }
-        let beyond = |(a, b): &(f64, f64)| {
+        let beyond = |((a, b), _): &((f64, f64), i32)| {
             let middle = 0.5 * (a + b);
             (0..=self.degree)
                 .map(|k| {
@@ -2021,6 +2034,36 @@ mod tests {
             assert!(
                 !seen.open && 0.5e-6 < seen.size && seen.size < 2e-6,
                 "{at}: {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_known_jump_is_no_corner_and_hides_none() {
+        let (at, near) = (20.3, 1e-6);
+        let known = [(at - near, at + near)];
+        let mut times = times_of(&[30, 45, 60, 75, 90]);
+        times.extend([at - near, at + near]);
+        times.sort_by(f64::total_cmp);
+        for (corner, jump) in [(30.0, 0.0), (22.7, 1e-2), (30.7, 1e-2), (47.1, 1e-3)] {
+            let mut hessians = cornered(&times, corner, jump);
+            for (time, h) in times.iter().zip(&mut hessians) {
+                h[3] += if *time < at { 0.0 } else { 0.01 };
+            }
+            let course: Vec<(f64, &[f64])> = (times.iter().copied())
+                .zip(hessians.iter().map(Vec::as_slice))
+                .collect();
+            let found = corners_in(&course, &Differences::new(&course, 60.0), &known, 1e-28);
+            for (first, last) in found.into_iter().flatten() {
+                assert!(
+                    first <= corner && corner <= last,
+                    "{corner}: {first} {last}"
+                );
+            }
+            let noise = noise_in(&course, &known, 60.0, 2, 2).map_or(0.0, |noise| noise.size);
+            assert!(
+                noise < 1e-4 * jump.max(1e-6),
+                "{corner} {jump}: {noise:.3e}"
             );
         }
     }

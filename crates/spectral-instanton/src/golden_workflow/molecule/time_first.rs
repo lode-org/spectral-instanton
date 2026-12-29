@@ -87,10 +87,10 @@ impl ThermalPaths for AtLift<'_> {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
-        let start = self.start.clone();
+        let starts = [self.start.clone(), self.start.clone()];
         let found = self
             .channel
-            .lifted(self.lift, start, beta, coupling, options, true);
+            .lifted(self.lift, starts, beta, coupling, options, true);
         self.failed.set(found.is_err());
         found
     }
@@ -249,13 +249,9 @@ impl Channel<'_> {
         let surfaces = self.internal.each_ref().map(Quadratic::parts);
         let kept = without_free_bends(surfaces, true).ok()??;
         let kept = kept.each_ref().map(|(e, g, h)| (*e, &g[..], &h[..]));
-        let product = Principal::new(&self.internal[1]).ok()?;
-        let modes = product.curvatures.iter().zip(&product.slopes);
-        let downward = modes
-            .zip(&product.directions)
-            .filter(|((curvature, _), _)| **curvature < 0.0);
+        let product = self.internal[1].vibrations().ok()?;
         let mut bends: Vec<&Vec<f64>> = Vec::new();
-        for ((curvature, slope), direction) in downward {
+        for (curvature, slope, direction) in product.iter().filter(|(k, ..)| *k < 0.0) {
             // The top along the vibration is more than half a quantum above the crossing.
             if slope.powi(2) > (-curvature).powf(1.5) {
                 return None;
@@ -356,17 +352,9 @@ impl Channel<'_> {
         coupling: f64,
     ) -> Result<(LobattoGoldenRate, f64), SiError> {
         let beta = reference.beta;
-        let (lift, hop) = reference.whole.lift_to(time)?;
-        let turning = |state: usize, time: f64| -> Result<Vec<f64>, SiError> {
-            Ok(Principal::new(&self.internal[state])?.turning(&hop, time).0)
-        };
-        let turning = [turning(0, beta - time)?, turning(1, time)?];
+        let (lift, harmonic) = reference.whole.lift_to(time)?;
         let lift = lift + offset;
-        let start = Start {
-            share: 1.0 - time / beta,
-            hop: hop.clone(),
-            turning,
-        };
+        let start = Start::of_harmonic(&reference.whole, &harmonic);
         let model = AtLift {
             channel: self,
             lift,

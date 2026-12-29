@@ -696,3 +696,105 @@ fn a_crossing_point_has_no_rate_at_any_coupling() {
         "{errors}"
     );
 }
+
+/// Two atoms with quadratic surfaces along their bond, once as a molecule for `golden-rule` and
+/// once as diabatic states of the bond alone for `any-coupling`. The product falls apart, so the
+/// correlation function does not come back.
+#[test]
+fn a_weak_coupling_has_the_golden_rule_of_the_same_molecule() {
+    let (masses, omega, temperature) = ([1.007_825_03_f64, 78.918_337_6], 0.009_f64, 600.0);
+    let reduced = masses[0] * masses[1] / (masses[0] + masses[1]);
+    let stiffness = reduced * 1_822.888_486_209 * omega * omega;
+    let length = (omega / stiffness).sqrt();
+    // The surfaces turn with the molecule. What is left of the turning in the path falls as one
+    // over the length of the bond, 2e-4 at 270 bohr.
+    let (rest, step) = (27_000.0, 3.5 * length);
+    let height = 0.5 * stiffness * step * step;
+    let (slope, curvature) = (-2.0 * omega / length, -0.3 * stiffness);
+    let folder = folder("two-atoms");
+    let write = |name: &str, text: String| std::fs::write(folder.join(name), text).unwrap();
+
+    let point = |bond: f64, energy: f64, slope: f64, curvature: f64| {
+        let mut hessian = vec![0.0; 36];
+        for (axis, value) in [slope / bond, slope / bond, curvature].iter().enumerate() {
+            for (i, j, sign) in [(0, 0, 1.0), (3, 3, 1.0), (0, 3, -1.0), (3, 0, -1.0)] {
+                hessian[(i + axis) * 6 + j + axis] = sign * value;
+            }
+        }
+        json!({
+            "elements": ["H", "Br"],
+            "coordinates_bohr": [0.0, 0.0, 0.0, 0.0, 0.0, bond],
+            "energy_hartree": energy,
+            "gradient_hartree_bohr": [0.0, 0.0, -slope, 0.0, 0.0, slope],
+            "hessian_hartree_bohr2": hessian,
+        })
+        .to_string()
+    };
+    let bond = rest + step;
+    write("minimum.json", point(rest, 0.0, 0.0, stiffness));
+    write("a.json", point(bond, height, stiffness * step, stiffness));
+    write("b.json", point(bond, height, slope, curvature));
+    write(
+        "molecule.toml",
+        format!(
+            "temperatures = [{temperature}]\n[system]\nname = \"two atoms\"\n\
+             [model]\nkind = \"molecule\"\nmasses_amu = {masses:?}\ncoupling_cm1 = 1.0\n\
+             [model.surfaces]\nkind = \"quadratic\"\nminimum = \"minimum.json\"\n\
+             reactant = \"a.json\"\nproduct = \"b.json\"\n"
+        ),
+    );
+
+    let constant = height - slope * step + 0.5 * curvature * step * step;
+    let states = json!({
+        "coordinates": ["x"],
+        "states": [
+            {
+                "name": "a",
+                "energy_hartree": [{"coefficient": 0.5 * stiffness, "powers": {"x": 2}}],
+                "minima_bohr": [[0.0]],
+            },
+            {
+                "name": "b",
+                "energy_hartree": [
+                    {"coefficient": constant},
+                    {"coefficient": slope - curvature * step, "powers": {"x": 1}},
+                    {"coefficient": 0.5 * curvature, "powers": {"x": 2}},
+                ],
+                "minima_bohr": [],
+            },
+        ],
+        "couplings": [{
+            "between": ["a", "b"],
+            "energy_hartree": [{"coefficient": 4.556_335_252_9e-6}],
+            "crossings_bohr": [[step]],
+        }],
+    });
+    write("states.json", states.to_string());
+    write(
+        "states.toml",
+        format!(
+            "temperatures = [{temperature}]\ncoupling_factors = [1.0]\n\
+             [system]\nname = \"one bond\"\n\
+             [model]\nkind = \"diabatic\"\nmasses_amu = [{reduced}]\n\
+             [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+             reactant = \"a\"\nproduct = \"b\"\n"
+        ),
+    );
+
+    let golden = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg("golden-rule")
+        .arg(folder.join("molecule.toml"))
+        .output()
+        .expect("run spectral-instanton");
+    let golden = &report(&golden)["results"][0];
+    let joined = &report(&any_coupling(&folder.join("states.toml"), &[]))["results"][0];
+    assert_eq!(joined["golden_rule_method"], "time-integral", "{joined}");
+    let ratio = number(golden, "harmonic_ratio_to_exact");
+    assert!((ratio - 0.9867).abs() < 1e-4, "{golden}");
+    // The rate is the integral and not the leading order that the ratio is of. The molecule also
+    // turns, with a larger moment of inertia at the crossing.
+    let turning = (bond / rest).powi(2);
+    let exact = number(golden, "rate_per_s") / turning;
+    let distance = number(joined, "rate_per_s") / exact - 1.0;
+    assert!(distance.abs() < 1e-5, "{distance}: {golden} {joined}");
+}

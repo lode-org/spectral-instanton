@@ -982,6 +982,12 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
             && !surface.curvature_depends_on_phase()
     }
 
+    /// Whether products are answered from stored Hessians, which then also show
+    /// their noise.
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
     /// Whether [`invariant_hessian`] is meant for a system on `surface`. That it
     /// holds is for [`rigid_motions_are_free`] to say.
     pub(crate) fn turns_freely(surface: &P, molecule: bool) -> bool {

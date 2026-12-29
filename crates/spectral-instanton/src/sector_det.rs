@@ -130,7 +130,9 @@
 //! the tolerance, or has not fallen with the step, is refused as
 //! [`SectorRefusal::CurvatureUnresolved`].
 //! The caller then looks for corners ([`curvature_corners`]), lets the two legs
-//! meet at one and makes the others nodes ([`sector_ratio_at_corner`]).
+//! meet at one and makes the others nodes ([`sector_ratio_at_corner`]). It does
+//! so too where the table is refused for noise that lies at a few nodes only
+//! ([`corners_behind_noise`]).
 //!
 //! Products from differences of forces carry the noise of those forces, which
 //! the extrapolation amplifies by the same `Λ`. Their gaps stop falling far
@@ -8080,6 +8082,42 @@ where
     Ok(corners)
 }
 
+/// Part of the summed squares of the fourth differences that the failing nodes
+/// hold.
+const GATHERED_SHARE: f64 = 0.9;
+/// The most failing nodes that can belong to corners, as a part of all: on the
+/// mesh of the refused table, and on one twice as fine.
+const GATHERED_NODES: [f64; 2] = [0.3, 0.15];
+
+/// [`curvature_corners`] for a table of `levels` that was refused for noise.
+///
+/// Noise is read from the scatter of stored Hessians, and a corner raises it as
+/// noise does. Noise scatters all along the orbit, a corner moves the few nodes
+/// beside it, on a finer mesh a smaller part of them. Only then it is looked for.
+/// Most noise shows on the mesh of the table, whose Hessians are known.
+pub(crate) fn corners_behind_noise<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    options: SectorOptions,
+    levels: usize,
+) -> Result<Vec<f64>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    let Some(mut scan) = CornerScan::open(problem, pes, options)? else {
+        return Ok(Vec::new());
+    };
+    for (finer, most) in [1, 2].into_iter().zip(GATHERED_NODES) {
+        let nodes = finer * scan.coarse * levels;
+        let failing = scan.failing_nodes(nodes)? as f64;
+        if failing > most * nodes as f64 {
+            return Ok(Vec::new());
+        }
+    }
+    scan.corners()
+}
+
 /// A large fourth difference of the curvature.
 struct Bend {
     at: f64,
@@ -8134,6 +8172,33 @@ where
             known: HashMap::new(),
             kinks: Vec::new(),
         }))
+    }
+
+    /// The fewest nodes of a mesh that hold [`GATHERED_SHARE`] of the fourth
+    /// differences.
+    fn failing_nodes(&mut self, nodes: usize) -> Result<usize, SiError> {
+        // Rounded as in [`Legs::uniform`], so that the Hessians are known.
+        let step = self.half / nodes as f64;
+        let star = (self.prop.problem.tau_star / step).round() as usize;
+        let half = self.half;
+        let time = |node: isize| {
+            let node = node.unsigned_abs();
+            let node = node.min((2 * nodes).saturating_sub(node));
+            if node <= star {
+                step * node as f64
+            } else {
+                half - step * (nodes - node) as f64
+            }
+        };
+        let sizes = self.fourth_differences(nodes, time)?;
+        let total: f64 = sizes.iter().map(|(size, _)| size * size).sum();
+        let mut held = 0.0;
+        let failing = sizes.iter().take_while(|(size, _)| {
+            let more = held < GATHERED_SHARE * total;
+            held += size * size;
+            more
+        });
+        Ok(failing.count())
     }
 
     /// See [`curvature_corners`].

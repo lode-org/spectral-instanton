@@ -115,6 +115,21 @@ fn seamed(x: f64) -> [f64; 3] {
     [g, -slope * g, (slope * slope - 2.0 - 6.0 * past) * g]
 }
 
+/// A Gaussian that falls faster beyond each of three places, on its two sides.
+/// Two of them lie so close together that the orbit passes them within a third
+/// of a step of the search for corners.
+fn chipped(x: f64) -> [f64; 3] {
+    let (mut fall, mut slope, mut bend) = (x * x, 2.0 * x, 2.0);
+    for place in [0.02, 0.06, -0.4_f64] {
+        let past = ((x - place) * place.signum()).max(0.0);
+        fall += past.powi(3);
+        slope += 3.0 * past * past * place.signum();
+        bend += 6.0 * past;
+    }
+    let g = (-fall).exp();
+    [g, -slope * g, (slope * slope - bend) * g]
+}
+
 /// A Gaussian of which a switching function takes a tenth away between `x = 0.1`
 /// and `0.5`. The third derivative jumps at both ends of the switch.
 fn switched(x: f64) -> [f64; 3] {
@@ -632,14 +647,17 @@ fn with_noise(profile: Profile, noise: f64, by_phase: bool) -> (Result<ColdRate,
 
 /// Every corner of the curvature gets a time step. The references are
 /// `½ ln(-dE/dβ / 2π) - W - Eβ + ln 2πβ + β` from quadrature of the period and
-/// the action of the orbit, broken at the corners.
+/// the action of the orbit, broken at the corners. In the last two rows the
+/// scatter of the stored Hessians beside the corners passes for noise first.
 #[test]
 fn an_orbit_through_several_corners_of_its_curvature_has_a_rate() {
-    let cases: [(Profile, f64, f64, f64); 4] = [
+    let cases: [(Profile, f64, f64, f64); 6] = [
         (seamed, 1.4, 0.0, 5.626310037),
         (seamed, 1.8, 1.5, 9.649078023),
         (switched, 1.4, 0.0, 4.476406760),
         (switched, 1.4, 1.5, 4.476406760),
+        (chipped, 1.4, 6.0, 5.679176114),
+        (chipped, 3.0, 0.0, 23.145281691),
     ];
     for (profile, ratio, side, exact) in cases {
         let case = Case::new(profile, 0.0, 0.0, 12.0);

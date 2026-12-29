@@ -13278,10 +13278,21 @@ fn finish_with_hill<P: Pes>(
                                 return found;
                             }
                         }
-                        if !(without_series && matches!(hill, HillHessian::SectorProducts)) {
+                        // Only noise that is read from stored Hessians can be a corner.
+                        let refusal = found.as_ref().err().filter(|_| pes.is_active());
+                        let noisy_at = refusal.and_then(SiError::product_noise_level);
+                        if !matches!(hill, HillHessian::SectorProducts) {
                             return found;
                         }
-                        corners = sector_det::curvature_corners(&problem, &mut *pes, options)?;
+                        corners = match noisy_at {
+                            _ if without_series => {
+                                sector_det::curvature_corners(&problem, &mut *pes, options)?
+                            }
+                            Some(levels) => sector_det::corners_behind_noise(
+                                &problem, &mut *pes, options, levels,
+                            )?,
+                            None => return found,
+                        };
                         if corners.is_empty() {
                             return found;
                         }
@@ -13289,7 +13300,12 @@ fn finish_with_hill<P: Pes>(
                         eprintln!(
                             "sector determinant: the curvature has corners at {places:.6?} of the half period, matching at the first"
                         );
-                        at_corners(&mut *pes, options, &corners)
+                        let divided = at_corners(&mut *pes, options, &corners);
+                        if noisy_at.is_some() && divided.is_err() {
+                            corners.clear();
+                            return found;
+                        }
+                        divided
                     };
                     let removed = ratio(sector_options);
                     has_one.set(removed.is_ok());

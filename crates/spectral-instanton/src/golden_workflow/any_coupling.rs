@@ -307,7 +307,7 @@ pub struct JoinedErrors {
     pub lower_surface: f64,
     pub lower_surface_limit: f64,
     /// Anharmonicity of the reactant on the lower surface. A golden rule from levels has it, and
-    /// then this is what they change in the instanton, with the share of the lower surface.
+    /// then this is at least the change of the rate if the lower surface did not have it.
     pub reactant: f64,
     /// The formula lets the golden rule grow with the coupling. This is the change of the rate
     /// when it does not.
@@ -484,8 +484,10 @@ impl Golden {
         let error = self.error.map(|error| error.hypot(numerical));
         let mut joined = join(ln_golden, error, lower);
         if let Some(change) = self.levels {
+            // The change of the rate if the levels belonged to the golden rule alone.
+            let alone = 1.0 + joined.weight * expm1_certified(change);
             let reactant = &mut joined.errors.reactant;
-            *reactant = joined.weight * reactant.max(change.abs());
+            *reactant = (joined.weight * *reactant).max(ln_certified(alone).abs());
         }
         joined
     }

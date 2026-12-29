@@ -156,7 +156,7 @@ The error then has the whole change of the rate against that without the fast mo
 
 - =formula=: 30 % where the lower surface matters.
 - =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates. =golden_rule= is null when the golden rule of a molecule has no error. That of the limit counts with =adiabatic_weight= when the rate on the lower surface is =from-limit=. A rate from its own orbit has the larger one of this weight and what is left to one: the two orbits have some of their errors in common, and it is not known how much.
-- =reactant=: the anharmonicity of the reactant. A golden rule from levels has it. This part is then the larger one of it and of what the levels change in the instanton, with =adiabatic_weight=.
+- =reactant=: the anharmonicity of the reactant. A golden rule from levels has it. This part is then the larger one of its share with =adiabatic_weight= and of the change of the rate if the levels belonged to the golden rule alone, see [[*Molecule][below]].
 - =growth=: the formula lets the golden rule grow with the coupling, by the growth of the lower surface times $f$. This is the change of the rate when it does not grow.
 - =effective_states=: the difference of the smooth states of a [[*Molecule][molecule]] from the engine. It is zero for the other models.
 - =coupling_change=: $\ln (1 + c)$ with the weight of the golden rule, where $c$ is the mean square of the relative change of the coupling over the thermal widths of the vibrations. The golden rule has the coupling only at the hop. Vibrations that change the gap of the states do not count, because the gap is zero there. This part is zero for one coordinate and for a constant coupling.

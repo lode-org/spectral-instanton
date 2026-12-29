@@ -137,9 +137,9 @@ impl BridgedMolecule {
         let over_gap = 1.0 / gap.abs().max(1.0 / beta);
         // The two states alone, with the coupling of a bridge that is far away.
         let calls_before = self.molecule.engine_calls();
-        let (row, crossed) = self
-            .molecule
-            .row_of_paths(temperature, first * second * over_gap, true);
+        let (row, crossed) =
+            self.molecule
+                .row_of_paths(temperature, first * second * over_gap, true);
         let per_second = ln_certified(AU_TIME_S);
         let channels = self.molecule.channels(Rotation::Without);
         let with_paths = crossed.len() == self.molecule.crossings.kinds.len();

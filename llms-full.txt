@@ -155,7 +155,7 @@ The error then has the whole change of the rate against that without the fast mo
 =log10_error= is an estimate of the whole error, and no bound. =errors= has its parts, which add up in squares:
 
 - =formula=: 30 % where the lower surface matters.
-- =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates. That of the limit counts with =adiabatic_weight= when the rate on the lower surface is =from-limit=. A rate from its own orbit has the larger one of this weight and what is left to one: the two orbits have some of their errors in common, and it is not known how much.
+- =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates. That of the limit counts with =adiabatic_weight= when the rate on the lower surface is =from-limit=. This is so at a weak coupling, and where the coupling changes the limit so little that its orbit could tell nothing more. A rate from its own orbit has the larger one of this weight and what is left to one: the two orbits have some of their errors in common, and it is not known how much.
 - =reactant=: the anharmonicity of the reactant.
 - =growth=: the formula lets the golden rule grow with the coupling, by the growth of the lower surface times $f$. This is the change of the rate when it does not grow.
 - =effective_states=: the difference of the smooth states of a [[*Molecule][molecule]] from the engine. It is zero for the other models.
@@ -268,6 +268,22 @@ The theory has a rate only below its own crossover temperature, where the ring i
 
 =mean_field_error= is the error by the number of beads alone. It says nothing about the theory, and this rate has no estimate of its whole error. The number of beads is doubled until $\ln k$ changes by at most 0.03, and the rest is extrapolated.
 
+** A crossing next to a barrier
+The reactant of a file of states can have a barrier next to the crossing, on the way to a second well. Give only the well where the reaction starts. The rate then goes from the golden rule in the cold to the rate over the barrier of the lower surface, with the second well in equilibrium. A particle without friction can react far more slowly, because it can go back before it hops.
+
+Near some temperatures two paths next to the barrier merge, and steepest descent does not hold for them. With one coordinate the row is then =approximate=, and =warning= has the size of the effect. Its golden rule is the exact one. The limit of the lower surface comes from the path, and its error includes the distance of the path from the integral over the energy.
+
+A proton in the double well of [[file:golden-rule-command.org::*Paths that merge][model A]], with a coupling of 88 cm^{-1}, has these values of $\log_{10}(k \beta \hbar)$. The exact ones are from the scattering on the lower surface:
+
+| Temperature / K | =status=      |   Rate | Error |  Exact |
+|-----------------+---------------+--------+-------+--------|
+|             200 | =ok=          | -22.53 |  0.24 | -22.48 |
+|             250 | =ok=          | -22.12 |  0.17 | -22.12 |
+|             280 | =approximate= | -21.37 |  0.24 | -21.41 |
+|             316 | =approximate= | -19.72 |  0.49 | -20.03 |
+
+At 300 K the estimated error is 0.52, and the row is refused.
+
 ** Molecule
 With =kind = "molecule"= the energies and forces of both states come from an engine or from quadratic surfaces, with the keys of the [[file:golden-rule-command.org][golden-rule command]]. The file =any-coupling-ch3o.toml= beside the bath above is the methoxy cation with MOPAC:
 
@@ -372,7 +388,7 @@ A row has no rate when one of the limits is missing or the error is too large. =
 
 - The lower adiabatic surface has no saddle, or no minimum on the side of the reactant. A lower temperature or a smaller coupling helps. Otherwise the reactant is no state of its own, and the populations have to be followed in time. A barrier below 2 $k_B T$ is no reason any more.
 - The reaction is in the inverted regime. The golden-rule path has no real hop there.
-- The golden rule has no rate. The [[file:golden-rule-command.org][golden-rule command]] has the reasons.
+- The golden rule has no rate. The [[file:golden-rule-command.org][golden-rule command]] has the reasons. A crossing next to a barrier of the reactant is one of them when the path is gone at this temperature, or when two [[file:golden-rule-command.org::*Paths that merge][paths merge]] in a model with several coordinates.
 - A molecule comes close to a line of atoms on its way, or has no minimum within 3 bohr of the turning point of its path.
 - One of the two other lines between fast and slow modes leaves no barrier. This happens for a fast bath with a driving force. A lower temperature or a smaller coupling helps here too. With =keep_fast_modes= it is the rate without the fast modes that is missing.
 - The estimated error is above 0.5, a factor of three, and the barrier is above 2 $k_B T$. The reason names its largest part. A smaller coupling usually has a smaller error, and an exact method for the bath has none of these. Over a lower barrier such a row is =approximate= and keeps its rate.
@@ -387,7 +403,7 @@ The exit status and the first fields are those of the other models below, and =s
 | Field                                        | Meaning                                                                                        |
 |----------------------------------------------+------------------------------------------------------------------------------------------------|
 | =temperature_k=, =coupling_factor=           | The row.                                                                                       |
-| =status=                                     | =ok=, =refused=, or =approximate= for a rate over a low barrier with an error above 0.5.        |
+| =status=                                     | =ok=, =refused=, or =approximate= for a rate over a low barrier with an error above 0.5, and where [[*A crossing next to a barrier][paths merge]]. |
 | =coupling_cm1=, =coupling_over_kt=           | The coupling where the golden-rule path changes the state.                                     |
 | =rate_per_s=                                 | Joined rate in s⁻¹.                                                                            |
 | =log10_reduced_rate=, =log10_error=          | $\log_{10}(k \beta \hbar)$ and its estimated error.                                            |
@@ -943,11 +959,12 @@ With =determinant = "interpolated"= as well, the whole rate at 100 K takes 12 17
 The largest printed error of =ln κ= that you accept, as an absolute number. A temperature whose error comes out larger is refused, with the exceptions below. A larger target costs less, by a little or by a lot (see the table). Half of it is the tolerance of the orbit and half that of the determinant, and =determinant = "interpolated"= adds points until =ln κ= changes by less than a tenth of it.
 
 - *It bounds the numerical error only.* The error of the semiclassical approximation is a different number, =recommended.bar=, and mostly the larger one. A target far below it buys digits that the theory does not have.
-- *The exceptions.* The target does not limit five errors, and they do not refuse the temperature. When one of them lifts the printed error above the target, the text report writes =(above the target)= beside the error and gives the reason below the table, and =stopping_bar.target_met= is false in JSON and CSV.
+- *The exceptions.* The target does not limit six errors, and they do not refuse the temperature. When one of them lifts the printed error above the target, the text report writes =(above the target)= beside the error and gives the reason below the table, and =stopping_bar.target_met= is false in JSON and CSV.
   - An rgpot engine can form its products from differences of forces. The error that the step of the difference makes, =stopping_bar.products=, is known only after the rate was accepted and is added to the printed error then. So is what noise of the forces leaves of the distance to [[file:output.org][the saddle]].
   - Noise in those forces can stop the determinant from converging. It has a limit of its own, 0.01, or 1 where the forces are too noisy for the orbit as well, see [[*=kind = "rgpot"=][below]]. So has noise in the Hessians of [[*=determinant=][=determinant = "interpolated"=]].
   - The integrals over a soft bend and over an internal rotation have errors of their own.
   - Forces can be too noisy for the target, because the self-consistent field of the engine ends early. The search then takes the smallest target that the noise allows and goes on from the orbit that it has. The printed error grows with it, and the reason says how much smaller the noise has to be. See [[file:limitations.org][limitations]].
+  - Above about 0.8 of the crossover temperature the uniform rate is read from four orbits, each with forces and Hessians at few points. What that leaves open is in =uniform.bar.numerical=, and a smaller target does not change it. For H + CH4 at 300 K it is 1.2e-2. The rate there is 3e-4 from that of the same four orbits when each is solved from the saddle, and the error of the formula is 0.4.
   - A surface whose force jumps where a cold path crosses it adds =stopping_bar.force_jump=, an estimate of what the instanton leaves out there. It is an error of the theory on that surface and no numerical work makes it smaller, see [[file:limitations.org][the limitations]].
 - *A refused temperature is repeated with the default target.* Close to the crossover temperature the orbit is short, and a search with a loose tolerance can end on the saddle point or miss the orbit. The row then has =evaluations.orbit_fallback= with the reason, and the calls of both runs are counted. A loose target therefore refuses nothing that the default accepts.
 - *The part of the orbit is an allowance and not a bound.* The search stops at a residual, and half of =target= stands for what the rest does to =ln κ=. With =orbit = "direct"= that error is measured, and one above the allowance widens the bar. What the finite cosine series of the orbit leaves out is estimated from the residual that twice the cosines show. Above a tenth of the allowance the orbit takes one correction with twice the cosines. With =orbit = "interpolated"= five points on the corrected path are calculated first. If the noise of the forces there is so large that it would hide the correction, the orbit keeps its cosines and the rest of the path is not calculated. Close to the crossover of a low barrier this matters: for the Eckart barrier with =opacity = 2= and a crossover temperature of 100 K the error at 88.1 K is 2e-6 beside a bar of 5.1e-5, and 5.8e-5 without the correction. A target above the default is searched with half of the allowance to leave a margin.
@@ -1412,7 +1429,7 @@ A value outside these limits is an error that names it, with the exit status 2. 
 | =mean_gradient_hartree_bohr=, =gradient_difference_hartree_bohr= | $10^{-10}$ to $10^6$ hartree/bohr                   |
 | =reactant_gradient_hartree_bohr=, =product_gradient_hartree_bohr= | each number at most $10^6$ hartree/bohr            |
 
-A temperature is also too low when $\beta \hbar \omega$ of the stiffest vibration is above 30000. This is 0.14 K for a vibration of 3000 cm⁻¹. The vibrations are those of the reactant at its minimum and of both states at the crossing points. The couplings in a file of diabatic states have no limits.
+A temperature is also too low when $\beta \hbar \omega$ of the stiffest vibration is above 30000. This is 0.14 K for a vibration of 3000 cm⁻¹. The vibrations are those of the reactant in all its wells and of both states at the crossing points. The couplings in a file of diabatic states have no limits.
 
 * Report
 The report has =schema_version=, =command=, =validity=, =system=, =model=, =modes=, =provenance= as for the [[file:output.org][other commands]], and =results= with one row for each temperature. The exit status is the same too: 0, 2 for a configuration that cannot be used, and 3 when every row is refused.
@@ -2223,6 +2240,7 @@ The reactant can have a barrier near the crossing. The configuration =crates/spe
 - *Which path carries the rate.* At the higher temperature it is the path from the higher well. At the lower one it is the path from the deeper well, which goes through the barrier.
 - *A well without a path.* A well behind the barrier has no path at a high temperature. Its entry in =paths= has a refusal of the kind =no-path=, and it adds nothing. The row is refused when no well has a path through one of the crossings.
 - *Several coordinates.* With one coordinate all paths are found. With more the search starts from straight lines between each well and the crossing, and a path that is far from them can be missed.
+- *A path below the minimum.* A reactant that goes on below its minimum on the other side of the crossing can have a path there. The reactant has no states at such an energy, and the rate would be too large. The path is refused with the kind =below-minimum= when its Boltzmann factor is above 2, and the row has a =warning= from 1.2 on.
 
 *** Paths that merge
 At some temperatures two paths of one well merge and disappear. The rate of a path is infinite there. On the other side the well has no path, but still a share of the rate. The command therefore also takes the thermal integral over the energy along the straight lines from the wells to the crossing. =integral_over_leading= in a row is this integral divided by its value by steepest descent, which is what an instanton has. The coupling and the slopes of the states cancel in it.
@@ -4996,10 +5014,11 @@ cargo run --release --bin spectral-instanton -- \
 #+end_src
 
 #+begin_src text
-T (K)   ln kappa          numerical error   recommended k (cm³/s)               plain instanton k (cm³/s)           harmonic TST k (cm³/s)   formula
-300     1.692804 ± 0.40   6.0e-5            1.0318e-19 (6.91e-20 to 1.54e-19)   1.8439e-19 (6.91e-20 to 4.92e-19)   1.8985e-20               uniform
-250     2.735544 ± 0.31   5.7e-5            3.4670e-21 (2.54e-21 to 4.73e-21)   4.2244e-21 (2.54e-21 to 7.02e-21)   2.2486e-22               uniform
-200     5.244090 ± 0.25   5.8e-5            5.6531e-23 (4.42e-23 to 7.24e-23)   5.6531e-23 (4.42e-23 to 7.24e-23)   2.9841e-25               gaussian
+T (K)   ln kappa          numerical error             recommended k (cm³/s)               plain instanton k (cm³/s)           harmonic TST k (cm³/s)   formula
+300     1.693101 ± 0.45   1.2e-2 (above the target)   1.0321e-19 (6.61e-20 to 1.61e-19)   1.8439e-19 (6.61e-20 to 5.15e-19)   1.8985e-20               uniform
+250     2.735544 ± 0.33   5.8e-5                      3.4670e-21 (2.48e-21 to 4.84e-21)   4.2244e-21 (2.48e-21 to 7.19e-21)   2.2486e-22               uniform
+200     5.244090 ± 0.25   5.8e-5                      5.6531e-23 (4.42e-23 to 7.24e-23)   5.6531e-23 (4.42e-23 to 7.24e-23)   2.9841e-25               gaussian
+300 K: the bar 1.2e-2 is above the target 1.0e-4: the target does not limit every part of it
 #+end_src
 
 Both rate constants come with the range that the estimated error of their formula allows. The recommended one is the one to use. The plain instanton one is the one to compare with published instanton rates. It breaks down towards the crossover temperature, here 341 K.

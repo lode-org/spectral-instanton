@@ -255,14 +255,14 @@ The object of a row has the rate over both:
 | =share=           | How much of the recommended rate this one is, from 0 to 1. The rest is the rate that the row has without it. 1 for a second saddle and for a flat shoulder, less for a shoulder that is stiffer than the temperature or for a place higher than three times =kT= plus the zero-point energy of the motion to it. |
 | =ln_kappa=        | The rate over both, or null.                                                                                                        |
 | =bar.total=       | Its estimated error, the sum of the next two.                                                                                       |
-| =bar.model=       | What the steepest descent in all other motions leaves out, what the choice of the line between the passes does, and how far the floor between them turns away from that line. |
+| =bar.model=       | What the steepest descent in all other motions leaves out, what the choice of the line between the passes does, and how far the floor between them turns away from that line. The rate has a correction for that turn. |
 | =bar.numerical=   | The time steps and the places where the surface is asked.                                                                           |
 | =bar.soft_modes=  | What the other modes softer than the barrier do at the saddle, as in =uniform.bar=. It is not in =bar.total=.                        |
 | =weight=          | The part of the motion that is on the side of the second place.                                                                     |
 | =ridge_kcal_mol=  | The highest energy between the two, above the saddle.                                                                               |
 | =hessians=        | Hessians of the surface that the path took, about 150 for each temperature colder than 0.74 times the crossover of this rate. All warmer ones share two such paths. |
 | =evaluations=     | All surface calls.                                                                                                                  |
-| =refusal=         | Why there is no such rate. The row keeps the rate of the orbit without a bar and is =uncertain=.                                    |
+| =refusal=         | Why there is no such rate. The row keeps the rate of the orbit without a bar and is =uncertain=. Where that orbit crosses in the middle between both saddles, it has the motion over both, and the row keeps its bar and status. |
 
 The symmetry number of the saddle counts an =image=, so =ln_kappa= is then half of the rate over both, for each of the two, and =rate_constant= counts one orbit. A second saddle that is no image is in no symmetry number, and =ln_kappa= has both. The step of ln 2 between the two is that of the symmetry number, and =ln k= has none.
 

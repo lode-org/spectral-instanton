@@ -117,7 +117,7 @@ One path $z(\tau)$ serves both passes. For a harmonic $y$ this is the rate of th
 \left[4-\frac{E}{k_BT+\sqrt{\lambda_0}/2}\right]_0^1,
 \]
 
-where $[\,]_0^1$ cuts at 0 and 1. The recommended rate is this share of the new rate and the rest of the usual one, so nothing jumps where a shoulder begins. The derivation is in =docs/derivations/two-passes.md=.
+where $[\,]_0^1$ cuts at 0 and 1. The recommended rate is this share of the new rate and the rest of the usual one, so nothing jumps where a shoulder begins. The second saddle can be the first one again, as its mirror image or with equal atoms exchanged. The symmetry number counts both, so $\ln 2$ comes off $\ln\kappa$ there and nowhere else. Where the way between the passes turns, what one path loses on it is added to the rate. The derivation is in =docs/derivations/two-passes.md=.
 
 * The fluctuation factor
 In mass-weighted coordinates the periodic second variation is the matrix Hill operator

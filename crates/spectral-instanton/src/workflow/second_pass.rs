@@ -13,8 +13,8 @@ use super::{
 };
 use crate::loose_modes::LooseModes;
 use crate::two_passes::{
-    between, compare, image, pointer, second_valley, shared_rate, straightens, Anchor, Kind, Other,
-    Pass, Pointer, Probe, Valley,
+    between, compare, holds_both, image, pointer, second_valley, shared_rate, straightens, Anchor,
+    Kind, Other, Pass, Pointer, Probe, Valley,
 };
 use crate::uniform_rate::known_saddle;
 use crate::units::BOHR_TO_ANGSTROM;
@@ -60,6 +60,9 @@ pub struct SecondPassSummary {
     pub hessians: u64,
     pub evaluations: UniformCalls,
     pub refusal: Option<String>,
+    /// Whether the orbit of the row is one for both images, and its own rate has both.
+    #[serde(skip)]
+    pub in_orbit: bool,
     /// Behind `bar.soft_modes`, or why it is not known.
     #[serde(skip)]
     pub soft_modes: Option<Result<f64, String>>,
@@ -299,11 +302,14 @@ pub(super) fn add<P: Pes>(
                     hessians: rate.hessians,
                     evaluations,
                     refusal: None,
+                    in_orbit: false,
                     soft_modes: Some(soft_modes),
                 }
             }
             Err(error) => SecondPassSummary {
                 share,
+                in_orbit: (probe.as_ref().filter(|_| second.kind == Kind::Image))
+                    .is_some_and(|own| holds_both(system, &second, &own.orbit).unwrap_or(false)),
                 evaluations,
                 refusal: Some(error.to_string()),
                 ..SecondPassSummary::default()
@@ -646,6 +652,56 @@ mod tests {
         }
         assert_eq!(with(1.0, 0.5 * bar, 3.0), (own, ln_kappa, bar));
         assert_eq!(with(1.0, 2.0 * bar, 3.0).0, Formula::TwoPasses);
+
+        // The orbit can be one for both images, so its rate does not stand for this one.
+        let mut image = row.clone();
+        image.second_pass = Some(SecondPassSummary {
+            share: 1.0,
+            image: true,
+            ln_kappa: Some(ln_kappa + 0.5 * bar),
+            bar: SecondPassBar {
+                total: Some(3.0),
+                numerical: Some(0.0),
+                ..SecondPassBar::default()
+            },
+            ..SecondPassSummary::default()
+        });
+        settle(&mut image);
+        assert_eq!(rate(&image).0, Formula::TwoPasses);
+    }
+
+    #[test]
+    fn the_numerical_error_has_both_rates_by_their_shares() {
+        let pes = TwoPasses {
+            depth: 0.0,
+            two: false,
+        };
+        let row = pes.rates(&[130.0]).results.remove(0);
+        let (_, ln_kappa, _) = rate(&row);
+        let own = row.recommended.as_ref().expect("a rate").numerical;
+        let with = |share: f64, error: f64| {
+            let mut row = row.clone();
+            row.second_pass = Some(SecondPassSummary {
+                share,
+                ln_kappa: Some(ln_kappa + 2.0),
+                bar: SecondPassBar {
+                    total: Some(0.5),
+                    model: Some(0.5 - error),
+                    numerical: Some(error),
+                    soft_modes: None,
+                },
+                ..SecondPassSummary::default()
+            });
+            settle(&mut row);
+            let best = crossover::best(&row).expect("a rate");
+            best.numerical.expect("a numerical error")
+        };
+        for share in [0.25, 1.0] {
+            // The products are in both.
+            let part = with(share, 0.4) - with(share, 0.0);
+            assert!((part - 0.4 * share).abs() < 1.0e-9, "{share}: {part}");
+            assert!(with(share, 0.0) >= (1.0 - share) * own - 1.0e-9);
+        }
     }
 
     #[test]

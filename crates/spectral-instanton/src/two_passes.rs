@@ -1566,7 +1566,8 @@ impl Table {
     /// the second order that the fluctuations across `y` take along, for the path at rest `z`.
     ///
     /// The strip is straight. Where the floor turns away from it, as that of a twist by a large
-    /// angle, the energy at each place falls by `g·h⁻¹·g/2` on the way to it.
+    /// angle, the energy at each place falls by `g·h⁻¹·g/2` on the way to it. One path across
+    /// `y` cannot follow, so its rate is too low by this.
     fn bent(&self, z: &Array2<f64>, rigid: usize) -> Result<f64, SiError> {
         let k = z.ncols();
         let free = k - rigid;
@@ -1602,7 +1603,7 @@ impl Table {
         }
         let taken =
             0.5 * (linalg::lu_logabs(&curvature, free)? - linalg::lu_logabs(&second, free)?);
-        let bent = (on_floor.ln() - taken).abs();
+        let bent = on_floor.ln() - taken;
         if bent.is_finite() {
             Ok(bent)
         } else {
@@ -2299,7 +2300,7 @@ impl<'a> Solver<'a> {
             level: self.level(&table, &z, &here, -curvature)?,
             second_side,
             ridge,
-            bent: BENT * table.bent(&z, self.frame.rigid)?,
+            bent: table.bent(&z, self.frame.rigid)?,
             place: z.row(0).to_vec(),
             unstable: u,
         };
@@ -2669,9 +2670,9 @@ pub(crate) fn shared_rate<P: Pes>(
     if let Some(anchor) = close {
         let [ln_kappa, numerical, model] = anchor.rate(ratio)?;
         return Ok(Shared {
-            ln_kappa: still.level + ln_kappa - passes.ln(),
+            ln_kappa: still.level + ln_kappa + still.bent - passes.ln(),
             numerical,
-            model: model + still.bent,
+            model: model + BENT * still.bent.abs(),
             hessians: asked,
             second_side: still.second_side,
             ridge: still.ridge,
@@ -2688,13 +2689,34 @@ pub(crate) fn shared_rate<P: Pes>(
         })?;
     let uniform = found.own.uniform_with_share(share)?;
     Ok(Shared {
-        ln_kappa: still.level + uniform.ln_kappa - passes.ln(),
+        ln_kappa: still.level + uniform.ln_kappa + still.bent - passes.ln(),
         numerical: found.own.bar,
-        model: uniform.bar.total() - uniform.bar.numerical + still.bent,
+        model: uniform.bar.total() - uniform.bar.numerical + BENT * still.bent.abs(),
         hessians: found.hessians,
         second_side: found.second_side,
         ridge: found.ridge,
     })
+}
+
+/// Whether the orbit crosses the barrier in the middle between the passes, within a quarter
+/// of the way. The two valleys are one along it then: it is stable against the way from pass
+/// to pass, and its own rate has the motion over both. Each pass is turned onto the orbit by
+/// itself, because the straight line between two twisted ones is no guide.
+pub(crate) fn holds_both(
+    system: &ColdSystem<'_>,
+    second: &Pass,
+    orbit: &Orbit,
+) -> Result<bool, SiError> {
+    let motion = system_motion(system)?;
+    let roots = roots_of(system.masses);
+    let apart = |a: &[f64], b: &[f64]| -> Result<f64, SiError> {
+        let placed = Placement::new(a, b, system.masses, motion)?.placed(a);
+        let off = placed.iter().zip(b).zip(&roots);
+        Ok(off.map(|((a, b), root)| ((a - b) * root).powi(2)).sum())
+    };
+    let here = orbit.at(0.5 * PI)?;
+    let (first, other) = (apart(system.x_ts, &here)?, apart(&second.x, &here)?);
+    Ok((first - other).abs() < 0.5 * apart(&second.x, system.x_ts)?)
 }
 
 /// Derivatives of the way from one pass to the other in the coordinates.
@@ -3075,6 +3097,107 @@ mod tests {
             let cosine = dot(&a, &b) / (dot(&a, &a) * dot(&b, &b)).sqrt();
             assert!((cosine + 0.65).abs() < 0.05, "{cosine}");
         }
+    }
+
+    /// Hydrogen in front of a diatomic, nearer to one end of it. `across` says that the
+    /// reaction moves it from end to end and not away from both.
+    fn before_a_diatomic(ends: [f64; 2], across: bool) -> ([f64; 9], [f64; 9], Vec<f64>) {
+        let masses = [1.0, ends[0], ends[1]].map(|m| [m * AMU; 3]).concat();
+        let first = [2.0, 0.6, 0.0, 0.0, -1.3, 0.0, 0.0, 1.3, 0.0];
+        let other = [2.0, -0.6, 0.0, 0.0, -1.3, 0.0, 0.0, 1.3, 0.0];
+        let roots = roots_of(&masses);
+        let mut basis = Vec::new();
+        for v in rigid_motions(&first, &roots, ExternalMotion::Molecule { linear: false }) {
+            extend(&mut basis, v);
+        }
+        let mut way = vec![0.0; 9];
+        way[usize::from(across)] = 1.0;
+        extend(&mut basis, way);
+        let mode = &basis[6];
+        let own = |i: usize, j: usize| {
+            let held: f64 = basis[..6].iter().map(|v| v[i] * v[j]).sum();
+            f64::from(u8::from(i == j)) - held - 2.0 * mode[i] * mode[j]
+        };
+        let hessian = (0..81).map(|at| 1.0e-4 * own(at / 9, at % 9)).collect();
+        let place = Placement {
+            turn: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            from: [0.0; 3],
+            to: [0.0; 3],
+        };
+        // The second one as a search can leave it: turned about the middle of all.
+        let centre = |x: [f64; 9]| {
+            let total: f64 = masses.iter().step_by(3).sum();
+            let mean = [0, 1, 2]
+                .map(|a| (0..3).map(|i| masses[3 * i] * x[3 * i + a]).sum::<f64>() / total);
+            std::array::from_fn(|i| x[i] - mean[i % 3])
+        };
+        let other = place.placed(&centre(other));
+        (centre(first), std::array::from_fn(|i| other[i]), hessian)
+    }
+
+    fn compared(ends: [f64; 2], across: bool, energy: f64) -> Other {
+        let (first, other, hessian) = before_a_diatomic(ends, across);
+        let masses = [1.0, ends[0], ends[1]].map(|m| [m * AMU; 3]).concat();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &first,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let motion = system_motion(&system).expect("a molecule");
+        let place = Placement::new(&other, &first, &masses, motion).expect("a turn");
+        let start = place.placed(&other);
+        let distance = farthest(&start, &first);
+        assert!((1.0..1.3).contains(&distance), "{distance}");
+        let start_of = start.clone();
+        let pointer = Pointer { start, distance };
+        compare(&system, &hessian, &other, energy, &start_of, &pointer).expect("a place")
+    }
+
+    #[test]
+    fn an_exchange_of_equal_atoms_makes_an_image_and_one_of_isotopes_does_not() {
+        let kind = |ends, across, energy| match compared(ends, across, energy) {
+            Other::Second(pass) => Some((pass.kind, pass.energy)),
+            Other::Same => None,
+        };
+        let image = Some((Kind::Image, 0.0));
+        assert_eq!(kind([16.0; 2], false, 0.0), image);
+        // A search on a soft way stops with an energy that is a little off.
+        assert_eq!(kind([16.0; 2], false, 1.0e-5), image);
+        // The same energy does not make it the first pass.
+        let other = Some((Kind::Saddle, 0.0));
+        assert_eq!(kind([16.0, 16.001], false, 0.0), other);
+        // This exchange takes the products to the reactants, and the symmetry number has
+        // no such one.
+        assert_eq!(kind([16.0; 2], true, 0.0), other);
+    }
+
+    #[test]
+    fn an_image_is_found_farther_on_and_not_behind() {
+        let (first, other, hessian) = before_a_diatomic([16.0; 2], false);
+        let masses = [1.0, 16.0, 16.0].map(|m| [m * AMU; 3]).concat();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &first,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let motion = system_motion(&system).expect("a molecule");
+        let place = Placement::new(&other, &first, &masses, motion).expect("a turn");
+        let other = place.placed(&other);
+        let at = |part: f64, beyond: bool| {
+            let x: Vec<f64> = (first.iter().zip(&other))
+                .map(|(a, b)| a + part * (b - a))
+                .collect();
+            image(&system, &hessian, &x, beyond).expect("a look")
+        };
+        for (part, beyond) in [(0.1, true), (0.8, false), (1.3, true)] {
+            let found = at(part, beyond).unwrap_or_else(|| panic!("none from {part}"));
+            assert!(farthest(&found.x, &other) < 1.0e-9);
+        }
+        assert!(at(0.1, false).is_none() && at(-0.3, true).is_none());
     }
 
     #[test]

@@ -1293,6 +1293,16 @@ fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
     if let Some(why) = lost_second_pass(row) {
         return unknown(why);
     }
+    if second.in_orbit {
+        return Recommendation {
+            reason: format!(
+                "{}. The potential has a second pass or a shoulder next to the saddle, and the \
+                 orbit is one for both",
+                best.reason
+            ),
+            ..best
+        };
+    }
     let Some(ln_kappa) = second
         .ln_kappa
         .filter(|_| best.formula != Formula::TwoPasses)
@@ -1350,6 +1360,9 @@ fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
 /// Why the rate over both passes is not in a row that needs it.
 fn lost_second_pass(row: &RateRecord) -> Option<&str> {
     let second = row.second_pass.as_ref()?;
+    if second.in_orbit {
+        return None;
+    }
     if second.ln_kappa.is_none() {
         return Some(second.refusal.as_deref().unwrap_or(""));
     }

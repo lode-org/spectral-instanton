@@ -6,5 +6,7 @@ wide motion. `rate` now follows what its orbits show to the second place,
 without a setting, and recommends a rate that has that motion exact, as
 `two-passes`. It also gives rates next to and above the crossover temperature
 that were refused because the orbits did not fix them. The report and its rows
-have `second_pass`. A row whose second place was found and whose rate was not
+have `second_pass`. The second place can be the saddle again, as its mirror
+image or with equal atoms exchanged. The symmetry number counts both, so `ln 2`
+comes off `ln κ` there. A row whose second place was found and whose rate was not
 is `uncertain`. A saddle with one pass keeps its rate and its number of calls.

@@ -21,7 +21,7 @@
 
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified};
 
-use crate::diabatic_states::Polynomial;
+use crate::diabatic_states::Surface;
 use crate::pes::{Pes, PesDeriv};
 use crate::rearrangements::distance;
 
@@ -49,7 +49,7 @@ const ENOUGH_LEVELS: f64 = 1.25;
 
 /// A state along a straight line from the crossing.
 struct Line<'a> {
-    state: &'a Polynomial,
+    state: &'a dyn Surface,
     crossing: &'a [f64],
     /// Change of the coordinates with the mass-weighted distance.
     direction: Vec<f64>,
@@ -90,6 +90,8 @@ pub(super) struct LinePath<'a> {
     legs: [Leg; 2],
     /// `sigma` of the product.
     sigma: f64,
+    /// Below zero for a path with a negative time on the reactant in place of the product.
+    sign: f64,
     pub(super) energy: f64,
     /// Half of the time on the reactant.
     half: f64,
@@ -99,7 +101,7 @@ pub(super) struct LinePath<'a> {
 
 impl<'a> Line<'a> {
     fn new(
-        state: &'a Polynomial,
+        state: &'a dyn Surface,
         crossing: &'a [f64],
         direction: Vec<f64>,
         length: f64,
@@ -229,12 +231,12 @@ impl Leg {
 impl LinePath<'_> {
     /// `W = 2 W_R + 2 sigma W_P`.
     pub(super) fn decay(&self) -> f64 {
-        2.0 * (self.legs[0].decay + self.sigma * self.legs[1].decay)
+        self.sign * 2.0 * (self.legs[0].decay + self.sigma * self.legs[1].decay)
     }
 
     /// `beta(E)`.
     pub(super) fn period(&self) -> f64 {
-        2.0 * (self.legs[0].time() + self.sigma * self.legs[1].time())
+        self.sign * 2.0 * (self.legs[0].time() + self.sigma * self.legs[1].time())
     }
 
     /// Whether the transition amplitude is at most one.
@@ -292,6 +294,7 @@ pub(super) struct CrossingLines<'a> {
     pub(super) top: f64,
     /// Whether the states cross again between the crossing and the well.
     crosses_again: bool,
+    sign: f64,
 }
 
 /// Direction of a mass-weighted vector by the coordinates, for a distance of one.
@@ -304,7 +307,7 @@ fn unit(weighted: &[f64], masses: &[f64]) -> Vec<f64> {
 impl<'a> CrossingLines<'a> {
     /// `range` is the mass-weighted distance from the crossing to the farthest well.
     pub fn new(
-        states: &'a [Polynomial; 2],
+        states: [&'a dyn Surface; 2],
         masses: &[f64],
         crossing: &'a [f64],
         well: &[f64],
@@ -321,7 +324,7 @@ impl<'a> CrossingLines<'a> {
         let product = |sign: f64| {
             let slope: Vec<f64> = slope.iter().map(|g| sign * g).collect();
             let line = Line::new(
-                &states[1],
+                states[1],
                 crossing,
                 unit(&slope, masses),
                 PRODUCT_RANGE * range,
@@ -340,16 +343,24 @@ impl<'a> CrossingLines<'a> {
         let crosses_again = (near..=SAMPLES).any(|i| gap(i) * gap(near) < 0.0);
         Self {
             crosses_again,
-            reactant: Line::new(&states[0], crossing, unit(&away, masses), length, 0.0),
+            reactant: Line::new(states[0], crossing, unit(&away, masses), length, 0.0),
             products: [product(1.0), product(-1.0)],
             bottom: states[0].energy(well),
             top: states[0].energy(crossing),
+            sign: 1.0,
         }
     }
 
     /// Mass-weighted distance of the well from the crossing.
     pub(super) fn distance(&self) -> f64 {
         self.reactant.length
+    }
+
+    /// The same lines for the inverted paths that turn on the reactant. They have the time on the
+    /// product and lose that on the reactant, which is the steeper state at the crossing.
+    pub(super) fn turning_on_the_reactant(mut self) -> Self {
+        self.sign = -1.0;
+        self
     }
 
     /// Whether the reactant is higher between the crossing and the well than at the crossing.
@@ -437,6 +448,7 @@ impl<'a> CrossingLines<'a> {
         Some(LinePath {
             lines: [&self.reactant, line],
             sigma: *sigma,
+            sign: self.sign,
             energy,
             half,
             tau: 2.0 * half,

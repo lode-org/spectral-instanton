@@ -142,6 +142,24 @@ fn nearest_first(wells: &[CrossingLines<'_>], counted: &[bool]) -> Vec<usize> {
     order
 }
 
+/// [`ln_over_classical`] for the path of these wells whose action at `beta` is closest to `action`,
+/// by steepest descent. `None` when the lines have no path at this temperature.
+pub(super) fn ln_of_path(wells: &[CrossingLines<'_>], beta: f64, action: f64) -> Option<f64> {
+    let order: Vec<usize> = (0..wells.len()).collect();
+    let crossing = &Integral::new(wells, &order, beta)?;
+    let of = |well| (0..2).flat_map(move |product| crossing.levels(well, product));
+    let own = wells
+        .iter()
+        .flat_map(|well| of(well).map(move |own| (well, own)));
+    let own = own.filter_map(|(well, (product, level))| {
+        let path = well.path(product, level)?;
+        let away = (beta * (path.energy - well.bottom) + path.decay() - action).abs();
+        Some((away, crossing.steepest_descent(well, product, level)?))
+    });
+    let (_, log) = own.min_by(|(a, _), (b, _)| a.total_cmp(b))?;
+    Some(log - ln_certified(2.0 * (PI / beta).sqrt()))
+}
+
 /// An energy between the wells and `ln` of its part of the integral without the factor
 /// `1 / (1 + T)`, or no energy for a path that is taken as it is.
 type Point = (Option<f64>, f64);
@@ -226,6 +244,28 @@ impl<'a> Integral<'a> {
             }
         }
         Some(low)
+    }
+
+    /// The product and the level of every path at `beta` that carries a rate.
+    fn levels(&self, well: &'a CrossingLines<'a>, product: usize) -> Vec<(usize, f64)> {
+        let level = |i: usize| -LEVELS + i as f64 * STEP;
+        let mut found = Vec::new();
+        let mut before = None;
+        for i in 0..=(2.0 * LEVELS / STEP) as usize {
+            let path = well.path(product, level(i));
+            let longer = path.as_ref().map(|path| path.period() >= self.beta);
+            let place = match (before, longer) {
+                (None, Some(false)) if i == 0 => Some(level(0)),
+                (Some(true), Some(false)) => {
+                    self.level_of_path(well, product, level(i - 1), level(i))
+                }
+                _ => None,
+            };
+            before = longer;
+            let carries = path.is_some_and(|path| path.carries_rate());
+            found.extend(place.filter(|_| carries).map(|level| (product, level)));
+        }
+        found
     }
 
     /// Energies between the minimum of a well and the crossing.

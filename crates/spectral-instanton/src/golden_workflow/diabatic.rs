@@ -27,7 +27,7 @@ use super::{
     ThermalPaths, FAR_FROM_EXACT, INVERSE_CM, KCAL_MOL, WRONG,
 };
 use crate::dft::AU_TIME_S;
-use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig};
+use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig, Surface};
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
@@ -59,9 +59,9 @@ const STEEPEST_DESCENT: RangeInclusive<f64> = 0.9..=1.2;
 
 /// Factor to the exact rate on the line, in either direction, above which an inverted rate is not
 /// `ok`. It is smaller than [`WRONG`], since coupled coordinates add an error of their own.
-const WRONG_ON_LINE: f64 = 1.35;
+pub(super) const WRONG_ON_LINE: f64 = 1.35;
 /// Factor to the exact rate, in either direction, above which a rate is refused.
-const USELESS_RATE: f64 = 100.0;
+pub(super) const USELESS_RATE: f64 = 100.0;
 /// Factor of the error bar with several wells above which there is no rate.
 const USELESS_WELLS: f64 = 10.0;
 /// Smallest factor of the error bar with several wells and no exact rate. The checks do not see
@@ -692,7 +692,10 @@ impl Diabatic {
         };
         let range = self.minima().map(away).fold(0.0, f64::max);
         self.minima()
-            .map(|well| CrossingLines::new(&self.states, &self.masses, point, well, range))
+            .map(|well| {
+                let states = self.states.each_ref().map(|state| state as &dyn Surface);
+                CrossingLines::new(states, &self.masses, point, well, range)
+            })
             .collect()
     }
 

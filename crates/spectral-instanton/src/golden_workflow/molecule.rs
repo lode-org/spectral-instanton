@@ -6,6 +6,7 @@
 //! file. The rate is the sum over them, and isotopes can make some of them different.
 
 mod bridge_factor;
+mod engine_line;
 pub(super) mod third_state;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -82,6 +83,7 @@ use crate::workflow::{
 
 mod inverted;
 
+use engine_line::{KnownLine, LineRatio};
 use inverted::FittedMolecule;
 pub use inverted::SurfaceFitRecord;
 
@@ -547,6 +549,9 @@ pub struct ChannelRecord {
     pub product_time_fraction: Option<f64>,
     /// Instanton over exact rate on the harmonic surfaces at this crossing point.
     pub harmonic_ratio_to_exact: Option<f64>,
+    /// Instanton over exact rate of the engines on the line from the minimum to the hop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instanton_over_exact_on_line: Option<f64>,
     /// Temperature at which the thermal instanton has the energy of the row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stationary_temperature_k: Option<f64>,
@@ -584,6 +589,9 @@ struct Solved {
     path: LobattoGoldenRate,
     check: Check,
     excess: Excess,
+    /// The instanton of an engine at a temperature on the line from the minimum to its hop, or why
+    /// it is not checked there.
+    line: Option<Result<LineRatio, SiError>>,
 }
 
 /// Both states of two atoms along the bond.
@@ -1041,6 +1049,8 @@ struct Engines {
     /// The surfaces around the minimum of the reactant for an inverted crossing, once a row
     /// needed them.
     fit: RefCell<Option<FittedMolecule>>,
+    /// The straight lines from the minimum to the hops of the rows.
+    lines: RefCell<Vec<KnownLine>>,
 }
 
 impl Engines {
@@ -1060,6 +1070,7 @@ impl Engines {
             holds: OnceCell::new(),
             apart: Cell::new(false),
             fit: RefCell::new(None),
+            lines: RefCell::new(Vec::new()),
         }
     }
 
@@ -2093,13 +2104,19 @@ impl Molecule {
                     // The crossing follows below, where its bend is known.
                     let of_bend = near_line.reactant.unwrap_or_default();
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);
+                    let line = self.line_ratio(channel, &path, beta, &mut cost);
+                    let [correction, missed] = match &line {
+                        Some(Ok(line)) => self.by_the_line(*line)?,
+                        _ => [0.0; 2],
+                    };
                     Ok(Solved {
                         log: path.log_rate_times_zr - partition.log - per_second + extra_turn
-                            - of_bend.ln_factor,
+                            - of_bend.ln_factor
+                            - correction,
                         error: path
                             .error
                             .total()
-                            .map(|error| error + errors + self.partition_noise(beta))
+                            .map(|error| error + errors + self.partition_noise(beta) + missed)
                             .filter(|error| error.is_finite()),
                         noise,
                         beta,
@@ -2113,6 +2130,7 @@ impl Molecule {
                         check: channel.check(&path, beta, &mut cost),
                         excess,
                         path,
+                        line,
                     })
                 };
                 let solved: Vec<_> = channels.iter().map(solve).collect();
@@ -2171,7 +2189,13 @@ impl Molecule {
         });
         let found = total.as_ref().ok();
         let best = unknown.as_ref().filter(|_| found.is_none());
-        if let Some(best) = best.and_then(|unsure| self.best_contour(unsure, beta)) {
+        let best = best.and_then(|unsure| {
+            let exact = self.exact_of_bond(beta, coupling, &mut cost);
+            exact
+                .map(|exact| self.without_an_instanton(unsure, exact, beta))
+                .or_else(|| self.best_contour(unsure, beta))
+        });
+        if let Some(best) = best {
             let best = best.with_return(held(&mut cost));
             return (
                 self.inverted_row(best, classical, started, temperature, calls_before),
@@ -2201,6 +2225,7 @@ impl Molecule {
                 Some(_) if open_bends(&solved).is_some() => "approximate",
                 Some(_) if self.is_doubtful(1.0, beta) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
+                Some(_) if !self.is_right_on_the_line(&solved) => "approximate",
                 Some(_) => "ok",
             },
             integral_over_leading: None,
@@ -2513,6 +2538,7 @@ impl Molecule {
                     check: channel.check(&flux.path, flux.at.beta, &mut cost),
                     excess,
                     path: flux.path,
+                    line: None,
                 };
                 if self.modes() == 1 && of_bond.is_none() {
                     let overlap = channel.overlap(energy, left, &mut cost)?;
@@ -3008,8 +3034,22 @@ impl Molecule {
             .filter(|own| own.is_inverted());
         inverted.all(|own| {
             let ratio = own.log_ratio_to_exact();
-            self.engines.is_none() && ratio.is_some_and(|ratio| within(WRONG, ratio))
+            // The line of an engine has the real wells.
+            own.on_the_line().is_some()
+                || self.engines.is_none() && ratio.is_some_and(|ratio| within(WRONG, ratio))
         })
+    }
+
+    fn is_right_on_the_line(
+        &self,
+        solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
+    ) -> bool {
+        let mut lines = solved
+            .iter()
+            .flatten()
+            .flatten()
+            .filter_map(Solved::on_the_line);
+        lines.all(|line| line.is_good(self.modes()))
     }
 
     /// What makes the rate of a row less certain than its status says.
@@ -3134,7 +3174,19 @@ impl Molecule {
                     .to_string(),
             );
         }
-        if self.engines.is_some() && factors().any(Solved::is_inverted) {
+        let furthest_line = factors()
+            .filter_map(Solved::on_the_line)
+            .max_by(|a, b| furthest(&a.log, &b.log));
+        warnings.extend(furthest_line.and_then(|line| line.warning(self.modes())));
+        let no_line = factors().find_map(|solved| solved.line.as_ref()?.as_ref().err());
+        warnings.extend(no_line.map(|error| {
+            format!(
+                "the rate is not checked against the exact one on the straight line from the \
+                 minimum to the hop: {error}"
+            )
+        }));
+        let unchecked = |solved: &Solved| solved.is_inverted() && solved.on_the_line().is_none();
+        if self.engines.is_some() && factors().any(unchecked) {
             warnings.push(
                 "the rate is in the inverted regime, where a well that is not harmonic can take it \
                  far from the exact one, and this was not checked with the engine"
@@ -3315,6 +3367,9 @@ impl Molecule {
                 harmonic_ratio_to_exact: found
                     .and_then(Solved::log_ratio_to_exact)
                     .map(exp_certified),
+                instanton_over_exact_on_line: found
+                    .and_then(Solved::on_the_line)
+                    .map(|line| exp_certified(line.log)),
                 stationary_temperature_k: found
                     .filter(|solved| solved.next_order.is_some())
                     .map(Solved::temperature),
@@ -3469,6 +3524,10 @@ impl Solved {
 
     fn log_ratio_to_exact(&self) -> Option<f64> {
         self.check.quadratic.as_ref().ok()?.log_ratio_to_exact()
+    }
+
+    fn on_the_line(&self) -> Option<LineRatio> {
+        self.line.as_ref()?.as_ref().ok().copied()
     }
 
     fn product_share(&self) -> f64 {
@@ -8446,6 +8505,7 @@ mod tests {
                 check: channel.check(&path, beta, &mut Cost::default()),
                 excess: Excess::Small(0.0),
                 path,
+                line: None,
             })
         };
         let mut solved: Vec<Result<Solved, NoResult>> = channels.iter().map(solve).collect();

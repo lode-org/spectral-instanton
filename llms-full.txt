@@ -694,7 +694,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 ** =bend_integral=
 Without this key, a run with =kind = "cbe"= and =route = "chirped"= integrates over the bend only at the temperatures where the recommended rate needs it, and a run with any other surface or route does not. =true= integrates at every temperature below the crossover, and =false= at none. It can be set to =true= with =cbe=, =rgpot= and =potlibc=, for a free molecule whose straight orbit has a threefold axis. At and above the crossover the path rests at the saddle, and the integral over the bend there runs unless the key is =false= or the surface or route leaves the bend out by default. It takes some thousand Hessian-vector products.
 
-The integral takes some hundred thousand gradients and up to about two million Hessian-vector products per temperature. An estimate for about a hundredth of that decides whether it is needed, see [[file:output.org][=bend_estimate=]]. H + CH4 on the =cbe= surface takes about 8,000 gradient equivalents at 300 K without this key, with two for a product, and about 440,000 with =true=, and the recommended rate is the same. The integral is needed from about 130 K down. A row that goes without it says so where the bend matters. With =true= a row has the integrated rate also where the recommended one goes without it.
+The integral takes some hundred thousand gradients and up to about two million Hessian-vector products per temperature. An estimate for about a hundredth of that decides whether it is needed, see [[file:output.org][=bend_estimate=]]. H + CH4 on the =cbe= surface takes about 11,000 gradient equivalents at 300 K without this key, with two for a product, and about 440,000 with =true=, and the recommended rate is the same. The integral is needed from about 130 K down. A row that goes without it says so where the bend matters. With =true= a row has the integrated rate also where the recommended one goes without it.
 
 Where the straight orbit is unstable against the bend, as on the =cbe= surface below 57.52 K, a run with =false= refuses the row. Above that temperature it gives a rate that can be far too high, with a =warning=. [[file:method.org][The method page]] has the formula and [[file:output.org][the output page]] the fields.
 
@@ -3843,11 +3843,15 @@ Below the crossover it is null with =bend_integral= in the configuration, on a s
 | Field         | Meaning                                                                                                              |
 |---------------+----------------------------------------------------------------------------------------------------------------------|
 | =shift=       | Estimate of what the integral over the bend adds to =ln κ=, negative where the rate without it is too high. Null when it was refused. |
-| =bar=         | Error of the integral at the saddle. Null below the crossover, where nothing measures the estimate.                   |
+| =bar=         | Error of =shift=: of the integral at the saddle, and below the crossover the estimated distance to the integral over the bend. Null when it was refused. |
 | =evaluations= | Gradients, products and whole Hessians that it took.                                                                 |
 | =refusal=     | Why there is no estimate. The bend then counts as soft.                                                              |
 
-Below the crossover the estimate follows the bend in one direction on a ring of few beads, to two points. The bend is integrated where 1.5 times the shift exceeds the bar of the recommended rate, or the shift exceeds 0.3. Beyond that it is too small: on the CBE surface of H + CH4 it was within 0.03 of the integral from 300 to 120 K, and gave −0.40 at 100 K where the integral gives −0.59. A bar of null counts as 0.1.
+Below the crossover the estimate follows the bend both ways along one direction, to two points each, on a ring of few beads. The action changes with the direction, with threefold symmetry, and the mean over the two ways does not contain that change. So the estimate does not depend on how the molecule lies in space. Its =bar= is the sum of the change to a smaller ring, of what the second point says of the prefactor beyond the first one, and of what lies beyond the second one. On the CBE surface of H + CH4 the shift is −0.07 with a bar of 0.02 at 300 K and −0.58 with a bar of 0.05 at 100 K, and the integral gives −0.08 and −0.59.
+
+The estimate is refused where a harmonic bend has fallen by 0.5 and the logarithm of this integrand has fallen by 1 or more. The orbit is then about to split. That is so for H + CH4 at 85 K.
+
+The bend is integrated where the shift with its bar, or 1.5 times the shift, exceeds the bar of the recommended rate, or the shift exceeds 0.3. A bar of null counts as 0.1.
 
 At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
@@ -4030,7 +4034,7 @@ In a symmetric exchange, such as H + H_2 or OH + H_2O, the orbit is its own mirr
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
 | =energies= | Estimate: what energies along the orbit that do not quite fit its gradients do to the action, see [[file:config.org][another electronic state]]. Only present where it is more than one hundredth of the other parts. |
 | =products_failure= | Why =products= is not known although the engine has a way to measure it. Only present then, see below. |
-| =force_jump= | Estimate: what a jump of the force on the orbit or beside it does to =ln κ=. The determinant does not see the jump. Only present where one was found, see [[file:method.org][the method page]]. |
+| =force_jump= | Estimate: what a jump of the force on the orbit or beside it does to =ln κ=. The determinant does not see the jump. It rests on a few lines whose directions change with the orientation of the molecule: for H + CH4 at 100 K six orientations gave 0.20 to 0.23. Only present where one was found, see [[file:method.org][the method page]]. |
 | =force_jump_refusal= | Why the search for a jump of the force had no result. The bar then says nothing about one. Only present in that case. |
 | =target_met= | Whether =total= is at most the =target= of the run. It can be false in a row with a rate for these reasons: =products=, =energies=, =force_jump=, noise of the forces in the determinant, noise of the forces in the orbit, and the integral over a soft bend or an internal rotation. Always false in a =noise-limited= row. |
 | =above_target= | The reason when =target_met= is false, otherwise null. |

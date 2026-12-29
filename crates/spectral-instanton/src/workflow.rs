@@ -774,8 +774,9 @@ pub struct BendSummary {
 pub struct BendEstimate {
     /// Estimate of `ln κ` integrated over the bend less the one without it.
     pub shift: Option<f64>,
-    /// Error of the integral at the saddle. `None` below the crossover, where
-    /// nothing measures the estimate.
+    /// Estimated error of `shift`: of the integral at the saddle, and below the
+    /// crossover the distance to the integral over the bend. `None` where the
+    /// estimate was refused.
     pub bar: Option<f64>,
     pub evaluations: UniformCalls,
     /// Why there is no estimate. The bend then counts as soft.
@@ -3071,8 +3072,8 @@ fn run_rows<P: Pes>(
                 crate::bend::estimated_shift(pes, &system, beta, &orbit, &mut saddle_hessian)
             });
             row.bend_estimate = Some(BendEstimate {
-                shift: shift.as_ref().ok().copied(),
-                bar: None,
+                shift: shift.as_ref().ok().map(|(shift, _)| *shift),
+                bar: shift.as_ref().ok().map(|(_, error)| *error),
                 evaluations,
                 refusal: shift.err().map(|error| error.to_string()),
             });

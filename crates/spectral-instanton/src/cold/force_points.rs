@@ -11,8 +11,8 @@
 //! stays as it is, to the last bit.
 
 use super::{
-    every_second_node, inf_norm, mass_scaled, norm, project, LastCorrection, Local, Machine, Point,
-    HALVING, ORBIT_ERROR_SHARE,
+    every_second_node, inf_norm, keep_mirrored, mass_scaled, norm, project, LastCorrection, Local,
+    Machine, Point, HALVING, ORBIT_ERROR_SHARE,
 };
 use crate::chirp::{self, ChirpGrid};
 use crate::error::SiError;
@@ -94,7 +94,10 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         let mut finest = first.clone();
         let (mut last, mut before) = (apart, shown);
         let mut wrong = shown;
-        for _ in 0..DOUBLINGS {
+        // Whether noise of the forces is what keeps the integrals apart, and
+        // whether nothing but noise was seen.
+        let (mut noise, mut only_noise) = (false, false);
+        for doubling in 0..DOUBLINGS {
             (grid, gradient) = self.between(point, &grid, &gradient)?;
             let finer = self.force_integral(&gradient, &grid, local, k_count)?;
             let apart = difference(&finer, &finest);
@@ -103,6 +106,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             let fall = (moved / before).max(1.0 / CORNER_FALL);
             if !(fall <= POINTS_LEFT) {
                 (last, wrong) = (apart, moved);
+                (noise, only_noise) = (true, doubling == 0);
                 break;
             }
             wrong = moved * fall / (1.0 - fall) + before / (CORNER_FALL * (CORNER_FALL - 1.0));
@@ -114,7 +118,9 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         }
 
         // A reflection that the warmer orbits have is gone behind a corner.
-        self.linear.mirror = None;
+        if !only_noise {
+            self.linear.mirror = None;
+        }
         let added = difference(&finest, &first);
         let scale = wrong / length(&last).max(f64::MIN_POSITIVE);
         let rest: Vec<f64> = last.iter().map(|value| scale * value).collect();
@@ -131,10 +137,11 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             let correction = self.correction_to(&local, &pre, &residual, k_count)?;
             let size = self.correction_norm(&correction, 0.0, k_count);
             let settled = size <= beside;
-            if settled || !(size <= HALVING * size_before) {
+            // With noise each point has other forces, and no further one is closer.
+            if settled || noise || !(size <= HALVING * size_before) {
                 // The interpolated Jacobian can be too far off for this orbit.
                 // The search with the one of the surface follows its refusal.
-                if !settled && self.interpolation.is_some() {
+                if !(settled || noise) && self.interpolation.is_some() {
                     break;
                 }
                 let step: Vec<f64> = (correction.iter().zip(&rest))
@@ -145,6 +152,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
                     step: self.scaled(&step, k_count),
                     left: HALVING,
                     measure: true,
+                    noise: noise || !settled,
                 });
                 return Ok(Some(Refined {
                     residual_norm: inf_norm(&residual)?,
@@ -173,7 +181,8 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         residual: &[f64],
         k_count: usize,
     ) -> Result<Vec<f64>, SiError> {
-        let rhs: Vec<f64> = residual.iter().map(|value| -value).collect();
+        let mut rhs: Vec<f64> = residual.iter().map(|value| -value).collect();
+        keep_mirrored(&mut rhs, self.linear.mirror.as_deref());
         self.solve_guess = None;
         Ok(self.try_solve(local, pre, k_count, &rhs, SOLVE)?)
     }

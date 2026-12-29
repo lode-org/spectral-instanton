@@ -2805,6 +2805,9 @@ struct LastCorrection {
     /// Whether `ln κ` can change by more than [`LARGEST_ORBIT_FACTOR`] times the
     /// distance, so that it is measured however short the step is.
     measure: bool,
+    /// Whether noise of the forces is what keeps the point from the orbit. The
+    /// limit of [`sector_det::PRODUCT_NOISE_LIMIT`] then holds for its error.
+    noise: bool,
 }
 
 impl LastCorrection {
@@ -2816,6 +2819,7 @@ impl LastCorrection {
             size,
             left: 1.0 / (1.0 - theta) + rel,
             measure: false,
+            noise: false,
         }
     }
 
@@ -5112,6 +5116,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         size,
                         left: diagnostic / size,
                         measure: false,
+                        noise: false,
                     });
                     return Ok(TerminalStage::Settled {
                         point: trial,
@@ -8686,6 +8691,7 @@ impl ColdOrbit {
             size: last.size,
             left,
             measure: last.measure,
+            noise: last.noise,
         });
         let total = |a: u64, b: u64| {
             a.checked_add(b)
@@ -13656,7 +13662,10 @@ fn finish_with_hill<P: Pes>(
     // shows, so a smaller measured error does not lower the bar.
     let orbit_bar = tol.max(orbit_error);
     // The products can be all of it then, and their noise refuses no rate here.
-    let noise_bar = if orbit_error <= products_error {
+    // Neither does a small error from noise of the forces.
+    let from_forces = measured.is_some_and(|correction| correction.noise)
+        && orbit_error <= sector_det::PRODUCT_NOISE_LIMIT;
+    let noise_bar = if orbit_error <= products_error || from_forces {
         noise_bar + (orbit_bar - tol)
     } else {
         noise_bar

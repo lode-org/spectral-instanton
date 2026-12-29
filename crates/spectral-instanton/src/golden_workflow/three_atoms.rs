@@ -883,34 +883,69 @@ fn over_momenta(known: &[(usize, f64)]) -> f64 {
     log_sum_exp_certified(&terms)
 }
 
+/// Fluxes of some angular momenta or projections up to the first one without a flux, and `ln` of
+/// the sum over those behind it.
+struct Known {
+    fluxes: Vec<(usize, Flux)>,
+    lost: Option<f64>,
+}
+
+impl Known {
+    fn new(found: &[(usize, Option<Flux>)], sum: &Sum) -> Self {
+        let own = |found: &[(usize, Option<Flux>)]| -> Vec<(usize, Flux)> {
+            (found.iter())
+                .filter_map(|(k, flux)| Some((*k, (*flux)?)))
+                .collect()
+        };
+        let end = found.iter().take_while(|(_, flux)| flux.is_some()).count();
+        let lost = own(&found[end..]);
+        Self {
+            fluxes: own(&found[..end]),
+            lost: (!lost.is_empty()).then(|| Flux::added(&lost, sum).log()),
+        }
+    }
+}
+
+/// Refuses a sum with the logarithm `log` that `lost` would change.
+fn without_gap(log: f64, lost: f64) -> Result<(), SiError> {
+    if exp_certified(lost - log) < LAST_SHARE {
+        return Ok(());
+    }
+    Err(refuse(
+        "at some angular momenta the surfaces have no two states of the same energy, and at higher \
+         ones they do"
+            .to_string(),
+    ))
+}
+
 /// The fluxes of the angular momenta `list`, until the last ones add nothing.
 fn momenta(
     list: &[usize],
     flux: &(dyn Fn(usize) -> Result<Option<Flux>, SiError> + Sync),
-) -> Result<Vec<(usize, Flux)>, SiError> {
-    let mut known: Vec<(usize, Flux)> = Vec::new();
+) -> Result<Known, SiError> {
+    let mut found: Vec<(usize, Option<Flux>)> = Vec::new();
     let (first, others) = list.split_at(list.len().min(8));
     for group in std::iter::once(first).chain(others.chunks(2)) {
-        let found: Vec<Option<Flux>> = (group.par_iter())
-            .map(|j| flux(*j))
-            .collect::<Result<_, _>>()?;
-        let open = found.iter().take_while(|flux| flux.is_some()).count();
-        known.extend(
-            group
-                .iter()
-                .copied()
-                .zip(found.into_iter().flatten())
-                .take(open),
-        );
-        if open < group.len() || known.len() < 2 {
+        let own: Vec<(usize, Option<Flux>)> = (group.par_iter())
+            .map(|j| Ok((*j, flux(*j)?)))
+            .collect::<Result<_, SiError>>()?;
+        let ended = own.iter().all(|(_, flux)| flux.is_none());
+        found.extend(own);
+        let known: Vec<(usize, Flux)> = (found.iter())
+            .filter_map(|(j, flux)| Some((*j, (*flux)?)))
+            .collect();
+        if ended {
             break;
+        }
+        if known.len() < 2 {
+            continue;
         }
         let last = Flux::added(&known[known.len() - 2..], &over_momenta).log();
         if exp_certified(last - Flux::added(&known, &over_momenta).log()) < LAST_SHARE {
             break;
         }
     }
-    Ok(known)
+    Ok(Known::new(&found, &over_momenta))
 }
 
 /// The sum over `known`, and its change without every second one from the place `from` on.
@@ -925,6 +960,15 @@ fn with_rotation(known: &[(usize, Flux)], from: usize, sum: &Sum) -> (Flux, f64)
     (whole, change)
 }
 
+/// The error of a rate that is a number and has one.
+fn finite(ln_rate: f64, error: f64) -> Result<f64, SiError> {
+    if exp_certified(ln_rate).is_finite() && ln_rate.is_finite() && error.is_finite() {
+        Ok(error)
+    } else {
+        Err(refuse("the sum has no finite rate or error".to_string()))
+    }
+}
+
 fn nothing_meets() -> SiError {
     refuse("the surfaces have no two states of the same energy".to_string())
 }
@@ -935,25 +979,20 @@ fn together(pair: &Pair, blocks: &[Block], top: Top, beta: f64) -> Result<Summed
         return Err(nothing_meets());
     }
     let known = momenta(&MOMENTA, &|j| turned_together(blocks, j, top, beta))?;
-    if known.is_empty() {
+    if known.fluxes.is_empty() {
         return Err(nothing_meets());
     }
-    let (flux, rotation) = with_rotation(&known, 4, &over_momenta);
-    Ok(Summed::new(
-        pair,
-        flux,
-        rotation,
-        true,
-        blocks.len() - 1,
-        top,
-        beta,
-    ))
+    let (flux, rotation) = with_rotation(&known.fluxes, 4, &over_momenta);
+    if let Some(lost) = known.lost {
+        without_gap(flux.log(), lost)?;
+    }
+    Summed::new(pair, flux, rotation, true, blocks.len() - 1, top, beta)
 }
 
 /// The sum over the projections of `blocks` and those between them, with the factor for their
 /// coupling.
 fn apart(pair: &Pair, blocks: &[Block], top: Top, beta: f64) -> Result<Summed, SiError> {
-    let found: Vec<Option<(usize, Flux, f64)>> = (blocks.par_iter())
+    let found: Vec<(usize, Option<(Flux, f64)>, Option<f64>)> = (blocks.par_iter())
         .map(|block| {
             let k = block.projection;
             let list: Vec<usize> = std::iter::once(k)
@@ -961,31 +1000,34 @@ fn apart(pair: &Pair, blocks: &[Block], top: Top, beta: f64) -> Result<Summed, S
                 .collect();
             let own = std::slice::from_ref(block);
             let known = momenta(&list, &|j| turned(own, j, false, top, beta))?;
-            Ok((!known.is_empty()).then(|| {
-                let (flux, rotation) = with_rotation(&known, 2, &over_momenta);
-                (k, flux, rotation)
-            }))
+            let whole =
+                (!known.fluxes.is_empty()).then(|| with_rotation(&known.fluxes, 2, &over_momenta));
+            Ok((k, whole, known.lost))
         })
         .collect::<Result<_, SiError>>()?;
-    let found: Vec<(usize, Flux, f64)> = found.into_iter().map_while(|flux| flux).collect();
-    if found.is_empty() {
+    let fluxes: Vec<(usize, Option<Flux>)> = (found.iter())
+        .map(|(k, whole, _)| (*k, whole.map(|(flux, _)| flux)))
+        .collect();
+    let Known {
+        fluxes: known,
+        lost,
+    } = Known::new(&fluxes, &over_projections);
+    if known.is_empty() {
         return Err(nothing_meets());
     }
-    let turning = found
-        .iter()
-        .fold(0.0, |most: f64, (_, _, error)| most.max(*error));
-    let known: Vec<(usize, Flux)> = found.iter().map(|(k, flux, _)| (*k, *flux)).collect();
+    let turning = (found.iter().take(known.len()))
+        .filter_map(|(_, whole, _)| Some((*whole)?.1))
+        .fold(0.0, f64::max);
     let (flux, rotation) = with_rotation(&known, 2, &over_projections);
+    let gaps: Vec<(usize, f64)> = (found.iter())
+        .filter_map(|(k, _, lost)| Some((*k, (*lost)?)))
+        .collect();
+    let gaps = (!gaps.is_empty()).then(|| over_projections(&gaps));
+    for lost in lost.into_iter().chain(gaps) {
+        without_gap(flux.log(), lost)?;
+    }
     let largest = known[known.len() - 1].0;
-    Ok(Summed::new(
-        pair,
-        flux,
-        turning + rotation,
-        false,
-        largest,
-        top,
-        beta,
-    ))
+    Summed::new(pair, flux, turning + rotation, false, largest, top, beta)
 }
 
 /// The blocks of [`PROJECTIONS`], until the last ones add nothing. Those of one list here are
@@ -1010,11 +1052,13 @@ fn listed_blocks(pair: &Pair, beta: f64) -> Result<Vec<Block>, SiError> {
                     )
                 })
                 .collect::<Result<_, _>>()?;
-            let [Some(first), Some(last)] = ends[..] else {
+            let open = blocks.len() == group.end;
+            let [Some(first), last] = ends[..] else {
                 return Ok(blocks);
             };
-            let open = blocks.len() == group.end;
-            if !open || exp_certified(last.log() - first.log()) < LAST_SHARE {
+            // A last one without a flux can be a gap with others behind it.
+            let small = |last: Flux| exp_certified(last.log() - first.log()) < LAST_SHARE;
+            if !open || last.is_some_and(small) {
                 return Ok(blocks);
             }
         }
@@ -1156,17 +1200,22 @@ impl Summed {
         largest: usize,
         top: Top,
         beta: f64,
-    ) -> Self {
+    ) -> Result<Self, SiError> {
         let log = flux.log();
         let below = flux
             .below
             .map(|below| exp_certified(below - flux.windows[1]));
+        if below[0] <= f64::MIN_POSITIVE {
+            return Err(refuse(
+                "no two states of the same energy are below the highest complete level".to_string(),
+            ));
+        }
         // The levels between the mark and the cutoff can add by chance what is missing above, so
         // the error is that of the whole part above the mark.
         let above = -ln_certified(pair.classical_share(top, below, beta));
         let tail = ln_certified(below[0]) + above;
         let factor = flux.windows[1] - flux.apart;
-        Self {
+        Ok(Self {
             log: log + tail,
             windows: (narrow(flux.windows, 2) - log).abs(),
             cutoff: TAIL_ERROR * tail.abs().max(above),
@@ -1175,7 +1224,7 @@ impl Summed {
             coupled,
             largest,
             below: flux.below[0],
-        }
+        })
     }
 }
 
@@ -1501,7 +1550,8 @@ impl ThreeAtoms<'_> {
                     ];
                     let [far, near] = jacobi.moments(lengths);
                     let ratio = near / far;
-                    // Classical flux with the coupling of the projections over that without it.
+                    // The classical flux with the coupling of the projections over that without it is
+                    // the square root of this, and the flux has the square of the matrix element.
                     let factor = (1.0 + ratio) * (1.0 + ratio * grid.cosines[node].powi(2));
                     let power = if coupled { factor.powf(0.25) } else { 1.0 };
                     row *= power * values[2][point];
@@ -1551,9 +1601,11 @@ impl ThreeAtoms<'_> {
             projections: sum.projections.max(compared?.unwrap_or(0.0)),
         };
         let partition = self.log_partition(beta)? + ln_certified(wells as f64);
+        let ln_rate = sum.log - partition - ln_certified(crate::dft::AU_TIME_S);
+        let ln_rate_error = finite(ln_rate, error.total())?;
         Ok(StateSum {
-            ln_rate: sum.log - partition - ln_certified(crate::dft::AU_TIME_S),
-            ln_rate_error: error.total(),
+            ln_rate,
+            ln_rate_error,
             error,
             basis: fine
                 .surfaces
@@ -1718,6 +1770,64 @@ mod tests {
     }
 
     /// `ln` of the flux falls along `J (J + 1)`, so the sum over a few momenta is that over all.
+    fn flat(log: f64) -> Flux {
+        Flux {
+            windows: [log; 3],
+            apart: log,
+            below: [log; 2],
+        }
+    }
+
+    /// The flux of an angular momentum behind a gap is lost, also in a later group. One that adds
+    /// nothing does not matter.
+    #[test]
+    fn a_gap_in_the_angular_momenta_is_found() {
+        let of = |gap: &'static [usize], fall: f64| {
+            momenta(&MOMENTA, &move |j| {
+                let log = -fall * (j * (j + 1)) as f64;
+                Ok((!gap.contains(&j)).then(|| flat(log)))
+            })
+            .unwrap()
+        };
+        let whole = of(&[], 0.01);
+        assert!(whole.lost.is_none() && whole.fluxes.len() > 8);
+        for gap in [&[3][..], &[8, 11], &[0]] {
+            let known = of(gap, 0.01);
+            let next = MOMENTA.iter().position(|j| *j == gap[0]).unwrap();
+            assert_eq!(known.fluxes.len(), next);
+            let log = Flux::added(&whole.fluxes, &over_momenta).log();
+            assert!(without_gap(log, known.lost.unwrap()).is_err(), "{gap:?}");
+        }
+        let cold = of(&[4], 1.0);
+        let log = Flux::added(&cold.fluxes, &over_momenta).log();
+        without_gap(log, cold.lost.unwrap()).unwrap();
+        let ended = of(&MOMENTA[5..], 0.01);
+        assert!(ended.lost.is_none() && ended.fluxes.len() == 5);
+    }
+
+    #[test]
+    fn a_sum_without_a_number_is_refused() {
+        assert_eq!(finite(-3.0, 0.1).unwrap(), 0.1);
+        for (log, error) in [
+            (f64::NAN, 0.1),
+            (f64::NEG_INFINITY, 0.1),
+            (800.0, 0.1),
+            (1.0, f64::NAN),
+            (1.0, f64::INFINITY),
+        ] {
+            assert!(finite(log, error).is_err(), "{log} {error}");
+        }
+        let beta = 1.0 / (KELVIN * 600.0);
+        with_the_bent_molecule(|molecule| {
+            let region = molecule.region(beta).unwrap();
+            let pair = molecule.pair(&region, beta, &COARSE).unwrap();
+            let mut flux = flat(0.0);
+            flux.below = [ln_certified(f64::MIN_POSITIVE); 2];
+            let sum = Summed::new(&pair, flux, 0.0, true, 0, pair.top, beta);
+            assert!(sum.is_err_and(|error| error.to_string().contains("complete level")));
+        });
+    }
+
     #[test]
     fn momenta_between_the_calculated_ones_are_in_the_sum() {
         let log = |j: usize| ((2 * j + 1) as f64).ln() - 0.01 * (j * (j + 1)) as f64;

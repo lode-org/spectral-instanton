@@ -506,15 +506,22 @@ impl Correlation {
     /// The rotation is rigid and classical. Windows of three lengths, each a normal
     /// distribution, show whether the integral has settled, and so does a round body of the same
     /// size with its levels.
+    ///
+    /// A vibration can be too slow to follow until it comes back. The rotation has made the
+    /// function smaller by then, and the first return on both sides, as large as the start without
+    /// the rotation, is in the spread. `None` where this is as much as the integral.
     pub fn log_settled(&self, s: f64, rotation: &FreeRotation) -> Option<Settled> {
         let start = self.start(s)?;
-        let longest = LONGEST_WINDOW.max(2.0 * start.half);
-        let windows = [0.25 * longest, 0.5 * longest, longest];
+        let period = 2.0 * start.half;
         let step = 0.25 / start.width;
-        let count = (3.0 * longest / step).ceil();
-        if count > MOST_TIMES as f64 {
+        let longest = LONGEST_WINDOW
+            .max(period)
+            .min(step * MOST_TIMES as f64 / 3.0);
+        if longest < LONGEST_WINDOW {
             return None;
         }
+        let windows = [0.25 * longest, 0.5 * longest, longest];
+        let count = (3.0 * longest / step).ceil();
         let times = |t: f64| [c64::new(self.beta - s, -t), c64::new(s, t)];
         let ratio = rotation.mean_ratio();
         let round = vec![ratio; rotation.ratios.len()];
@@ -554,9 +561,15 @@ impl Correlation {
         let spread = changes
             .iter()
             .fold(0.0, |most: f64, change| most.max(change.abs()));
-        Some(Settled {
+        let missed = if longest < period {
+            let turned = FreeRotation::log_classical(&rotation.ratios, times(period)) - classical;
+            2.0 * exp_certified(turned.re) * (2.0 * PI).sqrt() / (start.width * found[2])
+        } else {
+            0.0
+        };
+        (missed < 1.0).then(|| Settled {
             log: start.log + logs[2],
-            spread,
+            spread: spread + missed,
         })
     }
 
@@ -932,6 +945,34 @@ mod tests {
         assert!(settled(1.0).is_none());
         let all = settled(1.4).unwrap();
         assert!(all.log.is_finite(), "{all:?}");
+    }
+
+    /// A product without a force constant along one vibration never comes back in it. With a very
+    /// small one it does after nanoseconds, when the rotation has made the function small.
+    #[test]
+    fn a_vibration_too_slow_to_come_back_counts_as_flat() {
+        let frequency = 1_000.0 * super::super::INVERSE_CM;
+        let slope = 1.5 * frequency.powf(1.5);
+        let reactant = [frequency * frequency, 0.0, 0.0, frequency * frequency];
+        let beta = 1.0 / (crate::units::KB_HARTREE * 300.0);
+        let settled = |slow: f64, ratio: f64| {
+            let slow = slow * super::super::INVERSE_CM;
+            let product = [frequency * frequency, 0.0, 0.0, slow * slow];
+            let surfaces = [
+                (0.0, &[slope, slope][..], &reactant[..]),
+                (-0.3 * frequency, &[-slope, -slope][..], &product[..]),
+            ];
+            let correlation = Correlation::new(surfaces, beta).unwrap();
+            let time = correlation.smallest(0.5 * beta, |_| 0.0).unwrap();
+            let constant = 0.4 * super::super::INVERSE_CM;
+            let ratios = vec![ratio; 3];
+            correlation.log_settled(time, &FreeRotation { ratios, constant })
+        };
+        let flat = settled(0.0, 1.4).unwrap();
+        let slow = settled(0.01, 1.4).unwrap();
+        assert!(flat.is_settled() && slow.is_settled(), "{flat:?} {slow:?}");
+        assert!((flat.log - slow.log).abs() < 1e-4, "{flat:?} {slow:?}");
+        assert!(settled(0.01, 1.0).is_none());
     }
 
     /// Two coordinates with other frequencies and directions on each surface. The values are

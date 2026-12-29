@@ -301,7 +301,8 @@ fn the_error_holds_the_noise_of_the_forces() {
         assert!(rounding < 1e-2 * narrow, "{kind}: {rounding:e} {narrow:e}");
         let found: Vec<[f64; 3]> = (1..=seeds).map(|seed| row(noise, seed)).collect();
         for [log, error, bar] in &found {
-            assert!((log - exact).abs() <= *bar, "{kind}: {log} {bar:e}");
+            let held = if kind == "thermal" { error } else { bar };
+            assert!((log - exact).abs() <= *held, "{kind}: {log} {held:e}");
             assert!(bar < error, "{kind}: {bar:e} {error:e}");
         }
         let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {

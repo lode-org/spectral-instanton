@@ -133,10 +133,11 @@ fn has_the_rates_of_the_line(found: &Value, straight: &Value, moved: [Option<f64
     for (row, expected) in rows(found).iter().zip(&rows(straight)) {
         let off = (rate(row) / rate(expected)).ln().abs();
         let error = row["ln_rate_error"].as_f64().unwrap();
-        assert!(off < error && off < 1e-3, "{off} {error}");
+        assert!(off < error && off < 2e-3, "{off} {error}");
         assert_eq!(row["status"], expected["status"], "{row}");
         // The product is flat along its bond, and 1e-3 bohr off the line give it 0.01 per cm there,
-        // which is too slow to follow until it comes back.
+        // which is too slow to follow until it comes back. The rate then has the integral with the
+        // later passes and a rotation of its own, 1e-3 from the first pass.
         let said = row["warning"].as_str();
         let said =
             said.filter(|text| !text.starts_with("the integral over the time on the harmonic"));

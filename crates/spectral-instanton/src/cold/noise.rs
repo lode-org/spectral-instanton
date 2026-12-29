@@ -232,6 +232,56 @@ impl Aside {
             moment: (NOISE_MARGIN * moved).powi(2),
         })
     }
+
+    /// The moment that noise makes where the orbit is about to bend. Its curvature
+    /// against the bend is zero there. What holds it is the quartic part, which gives
+    /// a bend `y` the force `λ y³ / 2L²` when the curvature `λ` ends at the distance
+    /// `L`. That is the bend of the saddle, whose moment is `saddle`, and 1 bohr
+    /// where the saddle is straight.
+    pub(super) fn moment_of_a_soft_bend(&self, saddle: f64, masses: &[f64]) -> f64 {
+        let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
+        let moved = self.distance * lightest.sqrt();
+        (2.0 * moved * end_of_a_soft_bend(saddle, masses))
+            .cbrt()
+            .powi(2)
+    }
+
+    /// Whether a straight orbit about to bend can have the moment `found` by noise.
+    pub(super) fn can_make(&self, found: f64, saddle: f64, masses: &[f64]) -> bool {
+        let by_noise = self.moment_of_a_soft_bend(saddle, masses);
+        found <= NOISE_MARGIN.powi(2).cbrt() * by_noise
+            && found <= VISIBLE_BEND * end_of_a_soft_bend(saddle, masses)
+    }
+
+    /// Error of `ln κ` by what noise does to the bend of a bent orbit with the moment
+    /// `found`.
+    ///
+    /// A force `f` gives a straight orbit about to bend the distance `y₀` with
+    /// `λ y₀³ / 2L² = f`. An orbit bent by `y` has the curvature `λ y² / L²` there, so
+    /// that `f` moves it by `y₀³ / 2y²`. Its moment goes as `y²`, and `ln κ` as half the
+    /// logarithm of it. Three times a typical error of the forces is enough for the bar.
+    pub(super) fn error_of_a_bend(&self, found: f64, saddle: f64, masses: &[f64]) -> f64 {
+        let by_noise = self.moment_of_a_soft_bend(saddle, masses);
+        0.5 * 3.0 * (by_noise / found).powf(1.5)
+    }
+}
+
+/// Largest [`Aside::error_of_a_bend`] of a rate, as large as that by the noise of the
+/// products where a row has no other rate.
+pub(super) const LARGEST_BEND_ERROR: f64 = 3.0;
+
+/// Largest moment about its line that noise can give a straight orbit, in units of the one
+/// at which the softness of its bend ends. The atoms are then a quarter of the way there.
+const VISIBLE_BEND: f64 = 1.0 / 16.0;
+
+/// The moment at which the softness of a bend ends: `saddle` for a bent one, and that of
+/// 1 bohr beside a straight one.
+fn end_of_a_soft_bend(saddle: f64, masses: &[f64]) -> f64 {
+    if saddle > 0.0 {
+        saddle
+    } else {
+        masses.iter().copied().fold(f64::INFINITY, f64::min)
+    }
 }
 
 /// Noise that two finer grids show on the path of an orbit.
@@ -446,19 +496,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// Add an error of the typical `size` to every component of the gradient at `x`.
+    pub(crate) fn add_noise(x: &[f64], gradient: &mut [f64], size: f64, seed: u32) {
+        let at: f64 = (x.iter().zip(2_u32..))
+            .map(|(x, i)| 1.0e6 * x * f64::from(i).sqrt())
+            .sum();
+        for (g, i) in gradient.iter_mut().zip(1_u32..) {
+            let phase = f64::from(seed) * f64::from(i + 2).sqrt();
+            *g += size * 2.0_f64.sqrt() * (at * f64::from(i) + phase).sin();
+        }
+    }
+
     impl Pes for NoisyForces {
         fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
             let mut made = self.well.evaluate(xs, n, d, deriv);
             if let Some(gradient) = &mut made.gradient {
                 self.gradients += n;
                 for (x, g) in xs.chunks_exact(d).zip(gradient.chunks_exact_mut(d)) {
-                    let at: f64 = (x.iter().zip(2_u32..))
-                        .map(|(x, i)| 1.0e6 * x * f64::from(i).sqrt())
-                        .sum();
-                    for (g, i) in g.iter_mut().zip(1_u32..) {
-                        let phase = f64::from(self.seed) * f64::from(i + 2).sqrt();
-                        *g += self.size * 2.0_f64.sqrt() * (at * f64::from(i) + phase).sin();
-                    }
+                    add_noise(x, g, self.size, self.seed);
                 }
             }
             made

@@ -218,6 +218,16 @@ pub trait Pes {
         Ok(())
     }
 
+    /// Take longer steps for products that are differences of forces, where the
+    /// forces beside `x` along `v` carry noise. Whether the products are others
+    /// from here on.
+    ///
+    /// The search for the saddle asks when it comes no closer.
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        let _ = (x, v);
+        Ok(false)
+    }
+
     /// Makes the products from now on with a shorter step where some of those
     /// before took another step than the rest. They scatter as noise does.
     ///
@@ -601,6 +611,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).check_orbit(at)
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        (**self).lengthen_steps(x, v)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         (**self).shorten_a_mixed_step()
     }
@@ -818,6 +832,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.check_orbit(at)
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.surface.lengthen_steps(x, v)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
     }
@@ -1012,6 +1030,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         self.surface.check_orbit(at)
+    }
+
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.surface.lengthen_steps(x, v)
     }
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
@@ -2017,6 +2039,11 @@ mod tests {
             self.hear("expect_jumps");
         }
 
+        fn lengthen_steps(&mut self, _: &[f64], _: &[f64]) -> Result<bool, SiError> {
+            self.hear("lengthen_steps");
+            Ok(false)
+        }
+
         fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
             self.hear("shorten_a_mixed_step");
             Ok(false)
@@ -2159,6 +2186,7 @@ mod tests {
         pes.expect_products(&mut std::iter::empty());
         pes.expect_independent_products(&mut std::iter::empty());
         pes.expect_jumps(&[]);
+        let _ = pes.lengthen_steps(&x, &v);
         let _ = pes.shorten_a_mixed_step();
         pes.noise_is_open();
         pes.product_noise();

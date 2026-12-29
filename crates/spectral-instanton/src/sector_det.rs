@@ -248,12 +248,20 @@ pub struct SectorOptions {
     /// [`crate::CrossoverFamily`]. Noise of the products may then take up to 0.1
     /// of `ln κ` and not 0.01, because the fit changes by more without the orbit.
     pub behind_a_fit: bool,
+    /// Noise in the products may take as much of `ln κ` as with [`Self::noisy_forces`], since a
+    /// bar that holds it is worth more than no rate. A strict rate has no such bar.
+    pub noise_in_bar: bool,
+    /// No other search follows when this determinant is refused, so even more noise is worth a
+    /// rate.
+    pub last_try: bool,
 }
 
 impl SectorOptions {
     /// Largest error of `ln κ` that the noise of the products may leave.
     pub(crate) fn noise_limit(&self) -> f64 {
-        if self.noisy_forces {
+        if self.last_try {
+            LAST_TRY_LIMIT
+        } else if self.noisy_forces || self.noise_in_bar {
             NOISY_FORCES_LIMIT
         } else if self.behind_a_fit {
             FITTED_NOISE_LIMIT
@@ -7392,6 +7400,9 @@ pub const PRODUCT_NOISE_LIMIT: f64 = 1.0e-2;
 /// The same on forces whose noise has lifted the target of the orbit already. The
 /// error is propagated to first order, which says nothing beyond a factor `e`.
 const NOISY_FORCES_LIMIT: f64 = 1.0;
+/// The same where the row would have no rate otherwise. The bar is [`NOISE_ROOM`] times the
+/// noise, which is then below 1 itself.
+const LAST_TRY_LIMIT: f64 = 3.0;
 
 /// The same for one of several orbits behind a fit. The rate of H + CH4 at 300 K
 /// moves by 0.005 without one of its four orbits. Without two it has only the
@@ -7413,6 +7424,10 @@ pub(crate) const SCATTER_ROOM: f64 = 3.0;
 /// gives exact products, the table of H + H2 with a noise of 9e-7 hartree/bohr
 /// shows up to 7 times the measured scatter.
 const NOISY_SCATTER_ROOM: f64 = 12.0;
+
+/// Part of the last gap that is left of a gap where noise ends the convergence. Without
+/// noise a quarter or less is left.
+const SLOW_ON_NOISE: f64 = 0.5;
 
 /// Draws of the noise in stored Hessians that price what every level shares.
 const NOISE_DRAWS: u64 = 8;
@@ -8496,6 +8511,7 @@ where
         let mut passed: Option<(usize, f64)> = None;
         let mut of_this_grid = false;
         let mut level = 0usize;
+        let mut judged = false;
         // Every level has a node at a jump, and at a corner, where the legs meet.
         let divided = matches!(place, SectorMatch::Corner) || !jumps.is_empty();
         let mut bounds: Vec<(f64, f64)> = jumps.iter().map(|j| (j.before, j.after)).collect();
@@ -8580,7 +8596,38 @@ where
                 let before = gaps.last;
                 let step = gaps.observe(gap, tol, level);
                 let bar = match step {
-                    DiagonalStep::Continue => continue,
+                    DiagonalStep::Continue => {
+                        // On forces with noise a table ends to converge at a few levels, and
+                        // the ones after them only show more of the noise. Stored Hessians
+                        // need more levels for that, see below.
+                        let slow = gap > SLOW_ON_NOISE * before;
+                        if slow
+                            && options.noise_in_bar
+                            && level > NOISE_LEVELS
+                            && !judged
+                            && !prop.pes.redraw_noise(1)
+                        {
+                            let table = NoisyTable {
+                                levels: &levels,
+                                nodes: &nodes,
+                                sums: &sums,
+                                newest: newest.as_ref(),
+                                divided,
+                                jumps: &jumps,
+                                coarse,
+                                expanded: options.fairgrieve_jepson,
+                                last: false,
+                            };
+                            let found = prop.noisy_ratio(&table, &mut product_noise, tol)?;
+                            judged = found.is_some();
+                            // More levels can still lower the error of the time step.
+                            let best = found.filter(|det| det.continuum_estimate < det.noise);
+                            if let Some(det) = best {
+                                return Ok(det);
+                            }
+                        }
+                        continue;
+                    }
                     DiagonalStep::LevelLimit => {
                         break 'levels SectorRefusal::LevelLimit { level, gap, tol };
                     }
@@ -15415,7 +15462,19 @@ mod tests {
             noisy_forces: true,
             ..quiet_options
         };
+        let in_bar = SectorOptions {
+            noise_in_bar: true,
+            ..quiet_options
+        };
         assert!(within_noise_limit(3, 0.05, quiet_options.noise_limit()).is_err());
+        assert!(within_noise_limit(3, 0.05, in_bar.noise_limit()).is_ok());
+        assert!(within_noise_limit(3, 1.1, in_bar.noise_limit()).is_err());
+        let last = SectorOptions {
+            last_try: true,
+            ..in_bar
+        };
+        assert!(within_noise_limit(3, 1.1, last.noise_limit()).is_ok());
+        assert!(within_noise_limit(3, 3.1, last.noise_limit()).is_err());
         assert!(within_noise_limit(3, 0.9, noisy_options.noise_limit()).is_ok());
         assert!(within_noise_limit(3, 1.1, noisy_options.noise_limit()).is_err());
     }

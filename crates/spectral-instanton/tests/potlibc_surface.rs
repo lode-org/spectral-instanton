@@ -203,12 +203,26 @@ fn every_option_of_the_rate_takes_a_named_surface() {
 /// `[pes]` of a named surface has no key for the products or for the forces.
 #[test]
 fn noise_in_the_products_names_no_setting_that_a_surface_does_not_have() {
-    for row in rows(&barrier("noisy")) {
-        let reason = row["plain_refusal"]["reason"].as_str().expect("reason");
+    for row in rows(&barrier("noisier")) {
+        let reason = row["refusal"]["reason"].as_str().expect("reason");
         assert!(reason.contains("product_noise"), "{reason}");
         for setting in ["hvp_step_bohr", "self-consistent", "engine"] {
             assert!(!reason.contains(setting), "{reason}");
         }
+    }
+}
+
+#[test]
+fn less_noise_in_the_products_is_in_the_bar_of_the_rate() {
+    let (exact, noisy) = (rows(&barrier("barrier")), rows(&barrier("noisy")));
+    assert_eq!(noisy.len(), 2);
+    for (exact, row) in exact.iter().zip(&noisy) {
+        let [value, right] = [row, exact].map(|row| row["ln_kappa"].as_f64().expect("a rate"));
+        let [bar, clean] =
+            [row, exact].map(|row| row["stopping_bar"]["total"].as_f64().expect("a bar"));
+        assert!((value - right).abs() <= bar, "{value} {right} {bar:e}");
+        assert!(bar > 100.0 * clean, "{bar:e} {clean:e}");
+        assert_eq!(row["stopping_bar"]["target_met"], false);
     }
 }
 

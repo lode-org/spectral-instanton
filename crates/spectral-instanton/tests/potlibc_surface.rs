@@ -423,9 +423,11 @@ fn a_surface_that_ends_its_process_or_gives_no_number_refuses_the_row() {
         ("crashes", "(signal 6)"),
         ("not-finite", "non-finite result"),
     ] {
-        // The path at 290 K does not reach the faulty geometries.
+        // The path at 290 K does not reach the faulty geometries. The larger orbits
+        // that measure the error of its rate do.
         let found = rows(&barrier(surface));
-        assert_eq!(found[0]["status"], "ok", "{surface}");
+        assert_eq!(found[0]["status"], "uncertain", "{surface}");
+        assert!(found[0]["ln_kappa"].is_number(), "{surface}");
         assert_eq!(found[1]["status"], "refused", "{surface}");
         assert!(found[1]["ln_kappa"].is_null());
         let found = found[1]["refusal"]["reason"].as_str().expect("reason");

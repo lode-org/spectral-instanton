@@ -97,10 +97,12 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
 - `recommended` holds the rate to use, its estimated error and the reason.
   Near, at and above the crossover temperature it is the uniform rate.
   Far below it is `ln_kappa`, the plain rate of the single orbit.
-- `status` is `ok`, `noise-limited`, `bend-unfinished`, `hill-undecided` or `refused`. A `noise-limited` row has
+- `status` is `ok`, `noise-limited`, `bend-unfinished`, `uncertain`, `hill-undecided`
+  or `refused`. A `noise-limited` row has
   a rate, but the forces are too noisy for the `certified` that was asked
   for: it has the rate of `"production"`. A `bend-unfinished` row has a rate
-  whose bar lacks what a soft bend does. A `hill-undecided` row has a rate over a
+  whose bar lacks what a soft bend does. An `uncertain` row has a rate whose
+  error could not be measured, and a `hill-undecided` one has a rate over a
   further hill without a bar. A refused row has no rate; its
   `refusal` field says why. The program does not print a partial rate as a
   success.

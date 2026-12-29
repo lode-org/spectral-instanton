@@ -7,7 +7,7 @@ use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
 use super::{
     above_target, crossover, further_hill, Formula, RateFormula, RateRecord, WorkflowReport,
-    NOISE_LIMITED,
+    BEND_UNFINISHED, NOISE_LIMITED, UNCERTAIN,
 };
 
 const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
@@ -69,7 +69,13 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 let error = best.bar.map(|bar| format!(" ± {bar:.2}"));
                 let error = error.unwrap_or_default();
                 let carried = (row.resonance.as_ref()).is_some_and(|check| check.approximate);
-                let mark = if carried { " (approximate)" } else { "" };
+                let mark = match row.status {
+                    UNCERTAIN => " (uncertain)",
+                    BEND_UNFINISHED => " (bend-unfinished)",
+                    further_hill::UNDECIDED => " (hill-undecided)",
+                    _ if carried => " (approximate)",
+                    _ => "",
+                };
                 cells.push(format!("{:.6}{error}{mark}", best.ln_kappa));
                 let above = best
                     .numerical

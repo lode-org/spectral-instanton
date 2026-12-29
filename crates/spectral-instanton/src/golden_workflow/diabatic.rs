@@ -55,7 +55,8 @@ const HOP_ROUNDING: f64 = 1e-6;
 /// 2.2 times the exact rate, and those that had more than 1.2 were 0.54 to 0.77 times it.
 const STEEPEST_DESCENT: RangeInclusive<f64> = 0.9..=1.2;
 
-/// Factor to the exact rate on the line, in either direction, above which a rate is not `ok`. It is smaller than [`WRONG`], since coupled coordinates add an error of their own.
+/// Factor to the exact rate on the line, in either direction, above which a rate is not `ok`. It
+/// is smaller than [`WRONG`], since coupled coordinates add an error of their own.
 const WRONG_ON_LINE: f64 = 1.35;
 /// Height of a hop above the bottom of the well, in quanta, from which on steepest descent holds in
 /// the normal regime.

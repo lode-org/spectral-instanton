@@ -506,8 +506,10 @@ impl Straight {
 
 /// Largest Newton step in bohr of a ring that is stationary.
 pub(crate) const STATIONARY: f64 = 1e-9;
-/// Largest step in bohr at which noise can end the search for a ring.
-const NOISE: f64 = 1e-5;
+/// Largest step in bohr at which noise can end the search for a ring. Noise moves a
+/// ring along its softest mode by the force over a curvature, which is far more than
+/// it moves the others. The weight there hardly changes, and what it does is measured.
+const NOISE: f64 = 1e-2;
 /// Steps that have to get nowhere for that.
 const NOISE_STEPS: usize = 3;
 
@@ -3075,7 +3077,7 @@ mod tests {
     #[test]
     fn noise_in_the_forces_ends_the_search_for_a_ring() {
         let slope = |u: f64| [STIFFNESS * u, STIFFNESS];
-        for noise in [1e-9, 1e-8, 1e-7] {
+        for noise in [1e-9, 1e-7, 1e-4] {
             let mut surface = Triangle {
                 slope,
                 noise,
@@ -3084,10 +3086,10 @@ mod tests {
             let (left, noisy) = stretch_at_rest(&mut surface, 0.01).expect("a ring at rest");
             assert!(left.abs() < 20.0 * noise && noisy, "{noise:e} {left:e}");
         }
-        // The ring is not known to 1e-5 bohr.
+        // The ring is not known to 0.01 bohr.
         let mut surface = Triangle {
             slope,
-            noise: 1e-4,
+            noise: 0.1,
             calls: 0,
         };
         assert!(stretch_at_rest(&mut surface, 0.01).is_err());

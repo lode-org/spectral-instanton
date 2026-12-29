@@ -78,7 +78,9 @@ over that of the saddle.
 
 Time is cut into 48 and 96 steps, for path and saddle alike. The error of the
 steps is of second order and is removed by extrapolation from both. The trace
-along \(y\) is a product of matrices on a grid.
+along \(y\) is a product of matrices on a grid. Passes more than 50 grid points
+apart are nearly classical along \(y\) and take fewer steps, as many as the
+fastest vibration of the saddle needs.
 
 ## Through the crossover
 
@@ -148,4 +150,6 @@ is taken then.
   0.01 to 0.05, which is in the bar.
 - A bend that goes through the straight molecule has a second pass that is the
   first one turned round. It needs the angle as its coordinate, and this rate
-  leaves it alone.
+  leaves it alone. The search for a second place ends at the straight molecule. A
+  shoulder before it counts, and a floor that only gets flatter up to it has none.
+  A linear saddle has no search.

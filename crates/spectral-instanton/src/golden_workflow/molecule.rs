@@ -905,8 +905,8 @@ struct Total {
     noise: Option<f64>,
     /// One of them has no error because of the noise, or because it was not measured.
     unknown_error: bool,
-    /// The means of [`Measured::rate`] and [`Measured::rest`], and the thermal width of the average,
-    /// where all channels have them.
+    /// [`Measured::rate`] of the sum of the channels, and the means of [`Measured::rest`] and of the
+    /// thermal width of the average, where all channels have them.
     measured: Option<(Vec<f64>, f64, f64)>,
 }
 
@@ -3008,9 +3008,15 @@ impl Molecule {
             };
             // The widths that all channels have.
             let widths = 0..WIDTHS.len();
-            let rate: Vec<f64> = widths
-                .map_while(|k| mean(&|solved| own(solved, &|found| found.rate.get(k).copied())))
-                .collect();
+            // The exact rate of all channels together over that of their instantons.
+            let ratio = |k: usize| {
+                mean(&|solved| {
+                    own(solved, &|found| {
+                        found.rate.get(k).copied().map(exp_certified)
+                    })
+                })
+            };
+            let rate: Vec<f64> = widths.map_while(ratio).map(ln_certified).collect();
             if rate.is_empty() {
                 return None;
             }
@@ -8138,32 +8144,58 @@ mod tests {
         assert!(warning.contains("up to 3 times too large"), "{warning}");
     }
 
+    fn solved_with_rate_one(channel: &Channel<'_>, beta: f64) -> Solved {
+        let path = instanton(channel, beta, 1e-4).unwrap();
+        Solved {
+            log: 0.0,
+            error: None,
+            noise: None,
+            beta,
+            next_order: None,
+            remainder: 0.0,
+            measured: None,
+            certain: None,
+            widths: None,
+            log_time_factor: None,
+            passages: Passages::Averaged,
+            near_line: NearLine::default(),
+            check: channel.check(&path, beta, &mut Cost::default()),
+            excess: Excess::Small(0.0),
+            path,
+        }
+    }
+
+    /// The deuterium crosses at one place and the light hydrogens at two, all with the same rate.
+    /// Exact rates of 4 and twice 1/4 of it add up to 1.5 times the sum of the three.
+    #[test]
+    fn the_exact_rates_of_two_kinds_of_crossing_add_up() {
+        let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let ratios = [[4.0_f64, 1.0], [0.25, 1.0]];
+        let solved = channels.iter().zip(ratios).map(|(channel, ratios)| {
+            let rate = ratios.map(f64::ln).to_vec();
+            let (flux, rest) = (rate.clone(), 0.0);
+            let measured = Some(Ok(Measured { flux, rate, rest }));
+            Ok(Solved {
+                measured,
+                ..solved_with_rate_one(channel, beta)
+            })
+        });
+        let total = molecule.total(&Ok(solved.collect())).unwrap();
+        let (rate, ..) = total.measured.unwrap();
+        assert_eq!(rate.len(), 2);
+        assert!((rate[0] - 1.5_f64.ln()).abs() < 1e-12, "{rate:?}");
+        assert!(rate[1].abs() < 1e-12, "{rate:?}");
+    }
+
     /// The return is that of one kind of crossing, and the missing integral that of the other.
     #[test]
     fn a_missing_integral_has_a_warning_beside_another_channel_that_returns() {
         let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
         let beta = 1.0 / (KB_HARTREE * 600.0);
         let channels = molecule.channels(Rotation::Without).unwrap();
-        let solve = |channel: &Channel<'_>| {
-            let path = instanton(channel, beta, 1e-4).unwrap();
-            Ok(Solved {
-                log: 0.0,
-                error: None,
-                noise: None,
-                beta,
-                next_order: None,
-                remainder: 0.0,
-                measured: None,
-                certain: None,
-                widths: None,
-                log_time_factor: None,
-                passages: Passages::Averaged,
-                near_line: NearLine::default(),
-                check: channel.check(&path, beta, &mut Cost::default()),
-                excess: Excess::Small(0.0),
-                path,
-            })
-        };
+        let solve = |channel| Ok(solved_with_rate_one(channel, beta));
         let mut solved: Vec<Result<Solved, NoResult>> = channels.iter().map(solve).collect();
         let quadratic = solved[1]
             .as_mut()

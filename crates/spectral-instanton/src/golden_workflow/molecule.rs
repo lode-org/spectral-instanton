@@ -82,6 +82,7 @@ use crate::workflow::{
 };
 
 mod inverted;
+mod nearest_image;
 
 use engine_line::{KnownLine, LineRatio};
 use inverted::FittedMolecule;
@@ -3025,7 +3026,7 @@ impl Molecule {
 
     /// Whether the exact rate of the quadratic surfaces confirms every path of the inverted
     /// regime. Wells of an engine that are not harmonic have an error that these surfaces do not
-    /// show.
+    /// show, so the line has to know such a path as well.
     fn inverted_is_right(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
         let mut inverted = solved
             .iter()
@@ -3034,9 +3035,13 @@ impl Molecule {
             .filter(|own| own.is_inverted());
         inverted.all(|own| {
             let ratio = own.log_ratio_to_exact();
-            // The line of an engine has the real wells.
-            own.on_the_line().is_some()
-                || self.engines.is_none() && ratio.is_some_and(|ratio| within(WRONG, ratio))
+            let is_right = ratio.is_some_and(|ratio| within(WRONG, ratio));
+            // The line of an engine has the real wells, but not the vibrations beside it.
+            match (&self.engines, self.modes()) {
+                (None, _) => is_right,
+                (Some(_), 1) => own.on_the_line().is_some(),
+                (Some(_), _) => is_right && own.on_the_line().is_some(),
+            }
         })
     }
 

@@ -6,6 +6,7 @@
 //! compares the instanton with the exact rate there, as [`crate::golden_workflow::line_check`] does
 //! for states from a file.
 
+use super::nearest_image::nearest_image;
 use super::*;
 use crate::diabatic_states::Surface;
 use crate::golden_workflow::bound_to_free::{BoundToFree, ExactRate};
@@ -28,6 +29,9 @@ const SMOOTH: f64 = 0.01;
 const GAIN: f64 = 64.0;
 /// Largest distance of an atom, in bohr, between two hops with the same line.
 const SAME_HOP: f64 = 1e-3;
+/// Largest difference of the energies of a minimum and its image, in hartree: 0.1 kcal/mol, which
+/// the noise of an engine does not reach.
+const SAME_MINIMUM_ENERGY: f64 = 1.6e-4;
 /// Error of the logarithm of the corrected rate of a bond by its rotation, which the line does not
 /// know.
 const ROTATION: f64 = 0.05;
@@ -598,7 +602,10 @@ impl Molecule {
         rgmin::align_rigid(&mut hop, &self.minimum, Some(masses_amu), [false; 3]);
         let mut lines = engines.lines.borrow_mut();
         if !lines.iter().any(|line| line.serves(&hop, masses_amu, beta)) {
-            let line = EngineLine::sample(engines, &self.minimum, &masses, &hop, beta, cost);
+            let minimum = self.minimum_below(&hop, masses_amu, cost);
+            let mut end = hop.clone();
+            rgmin::align_rigid(&mut end, &minimum, Some(masses_amu), [false; 3]);
+            let line = EngineLine::sample(engines, &minimum, &masses, &end, beta, cost);
             lines.push(KnownLine {
                 hop: hop.clone(),
                 masses_amu: masses_amu.to_vec(),
@@ -609,6 +616,20 @@ impl Molecule {
             .iter()
             .find(|line| line.serves(&hop, masses_amu, beta))?;
         Some(known.line.as_ref().map_err(Clone::clone).and_then(of))
+    }
+
+    /// The image of the minimum that lies nearest to a hop. A surface that knows equal atoms by
+    /// their numbers can have no minimum there, and keeps the one of the file.
+    fn minimum_below(&self, hop: &[f64], masses_amu: &[f64], cost: &mut Cost) -> Vec<f64> {
+        let own = [&self.minimum[..], &self.masses_amu];
+        let image = nearest_image(&self.elements, own, [hop, masses_amu]);
+        let mut is_minimum = |x: &Vec<f64>| {
+            let engines = self.engines.as_ref()?;
+            cost.gradients += 1;
+            let (energy, _) = engines.states[0].borrow_mut().settled(x).ok()?;
+            Some((energy - engines.zero).abs() < SAME_MINIMUM_ENERGY)
+        };
+        (image.filter(|x| is_minimum(x).unwrap_or(false))).unwrap_or_else(|| self.minimum.clone())
     }
 }
 

@@ -63,6 +63,7 @@ use crate::spectral::{self, PI};
 use crate::trace::{SolverEvent, SolverTraceSink};
 
 mod checkpoint;
+mod force_points;
 mod jacobi;
 pub(crate) mod leave;
 pub(crate) mod noise;
@@ -2801,6 +2802,9 @@ struct LastCorrection {
     size: f64,
     /// Estimated distance of the point from the orbit, in lengths of `step`.
     left: f64,
+    /// Whether `ln κ` can change by more than [`LARGEST_ORBIT_FACTOR`] times the
+    /// distance, so that it is measured however short the step is.
+    measure: bool,
 }
 
 impl LastCorrection {
@@ -2811,12 +2815,13 @@ impl LastCorrection {
             step,
             size,
             left: 1.0 / (1.0 - theta) + rel,
+            measure: false,
         }
     }
 
     /// Whether the orbit is so close that its error is not worth measuring.
     fn negligible(&self, tol: f64) -> bool {
-        self.left * self.size * LARGEST_ORBIT_FACTOR <= ORBIT_ERROR_SHARE * tol
+        !self.measure && self.left * self.size * LARGEST_ORBIT_FACTOR <= ORBIT_ERROR_SHARE * tol
     }
 }
 
@@ -5106,6 +5111,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         step: self.scaled(&last, k_count),
                         size,
                         left: diagnostic / size,
+                        measure: false,
                     });
                     return Ok(TerminalStage::Settled {
                         point: trial,
@@ -8679,6 +8685,7 @@ impl ColdOrbit {
             step: last.step.clone(),
             size: last.size,
             left,
+            measure: last.measure,
         });
         let total = |a: u64, b: u64| {
             a.checked_add(b)
@@ -9299,9 +9306,20 @@ fn correct_seeded_orbit<P: Pes>(
             attempts,
         )?;
     }
-    let contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
+    let mut contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
         SiError::runtime("the seeded cold orbit ended without a contraction diagnostic")
     })?;
+    if !strict {
+        let tol = accuracy.share();
+        if let Some(refined) =
+            machine.with_more_force_points(&corrected.point, &corrected.local, tol)?
+        {
+            corrected.point = refined.point;
+            corrected.local = refined.local;
+            corrected.residual_norm = refined.residual_norm;
+            contraction_diagnostic = refined.distance;
+        }
+    }
     let (coeff, k_count) = stored_orbit_coefficients(
         &corrected.point.coeff,
         corrected.point.k_count,
@@ -12366,6 +12384,25 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 marched.local = converged.local;
                 marched.residual_norm = converged.residual_norm;
                 marched.contraction_diagnostic = diagnostic;
+            }
+        }
+        if !options.certify.strict {
+            let before = machine.counter;
+            let steps = machine.newton_steps;
+            let refined =
+                machine.with_more_force_points(&marched.point, &marched.local, accuracy.share());
+            let refined = match refined {
+                Ok(refined) => refined,
+                Err(error) => return Err(refuse(error, machine.linear)),
+            };
+            marched.forces += machine.counter.gradient - before.gradient;
+            marched.hvps += machine.counter.hessian - before.hessian;
+            marched.newton_steps += machine.newton_steps - steps;
+            if let Some(refined) = refined {
+                marched.point = refined.point;
+                marched.local = refined.local;
+                marched.residual_norm = refined.residual_norm;
+                marched.contraction_diagnostic = refined.distance;
             }
         }
         (

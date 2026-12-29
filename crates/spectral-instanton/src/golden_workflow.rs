@@ -33,7 +33,7 @@ mod noise;
 mod reach;
 mod real_time;
 mod turning;
-mod valence;
+pub(crate) mod valence;
 
 use std::fs;
 use std::path::Path;

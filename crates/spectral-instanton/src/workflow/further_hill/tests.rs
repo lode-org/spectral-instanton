@@ -3,12 +3,20 @@ use super::super::rate_constant::tests::empty_report;
 use super::super::{run_generic, WorkflowCommand};
 use super::*;
 use crate::pes::PesDeriv;
+use crate::spectral::PI;
 use crate::AMU;
 
-/// Three equal atoms in a triangle with two springs as sides and [`bent`] along the
-/// third one, or one atom on a straight path with two barriers.
-struct Path {
-    molecule: bool,
+#[derive(Clone, Copy, PartialEq)]
+enum Path {
+    /// Three equal atoms in a triangle with two springs as sides and [`bent`] along
+    /// the third one.
+    Triangle,
+    /// One atom on a straight path with two barriers.
+    Line,
+    /// The same without a potential before this place.
+    Torn(f64),
+    /// One atom on a circle with two barriers, so both lead between the same wells.
+    Ring,
 }
 
 /// `height/cosh²((x − at)/width)` and its slope.
@@ -27,10 +35,27 @@ fn bent(r: f64) -> [f64; 2] {
 }
 
 const BOND: f64 = 6.0;
+/// Radius of the circle.
+const RING: f64 = 4.0;
 
 impl Path {
     fn gradient(&self, x: &[f64]) -> (f64, Vec<f64>) {
-        if !self.molecule {
+        if *self == Path::Ring {
+            let (r, angle) = (x[0].hypot(x[1]), x[1].atan2(x[0]));
+            let [a, da] = hump([0.02, 0.0, 1.0 / RING], angle);
+            let [b, db] = hump([0.016, PI, 2.2 / RING], angle);
+            let [c, dc] = hump([0.016, -PI, 2.2 / RING], angle);
+            let slope = (da + db + dc) / r;
+            let energy = a + b + c + 0.025 * ((r - RING).powi(2) + x[2] * x[2]);
+            let out = 0.05 * (r - RING);
+            let [ex, ey] = [x[0] / r, x[1] / r];
+            let gradient = vec![out * ex - slope * ey, out * ey + slope * ex, 0.05 * x[2]];
+            return (energy, gradient);
+        }
+        if *self != Path::Triangle {
+            if matches!(self, Path::Torn(from) if x[0] < *from) {
+                return (f64::NAN, vec![f64::NAN; 3]);
+            }
             let [a, da] = hump([0.02, 0.0, 1.0], x[0]);
             let [b, db] = hump([0.016, 7.0, 2.2], x[0]);
             let across = 0.5 * 0.05 * (x[1] * x[1] + x[2] * x[2]);
@@ -91,8 +116,8 @@ fn triangle(r: f64) -> [f64; 9] {
     [-0.5 * r, 0.0, 0.0, 0.0, high, 0.0, 0.5 * r, 0.0, 0.0]
 }
 
-fn run(molecule: bool, keys: &str, constants: &str, temperatures: &str) -> WorkflowReport {
-    let mut pes = Path { molecule };
+fn run(path: Path, keys: &str, constants: &str, temperatures: &str) -> WorkflowReport {
+    let (mut pes, molecule) = (path, path == Path::Triangle);
     let config: WorkflowConfig = toml::from_str(&format!(
         r#"
         temperatures = {temperatures}
@@ -122,7 +147,7 @@ fn run(molecule: bool, keys: &str, constants: &str, temperatures: &str) -> Workf
         }
         triangle(low).to_vec()
     } else {
-        vec![0.0; 3]
+        vec![if path == Path::Ring { RING } else { 0.0 }, 0.0, 0.0]
     };
     let atoms = x.len() / 3;
     let geometry = Geometry {
@@ -148,7 +173,7 @@ fn chosen(row: &RateRecord) -> (Formula, f64, f64) {
 #[test]
 fn a_further_hill_takes_its_loss_off_unless_the_well_is_an_end() {
     let runs = ["", "well_is_end = true", "well_is_end = false"]
-        .map(|key| run(false, key, "", "[45.0, 24.0]"));
+        .map(|key| run(Path::Line, key, "", "[45.0, 24.0]"));
     let [open, end, asked] = &runs;
     let (over, into) = (&open.results[1], &end.results[1]);
     let hill = over.further_hill.as_ref().expect("a further hill");
@@ -187,7 +212,7 @@ fn a_further_hill_takes_its_loss_off_unless_the_well_is_an_end() {
 fn a_temperature_without_a_loss_leaves_the_others_theirs() {
     // Above the barrier, and at 24 K above all energies that count.
     let level = "reactant_level_hartree = 0.0225";
-    let report = run(false, level, "", "[45.0, 24.0]");
+    let report = run(Path::Line, level, "", "[45.0, 24.0]");
     let crossover = report.crossover.expect("a crossover");
     let search = crossover.further_hill.expect("a search");
     let refusal = search.refusal.expect("a refusal");
@@ -217,9 +242,9 @@ fn the_well_that_holds_the_given_reactant_is_an_end() {
         )
     };
     let runs = [
-        run(true, "", &given("well.xyz", 5.9), "[60.0]"),
-        run(true, "", &given("other.xyz", 2.4), "[60.0]"),
-        run(true, "", "", "[60.0]"),
+        run(Path::Triangle, "", &given("well.xyz", 5.9), "[60.0]"),
+        run(Path::Triangle, "", &given("other.xyz", 2.4), "[60.0]"),
+        run(Path::Triangle, "", "", "[60.0]"),
     ];
     std::fs::remove_dir_all(directory).unwrap();
     let [reactant, other, none] = runs.each_ref().map(|report| &report.results[0]);
@@ -238,5 +263,47 @@ fn the_well_that_holds_the_given_reactant_is_an_end() {
         assert_eq!(chosen(row).0, Formula::OverFurtherHill);
         assert!(hill.note.contains(why), "{}", hill.note);
         assert!((rate - hill.loss - chosen(row).1).abs() < 1.0e-6);
+    }
+}
+
+#[test]
+fn a_hill_that_leads_back_to_the_start_takes_nothing_off() {
+    let report = run(Path::Ring, "", "", "[24.0]");
+    let end = run(Path::Ring, "well_is_end = true", "", "[24.0]");
+    let row = &report.results[0];
+    assert_eq!(row.status, "ok", "{:?}", row.refusal);
+    assert!(row.further_hill.is_none(), "{:?}", row.further_hill);
+    assert_eq!(chosen(row), chosen(&end.results[0]));
+    let search = report.crossover.expect("a crossover").further_hill;
+    assert_eq!(search.expect("a search").ends, [Some("start"); 2]);
+    // The hill is there, and the key counts it.
+    let asked = run(Path::Ring, "well_is_end = false", "", "[24.0]");
+    let hill = asked.results[0].further_hill.as_ref();
+    assert!(hill.expect("a further hill").loss > 1.0);
+}
+
+#[test]
+fn a_hill_without_a_known_start_leaves_the_row_undecided() {
+    let torn = Path::Torn(-2.5);
+    let report = run(torn, "", "", "[24.0]");
+    let row = &report.results[0];
+    let hill = row.further_hill.as_ref().expect("a further hill");
+    assert_eq!(row.status, UNDECIDED, "{}", hill.note);
+    let best = row.recommended.as_ref().expect("a rate");
+    assert_eq!((best.formula, best.bar), (Formula::OverFurtherHill, None));
+    assert_eq!(hill.over_further_hill.bar, None);
+    assert!(hill.into_well.bar.is_some());
+    assert!(
+        hill.note.contains("was not followed to its end"),
+        "{}",
+        hill.note
+    );
+    let warning = row.warning.as_ref().expect("a warning");
+    assert!(warning.ends_with(&hill.note), "{warning}");
+    for (key, over) in [("well_is_end = true", false), ("well_is_end = false", true)] {
+        let report = run(torn, key, "", "[24.0]");
+        let row = &report.results[0];
+        assert_eq!(row.status, "ok");
+        assert_eq!(chosen(row).0 == Formula::OverFurtherHill, over);
     }
 }

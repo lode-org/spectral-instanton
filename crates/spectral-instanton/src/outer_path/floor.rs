@@ -16,8 +16,14 @@ use crate::ColdSystem;
 
 const MOST_PLACES: usize = 60;
 const MOST_MOVES: usize = 14;
-/// The same, and the energy that is left in hartree, for a minimum.
-const TO_MINIMUM: (f64, usize) = (1.0e-8, 200);
+/// How far a place relaxes: roughly, as the path does, or as far as the forces allow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Rest {
+    Rough,
+    Full,
+}
+/// Energy in hartree that is left in full, and what noise may leave.
+const IN_FULL: [f64; 2] = [1.0e-10, 1.0e-8];
 /// Steps in widths of the barrier. The loss from a hill hardly changes up to 0.9.
 const STEP: f64 = 0.5;
 const SMALLEST_STEP: f64 = 0.06;
@@ -57,6 +63,8 @@ pub(crate) enum Ending {
     Flat,
     /// The potential has risen over twice the barrier.
     Wall,
+    /// The path was given up where it still goes on.
+    Endless,
     /// Where the path could not be followed, and why.
     Lost(String),
 }
@@ -82,6 +90,27 @@ impl Floor {
         (q.collect(), normalized(step.collect()))
     }
 
+    /// The same on a smooth curve through the places.
+    pub fn smooth(&self, s: f64) -> (Vec<f64>, Vec<f64>) {
+        let last = self.places.len() - 1;
+        let next = (self.places.partition_point(|place| place.s < s)).clamp(1, last);
+        let (from, to) = (&self.places[next - 1], &self.places[next]);
+        let (width, t) = (
+            to.s - from.s,
+            ((s - from.s) / (to.s - from.s)).clamp(0.0, 1.0),
+        );
+        let (before, after) = (self.along(next - 1), self.along(next));
+        let r = 1.0 - t;
+        let (mut q, mut along) = (Vec::new(), Vec::new());
+        for i in 0..from.q.len() {
+            let (a, b) = (from.q[i], to.q[i]);
+            let (u, v) = (width * before[i], width * after[i]);
+            q.push(a + (b - a) * t * t * (3.0 - 2.0 * t) + u * t * r * r - v * t * t * r);
+            along.push(6.0 * (b - a) * t * r + u * r * (1.0 - 3.0 * t) + v * t * (3.0 * t - 2.0));
+        }
+        (q, normalized(along))
+    }
+
     /// Unit vector along the path at a place.
     fn along(&self, at: usize) -> Vec<f64> {
         let end = self.places.len() - 1;
@@ -100,7 +129,7 @@ pub(crate) struct Size {
     pub width: f64,
 }
 
-fn walker<'a, P: Pes>(
+pub(super) fn walker<'a, P: Pes>(
     pes: &'a mut P,
     system: &'a ColdSystem<'_>,
     motion: ExternalMotion,
@@ -168,7 +197,7 @@ pub(crate) fn between<P: Pes>(
     Ok(most)
 }
 
-/// Half the sum of the frequencies across the path, and the frequencies.
+/// Half the sum of the frequencies across the path, the frequencies and the Hessian.
 pub(crate) fn across<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -176,7 +205,7 @@ pub(crate) fn across<P: Pes>(
     q: &[f64],
     along: &[f64],
     size: Size,
-) -> Result<(f64, Vec<f64>), SiError> {
+) -> Result<(f64, Vec<f64>, Vec<f64>), SiError> {
     let mut walker = walker(pes, system, motion, size);
     let mut taken = walker.rigid(q)?;
     let mut own = along.to_vec();
@@ -193,7 +222,7 @@ pub(crate) fn across<P: Pes>(
     let found: Vec<f64> = (values[taken.len()..].iter())
         .map(|value| value.max(0.0).sqrt())
         .collect();
-    Ok((0.5 * found.iter().sum::<f64>(), found))
+    Ok((0.5 * found.iter().sum::<f64>(), found, hessian))
 }
 
 /// The minimum next to `q` and its energy, from the Hessian of the saddle.
@@ -204,18 +233,33 @@ pub(crate) fn minimum<P: Pes>(
     hessian: &[f64],
     q: Vec<f64>,
     size: Size,
+    goal: Rest,
 ) -> Result<(Vec<f64>, f64), SiError> {
     let mut walker = walker(pes, system, motion, size);
-    let mut hessian = hessian.to_vec();
-    let found = walker.settle(
-        q,
-        Held::Nothing,
-        &mut hessian,
-        None,
-        0.3 * size.width,
-        TO_MINIMUM,
-    )?;
+    let found = walker.rest(q, Held::Nothing, hessian, goal)?;
     Ok((walker.cartesian(&found.q), found.energy))
+}
+
+/// Two species in bohr, and which atoms belong to one of them.
+type Species = (Vec<f64>, Vec<bool>);
+
+/// The two species at the end `q` of a path at the distance they have there, each
+/// relaxed. `None` where they are not apart.
+pub(crate) fn rest_apart<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    motion: ExternalMotion,
+    hessian: &[f64],
+    q: Vec<f64>,
+    size: Size,
+    goal: Rest,
+) -> Result<Option<Species>, SiError> {
+    let mut walker = walker(pes, system, motion, size);
+    let Some(pair) = walker.pair(&q)? else {
+        return Ok(None);
+    };
+    let found = walker.rest(q, Held::Apart(&pair), hessian, goal)?;
+    Ok(Some((walker.cartesian(&found.q), pair.first)))
 }
 
 /// What a relaxation holds.
@@ -227,6 +271,8 @@ enum Held<'a> {
     /// The distance from this point. That follows a valley around a sharp bend, but
     /// only downhill: uphill the lowest point of a small sphere lies behind.
     Sphere(&'a [f64]),
+    /// The distance of two species, and how each one is turned.
+    Apart(&'a Pair),
 }
 
 struct Settled {
@@ -264,7 +310,7 @@ impl<P: Pes> Walker<'_, P> {
         let mut calm = 0;
         let ending = loop {
             if places.len() == MOST_PLACES {
-                break Ending::Lost("it does not end".to_string());
+                break Ending::Endless;
             }
             let here = &places[places.len() - 1];
             // A long bond inside a molecule looks the same, but does not get longer.
@@ -360,6 +406,30 @@ impl<P: Pes> Walker<'_, P> {
         })
     }
 
+    fn rest(
+        &mut self,
+        q: Vec<f64>,
+        held: Held<'_>,
+        hessian: &[f64],
+        goal: Rest,
+    ) -> Result<Settled, SiError> {
+        let reach = 0.3 * self.scale.width;
+        let rough = [RELAXED * self.scale.quantum];
+        let goals = match goal {
+            Rest::Rough => &rough[..],
+            Rest::Full => &IN_FULL,
+        };
+        let mut last = Err(SiError::runtime("not relaxed"));
+        for goal in goals.iter().copied() {
+            let mut hessian = hessian.to_vec();
+            last = self.settle(q.clone(), held, &mut hessian, None, reach, (goal, 200));
+            if last.is_ok() {
+                break;
+            }
+        }
+        last
+    }
+
     fn size(&self) -> Size {
         Size {
             barrier: self.scale.quantum,
@@ -402,6 +472,7 @@ impl<P: Pes> Walker<'_, P> {
             let along = match held {
                 Held::Nothing => None,
                 Held::Plane(direction) => Some(direction.to_vec()),
+                Held::Apart(pair) => Some(pair.apart.clone()),
                 Held::Sphere(centre) => Some(q.iter().zip(centre).map(|(q, c)| q - c).collect()),
             };
             if let Some(mut along) = along {
@@ -412,6 +483,10 @@ impl<P: Pes> Walker<'_, P> {
                     bent = -dot(&gradient, &along) / radius;
                 }
                 taken.push(along);
+            }
+            if let Held::Apart(pair) = held {
+                let turns = self.turns(&q, pair, &taken);
+                taken.extend(turns);
             }
             let mut pull = gradient.clone();
             clear(&mut pull, &taken);
@@ -426,7 +501,7 @@ impl<P: Pes> Walker<'_, P> {
                 }
             }
             let deep = match held {
-                Held::Nothing => 0.0,
+                Held::Nothing | Held::Apart(_) => 0.0,
                 _ => (DEEP * (self.scale.level - energy)).max(0.0),
             };
             if gain < goal.0 + deep {

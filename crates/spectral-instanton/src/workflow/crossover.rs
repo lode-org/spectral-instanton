@@ -996,12 +996,11 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     } else {
         determinant_warning(row)
     };
-    let Some(best) = &mut row.recommended else {
-        return;
-    };
-    let moved = harmonic.map_or(0.0, |harmonic| (harmonic - best.ln_kappa).abs());
-    let bar = match at_saddle {
-        Some(Ok(part)) => {
+    let bar = match (&mut row.recommended, at_saddle) {
+        // A run without the uniform rate recommends none.
+        (None, _) => Some("The bar of this row does not contain that".to_string()),
+        (Some(best), Some(Ok(part))) => {
+            let moved = harmonic.map_or(0.0, |harmonic| (harmonic - best.ln_kappa).abs());
             best.bar = Some(best.ln_kappa.abs().max(moved) + part + along);
             (!forgotten).then(|| {
                 "The bar is no error estimate: it reaches to the rate without tunnelling, or past \
@@ -1009,8 +1008,8 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
                 .to_string()
             })
         }
-        Some(Err(reason)) => Some(format!("It has no bar either: {reason}")),
-        None => Some("It has no bar either".to_string()),
+        (_, Some(Err(reason))) => Some(format!("It has no bar either: {reason}")),
+        (_, None) => Some("It has no bar either".to_string()),
     };
     let uncertain = format!("this rate is uncertain: {missing}");
     let mut warnings: Vec<String> = [uncertain].into_iter().chain(bar).chain(kept).collect();
@@ -2024,6 +2023,16 @@ pub(super) mod tests {
         settle(&config, &mut refused);
         assert_eq!(seen(&refused), (UNCERTAIN, 4.0, Some(4.5)));
         assert!(refused.warning.expect("a warning").contains("two paths"));
+
+        // A run without the uniform rate recommends none.
+        let mut unasked = row(4.5, 4.5);
+        unasked.bend = None;
+        unasked.straightening = refused.straightening;
+        settle(&config, &mut unasked);
+        assert_eq!((unasked.status, unasked.ln_kappa), (UNCERTAIN, Some(4.5)));
+        assert!(unasked.recommended.is_none());
+        let warning = unasked.warning.expect("a warning");
+        assert!(warning.contains("two paths") && warning.contains("does not contain"));
 
         // The status names the cause, and the warning says what each would have said.
         for (soft_modes, formula) in [

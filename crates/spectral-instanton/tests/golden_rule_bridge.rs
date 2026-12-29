@@ -193,10 +193,16 @@ const MASSES: &str = "[15.99491462, 1.00782503]";
 const LEVELS: &str = "reactant_bridge_coupling_cm1 = 100.0\nbridge_product_coupling_cm1 = 150.0";
 
 fn curves(name: &str, kind: &str, couplings: &str, bridge: &str) -> Output {
+    curves_at(2.2, name, kind, couplings, bridge)
+}
+
+/// The same with the crossing of the outer states at this bond length.
+fn curves_at(crossing: f64, name: &str, kind: &str, couplings: &str, bridge: &str) -> Output {
     let folder = folder(name);
     let library = folder.join("curves.so");
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgpot_two_curves.c");
     let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .arg(format!("-DCROSSING={crossing}"))
         .args(["-shared", "-fPIC", "-O1", "-o"])
         .arg(&library)
         .arg(&source)
@@ -204,11 +210,11 @@ fn curves(name: &str, kind: &str, couplings: &str, bridge: &str) -> Output {
         .status()
         .expect("run the C compiler");
     assert!(built.success());
-    for (file, bond) in [("minimum.xyz", 1.83), ("crossing.xyz", 2.2)] {
+    for (file, bond) in [("minimum.xyz", 1.83), ("crossing.xyz", crossing)] {
         let [x, y, z] = [0.48, 0.6, 0.64].map(|part| part * bond * 0.529_177_210_903);
         std::fs::write(folder.join(file), format!("2\n\nO 0 0 0\nH {x} {y} {z}\n")).unwrap();
     }
-    for state in ["reactant", "product", "bridge", "low-bridge"] {
+    for state in ["reactant", "product", "bridge", "low-bridge", "deep-bridge"] {
         std::fs::write(folder.join(format!("{state}.txt")), state).unwrap();
     }
     let temperatures = CURVES.map(|(temperature, _)| temperature);
@@ -309,6 +315,23 @@ fn a_bridge_below_the_crossing_has_the_reactant_along_the_path() {
     let warning = rows[2]["warning"].as_str().unwrap();
     for field in ["through_bridge_per_s", "first_step_rate_per_s"] {
         assert!(warning.contains(field), "{warning}");
+    }
+}
+
+/// The crossing is past the inflection of the Morse curve and the path stays on it for most of the
+/// time, so the quadratic surfaces of the crossing point have no closed path with these times.
+#[test]
+fn a_first_step_next_to_a_crossing_where_the_reactant_bends_down_is_known() {
+    let bridge = "[model.bridge]\nengine = \"curves.so\"\nconfig = \"deep-bridge.txt\"";
+    let output = curves_at(2.9, "bends-down", "bridge", LEVELS, bridge);
+    // From the trace over both curves on a grid, by steepest descent over the real time.
+    let exact = [0.1167, 0.1167, 0.1222];
+    let through = report(&output);
+    for (row, exact) in through["results"].as_array().unwrap().iter().zip(exact) {
+        let first = number(row, "first_step_rate_per_s");
+        assert!((first / exact).ln().abs() < 0.1, "{first} {exact} {row:#}");
+        let warning = row["warning"].as_str().unwrap();
+        assert!(!warning.contains("first step to the bridge"), "{warning}");
     }
 }
 

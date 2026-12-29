@@ -596,7 +596,9 @@ mod tests {
         let bare = of(0.0, 0.0);
         assert!(bare.abs() < 0.01, "{bare}");
         for (q, g) in [(0.1, 0.0), (0.0, 0.4), (0.1, 0.4)] {
-            let found = of(q, g) - bare;
+            // Longer bonds have a smaller angle for the same step across the line. That gives a part
+            // that is linear in `g`.
+            let found = 0.5 * (of(q, g) + of(q, -g)) - bare;
             let expected = q - 0.25 * g * g;
             assert!(
                 (found - expected).abs() < 0.05 * (q + g * g),

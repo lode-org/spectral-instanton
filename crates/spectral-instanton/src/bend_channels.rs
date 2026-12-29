@@ -192,6 +192,7 @@ pub(crate) struct BendPath {
     bend: f64,
     others: f64,
     ends: [PathEnd; 2],
+    shapes: [Vec<f64>; 2],
 }
 
 /// `None` where the saddle has no degenerate bend or `beta` is not below the
@@ -241,8 +242,10 @@ pub(crate) fn bend_path<P: Pes>(
         slope: 0.0,
         ..middle
     }];
-    for sign in [-1.0, 1.0] {
-        let side = walker.descend(&start, &mode, sign, pair.clone(), bend)?;
+    let mut shapes = [Vec::new(), Vec::new()];
+    for (sign, shape) in [-1.0, 1.0].into_iter().zip(&mut shapes) {
+        let side;
+        (side, *shape) = walker.descend(&start, &mode, sign, pair.clone(), bend)?;
         stations.extend(side.into_iter().map(|station| Station {
             s: sign * station.s,
             slope: -sign * station.slope,
@@ -255,6 +258,7 @@ pub(crate) fn bend_path<P: Pes>(
     Ok(Some(BendPath {
         stations,
         ends,
+        shapes,
         crossover,
         bend,
         others,
@@ -454,7 +458,7 @@ impl<P: Pes> Walker<'_, P> {
         sign: f64,
         pair: Pair,
         bend: f64,
-    ) -> Result<Vec<Station>, SiError> {
+    ) -> Result<(Vec<Station>, Vec<f64>), SiError> {
         let mut y: Vec<f64> = (saddle.iter().zip(mode))
             .map(|(y, v)| y + sign * FIRST_STATION * v)
             .collect();
@@ -463,6 +467,7 @@ impl<P: Pes> Walker<'_, P> {
         let mut pair = Some(pair);
         let mut former = bend;
         let mut side: Vec<Station> = Vec::new();
+        let mut shape = Vec::new();
         let mut tangent: Vec<f64> = mode.iter().map(|v| -sign * v).collect();
         let (mut stopped, mut flat) = (false, false);
         loop {
@@ -523,6 +528,7 @@ impl<P: Pes> Walker<'_, P> {
             }
             let across = self.across(&y, &hessian, &tangent, &mut pair, former)?;
             former = across.bend.max(0.0).sqrt();
+            shape = self.plain(&y);
             let settled = side
                 .last()
                 .is_some_and(|before| (level(before) - level(&across)).abs() < SETTLED);
@@ -561,7 +567,7 @@ impl<P: Pes> Walker<'_, P> {
                 STATION
             };
         }
-        Ok(side)
+        Ok((side, shape))
     }
 }
 
@@ -711,6 +717,11 @@ impl BendPath {
 
     pub(crate) fn ends(&self) -> [PathEnd; 2] {
         self.ends
+    }
+
+    /// The geometry at both ends in bohr.
+    pub(crate) fn shapes(&self) -> &[Vec<f64>; 2] {
+        &self.shapes
     }
 
     fn profile(&self) -> Result<Profile, SiError> {
@@ -1457,6 +1468,7 @@ mod tests {
             others: 0.0,
             ends: [&stations[0], &stations[stations.len() - 1]]
                 .map(|end| path_end(end, energy(0.0), &about([1.0; 3], [0, 1, 2])).unwrap()),
+            shapes: Default::default(),
             stations,
         }
     }

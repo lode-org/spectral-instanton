@@ -121,6 +121,10 @@ const COMES_BACK: &str =
     "the molecule vibrates in the product and comes back to the crossing point. The rate has the \
      first pass only. The later ones can make the true rate larger or smaller. By how much is not \
      known here, so there is no error of the rate";
+const UNCONFIRMED: &str =
+    "a molecule at rest in the product has a lower action than the path, and only a second search \
+     says that the path gives the rate. The rate has the leading order of the path, and nothing \
+     checks it here, so there is no error of the rate";
 /// Return of the correlation function from which a rate has a warning.
 const DOUBTFUL_RETURN: f64 = 0.05;
 /// Growth of the longest link between the atoms from which on a relaxation of the product has
@@ -175,6 +179,10 @@ const REST_REACH: f64 = 10.0;
 /// the rate. Paths that give it lost less than 0.25 in the molecules that were tried, and those
 /// next to a second path that does lost at least 0.4.
 const LOST_ACTION: f64 = 0.3;
+/// Differences of the action and of the relative time on the reactant below which two paths are the
+/// same one. The closest actions of two paths that were seen were 0.49 apart.
+const SAME_ACTION: f64 = 0.01;
+const SAME_TIMES: f64 = 1e-3;
 /// Difference of the actions of two paths below which a rate has a warning.
 const CLOSE_ACTIONS: f64 = 3.0;
 /// Largest distance of the logarithms of the smooth density of states and of the counted levels where
@@ -2171,6 +2179,7 @@ impl Molecule {
                 {
                     "approximate"
                 }
+                Some(_) if is_unconfirmed(&solved) => "approximate",
                 Some(_) if open_bends(&solved).is_some() => "approximate",
                 Some(_) if self.is_doubtful(1.0, beta) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
@@ -2188,7 +2197,7 @@ impl Molecule {
             exact_rate_per_s: None,
             classical_rate_per_s: classical_rate,
             ln_rate: found.map(|total| total.log),
-            ln_rate_error: error.filter(|_| !comes_back(&solved)),
+            ln_rate_error: error.filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved)),
             noise_bar: found.and_then(|total| total.noise),
             action: single.map(|solved| solved.path.orbit.action()),
             product_time_fraction: single.map(Solved::product_share),
@@ -2560,6 +2569,7 @@ impl Molecule {
                         && self.inverted_is_right(&solved)
                         && open_bends(&solved).is_none()
                         && !rests_above(&solved)
+                        && !is_unconfirmed(&solved)
                         && descends(reactant_next_order)
                         && orders().all(|next| descends(Some(next))) =>
                 {
@@ -2577,7 +2587,7 @@ impl Molecule {
                 .map(|density| exp_certified(density.log) * KCAL_MOL),
             ln_cumulative_probability: log,
             ln_error: found
-                .filter(|_| !comes_back(&solved))
+                .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved))
                 .and_then(|total| total.error)
                 .zip(density.as_ref())
                 .map(|(error, density)| error + density.error + density.remainder)
@@ -3170,7 +3180,7 @@ impl Molecule {
         }
         let seconds = || checks().filter_map(|check| check.second.as_ref());
         let other = seconds().find_map(|second| match second {
-            SecondPath::Taken { first, action } => Some([*first, *action]),
+            SecondPath::Taken { first, action, .. } => Some([*first, *action]),
             _ => None,
         });
         if let Some([first, action]) = other.filter(|[a, b]| (a - b).abs() < CLOSE_ACTIONS) {
@@ -3178,6 +3188,9 @@ impl Molecule {
                 "the molecule has two paths with close actions. The rate is that of the path with \
                  {action:.2}, and does not contain what the other one with {first:.2} can add"
             ));
+        }
+        if is_unconfirmed(solved) {
+            warnings.push(UNCONFIRMED.to_string());
         }
         let above = seconds().find_map(|second| match second {
             SecondPath::Above(energy) => Some(energy / KCAL_MOL),
@@ -3279,7 +3292,7 @@ impl Molecule {
                     .map(|solved| exp_certified(log_rate(solved)) * kind.count as f64)
                     .filter(|rate| rate.is_finite()),
                 ln_error: found
-                    .filter(|solved| !solved.comes_back())
+                    .filter(|solved| !solved.comes_back() && !solved.is_unconfirmed())
                     .and_then(|solved| solved.error),
                 action: found.map(|solved| solved.path.orbit.action()),
                 product_time_fraction: found.map(Solved::product_share),
@@ -3343,6 +3356,15 @@ fn no_exact_result() -> NoResult {
     )
 }
 
+/// Whether only a second search says that one of the paths gives the rate.
+fn is_unconfirmed(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+    solved
+        .iter()
+        .flatten()
+        .flatten()
+        .any(Solved::is_unconfirmed)
+}
+
 /// Whether a path is not the lowest one, and the product rests above the reactant.
 fn rests_above(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
     let above = |solved: &Solved| matches!(solved.check.second, Some(SecondPath::Above(_)));
@@ -3364,6 +3386,17 @@ impl Solved {
                 quadratic.returned.filter(|_| !quadratic.falls_apart)
             }
         }
+    }
+
+    /// Whether a molecule at rest has a lower action, and only a second search says that the path
+    /// gives the rate.
+    fn is_unconfirmed(&self) -> bool {
+        let unconfirmed = |second: &SecondPath| match second {
+            SecondPath::Same => true,
+            SecondPath::Taken { is_lowest, .. } => !is_lowest,
+            _ => false,
+        };
+        !self.passages.is_overlap() && self.check.second.as_ref().is_some_and(unconfirmed)
     }
 
     /// Whether so much comes back that the first pass is no rate. Its error then says nothing
@@ -3813,12 +3846,27 @@ enum Shifted {
 /// What came of a path that is not the lowest one.
 #[derive(Clone)]
 enum SecondPath {
-    /// The rate has the path of a second search. The actions are those of both.
-    Taken { first: f64, action: f64 },
+    /// The rate has the path of a second search. The actions are those of both. It `is_lowest` when
+    /// no molecule at rest has a lower action.
+    Taken {
+        first: f64,
+        action: f64,
+        is_lowest: bool,
+    },
+    /// The second search ended at the first path again.
+    Same,
     /// No path gives the rate.
     Missing(SiError),
     /// The product rests by this energy above the minimum of the reactant.
     Above(f64),
+}
+
+/// Whether two searches at one temperature ended at the same path. Both numbers are the same for a
+/// molecule that is turned.
+fn is_same_path(one: &LobattoGoldenRate, other: &LobattoGoldenRate) -> bool {
+    let [one, other] = [one, other].map(|path| &path.orbit);
+    let share = (one.tau() - other.tau()).abs() / one.tau();
+    share < SAME_TIMES && (one.action() - other.action()).abs() < SAME_ACTION
 }
 
 /// A molecule at rest that has a lower action than a path in the same times on both surfaces.
@@ -4616,7 +4664,14 @@ impl<'a> Channel<'a> {
     /// The correlation function is a sum over all closed paths with the same times on the two
     /// surfaces, and the times can be changed together without a change of the rate. A path gives
     /// the rate when it has the lowest action at its own times or at others next to them.
-    fn lower_at_rest(&self, path: &LobattoGoldenRate, beta: f64) -> (Option<LowerRest>, usize) {
+    ///
+    /// The product counts as no lower than `floor` above the minimum of the reactant.
+    fn lower_at_rest(
+        &self,
+        path: &LobattoGoldenRate,
+        beta: f64,
+        floor: f64,
+    ) -> (Option<LowerRest>, usize) {
         let orbit = &path.orbit;
         let Some(engines) = &self.molecule.engines else {
             return (None, 0);
@@ -4646,7 +4701,7 @@ impl<'a> Channel<'a> {
             if distance(&x, hop) > REST_REACH {
                 break;
             }
-            known.extend(energy(1, &x).map(|product| (far, product)));
+            known.extend(energy(1, &x).map(|product| (far, product.max(floor + shift))));
         }
         let resting = |[reactant, product]: [f64; 2], tau: f64| {
             exact_dot_f64(&[tau, beta - tau], &[reactant, product])
@@ -4745,12 +4800,16 @@ impl<'a> Channel<'a> {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
-        let (rest, calls) = self.lower_at_rest(&path, beta);
+        let keep = |second: SecondPath| *self.second.borrow_mut() = Some((beta, second));
+        // A finer mesh can end at another path than the one before it.
+        if self.second(beta).is_some() {
+            *self.second.borrow_mut() = None;
+        }
+        let (rest, calls) = self.lower_at_rest(&path, beta, f64::NEG_INFINITY);
         path.calls.gradients += calls;
         let Some(rest) = rest else {
             return Ok(path);
         };
-        let keep = |second: SecondPath| *self.second.borrow_mut() = Some((beta, second));
         // Only levels above the product have a rate, and no path knows where they are.
         let height = rest.energy - self.product_shift(beta).unwrap_or(0.0);
         if rest.energy > 0.0 && height > 0.0 {
@@ -4758,10 +4817,9 @@ impl<'a> Channel<'a> {
             return Ok(path);
         }
         let first = path.orbit.action();
-        match self.second_path(&rest, beta, coupling, options) {
-            Ok(mut second) => {
-                let action = second.orbit.action();
-                keep(SecondPath::Taken { first, action });
+        match self.second_path(&path, &rest, beta, coupling, options) {
+            Ok((mut second, found)) => {
+                keep(found);
                 second.calls += path.calls;
                 Ok(second)
             }
@@ -4779,14 +4837,19 @@ impl<'a> Channel<'a> {
         }
     }
 
-    /// The path from [`Self::second_start`], if no molecule at rest is below it too.
+    /// The path from [`Self::second_start`], if it is `first` again or no molecule at rest is below
+    /// it too.
+    ///
+    /// A molecule at rest has another energy on each surface, so it is no path of a rate itself.
+    /// Its low action only asks for a search from there, and `first` stays when that ends at it.
     fn second_path(
         &self,
+        first: &LobattoGoldenRate,
         rest: &LowerRest,
         beta: f64,
         coupling: f64,
         options: &LobattoGoldenOptions,
-    ) -> Result<LobattoGoldenRate, String> {
+    ) -> Result<(LobattoGoldenRate, SecondPath), String> {
         let start = self.second_start(rest, beta);
         let (start, nearby) = start.ok_or("There is no start for another path")?;
         *self.nearby.borrow_mut() = nearby;
@@ -4794,16 +4857,37 @@ impl<'a> Channel<'a> {
             .search([start.clone(), start], beta, coupling, options, false)
             .map_err(|error| format!("A second search found no path: {error}"))?;
         *self.last.borrow_mut() = Some((beta, Start::of_path(&path, beta)));
-        let (lower, calls) = self.lower_at_rest(&path, beta);
-        path.calls.gradients += calls;
-        if lower.is_some() {
-            let action = path.orbit.action();
+        if is_same_path(first, &path) {
+            return Ok((path, SecondPath::Same));
+        }
+        // A level of the reactant needs the product only up to its own energy. Farther down a
+        // molecule at rest can have any low action.
+        let [mut is_lowest, mut is_lowest_of_levels] = [true; 2];
+        for (floor, passes) in [
+            (f64::NEG_INFINITY, &mut is_lowest),
+            (0.0, &mut is_lowest_of_levels),
+        ] {
+            let (lower, calls) = self.lower_at_rest(&path, beta, floor);
+            path.calls.gradients += calls;
+            *passes = lower.is_none();
+            if *passes {
+                break;
+            }
+        }
+        let action = path.orbit.action();
+        if !is_lowest_of_levels {
             return Err(format!(
                 "The path of a second search has an action of {action:.2} and does not give it \
                  either"
             ));
         }
-        Ok(path)
+        let first = first.orbit.action();
+        let found = SecondPath::Taken {
+            first,
+            action,
+            is_lowest,
+        };
+        Ok((path, found))
     }
 
     fn surfaces(&self) -> [(f64, &[f64], &[f64]); 2] {
@@ -6822,38 +6906,55 @@ mod tests {
         Molecule::new(&masses, minimum, crossing, Some(engines)).unwrap()
     }
 
-    /// A Morse bond of oxygen and deuterium. The numbers are its depth and its range, the length at
-    /// the crossing point, the energy that the product loses from there on, how fast it does, and
-    /// the height of a bump of the product on this way.
-    fn falling_bond([deep, wide, bond, height, decay, bump]: [f64; 6]) -> Molecule {
+    const OXYGEN_DEUTERIUM: [f64; 2] = [15.994_914_62, 2.014_101_78];
+    /// No hill.
+    const FLAT: [f64; 3] = [0.0, 1.0, 1.0];
+
+    /// A Morse bond with a product that falls behind the crossing point. The numbers are the depth
+    /// and the range of the bond, its length at the crossing point, the energy that the product
+    /// loses from there on and how fast it does. Each hill of the product has a height, a place and
+    /// a width.
+    fn bond_with_hills(
+        masses: [f64; 2],
+        [deep, wide, bond, height, decay]: [f64; 5],
+        hills: [[f64; 3]; 2],
+    ) -> Molecule {
         let rest = 1.83;
-        let at = move |r: f64, product: bool| {
-            let morse = |r: f64| {
-                let part = (-wide * (r - rest)).exp();
-                let slope = 2.0 * deep * wide * part * (1.0 - part);
-                let curvature = 2.0 * deep * wide * wide * part * (2.0 * part - 1.0);
-                [deep * (1.0 - part).powi(2), slope, curvature]
-            };
-            let bumped = |r: f64| {
-                let (middle, width) = (2.770_921, 0.324_842_182);
-                let u = (r - middle) / width;
-                let height = bump * (-u * u).exp();
-                let slope = -2.0 * u / width * height;
-                let curvature = (4.0 * u * u - 2.0) / (width * width) * height;
-                [height, slope, curvature]
-            };
-            if !product {
-                return morse(r);
-            }
-            let falls = height * (-decay * (r - bond)).exp();
-            let [risen, slope, curvature] = bumped(r);
-            [
-                morse(bond)[0] + falls - height + risen - bumped(bond)[0],
-                slope - decay * falls,
-                curvature + decay * decay * falls,
-            ]
+        let morse = move |r: f64| {
+            let part = (-wide * (r - rest)).exp();
+            let slope = 2.0 * deep * wide * part * (1.0 - part);
+            let curvature = 2.0 * deep * wide * wide * part * (2.0 * part - 1.0);
+            [deep * (1.0 - part).powi(2), slope, curvature]
         };
-        bond_with_engines([15.994_914_62, 2.014_101_78], [rest, bond], at)
+        let falling = move |r: f64| {
+            let falls = height * (-decay * (r - bond)).exp();
+            let start = [falls, -decay * falls, decay * decay * falls];
+            hills.iter().fold(start, |sum, [height, middle, width]| {
+                let u = (r - middle) / width;
+                let hill = height * (-u * u).exp();
+                let curvature = (4.0 * u * u - 2.0) / (width * width) * hill;
+                let own = [hill, -2.0 * u / width * hill, curvature];
+                std::array::from_fn(|k| sum[k] + own[k])
+            })
+        };
+        let raised = morse(bond)[0] - falling(bond)[0];
+        let at = move |r: f64, product: bool| match product {
+            false => morse(r),
+            true => {
+                let [value, slope, curvature] = falling(r);
+                [value + raised, slope, curvature]
+            }
+        };
+        bond_with_engines(masses, [rest, bond], at)
+    }
+
+    /// The same for oxygen and deuterium with one hill, whose height is the last number.
+    fn falling_bond([deep, wide, bond, height, decay, bump]: [f64; 6]) -> Molecule {
+        bond_with_hills(
+            OXYGEN_DEUTERIUM,
+            [deep, wide, bond, height, decay],
+            [[bump, 2.770_921, 0.324_842_182], FLAT],
+        )
     }
 
     /// From the crossing point the search ends at a molecule that rests in the product at 50 K, and
@@ -7078,6 +7179,128 @@ mod tests {
         let again = channel.path(beta, coupling, &options).err().unwrap();
         assert_eq!(again.to_string(), text);
         assert_eq!(molecule.engine_calls(), Some(calls));
+    }
+
+    /// Only a second search says that the path of the row gives the rate.
+    fn assert_unconfirmed(row: &GoldenRecord) {
+        assert_eq!(row.status, "approximate", "{row:?}");
+        assert_eq!(row.ln_rate_error, None);
+        let warning = row.warning.as_deref().unwrap_or_default();
+        assert!(warning.contains("only a second search"), "{warning}");
+    }
+
+    /// The check of a path forgets what an earlier one at the same temperature found.
+    #[test]
+    fn the_check_of_a_path_replaces_the_one_before() {
+        let coupling = 10.0 * INVERSE_CM;
+        let check = |molecule: &Molecule, temperature: f64| {
+            let beta = 1.0 / (KB_HARTREE * temperature);
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let options = channel.options(beta);
+            let start = channel.first_starts(beta);
+            let first = channel.solve(start, beta, coupling, &options).unwrap();
+            *channel.second.borrow_mut() = Some((beta, SecondPath::Above(1.0)));
+            channel
+                .lowest_path(first, beta, coupling, &options)
+                .unwrap();
+            channel.second(beta)
+        };
+        // No molecule at rest has a lower action.
+        let found = check(&bond_that_rests_in_the_product(), 300.0);
+        assert!(found.is_none());
+        let shape = [
+            0.170_353_87,
+            1.173_090_5,
+            2.296_686_7,
+            0.036_279_4,
+            2.594_717_4,
+        ];
+        let hill = [0.014_085_419, 5.197_058_5, 0.729_102_55];
+        let well = [-0.133_105_25, 8.616_774_3, 0.521_046_11];
+        let molecule = bond_with_hills([1_000.0, 6.317_702_06], shape, [hill, well]);
+        let found = check(&molecule, 200.0);
+        assert!(matches!(found, Some(SecondPath::Same)));
+    }
+
+    /// A molecule at rest far out in a product that is a straight line has any low action. The
+    /// exact number has the levels of the bond and its rotation, from two programs that agree.
+    #[test]
+    fn a_product_that_falls_all_the_way_out_keeps_its_rate() {
+        let (rest, slope) = (60.0, -0.036_879_42);
+        let reactant = move |r: f64| {
+            let (deep, wide) = (0.214_096_95, 0.764_392_06);
+            let part = (-wide * (r - rest)).exp();
+            [
+                deep * (1.0 - part).powi(2),
+                2.0 * deep * wide * part * (1.0 - part),
+                2.0 * deep * wide * wide * part * (2.0 * part - 1.0),
+            ]
+        };
+        let height = 0.042_832_37;
+        let gap = |r: f64| reactant(r)[0] - height - slope * (r - rest);
+        let (mut near, mut far) = (rest, rest + 2.0);
+        for _ in 0..60 {
+            let middle = 0.5 * (near + far);
+            if gap(middle) < 0.0 {
+                near = middle;
+            } else {
+                far = middle;
+            }
+        }
+        let at = move |r: f64, product: bool| match product {
+            false => reactant(r),
+            true => [height + slope * (r - rest), slope, 0.0],
+        };
+        let mass = 4.242_609_757_9;
+        let molecule = bond_with_engines([mass, mass], [rest, near], at);
+        for (temperature, exact) in [(200.0, 4.541), (403.0, 6.694)] {
+            let row = molecule.thermal_row(temperature, 2.0 * INVERSE_CM);
+            let log = row.ln_rate.unwrap_or_else(|| panic!("{row:?}"));
+            assert!((log - exact).abs() < 0.15, "{temperature}: {log}");
+            assert_unconfirmed(&row);
+        }
+    }
+
+    /// The product falls below the reactant, rises above it again and has a deep well farther out.
+    /// No level of the reactant feels this well, and the rate is that without it.
+    #[test]
+    fn a_well_behind_a_dip_of_the_product_changes_no_rate() {
+        let shape = [
+            0.170_353_87,
+            1.173_090_5,
+            2.296_686_7,
+            0.036_279_4,
+            2.594_717_4,
+        ];
+        let hill = [0.014_085_419, 5.197_058_5, 0.729_102_55];
+        let well = [-0.133_105_25, 8.616_774_3, 0.521_046_11];
+        let logs = [[hill, FLAT], [hill, well]].map(|hills| {
+            let molecule = bond_with_hills([1_000.0, 6.317_702_06], shape, hills);
+            let row = molecule.thermal_row(200.0, 10.0 * INVERSE_CM);
+            row.ln_rate.unwrap_or_else(|| panic!("{row:?}"))
+        });
+        assert!((logs[0] - logs[1]).abs() < 1e-3, "{logs:?}");
+    }
+
+    /// The second search ends at another path, and the product falls far below both. The exact
+    /// number has the levels of the bond and its rotation.
+    #[test]
+    fn a_second_path_in_a_product_that_falls_all_the_way_out_has_the_rate() {
+        let shape = [
+            0.198_000_56,
+            1.288_684_4,
+            2.354_456_1,
+            0.314_099_93,
+            0.429_340_41,
+        ];
+        let hill = [0.035_028_979, 2.736_388_4, 0.235_277_98];
+        let molecule = bond_with_hills(OXYGEN_DEUTERIUM, shape, [hill, FLAT]);
+        let row = molecule.thermal_row(500.0, 10.0 * INVERSE_CM);
+        let log = row.ln_rate.unwrap_or_else(|| panic!("{row:?}"));
+        assert!((log - 0.802).abs() < 0.3, "{log}");
+        let warning = row.warning.unwrap_or_default();
+        assert!(warning.contains("two paths"), "{warning}");
+        assert!(warning.contains("only a second search"), "{warning}");
     }
 
     /// The Hessians that a path has kept give its determinant and its curvature again.

@@ -744,6 +744,21 @@ impl<'p, P: Pes> Ring<'p, P> {
         out
     }
 
+    /// The part of the gradient in [`Ring::gradient`] that comes from the springs.
+    pub(crate) fn tension(&self, y: &[f64]) -> Vec<f64> {
+        let d = self.d;
+        let mut out = Vec::with_capacity(y.len());
+        for j in 0..self.n {
+            let (before, after) = self.neighbours(j);
+            let bead = |j: usize| &y[j * d..(j + 1) * d];
+            out.extend(
+                (bead(j).iter().zip(bead(before)).zip(bead(after)))
+                    .map(|((v, before), after)| self.spring * ((v - before) + (v - after))),
+            );
+        }
+        out
+    }
+
     /// Whether `y` is another path than `from`, and not the same one a short way
     /// along a bend.
     ///

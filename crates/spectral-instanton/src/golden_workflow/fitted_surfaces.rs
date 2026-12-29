@@ -1316,6 +1316,13 @@ impl FittedSurfaces {
                         && (new.log() - paths.log()).abs() < SAME_CONTOUR;
                     paths = new;
                     followed = Some(paths.integral.followed.clone());
+                    // They take most of the time, so they wait until this round can be the last one.
+                    let can_end = same && (held.is_none() || self.miss() < MISS);
+                    if !last && !can_end {
+                        let candidates = self.candidates(&paths, false, Some(&own));
+                        self.measure(engine, candidates)?;
+                        continue;
+                    }
                     let again = self.draws(&paths, FINAL_PAIRS, beta, coupling);
                     let done =
                         same && again.spread() < AGAIN * SPREAD && again.lost() <= FINAL_LOST;

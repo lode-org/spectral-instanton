@@ -48,7 +48,7 @@ use ndarray::Array2;
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 use serde::Serialize;
 
-use super::on_line::{log_change_along_path, log_change_of_pair};
+use super::on_line::{log_change_along_path, log_change_of_pair, Pair};
 use super::wide_bend::Bend;
 use super::INVERSE_CM;
 use crate::error::SiError;
@@ -75,7 +75,7 @@ const CLASSICAL: f64 = 0.5;
 /// The same for a straight crossing point, whose fourth order has an error of its own.
 const SEAM_ERROR: f64 = 0.1;
 /// Relative difference of the two curvatures of a straight molecule a little off its line.
-const SAME: f64 = 0.01;
+const SAME: f64 = 0.03;
 /// Relative size of the last levels and momenta in the partition function.
 const LAST: f64 = 1e-10;
 /// Change of the logarithm of the partition function with a larger basis.
@@ -565,13 +565,19 @@ impl BendPlane {
         matches!(self, Self::Straight { .. })
     }
 
-    /// The two curvatures of a straight molecule a little off its line. A molecule that is bent,
-    /// however little, has next to none for the turn about its axis.
-    pub fn off_line(&self) -> Option<[f64; 2]> {
+    /// The two bends of a straight molecule a little off its line. A molecule that is bent,
+    /// however little, has next to no curvature for the turn about its axis.
+    pub fn off_line(&self) -> Option<Pair> {
         match self {
-            Self::Bent { along, across, .. } if (along - across).abs() <= SAME * along => {
-                Some([*along, *across])
-            }
+            Self::Bent {
+                square,
+                along,
+                across,
+                ..
+            } if (along - across).abs() <= SAME * along => Some(Pair {
+                curvatures: [*along, *across],
+                fourth_order: (along - across) / (8.0 * square),
+            }),
             _ => None,
         }
     }
@@ -790,6 +796,21 @@ impl PairOfBends {
             quantum = (self.softest + 8.0 * quartic * mean).sqrt();
         }
         form.log_partition(quantum, beta)
+    }
+}
+
+/// Logarithm of the partition function of a pair of bends with the curvature `softest` and the
+/// energy `quartic r^4`, over the one without this energy. Infinite where it has no value.
+pub(super) fn log_ratio_by_fourth_order(softest: f64, quartic: f64, beta: f64) -> f64 {
+    let pair = PairOfBends {
+        softest,
+        inertia: f64::INFINITY,
+        seam: None,
+    };
+    let [with, without] = [quartic, 0.0].map(|quartic| pair.log_partition(quartic, beta));
+    match (with, without) {
+        (Ok(with), Ok(without)) if (with - without).is_finite() => with - without,
+        _ => f64::INFINITY,
     }
 }
 
@@ -1166,8 +1187,10 @@ mod tests {
             inertia: LARGE,
             states: None,
         };
-        assert_eq!(straight(0.995).off_line(), Some([1.0, 0.995]));
-        assert!(straight(0.985).off_line().is_none());
+        let pair = straight(0.975).off_line().unwrap();
+        assert_eq!(pair.curvatures, [1.0, 0.975]);
+        assert!((pair.fourth_order - 0.025 / 8e-4).abs() < 1e-9);
+        assert!(straight(0.965).off_line().is_none());
     }
 
     /// Between a straight and a bent molecule the crossing has the part of its bend along the

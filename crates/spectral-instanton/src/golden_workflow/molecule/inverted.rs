@@ -444,7 +444,8 @@ impl Molecule {
         let is_doubtful = found.doubt.is_some() || wide.is_some();
         // The integral over real time has no factor for the bends of a geometry near a line.
         let almost_linear = self.almost_linear(&Ok(Vec::new()));
-        let warnings = [found.doubt, wide, almost_linear];
+        let of_minimum = self.minimum_warning(1.0 / (KB_HARTREE * temperature));
+        let warnings = [found.doubt, wide, of_minimum, almost_linear];
         let warning = joined(warnings.into_iter().flatten());
         GoldenRecord {
             temperature_k: temperature,

@@ -15,6 +15,11 @@
 //! over surfaces that are drawn from the fit. The spread over new draws, on the same contours, is the
 //! error of the fit. A fit that misses its own new geometries by more than it predicts gets more of
 //! them, and its error grows with the miss.
+//!
+//! No polynomial has a gradient that is not the slope of its energy. The forces of an engine can be
+//! smooth and still be off from its energies, and a fit that trusts both to the roughness of the
+//! forces gets worse with every gradient. So the distance between the two is measured first, and it
+//! is noise for the fit.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -40,7 +45,7 @@ pub(super) const MOST_MODES: usize = 12;
 /// Displacement of an atom for a Hessian from differences of gradients, in bohr.
 const STEP: f64 = 0.01;
 /// Error of an entry of such a Hessian, times the step, over that of a component of a force.
-pub(super) const DIFFERENCED: f64 = 0.81;
+const DIFFERENCED: f64 = 0.81;
 /// Noise of an energy in hartree over that of a component of a force in hartree/bohr.
 const ENERGY_NOISE: f64 = 0.1;
 /// Rounding of the data, in quanta of the fastest vibration.
@@ -302,10 +307,11 @@ struct State {
     geometries: usize,
 }
 
-/// A Hessian in the normal coordinates and the noise of its entries for unit vectors.
+/// A Hessian in the normal coordinates.
 pub(super) struct Curvature {
     pub hessian: Vec<f64>,
-    pub noise: f64,
+    /// Displacement of the atoms for the gradients that it comes from, in bohr.
+    pub step: f64,
     /// Error of an entry that is no noise, over the root of the two diagonal entries.
     pub share: f64,
     /// The differences of gradients that it is made of. Without any it has the second derivatives.
@@ -452,6 +458,8 @@ pub(super) struct FittedRate {
     pub contour_is_lost: bool,
     /// Mean of the hop in the normal coordinates.
     pub hop: Vec<f64>,
+    /// Minimum of the reactant in the fit, from which the nodes of the integral are.
+    minimum: Vec<f64>,
 }
 
 impl FittedRate {
@@ -463,6 +471,24 @@ impl FittedRate {
             true => own.max(ln_certified(INSTANTON)),
             false => own,
         }
+    }
+
+    /// Mean of the real part of a function of the normal coordinates over the paths. `ln (k Z)`
+    /// changes by `-beta` times it, in first order, when both surfaces change by the function.
+    pub fn mean(&self, function: impl Fn(&[c64]) -> Vec<c64>) -> Vec<f64> {
+        let (mut sums, mut total) = (Vec::new(), 0.0);
+        for node in &self.integral.nodes {
+            let x: Vec<c64> = (node.x.iter().zip(&self.minimum))
+                .map(|(x, by)| *x + *by)
+                .collect();
+            let values = function(&x);
+            sums.resize(values.len(), 0.0);
+            sums.iter_mut()
+                .zip(values)
+                .for_each(|(sum, value)| *sum += (node.weight * value).re);
+            total += node.weight.re;
+        }
+        sums.iter().map(|sum| sum / total).collect()
     }
 }
 
@@ -486,6 +512,7 @@ pub(super) struct FittedSurfaces {
     leads: Vec<bool>,
     /// Size of the coefficients without `A` and `kappa`.
     sizes: Vec<f64>,
+    /// Error of a component of a force in hartree/bohr.
     noise: f64,
     states: [State; 2],
     /// Squared misses of the geometries over their expected size.
@@ -542,8 +569,8 @@ impl Draws {
 }
 
 impl FittedSurfaces {
-    /// `noise` is that of a component of a force, `lengths` has the distance that all atoms move for
-    /// one zero-point width, `towards` that of the crossing point in these widths.
+    /// `noise` is the roughness of a component of a force, `lengths` has the distance that all atoms
+    /// move for one zero-point width, `towards` that of the crossing point in these widths.
     pub fn new(frequencies: Vec<f64>, lengths: Vec<f64>, noise: f64, towards: &[f64]) -> Self {
         let mut order: Vec<usize> = (0..frequencies.len()).collect();
         order.sort_by(|a, b| towards[*b].abs().total_cmp(&towards[*a].abs()));
@@ -590,7 +617,13 @@ impl FittedSurfaces {
         self.states.iter().map(|state| state.geometries).sum()
     }
 
-    /// Both states at the minimum of the reactant. The Hessian of the product comes from gradients.
+    /// Error of a component of a force that the fit counts with.
+    pub fn noise(&self) -> f64 {
+        self.noise
+    }
+
+    /// Both states at the minimum of the reactant. The Hessian of the product comes from gradients,
+    /// and the noise also from how far they are from the slopes of the energies.
     pub fn start(
         &mut self,
         engine: &mut impl Engine,
@@ -598,36 +631,68 @@ impl FittedSurfaces {
     ) -> Result<(), SiError> {
         let d = self.d();
         let origin = vec![0.0; d];
-        let (energy, gradient, curvature) = reactant;
-        self.add(0, &origin, &Measured { energy, gradient }, Some(&curvature))?;
+        let (energy, gradient, first) = reactant;
+        let reactant = Measured { energy, gradient };
         let (energy, gradient) = engine.at(1, &origin)?;
+        let product = Measured { energy, gradient };
+        let around = [self.around(engine, 0)?, self.around(engine, 1)?];
+        let apart = [
+            self.off_energies(&reactant, &around[0]),
+            self.off_energies(&product, &around[1]),
+        ];
+        self.noise = self.noise.hypot(apart[0].max(apart[1]));
         let mut hessian = vec![0.0; d * d];
         let mut differences = Vec::new();
-        for (i, length) in self.lengths.iter().enumerate() {
+        for (i, (length, [down, up])) in self.lengths.iter().zip(&around[1]).enumerate() {
             let step = STEP / length;
             let along = |size: f64| (0..d).map(|k| if k == i { size } else { 0.0 }).collect();
             differences.push(Difference {
                 by: along(step),
                 weights: along(1.0 / step),
             });
-            let mut slope = |step: f64| -> Result<Vec<f64>, SiError> {
-                let mut x = origin.clone();
-                x[i] = step;
-                Ok(engine.at(1, &x)?.1)
-            };
-            for (j, (up, down)) in slope(step)?.iter().zip(slope(-step)?).enumerate() {
+            for (j, (up, down)) in up.gradient.iter().zip(&down.gradient).enumerate() {
                 let part = (up - down) / (4.0 * step);
                 hessian[i * d + j] += part;
                 hessian[j * d + i] += part;
             }
         }
-        let curvature = Curvature {
+        let second = Curvature {
             hessian,
-            noise: DIFFERENCED * self.noise / STEP,
+            step: STEP,
             share: 0.0,
             differences,
         };
-        self.add(1, &origin, &Measured { energy, gradient }, Some(&curvature))
+        self.add(0, &origin, &reactant, Some(&first))?;
+        self.add(1, &origin, &product, Some(&second))
+    }
+
+    /// A state before and behind the minimum of the reactant along each coordinate.
+    fn around(
+        &self,
+        engine: &mut impl Engine,
+        state: usize,
+    ) -> Result<Vec<[Measured; 2]>, SiError> {
+        let mut at = |i: usize, step: f64| -> Result<Measured, SiError> {
+            let mut x = vec![0.0; self.d()];
+            x[i] = step / self.lengths[i];
+            let (energy, gradient) = engine.at(state, &x)?;
+            Ok(Measured { energy, gradient })
+        };
+        let both = |i: usize| Ok([at(i, -STEP)?, at(i, STEP)?]);
+        (0..self.d()).map(both).collect()
+    }
+
+    /// Distance of a component of a force from the slope of the energies: the root of the mean square
+    /// over the coordinates. Simpson's rule for the gradient has an error in the fifth order of the
+    /// surface only, which is far below the noise of an engine.
+    fn off_energies(&self, middle: &Measured, around: &[[Measured; 2]]) -> f64 {
+        let of = |(i, [down, up]): (usize, &[Measured; 2])| {
+            let mean = (down.gradient[i] + 4.0 * middle.gradient[i] + up.gradient[i])
+                / (6.0 * self.lengths[i]);
+            ((up.energy - down.energy) / (2.0 * STEP) - mean).powi(2)
+        };
+        let squares: f64 = around.iter().enumerate().map(of).sum();
+        (squares / around.len() as f64).sqrt()
     }
 
     /// Values of the monomials at `x`, and then their derivatives by each coordinate.
@@ -685,7 +750,8 @@ impl FittedSurfaces {
                 values.push(curvature.hessian[i * d + j]);
                 let size = curvature.hessian[i * d + i] * curvature.hessian[j * d + j];
                 let left = curvature.share * size.abs().sqrt();
-                noise.push((curvature.noise * self.lengths[i] * self.lengths[j]).hypot(left));
+                let own = DIFFERENCED * self.noise / curvature.step;
+                noise.push((own * self.lengths[i] * self.lengths[j]).hypot(left));
             }
         } else {
             self.states[state].geometries += 1;
@@ -1221,6 +1287,7 @@ impl FittedSurfaces {
                         let hop = paths.integral.hop.iter().zip(&paths.minimum);
                         return Ok(Some(FittedRate {
                             hop: hop.map(|(x, by)| x + by).collect(),
+                            minimum: paths.minimum,
                             log_partition: paths.log_partition,
                             integral: paths.integral,
                             spread,
@@ -1242,9 +1309,11 @@ impl FittedSurfaces {
 mod tests {
     use super::*;
 
-    /// Two polynomials as an engine.
+    /// Two polynomials as an engine, whose gradients are `off` by this from the slope along each
+    /// coordinate.
     struct Known {
         states: [Fitted; 2],
+        off: Vec<f64>,
         calls: usize,
     }
 
@@ -1252,7 +1321,8 @@ mod tests {
         fn at(&mut self, state: usize, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
             self.calls += 1;
             let tensors = self.states[state].derivatives(&complex(x), 0..2);
-            let gradient = tensors[1].iter().map(|value| value.re).collect();
+            let gradient = tensors[1].iter().zip(&self.off);
+            let gradient = gradient.map(|(value, off)| value.re + off).collect();
             Ok((tensors[0][0].re, gradient))
         }
     }
@@ -1370,11 +1440,15 @@ mod tests {
         let line = polynomial(&monomials, &[(&[1], -0.01)]);
         let [_, hessian] = well.slopes(&[0.0]);
         let states = [well, line];
-        let mut engine = Partial(Known { states, calls: 0 });
+        let mut engine = Partial(Known {
+            states,
+            off: vec![0.0],
+            calls: 0,
+        });
         let mut surfaces = FittedSurfaces::new(vec![0.008], vec![0.2], 0.0, &[-2.0]);
         let curvature = Curvature {
             hessian,
-            noise: 0.0,
+            step: STEP,
             share: 0.0,
             differences: Vec::new(),
         };
@@ -1400,9 +1474,16 @@ mod tests {
         assert_eq!((draws.lost(), draws.spread()), (7, 0.1));
     }
 
-    /// The bond gets wider towards the crossing, and a second vibration follows it.
+    /// The bond gets wider towards the crossing, and a second vibration follows it. The forces of the
+    /// engine are smooth, and in the second case off from the energies.
     #[test]
     fn the_error_of_the_fit_holds_the_rate_of_the_surfaces_themselves() {
+        for off in [0.0, 5e-5] {
+            holds_the_rate(off);
+        }
+    }
+
+    fn holds_the_rate(off: f64) {
         const BETA: f64 = 600.0;
         const COUPLING: f64 = 4e-4;
         const NOISE: f64 = 3e-6;
@@ -1441,19 +1522,21 @@ mod tests {
         let [_, hessian] = well.slopes(&[0.0, 0.0]);
         let mut engine = Known {
             states: [well, line],
+            off: lengths.map(|length| off * length).to_vec(),
             calls: 0,
         };
         let mut surfaces =
             FittedSurfaces::new(vec![stiff, soft], lengths.to_vec(), NOISE, &[-3.0, 0.0]);
         let curvature = Curvature {
             hessian,
-            noise: DIFFERENCED * NOISE / STEP,
+            step: STEP,
             share: 0.0,
             differences: Vec::new(),
         };
         let reactant = (0.0, vec![0.0; 2], curvature);
         surfaces.start(&mut engine, reactant).unwrap();
-        assert_eq!(engine.calls, 5);
+        assert_eq!(engine.calls, 9);
+        assert!((surfaces.noise() - NOISE.hypot(off)).abs() < 1e-8);
         let found = surfaces.rate(&mut engine, BETA, COUPLING).unwrap().unwrap();
         let off = (found.integral.log - found.log_partition - exact).abs();
         assert!(
@@ -1461,7 +1544,7 @@ mod tests {
             "{off} {}",
             found.fit_error()
         );
-        assert_eq!(engine.calls, 5 + surfaces.geometries());
+        assert_eq!(engine.calls, 9 + surfaces.geometries());
         assert!(surfaces.geometries() <= 20, "{}", surfaces.geometries());
         // The next temperature has the data of this one.
         let before = surfaces.geometries();

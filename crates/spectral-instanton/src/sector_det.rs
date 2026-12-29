@@ -7699,6 +7699,9 @@ where
     /// an averaged corner beside an averaged jump does. The points have to lie
     /// outside all of them. A wide window whose continuation is off at the points
     /// of a narrower one shows such a place between the two.
+    ///
+    /// The third result is the curvature at the points that [`continued`] reads
+    /// before and after `at`, in the order away from there.
     fn window_beside(
         &mut self,
         at: f64,
@@ -7707,64 +7710,90 @@ where
         response: &Response,
         allowed: f64,
         least: f64,
-    ) -> Result<(f64, f64), SiError> {
+    ) -> Result<(f64, f64, [Vec<Vec<f64>>; 2]), SiError> {
         let points = NEXT_ORDER.len();
         let mut unit = (BESIDE_WINDOW * step).min(free / points as f64);
         // By the number of units from the place. The windows share most points.
         let mut known: HashMap<i32, Vec<f64>> = HashMap::new();
-        let mut errors: Vec<f64> = Vec::new();
-        for doubling in 0..WIDER_WINDOWS {
-            let wide = 1 << doubling;
-            let clear = unit * f64::from(wide);
-            if clear * points as f64 > free * (1.0 + 4.0 * f64::EPSILON) {
-                break;
-            }
-            for way in [-wide, wide] {
-                for point in (1..=points as i32).map(|point| way * point) {
+        let fits = |doubling: &usize| {
+            unit * f64::from(1 << doubling) * points as f64 <= free * (1.0 + 4.0 * f64::EPSILON)
+        };
+        let samples = |known: &HashMap<i32, Vec<f64>>, wide: i32| {
+            [-wide, wide].map(|way| {
+                (1..=CONTINUED_FROM as i32)
+                    .map(|point| known[&(way * point)].clone())
+                    .collect()
+            })
+        };
+        let doublings: Vec<usize> = (0..WIDER_WINDOWS).filter(fits).collect();
+        let mut errors = vec![f64::INFINITY; doublings.len()];
+        // Every second one is enough to see that no such place is there.
+        let (first, second): (Vec<usize>, Vec<usize>) =
+            doublings.iter().partition(|doubling| *doubling % 2 == 0);
+        for more in [first, second] {
+            for doubling in more {
+                let wide = 1 << doubling;
+                for point in (1..=points as i32).flat_map(|point| [-wide * point, wide * point]) {
                     if let Entry::Vacant(new) = known.entry(point) {
                         new.insert(self.curvature_at(at + unit * f64::from(point))?);
                     }
                 }
+                errors[doubling] = error_of_window(&known, wide, unit * f64::from(wide), response)?;
             }
-            errors.push(error_of_window(&known, wide, clear, response)?);
-        }
-        // The widest one that shows a place inside, and then a narrower one as long as
-        // the error falls as it does where no such place lies between the two.
-        for (doubling, error) in errors.iter().enumerate().skip(1).rev() {
-            let wide = 1 << doubling;
-            let clear = unit * f64::from(wide);
-            let mut off = 0.0_f64;
-            for (point, value) in known.iter().filter(|(point, _)| point.abs() < wide) {
-                let way = wide * point.signum();
-                let inwards = 1.0 - f64::from(*point) / f64::from(way);
-                let mut apart = value.clone();
-                for (from, weight) in continued(1.0, 1.0, inwards) {
-                    for (apart, sample) in apart.iter_mut().zip(&known[&(way * from as i32)]) {
-                        *apart -= weight * sample;
-                    }
+            // The widest one that shows a place inside.
+            let mut shown = None;
+            for (doubling, error) in errors.iter().enumerate().skip(1).rev() {
+                if error.is_infinite() {
+                    continue;
                 }
-                off = off.max(clear * response.of(&apart)?);
-            }
-            if off > least.max(LEAST_FALL * error) {
-                let mut best = (clear, *error);
-                for narrower in errors[..doubling].iter().rev() {
-                    if best.1 <= least || *narrower > best.1 / SMOOTH_FALL {
-                        break;
+                let wide = 1 << doubling;
+                let mut off = 0.0_f64;
+                for (point, value) in known.iter().filter(|(point, _)| point.abs() < wide) {
+                    let way = wide * point.signum();
+                    let inwards = 1.0 - f64::from(*point) / f64::from(way);
+                    let mut apart = value.clone();
+                    for (from, weight) in continued(1.0, 1.0, inwards) {
+                        for (apart, sample) in apart.iter_mut().zip(&known[&(way * from as i32)]) {
+                            *apart -= weight * sample;
+                        }
                     }
-                    best = (0.5 * best.0, *narrower);
+                    off = off.max(unit * f64::from(wide) * response.of(&apart)?);
                 }
-                return Ok(best);
+                if off > least.max(LEAST_FALL * error) {
+                    shown = Some(doubling);
+                    break;
+                }
             }
+            let Some(mut best) = shown else {
+                break;
+            };
+            if errors.iter().any(|error| error.is_infinite()) {
+                continue;
+            }
+            // A narrower one as long as the error falls as it does where no such
+            // place lies between the two.
+            while best > 0 && errors[best] > least && errors[best - 1] <= errors[best] / SMOOTH_FALL
+            {
+                best -= 1;
+            }
+            let wide = 1 << best;
+            return Ok((unit * f64::from(wide), errors[best], samples(&known, wide)));
         }
-        let mut best = (unit, errors.first().copied().unwrap_or(f64::INFINITY));
+        let mut best = match errors.first() {
+            Some(error) => (unit, *error, samples(&known, 1)),
+            None => (unit, f64::INFINITY, Default::default()),
+        };
         for _ in 0..NARROWER_WINDOWS {
             if best.1 <= allowed {
                 break;
             }
             unit *= BESIDE_RATIO;
-            let error = self.error_beside(at, unit, [unit; 2], response)?;
+            for point in (1..=points as i32).flat_map(|point| [-point, point]) {
+                known.insert(point, self.curvature_at(at + unit * f64::from(point))?);
+            }
+            let error = error_of_window(&known, 1, unit, response)?;
             if error < best.1 {
-                best = (unit, error);
+                best = (unit, error, samples(&known, 1));
             }
         }
         Ok(best)
@@ -7783,7 +7812,7 @@ where
     ) -> Result<Option<Jump>, SiError> {
         let at = jump.at;
         let least = BESIDE_LEAST * JUMP_SHARE * tol;
-        let (clear, unlike) =
+        let (clear, unlike, samples) =
             self.window_beside(at, free, step, response, JUMP_SHARE * tol, least)?;
         if !unlike.is_finite() {
             return Ok(None);
@@ -7792,30 +7821,45 @@ where
         let mut unknown = 0.0;
         let mut at_nodes = 0.0;
         let mut whole = vec![0.0; self.problem.dim * self.problem.dim];
-        for ((side, way), read) in (sides.iter_mut())
-            .zip([-1.0, 1.0])
-            .zip([jump.before, jump.after])
-        {
-            let samples = (continued(at + way * clear, way * clear, 0.0).into_iter())
-                .map(|(tau, _)| self.curvature_at(tau))
-                .collect::<Result<Vec<_>, _>>()?;
-            let line = |away: f64| {
-                let weights = continued(0.0, 1.0, 1.0 - away.abs() / clear);
-                let mut value = vec![0.0; samples[0].len()];
-                for ((_, weight), sample) in weights.iter().zip(&samples) {
-                    for (total, value) in value.iter_mut().zip(sample) {
-                        *total += weight * value;
-                    }
+        let before = self.curvature_at(jump.before)?;
+        let after = if jump.after == jump.before {
+            before.clone()
+        } else {
+            self.curvature_at(jump.after)?
+        };
+        let course = |samples: &[Vec<f64>], away: f64| {
+            let weights = continued(0.0, 1.0, 1.0 - away.abs() / clear);
+            let mut value = vec![0.0; samples[0].len()];
+            for ((_, weight), sample) in weights.iter().zip(samples) {
+                for (total, value) in value.iter_mut().zip(sample) {
+                    *total += weight * value;
                 }
-                value
-            };
+            }
+            value
+        };
+        // Both slopes lead away from the place, so their sum is the bend.
+        let near = BESIDE_RATIO * clear;
+        let bend: Vec<f64> = (0..whole.len())
+            .map(|entry| {
+                (samples.iter())
+                    .map(|side| (course(side, near)[entry] - course(side, 0.0)[entry]) / near)
+                    .sum()
+            })
+            .collect();
+        let angle = response.of(&bend)?;
+        for (((side, way), read), samples) in (sides.iter_mut())
+            .zip([-1.0, 1.0])
+            .zip([before, after])
+            .zip(&samples)
+        {
+            let line = |away: f64| course(samples, away);
             // What is closer than this moves the ratio by less than `least`,
             // also where it is as large as the curvature.
             let largest = response.of(&line(0.0))?.max(response.of(&samples[0])?);
             let close = least / largest;
-            let off = difference(&line(0.0), &self.curvature_at(read)?);
+            let off = difference(&line(0.0), &read);
             at_nodes += 0.5 * step * response.of(&off)?;
-            let (rest, left) = read_rest(way * clear, close, least, response, |away| {
+            let (rest, left) = read_rest(way * clear, [close, angle], least, response, |away| {
                 Ok(difference(&self.curvature_at(at + away)?, &line(away)))
             })?;
             unknown += CURVATURE_DEFECT_MARGIN * left;
@@ -8056,6 +8100,9 @@ const BESIDE_LEAST: f64 = 1e-3;
 const AVERAGE_SHARE: f64 = 0.2;
 /// Most readings on one side of a place.
 const BESIDE_READINGS: usize = 40;
+/// Where the rest at the place, over the whole interval, moves the ratio by less than
+/// this many times what is left out, the courses of the two sides meet there.
+const BESIDE_LITTLE: f64 = 16.0;
 /// The part of the area that may stay unknown. The whole area can move the ratio of
 /// an almost unstable vibration by one, so this part has to be far below the tolerance.
 const BESIDE_SHARE: f64 = 1e-5;
@@ -8193,12 +8240,13 @@ impl Piece {
 
 /// Reads the curvature between a place and the time `end` from there, both
 /// measured from the place. `beyond` is the rest of the curvature at such a
-/// time. Below `close` nothing matters, and `least` may stay unknown. The
+/// time. Below `close` nothing matters, and `least` may stay unknown. The courses
+/// of the two sides meet at an `angle`, in the units of the response. The
 /// result is in the order away from the place, with the unknown part of the
 /// area as the ratio responds to it.
 fn read_rest(
     end: f64,
-    close: f64,
+    [close, angle]: [f64; 2],
     least: f64,
     response: &Response,
     mut beyond: impl FnMut(f64) -> Result<Vec<f64>, SiError>,
@@ -8209,15 +8257,28 @@ fn read_rest(
         Ok::<_, SiError>(Reading { away, rest, size })
     };
     // At the end the continuation is the curvature.
-    let mut last = reading(end)?;
+    let nearest = reading(close.min(BESIDE_RATIO * end.abs()).copysign(end))?;
+    let mut last = Reading {
+        away: end,
+        rest: vec![0.0; nearest.rest.len()],
+        size: 0.0,
+    };
+    // The courses of the two sides can cross at the place, as they do between a
+    // corner and a small jump. Nothing is beyond them there, and further out at
+    // most the angle between them times the time.
+    let close = if end.abs() * nearest.size <= BESIDE_LITTLE * least {
+        (least / angle).sqrt().max(nearest.away.abs())
+    } else {
+        nearest.away.abs()
+    };
     let mut readings = 1;
     let mut pieces: Vec<Piece> = Vec::new();
     loop {
-        let within = last.away.abs() <= close || readings >= BESIDE_READINGS / 2;
+        let within = BESIDE_RATIO * last.away.abs() <= close || readings >= BESIDE_READINGS / 2;
         let next = if within {
             Reading {
                 away: 0.0,
-                ..last.clone()
+                ..nearest.clone()
             }
         } else {
             readings += 1;

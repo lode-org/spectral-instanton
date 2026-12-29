@@ -5241,6 +5241,51 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         outcome
     }
 
+    /// `corrected`, a point of the march, with `λ = ln β` known to
+    /// [`LAMBDA_SHARE`] of `way`, the whole way of the march in λ.
+    ///
+    /// The residual limit of the march has a unit. The residual of the same
+    /// problem with heavier masses is smaller, and a point meets the limit there
+    /// while λ is still off by a good part of the way. The next steps start
+    /// beside the branch, and none of them is short enough. The residual over
+    /// its derivative by λ has no unit and says how far λ is off.
+    ///
+    /// The point stays as it is where Newton does not come closer.
+    fn settle_lambda(
+        &mut self,
+        corrected: Corrected,
+        constraint: Constraint<'_>,
+        way: f64,
+        step_length: f64,
+        mut radius: RtrRadius,
+        strict: bool,
+    ) -> Result<Corrected, SiError> {
+        let slope = inf_norm(&corrected.local.rq_lam)?;
+        let target = self.above_noise(LAMBDA_SHARE * way * slope, None);
+        let residual = inf_norm(&corrected.local.rq)?;
+        if !(target.is_finite() && target > 0.0) || residual <= target {
+            return Ok(corrected);
+        }
+        let closer = self.correct_jump(
+            corrected.point.clone(),
+            CorrectParams {
+                constraint,
+                target,
+                radius: &mut radius,
+                step_length,
+                quadratic: corrected.quadratic,
+                carried_diagnostic: None,
+                resume: true,
+                strict,
+            },
+            f64::INFINITY,
+        );
+        Ok(match closer {
+            Ok(Outcome::Accepted(closer)) => closer,
+            _ => corrected,
+        })
+    }
+
     /// A strict fixed-β corrector that was refused, run again on the paths
     /// that a reflection of the surface maps onto themselves.
     ///
@@ -6252,6 +6297,10 @@ const LAST_CORRECTION_FORCING: f64 = 0.1;
 /// Lowest crossover temperature in kelvin at which the plain limit of the
 /// residual keeps the error of an orbit well inside its bar.
 const REFERENCE_CROSSOVER: f64 = 3.0;
+
+/// Part of the way in `ln β` from the crossover to the target by which a point
+/// of the march may miss its own β.
+const LAMBDA_SHARE: f64 = 0.01;
 
 /// Part of the tolerance of `ln κ` that the cosines left out of an orbit may
 /// move it by.
@@ -11703,6 +11752,17 @@ fn march_to<P: Pes>(
                         break None;
                     }
                     Outcome::Accepted(c) => c,
+                };
+                let c = if terminal || by_energy {
+                    c
+                } else {
+                    let constraint = Constraint::Arclength {
+                        from: &point,
+                        tangent: &tangent,
+                        h: step,
+                    };
+                    let way = (lam_target - lam_c).abs();
+                    machine.settle_lambda(c, constraint, way, step, radius, strict)?
                 };
                 // Below a barrier that is steeper than a parabola β first
                 // falls along the branch and rises again after a turn. A step

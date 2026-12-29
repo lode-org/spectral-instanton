@@ -14,10 +14,14 @@ use crate::pes::Pes;
 
 /// Bisections of the line from the saddle to the orbit, which take
 /// `2^LINE_LEVELS - 1` gradients.
-const LINE_LEVELS: usize = 4;
+const LINE_LEVELS: usize = 6;
+
+/// Change of the integral over the line, by the misfit, below which another bisection
+/// says no more about it.
+const SMALLEST_CHANGE: f64 = 0.1;
 
 /// Smallest share of a bar that is worth a part of its own.
-const SMALLEST_SHARE: f64 = 0.01;
+pub(crate) const SMALLEST_SHARE: f64 = 0.01;
 
 /// Range of `V(φ_t) − ∫₀^{φ_t} ∇V · x_φ dφ` over the nodes `φ_t = π t / m`.
 /// Refused above [`LARGEST_ENERGY_JUMP`].
@@ -59,20 +63,26 @@ pub(crate) fn along(energy: &[f64], gradient: &[f64], velocity: &[f64]) -> Resul
     )))
 }
 
-/// Refuse a saddle whose energy does not belong to the surface of the orbit.
-/// The number of gradients that it took.
+/// How far the energy of the saddle is from what the gradients between it and the
+/// orbit say, in hartree, and the number of gradients that this took. Refused above
+/// [`LARGEST_ENERGY_JUMP`].
 ///
-/// The gradient of the saddle is zero. Its energy and that of the nearest point
-/// of the orbit fit the trapezoid of their gradients on most orbits, which takes
-/// no gradient. Otherwise the line between the two is bisected until the integral
-/// is known well enough to decide. A line that stays undecided passes.
+/// The gradient of the saddle is zero. Its energy and that of the nearest point of
+/// the orbit are compared with the trapezoid of their gradients, which takes no
+/// gradient. The line between the two is bisected until they fit to `enough`, or
+/// until the integral is known well enough to say that they do not. What is not
+/// known of the integral after the last bisection counts as part of the misfit.
+///
+/// A surface that needs no calls is a model made from the points of an orbit. It has
+/// an error of its own off that orbit, so there a misfit below the limit means nothing.
 pub(crate) fn from_saddle<P: Pes>(
     pes: &mut P,
     (x_ts, e_ts): (&[f64], f64),
     path: &[f64],
     energy: &[f64],
     gradient: &[f64],
-) -> Result<u64, SiError> {
+    enough: f64,
+) -> Result<(f64, u64), SiError> {
     let d = x_ts.len();
     let away = |t: usize| -> Vec<f64> {
         path[t * d..(t + 1) * d]
@@ -85,52 +95,61 @@ pub(crate) fn from_saddle<P: Pes>(
         .map(|t| (t, away(t)))
         .min_by(|(_, a), (_, b)| dot(a, a).total_cmp(&dot(b, b)))
     else {
-        return Ok(0);
+        return Ok((0.0, 0));
     };
+    let model = pes.values_without_surface_calls();
+    let enough = if model { LARGEST_ENERGY_JUMP } else { enough };
     let rise = energy[nearest] - e_ts;
     let mut trapezoid = 0.5 * dot(&gradient[nearest * d..(nearest + 1) * d], &line);
     let mut row = vec![trapezoid];
     let mut taken = 0_usize;
-    let mut change = f64::INFINITY;
-    for level in 0..=LINE_LEVELS {
-        if level > 0 {
-            let points = 1_usize << (level - 1);
-            let width = 1.0 / points as f64;
-            let xs: Vec<f64> = (0..points)
-                .flat_map(|i| {
-                    let s = (i as f64 + 0.5) * width;
-                    x_ts.iter().zip(&line).map(move |(ts, a)| ts + s * a)
-                })
-                .collect();
-            let middle = pes
-                .evaluate(&xs, points, d, 1)
-                .gradient
-                .ok_or_else(no_gradient)?;
-            taken += points;
-            let sum: f64 = middle.chunks_exact(d).map(|g| dot(g, &line)).sum();
-            trapezoid = 0.5 * (trapezoid + width * sum);
-            // Romberg's extrapolation.
-            let mut next = vec![trapezoid];
-            let mut power = 1.0;
-            for before in &row {
-                power *= 4.0;
-                let finer = next[next.len() - 1];
-                next.push(finer + (finer - before) / (power - 1.0));
-            }
-            change = (next[level] - row[level - 1]).abs();
-            row = next;
-        }
-        let miss = (rise - row[level]).abs();
-        if miss <= LARGEST_ENERGY_JUMP {
+    let mut misfit = (rise - trapezoid).abs();
+    for level in 1..=LINE_LEVELS {
+        if misfit <= enough {
             break;
         }
-        if change <= 0.1 * LARGEST_ENERGY_JUMP {
-            return Err(SiError::runtime(format!(
-                "the energy of the saddle does not fit the energies along the orbit: the gradients between them leave {miss:.1e} hartree. {WRONG_STATE}"
-            )));
+        let points = 1_usize << (level - 1);
+        let width = 1.0 / points as f64;
+        let xs: Vec<f64> = (0..points)
+            .flat_map(|i| {
+                let s = (i as f64 + 0.5) * width;
+                x_ts.iter().zip(&line).map(move |(ts, a)| ts + s * a)
+            })
+            .collect();
+        let middle = pes
+            .evaluate(&xs, points, d, 1)
+            .gradient
+            .ok_or_else(no_gradient)?;
+        taken += points;
+        let sum: f64 = middle.chunks_exact(d).map(|g| dot(g, &line)).sum();
+        trapezoid = 0.5 * (trapezoid + width * sum);
+        // Romberg's extrapolation.
+        let mut next = vec![trapezoid];
+        let mut power = 1.0;
+        for before in &row {
+            power *= 4.0;
+            let finer = next[next.len() - 1];
+            next.push(finer + (finer - before) / (power - 1.0));
+        }
+        let miss = (rise - next[level]).abs();
+        let change = (next[level] - row[level - 1]).abs();
+        if !(miss + change).is_finite() {
+            // A model of the surface that ends before the saddle.
+            break;
+        }
+        row = next;
+        misfit = miss + change;
+        if miss > LARGEST_ENERGY_JUMP {
+            if change <= 0.1 * LARGEST_ENERGY_JUMP {
+                return Err(SiError::runtime(format!(
+                    "the energy of the saddle does not fit the energies along the orbit: the gradients between them leave {miss:.1e} hartree. {WRONG_STATE}"
+                )));
+            }
+        } else if change <= SMALLEST_CHANGE * miss {
+            break;
         }
     }
-    Ok(taken as u64)
+    Ok((if model { 0.0 } else { misfit }, taken as u64))
 }
 
 pub(crate) fn no_gradient() -> SiError {
@@ -162,6 +181,7 @@ mod tests {
         place: f64,
         jump: f64,
         gradients: usize,
+        model: bool,
     }
 
     impl Jump {
@@ -171,6 +191,7 @@ mod tests {
                 place,
                 jump,
                 gradients: 0,
+                model: false,
             }
         }
     }
@@ -187,6 +208,10 @@ mod tests {
 
         fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
             self.well.directional(x, v)
+        }
+
+        fn values_without_surface_calls(&self) -> bool {
+            self.model
         }
     }
 
@@ -267,18 +292,21 @@ mod tests {
 
     #[test]
     fn a_smaller_jump_is_in_the_bar() {
-        let smooth = rates(f64::INFINITY, 0.0, saddle_energy());
-        let jumped = rates(0.3, 2e-5, saddle_energy());
-        for (smooth, jumped) in smooth.into_iter().zip(jumped) {
-            let (exact, bar, part) = smooth.expect("smooth rate");
-            assert_eq!(part, None);
-            let (value, wide, part) = jumped.expect("rate");
-            let miss = (value - exact).abs();
-            assert!(
-                miss > 10.0 * bar && miss <= wide,
-                "{miss:e} {bar:e} {wide:e}"
-            );
-            assert!(part.expect("a part") > 0.5 * wide);
+        let on_the_orbit = rates(0.3, 2e-5, saddle_energy());
+        let before_it = rates(f64::INFINITY, 0.0, saddle_energy() + 2e-5);
+        for jumped in [on_the_orbit, before_it] {
+            let smooth = rates(f64::INFINITY, 0.0, saddle_energy());
+            for (smooth, jumped) in smooth.into_iter().zip(jumped) {
+                let (exact, bar, part) = smooth.expect("smooth rate");
+                assert_eq!(part, None);
+                let (value, wide, part) = jumped.expect("rate");
+                let miss = (value - exact).abs();
+                assert!(
+                    miss > 10.0 * bar && miss <= wide,
+                    "{miss:e} {bar:e} {wide:e}"
+                );
+                assert!(part.expect("a part") > 0.5 * wide);
+            }
         }
     }
 
@@ -292,14 +320,30 @@ mod tests {
         };
         let e_ts = saddle_energy();
         let (x, energy, gradient) = end(&mut pes, [0.01, 0.0]);
-        let taken = from_saddle(&mut pes, (&X_TS, e_ts), &x, &energy, &gradient);
-        assert_eq!((taken.expect("near"), pes.gradients), (0, 0));
+        let near = |pes: &mut Jump, enough: f64| {
+            from_saddle(pes, (&X_TS, e_ts), &x, &energy, &gradient, enough).expect("near")
+        };
+        let (misfit, taken) = near(&mut pes, 1e-4);
+        assert!(misfit <= 1e-4 && taken == 0 && pes.gradients == 0);
+        let (misfit, taken) = near(&mut pes, 1e-12);
+        assert!(misfit <= 1e-12 && taken > 0, "{misfit:e} {taken}");
 
         let (x, energy, gradient) = end(&mut pes, [1.5, 0.2]);
-        let taken = from_saddle(&mut pes, (&X_TS, e_ts), &x, &energy, &gradient).expect("far");
-        assert!(taken > 0 && taken <= 15, "{taken}");
+        let far = |pes: &mut Jump, e_ts: f64, enough: f64| {
+            from_saddle(pes, (&X_TS, e_ts), &x, &energy, &gradient, enough)
+        };
+        let (misfit, taken) = far(&mut pes, e_ts, 1e-9).expect("far");
+        assert!(
+            misfit <= 1e-9 && taken > 0 && taken <= 63,
+            "{misfit:e} {taken}"
+        );
         assert_eq!(taken, pes.gradients as u64);
-        from_saddle(&mut pes, (&X_TS, e_ts + 3e-4), &x, &energy, &gradient)
-            .expect_err("a jump on the way");
+        let (misfit, _) = far(&mut pes, e_ts + 2e-5, 1e-9).expect("a small jump");
+        assert!((2e-5..2.3e-5).contains(&misfit), "{misfit:e}");
+        pes.model = true;
+        let (misfit, _) = far(&mut pes, e_ts + 2e-5, 1e-9).expect("a model");
+        assert_eq!(misfit, 0.0);
+        pes.model = false;
+        far(&mut pes, e_ts + 3e-4, 1e-9).expect_err("a jump on the way");
     }
 }

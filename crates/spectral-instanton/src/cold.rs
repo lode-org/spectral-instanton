@@ -12624,14 +12624,16 @@ fn finish_with_hill<P: Pes>(
         }
     }
     let velocity = chirp::grid_series(&point.coeff, point.k_count, masses.len(), &local.grid, 1)?;
-    let mismatch = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
-    let link_forces = energy_fit::from_saddle(
+    let on_orbit = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
+    let (from_saddle, link_forces) = energy_fit::from_saddle(
         pes,
         (system.x_ts, system.e_ts),
         &local.eval.path,
         &local.eval.energy,
         &local.eval.gradient,
+        energy_fit::SMALLEST_SHARE * limit / beta,
     )?;
+    let mismatch = on_orbit + from_saddle;
     let mut nodal: Option<(NodalCurvature, Vec<f64>)> = None;
     let mut index_margin: Option<(f64, f64)> = None;
     let mut spectrum_bar = 0.0;

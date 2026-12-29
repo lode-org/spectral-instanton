@@ -638,6 +638,7 @@ impl<'s> Ladder<'s> {
         let centre = Centre::new(self, path)?;
         let mut measured = Measured::default();
         let mut options = options;
+        let asked = options.ln_kappa_target;
         options.ln_kappa_target = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
         options.curvature = ColdCurvature::Surface;
         let mut refusal = None;
@@ -672,6 +673,7 @@ impl<'s> Ladder<'s> {
                     }
                 };
             own.bar += UNSEEN * change + NOISE * noise.sqrt() + ORBIT_FACTOR * left;
+            own.force_noise = own.force_noise.map(|noise| noise.beside(asked));
             self.model = measured.along(&centre, path, &points)?;
             // The rate itself asks the tube and not the surface.
             let products = (points.len() * self.d()) as u64;

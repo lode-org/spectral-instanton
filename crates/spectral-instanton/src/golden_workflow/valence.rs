@@ -1334,12 +1334,15 @@ mod tests {
     }
 
     /// The length of the bond of the oxygen atoms at the crossing of the surface with a product that
-    /// falls along this bond, and the slope of the difference.
-    const CROSSED: (f64, f64) = (2.95, 0.05);
+    /// falls apart along this bond, and the slope and the curvature of the difference.
+    const CROSSED: (f64, f64, f64) = (2.95, 0.08, 0.2);
 
     /// Reactant and product about `x`.
     fn crossed(x: &[f64]) -> [State; 2] {
-        let product = |x: &[f64]| energy(x) - CROSSED.1 * (length(x, [1, 2]) - CROSSED.0);
+        let product = |x: &[f64]| {
+            let step = length(x, [1, 2]) - CROSSED.0;
+            energy(x) - CROSSED.1 * step - 0.5 * CROSSED.2 * step.powi(2)
+        };
         let state = |energy: &dyn Fn(&[f64]) -> f64| {
             let (gradient, hessian) = derivatives(energy, x);
             State {
@@ -1431,7 +1434,8 @@ mod tests {
         let at = |oo: f64| peroxide([1.83, oo, 1.83], [1.75, 1.75], turn);
         let off = |oo: f64| peroxide([1.824, oo, 1.825], [1.753, 1.746], turn + 0.04);
         let tight = rate("tight", &at(2.74), &at(CROSSED.0));
-        assert!(tight.ln_rate_error.unwrap() < 0.08, "{tight:?}");
+        // The instanton is 0.94 times the integral over the time, and nearly all of the error is that.
+        assert!(tight.ln_rate_error.unwrap() < 0.14, "{tight:?}");
         for (name, minimum, crossing) in [
             ("minimum", off(2.735), at(CROSSED.0)),
             ("crossing", at(2.74), off(CROSSED.0)),

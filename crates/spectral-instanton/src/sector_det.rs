@@ -6694,6 +6694,9 @@ const BESIDE_A_CORNER: [f64; 2] = [1.0 / 32.0, 0.25];
 /// The curvature is as close to the course of its side there, in parts of the
 /// change of their distance over the two steps.
 const OFF_A_CORNER: f64 = 0.02;
+/// A corner is no further from the middle of two steps, in parts of both. A
+/// quarter would do if the crossing had no error.
+const CLOSE_TO_THE_MIDDLE: f64 = 0.3;
 /// Steps to the crossing of two courses, which are close to straight there.
 const CROSSING_ROUNDS: usize = 5;
 /// Beyond the smear the curvature is as close to that of its side, in jumps.
@@ -6998,23 +7001,34 @@ where
                 let Some((sides, turn)) = row.sides_of_a_corner(at) else {
                     continue;
                 };
+                // Every corner is in the middle half of one of these intervals. A
+                // node on the wrong side of a corner or of a jump next to the
+                // interval turns its course so that both cross close to an end.
+                let (place, _) = sides.crossing();
+                if (place - 0.5).abs() > CLOSE_TO_THE_MIDDLE {
+                    continue;
+                }
                 // The shift of a node sum by a change `s` of the slope is at most
                 // `s h² / 8`, and `turn` is `2 h s`.
                 let shift = row.spacing / 16.0 * response.of(&turn)?;
                 if shift > largest {
                     largest = shift;
-                    sharpest = Some((row.start + row.spacing * at as f64, row.spacing, sides));
+                    sharpest = Some((
+                        row.start + row.spacing * at as f64,
+                        row.spacing,
+                        sides,
+                        place,
+                    ));
                 }
             }
         }
-        let Some((from, spacing, sides)) = sharpest else {
+        let Some((from, spacing, sides, place)) = sharpest else {
             return Ok(false);
         };
         if CURVATURE_DEFECT_MARGIN * level.lebesgue * largest < least {
             return Ok(false);
         }
         let turn = difference(&sides.apart(1.0), &sides.apart(0.0));
-        let (place, _) = sides.crossing();
         let mut off = norm(&sides.apart(place));
         for (side, way) in [(0, -1.0), (1, 1.0)] {
             for beside in BESIDE_A_CORNER {

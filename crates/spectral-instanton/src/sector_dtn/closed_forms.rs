@@ -21,7 +21,9 @@
 //! - Falco, Fedorenko and Gruzberg, J. Phys. A 50, 485201 (2017),
 //!   doi:10.1088/1751-8121/aa9205 (zero modes of the Gelfand–Yaglom ratio).
 
+use std::cell::Cell;
 use std::f64::consts::{LN_2, PI};
+use std::rc::Rc;
 
 use ndarray::{arr1, arr2, s, Array1, Array2};
 use rgsafemath_core::log_sinh_positive;
@@ -1563,6 +1565,86 @@ fn a_jump_that_force_differences_smear_out_is_certified() -> Result<(), SiError>
                 problem.covered_by(&format!("{levels:?} at {at}, smear {smear}"), &det);
             }
         }
+    }
+    Ok(())
+}
+
+/// The products read the mean of the curvature over their step, which shifts the
+/// one node at the corner. The exact ratio is that of the sharp corner.
+#[test]
+fn a_corner_that_force_differences_smear_out_has_a_value() -> Result<(), SiError> {
+    let beta = 16.0;
+    let mut refused = 0;
+    for smear in [1e-4, 1e-3, 1e-2] {
+        for place in 0..12 {
+            let at = 2.1 + 0.31 * f64::from(place);
+            for slopes in [[0.6, 0.6], [1.5, 0.2]] {
+                let mut corner = bent([2.0, 2.0], slopes, at, beta);
+                let sharp = corner.w;
+                corner.w = Box::new(move |tau| 0.5 * (sharp(tau - smear) + sharp(tau + smear)));
+                let problem = Problem::new(beta, 2.0, vec![corner, harmonic(1.1, beta)]);
+                let name = format!("{slopes:?} at {at}, smear {smear}");
+                match problem.at_corner(5e-5) {
+                    Ok((_, det)) => {
+                        problem.covered_by(&name, &det);
+                    }
+                    // A step this long can leave the last levels too far apart.
+                    Err(SiError::Sector(_)) if smear > 5e-3 => refused += 1,
+                    Err(error) => return Err(SiError::runtime(format!("{name}: {error}"))),
+                }
+            }
+        }
+    }
+    assert!(refused < 12, "{refused} of 24 corners have no value");
+    Ok(())
+}
+
+/// The caller looks for the corner after the refusal. A finer grid shows no more
+/// of it, and costs more than all levels before.
+#[test]
+fn a_corner_is_refused_without_a_finer_grid() {
+    let beta = 16.0;
+    for at in [3.1, 5.3] {
+        let calls = Rc::new(Cell::new(0));
+        let mut corner = bent([2.0, 2.0], [3.0, 3.0], at, beta);
+        let (sharp, count) = (corner.w, Rc::clone(&calls));
+        corner.w = Box::new(move |tau| {
+            count.set(count.get() + 1);
+            sharp(tau)
+        });
+        let problem = Problem::new(beta, 3.5, vec![corner]);
+        let refused = problem.shoot(problem.panels(), 5e-5, 0);
+        assert!(refused.is_err(), "{at} has a value");
+        assert!(calls.get() < 3600, "{at}: {} calls", calls.get());
+    }
+}
+
+/// One node on the wrong side of a small jump turns the course of its side, and
+/// the two courses then cross as they do at a corner. The curvature changes along
+/// the orbit, so that only a finer grid shows the jump.
+#[test]
+fn a_small_jump_beside_a_node_is_no_corner() -> Result<(), SiError> {
+    for (turns, at) in [
+        (1.1_f64, 0.7798),
+        (1.1, 0.4252),
+        (1.5, 0.4332),
+        (2.5, 0.403),
+    ] {
+        let beta = 2.0 * PI * turns;
+        let (rate, reach) = (2.0 * PI / beta, (turns * turns - 1.0).sqrt());
+        let along = move |tau: f64| (reach * (rate * tau).cos()).asinh();
+        let there = along(0.5 * beta * at);
+        let mut jump = harmonic(1.2, beta);
+        jump.w = Box::new(move |tau| {
+            let q = along(tau);
+            1.5 + 0.5 * q.tanh() + if q < there { 1e-4 } else { 0.0 }
+        });
+        let mut problem = Problem::new(beta, 2.0, vec![eckart(1.0, beta), jump]);
+        let strict = problem.shoot(problem.panels(), 1e-7, 0)?;
+        problem.precise = false;
+        let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+        let apart = (det.raw - strict.raw).abs();
+        assert!(apart <= det.bar + strict.bar, "a jump at {at}: {apart:e}");
     }
     Ok(())
 }

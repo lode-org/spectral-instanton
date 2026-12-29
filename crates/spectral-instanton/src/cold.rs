@@ -2797,6 +2797,9 @@ struct LastCorrection {
     size: f64,
     /// Estimated distance of the point from the orbit, in lengths of `step`.
     left: f64,
+    /// A step as long as this one to the other side, where noise makes the orbit
+    /// as likely to be there.
+    ahead: Option<Vec<f64>>,
 }
 
 impl LastCorrection {
@@ -2807,6 +2810,7 @@ impl LastCorrection {
             step,
             size,
             left: 1.0 / (1.0 - theta) + rel,
+            ahead: None,
         }
     }
 
@@ -3952,6 +3956,157 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let found = self.try_solve(local, pre, k_count, &rhs, f64::EPSILON.sqrt());
         let u = local.rigid.pop().unwrap_or_default();
         Ok((found?, u))
+    }
+
+    /// Whether the softest vibration of the saddle is a motion such as the turn of
+    /// a methyl group, along which noise moves an orbit far.
+    fn has_a_soft_motion(&self) -> bool {
+        noise::softest_vibration(&self.saddle.values) <= SOFT * self.omega_b.powi(2)
+    }
+
+    /// The evaluation of the surface at `point`, whose Jacobian calls the surface.
+    fn on_the_surface(&mut self, point: &Point) -> Result<Local, SiError> {
+        let mut local = local_at(
+            self.pes,
+            &mut self.counter,
+            self.system,
+            self.rotor.as_ref(),
+            self.principal_axes,
+            point,
+        )?;
+        keep_mirrored(&mut local.rq, self.linear.mirror.as_deref());
+        Ok(local)
+    }
+
+    /// The residual at `point` from the forces at more places on the same path,
+    /// in which their noise averages out better.
+    fn finer_residual(&mut self, point: &Point) -> Result<Vec<f64>, SiError> {
+        let largest = crate::orbit::COSINE_LIMIT.max(point.k_count);
+        let k_count = (FINER * point.k_count).min(largest);
+        let mut rq = self
+            .on_the_surface(&Point {
+                coeff: lift(&point.coeff, point.k_count, self.d(), k_count),
+                k_count,
+                ..*point
+            })?
+            .rq;
+        rq.truncate(point.coeff.len());
+        Ok(rq)
+    }
+
+    /// The orbit that `found` stands for, moved to where only the noise of the
+    /// forces is left.
+    ///
+    /// Along a soft motion the residual says little about the distance from the
+    /// orbit. A straight step along it also stretches the stiff bonds, which lifts
+    /// the residual in second order, and carried Hessians are wrong by more than
+    /// its stiffness. The search takes all of that for noise and ends too early.
+    fn refined(&mut self, mut found: Corrected) -> Result<Corrected, SiError> {
+        if !self.linear.noise.found() || !self.has_a_soft_motion() {
+            return Ok(found);
+        }
+        let between = |from: &Point, to: &Point| -> Vec<f64> {
+            let ends = to.coeff.iter().zip(&from.coeff);
+            ends.map(|(to, from)| to - from).collect()
+        };
+        let mut size = f64::INFINITY;
+        let mut last = None;
+        for _ in 0..REFINEMENTS {
+            let rq = self.finer_residual(&found.point)?;
+            let whole = match self.solved_on_the_surface(&found.point, &rq, &[]) {
+                Ok(step) => step,
+                Err(LinearFailure::Unresolved(_)) if last.is_some() => break,
+                // The distance from the orbit would stay unknown.
+                Err(error) => return Err(error.into()),
+            };
+            let length = self.correction_norm(&whole, 0.0, found.point.k_count);
+            let most = 2.0 * inf_norm(&found.local.rq)?;
+            let mut there = None;
+            for shorter in SHORTER {
+                let step: Vec<f64> = whole.iter().map(|q| q / shorter).collect();
+                let point = self.along_the_bend(&found.point, &step)?;
+                let local = self.local(&point)?;
+                last = Some((
+                    between(&found.point, &point),
+                    step,
+                    length / shorter,
+                    shorter,
+                ));
+                if inf_norm(&local.rq)? <= most {
+                    there = Some((point, local, shorter));
+                    break;
+                }
+            }
+            let Some((point, local, shorter)) = there else {
+                break;
+            };
+            found.residual_norm = inf_norm(&self.scaled(&local.eval.residual, point.k_count))?;
+            (found.point, found.local) = (point, local);
+            if shorter == 1.0 {
+                if length > HALVING * size {
+                    break;
+                }
+                size = length;
+            }
+        }
+        // The last step can also be one that was not taken. The orbit can be as far
+        // away as its end.
+        if let Some((step, again, size, left)) = last {
+            let ahead = self.along_the_bend(&found.point, &again)?;
+            found.local.correction = Some(LastCorrection {
+                step,
+                size,
+                left,
+                ahead: Some(between(&found.point, &ahead)),
+            });
+        }
+        Ok(found)
+    }
+
+    /// The end of the step `dq` from `point`, where all that the step does to the
+    /// stiff motions relaxes, without going back along it.
+    fn along_the_bend(&mut self, point: &Point, dq: &[f64]) -> Result<Point, SiError> {
+        let length = norm(dq);
+        let held = [dq.iter().map(|q| q / length).collect::<Vec<_>>()];
+        let mut end = self.moved(point, dq);
+        let mut left = f64::INFINITY;
+        for _ in 0..RELAXATIONS {
+            let mut rq = self.finer_residual(&end)?;
+            project(&mut rq, &held);
+            let residual = inf_norm(&rq)?;
+            if !(residual <= HALVING * left) {
+                break;
+            }
+            left = residual;
+            let step = match self.solved_on_the_surface(&end, &rq, &held) {
+                Ok(step) => step,
+                Err(LinearFailure::Unresolved(_)) => break,
+                Err(LinearFailure::Failed(error)) => return Err(error),
+            };
+            end = self.moved(&end, &step);
+        }
+        Ok(end)
+    }
+
+    /// The Newton step from `point` that takes the residual `rq` away and leaves the
+    /// directions `held` alone.
+    fn solved_on_the_surface(
+        &mut self,
+        point: &Point,
+        rq: &[f64],
+        held: &[Vec<f64>],
+    ) -> Result<Vec<f64>, LinearFailure> {
+        // Hessians that were carried here are wrong by more than a soft motion's
+        // own curvature. Where none are measured, the surface gives the products.
+        let mut local = self.local(point)?;
+        if !self.measure_again(&mut local)? {
+            local.curvature = None;
+        }
+        let pre = self.precond(&local, point.k_count)?;
+        local.rigid.extend_from_slice(held);
+        let rhs: Vec<f64> = rq.iter().map(|r| -r).collect();
+        self.solve_guess = None;
+        self.try_solve(&local, &pre, point.k_count, &rhs, FINER_FORCING)
     }
 
     /// Measures the interpolated Hessians on the path of `local`. Those that
@@ -5102,6 +5257,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         step: self.scaled(&last, k_count),
                         size,
                         left: diagnostic / size,
+                        ahead: None,
                     });
                     return Ok(TerminalStage::Settled {
                         point: trial,
@@ -6244,6 +6400,25 @@ fn contraction_diagnostic(step: f64, simplified: f64) -> Result<Option<f64>, SiE
     }
     Ok(Some(estimate))
 }
+
+/// Largest curvature of a soft vibration, in units of that of the barrier.
+const SOFT: f64 = 0.01;
+
+/// How many times more cosines the residual of [`Machine::finer_residual`] has.
+const FINER: usize = 4;
+
+/// Largest relative residual of the linear solves on it.
+const FINER_FORCING: f64 = 0.01;
+
+/// Most Newton steps on it.
+const REFINEMENTS: usize = 8;
+
+/// How many times shorter such a step gets where the end of the whole one does not
+/// relax.
+const SHORTER: [f64; 3] = [1.0, 4.0, 16.0];
+
+/// Most relaxations at the end of such a step.
+const RELAXATIONS: usize = 4;
 
 /// Largest relative residual of the linear solve for the last correction of
 /// an orbit, by which the orbit's error is measured.
@@ -8667,6 +8842,7 @@ impl ColdOrbit {
             step: last.step.clone(),
             size: last.size,
             left,
+            ahead: None,
         });
         let total = |a: u64, b: u64| {
             a.checked_add(b)
@@ -11863,6 +12039,11 @@ fn march_to<P: Pes>(
             }
             continue;
         };
+        let corrected = if terminal {
+            machine.refined(corrected)?
+        } else {
+            corrected
+        };
         rungs += 1;
         rung_lams.push(corrected.point.lam);
         quadratic = corrected.quadratic;
@@ -13479,64 +13660,74 @@ fn finish_with_hill<P: Pes>(
         .correction
         .as_ref()
         .filter(|correction| !correction.negligible(tol));
+    // What `ln κ` is at another path less what it is at this one.
+    let mut change_to = |other: &[f64]| -> Result<(f64, u64), SiError> {
+        let path = chirp::grid_series(other, k_count, d, grid, 0)?;
+        // The corner of the other path is a little beside this one. Matched
+        // here too, it changes the measured error by a share of order h.
+        let match_at = corner.unwrap_or(tau_star);
+        let (dirichlet, neumann) = zero_modes(other, &path, match_at)?;
+        let kinetic = dirichlet.norm[0] / problem.dirichlet.norm[0];
+        let log_rot_there = match rotor {
+            Some(transition) => {
+                molecular_log_rot(&path, grid, half, masses, system.x_ts, transition, aside)?.value
+            }
+            None => 0.0,
+        };
+        let there = SectorProblem {
+            beta,
+            masses,
+            basis: &basis,
+            dim,
+            free,
+            orbit_at: |tau: f64| {
+                let phi = map.forward(omega * tau)?;
+                Ok(cosine_series(other, k_count, d, map, phi, 0))
+            },
+            tau_star: match_at,
+            omega_max,
+            dirichlet,
+            neumann,
+            removed,
+            precise: strict,
+        };
+        let rest =
+            spectral::thermal_phase(b_int * kinetic)? + log_rot_there - (phase + log_rot.value);
+        let (change, products) = if dtn.is_some() {
+            let there = panel_determinant(pes, other, &there.dirichlet, &there.neumann)?;
+            (there.raw - det_raw, there.products)
+        } else {
+            // Twice the coarse grid on which the levels converged. The
+            // cells of the log-domain determinant are no such grid.
+            let doublings = match determinant {
+                ColdDeterminant::ChirpLogDomain => 1,
+                _ => det_panels.div_ceil(coarse),
+            };
+            let panels = doublings
+                .checked_mul(2 * coarse)
+                .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
+            let here = matched_at(match_at)?;
+            sector_det::sector_ratio_change(&here, &there, pes, panels, sector_options)?
+        };
+        Ok((change + rest, products))
+    };
     let (orbit_error, error_products) = match measured {
         None => (0.0, 0),
         Some(correction) => {
-            let step = |at: usize| correction.step.get(at).copied().unwrap_or(0.0);
-            let before: Vec<f64> = coeff
-                .iter()
-                .enumerate()
-                .map(|(at, c)| c - step(at))
-                .collect();
-            let path = chirp::grid_series(&before, k_count, d, grid, 0)?;
-            // The corner of the other path is a little beside this one. Matched
-            // here too, it changes the measured error by a share of order h.
-            let match_at = corner.unwrap_or(tau_star);
-            let (dirichlet, neumann) = zero_modes(&before, &path, match_at)?;
-            let kinetic = dirichlet.norm[0] / problem.dirichlet.norm[0];
-            let log_rot_before = match rotor {
-                Some(transition) => {
-                    molecular_log_rot(&path, grid, half, masses, system.x_ts, transition, aside)?
-                        .value
-                }
-                None => 0.0,
+            let mut beside = |step: &[f64], sign: f64| {
+                let steps = step.iter().copied().chain(std::iter::repeat(0.0));
+                let other: Vec<f64> = coeff.iter().zip(steps).map(|(c, s)| c + sign * s).collect();
+                change_to(&other)
             };
-            let other = SectorProblem {
-                beta,
-                masses,
-                basis: &basis,
-                dim,
-                free,
-                orbit_at: |tau: f64| {
-                    let phi = map.forward(omega * tau)?;
-                    Ok(cosine_series(&before, k_count, d, map, phi, 0))
-                },
-                tau_star: match_at,
-                omega_max,
-                dirichlet,
-                neumann,
-                removed,
-                precise: strict,
-            };
-            let rest = spectral::thermal_phase(b_int * kinetic)? + log_rot_before
-                - (phase + log_rot.value);
-            let (change, products) = if dtn.is_some() {
-                let there = panel_determinant(pes, &before, &other.dirichlet, &other.neumann)?;
-                (there.raw - det_raw, there.products)
-            } else {
-                // Twice the coarse grid on which the levels converged. The
-                // cells of the log-domain determinant are no such grid.
-                let doublings = match determinant {
-                    ColdDeterminant::ChirpLogDomain => 1,
-                    _ => det_panels.div_ceil(coarse),
-                };
-                let panels = doublings
-                    .checked_mul(2 * coarse)
-                    .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
-                let here = matched_at(match_at)?;
-                sector_det::sector_ratio_change(&here, &other, pes, panels, sector_options)?
-            };
-            (orbit_error(change + rest, correction.left)?, products)
+            let (mut change, mut products) = beside(&correction.step, -1.0)?;
+            // `ln κ` has an extremum along a soft motion, and can be the same on
+            // both sides of it.
+            if let Some(ahead) = &correction.ahead {
+                let (ahead, more) = beside(ahead, 1.0)?;
+                change = change.abs().max(ahead.abs());
+                products += more;
+            }
+            (orbit_error(change, correction.left)?, products)
         }
     };
     let det_hvps = det_hvps
@@ -13556,7 +13747,9 @@ fn finish_with_hill<P: Pes>(
     // asymmetry of the path. The parity tolerance follows the residual, which
     // falls with the correction while the asymmetry does not.
     if let Some(correction) = measured.filter(|correction| {
-        correction.left >= 1.0 && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
+        correction.ahead.is_none()
+            && correction.left >= 1.0
+            && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
     }) {
         let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
         if let Some(orbit) = moved {
@@ -13596,8 +13789,9 @@ fn finish_with_hill<P: Pes>(
     // The share also covers what the finite basis leaves, which no correction
     // shows, so a smaller measured error does not lower the bar.
     let orbit_bar = tol.max(orbit_error);
-    // The products can be all of it then, and their noise refuses no rate here.
-    let noise_bar = if orbit_error <= products_error {
+    // Noise can be all of it then, and refuses no rate here.
+    let of_forces = measured.is_some_and(|correction| correction.ahead.is_some());
+    let noise_bar = if of_forces || orbit_error <= products_error {
         noise_bar + (orbit_bar - tol)
     } else {
         noise_bar

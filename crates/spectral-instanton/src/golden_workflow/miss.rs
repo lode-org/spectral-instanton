@@ -20,7 +20,7 @@ use super::fixed_energy::NoResult;
 const REST: f64 = 0.07;
 /// Factor between the instanton and the integral, in either direction, from which on the instanton
 /// is no rate. On cooling from 80 to 50 K such a one rose by 200 times where the exact rate is flat.
-const USELESS: f64 = 10.0;
+pub(super) const USELESS: f64 = 10.0;
 
 /// The instanton of the harmonic surfaces over their integral over the time.
 #[derive(Clone, Copy)]

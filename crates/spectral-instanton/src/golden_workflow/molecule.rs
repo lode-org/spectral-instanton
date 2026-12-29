@@ -34,7 +34,7 @@ use super::fixed_energy::{
 use super::lowest_levels::{
     CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
 };
-use super::miss::Miss;
+use super::miss::{Miss, USELESS};
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
 use super::on_line::{Moved, OntoLine};
@@ -2154,10 +2154,7 @@ impl Molecule {
                     // The crossing follows below, where its bend is known.
                     let of_bend = near_line.reactant.unwrap_or_default();
                     let check = channel.check(&path, beta, &mut cost);
-                    let mut miss = channel.miss(&check);
-                    if self.engines.is_none() {
-                        miss = miss.map(Miss::require_rate).transpose()?;
-                    }
+                    let miss = channel.miss(&check);
                     let open = miss.map_or(0.0, Miss::log_error);
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);
                     let line = self.line_ratio(channel, &path, beta, &mut cost);
@@ -2208,6 +2205,7 @@ impl Molecule {
                 (Ok(solved), classical)
             }
         };
+        self.refuse_far_from_integral(&mut solved);
         let total = self.total(&solved);
         let hop = self
             .single(&solved)
@@ -3106,9 +3104,14 @@ impl Molecule {
             let rest = mean(&|solved| own(solved, &|found| Some(found.rest)))?;
             Some((rate, rest, mean(&|solved| Some(1.0 / solved.beta))?))
         };
+        // A few percent of the row that are far too low can be most of the integral, which the mean
+        // of the logarithms does not show.
+        let beside = mean(&|solved| Some(solved.error? - solved.log_miss().abs()));
+        let of_sums = beside.map(|error| error + self.log_miss(solved).abs());
+        let of_kinds = mean(&|solved| solved.error);
         Ok(Total {
             log: largest + ln_certified(sum),
-            error: mean(&|solved| solved.error),
+            error: of_kinds.zip(of_sums).map(|(one, other)| one.max(other)),
             time_factor: mean(&|solved| solved.log_time_factor.map(exp_certified)),
             noise: mean(&|solved| known(solved.noise)),
             unknown_error,
@@ -3148,6 +3151,31 @@ impl Molecule {
             exact.push(rate * exp_certified(-log_ratio(solved)?));
         }
         Some(exact_sum_f64(&rates) / exact_sum_f64(&exact))
+    }
+
+    /// The logarithm of the instanton of the row over its integral over the time. A kind of crossing
+    /// that does not know its own counts as if it were right.
+    fn log_miss(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> f64 {
+        self.over_integrals(solved, |own| Some(own.log_miss()))
+            .map_or(0.0, ln_certified)
+    }
+
+    /// Refuses the kinds of crossing whose instanton says nothing about the rate, and the row with
+    /// them, when the sum over all kinds is as far from its integral. The surfaces of engines are
+    /// not harmonic, and a kind that adds little to the row does not take its rate away.
+    fn refuse_far_from_integral(
+        &self,
+        solved: &mut Result<Vec<Result<Solved, NoResult>>, NoResult>,
+    ) {
+        if self.engines.is_some() || within(USELESS, self.log_miss(solved)) {
+            return;
+        }
+        for channel in solved.iter_mut().flatten() {
+            let own = channel.as_ref().ok().and_then(|own| own.miss);
+            if let Some(refusal) = own.and_then(|miss| miss.require_rate().err()) {
+                *channel = Err(refusal);
+            }
+        }
     }
 
     /// Whether the instanton is more than a factor of [`WRONG`] from the integral over the time on
@@ -3674,6 +3702,11 @@ impl Solved {
         self.passages.needs_harmonic_check()
             && (self.check.held.is_some()
                 || self.returned().is_some_and(|share| share > DOUBTFUL_RETURN))
+    }
+
+    /// The logarithm of [`Miss`], and 0 where it is not known.
+    fn log_miss(&self) -> f64 {
+        self.miss.and_then(|miss| miss.log_ratio).unwrap_or(0.0)
     }
 
     /// The error with the distance to the exact `N(E)` of the harmonic surfaces, see
@@ -8996,6 +9029,53 @@ mod tests {
         assert_eq!(rate.len(), 2);
         assert!((rate[0] - 1.5_f64.ln()).abs() < 1e-12, "{rate:?}");
         assert!(rate[1].abs() < 1e-12, "{rate:?}");
+    }
+
+    /// The light hydrogens cross at two places. Their instanton is 20 times too low, which is much
+    /// of the row where they have a tenth of the rate, and nearly all of it where they have half.
+    #[test]
+    fn a_kind_of_crossing_far_from_its_integral_counts_with_its_rate() {
+        let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let row = |share: f64, ratios: [Option<f64>; 2]| {
+            let known = channels.iter().zip([1.0 - share, 0.5 * share]).zip(ratios);
+            let mut solved = Ok(known
+                .map(|((channel, rate), ratio)| {
+                    let miss = Miss {
+                        log_ratio: ratio.map(f64::ln),
+                        of_first_pass: true,
+                    };
+                    Ok(Solved {
+                        log: rate.ln(),
+                        error: Some(miss.log_error()),
+                        miss: Some(miss),
+                        ..solved_with_rate_one(channel, beta)
+                    })
+                })
+                .collect());
+            molecule.refuse_far_from_integral(&mut solved);
+            molecule.total(&solved).map(|total| total.error.unwrap())
+        };
+        let rest = Miss {
+            log_ratio: None,
+            of_first_pass: true,
+        };
+        for other in [Some(1.0), None] {
+            let error = row(0.1, [other, Some(0.05)]).ok().unwrap();
+            assert!(
+                (error - 2.9_f64.ln() - rest.log_error()).abs() < 1e-12,
+                "{error}"
+            );
+            let refusal = row(0.5, [other, Some(0.05)]).err().unwrap();
+            assert_eq!(refusal.kind, "far-from-integral");
+        }
+        // One kind too high and the other too low leave the row right, and its error does not.
+        let error = row(0.5, [Some(2.0), Some(2.0 / 3.0)]).ok().unwrap();
+        assert!(
+            (error - 0.5 * 3.0_f64.ln() - rest.log_error()).abs() < 1e-12,
+            "{error}"
+        );
     }
 
     /// The return is that of one kind of crossing, and the missing integral that of the other.

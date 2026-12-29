@@ -873,4 +873,31 @@ mod tests {
         assert_eq!((shift, calls), (None, [0, 0]));
         Ok(())
     }
+
+    /// Forces with an error, whose orbit is bent where the saddle is straight or
+    /// the other way round.
+    #[test]
+    fn a_noisy_orbit_of_another_shape_has_the_rate_without_noise() -> Result<(), SiError> {
+        for (surface, ratio, noise) in [
+            (Row::BENDS, 1.8, 1.0e-6),
+            (Row::BENDS, 2.4, 3.0e-7),
+            (Row::STRAIGHTENS, 1.5, 3.0e-7),
+            (Row::STRAIGHTENS, 1.5, 2.0e-6),
+        ] {
+            let (quiet, shift) = surface.rate(ratio, ColdRotors::Any)?;
+            let (noisy, moved) = Row { noise, ..surface }.rate(ratio, ColdRotors::Any)?;
+            let apart = (noisy.log_kappa - quiet.log_kappa).abs();
+            assert!(
+                apart <= noisy.bar + quiet.bar,
+                "{ratio} {noise:e}: {apart:e} beside {:e}",
+                noisy.bar
+            );
+            assert_eq!(noisy.index_one_count, 1, "{ratio} {noise:e}");
+            assert!(quiet.force_noise.is_none());
+            assert!(noisy.force_noise.is_some(), "{ratio} {noise:e}");
+            let (shift, moved) = (shift.expect("another shape"), moved.expect("another shape"));
+            assert!((moved - shift).abs() < 1e-3, "{ratio} {noise:e}: {moved}");
+        }
+        Ok(())
+    }
 }

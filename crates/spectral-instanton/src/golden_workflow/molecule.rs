@@ -6,6 +6,7 @@
 //! file. The rate is the sum over them, and isotopes can make some of them different.
 
 mod bridge_factor;
+mod engine_line;
 pub(super) mod third_state;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -83,6 +84,7 @@ use crate::workflow::{
 
 mod inverted;
 
+use engine_line::{KnownLine, LineRatio};
 use inverted::FittedMolecule;
 pub use inverted::SurfaceFitRecord;
 
@@ -548,6 +550,9 @@ pub struct ChannelRecord {
     pub product_time_fraction: Option<f64>,
     /// Instanton over exact rate on the harmonic surfaces at this crossing point.
     pub harmonic_ratio_to_exact: Option<f64>,
+    /// Instanton over exact rate of the engines on the line from the minimum to the hop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instanton_over_exact_on_line: Option<f64>,
     /// Temperature at which the thermal instanton has the energy of the row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stationary_temperature_k: Option<f64>,
@@ -590,6 +595,9 @@ struct Solved {
     miss: Option<Miss>,
     check: Check,
     excess: Excess,
+    /// The instanton of an engine at a temperature on the line from the minimum to its hop, or why
+    /// it is not checked there.
+    line: Option<Result<LineRatio, SiError>>,
 }
 
 /// Both states of two atoms along the bond.
@@ -1091,6 +1099,8 @@ struct Engines {
     /// The surfaces around the minimum of the reactant for an inverted crossing, once a row
     /// needed them.
     fit: RefCell<Option<FittedMolecule>>,
+    /// The straight lines from the minimum to the hops of the rows.
+    lines: RefCell<Vec<KnownLine>>,
 }
 
 impl Engines {
@@ -1110,6 +1120,7 @@ impl Engines {
             holds: OnceCell::new(),
             apart: Cell::new(false),
             fit: RefCell::new(None),
+            lines: RefCell::new(Vec::new()),
         }
     }
 
@@ -2149,13 +2160,21 @@ impl Molecule {
                     }
                     let open = miss.map_or(0.0, Miss::log_error);
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);
+                    let line = self.line_ratio(channel, &path, beta, &mut cost);
+                    let [correction, missed] = match &line {
+                        Some(Ok(line)) => self.by_the_line(*line)?,
+                        _ => [0.0; 2],
+                    };
                     Ok(Solved {
                         log: path.log_rate_times_zr - partition.log - per_second + extra_turn
-                            - of_bend.ln_factor,
+                            - of_bend.ln_factor
+                            - correction,
                         error: path
                             .error
                             .total()
-                            .map(|error| error + errors + self.partition_noise(beta) + open)
+                            .map(|error| {
+                                error + errors + self.partition_noise(beta) + open + missed
+                            })
                             .filter(|error| error.is_finite()),
                         noise,
                         beta,
@@ -2171,6 +2190,7 @@ impl Molecule {
                         check,
                         excess,
                         path,
+                        line,
                     })
                 };
                 let solved: Vec<_> = channels.iter().map(solve).collect();
@@ -2229,7 +2249,13 @@ impl Molecule {
         });
         let found = total.as_ref().ok();
         let best = unknown.as_ref().filter(|_| found.is_none());
-        if let Some(best) = best.and_then(|unsure| self.best_contour(unsure, beta)) {
+        let best = best.and_then(|unsure| {
+            let exact = self.exact_of_bond(beta, coupling, &mut cost);
+            exact
+                .map(|exact| self.without_an_instanton(unsure, exact, beta))
+                .or_else(|| self.best_contour(unsure, beta))
+        });
+        if let Some(best) = best {
             let best = best.with_return(held(&mut cost));
             return (
                 self.inverted_row(best, classical, started, temperature, calls_before),
@@ -2262,6 +2288,7 @@ impl Molecule {
                 }
                 Some(_) if self.is_doubtful(1.0, beta) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
+                Some(_) if !self.is_right_on_the_line(&solved) => "approximate",
                 Some(_) => "ok",
             },
             integral_over_leading: None,
@@ -2580,6 +2607,7 @@ impl Molecule {
                     check,
                     excess,
                     path: flux.path.clone(),
+                    line: None,
                 };
                 // Two atoms have separate levels at every energy, and the overlap knows these.
                 if self.modes() > 1 && !solved.comes_back() {
@@ -3167,8 +3195,22 @@ impl Molecule {
             .filter(|own| own.is_inverted());
         inverted.all(|own| {
             let ratio = own.log_ratio_to_exact();
-            self.engines.is_none() && ratio.is_some_and(|ratio| within(WRONG, ratio))
+            // The line of an engine has the real wells.
+            own.on_the_line().is_some()
+                || self.engines.is_none() && ratio.is_some_and(|ratio| within(WRONG, ratio))
         })
+    }
+
+    fn is_right_on_the_line(
+        &self,
+        solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
+    ) -> bool {
+        let mut lines = solved
+            .iter()
+            .flatten()
+            .flatten()
+            .filter_map(Solved::on_the_line);
+        lines.all(|line| line.is_good(self.modes()))
     }
 
     /// What makes the rate of a row less certain than its status says.
@@ -3304,7 +3346,19 @@ impl Molecule {
                     .to_string(),
             );
         }
-        if self.engines.is_some() && factors().any(Solved::is_inverted) {
+        let furthest_line = factors()
+            .filter_map(Solved::on_the_line)
+            .max_by(|a, b| furthest(&a.log, &b.log));
+        warnings.extend(furthest_line.and_then(|line| line.warning(self.modes())));
+        let no_line = factors().find_map(|solved| solved.line.as_ref()?.as_ref().err());
+        warnings.extend(no_line.map(|error| {
+            format!(
+                "the rate is not checked against the exact one on the straight line from the \
+                 minimum to the hop: {error}"
+            )
+        }));
+        let unchecked = |solved: &Solved| solved.is_inverted() && solved.on_the_line().is_none();
+        if self.engines.is_some() && factors().any(unchecked) {
             warnings.push(
                 "the rate is in the inverted regime, where a well that is not harmonic can take it \
                  far from the exact one, and this was not checked with the engine"
@@ -3485,6 +3539,9 @@ impl Molecule {
                 harmonic_ratio_to_exact: found
                     .and_then(Solved::log_ratio_to_exact)
                     .map(exp_certified),
+                instanton_over_exact_on_line: found
+                    .and_then(Solved::on_the_line)
+                    .map(|line| exp_certified(line.log)),
                 stationary_temperature_k: found
                     .filter(|solved| solved.next_order.is_some())
                     .map(Solved::temperature),
@@ -3673,6 +3730,10 @@ impl Solved {
 
     fn log_ratio_to_exact(&self) -> Option<f64> {
         self.check.quadratic.as_ref().ok()?.log_ratio_to_exact()
+    }
+
+    fn on_the_line(&self) -> Option<LineRatio> {
+        self.line.as_ref()?.as_ref().ok().copied()
     }
 
     fn product_share(&self) -> f64 {
@@ -7808,6 +7869,66 @@ mod tests {
         assert!(warning.contains("only a second search"), "{warning}");
     }
 
+    /// A Morse bond at a right angle to one that stays, with a product that is a straight line along
+    /// it. Only a second search confirms the rate, so what the instanton misses on the harmonic
+    /// surfaces gives the row no error.
+    #[test]
+    fn an_unconfirmed_rate_has_no_error_by_what_the_instanton_misses() {
+        let (rest, bond, slope) = (1.83, 2.4, -0.036_879_42);
+        let morse = move |r: f64| {
+            let (deep, wide) = (0.214_096_95, 0.764_392_06);
+            let part = (-wide * (r - rest)).exp();
+            [
+                deep * (1.0 - part).powi(2),
+                2.0 * deep * wide * part * (1.0 - part),
+            ]
+        };
+        let gate = |product: bool| {
+            let surface: EngineEval = Box::new(move |x: &[f64]| {
+                let ways = [3, 6].map(|atom| [0, 1, 2].map(|k| x[atom + k] - x[k]));
+                let lengths = ways.each_ref().map(|way| blue_norm2(way));
+                let [energy, pull] = match product {
+                    false => morse(lengths[0]),
+                    true => [morse(bond)[0] + slope * (lengths[0] - bond), slope],
+                };
+                let (stiff, stretch, bend) = (0.5, lengths[1] - 1.83, 0.1);
+                let cosine = exact_dot_f64(&ways[0], &ways[1]) / (lengths[0] * lengths[1]);
+                let pulls = [pull, stiff * stretch];
+                let turn = bend * cosine;
+                let mut gradient = vec![0.0; 9];
+                for i in [0, 1] {
+                    for k in [0, 1, 2] {
+                        let along = ways[i][k] / lengths[i];
+                        let across = ways[1 - i][k] / lengths[1 - i] - cosine * along;
+                        let own = pulls[i] * along + turn * across / lengths[i];
+                        gradient[3 * (i + 1) + k] += own;
+                        gradient[k] -= own;
+                    }
+                }
+                let springs = 0.5 * (stiff * stretch * stretch + bend * cosine * cosine);
+                Ok((energy + springs, gradient))
+            });
+            RefCell::new(RgpotGate::new(surface))
+        };
+        let elements = || ["O", "H", "H"].map(String::from).to_vec();
+        let place = |r: f64| vec![0.0, 0.0, 0.0, 0.0, 0.0, r, 0.0, 1.83, 0.0];
+        let gates = [false, true].map(gate);
+        let [low, high] = [rest, bond].map(place);
+        let minimum = State::of_engine(&gates[0], &low).unwrap();
+        let crossed = [0, 1].map(|state| State::of_engine(&gates[state], &high).unwrap());
+        let molecule = Molecule::new(
+            &[15.994_914_62, 2.014_101_78, 2.014_101_78],
+            (elements(), low, minimum),
+            (elements(), high, crossed),
+            Some(Engines::new(gates, 0.0, 0)),
+        )
+        .unwrap();
+        let row = molecule.thermal_row(300.0, 2.0 * INVERSE_CM);
+        assert_unconfirmed(&row);
+        assert!(row.harmonic_ratio_to_exact.is_some(), "{row:?}");
+        assert_eq!(row.channels.unwrap()[0].ln_error, None);
+    }
+
     /// The Hessians that a path has kept give its determinant and its curvature again.
     #[test]
     fn no_noise_on_the_hessians_changes_nothing() {
@@ -8845,6 +8966,7 @@ mod tests {
             check: channel.check(&path, beta, &mut Cost::default()),
             excess: Excess::Small(0.0),
             path,
+            line: None,
         }
     }
 
@@ -9377,13 +9499,11 @@ mod tests {
             let off = (rate / expected).ln().abs();
             assert!(off < 0.05, "{rate:e}");
             let warning = row.warning.unwrap();
-            // The molecule comes back from the product of the bent reactant, so that rate has no
-            // error.
-            assert_eq!(row.ln_rate_error.is_some(), linear_reactant);
-            assert_eq!(warning.contains(COMES_BACK), !linear_reactant, "{warning}");
-            assert!(row
-                .ln_rate_error
-                .is_none_or(|error| off < error && error < 0.4));
+            // With straight steps the molecule comes back from the product of the bent reactant, and
+            // with bonds and angles it does not.
+            assert!(!warning.contains(COMES_BACK), "{warning}");
+            let error = row.ln_rate_error.unwrap();
+            assert!(off < error && error < 0.4, "{rate:e} {error}");
             let classical = row.classical_rate_per_s.unwrap();
             assert!((classical / expected - 1.0).abs() < 0.05, "{classical:e}");
             let near_line = row.channels.unwrap()[0].near_line.unwrap();

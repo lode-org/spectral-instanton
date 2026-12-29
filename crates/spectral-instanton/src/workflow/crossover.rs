@@ -848,6 +848,10 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
 /// [`or_integrated`]. The comparison starts from the bar without the error of
 /// the products, which must not choose the formula.
 pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, counts: f64) {
+    // With other counts the row can rest on another rate, whose error is known.
+    if row.status == UNCERTAIN {
+        row.status = "ok";
+    }
     row.recommended = row.unsettled.clone().map(|best| {
         let mut best = or_integrated(row, best, counts);
         let skipped = row.bend_estimate.as_ref().filter(|_| row.bend.is_none());
@@ -2432,6 +2436,32 @@ pub(super) mod tests {
         assert_eq!((other, status), (None, UNCERTAIN));
         assert!((of_soft.expect("a bar") - 0.7).abs() < 1e-12, "{of_soft:?}");
         assert!(warning.expect("a reason").contains("no gradient"));
+
+        // The plain rate that the counts bring close to the integral has a bar.
+        let mut row = row(4.0, 2.0);
+        row.bend = None;
+        let mut turn = RotationSummary::default();
+        turn.integrated.ln_kappa = Some(2.0);
+        turn.integrated.bar.total = Some(0.01);
+        row.internal_rotation = Some(turn);
+        row.uniform = Some(UniformSummary {
+            ln_kappa: Some(4.0),
+            temperature_ratio: 0.5,
+            beside_rotation: Some(Err("no gradient".to_string())),
+            ..UniformSummary::default()
+        });
+        row.recommended = Some(best(Formula::Plain, 4.0));
+        settle(&config, &mut row);
+        for (counts, formula, status) in [
+            (0.0, Formula::RotationIntegrated, UNCERTAIN),
+            (2.0, Formula::Plain, "ok"),
+            (0.0, Formula::RotationIntegrated, UNCERTAIN),
+        ] {
+            settle_counts(&config, &mut row, counts);
+            let best = row.recommended.as_ref().expect("a rate");
+            assert_eq!((best.formula, row.status), (formula, status));
+            assert_eq!(best.bar.is_some(), status == "ok", "{best:?}");
+        }
     }
 
     #[test]

@@ -75,6 +75,10 @@ const VALLEY_HALVINGS: usize = 6;
 /// `1/3` of the change under a doubling is left of an error in `1/n²`.
 const RICHARDSON: f64 = 1.0 / 3.0;
 
+/// How much more than the middle of the orbit an end counts in the other two
+/// choices of the angle. The other end counts as much less.
+const TILT: f64 = 0.5;
+
 /// An internal rotation: `rotor` turns against `frame` about the axis from
 /// the first to the second atom of `axis`. Atoms count from zero.
 ///
@@ -145,9 +149,10 @@ pub struct RotationBar {
     pub beads: f64,
     /// Change under the last doubling of the angles.
     pub angle: f64,
-    /// Change under another choice of the angle, which weighs the two ends of
-    /// the orbit differently. The exact integral does not depend on it. This
-    /// one does, because it keeps the other modes Gaussian.
+    /// Larger change under two other choices of the angle, each of which weighs
+    /// one end of the orbit more than the other. The exact integral does not
+    /// depend on the choice. This one does, because it keeps the other modes
+    /// Gaussian.
     pub coordinate: f64,
     /// Share of the paths that wind once around the circle in a free turn.
     /// The integral leaves them out.
@@ -603,22 +608,18 @@ struct RingAngle {
 }
 
 impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
-    /// Circle through the stationary ring `y`. With `tilt` the angle weighs
-    /// one end of the orbit three times as much as the other.
+    /// Circle through the stationary ring `y`. The angle weighs the first end of
+    /// the orbit with `1 + tilt` and the last with `1 - tilt`.
     fn new(
         ring: &'r mut Ring<'p, P>,
         turn: &'r Turn,
         y: Vec<f64>,
-        tilt: bool,
+        tilt: f64,
     ) -> Result<Self, SiError> {
         let n = ring.n as f64;
         let share = (0..ring.n)
             .map(|j| {
-                let lean = if tilt {
-                    0.5 * (PI * (j as f64 + 0.5) / n).cos()
-                } else {
-                    0.0
-                };
+                let lean = tilt * (PI * (j as f64 + 0.5) / n).cos();
                 (1.0 + lean) / n
             })
             .collect();
@@ -1122,7 +1123,7 @@ fn reference<P: Pes>(
 ) -> Result<Reference, SiError> {
     let start = on_ring(orbit, ring)?;
     let saddle = ring.relax(start)?;
-    let mut circle = Circle::new(ring, turn, saddle.clone(), false)?;
+    let mut circle = Circle::new(ring, turn, saddle.clone(), 0.0)?;
     let first = circle.held[0].clone();
     let (log_gaussian, (even, odd)) = circle.log_weight(&first, false)?;
     match (even, odd) {
@@ -1279,7 +1280,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
              its negative modes disagree"
         )));
     }
-    let mut circle = Circle::new(&mut ring, &turn, coarse.saddle.clone(), false)?;
+    let mut circle = Circle::new(&mut ring, &turn, coarse.saddle.clone(), 0.0)?;
     let stable = coarse.turned.as_ref().map(|(y, _)| y.as_slice());
     let fall = settings.fall;
     let mut angles = 2;
@@ -1311,8 +1312,14 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
     let inertia = inertia(&circle);
     let energies = circle.misfit(stable)?;
 
-    let tilted =
-        Circle::new(&mut ring, &turn, coarse.saddle.clone(), true)?.integral(angles, fall)?;
+    // The end from which the beads count is a matter of how the molecule is
+    // written down.
+    let mut coordinate = 0.0_f64;
+    for tilt in [TILT, -TILT] {
+        let tilted =
+            Circle::new(&mut ring, &turn, coarse.saddle.clone(), tilt)?.integral(angles, fall)?;
+        coordinate = coordinate.max((tilted - low).abs());
+    }
 
     let turned = match (&coarse.turned, gaussian) {
         (Some((y, place)), _) => Some((cosines_of(&ring, y), *place)),
@@ -1328,7 +1335,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         )));
     }
     let fine_low =
-        Circle::new(&mut ring, &turn, fine.saddle.clone(), false)?.integral(angles, fall)?;
+        Circle::new(&mut ring, &turn, fine.saddle.clone(), 0.0)?.integral(angles, fall)?;
     forces += ring.forces;
     hvps += ring.hvps;
     noise += ring.noise;
@@ -1365,7 +1372,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         // Two weights of each ring count, each at most `1 + RICHARDSON` times.
         beads: doubling.abs() + 2.0 * (1.0 + RICHARDSON) * noise,
         angle: change,
-        coordinate: (tilted - low).abs(),
+        coordinate,
         winding: 2.0 * (-turning).exp(),
         energies: held_action::within_limit(energies, beta)?,
     };
@@ -1557,7 +1564,7 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let mut circle = Circle::new(&mut ring, &turn, y, false).expect("circle");
+        let mut circle = Circle::new(&mut ring, &turn, y, 0.0).expect("circle");
         then(&mut circle);
     }
 

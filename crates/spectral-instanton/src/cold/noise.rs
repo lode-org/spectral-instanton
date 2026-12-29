@@ -77,6 +77,26 @@ impl ForceNoise {
         }
     }
 
+    /// The same noise beside another `target` of the rate. A search that was
+    /// repeated with the default target measures it against that one.
+    pub(crate) fn beside(self, target: f64) -> Self {
+        Self {
+            allowed: self.size * target / self.target,
+            ..self
+        }
+    }
+
+    /// What two searches for one orbit measured, beside the target of the `first`.
+    /// The bar of the orbit has the larger of their targets.
+    pub(super) fn of_both(later: Option<Self>, first: Option<Self>) -> Option<Self> {
+        match (later, first) {
+            (Some(later), Some(first)) if later.target > first.target => {
+                Some(later.beside(first.target * first.allowed / first.size))
+            }
+            (later, first) => first.or(later),
+        }
+    }
+
     fn refusal(self) -> SiError {
         SiError::ForceNoise {
             noise: self.size,
@@ -116,6 +136,11 @@ impl Known {
     pub(super) fn lifted(&self) -> Option<ForceNoise> {
         let asked = self.asked?.target;
         self.found.filter(|found| found.target > asked)
+    }
+
+    /// The noise that the search measured, also where the target has room for it.
+    pub(super) fn measured(&self) -> Option<ForceNoise> {
+        self.asked.and(self.found)
     }
 
     /// Whether noise is in the targets. It can be below the one that was asked for.
@@ -652,6 +677,69 @@ pub(crate) mod tests {
             .moment;
         assert!(clean < 1.0e-9 * moment, "{clean:e}");
         assert!(noisy > moment, "{noisy:e}");
+    }
+
+    /// The noise of a search that was repeated with the default target is compared
+    /// with the target that the caller asked for.
+    #[test]
+    fn the_allowed_noise_belongs_to_the_target_that_was_asked_for() {
+        struct FailsOnce(NoisyForces, bool);
+        impl Pes for FailsOnce {
+            fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+                self.0.evaluate(xs, n, d, deriv)
+            }
+
+            fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+                if std::mem::replace(&mut self.1, false) {
+                    return Err(SiError::runtime("no product"));
+                }
+                self.0.directional(x, v)
+            }
+        }
+        let asked = 1.0e-2;
+        for fails in [false, true] {
+            let options = ColdOptions {
+                ln_kappa_target: asked,
+                ..on(ColdCurvature::Surface)
+            };
+            let mut pes = FailsOnce(NoisyForces::new(1.0e-6, 1), fails);
+            let found = rate(&mut pes, 150.0, options).expect("rate");
+            assert_eq!(found.carried_fallback.is_some(), fails);
+            // The search with the larger target need not meet the noise.
+            let Some(noise) = found.measured_noise else {
+                assert!(!fails, "no noise was measured");
+                continue;
+            };
+            let ratio = noise.allowed / noise.size * noise.target / asked;
+            assert!((ratio - 1.0).abs() < 1e-12, "{fails}: {noise:?}");
+            assert!(noise.size < noise.allowed, "{fails}: {noise:?}");
+        }
+    }
+
+    #[test]
+    fn two_searches_for_one_orbit_leave_the_noise_with_the_larger_target() {
+        let noise = |size, allowed, target| ForceNoise {
+            size,
+            allowed,
+            target,
+        };
+        // Beside a target of 1e-2 that the first search kept, and of 2e-2 that it
+        // had to take.
+        let kept = noise(1.0e-7, 2.0e-7, 5.0e-3);
+        let raised = noise(2.0e-7, 1.0e-7, 2.0e-2);
+        for (first, later, size, target) in [
+            (kept, noise(0.9e-7, 3.0e-7, 3.0e-3), 1.0e-7, 5.0e-3),
+            (kept, noise(1.5e-7, 1.0e-7, 1.5e-2), 1.5e-7, 1.5e-2),
+            (raised, noise(0.8e-7, 1.6e-7, 1.0e-2), 2.0e-7, 2.0e-2),
+            (raised, noise(3.0e-7, 2.0e-7, 3.0e-2), 3.0e-7, 3.0e-2),
+        ] {
+            let both = ForceNoise::of_both(Some(later), Some(first)).unwrap();
+            assert_eq!((both.size, both.target), (size, target));
+            let allowed = size * 1.0e-2 / target;
+            assert!((both.allowed / allowed - 1.0).abs() < 1e-12, "{both:?}");
+        }
+        assert_eq!(ForceNoise::of_both(Some(kept), None), Some(kept));
+        assert_eq!(ForceNoise::of_both(None, Some(kept)), Some(kept));
     }
 
     /// Forces that jump at one place on the path.

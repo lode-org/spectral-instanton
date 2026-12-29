@@ -384,6 +384,25 @@ fn a_turn_with_unlike_senses_has_the_rate_of_its_mirror_image() {
     assert!((right - left).abs() < 1e-5, "{right} {left}");
 }
 
+/// The bar does not depend on how the molecule is written down. Turned by 180
+/// degrees, the search runs through the same orbit from its other end.
+#[test]
+fn a_molecule_turned_round_keeps_its_bar() {
+    let turned = [[1.0, 1.0, 1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]].map(|signs| {
+        let mut top = Top::new(1e-3, 0.8);
+        for (value, sign) in top.rest.iter_mut().zip(signs.iter().cycle()) {
+            *value *= sign;
+        }
+        let rate = solve(&mut top, &Top::masses(), 170.0).expect("rate");
+        (rate.log_kappa, rate.bar.coordinate)
+    });
+    for (rate, coordinate) in turned {
+        assert!((rate - turned[0].0).abs() < 1e-6, "{turned:?}");
+        let change = (coordinate / turned[0].1 - 1.0).abs();
+        assert!(change < 0.01, "{turned:?}");
+    }
+}
+
 /// The hindrance changes sign where the orbit goes, so the orbit from the
 /// saddle turns unstable on cooling and the one turned by half a period takes
 /// over. The Gaussian rate diverges there and the integral stays smooth.

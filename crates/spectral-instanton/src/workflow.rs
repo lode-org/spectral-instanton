@@ -4931,11 +4931,13 @@ impl EngineSurface {
     }
 
     /// A step that fits everywhere, in place of one that some products could not take. The
-    /// surface has no jump where the last one of them was.
+    /// surface has no jump where the last one of them was. A jump there can be beside the
+    /// orbit, so it says nothing about other products, and [`Self::check_orbit`] looks for
+    /// one on the orbit.
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         let before = self.shortened;
-        if let Some(line) = self.mixed.take().filter(|_| self.own_step) {
-            if !self.jumps_along(&line)? {
+        if let Some(line) = self.mixed.take().filter(|_| self.own_step && !self.jumped) {
+            if !self.jumps(&LINE_INTERVALS, |share| line.at(share))? {
                 self.shorten();
             }
         }
@@ -5454,10 +5456,17 @@ fn compared_step_error(
         .map(|change| change.as_ref().map_err(SiError::runtime))
         .transpose()?;
     let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
-    let points = STEP_ERROR_POINTS
-        .rev()
-        .find(|points| step_error_products(system.masses.len(), *points) <= budget)
-        .unwrap_or(*STEP_ERROR_POINTS.start());
+    // A barrier that needs a shorter step is so narrow that few samples meet or
+    // miss it by chance. They then have to suffice where nothing else was measured.
+    let narrow = lock_engine(handle)?.shorter_step().is_some();
+    let points = if narrow && change.is_none() {
+        *STEP_ERROR_POINTS.end()
+    } else {
+        STEP_ERROR_POINTS
+            .rev()
+            .find(|points| step_error_products(system.masses.len(), *points) <= budget)
+            .unwrap_or(*STEP_ERROR_POINTS.start())
+    };
     let sampled =
         ln_kappa_step_error(system, beta, orbit, order, points, noise, pairs).map_err(failed)?;
     // The samples miss how errors add up along the propagated columns, and the
@@ -6330,6 +6339,9 @@ mod tests {
             pub static JUMP: Cell<[f64; 3]> = const { Cell::new([0.0; 3]) };
             /// How much wider the barrier is than [`NARROW`].
             pub static WIDER: Cell<f64> = const { Cell::new(1.0) };
+            /// By which share the curvature along y grows for each Angstrom from the top of
+            /// the barrier, to both sides. It has a corner there.
+            pub static STIFFER: Cell<f64> = const { Cell::new(0.0) };
             /// Size of the noise of the slope in eV/Angstrom.
             pub static NOISE: Cell<f64> = const { Cell::new(0.0) };
         }
@@ -6354,8 +6366,11 @@ mod tests {
                 let width = width * WIDER.get();
                 let top = height / (x / width).cosh().powi(2);
                 let beyond = x > place;
+                let growth = STIFFER.get();
+                let stiff = 20.0 * (1.0 + growth * x.abs());
                 *energy = top
-                    + 10.0 * (y * y + 2.0 * z * z)
+                    + 0.5 * stiff * y * y
+                    + 20.0 * z * z
                     + if beyond {
                         slope_jump * (x - place) + energy_jump
                     } else {
@@ -6367,7 +6382,8 @@ mod tests {
                 let bits = x.to_bits().wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let noise = (bits >> 32) as f64 / f64::from(u32::MAX) - 0.5;
                 let step = step + NOISE.get() * noise;
-                *forces.cast::<[f64; 3]>() = [-slope - step, -20.0 * y, -40.0 * z];
+                let across = 10.0 * growth * x.signum() * y * y;
+                *forces.cast::<[f64; 3]>() = [-slope - step - across, -stiff * y, -40.0 * z];
             }
             0
         }
@@ -7045,6 +7061,148 @@ mod tests {
         let known = known(1.0 / (KB_DEFAULT * 700.0));
         assert!((value - known).abs() < 6.0e-5, "{value} {known}");
         quartic::WIDER.set(1.0);
+    }
+
+    /// Hessians between which the determinant interpolates are made of the same products.
+    #[test]
+    fn an_interpolated_row_starts_again_with_a_shorter_step() {
+        // A corner beside the orbit, which displacements with the first step reach.
+        quartic::JUMP.set([0.0187, 1.7e-4, 0.0]);
+        quartic::WIDER.set(0.0134 / quartic::NARROW[1]);
+        let row = |config: &WorkflowConfig| narrow_rows(config, true, 0).0.pop().expect("a row");
+        let certified = row(&narrow_config(&[597.1], Strictness::Certified));
+        let mut config = narrow_config(&[597.1], Strictness::Production);
+        config.determinant = crate::DeterminantRoute::Interpolated;
+        let found = row(&config);
+        quartic::JUMP.set([0.0; 3]);
+        quartic::WIDER.set(1.0);
+        let step = found.evaluations.hvp_step_bohr;
+        assert_eq!(step, Some(0.25 * FOUR_CALL_STEP_BOHR));
+        let exact = certified.ln_kappa.expect("a certified rate");
+        let value = found.ln_kappa.expect("a rate");
+        let bar = found.stopping_bar.total.expect("a bar");
+        assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
+        assert!(bar < 2.0e-4, "{bar:e}");
+        // The direct determinant with the first step would take as many again.
+        let forces = found.evaluations.forces;
+        assert!(forces < 20_000, "{forces}");
+    }
+
+    /// Displacements meet a kink that the orbit does not reach. That is no jump for the other
+    /// products, and points that give a rate with the first step keep it.
+    #[test]
+    fn a_kink_beside_the_orbit_costs_no_rate() {
+        let rows = [
+            (0.0136, 650.4, [0.0171, 4.37e-3, 0.0], Some(5.899162)),
+            (0.0173, 452.7, [0.0208, 5.87e-3, 0.0], None),
+        ];
+        for (width, kelvin, kink, certified) in rows {
+            quartic::JUMP.set(kink);
+            quartic::WIDER.set(width / quartic::NARROW[1]);
+            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            config.determinant = crate::DeterminantRoute::Interpolated;
+            let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+            quartic::JUMP.set([0.0; 3]);
+            quartic::WIDER.set(1.0);
+            let value = row.ln_kappa.expect("a rate");
+            let shorter = row.evaluations.hvp_step_bohr.is_some();
+            assert_eq!(shorter, certified.is_some(), "{kelvin}");
+            if let Some(exact) = certified {
+                let bar = row.stopping_bar.total.expect("a bar");
+                assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
+            }
+        }
+    }
+
+    /// The row starts again with a shorter step, and its points split where the curvature
+    /// across the orbit has a corner.
+    #[test]
+    fn a_row_with_a_shorter_step_splits_its_points_at_a_corner() {
+        quartic::JUMP.set([0.02, 1.0e-3, 0.0]);
+        quartic::WIDER.set(1.6);
+        quartic::STIFFER.set(100.0);
+        let mut config = narrow_config(&[562.5], Strictness::Production);
+        let mut row = |route| {
+            config.determinant = route;
+            narrow_rows(&config, true, 0).0.pop().expect("a row")
+        };
+        let direct = row(crate::DeterminantRoute::Direct);
+        let found = row(crate::DeterminantRoute::Interpolated);
+        quartic::JUMP.set([0.0; 3]);
+        quartic::WIDER.set(1.0);
+        quartic::STIFFER.set(0.0);
+        let step = found.evaluations.hvp_step_bohr.expect("a shorter step");
+        assert!(step <= 0.25 * FOUR_CALL_STEP_BOHR, "{step:e}");
+        // 65 points show the corner, and the two sides take at least 17 each.
+        let nodes = found.evaluations.interpolation_nodes.expect("points");
+        assert!(nodes > 65 && found.evaluations.determinant_fallback.is_none());
+        let [exact, value] = [&direct, &found].map(|row| row.ln_kappa.expect("a rate"));
+        let bar = found.stopping_bar.total.expect("a bar");
+        assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
+        assert!(bar < 2.0e-4, "{bar:e}");
+    }
+
+    /// Hessians with the new step would stand in one table with those of the old one.
+    #[test]
+    fn no_more_points_are_measured_after_the_step_became_shorter() {
+        quartic::JUMP.set([0.0187, 1.7e-4, 0.0]);
+        quartic::WIDER.set(0.0134 / quartic::NARROW[1]);
+        let mut surface = quartic::narrow_barrier();
+        surface.own_step = true;
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+        let (mut gate, handle) = surface_gate(surface, source);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let (engine, at) = (Arc::clone(&handle), Arc::clone(&calls));
+        gate.set_mixed_step(move || {
+            let mut engine = lock_engine(&engine)?;
+            let shorter = engine.shorten_a_mixed_step()?;
+            if shorter {
+                at.lock().expect("calls").push(engine.calls);
+            }
+            Ok(shorter)
+        });
+        let system = ColdSystem {
+            masses: &[200.0 * AMU; 3],
+            x_ts: &[0.0; 3],
+            e_ts: quartic::NARROW[0] * EV_TO_HARTREE,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 597.1);
+        let refused =
+            crate::cold_ln_kappa_interpolated(&mut gate, &system, beta, ColdOptions::default());
+        quartic::JUMP.set([0.0; 3]);
+        quartic::WIDER.set(1.0);
+        let error = refused.expect_err("a table with two steps");
+        assert!(error.stays_on_a_tighter_orbit(), "{error}");
+        let made = lock_engine(&handle).expect("engine").calls;
+        assert_eq!(*calls.lock().expect("calls"), [made]);
+    }
+
+    /// The orbit is inside the barrier of the last case for so short a time that
+    /// 20 samples find a fifth of the error of the step.
+    #[test]
+    fn enough_samples_tell_the_step_error_of_an_interpolated_row() {
+        let products = |wider: f64, kelvin: f64| {
+            quartic::WIDER.set(wider);
+            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            config.determinant = crate::DeterminantRoute::Interpolated;
+            let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+            quartic::WIDER.set(1.0);
+            assert!(row.evaluations.hvp_step_bohr.is_some());
+            row.stopping_bar
+                .products
+                .expect("the error of the products")
+        };
+        // What 512 samples find.
+        for (wider, kelvin, settled) in [(1.4, 900.0 / 1.4, 3.25e-5), (1.4, 500.0 / 1.4, 1.467e-4)]
+        {
+            let found = products(wider, kelvin);
+            assert!(
+                (found / settled - 1.0).abs() < 0.3,
+                "{wider} {kelvin} {found:e}"
+            );
+        }
     }
 
     #[test]

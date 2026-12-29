@@ -13,8 +13,8 @@ use super::{
 };
 use crate::loose_modes::LooseModes;
 use crate::two_passes::{
-    between, compare, pointer, second_valley, shared_rate, straightens, Anchor, Kind, Other, Pass,
-    Pointer, Probe, Valley,
+    between, compare, image, pointer, second_valley, shared_rate, straightens, Anchor, Kind, Other,
+    Pass, Pointer, Probe, Valley,
 };
 use crate::uniform_rate::known_saddle;
 use crate::units::BOHR_TO_ANGSTROM;
@@ -26,6 +26,9 @@ use crate::{ColdSystem, CrossoverFamily, Pes, SiError, KB_DEFAULT};
 pub struct SecondPassReport {
     /// Whether the potential only gets flat there and has no saddle of its own.
     pub shoulder: bool,
+    /// Whether it is the saddle of a free molecule again in another place, such as its mirror
+    /// image. The symmetry number of the saddle counts both, so `ln_kappa` is for each of them.
+    pub image: bool,
     /// Energy of its saddle above that of the rates.
     pub energy_kcal_mol: Option<f64>,
     /// Farthest that an atom moves from one saddle to the other.
@@ -44,6 +47,9 @@ pub struct SecondPassSummary {
     /// 1 where the potential has a second pass or a shoulder, and goes to 0 where it is
     /// not flat for the temperature of the row.
     pub share: f64,
+    /// See [`SecondPassReport::image`].
+    #[serde(skip)]
+    pub image: bool,
     pub ln_kappa: Option<f64>,
     pub bar: SecondPassBar,
     /// Weight of the side of the second pass where the path crosses the barrier.
@@ -160,7 +166,8 @@ pub(super) fn add<P: Pes>(
         Ok(Some(second)) => second,
         Ok(None) => {
             summary.refusal = Some(
-                "the orbits pointed to a second pass or a shoulder, and the surface has none"
+                "the orbits pointed to a second pass or a shoulder, and the surface has none that \
+                 is low enough to be one motion with the saddle"
                     .to_string(),
             );
             summary.wall_seconds = started.elapsed().as_secs_f64();
@@ -184,7 +191,8 @@ pub(super) fn add<P: Pes>(
             return;
         }
     };
-    summary.shoulder = second.kind != Kind::Saddle;
+    summary.shoulder = matches!(second.kind, Kind::Shoulder { .. });
+    summary.image = second.kind == Kind::Image;
     summary.energy_kcal_mol = Some(second.energy * HARTREE_TO_KCAL_MOL);
     summary.distance_angstrom = Some(second.distance * BOHR_TO_ANGSTROM);
     summary.coordinates_angstrom = system.molecule.then(|| {
@@ -278,6 +286,7 @@ pub(super) fn add<P: Pes>(
                 }
                 SecondPassSummary {
                     share,
+                    image: second.kind == Kind::Image,
                     ln_kappa: Some(rate.ln_kappa),
                     bar: SecondPassBar {
                         total: Some(rate.model + rate.numerical),
@@ -313,6 +322,21 @@ fn is_linear(system: &ColdSystem<'_>) -> bool {
     )
 }
 
+/// The image of the saddle at `x` or farther on, where the way there stays low at `beta`.
+fn joined_image<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    hessian: &[f64],
+    x: &[f64],
+    beta: f64,
+) -> Result<Option<Pass>, SiError> {
+    let Some(pass) = image(system, hessian, x, true)? else {
+        return Ok(None);
+    };
+    let joined = !straightens(system, &pass.x)? && pass.is_joined(pes, system, beta)?;
+    Ok(joined.then_some(pass))
+}
+
 /// The second pass or the shoulder, or `None` where the surface has neither. An error says
 /// that there is one and that no search found its place.
 fn search<P: Pes>(
@@ -322,7 +346,15 @@ fn search<P: Pes>(
     pointer: &Pointer,
     [slowest, hottest]: [f64; 2],
 ) -> Result<Option<Pass>, SiError> {
-    let start = match second_valley(pes, system, hessian, pointer, hottest)? {
+    let valley = match second_valley(pes, system, hessian, pointer, hottest) {
+        Ok(valley) => valley,
+        // The floor can turn too much to be followed to a place that the symmetry gives.
+        Err(error) => {
+            let pass = joined_image(pes, system, hessian, &pointer.start, hottest)?;
+            return pass.map(Some).ok_or(error);
+        }
+    };
+    let start = match valley {
         // No search has to find out that the valley is that of the first pass turned over.
         Valley::Second(start) if straightens(system, &start)? => return Ok(None),
         Valley::Second(start) => start,
@@ -344,9 +376,15 @@ fn search<P: Pes>(
         Ok(search) => {
             let (x, energy) = match search.found {
                 Some(found) => (found.x, found.energy),
-                None => (start.clone(), pes.settled(&start)?.0),
+                None => {
+                    let pass = joined_image(pes, system, hessian, &start, hottest)?;
+                    if pass.is_some() {
+                        return Ok(pass);
+                    }
+                    (start.clone(), pes.settled(&start)?.0)
+                }
             };
-            match compare(system, hessian, &x, energy, pointer)? {
+            match compare(system, hessian, &x, energy, &start, pointer)? {
                 Other::Second(pass) => {
                     return Ok((!straightens(system, &pass.x)?).then_some(pass));
                 }
@@ -355,6 +393,10 @@ fn search<P: Pes>(
         }
         Err(error) => error.to_string(),
     };
+    // A soft mode can lead the search away from a saddle whose place the symmetry gives.
+    if let Some(pass) = joined_image(pes, system, hessian, &start, hottest)? {
+        return Ok(Some(pass));
+    }
     let distance =
         (start.iter().zip(system.x_ts)).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
     Err(SiError::runtime(format!(

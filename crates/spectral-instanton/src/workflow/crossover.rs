@@ -393,10 +393,7 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
     }
     let formula = row.recommended.as_ref().map(|best| best.formula);
     if let (Some(best), Some(Formula::TwoPasses)) = (&row.recommended, formula) {
-        let own = row
-            .second_pass
-            .as_ref()
-            .and_then(|second| second.bar.numerical);
+        let known = (row.second_pass.as_ref()).is_some_and(|second| second.bar.numerical.is_some());
         let products = row
             .uniform
             .as_ref()
@@ -404,7 +401,8 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         return Some(Estimate {
             ln_kappa: best.ln_kappa,
             bar: best.bar,
-            numerical: own.map(|own| own + products),
+            // By the share of each rate that it is made of.
+            numerical: known.then_some(best.numerical + products),
         });
     }
     if let (Some(best), Some(_)) = (&row.recommended, straightening_shift(row)) {
@@ -1291,7 +1289,9 @@ fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
     // Where the rate over both is known badly, and says no more than that the one of the
     // orbit is right within its own smaller bar.
     if let (Some(wide), Some(narrow)) = (bar, best.bar) {
-        if wide > WIDE_BAR && narrow < wide && (share * gap).abs() <= narrow {
+        // The orbit can be one for both images, and then its rate counts otherwise.
+        let agree = !second.image && (share * gap).abs() <= narrow;
+        if wide > WIDE_BAR && narrow < wide && agree {
             return Recommendation {
                 reason: format!(
                     "{}. The potential has a second pass or a shoulder next to the saddle, and the \
@@ -1305,6 +1305,10 @@ fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
     }
     let part = if rest > 0.0 {
         format!(", and has a share of {share:.2} here because that place is not flat for this temperature")
+    } else if second.image {
+        ". The second one is the saddle in another place, which the symmetry number of the saddle \
+         counts, so this is the rate for each of them"
+            .to_string()
     } else {
         String::new()
     };

@@ -35,7 +35,8 @@ const ROTATION: f64 = 0.05;
 /// Parts of the thermal time that give what the sum over all paths misses, where the exact rate is
 /// lost. The first two that have both rates count.
 const WARMER: [f64; 5] = [0.8, 0.65, 0.5, 0.4, 0.3];
-/// Largest change of what the sum misses down to the own temperature, by that between the two.
+/// Largest change down to the own temperature, by that between two warmer ones, of what the sum
+/// misses and of what the steps change.
 const CHANGE_IN_THE_COLD: f64 = 2.0;
 
 /// Steps with their energies and slopes that a polynomial between two of them has.
@@ -433,15 +434,18 @@ impl EngineLine {
     /// The exact rate on the line for a coupling of one hartree at the hop.
     fn exact(&self, beta: f64) -> Result<ExactRate, SiError> {
         let fine = self.exact_on(&self.fine, beta)?;
-        // Noise of the engines and too long a step both change it, and hardly more in the cold, where
-        // rounding errors can take the rate on the coarse steps first.
+        // Noise of the engines and too long a step both change it. In the cold rounding errors can
+        // take the rate on the coarse steps first, and two warmer temperatures have the change.
         let steps = match self.away_from_coarse(&fine, beta) {
             Err(SiError::Runtime(lost)) => {
                 let mut warmer = WARMER.iter().filter_map(|part| {
                     let fine = self.exact_on(&self.fine, part * beta).ok()?;
                     self.away_from_coarse(&fine, part * beta).ok()
                 });
-                warmer.next().ok_or(SiError::Runtime(lost))?
+                let (Some(near), Some(far)) = (warmer.next(), warmer.next()) else {
+                    return Err(SiError::Runtime(lost));
+                };
+                near + CHANGE_IN_THE_COLD * (near - far).abs()
             }
             steps => steps?,
         };

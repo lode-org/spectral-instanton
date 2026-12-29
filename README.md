@@ -68,12 +68,13 @@ prints:
 
 | `temperature_k` | `status` | `ln_kappa` | `stopping_bar.total` | `orbit.cosines` |
 |---|---|---|---|---|
-| 150.0 | `ok` | 8.16139185809867 | 9.89e-8 | 48 |
-| 100.0 | `ok` | 17.958659304044595 | 9.31e-8 | 96 |
+| 150.0 | `ok` | 8.161391858098664 | 8.02e-8 | 48 |
+| 100.0 | `ok` | 17.958659304044595 | 5.80e-8 | 96 |
 
-The last digits of `ln_kappa` can move with the BLAS library and the
-processor; the change stays inside the stopping bar. The whole run takes
-well under a second.
+The last digits of `ln_kappa` can move with the BLAS library, which chooses
+its kernels by the processor; the change stays inside the stopping bar. The
+elementary functions and the sums give the same bits on every processor. The
+whole run takes well under a second.
 
 The same file drives the other two commands:
 
@@ -89,7 +90,7 @@ cargo run --release --bin spectral-instanton -- rate examples/config/proton.toml
 ```
 
 This is a two-coordinate model at 150 K. Expected: one row with `status`
-`ok`, `ln_kappa` 1114.3970945219687, `stopping_bar.total` 5.1e-8,
+`ok`, `ln_kappa` 1114.397094522047, `stopping_bar.total` 8.5e-8,
 `orbit.cosines` 48 and `orbit.morse_index` 1.
 
 ### Reading the result

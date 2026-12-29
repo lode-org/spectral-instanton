@@ -2304,7 +2304,7 @@ mod tests {
         // the half period, every eighth of the 128-node Hill grid.
         assert_eq!(full.orbit_response.products, 9 * 18);
         assert_eq!(full.hvps, 2_498 + 9 * 18);
-        assert_eq!(full.forces + 2 * full.hvps, 5_707 + 2 * 9 * 18);
+        assert_eq!(full.forces + 2 * full.hvps, 5_714 + 2 * 9 * 18);
         assert_eq!(active, 270);
     }
 

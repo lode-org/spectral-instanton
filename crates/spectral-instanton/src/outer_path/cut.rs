@@ -112,10 +112,10 @@ impl Cut {
     /// Displacement from the floor at the distance `s` along it.
     fn off(&self, s: f64) -> Vec<f64> {
         let last = self.nodes.len() - 1;
-        let next = self.nodes.partition_point(|node| node.s < s);
-        if next == 0 || next > last {
+        if s < self.nodes[0].s || s > self.nodes[last].s {
             return vec![0.0; self.off[0].len()];
         }
+        let next = (self.nodes.partition_point(|node| node.s < s)).max(1);
         let (a, b) = (self.nodes[next - 1].s, self.nodes[next].s);
         let share = (s - a) / (b - a);
         (self.off[next - 1].iter().zip(&self.off[next]))

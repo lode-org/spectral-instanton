@@ -15,6 +15,8 @@ enum Path {
     Line,
     /// The same without a potential before this place.
     Torn(f64),
+    /// The same with a slope before this place that goes down without an end.
+    Endless(f64),
     /// One atom on a circle with two barriers, so both lead between the same wells.
     Ring,
 }
@@ -59,7 +61,16 @@ impl Path {
             let [a, da] = hump([0.02, 0.0, 1.0], x[0]);
             let [b, db] = hump([0.016, 7.0, 2.2], x[0]);
             let across = 0.5 * 0.05 * (x[1] * x[1] + x[2] * x[2]);
-            return (a + b + across, vec![da + db, 0.05 * x[1], 0.05 * x[2]]);
+            let far = match self {
+                Path::Endless(from) => (from - x[0]).max(0.0),
+                _ => 0.0,
+            };
+            let down = 0.002 * far * far / (1.0 + far);
+            let slope = 0.002 * far * (2.0 + far) / (1.0 + far).powi(2);
+            return (
+                a + b + across - down,
+                vec![da + db + slope, 0.05 * x[1], 0.05 * x[2]],
+            );
         }
         let (mut energy, mut gradient) = (0.0, vec![0.0; 9]);
         for (i, j, ends) in [(0, 1, false), (1, 2, false), (0, 2, true)] {
@@ -284,7 +295,12 @@ fn a_hill_that_leads_back_to_the_start_takes_nothing_off() {
 
 #[test]
 fn a_hill_without_a_known_start_leaves_the_row_undecided() {
-    let torn = Path::Torn(-2.5);
+    for path in [Path::Torn(-2.5), Path::Endless(-2.5)] {
+        check_undecided(path);
+    }
+}
+
+fn check_undecided(torn: Path) {
     let report = run(torn, "", "", "[24.0]");
     let row = &report.results[0];
     let hill = row.further_hill.as_ref().expect("a further hill");

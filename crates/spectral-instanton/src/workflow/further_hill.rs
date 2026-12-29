@@ -464,7 +464,7 @@ impl Search<'_> {
                 .collect();
             let profile = Profile::new(&stations, path.ending == Ending::Flat);
             let mut hills = Vec::new();
-            let mut whole = !matches!(path.ending, Ending::Lost(_));
+            let mut whole = !matches!(path.ending, Ending::Lost(_) | Ending::Endless);
             for hill in profile.hills(size.barrier) {
                 if !self.is_felt(&profile, hill, rows) {
                     continue;
@@ -971,9 +971,8 @@ impl Search<'_> {
         let undecided = over
             .then(|| self.undecided(row, &own, profiles, &counted, loss.loss))
             .flatten();
-        let doubt = over
-            .then(|| self.doubt(row, &own, profiles, &counted, loss.loss))
-            .flatten();
+        let group = if over { &counted } else { &all };
+        let doubt = self.doubt(row, &own, profiles, group, loss.loss);
         let total = loss.bar.total();
         let why = |wanted: bool| {
             (hills.iter())
@@ -1001,7 +1000,7 @@ impl Search<'_> {
                  and has no bar. If the hill leads back, it takes nothing off, and ln kappa = \
                  {other:.2} into the well is the right one. {KEY} = false or true decides it"
             )
-        } else if let Some(why) = doubt {
+        } else if let Some(why) = doubt.filter(|_| over) {
             format!(
                 "the shortest path over the further hill behind the well beside the barrier is \
                  not known: {why}. So the loss at this hill can be too large, and this rate has \

@@ -162,6 +162,12 @@ fn the_path_over_a_hill_in_a_bend_cuts_the_corner() {
     assert_eq!(cut.doubt, None);
     assert!((action - exact).abs() < 0.12, "{action}");
     assert!(weaker > 0.0);
+    // The next path starts from this one, with its ends too.
+    let ends = [0, cut.nodes.len() - 1];
+    assert_eq!(
+        ends.map(|k| cut.off(cut.nodes[k].s)),
+        ends.map(|k| cut.off[k].clone())
+    );
     let [known, unsure] = cut.action(|_| 0.0, 8.0);
     assert!((known - (action - weaker)).abs() < 1.0e-12);
     assert!(unsure < 0.5, "{unsure}");

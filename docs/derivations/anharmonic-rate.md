@@ -32,7 +32,25 @@ the first derivatives of that volume. \(\Gamma\) is extrapolated in \(1/N^2\).
 of the mapped time of the orbit, and cosine series carry the second and third
 derivatives to the beads. The beads lie on the orbit and not on the stationary ring.
 The two differ by \(O(1/N^2)\), which the extrapolation removes. So a ring with more
-beads costs no surface call. \(M\) starts at 8 and doubles until \(\Gamma\) changes by
+beads costs no surface call.
+
+That difference is small across the path and can be large along it. In the cold a motion
+along the path that changes the energy of the orbit costs almost no action, and the
+ring moves far for a small force. Beads at equal times then need many doublings. The
+beads therefore sit at the angles
+
+\[
+\theta_k=s_k+\sum_{j=1}^{8}b_j\sin js_k,\qquad s_k=\pi\,(k+\tfrac12)/N,
+\]
+
+with \(\theta=2\pi\tau/\beta\) and \(N\) distinct beads. One Newton step of the ring
+gives the displacement of every bead, with \(V'=\ddot x\) on the orbit, and a least-squares fit
+to its part along the path gives the change of \(b\). This is repeated until the angles
+stay. It costs no surface call either. Where the beads would crowd or the steps do not
+end, they keep equal times, and two such rings are never extrapolated with others. The
+limit is the same for both.
+
+\(M\) starts at 8 and doubles until \(\Gamma\) changes by
 less than \(2\times10^{-3}\). On a surface without third and fourth derivatives of its
 own a change below the error of the difference step is enough, up to \(10^{-2}\). The last
 change is part of the bar, so noise of the surface in these derivatives shows there.
@@ -59,7 +77,7 @@ V^{(4)}(g,b,c,d)=-V^{(3)}(Lb,c,d)-V^{(3)}(b,Lc,d)-V^{(3)}(b,c,Ld),
 \]
 
 and in the same way for the third ones. The fourth-derivative term is the integral
-over the times by the trapezoidal rule. A fitted surface that joins two forms has a
+over the times by the trapezoidal rule, with the density \(ds/d\theta\) of the beads. A fitted surface that joins two forms has a
 narrow peak in its fourth derivative there, which a few beads can miss.
 
 The correction of \(\ln\kappa\) is \(\Gamma\) of the orbit less that of the

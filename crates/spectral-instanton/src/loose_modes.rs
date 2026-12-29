@@ -752,7 +752,7 @@ mod tests {
             x: &[f64],
             v: &[f64],
         ) -> Result<Option<Vec<f64>>, SiError> {
-            (self.noise > 0.0).then(|| self.product(x, v)).transpose()
+            (self.noise != 0.0).then(|| self.product(x, v)).transpose()
         }
 
         fn has_directional_second_derivative(&self) -> bool {
@@ -804,8 +804,8 @@ mod tests {
         }
     }
 
-    /// The short step gives less than half of this mode, or up to several times as much.
-    /// The bar takes the larger size, and needs both.
+    /// With noise the short step gives half of this mode, or half as much again. The bar
+    /// takes the larger size, and needs both.
     #[test]
     fn the_larger_size_of_noisy_derivatives_counts() {
         let model = Plane { c: 3e-9, ..PLANE };
@@ -816,7 +816,7 @@ mod tests {
         let exact = still.larger(&size).expect("a size");
         assert_eq!(exact, still.size(beta).expect("a size"));
         let mut less = 0;
-        for noise in [1e-7, 2e-7, 3e-7, 4e-7, 5e-7] {
+        for noise in [1e-7, 3e-7, 5e-7, -1e-7, -3e-7, -5e-7] {
             let own = modes(&mut Plane { noise, ..model });
             let short = own.short.as_deref().expect("a short step");
             let (long, short) = (own.size(beta).unwrap(), short.size(beta).unwrap());

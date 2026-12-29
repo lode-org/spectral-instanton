@@ -8,10 +8,13 @@
 //! [`Pes::independent_product`]. This gives a few samples of the noise that all components of
 //! the forces have in one call. A Hessian with noise of this kind has a mixture of the samples
 //! in each column. The rate is put together again with such Hessians, without another call.
+//!
+//! The same calls give the noise of the energies. A rate takes one energy with its full
+//! weight, that of the minimum, which every other energy counts from.
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::blue_norm2;
+use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64};
 
 use crate::error::SiError;
 use crate::pes::Pes;
@@ -25,6 +28,10 @@ pub(super) const DIRECTIONS: usize = 8;
 /// `n(h)` for it, the products `(4 n(h) - n(2 h)) / 3` and `(4 n(h/2) - n(h)) / 3` differ by
 /// `(5 n(h) - n(2 h) - 4 n(h/2)) / 3`, which has `sqrt(357 / 72) s / h`.
 const COLUMN_SHARE: f64 = 0.317_553_7;
+/// Parts of the energies at one, two and four steps in which every smooth surface cancels up to
+/// the fourth order. The first is for the differences of both sides, the second for their sums.
+const ODD: [f64; 3] = [16.0, -10.0, 1.0];
+const EVEN: [f64; 3] = [64.0, -20.0, 1.0];
 /// Times that a rate is put together again.
 pub(super) const DRAWS: usize = 32;
 /// Error of `ln k` over the standard deviation of its changes. Three standard errors, since
@@ -78,6 +85,35 @@ impl Signs {
 pub(super) struct HessianNoise {
     /// Samples of the noise in a column.
     pub(super) columns: Vec<Vec<f64>>,
+    /// Samples of the noise in an energy.
+    pub(super) energies: Vec<f64>,
+}
+
+/// Samples of the noise of one energy, from the energies beside one geometry along each
+/// direction. Directions with other steps are left out.
+fn energy_samples(along: &[[[f64; 3]; 3]]) -> Vec<f64> {
+    let Some([[_, reference, _], ..]) = along.first() else {
+        return Vec::new();
+    };
+    let even_steps = |points: &&[[f64; 3]; 3]| {
+        let [one, two, four] = points.map(|[step, ..]| step);
+        (two / one - 2.0).abs() < 1e-9 && (four / one - 4.0).abs() < 1e-9
+    };
+    let sample = |points: &[[f64; 3]; 3], parts: [f64; 3], sign: f64| -> f64 {
+        let sides = points.map(|[_, up, down]| (up - reference) + sign * (down - reference));
+        exact_dot_f64(&sides, &parts) / (2.0_f64.sqrt() * blue_norm2(&parts))
+    };
+    let used = || along.iter().filter(even_steps);
+    let mut samples: Vec<f64> = used().map(|points| sample(points, ODD, -1.0)).collect();
+    // The energy in the middle is in all sums. What it leaves is not noise of the others.
+    let sums: Vec<f64> = used().map(|points| sample(points, EVEN, 1.0)).collect();
+    if sums.len() > 1 {
+        let count = sums.len() as f64;
+        let mean = exact_sum_f64(&sums) / count;
+        let whole = (count / (count - 1.0)).sqrt();
+        samples.extend(sums.iter().map(|sum| whole * (sum - mean)));
+    }
+    samples
 }
 
 impl HessianNoise {
@@ -86,23 +122,38 @@ impl HessianNoise {
         let mut signs = Signs::new(1);
         let length = 1.0 / (x.len() as f64).sqrt();
         let mut columns = Vec::with_capacity(DIRECTIONS);
+        let mut along = Vec::with_capacity(DIRECTIONS);
         for _ in 0..DIRECTIONS {
             let direction: Vec<f64> = x.iter().map(|_| signs.next() * length).collect();
             let Some(again) = surface.independent_product(x, &direction)? else {
                 return Ok(None);
             };
+            let near = surface.energies_of_product();
             let product = surface.product(x, &direction)?;
+            let far = surface.energies_of_product();
+            if let (&[one, two], Some(&four)) = (&near[..], far.last()) {
+                along.push([one, two, four]);
+            }
             let apart = product.iter().zip(again);
             columns.push(apart.map(|(a, b)| COLUMN_SHARE * (a - b)).collect());
         }
-        Ok(Some(Self { columns }))
+        Ok(Some(Self {
+            columns,
+            energies: energy_samples(&along),
+        }))
     }
 
     /// The samples of two geometries of one surface.
     pub fn with(&self, other: &Self) -> Self {
         Self {
             columns: [&self.columns[..], &other.columns].concat(),
+            energies: [&self.energies[..], &other.energies].concat(),
         }
+    }
+
+    /// Standard deviation of one energy, zero where it was not measured.
+    pub fn of_an_energy(&self) -> f64 {
+        blue_norm2(&self.energies) / (self.energies.len().max(1) as f64).sqrt()
     }
 
     /// Factor below which [`Self::draw`] changes a rate in first order, for a surface with
@@ -278,6 +329,40 @@ mod tests {
         let size = |values: &[f64]| blue_norm2(values) / (values.len() as f64).sqrt();
         let ratio = size(&drawn) / size(&taken);
         assert!((ratio - 1.0).abs() < 0.15, "{ratio}");
+    }
+
+    /// The surface bends more and less along its way, and nothing of that counts as noise.
+    #[test]
+    fn the_energies_beside_a_geometry_show_their_noise() {
+        let mut signs = Signs::new(3);
+        let mut points = |noise: f64| -> Vec<[[f64; 3]; 3]> {
+            let mut along = |slope: f64| {
+                [0.5, 1.0, 2.0].map(|part| {
+                    let step = part * STEP;
+                    let [up, down] = [step, -step].map(|s| {
+                        let smooth = s * (slope + s * (0.3 + s * (0.5 - 0.4 * s)));
+                        -76.0 + smooth + noise * signs.normal()
+                    });
+                    [step, up, down]
+                })
+            };
+            (0..200).map(|k| along(0.01 * f64::from(k % 7))).collect()
+        };
+        let size = |along: &[[[f64; 3]; 3]]| {
+            let energies = energy_samples(along);
+            assert_eq!(energies.len(), 400);
+            let columns = Vec::new();
+            HessianNoise { columns, energies }.of_an_energy()
+        };
+        let none = size(&points(0.0));
+        assert!(none < 1e-13, "{none:e}");
+        let mut noisy = points(1e-7);
+        let found = size(&noisy);
+        assert!((found / 1e-7 - 1.0).abs() < 0.12, "{found:e}");
+        // One product that was taken with another step says nothing here.
+        noisy[3][2][0] *= 0.9;
+        assert_eq!(energy_samples(&noisy).len(), 398);
+        assert!(energy_samples(&[]).is_empty());
     }
 
     #[test]

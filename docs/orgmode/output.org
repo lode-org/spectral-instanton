@@ -149,7 +149,7 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 | =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to, with the error of its products.                                                                                                    |
 | =integrated.bar.beads=              | Estimate: the change when the beads are doubled, and what noise in the forces leaves open in the rings.                                                               |
 | =integrated.bar.angle=              | Estimate: the change when the angles are doubled.                                                                                                                     |
-| =integrated.bar.coordinate=         | Estimate: the change when the angle is averaged over the orbit with other weights. It shows part of what the Gaussian treatment of the other modes leaves out.        |
+| =integrated.bar.coordinate=         | Estimate: the larger change when the angle counts one end of the orbit more or the other. It shows part of what the Gaussian treatment of the other modes leaves out. |
 | =integrated.bar.winding=            | Estimate: the share of the paths that turn once around the circle, for a free turn. The integral leaves them out.                                                     |
 | =gaussian.orbit=                    | =saddle=, =half-period= for the orbit turned by half a period, or =turned= for the stable orbit at another angle.                                                     |
 | =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that orbit. It is the returned =ln_kappa= of a =gaussian= row.                                                                                   |
@@ -174,11 +174,15 @@ Below the crossover it is null with =bend_integral= in the configuration, on a s
 | Field         | Meaning                                                                                                              |
 |---------------+----------------------------------------------------------------------------------------------------------------------|
 | =shift=       | Estimate of what the integral over the bend adds to =ln κ=, negative where the rate without it is too high. Null when it was refused. |
-| =bar=         | Error of the integral at the saddle. Null below the crossover, where nothing measures the estimate.                   |
+| =bar=         | Error of =shift=: of the integral at the saddle, and below the crossover the estimated distance to the integral over the bend. Null when it was refused. |
 | =evaluations= | Gradients, products and whole Hessians that it took.                                                                 |
 | =refusal=     | Why there is no estimate. The bend then counts as soft.                                                              |
 
-Below the crossover the estimate follows the bend in one direction on a ring of few beads, to two points. The bend is integrated where 1.5 times the shift exceeds the bar of the recommended rate, or the shift exceeds 0.3. Beyond that it is too small: on the CBE surface of H + CH4 it was within 0.03 of the integral from 300 to 120 K, and gave −0.40 at 100 K where the integral gives −0.59. A bar of null counts as 0.1.
+Below the crossover the estimate follows the bend both ways along one direction, to two points each, on a ring of few beads. The action changes with the direction, with threefold symmetry, and the mean over the two ways does not contain that change. So the estimate does not depend on how the molecule lies in space. Its =bar= is the sum of the change to a smaller ring, of what the second point says of the prefactor beyond the first one, and of what lies beyond the second one. On the CBE surface of H + CH4 the shift is −0.07 with a bar of 0.02 at 300 K and −0.58 with a bar of 0.05 at 100 K, and the integral gives −0.08 and −0.59.
+
+The estimate is refused where a harmonic bend has fallen by 0.5 and the logarithm of this integrand has fallen by 1 or more. The orbit is then about to split. That is so for H + CH4 at 85 K.
+
+The bend is integrated where the shift with its bar, or 1.5 times the shift, exceeds the bar of the recommended rate, or the shift exceeds 0.3. A bar of null counts as 0.1.
 
 At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
@@ -210,10 +214,19 @@ The check runs once per command where the bend is integrated. It follows the ste
 | =ends=         | The lowest level on both sides of the barrier: =level_hartree= on the scale of the surface, =level_bar_hartree=, =free_rotations= and =well=, which are explained at [[*=reactant_level=][reactant_level]]. |
 | =reactant_end= | Which of the two =ends= is on the side of the reactants, 0 or 1: the one where the two =[[rate_constant.reactants]]= are farther apart. Null where the input does not name two, or where they are equally far apart at both ends. |
 | =bar=          | What the resonance adds to the bar: the distance of the recommended rate from =ln_kappa=, and =channel_step=. Null where no resonance carries the rate, and on a refused row. |
+| =curvature=    | What the curvature of the path adds to the bar, see below. Null where =ln_kappa= is not known, where =bar= holds it, and on a refused row. |
 | =evaluations=  | Surface calls of the path, on the first row with a rate that has the check. Without one, =crossover.evaluations= has them. |
 | =refusal=      | Why there is no check. The text output has it too.                                                                  |
 
 The rate itself does not change. A row whose =recommended.bar= is null keeps none, and its =warning= has the size of =bar=. [[file:limitations.org][Limitations]] has the test of this bar.
+
+*A strongly curved path.* The states of the bend do not know that the path is curved. What the recommended rate has above =ln_kappa= is therefore mostly what cutting the corners of the path brings, here $D$. The orbit does not find all of a large $D$, and the bar gets
+
+\[
+\min(0.02\,D^2,\; 0.12\,D) .
+\]
+
+It is zero where =ln_kappa= is the larger one. From 0.25 on the row has a =warning= that the path is strongly curved, and above $D = 12$ the warning says that this part is not tested. With =[anharmonic]= the same part is in =anharmonic.bar.next_order=, and =recommended.bar= has the larger one of it and =reactant_level.bar.first_order=. A row for which the states of the bend were not calculated says that nobody looked at the curvature. [[file:limitations.org][Limitations]] has the test.
 
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
@@ -341,7 +354,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =beads= | Change at the last doubling of the beads, and at the last doubling of the times along the path at which the surface is differentiated. |
 | =step= | Change of the correction when the third and fourth derivatives come from the shorter of the two difference steps alone. Next to the crossover it goes through the integral over the energy like the noise, so each row has its own. Zero where the surface gives these derivatives itself. |
 | =noise= | What noise in the forces leaves open where the Hessian-vector products are differences of forces: four times its typical effect on the correction. The noise is measured at every time along the path. Zero where the surface gives its third and fourth derivatives itself. |
-| =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction. |
+| =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction, and =resonance.curvature= on top of it. |
 | =resummation= | Next to the crossover, what =e^g= differs from =1 + g=. |
 | =zero_point_push= | How much of the first order is the push of the zero-point energy across the path on the path. |
 
@@ -364,7 +377,7 @@ In a symmetric exchange, such as H + H_2 or OH + H_2O, the orbit is its own mirr
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
 | =energies= | Estimate: what energies along the orbit that do not quite fit its gradients do to the action, see [[file:config.org][another electronic state]]. Only present where it is more than one hundredth of the other parts. |
 | =products_failure= | Why =products= is not known although the engine has a way to measure it. Only present then, see below. |
-| =force_jump= | Estimate: what a jump of the force on the orbit or beside it does to =ln κ=. The determinant does not see the jump. Only present where one was found, see [[file:method.org][the method page]]. |
+| =force_jump= | Estimate: what a jump of the force on the orbit or beside it does to =ln κ=. The determinant does not see the jump. It rests on a few lines whose directions change with the orientation of the molecule: for H + CH4 at 100 K six orientations gave 0.20 to 0.23. Only present where one was found, see [[file:method.org][the method page]]. |
 | =force_jump_refusal= | Why the search for a jump of the force had no result. The bar then says nothing about one. Only present in that case. |
 | =target_met= | Whether =total= is at most the =target= of the run. It can be false in a row with a rate for these reasons: =products=, =energies=, =force_jump=, noise of the forces in the determinant, noise of the forces in the orbit, and the integral over a soft bend or an internal rotation. Always false in a =noise-limited= row. |
 | =above_target= | The reason when =target_met= is false, otherwise null. |
@@ -373,7 +386,7 @@ In a symmetric exchange, such as H + H_2 or OH + H_2O, the orbit is its own mirr
 
 *A measurement that failed.* =products= comes from a second measurement of the Hessian-vector products. When the engine fails in the determinant, that measurement is done once more. When it fails again, or in another part, the row keeps its rate, which does not depend on it. The noise and the error of the products are then unknown. =products=, =total= and =target_met= are null, =products_failure= has the message of the engine, and =warning= says so. Every other bar that would contain the error is null as well: those of the integrals over a soft mode with their =gaussian= part, =uniform.bar.total= and =uniform.bar.numerical=, =recommended.bar=, and =numerical_bar= of the rate constants from these rates. The other parts of =stopping_bar= keep their values, and their sum is only a part of the error. Run the temperature again to get the whole one. A jump of the surface that the second measurement finds is no failed measurement: such a row is refused.
 
-*A row that misses* =certified=. With =strictness = "certified"= an engine that forms its products from differences of forces is measured at the saddle before the first orbit is searched for. Where the noise of its forces is too large, standard error says so at once, and the row is calculated with =strictness = "production"= and the smallest target that the noise leaves room for, at most =1e-4=. When the noise shows only in the determinant, the row is calculated again in the same way. That is also done when the two forms of the determinant differ by more than their bars; =products= is then at least their difference. It is done too when the last corrections of the orbit stop getting smaller at the error of the forces. Such a row has =status= =noise-limited=, =target_met= is false whatever =total= is, =above_target= has the reason, and the CSV gives its =strictness= as =production=. The rate and its bar are as good as those of a =production= run. A row whose rate rests on the orbits near the crossover temperature is =noise-limited= too when the noise limits these orbits. A run in which no row is =ok= ends with exit status 3, so a script that needs =certified= stops.
+*A row that misses* =certified=. With =strictness = "certified"= an engine that forms its products from differences of forces is measured at the saddle before the first orbit is searched for. Where the noise of its forces is too large, standard error says so at once, and the row is calculated with =strictness = "production"= and the smallest target that the noise leaves room for, at most =1e-4=. When the noise shows only in the determinant, the row is calculated again in the same way. That is also done when the two forms of the determinant differ by more than their bars; =products= is then at least their difference. It is done too when the last corrections of the orbit stop getting smaller at the error of the forces. And it is done when the determinant does not converge to the accuracy of =certified= with such products, as where the second derivative of the surface jumps: each product is the mean over its step, which smears the jump. Such a row has =status= =noise-limited=, =target_met= is false whatever =total= is, =above_target= has the reason, and the CSV gives its =strictness= as =production=. The rate and its bar are as good as those of a =production= run. A row whose rate rests on the orbits near the crossover temperature is =noise-limited= too when the noise limits these orbits. A run in which no row is =ok= ends with exit status 3, so a script that needs =certified= stops.
 
 These are stopping criteria and estimates. =total= is not an enclosure of every numerical error; see [[file:limitations.org][limitations]]. [[file:config.org][The configuration]] says how =products= is made and how far it was tested.
 

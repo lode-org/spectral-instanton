@@ -1204,6 +1204,13 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         Ok(Some(rows.map(|row| dot2(row, v)).collect()))
     }
 
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        if self.active {
+            return Vec::new();
+        }
+        self.surface.energies_of_product()
+    }
+
     fn redraw_noise(&mut self, draw: u64) -> bool {
         if !self.active {
             return self.surface.redraw_noise(draw);

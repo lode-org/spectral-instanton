@@ -247,62 +247,31 @@ impl Channel<'_> {
         Some(Carried::new(&correlation, time, None)?.log()? - correlation.log_leading(time)?)
     }
 
-    /// The rate of files whose surfaces are those in lengths, angles and torsions.
+    /// Difference that lengths, angles and torsions as coordinates make to the integral of files,
+    /// in `ln k`. The files do not say which steps the molecule takes. In surfaces of an engine the
+    /// straight ones are closer, and in surfaces that are harmonic in angles the others.
     ///
-    /// The error is the difference to the integral in straight steps. `None` where the integral
-    /// does not belong to the path.
-    fn beyond_in_bonds(
-        &self,
-        first: &Lifted,
-        check: &Check,
-        beta: f64,
-        ln_bend: Option<f64>,
-    ) -> Option<Beyond> {
-        let has_bend = ln_bend.is_some();
-        let (correlation, time) = self.fixed(self.best_surfaces(), beta, has_bend)?;
-        let distance = (first.time - time).abs() * first.curvature.sqrt();
-        let still = Carried::new(&correlation, time, None).filter(|_| distance < SAME_PATH)?;
-        let instanton = correlation.log_leading(time)?;
-        let log = still.log()? - instanton;
-        let straight = self
-            .fixed(self.surfaces(), beta, has_bend)
-            .and_then(|(own, time)| {
-                Some(Carried::new(&own, time, None)?.log()? - own.log_leading(time)?)
-            });
-        let [twice, open] = self.twice(ln_bend, log);
-        let error = straight.map_or(log, |straight| log - straight).abs() + open;
-        let returned = match (still.behaviour.returned, check.returned()) {
-            (Some(own), Some(first)) => Some(own.max(first)),
-            (own, _) => own,
+    /// `None` where only one kind of steps has an integral that belongs to the path.
+    fn between_steps(&self, first: &Lifted, beta: f64, has_bend: bool) -> Option<f64> {
+        let of = |surfaces| {
+            let (correlation, time) = self.fixed(surfaces, beta, has_bend)?;
+            let distance = (first.time - time).abs() * first.curvature.sqrt();
+            let still = Carried::new(&correlation, time, None).filter(|_| distance < SAME_PATH)?;
+            Some(still.log()? - correlation.log_leading(time)?)
         };
-        let mut beyond = Beyond {
-            log: log - twice,
-            error: Some(error),
-            first_pass: Some(error),
-            returned,
-            settled: false,
-            deviation: None,
-            calls: SurfaceCalls::default(),
-        };
-        let much = check.returns() || returned.is_some_and(|share| share > DOUBTFUL_RETURN);
-        // A small part that comes back can be missing in a real molecule, so it is an error only.
-        if let Some(share) = returned.filter(|_| !much) {
-            beyond.error = Some(error + share);
-            return Some(beyond);
-        }
-        let one_pass = still.log_leading().filter(|_| much).or(still.log())?;
-        let all = self
-            .free_rotation()
-            .and_then(|rotation| still.correlation.log_settled(still.time, &rotation));
-        // See [`Self::beyond`] for the part of the later passes in the error.
-        beyond.error = (all.as_ref()).map(|all| error + all.spread + (all.log - one_pass).abs());
-        beyond.settled = all.as_ref().is_some_and(Settled::is_settled);
-        let log = all
-            .filter(Settled::is_settled)
-            .map_or(one_pass, |all| all.log)
-            - instanton;
-        beyond.log = log - self.twice(ln_bend, log)[0];
-        Some(beyond)
+        Some((of(self.surfaces())? - of(self.best_surfaces())?).abs())
+    }
+
+    /// Logarithm of the integral of the quadratic surfaces over the part of it that belongs to the
+    /// crossing of the path.
+    ///
+    /// The integral has every crossing of these surfaces. They are the molecule only near the
+    /// crossing point, so another crossing is mostly not one of the molecule, and its part is an
+    /// error. Leading orders say how large it is.
+    fn of_other_crossings(&self, beta: f64, has_bend: bool) -> f64 {
+        self.fixed_correlation(beta, has_bend)
+            .and_then(|(correlation, time)| correlation.other_paths(time))
+            .map_or(0.0, |share| ln_certified(1.0 + share))
     }
 
     /// The rate without paths at other times.
@@ -317,17 +286,19 @@ impl Channel<'_> {
         ln_bend: Option<f64>,
     ) -> Beyond {
         let has_bend = ln_bend.is_some();
-        let belongs = check
-            .quadratic
-            .as_ref()
-            .map_or(true, |own| matches!(own.integral, Integral::OfPath(_)));
+        let others = self.of_other_crossings(beta, has_bend);
+        let belongs = others < LARGE_ERROR
+            && check
+                .quadratic
+                .as_ref()
+                .map_or(true, |own| matches!(own.integral, Integral::OfPath(_)));
         let log = first.filter(|_| belongs).and_then(|first| {
             let (_, time) = self.fixed_correlation(beta, has_bend)?;
             let distance = (first.time - time).abs() * first.curvature.sqrt();
             self.fixed_factor(beta, has_bend)
                 .filter(|_| distance < SAME_PATH)
         });
-        let error = log.map(f64::abs);
+        let error = log.map(|log| log.abs() + others);
         let log = log.unwrap_or(0.0);
         Beyond {
             log: log - self.twice(ln_bend, log)[0],
@@ -480,39 +451,16 @@ impl Channel<'_> {
         coupling: f64,
         ln_bend: Option<f64>,
     ) -> Beyond {
-        let straight = self.beyond_by_paths(path, check, beta, coupling, ln_bend);
+        let mut beyond = self.beyond_by_paths(path, check, beta, coupling, ln_bend);
         if self.molecule.engines.is_some() || !self.takes_bonds() {
-            return straight;
+            return beyond;
         }
-        let log_coupling = ln_certified(coupling.abs());
-        let found = Lifted::of_path(path, 0.0, beta, log_coupling)
-            .and_then(|first| self.beyond_in_bonds(&first, check, beta, ln_bend));
-        let Some(mut found) = found else {
-            return straight;
-        };
-        let returned = [straight.returned, found.returned];
-        let much = returned
-            .iter()
-            .flatten()
-            .any(|share| *share > DOUBTFUL_RETURN);
-        // The files do not say which steps the molecule takes, so the error has that of the rate in
-        // straight steps too. Where nothing comes back it also has all that the integral changes
-        // there.
-        let much = much || check.returns();
-        let moved = if much {
-            found.log - straight.log
-        } else {
-            straight.log
-        };
-        let larger = |own: Option<f64>, other: Option<f64>| {
-            let other = other.map(|error| error + moved.abs());
-            own.into_iter().chain(other).reduce(f64::max)
-        };
-        found.error = larger(found.error, straight.error);
-        if !much {
-            found.first_pass = larger(found.first_pass, straight.first_pass);
+        let first = Lifted::of_path(path, 0.0, beta, ln_certified(coupling.abs()));
+        let steps = first.and_then(|first| self.between_steps(&first, beta, ln_bend.is_some()));
+        for error in [&mut beyond.error, &mut beyond.first_pass] {
+            *error = error.map(|error| error + steps.unwrap_or(0.0));
         }
-        found
+        beyond
     }
 
     /// The rate from paths at other times and the integral of the surfaces that they are on.
@@ -535,12 +483,22 @@ impl Channel<'_> {
         };
         let instanton = first.log;
         let first = first.raised(shift);
+        let of_files = self.molecule.engines.is_none();
+        let others = if of_files {
+            self.of_other_crossings(beta, has_bend)
+        } else {
+            0.0
+        };
+        if others >= LARGE_ERROR {
+            let alone = self.beyond_one_path(None, check, beta, ln_bend);
+            return self.with_later_passes(alone, &[], check, beta, has_bend);
+        }
         let of_bend = self.log_of_bend(path, beta, has_bend);
         let fixed = self.fixed_correlation(beta, has_bend);
         // The whole integral of the surfaces themselves, where it belongs to this path.
-        let own = fixed.as_ref().filter(|(correlation, time)| {
-            self.molecule.engines.is_none() && correlation.log_start(*time).is_some()
-        });
+        let own = fixed
+            .as_ref()
+            .filter(|(correlation, time)| of_files && correlation.log_start(*time).is_some());
         let carried = |points: &[Lifted]| {
             let (correlation, time) = own?;
             let turning = beyond_harmonic(points, correlation)?;
@@ -648,7 +606,7 @@ impl Channel<'_> {
         let Some(found) = found.filter(|_| own.is_some() || change.is_finite()) else {
             return alone();
         };
-        let numerical = found.error + change + left;
+        let numerical = found.error + change + left + others;
         let log = found.log - instanton;
         let [twice, open] = self.twice(ln_bend, log);
         if own.is_none() {

@@ -13,8 +13,10 @@
 //! In the inverted regime, and where no path comes from a high temperature, the instanton is the
 //! path in the interval in which the trace converges. The action has no other zero there.
 
+use std::f64::consts::PI;
+
 use faer::c64;
-use rgsafemath_core::exact_dot_f64;
+use rgsafemath_core::{exact_dot_f64, exp_certified};
 
 use super::{bisect, Correlation, Propagator, HALVINGS, INNER_TIMES, SLOW};
 use crate::error::SiError;
@@ -34,6 +36,13 @@ const NEWTON: [usize; 2] = [25, 6];
 /// steps, of which each is twice as long as the one before.
 const FIRST_STEP: f64 = 0.01;
 const OUTWARD_STEPS: usize = 40;
+
+/// Times in one `beta` at which the gap at the hop is looked at for other paths.
+const TIMES: usize = 256;
+/// Largest gap of a path in units of `k_B T`, and the smallest distance between two of them as a
+/// part of `beta`.
+const CLOSED: f64 = 1e-3;
+const APART: f64 = 1e-4;
 
 /// A path with the same energy on both surfaces at its hop, in the coordinates of the surfaces.
 pub(in super::super) struct QuadraticPath {
@@ -135,6 +144,65 @@ impl Correlation {
              do not meet up to a product time of {:.3} thermal times",
             near / self.beta
         )))
+    }
+
+    /// What the other crossings of these surfaces have in the integral over the time, over the part
+    /// of the path at `s`. `None` where the part of this path is not known.
+    ///
+    /// Each lowest point of the seam has its own instanton. That of one crossing has the time where
+    /// the trace converges, and the others are behind its ends.
+    pub fn other_paths(&self, s: f64) -> Option<f64> {
+        let own = self.log_leading(s)?;
+        let frequencies = self.states.iter().flat_map(|state| &state.frequencies);
+        let unstable = frequencies.map(|w| w.im).fold(0.0, f64::max);
+        // After half a turn of an unstable vibration a path has loops.
+        let turns = |s: f64| unstable * s.abs().max((self.beta - s).abs()) >= PI;
+        let gap = |s: f64| self.hop(s).map_or(f64::NAN, |hop| self.gap(&hop));
+        let times = self.times_between_singularities();
+        let gaps: Vec<f64> = times.iter().map(|s| gap(*s)).collect();
+        let changes = (1..times.len()).filter(|k| gaps[k - 1] * gaps[*k] <= 0.0);
+        let shares = changes.filter_map(|k| {
+            let side = gaps[k - 1];
+            let found = bisect(times[k - 1], times[k], |s| gap(s) * side > 0.0);
+            let hop = self.hop(found).ok()?;
+            // The gap is infinite where it changes its sign at a singularity.
+            let closed = self.gap(&hop).abs() * self.beta < CLOSED;
+            let other = (found - s).abs() > APART * self.beta;
+            let point = Point {
+                hop,
+                share: found / self.beta,
+                positive: true,
+            };
+            (closed && other && !turns(found) && self.is_lowest_crossing(self.beta, &point))
+                .then(|| self.log_leading(found))?
+        });
+        Some(shares.map(|log| exp_certified(log - own)).sum())
+    }
+
+    /// Times from `-beta` to `2 beta`, with one on each side of every singularity of `S`. The gap
+    /// is infinite there and has the same sign on both sides, so a path on each side is not seen
+    /// from further away.
+    fn times_between_singularities(&self) -> Vec<f64> {
+        let step = self.beta / TIMES as f64;
+        let positive = |s: f64| {
+            let Balance { sums, force, .. } = self.balance(self.beta, s);
+            solve_with_sign(sums, force).map(|(_, positive)| positive)
+        };
+        let mut times = vec![-self.beta];
+        let mut last = positive(-self.beta);
+        for k in 1..=3 * TIMES {
+            let from = times[times.len() - 1];
+            let to = k as f64 * step - self.beta;
+            let next = positive(to);
+            if next != last {
+                let before = bisect(from, to, |s| positive(s) == last);
+                times.push(before);
+                times.push(before + 2.0 * step * 0.5_f64.powi(HALVINGS));
+            }
+            times.push(to);
+            last = next;
+        }
+        times
     }
 
     /// The path from the crossing at a high temperature, at the temperature of the rate. `None`
@@ -544,6 +612,30 @@ mod tests {
                 ([-1.0, 0.0], [1.0, 0.0, 0.0, across]),
             ];
             assert_eq!(correlation(&surfaces, 1.0).follow(0.5).is_some(), followed);
+        }
+    }
+
+    /// The surfaces cross on two lines, and at a high temperature the shares of the two in the rate
+    /// are those of the energy of the reactant there. In the first pair both paths are next to the
+    /// singularity between them.
+    #[test]
+    fn the_other_crossing_has_the_share_of_its_energy() {
+        const BETA: f64 = 0.01;
+        for second in [-6.2, -5.9, -30.0] {
+            let bend = 1.0 + 24.0 / second;
+            let surfaces = [
+                ([3.0, 0.0], [1.0, 0.0, 0.0, 1.0]),
+                ([-9.0, 0.0], [bend, 0.0, 0.0, 1.0]),
+            ];
+            let correlation = correlation(&surfaces, BETA);
+            let path = correlation.path(0.25).unwrap();
+            assert!(size(&path.hop) < 1e-3);
+            let energy = 3.0 * second + 0.5 * second * second;
+            let share = correlation.other_paths(path.time).unwrap();
+            assert!(
+                (share.ln() + BETA * energy).abs() < 0.01,
+                "{share} {energy}"
+            );
         }
     }
 }

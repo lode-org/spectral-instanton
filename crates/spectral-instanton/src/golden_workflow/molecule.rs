@@ -5921,6 +5921,30 @@ mod tests {
         assert!(beyond.error.unwrap() > 0.1066, "{:?}", beyond.error);
     }
 
+    /// N2O with a stiffer bond in the reactant. Its quadratic surfaces cross again 0.2 kcal/mol above
+    /// the crossing point. Their integral has both crossings and is up to 1.5 times the instanton,
+    /// while with bonds that soften the exact rate is below it.
+    #[test]
+    fn a_second_crossing_of_the_same_energy_has_no_part_in_the_rate() {
+        let file = |state: &str| {
+            let file = format!("testdata/model_near_second_crossing_{state}.json");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(file)
+        };
+        let surfaces = SurfacesConfig::Quadratic {
+            minimum: file("minimum"),
+            reactant: file("reactant"),
+            product: file("product"),
+            crossing_height_kcal_mol: None,
+        };
+        let molecule = Molecule::read(&[14.003, 14.003, 15.995], &surfaces).unwrap();
+        for temperature in [500.0, 1000.0, 2000.0] {
+            let row = molecule.thermal_row(temperature, 1e-4);
+            assert_eq!(row.integral_over_leading, Some(1.0), "{temperature}");
+            assert_eq!(row.status, "approximate");
+            assert_eq!(row.ln_rate_error, None);
+        }
+    }
+
     #[test]
     fn a_product_that_flattens_soon_costs_few_calls_of_its_engine() {
         let molecule = flattening_pyramid(1.3, 0.1);
@@ -6014,7 +6038,8 @@ mod tests {
         let error = once.2.unwrap();
         assert!(error >= ln_certified(once.1).abs(), "{once:?}");
         assert_eq!((twice.1, twice.2), (1.0, None));
-        assert!(once.3.contains("known within a factor of"), "{}", once.3);
+        let within = format!("within a factor of {:.1}", error.exp());
+        assert!(once.3.contains(&within), "{}", once.3);
         assert!(!once.3.contains("second crossing"), "{}", once.3);
         assert!(twice.3.contains("second crossing"), "{}", twice.3);
     }
@@ -6259,7 +6284,10 @@ mod tests {
         let gap = of_instanton(&a) - of_instanton(&b);
         assert!(gap.abs() < 1e-3, "{gap:e}");
         let gap = a.ln_rate.unwrap() - b.ln_rate.unwrap();
-        assert!(gap.abs() < b.ln_rate_error.unwrap(), "{gap}: {a:?} {b:?}");
+        assert!(
+            gap.abs() > 0.3 && gap.abs() < b.ln_rate_error.unwrap(),
+            "{gap}: {a:?} {b:?}"
+        );
     }
 
     #[test]

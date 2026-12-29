@@ -8264,7 +8264,7 @@ where
                             .kinks
                             .iter()
                             .all(|other| (other.at - kink.at).abs() > 4.0 * self.close);
-                        if new && kink.at > self.close && self.half - kink.at > self.close {
+                        if new && self.is_inside(kink.at) {
                             self.kinks.push(kink);
                             continue 'mesh;
                         }
@@ -8286,6 +8286,12 @@ where
         Ok(self.kinks.iter().map(|kink| kink.at).collect())
     }
 
+    /// Whether the legs can meet at `at`. The curvature is even about both ends, so
+    /// a steep change beside one looks like a corner on it.
+    fn is_inside(&self, at: f64) -> bool {
+        at > self.close && self.half - at > self.close
+    }
+
     /// The corner at the largest fourth difference, found without a check.
     fn corner_found_once(&mut self) -> Result<Option<f64>, SiError> {
         let (nodes, step) = self.expect_the_mesh()?;
@@ -8296,7 +8302,7 @@ where
             return Ok(None);
         };
         let found = self.corner_near(place.at, 3.0 * step, f64::INFINITY)?;
-        Ok(found.map(|kink| kink.at))
+        Ok(found.map(|kink| kink.at).filter(|at| self.is_inside(*at)))
     }
 
     /// The corner that makes a large fourth difference. The scatter of noisy

@@ -31,8 +31,9 @@ use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::pes::{Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{
-    curvature_corners, sector_ratio_at_corner, sector_ratio_change, sector_ratio_with_options,
-    sector_ratio_with_reflection, SectorDet, SectorModes, SectorOptions, SectorProblem,
+    curvature_corner, curvature_corners, sector_ratio_at_corner, sector_ratio_change,
+    sector_ratio_with_options, sector_ratio_with_reflection, SectorDet, SectorModes, SectorOptions,
+    SectorProblem,
 };
 use crate::sector_dtn::{dtn_ratio, DtnDet, DtnModes, DtnProblem};
 
@@ -1575,6 +1576,23 @@ fn a_smooth_curvature_has_no_corner_that_stops_its_determinant() -> Result<(), S
         curvature_corners(problem, pes, SectorOptions::default())
     })?;
     assert!(found.is_empty(), "{found:?}");
+    Ok(())
+}
+
+/// The curvature is even about both ends of the half period, so a steep change
+/// beside one looks like a corner on it. No legs can meet there.
+#[test]
+fn no_corner_is_found_at_an_end_of_the_half_period() -> Result<(), SiError> {
+    let beta = 16.0;
+    for at in [0.02, 7.98] {
+        let mut steep = harmonic(1.0, beta);
+        steep.w = Box::new(move |tau: f64| 2.0 + (20.0 * (tau - at)).tanh());
+        let problem = Problem::new(beta, 3.5, vec![steep, harmonic(1.1, beta)]);
+        let found = problem.propagated(problem.panels(), problem.tau_star, |own, pes| {
+            curvature_corner(own, pes, SectorOptions::default())
+        })?;
+        assert_eq!(found, None, "a steep change at {at}");
+    }
     Ok(())
 }
 

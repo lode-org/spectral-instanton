@@ -13,6 +13,7 @@ use super::{
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
 use crate::bend::{NEAR_SPLIT, UNFINISHED};
+use crate::held_action::MISFIT;
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
@@ -892,7 +893,11 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
 
 /// Why the integral over the soft mode of the row was begun and has no end.
 fn unfinished<'a>(config: &WorkflowConfig, row: &'a RateRecord) -> Option<&'a str> {
-    soft_refusal(config, row).filter(|why| why.contains(UNFINISHED) || why.contains(NEAR_SPLIT))
+    soft_refusal(config, row).filter(|why| {
+        [UNFINISHED, NEAR_SPLIT, MISFIT]
+            .iter()
+            .any(|part| why.contains(part))
+    })
 }
 
 /// Why the integral over the soft mode of the row was refused.
@@ -2295,7 +2300,12 @@ pub(super) mod tests {
         // A row is not ok where the integral was begun and has no end. One that
         // does not apply to the molecule says nothing about the bend.
         let unfinished = format!("{UNFINISHED}: the ring was lost");
-        for (reason, status) in [(&unfinished[..], BEND_UNFINISHED), ("no path", "ok")] {
+        let misfit = format!("the energies {MISFIT}");
+        for (reason, status) in [
+            (&unfinished[..], BEND_UNFINISHED),
+            (&misfit[..], BEND_UNFINISHED),
+            ("no path", "ok"),
+        ] {
             let mut row = with(Some(BendSummary::refused(reason.to_string())), None);
             row.recommended = Some(best(Formula::Plain, 78.0));
             settle(&config(""), &mut row);

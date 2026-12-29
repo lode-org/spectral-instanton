@@ -1026,7 +1026,9 @@ fn instanton(
             let (found, finer) = path_on(model, beta, coupling, elements, options);
             let unfound = matches!(
                 found,
-                Err(SiError::Golden(GoldenRefusal::StationaryTau { .. }))
+                Err(SiError::Golden(
+                    GoldenRefusal::StationaryTau { .. } | GoldenRefusal::HoppingPoint { .. }
+                ))
             );
             // A path that is too coarse for its error is an error too, but finer elements help it.
             may_be_found |= !unfound;
@@ -1476,6 +1478,7 @@ mod tests {
     struct Unconverged {
         lines: Lines,
         meshes: std::ops::Range<usize>,
+        refusal: GoldenRefusal,
         coarse: bool,
         gives_up: bool,
         solved: std::cell::Cell<usize>,
@@ -1498,11 +1501,7 @@ mod tests {
             let solved = self.solved.get();
             self.solved.set(solved + 1);
             if self.meshes.contains(&solved) {
-                return Err(SiError::golden(GoldenRefusal::StationaryTau {
-                    residual: 1.0,
-                    tolerance: 1e-10,
-                    iterations: 60,
-                }));
+                return Err(SiError::golden(self.refusal));
             }
             let mut rate = self.lines.path(beta, coupling, options)?;
             if self.coarse && solved == 0 {
@@ -1520,11 +1519,24 @@ mod tests {
     /// each finer mesh. A rate still has all of them.
     #[test]
     fn only_a_path_of_a_rate_is_searched_again_on_finer_elements() {
-        for (gives_up, coarse, meshes, solved) in [
-            (false, false, 0..1, 2),
-            (true, false, 0..1, 1),
-            (true, false, 0..0, 1),
-            (true, true, 1..2, 3),
+        let (residual, tolerance, iterations) = (1.0, 1e-10, 60);
+        let tau = GoldenRefusal::StationaryTau {
+            residual,
+            tolerance,
+            iterations,
+        };
+        // The same search, with its largest residual in the place of the hop.
+        let hop = GoldenRefusal::HoppingPoint {
+            residual,
+            tolerance,
+            iterations,
+        };
+        for (gives_up, coarse, meshes, refusal, solved) in [
+            (false, false, 0..1, tau, 2),
+            (true, false, 0..1, tau, 1),
+            (true, false, 0..1, hop, 1),
+            (true, false, 0..0, tau, 1),
+            (true, true, 1..2, tau, 3),
         ] {
             let found_once = !meshes.contains(&0);
             let model = Unconverged {
@@ -1533,6 +1545,7 @@ mod tests {
                     attempt: None,
                 },
                 meshes,
+                refusal,
                 coarse,
                 gives_up,
                 solved: Default::default(),
@@ -1545,7 +1558,7 @@ mod tests {
                 Err(error) => {
                     let reason = error.to_string();
                     let expected = "elements, and this search is not repeated on more of them: \
-                                    golden_rule_refusal:stationary_tau";
+                                    golden_rule_refusal:";
                     assert!(gives_up && reason.contains(expected), "{reason}");
                 }
             }

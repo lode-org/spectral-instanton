@@ -1795,7 +1795,6 @@ mod tests {
     }
 
     /// A corner that the noise hides in most of the differences is one all the same.
-    /// A corner that the noise hides in most of the differences is one all the same.
     #[test]
     fn a_corner_in_strong_noise_is_no_noise() {
         let times = times_of(&[30, 60, 90, 120]);

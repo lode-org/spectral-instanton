@@ -3651,6 +3651,16 @@ impl Start {
     }
 }
 
+/// Logarithms of the integral over its leading order at three temperatures, for a mean energy at the
+/// middle one. A rate without an integral has a mean energy without it. `None` where only the
+/// integral next to that of the rate is missing.
+fn factors_of_the_mean([colder, middle, hotter]: [Option<f64>; 3]) -> Option<[f64; 3]> {
+    match middle {
+        Some(middle) => Some([colder?, middle, hotter?]),
+        None => Some([0.0; 3]),
+    }
+}
+
 fn plane_of_minimum(
     x: &[f64],
     state: &State,
@@ -4788,7 +4798,7 @@ impl<'a> Channel<'a> {
     /// the second derivative, which cost no gradients. With both, a normal distribution gives
     /// the part below the lowest level. A surface that has a lowest level itself makes the rate
     /// too large by no more than its distance from the one of the minimum. Where a path next to
-    /// this one is missing, the energy of this one decides.
+    /// this one or its integral over the time is missing, the energy of this one decides.
     fn excess(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64, has_bend: bool) -> Excess {
         if self.molecule.engines.is_some() {
             return Self::excess_of_path(path, beta);
@@ -4825,17 +4835,18 @@ impl<'a> Channel<'a> {
         };
         // The integral over the time changes with the temperature in another way than the
         // instanton. The turning does not matter for this difference.
-        let factors = [MEAN_ENERGY_STEP, 0.0, -MEAN_ENERGY_STEP]
-            .map(|step| self.fixed_factor(beta * (1.0 + step), has_bend));
-        let factors = match factors {
-            [Some(colder), Some(middle), Some(hotter)] => [colder, middle, hotter],
-            _ => [0.0; 3],
-        };
-        let log = |step: f64, factor: f64| Some(log(step)? + factor);
-        let (Some(colder), Some(hotter)) = (
-            log(MEAN_ENERGY_STEP, factors[0]),
-            log(-MEAN_ENERGY_STEP, factors[2]),
-        ) else {
+        let factors = factors_of_the_mean(
+            [MEAN_ENERGY_STEP, 0.0, -MEAN_ENERGY_STEP]
+                .map(|step| self.fixed_factor(beta * (1.0 + step), has_bend)),
+        );
+        let logs = factors.and_then(|[colder, middle, hotter]| {
+            Some([
+                log(MEAN_ENERGY_STEP)? + colder,
+                internal(path, beta) + middle,
+                log(-MEAN_ENERGY_STEP)? + hotter,
+            ])
+        });
+        let Some([colder, middle, hotter]) = logs else {
             return if depth.min(beta * below) > ln_certified(LARGEST_EXCESS) {
                 Excess::PathBelowMinimum(below)
             } else if depth.is_finite() {
@@ -4845,7 +4856,6 @@ impl<'a> Channel<'a> {
             };
         };
         let slope = (colder - hotter) / (2.0 * MEAN_ENERGY_STEP);
-        let middle = internal(path, beta) + factors[1];
         let curvature = exact_sum_f64(&[colder, hotter, -2.0 * middle]) / MEAN_ENERGY_STEP.powi(2);
         // In units of `k_B T`.
         let above = -slope - beta * lowest;
@@ -5547,6 +5557,18 @@ mod tests {
         let engines = molecule.engines.as_mut().unwrap();
         engines.states[1] = RefCell::new(RgpotGate::new(surface));
         molecule
+    }
+
+    #[test]
+    fn a_mean_energy_has_the_integral_that_the_rate_has() {
+        let all = [Some(0.25), Some(0.5), Some(0.75)];
+        assert_eq!(factors_of_the_mean(all), Some([0.25, 0.5, 0.75]));
+        assert_eq!(factors_of_the_mean([None, Some(0.5), Some(0.75)]), None);
+        assert_eq!(factors_of_the_mean([Some(0.25), Some(0.5), None]), None);
+        assert_eq!(
+            factors_of_the_mean([Some(0.25), None, Some(0.75)]),
+            Some([0.0; 3])
+        );
     }
 
     #[test]

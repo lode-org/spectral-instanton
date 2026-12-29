@@ -563,6 +563,13 @@ mod tests {
                 stays,
                 "{tilt:e}, {kelvin} K"
             );
+            // The corrections that settle the shift are in the record as well.
+            let record = found.newton_history();
+            assert_eq!(record.len(), found.newton_steps, "{tilt:e}, {kelvin} K");
+            let last = record.last().expect("a Newton step").residual_norm;
+            // The orbit is evaluated once more, which moves the rounding.
+            let apart = (last - found.residual_norm).abs();
+            assert!(apart <= 1e-3 * last, "{tilt:e}, {kelvin} K: {apart:e}");
         }
     }
 

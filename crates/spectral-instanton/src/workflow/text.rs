@@ -296,8 +296,8 @@ fn first_order(out: &mut String, report: &WorkflowReport) {
         aligned(out, &table);
         line(
             out,
-            "The estimate of the next order is the size of the largest part of the first one, not a \
-             bound.",
+            "The estimate of the next order is the size of the largest part of the first one, and on \
+             a curved path what the orbit can miss of its corners on top. It is not a bound.",
         );
         line(out, "The correction is the sum of:");
         aligned(out, &parts);

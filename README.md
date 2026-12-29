@@ -100,7 +100,8 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
 - `status` is `ok`, `noise-limited`, `bend-unfinished`, `uncertain`, `hill-undecided`
   or `refused`. A `noise-limited` row has
   a rate, but the forces are too noisy for the `certified` that was asked
-  for: it has the rate of `"production"`. A `bend-unfinished` row has a rate
+  for, or products from their differences are not exact enough: it has the
+  rate of `"production"`. A `bend-unfinished` row has a rate
   whose bar lacks what a soft bend does. An `uncertain` row has a rate whose
   error could not be measured, and a `hill-undecided` one has a rate over a
   further hill without a bar. A refused row has no rate; its

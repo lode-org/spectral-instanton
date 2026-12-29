@@ -1332,12 +1332,15 @@ mod tests {
     }
 
     /// The length of the bond of the oxygen atoms at the crossing of the surface with a product that
-    /// falls along this bond, and the slope of the difference.
-    const CROSSED: (f64, f64) = (2.95, 0.05);
+    /// falls apart along this bond, and the slope and the curvature of the difference.
+    const CROSSED: (f64, f64, f64) = (2.95, 0.08, 0.2);
 
     /// Reactant and product about `x`.
     fn crossed(x: &[f64]) -> [State; 2] {
-        let product = |x: &[f64]| energy(x) - CROSSED.1 * (length(x, [1, 2]) - CROSSED.0);
+        let product = |x: &[f64]| {
+            let step = length(x, [1, 2]) - CROSSED.0;
+            energy(x) - CROSSED.1 * step - 0.5 * CROSSED.2 * step.powi(2)
+        };
         let state = |energy: &dyn Fn(&[f64]) -> f64| {
             let (gradient, hessian) = derivatives(energy, x);
             State {

@@ -35,6 +35,7 @@ mod real_time;
 mod three_atoms;
 mod turning;
 pub(crate) mod valence;
+mod wide_bend;
 
 use std::fs;
 use std::path::Path;
@@ -809,10 +810,15 @@ pub struct InstantonRecord {
 
 impl GoldenRecord {
     /// Puts the sum over quantum states in the place of the instanton. A sum without a rate
-    /// leaves the row as it is.
-    fn with_state_sum(self, sum: Option<Result<StateSum, SiError>>, started: Instant) -> Self {
+    /// leaves the row as it is. A rate with the warning of a wide bend of the reactant has no
+    /// error.
+    fn with_state_sum(
+        self,
+        sum: Option<Result<(StateSum, Option<String>), SiError>>,
+        started: Instant,
+    ) -> Self {
         let wall_seconds = started.elapsed().as_secs_f64();
-        let sum = match sum {
+        let (sum, bend) = match sum {
             None => return self,
             Some(Ok(sum)) => sum,
             Some(Err(error)) => {
@@ -841,8 +847,10 @@ impl GoldenRecord {
         let warning = joined(
             error
                 .into_iter()
+                .chain(bend.clone())
                 .chain(self.reach.as_ref().and_then(harmonic_reactant)),
         );
+        let ln_rate_error = Some(sum.ln_rate_error).filter(|_| bend.is_none());
         Self {
             status: if warning.is_none() {
                 "ok"
@@ -851,10 +859,10 @@ impl GoldenRecord {
             },
             rate_per_s: Some(rate),
             ln_rate: Some(sum.ln_rate),
-            ln_rate_error: Some(sum.ln_rate_error),
+            ln_rate_error,
             target_met: self
                 .target_met
-                .map(|_| sum.ln_rate_error <= std::f64::consts::LN_2),
+                .map(|_| ln_rate_error.is_some_and(|error| error <= std::f64::consts::LN_2)),
             ratio_to_classical: self.classical_rate_per_s.map(|classical| rate / classical),
             warning,
             refusal: None,

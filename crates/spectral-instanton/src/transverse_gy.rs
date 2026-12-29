@@ -30,7 +30,9 @@ use crate::error::SiError;
 use crate::harmonics;
 use crate::linalg;
 use crate::pes::{DirectionalProduct, Pes, Phase};
-use crate::two_word::{complement, determinant, extrapolate, orthonormalise, precise, quotient};
+use crate::two_word::{
+    add_scaled, complement, determinant, extrapolate, orthonormalise, precise, quotient,
+};
 use twofloat::TwoFloat;
 use rgsafemath_core::{
     cbrt_certified, exp_certified, expm1_certified, hypot_certified, ln1p_certified, ln_certified,
@@ -449,7 +451,11 @@ where
         };
         let hq = TwoFloat::from(h);
         let half_h2 = TwoFloat::from(0.5) * hq * hq;
-        let h2 = hq * hq;
+        let h2 = if precise_every_dim {
+            hq * hq
+        } else {
+            TwoFloat::from(h * h)
+        };
         for ((cur_col, p0_col), f0_col) in block.cur.iter_mut().zip(&p0).zip(&f0) {
             for ((cy, &pi), &fi) in cur_col.iter_mut().zip(p0_col).zip(f0_col) {
                 if precise_every_dim {
@@ -483,18 +489,11 @@ where
             next = f
                 .iter()
                 .zip(block.cur.iter().zip(&block.prev))
-                .map(|(f_col, (cur_col, prev_col))| {
-                    f_col
-                        .iter()
-                        .zip(cur_col.iter().zip(prev_col))
-                        .map(|(&fi, (&ci, &pi))| {
-                            if precise_every_dim {
-                                TwoFloat::from(2.0) * ci - pi + h2 * fi
-                            } else {
-                                TwoFloat::from(2.0) * ci - pi + TwoFloat::from(h * h) * fi
-                            }
-                        })
-                        .collect()
+                .map(|(curvature, (current, previous))| {
+                    let mut column: Vec<_> = previous.iter().map(|&value| -value).collect();
+                    add_scaled(&mut column, TwoFloat::from(2.0), current);
+                    add_scaled(&mut column, h2, curvature);
+                    column
                 })
                 .collect();
             if track_sturm && n < steps && (!dirichlet || n > 1) {

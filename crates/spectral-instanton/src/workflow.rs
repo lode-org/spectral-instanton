@@ -3088,7 +3088,7 @@ fn run_rows<P: Pes>(
         &system,
         &probes,
         family.as_ref(),
-        soft.as_ref(),
+        soft,
         &saddle_hessian,
         report,
         &mut monitor,

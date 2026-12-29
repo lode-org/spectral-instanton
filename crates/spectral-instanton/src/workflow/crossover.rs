@@ -68,10 +68,7 @@ pub struct PathSummary {
 
 impl CrossoverSummary {
     pub(super) fn count(&mut self, calls: UniformCalls) {
-        self.evaluations.forces += calls.forces;
-        self.evaluations.hvps += calls.hvps;
-        let hessians = self.evaluations.hessians.zip(calls.hessians);
-        self.evaluations.hessians = hessians.map(|(before, more)| before + more);
+        self.evaluations.add(calls);
     }
 
     /// Lists the orbits of `family` that are not listed yet.
@@ -103,6 +100,15 @@ pub struct UniformCalls {
     pub hvps: u64,
     /// Whole Hessians of the rgpot engine, which are not among `hvps`.
     pub hessians: Option<u64>,
+}
+
+impl UniformCalls {
+    pub(super) fn add(&mut self, calls: Self) {
+        self.forces += calls.forces;
+        self.hvps += calls.hvps;
+        let hessians = self.hessians.zip(calls.hessians);
+        self.hessians = hessians.map(|(before, more)| before + more);
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -944,6 +950,10 @@ fn borrowed(size: &Result<f64, String>) -> Result<f64, &str> {
     size.as_ref().map(|size| *size).map_err(String::as_str)
 }
 
+fn recommends(row: &RateRecord, formula: Formula) -> bool {
+    (row.recommended.as_ref()).is_some_and(|best| best.formula == formula)
+}
+
 /// Whether the row recommends a rate whose bar has the part of the soft modes.
 fn rests_on_uniform(row: &RateRecord) -> bool {
     let best = row.recommended.as_ref();
@@ -955,10 +965,28 @@ fn rests_on_uniform(row: &RateRecord) -> bool {
     })
 }
 
+/// What the soft modes add to the bar of a rate over two passes, by the shares of the two
+/// rates. It is there where the bar of the rate without the second pass has them, and where
+/// there is no such rate: the plain rate says in its warning that its bar leaves them out.
+fn part_beside_passes(row: &RateRecord) -> Option<Result<f64, &str>> {
+    if row.unsettled.as_ref()?.formula == Formula::Plain {
+        return None;
+    }
+    let second = row.second_pass.as_ref()?;
+    let beside = second.soft_modes.as_ref().map(borrowed)?;
+    if second.share == 1.0 {
+        return Some(beside);
+    }
+    let whole = soft_part(row)?;
+    Some(beside.and_then(|beside| Ok(second.share * beside + (1.0 - second.share) * whole?)))
+}
+
 /// What the bar of the recommended rate needs for the soft modes. `None` where the
 /// rate rests on neither the uniform one nor the integral over a rotation.
 fn needed_part(row: &RateRecord) -> Option<Result<f64, &str>> {
-    if rests_on_uniform(row) {
+    if recommends(row, Formula::TwoPasses) {
+        part_beside_passes(row)
+    } else if rests_on_uniform(row) {
         soft_part(row)
     } else if rests_on_rotation(row) {
         row.uniform.as_ref()?.beside_rotation.as_ref().map(borrowed)
@@ -1082,9 +1110,8 @@ fn missing_error(row: &RateRecord) -> Option<String> {
         ));
     }
     let alone = row.unsettled.as_ref()?;
-    let best = row.recommended.as_ref()?;
-    if alone.formula != Formula::Plain || alone.bar.is_some() || best.formula == Formula::TwoPasses
-    {
+    let settled = alone.formula != Formula::Plain || alone.bar.is_some();
+    if settled || recommends(row, Formula::TwoPasses) {
         return None;
     }
     let uniform = row.uniform.as_ref();
@@ -1420,7 +1447,7 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
                 .to_string(),
         );
     }
-    let part = soft_part(row).filter(|_| rests_on_uniform(row));
+    let part = needed_part(row).filter(|_| !rests_on_rotation(row));
     match part {
         Some(Err(_)) => return None,
         Some(Ok(size)) if size <= NEIGHBOUR_TOLERANCE => return None,
@@ -1487,7 +1514,7 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
             )
         });
     }
-    let part = soft_part(row).filter(|_| rests_on_uniform(row));
+    let part = needed_part(row).filter(|_| !rests_on_rotation(row));
     if let Some(straightening) = &row.straightening {
         return straightening.refusal.as_deref().map(|reason| {
             format!(
@@ -1539,6 +1566,18 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
              {mode} that is softer than that would not show: the rate integrated over it {missing}. \
              This rate can then be too high or too low by more than the bar. Towards the \
              temperature where the orbit splits it grows without limit"
+        ));
+    }
+    let beside = (row.second_pass.as_ref())
+        .filter(|_| recommends(row, Formula::TwoPasses))
+        .and_then(|second| second.bar.soft_modes)
+        .filter(|size| *size > NEIGHBOUR_TOLERANCE);
+    if let Some(size) = beside {
+        return Some(format!(
+            "the modes softer than the barrier are harmonic in this rate, but for the motion \
+             between the passes. Their own potential changes ln kappa by up to about {size:.2} at \
+             the saddle, and the bar does not contain that. The rate integrated over a {mode} \
+             {missing}"
         ));
     }
     Some(format!(

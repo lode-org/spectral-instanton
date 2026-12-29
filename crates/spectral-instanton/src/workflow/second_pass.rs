@@ -16,6 +16,7 @@ use crate::two_passes::{
     between, compare, pointer, second_valley, shared_rate, straightens, Anchor, Kind, Other, Pass,
     Pointer, Probe, Valley,
 };
+use crate::uniform_rate::known_saddle;
 use crate::units::BOHR_TO_ANGSTROM;
 use crate::{ColdSystem, CrossoverFamily, Pes, SiError, KB_DEFAULT};
 
@@ -53,6 +54,9 @@ pub struct SecondPassSummary {
     pub hessians: u64,
     pub evaluations: UniformCalls,
     pub refusal: Option<String>,
+    /// Behind `bar.soft_modes`, or why it is not known.
+    #[serde(skip)]
+    pub soft_modes: Option<Result<f64, String>>,
 }
 
 /// An estimate, not a bound.
@@ -62,8 +66,9 @@ pub struct SecondPassBar {
     /// What the steepest descent in every other coordinate leaves out.
     pub model: Option<f64>,
     pub numerical: Option<f64>,
-    /// What the modes across the motion between the passes do that are softer than the
-    /// barrier, at the saddle. `total` has no part for it.
+    /// What the modes softer than the barrier do at the saddle, without the motion between
+    /// the passes. It is not in `total`. The bar of `recommended` has it where that of the
+    /// rate without the second pass has such a part.
     pub soft_modes: Option<f64>,
 }
 
@@ -77,7 +82,7 @@ pub(super) fn add<P: Pes>(
     system: &ColdSystem<'_>,
     probes: &[Option<Probe>],
     family: Option<&CrossoverFamily>,
-    soft: Option<&LooseModes>,
+    soft: Option<LooseModes>,
     saddle: &Option<Vec<f64>>,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
@@ -192,6 +197,7 @@ pub(super) fn add<P: Pes>(
     // the same for all rows that need it.
     let mut close: Option<Result<Anchor, String>> = None;
     let direction = between(system, &second);
+    let mut soft = soft.map(Ok);
     let rows = report.results.iter_mut().zip(probes).zip(points);
     for (((row, probe), points), beta) in rows.zip(betas) {
         let share = second.share(beta);
@@ -238,6 +244,23 @@ pub(super) fn add<P: Pes>(
         });
         row.second_pass = Some(match rate {
             Ok(rate) => {
+                let soft = soft.get_or_insert_with(|| {
+                    let (soft, calls) = counted(pes, monitor, |pes| {
+                        let modes = known_saddle(pes, system, &mut Some(hessian.clone()))?;
+                        LooseModes::new(pes, system, &modes)
+                    });
+                    if let Some(summary) = &mut report.second_pass {
+                        summary.evaluations.add(calls);
+                    }
+                    soft.map_err(|error| error.to_string())
+                });
+                let soft_modes = (soft.as_ref().map_err(String::clone)).and_then(|soft| {
+                    let size = direction
+                        .as_ref()
+                        .map(|slope| soft.size_across(beta, slope));
+                    size.unwrap_or_else(|error| Err(SiError::runtime(error.to_string())))
+                        .map_err(|error| error.to_string())
+                });
                 if row.anharmonic.is_some() {
                     row.anharmonic = Some(AnharmonicSummary::refused(
                         "the correction is that of one orbit, and the rate is over two passes"
@@ -259,14 +282,14 @@ pub(super) fn add<P: Pes>(
                         total: Some(rate.model + rate.numerical),
                         model: Some(rate.model),
                         numerical: Some(rate.numerical),
-                        soft_modes: soft
-                            .and_then(|soft| soft.size_beside(beta, direction.as_ref()?).ok()),
+                        soft_modes: soft_modes.as_ref().ok().copied(),
                     },
                     weight: Some(rate.second_side),
                     ridge_kcal_mol: Some(rate.ridge * HARTREE_TO_KCAL_MOL),
                     hessians: rate.hessians,
                     evaluations,
                     refusal: None,
+                    soft_modes: Some(soft_modes),
                 }
             }
             Err(error) => SecondPassSummary {
@@ -554,6 +577,7 @@ mod tests {
                     total: Some(error),
                     model: Some(error),
                     numerical: Some(0.0),
+                    soft_modes: None,
                 },
                 ..SecondPassSummary::default()
             });
@@ -568,6 +592,38 @@ mod tests {
         }
         assert_eq!(with(1.0, 0.5 * bar, 3.0), (own, ln_kappa, bar));
         assert_eq!(with(1.0, 2.0 * bar, 3.0).0, Formula::TwoPasses);
+    }
+
+    #[test]
+    fn the_soft_modes_beside_the_passes_are_in_the_bar_next_to_the_crossover() {
+        let pes = TwoPasses {
+            depth: 0.0,
+            two: false,
+        };
+        let row = pes.rates(&[130.0]).results.remove(0);
+        let with = |formula: Formula, share: f64| {
+            let mut row = row.clone();
+            row.unsettled.as_mut().expect("a rate").formula = formula;
+            row.uniform.as_mut().expect("a rate").soft_modes = Some(Ok(0.3));
+            row.second_pass = (share > 0.0).then(|| SecondPassSummary {
+                share,
+                ln_kappa: Some(3.0),
+                bar: SecondPassBar {
+                    total: Some(0.5),
+                    model: Some(0.5),
+                    numerical: Some(0.0),
+                    soft_modes: Some(0.2),
+                },
+                soft_modes: Some(Ok(0.2)),
+                ..SecondPassSummary::default()
+            });
+            settle(&mut row);
+            rate(&row).2
+        };
+        let part = |share: f64| with(Formula::Uniform, share) - with(Formula::Plain, share);
+        for (share, part) in [0.0, 0.5, 1.0].map(|share| (share, part(share))) {
+            assert!((part - 0.3 + 0.1 * share).abs() < 1.0e-9, "{share}: {part}");
+        }
     }
 
     #[test]

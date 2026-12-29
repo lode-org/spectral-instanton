@@ -2747,6 +2747,7 @@ It does not include:
 - Between about half and two thirds of the crossover temperature the term of the orbit that runs three times had the same fault. With a strongly stiffening mode the uniform rate was refused there, or was outside its bar: 6.21 ± 0.44 against 6.78 in one model, where it is now 6.73 ± 0.44. The factor of the mode now stands under the integral over the energies in that term too. This was tested against scattering on 50 models that were drawn after the rule was fixed, with one or two modes across the path that change, at eight temperatures each from 0.36 to 0.66 of the crossover temperature. The exact value was inside the bar in all 400. For the 20 of these models whose modes stiffen most, 123 of 160 rates were inside a bar before. In a strongly stiffening model the uniform rate still steps down by up to about 0.04 on cooling through two thirds of the crossover temperature, where the term starts. That is less than a tenth of its bar. At 0.4 of the crossover temperature, where the orbit that runs five times starts, the uniform rate no longer jumps, but in three strongly stiffening models it is further off than before: 0.34 to 0.72 too low in =ln κ= in place of 0.13 to 0.45, inside bars of 0.90 to 0.96; the widest bar in the tests, 1.41, is that of another such model just below two thirds of the crossover temperature.
 - Collinear D + D2 on the CCI surface was tested the same way at 33 temperatures from 500 to 100 K. The exact value is inside the bar in all of them. Between 162 and 100 K the uniform rate is 0.1 to 0.5 too low in =ln κ=, with a bar of about 0.6.
 - The formula has a soft bend harmonic. Where the uniform rate is recommended, the bar has the part =uniform.bar.soft_modes= for that, from the forces next to the saddle. This was tested against path-integral values on 40 three-atom molecules with a soft bend and on four atom-and-rotor models with a threefold axis, all drawn after the rule was fixed, from 0.91 to 2 times the crossover temperature. The value was inside the bar in all 191 rates that had one; without this part it was outside in 70. One more rate is =uncertain=, because a mode that follows the path takes the whole quartic part of the barrier away there. The bar is wide: 0.9 in the middle for the molecules and up to 3.1, and about 1.2 for the rotor models, where the errors were at most 0.4. Next to the temperature where the orbit straightens it is 3 to 12, most of it from the integral over the bend. On three more rotor models with exact close-coupling rates all 18 rates were inside bars of 0.5 to 1.3; without this part 4 were outside. The part holds for the saddle only. The bar of a plain rate, which is recommended farther below the crossover, has no part for a soft bend or a soft internal rotation (with the integral over a rotation it has one for the other soft modes), and neither has any bar for a mode that is softer on the orbit than at the saddle. Without a rate integrated over it, switched off or refused, =warning= says so. That does not mean that the mode is soft, unless the warning says it is. It names no rotation that you did not name.
+- The rate over two passes, =two-passes=, has the motion from one to the other exact and every other motion in steepest descent. On exactly solved models and on three-atom molecules it was 0.1 to 0.35 too low in =ln κ=, the most next to the crossover temperature. Its bar has this and its value does not. A third pass, a pass that is much lower than the saddle and a bend through the straight molecule are not in it. The search starts from what the orbits show. A shoulder more than about four times the thermal and zero-point energy above the saddle is left out: the rate of the orbit was then 0.3 to 0.7 too low on three-atom molecules, more than its bar.
 - An integral over an internal rotation has the other soft modes harmonic. Where it starts from the plain rate, the bar has =internal_rotation.other_soft_modes= for them. This was tested against exact rates of 40 models of a barrier, a hindered rotation and one more soft mode, drawn after the rule was fixed, from 0.35 to 0.95 of the crossover temperature. All 17 rates of this kind were inside their bars; without this part 6 were outside, by up to 4.4 times the bar. A plain rate has no such part: in the same models 30 of 67 were outside, by up to 31 times the bar.
 - Next to the crossover temperature the orbits of a bent saddle can be straight. The bend and the turn about the axis then belong together, and neither the uniform rate nor the integral over the bend has them so. For C–H–C the rate was 1.8 to 2.4 too high in =ln κ= between 188 and 200 K, at a crossover temperature of 204 K, and for eight random molecules 1.4 to 2.0 too high at 1.02 times below it. Such a row has =status= =uncertain= and a bar that contains the path-integral value, see [[file:output.org][the output]]. A rate with a smaller error is not available there.
 - Below the crossover the integral over a soft mode joins the uniform rate as a shift. This was tested against exact rates in six models with a barrier and a two-dimensional bend that is soft near the crossover, from 0.65 to 0.95 of the crossover temperature. The uniform rate alone was 0.26 to 2.65 too high in =ln κ=, outside its bar of 0.22 to 0.48 in 47 of 48 cases. With the shift it was within 0.15 of the exact rate, inside the bar every time. The integrated rate on the plain one was up to 0.42 too high. For an internal rotation the same shift is used and was not tested against exact rates.
@@ -3151,6 +3152,22 @@ The formula above belongs to one orbit. It overestimates the rate as the tempera
 with the parabolic barrier $\kappa_{\text{pb}}$, the action gap $\Delta S_n$ between the saddle and the orbit run through $n$ times, and that orbit's factor $\kappa_n$. The poles of $\kappa_{\text{pb}}$ at $\beta=n\beta_c$ cancel those of the second term. Far below $T_c$ the formula becomes the plain rate.
 
 At and above $T_c$, where there is no orbit, the action and the prefactor are continued from four orbits below it. The report gives both rates, an estimated error and a recommendation; see the [[file:output.org][output reference]]. The derivation is in =docs/derivations/uniform-crossover.md=.
+
+* Two passes next to each other
+The formulas above have the modes across the orbit harmonic. A second pass beside the first, or a shoulder, makes one of these modes a wide motion $y$ with a ridge or a flat place in it. The orbit over one pass then ends where it meets a path of higher index, and the plain rate diverges there, while the rate itself does not change its course. The =rate= command keeps $y$ quantum mechanical and takes the steepest descent in all other motions $z$:
+
+\[
+S[z]=\tfrac12\oint|\dot z|^2\,d\tau-\ln\operatorname{Tr}\,\mathcal{T}\exp\Bigl(-\oint H_y[z(\tau)]\,d\tau\Bigr).
+\]
+
+One path $z(\tau)$ serves both passes. For a harmonic $y$ this is the rate of the orbit. The rate goes through the crossover by the uniform formula above, with $T_c$ of this path. How much a shoulder counts depends on its least curvature $\lambda$ along the floor, the curvature $\lambda_0$ of the same motion at the saddle, and its energy $E$:
+
+\[
+\left[1-\frac{\lambda}{\min\left((2\pi/\beta)^2,\lambda_0/2\right)}\right]_0^1
+\left[4-\frac{E}{k_BT+\sqrt{\lambda_0}/2}\right]_0^1,
+\]
+
+where $[\,]_0^1$ cuts at 0 and 1. The recommended rate is this share of the new rate and the rest of the usual one, so nothing jumps where a shoulder begins. The derivation is in =docs/derivations/two-passes.md=.
 
 * The fluctuation factor
 In mass-weighted coordinates the periodic second variation is the matrix Hill operator
@@ -3698,6 +3715,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =provenance=     | object         | See below.                                                                                    |
 | =crossover=      | object or null | The crossover temperature. See below.                                                         |
 | =results=        | array          | One row per temperature, in the order evaluated.                                              |
+| =second_pass=    | object or null | The second pass or the shoulder next to the saddle. See [[*=second_pass=][below]]. Null where nothing points to one. |
 | =bar_leaves_out= | string         | What no bar of =recommended=, =uniform= or a rate constant has a part for: the anharmonicity of the modes across the path, other than how their zero-point energy moves the path and what the ones softer than the barrier do at the saddle. Absent when only the path itself can move, and in a run without a rate. |
 | =rate_constant=  | object         | See below. Only with =[rate_constant]= in the configuration, for a =rate= or =scan= with at least one =ok= row.|
 
@@ -3768,6 +3786,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =straightening= | object         | Only where one of the orbit and the saddle is straight and the other bent: how far the bend moves the plain rate. |
 | =internal_rotation= | object or null | The same for a hindered internal rotation.  |
 | =resonance=     | object or null | Whether a resonance of the bend carries the rate. |
+| =second_pass=   | object or null | The rate over the saddle and a second pass or a shoulder next to it. |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
 | =rate_constant= | object         | The rate constants of this row. See below.      |
@@ -3883,10 +3902,49 @@ The check runs once per command where the bend is integrated. It follows the ste
 
 The rate itself does not change. A row whose =recommended.bar= is null keeps none, and its =warning= has the size of =bar=. [[file:limitations.org][Limitations]] has the test of this bar.
 
+** =second_pass=
+A saddle can have a second pass next to it, or a shoulder: a flat place beside it that does not turn down. The motion from one to the other is then one wide motion, and no orbit has its rate. The recommended rate is then the one over both, =two-passes=. [[file:method.org][The method page]] has the formula.
+
+The orbits of the row point to such a place, without a call of the surface. Where they do not, both objects are null. Where they do, the search for it takes about 50 gradients and one or two Hessians for the whole report. At and above the crossover the orbits closest to it point.
+
+The object of the report has the place:
+
+| Field                  | Meaning                                                                                                                        |
+|------------------------+--------------------------------------------------------------------------------------------------------------------------------|
+| =shoulder=             | Whether it is a shoulder. False for a second saddle, and where neither was found.                                              |
+| =energy_kcal_mol=      | Its energy above the saddle of the input. Negative where it is lower.                                                          |
+| =distance_angstrom=    | How far the atom that moves most is from its place at the saddle.                                                              |
+| =coordinates_angstrom= | The atoms there, laid onto the saddle. Only for a molecule.                                                                    |
+| =evaluations=          | Surface calls of the search.                                                                                                   |
+| =wall_seconds=         | Its time.                                                                                                                      |
+| =refusal=              | Why there is none: the surface has no such place, or it has one and the search did not find it. The rows are =uncertain= in the second case. |
+
+The object of a row has the rate over both:
+
+| Field             | Meaning                                                                                                                             |
+|-------------------+-------------------------------------------------------------------------------------------------------------------------------------|
+| =share=           | How much of the recommended rate this one is, from 0 to 1. The rest is the rate that the row has without it. 1 for a second saddle and for a flat shoulder, less for a shoulder that is stiffer than the temperature or for a place higher than three times =kT= plus the zero-point energy of the motion to it. |
+| =ln_kappa=        | The rate over both, or null.                                                                                                        |
+| =bar.total=       | Its estimated error, the sum of the next two.                                                                                       |
+| =bar.model=       | What the steepest descent in all other motions leaves out, and what the choice of the line between the passes does.                 |
+| =bar.numerical=   | The time steps and the places where the surface is asked.                                                                           |
+| =bar.soft_modes=  | What the other modes softer than the barrier do at the saddle, as in =uniform.bar=. It is not in =bar.total=.                        |
+| =weight=          | The part of the motion that is on the side of the second place.                                                                     |
+| =ridge_kcal_mol=  | The highest energy between the two, above the saddle.                                                                               |
+| =hessians=        | Hessians of the surface that the path took, about 150 for each temperature colder than 0.74 times the crossover of this rate. All warmer ones share two such paths. |
+| =evaluations=     | All surface calls.                                                                                                                  |
+| =refusal=         | Why there is no such rate. The row keeps the rate of the orbit without a bar and is =uncertain=.                                    |
+
+A row that has no rate of its own gets this one if the uniform rate was refused because the orbits do not fix it, and only with a share of 1. A row whose orbit goes to a pass that is much lower stays refused.
+
+The =bar= of =recommended= has =bar.soft_modes= where the row would recommend the uniform rate without the second pass, and where it would have no rate. Colder than that the plain rate leaves such a part out of its bar, and so does this one. =warning= then has its size.
+
+Where this bar would be above 1 and that of the orbit is smaller and has this rate inside, the rate of the orbit stays. A bend that takes the molecule through a straight line is not such a motion, see =straightening=. Without =uniform=, with =[internal_rotation]= and for the =orbit= command there is no search.
+
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
 |------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =formula=  | =uniform=, =plain=, =bend-integrated=, =rotation-integrated=, =uniform-bend-integrated=, =uniform-rotation-integrated=, =from-reactant-level= or =bend-integrated-from-reactant-level=. |
+| =formula=  | =uniform=, =plain=, =bend-integrated=, =rotation-integrated=, =uniform-bend-integrated=, =uniform-rotation-integrated=, =two-passes=, =from-reactant-level= or =bend-integrated-from-reactant-level=. |
 | =ln_kappa= | The value of that formula.                                                                                                                                                             |
 | =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. In an =uncertain= row it is no estimate but reaches to the rate without tunnelling, see below.         |
 | =reason=   | Why this formula. Where the plain rate is recommended without the integral over the bend, also by how much that would change it.                                                      |
@@ -3897,7 +3955,7 @@ The uniform rate is recommended at and above the crossover, where the plain one 
 
 Both rates treat every mode across the orbit as Gaussian and diverge where one softens to zero, on the CBE surface of H + CH4 at 57.52 K. Where the plain rate would be recommended but lies further from the one integrated over the bend or the internal rotation than this part of its bar, the integrated rate is recommended. Its =bar= is then the sum of both, and counts the numerical error of the orbit that both rest on once. With =[rate_constant]= the comparison includes the number of orbits that either counts for each saddle. An integral over both mirror images of a twisted orbit is larger by a factor of two for that reason alone, and does not replace the plain rate then. Where the uniform rate was refused nothing measures the plain one; the integrated rate then takes over from a distance of 0.1 on. Below that temperature only the integrated rate exists. It is recommended without a bar: =stopping_bar.total= then has the error of the integral, and nothing measures the error of the semiclassical factor along the path.
 
-*A rate of unknown error.* A row is =uncertain= in three cases, or =bend-unfinished= where the integral over the bend was also begun and refused. Its =warning= then says both. The first is a plain rate whose uniform rate was refused. Next to the crossover temperature this happens where the saddle is bent and the orbits are straight, or the other way round. The second is a refused integral over the bend, where =straightening= has no =shift=. The third is a uniform rate, or one with the integral over an internal rotation, for which the run cannot say what the soft modes across the path do to it. Next to the crossover temperature such a rate can be far too high: up to 2.4 in =ln κ= in the molecules of the tests. =warning= says what is missing. With =uniform = false= a row recommends no rate, and has the status and the warning for the second case only. The =bar= of an uncertain rate has parts that the run did measure. One is the size of =ln κ= itself, so that the range reaches to the rate without tunnelling. Where an integral over the bend moved the rate by more than that, it is the size of the move. Another is what the potential of the soft modes at the saddle, and the volume of the rotations along them, do to a rate without tunnelling. From 1.06 times below the crossover temperature on, the first correction in $\hbar$ along the orbit is the third. A run in which no row is =ok= ends with exit status 3, so a script that needs a rate with a known error stops. The text output marks the rate with =(uncertain)= or =(bend-unfinished)=.
+*A rate of unknown error.* A row is =uncertain= in four cases, or =bend-unfinished= where the integral over the bend was also begun and refused. Its =warning= then says both. The first is a plain rate whose uniform rate was refused. Next to the crossover temperature this happens where the saddle is bent and the orbits are straight, or the other way round. The second is a refused integral over the bend, where =straightening= has no =shift=. The third is a uniform rate, or one with the integral over an internal rotation, for which the run cannot say what the soft modes across the path do to it. The fourth is a second pass or a shoulder next to the saddle for which the rate over both was not found, see [[*=second_pass=][above]]. That rate has no bar at all, because it can be too low as well. Next to the crossover temperature such a rate can be far too high: up to 2.4 in =ln κ= in the molecules of the tests. =warning= says what is missing. With =uniform = false= a row recommends no rate, and has the status and the warning for the second case only. In the first three cases the =bar= of an uncertain rate has parts that the run did measure. One is the size of =ln κ= itself, so that the range reaches to the rate without tunnelling. Where an integral over the bend moved the rate by more than that, it is the size of the move. Another is what the potential of the soft modes at the saddle, and the volume of the rotations along them, do to a rate without tunnelling. From 1.06 times below the crossover temperature on, the first correction in $\hbar$ along the orbit is the third. A run in which no row is =ok= ends with exit status 3, so a script that needs a rate with a known error stops. The text output marks the rate with =(uncertain)= or =(bend-unfinished)=.
 
 Towards the crossover the integrated rate fails with the plain one that it is built on. Where the uniform rate would be recommended and the integral moves the plain rate by more than that part of the bar, the uniform rate moved by as much is recommended:
 
@@ -4312,7 +4370,7 @@ Raises:
 - =ValueError= for an unknown =command= or =format=;
 - =RuntimeError= when the configuration cannot be read or the run cannot start, with the message the command would print.
 
-A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows. A row with =status= =noise-limited= has a rate, but not with the accuracy of =certified= that was asked for. One with =bend-unfinished= has a rate whose bar lacks what the bend does. One with =uncertain= has a rate whose error the run could not measure; its bar reaches to the rate without tunnelling.
+A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows. A row with =status= =noise-limited= has a rate, but not with the accuracy of =certified= that was asked for. One with =bend-unfinished= has a rate whose bar lacks what the bend does. One with =uncertain= has a rate whose error the run could not measure; its bar reaches to the rate without tunnelling, and is =None= where a second pass next to the saddle was not found.
 
 #+begin_src python
 import json

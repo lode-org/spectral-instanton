@@ -269,7 +269,7 @@ impl OverTime {
         let taken = match (&found, path) {
             (Ok(found), _) => {
                 let mut taken = found.next_to(path);
-                let more = beside_refused.map_or(0.0, |other| other - taken.log);
+                let more = beside_refused.map_or(0.0, |other| missed_beside(taken.log, other));
                 taken.error = taken.error.map(|error| error.max(more));
                 Some(taken)
             }
@@ -1891,6 +1891,13 @@ pub(super) fn log_sum(logs: &[f64]) -> f64 {
     largest + ln_certified(exact_sum_f64(&shares.collect::<Vec<_>>()))
 }
 
+/// `ln` of the factor by which a well can have more than the integral over real time gives it. The
+/// integral leaves out what passes over a barrier, and that is at most the rate `beside` of the
+/// paths next to a refused one.
+fn missed_beside(integral: f64, beside: f64) -> f64 {
+    log_sum(&[integral, beside]) - integral
+}
+
 /// `ln (k Z)` of the paths, when each of them has a rate.
 fn log_of_paths<'a>(paths: impl Iterator<Item = &'a Found>) -> Option<f64> {
     let logs: Option<Vec<f64>> = paths
@@ -2243,5 +2250,20 @@ impl ThermalPaths for Crossing<'_> {
     ) -> Result<LobattoGoldenRate, SiError> {
         let mut pair = self.model.pair(beta, coupling)?;
         lobatto_golden_rule_rate(&mut pair, &self.seed(beta), options)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_well_can_have_the_integral_and_all_paths_beside_it() {
+        let integral = -700.0;
+        for (beside, factor) in [(integral, 2.0), (integral + ln_certified(2.0), 3.0)] {
+            let missed = missed_beside(integral, beside);
+            assert!((missed - ln_certified(factor)).abs() < 1e-12, "{missed}");
+        }
+        assert!(missed_beside(integral, integral - 50.0) < 1e-12);
     }
 }

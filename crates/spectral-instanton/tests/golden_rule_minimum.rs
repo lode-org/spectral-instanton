@@ -315,7 +315,7 @@ fn the_error_holds_the_noise_of_the_forces() {
         let smallest = found.iter().map(|row| row[1]).fold(f64::INFINITY, f64::min);
         assert!(
             3.0 * mean(&|row| row[0] - exact) < smallest,
-            "{kind} {noise:e}: {smallest}"
+            "{kind}: {smallest}"
         );
     }
 }

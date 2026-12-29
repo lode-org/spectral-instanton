@@ -28,7 +28,7 @@ use rayon::prelude::*;
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, expm1_certified, ln_certified};
 use serde::{Deserialize, Serialize};
 
-use super::diabatic::{Crossing, Diabatic, StatesSummary};
+use super::diabatic::{Crossing, Diabatic, StatesSummary, APPROXIMATE};
 use super::effective::{Effective, Places};
 use super::harmonic_orders::HarmonicOrders;
 use super::input_range::require_coupling;
@@ -666,11 +666,17 @@ impl<'a> Reaction<'a, Effective> {
         let golden = states.golden(beta).map(|(log_effective, path)| {
             let unit = 2.0 * ln_certified(coupling.abs());
             let instanton = log_effective + unit;
-            let orders = crossed.log_ratio_to_exact.unwrap_or(0.0);
+            let left_out = match crossed.log_ratio_to_exact {
+                Some(orders) => ANHARMONIC_ORDERS * orders,
+                None => ln_certified(APPROXIMATE),
+            };
             let error = weak.error.map(|error| match weak.over_instanton {
                 Some(_) => error,
-                None => blue_norm2(&[error, GOLDEN_ERROR, ANHARMONIC_ORDERS * orders]),
+                None => blue_norm2(&[error, GOLDEN_ERROR, left_out]),
             });
+            // The levels are those of the reactant, which the lower surface has too, so both rates
+            // move. With the golden rule alone S-H at 99 K was off by 0.31 in `ln k` where both
+            // give 0.07, at a weight of 0.22 for the lower surface.
             let log_rate = crossed.log_rate + weak.over_instanton.unwrap_or(0.0);
             Golden {
                 log_rate,

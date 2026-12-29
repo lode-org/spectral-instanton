@@ -454,7 +454,8 @@ pub struct RateRecord {
     /// noise of the forces keeps that rate from the `certified` that was asked
     /// for. [`StoppingBar::above_target`] then has the reason. `bend-unfinished`
     /// when the integral over the bend was begun and could not be finished, so the
-    /// bar of the rate does not hold what the bend does.
+    /// bar of the rate does not hold what the bend does. `uncertain` when the potential
+    /// has a second pass or a shoulder and the rate over both was not found.
     pub status: &'static str,
     /// The value to use, and why.
     pub recommended: Option<Recommendation>,
@@ -520,6 +521,8 @@ pub struct RateRecord {
 const NOISE_LIMITED: &str = "noise-limited";
 /// `status` of a row with a rate that leaves out an unknown effect of the bend.
 const BEND_UNFINISHED: &str = "bend-unfinished";
+/// `status` of a row with a rate whose error the run could not measure.
+const UNCERTAIN: &str = "uncertain";
 
 /// What noise of the forces keeps from the accuracy `asked`, and by how much.
 fn too_noisy(size: f64, allowed: f64, asked: &str) -> String {

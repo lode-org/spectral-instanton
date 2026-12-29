@@ -10,7 +10,7 @@ use super::{
     BEND_UNFINISHED, effective_temperature, integrates_bend, optional, reactant_level,
     row_is_refused, surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal,
     SurfaceSnapshot, SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport,
-    FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO,
+    FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
 use crate::bend::{NEAR_SPLIT, UNFINISHED};
 use crate::cold::CountedPes;
@@ -880,6 +880,9 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     let left_out = |why: &str| why.contains(UNFINISHED) || why.contains(NEAR_SPLIT);
     if row.status == "ok" && soft_refusal(config, row).is_some_and(left_out) {
         row.status = BEND_UNFINISHED;
+    }
+    if row.status == "ok" && lost_second_pass(row).is_some() {
+        row.status = UNCERTAIN;
     }
 }
 

@@ -7,7 +7,7 @@ A run writes one report. JSON is the full form; CSV flattens the same fields, wi
 | Status | Meaning                                                                     |
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
-| 3      | The report was written and no row has =status= =ok=: each is =refused=, =noise-limited= or =bend-unfinished=. |
+| 3      | The report was written and no row has =status= =ok=: each is =refused=, =noise-limited=, =bend-unfinished= or =uncertain=. |
 | 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
@@ -29,6 +29,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =provenance=     | object         | See below.                                                                                    |
 | =crossover=      | object or null | The crossover temperature. See below.                                                         |
 | =results=        | array          | One row per temperature, in the order evaluated.                                              |
+| =second_pass=    | object or null | The second pass or the shoulder next to the saddle. See [[*=second_pass=][below]]. Null where nothing points to one. |
 | =bar_leaves_out= | string         | What no bar of =recommended=, =uniform= or a rate constant has a part for: the anharmonicity of the modes across the path, other than how their zero-point energy moves the path and what the ones softer than the barrier do at the saddle. Absent when only the path itself can move, and in a run without a rate. |
 | =rate_constant=  | object         | See below. Only with =[rate_constant]= in the configuration, for a =rate= or =scan= with at least one =ok= row.|
 
@@ -82,7 +83,7 @@ Null for the =orbit= command and with =uniform = false=.
 | Field           | Type           | Meaning                                         |
 |-----------------+----------------+-------------------------------------------------|
 | =temperature_k= | number         | The nominal temperature from the configuration. |
-| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), =bend-unfinished= when the integral over the bend or the internal rotation was begun and refused, so the bar lacks its effect (see [[*=warning=][below]]), else =refused=. |
+| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), =bend-unfinished= when the integral over the bend or the internal rotation was begun and refused, so the bar lacks its effect (see [[*=warning=][below]]), =uncertain= when the potential has a second pass or a shoulder and the rate over both was not found (see [[*=second_pass=][below]]), else =refused=. |
 | =recommended=   | object or null | The value to use, and why.                      |
 | =warning=       | string or null | What can make the rate wrong by more than its bar. |
 | =formula=       | string or null | The formula behind =ln_kappa=, see below.       |
@@ -99,6 +100,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =straightening= | object         | Only where one of the orbit and the saddle is straight and the other bent: how far the bend moves the plain rate. |
 | =internal_rotation= | object or null | The same for a hindered internal rotation.  |
 | =resonance=     | object or null | Whether a resonance of the bend carries the rate. |
+| =second_pass=   | object or null | The rate over the saddle and a second pass or a shoulder next to it. |
 | =refusal=       | object or null | Present on a refused row.                       |
 | =wall_seconds=  | number         | Wall time of this row.                          |
 | =rate_constant= | object         | The rate constants of this row. See below.      |
@@ -214,10 +216,46 @@ The check runs once per command where the bend is integrated. It follows the ste
 
 The rate itself does not change. A row whose =recommended.bar= is null keeps none, and its =warning= has the size of =bar=. [[file:limitations.org][Limitations]] has the test of this bar.
 
+** =second_pass=
+A saddle can have a second pass next to it, or a shoulder: a flat place beside it that does not turn down. The motion from one to the other is then one wide motion, and no orbit has its rate. The recommended rate is then the one over both, =two-passes=. [[file:method.org][The method page]] has the formula.
+
+The orbits of the row point to such a place, without a call of the surface. Where they do not, both objects are null. Where they do, the search for it takes about 50 gradients and one or two Hessians for the whole report. At and above the crossover the orbits closest to it point.
+
+The object of the report has the place:
+
+| Field                  | Meaning                                                                                                                        |
+|------------------------+--------------------------------------------------------------------------------------------------------------------------------|
+| =shoulder=             | Whether it is a shoulder. False for a second saddle, and where neither was found.                                              |
+| =energy_kcal_mol=      | Its energy above the saddle of the input. Negative where it is lower.                                                          |
+| =distance_angstrom=    | How far the atom that moves most is from its place at the saddle.                                                              |
+| =coordinates_angstrom= | The atoms there, laid onto the saddle. Only for a molecule.                                                                    |
+| =evaluations=          | Surface calls of the search.                                                                                                   |
+| =wall_seconds=         | Its time.                                                                                                                      |
+| =refusal=              | Why there is none: the surface has no such place, or it has one and the search did not find it. The rows are =uncertain= in the second case. |
+
+The object of a row has the rate over both:
+
+| Field             | Meaning                                                                                                                             |
+|-------------------+-------------------------------------------------------------------------------------------------------------------------------------|
+| =share=           | How much of the recommended rate this one is, from 0 to 1. The rest is the rate that the row has without it. 1 for a second saddle and for a flat shoulder, less for a shoulder that is stiffer than the temperature or for a place higher than three times =kT= plus the zero-point energy of the motion to it. |
+| =ln_kappa=        | The rate over both, or null.                                                                                                        |
+| =bar.total=       | Its estimated error, the sum of the two below.                                                                                      |
+| =bar.model=       | What the steepest descent in all other motions leaves out, and what the choice of the line between the passes does.                 |
+| =bar.numerical=   | The time steps and the places where the surface is asked.                                                                           |
+| =weight=          | The part of the motion that is on the side of the second place.                                                                     |
+| =ridge_kcal_mol=  | The highest energy between the two, above the saddle.                                                                               |
+| =hessians=        | Hessians of the surface that the path took, about 150 for each temperature colder than 0.74 times the crossover of this rate. All warmer ones share two such paths. |
+| =evaluations=     | All surface calls.                                                                                                                  |
+| =refusal=         | Why there is no such rate. The row keeps the rate of the orbit without a bar and is =uncertain=.                                    |
+
+A row that has no rate of its own gets this one if the uniform rate was refused because the orbits do not fix it, and only with a share of 1. A row whose orbit goes to a pass that is much lower stays refused.
+
+Where this bar would be above 1 and that of the orbit is smaller and has this rate inside, the rate of the orbit stays. A bend that takes the molecule through a straight line is not such a motion, see =straightening=. Without =uniform=, with =[internal_rotation]= and for the =orbit= command there is no search.
+
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
 |------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =formula=  | =uniform=, =plain=, =bend-integrated=, =rotation-integrated=, =uniform-bend-integrated=, =uniform-rotation-integrated=, =from-reactant-level= or =bend-integrated-from-reactant-level=. |
+| =formula=  | =uniform=, =plain=, =bend-integrated=, =rotation-integrated=, =uniform-bend-integrated=, =uniform-rotation-integrated=, =two-passes=, =from-reactant-level= or =bend-integrated-from-reactant-level=. |
 | =ln_kappa= | The value of that formula.                                                                                                                                                             |
 | =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. Null when the uniform rate was refused, because nothing in the report measures the plain one then.         |
 | =reason=   | Why this formula. Where the plain rate is recommended without the integral over the bend, also by how much that would change it.                                                      |

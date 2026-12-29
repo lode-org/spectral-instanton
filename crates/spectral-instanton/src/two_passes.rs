@@ -86,8 +86,9 @@ const TOO_HIGH: [f64; 2] = [3.0, 4.0];
 /// of the distance of the orbit from the saddle. The third order says it much farther.
 const RESOLVED: f64 = 10.0;
 /// How much lower than on the quartic the least curvature may be, in units of that at the
-/// saddle. The surface decides, so the pointer has to point too often and not too rarely.
-const DOUBT: f64 = 0.1;
+/// saddle: it was up to 0.32 lower on the molecules that were tried. The surface decides,
+/// so the pointer has to point too often and not too rarely.
+const DOUBT: f64 = 0.35;
 /// Points around the flat place that fix it, half the distance from the first to the last
 /// in units of the way from the saddle, the rounds that this may take, and the move
 /// between two of them at which it is found.
@@ -411,8 +412,11 @@ pub(crate) fn pointer(
         far *= 2.0;
     }
     let distance = far * unit;
+    // The temperature of the row does not count here, so that no row between two that find
+    // the place misses it.
     if !(REACH[0]..=REACH[1]).contains(&distance)
-        || flatness(least - DOUBT * own, own, row) * lowness(energy, own, row) <= 0.0
+        || least > (0.5 + DOUBT) * own
+        || lowness(energy, own, row) <= 0.0
     {
         return Ok(None);
     }
@@ -838,6 +842,13 @@ pub(crate) enum Valley {
     Shoulder(Pass),
 }
 
+/// Where a line from the saddle leads.
+enum Followed {
+    To(Valley),
+    /// Past the place where the floor bends least, which is this one.
+    Flat(Box<Floor>, Pass),
+}
+
 /// Follows the floor in the direction of `pointer` to the place where it stops falling
 /// behind a ridge, or to its shoulder. `hottest` is the smallest `β` of the rows.
 pub(crate) fn second_valley<P: Pes>(
@@ -847,7 +858,48 @@ pub(crate) fn second_valley<P: Pes>(
     pointer: &Pointer,
     hottest: f64,
 ) -> Result<Valley, SiError> {
-    let frame = Frame::new(system, &pointer.start)?;
+    let (floor, start) = match follow(pes, system, hessian, &pointer.start, hottest)? {
+        Followed::To(valley) => return Ok(valley),
+        Followed::Flat(floor, pass) => (floor, pass),
+    };
+    if let Some(found) = shoulder(pes, system, *floor, start.x, start.own, hottest)? {
+        return Ok(found);
+    }
+    // The floor turns so much that no place bends least on the line to itself. The one on
+    // the line along a mode of the saddle does not depend on what pointed there either.
+    let start = along_a_mode(system, hessian, &pointer.start)?;
+    Ok(match follow(pes, system, hessian, &start, hottest)? {
+        Followed::To(valley) => valley,
+        Followed::Flat(_, pass) => Valley::Shoulder(pass),
+    })
+}
+
+/// A place on the line along the mode of the saddle that is closest to the way to `x`, at
+/// twice the width of its ground state.
+fn along_a_mode(system: &ColdSystem<'_>, hessian: &[f64], x: &[f64]) -> Result<Vec<f64>, SiError> {
+    let roots = roots_of(system.masses);
+    let way: Vec<f64> = x.iter().zip(system.x_ts).map(|(a, b)| a - b).collect();
+    let way = weighted(&way, &roots);
+    let modes = saddle_modes(system, system_motion(system)?, hessian)?;
+    let (curvature, mode) = (modes.iter())
+        .filter(|(curvature, _)| *curvature > 0.0)
+        .max_by(|(_, a), (_, b)| dot(a, &way).abs().total_cmp(&dot(b, &way).abs()))
+        .ok_or_else(|| SiError::runtime("the saddle has no mode towards the shoulder"))?;
+    let far = (2.0 / curvature.sqrt()).sqrt().copysign(dot(mode, &way));
+    Ok((system.x_ts.iter().zip(mode).zip(&roots))
+        .map(|((x, v), root)| x + far * v / root)
+        .collect())
+}
+
+fn follow<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    hessian: &[f64],
+    towards: &[f64],
+    hottest: f64,
+) -> Result<Followed, SiError> {
+    let to = |valley: Valley| Ok(Followed::To(valley));
+    let frame = Frame::new(system, towards)?;
     let (length, width) = (frame.length, frame.width());
     let own = frame.curvature(hessian)?;
     let start = (
@@ -870,7 +922,8 @@ pub(crate) fn second_valley<P: Pes>(
     let mut before = start(-1.5 * length, vec![0.0; width]);
     let mut last = start(-0.5 * length, vec![0.0; width]);
     let mut fell = false;
-    // The least curvature between two places, and the middle of these.
+    // The curvatures between two places, and the middle of these.
+    let mut bends = vec![(own, last.y)];
     let mut least = (own, last.y, vec![0.0; width]);
     let between = |a: &OnFloor, b: &OnFloor, y: f64| -> Vec<f64> {
         let part = (y - a.y) / (b.y - a.y);
@@ -891,9 +944,15 @@ pub(crate) fn second_valley<P: Pes>(
             continue;
         };
         let curvature = (here.slope - last.slope) / (here.y - last.y);
+        bends.push((curvature, 0.5 * (here.y + last.y)));
         if curvature < least.0 {
             let y = 0.5 * (here.y + last.y);
             least = (curvature, y, between(&last, &here, y));
+        }
+        // What lies this high or behind it has no part in the motion about the first pass.
+        // A flat place on the way here can have one.
+        if lowness(here.energy - system.e_ts, own, hottest) <= 0.0 {
+            break;
         }
         if !here.barrier {
             if fell || flatness(least.0, own, hottest) > 0.0 {
@@ -901,7 +960,7 @@ pub(crate) fn second_valley<P: Pes>(
                     "the way along the shoulder leads down from the barrier",
                 ));
             }
-            return Ok(Valley::Rises);
+            return to(Valley::Rises);
         }
         if fell && here.slope > 0.0 {
             // Onto the place where the slope is zero, from both sides.
@@ -911,12 +970,12 @@ pub(crate) fn second_valley<P: Pes>(
                 let y = (low.y * high.slope - high.y * low.slope) / (high.slope - low.slope);
                 let z = between(low, high, y);
                 let Some(found) = floor.at(pes, y, z.clone(), ON_SADDLE)? else {
-                    return Ok(Valley::Second(floor.frame.at(y, &z)));
+                    return to(Valley::Second(floor.frame.at(y, &z)));
                 };
                 let done = found.slope.abs() < LEVEL;
                 let side = usize::from(found.slope > 0.0);
                 if done {
-                    return Ok(Valley::Second(floor.frame.at(y, &found.z)));
+                    return to(Valley::Second(floor.frame.at(y, &found.z)));
                 }
                 sides[side] = found;
             }
@@ -926,7 +985,7 @@ pub(crate) fn second_valley<P: Pes>(
             } else {
                 high
             };
-            return Ok(Valley::Second(floor.frame.at(nearer.y, &nearer.z)));
+            return to(Valley::Second(floor.frame.at(nearer.y, &nearer.z)));
         }
         fell |= here.slope < 0.0;
         // Beyond the place of the pointer, and as stiff as next to the saddle again.
@@ -937,28 +996,49 @@ pub(crate) fn second_valley<P: Pes>(
         }
     }
     if fell {
-        return Ok(Valley::Rises);
+        return to(Valley::Rises);
     }
     // The coarse steps see the least curvature a little too high.
     if flatness(least.0 - 0.25 * own, own, hottest) <= 0.0 || least.1 <= -0.5 * length {
-        return Ok(Valley::Rises);
+        return to(Valley::Rises);
     }
-    let start = floor.frame.at(least.1, &least.2);
-    shoulder(pes, system, floor, start, own)
+    let (mut bend, mut y, z) = least;
+    let i = bends.iter().position(|at| at.1 == y).unwrap_or(0);
+    let three = bends.get(i.max(1) - 1..=i + 1);
+    if let Some(&[(a, u), (b, v), (c, w)]) = three {
+        // The lowest point of the parabola through three of them.
+        let (left, right) = ((b - a) / (v - u), (c - b) / (w - v));
+        let turn = (right - left) / (w - u);
+        if turn > 0.0 {
+            y = (0.5 * (u + v) - 0.5 * left / turn).clamp(u, w);
+            bend = a + (y - u) * (left + turn * (y - v));
+        }
+    }
+    let lost = || SiError::runtime("the shoulder beside the saddle was not found");
+    let place = floor.at(pes, y, z, ON_SADDLE)?.ok_or_else(lost)?;
+    let x = floor.frame.at(place.y, &place.z);
+    let pass = Pass {
+        distance: (x.iter().zip(system.x_ts)).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs())),
+        x,
+        kind: Kind::Shoulder { least: bend },
+        own,
+        energy: place.energy - system.e_ts,
+    };
+    Ok(Followed::Flat(Box::new(floor), pass))
 }
 
 /// The place where the floor rises least, or where it bends least if it bends upwards
 /// everywhere. The direction to it is that of the floor, so it does not depend on what
-/// pointed there.
+/// pointed there. `None` where the direction does not settle.
 fn shoulder<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     mut floor: Floor,
     mut x: Vec<f64>,
     own: f64,
-) -> Result<Valley, SiError> {
+    hottest: f64,
+) -> Result<Option<Valley>, SiError> {
     const LOOKS: i32 = 400;
-    let lost = || SiError::runtime("the shoulder beside the saddle was not found");
     for _ in 0..AROUND_ROUNDS {
         floor.frame = Frame::new(system, &x)?;
         floor.measure(pes, system, &x)?;
@@ -977,8 +1057,14 @@ fn shoulder<P: Pes>(
             };
             let z = near.map_or(vec![0.0; width], |on| on.z.clone());
             let y = (0.5 + nodes[i]) * length;
-            let on = floor.at(pes, y, z, ON_SADDLE)?.ok_or_else(lost)?;
+            let Some(on) = floor.at(pes, y, z, ON_SADDLE)? else {
+                return Ok(None);
+            };
             found.insert(if i < AROUND / 2 { 0 } else { found.len() }, on);
+        }
+        let energy = found[AROUND / 2].energy - system.e_ts;
+        if lowness(energy, own, hottest) <= 0.0 {
+            return Ok(None);
         }
         if found.iter().any(|on| !on.barrier) {
             return Err(SiError::runtime(
@@ -1039,19 +1125,19 @@ fn shoulder<P: Pes>(
             continue;
         }
         if slope(t) < 0.0 {
-            return Ok(Valley::Second(x));
+            return Ok(Some(Valley::Second(x)));
         }
         let distance =
             (x.iter().zip(system.x_ts)).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
-        return Ok(Valley::Shoulder(Pass {
+        return Ok(Some(Valley::Shoulder(Pass {
             x,
             kind: Kind::Shoulder { least },
             own,
-            energy: found[size / 2].energy - system.e_ts,
+            energy,
             distance,
-        }));
+        })));
     }
-    Err(lost())
+    Ok(None)
 }
 
 /// The surface at the nodes: a row of places of `y` for each time.

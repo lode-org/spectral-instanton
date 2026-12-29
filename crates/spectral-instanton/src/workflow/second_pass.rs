@@ -111,13 +111,19 @@ pub(super) fn add<P: Pes>(
     };
     let pointers: Vec<Option<(f64, Pointer)>> = (probes.iter().zip(&betas).zip(&report.results))
         .map(|((probe, beta), row)| {
-            let probe =
-                (probe.as_ref()).or(coldest.as_ref().filter(|_| has_rate(row) || waits(row)))?;
+            // Those of the family only where this row alone would have them too.
+            let near = family.is_some_and(|family| {
+                *beta < CrossoverFamily::OWN_ORBIT_FROM * family.beta_c || probe.is_none()
+            });
+            let shared = (coldest.as_ref()).filter(|_| near && (has_rate(row) || waits(row)));
             // The pointer is a look at numbers that are there. Where they do not allow
-            // it, the row stays as it is.
-            let found = pointer(system, hessian, *beta, probe).ok()??;
-            let bend = straightens(system, &found.start).unwrap_or(false);
-            (!bend).then_some((probe.depth, found))
+            // it, the row stays as it is. The orbit of a row next to the crossover is too
+            // small to say much.
+            probe.iter().chain(shared).find_map(|probe| {
+                let found = pointer(system, hessian, *beta, probe).ok()??;
+                let bend = straightens(system, &found.start).unwrap_or(false);
+                (!bend).then_some((probe.depth, found))
+            })
         })
         .collect();
     // The orbit that leads farthest away from the saddle knows most of the rest.
@@ -313,4 +319,232 @@ fn search<P: Pes>(
          saddle was found there: {why}",
         distance * BOHR_TO_ANGSTROM
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{crossover, execute, run_generic, Formula, Geometry, UNCERTAIN};
+    use super::*;
+    use crate::PesDeriv;
+
+    const AMU: f64 = 1822.888486;
+
+    /// A proton on a barrier along `x` with two passes in `y`, `depth` between them in
+    /// kcal/mol, and a twist `t` that is softer over one of them. Its rates are known from
+    /// all states of the three coordinates.
+    struct TwoPasses {
+        depth: f64,
+        /// `false` for the same barrier with one pass, harmonic in `y`.
+        two: bool,
+    }
+
+    impl TwoPasses {
+        fn at(&self, q: &[f64]) -> (f64, [f64; 3], [f64; 9]) {
+            const KCAL: f64 = 1.0 / HARTREE_TO_KCAL_MOL;
+            const WIDTH: f64 = 0.8;
+            const APART: f64 = 0.362;
+            const TURN: f64 = 0.08;
+            let mass = AMU;
+            let square = |wavenumber: f64| (wavenumber / 219_474.63).powi(2);
+            let (x, y, t) = (q[0], q[1], q[2]);
+            let tanh = (x / WIDTH).tanh();
+            let c = 1.0 - tanh * tanh;
+            let c1 = -2.0 * c * tanh / WIDTH;
+            let c2 = (4.0 * c * tanh * tanh - 2.0 * c * c) / (WIDTH * WIDTH);
+            let k = mass * square(720.0);
+            let w = [0.5 * k * y * y, k * y, k];
+            let g = if self.two {
+                let z = y / APART;
+                let (high, tilt) = (0.6 * KCAL, -0.6 * self.depth * KCAL);
+                [
+                    high * (z * z - 1.0).powi(2) + tilt * z,
+                    (4.0 * high * z * (z * z - 1.0) + tilt) / APART,
+                    high * (12.0 * z * z - 4.0) / (APART * APART),
+                ]
+            } else {
+                w
+            };
+            let a = [6.26 * KCAL + g[0] - w[0], g[1] - w[1], g[2] - w[2]];
+            let soft = |z: f64| TURN * z.exp().ln_1p();
+            let u = (APART - y) / TURN;
+            let f = 1.0 / (1.0 + (-u).exp());
+            let (far, here, free) = (square(250.0), square(150.0), square(400.0));
+            let kt = (far - here) / (soft(2.0 * APART / TURN) - soft(0.0));
+            let twist = [
+                here - kt * soft(0.0) + kt * soft(u),
+                -kt * f,
+                kt * f * (1.0 - f) / TURN,
+            ];
+            let h = 0.5 * mass * t * t;
+            let all = free * (1.0 - c) + c * twist[0];
+            let energy = w[0] + c * a[0] + h * all;
+            let gradient = [
+                c1 * a[0] + h * c1 * (twist[0] - free),
+                w[1] + c * a[1] + h * c * twist[1],
+                mass * t * all,
+            ];
+            let xy = c1 * a[1] + h * c1 * twist[1];
+            let xt = mass * t * c1 * (twist[0] - free);
+            let yt = mass * t * c * twist[1];
+            let hessian = [
+                c2 * a[0] + h * c2 * (twist[0] - free),
+                xy,
+                xt,
+                xy,
+                w[2] + c * a[2] + h * c * twist[2],
+                yt,
+                xt,
+                yt,
+                mass * all,
+            ];
+            (energy, gradient, hessian)
+        }
+
+        /// The pass on the side of positive `y`.
+        fn saddle(&self) -> Vec<f64> {
+            let mut y = if self.two { 0.3 } else { 0.0 };
+            for _ in 0..50 {
+                let (_, gradient, hessian) = self.at(&[0.0, y, 0.0]);
+                y -= gradient[1] / hessian[4];
+            }
+            vec![0.0, y, 0.0]
+        }
+
+        fn rates(&self, temperatures: &[f64]) -> WorkflowReport {
+            let read = |text: String| toml::from_str::<WorkflowConfig>(&text).expect("config");
+            let start = read(
+                "temperatures = [300.0]\n[system]\nname = \"p\"\n[pes]\nkind = \"proton\"".into(),
+            );
+            let mut report = execute(&start, WorkflowCommand::Rate).expect("report");
+            report.results.clear();
+            (report.crossover, report.second_pass) = (None, None);
+            let config = read(format!(
+                "temperatures = {temperatures:?}\n[system]\nname = \"two passes\"\n[pes]\nkind = \
+                 \"cbe\"\nlibrary = \"not opened\""
+            ));
+            let saddle = self.saddle();
+            let geometry = Geometry {
+                symbols: vec!["H".to_string()],
+                coordinates_bohr: saddle.clone(),
+                masses_au: vec![AMU; 3],
+                cell_angstrom: [0.0; 9],
+                periodic_axes: [false; 3],
+                fixed: Vec::new(),
+            };
+            let energy = self.at(&saddle).0;
+            let command = WorkflowCommand::Rate;
+            let mut pes = Self { ..*self };
+            run_generic(&config, command, &geometry, energy, &mut pes, &mut report);
+            report
+        }
+    }
+
+    impl Pes for TwoPasses {
+        fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let all: Vec<_> = xs.chunks_exact(n_dof).map(|x| self.at(x)).collect();
+            PesDeriv {
+                energy: all.iter().map(|at| at.0).collect(),
+                gradient: (deriv > 0).then(|| all.iter().flat_map(|at| at.1).collect()),
+                hessian: (deriv > 1).then(|| all.iter().flat_map(|at| at.2).collect()),
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let rows = self.at(x).2;
+            let along = |row: &[f64]| row.iter().zip(v).map(|(h, v)| h * v).sum();
+            Ok(rows.chunks_exact(3).map(along).collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    fn rate(row: &RateRecord) -> (Formula, f64, f64) {
+        let best = (row.recommended.as_ref()).unwrap_or_else(|| panic!("{:?}", row.refusal));
+        (best.formula, best.ln_kappa, best.bar.expect("a bar"))
+    }
+
+    /// Above, at and below the crossover of the saddle, 193.3 K, 141.8 K and 86.1 K here.
+    /// The orbit of the saddle alone is up to 2.4 away.
+    #[test]
+    fn the_rate_over_two_passes_has_the_exact_one_in_its_bar() {
+        let cases: [(f64, bool, &[(f64, f64)]); 3] = [
+            (
+                0.05,
+                false,
+                &[(212.6, 3.067), (183.6, 3.991), (125.6, 8.421)],
+            ),
+            (3.0, true, &[(156.0, 2.890), (110.0, 6.266)]),
+            // The orbits of the saddle fix no rate at 137.7 K.
+            (5.0, true, &[(137.7, 2.032), (87.8, 5.497)]),
+        ];
+        for (depth, shoulder, exact) in cases {
+            let kelvin: Vec<f64> = exact.iter().map(|(kelvin, _)| *kelvin).collect();
+            let report = TwoPasses { depth, two: true }.rates(&kelvin);
+            let found = report.second_pass.as_ref().expect("a second place");
+            assert_eq!((found.shoulder, &found.refusal), (shoulder, &None));
+            for (row, (kelvin, exact)) in report.results.iter().zip(exact) {
+                let (formula, ln_kappa, bar) = rate(row);
+                assert_eq!((formula, row.status), (Formula::TwoPasses, "ok"));
+                let off = (ln_kappa - exact).abs();
+                assert!(
+                    off < bar && off < 0.3 && bar < 0.75,
+                    "{kelvin} K: {ln_kappa} ± {bar}, exact {exact}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_temperature_alone_has_the_rate_that_it_has_in_a_list() {
+        let pes = TwoPasses {
+            depth: 0.05,
+            two: true,
+        };
+        let kelvin = [212.6, 170.1, 125.6];
+        let list = pes.rates(&kelvin);
+        for (row, kelvin) in list.results.iter().zip(kelvin) {
+            let alone = pes.rates(&[kelvin]);
+            let (a, b) = (rate(row), rate(&alone.results[0]));
+            assert!(
+                (a.1 - b.1).abs() < 1.0e-3 && (a.2 - b.2).abs() < 1.0e-2,
+                "{kelvin} K: {a:?} and {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saddle_with_one_pass_is_not_searched() {
+        let report = TwoPasses {
+            depth: 0.0,
+            two: false,
+        }
+        .rates(&[260.0, 180.0, 130.0]);
+        assert!(report.second_pass.is_none());
+        for row in &report.results {
+            assert!(row.second_pass.is_none() && rate(row).0 != Formula::TwoPasses);
+        }
+    }
+
+    #[test]
+    fn a_row_whose_second_pass_was_lost_is_uncertain() {
+        let pes = TwoPasses {
+            depth: 0.05,
+            two: true,
+        };
+        let mut row = pes.rates(&[150.0]).results.remove(0);
+        row.second_pass = Some(SecondPassSummary {
+            share: 1.0,
+            refusal: Some("no path".to_string()),
+            ..SecondPassSummary::default()
+        });
+        let config = toml::from_str(
+            "temperatures = [150.0]\n[system]\nname = \"p\"\n[pes]\nkind = \"proton\"",
+        );
+        crossover::settle_counts(&config.expect("config"), &mut row, 0.0);
+        let best = row.recommended.as_ref().expect("a rate");
+        assert_eq!((row.status, best.bar), (UNCERTAIN, None));
+        assert!(row.warning.is_some_and(|why| why.contains("no path")));
+    }
 }

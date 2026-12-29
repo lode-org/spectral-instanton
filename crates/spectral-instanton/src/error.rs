@@ -602,13 +602,13 @@ impl fmt::Display for TwoLoopRefusal {
     }
 }
 
-/// The cold pseudo-arclength predictor no longer moves a coefficient or
-/// `ln β` by more than that value's own rounding. The cold route does not
-/// restart: it returns this at once.
+/// The cold pseudo-arclength continuation no longer gets closer to `ln β`. The
+/// cold route does not restart: it returns this at once.
 #[derive(Debug, Clone)]
 pub enum ContinuationFailure {
-    /// The predictor changed neither a coefficient nor `ln β` by more than
-    /// that value's own rounding.
+    /// The step is far shorter than the accuracy of the orbit it starts from,
+    /// or changes neither a coefficient nor `ln β` by more than that value's own
+    /// rounding.
     StepBelowBranchResolution {
         step: f64,
         beta: f64,
@@ -2073,7 +2073,9 @@ impl fmt::Display for ContinuationFailure {
                 cosines,
             } => write!(
                 f,
-                "continuation_failure:step_below_branch_resolution:step={step:.8e}:beta={beta:.8e}:cosines={cosines}"
+                "continuation_failure:step_below_branch_resolution:step={step:.8e}:beta={beta:.8e}:cosines={cosines}: \
+                 the search for the orbit stopped short of this temperature, because its steps became \
+                 shorter than the accuracy of the orbits that it goes through"
             ),
         }
     }

@@ -996,14 +996,16 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     let text = h_ch4_cbe_example().replace("[300.0]", "[50.0]");
     std::fs::write(&config, &text).expect("write config");
     let output = run("rate", &config, "json");
-    assert!(
-        output.status.success(),
+    // Nothing measures the error of the path there, so no row is `ok`.
+    assert_eq!(
+        output.status.code(),
+        Some(3),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
     let row = &report["results"][0];
-    assert_eq!(row["status"], "ok");
+    assert_eq!(row["status"], "uncertain");
     assert_eq!(row["formula"], "bend-integrated");
     let bend = &row["bend"];
     assert_eq!(bend["straight_orbit_morse_index"], 3);
@@ -1021,6 +1023,8 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     assert!((gaussian - ln_kappa - 4.54).abs() < 0.05, "{gaussian}");
     assert_eq!(row["recommended"]["formula"], "bend-integrated");
     assert_eq!(row["recommended"]["ln_kappa"], row["ln_kappa"]);
+    let reach = row["recommended"]["bar"].as_f64().expect("a wide bar");
+    assert!(reach >= ln_kappa, "{reach}");
 
     let text = text.replace("[50.0]", "[50.0, 60.0]");
     std::fs::write(&config, format!("bend_integral = false\n{text}")).expect("write config");

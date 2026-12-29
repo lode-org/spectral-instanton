@@ -378,6 +378,7 @@ impl Molecule {
         } = &found;
         // An instanton on the engines would take many thousand calls, so none checks the rate.
         let taken = integral.next_to(None);
+        // The errors of the fit have the noise of the energies too, also that of the minimum.
         let more = found.fit_error() + left + self.minimum_error(beta)?;
         let unit = log_partition + per_second - turned;
         let record = TimeIntegralRecord {
@@ -422,7 +423,9 @@ impl Molecule {
         let masses = coordinate_masses(&self.masses_amu);
         let left = (self.minimum_error(beta).ok())
             .zip(self.turned(&self.crossing, &masses).ok())
-            .map(|(left, turned)| left + turned.abs());
+            .map(|(left, turned)| {
+                left + turned.abs() + noise_bar(&[beta * self.energy_noise()[0]])
+            });
         let found = InvertedRate {
             log: best.log,
             error: best.error.zip(left).map(|(error, left)| error + left),

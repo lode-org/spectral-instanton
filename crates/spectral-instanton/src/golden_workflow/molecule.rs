@@ -1670,6 +1670,17 @@ impl Molecule {
         Ok(Some(deviation_of(changes, scale)))
     }
 
+    /// Standard deviation of the energy of the lowest level of the reactant, from which the energies
+    /// count, as for [`Self::deviation_by_minimum`].
+    fn deviation_of_the_lowest_level(&self) -> Result<Option<f64>, SiError> {
+        let masses = coordinate_masses(&self.masses_amu);
+        let of_vibrations = self.deviation_by_minimum(|well| {
+            let (partition, _) = reactant_partition(well, &masses, 1.0, 1.0, true)?;
+            Ok(0.5 * exact_sum_f64(&partition.frequencies))
+        })?;
+        Ok(of_vibrations.map(|own| blue_norm2(&[own, self.energy_noise()[0]])))
+    }
+
     /// Standard deviation of the logarithm of `N(E)` or of the rate, the larger one, by the
     /// noise of the energy and of the Hessian of the minimum. The energy counts from its lowest
     /// level, and the rate has the density of states too.
@@ -3317,7 +3328,7 @@ fn cold_paths<'a>(
     let channel = Channel::new(molecule, kind, Rotation::Without)?;
     let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
     let mut searched = Cost::default();
-    let [softest, resting] = channel.softest_vibrations(zero_point, &mut searched);
+    let ([softest, resting], level) = channel.softest_vibrations(zero_point, &mut searched);
     let cost = Rc::new(Cell::new(searched));
     let paid = Rc::clone(&cost);
     let nodes = ThermalNodes::new(softest, move |beta| {
@@ -3337,13 +3348,18 @@ fn cold_paths<'a>(
             log: channel.log_internal_flux(&path, beta) + beta * zero_point,
             log_factor: channel.log_time_factor(&path, beta, coupling),
             error: path.error.total().unwrap_or(f64::INFINITY),
+            noise: molecule.deviation_by_path(&path).unwrap_or(0.0),
             moments: path.dtn.moments_path,
             linear,
             change_of_shape: turning(Rotor::of_moments(path.dtn.moments_path, linear))
                 - turning(Rotor::of_atoms(path.orbit.hop(), &channel.masses)),
         })
     });
-    Ok((nodes.starting_from(resting), cost))
+    let nodes = nodes
+        .starting_from(resting)
+        .with_floor(level - zero_point)
+        .with_noise_of_zero(molecule.deviation_of_the_lowest_level()?.unwrap_or(0.0));
+    Ok((nodes, cost))
 }
 
 /// The crossing points of one kind with their golden-rule path.
@@ -3760,17 +3776,19 @@ impl<'a> Channel<'a> {
         (None, product)
     }
 
-    /// The softest vibration of both states, and that of the state in which the path rests in the
-    /// cold. `zero_point` is the energy of the lowest level at the minimum of the reactant.
+    /// The softest vibration of both states, that of the state in which the path rests in the
+    /// cold, and the lowest level of that state. `zero_point` is the energy of the lowest level at
+    /// the minimum of the reactant.
     ///
     /// The path rests in the state whose lowest level is higher, and only the time there grows with
     /// `beta`. The time in the other state stays that of the hop. A soft vibration of that state
     /// separates no levels of the rate, unless both lowest levels are so close that the hop takes as
     /// long as this vibration.
-    fn softest_vibrations(&self, zero_point: f64, cost: &mut Cost) -> [f64; 2] {
+    fn softest_vibrations(&self, zero_point: f64, cost: &mut Cost) -> ([f64; 2], f64) {
         let (reactant, product) = self.lowest_levels(cost);
-        let product_is_higher =
-            product.is_some_and(|(_, level)| level > reactant.unwrap_or(zero_point));
+        let own = reactant.unwrap_or(zero_point);
+        let higher = product.map(|(_, level)| level).filter(|level| *level > own);
+        let product_is_higher = higher.is_some();
         let [reactant, product] = self
             .internal
             .each_ref()
@@ -3781,7 +3799,7 @@ impl<'a> Channel<'a> {
         // An engine can have a product minimum without having one next to the crossing point.
         let resting = Some(if product_is_higher { product } else { reactant });
         let resting = resting.filter(|one| one.is_finite());
-        [softest, resting.unwrap_or(softest)]
+        ([softest, resting.unwrap_or(softest)], higher.unwrap_or(own))
     }
 
     /// The states of the quadratic surface of the reactant at the crossing point, at an energy
@@ -3985,13 +4003,8 @@ impl<'a> Channel<'a> {
             });
             changes[0].max(changes[1])
         };
-        let zero_point = molecule.deviation_by_minimum(|well| {
-            let masses = coordinate_masses(&molecule.masses_amu);
-            let (partition, _) = reactant_partition(well, &masses, 1.0, 1.0, true)?;
-            Ok(0.5 * exact_sum_f64(&partition.frequencies))
-        })?;
-        let noise = zero_point.map(|deviation| {
-            let of_level = change(noise_bar(&[deviation, molecule.energy_noise()[0]]));
+        let noise = molecule.deviation_of_the_lowest_level()?.map(|deviation| {
+            let of_level = change(noise_bar(&[deviation]));
             let of_samples =
                 noise_bar(&[self.deviation_by_samples(&bond, &found, |b| on(b, energy))]);
             blue_norm2(&[of_level, of_samples])
@@ -6542,6 +6555,55 @@ mod tests {
         }
     }
 
+    /// The noise hides what colder paths change of the lowest level, so the search has no more paths
+    /// than without noise, and the errors hold the level. The second product has a minimum above the
+    /// lowest level of the reactant. The noise stops the search for it, so a lower level can be
+    /// missing for all that is known.
+    #[test]
+    fn the_noise_of_the_energies_does_not_make_the_cold_paths_colder() {
+        let bonds: [Bond; 2] = [
+            |step| pulled(step, -0.3, -0.12),
+            |step| pulled(step, 0.3, -0.05),
+        ];
+        for (bond, above) in bonds.into_iter().zip([false, true]) {
+            let mut molecule = pyramid_with([LIGHT; 3], bond, true);
+            let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+            let mut row = |size: f64, seed: u64| {
+                let states: [EngineEval; 2] = [
+                    Box::new(|x: &[f64]| Ok(springs(x, false))),
+                    Box::new(move |x: &[f64]| Ok(product_springs(x, Some(bond)))),
+                ];
+                set_noisy_energies(&mut molecule, states, size, seed);
+                let row = molecule.energy_row(12.0, None, 1e-4);
+                let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+                let (_, floor) = channel.softest_vibrations(zero_point, &mut Cost::default());
+                let floor = (floor - zero_point) / KCAL_MOL;
+                (
+                    row.lowest_levels.unwrap()[0],
+                    row.engine_calls.unwrap(),
+                    floor,
+                )
+            };
+            let (exact, calls, floor) = row(0.0, 0);
+            for seed in 1..=2 {
+                let (level, noisy_calls, _) = row(4e-6, seed);
+                assert!(above || noisy_calls <= calls, "{noisy_calls} {calls}");
+                let miss = (level.energy_kcal_mol - exact.energy_kcal_mol).abs();
+                assert!(miss < level.energy_error_kcal_mol.unwrap(), "{level:?}");
+                assert_eq!(level.ln_weight_error.is_none(), above, "{level:?}");
+                let miss = ln_certified(level.weight_kcal_mol / exact.weight_kcal_mol).abs();
+                assert!(miss < level.ln_weight_error.unwrap_or(0.1), "{level:?}");
+            }
+            assert_eq!(floor > 1.0, above, "{floor}");
+            assert!(exact.ln_weight_error.is_some(), "{exact:?}");
+            let miss = (exact.energy_kcal_mol - floor).abs();
+            assert!(
+                miss < exact.energy_error_kcal_mol.unwrap(),
+                "{exact:?} {floor}"
+            );
+        }
+    }
+
     /// Between two zeros of the rate the energy of the minimum does nothing to `N(E)`, and what
     /// the noise of the energies along the bond does is left.
     #[test]
@@ -7537,7 +7599,7 @@ mod tests {
                 "{reactant} {product}"
             );
             let resting = if product_is_higher { product } else { reactant };
-            let found = channel.softest_vibrations(zero_point, &mut Cost::default());
+            let (found, _) = channel.softest_vibrations(zero_point, &mut Cost::default());
             assert_eq!(found, [reactant.min(product), resting]);
         }
     }

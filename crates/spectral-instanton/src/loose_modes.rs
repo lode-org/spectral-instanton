@@ -226,7 +226,9 @@ impl LooseModes {
         let ahead: Vec<f64> = (modes.vectors[unstable].iter().zip(&root))
             .map(|(v, root)| v / root)
             .collect();
-        let noisy = pes.independent_product(system.x_ts, &ahead)?.is_some();
+        // Only forces enter below. A failed answer shows that the products are measured,
+        // and is no reason to go without the derivatives.
+        let noisy = !matches!(pes.independent_product(system.x_ts, &ahead), Ok(None));
         let mut short = Vec::new();
         // Second difference of the gradient along a `direction` in every mode, and
         // the fourth derivative along it.
@@ -712,6 +714,8 @@ mod tests {
         k: f64,
         /// Error of the forces.
         noise: f64,
+        /// Whether the second product of a noisy surface fails.
+        fails: bool,
         gradients: usize,
     }
 
@@ -752,6 +756,9 @@ mod tests {
             x: &[f64],
             v: &[f64],
         ) -> Result<Option<Vec<f64>>, SiError> {
+            if self.fails {
+                return Err(SiError::runtime("no answer"));
+            }
             (self.noise != 0.0).then(|| self.product(x, v)).transpose()
         }
 
@@ -767,6 +774,7 @@ mod tests {
         c: 0.0,
         k: 0.0,
         noise: 0.0,
+        fails: false,
         gradients: 0,
     };
 
@@ -834,6 +842,24 @@ mod tests {
         lost.short.as_mut().expect("a short step").modes[0].quartic = f64::NAN;
         assert!(lost.larger(&size).is_err());
         assert!(lost.size(beta).is_ok());
+    }
+
+    #[test]
+    fn a_failed_second_product_keeps_the_size() {
+        let model = Plane {
+            c: 3e-9,
+            noise: 3e-7,
+            ..PLANE
+        };
+        let known = modes(&mut Plane { ..model });
+        let failed = modes(&mut Plane {
+            fails: true,
+            ..model
+        });
+        assert!(failed.short.is_some());
+        let beta = 0.8 * known.beta_c;
+        let size = |own: &LooseModes| own.larger(&|own| own.size(beta)).expect("a size");
+        assert_eq!(size(&failed), size(&known));
     }
 
     /// An integral along `y` holds everything of the mode there, and one along `x`

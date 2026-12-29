@@ -394,8 +394,9 @@ fn partition_decay(
 /// Logarithm of the levels of a body in a unit of energy, counted in a window around `energy`.
 ///
 /// The window has the width `1 / longest` in the energy. It averages the levels with their Boltzmann
-/// factors, which change little around the energy that belongs to `beta`, and has no second moment,
-/// so that a density with a curvature stays right. `turning` is that of [`level_scatter`], and
+/// factors at `beta`, and has no second moment, so that a density with a curvature stays right. Where
+/// few levels are in the window the count depends on `beta`, so one that divides an `N(E)` takes the
+/// one of that. `turning` is that of [`level_scatter`], and
 /// `log_partition` the logarithm of the whole partition function at `beta`. `None` where the window
 /// has no positive number of levels.
 ///

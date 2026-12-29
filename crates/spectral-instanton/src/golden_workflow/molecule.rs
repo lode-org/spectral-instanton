@@ -2414,25 +2414,22 @@ impl Molecule {
                 );
             }
             let smooth = log_smooth_density(&self.frequencies, (&rotor, rotation), energy)?;
-            let (power, partition) = (
-                rotor.classical_power(rotation),
-                log_vibrational_partition(&self.frequencies, harmonic.beta)
-                    + turning(harmonic.beta),
-            );
-            let decay = rotor.decay(rotation, harmonic.beta)?;
-            let counted = move |longest: f64| {
+            let counted = move |beta: f64, longest: f64| {
                 counted_density(
                     &self.frequencies,
-                    (power, &decay),
-                    partition,
-                    [harmonic.beta, longest],
+                    (
+                        rotor.classical_power(rotation),
+                        &rotor.decay(rotation, beta).ok()?,
+                    ),
+                    log_vibrational_partition(&self.frequencies, beta) + turning(beta),
+                    [beta, longest],
                     energy,
                 )
             };
             // One vibration has one level in a quantum at every energy.
             let known = match (smooth, self.modes()) {
                 (smooth, 1) => smooth,
-                (smooth, _) => counted(harmonic.beta).map_or(smooth, |count| {
+                (smooth, _) => counted(harmonic.beta, harmonic.beta).map_or(smooth, |count| {
                     let close = |(log, _): &(f64, f64)| (log - count).abs() < SAME_COUNT;
                     Some(smooth.filter(close).unwrap_or((count, 0.0)))
                 }),
@@ -2466,7 +2463,10 @@ impl Molecule {
             }
             // Without the bends, as the exact rate of the harmonic surfaces.
             let known = known.map(|(log, _)| log);
-            let over_counted = move |longest: f64| Some(known? - counted(longest)?);
+            // The levels have the same weight here as in N(E), so levels with one rate give this rate
+            // in every window.
+            let over_counted =
+                move |beta: f64, width: f64| Some(known? - counted(beta, beta / width)?);
             Ok((open, states, density.beta, over_counted))
         };
         let prepared = prepare();
@@ -2558,7 +2558,7 @@ impl Molecule {
                     let found = found.and_then(|over_instanton| {
                         let mut rate = over_instanton.clone();
                         for (rate, width) in rate.iter_mut().zip(WIDTHS) {
-                            *rate += over_counted(flux.at.beta / width)
+                            *rate += over_counted(flux.at.beta, width)
                                 .ok_or("the levels of the reactant cannot be counted")?;
                         }
                         Ok(Measured {
@@ -5859,6 +5859,7 @@ mod tests {
     use super::super::fixed_energy::thermal_density;
     use super::super::{csv_cells, fixed_energy, input_range::require_warm, instanton, Model};
     use super::*;
+    use crate::crossed_lines::airy;
     use crate::dft::BOHR_PER_ANGSTROM;
     use crate::spin_boson::log_vibrational_partition;
     use crate::workflow::EngineEval;
@@ -7971,6 +7972,83 @@ mod tests {
         assert!(row.energy_average.unwrap().ratios_to_exact[0] < 1.0 / WRONG);
         let (rate, only) = (row.rate_per_s.unwrap(), open.rate_per_s.unwrap());
         assert!((rate / only - 1.0).abs() < 1e-12, "{rate} {only}");
+    }
+
+    /// The fast vibration hops onto a line that falls, and the two slow ones are the same in both
+    /// states. So every level without a quantum of the fast one has the same rate, and only a few
+    /// of them are in a window. Every average over them is then that rate. With the levels counted
+    /// at the temperature of their own density it is 0.2 off here.
+    #[test]
+    fn levels_with_one_rate_give_it_in_every_window() {
+        const FAST: f64 = 3600.0 / 219_474.63;
+        const SLOW: [f64; 2] = [900.0 / 219_474.63, 1300.0 / 219_474.63];
+        const HEIGHT: f64 = 20.0 * KCAL_MOL;
+        let coupling = 1e-4;
+        let masses_amu = [200.0, 210.0, 220.0];
+        let masses = coordinate_masses(&masses_amu);
+        let crossing = vec![0.0, 0.0, 0.0, 4.0, 0.0, 0.0, -1.0, 4.0, 0.0];
+        let split = RigidSplit::new(&crossing, &masses, true).unwrap();
+        let directions: Vec<Vec<f64>> = (split.internal.columns().into_iter())
+            .map(|column| column.to_vec())
+            .collect();
+        let hop = (2.0 * HEIGHT).sqrt() / FAST;
+        let (slope, fall) = (FAST * FAST * hop, 0.8 * FAST * FAST * hop);
+        let state = |energy: f64, slope: f64, frequencies: [f64; 3]| {
+            let along = |i: usize, k: usize| directions[k][i] * masses[i].sqrt();
+            let curvature = |i: usize, j: usize| -> f64 {
+                let modes = (0..3).map(|k| frequencies[k].powi(2) * along(i, k) * along(j, k));
+                modes.sum()
+            };
+            State {
+                energy,
+                gradient: (0..9).map(|i| slope * along(i, 0)).collect(),
+                hessian: (0..81).map(|cell| curvature(cell / 9, cell % 9)).collect(),
+            }
+        };
+        let [first, second] = SLOW;
+        let minimum = (0..9).map(|i| crossing[i] - hop * directions[0][i] / masses[i].sqrt());
+        let elements: Vec<String> = ["C", "N", "O"].map(String::from).to_vec();
+        let bound = [FAST, first, second];
+        let molecule = Molecule::new(
+            &masses_amu,
+            (elements.clone(), minimum.collect(), state(0.0, 0.0, bound)),
+            (
+                elements,
+                crossing.clone(),
+                [
+                    state(HEIGHT, slope, bound),
+                    state(HEIGHT, -fall, [0.0, first, second]),
+                ],
+            ),
+            None,
+        )
+        .unwrap();
+
+        // The overlap of the lowest state of the fast vibration with the state of the line that
+        // has the same energy, by the golden rule.
+        let unit = (2.0 * fall).cbrt();
+        let step = 1e-3 / FAST.sqrt();
+        let overlap: f64 = (-9000..=9000)
+            .map(|k| {
+                let moved = f64::from(k) * step;
+                let on_line = airy(-unit * (moved - hop + (0.5 * FAST - HEIGHT) / fall)).unwrap();
+                let bound = (FAST / PI).powf(0.25) * (-0.5 * FAST * moved * moved).exp();
+                bound * on_line.value * on_line.log_scale.exp()
+            })
+            .sum();
+        let overlap = overlap * step * unit / fall.sqrt();
+        let one = 2.0 * PI * (coupling * overlap).powi(2) / AU_TIME_S;
+
+        for energy in [2.0, 3.0] {
+            let row = molecule.energy_row(energy, None, coupling);
+            let rate = row.rate_per_s.unwrap();
+            let average = row.energy_average.unwrap();
+            assert_eq!(average.ratios_to_exact.len(), 3, "{average:?}");
+            for ratio in &average.ratios_to_exact {
+                let distance = (rate / ratio / one).ln();
+                assert!(distance.abs() < 0.01, "{energy}: {distance} {average:?}");
+            }
+        }
     }
 
     /// The quadratic surfaces of an engine are those of the files, so both have one return.

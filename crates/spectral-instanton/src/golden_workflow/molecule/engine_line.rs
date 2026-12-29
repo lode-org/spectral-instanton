@@ -32,6 +32,12 @@ const SAME_HOP: f64 = 1e-3;
 /// know.
 const ROTATION: f64 = 0.05;
 
+/// Parts of the thermal time that give what the sum over all paths misses, where the exact rate is
+/// lost. The first two that have both rates count.
+const WARMER: [f64; 5] = [0.8, 0.65, 0.5, 0.4, 0.3];
+/// Largest change of what the sum misses down to the own temperature, by that between the two.
+const CHANGE_IN_THE_COLD: f64 = 2.0;
+
 /// Steps with their energies and slopes that a polynomial between two of them has.
 const STENCIL: usize = 6;
 
@@ -153,13 +159,17 @@ impl Surface for Sampled {
 /// The line to one hop, or why the engines give none.
 pub(super) struct KnownLine {
     hop: Vec<f64>,
+    /// Of the atoms, which the isotopes of another crossing can have in another order.
+    masses_amu: Vec<f64>,
     line: Result<EngineLine, SiError>,
 }
 
 impl KnownLine {
-    fn serves(&self, hop: &[f64], beta: f64) -> bool {
+    fn serves(&self, hop: &[f64], masses_amu: &[f64], beta: f64) -> bool {
         let is_long = |line: &EngineLine| line.above() >= (ABOVE - 1e-6) / beta;
-        distance(hop, &self.hop) < SAME_HOP && self.line.as_ref().map_or(true, is_long)
+        self.masses_amu == masses_amu
+            && distance(hop, &self.hop) < SAME_HOP
+            && self.line.as_ref().map_or(true, is_long)
     }
 }
 
@@ -361,32 +371,56 @@ impl EngineLine {
         let lines = || CrossingLines::new(states, &[1.0], &hop, &zero, self.length);
         let wells = [lines(), lines().turning_on_the_reactant()];
         let own = &wells[..if is_normal { 1 } else { 2 }];
-        let slopes = states.map(|state| state.along(self.length)[1]);
-        let classical = 0.5 * ln_certified(2.0 * PI / beta)
-            - ln_certified((slopes[0] - slopes[1]).abs())
-            - beta * (states[0].energy(&hop) - states[0].energy(&zero));
-        let frequency = wells[0].frequency();
-        let partition = log_vibrational_partition(&[frequency], beta) - 0.5 * beta * frequency;
         let path = ln_of_path(own, beta, action)
-            .map(|path| path + classical - partition)
+            .map(|path| path + self.classical(&wells[0], beta))
             .filter(|path| path.is_finite())
             .ok_or_else(|| SiError::value("the line has no path like the instanton"))?;
-        match self.exact(beta) {
-            Ok(exact) => Ok(LineRatio {
-                log: path - exact.log_rate,
-                error: exact.error,
-            }),
-            // Deep tunnelling is lost in the rounding errors of the exact rate. The sum over all
-            // paths has the coupling of one hop.
-            Err(error) if is_normal && self.has_one_coupling => {
-                let sum = ln_over_classical(&wells[..1], 0, beta).ok_or(error)?;
-                Ok(LineRatio {
-                    log: path - (sum + classical - partition),
-                    error: 0.0,
-                })
+        let exact = match self.exact(beta) {
+            // The sum over all paths has the coupling of one hop.
+            Err(SiError::Runtime(lost)) if is_normal && self.has_one_coupling => {
+                self.exact_of_the_cold(beta).ok_or(SiError::Runtime(lost))?
             }
-            Err(error) => Err(error),
-        }
+            exact => exact?,
+        };
+        Ok(LineRatio {
+            log: path - exact.log_rate,
+            error: exact.error,
+        })
+    }
+
+    /// `ln` of the classical rate on the line, with the harmonic partition function of the well.
+    fn classical(&self, well: &CrossingLines<'_>, beta: f64) -> f64 {
+        let states = self.surfaces();
+        let slopes = states.map(|state| state.along(self.length)[1]);
+        let frequency = well.frequency();
+        let partition = log_vibrational_partition(&[frequency], beta) - 0.5 * beta * frequency;
+        0.5 * ln_certified(2.0 * PI / beta)
+            - ln_certified((slopes[0] - slopes[1]).abs())
+            - beta * (states[0].energy(&[self.length]) - states[0].energy(&[0.0]))
+            - partition
+    }
+
+    /// `ln` of the rate of all paths on the line, for one coupling.
+    fn sum_of_paths(&self, beta: f64) -> Option<f64> {
+        let (hop, zero) = ([self.length], [0.0]);
+        let well = CrossingLines::new(self.surfaces(), &[1.0], &hop, &zero, self.length);
+        let sum = ln_over_classical(std::slice::from_ref(&well), 0, beta)?;
+        Some(sum + self.classical(&well, beta))
+    }
+
+    /// The exact rate of deep tunnelling, which is lost in rounding errors, from the sum over all
+    /// paths. What the sum misses hardly changes in the cold and comes from warmer temperatures.
+    fn exact_of_the_cold(&self, beta: f64) -> Option<ExactRate> {
+        let mut missed = WARMER.iter().filter_map(|part| {
+            let exact = self.exact(part * beta).ok()?;
+            let missed = self.sum_of_paths(part * beta)? - exact.log_rate;
+            Some((missed, exact.error))
+        });
+        let ((near, error), (far, _)) = (missed.next()?, missed.next()?);
+        Some(ExactRate {
+            log_rate: self.sum_of_paths(beta)? - near,
+            error: error + CHANGE_IN_THE_COLD * (near - far).abs(),
+        })
     }
 
     fn surfaces(&self) -> [&dyn Surface; 2] {
@@ -403,7 +437,8 @@ impl EngineLine {
         let coarse = self.exact_on(&self.coarse, beta)?;
         let error = fine.error + (fine.log_rate - coarse.log_rate).abs();
         if !within(FAR_FROM_EXACT, error) {
-            return Err(SiError::runtime(format!(
+            // Not a runtime error, which stands for a rate that is lost in rounding errors.
+            return Err(SiError::value(format!(
                 "the exact rate has an estimated error of {error:.1e} by the energies of the engines"
             )));
         }
@@ -542,14 +577,17 @@ impl Molecule {
         let mut hop = hop.to_vec();
         rgmin::align_rigid(&mut hop, &self.minimum, Some(masses_amu), [false; 3]);
         let mut lines = engines.lines.borrow_mut();
-        if !lines.iter().any(|line| line.serves(&hop, beta)) {
+        if !lines.iter().any(|line| line.serves(&hop, masses_amu, beta)) {
             let line = EngineLine::sample(engines, &self.minimum, &masses, &hop, beta, cost);
             lines.push(KnownLine {
                 hop: hop.clone(),
+                masses_amu: masses_amu.to_vec(),
                 line,
             });
         }
-        let known = lines.iter().find(|line| line.serves(&hop, beta))?;
+        let known = lines
+            .iter()
+            .find(|line| line.serves(&hop, masses_amu, beta))?;
         Some(known.line.as_ref().map_err(Clone::clone).and_then(of))
     }
 }

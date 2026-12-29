@@ -45,6 +45,16 @@ const SHOULDER: Curves = Curves {
     line: [0.258_955_159_735_352_16, -0.131_361_209_521_450_72],
     crossing: 1.832_295_936_397_658_8,
 };
+/// Below 100 K the exact rate of the bond is lost in rounding errors.
+const DEEP: Curves = Curves {
+    well: &[
+        0.038_424_934_510_315_645,
+        -0.053_421_619_626_620_204,
+        0.022_522_546_966_546_902,
+    ],
+    line: [0.069_663_900_585_817_58, 0.045_221_288_516_002_24],
+    crossing: -0.677_656_410_400_206_6,
+};
 /// Hartree.
 const COUPLING: f64 = 4e-4;
 const HARTREE_CM1: f64 = 219_474.631_363_2;
@@ -327,4 +337,16 @@ fn a_bond_with_a_coupling_that_changes_along_it_gets_its_exact_rate() {
     let rotation = 2.0 * (1.0 + SHOULDER.crossing / REST).ln();
     let away = (number(row, "rate_per_s") / number(exact, "exact_rate_per_s")).ln() - rotation;
     assert!(away.abs() < 0.02, "{away}: {row:#}");
+}
+
+/// The instanton is 1.33 times the exact rate at 100 K, and in the cold this hardly changes.
+#[test]
+fn a_bond_in_the_cold_has_the_ratio_of_warmer_temperatures() {
+    let found = molecule("deep", &DEEP, 100.0, &[100.0, 80.0]);
+    for row in found["results"].as_array().unwrap() {
+        let on_line = number(&row["channels"][0], "instanton_over_exact_on_line");
+        assert!((on_line - 1.33).abs() < 0.005, "{on_line}: {row:#}");
+        let warning = row["warning"].as_str().unwrap();
+        assert!(warning.contains("1.33 times the exact rate"), "{warning}");
+    }
 }

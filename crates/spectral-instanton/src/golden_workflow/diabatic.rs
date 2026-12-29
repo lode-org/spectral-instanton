@@ -1180,6 +1180,7 @@ impl Diabatic {
                 None => self.records_over_time(wells, log_unit, beta),
             },
             reach: None,
+            state_sum: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
         match refuses.filter(|_| found.is_some()) {

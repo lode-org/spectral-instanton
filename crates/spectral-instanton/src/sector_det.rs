@@ -6015,8 +6015,12 @@ impl DiagonalGaps {
     /// [`DiagonalGaps::next_gap`] and, for what follows, the contraction
     /// `((k − 1)/k)²` of the second-order rule without any extrapolation. The
     /// caller adds what the later levels move by.
+    ///
+    /// Where the determinant itself rounds by more than `tol` there is no such
+    /// bar: another form of the matrix can round less.
     fn foreseen(&self, gap: f64, roundoff: f64, tol: f64) -> Option<f64> {
-        if !(0.5 * gap <= tol) || self.previous.len() < CERTIFYING_RATIOS {
+        let inside = 0.5 * gap <= tol && roundoff <= tol;
+        if !inside || self.previous.len() < CERTIFYING_RATIOS {
             return None;
         }
         let level = (self.previous.len() + 2) as f64;
@@ -9916,6 +9920,7 @@ mod tests {
             assert!(bar >= *gap && bar < 3e-7, "{bar:e} {gap:e}");
         }
         assert_eq!(watch.foreseen(3.0 * tol, roundoff, tol), None);
+        assert_eq!(watch.foreseen(1e-9, 2.0 * tol, tol), None);
         // Too few gaps say nothing.
         assert_eq!(
             DiagonalGaps::periodic(false).foreseen(1e-9, roundoff, tol),

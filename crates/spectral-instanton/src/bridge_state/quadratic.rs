@@ -34,8 +34,6 @@ const STATIONARY: f64 = 0.1;
 /// by it, over itself.
 const INVERTED_STARTS: [f64; 5] = [0.05, 0.2, 0.01, 0.6, 1.2];
 const INVERTED_STEP: f64 = 1e-2;
-/// Largest angle of half a path around a maximum. It goes to infinity at a right angle.
-const TURNED: f64 = 1.5;
 
 /// A surface along the directions of its own curvatures.
 struct Principal {
@@ -393,13 +391,14 @@ pub(crate) fn hop_between(surfaces: [&Local; 2], beta: f64, time: f64) -> Option
     Some(between_two([&first?, &second?], [beta - time, time])?.1)
 }
 
-/// The paths from this hop back to it after a time on one surface, halfway.
+/// The paths from this hop back to it after a time on one surface, halfway. They go to infinity
+/// where a direction that curves down has turned by half of a period, and there is `None` then.
 pub(crate) fn halfway(surface: &Local, hop: &Hop, time: f64) -> Option<Hop> {
     let own = Principal::new(surface).ok()?;
     let d = own.slopes.len();
     // What is left there of the distance at the hop, the pull of the slope, and the spread of
     // paths with the same ends.
-    let parts = |k: usize| -> (f64, f64, f64) {
+    let parts = |k: usize| -> Option<(f64, f64, f64)> {
         let curvature = own.curvatures[k];
         let y = 0.25 * curvature * time * time;
         let root = y.abs().sqrt();
@@ -407,18 +406,19 @@ pub(crate) fn halfway(surface: &Local, hop: &Hop, time: f64) -> Option<Hop> {
             (1.0 - 0.5 * y, 1.0 - y / 3.0)
         } else if y > 0.0 {
             (1.0 / root.min(LONG).cosh(), root.tanh() / root)
-        } else {
-            let root = root.min(TURNED);
+        } else if root < 0.5 * PI {
             (1.0 / root.cos(), root.tan() / root)
+        } else {
+            return None;
         };
         let pull = if y.abs() < FLAT {
             0.125 * time * time
         } else {
             (1.0 - left) / curvature
         };
-        (left, pull * own.slopes[k], 0.25 * time.abs() * tangent)
+        Some((left, pull * own.slopes[k], 0.25 * time.abs() * tangent))
     };
-    let parts: Vec<_> = (0..d).map(parts).collect();
+    let parts: Vec<_> = (0..d).map(parts).collect::<Option<_>>()?;
     let turned = |value: &dyn Fn(usize) -> f64| -> Vec<f64> {
         (0..d * d)
             .map(|cell| {
@@ -591,6 +591,29 @@ mod tests {
             // The states change where they cross, as in a step that is not inverted.
             let hop = hop_between([&bridge, &product], BETA, t).unwrap();
             assert!(hop.mean.iter().all(|x| x.abs() < 1e-2), "{:?}", hop.mean);
+        }
+    }
+
+    #[test]
+    fn a_path_is_halfway_farther_from_a_maximum_until_it_has_none() {
+        let surface = local(0.0, [9e-4, 0.0], [-2.5e-5, 0.0, 0.0, 1e-5]);
+        let hop = Hop {
+            mean: vec![4.0, 0.0],
+            spread: vec![7.0, 0.0, 0.0, 3.0],
+            time: 0.0,
+        };
+        // Up to a right angle of half the path, which is at 628.3.
+        for time in [300.0_f64, 590.0, 610.0, 627.0, -627.0] {
+            let found = halfway(&surface, &hop, time).unwrap();
+            let angle = 2.5e-3 * time.abs();
+            let (maximum, more) = (36.0, 1.0 / angle.cos());
+            let expected = maximum + (4.0 - maximum) * more;
+            assert!((found.mean[0] / expected - 1.0).abs() < 1e-9, "{time}");
+            let expected = 7.0 * more * more + angle.tan() / (2.0 * 5e-3);
+            assert!((found.spread[0] / expected - 1.0).abs() < 1e-9, "{time}");
+        }
+        for time in [629.0, -629.0, 2000.0] {
+            assert!(halfway(&surface, &hop, time).is_none(), "{time}");
         }
     }
 

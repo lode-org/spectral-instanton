@@ -847,7 +847,6 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     ];
     let warnings: Vec<String> = warnings.into_iter().flatten().collect();
     row.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
-    charge_unused_integral(row, counts);
     charge_soft_modes(row);
     let uniform = row.uniform.as_ref();
     let products = uniform.map_or(0.0, |uniform| uniform.products + uniform.charged);
@@ -855,6 +854,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
         *bar += products;
     }
     forget_bar(row);
+    charge_unused_integral(row, counts);
     let left_out = |why: &str| why.contains(UNFINISHED) || why.contains(NEAR_SPLIT);
     if row.status == "ok" && soft_refusal(config, row).is_some_and(left_out) {
         row.status = BEND_UNFINISHED;
@@ -941,7 +941,8 @@ fn charge_soft_modes(row: &mut RateRecord) {
 /// Put the shift by an integral over the soft mode that the recommended rate does
 /// without into its bar. The bar of a uniform rate gets what the soft modes do at
 /// the saddle, a part of the same, so here it gets only the rest. Where the plain
-/// rate is wrong the shift is too.
+/// rate is wrong the shift is too. This comes after every step that can take the bar
+/// away, because the reason says that the bar has the shift.
 fn charge_unused_integral(row: &mut RateRecord, counts: f64) {
     let unused = (row.recommended.as_ref())
         .is_some_and(|best| matches!(best.formula, Formula::Plain | Formula::Uniform));
@@ -1568,6 +1569,17 @@ pub(super) mod tests {
         let mut counted = settled(Formula::Plain, 80.0, None, false);
         settle_counts(&config, &mut counted, half / 8.0);
         assert!((bar(&counted) - 0.1 + half / 8.0).abs() < 1.0e-12);
+
+        let mut unknown = settled(Formula::Uniform, 80.0625, None, false);
+        let mut noisy = unknown.clone();
+        unknown.uniform.as_mut().unwrap().soft_modes = Some(Err("why".to_string()));
+        noisy.stopping_bar.products_failure = Some("why".to_string());
+        for row in [&mut unknown, &mut noisy] {
+            settle_counts(&config, row, 0.0);
+            let best = row.recommended.as_ref().unwrap();
+            assert_eq!(best.bar, None);
+            assert!(!best.reason.contains("the bar contains"), "{}", best.reason);
+        }
     }
 
     #[test]

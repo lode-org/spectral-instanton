@@ -984,8 +984,10 @@ mod tests {
                     };
                     let missed = Missed::Searched;
                     if interpolated {
-                        interpolated_with_orbit(&mut pes, system, beta, options, missed, observe)
-                            .is_ok()
+                        interpolated_with_orbit(
+                            &mut pes, system, beta, options, missed, None, observe,
+                        )
+                        .is_ok()
                     } else {
                         found_or_on_the_surface(
                             &mut pes,

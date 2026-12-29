@@ -6903,9 +6903,10 @@ mod tests {
     /// vibration has the exact density of its levels.
     #[test]
     fn the_density_of_a_row_is_of_the_kind_of_its_probability() {
-        let molecule = pyramid([LIGHT, HEAVY, HEAVY], false);
+        // This product falls apart. A molecule that comes back has no error.
+        let molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), false);
         assert!(molecule.modes() > 1);
-        let energy = 5.0;
+        let energy = 12.0;
         let row = molecule.energy_row(energy, None, 1e-4);
         let density = thermal_density(molecule.modes(), energy * KCAL_MOL, &|beta| {
             log_vibrational_partition(&molecule.frequencies, beta)

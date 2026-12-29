@@ -1128,12 +1128,12 @@ mod tests {
     /// levels count in a window of the thermal width with their Boltzmann factors.
     #[test]
     fn steepest_descent_has_the_density_below_the_quanta_of_the_fast_vibrations() {
+        let soft = [51.0, 60.0, 92.0, 113.0, 182.0, 447.0, 665.0, 839.0, 3253.0];
+        let softer = [
+            65.0, 117.0, 131.0, 165.0, 235.0, 237.0, 1369.0, 2852.0, 3085.0,
+        ];
         let frozen = [300.0, 1600.0, 1900.0, 3400.0];
-        for (molecule, energy, apart) in [
-            (&frozen[..], 1.0, 0.52),
-            (&frozen[..], 20.0, 0.0),
-            (&SMALL_MOLECULE[..], 20.0, 0.0),
-        ] {
+        let distances = |molecule: &[f64], energy: f64| {
             let omega: Vec<f64> = molecule.iter().map(|one| one / 219_474.63).collect();
             let energy = energy * KCAL_MOL;
             let found = vibrational_density(&omega, energy).unwrap();
@@ -1143,19 +1143,26 @@ mod tests {
                 let window = (1.5 - 0.5 * above * above) * (-0.5 * above * above).exp();
                 window * (-above).exp() * beta / (2.0 * PI).sqrt()
             };
-            let sum: f64 = levels(&omega, energy + 9.0 / beta)
-                .iter()
-                .map(in_window)
-                .sum();
-            let distance = (found.log - sum.ln()).abs();
-            assert!(distance < 0.02, "{energy}: {distance}");
+            let levels = levels(&omega, energy + 9.0 / beta);
+            let counted = levels.iter().map(in_window).sum::<f64>().ln();
             let polynomial = log_smooth_density(&omega, energy);
-            let distance = (polynomial - sum.ln()).abs();
-            assert!(
-                (distance - apart).abs() < 0.2 * apart + 0.01,
-                "{energy}: {distance}"
-            );
+            (found.log - counted, polynomial - counted, found.next_order)
+        };
+        for (molecule, energy, apart) in [
+            (&soft[..], 1.5, 0.716),
+            (&softer[..], 1.5, -1.639),
+            (&frozen[..], 20.0, -0.008),
+            (&SMALL_MOLECULE[..], 20.0, 0.0),
+        ] {
+            let (descent, polynomial, next_order) = distances(molecule, energy);
+            assert!(descent.abs() < 0.02, "{energy}: {descent}");
+            assert!((polynomial - apart).abs() < 0.01, "{energy}: {polynomial}");
+            assert!(descends(Some(next_order)), "{energy}: {next_order}");
         }
+        // Two levels below the energy are too few for steepest descent, and its next order says so.
+        let (descent, _, next_order) = distances(&frozen, 1.0);
+        assert!((descent + 0.359).abs() < 0.01, "{descent}");
+        assert!(!descends(Some(next_order)), "{next_order}");
     }
 
     /// The levels themselves in a Gaussian average against the smooth density, over an interval of

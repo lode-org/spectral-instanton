@@ -1345,7 +1345,7 @@ mod tests {
     /// target. The shared part of the bar then follows from that one.
     #[test]
     fn the_target_is_the_one_of_the_search_that_found_the_orbit() -> Result<(), SiError> {
-        let (rate, target) = quieter(1.24e-2, ColdCurvature::Surface, false)?;
+        let (rate, target) = quieter(1.62e-2, ColdCurvature::Surface, false)?;
         assert!(rate.carried_fallback.is_some());
         assert_eq!(target, ColdOptions::default().ln_kappa_target);
         let (rate, target) = quieter(2.0e-3, ColdCurvature::Surface, false)?;
@@ -1355,10 +1355,11 @@ mod tests {
     }
 
     /// The first search ends at the default target, still with interpolated
-    /// Hessians, on a noisier orbit than the direct one.
+    /// Hessians: at the smaller noise on a noisier orbit than the direct one, at
+    /// the larger on a quieter one.
     #[test]
     fn a_search_with_a_smaller_target_is_followed_by_the_direct_one() -> Result<(), SiError> {
-        for noise in [1.03e-2, 1.78e-2] {
+        for noise in [9.2e-3, 1.23e-2] {
             let (direct, _) = quieter(noise, ColdCurvature::Surface, false)?;
             let (kept, _) = quieter(noise, ColdCurvature::Interpolated, false)?;
             assert!(
@@ -1374,9 +1375,9 @@ mod tests {
     /// Every search has the noise of the forces.
     #[test]
     fn noisy_forces_start_no_second_search() -> Result<(), SiError> {
-        let (first, _) = quieter(1.24e-2, ColdCurvature::Interpolated, true)?;
+        let (first, _) = quieter(8.0e-3, ColdCurvature::Interpolated, true)?;
         assert!(first.bar - first.orbit_bar > LARGE_NOISE);
-        let (second, _) = quieter(1.24e-2, ColdCurvature::Interpolated, false)?;
+        let (second, _) = quieter(8.0e-3, ColdCurvature::Interpolated, false)?;
         assert!(second.bar < first.bar, "{} {}", second.bar, first.bar);
         Ok(())
     }

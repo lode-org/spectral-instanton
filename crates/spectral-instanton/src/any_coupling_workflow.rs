@@ -901,7 +901,8 @@ struct OverLowBarrier {
 ///
 /// The levels of a biased well have every order of the coupling too. Their sum has the row at any
 /// growth where its error is at most [`CLEARLY_SMALLER`] of the other one and the ways to count its
-/// wide levels differ by at most [`LARGEST_COUNT_RANGE`]. For bonds the sum was no better than the transmission.
+/// wide levels differ by at most [`LARGEST_COUNT_RANGE`]. For bonds the sum was no better than the
+/// transmission.
 ///
 /// Without a barrier a rate of the solver stays too: where the states cross close to the minimum
 /// of the reactant, a coupling far below `k_B T` removes the barrier, and the golden rule holds.

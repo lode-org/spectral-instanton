@@ -655,12 +655,57 @@ fn a_biased_well_with_a_low_barrier_holds_both_exact_rates() {
     ];
     let report = report(&any_coupling(&well("biased-low-barrier", &change), &[]));
     let row = &report["results"][0];
-    assert_eq!(row["status"], "approximate", "{row}");
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["rate_method"], "levels", "{row}");
     for exact in [8.257e7, 1.226e8_f64] {
         let distance = (exact / number(row, "rate_zr")).ln().abs();
         assert!(distance < number(row, "rate_error"), "{exact:e}: {row}");
     }
-    assert!(number(row, "rate_error") < 0.8, "{row}");
+    assert!(number(row, "rate_error") < 0.5, "{row}");
+}
+
+/// The barriers are 0.5 and 1.6 `k_B T`, the second one from the higher well. The exact rates are
+/// those of wave packets. The transmission is 0.53 and 0.95 times these, with errors of 0.92 and 0.80.
+#[test]
+fn the_levels_of_a_biased_well_have_the_rate_over_a_low_barrier_both_ways() {
+    let wells = [
+        ("low-down", "2.1106", "4.3359", "6.5564", "13.991", 3.89e14),
+        ("low-up", "-0.11107", "2.4446", "5.5888", "4.2776", 89.95),
+    ];
+    for (name, bias, x0, beta, coupling, exact) in wells {
+        let change = [
+            (
+                "double-harmonic\"",
+                &*format!("biased-harmonic\"\nbias = {bias}"),
+            ),
+            ("x0 = 4.0", &format!("x0 = {x0}")),
+            ("[6.0]", &format!("[{beta}]")),
+            (COUPLINGS, &format!("[{coupling}]")),
+        ];
+        let report = report(&any_coupling(&well(name, &change), &[]));
+        let row = &report["results"][0];
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["rate_method"], "levels", "{row}");
+        assert!(close(number(row, "rate_zr"), exact, 0.09), "{row}");
+        assert!(number(row, "rate_error") < 0.5, "{row}");
+        let warning = row["warning"].as_str().unwrap();
+        assert!(warning.contains("that rate_error holds"), "{warning}");
+    }
+}
+
+/// The error of the levels is not clearly smaller here.
+#[test]
+fn a_biased_well_over_a_low_barrier_can_keep_the_transmission() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 2.33"),
+        ("x0 = 4.0", "x0 = 2.53"),
+        ("[6.0]", "[2.03]"),
+        (COUPLINGS, "[2.2]"),
+    ];
+    let report = report(&any_coupling(&well("low-transmission", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["rate_method"], "transmission", "{row}");
+    assert!(row["levels"].is_null(), "{row}");
 }
 
 /// The states cross close to the minimum of the reactant, and no coupling of these leaves a

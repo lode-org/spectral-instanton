@@ -214,6 +214,8 @@ k Z_R = \frac{\omega}{2 \pi} \sum_n f(N(E_n))\, e^{-\beta E_n} .
 
 The result is the geometric mean of the two, which differ by at most a factor of 2.5. The error is half of their distance, 1.5 times the change when the lowest level is at 0.4 in place of 0.5 quanta, the change when an end moves, the change with sectors of twice the size, and 0.1. For two equal wells it is the distance of the integral to the sum with $f(N) = N$, half of the change by the lowest level, the same two parts for the ends and the sectors, and 0.05.
 
+In a harmonic well with a bias the sum over the levels at the full coupling competes with this. It replaces the transmission where its error is at most 0.8 times as large and the two other counts of its wide levels differ by at most 0.5 in $\ln k$.
+
 ** The rate
 The flux through the dividing surface has two parts. Positions count from the crossing of the diabatic potentials. The nuclear part is the flux of state 0 at $x = x_\alpha$ and of state 1 at $x = -x_\alpha$. The electronic part is the transition between the states inside $[-x_\alpha, x_\alpha]$. Two flux operators divide the ring of the imaginary time $\beta\hbar$ into $\tau$ on the reactant side and $\beta\hbar - \tau$ on the product side. A projection in the middle of each part keeps the path on its side of the surface. The action of the ring is
 \[

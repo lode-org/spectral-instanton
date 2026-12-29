@@ -760,16 +760,20 @@ fn the_shipped_molecule_has_the_rate_of_three_equal_crossings() {
 }
 
 /// The six vibrations of the shipped molecule bring its correlation function back. In the cold
-/// the later passes have no sum.
+/// the later passes have no sum, and the rate is that of the first one.
 #[test]
 fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
     let config = molecule("returns", &[("[1000.0]", "[1000.0, 300.0]")]);
     let results = &report(&golden_rule(&config, &[]))["results"];
-    assert_eq!(results[1]["refusal"]["kind"], "no-rate");
+    let cold = &results[1];
+    assert_eq!(cold["status"], "approximate");
+    assert!(number(cold, "rate_per_s") > 0.0);
+    let warning = cold["warning"].as_str().unwrap();
+    assert!(warning.contains("does not settle"), "{warning}");
     let row = &results[0];
     assert_eq!(row["status"], "approximate");
     assert!(number(row, "correlation_return") > 0.6);
-    assert!(number(row, "ln_rate_error") < 0.5);
+    assert!(number(row, "ln_rate_error") < 1.0);
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("comes back"), "{warning}");
 

@@ -26,7 +26,7 @@ use super::fixed_energy::{
     counted_density, BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter,
     log_rate, near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
     separate_levels, settles, thermal_density, too_close_for_a_path, Cost, Density, EnergyRecord,
-    NoResult,
+    Flux, NoResult,
 };
 use super::lowest_levels::{
     CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
@@ -2040,9 +2040,9 @@ impl Molecule {
                         None if held.is_some() => Beyond {
                             error: None,
                             wall_unknown: true,
-                            ..channel.beyond(&path, &check, beta, coupling, ln_bend)?
+                            ..channel.beyond(&path, &check, beta, coupling, ln_bend)
                         },
-                        None => channel.beyond(&path, &check, beta, coupling, ln_bend)?,
+                        None => channel.beyond(&path, &check, beta, coupling, ln_bend),
                     };
                     let along = beyond.deviation.or_else(|| self.deviation_by_path(&path));
                     let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
@@ -2402,11 +2402,23 @@ impl Molecule {
                 // At one temperature a path has more energy than the reactant, since the rate rises
                 // with the temperature. So it has this energy at a lower temperature.
                 let start = channel.start_beta(energy)?.max(*coldest);
-                let mut flux =
+                let mut solve = |shifted: Shifted| {
+                    channel.shift_paths(shifted);
                     flux(channel, energy, start, coupling, &mut cost).map_err(|error| {
                         let missing = channel.require_path(start).err();
                         missing.unwrap_or_else(|| error.into())
-                    })?;
+                    })
+                };
+                let cold = |flux: &Flux| {
+                    let mut betas = flux.at.betas().into_iter();
+                    betas.any(|beta| channel.needed_shift(beta).is_some())
+                };
+                let mut flux = match solve(Shifted::Never) {
+                    Ok(flux) if !cold(&flux) => flux,
+                    Ok(_) => solve(Shifted::Always)?,
+                    Err(error) if channel.zero_point_shift().is_none() => return Err(error),
+                    Err(error) => solve(Shifted::Always).ok().filter(cold).ok_or(error)?,
+                };
                 let excess = channel.excess_at_energy(&flux.path, flux.at.beta);
                 excess.require_states()?;
                 let near_line =
@@ -2841,10 +2853,14 @@ impl Molecule {
         if comes_back(solved) {
             let all = |has: fn(Beyond) -> bool| factors().all(|one| one.beyond.is_some_and(has));
             let rate = if all(|beyond| beyond.settled) {
-                "all later passes, for harmonic vibrations and a rigid molecule that turns"
+                "all later passes, for harmonic vibrations and a rigid molecule that turns, and its \
+                 error has what they change"
             } else if factors().any(Solved::has_its_own_time) {
                 "the first pass only, and ln_rate_error is the error of this pass. The later ones \
                  can make the true rate larger or smaller, and by how much is not known here"
+            } else if self.engines.is_none() {
+                "the first pass only, because the integral over all of them does not settle. Its \
+                 error has what the longest integral changes"
             } else {
                 "the first pass only, and its error has what the later ones change on the harmonic \
                  surfaces"
@@ -2855,6 +2871,8 @@ impl Molecule {
                     "the molecule vibrates in the product and comes back to the crossing point. The \
                      rate has {rate}"
                 )
+            } else if self.engines.is_none() {
+                format!("{COMES_BACK}: the integral over all passes does not settle")
             } else {
                 COMES_BACK.to_string()
             });
@@ -3496,6 +3514,7 @@ fn cold_paths<'a>(
     coupling: f64,
 ) -> Result<ColdPaths<'a>, SiError> {
     let channel = Channel::new(molecule, kind, Rotation::Without)?;
+    channel.shift_paths(Shifted::Always);
     let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
     let mut searched = Cost::default();
     let [softest, resting] = channel.softest_vibrations(zero_point, &mut searched);
@@ -3571,6 +3590,20 @@ pub(super) struct Channel<'a> {
     refused: RefCell<RefusedPaths>,
     /// The last temperature, as `beta`, whose first path was not the lowest one.
     second: RefCell<Option<(f64, SecondPath)>>,
+    shifted: Cell<Shifted>,
+    /// Shift of the product by `beta`, see [`Self::product_shift`].
+    shifts: RefCell<Vec<(f64, Option<f64>)>>,
+    /// Calls of the engines for these shifts.
+    searched: Cell<Cost>,
+}
+
+/// Paths that have the shift of [`Channel::product_shift`]. A rate at an energy comes from paths
+/// at many temperatures, and must have no step between them.
+#[derive(Clone, Copy, Debug)]
+enum Shifted {
+    WhereNeeded,
+    Always,
+    Never,
 }
 
 /// What came of a path that is not the lowest one.
@@ -3587,8 +3620,8 @@ enum SecondPath {
 /// A molecule at rest that has a lower action than a path in the same times on both surfaces.
 struct LowerRest {
     action: f64,
-    /// Lowest energy of the product on the way, or 0 where it comes down to the minimum of the
-    /// reactant.
+    /// Lowest energy of the product on the way with [`Channel::product_shift`], or 0 where it comes
+    /// down to the minimum of the reactant.
     energy: f64,
     /// Where the product has this energy.
     turning: Vec<f64>,
@@ -3830,6 +3863,9 @@ impl<'a> Channel<'a> {
             })),
             refused: RefCell::default(),
             second: RefCell::new(None),
+            shifted: Cell::new(Shifted::WhereNeeded),
+            shifts: RefCell::default(),
+            searched: Cell::default(),
         })
     }
 
@@ -4210,6 +4246,86 @@ impl<'a> Channel<'a> {
         Ok(CrossedLines::new(1.0, slopes)?.leading_beta(surface_energy - top))
     }
 
+    /// Zero-point energy of the product minus that of the reactant, where the lowest levels of the
+    /// two states are in another order than their minima. With engines this must be so for their
+    /// minima and for the quadratic surfaces.
+    fn zero_point_shift(&self) -> Option<f64> {
+        if !is_normal(start_share(self.normal().1)) {
+            return None;
+        }
+        let changes_order = |product: f64, shift: f64| product * (product + shift) < 0.0;
+        let states = self.internal.each_ref().map(|surface| {
+            let zero_point = 0.5 * exact_sum_f64(&surface.frequencies()?);
+            Some([surface.bottom()?.1, zero_point])
+        });
+        let [Some(reactant), Some(product)] = states else {
+            return None;
+        };
+        let shift = product[1] - reactant[1];
+        let product = product[0] - reactant[0];
+        if !changes_order(product, shift) {
+            return None;
+        }
+        let Some(engines) = &self.molecule.engines else {
+            return Some(shift);
+        };
+        let mut searched = self.searched.get();
+        let (_, level) = self.lowest_levels(&mut searched);
+        self.searched.set(searched);
+        let well = engines.product.get()?.as_ref()?.energy;
+        let shift = level?.1 - well - 0.5 * exact_sum_f64(&self.molecule.frequencies);
+        (changes_order(well, shift) && changes_order(product, shift)).then_some(shift)
+    }
+
+    /// Energy that the product gets for the path at `beta`, and that its rate does not contain.
+    ///
+    /// In the cold the rate comes from the state whose lowest level is higher. The path of
+    /// stationary action rests in the state whose minimum is higher, because the zero-point energy
+    /// is in its prefactor and not in its action. When these are two states, steepest descent is on
+    /// a line of the time far from the one where the correlation function is smallest, and the rate
+    /// is too large without limit. With the zero-point energies in the surfaces the path rests in
+    /// the right state.
+    ///
+    /// Both lines have the same integral. At a high temperature the path without the shift is as
+    /// good, so it stays until its rate is too large by [`LARGEST_EXCESS`].
+    fn product_shift(&self, beta: f64) -> Option<f64> {
+        let known = |shifts: &Vec<(f64, Option<f64>)>| {
+            let mut shifts = shifts.iter();
+            shifts.find(|(own, _)| *own == beta).map(|(_, own)| *own)
+        };
+        if let Some(shift) = known(&self.shifts.borrow()) {
+            return shift;
+        }
+        let shift = match self.shifted.get() {
+            Shifted::Never => None,
+            Shifted::Always => self.zero_point_shift(),
+            Shifted::WhereNeeded => self.needed_shift(beta),
+        };
+        self.shifts.borrow_mut().push((beta, shift));
+        shift
+    }
+
+    fn needed_shift(&self, beta: f64) -> Option<f64> {
+        self.zero_point_shift().filter(|shift| {
+            let excess = || {
+                let correlation = self.correlation(beta).ok()?;
+                let log = |path: QuadraticPath| correlation.log_leading(path.time);
+                let without = log(self.stationary_path(&correlation).ok()?)?;
+                Some(without - log(correlation.lifted(*shift).convergent_path().ok()?)?)
+            };
+            excess().is_some_and(|log| log > ln_certified(LARGEST_EXCESS))
+        })
+    }
+
+    /// Changes which paths have the shift, and forgets those that are known.
+    fn shift_paths(&self, shifted: Shifted) {
+        self.shifted.set(shifted);
+        self.shifts.borrow_mut().clear();
+        *self.last.borrow_mut() = None;
+        *self.second.borrow_mut() = None;
+        *self.refused.borrow_mut() = RefusedPaths::default();
+    }
+
     /// A hop at the crossing point and the turning points of the free fall from there.
     fn free_fall(&self, beta: f64) -> Start {
         let share = start_share(self.normal().1);
@@ -4244,10 +4360,13 @@ impl<'a> Channel<'a> {
     /// the rate when it has the lowest action at its own times or at others next to them.
     fn lower_at_rest(&self, path: &LobattoGoldenRate, beta: f64) -> (Option<LowerRest>, usize) {
         let orbit = &path.orbit;
-        let (tau, action) = (orbit.tau(), orbit.action());
         let Some(engines) = &self.molecule.engines else {
             return (None, 0);
         };
+        // The path is compared on the surfaces where it is stationary.
+        let shift = self.product_shift(beta).unwrap_or(0.0);
+        let tau = orbit.tau();
+        let action = orbit.action() + shift * (beta - tau);
         if !is_normal(tau / beta) {
             return (None, 0);
         }
@@ -4256,7 +4375,7 @@ impl<'a> Channel<'a> {
         let mut energy = |state: usize, x: &[f64]| -> Option<f64> {
             calls += 1;
             let (energy, _) = engines.states[state].borrow_mut().one(x).ok()?;
-            Some(energy - engines.zero)
+            Some(energy - engines.zero + if state == 1 { shift } else { 0.0 })
         };
         let (hop, turning) = (orbit.hop(), orbit.turning_product());
         let place = |far: f64| -> Vec<f64> {
@@ -4375,8 +4494,9 @@ impl<'a> Channel<'a> {
         };
         let keep = |second: SecondPath| *self.second.borrow_mut() = Some((beta, second));
         // Only levels above the product have a rate, and no path knows where they are.
-        if rest.energy > 0.0 {
-            keep(SecondPath::Above(rest.energy));
+        let height = rest.energy - self.product_shift(beta).unwrap_or(0.0);
+        if rest.energy > 0.0 && height > 0.0 {
+            keep(SecondPath::Above(height));
             return Ok(path);
         }
         let first = path.orbit.action();
@@ -4443,8 +4563,23 @@ impl<'a> Channel<'a> {
         Correlation::new(self.surfaces(), beta)
     }
 
-    /// The instanton of the quadratic surfaces, in the coordinates of these.
+    /// The path of a rate on the quadratic surfaces, in the coordinates of these.
     fn harmonic_path(&self, correlation: &Correlation) -> Result<QuadraticPath, SiError> {
+        let shift = self.product_shift(correlation.beta());
+        self.lifted_path(correlation, shift.unwrap_or(0.0))
+    }
+
+    /// The path of these surfaces with the product higher by `lift`.
+    fn lifted_path(&self, correlation: &Correlation, lift: f64) -> Result<QuadraticPath, SiError> {
+        let lifted = correlation.lifted(lift);
+        match self.product_shift(correlation.beta()) {
+            Some(_) => lifted.convergent_path(),
+            None => self.stationary_path(&lifted),
+        }
+    }
+
+    /// The path without [`Self::product_shift`].
+    fn stationary_path(&self, correlation: &Correlation) -> Result<QuadraticPath, SiError> {
         let [reactant, product] = self.normal().1;
         correlation.path(1.0 - product / (product - reactant))
     }
@@ -4520,8 +4655,8 @@ impl<'a> Channel<'a> {
         beta: f64,
         with: impl FnOnce(&Guide<'_>) -> T,
     ) -> Option<T> {
-        let correlation = self.correlation(beta).ok()?.lifted(lift);
-        let path = self.harmonic_path(&correlation).ok()?;
+        let correlation = self.correlation(beta).ok()?;
+        let path = self.lifted_path(&correlation, lift).ok()?;
         let harmonic = self.placed(Start::of_harmonic(&correlation, &path));
         if is_normal(harmonic.share) != is_normal(start.share) {
             return None;
@@ -4570,17 +4705,19 @@ impl<'a> Channel<'a> {
     /// is `thorough`. One that is not looks for another path than the one next to `near`.
     fn search(
         &self,
-        [near, start]: [Start; 2],
+        starts: [Start; 2],
         beta: f64,
         coupling: f64,
         options: &LobattoGoldenOptions,
         thorough: bool,
     ) -> Result<LobattoGoldenRate, SiError> {
-        self.lifted(0.0, [near, start], beta, coupling, options, thorough)
+        let shift = self.product_shift(beta).unwrap_or(0.0);
+        let found = self.lifted(shift, starts, beta, coupling, options, thorough)?;
+        Ok(found.with_lower_product(shift))
     }
 
     /// [`Self::search`] with the energy of the product raised by `lift`. No other path starts
-    /// from this one.
+    /// from this one, unless it is that of the rate.
     fn lifted(
         &self,
         lift: f64,
@@ -4590,14 +4727,15 @@ impl<'a> Channel<'a> {
         options: &LobattoGoldenOptions,
         thorough: bool,
     ) -> Result<LobattoGoldenRate, SiError> {
-        let hessians = if lift == 0.0 {
+        let of_rate = lift == self.product_shift(beta).unwrap_or(0.0);
+        let hessians = if of_rate {
             &PATH_HESSIANS
         } else {
             &beyond::LIFTED_HESSIANS
         };
         let mut own = RefusedPaths::default();
         let mut shared = self.refused.borrow_mut();
-        let refused = if lift == 0.0 { &mut *shared } else { &mut own };
+        let refused = if of_rate { &mut *shared } else { &mut own };
         let normal = is_normal(near.share);
         let close = LobattoGoldenOptions {
             hop_held: holds_hop(near.share),
@@ -4889,6 +5027,10 @@ impl<'a> Channel<'a> {
             path.log_rate_times_zr - log_rigid_factor(path.dtn.rigid_modes, gram, beta)
         };
         let start = Start::of_path(path, beta);
+        let shift = self.product_shift(beta);
+        for step in [MEAN_ENERGY_STEP, -MEAN_ENERGY_STEP] {
+            self.shifts.borrow_mut().push((beta * (1.0 + step), shift));
+        }
         let log = |step: f64| {
             let beta = beta * (1.0 + step);
             // The path at `beta` is a start too, but not a good one where it changes fast.
@@ -4966,7 +5108,12 @@ impl<'a> Channel<'a> {
     /// and the path of an engine is not the one of the quadratic surfaces.
     fn elsewhere(&self, path: &LobattoGoldenRate, beta: f64) -> Option<f64> {
         let normal = is_normal(start_share(self.normal().1));
-        if self.molecule.engines.is_some() || !normal || self.harmonic_start(beta).ok()?.1 {
+        let shifted = self.product_shift(beta).is_some();
+        if self.molecule.engines.is_some()
+            || !normal
+            || shifted
+            || self.harmonic_start(beta).ok()?.1
+        {
             return None;
         }
         Some(distance(path.orbit.hop(), &self.molecule.crossing))
@@ -4978,6 +5125,9 @@ impl<'a> Channel<'a> {
     /// both the integral and its leading order come from this function and never from the path
     /// of the rate.
     fn check(&self, path: &LobattoGoldenRate, beta: f64, cost: &mut Cost) -> Check {
+        let searched = self.searched.take();
+        cost.gradients += searched.gradients;
+        cost.hessians += searched.hessians;
         let held = self.held(beta, cost);
         let quadratic = match held {
             Some(_) => Err(SiError::runtime(
@@ -5658,15 +5808,9 @@ mod tests {
         let beta = 1.0 / (KB_HARTREE * 800.0);
         let path = instanton(channel, beta, 1e-4).unwrap();
         let check = channel.check(&path, beta, &mut Cost::default());
-        let with_paths = channel
-            .beyond(&path, &check, beta, 1e-4, None)
-            .ok()
-            .unwrap();
+        let with_paths = channel.beyond(&path, &check, beta, 1e-4, None);
         fails.store(true, Relaxed);
-        let alone = channel
-            .beyond(&path, &check, beta, 1e-4, None)
-            .ok()
-            .unwrap();
+        let alone = channel.beyond(&path, &check, beta, 1e-4, None);
         assert_eq!(Some(alone.log), channel.fixed_factor(beta, false));
         assert_eq!(alone.first_pass, Some(alone.log.abs()));
         assert!((alone.log - with_paths.log).abs() < alone.log.abs());
@@ -5693,7 +5837,6 @@ mod tests {
         let path = instanton(channel, beta, coupling).unwrap();
         let check = channel.check(&path, beta, &mut Cost::default());
         let beyond = channel.beyond(&path, &check, beta, coupling, None);
-        let beyond = beyond.ok().unwrap();
         let share = beyond.returned.unwrap();
         assert!(share > 1e-4 && share < 0.01, "{share:e}");
         assert_eq!(beyond.error.unwrap(), beyond.first_pass.unwrap() + share);
@@ -6939,16 +7082,10 @@ mod tests {
         assert!(engine.correlation_return.unwrap() > 0.9);
         let warning = engine.warning.unwrap();
         assert!(warning.contains("first pass only"), "{warning}");
-        let refusal = pyramid([LIGHT; 3], false)
-            .thermal_row(300.0, 1e-4)
-            .refusal
-            .unwrap();
-        assert_eq!(refusal.kind, "no-rate");
-        assert!(
-            refusal.reason.contains("does not settle"),
-            "{}",
-            refusal.reason
-        );
+        let cold = pyramid([LIGHT; 3], false).thermal_row(300.0, 1e-4);
+        assert_eq!(cold.status, "approximate", "{:?}", cold.refusal);
+        let warning = cold.warning.unwrap();
+        assert!(warning.contains("does not settle"), "{warning}");
 
         let half = pyramid([LIGHT; 3], false).thermal_row(600.0, 1e-4);
         assert_eq!(half.status, "approximate", "{:?}", half.refusal);
@@ -6996,6 +7133,67 @@ mod tests {
         });
         molecule.engines = Some(Engines::new(states, 0.0, 0));
         molecule
+    }
+
+    /// The pyramid with a product whose minimum is above that of the reactant and whose lowest level
+    /// is below it, both by half the difference of the zero-point energies.
+    fn soft_product() -> Molecule {
+        let mut molecule = pyramid([LIGHT; 3], false);
+        for value in &mut molecule.crossed[1].hessian {
+            *value *= 0.6;
+        }
+        let states = molecule.channels(Rotation::Without).unwrap()[0]
+            .internal
+            .each_ref()
+            .map(|state| {
+                let zero_point = 0.5 * exact_sum_f64(&state.frequencies().unwrap());
+                [state.bottom().unwrap().1, zero_point]
+            });
+        let [reactant, product] = states;
+        let half = 0.5 * (reactant[1] - product[1]);
+        assert!(half > 0.0);
+        molecule.crossed[1].energy += reactant[0] - product[0] + half;
+        molecule
+    }
+
+    /// The path of stationary action rests in the product here, and the rate comes from the
+    /// reactant.
+    #[test]
+    fn a_cold_path_rests_in_the_state_with_the_higher_lowest_level() {
+        let files = soft_product();
+        let channel = &files.channels(Rotation::Without).unwrap()[0];
+        let shift = channel.zero_point_shift().unwrap();
+        assert!(shift < 0.0, "{shift}");
+        let beta = |kelvin: f64| 1.0 / (KB_HARTREE * kelvin);
+        let cold = beta(20.0);
+        assert_eq!(channel.product_shift(cold), Some(shift));
+        assert_eq!(channel.product_shift(beta(3_000.0)), None);
+        let correlation = channel.correlation(cold).unwrap();
+        let log = |k: usize| correlation.log_leading(cold * k as f64 / 4000.0);
+        let smallest = (1..4000).filter_map(log).fold(f64::INFINITY, f64::min);
+        let [with, without] = [shift, 0.0].map(|shift| {
+            let time = correlation.lifted(shift).convergent_path().unwrap().time;
+            correlation.log_leading(time).unwrap() - smallest
+        });
+        assert!(with.abs() < 0.1 && without > 5.0, "{with} {without}");
+
+        let rate = |channel: &Channel<'_>| {
+            let path = instanton(channel, cold, 1e-4).unwrap();
+            (path.log_rate_times_zr, path.orbit.tau() / cold)
+        };
+        let of_files = rate(channel);
+        let mut engines = turning_engines(soft_product());
+        // The minimum of these engines is that of the surface at the crossing point.
+        engines.frequencies = channel.internal[0].frequencies().unwrap();
+        let of_engines = rate(&engines.channels(Rotation::Without).unwrap()[0]);
+        assert!(
+            (of_files.0 - of_engines.0).abs() < 0.2,
+            "{of_files:?} {of_engines:?}"
+        );
+        assert!(
+            of_files.1 > 0.5 && of_engines.1 > 0.5,
+            "{of_files:?} {of_engines:?}"
+        );
     }
 
     /// The rate turns with the molecule in both. The factor compares two numbers in fixed

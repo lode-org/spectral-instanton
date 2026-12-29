@@ -14,11 +14,33 @@ const BONDS: [f64; 2] = [2.19, 2.95];
 const SLOPE: f64 = 0.12;
 const HEIGHT: f64 = 0.11;
 
+/// The product along the second bond: its energy and slope at the bond of the reactant, and its
+/// force constant.
+#[derive(Clone, Copy)]
+struct Product {
+    height: f64,
+    slope: f64,
+    constant: f64,
+}
+
+const STRAIGHT: Product = Product {
+    height: HEIGHT,
+    slope: SLOPE,
+    constant: 0.0,
+};
+
 /// One state in a harmonic surface, with the second bond longer by `stretch`.
-fn state(stretch: f64, product: bool, place: &dyn Fn(usize, [f64; 3]) -> [f64; 3]) -> Value {
+fn state(
+    stretch: f64,
+    product: Option<Product>,
+    place: &dyn Fn(usize, [f64; 3]) -> [f64; 3],
+) -> Value {
     let [first, second] = [BONDS[0], BONDS[1] + stretch];
-    let [k1, k2] = [STRETCHES[0], if product { 0.0 } else { STRETCHES[1] }];
-    let slope = if product { -SLOPE } else { k2 * stretch };
+    let [k1, k2] = [
+        STRETCHES[0],
+        product.map_or(STRETCHES[1], |product| product.constant),
+    ];
+    let slope = k2 * stretch - product.map_or(0.0, |product| product.slope);
     let along = [[-1.0, 1.0, 0.0], [0.0, -1.0, 1.0]];
     let across = [1.0 / first, -1.0 / first - 1.0 / second, 1.0 / second];
     let mut hessian = vec![0.0; 81];
@@ -39,11 +61,8 @@ fn state(stretch: f64, product: bool, place: &dyn Fn(usize, [f64; 3]) -> [f64; 3
     let mut gradient = [0.0; 9];
     gradient[5] = -slope;
     gradient[8] = slope;
-    let energy = if product {
-        HEIGHT - SLOPE * stretch
-    } else {
-        0.5 * k2 * stretch * stretch
-    };
+    let energy = product.map_or(0.0, |product| product.height - product.slope * stretch)
+        + 0.5 * k2 * stretch * stretch;
     let coordinates: Vec<f64> = [0.0, first, first + second]
         .iter()
         .enumerate()
@@ -59,13 +78,28 @@ fn state(stretch: f64, product: bool, place: &dyn Fn(usize, [f64; 3]) -> [f64; 3
 }
 
 fn run(name: &str, rows: &str, place: &dyn Fn(usize, [f64; 3]) -> [f64; 3]) -> Value {
+    run_with(name, rows, STRAIGHT, place)
+}
+
+fn run_with(
+    name: &str,
+    rows: &str,
+    product: Product,
+    place: &dyn Fn(usize, [f64; 3]) -> [f64; 3],
+) -> Value {
     let folder: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("linear-{name}"));
     std::fs::create_dir_all(&folder).unwrap();
-    let crossing = (-SLOPE + (SLOPE * SLOPE + 2.0 * STRETCHES[1] * HEIGHT).sqrt()) / STRETCHES[1];
+    let Product {
+        height,
+        slope,
+        constant,
+    } = product;
+    let bend = STRETCHES[1] - constant;
+    let crossing = (-slope + (slope * slope + 2.0 * bend * height).sqrt()) / bend;
     for (file, stretch, product) in [
-        ("minimum", 0.0, false),
-        ("reactant", crossing, false),
-        ("product", crossing, true),
+        ("minimum", 0.0, None),
+        ("reactant", crossing, None),
+        ("product", crossing, Some(product)),
     ] {
         let text = state(stretch, product, place).to_string();
         std::fs::write(folder.join(format!("{file}.json")), text).unwrap();
@@ -177,7 +211,7 @@ fn a_crossing_point_off_the_line_of_a_linear_minimum_is_put_onto_it() {
     };
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("linear-mixed");
     run("mixed", DOWN_TO_THE_COLD, &place);
-    let minimum = state(0.0, false, &|_, x| x).to_string();
+    let minimum = state(0.0, None, &|_, x| x).to_string();
     std::fs::write(folder.join("minimum.json"), minimum).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("golden-rule")
@@ -186,4 +220,42 @@ fn a_crossing_point_off_the_line_of_a_linear_minimum_is_put_onto_it() {
         .unwrap();
     let found: Value = serde_json::from_slice(&output.stdout).unwrap();
     has_the_rates_of_the_line(&found, &straight, [None, Some(1e-3)]);
+}
+
+/// The minimum of the product is above that of the reactant, and its lowest level is 1.1 kcal/mol
+/// below. The numbers are from steepest descent at the smallest correlation function of these
+/// surfaces, computed without the code of this crate.
+#[test]
+fn the_cold_rate_comes_from_the_state_with_the_higher_lowest_level() {
+    let product = Product {
+        height: 0.010_720_998_462_330_102,
+        slope: 2e-3,
+        constant: 2e-4,
+    };
+    let rows = |name: &str, rows: &str| {
+        let report = run_with(name, rows, product, &|_, x| x);
+        report["results"].as_array().unwrap().clone()
+    };
+    // The product brings the molecule back in full. The later passes are in the rate where their
+    // sum settles, and all that they change is in the error.
+    let expected = [-131.396, -126.484, -122.974, -107.581];
+    for (row, expected) in rows("higher", "temperatures = [5.0, 7.0, 10.0, 14.0]")
+        .iter()
+        .zip(expected)
+    {
+        let found = row["ln_rate"].as_f64().unwrap_or_else(|| panic!("{row}"));
+        let error = row["ln_rate_error"].as_f64().unwrap();
+        let distance = (found - expected).abs();
+        assert!(
+            distance < error && error < 3.0,
+            "{found} {expected} {error}"
+        );
+        let warning = row["warning"].as_str().unwrap();
+        if warning.contains("does not settle") {
+            assert!(distance < 0.3, "{found} {expected}");
+        }
+    }
+    let row = &rows("higher-energy", "energies_kcal_mol = [60.0]")[0];
+    let level = row["lowest_levels"][0]["energy_kcal_mol"].as_f64().unwrap();
+    assert!((level - 0.1710).abs() < 1e-3, "{level}");
 }

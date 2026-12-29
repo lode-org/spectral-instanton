@@ -100,6 +100,13 @@ impl Carried {
     fn log(&self) -> Option<f64> {
         Some(self.behaviour.log_integral? + self.turning)
     }
+
+    /// Steepest descent at the time where the whole function is smallest.
+    fn log_leading(&self) -> Option<f64> {
+        let curvature = self.correlation.curvature(self.time)?;
+        let start = self.correlation.log_start(self.time)?;
+        Some(start + 0.5 * ln_certified(2.0 * PI / curvature) + self.turning)
+    }
 }
 
 /// What the integrand of the paths has besides that of the correlation function.
@@ -302,10 +309,10 @@ impl Channel<'_> {
             ..self.options(beta)
         };
         let own = Start::of_path(path, beta);
+        let shift = self.product_shift(beta).unwrap_or(0.0);
         let raised = self.correlation(beta).and_then(|surfaces| {
-            let [still, raised] = [0.0, lift].map(|lift| {
-                let surfaces = surfaces.lifted(lift);
-                let path = self.harmonic_path(&surfaces)?;
+            let [still, raised] = [shift, lift].map(|lift| {
+                let path = self.lifted_path(&surfaces, lift)?;
                 Ok::<_, SiError>(self.placed(Start::of_harmonic(&surfaces, &path)))
             });
             Ok([still?, raised?])
@@ -324,8 +331,7 @@ impl Channel<'_> {
         })
     }
 
-    /// The rate beyond the instanton. A refusal says that the molecule has no rate, because it
-    /// comes back to the crossing and the integral over the time does not settle.
+    /// The rate beyond the instanton.
     pub(super) fn beyond(
         &self,
         path: &LobattoGoldenRate,
@@ -333,14 +339,18 @@ impl Channel<'_> {
         beta: f64,
         coupling: f64,
         ln_bend: Option<f64>,
-    ) -> Result<Beyond, NoResult> {
+    ) -> Beyond {
         let has_bend = ln_bend.is_some();
         let log_coupling = ln_certified(coupling.abs());
         let mut calls = SurfaceCalls::default();
+        // The path of a rate can have a higher product, whose energy its rate does not contain.
+        let shift = self.product_shift(beta).unwrap_or(0.0);
         let Some(first) = Lifted::of_path(path, 0.0, beta, log_coupling) else {
             let alone = self.beyond_one_path(None, check, beta, ln_bend);
-            return Ok(self.with_later_passes(alone, &[], check, beta, has_bend));
+            return self.with_later_passes(alone, &[], check, beta, has_bend);
         };
+        let instanton = first.log;
+        let first = first.raised(shift);
         let of_bend = self.log_of_bend(path, beta, has_bend);
         let fixed = self.fixed_correlation(beta, has_bend);
         // The whole integral of the surfaces themselves, where it belongs to this path.
@@ -366,7 +376,7 @@ impl Channel<'_> {
             Some(Estimate {
                 log: found.log()?,
                 time: found.time,
-                lift: first.curvature * (found.time - first.time),
+                lift: shift + first.curvature * (found.time - first.time),
                 error: 0.0,
             })
         };
@@ -379,9 +389,10 @@ impl Channel<'_> {
         // The fluctuations mostly grow towards the reactant.
         let mut lift = match found.filter(|_| own.is_some()) {
             Some(found) => {
-                found.lift.abs().clamp(0.5 * FIRST_LIFT * unit, unit) * found.lift.signum()
+                let more = found.lift - shift;
+                shift + more.abs().clamp(0.5 * FIRST_LIFT * unit, unit) * more.signum()
             }
-            None => -FIRST_LIFT * unit,
+            None => shift - FIRST_LIFT * unit,
         };
         // Where the thorough search finds no path, it seldom finds one at a nearer time.
         let mut thorough = true;
@@ -397,7 +408,7 @@ impl Channel<'_> {
                 Some((point, noise))
             });
             let Some((point, noise)) = point else {
-                lift = another(&points, 0.5 * lift / unit) * unit;
+                lift = another(&points, 0.5 * (shift + lift) / unit) * unit;
                 continue;
             };
             points.push(point);
@@ -410,7 +421,7 @@ impl Channel<'_> {
             found = next;
             let wanted = match next {
                 Some(next) => {
-                    let small = (next.log - first.log).abs() < SMALL && change < SMALL;
+                    let small = (next.log - instanton).abs() < SMALL && change < SMALL;
                     let enough = small || points.len() > 2 && change.is_finite();
                     if reached(&points, next.time) && enough {
                         break;
@@ -428,7 +439,7 @@ impl Channel<'_> {
         // that is used far from the paths, or that still changes with the last one.
         let nearest = estimate(&points[..1]).filter(|_| own.is_some());
         if let Some(nearest) = nearest {
-            let moved = (nearest.log - first.log).abs();
+            let moved = (nearest.log - instanton).abs();
             let apart = |other: Estimate| (other.log - nearest.log).abs();
             let wide = match found {
                 Some(found) => moved.max(apart(found)),
@@ -447,14 +458,14 @@ impl Channel<'_> {
                 calls,
                 ..self.beyond_one_path(Some(&first), check, beta, ln_bend)
             };
-            Ok(self.with_later_passes(alone, &points[..1], check, beta, has_bend))
+            self.with_later_passes(alone, &points[..1], check, beta, has_bend)
         };
         // One estimate alone says nothing about its error.
         let Some(found) = found.filter(|_| own.is_some() || change.is_finite()) else {
             return alone();
         };
         let numerical = found.error + change + left;
-        let log = found.log - first.log;
+        let log = found.log - instanton;
         let [twice, open] = self.twice(ln_bend, log);
         if own.is_none() {
             let log = log - twice;
@@ -472,7 +483,7 @@ impl Channel<'_> {
                 })
             });
             if let Some(other) = other {
-                return Ok(self.with_later_passes(other, &points[..1], check, beta, has_bend));
+                return self.with_later_passes(other, &points[..1], check, beta, has_bend);
             }
             let beyond = Beyond {
                 log,
@@ -485,7 +496,7 @@ impl Channel<'_> {
                 wall_unknown: false,
                 calls,
             };
-            return Ok(self.with_later_passes(beyond, points, check, beta, has_bend));
+            return self.with_later_passes(beyond, points, check, beta, has_bend);
         }
         let (Some(carried), Some((correlation, time))) = (carried(points), own) else {
             return alone();
@@ -518,42 +529,44 @@ impl Channel<'_> {
         let some = returned.is_none_or(|share| share > SMALL);
         if !much && !some {
             beyond.error = returned.map(|share| numerical + turned + share);
-            return Ok(beyond);
+            return beyond;
         }
+        // Where much comes back the function does not fall far enough for an integral of the first
+        // pass alone, and its leading order says more.
+        let leading = carried.log_leading().filter(|_| much);
+        let one_pass = leading.unwrap_or(found.log);
+        let fixed_leading = fixed.log_leading().filter(|_| much);
         // The turning shifts the energy of the product, and with it the phase of every later pass.
         // The files say this shift to first order only, so an integral that settles with or without
         // it is a rate, whose error has what the other one leaves open.
         let all = self.free_rotation().and_then(|rotation| {
             let [own, fixed] =
                 [&carried, &fixed].map(|one| one.correlation.log_settled(one.time, &rotation));
-            let both = own.zip(fixed);
-            both.filter(|(own, fixed)| own.is_settled() || fixed.is_settled())
+            own.zip(fixed)
+        });
+        let error = all.as_ref().map(|(own, fixed)| {
+            let turned = (own.log + carried.turning - fixed.log - rigid - twice).abs() + open;
+            // The later passes depend on the energies of the levels, which harmonic surfaces do not
+            // have as exactly as the passes ask for. So all that they change is in the error.
+            let still = fixed_leading.map_or(one_pass, |leading| leading + rigid);
+            let later = [one_pass, still].map(|first| (own.log + carried.turning - first).abs());
+            let later = later[0].max(later[1]);
+            numerical + turned + own.spread.max(fixed.spread) + later
         });
         match all {
-            Some((own, fixed)) => {
-                let log = own.log + carried.turning - twice;
-                let turned = (log - fixed.log - rigid).abs() + open;
-                // A small part that comes back leaves a rate without the rotation too.
-                let later = if much {
-                    0.0
-                } else {
-                    (log + twice - found.log).abs()
-                };
-                beyond.log = log - first.log;
+            Some((own, fixed)) if own.is_settled() || fixed.is_settled() => {
+                beyond.log = own.log + carried.turning - twice - instanton;
                 beyond.settled = true;
-                beyond.error = Some(numerical + turned + own.spread.max(fixed.spread) + later);
+                beyond.error = error;
             }
-            None if much => {
-                return Err(NoResult::new(
-                    "no-rate",
-                    "the molecule vibrates in the product and comes back to the crossing point, and \
-                     the integral over the time does not settle on its quadratic surfaces, also \
-                     when the molecule turns: no number is known for the rate",
-                ));
+            _ if much => {
+                let log = one_pass - instanton;
+                beyond.log = log - self.twice(ln_bend, log)[0];
+                beyond.error = error;
             }
-            None => beyond.error = returned.map(|share| numerical + turned + share),
+            _ => beyond.error = returned.map(|share| numerical + turned + share),
         }
-        Ok(beyond)
+        beyond
     }
 
     /// The rotation with each state at the bottom of its bound vibrations.
@@ -660,13 +673,14 @@ fn downhill(points: &[Lifted]) -> f64 {
 /// curvature.
 fn another(points: &[Lifted], wanted: f64) -> f64 {
     let unit = points[0].curvature.sqrt();
-    let wanted = wanted.clamp(-LARGEST_LIFT, LARGEST_LIFT);
+    let own = points[0].lift / unit;
+    let wanted = wanted.clamp(own - LARGEST_LIFT, own + LARGEST_LIFT);
     let free = |lift: &f64| {
         points
             .iter()
             .all(|point| (point.lift / unit - lift).abs() > SMALLEST_STEP)
     };
-    let side = if wanted < 0.0 { -1.0 } else { 1.0 };
+    let side = if wanted < own { -1.0 } else { 1.0 };
     let steps = (0..=2 * MOST_LIFTS).map(|k| wanted + side * 2.0 * SMALLEST_STEP * k as f64);
     let mut steps = steps.filter(free);
     steps.next().unwrap_or(wanted)

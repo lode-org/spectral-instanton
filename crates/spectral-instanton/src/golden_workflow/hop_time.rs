@@ -54,6 +54,16 @@ impl Lifted {
         })
     }
 
+    /// This path as one of a product higher by `shift`.
+    pub fn raised(&self, shift: f64) -> Self {
+        Self {
+            lift: self.lift + shift,
+            action: self.action + shift * self.time,
+            log: self.log - shift * self.time,
+            ..*self
+        }
+    }
+
     /// This path with noise in its Hessians. The path itself does not move in first order.
     pub fn changed(&self, change: &HessianChange) -> Self {
         Self {

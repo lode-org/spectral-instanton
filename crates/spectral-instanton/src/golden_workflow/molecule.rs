@@ -26,7 +26,7 @@ use super::fixed_energy::{
     counted_density, BondLevel, BondOverlap, descends, descent_warning, flux, level_scatter,
     log_rate, near_the_lowest_level, reactant_states, require_bound_energy, require_rotation,
     separate_levels, settles, thermal_density, too_close_for_a_path, Cost, Density, EnergyRecord,
-    NoResult,
+    Flux, NoResult,
 };
 use super::lowest_levels::{
     CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
@@ -2311,11 +2311,16 @@ impl Molecule {
                         missing.unwrap_or_else(|| error.into())
                     })
                 };
-                let mut flux = solve(Shifted::Never)?;
-                let needed = |beta: &f64| channel.needed_shift(*beta).is_some();
-                if flux.at.betas().iter().any(needed) {
-                    flux = solve(Shifted::Always)?;
-                }
+                let cold = |flux: &Flux| {
+                    let mut betas = flux.at.betas().into_iter();
+                    betas.any(|beta| channel.needed_shift(beta).is_some())
+                };
+                let mut flux = match solve(Shifted::Never) {
+                    Ok(flux) if !cold(&flux) => flux,
+                    Ok(_) => solve(Shifted::Always)?,
+                    Err(error) if channel.zero_point_shift().is_none() => return Err(error),
+                    Err(error) => solve(Shifted::Always).map_err(|_| error)?,
+                };
                 let excess = channel.excess_at_energy(&flux.path, flux.at.beta);
                 excess.require_states()?;
                 let near_line =

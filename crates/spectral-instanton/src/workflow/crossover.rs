@@ -2435,6 +2435,14 @@ pub(super) mod tests {
                 assert_eq!(text.matches(why).count(), 1, "{text}");
             }
         }
+
+        // The bar keeps the other pairs beside a refused integral, and nothing for it.
+        let mut row = settled(None, None, Formula::Plain);
+        row.bend = Some(BendSummary::refused("no path".to_string()));
+        settle_counts(&config, &mut row, 0.0);
+        let rate = row.recommended.expect("a rate");
+        assert!((rate.bar.expect("a bar") - 0.3).abs() < 1.0e-12, "{rate:?}");
+        assert!(row.warning.expect("a warning").contains("no path"));
     }
 
     #[test]

@@ -163,6 +163,25 @@ fn only_equal_wells_have_the_sum_over_the_levels_at_a_strong_coupling() {
     }
 }
 
+/// A path that needs no levels is not compared with a sum that is refused.
+#[test]
+fn a_sum_over_the_levels_that_is_too_strong_leaves_the_error_of_a_path() {
+    let wells = ZarotiadisDoubleHarmonic::paper_default();
+    let model = AlmostEqual {
+        wells,
+        lower: 0.01,
+        stretch: 0.0,
+    };
+    let compared = |model: &dyn GeneralizedNaModel, delta: f64| {
+        let found = rate(model, 6.5, delta);
+        assert_eq!(found.way(), RateWay::Growth, "{found:?}");
+        found.other_way == Some(RateWay::Levels)
+    };
+    assert!(compared(&wells, 2.1));
+    assert!(compared(&model, 1.9));
+    assert!(!compared(&model, 2.1));
+}
+
 /// A well, its bias, the inverse temperature, the coupling and the exact rate from complex scaling.
 /// The lowest level lies at the crossing.
 const AT_THE_CROSSING: [[f64; 5]; 4] = [

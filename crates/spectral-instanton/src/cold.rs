@@ -85,6 +85,9 @@ use onset::Onset;
 /// Refusal of a path that is so nearly straight that rounding decides on its
 /// rotations.
 const DEPENDENT_GENERATORS: &str = "the orbit's rigid generators are not independent";
+/// Refusal of an orbit that is straight beside a bent saddle, or the reverse.
+pub(crate) const OTHER_ROTORS: &str =
+    "the orbit and transition state do not have the same rotor rank";
 
 /// The physical system: masses, the saddle, and the external frame.
 ///
@@ -1641,9 +1644,7 @@ fn rotational_piece(
         return Err(SiError::SingularInertia);
     }
     if kind != transition.kind {
-        return Err(SiError::runtime(
-            "the orbit and transition state do not have the same rotor rank",
-        ));
+        return Err(SiError::runtime(OTHER_ROTORS));
     }
     let averaged = rotor_model_from_inertia(average, average_bar, kind)?;
     let reference = 0.5 * (averaged.log_inertia - transition.log_inertia);
@@ -5597,7 +5598,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             // Inside the target the correction still has to meet it.
             let unsettled = g1 > target || (g <= target && dz > target);
             if !(g1 <= orbit_hessians::CONTRACTION * g) && (known || unsettled) {
-                let inside = known && g <= self.above_noise(target, limited);
+                let inside = self.linear.noise.found() && g <= self.above_noise(target, limited);
                 if inside || self.notice_noise(&point, &local, g)? {
                     target = self.above_noise(target, limited);
                     if g <= target {
@@ -5744,6 +5745,12 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 may_leave = false;
                 *radius = radius_before;
                 leaves = true;
+            } else if !accepted && !carried && !strict && g <= target && dz <= target {
+                // Nothing is left to correct. Noise of the forces or rounding
+                // keeps the residual from falling.
+                *radius = radius_before;
+                beside = Some(LastCorrection::untaken(dc, dz, 0.0, rel));
+                continue;
             }
             // The residual hardly shows a shift of the jumps against each other,
             // and so meets its target on a model that is wrong there. On one

@@ -11,9 +11,10 @@ use super::{
     effective_temperature, row_is_refused, AnharmonicSummary, RateRecord, SurfaceSnapshot,
     WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
+use crate::loose_modes::LooseModes;
 use crate::two_passes::{
-    compare, pointer, second_valley, shared_rate, straightens, Anchor, Kind, Other, Pass, Pointer,
-    Probe, Valley,
+    between, compare, pointer, second_valley, shared_rate, straightens, Anchor, Kind, Other, Pass,
+    Pointer, Probe, Valley,
 };
 use crate::units::BOHR_TO_ANGSTROM;
 use crate::{ColdSystem, CrossoverFamily, Pes, SiError, KB_DEFAULT};
@@ -61,6 +62,9 @@ pub struct SecondPassBar {
     /// What the steepest descent in every other coordinate leaves out.
     pub model: Option<f64>,
     pub numerical: Option<f64>,
+    /// What the modes across the motion between the passes do that are softer than the
+    /// barrier, at the saddle. `total` has no part for it.
+    pub soft_modes: Option<f64>,
 }
 
 /// Follows the pointers of the rows to a second pass, and puts the rate over both
@@ -73,6 +77,7 @@ pub(super) fn add<P: Pes>(
     system: &ColdSystem<'_>,
     probes: &[Option<Probe>],
     family: Option<&CrossoverFamily>,
+    soft: Option<&LooseModes>,
     saddle: &Option<Vec<f64>>,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
@@ -186,6 +191,7 @@ pub(super) fn add<P: Pes>(
     // The path close to the crossover starts from the same orbit in every run, and is
     // the same for all rows that need it.
     let mut close: Option<Result<Anchor, String>> = None;
+    let direction = between(system, &second);
     let rows = report.results.iter_mut().zip(probes).zip(points);
     for (((row, probe), points), beta) in rows.zip(betas) {
         let share = second.share(beta);
@@ -253,6 +259,8 @@ pub(super) fn add<P: Pes>(
                         total: Some(rate.model + rate.numerical),
                         model: Some(rate.model),
                         numerical: Some(rate.numerical),
+                        soft_modes: soft
+                            .and_then(|soft| soft.size_beside(beta, direction.as_ref()?).ok()),
                     },
                     weight: Some(rate.second_side),
                     ridge_kcal_mol: Some(rate.ridge * HARTREE_TO_KCAL_MOL),

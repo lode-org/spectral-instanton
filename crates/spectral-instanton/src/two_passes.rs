@@ -2406,6 +2406,13 @@ pub(crate) fn shared_rate<P: Pes>(
     })
 }
 
+/// Derivatives of the way from one pass to the other in the coordinates.
+pub(crate) fn between(system: &ColdSystem<'_>, second: &Pass) -> Option<Vec<f64>> {
+    let frame = Frame::new(system, &second.x).ok()?;
+    let slope = frame.along.iter().zip(&frame.roots);
+    Some(slope.map(|(along, root)| along * root).collect())
+}
+
 impl<'a> Solver<'a> {
     fn new(
         system: &'a ColdSystem<'a>,

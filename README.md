@@ -100,9 +100,10 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
 - `status` is `ok`, `noise-limited`, `bend-unfinished`, `uncertain` or `refused`. A `noise-limited` row has
   a rate, but the forces are too noisy for the `certified` that was asked
   for: it has the rate of `"production"`. A `bend-unfinished` row has a rate
-  whose bar lacks what a soft bend does. An `uncertain` row has a rate without
-  a bar: the potential has a second pass or a shoulder next to the saddle, and
-  the rate over both was not found. A refused row has no rate; its
+  whose bar lacks what a soft bend does. An `uncertain` row has a rate whose
+  error the run could not measure: its bar reaches to the rate without
+  tunnelling. It has no bar where the potential has a second pass or a shoulder
+  next to the saddle and the rate over both was not found. A refused row has no rate; its
   `refusal` field says why. The program does not print a partial rate as a
   success.
 - The exit status is 0 when at least one temperature is `ok`, 3 when none

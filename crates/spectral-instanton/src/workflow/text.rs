@@ -6,8 +6,8 @@ use std::fmt::Write;
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
 use super::{
-    above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, UNCERTAIN,
-    NOISE_LIMITED,
+    above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, BEND_UNFINISHED,
+    NOISE_LIMITED, UNCERTAIN,
 };
 
 const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
@@ -71,6 +71,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 let carried = (row.resonance.as_ref()).is_some_and(|check| check.approximate);
                 let mark = match row.status {
                     UNCERTAIN => " (uncertain)",
+                    BEND_UNFINISHED => " (bend-unfinished)",
                     _ if carried => " (approximate)",
                     _ => "",
                 };

@@ -140,6 +140,9 @@ is taken then.
 - The other motions are in steepest descent. On exactly solved models and on
   three-atom molecules this rate is 0.1 to 0.35 too low in \(\ln\kappa\), and
   the most near the crossover. The bar has this and the value does not.
+- A mode softer than the barrier is harmonic, as in the rate of the orbit. What
+  its own potential does at the saddle is measured without its part along
+  \(y\), and is in the bar where the rate of the orbit has it there.
 - A third pass beyond the second is refused.
 - The direction \(y\) is a straight line. Another choice changed the rates by
   0.01 to 0.05, which is in the bar.

@@ -199,7 +199,7 @@ fn run(
         different_files()?;
         spectral_instanton::write_orbit_file(&config, command, &report)?;
         if report.results.iter().all(|row| row.status != "ok") {
-            eprintln!("spectral-instanton: no configured temperature reached the accuracy that was asked for");
+            eprintln!("spectral-instanton: no configured temperature reached the accuracy that was asked for with a known error");
             std::process::exit(NO_ROW_AS_ASKED);
         }
     }

@@ -250,7 +250,6 @@ impl Aside {
     pub(super) fn can_make(&self, found: f64, saddle: f64, masses: &[f64]) -> bool {
         let by_noise = self.moment_of_a_soft_bend(saddle, masses);
         found <= NOISE_MARGIN.powi(2).cbrt() * by_noise
-            && found <= VISIBLE_BEND * end_of_a_soft_bend(saddle, masses)
     }
 
     /// Error of `ln κ` by what noise does to the bend of a bent orbit with the moment
@@ -269,10 +268,6 @@ impl Aside {
 /// Largest [`Aside::error_of_a_bend`] of a rate, as large as that by the noise of the
 /// products where a row has no other rate.
 pub(super) const LARGEST_BEND_ERROR: f64 = 3.0;
-
-/// Largest moment about its line that noise can give a straight orbit, in units of the one
-/// at which the softness of its bend ends. The atoms are then a quarter of the way there.
-const VISIBLE_BEND: f64 = 1.0 / 16.0;
 
 /// The moment at which the softness of a bend ends: `saddle` for a bent one, and that of
 /// 1 bohr beside a straight one.
@@ -857,6 +852,20 @@ pub(crate) mod tests {
             assert!(alone.force_noise.is_some(), "{seed}");
         }
         assert!(!known(&mut Step(CoupledWell::new(1.0))));
+    }
+
+    /// Much noise gives a straight orbit about to bend more than a sixteenth of the moment of
+    /// its bent saddle.
+    #[test]
+    fn much_noise_makes_a_large_bend() {
+        let masses = [21_874.0, 1_837.0, 21_874.0].map(|mass| [mass; 3]).concat();
+        let aside = Aside {
+            distance: 5.8e-3,
+            ..Aside::default()
+        };
+        assert!((30.0..40.0).contains(&aside.moment_of_a_soft_bend(433.0, &masses)));
+        assert!(aside.can_make(40.0, 433.0, &masses));
+        assert!(!aside.can_make(200.0, 433.0, &masses));
     }
 
     #[test]

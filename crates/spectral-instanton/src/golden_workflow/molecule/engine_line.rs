@@ -602,10 +602,13 @@ impl Molecule {
         rgmin::align_rigid(&mut hop, &self.minimum, Some(masses_amu), [false; 3]);
         let mut lines = engines.lines.borrow_mut();
         if !lines.iter().any(|line| line.serves(&hop, masses_amu, beta)) {
-            let minimum = self.minimum_below(&hop, masses_amu, cost);
+            let image = self.nearer_minimum(&hop, masses_amu, cost);
             let mut end = hop.clone();
-            rgmin::align_rigid(&mut end, &minimum, Some(masses_amu), [false; 3]);
-            let line = EngineLine::sample(engines, &minimum, &masses, &end, beta, cost);
+            if let Some(image) = &image {
+                rgmin::align_rigid(&mut end, image, Some(masses_amu), [false; 3]);
+            }
+            let start = image.as_ref().unwrap_or(&self.minimum);
+            let line = EngineLine::sample(engines, start, &masses, &end, beta, cost);
             lines.push(KnownLine {
                 hop: hop.clone(),
                 masses_amu: masses_amu.to_vec(),
@@ -618,18 +621,15 @@ impl Molecule {
         Some(known.line.as_ref().map_err(Clone::clone).and_then(of))
     }
 
-    /// The image of the minimum that lies nearest to a hop. A surface that knows equal atoms by
-    /// their numbers can have no minimum there, and keeps the one of the file.
-    fn minimum_below(&self, hop: &[f64], masses_amu: &[f64], cost: &mut Cost) -> Vec<f64> {
+    /// The image of the minimum that lies nearest to a hop. `None` when it is the minimum of the
+    /// file, also for a surface that knows equal atoms by their numbers and has no minimum there.
+    fn nearer_minimum(&self, hop: &[f64], masses_amu: &[f64], cost: &mut Cost) -> Option<Vec<f64>> {
+        let engines = self.engines.as_ref()?;
         let own = [&self.minimum[..], &self.masses_amu];
-        let image = nearest_image(&self.elements, own, [hop, masses_amu]);
-        let mut is_minimum = |x: &Vec<f64>| {
-            let engines = self.engines.as_ref()?;
-            cost.gradients += 1;
-            let (energy, _) = engines.states[0].borrow_mut().settled(x).ok()?;
-            Some((energy - engines.zero).abs() < SAME_MINIMUM_ENERGY)
-        };
-        (image.filter(|x| is_minimum(x).unwrap_or(false))).unwrap_or_else(|| self.minimum.clone())
+        let image = nearest_image(&self.elements, own, [hop, masses_amu])?;
+        cost.gradients += 1;
+        let (energy, _) = engines.states[0].borrow_mut().settled(&image).ok()?;
+        ((energy - engines.zero).abs() < SAME_MINIMUM_ENERGY).then_some(image)
     }
 }
 

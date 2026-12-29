@@ -1849,17 +1849,129 @@ fn a_rate_over_real_time_has_no_check_of_the_instanton() {
     }
 }
 
-/// A second vibration that is the same in both states changes no rate, but the row does not know the
-/// exact one any more.
+fn is_estimate(warning: &str) -> bool {
+    warning.contains("no exact rate is known, so the error bar is an estimate and can be too small")
+}
+
+/// A second vibration that is the same in both states changes no rate. The row does not know the
+/// exact one any more, but the line to the hop has all of the distance.
 #[test]
-fn a_row_without_an_exact_rate_says_that_its_error_is_the_numerical_one() {
+fn a_vibration_that_takes_no_part_leaves_the_error_bar() {
     let one = Model::shipped().run("alone-one", &[12.0], &[300.0]);
     let two = with_a_vibration(Model::shipped(), None).run("alone-two", &[12.0; 2], &[300.0]);
     let [one, two] = [&one, &two].map(|report| &report["results"][0]);
     assert!((number(one, "rate_per_s") / number(two, "rate_per_s") - 1.0).abs() < 1e-6);
     assert!(one["warning"].is_null(), "{one}");
-    assert!(two["warning"].as_str().is_some_and(only_numerical), "{two}");
+    let [known, estimate] = [one, two].map(|row| number(row, "ln_rate_error"));
+    assert!((known - estimate).abs() < 1e-3, "{known} and {estimate}");
+    assert!(two["warning"].as_str().is_some_and(is_estimate), "{two}");
     assert_eq!(two["status"], "ok", "{two}");
+}
+
+/// `coefficient u^a v^b` for each entry.
+fn plane(terms: &[(f64, i32, i32)]) -> Vec<Value> {
+    let terms = terms.iter();
+    terms
+        .map(|(coefficient, u, v)| json!({"coefficient": coefficient, "powers": {"u": u, "v": v}}))
+        .collect()
+}
+
+/// Two carbon masses in a well whose two vibrations are coupled by cubic and quartic terms. The
+/// exact rates are from the levels of both states and the integral over real time to its first
+/// decay. Without an estimate the error was below 1e-12, and the rate is 0.74 times the exact one.
+#[test]
+fn the_error_of_coupled_vibrations_holds_the_exact_rate() {
+    let model = Model {
+        coordinates: json!(["u", "v"]),
+        reactant: plane(&[
+            (0.05924, 2, 0),
+            (0.05298, 1, 1),
+            (0.26779, 0, 2),
+            (0.28157, 4, 0),
+            (0.50355, 3, 1),
+            (2.77049, 2, 2),
+            (2.27603, 1, 3),
+            (5.75246, 0, 4),
+            (0.04731, 3, 0),
+            (-0.05152, 2, 1),
+            (-0.2319, 1, 2),
+            (0.03713, 0, 3),
+        ]),
+        product: plane(&[
+            (0.02298, 0, 0),
+            (0.0594, 1, 0),
+            (-0.01011, 0, 1),
+            (0.00163, 2, 0),
+            (0.01622, 1, 1),
+            (0.04029, 0, 2),
+            (0.07391, 4, 0),
+            (0.13218, 3, 1),
+            (0.72722, 2, 2),
+            (0.59743, 1, 3),
+            (1.50995, 0, 4),
+            (-0.01184, 3, 0),
+            (-0.00252, 2, 1),
+            (0.28625, 1, 2),
+            (-0.02102, 0, 3),
+        ]),
+        coupling: vec![constant(1e-5)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[-0.295, 0.044]]),
+    };
+    let report = model.run("coupled", &[12.0; 2], &[385.8, 231.5]);
+    let rows = report["results"].as_array().unwrap();
+    for (row, exact) in rows.iter().zip([16.937, 15.796]) {
+        let away = (number(row, "ln_rate") - exact).abs();
+        assert!(number(row, "ln_rate_error") > away, "{row}");
+        let warning = row["warning"].as_str().unwrap();
+        assert!(
+            is_estimate(warning) && !only_numerical(warning),
+            "{warning}"
+        );
+        let largest = "the anharmonic part of the reactant beside the straight line to the hop";
+        assert!(warning.contains(largest), "{warning}");
+    }
+}
+
+/// The correlation function of the quadratic surfaces at the hop does not die out, so one part of
+/// the estimate is not known.
+#[test]
+fn a_row_without_a_part_of_the_estimate_says_that_its_error_is_the_numerical_one() {
+    let model = Model {
+        coordinates: json!(["u", "v"]),
+        reactant: plane(&[
+            (0.04616, 2, 0),
+            (0.00305, 1, 1),
+            (0.06701, 0, 2),
+            (0.04831, 4, 0),
+            (0.00639, 3, 1),
+            (0.14048, 2, 2),
+            (0.00928, 1, 3),
+            (0.10182, 0, 4),
+            (0.0062, 3, 0),
+            (-0.01894, 2, 1),
+            (-0.04431, 1, 2),
+            (-0.02677, 0, 3),
+        ]),
+        product: plane(&[
+            (0.06209, 0, 0),
+            (0.07112, 1, 0),
+            (0.12104, 0, 1),
+            (0.04812, 2, 0),
+            (0.04233, 1, 1),
+            (0.07019, 0, 2),
+        ]),
+        coupling: plane(&[(1e-5, 0, 0), (7.45e-6, 1, 0), (-3.22e-6, 0, 1)]),
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[-0.263, -0.345]]),
+    };
+    let row = &model.run("no-estimate", &[2.0141; 2], &[702.5])["results"][0];
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        only_numerical(warning) && !is_estimate(warning),
+        "{warning}"
+    );
+    assert!(number(row, "ln_rate_error") < 1e-6, "{row}");
 }
 
 /// Quadratic states whose product holds the system, so that the correlation function comes back
@@ -1940,7 +2052,9 @@ fn an_instanton_in_the_rate_is_checked_on_the_line() {
     assert!((on_line - 2.06).abs() < 0.05, "{row}");
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("2.08 times the exact"), "{warning}");
-    assert!(only_numerical(warning), "{warning}");
+    assert!(is_estimate(warning), "{warning}");
+    let least = on_line.ln() * 0.999;
+    assert!(number(row, "ln_rate_error") > least, "{row}");
 }
 
 /// The well of the product next to the crossing is open only behind a barrier. The integral over

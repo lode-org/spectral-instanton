@@ -495,6 +495,47 @@ impl Correlation {
         (square > 0.0).then(|| here.log_modulus() + 0.5 * ln_certified(2.0 * PI / curvature.abs()))
     }
 
+    /// `ln` of what the instanton between the surfaces gives, over the first pass of the integral.
+    /// The search for the time that makes the action stationary starts at `near`.
+    pub fn log_over_first_pass(&self, near: f64) -> Option<f64> {
+        Some(self.log_leading(self.stationary(near)?)? - self.log_first_pass()?)
+    }
+
+    /// The time that makes the action stationary, by Newton's method. It can be on either side of
+    /// zero.
+    fn stationary(&self, mut time: f64) -> Option<f64> {
+        // Without slopes and energies only the fluctuations are left.
+        let still = |state: &Vibrations| Vibrations {
+            frequencies: state.frequencies.clone(),
+            slopes: vec![0.0; state.slopes.len()],
+            energy: 0.0,
+        };
+        let fluctuations = Self {
+            beta: self.beta,
+            states: self.states.each_ref().map(still),
+            directions: self.directions.clone(),
+            turn: self.turn.clone(),
+            most_times: self.most_times,
+        };
+        let part = |s: f64| self.log(s, 0.0).analytic.re - fluctuations.log(s, 0.0).analytic.re;
+        for _ in 0..HALVINGS {
+            let to_end = time.abs().min((self.beta - time).abs());
+            let step = 1e-4 * to_end.max(1e-3 * self.beta);
+            let [before, here, after] = [time - step, time, time + step].map(part);
+            let curvature = (before + after - 2.0 * here) / (step * step);
+            let change = 0.5 * (before - after) / (step * curvature);
+            if !change.is_finite() {
+                return None;
+            }
+            if change.abs() < 1e-7 * self.beta {
+                return Some(time + change);
+            }
+            let most = 0.3 * time.abs().max(1e-2 * self.beta);
+            time += change.clamp(-most, most);
+        }
+        None
+    }
+
     /// Minus the second derivative of the action in the time `s` on the product.
     ///
     /// Differences of the action are too noisy for a rate at an energy, and wrong next to a
@@ -791,6 +832,36 @@ mod tests {
             let log = bath.log_reactant_partition(1.0) - bath.zero_point_energy() + exact.log_rate;
             let integral = found.log_integral.unwrap();
             assert!((integral - log).abs() < 1e-3, "{integral} and {log}");
+        }
+    }
+
+    /// By symmetry the action of a bath without a driving force is stationary at half the time.
+    #[test]
+    fn the_instanton_over_the_first_pass_does_not_depend_on_where_the_search_starts() {
+        let bath = SpinBoson::debye(12, 67.1, 2.4, 0.0).unwrap();
+        let modes = bath.frequencies();
+        let slope: Vec<f64> = (modes.iter())
+            .map(|w| w * (0.5 * 67.1 / modes.len() as f64).sqrt())
+            .collect();
+        let other: Vec<f64> = slope.iter().map(|g| -g).collect();
+        let mut hessian = vec![0.0; modes.len() * modes.len()];
+        for (j, w) in modes.iter().enumerate() {
+            hessian[j * (modes.len() + 1)] = w * w;
+        }
+        let top = 0.25 * 67.1;
+        let surfaces = [
+            (top, &slope[..], &hessian[..]),
+            (top, &other[..], &hessian[..]),
+        ];
+        let correlation = Correlation::new(surfaces, 1.0).unwrap();
+        let expected =
+            correlation.log_leading(0.5).unwrap() - correlation.log_integral(0.5).unwrap();
+        for near in [0.2, 0.5, 0.7] {
+            let found = correlation.log_over_first_pass(near).unwrap();
+            assert!(
+                (found - expected).abs() < 1e-6,
+                "{near}: {found} and {expected}"
+            );
         }
     }
 

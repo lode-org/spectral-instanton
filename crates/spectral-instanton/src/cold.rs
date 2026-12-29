@@ -63,6 +63,7 @@ use crate::spectral::{self, PI};
 use crate::trace::{SolverEvent, SolverTraceSink};
 
 mod checkpoint;
+mod force_points;
 mod jacobi;
 pub(crate) mod leave;
 pub(crate) mod noise;
@@ -2820,6 +2821,12 @@ struct LastCorrection {
     size: f64,
     /// Estimated distance of the point from the orbit, in lengths of `step`.
     left: f64,
+    /// Whether `ln κ` can change by more than [`LARGEST_ORBIT_FACTOR`] times the
+    /// distance, so that it is measured however short the step is.
+    measure: bool,
+    /// Whether noise of the forces is what keeps the point from the orbit. The
+    /// limit on the noise of the products then holds for its error.
+    noise: bool,
     /// A step as long as this one to the other side, where noise makes the orbit
     /// as likely to be there.
     ahead: Option<Vec<f64>>,
@@ -2833,6 +2840,8 @@ impl LastCorrection {
             step,
             size,
             left: 1.0 / (1.0 - theta) + rel,
+            measure: false,
+            noise: false,
             ahead: None,
         }
     }
@@ -2846,13 +2855,15 @@ impl LastCorrection {
             step: correction.iter().map(|value| length * value).collect(),
             size: 2.0 * distance,
             left: 0.5,
+            measure: false,
+            noise: false,
             ahead: None,
         }
     }
 
     /// Whether the orbit is so close that its error is not worth measuring.
     fn negligible(&self, tol: f64) -> bool {
-        self.left * self.size * LARGEST_ORBIT_FACTOR <= ORBIT_ERROR_SHARE * tol
+        !self.measure && self.left * self.size * LARGEST_ORBIT_FACTOR <= ORBIT_ERROR_SHARE * tol
     }
 }
 
@@ -3379,8 +3390,8 @@ struct SolveRecord {
 }
 
 impl SolveRecord {
-    /// The record of a fixed-β correction of length `size` that was taken in a
-    /// terminal stage and left the residual `after`. The corrector sets its
+    /// The record of a fixed-β correction of length `size` that was taken after
+    /// the ordinary steps and left the residual `after`. The corrector sets its
     /// index and its trust radius.
     fn taken(
         self,
@@ -4154,6 +4165,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 step,
                 size,
                 left,
+                measure: false,
+                noise: false,
                 ahead: Some(between(&found.point, &ahead)),
             });
         }
@@ -4382,7 +4395,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// the shift, and two points in a row have to agree on it: it moves with
     /// the residual that is left, and an eigenvalue below that error says
     /// nothing about the distance. The distance returned is the correction at
-    /// the point returned. `None` refuses the orbit.
+    /// the point returned. `None` refuses the orbit. `steps` gets every
+    /// correction that moved the point, also of an orbit that is refused.
     fn settle_shift(
         &mut self,
         before: &Local,
@@ -4390,6 +4404,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         mut local: Local,
         pre: &Precond,
         left: Remaining,
+        steps: &mut Vec<NewtonIterate>,
     ) -> Result<Option<(Point, Local, f64)>, LinearFailure> {
         let target = left.target;
         let k_count = point.k_count;
@@ -4422,9 +4437,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 break;
             }
             step_before = step;
+            let solve = self.last_solve();
             point = self.moved(&point, &correction);
             last = Some(std::mem::replace(&mut local, self.local(&point)?));
-            self.newton_steps += 1;
+            let raw = self.scaled(&correction, k_count);
+            steps.push(solve.taken((&correction, &raw), step, inf_norm(&local.rq)?, target));
             let Some(direction) = self.shift_direction(&point, &local, pre)? else {
                 return Ok(None);
             };
@@ -4487,9 +4504,11 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             } else {
                 (size_before, change_before) = (f64::INFINITY, change);
             }
+            let solve = self.last_solve();
             point = self.moved(&point, &correction);
             local = self.local(&point)?;
-            self.newton_steps += 1;
+            let raw = self.scaled(&correction, k_count);
+            steps.push(solve.taken((&correction, &raw), size, inf_norm(&local.rq)?, target));
         }
     }
 
@@ -5067,7 +5086,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         }
     }
 
-    /// Puts a correction of a terminal stage into the Newton record.
+    /// Puts a correction that followed the ordinary steps into the Newton record.
     fn record_taken(&mut self, mut step: NewtonIterate, iteration: &mut usize, radius: f64) {
         step.iteration = *iteration;
         step.trust_radius = Some(radius);
@@ -5397,6 +5416,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         step: self.scaled(&last, k_count),
                         size,
                         left: diagnostic / size,
+                        measure: false,
+                        noise: false,
                         ahead: None,
                     });
                     return Ok(TerminalStage::Settled {
@@ -6245,8 +6266,14 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                             distance,
                             target,
                         };
-                        let found = self.settle_shift(&local, trial, trial_local, pre, left);
+                        let mut steps = Vec::new();
+                        let found =
+                            self.settle_shift(&local, trial, trial_local, pre, left, &mut steps);
                         self.last_krylov = krylov;
+                        self.newton_steps += steps.len();
+                        for step in steps {
+                            self.record_taken(step, &mut iteration, trust_radius);
+                        }
                         match found {
                             Ok(Some((orbit, orbit_local, distance))) => {
                                 (trial, trial_local) = (orbit, orbit_local);
@@ -9197,6 +9224,8 @@ impl ColdOrbit {
             step: last.step.clone(),
             size: last.size,
             left,
+            measure: last.measure,
+            noise: last.noise,
             ahead: None,
         });
         let total = |a: u64, b: u64| {
@@ -9824,9 +9853,20 @@ fn correct_seeded_orbit<P: Pes>(
             attempts,
         )?;
     }
-    let contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
+    let mut contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
         SiError::runtime("the seeded cold orbit ended without a contraction diagnostic")
     })?;
+    if !strict {
+        let tol = accuracy.share();
+        if let Some(refined) =
+            machine.with_more_force_points(&corrected.point, &corrected.local, tol)?
+        {
+            corrected.point = refined.point;
+            corrected.local = refined.local;
+            corrected.residual_norm = refined.residual_norm;
+            contraction_diagnostic = refined.distance;
+        }
+    }
     let (coeff, k_count) = stored_orbit_coefficients(
         &corrected.point.coeff,
         corrected.point.k_count,
@@ -12900,6 +12940,25 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 marched.contraction_diagnostic = diagnostic;
             }
         }
+        if !options.certify.strict {
+            let before = machine.counter;
+            let steps = machine.newton_steps;
+            let refined =
+                machine.with_more_force_points(&marched.point, &marched.local, accuracy.share());
+            let refined = match refined {
+                Ok(refined) => refined,
+                Err(error) => return Err(refuse(error, machine.linear)),
+            };
+            marched.forces += machine.counter.gradient - before.gradient;
+            marched.hvps += machine.counter.hessian - before.hessian;
+            marched.newton_steps += machine.newton_steps - steps;
+            if let Some(refined) = refined {
+                marched.point = refined.point;
+                marched.local = refined.local;
+                marched.residual_norm = refined.residual_norm;
+                marched.contraction_diagnostic = refined.distance;
+            }
+        }
         (
             marched.point,
             marched.local,
@@ -14189,11 +14248,14 @@ fn finish_with_hill<P: Pes>(
     // shows, so a smaller measured error does not lower the bar.
     let orbit_bar = tol.max(orbit_error);
     // Noise can be all of it then, and refuses no rate here. Noise of the forces can move the
-    // orbit by more than the error of the products, and no further step gets below it.
+    // orbit by more than the error of the products, and no further step gets below it. It also
+    // keeps the integrals of the forces on fewer and on more points apart.
     let of_forces = measured.is_some_and(|correction| correction.ahead.is_some());
+    let moved_by_noise =
+        orbit.force_noise.is_some() || measured.is_some_and(|correction| correction.noise);
     let by_noise = of_forces
         || orbit_error <= products_error
-        || orbit.force_noise.is_some() && orbit_error <= sector_options.noise_limit();
+        || moved_by_noise && orbit_error <= sector_options.noise_limit();
     let noise_bar = if by_noise {
         noise_bar + (orbit_bar - tol)
     } else {

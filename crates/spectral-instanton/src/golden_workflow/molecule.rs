@@ -927,9 +927,22 @@ struct Total {
     noise: Option<f64>,
     /// One of them has no error because of the noise, or because it was not measured.
     unknown_error: bool,
-    /// [`Measured::rate`] of the sum of the channels, and the means of [`Measured::rest`] and of the
-    /// thermal width of the average, where all channels have them.
-    measured: Option<(Vec<Average>, f64, f64)>,
+    /// `None` where no channel has a [`Measured`], or where one is not compared because its molecule
+    /// comes back.
+    measured: Option<MeasuredSum>,
+}
+
+/// [`Measured`] for the sum of the channels. One without an exact rate counts with the rate of its
+/// instanton, and one that lacks the narrow widths with its narrowest average there.
+struct MeasuredSum {
+    rate: Vec<Average>,
+    /// The mean of [`Measured::rest`], with the whole estimate of the error for a channel without an
+    /// exact rate. `None` where such a channel has no estimate.
+    rest: Option<f64>,
+    /// The mean thermal width of the averages.
+    thermal: f64,
+    /// Part of the rate from the channels with an exact rate.
+    share: f64,
 }
 
 /// What is known about a structure that has to be the minimum of the reactant or the lowest
@@ -2651,7 +2664,7 @@ impl Molecule {
         });
         let energy_average = found
             .and_then(|total| total.measured.as_ref())
-            .and_then(|(rate, _, thermal)| EnergyAverage::new(*thermal, rate));
+            .and_then(|sum| EnergyAverage::new(sum.thermal, &sum.rate));
         // The estimate, and the error with the comparison in its place.
         let errors = found
             .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved))
@@ -2660,10 +2673,13 @@ impl Molecule {
                 let estimate = total.error.map(|error| error + density.remainder);
                 let error = match &total.measured {
                     None => estimate,
-                    Some((rate, rest, _)) => rate[0].steady().and_then(|distance| {
-                        let measured = Some(rest + distance);
-                        with_measured(estimate, measured, self.engines.is_none())
-                    }),
+                    Some(sum) => sum.rate[0]
+                        .steady()
+                        .zip(sum.rest)
+                        .and_then(|(distance, rest)| {
+                            let measured = Some(rest + distance);
+                            with_measured(estimate, measured, self.engines.is_none())
+                        }),
                 };
                 [estimate, error].map(|error| {
                     let error = error.map(|error| error + density.error);
@@ -2675,6 +2691,21 @@ impl Molecule {
             .find_map(|one| one.measured.as_ref()?.as_ref().err())
             .map(|reason| {
                 let known = "the exact rate of the harmonic surfaces is not known here";
+                let known = match found.and_then(|total| total.measured.as_ref()) {
+                    Some(sum) => {
+                        let missing = 100.0 * (1.0 - sum.share);
+                        let part = if missing < 0.01 {
+                            "less than 0.01 %".to_string()
+                        } else {
+                            format!("{missing:.2} %")
+                        };
+                        format!(
+                            "{known} for {part} of the rate, from crossing points of another kind. \
+                             energy_average has that part with the rate of its instanton"
+                        )
+                    }
+                    None => known.to_string(),
+                };
                 match ln_error {
                     Some(_) => format!(
                         "{known}, so ln_error only has an estimate of the distance to it: {reason}"
@@ -2703,7 +2734,7 @@ impl Molecule {
                         && open_bends(&solved).is_none()
                         && !rests_above(&solved)
                         && !is_unconfirmed(&solved)
-                        && (total.measured.as_ref()).is_none_or(|(rate, ..)| is_confirmed(rate))
+                        && (total.measured.as_ref()).is_none_or(|sum| is_confirmed(&sum.rate))
                         && descends(reactant_next_order)
                         && orders().all(|next| descends(Some(next))) =>
                 {
@@ -3074,25 +3105,40 @@ impl Molecule {
             .any(|(_, solved)| solved.noise.as_ref().is_some_and(unknown));
         let known = |noise: Option<f64>| noise.filter(|noise| !unknown(noise));
         let measured = || {
-            let own = |solved: &Solved, of: &dyn Fn(&Measured) -> Option<f64>| {
-                of(solved.measured.as_ref()?.as_ref().ok()?)
-            };
-            // The widths that all channels have.
-            let widths = 0..WIDTHS.len();
-            // The exact rate of all channels together over that of their instantons.
-            let ratio = |k: usize| {
-                mean(&|solved| own(solved, &|found| found.rate.get(k).map(|_| 1.0)))?;
-                Some(Average(std::array::from_fn(|window| {
-                    let ratio = |found: &Measured| found.rate[k].0[window].map(exp_certified);
-                    mean(&|solved| own(solved, &ratio)).map(ln_certified)
-                })))
-            };
-            let rate: Vec<Average> = widths.map_while(ratio).collect();
-            if rate.is_empty() {
+            if parts.iter().any(|(_, solved)| solved.measured.is_none()) {
                 return None;
             }
-            let rest = mean(&|solved| own(solved, &|found| Some(found.rest)))?;
-            Some((rate, rest, mean(&|solved| Some(1.0 / solved.beta))?))
+            let widths = (parts.iter())
+                .filter_map(|(_, solved)| Some(solved.exact()?.rate.len()))
+                .max()?;
+            // The exact rate of all channels together over that of their instantons.
+            let ratio = |k: usize| {
+                Average(std::array::from_fn(|window| {
+                    let ratio = |solved: &Solved| match solved.exact() {
+                        Some(found) => {
+                            let average = found.rate.get(k).or(found.rate.last())?;
+                            average.0[window].map(exp_certified)
+                        }
+                        None => Some(1.0),
+                    };
+                    mean(&ratio).map(ln_certified)
+                }))
+            };
+            let share = mean(&|solved| Some(f64::from(solved.exact().is_some())))?;
+            if share == 0.0 {
+                return None;
+            }
+            let thermal = mean(&|solved| Some(solved.exact().map_or(0.0, |_| 1.0 / solved.beta)))?;
+            Some(MeasuredSum {
+                rate: (0..widths).map(ratio).collect(),
+                rest: mean(&|solved| {
+                    solved
+                        .exact()
+                        .map_or(solved.error, |found| Some(found.rest))
+                }),
+                thermal: thermal / share,
+                share,
+            })
         };
         Ok(Total {
             log: largest + ln_certified(sum),
@@ -3600,10 +3646,14 @@ impl Solved {
                 || self.returned().is_some_and(|share| share > DOUBTFUL_RETURN))
     }
 
+    fn exact(&self) -> Option<&Measured> {
+        self.measured.as_ref()?.as_ref().ok()
+    }
+
     /// The error with the distance to the exact `N(E)` of the harmonic surfaces, see
     /// [`with_measured`].
     fn whole_error(&self, harmonic: bool) -> Option<f64> {
-        match self.measured.as_ref().and_then(|found| found.as_ref().ok()) {
+        match self.exact() {
             Some(found) => {
                 let distance = found.flux.first()?.steady()?;
                 with_measured(self.error, Some(found.rest + distance), harmonic)
@@ -8829,12 +8879,73 @@ mod tests {
             })
         });
         let total = molecule.total(&Ok(solved.collect())).unwrap();
-        let (rate, ..) = total.measured.unwrap();
+        let rate = total.measured.unwrap().rate;
         assert_eq!(rate.len(), 2);
         for (average, sum) in rate.iter().zip([1.5_f64, 1.0]) {
             let is_sum = |log: &Option<f64>| log.is_some_and(|log| (log - sum.ln()).abs() < 1e-12);
             assert!(average.0.iter().all(is_sum), "{rate:?}");
         }
+    }
+
+    /// The deuterium has an exact rate of 4 times its instanton, which is 2 times the sum when the
+    /// light hydrogens count with their instantons.
+    #[test]
+    fn a_kind_of_crossing_without_an_exact_rate_leaves_the_distance_of_the_others() {
+        let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let rows = |estimate: Option<f64>| {
+            let rate = vec![Average([Some(4.0_f64.ln()); WINDOWS.len()])];
+            let (flux, rest) = (rate.clone(), 0.1);
+            let measured = [
+                Ok(Measured { flux, rate, rest }),
+                Err("it takes too many times".to_string()),
+            ];
+            let solved = channels.iter().zip(measured).map(|(channel, measured)| {
+                Ok(Solved {
+                    measured: Some(measured),
+                    error: estimate,
+                    ..solved_with_rate_one(channel, beta)
+                })
+            });
+            let total = molecule.total(&Ok(solved.collect())).unwrap();
+            total.measured.unwrap()
+        };
+        let sum = rows(Some(0.4));
+        let distance = sum.rate[0].steady().unwrap();
+        assert!((distance - 2.0_f64.ln()).abs() < 1e-12, "{distance}");
+        assert!(!is_confirmed(&sum.rate));
+        assert!((sum.rest.unwrap() - 0.3).abs() < 1e-12, "{:?}", sum.rest);
+        assert!((sum.thermal * beta - 1.0).abs() < 1e-12);
+        assert!((sum.share - 1.0 / 3.0).abs() < 1e-12);
+        assert_eq!(rows(None).rest, None);
+    }
+
+    /// A narrow width takes too many times for the light hydrogens only.
+    #[test]
+    fn a_width_that_one_kind_of_crossing_lacks_is_not_lost_for_the_others() {
+        let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let ratios = [vec![1.0_f64, 4.0], vec![1.3]];
+        let solved = channels.iter().zip(ratios).map(|(channel, ratios)| {
+            let rate = (ratios.iter()).map(|ratio| Average([Some(ratio.ln()); WINDOWS.len()]));
+            let rate: Vec<Average> = rate.collect();
+            let (flux, rest) = (rate.clone(), 0.0);
+            Ok(Solved {
+                measured: Some(Ok(Measured { flux, rate, rest })),
+                ..solved_with_rate_one(channel, beta)
+            })
+        });
+        let total = molecule.total(&Ok(solved.collect())).unwrap();
+        let rate = total.measured.unwrap().rate;
+        let own: Vec<f64> = rate.iter().map(|one| one.own().unwrap().exp()).collect();
+        assert_eq!(own.len(), 2);
+        assert!(
+            (own[0] - 1.2).abs() < 1e-12 && (own[1] - 2.2).abs() < 1e-12,
+            "{own:?}"
+        );
+        assert!(is_confirmed(&rate[..1]) && !is_confirmed(&rate));
     }
 
     /// The return is that of one kind of crossing, and the missing integral that of the other.

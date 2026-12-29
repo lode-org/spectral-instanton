@@ -7576,10 +7576,13 @@ where
         // Each leg gives the node half of its own step.
         let halves = [left, right].map(|leg| 0.5 * leg.h.abs());
         let step = 2.0 * halves[0].min(halves[1]);
+        // No reading is beyond a turning point or a jump at the other end.
+        let room = [left, right].map(|leg| leg.h.abs() * leg.steps as f64);
+        let widest = room[0].min(room[1]) / NEXT_ORDER.len() as f64;
         let least = JUMP_SHARE * tol;
         let mut best = (0.0, f64::INFINITY);
         for halving in 0..MOST_SMEAR_HALVINGS {
-            let clear = step * 0.5_f64.powi(halving);
+            let clear = step.min(widest) * 0.5_f64.powi(halving);
             let error = self.error_beside(at, clear, halves, response)?;
             if error > best.1 / LEAST_FALL {
                 break;

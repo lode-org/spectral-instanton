@@ -460,6 +460,10 @@ pub struct RateRecord {
     /// the products.
     #[serde(skip)]
     pub unsettled: Option<Recommendation>,
+    /// How far the integral over the bend would move the recommended rate, where its bar
+    /// has the estimate of that.
+    #[serde(skip)]
+    pub bend_left_out: Option<f64>,
     /// What can make the rate wrong by more than its bar.
     pub warning: Option<String>,
     /// The plain rate of the single orbit at this temperature.
@@ -1494,6 +1498,7 @@ fn run_surface(
                         status: "ok",
                         recommended: None,
                         unsettled: None,
+                        bend_left_out: None,
                         warning: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
@@ -2351,15 +2356,16 @@ fn run_generic_monitored<P: Pes + Send>(
         if report.results.iter().any(corrected) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path and what the ones softer than the barrier do at the \
-                 saddle. The first-order correction estimates it",
+                 energy moves the path, what the ones softer than the barrier do at the \
+                 saddle, and how far a soft bend moves the recommended rate. The first-order \
+                 correction estimates it",
             );
         } else if (report.results.iter()).any(|row| crossover::best(row).is_some()) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path and what the ones softer than the barrier do at the \
-                 saddle. For a molecule the table [anharmonic] estimates it with \
-                 the rate command",
+                 energy moves the path, what the ones softer than the barrier do at the \
+                 saddle, and how far a soft bend moves the recommended rate. For a molecule the \
+                 table [anharmonic] estimates it with the rate command",
             );
         }
     }
@@ -3717,6 +3723,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         status: "ok",
         recommended: None,
         unsettled: None,
+        bend_left_out: None,
         warning: None,
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
@@ -3782,6 +3789,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         status: "refused",
         recommended: None,
         unsettled: None,
+        bend_left_out: None,
         warning: None,
         formula: None,
         ln_kappa: None,
@@ -7973,6 +7981,7 @@ mod tests {
             refusal: None,
             recommended: None,
             unsettled: None,
+            bend_left_out: None,
             warning: None,
             uniform: None,
             plain_refusal: None,
@@ -8681,6 +8690,7 @@ mod tests {
             refusal,
             recommended: None,
             unsettled: None,
+            bend_left_out: None,
             warning: None,
             uniform: None,
             plain_refusal: None,

@@ -31,7 +31,7 @@ use super::fixed_energy::{
 use super::lowest_levels::{
     CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
 };
-use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
+use super::noise::{bar_from_samples, deviation_of, noise_bar, HessianNoise, Signs, DIRECTIONS, DRAWS};
 use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
 use super::on_line::{Moved, OntoLine};
 use super::reach::{Around, ReachRecord, Vibrations};
@@ -1961,7 +1961,9 @@ impl Molecule {
                     cost.hessians += path.calls.hessians;
                     newton_steps += path.orbit.iterations();
                     let along = self.deviation_by_path(&path);
-                    let noise = along.zip(*at_minimum).map(|(a, b)| noise_bar(&[a, b]));
+                    let noise = along
+                        .zip(*at_minimum)
+                        .map(|(a, b)| bar_from_samples(DIRECTIONS, &[a, b]));
                     // The crossing follows below, where its bend is known.
                     let of_bend = near_line.reactant.unwrap_or_default();
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);

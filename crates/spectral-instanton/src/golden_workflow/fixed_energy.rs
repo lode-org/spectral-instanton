@@ -788,7 +788,7 @@ pub(super) fn flux(
             Err(error) if another || matches!(error, SiError::Coarse(_)) => Err(error),
             settled => Ok(settled),
         };
-        (found, Some(finer))
+        (found, Ok(finer))
     };
     on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |found| {
         found

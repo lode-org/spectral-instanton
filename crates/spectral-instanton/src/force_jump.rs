@@ -62,6 +62,8 @@ const SECOND_ORDER: f64 = 0.731_95;
 /// the size that it gives a jump of one.
 const DIFFERENCE: usize = 6;
 const DIFFERENCE_OF_A_JUMP: f64 = 10.0;
+/// Cosines below which the series of an orbit has too few nodes for that difference.
+pub(crate) const LEAST_COSINES: usize = 2 * DIFFERENCE;
 /// Times that the step between two nodes is halved around a place where the
 /// force may jump. Each one leaves a 64th of what a smooth force adds to the
 /// difference. An orbit of 24 cosines is as good as one of many for the action,
@@ -516,7 +518,7 @@ impl<'a, P: Pes> Surface<'a, P> {
         gradients: &mut BTreeMap<i64, Vec<f64>>,
     ) -> Result<Vec<Suspect>, SiError> {
         let (d, n) = (masses.len(), orbit.k_count);
-        if n < 2 * DIFFERENCE {
+        if n < LEAST_COSINES {
             return Ok(Vec::new());
         }
         // Places count the steps of the finest grid from the first turning point,

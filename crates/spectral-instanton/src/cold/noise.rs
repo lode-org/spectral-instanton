@@ -20,7 +20,7 @@ use crate::carried::{path_noise, NOISE_MARGIN};
 use crate::chirp::ChirpGrid;
 use crate::counter::CallCounter;
 use crate::error::SiError;
-use crate::force_jump::CROSSINGS;
+use crate::force_jump::{CROSSINGS, LEAST_COSINES};
 use crate::pes::Pes;
 
 /// Largest target that a user may set, and so the largest that noise may.
@@ -294,7 +294,9 @@ fn on_finer_grids<P: Pes>(
     let finest = &finer[1];
     let shown = path_noise(&finest.eval.gradient, d)?;
     let whole = ((finest.eval.gradient.len() / d) as f64).sqrt() * shown;
-    let k_count = finest.rq.len() / d;
+    // The search starts from the series of the path, and a jump is spread over the
+    // nodes of a larger basis than its own.
+    let k_count = point.k_count.max(LEAST_COSINES);
     let coeff = lift(&point.coeff, point.k_count, d, k_count);
     let orbit = crate::step_error::Orbit::new(&coeff, k_count, point.map);
     let least = whole / (CROSSINGS as f64).sqrt();

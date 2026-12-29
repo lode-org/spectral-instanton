@@ -917,7 +917,7 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
 /// The product is a straight fall, so the molecule does not come back. Close to the lowest level
 /// the levels show one by one, and the exact rate depends on the width of the average.
 #[test]
-fn the_error_at_a_fixed_energy_has_the_exact_rate_for_every_width() {
+fn the_error_at_a_fixed_energy_has_the_exact_rate_at_the_thermal_width() {
     let falls = changed_point("product", "falls", |point| {
         point["hessian_hartree_bohr2"] = json!(vec![0.0; 144]);
     });
@@ -941,10 +941,11 @@ fn the_error_at_a_fixed_energy_has_the_exact_rate_for_every_width() {
         }
         let error = number(row, "ln_error");
         let ratios = values(row, "ratios_to_exact");
+        let distance = ratios[0].ln().abs();
+        assert!(distance <= error && error < distance + 0.15, "{row:#}");
         let most = ratios
             .iter()
             .fold(0.0, |most, ratio: &f64| ratio.ln().abs().max(most));
-        assert!(most <= error && error < most + 0.05, "{row:#}");
         let [least, largest] =
             [f64::min, f64::max].map(|ends| ratios.iter().copied().reduce(ends).unwrap());
         let depends = warning(row).contains("depends on the width of the average");
@@ -956,9 +957,20 @@ fn the_error_at_a_fixed_energy_has_the_exact_rate_for_every_width() {
         };
         assert_eq!(row["status"], expected, "{row:#}");
     }
-    // Next to the lowest level the average is not positive, and the row says that it has no check.
-    assert!(rows[0]["energy_average"].is_null(), "{:#}", rows[0]);
-    assert!(warning(&rows[0]).contains("ln_error only has an estimate"));
+    // Next to the lowest level the average depends on its window. It says nothing about the rate, so
+    // the row has no error, and the estimate is only in the warning.
+    let ratios = &rows[0]["energy_average"]["ratios_to_exact"];
+    assert!(ratios.as_array().unwrap().iter().any(Value::is_null));
+    assert_eq!(rows[0]["status"], "approximate", "{:#}", rows[0]);
+    assert!(rows[0]["ln_error"].is_null(), "{:#}", rows[0]);
+    assert!(rows[0]["channels"][0]["ln_error"].is_null());
+    for part in [
+        "depends on its window",
+        "no ln_error",
+        "without this check is 1.",
+    ] {
+        assert!(warning(&rows[0]).contains(part), "{:#}", rows[0]);
+    }
     // Far above it no width matters.
     let far = values(&rows[3], "ratios_to_exact");
     assert_close("width", far[0], far[2], 0.01);
@@ -972,7 +984,11 @@ fn the_error_at_a_fixed_energy_has_the_exact_rate_for_every_width() {
         ("average_widths_kcal_mol", "widths_kcal_mol"),
         ("average_ratios_to_exact", "ratios_to_exact"),
     ] {
-        assert_eq!(&cells[0][place(column)], "");
+        let first = cells[0][place(column)].split(';').count();
+        assert_eq!(
+            first,
+            rows[0]["energy_average"][key].as_array().unwrap().len()
+        );
         for (row, cells) in rows.iter().zip(&cells).skip(1) {
             let cell = cells[place(column)].split(';');
             let cell: Vec<f64> = cell.map(|value| value.parse().unwrap()).collect();

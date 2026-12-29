@@ -1162,6 +1162,9 @@ fn molecule_rows(
         row.engine_calls = calls();
         row.correlation_return = record.correlation_return;
         row.warning = warning.clone();
+        if crossings.iter().any(|crossed| crossed.has_wide_bend) {
+            row.log10_error = None;
+        }
     }
     rows
 }

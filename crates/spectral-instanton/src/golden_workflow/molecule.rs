@@ -2372,7 +2372,6 @@ impl Molecule {
                     let solved = solved.ok()?;
                     Some(Crossed {
                         log_rate: solved.log + per_second + ln_certified(channel.kind.count as f64),
-                        error: solved.error,
                         log_internal: channel.log_internal_flux(&solved.path, beta),
                         log_ratio_to_exact: solved.log_ratio_to_exact(),
                         path: solved.path,
@@ -4047,7 +4046,6 @@ pub(super) struct Crossed<'a> {
     pub path: LobattoGoldenRate,
     /// `ln k` of all of them, in atomic units.
     pub log_rate: f64,
-    pub error: Option<f64>,
     /// `ln(k Q)` of one of them with the partition function `Q` of the vibrations of the
     /// reactant, without the turn of the molecule as a rigid body.
     pub log_internal: f64,

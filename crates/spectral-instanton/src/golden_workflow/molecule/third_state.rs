@@ -139,7 +139,7 @@ impl BridgedMolecule {
         let calls_before = self.molecule.engine_calls();
         let (row, crossed) = self
             .molecule
-            .thermal(temperature, first * second * over_gap);
+            .row_of_paths(temperature, first * second * over_gap, true);
         let per_second = ln_certified(AU_TIME_S);
         let channels = self.molecule.channels(Rotation::Without);
         let with_paths = crossed.len() == self.molecule.crossings.kinds.len();

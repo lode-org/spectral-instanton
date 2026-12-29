@@ -4635,6 +4635,8 @@ pub(crate) struct EngineSurface {
     other_steps: u64,
     /// The line of the last one of them.
     mixed: Option<Line>,
+    /// Whether the orbit was seen to be smooth after that one.
+    smooth_orbit: bool,
     /// Differences disagreed on a smooth surface, and the step cannot be shortened.
     too_long: bool,
     /// What was last said of a jump or of a step that is too long.
@@ -4707,6 +4709,7 @@ impl EngineSurface {
                 jumped: false,
                 other_steps: 0,
                 mixed: None,
+                smooth_orbit: false,
                 too_long: false,
                 misfit: None,
                 beside: Vec::new(),
@@ -5013,6 +5016,7 @@ impl EngineSurface {
                     if factor != 1.0 {
                         self.other_steps += 1;
                         self.mixed = Some(line());
+                        self.smooth_orbit = false;
                     }
                     let points = sides.chunks_exact(2).zip(widths);
                     self.beside = points
@@ -5179,11 +5183,17 @@ impl EngineSurface {
     /// A step that fits everywhere, in place of one that some products could not take. The
     /// surface has no jump where the last one of them was. A jump there can be beside the
     /// orbit, so it says nothing about other products, and [`Self::check_orbit`] looks for
-    /// one on the orbit.
+    /// one on the orbit. Where it found none, the last line is not asked: it can reach a jump
+    /// past the end of the orbit while the step was too long for the other products.
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         let before = self.factor;
         if let Some(line) = self.mixed.take().filter(|_| self.own_step && !self.jumped) {
-            match self.roughness(&LINE_INTERVALS, |share| line.at(share))? {
+            let rough = if self.smooth_orbit {
+                Rough::Not
+            } else {
+                self.roughness(&LINE_INTERVALS, |share| line.at(share))?
+            };
+            match rough {
                 Rough::Not => {
                     self.shorten();
                 }
@@ -5230,6 +5240,7 @@ impl EngineSurface {
         let rough = self.roughness(&ORBIT_INTERVALS, |share| at(share * std::f64::consts::PI))?;
         if first_step {
             self.mixed.take_if(|_| rough == Rough::Jump);
+            self.smooth_orbit = rough == Rough::Not;
             return Ok(());
         }
         self.jumped = rough == Rough::Jump;
@@ -6874,6 +6885,7 @@ mod tests {
                 jumped: false,
                 other_steps: 0,
                 mixed: None,
+                smooth_orbit: false,
                 too_long: false,
                 misfit: None,
                 beside: Vec::new(),

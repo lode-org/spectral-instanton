@@ -509,8 +509,9 @@ impl LineRatio {
         within(if modes == 1 { WRONG } else { WRONG_ON_LINE }, self.log)
     }
 
-    pub(super) fn warning(&self, modes: usize) -> Option<String> {
-        if within(FAR_FROM_EXACT, self.log) {
+    /// `None` for a ratio close to one, unless it is the `only` number for a row without an error.
+    pub(super) fn warning(&self, modes: usize, only: bool) -> Option<String> {
+        if within(FAR_FROM_EXACT, self.log) && !only {
             return None;
         }
         let ratio = exp_certified(self.log);

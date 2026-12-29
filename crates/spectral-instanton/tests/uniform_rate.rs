@@ -734,7 +734,8 @@ fn the_numerical_bar_holds_the_noise_of_the_orbits() {
             assert!(bar >= largest(&noisy));
             assert!(known.bar.numerical <= 1.5 * largest(&quiet));
             if ratio == 1.0 {
-                assert!(bar > 1.5 * largest(&noisy), "{noise:e}: {bar:e}");
+                let nearest = noisy.orbits[0].bar;
+                assert!(bar > 3.0 * nearest, "{noise:e}: {bar:e} {nearest:e}");
             }
         }
     }
@@ -742,13 +743,14 @@ fn the_numerical_bar_holds_the_noise_of_the_orbits() {
 }
 
 /// The search with interpolated Hessians ends on an orbit with other noise. Where
-/// that is large, the quieter of two searches counts. An orbit whose noise is
-/// above the limit is left out, and the numerical bar of the rate holds the rest.
+/// that is large, the quieter of two searches counts. The direct search leaves an
+/// orbit out whose noise is above the limit, and the numerical bar of the rate
+/// holds the rest.
 #[test]
 fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
     let case = Case::new(gaussian, 0.0, 0.0, 12.0);
     let system = case.system();
-    let family = |curvature: ColdCurvature, noise: f64| {
+    let family = |curvature: ColdCurvature, ln_kappa_target: f64, noise: f64| {
         let mut surface = Noisy {
             barrier: Barrier::line(gaussian),
             noise,
@@ -758,15 +760,21 @@ fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
         };
         let options = || ColdOptions {
             curvature,
+            ln_kappa_target,
             ..ColdOptions::default()
         };
         CrossoverFamily::new(&mut surface, &system, case.beta_c, options)
             .unwrap_or_else(|error| panic!("{curvature:?} {noise:e}: {error}"))
     };
-    let quiet = family(ColdCurvature::Surface, 0.0);
-    for noise in [3e-3, 4e-3, 5e-3, 6e-3, 8e-3] {
+    let quiet = family(ColdCurvature::Surface, 1e-4, 0.0);
+    let noises = [3e-3, 4e-3, 5e-3, 6e-3, 8e-3];
+    for (target, noise) in [1e-4, 1e-2]
+        .into_iter()
+        .flat_map(|target| noises.map(|noise| (target, noise)))
+    {
         let [direct, kept] = [ColdCurvature::Surface, ColdCurvature::Interpolated]
-            .map(|curvature| family(curvature, noise));
+            .map(|curvature| family(curvature, target, noise));
+        assert_eq!(kept.orbits.len(), 4, "{noise:e}: {:?}", kept.refused);
         for found in [&direct, &kept] {
             assert_eq!(found.orbits.len() + found.refused.len(), 4, "{noise:e}");
             for (ratio, reason) in &found.refused {
@@ -781,7 +789,10 @@ fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
                 let (rate, known) = (at(found), at(&quiet));
                 let error = (rate.ln_kappa - known.ln_kappa).abs();
                 let bar = rate.bar.numerical;
-                assert!(error <= bar, "{noise:e}, β/βc {ratio}: {error:e} {bar:e}");
+                assert!(
+                    error <= bar,
+                    "{noise:e} at {target:e}, β/βc {ratio}: {error:e} {bar:e}"
+                );
             }
         }
         for orbit in &kept.orbits {
@@ -789,9 +800,10 @@ fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
             let Some(direct) = direct else {
                 continue;
             };
+            // The orbit has up to half the target of the bar, besides the noise.
             assert!(
-                orbit.bar <= direct.bar.max(3.01e-2),
-                "{noise:e}: {:e} {:e}",
+                orbit.bar <= direct.bar.max(3.01e-2 + 0.5 * target),
+                "{noise:e} at {target:e}: {:e} {:e}",
                 orbit.bar,
                 direct.bar
             );

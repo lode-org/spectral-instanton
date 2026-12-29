@@ -10,8 +10,8 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, ln_certified};
 
 use super::{mass_weighted, per_root_mass, row_major, Channel, LobattoGoldenRate, State};
 use crate::bridge_state::expanded::Expanded;
-use crate::bridge_state::path::{StepFrom, ThreeStates, COARSE};
-use crate::bridge_state::quadratic::{at_crossing, log_step_from_levels};
+use crate::bridge_state::path::{Step, StepFrom, ThreeStates, COARSE};
+use crate::bridge_state::quadratic::{at_crossing, hop_between, log_step_from_levels, Hop};
 use crate::bridge_state::ring::Surface;
 use crate::bridge_state::Integral;
 use crate::diabatic_states::bridged::closest_approach;
@@ -60,6 +60,13 @@ pub(super) struct AtKind {
 const NO_LEVELS: &str = "the energy of the bridge falls along a vibration at the crossing \
                          point, so its surface there has no rate of the first step";
 
+/// Largest change of the vector between two atoms from the crossing point to the hop of the first
+/// step, over its length. The bridge is known only at the crossing point, and farther away the
+/// rate from its quadratic surface can be off by any factor.
+const FARTHEST: f64 = 0.3;
+const TOO_FAR: &str = "the first step to the bridge is not known: its path changes the state too \
+                       far from the crossing point, where the bridge has its only Hessian";
+
 /// The molecule at one kind of crossing points, with the bridge.
 pub(super) struct Place<'a, 'm> {
     pub channel: &'a Channel<'m>,
@@ -107,6 +114,36 @@ impl Place<'_, '_> {
             .map(|(left, mass)| left * mass.sqrt())
             .collect();
         Some(self.along(&weighted))
+    }
+
+    /// Largest change of the vector between two atoms from the crossing point to this hop, over
+    /// its length at the crossing point. It is the root of the mean square over the spread too: a
+    /// soft bend can reach the crossing of the two states only far from the middle of the hop.
+    fn distance(&self, hop: &Hop) -> f64 {
+        let d = hop.mean.len();
+        let crossing = &self.channel.molecule.crossing;
+        let moved: Vec<Vec<f64>> = (0..d)
+            .map(|k| {
+                let mut unit = vec![0.0; d];
+                unit[k] = 1.0;
+                self.channel.displacement(&unit)
+            })
+            .collect();
+        let over_length = |i: usize, j: usize| -> f64 {
+            let mut squares = [0.0; 2];
+            for (a, b) in (0..3).map(|k| (3 * i + k, 3 * j + k)) {
+                let along: Vec<f64> = moved.iter().map(|moved| moved[a] - moved[b]).collect();
+                let spread: Vec<f64> = (hop.spread.chunks_exact(d))
+                    .map(|row| exact_dot_f64(row, &along))
+                    .collect();
+                squares[0] += exact_dot_f64(&along, &hop.mean).powi(2);
+                squares[0] += exact_dot_f64(&along, &spread);
+                squares[1] += (crossing[a] - crossing[b]).powi(2);
+            }
+            (squares[0] / squares[1]).sqrt()
+        };
+        let pairs = (0..crossing.len() / 3).flat_map(|i| (0..i).map(move |j| (i, j)));
+        pairs.map(|(i, j)| over_length(i, j)).fold(0.0, f64::max)
     }
 
     /// Some points of the path on one state at equal distances, from the hop on.
@@ -225,7 +262,7 @@ impl Place<'_, '_> {
             factor,
             steps: [false, true].map(|second| {
                 let step = model.log_step_on(COARSE, second, self.beta).ok();
-                step.filter(|(log, _)| log.is_finite())
+                step.filter(|step| step.log.is_finite())
             }),
         })
     }
@@ -279,11 +316,24 @@ impl Place<'_, '_> {
         let has_engines = self.channel.molecule.engines.is_some();
         let steps = [0, 1].map(|which| {
             let paths = [&along, &still].into_iter().flatten();
-            let mut paths = paths.filter_map(|own| own.steps[which]);
-            paths
-                .next()
-                .or(closed.steps[which].map(|log| (log, StepFrom::Path)))
+            paths.filter_map(|own| own.steps[which].clone()).next()
         });
+        // The spread of the hop is that of the quadratic surfaces for a path of its own too.
+        let hop = |time: f64| hop_between([&reactant, &bridge], self.beta, time);
+        let [first, second] = steps;
+        let first = match first {
+            Some(step) => {
+                let own = step.hop.and_then(|own| {
+                    let Hop { spread, .. } = hop(own.time)?;
+                    let mean = own.place;
+                    Some(Hop { mean, spread })
+                });
+                Some((step.log, step.from, own))
+            }
+            None => (closed.steps[0].zip(closed.first_time))
+                .map(|(log, time)| (log, StepFrom::Path, hop(time))),
+        };
+        let second = second.map(|step| step.log).or(closed.steps[1]);
         let factor = if let Some(own) = along.and_then(|own| own.factor) {
             let moved = (own.log - quadratic.unwrap_or(over_gap)).abs();
             Some(BridgeFactor::new(own, SMALLEST_ERROR + moved, false))
@@ -300,17 +350,22 @@ impl Place<'_, '_> {
             })
         };
         // The levels of the bridge bound the first step, and without a path that bound is all.
-        let first = match (steps[0], levels) {
-            (Some((log, StepFrom::Path)), Some(most)) if log <= most => steps[0],
-            (Some((_, StepFrom::Path)), Some(most)) => Some((most, StepFrom::LevelsBelowPath)),
-            (_, Some(most)) => Some((most, StepFrom::Levels)),
-            (_, None) => None,
+        let first = match (first, levels) {
+            (_, None) => Err(NO_LEVELS),
+            (Some((log, StepFrom::Path, _)), Some(most)) if log > most => {
+                Ok((most, StepFrom::LevelsBelowPath))
+            }
+            (Some((log, StepFrom::Path, hop)), Some(_)) => (hop.as_ref())
+                .is_some_and(|hop| self.distance(hop) < FARTHEST)
+                .then_some((log, StepFrom::Path))
+                .ok_or(TOO_FAR),
+            (_, Some(most)) => Ok((most, StepFrom::Levels)),
         };
         Ok(AtKind {
             factor,
-            steps: [first, steps[1]].map(|step| step.map(|(log, _)| log)),
-            limit: first.is_some_and(|(_, from)| from.is_limit()),
-            note: first.map_or(Some(NO_LEVELS), |(_, from)| from.note()),
+            steps: [first.ok().map(|(log, _)| log), second],
+            limit: first.is_ok_and(|(_, from)| from.is_limit()),
+            note: first.map_or_else(Some, |(_, from)| from.note()),
         })
     }
 }
@@ -330,5 +385,5 @@ impl BridgeFactor {
 /// What the paths on three surfaces have.
 struct ThreePaths {
     factor: Option<Integral<()>>,
-    steps: [Option<(f64, StepFrom)>; 2],
+    steps: [Option<Step>; 2],
 }

@@ -151,6 +151,23 @@ pub(crate) enum StepFrom {
     LevelsBelowPath,
 }
 
+/// One step to or from the bridge.
+#[derive(Debug, Clone)]
+pub(crate) struct Step {
+    /// `ln(k Z)`.
+    pub log: f64,
+    pub from: StepFrom,
+    pub hop: Option<PathHop>,
+}
+
+/// Where the path of a step changes the state.
+#[derive(Debug, Clone)]
+pub(crate) struct PathHop {
+    pub place: Vec<f64>,
+    /// Time of the path on the second state.
+    pub time: f64,
+}
+
 impl StepFrom {
     pub fn is_limit(self) -> bool {
         matches!(self, Self::Levels | Self::LevelsBelowPath)
@@ -341,16 +358,12 @@ impl<S: Surface> ThreeStates<'_, S> {
     /// there. It is at least that of the crossing without tunnelling. A first step to a bridge
     /// that the reactant never meets has the levels of the bridge when it has no path.
     pub fn log_step(&self, second: bool, beta: f64) -> Result<(f64, StepFrom), SiError> {
-        self.log_step_on(RESOLUTION[0], second, beta)
+        let step = self.log_step_on(RESOLUTION[0], second, beta)?;
+        Ok((step.log, step.from))
     }
 
-    /// The same on this grid.
-    pub fn log_step_on(
-        &self,
-        grid: Grid,
-        second: bool,
-        beta: f64,
-    ) -> Result<(f64, StepFrom), SiError> {
+    /// The same on this grid, with the hop of the path.
+    pub fn log_step_on(&self, grid: Grid, second: bool, beta: f64) -> Result<Step, SiError> {
         let (states, place, coupling) = if second {
             ([self.bridge, self.product], self.crossings[1], 1)
         } else {
@@ -377,10 +390,14 @@ impl<S: Surface> ThreeStates<'_, S> {
         let tunnelling = direct(&ring, &crossing, first, beta).ok().and_then(|path| {
             let hops = [0, 1].map(|piece| {
                 let own = ring.end_of(&DIRECT, piece) * place.len();
-                at(&path.x[own..own + place.len()])
+                &path.x[own..own + place.len()]
             });
-            let log = log_weight(&path)? + hops[0] + hops[1];
-            log.is_finite().then_some(log)
+            let log = log_weight(&path)? + at(hops[0]) + at(hops[1]);
+            log.is_finite().then(|| {
+                let place = hops[0].to_vec();
+                let time = path.times[1];
+                (log, PathHop { place, time })
+            })
         });
         let levels = (!second)
             .then(|| log_step_from_levels(&self.bridge.local(place), beta))
@@ -400,15 +417,17 @@ impl<S: Surface> ThreeStates<'_, S> {
                 )),
                 _ => Ok(log + 2.0 * at(place)),
             });
-        match (tunnelling, classical) {
+        let (log, from, hop) = match (tunnelling, classical) {
             // Tunnelling does not make a rate smaller, so a path with less is another one.
-            (Some(log), Ok(classical)) => Ok((log.max(classical), StepFrom::Path)),
-            (Some(log), Err(_)) => Ok((log, StepFrom::Path)),
-            (None, Ok(classical)) => Ok((classical, StepFrom::Crossing)),
-            (None, Err(error)) => levels
-                .map(|log| (log + 2.0 * at(place), StepFrom::Levels))
-                .ok_or(error),
-        }
+            (Some((log, hop)), Ok(classical)) => (log.max(classical), StepFrom::Path, Some(hop)),
+            (Some((log, hop)), Err(_)) => (log, StepFrom::Path, Some(hop)),
+            (None, Ok(classical)) => (classical, StepFrom::Crossing, None),
+            (None, Err(error)) => {
+                let log = levels.ok_or(error)?;
+                (log + 2.0 * at(place), StepFrom::Levels, None)
+            }
+        };
+        Ok(Step { log, from, hop })
     }
 
     /// `ln(k Z)` of the outer states at the crossing with the coupling `D_RB D_BP / gap`, without

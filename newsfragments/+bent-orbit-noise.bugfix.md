@@ -1,0 +1,1 @@
+On forces with an error, `rate` finds an orbit that is bent where its saddle is straight, or straight where its saddle is bent. It takes the target that the noise allows, and the row names the noise. Such a row was refused with a Morse index of 3 or 5, or for the noise.

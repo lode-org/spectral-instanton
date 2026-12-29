@@ -75,6 +75,7 @@ pub use rate_constant::{
 pub use reactant_level::{LevelBar, LevelSummary};
 pub use resonance::ResonanceSummary;
 pub use saddle::StationaryPoint;
+use crate::cold::ACROSS_THE_LINE;
 use remedy::{Remedies, JUMPING_ERROR, START_AGAIN, STEP_TOO_LONG, THE_DETERMINANT_NEEDS};
 use saddle::Target;
 pub use uniform::RateRoute;
@@ -516,6 +517,18 @@ const BEND_UNFINISHED: &str = "bend-unfinished";
 /// `status` of a row with a rate and no measure of its error but the size of the
 /// tunnelling itself.
 const UNCERTAIN: &str = "uncertain";
+
+/// What an error of the forces across the line of an almost linear molecule leaves open,
+/// where that is more than `asked`.
+fn across_the_line(name: &str, (error, force): (f64, f64), asked: f64) -> Option<String> {
+    (error > asked).then(|| {
+        format!(
+            "{name} is bent by a little, and an error of the forces of about {force:.0e} \
+             hartree/bohr {ACROSS_THE_LINE} leaves open how far. The bar contains \
+             {error:.1e} of the logarithm of the rate for that"
+        )
+    })
+}
 
 /// What noise of the forces keeps from the accuracy `asked`, and by how much.
 fn too_noisy(size: f64, allowed: f64, asked: &str) -> String {
@@ -2405,6 +2418,15 @@ fn run_generic_monitored<P: Pes + Send>(
         });
     }
     if config.system.molecule && !config.system.periodic && free.is_none() {
+        for row in &mut report.results {
+            let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+            let open = left.across_the_line(beta);
+            if let Some(text) =
+                open.and_then(|open| across_the_line("the saddle", open, target(config)))
+            {
+                row.warn(&text);
+            }
+        }
         let saddle = [("the saddle", &geometry.coordinates_bohr[..])];
         if let Some(text) = line::warning(&saddle) {
             report.results.iter_mut().for_each(|row| row.warn(&text));
@@ -2720,7 +2742,7 @@ fn run_rows<P: Pes>(
                     }
                     .and_then(|mut rate| {
                         keep_orbit(pes, &mut rate)?;
-                        Ok(record_from_cold(temperature, rate, started))
+                        Ok(record_from_cold(temperature, rate, started, target(config)))
                     })
                 }
                 (RateRoute::Chirped, crate::DeterminantRoute::Interpolated) => {
@@ -2736,7 +2758,12 @@ fn run_rows<P: Pes>(
                     .and_then(|mut found| {
                         keep_orbit(pes, &mut found.rate)?;
                         interpolation = Some((found.nodes, found.change, found.direct));
-                        Ok(record_from_cold(temperature, found.rate, started))
+                        Ok(record_from_cold(
+                            temperature,
+                            found.rate,
+                            started,
+                            target(config),
+                        ))
                     })
                 }
             };
@@ -2987,7 +3014,7 @@ fn run_rows<P: Pes>(
                 }
                 RateRoute::Chirped => "the refused search returns no orbit to start the turn from",
             };
-            apply_rotation(&mut record, Err(SiError::runtime(reason)));
+            apply_rotation(&mut record, Err(SiError::runtime(reason)), target(config));
         }
         if let (Some(rotation), Some(orbit), false, true) = (
             &config.internal_rotation,
@@ -3076,7 +3103,7 @@ fn run_rows<P: Pes>(
             if let Some(reason) = failure {
                 rate = Err(SiError::runtime(reason));
             }
-            apply_rotation(&mut record, rate);
+            apply_rotation(&mut record, rate, target(config));
             if record.formula == Some(RateFormula::RotationIntegrated) {
                 record.orbit.turning_points = turned_points;
                 record.stopping_bar.set_products(products);
@@ -3550,7 +3577,7 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
 /// Put the rate integrated over the rotation beside the Gaussian one of the
 /// row. A row that was refused because the orbit from the saddle has index 2
 /// returns the integrated rate.
-fn apply_rotation(record: &mut RateRecord, rate: Result<RotationRate, SiError>) {
+fn apply_rotation(record: &mut RateRecord, rate: Result<RotationRate, SiError>, asked: f64) {
     let rate = match (rate, record.refusal.as_mut()) {
         (Ok(rate), _) => rate,
         (Err(error), None) => {
@@ -3566,7 +3593,12 @@ fn apply_rotation(record: &mut RateRecord, rate: Result<RotationRate, SiError>) 
         }
     };
     if let Some(solved) = &rate.turned {
-        let turned = record_from_cold(record.temperature_k, (**solved).clone(), Instant::now());
+        let turned = record_from_cold(
+            record.temperature_k,
+            (**solved).clone(),
+            Instant::now(),
+            asked,
+        );
         *record = RateRecord {
             formula: Some(RateFormula::RotationIntegrated),
             ln_kappa: Some(rate.log_kappa),
@@ -3700,7 +3732,8 @@ fn determinant_rest(det_bar: f64, continuum: Option<f64>) -> f64 {
     }
 }
 
-fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateRecord {
+/// The row of `rate`, for the accuracy `asked`.
+fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant, asked: f64) -> RateRecord {
     let (abandoned_forces, abandoned_hvps) = rate
         .carried_fallback
         .as_ref()
@@ -3710,7 +3743,8 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         status: "ok",
         recommended: None,
         unsettled: None,
-        warning: None,
+        warning: (rate.error_of_the_bend)
+            .and_then(|open| across_the_line("the orbit", open, asked)),
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
@@ -6419,7 +6453,7 @@ mod tests {
     #[test]
     fn a_rate_integrated_over_a_rotation_stands_beside_the_gaussian_one() {
         let mut row = gaussian_row(8.0);
-        apply_rotation(&mut row, Ok(rotation_rate(RotationOrbit::Saddle)));
+        apply_rotation(&mut row, Ok(rotation_rate(RotationOrbit::Saddle)), 1e-2);
         assert_eq!(row.ln_kappa, Some(8.0));
         assert_eq!(row.formula, Some(RateFormula::Gaussian));
         let turn = row.internal_rotation.as_ref().expect("rotation");
@@ -6447,7 +6481,7 @@ mod tests {
         }
 
         let mut row = gaussian_row(8.0);
-        apply_rotation(&mut row, Err(SiError::runtime("no path")));
+        apply_rotation(&mut row, Err(SiError::runtime("no path")), 1e-2);
         assert_eq!(row.ln_kappa, Some(8.0));
         let turn = row.internal_rotation.expect("rotation");
         assert!(turn.refusal.is_some() && turn.integrated.ln_kappa.is_none());
@@ -6456,7 +6490,7 @@ mod tests {
     #[test]
     fn an_orbit_unstable_against_the_rotation_returns_the_integrated_rate() {
         let mut row = index_refusal();
-        apply_rotation(&mut row, Ok(rotation_rate(RotationOrbit::HalfPeriod)));
+        apply_rotation(&mut row, Ok(rotation_rate(RotationOrbit::HalfPeriod)), 1e-2);
         assert_eq!(row.status, "ok");
         assert!(row.refusal.is_none());
         assert_eq!(row.formula, Some(RateFormula::RotationIntegrated));
@@ -6468,7 +6502,7 @@ mod tests {
         assert_eq!(turn.saddle_orbit_morse_index, Some(2));
 
         let mut row = index_refusal();
-        apply_rotation(&mut row, Err(SiError::runtime("no path")));
+        apply_rotation(&mut row, Err(SiError::runtime("no path")), 1e-2);
         assert_eq!(row.status, "refused");
         let reason = &row.refusal.as_ref().expect("refusal").reason;
         assert!(reason.contains("index 3") && reason.contains("no path"));
@@ -8734,7 +8768,7 @@ mod tests {
         turn.turned.as_mut().expect("turned").energy_bar = Some(0.125);
         jump().add_to_turn(&products, &mut turn);
         let mut row = index_refusal();
-        apply_rotation(&mut row, Ok(turn));
+        apply_rotation(&mut row, Ok(turn), 1e-2);
         let turn = row.internal_rotation.expect("rotation");
         assert_eq!(turn.gaussian.bar, Some(1.75));
         let bar = turn.integrated.bar;
@@ -9890,7 +9924,7 @@ mod tests {
             crate::QuarterSymmetry::Auto,
         )
         .expect("quarter-symmetric cold rate");
-        let record = record_from_cold(150.0, symmetric, Instant::now());
+        let record = record_from_cold(150.0, symmetric, Instant::now(), 1e-2);
         let total = record.stopping_bar.total.expect("total bar");
         let determinant = determinant_bar(&record.stopping_bar);
         let orbit = record.stopping_bar.orbit.expect("orbit bar");
@@ -10070,7 +10104,7 @@ mod tests {
             };
             let beta = 1.0 / (KB_DEFAULT * 150.0);
             let rate = crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options)?;
-            let mut row = record_from_cold(150.0, rate, Instant::now());
+            let mut row = record_from_cold(150.0, rate, Instant::now(), 1e-2);
             row.stopping_bar.compare(target, row.formula, row.status);
             Ok::<_, SiError>(row)
         };

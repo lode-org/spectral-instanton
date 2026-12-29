@@ -1952,6 +1952,7 @@ The harmonic surfaces show this miss, so =ln_rate_error= of a molecule with thre
 
 - *It is no correction.* A straight step of a bend stretches the bonds too, so the harmonic surfaces have a ratio of their own. For 45 random models of three heavy atoms, the rate over the ratio was twice as far from the classical integral as the rate itself. The time of the whole trace in place of that of the action did no better.
 - *The 0.07 is chosen and not calculated.* In 268 rows of models with a known rate, the logarithm and the error of the path lacked at most 0.066 of the miss.
+- *On surfaces that are not harmonic the error can be too small.* OCS with 400 times its masses, on Hartree-Fock surfaces, has a rate from files that is 0.44, 0.71 and 1.12 above the classical one in the logarithm at 500, 1000 and 2000 K. Its errors are 0.51, 0.66 and 0.78, and all three rows are =approximate=.
 - *One linear structure and one bent one* have no such part, because the ratio said nothing about the rate of 48 such models. Two atoms, a rate at a fixed energy and a rate from the [[*A molecule with engines][integral over real time]] have none either.
 - *In the cold* the instanton can lose the rate altogether. In the same model it rose by 200 times on cooling from 80 to 50 K, where the exact rate is flat. With files a row is refused with the kind =far-from-integral= when the instanton is more than 10 times above or below the integral. With engines the surfaces are not harmonic, so the row stays and has the ratio in its error.
 

@@ -209,25 +209,30 @@ fn converged<P: Pes>(
     // One type for every surface, so that the solver is compiled once for them.
     let mut surface: &mut dyn Pes = pes;
     let session = RefCell::new(Session::new(&mut surface, system.masses));
-    let refused = match on_points(&session, system, beta, options, start, most, &mut observe) {
-        Err(error) if most.is_none() && session.borrow().has_orbit() => error,
-        Err(error) => return Err(error),
-        Ok(found) => {
-            // The bar has room for the scatter of products with different steps, too. One step
-            // leaves less, where a shorter one fits the whole orbit.
-            let quiet = SectorOptions {
-                noisy_forces: found.rate.force_noise.is_some(),
-                ..Default::default()
-            };
-            let limit = quiet.noise_limit();
-            return match sector_det::within_noise_limit(found.rate.det_levels, found.noise, limit) {
-                Err(error) if most.is_some() || session.borrow_mut().shorten_a_mixed_step()? => {
+    let (refused, wide) =
+        match on_points(&session, system, beta, options, start, most, &mut observe) {
+            Err(error) if most.is_none() && session.borrow().has_orbit() => (error, None),
+            Err(error) => return Err(error),
+            Ok(found) => {
+                // The bar has room for the scatter of products with different steps, too. One step
+                // leaves less, where a shorter one fits the whole orbit.
+                let quiet = SectorOptions {
+                    noisy_forces: found.rate.force_noise.is_some(),
+                    ..Default::default()
+                };
+                let limit = quiet.noise_limit();
+                match sector_det::within_noise_limit(found.rate.det_levels, found.noise, limit) {
                     Err(error)
+                        if most.is_some() || session.borrow_mut().shorten_a_mixed_step()? =>
+                    {
+                        return Err(error);
+                    }
+                    // A jump of the curvature passes for noise in the fit, but not on the surface.
+                    Err(error) => (error, Some(found)),
+                    Ok(_) => return Ok(found),
                 }
-                _ => Ok(found),
-            };
-        }
-    };
+            }
+        };
     // Products with different steps scatter in the Hessians, and would in the
     // direct determinant. The row starts again when the step became shorter.
     let scatters = refused.has_no_series() || refused.is_product_noise();
@@ -241,7 +246,7 @@ fn converged<P: Pes>(
         (session.fit.points(), session.determinant_products)
     };
     let mut pass = options.reborrow(false);
-    let mut rate = rate_from_or_found(
+    let direct = rate_from_or_found(
         &mut Interpolating(&session),
         system,
         beta,
@@ -252,7 +257,16 @@ fn converged<P: Pes>(
             session.borrow_mut().leave_the_record();
             Ok(())
         },
-    )?;
+    );
+    let mut rate = match (direct, wide) {
+        (Ok(rate), Some(mut found)) if found.rate.bar <= rate.bar => {
+            found.rate.det_hvps += rate.det_hvps;
+            found.rate.hvps += rate.det_hvps;
+            return Ok(found);
+        }
+        (Err(SiError::Sector(_)), Some(found)) => return Ok(found),
+        (direct, _) => direct?,
+    };
     rate.det_hvps += products;
     rate.hvps += products;
     Ok(InterpolatedRate {

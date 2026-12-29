@@ -8253,6 +8253,14 @@ where
         Ok(most)
     }
 
+    /// Whether `det`, a ratio with noise in its bar, ends a table that has levels
+    /// left. A jump of the curvature passes for noise until finer levels show its
+    /// place. On stored Hessians they cost no products, so a wide bar waits for
+    /// them, unless the forces are known to have noise.
+    fn ends_early(&mut self, det: &SectorDet) -> bool {
+        det.bar <= PRODUCT_NOISE_LIMIT || self.options.noisy_forces || !self.pes.redraw_noise(1)
+    }
+
     /// The ratio from the level of a table with the smallest bar for the noise
     /// of the products, or `None` where noise does not explain the table.
     /// `noise` keeps the measurement for a table that goes on.
@@ -9151,10 +9159,9 @@ where
                             last: false,
                         };
                         match prop.noisy_ratio(&table, &mut product_noise, tol) {
-                            Ok(Some(det)) => return Ok(det),
+                            Ok(Some(det)) if prop.ends_early(&det) => return Ok(det),
                             // A later level may come below the limit.
-                            Ok(None) | Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => {
-                            }
+                            Ok(_) | Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => {}
                             Err(error) => return Err(error),
                         }
                     }
@@ -9228,8 +9235,8 @@ where
                                 last: false,
                             };
                             match prop.noisy_ratio(&table, &mut product_noise, tol) {
-                                Ok(Some(det)) => return Ok(det),
-                                Ok(None) => {}
+                                Ok(Some(det)) if prop.ends_early(&det) => return Ok(det),
+                                Ok(_) => {}
                                 // At a first rise the noise may be a jump that only
                                 // finer levels show.
                                 Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))

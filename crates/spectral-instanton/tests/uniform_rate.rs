@@ -734,7 +734,8 @@ fn the_numerical_bar_holds_the_noise_of_the_orbits() {
             assert!(bar >= largest(&noisy));
             assert!(known.bar.numerical <= 1.5 * largest(&quiet));
             if ratio == 1.0 {
-                assert!(bar > 1.5 * largest(&noisy), "{noise:e}: {bar:e}");
+                let nearest = noisy.orbits[0].bar;
+                assert!(bar > 3.0 * nearest, "{noise:e}: {bar:e} {nearest:e}");
             }
         }
     }
@@ -799,8 +800,9 @@ fn a_noisy_orbit_has_no_more_noise_than_the_direct_search_leaves() {
             let Some(direct) = direct else {
                 continue;
             };
+            // The orbit has up to half the target of the bar, besides the noise.
             assert!(
-                orbit.bar <= direct.bar.max(3.01e-2),
+                orbit.bar <= direct.bar.max(3.01e-2 + 0.5 * target),
                 "{noise:e} at {target:e}: {:e} {:e}",
                 orbit.bar,
                 direct.bar

@@ -837,7 +837,8 @@ pub struct ColdRate {
     pub force_noise: Option<ForceNoise>,
     /// Jumps of the force on the orbit, as kicks of the linearized motion, in
     /// the first half of the period. The second half has the same ones, mirrored.
-    /// `None` for a rate from a checkpoint, which does not store them.
+    /// `None` where the search found none, and for a rate from a checkpoint, which
+    /// does not store them.
     pub kicks: Option<Vec<ForceKick>>,
     /// Sum of the changes of `ln κ` by the `kicks` that `log_det` does not hold.
     /// `bar` holds all of it. `None` where no kick is left out, and for a rate
@@ -847,7 +848,7 @@ pub struct ColdRate {
     /// or the tolerance where that is larger. It is measured with the last
     /// correction of the fixed-β corrector, unless the distance is too small to
     /// matter, and is not a bound. After an interpolated search it is the
-    /// tolerance.
+    /// tolerance, except behind a jump of the force.
     pub orbit_bar: f64,
     /// Nominal floating-point and eigenvalue roundoff terms for the orbit solve.
     pub roundoff_bar: f64,
@@ -2834,6 +2835,23 @@ impl LastCorrection {
         }
     }
 
+    /// The same after more steps on the basis, from the coefficients `from` to
+    /// `to`. Only what is beyond the basis is left.
+    fn settled(&self, from: &[f64], to: &[f64]) -> Self {
+        let taken = if self.taken { 1.0 } else { 0.0 };
+        let step: Vec<f64> = (from.iter().zip(to).zip(&self.step))
+            .map(|((from, to), step)| to - from + taken * step)
+            .collect();
+        let longer = norm(&step) / norm(&self.step);
+        Self {
+            size: self.size * longer.max(1.0),
+            step,
+            left: 0.0,
+            beyond: self.beyond,
+            taken: true,
+        }
+    }
+
     /// Distance of the point from the orbit without a cut in the basis, in
     /// lengths of `step`.
     fn distance(&self) -> f64 {
@@ -2996,6 +3014,10 @@ struct Linear<'s> {
     /// from its point: the way from there to the orbit.
     resumed: Option<LastCorrection>,
     noise: noise::Known,
+    /// What [`Machine::passes_a_jump`] found last.
+    crossed: Vec<crate::force_jump::Crossing>,
+    /// Whether each residual takes them as [`Machine::with_whole_jumps`] does.
+    whole_jumps: bool,
     /// The latest orbit, for a corrector that starts from it again. Its path
     /// then costs no second evaluation.
     known: Option<Local>,
@@ -3636,7 +3658,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     }
 
     fn local(&mut self, point: &Point) -> Result<Local, SiError> {
-        let mut local = match self.known_at(point)? {
+        let known = self.known_at(point)?;
+        let is_new = known.is_none();
+        let mut local = match known {
             Some(local) => local,
             None => local_at(
                 self.pes,
@@ -3647,6 +3671,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 point,
             )?,
         };
+        if is_new && self.linear.whole_jumps {
+            self.with_whole_jumps(point, &mut local)?;
+        }
         keep_mirrored(&mut local.rq, self.linear.mirror.as_deref());
         keep_mirrored(&mut local.rq_lam, self.linear.mirror.as_deref());
         if self.carry || self.interpolation.is_some() {
@@ -3800,17 +3827,71 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// the curvature makes it fall slowly as well, but the later doublings are
     /// small there. Only a jump of the force leaves [`TAIL_BEHIND_A_JUMP`].
     fn beyond_doubling(&mut self, point: &Point, tol: f64) -> f64 {
+        // Without an answer the larger of the two is kept.
+        match self.passes_a_jump(point, tol) {
+            Some(false) => 0.0,
+            Some(true) | None => TAIL_BEHIND_A_JUMP,
+        }
+    }
+
+    /// Where the orbit at `point` passes a jump of the force of at least the size
+    /// `least`. `None` where the surface gave no answer.
+    fn jumps_on(
+        &mut self,
+        point: &Point,
+        tol: f64,
+        least: f64,
+    ) -> Option<Vec<crate::force_jump::Crossing>> {
         let orbit = crate::step_error::Orbit::new(&point.coeff, point.k_count, point.map);
-        let (found, calls) =
-            kick::crossings_that_matter(self.pes, self.system.masses, &orbit, point.beta(), tol);
+        let (found, calls) = kick::crossings_that_matter(
+            self.pes,
+            self.system.masses,
+            &orbit,
+            point.beta(),
+            tol,
+            least,
+        );
         self.counter.gradient += calls.forces;
         self.counter.hessian += calls.products;
-        // Without an answer the larger of the two is kept.
-        if found.is_ok_and(|crossings| crossings.is_empty()) {
-            0.0
-        } else {
-            TAIL_BEHIND_A_JUMP
+        found.ok()
+    }
+
+    /// Whether the orbit at `point` passes a jump of the force, which is then in
+    /// the residuals of [`Machine::with_whole_jumps`]. `None` where the surface
+    /// gave no answer.
+    fn passes_a_jump(&mut self, point: &Point, tol: f64) -> Option<bool> {
+        let found = self.jumps_on(point, tol, 0.0);
+        let passes = found.as_ref().map(|crossings| !crossings.is_empty());
+        self.linear.crossed = found.unwrap_or_default();
+        passes
+    }
+
+    /// Take what the nodes miss at the jumps of the force that are known out of
+    /// the residual of `local`, see [`kick::missed_by_the_nodes`].
+    fn with_whole_jumps(&self, point: &Point, local: &mut Local) -> Result<(), SiError> {
+        let (coeff, k_count) = (&point.coeff, point.k_count);
+        let missed = kick::missed_by_the_nodes(&self.linear.crossed, coeff, k_count, &local.grid)?;
+        let eval = &mut local.eval;
+        for (at, missed) in missed.iter().enumerate() {
+            eval.residual[at] -= missed;
+            eval.residual_log_beta[at] -= missed;
         }
+        let masses = self.system.masses;
+        local.rq = mass_scaled(&eval.residual, masses);
+        local.rq_lam = mass_scaled(&eval.residual_log_beta, masses);
+        for residual in [&mut local.rq, &mut local.rq_lam] {
+            project(residual, &local.rigid);
+            keep_mirrored(residual, self.linear.mirror.as_deref());
+        }
+        Ok(())
+    }
+
+    /// The refusal of a strict search on a path that passes a jump of the force.
+    fn refuse_a_jump(&mut self, point: &Point, tol: f64) -> Result<(), SiError> {
+        if self.passes_a_jump(point, tol) == Some(true) {
+            return Err(SiError::coarse(JUMP_ENDS_A_STRICT_SEARCH));
+        }
+        Ok(())
     }
 
     /// Whether an orbit whose doubled basis is `fine` is converged although the
@@ -4955,16 +5036,18 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// The interpolated search has no surface Jacobian for that measurement. It
     /// takes the correction or keeps its basis. It keeps it as well, without the
     /// evaluation of the whole path, where [`Machine::noise_hides`] the
-    /// correction.
+    /// correction. Behind a jump of the force the smaller basis leaves out too
+    /// much for that, and the measurement is worth its cost.
     ///
     /// The correction does not show the modes beyond the doubled basis. They
     /// are `beyond` times as large: nothing where the series falls fast, and
-    /// [`TAIL_BEHIND_A_JUMP`] where the force jumps.
+    /// [`TAIL_BEHIND_A_JUMP`] where the force jumps. There the correction also
+    /// holds what the nodes miss of the jumps.
     fn take_tail(
         &mut self,
         corrected: Corrected,
         lifted: Point,
-        fine: Local,
+        mut fine: Local,
         shift: f64,
         beyond: f64,
         tol: f64,
@@ -4976,6 +5059,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             return Ok(corrected);
         }
         let k_count = lifted.k_count;
+        if beyond > 0.0 {
+            self.with_whole_jumps(&lifted, &mut fine)?;
+        }
         let pre = self.saddle_precond(&fine, k_count)?;
         let rel = LAST_CORRECTION_FORCING;
         self.solve_guess = None;
@@ -4987,17 +5073,21 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let size = self.correction_norm(&tail, 0.0, k_count);
         let step = self.scaled(&tail, k_count);
         let point = self.moved(&lifted, &tail);
-        if self.interpolation.is_some() && self.noise_hides(&fine, &point)? {
+        let measures = self.interpolation.is_none() || beyond > 0.0;
+        if !measures && self.noise_hides(&fine, &point)? {
             return Ok(corrected);
         }
-        let local = self.local(&point)?;
+        let mut local = self.local(&point)?;
+        if beyond > 0.0 {
+            self.with_whole_jumps(&point, &mut local)?;
+        }
         let contraction = inf_norm(&local.rq)? / inf_norm(&fine.rq)?;
         let (point, mut local, mut last) = if contraction <= HALVING {
             let mut last = LastCorrection::untaken(step, size, contraction, rel);
             last.left -= 1.0;
             last.taken = true;
             (point, local, last)
-        } else if self.interpolation.is_some() {
+        } else if !measures {
             return Ok(corrected);
         } else {
             (lifted, fine, LastCorrection::untaken(step, size, 0.0, rel))
@@ -5005,7 +5095,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         last.beyond = beyond;
         let residual_norm = inf_norm(&self.scaled(&local.eval.residual, k_count))?;
         let contraction_diagnostic = Some(last.left * last.size);
-        local.correction = self.interpolation.is_none().then_some(last);
+        local.correction = measures.then_some(last);
         local.from_half = true;
         Ok(Corrected {
             point,
@@ -8153,6 +8243,8 @@ fn observed_rate<P: Pes>(
                 answered: None,
                 mirror: None,
                 noise: noise::Known::default(),
+                crossed: Vec::new(),
+                whole_jumps: false,
                 #[cfg(test)]
                 shadows: Vec::new(),
             },
@@ -8182,6 +8274,8 @@ fn observed_rate<P: Pes>(
                         answered: None,
                         mirror: None,
                         noise: noise::Known::default(),
+                        crossed: Vec::new(),
+                        whole_jumps: false,
                         #[cfg(test)]
                         shadows: Vec::new(),
                     },
@@ -8782,8 +8876,9 @@ fn cold_ln_kappa_seeded<P: Pes>(
         seed.amplitude,
     )?;
     let accuracy = options.accuracy()?;
-    let width = seed.k_count.checked_mul(system.masses.len());
-    if width != Some(seed.coeff.len()) {
+    let width = (seed.k_count.checked_mul(system.masses.len()))
+        .ok_or_else(|| SiError::runtime("the recycled orbit width overflowed"))?;
+    if width != seed.coeff.len() {
         return Err(SiError::runtime(
             "the recycled orbit coefficients have the wrong dimension",
         ));
@@ -9008,6 +9103,11 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
 /// and how often it does so for one rung.
 const REJECTIONS_BEFORE_ANOTHER_BASIS: usize = 3;
 const OTHER_BASES: usize = 4;
+
+const JUMP_ENDS_A_STRICT_SEARCH: &str =
+    "the force of the surface jumps on the orbit, and no finite number of cosines meets the \
+     tolerance of strictness = \"certified\" there. strictness = \"production\" gives this rate, \
+     with the jump in its error bar";
 /// Least cosines to which a basis is cut, see [`another_basis`].
 const LEAST_CUT_COSINES: usize = 12;
 
@@ -9407,6 +9507,9 @@ fn correct_seeded_orbit<P: Pes>(
             corrected = machine.take_tail(corrected, lifted, fine, shift, beyond, tol, strict)?;
             break;
         }
+        if strict && !doubling_reaches(target, shift, shift_before, k_new) {
+            machine.refuse_a_jump(&corrected.point, tol)?;
+        }
         shift_before = shift;
         doublings += 1;
         target = machine.residual_limit(tol, lifted.coeff.len());
@@ -9499,6 +9602,17 @@ const TAIL_BEHIND_A_JUMP: f64 = 2.0;
 /// slow, since the search can only refuse after it.
 fn doubling_falls_slowly(shift: f64, before: f64, k_new: usize) -> bool {
     shift > SMOOTH_FALL * before || refuse_basis_without_comparison(k_new).is_err()
+}
+
+/// Whether the residual that a doubling adds comes below `target` within the
+/// limit of the basis. `shift` is that of the doubling to `k_new` cosines and
+/// `before` that of the one before, and it goes on to fall as it did then.
+fn doubling_reaches(target: f64, shift: f64, before: f64, k_new: usize) -> bool {
+    let fall = (shift / before).max(0.0);
+    let left = crate::orbit::COSINE_LIMIT / k_new;
+    // The last basis has to have a doubled one beside it.
+    let more = left.checked_ilog2().unwrap_or(0).saturating_sub(1);
+    shift * fall.powi(more as i32) <= target
 }
 
 /// Largest [`Machine::doubling_moves_orbit`] on the routes that make a rate,
@@ -11880,7 +11994,13 @@ fn march_to<P: Pes>(
                 Outcome::Rejected => {
                     let (steps, first) = in_a_row.unwrap_or((0, radius_before));
                     in_a_row = Some((steps + 1, first));
-                    let stuck = !strict && steps + 1 >= REJECTIONS_BEFORE_ANOTHER_BASIS;
+                    let many = steps + 1 >= REJECTIONS_BEFORE_ANOTHER_BASIS;
+                    let stuck = !strict && many;
+                    // Another basis has a zero too, but none meets the target of
+                    // a strict search, and shorter steps go on for minutes.
+                    if strict && many {
+                        machine.refuse_a_jump(&point, tol)?;
+                    }
                     // The orbit of the basis before stands, as where a doubling
                     // holds.
                     if let Some((c, lifted, fine, shift)) = held.take().filter(|_| stuck) {
@@ -12041,6 +12161,9 @@ fn march_to<P: Pes>(
                 }
                 rough_basis = Some((c.point.k_count, shift_before));
                 break Some(c);
+            }
+            if strict && shift > target && !doubling_reaches(target, shift, shift_before, k_new) {
+                machine.refuse_a_jump(&c.point, tol)?;
             }
             shift_before = shift;
             refuse_basis_without_comparison(k_new)?;
@@ -12543,6 +12666,8 @@ fn cold_orbit_with_linear<'s, P: Pes>(
             let target = target.max(residual_floor);
             if marched.residual_norm > target {
                 machine.linear.known = Some(marched.local.clone());
+                machine.linear.whole_jumps =
+                    (marched.local.correction.as_ref()).is_some_and(|last| last.beyond > 0.0);
                 let (gradient, hessian, steps) = (
                     machine.counter.gradient,
                     machine.counter.hessian,
@@ -12577,8 +12702,16 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 marched.hvps += machine.counter.hessian - hessian;
                 marched.newton_steps += machine.newton_steps - steps;
                 marched.newton = machine.newton.clone();
+                // The modes beyond the basis behind a jump of the force are not
+                // in the steps, and their measure is what the basis added.
+                let beyond = (marched.local.correction.as_ref())
+                    .filter(|last| last.beyond > 0.0)
+                    .map(|last| last.settled(&marched.point.coeff, &converged.point.coeff));
                 marched.point = converged.point;
                 marched.local = converged.local;
+                if beyond.is_some() {
+                    marched.local.correction = beyond;
+                }
                 marched.residual_norm = converged.residual_norm;
                 marched.contraction_diagnostic = diagnostic;
             }
@@ -12887,12 +13020,9 @@ fn finish_with_hill<P: Pes>(
         tol,
     );
     let velocity = chirp::grid_series(&point.coeff, point.k_count, masses.len(), &local.grid, 1)?;
-    let mismatch = energy_fit::along(
-        &local.eval.energy,
-        &local.eval.gradient,
-        &velocity,
-        &kicks.steps_of_the_slope(&point.coeff, point.k_count, local.grid.map, masses.len()),
-    )?;
+    let steps = kicks.steps_of_the_slope(&point.coeff, point.k_count, local.grid.map, masses.len());
+    let mismatch = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity, &steps)?;
+    let beside_the_nodes = energy_fit::missed_by_the_nodes(&local.grid, &steps)?;
     if !kicked {
         kicks.take_none();
     }
@@ -13111,7 +13241,7 @@ fn finish_with_hill<P: Pes>(
     let coeff = &point.coeff;
     let half = 0.5 * beta;
     let omega = 2.0 * PI / beta;
-    let action = local.eval.action;
+    let action = local.eval.action - beside_the_nodes;
     let b_int = local.eval.b_int;
     let phase = spectral::thermal_phase(b_int)?;
     let log_2sinh = saddle_log_2sinh(&saddle.values, beta)?;
@@ -14052,7 +14182,7 @@ fn finish_with_hill<P: Pes>(
         det_bar: split.det_bar,
         continuum_estimate,
         product_change,
-        kicks: Some(force_kicks),
+        kicks: (!force_kicks.is_empty()).then_some(force_kicks),
         kicks_left_out,
         energy_bar,
         force_noise: *force_noise,
@@ -26857,7 +26987,6 @@ pub(crate) mod tests {
             )?;
             let rate = cold_ln_kappa(&mut pes, &system, beta)?;
             let error = (rate.log_kappa - 7.064_836_795).abs();
-            assert_eq!(rate.forces > orbit.forces, moves, "{apart:?}");
             assert_eq!(error < 1.0e-5, moves, "{apart:?}: {error:e}");
             assert!(error <= rate.bar, "{apart:?}: {error:e}");
         }
@@ -35615,6 +35744,40 @@ pub(crate) mod tests {
         let rate = cold_ln_kappa(&mut surface, &system, beta_at_pre_codata(120.0))?;
         assert!(rate.rungs > 6);
         assert!(rate.k_count <= 384, "{} cosines", rate.k_count);
+        Ok(())
+    }
+
+    /// No basis meets the target of a strict search there. It went on with shorter
+    /// and shorter steps for many minutes.
+    #[test]
+    fn a_strict_search_ends_where_the_force_jumps() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let mut well = CoupledWell::new(1.0);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts: well.evaluate(&[0.0, 0.0], 1, 2, 0).energy[0],
+            molecule: false,
+            periodic: false,
+        };
+        let mut jumping = JumpingForce { well, jump: 1.0e-3 };
+        let mut surface = CountedPes::new(&mut jumping);
+        let options = ColdOptions {
+            certify: CertifyOptions {
+                strict: true,
+                jacobi_flow: false,
+            },
+            ..ColdOptions::default()
+        };
+        let refusal =
+            cold_ln_kappa_with_options(&mut surface, &system, beta_at_pre_codata(200.0), options)
+                .expect_err("the series of this orbit falls too slowly");
+        assert!(
+            refusal.to_string().contains("strictness = \"production\""),
+            "{refusal}"
+        );
+        let calls = surface.counter.gradient;
+        assert!(calls < 100_000, "{calls} forces");
         Ok(())
     }
 

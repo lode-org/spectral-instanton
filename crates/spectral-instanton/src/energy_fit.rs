@@ -7,6 +7,7 @@
 
 use std::f64::consts::PI;
 
+use crate::chirp::ChirpGrid;
 use crate::dct;
 use crate::error::SiError;
 use crate::forcegate::{LARGEST_ENERGY_JUMP, WRONG_STATE};
@@ -77,6 +78,23 @@ pub(crate) fn along(
     Err(SiError::runtime(format!(
         "the energies of the surface along the orbit do not fit its gradients: they move apart by {range:.1e} hartree. {WRONG_STATE}"
     )))
+}
+
+/// What the sum over the nodes of `grid` has too much of `∫₀^β V dτ` where the
+/// slope of `V` jumps by `jumps`, as in [`along`].
+///
+/// The sum is the trapezoidal rule, exact to all orders for a smooth period. A
+/// jump `s` of the slope at the part `u` of a step `h` adds
+/// `s h² (u (1 - u) / 2 - 1/12)`, and the orbit passes each place twice.
+pub(crate) fn missed_by_the_nodes(grid: &ChirpGrid, jumps: &[(f64, f64)]) -> Result<f64, SiError> {
+    let step = PI / grid.m as f64;
+    let mut sum = 0.0;
+    for &(place, jump) in jumps {
+        let part = (place / step).fract();
+        let time = grid.beta / (2.0 * PI) * grid.map.inverse(place)?.g;
+        sum += 2.0 * time * jump * step * step * (0.5 * part * (1.0 - part) - 1.0 / 12.0);
+    }
+    Ok(sum)
 }
 
 /// Refuse a saddle whose energy does not belong to the surface of the orbit.
@@ -175,6 +193,30 @@ mod tests {
     };
 
     const X_TS: [f64; 2] = [0.0, 0.0];
+
+    /// An energy of one parabola with a corner has a closed integral, and the sum
+    /// over the nodes misses it wherever between two of them the corner is.
+    #[test]
+    fn a_corner_of_the_energy_between_two_nodes_is_whole() {
+        let (beta, m, jump) = (700.0, 24, 3.0e-3);
+        let grid = ChirpGrid::new(crate::chirp::ChirpMap::plain(1.0).unwrap(), beta, m).unwrap();
+        for place in [0.3, 1.0, 0.5 * PI, 2.0, 2.99] {
+            let sum: f64 = (grid.phi.iter().zip(&grid.weights).zip(&grid.rate))
+                .map(|((phi, weight), rate)| {
+                    let energy = (phi - place).max(0.0) - phi * phi / (2.0 * PI);
+                    2.0 * weight * jump * energy / rate
+                })
+                .sum();
+            let half = 0.5 * (PI - place).powi(2) - PI * PI / 6.0;
+            let whole = beta / PI * jump * half;
+            let missed = missed_by_the_nodes(&grid, &[(place, jump)]).unwrap();
+            assert!(missed.abs() > 1.0e-4, "{place} {missed}");
+            assert!(
+                (sum - missed - whole).abs() < 1.0e-12,
+                "{place} {sum} {missed} {whole}"
+            );
+        }
+    }
 
     /// The proton model, with `jump` added to the energy beyond `x = place`.
     struct Jump {

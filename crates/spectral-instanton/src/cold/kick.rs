@@ -15,7 +15,7 @@
 //! from that.
 
 use super::{cosine_series, ColdSystem, ForceKick, PI};
-use crate::chirp::ChirpMap;
+use crate::chirp::{potential_projection, AmplitudeMode, ChirpGrid, ChirpMap};
 use crate::error::SiError;
 use crate::force_jump::{crossings, widths_across, Calls, Crossing, Surface};
 use crate::pes::Pes;
@@ -45,14 +45,15 @@ struct Found {
     widths: [f64; 2],
 }
 
-/// Where the force jumps on the orbit by enough to matter for `tol` of `ln κ`,
-/// and the calls that it took to find out.
+/// Where the force jumps on the orbit by enough to matter for `tol` of `ln κ` and
+/// by at least `least`, and the calls that it took to find out.
 pub fn crossings_that_matter<P: Pes>(
     pes: &mut P,
     masses: &[f64],
     orbit: &Orbit,
     beta: f64,
     tol: f64,
+    least: f64,
 ) -> (Result<Vec<Crossing>, SiError>, Calls) {
     // A fitted surface is smooth, and to ask it can cost calls of the true one.
     if pes.gradient_is_smooth() {
@@ -68,7 +69,71 @@ pub fn crossings_that_matter<P: Pes>(
         let square = free_square(masses, beta, &normal);
         !(first_order(size, square, speed, beta) > SMALLEST_KICK * tol)
     };
-    crossings(pes, orbit, beta, masses, small)
+    crossings(pes, orbit, beta, masses, small, least)
+}
+
+/// Where the path of `coeff`, which is beside the orbit, meets the crease of
+/// `crossing`. `None` where it does not.
+fn place_on(crossing: &Crossing, coeff: &[f64], k_count: usize, map: ChirpMap) -> Option<f64> {
+    let Crossing { phi, at, jump, .. } = crossing;
+    let (mut phi, d) = (*phi, jump.len());
+    let origin = dot(jump, at);
+    for _ in 0..PLACE_STEPS {
+        let off = dot(jump, &cosine_series(coeff, k_count, d, map, phi, 0)) - origin;
+        let step = off / dot(jump, &cosine_series(coeff, k_count, d, map, phi, 1));
+        if !step.is_finite() || !(phi - step > 0.0 && phi - step < PI) {
+            return None;
+        }
+        phi -= step;
+        if step.abs() <= 4.0 * f64::EPSILON * PI {
+            break;
+        }
+    }
+    Some(phi)
+}
+
+/// What the sum over the nodes of `grid` has too much of the potential part of
+/// the residual, `2 ∫₀^π cos(kφ) ∇V dτ`, on the path of `coeff`.
+///
+/// The sum is exact to all orders where the force is smooth. At a jump it is
+/// wrong by up to half a step of the grid times the jump, which moves the orbit
+/// by as much as the cosines that the basis leaves out, and by an amount that
+/// depends on where between two nodes the jump is. The sum of the jump alone and
+/// its integral are both known.
+pub(super) fn missed_by_the_nodes(
+    crossings: &[Crossing],
+    coeff: &[f64],
+    k_count: usize,
+    grid: &ChirpGrid,
+) -> Result<Vec<f64>, SiError> {
+    let mut missed = vec![0.0; coeff.len()];
+    if grid.map.amplitude_mode() == AmplitudeMode::Envelope {
+        return Ok(missed);
+    }
+    for crossing in crossings {
+        let Some(place) = place_on(crossing, coeff, k_count, grid.map) else {
+            continue;
+        };
+        let time = grid.beta / (2.0 * PI) * grid.map.inverse(place)?.g;
+        let behind: Vec<f64> = (grid.phi.iter().zip(&grid.rate))
+            .map(|(phi, rate)| if *phi > place { time * rate } else { 0.0 })
+            .collect();
+        let sums = potential_projection(&behind, k_count, 1, grid)?;
+        for (k, (sum, row)) in (sums
+            .iter()
+            .zip(missed.chunks_exact_mut(crossing.jump.len())))
+        .enumerate()
+        {
+            let integral = match k {
+                0 => PI - place,
+                _ => -(k as f64 * place).sin() / k as f64,
+            };
+            for (missed, jump) in row.iter_mut().zip(&crossing.jump) {
+                *missed += jump * (sum - 2.0 * time * integral);
+            }
+        }
+    }
+    Ok(missed)
 }
 
 /// The crossings of one orbit.
@@ -154,7 +219,7 @@ impl Kicks {
         tol: f64,
     ) -> Self {
         let masses = system.masses;
-        let (crossings, mut calls) = crossings_that_matter(pes, masses, orbit, beta, tol);
+        let (crossings, mut calls) = crossings_that_matter(pes, masses, orbit, beta, tol, 0.0);
         // Without an answer the determinant takes no kick, and the search for the
         // error bar says why.
         let crossings = crossings.unwrap_or_default();
@@ -338,28 +403,17 @@ impl Kicks {
     ) -> Result<Vec<Kick>, SiError> {
         let d = masses.len();
         let mut kicks = Vec::new();
-        'crossings: for (at, found) in self.found.iter().enumerate() {
+        for (at, found) in self.found.iter().enumerate() {
             let counts = found.taken != but.contains(&at);
-            let Crossing { at, jump, .. } = &found.crossing;
-            let mut phi = found.crossing.phi;
-            let origin = dot(jump, at);
-            for _ in 0..PLACE_STEPS {
-                let off = dot(jump, &cosine_series(coeff, k_count, d, map, phi, 0)) - origin;
-                let slope = dot(jump, &cosine_series(coeff, k_count, d, map, phi, 1));
-                let step = off / slope;
-                if !step.is_finite() || !(phi - step > 0.0 && phi - step < PI) {
-                    if !counts {
-                        continue 'crossings;
-                    }
-                    return Err(SiError::runtime(
-                        "a path beside the orbit does not cross the jump of the force",
-                    ));
+            let jump = &found.crossing.jump;
+            let Some(phi) = place_on(&found.crossing, coeff, k_count, map) else {
+                if !counts {
+                    continue;
                 }
-                phi -= step;
-                if step.abs() <= 4.0 * f64::EPSILON * PI {
-                    break;
-                }
-            }
+                return Err(SiError::runtime(
+                    "a path beside the orbit does not cross the jump of the force",
+                ));
+            };
             let place = map.inverse(phi)?;
             let speed = omega / place.g * dot(jump, &cosine_series(coeff, k_count, d, map, phi, 1));
             let light: Vec<f64> = jump.iter().zip(masses).map(|(g, m)| g / m).collect();
@@ -437,6 +491,56 @@ mod tests {
             assert_eq!(kicks[1].change, 0.3);
             let left_out = kicks[0].change + kicks[2].change;
             assert!((left_out - sum).abs() < 1.0e-15, "{left_out}");
+        }
+    }
+
+    /// The force `x` with a jump at `x = 0.4` along `x = cos φ`. On a map that is
+    /// not even the slope of the map at the jump is left, which is one order of
+    /// the step smaller.
+    #[test]
+    fn a_jump_between_two_nodes_is_whole_in_the_residual() {
+        let (beta, k_count, jump) = (700.0, 12, 0.3);
+        let mut coeff = vec![0.0; k_count];
+        coeff[1] = 1.0;
+        for (map, left) in [
+            (ChirpMap::plain(1.0).unwrap(), 1.0e-9),
+            (ChirpMap::new(1.3, 0.6).unwrap(), 0.2),
+        ] {
+            let crossing = Crossing {
+                phi: 1.2,
+                at: vec![0.4],
+                jump: vec![-jump],
+                velocity: vec![-1.0],
+            };
+            let projected = |m: usize| {
+                let grid = ChirpGrid::new(map, beta, m).unwrap();
+                let force: Vec<f64> = (grid.phi.iter().map(|phi| phi.cos()))
+                    .map(|x| x + if x > 0.4 { jump } else { 0.0 })
+                    .collect();
+                let sum = potential_projection(&force, k_count, 1, &grid).unwrap();
+                let missed = missed_by_the_nodes(&[crossing.clone()], &coeff, k_count, &grid);
+                (sum, missed.unwrap())
+            };
+            let (whole, rest) = projected(1 << 20);
+            let whole: Vec<f64> = whole
+                .iter()
+                .zip(rest)
+                .map(|(sum, rest)| sum - rest)
+                .collect();
+            for m in [36, 41, 48] {
+                let (sum, missed) = projected(m);
+                let largest = |off: Vec<f64>| off.iter().fold(0.0_f64, |a, b| a.max(b.abs()));
+                let before = largest(sum.iter().zip(&whole).map(|(a, b)| a - b).collect());
+                let after = largest(
+                    (sum.iter().zip(&whole).zip(&missed))
+                        .map(|((a, b), missed)| a - b - missed)
+                        .collect(),
+                );
+                assert!(
+                    before > 0.1 && after < left * before,
+                    "{m} {before} {after}"
+                );
+            }
         }
     }
 }

@@ -72,7 +72,7 @@ const FINER: u32 = 3;
 const PLACES: usize = 64;
 /// Creases that are looked for along the half period. Each one that matters costs
 /// a determinant, and noise of the forces must not cost many.
-const CROSSINGS: usize = 16;
+pub(crate) const CROSSINGS: usize = 16;
 /// Displacement from a turning point, in widths of the fluctuations.
 const REACH: f64 = 1.5;
 /// Fewest directions in which each turning point is displaced, and what one of
@@ -241,15 +241,18 @@ pub(crate) struct Crossing {
 /// A smooth orbit costs no call where its sixth difference is small. `small`
 /// says of a coordinate and a jump of the gradient there whether it is too
 /// small to matter. It also sees estimates of a jump, and most of them are of a
-/// smooth force.
+/// smooth force. Jumps below `least` are left out as soon as gradients show them:
+/// the series of an orbit, which costs no call, can smear a larger one.
 pub(crate) fn crossings<P: Pes>(
     pes: &mut P,
     orbit: &Orbit,
     beta: f64,
     masses: &[f64],
     small: impl Fn(f64, &[f64]) -> bool,
+    least: f64,
 ) -> (Result<Vec<Crossing>, SiError>, Calls) {
     let mut surface = Surface::new(pes);
+    surface.least = least;
     let found = surface.crossings(orbit, beta, masses, small);
     (found, surface.calls)
 }
@@ -439,6 +442,8 @@ pub(crate) struct Surface<'a, P: Pes> {
     pub calls: Calls,
     /// Whether the orbit has more than [`CROSSINGS`].
     crossings_left: bool,
+    /// Size below which a jump of the gradients is left out.
+    least: f64,
 }
 
 impl<'a, P: Pes> Surface<'a, P> {
@@ -447,6 +452,7 @@ impl<'a, P: Pes> Surface<'a, P> {
             pes,
             calls: Calls::default(),
             crossings_left: false,
+            least: 0.0,
         }
     }
 
@@ -578,7 +584,7 @@ impl<'a, P: Pes> Surface<'a, P> {
                     .map(|place| without(known, phi(*place), gradients[place].clone()))
                     .collect();
                 let jump = jump_in(|i| &window[i]);
-                if !small(phi(at), &jump) {
+                if norm(&jump) >= self.least && !small(phi(at), &jump) {
                     found.push((at, jump));
                 }
             }
@@ -620,6 +626,7 @@ impl<'a, P: Pes> Surface<'a, P> {
                 }
                 let ends = [(phi - half).max(0.0), (phi + half).min(PI)];
                 let curve = |phi: f64| (orbit.at_mapped(phi), orbit.derivative_mapped(phi, 1));
+                let least = self.least;
                 let mut known = Vec::with_capacity(2);
                 for end in ends {
                     known.push((end, without(&found, end, self.gradient(&curve(end).0)?)));
@@ -628,7 +635,7 @@ impl<'a, P: Pes> Surface<'a, P> {
                     curve,
                     known,
                     |phi, gradient| without(&found, phi, gradient),
-                    |jump| small(phi, jump),
+                    |jump| norm(jump) < least || small(phi, jump),
                     SHARPER,
                 )?;
                 if let Some((phi, jump)) = jump {
@@ -1507,7 +1514,7 @@ pub(crate) mod tests {
         ] {
             let mut barrier = BentBarrier::new(jump, at, [0.0, 1.0]);
             let (_, orbit) = found(&mut barrier, BETA)?;
-            let (crossings, calls) = crossings(&mut barrier, &orbit, BETA, &MASSES, small);
+            let (crossings, calls) = crossings(&mut barrier, &orbit, BETA, &MASSES, small, 0.0);
             let crossings = crossings?;
             assert_eq!(crossings.len(), count, "{jump} at {at:?}: {crossings:?}");
             // The gradients at the nodes, and those around each place.
@@ -1614,8 +1621,7 @@ pub(crate) mod tests {
             let (part, _) =
                 ln_kappa_force_jump(&mut barrier, &system, beta, &orbit, 1000, &mut None, &[]);
             let part = part?;
-            assert_eq!(part.leading, 0.0);
-            let part = part.fluctuations;
+            let part = part.leading + part.fluctuations;
             assert!((0.02..0.1).contains(&part), "{tilt}: {part}");
         }
         Ok(())

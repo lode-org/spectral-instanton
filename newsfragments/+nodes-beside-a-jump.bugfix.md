@@ -1,0 +1,1 @@
+The action and the last correction of an orbit now hold a jump of the force between two nodes of the time grid in closed form. The sum over the nodes missed a part that depends on where between them the orbit crosses it, and `ln_kappa` of an orbit with six such places was off by 3.1e-4 with a bar of 1.7e-4.

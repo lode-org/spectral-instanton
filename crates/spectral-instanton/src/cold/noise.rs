@@ -16,6 +16,7 @@ use super::{dot, lift, local_at, mass_scaled, Accuracy, Local, Machine, Point, L
 use crate::carried::{path_noise, NOISE_MARGIN};
 use crate::chirp::ChirpGrid;
 use crate::error::SiError;
+use crate::force_jump::CROSSINGS;
 use crate::pes::Pes;
 
 /// Largest target that a user may set, and so the largest that noise may.
@@ -39,6 +40,10 @@ const NOISE_SHOWN: f64 = 5.0;
 /// points, so its slow part is larger than the fast one that is measured. With
 /// NWChem it moved the residual of H + H2 by up to 21 of these units.
 const SLOW_PART: f64 = 50.0;
+
+/// Change of `ln β` within which a path still passes the jump of the force that
+/// was found on it.
+const SAME_JUMP: f64 = 0.01;
 
 /// Times that noise is found before it refuses a search, which has no larger
 /// target then. The search can still end by itself, but not forever.
@@ -93,6 +98,8 @@ pub(super) struct Known {
     residual: f64,
     /// How often it was found.
     times: usize,
+    /// Cosines and `ln β` of a path where a jump of the force was in its place.
+    jump_at: Option<(usize, f64)>,
 }
 
 impl Known {
@@ -220,6 +227,11 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         if !explains(first, &local.grid) {
             return Ok(false);
         }
+        if (self.linear.noise.jump_at)
+            .is_some_and(|(k, lam)| k == point.k_count && (lam - point.lam).abs() < SAME_JUMP)
+        {
+            return Ok(false);
+        }
         let mut finer: Vec<Local> = Vec::with_capacity(2);
         for refinement in [2, 4, 8] {
             let k_count = refinement * point.k_count;
@@ -259,6 +271,29 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         if !(NOISE_LEFT * first..=NOISE_SHOWN * first).contains(&last) {
             return Ok(false);
         }
+        // A jump of the force can look the same: whether a node of the finer grids
+        // is on one side of it or on the other is as good as chance. The last
+        // coefficients of a jump `J` on `M` nodes are those of noise `J / (2.2 √M)`,
+        // and the squares of several jumps add up.
+        let finest = finer[1].eval.gradient.len() / d;
+        let shown = path_noise(&finer[1].eval.gradient, d)?;
+        let k_count = finer[1].rq.len() / d;
+        let on_finest = Point {
+            coeff: lift(&point.coeff, point.k_count, d, k_count),
+            k_count,
+            ..*point
+        };
+        let asked = self.linear.noise.asked.unwrap_or(Accuracy::PRODUCTION);
+        let whole = (finest as f64).sqrt() * shown;
+        let least = whole / (CROSSINGS as f64).sqrt();
+        let jumps = self.jumps_on(&on_finest, asked.share(), least);
+        let together: f64 = (jumps.iter().flatten())
+            .map(|crossing| dot(&crossing.jump, &crossing.jump))
+            .sum();
+        if together >= whole * whole {
+            self.linear.noise.jump_at = Some((point.k_count, point.lam));
+            return Ok(false);
+        }
         // The two grids have the same path, so all that differs in its residual
         // is noise, the slow part included.
         let count = point.coeff.len();
@@ -268,7 +303,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             .collect();
         let fast = in_the_residual(last, &finer[1].grid) * (point.k_count as f64).sqrt();
         let distance = dot(&apart, &apart).sqrt().max(fast);
-        let size = path_noise(&finer[1].eval.gradient, d)? / (d as f64).sqrt();
+        let size = shown / (d as f64).sqrt();
         self.take_noise(size, distance, stuck)
     }
 

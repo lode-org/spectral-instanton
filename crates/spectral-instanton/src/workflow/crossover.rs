@@ -907,8 +907,9 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
 
 /// Why the row lacks the integral over its soft mode.
 ///
-/// The integral was begun and has no end. Or it was refused at the start, on a bend
-/// beside a plain rate whose estimated shift is larger than the bar or unknown.
+/// Beside a plain rate a refused integral over the bend counts only where the estimated
+/// shift is larger than the bar or unknown, or next to the split. Elsewhere it counts
+/// where it was begun and has no end.
 fn unfinished<'a>(config: &WorkflowConfig, row: &'a RateRecord) -> Option<&'a str> {
     let begun = |why: &str| why.contains(UNFINISHED) || why.contains(NEAR_SPLIT);
     let tried = config.internal_rotation.is_none() && refused_beside_plain(row).is_some();

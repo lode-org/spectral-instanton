@@ -148,6 +148,10 @@ pub struct UniformSummary {
     /// That orbit, or the nearest one of the family.
     #[serde(skip)]
     pub near: Option<OwnOrbit>,
+    /// Whether the rate comes from the orbits of the crossover and not from the
+    /// orbit of the row alone.
+    #[serde(skip)]
+    pub shared: bool,
     /// The part of the bar for the soft modes, until [`settle`] puts it into the
     /// bars. No formula is chosen by it either.
     #[serde(skip)]
@@ -612,6 +616,7 @@ pub(super) fn add_uniform<P: Pes>(
             ..UniformCalls::default()
         };
         let mut own = None;
+        let mut shared = true;
         let rate = if integrated_formula(row).is_some() {
             Err(
                 "the plain orbit is unstable against the integrated mode at this temperature"
@@ -675,6 +680,7 @@ pub(super) fn add_uniform<P: Pes>(
                 calls = spent;
                 let measured = row.stopping_bar.products.unwrap_or(0.0);
                 rate = (alone.map(|rate| (rate, measured))).map_err(|error| error.to_string());
+                shared = rate.is_err();
             }
             if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio) {
                 let closer = closer.get_or_insert_with(|| {
@@ -733,6 +739,7 @@ pub(super) fn add_uniform<P: Pes>(
                 .min_by(|a, b| (a.ratio - ratio).abs().total_cmp(&(b.ratio - ratio).abs()));
             uniform.near = own.or(nearest.copied());
             uniform.own = own;
+            uniform.shared = shared;
             uniform.force_jump = force_jump;
         }
     }
@@ -748,6 +755,7 @@ pub(super) fn add_uniform<P: Pes>(
         let slope = turn.and_then(|turn| angle_slope(turn, system.x_ts));
         for row in report.results.iter_mut().filter(|row| wants(row)) {
             let beta = beta_of(row);
+            let drop = row.components.action.map(|action| -action);
             let read = |size: &dyn Fn(&LooseModes) -> Result<f64, SiError>| {
                 let loose = loose.as_ref().map_err(|error| error.to_string())?;
                 size(loose).map_err(|error| error.to_string())
@@ -759,8 +767,8 @@ pub(super) fn add_uniform<P: Pes>(
                 if !matches!(uniform.soft_modes, Some(Ok(_))) {
                     uniform.at_saddle = Some(read(&|loose| loose.at_saddle(beta)));
                 }
-                uniform.beside_rotation =
-                    (slope.as_ref()).map(|slope| read(&|loose| loose.size_beside(beta, slope)));
+                uniform.beside_rotation = (slope.as_ref())
+                    .map(|slope| read(&|loose| loose.size_beside(beta, slope, drop)));
             }
         }
     }
@@ -845,12 +853,9 @@ fn stays_within(bend: &BendEstimate, allowed: f64) -> bool {
         .is_some_and(|shift| shift.abs() <= allowed.min(ESTIMATE_LIMIT))
 }
 
-/// Whether the uniform rate of a row can come from the orbits of the family.
+/// Whether the uniform rate of a row comes from the orbits of the crossover.
 pub(super) fn shares_orbits(row: &RateRecord) -> bool {
-    (row.uniform.as_ref()).is_some_and(|uniform| {
-        let near = uniform.temperature_ratio * CrossoverFamily::OWN_ORBIT_FROM > 1.0;
-        uniform.ln_kappa.is_some() && (near || row.ln_kappa.is_none())
-    })
+    (row.uniform.as_ref()).is_some_and(|uniform| uniform.shared && uniform.ln_kappa.is_some())
 }
 
 /// Finish the recommendation of a row whose integrals are done, and its warning.
@@ -911,6 +916,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
         *bar += products;
     }
     forget_bar(row);
+    charge_unused_integral(row, counts);
     if row.status == "ok" && unfinished(config, row).is_some() {
         row.status = BEND_UNFINISHED;
     }
@@ -992,6 +998,35 @@ fn charge_soft_modes(row: &mut RateRecord) {
     let part = size.ok();
     if let Some(best) = &mut row.recommended {
         best.bar = best.bar.zip(part).map(|(bar, part)| bar + part);
+    }
+}
+
+/// Put the shift by an integral over the soft mode that the recommended rate does
+/// without into its bar. The bar of a uniform rate gets what the soft modes do at
+/// the saddle, a part of the same, so here it gets only the rest. Where the plain
+/// rate is wrong the shift is too, and the bar of an uncertain rate is no estimate of
+/// its error. This comes after every step that can take the bar away, because the
+/// reason says that the bar has the shift.
+fn charge_unused_integral(row: &mut RateRecord, counts: f64) {
+    let unused = (row.recommended.as_ref())
+        .is_some_and(|best| matches!(best.formula, Formula::Plain | Formula::Uniform));
+    let known = unused && !plain_is_wrong(row) && missing_error(row).is_none();
+    let Some(shift) = soft_shift(row).filter(|_| known) else {
+        return;
+    };
+    let at_saddle = soft_part(row).filter(|_| rests_on_uniform(row));
+    let held = at_saddle.and_then(Result::ok).unwrap_or(0.0);
+    let gap = (shift + counts).abs();
+    if let Some(best) = &mut row.recommended {
+        if let Some(bar) = &mut best.bar {
+            *bar += (gap - held).max(0.0);
+            let _ = write!(
+                best.reason,
+                ". The integral over the soft mode is not used, because it moves ln kappa by only \
+                 {gap:.2}{}, which the bar contains",
+                with_counts(counts)
+            );
+        }
     }
 }
 
@@ -1647,6 +1682,63 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_integral_that_is_not_used_widens_the_bar_by_its_shift() {
+        let config = turning();
+        let half = 0.5_f64.ln();
+        let settled = |formula, integrated, soft: Option<f64>, wrong| {
+            let mut row = row(80.0, integrated);
+            row.uniform = Some(UniformSummary {
+                soft_modes: soft.map(Ok),
+                plain_is_wrong: wrong,
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(best(formula, 80.0));
+            settle(&config, &mut row);
+            // Settling again must not add it twice.
+            settle_counts(&config, &mut row, 0.0);
+            row
+        };
+        let bar = |row: &RateRecord| {
+            let best = row.recommended.as_ref().expect("rate");
+            assert_eq!(best.ln_kappa, 80.0);
+            best.bar.expect("bar")
+        };
+        for (formula, soft, expected) in [
+            (Formula::Plain, None, 0.1 + 0.0625),
+            (Formula::Plain, Some(0.05), 0.1 + 0.0625),
+            (Formula::Uniform, None, 0.1 + 0.0625),
+            (Formula::Uniform, Some(0.05), 0.1 + 0.0625),
+            (Formula::Uniform, Some(0.08), 0.1 + 0.08),
+        ] {
+            for integrated in [80.0625, 79.9375] {
+                let row = settled(formula, integrated, soft, false);
+                assert!(
+                    (bar(&row) - expected).abs() < 1.0e-12,
+                    "{formula:?} {soft:?}"
+                );
+                let reason = &row.recommended.as_ref().unwrap().reason;
+                assert!(reason.contains("is not used"), "{reason}");
+            }
+        }
+        let wrong = settled(Formula::Uniform, 80.0625, None, true);
+        assert!((bar(&wrong) - 0.1).abs() < 1.0e-12);
+        let mut counted = settled(Formula::Plain, 80.0, None, false);
+        settle_counts(&config, &mut counted, half / 8.0);
+        assert!((bar(&counted) - 0.1 + half / 8.0).abs() < 1.0e-12);
+
+        let mut unknown = settled(Formula::Uniform, 80.0625, None, false);
+        let mut noisy = unknown.clone();
+        unknown.uniform.as_mut().unwrap().soft_modes = Some(Err("why".to_string()));
+        noisy.stopping_bar.products_failure = Some("why".to_string());
+        for row in [&mut unknown, &mut noisy] {
+            settle_counts(&config, row, 0.0);
+            let best = row.recommended.as_ref().unwrap();
+            assert_eq!(best.bar, None);
+            assert!(!best.reason.contains("the bar contains"), "{}", best.reason);
+        }
+    }
+
+    #[test]
     fn only_a_system_with_another_mode_has_one_across_the_path() {
         let system = |rigid: &str| -> SystemConfig {
             toml::from_str(&format!("name = \"s\"\n{rigid}")).expect("system")
@@ -1867,7 +1959,7 @@ pub(super) mod tests {
             };
             let (_, alike) = settled(80.0 + both);
             assert_eq!((alike.formula, alike.ln_kappa), (formula, 80.0));
-            assert_eq!(alike.bar, best(formula, 80.0).bar);
+            assert!((alike.bar.expect("bar") - 0.1).abs() < 1.0e-12);
             let (first, apart) = settled(82.0);
             assert_eq!((apart.formula, apart.ln_kappa), (first, 82.0));
         }
@@ -1896,7 +1988,10 @@ pub(super) mod tests {
             let (near, far) = (settled(80.0 - half - 0.4), settled(80.0 - half - 0.6));
             assert_eq!(near.formula, Formula::Plain);
             assert_eq!(far.formula, Formula::BendIntegrated);
-            assert_eq!(near.bar, failure.is_none().then_some(0.5 + products));
+            match failure {
+                None => assert!((near.bar.expect("bar") - 0.9 - products).abs() < 1.0e-12),
+                Some(_) => assert_eq!(near.bar, None),
+            }
         }
     }
 
@@ -1953,7 +2048,8 @@ pub(super) mod tests {
                 last
             };
             let (near, far) = (settled(79.8), settled(79.7));
-            assert_eq!((near.formula, near.bar), (formula, Some(SHARED + 0.25)));
+            assert_eq!(near.formula, formula);
+            assert!((near.bar.expect("a bar") - (SHARED + 0.25 + 0.2)).abs() < 1.0e-12);
             assert_eq!((far.formula, far.ln_kappa), (integral, 79.7));
             assert!((far.bar.expect("a bar") - (SHARED + 0.26)).abs() < 1.0e-12);
             assert!(

@@ -14,6 +14,9 @@ use crate::{ColdSystem, Pes, KB_DEFAULT};
 
 /// Part of the rate in [`WINDOW`] above which the row is approximate.
 const CARRIED: f64 = 0.1;
+/// How much farther apart two reactants are on their own side than on the other. Below
+/// that the sides cannot be told apart.
+const SIDES_DIFFER: f64 = 1.2;
 
 /// The rate over the coupled channels of the bend, which holds the resonances and
 /// leaves out the curvature of the path.
@@ -38,6 +41,9 @@ pub struct ResonanceSummary {
     /// The lowest level on both sides of the barrier. The higher one is the lowest
     /// energy at which anything can react.
     pub ends: Option<[PathEnd; 2]>,
+    /// Which of the two `ends` is on the side of the reactants, 0 or 1. `None` where
+    /// the input does not name two reactants or both ends have them equally far apart.
+    pub reactant_end: Option<usize>,
     /// What a resonance adds to the bar. `None` where none carries the rate and on
     /// a refused row.
     pub bar: Option<f64>,
@@ -78,8 +84,10 @@ pub(super) fn check<P: Pes>(
                 Ok(rates) => summaries.extend(below.into_iter().zip(rates.iter().map(of_rate))),
                 Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
             }
+            let reactant_end = reactant_end(config, path.shapes());
             for (_, summary) in &mut summaries {
                 summary.ends = Some(path.ends());
+                summary.reactant_end = reactant_end;
             }
         }
         Err(error) => {
@@ -93,6 +101,28 @@ pub(super) fn check<P: Pes>(
         crossover.count(calls);
         crossover.wall_seconds += seconds;
     }
+}
+
+/// The end where the two reactants are farther apart. A reaction makes a bond between
+/// them, so their closest atoms are near each other on the side of the products.
+pub(super) fn reactant_end(config: &WorkflowConfig, shapes: &[Vec<f64>; 2]) -> Option<usize> {
+    let [one, other] = config.rate_constant.as_ref()?.reactants.as_slice() else {
+        return None;
+    };
+    let gaps = shapes.each_ref().map(|x| {
+        let place = |atom: &usize| x.chunks_exact(3).nth(*atom);
+        let from = |a: &[f64]| {
+            let others = other.atoms.iter().filter_map(place);
+            others
+                .map(|b| a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f64>())
+                .fold(f64::INFINITY, f64::min)
+        };
+        (one.atoms.iter().filter_map(place).map(from))
+            .fold(f64::INFINITY, f64::min)
+            .sqrt()
+    });
+    let far = usize::from(gaps[1] > gaps[0]);
+    (gaps[far] > SIDES_DIFFER * gaps[1 - far]).then_some(far)
 }
 
 /// Whether the row is known to lie above the crossover, where nothing is checked.

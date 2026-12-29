@@ -711,13 +711,24 @@ fn an_unknown_name_lists_the_closest_ones() {
 /// `golden-rule` with two states of a stand-in, both atoms at first a little off the minimum
 /// and off the crossing. A third atom is in the same row.
 fn golden_rule(library: &Path, surface: &str, atoms: &[&str], states: [usize; 2]) -> Output {
+    golden_rule_with(library, surface, atoms, states, 24.0, "")
+}
+
+fn golden_rule_with(
+    library: &Path,
+    surface: &str,
+    atoms: &[&str],
+    states: [usize; 2],
+    mass: f64,
+    keys: &str,
+) -> Output {
     static CASES: AtomicUsize = AtomicUsize::new(0);
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "potlibc-states-{}",
         CASES.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&directory).expect("create the directory of the case");
-    let masses = vec!["24.0"; atoms.len()].join(", ");
+    let masses = vec![mass.to_string(); atoms.len()].join(", ");
     for (file, distance) in [("minimum", 1.33), ("crossing", 1.53)] {
         let row = atoms.iter().zip([0.0, distance, distance + 1.06]);
         let lines: String = row
@@ -748,6 +759,7 @@ fn golden_rule(library: &Path, surface: &str, atoms: &[&str], states: [usize; 2]
                 product = {}
                 minimum = "minimum.xyz"
                 crossing = "crossing.xyz"
+                {keys}
             "#,
             library.display(),
             states[0],
@@ -824,7 +836,9 @@ fn two_states_give_the_rate_of_the_same_states_in_one_coordinate() {
 fn a_linear_crossing_has_the_integral_over_its_bend() {
     let beta = 1.0 / (3.166_811_563_455_6e-6 * 600.0);
     let [tight, wide] = [("tight-bend", 0.08), ("wide-bend", 0.02)].map(|(surface, wall)| {
-        let found = golden_rule(&libraries()[1], surface, &["C", "O", "S"], [1, 2]);
+        let atoms = ["C", "O", "S"];
+        let instanton = "state_sum = false";
+        let found = golden_rule_with(&libraries()[1], surface, &atoms, [1, 2], 24.0, instanton);
         let row = rows(&found)[0].clone();
         let bend = row["reach"]["bend"]["ln_factor"].as_f64().expect("bend");
         // The bend of the reactant is far from harmonic, so the error of the rate is not known.
@@ -856,7 +870,14 @@ fn a_linear_crossing_has_the_integral_over_its_bend() {
 #[test]
 fn a_surface_that_ends_beside_the_bend_keeps_its_integral() {
     let [whole, short] = ["tight-bend", "short-bend"].map(|surface| {
-        let found = golden_rule(&libraries()[1], surface, &["C", "O", "S"], [1, 2]);
+        let found = golden_rule_with(
+            &libraries()[1],
+            surface,
+            &["C", "O", "S"],
+            [1, 2],
+            24.0,
+            "state_sum = false",
+        );
         rows(&found)[0].clone()
     });
     let number = |value: &serde_json::Value| value.as_f64().expect("number");
@@ -872,6 +893,49 @@ fn a_surface_that_ends_beside_the_bend_keeps_its_integral() {
     assert_eq!(short["status"], "approximate");
     let left = short["reach"]["not_covered"].to_string();
     assert!(left.contains("harmonic is not known"), "{left}");
+}
+
+/// The row has the rate of the sum, and the instanton stands beside it as it is without the sum.
+/// The logarithm of the rate is from another program, with its own grid and a larger basis. With
+/// heavy atoms the sum is too large, and the row keeps the instanton.
+#[test]
+fn three_atoms_have_the_sum_over_their_quantum_states() {
+    let row = |mass, keys| {
+        let atoms = ["C", "O", "S"];
+        let output = golden_rule_with(&libraries()[1], "two-wells", &atoms, [1, 2], mass, keys);
+        rows(&output)[0].clone()
+    };
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    let [alone, both] = ["state_sum = false", ""].map(|keys| row(2.0, keys));
+    assert!(alone.get("state_sum").is_none());
+    let sum = &both["state_sum"];
+    for field in [
+        "status",
+        "rate_per_s",
+        "ln_rate",
+        "ln_rate_error",
+        "warning",
+    ] {
+        assert_eq!(sum["instanton"][field], alone[field], "{field}");
+    }
+    for field in ["ln_rate", "ln_rate_error"] {
+        assert_eq!(both[field], sum[field], "{field}");
+    }
+    let error = number(&both["ln_rate"]) - 13.8735;
+    assert!(error.abs() < 0.05, "{error}");
+    assert!((number(&both["rate_per_s"]).ln() - number(&both["ln_rate"])).abs() < 1e-12);
+    assert!(number(&both["ln_rate_error"]) < 0.3);
+    let ratio = number(&both["rate_per_s"]) / number(&both["classical_rate_per_s"]);
+    assert!((ratio / number(&both["ratio_to_classical"]) - 1.0).abs() < 1e-12);
+    assert!(both["status"] == "ok" && both["warning"].is_null());
+
+    let heavy = row(60.0, "");
+    let reason = heavy["state_sum"]["refusal"]["reason"].as_str();
+    assert!(
+        reason.is_some_and(|reason| reason.contains("at most")),
+        "{reason:?}"
+    );
+    assert!(heavy["rate_per_s"].is_f64() && heavy["state_sum"]["instanton"].is_null());
 }
 
 #[test]

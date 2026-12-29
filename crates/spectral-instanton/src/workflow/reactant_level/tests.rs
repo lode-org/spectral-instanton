@@ -313,6 +313,75 @@ fn a_bound_reactant_keeps_its_rate_and_a_higher_product_does_not() {
 }
 
 #[test]
+fn the_end_of_the_reactants_does_not_count_against_their_known_level() {
+    let known = Level::of_reactants(0.010, 1.0e-5);
+    let found = |ends: [f64; 2], side: Option<usize>, known: Option<Level>| {
+        let mut row = checked(Some(ends.map(|level| end(level, 0.5))), None);
+        row.resonance.as_mut().expect("ends").reactant_end = side;
+        highest(known, &[row]).expect("a level").energy
+    };
+    // The path stops above the separate reactants, and the products are lower.
+    assert_eq!(found([0.0102, 0.002], Some(0), Some(known)), 0.010);
+    assert_eq!(found([0.002, 0.0102], Some(1), Some(known)), 0.010);
+    // The products are higher, whichever end is nearer to the known level.
+    assert_eq!(found([0.0102, 0.0115], Some(0), Some(known)), 0.0115);
+    assert_eq!(found([0.007, 0.0105], Some(0), Some(known)), 0.0105);
+    assert_eq!(found([0.0120, 0.0105], Some(0), Some(known)), 0.0105);
+    // Nobody knows which end it is, or how high the separate reactants are.
+    assert_eq!(found([0.0102, 0.002], None, Some(known)), 0.0102);
+    assert_eq!(found([0.0102, 0.002], Some(0), None), 0.0102);
+}
+
+#[test]
+fn the_reactants_are_on_the_side_where_they_are_apart() {
+    let mut config = molecule("");
+    let far = |gap: f64| vec![0.0, 0.0, 0.0, gap, 0.0, 0.0, gap + 2.0, 0.0, 0.0];
+    let side = |config: &WorkflowConfig, one: f64, other: f64| {
+        crate::workflow::resonance::reactant_end(config, &[far(one), far(other)])
+    };
+    assert_eq!(side(&config, 9.0, 1.4), None);
+    config.rate_constant = Some(
+        toml::from_str(
+            "[[reactants]]\nname = \"A\"\natoms = [0]\n[[reactants]]\nname = \"BC\"\natoms = [2, 1]",
+        )
+        .expect("two reactants"),
+    );
+    assert_eq!(side(&config, 9.0, 1.4), Some(0));
+    assert_eq!(side(&config, 1.4, 9.0), Some(1));
+    // Equally far apart.
+    assert_eq!(side(&config, 5.0, 5.0), None);
+    assert_eq!(side(&config, 5.0, 5.5), None);
+}
+
+#[test]
+fn two_ends_within_their_bars_share_one_level() {
+    let found = |apart: f64, [lower, upper]: [bool; 2]| {
+        let lower = PathEnd {
+            level_bar_hartree: 3.0e-4,
+            well: lower,
+            ..end(0.010, 0.5)
+        };
+        let upper = PathEnd {
+            well: upper,
+            ..end(0.010 + apart, 1.5)
+        };
+        let level = highest(None, &[checked(Some([lower, upper]), None)]).expect("two ends");
+        assert_eq!(level.energy, upper.level_hartree);
+        (level.bar, level.free_rotations, level.bound)
+    };
+    // A well refuses the cut only where the other end cannot be the higher one.
+    for (wells, bound) in [
+        ([false, true], false),
+        ([true, false], false),
+        ([true, true], true),
+    ] {
+        assert_eq!(found(3.0e-4, wells), (3.0e-4, Some(0.5), bound));
+    }
+    assert_eq!(found(5.0e-4, [false, true]), (1.0e-4, Some(1.5), true));
+    assert_eq!(found(5.0e-4, [true, false]), (1.0e-4, Some(1.5), false));
+}
+
+#[test]
 fn a_level_at_an_end_of_the_path_has_the_wave_there_in_the_bar() {
     let cut = |shift: f64, wave: Option<f64>| {
         let mut row = checked(None, wave);

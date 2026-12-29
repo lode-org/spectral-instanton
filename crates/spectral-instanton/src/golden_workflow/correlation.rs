@@ -151,6 +151,7 @@ pub(super) struct Correlation {
     directions: Vec<f64>,
     /// Directions of the vibrations of the product in those of the reactant, row-major.
     turn: Vec<f64>,
+    most_times: usize,
 }
 
 /// `ln C`: the part that is analytic in the time, and the part with a phase that is known up
@@ -295,6 +296,7 @@ impl Correlation {
             states: [reactant, product],
             turn: (0..n * n).map(|cell| overlap(cell / n, cell % n)).collect(),
             directions: from,
+            most_times: MOST_TIMES,
         })
     }
 
@@ -307,6 +309,15 @@ impl Correlation {
 
     pub fn beta(&self) -> f64 {
         self.beta
+    }
+
+    /// Looks for a return at up to eight times as many times, for one very soft vibration beside
+    /// stiff ones.
+    pub fn with_more_times(self) -> Self {
+        Self {
+            most_times: 8 * MOST_TIMES,
+            ..self
+        }
     }
 
     /// Whether the reactant bends down in a direction. It then has no levels.
@@ -591,7 +602,7 @@ impl Correlation {
 
     fn returned(&self, modulus: &impl Fn(f64) -> f64, half: f64, width: f64) -> Option<f64> {
         let count = (2.0 * half * width).ceil().max(16.0);
-        if count * (2 * PERIODS) as f64 > MOST_TIMES as f64 {
+        if count * (2 * PERIODS) as f64 > self.most_times as f64 {
             return None;
         }
         let count = count as usize;

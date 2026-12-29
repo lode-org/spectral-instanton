@@ -141,10 +141,28 @@ impl Channel<'_> {
     /// these are changes of the fluctuations with the time, which would count twice. A straight
     /// crossing leaves its bends out here, and one close to a line in [`Self::twice`].
     fn fixed_correlation(&self, beta: f64, has_bend: bool) -> Option<(Correlation, f64)> {
-        let whole = self.correlation(beta).ok()?;
+        self.fixed(self.surfaces_of_the_paths(), beta, has_bend)
+    }
+
+    /// The paths of files take straight steps, and those of engines the real surfaces.
+    fn surfaces_of_the_paths(&self) -> [(f64, &[f64], &[f64]); 2] {
+        match self.molecule.engines {
+            Some(_) => self.best_surfaces(),
+            None => self.surfaces(),
+        }
+    }
+
+    /// The same of other surfaces.
+    fn fixed(
+        &self,
+        surfaces: [(f64, &[f64], &[f64]); 2],
+        beta: f64,
+        has_bend: bool,
+    ) -> Option<(Correlation, f64)> {
+        let whole = Correlation::new(surfaces, beta).ok()?;
         let time = self.harmonic_path(&whole).ok()?.time;
         if self.split.modes == 5 && has_bend {
-            let along = within(self.surfaces(), &self.along_the_line()?);
+            let along = within(surfaces, &self.along_the_line()?);
             let along = along
                 .each_ref()
                 .map(|(energy, slope, hessian)| (*energy, &slope[..], &hessian[..]));
@@ -184,7 +202,8 @@ impl Channel<'_> {
             return Some(0.0);
         }
         let time = beta - path.orbit.tau();
-        let whole = self.correlation(beta).ok()?.log_start(time)?;
+        let whole = Correlation::new(self.surfaces_of_the_paths(), beta).ok()?;
+        let whole = whole.log_start(time)?;
         Some(whole - self.fixed_correlation(beta, has_bend)?.0.log_start(time)?)
     }
 
@@ -201,8 +220,65 @@ impl Channel<'_> {
     /// its leading order.
     pub(super) fn fixed_factor(&self, beta: f64, has_bend: bool) -> Option<f64> {
         let (correlation, time) = self.fixed_correlation(beta, has_bend)?;
-        let leading = correlation.log_leading(time)?;
-        Some(Carried::new(&correlation, time, None)?.log()? - leading)
+        Some(Carried::new(&correlation, time, None)?.log()? - correlation.log_leading(time)?)
+    }
+
+    /// The rate of files whose surfaces are those in lengths, angles and torsions.
+    ///
+    /// The error is the difference to the integral in straight steps. `None` where the integral
+    /// does not belong to the path.
+    fn beyond_in_bonds(
+        &self,
+        first: &Lifted,
+        check: &Check,
+        beta: f64,
+        ln_bend: Option<f64>,
+    ) -> Option<Beyond> {
+        let has_bend = ln_bend.is_some();
+        let (correlation, time) = self.fixed(self.best_surfaces(), beta, has_bend)?;
+        let distance = (first.time - time).abs() * first.curvature.sqrt();
+        let still = Carried::new(&correlation, time, None).filter(|_| distance < SAME_PATH)?;
+        let instanton = correlation.log_leading(time)?;
+        let log = still.log()? - instanton;
+        let straight = self
+            .fixed(self.surfaces(), beta, has_bend)
+            .and_then(|(own, time)| {
+                Some(Carried::new(&own, time, None)?.log()? - own.log_leading(time)?)
+            });
+        let [twice, open] = self.twice(ln_bend, log);
+        let error = straight.map_or(log, |straight| log - straight).abs() + open;
+        let returned = match (still.behaviour.returned, check.returned()) {
+            (Some(own), Some(first)) => Some(own.max(first)),
+            (own, _) => own,
+        };
+        let mut beyond = Beyond {
+            log: log - twice,
+            error: Some(error),
+            first_pass: Some(error),
+            returned,
+            settled: false,
+            deviation: None,
+            calls: SurfaceCalls::default(),
+        };
+        let much = check.returns() || returned.is_some_and(|share| share > DOUBTFUL_RETURN);
+        // A small part that comes back can be missing in a real molecule, so it is an error only.
+        if let Some(share) = returned.filter(|_| !much) {
+            beyond.error = Some(error + share);
+            return Some(beyond);
+        }
+        let one_pass = still.log_leading().filter(|_| much).or(still.log())?;
+        let all = self
+            .free_rotation()
+            .and_then(|rotation| still.correlation.log_settled(still.time, &rotation));
+        // See [`Self::beyond`] for the part of the later passes in the error.
+        beyond.error = (all.as_ref()).map(|all| error + all.spread + (all.log - one_pass).abs());
+        beyond.settled = all.as_ref().is_some_and(Settled::is_settled);
+        let log = all
+            .filter(Settled::is_settled)
+            .map_or(one_pass, |all| all.log)
+            - instanton;
+        beyond.log = log - self.twice(ln_bend, log)[0];
+        Some(beyond)
     }
 
     /// The rate without paths at other times.
@@ -325,6 +401,43 @@ impl Channel<'_> {
 
     /// The rate beyond the instanton.
     pub(super) fn beyond(
+        &self,
+        path: &LobattoGoldenRate,
+        check: &Check,
+        beta: f64,
+        coupling: f64,
+        ln_bend: Option<f64>,
+    ) -> Beyond {
+        let straight = self.beyond_by_paths(path, check, beta, coupling, ln_bend);
+        if self.molecule.engines.is_some() || self.in_bonds.is_none() {
+            return straight;
+        }
+        let log_coupling = ln_certified(coupling.abs());
+        let found = Lifted::of_path(path, 0.0, beta, log_coupling)
+            .and_then(|first| self.beyond_in_bonds(&first, check, beta, ln_bend));
+        let Some(mut found) = found else {
+            return straight;
+        };
+        let returned = [straight.returned, found.returned];
+        let much = returned
+            .iter()
+            .flatten()
+            .any(|share| *share > DOUBTFUL_RETURN);
+        if !much && !check.returns() {
+            // The files do not say which steps the molecule takes, so the error has all that the
+            // integral in straight steps changes, and its own error.
+            let with_straight = |own: Option<f64>, other: Option<f64>| match (own, other) {
+                (Some(own), Some(other)) => Some(own.max(other + straight.log.abs())),
+                (own, _) => own,
+            };
+            found.error = with_straight(found.error, straight.error);
+            found.first_pass = with_straight(found.first_pass, straight.first_pass);
+        }
+        found
+    }
+
+    /// The rate from paths at other times and the integral of the surfaces that they are on.
+    fn beyond_by_paths(
         &self,
         path: &LobattoGoldenRate,
         check: &Check,

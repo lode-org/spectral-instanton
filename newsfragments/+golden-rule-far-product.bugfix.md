@@ -1,0 +1,1 @@
+The `golden-rule` command no longer refuses a right rate when the product keeps falling behind the crossing point. A molecule at rest far out in such a product has a lower action than every path, also than the right one. A second search that ends at the first path again now confirms it, and another path is compared with a product that is nowhere below the reactant.

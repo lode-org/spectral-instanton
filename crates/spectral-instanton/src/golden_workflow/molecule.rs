@@ -166,6 +166,10 @@ const REST_REACH: f64 = 10.0;
 /// the rate. Paths that give it lost less than 0.25 in the molecules that were tried, and those
 /// next to a second path that does lost at least 0.4.
 const LOST_ACTION: f64 = 0.3;
+/// Differences of the action and of the relative time on the reactant below which two paths are the
+/// same one. The closest actions of two paths that were seen were 0.49 apart.
+const SAME_ACTION: f64 = 0.01;
+const SAME_TIMES: f64 = 1e-3;
 /// Difference of the actions of two paths below which a rate has a warning.
 const CLOSE_ACTIONS: f64 = 3.0;
 /// Largest distance of the logarithms of the smooth density of states and of the counted levels where
@@ -3397,6 +3401,14 @@ enum SecondPath {
     Above(f64),
 }
 
+/// Whether two searches at one temperature ended at the same path. Both numbers are the same for a
+/// molecule that is turned.
+fn is_same_path(one: &LobattoGoldenRate, other: &LobattoGoldenRate) -> bool {
+    let [one, other] = [one, other].map(|path| &path.orbit);
+    let share = (one.tau() - other.tau()).abs() / one.tau();
+    share < SAME_TIMES && (one.action() - other.action()).abs() < SAME_ACTION
+}
+
 /// A molecule at rest that has a lower action than a path in the same times on both surfaces.
 struct LowerRest {
     action: f64,
@@ -4135,7 +4147,14 @@ impl<'a> Channel<'a> {
     /// The correlation function is a sum over all closed paths with the same times on the two
     /// surfaces, and the times can be changed together without a change of the rate. A path gives
     /// the rate when it has the lowest action at its own times or at others next to them.
-    fn lower_at_rest(&self, path: &LobattoGoldenRate, beta: f64) -> (Option<LowerRest>, usize) {
+    ///
+    /// The product counts as no lower than `floor` above the minimum of the reactant.
+    fn lower_at_rest(
+        &self,
+        path: &LobattoGoldenRate,
+        beta: f64,
+        floor: f64,
+    ) -> (Option<LowerRest>, usize) {
         let orbit = &path.orbit;
         let Some(engines) = &self.molecule.engines else {
             return (None, 0);
@@ -4165,7 +4184,7 @@ impl<'a> Channel<'a> {
             if distance(&x, hop) > REST_REACH {
                 break;
             }
-            known.extend(energy(1, &x).map(|product| (far, product)));
+            known.extend(energy(1, &x).map(|product| (far, product.max(floor + shift))));
         }
         let resting = |[reactant, product]: [f64; 2], tau: f64| {
             exact_dot_f64(&[tau, beta - tau], &[reactant, product])
@@ -4264,7 +4283,7 @@ impl<'a> Channel<'a> {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
-        let (rest, calls) = self.lower_at_rest(&path, beta);
+        let (rest, calls) = self.lower_at_rest(&path, beta, f64::NEG_INFINITY);
         path.calls.gradients += calls;
         let Some(rest) = rest else {
             return Ok(path);
@@ -4277,10 +4296,12 @@ impl<'a> Channel<'a> {
             return Ok(path);
         }
         let first = path.orbit.action();
-        match self.second_path(&rest, beta, coupling, options) {
+        match self.second_path(&path, &rest, beta, coupling, options) {
             Ok(mut second) => {
                 let action = second.orbit.action();
-                keep(SecondPath::Taken { first, action });
+                if !is_same_path(&path, &second) {
+                    keep(SecondPath::Taken { first, action });
+                }
                 second.calls += path.calls;
                 Ok(second)
             }
@@ -4298,9 +4319,14 @@ impl<'a> Channel<'a> {
         }
     }
 
-    /// The path from [`Self::second_start`], if no molecule at rest is below it too.
+    /// The path from [`Self::second_start`], if it is `first` again or no molecule at rest is below
+    /// it too.
+    ///
+    /// A molecule at rest has another energy on each surface, so it is no path of a rate itself.
+    /// Its low action only asks for a search from there, and `first` stays when that ends at it.
     fn second_path(
         &self,
+        first: &LobattoGoldenRate,
         rest: &LowerRest,
         beta: f64,
         coupling: f64,
@@ -4313,7 +4339,12 @@ impl<'a> Channel<'a> {
             .search([start.clone(), start], beta, coupling, options, false)
             .map_err(|error| format!("A second search found no path: {error}"))?;
         *self.last.borrow_mut() = Some((beta, Start::of_path(&path, beta)));
-        let (lower, calls) = self.lower_at_rest(&path, beta);
+        if is_same_path(first, &path) {
+            return Ok(path);
+        }
+        // A level of the reactant needs the product only up to its own energy. Farther down a
+        // molecule at rest can have any low action.
+        let (lower, calls) = self.lower_at_rest(&path, beta, 0.0);
         path.calls.gradients += calls;
         if lower.is_some() {
             let action = path.orbit.action();
@@ -6371,6 +6402,87 @@ mod tests {
             1.492_694_9,
             0.011_710_963,
         ])
+    }
+
+    /// A molecule at rest far out in a product that is a straight line has any low action. The
+    /// exact number has the levels of the bond and its rotation, from two programs that agree.
+    #[test]
+    fn a_product_that_falls_all_the_way_out_keeps_its_rate() {
+        let (rest, slope) = (60.0, -0.036_879_42);
+        let reactant = move |r: f64| {
+            let (deep, wide) = (0.214_096_95, 0.764_392_06);
+            let part = (-wide * (r - rest)).exp();
+            [
+                deep * (1.0 - part).powi(2),
+                2.0 * deep * wide * part * (1.0 - part),
+                2.0 * deep * wide * wide * part * (2.0 * part - 1.0),
+            ]
+        };
+        let height = 0.042_832_37;
+        let gap = |r: f64| reactant(r)[0] - height - slope * (r - rest);
+        let (mut near, mut far) = (rest, rest + 2.0);
+        for _ in 0..60 {
+            let middle = 0.5 * (near + far);
+            if gap(middle) < 0.0 {
+                near = middle;
+            } else {
+                far = middle;
+            }
+        }
+        let at = move |r: f64, product: bool| match product {
+            false => reactant(r),
+            true => [height + slope * (r - rest), slope, 0.0],
+        };
+        let mass = 4.242_609_757_9;
+        let molecule = bond_with_engines([mass, mass], [rest, near], at);
+        for (temperature, exact) in [(200.0, 4.541), (403.0, 6.694)] {
+            let row = molecule.thermal_row(temperature, 2.0 * INVERSE_CM);
+            let log = row.ln_rate.unwrap_or_else(|| panic!("{row:?}"));
+            assert!((log - exact).abs() < 0.15, "{temperature}: {log}");
+        }
+    }
+
+    /// The product falls below the reactant, rises above it again and has a deep well farther out.
+    /// No level of the reactant feels this well, and the rate is that without it.
+    #[test]
+    fn a_well_behind_a_dip_of_the_product_changes_no_rate() {
+        let (rest, bond) = (1.83, 2.296_687);
+        let gaussian = |r: f64, [height, middle, width]: [f64; 3]| {
+            let u = (r - middle) / width;
+            let value = height * (-u * u).exp();
+            let curvature = (4.0 * u * u - 2.0) / (width * width) * value;
+            [value, -2.0 * u / width * value, curvature]
+        };
+        let row = |depth: f64| {
+            let at = move |r: f64, product: bool| {
+                let (deep, wide) = (0.170_354, 1.173_091);
+                let part = (-wide * (r - rest)).exp();
+                if !product {
+                    return [
+                        deep * (1.0 - part).powi(2),
+                        2.0 * deep * wide * part * (1.0 - part),
+                        2.0 * deep * wide * wide * part * (2.0 * part - 1.0),
+                    ];
+                }
+                let crossing = deep * (1.0 - (-wide * (bond - rest)).exp()).powi(2);
+                let (height, decay) = (0.036_279, 2.594_717);
+                let falls = height * (-decay * (r - bond)).exp();
+                let hill = gaussian(r, [0.014_085, 5.197_058, 0.729_103]);
+                let well = gaussian(r, [-depth, 8.616_774, 0.521_046]);
+                [
+                    crossing - height + falls + hill[0] + well[0],
+                    -decay * falls + hill[1] + well[1],
+                    decay * decay * falls + hill[2] + well[2],
+                ]
+            };
+            bond_with_engines([1_000.0, 6.317_702], [rest, bond], at)
+                .thermal_row(200.0, 10.0 * INVERSE_CM)
+        };
+        let logs = [0.0, 0.133_105].map(|depth| {
+            let row = row(depth);
+            row.ln_rate.unwrap_or_else(|| panic!("{row:?}"))
+        });
+        assert!((logs[0] - logs[1]).abs() < 1e-3, "{logs:?}");
     }
 
     /// The exact number is the mean over the levels of the bond and its rotation, from two

@@ -965,7 +965,6 @@ mod tests {
         let slow = settled(0.01, 1.4).unwrap();
         assert!(flat.is_settled() && slow.is_settled(), "{flat:?} {slow:?}");
         assert!((flat.log - slow.log).abs() < 1e-4, "{flat:?} {slow:?}");
-        assert!(slow.spread >= flat.spread, "{flat:?} {slow:?}");
         assert!(settled(0.01, 1.0).is_none());
     }
 

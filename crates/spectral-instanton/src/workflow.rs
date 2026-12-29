@@ -5672,6 +5672,29 @@ pub(crate) fn force_calls(engine: &EngineHandle) -> Result<u64, SiError> {
     Ok(lock_engine(engine)?.calls)
 }
 
+/// The step of the differenced products of an engine, by its first one.
+pub(crate) fn step_share(engine: &EngineHandle) -> Result<f64, SiError> {
+    Ok(lock_engine(engine)?.step_factor())
+}
+
+/// `run` from the start again for as long as it fails with a step that was too long for one of the
+/// engines, which has a shorter one from then on.
+pub(crate) fn with_shorter_steps<T>(
+    engines: &[&EngineHandle],
+    mut run: impl FnMut() -> Result<T, SiError>,
+) -> Result<T, SiError> {
+    let shares = || -> Result<Vec<f64>, SiError> {
+        engines.iter().map(|engine| step_share(engine)).collect()
+    };
+    loop {
+        let before = shares()?;
+        let found = run();
+        if found.is_ok() || shares()? == before {
+            return found;
+        }
+    }
+}
+
 fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, EngineHandle) {
     let handle = Arc::new(Mutex::new(surface));
     let evaluator = Arc::clone(&handle);

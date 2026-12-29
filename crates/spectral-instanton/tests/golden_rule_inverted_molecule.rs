@@ -216,24 +216,26 @@ fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
         let exact = number(without_fit, "exact_rate_per_s");
         assert_eq!(row["status"], "ok", "{row:#}");
         let off = (number(row, "rate_per_s") / exact).ln().abs();
-        assert!(
-            off < 0.18 && off < number(row, "ln_rate_error"),
-            "{off}: {row:#}"
-        );
-        // Two for the Hessian of the product, and then one for each geometry of the fit.
-        assert!(number(row, "engine_calls") < 30.0, "{row:#}");
+        // The one coordinate has the rotation in first order only.
+        assert!(off < 0.01, "{off}: {row:#}");
+        assert!(number(row, "engine_calls") < 600.0, "{row:#}");
+        let integral = &row["level_mean"];
+        assert_eq!(integral["instanton_status"], "ok", "{row:#}");
+        let bar = number(integral, "ln_instanton_rate_error");
+        let left = (number(integral, "ln_instanton_rate") - exact.ln()).abs();
+        assert!(left < 0.18 && left < bar, "{left}: {row:#}");
         let time = &row["time_integral"];
         let fit = &time["surface_fit"];
         assert_eq!(row["target_met"], true, "{row:#}");
         assert!(number(fit, "gradients") >= 4.0, "{row:#}");
-        assert!(number(fit, "ln_error") + number(time, "ln_error") <= number(row, "ln_rate_error"));
+        assert!(number(fit, "ln_error") + number(time, "ln_error") <= bar);
         let hop = time["hop_bohr"].as_array().unwrap();
         assert!(hop.len() == 6, "{row:#}");
         // The same method on the surfaces themselves, which have the rotation of the bond.
-        let apart = number(row, "ln_rate") - number(without_fit, "ln_rate");
+        let apart = number(integral, "ln_instanton_rate") - number(without_fit, "ln_rate");
         let left = number(fit, "ln_error");
         assert!(apart.abs() < left && left < 0.15, "{apart}: {row:#}");
-        let wider = number(row, "ln_rate_error") - number(without_fit, "ln_rate_error");
+        let wider = bar - number(without_fit, "ln_rate_error");
         assert!(wider < left + 0.03, "{wider}: {row:#}");
     }
 }
@@ -271,27 +273,16 @@ fn a_bond_whose_second_path_has_the_rate_gets_the_exact_one() {
     let temperatures = [393.0, 221.0];
     let found = molecule("shoulder", &SHOULDER, 100.0, &temperatures);
     let [warm, cold] = [0, 1].map(|k| &found["results"][k]);
-    let [off_warm, off_cold] = [(warm, 393.0), (cold, 221.0)].map(|(row, temperature)| {
+    for (row, temperature) in [(warm, 393.0), (cold, 221.0)] {
         let exact = one_coordinate("shoulder", &SHOULDER, &[COUPLING], temperature);
-        away(row, &exact)
-    });
-    let on_line = |row: &Value| number(&row["channels"][0], "instanton_over_exact_on_line");
-    assert_eq!(warm["status"], "ok", "{warm:#}");
-    // A line that finds nothing leaves the instanton as it is.
-    assert!(
-        (off_warm - on_line(warm).ln()).abs() < 0.03,
-        "{off_warm}: {warm:#}"
-    );
-    assert_eq!(cold["status"], "approximate", "{cold:#}");
-    assert!((on_line(cold) - 0.109).abs() < 0.005, "{cold:#}");
-    assert!(
-        off_cold.abs() < number(cold, "ln_rate_error"),
-        "{off_cold}: {cold:#}"
-    );
-    let warning = cold["warning"].as_str().unwrap();
-    assert!(warning.contains("the rate is the exact one"), "{warning}");
-    // The second temperature has the line of the first.
-    assert!(number(cold, "engine_calls") < 460.0, "{cold:#}");
+        assert_eq!(row["status"], "ok", "{row:#}");
+        // The one coordinate has the rotation in first order only.
+        let off = away(row, &exact);
+        assert!(off.abs() < 0.03, "{off}: {row:#}");
+    }
+    let instanton = number(&cold["level_mean"], "ln_instanton_rate");
+    let ratio = (instanton - number(cold, "ln_rate")).exp();
+    assert!((ratio - 0.109).abs() < 0.005, "{ratio}: {cold:#}");
 }
 
 /// The same bond with a coupling that depends on it, from a stand-in for potlibc.
@@ -365,12 +356,15 @@ fn a_bond_with_a_coupling_that_changes_along_it_gets_its_exact_rate() {
     let on_line = number(&row["channels"][0], "instanton_over_exact_on_line");
     assert!((on_line - 0.0139).abs() < 5e-4, "{row:#}");
     assert!(away(row, &exact).abs() < 0.05, "{exact:#}: {row:#}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("the rate is the exact one"), "{warning}");
+    assert!(warning.contains("on the line to the hop only"), "{warning}");
 }
 
 /// The instanton is 1.33 times the exact rate at 100 K, and in the cold this hardly changes.
 #[test]
 fn a_bond_in_the_cold_has_the_ratio_of_warmer_temperatures() {
-    let found = molecule("deep", &DEEP, 100.0, &[100.0, 80.0]);
+    let found = with_a_coupling("deep", &DEEP, &[COUPLING], &[100.0, 80.0]);
     for row in found["results"].as_array().unwrap() {
         let on_line = number(&row["channels"][0], "instanton_over_exact_on_line");
         assert!((on_line - 1.33).abs() < 0.005, "{on_line}: {row:#}");

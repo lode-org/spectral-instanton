@@ -70,7 +70,8 @@ pub use fixed_energy::EnergyRecord;
 pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
 pub use molecule::{
-    ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfaceFitRecord, SurfacesConfig,
+    ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource, SurfaceFitRecord,
+    SurfacesConfig,
 };
 pub use near_line::{AlmostStraight, NearLine};
 pub use on_line::{MovedOntoLine, OntoLine};
@@ -746,6 +747,9 @@ pub struct GoldenRecord {
     /// The integral over real time that has the place of the paths through inverted crossings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_integral: Option<TimeIntegralRecord>,
+    /// The instanton of two atoms, whose rate is the mean over the levels of their bond.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level_mean: Option<LevelMeanRecord>,
     /// What the rate leaves out, for the states of a potlibc surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<ReachRecord>,
@@ -1153,6 +1157,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         channels: None,
         paths: None,
         time_integral: None,
+        level_mean: None,
         target_met: None,
         reach: None,
         state_sum: None,
@@ -1365,6 +1370,15 @@ impl Table {
             ),
         };
         let mut table = Self { columns, rows };
+        if let GoldenResults::Temperatures(records) = results {
+            if records.iter().any(|row| row.level_mean.is_some()) {
+                table.columns.push("ln_instanton_rate");
+                for (cells, record) in table.rows.iter_mut().zip(records) {
+                    let beside = record.level_mean.as_ref();
+                    cells.push(optional(beside.and_then(|mean| mean.ln_instanton_rate)));
+                }
+            }
+        }
         if let GoldenResults::Energies(records) = results {
             if records.iter().any(|row| row.angular_momentum.is_some()) {
                 table.columns.push("angular_momentum");

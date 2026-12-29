@@ -114,6 +114,8 @@ pub struct AnharmonicSummary {
 #[derive(Clone, Debug, Default)]
 struct Parts {
     orbit: Option<PathSum>,
+    /// The sum without the integrated mode, where `orbit` has every mode.
+    without_mode: Option<PathSum>,
     /// `β/β_c` of a row that needs the orbits of [`Crossing`].
     near: Option<f64>,
     crossing: Option<Through>,
@@ -369,11 +371,7 @@ pub(super) fn of_path<P: Pes>(
             summary.parts.near = Some(ratio);
         } else {
             summary.parts.orbit = whole.or(rest);
-            // The correction is the sum with every mode less what the integrated one
-            // adds to it, so the errors of that sum cancel.
-            if let Some(own) = &own {
-                summary.add_bars(own);
-            }
+            summary.parts.without_mode = whole.and(rest);
         }
         summary.largest_mode = own.map(|sum| sum.largest_mode);
         summary.bar.zero_point_push = own.and_then(|sum| sum.push);
@@ -908,6 +906,14 @@ pub(super) fn finish(
             return;
         }
     };
+    // Less what the integrated mode adds to it, the sum with every mode is the one
+    // without that mode, and its own errors cancel.
+    let of_path = (parts.without_mode.as_ref())
+        .filter(|_| summary.path_of_integrated_mode.is_some())
+        .or(parts.orbit.as_ref());
+    if let Some(sum) = of_path {
+        summary.add_bars(sum);
+    }
     let mut apart = 0.0;
     for (name, sum) in &terms {
         apart += sum.gamma;
@@ -1209,6 +1215,41 @@ mod tests {
         row.stopping_bar.products_failure = Some("no answer".to_string());
         row.forget_bars();
         assert_eq!(Base::of(&row).unwrap().integral, Some((shift, None)));
+    }
+
+    /// The errors of the sum with every mode cancel only where the integral over the
+    /// mode takes its first order off.
+    #[test]
+    fn the_numerical_error_is_that_of_the_sum_in_the_correction() {
+        let of = |gamma, beads_bar| PathSum {
+            gamma,
+            beads_bar,
+            ..PathSum::default()
+        };
+        let finished = |integrated: bool| {
+            let mut row = crossover::tests::row(1.0, 0.8);
+            if !integrated {
+                row.bend = None;
+            }
+            row.anharmonic = Some(AnharmonicSummary {
+                integrates: Some("bend"),
+                path_of_integrated_mode: Some(0.1),
+                parts: Parts {
+                    orbit: Some(of(0.3, 0.04)),
+                    without_mode: Some(of(0.2, 0.01)),
+                    ..Parts::default()
+                },
+                ..AnharmonicSummary::default()
+            });
+            finish(&mut row, 1.0, &mut |_| Ok(Vec::new()));
+            let own = row.anharmonic.expect("correction");
+            (own.correction.unwrap(), own.bar.numerical.unwrap())
+        };
+        for (integrated, correction, bar) in [(true, 0.2, 0.01), (false, 0.3, 0.04)] {
+            let found = finished(integrated);
+            assert!((found.0 - correction).abs() < 1e-15, "{found:?}");
+            assert!((found.1 - bar).abs() < 1e-15, "{found:?}");
+        }
     }
 
     /// The barrier `y/(1+y) V∞ + 4 V0 y/(1+y)²` with the given `V1/kTc` and

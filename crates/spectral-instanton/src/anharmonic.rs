@@ -329,7 +329,9 @@ pub(crate) fn path_sum_with<P: Pes>(
             let sums = ring.sum(along)?;
             (ring, sums)
         };
-        if last.is_none() {
+        // These have to belong to the beads of the result. Only a ring whose beads are
+        // placed in another way than those before it takes them again.
+        if last.is_none_or(|(.., at_rest)| at_rest != ring.at_rest) {
             if saddle {
                 let modes = ring.modes_at_rest(along)?;
                 out.flux = ring.frequency_shift(beta, along, &modes, 0)?;

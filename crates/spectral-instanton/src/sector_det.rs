@@ -381,6 +381,11 @@ pub struct SectorDet {
     /// contractions already seen. The rest of the bar is the rounding floor
     /// above this part and the column term.
     pub continuum_estimate: f64,
+    /// What the time steps surely leave, by the part of the newest gap that
+    /// rounding cannot make. [`SectorDet::continuum_estimate`] widens that gap
+    /// by the rounding instead, and is as large as the bar where the gap is
+    /// nothing but rounding.
+    pub step_estimate: f64,
     /// Part of [`SectorDet::bar`] that the noise of the products sets, at most
     /// [`PRODUCT_NOISE_LIMIT`] unless [`SectorOptions::behind_a_fit`] or
     /// [`SectorOptions::noisy_forces`]. Zero where the table converged without
@@ -4550,6 +4555,7 @@ where
                 raw,
                 bar: 0.5 * gap,
                 continuum_estimate: 0.5 * gap,
+                step_estimate: 0.5 * gap,
                 noise: 0.0,
                 products: prop.products,
                 levels: level,
@@ -5792,8 +5798,13 @@ enum PastGap {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FloorStep {
     /// The newest extrapolant is certified, to this bar. `truncation` is the
-    /// bar before it is raised to the rounding floor.
-    Certify { bar: f64, truncation: f64 },
+    /// bar before it is raised to the rounding floor, and `steps` the part of
+    /// it that rounding cannot have made.
+    Certify {
+        bar: f64,
+        truncation: f64,
+        steps: f64,
+    },
     /// The gaps are rounding, on fewer levels than a certificate needs.
     Refine,
     /// Nothing certifies the gap, and rounding does not explain it.
@@ -6088,17 +6099,21 @@ impl DiagonalGaps {
         self.passed = None;
         let noise = 2.0 * roundoff;
         let left = |q: f64| (gap + noise) * q / (1.0 - q);
+        let of_steps = |q: f64| (gap - noise).max(0.0) * q / (1.0 - q);
         if let DiagonalStep::Certify { bar, .. } = step {
-            let tail = certified_contraction_ratio(&self.previous, gap).map_or(f64::INFINITY, left);
+            let contraction = certified_contraction_ratio(&self.previous, gap);
+            let tail = contraction.map_or(f64::INFINITY, left);
             let trend = self.trend_of_earlier();
             if trend > tol && self.spare_levels > 0 {
                 self.passed = Some(bar.max(tail).max(trend).max(roundoff));
                 return FloorStep::Above;
             }
-            let truncation = bar.max(tail).max(trend.min(0.9999 * tol));
+            let trend = trend.min(0.9999 * tol);
+            let truncation = bar.max(tail).max(trend);
             return FloorStep::Certify {
                 bar: truncation.max(roundoff),
                 truncation,
+                steps: trend.max(contraction.map_or(f64::INFINITY, of_steps)),
             };
         }
         if !(gap <= noise && self.last <= noise) {
@@ -6133,6 +6148,7 @@ impl DiagonalGaps {
         FloorStep::Certify {
             bar: truncation.max(roundoff),
             truncation,
+            steps: of_steps(q),
         }
     }
 
@@ -7808,6 +7824,7 @@ where
                 + problem.removed as f64 * problem.beta.ln(),
             bar: summed_sector_bar(bar, level.column_bar)?,
             continuum_estimate: truncation,
+            step_estimate: truncation,
             noise: bar,
             products: self.products,
             levels: at + 1,
@@ -8437,10 +8454,14 @@ where
                             .map(|roundoff| gaps.beside_rounding(step, gap, roundoff, tol))
                         {
                             Some(FloorStep::Refine) => continue,
-                            Some(FloorStep::Certify { bar, truncation }) => Some((bar, truncation)),
-                            Some(FloorStep::Above) | None => {
-                                roundoff.and_then(|roundoff| gaps.bar_of_rise(gap, roundoff, tol))
-                            }
+                            Some(FloorStep::Certify {
+                                bar,
+                                truncation,
+                                steps,
+                            }) => Some((bar, truncation, steps)),
+                            Some(FloorStep::Above) | None => roundoff
+                                .and_then(|roundoff| gaps.bar_of_rise(gap, roundoff, tol))
+                                .map(|(bar, truncation)| (bar, truncation, truncation)),
                         }
                     }
                 };
@@ -8452,7 +8473,7 @@ where
                 // Double precision need not reach `tol`. The bar then says so,
                 // as long as a rate may carry it.
                 let limit = tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR);
-                if let Some((bar, truncation)) = bar.filter(|(bar, _)| *bar <= limit) {
+                if let Some((bar, truncation, steps)) = bar.filter(|(bar, ..)| *bar <= limit) {
                     // The gaps do not show what the curvature does between
                     // the nodes before they have reached it.
                     let placed: f64 = jumps.iter().map(|jump| jump.error).sum();
@@ -8505,6 +8526,7 @@ where
                             + problem.removed as f64 * problem.beta.ln(),
                         bar: summed_sector_bar(bar.max(defect), levels[level - 1].column_bar)?,
                         continuum_estimate: truncation.max(defect),
+                        step_estimate: steps.max(defect),
                         noise: 0.0,
                         products: prop.products,
                         levels: level,
@@ -8526,6 +8548,7 @@ where
                         defect = defect.max(error_of_jumps_inside(&nodes, *finest, &more));
                         det.bar = summed_sector_bar(bar.max(defect), levels[level - 1].column_bar)?;
                         det.continuum_estimate = truncation.max(defect);
+                        det.step_estimate = steps.max(defect);
                     }
                     let better = |(old, _): &(SectorDet, _)| {
                         !(of_this_grid || finer.is_some()) || det.bar < old.bar
@@ -8681,6 +8704,7 @@ where
                         + problem.removed as f64 * problem.beta.ln(),
                     bar: summed_sector_bar(bar, taken.column_bar)?,
                     continuum_estimate: bar,
+                    step_estimate: bar,
                     noise: 0.0,
                     products: prop.products,
                     levels: at,
@@ -9701,7 +9725,9 @@ mod tests {
             }
             match watch.beside_rounding(step, gap, roundoff, tol) {
                 FloorStep::Refine => {}
-                FloorStep::Certify { bar, truncation } => {
+                FloorStep::Certify {
+                    bar, truncation, ..
+                } => {
                     assert_eq!(bar, truncation.max(roundoff));
                     return Some(bar);
                 }
@@ -9765,6 +9791,65 @@ mod tests {
         let near = [1e-3, 5e-4, 2.5e-4, 1.25e-4];
         let bar = bar_beside_rounding(near, 5e-5, 1e-3).expect("a bar");
         assert!((bar - (1.25e-4 + 1e-4)).abs() < 1e-15, "{bar:e}");
+    }
+
+    /// The table of a molecule of three atoms near an eighth of the crossover
+    /// temperature. Its Neumann block has a condition number of 6e7, so the
+    /// rounding doubles from level to level and overtakes the gaps.
+    #[test]
+    fn gaps_inside_the_rounding_leave_nothing_to_the_time_steps() {
+        let table = [
+            (7.585e-1, 1.297e-9),
+            (1.733, 1.005e-8),
+            (5.654e-1, 4.164e-8),
+            (2.065e-1, 1.210e-7),
+            (2.361e-1, 2.968e-7),
+            (4.353e-2, 6.783e-7),
+            (1.147e-2, 1.506e-6),
+            (3.605e-3, 3.309e-6),
+            (1.141e-4, 7.246e-6),
+            (8.912e-5, 1.586e-5),
+            (2.418e-6, 3.477e-5),
+            (4.172e-6, 7.634e-5),
+        ];
+        let tol = 5.0e-5;
+        let mut watch = DiagonalGaps::new();
+        let decided = table
+            .into_iter()
+            .enumerate()
+            .find_map(|(i, (gap, roundoff))| {
+                let step = watch.observe(gap, tol, i + 2);
+                if matches!(step, DiagonalStep::Continue) {
+                    return None;
+                }
+                match watch.beside_rounding(step, gap, roundoff, tol) {
+                    FloorStep::Certify {
+                        bar,
+                        truncation,
+                        steps,
+                    } => Some((i + 2, bar, truncation, steps)),
+                    FloorStep::Refine => None,
+                    FloorStep::Above => {
+                        assert_eq!(watch.bar_of_rise(gap, roundoff, tol), None);
+                        assert_eq!(watch.refine_past(gap, roundoff, tol), PastGap::Refine);
+                        None
+                    }
+                }
+            });
+        let (level, bar, truncation, steps) = decided.expect("a bar");
+        assert_eq!((level, bar, steps), (13, 7.634e-5, 0.0));
+        assert!(truncation > 0.5 * bar, "{truncation:e}");
+        // A gap far above the rounding is made by the time steps.
+        let mut watch = DiagonalGaps::new();
+        let gaps = [1e-3, 5e-4, 2.5e-4, 1.25e-4];
+        let steps = gaps.into_iter().enumerate().find_map(|(i, gap)| {
+            let step = watch.observe(gap, 1e-3, i + 2);
+            match watch.beside_rounding(step, gap, 1e-6, 1e-3) {
+                FloorStep::Certify { steps, .. } => Some(steps),
+                _ => None,
+            }
+        });
+        assert!((steps.expect("a bar") - 1.23e-4).abs() < 1e-15, "{steps:?}");
     }
 
     /// Drives a table as the sector determinant does, with its rounding and

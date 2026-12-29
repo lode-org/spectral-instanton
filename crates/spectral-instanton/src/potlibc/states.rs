@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use super::{
     symbol, Atoms, Evaluation, Opened, PotlibcConfig, PotlibcGate, PublishedAtom, Surface,
-    SurfaceCharge, SurfaceProcess, STATES,
+    SurfaceCharge, SurfaceProcess, MANY_STATES, STATES,
 };
 use crate::dft::AMU_TO_AU;
 use crate::linalg;
@@ -33,6 +33,8 @@ const LARGEST_STEP: f64 = 0.3;
 /// Size of the last step in bohr. The rounding of a surface can hide a smaller one in the
 /// direction of a soft vibration.
 const REFINED: f64 = 1e-8;
+/// Geometries in one message to the process.
+const AT_ONCE: usize = 4096;
 
 /// The keys of a table of states with `kind = "potlibc"`.
 #[derive(Clone, Debug, Deserialize)]
@@ -51,6 +53,13 @@ pub struct PotlibcStatesConfig {
     pub minimum: PathBuf,
     /// XYZ file of a point near the lowest crossing of the two states.
     pub crossing: PathBuf,
+    /// Whether three atoms get the sum over their quantum states in place of the instanton.
+    #[serde(default = "yes")]
+    pub state_sum: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl PotlibcStatesConfig {
@@ -118,6 +127,24 @@ impl StatesReader {
     pub fn energy_and_gradient(&self, part: Part, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
         let mut recent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         recent.energy_and_gradient(part, x)
+    }
+
+    /// The reactant, the product and the coupling at many geometries of `N` coordinates. A value
+    /// can be infinite or no number where the surface has none.
+    pub fn energies<const N: usize>(&self, many: &[[f64; N]]) -> Result<Vec<[f64; 3]>, SiError> {
+        let mut recent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut found = Vec::with_capacity(many.len());
+        for part in many.chunks(AT_ONCE) {
+            let count = [part.len() as f64];
+            let answer = recent.process.ask(
+                MANY_STATES,
+                &[&count, part.as_flattened()],
+                3 * part.len(),
+                "computed its diabatic states",
+            )?;
+            found.extend(answer.chunks_exact(3).map(|own| [own[0], own[1], own[2]]));
+        }
+        Ok(found)
     }
 
     /// `H v` from the gradients at four places along `v`.
@@ -435,6 +462,45 @@ fn place_of_coupling(states: usize, [a, b]: [usize; 2]) -> usize {
 }
 
 impl Matrix {
+    /// The reactant, the product and the coupling at each of the geometries `many`. A geometry
+    /// that the surface refuses has no numbers.
+    pub(super) fn energies(&self, surface: &Surface, many: &[f64]) -> Vec<f64> {
+        let one = surface.probe.len();
+        self.energies_at_once(surface, many).unwrap_or_else(|_| {
+            many.chunks_exact(one)
+                .flat_map(|x| {
+                    self.energies_at_once(surface, x)
+                        .unwrap_or_else(|_| vec![f64::NAN; 3])
+                })
+                .collect()
+        })
+    }
+
+    fn energies_at_once(&self, surface: &Surface, many: &[f64]) -> Result<Vec<f64>, SiError> {
+        let (n, count) = (self.states, many.len() / surface.probe.len());
+        let couplings = n * (n - 1) / 2;
+        let mut energies = vec![0.0; count * n];
+        let mut coupling = vec![0.0; count * couplings];
+        // SAFETY: as in `evaluate`, for `count` geometries. The header allows no gradients.
+        surface.check(unsafe {
+            (self.evaluate)(
+                surface.handle,
+                count,
+                many.as_ptr(),
+                energies.as_mut_ptr(),
+                coupling.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        })?;
+        let ([reactant, product], place) = (self.pair, place_of_coupling(n, self.pair));
+        Ok((energies
+            .chunks_exact(n)
+            .zip(coupling.chunks_exact(couplings)))
+        .flat_map(|(own, coupling)| [own[reactant], own[product], coupling[place]])
+        .collect())
+    }
+
     /// Energy and gradient of the reactant, of the product and of the coupling, in one list.
     pub(super) fn evaluate(&self, surface: &Surface, x: &[f64]) -> Result<Vec<f64>, SiError> {
         let (n, d) = (self.states, x.len());

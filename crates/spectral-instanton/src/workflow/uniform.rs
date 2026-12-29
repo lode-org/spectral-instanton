@@ -698,6 +698,17 @@ mod tests {
         let along = &soft.bend.as_ref().expect("bend").integrated;
         let beyond = value(soft).1 - along.ln_kappa.expect("integrated");
         assert!(beyond.abs() < 5.0e-3, "{beyond}");
+        // The path shows both sides, and the higher one is a well. Only the reactants,
+        // which this input does not name, tell whether anything is bound in it.
+        for row in [soft, uniform] {
+            let [one, other] = (row.resonance.as_ref())
+                .and_then(|check| check.ends)
+                .expect("both sides");
+            assert!(one.well && one.level_hartree > other.level_hartree);
+            let warning = row.warning.as_ref().expect("a well on the higher side");
+            assert!(warning.contains("that side is a well"), "{warning}");
+            assert!(!warning.contains("was not looked at"), "{warning}");
+        }
 
         // Without the integral the row says that it is missing.
         let (off, _) = soft_bend_report(&temperatures[1..2], "bend_integral = false");

@@ -407,28 +407,38 @@ fn along(hessian: &Array2<f64>, direction: &[f64]) -> f64 {
     exact_dot_f64(&force, direction)
 }
 
-/// The distances of the atoms from the long axis and the same turned about it by a right angle,
-/// in mass-weighted coordinates, with the two smallest moments of inertia.
-fn off_axis(x: &[f64], masses: &[f64]) -> Result<([Vec<f64>; 2], [f64; 2]), SiError> {
+/// The atoms from their centre of mass, in mass-weighted coordinates.
+fn from_centre(x: &[f64], masses: &[f64]) -> Vec<[f64; 3]> {
     let mass: Vec<f64> = masses.iter().step_by(3).copied().collect();
     let total = exact_sum_f64(&mass);
     let centre = [0, 1, 2].map(|k| {
         let values: Vec<f64> = x.iter().skip(k).step_by(3).copied().collect();
         exact_dot_f64(&values, &mass) / total
     });
-    let atoms: Vec<[f64; 3]> = (x.chunks_exact(3).zip(&mass))
+    (x.chunks_exact(3).zip(&mass))
         .map(|(atom, mass)| [0, 1, 2].map(|k| mass.sqrt() * (atom[k] - centre[k])))
-        .collect();
+        .collect()
+}
+
+/// Row-major sum of the squares of these places.
+fn spread_of(atoms: &[[f64; 3]]) -> Vec<f64> {
     let mut spread = vec![0.0; 9];
-    for atom in &atoms {
+    for atom in atoms {
         for k in 0..3 {
             for l in 0..3 {
                 spread[3 * k + l] += atom[k] * atom[l];
             }
         }
     }
+    spread
+}
+
+/// The distances of the atoms from the long axis and the same turned about it by a right angle,
+/// in mass-weighted coordinates, with the two smallest moments of inertia.
+fn off_axis(x: &[f64], masses: &[f64]) -> Result<([Vec<f64>; 2], [f64; 2]), SiError> {
+    let atoms = from_centre(x, masses);
     // The molecule is longest along the last direction, which has the smallest moment.
-    let (spreads, axes) = linalg::eigh(&spread, 3)?;
+    let (spreads, axes) = linalg::eigh(&spread_of(&atoms), 3)?;
     let axis = [axes[2], axes[5], axes[8]];
     let mut off = [Vec::with_capacity(x.len()), Vec::with_capacity(x.len())];
     for atom in &atoms {
@@ -456,6 +466,17 @@ pub(super) fn moment_about_axis(
     }
     let (_, [smallest, _]) = off_axis(x, masses)?;
     Ok(Some(smallest))
+}
+
+/// Moments of inertia in mass-weighted units, the one about the long axis first. It is zero for a
+/// straight molecule.
+pub(super) fn principal_moments(x: &[f64], masses: &[f64]) -> Result<[f64; 3], SiError> {
+    let spreads = linalg::eigvalsh_values(&spread_of(&from_centre(x, masses)), 3)?;
+    Ok([
+        spreads[0] + spreads[1],
+        spreads[0] + spreads[2],
+        spreads[1] + spreads[2],
+    ])
 }
 
 /// Logarithm of the partition function of the turn about an axis with this moment of inertia.

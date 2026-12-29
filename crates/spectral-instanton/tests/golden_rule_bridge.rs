@@ -318,20 +318,54 @@ fn a_bridge_below_the_crossing_has_the_reactant_along_the_path() {
     }
 }
 
-/// The crossing is past the inflection of the Morse curve and the path stays on it for most of the
-/// time, so the quadratic surfaces of the crossing point have no closed path with these times.
+/// The crossing is past the inflection of the Morse curve. The search for a path from there runs away
+/// from the minimum, and the quadratic surfaces of the crossing point have a path that is far too
+/// fast.
 #[test]
 fn a_first_step_next_to_a_crossing_where_the_reactant_bends_down_is_known() {
     let bridge = "[model.bridge]\nengine = \"curves.so\"\nconfig = \"deep-bridge.txt\"";
-    let output = curves_at(2.9, "bends-down", "bridge", LEVELS, bridge);
-    // From the trace over both curves on a grid, by steepest descent over the real time.
-    let exact = [0.1167, 0.1167, 0.1222];
-    let through = report(&output);
+    // From the trace over both curves on a grid and over all rotations, by steepest descent over
+    // the real time.
+    for (crossing, exact) in [
+        (2.7, [1028.2, 1099.0, 1299.0]),
+        (2.9, [0.13724, 0.15037, 0.19493]),
+    ] {
+        let name = format!("bends-down-{crossing}");
+        let through = report(&curves_at(crossing, &name, "bridge", LEVELS, bridge));
+        for (row, exact) in through["results"].as_array().unwrap().iter().zip(exact) {
+            let first = number(row, "first_step_rate_per_s");
+            assert!((first / exact).ln().abs() < 0.1, "{first} {exact} {row:#}");
+            let warning = row["warning"].as_str().unwrap();
+            assert!(!warning.contains("first step to the bridge"), "{warning}");
+        }
+    }
+}
+
+/// The path of the inverted first step and that of the second one leave the surfaces of the crossing
+/// point, and the reactant bends down there.
+#[test]
+fn both_steps_of_a_molecule_have_a_path_on_the_surfaces_of_their_engines() {
+    let bridge = "[model.bridge]\nengine = \"curves.so\"\nconfig = \"low-bridge.txt\"";
+    let through = report(&curves_at(2.5, "both-steps", "bridge", LEVELS, bridge));
+    // As above, with the trace of the first step continued past the end of the times.
+    let exact = [
+        (2.4718e-21, 1.9792e-21),
+        (2.4057e-10, 1.9221e-10),
+        (0.148_51, 0.118_40),
+    ];
     for (row, exact) in through["results"].as_array().unwrap().iter().zip(exact) {
-        let first = number(row, "first_step_rate_per_s");
-        assert!((first / exact).ln().abs() < 0.1, "{first} {exact} {row:#}");
-        let warning = row["warning"].as_str().unwrap();
-        assert!(!warning.contains("first step to the bridge"), "{warning}");
+        let first = number(row, "first_step_rate_per_s") / exact.0;
+        let both = number(row, "two_step_rate_per_s") / exact.1;
+        assert!(first.ln().abs() < 0.3, "{first} {row:#}");
+        assert!(both.ln().abs() < 0.3, "{both} {row:#}");
+        let warning = row["warning"].as_str().unwrap_or_default();
+        for text in [
+            "upper limit",
+            "step to the bridge is",
+            "step from the bridge is",
+        ] {
+            assert!(!warning.contains(text), "{warning}");
+        }
     }
 }
 

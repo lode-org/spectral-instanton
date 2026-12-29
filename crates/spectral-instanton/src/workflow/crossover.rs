@@ -776,8 +776,9 @@ fn average_bends<P: Pes>(
         return;
     }
     let path = match BendPath::new(pes, system, modes, warmest) {
-        Ok(None) => return,
-        Ok(Some(path)) => Ok(path),
+        // Such a bend belongs to the other treatments of soft modes.
+        Ok(Err(_)) => return,
+        Ok(Ok(path)) => Ok(path),
         Err(error) => Err(error.to_string()),
     };
     for row in &mut rows {

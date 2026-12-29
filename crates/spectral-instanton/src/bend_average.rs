@@ -35,10 +35,10 @@ use crate::uniform_rate::quartic_ln_kappa;
 /// Smallest distance of two atoms in the straight molecule over that in the bent
 /// one. A saddle with a methyl group has no straight shape.
 const KEPT_DISTANCE: f64 = 0.6;
-/// Energy of the straight molecule above the lowest point of the path, over `kT`,
-/// up to which the molecule counts as one that straightens.
+/// Energy of the straight molecule above the saddle, over `kT`, up to which the
+/// molecule counts as one that straightens.
 const REACH: f64 = 8.0;
-/// Energy over `kT` at the warmest temperature where the path ends.
+/// Energy over `kT` where the path of a temperature ends.
 const TOP: f64 = 18.0;
 /// Longest and shortest step along the bend, in thermal lengths `ħ√β_c`.
 const STEPS: [f64; 2] = [0.075, 0.2];
@@ -115,10 +115,30 @@ impl BendAverage {
     }
 }
 
+/// Why the integral does not belong to a saddle. The bend is then free for another
+/// treatment. A saddle that it belongs to and whose path is not found is an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OtherBend {
+    /// It is no free molecule, or has fewer than three atoms.
+    NoBend,
+    /// Two atoms would lie on each other in the straight molecule.
+    AtomsMeet,
+    /// The straight molecule is out of reach at the warmest temperature, and so at
+    /// every colder one.
+    Rigid,
+}
+
 /// The path along the bend of a saddle, from the straight molecule outwards.
 #[derive(Clone, Debug)]
 pub(crate) struct BendPath {
     points: Vec<Held>,
+    /// Why the path ends before the warmest temperature needs it to.
+    stopped: Option<String>,
+    warmest: f64,
+    /// Energy of the straight molecule above the saddle.
+    straight: f64,
+    /// Amplitude of the saddle.
+    at_saddle: f64,
     /// Stable curvatures of the saddle, and `ln √ΠI` of its moments.
     saddle: Vec<f64>,
     ln_rotations: f64,
@@ -158,6 +178,10 @@ struct Frame<'a> {
     /// Everything but the translations, `n` rows.
     inner: Vec<f64>,
 }
+
+/// The directions at the straight molecule, that molecule, and the saddle about its
+/// centre of mass.
+type Straight<'a> = (Frame<'a>, Relaxed, Vec<f64>);
 
 /// A stationary point within a space.
 struct Relaxed {
@@ -289,13 +313,12 @@ fn relax<P: Pes>(
 
 impl<'a> Frame<'a> {
     /// The straight molecule next to the saddle `x`, and the directions there.
-    /// `None` without one: the lowest point on the line is a saddle of another
-    /// reaction, or two atoms would lie on each other.
     fn new<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'a>,
         unit: f64,
-    ) -> Result<Option<(Self, Relaxed, Vec<f64>)>, SiError> {
+        warmest: f64,
+    ) -> Result<Result<Straight<'a>, OtherBend>, SiError> {
         let masses = system.masses;
         let n = masses.len();
         let inertia = principal_inertia(system.x_ts, masses)?;
@@ -333,7 +356,7 @@ impl<'a> Frame<'a> {
             (0..i).any(|j| distance(&flat, i, j) < KEPT_DISTANCE * distance(&saddle, i, j))
         });
         if close {
-            return Ok(None);
+            return Ok(Err(OtherBend::AtomsMeet));
         }
         // Along the line, without the translation.
         let on_axis = |axis: [f64; 3], without: &[&[f64]]| -> Result<Vec<f64>, SiError> {
@@ -357,8 +380,14 @@ impl<'a> Frame<'a> {
         };
         let space = on_axis(line, &[&shift_along(line)])?;
         let Some(straight) = relax(pes, &root, unit, flat, &space)? else {
-            return Ok(None);
+            return Err(SiError::runtime(
+                "no stationary shape of the straight molecule was found, so it is not known \
+                 whether the saddle can straighten",
+            ));
         };
+        if warmest * (straight.energy - system.e_ts) > REACH {
+            return Ok(Err(OtherBend::Rigid));
+        }
         // The bends in one plane through the line. That across it is alike.
         let tilt = |axis: [f64; 3]| {
             let tilt = turned(&straight.x, axis);
@@ -383,7 +412,9 @@ impl<'a> Frame<'a> {
         };
         let size = a.hypot(b);
         if !(size > 0.0) {
-            return Ok(None);
+            return Err(SiError::runtime(
+                "the saddle is not bent along the softest bend of the straight molecule",
+            ));
         }
         let along: Vec<f64> = (softest.iter().zip(&beside))
             .map(|(u, v)| (a * u + b * v) / size)
@@ -407,33 +438,35 @@ impl<'a> Frame<'a> {
             others,
             inner,
         };
-        Ok(Some((frame, straight, saddle)))
+        Ok(Ok((frame, straight, saddle)))
     }
 
-    /// The point with the bend held at `amplitude`, from `x`. `None` where nothing
-    /// relaxes, or where more than the barrier is unstable.
+    /// The point with the bend held at `amplitude`, from `x`, or why there is none.
     fn hold<P: Pes>(
         &self,
         pes: &mut P,
         e_ts: f64,
         amplitude: f64,
         x: &[f64],
-    ) -> Result<Option<(Held, Vec<f64>)>, SiError> {
+    ) -> Result<Result<(Held, Vec<f64>), &'static str>, SiError> {
         let mut x = moved(x, amplitude - dot(&self.along, x), &self.along);
         for held in [&self.around, &self.tilts[0], &self.tilts[1]] {
             x = moved(&x, -dot(held, &x), held);
         }
         let Some(found) = relax(pes, &self.root, self.unit, x, &self.others)? else {
-            return Ok(None);
+            return Ok(Err("the other coordinates do not relax"));
         };
         let values = &found.values;
-        if values[0] >= 0.0 || values.iter().skip(1).any(|value| *value <= 0.0) {
-            return Ok(None);
+        if values[0] >= 0.0 {
+            return Ok(Err("there is no barrier"));
+        }
+        if values.iter().skip(1).any(|value| *value <= 0.0) {
+            return Ok(Err("a second mode is unstable"));
         }
         let rotations = self.axes.map(|axis| turned(&found.x, axis));
         let curvature = self.barrier(&found, &rotations, amplitude > 0.0)?;
         if curvature >= 0.0 {
-            return Ok(None);
+            return Ok(Err("there is no barrier"));
         }
         let omega = (-curvature).sqrt();
         let quartic = self.quartic(pes, &found, omega)?;
@@ -453,7 +486,8 @@ impl<'a> Frame<'a> {
             values: found.values,
         };
         let whole = [point.energy, point.slope, quartic, ln_volume];
-        Ok((whole.iter().all(|value| value.is_finite())).then_some((point, found.x)))
+        let finite = whole.iter().all(|value| value.is_finite());
+        Ok((finite.then_some((point, found.x))).ok_or("the surface gives no finite value"))
     }
 
     /// The lowest curvature of the molecule without its rigid motions.
@@ -526,28 +560,26 @@ impl<'a> Frame<'a> {
 }
 
 impl BendPath {
-    /// The path of `system` for temperatures whose largest `kT` is `1/warmest`.
-    ///
-    /// `None` where this integral does not belong to the saddle: it is no free
-    /// molecule, or it has no straight shape in which everything but the bend is
-    /// stationary and that it reaches at `warmest`.
+    /// The path of `system` for temperatures whose largest `kT` is `1/warmest`. The
+    /// rate at a temperature does not depend on `warmest`.
     pub fn new<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
         modes: &SaddleModes,
         warmest: f64,
-    ) -> Result<Option<Self>, SiError> {
+    ) -> Result<Result<Self, OtherBend>, SiError> {
         let ExternalMotion::Molecule { linear } = system_motion(system)? else {
-            return Ok(None);
+            return Ok(Err(OtherBend::NoBend));
         };
         if system.masses.len() < 9 {
-            return Ok(None);
+            return Ok(Err(OtherBend::NoBend));
         }
         let beta_c = crate::uniform_rate::crossover_beta_of(modes)?;
         let unit = beta_c.sqrt();
         pes.set_phase(Phase::Saddle);
-        let Some((frame, straight, saddle)) = Frame::new(pes, system, unit)? else {
-            return Ok(None);
+        let (frame, straight, saddle) = match Frame::new(pes, system, unit, warmest)? {
+            Ok(found) => found,
+            Err(other) => return Ok(Err(other)),
         };
         let [shortest, longest] = STEPS.map(|step| step * unit);
         let (at_saddle, step) = if linear {
@@ -556,21 +588,17 @@ impl BendPath {
             let at_saddle = dot(&frame.along, &saddle);
             (at_saddle, (at_saddle / 6.0).clamp(shortest, longest))
         };
-        let Some((first, x)) = frame.hold(pes, system.e_ts, 0.0, &straight.x)? else {
-            return Ok(None);
-        };
-        if warmest * first.energy > REACH {
-            return Ok(None);
-        }
-        let mut lowest = first.energy;
+        let (first, x) = (frame.hold(pes, system.e_ts, 0.0, &straight.x)?).map_err(|reason| {
+            SiError::runtime(format!(
+                "the saddle can straighten, but its rate cannot be averaged over the bend: in the \
+                 straight molecule {reason}"
+            ))
+        })?;
         let mut places = vec![x];
         let mut points = vec![first];
-        while points.len() < MOST_POINTS {
-            let last = &points[points.len() - 1];
-            if warmest * (last.energy - lowest) > TOP && last.amplitude > at_saddle {
-                break;
-            }
-            let from = last.amplitude;
+        let mut stopped = None;
+        while points.len() < MOST_POINTS && !ends(&points, at_saddle, warmest) {
+            let from = points[points.len() - 1].amplitude;
             let place = &places[places.len() - 1];
             let onwards: Option<Vec<f64>> = (points.len() > 1).then(|| {
                 let before = points.len() - 2;
@@ -579,51 +607,55 @@ impl BendPath {
                     .map(|(x, before)| (x - before) / length)
                     .collect()
             });
-            let mut next = None;
+            let mut next = Err(String::new());
             for halved in 0..=HALVED {
                 let by = step * 0.5_f64.powi(halved as i32);
                 let guess = match &onwards {
                     Some(onwards) => moved(place, by, onwards),
                     None => place.clone(),
                 };
-                next = frame.hold(pes, system.e_ts, from + by, &guess)?;
-                if next.is_some() {
+                // A point that only a warmer row needs must not end this one, so the
+                // failure of an engine ends the path too.
+                next = match frame.hold(pes, system.e_ts, from + by, &guess) {
+                    Ok(found) => found.map_err(str::to_string),
+                    Err(error) => Err(error.to_string()),
+                };
+                if next.is_ok() {
                     break;
                 }
             }
-            let Some((next, x)) = next else {
-                break;
+            let (next, x) = match next {
+                Ok(next) => next,
+                Err(reason) => {
+                    stopped = Some(reason);
+                    break;
+                }
             };
             // Downhill past the saddle lies another one.
             if next.slope < 0.0 && next.amplitude > at_saddle + shortest {
+                stopped = Some("the energy falls again".to_string());
                 break;
             }
-            lowest = lowest.min(next.energy);
             points.push(next);
             places.push(x);
         }
         let last = points[points.len() - 1].amplitude;
         if points.len() < FEWEST_POINTS || last < at_saddle {
-            return Err(SiError::runtime(
-                "the path along the bend from the straight molecule does not reach the saddle",
-            ));
-        }
-        let [amplitudes, energies]: [Vec<f64>; 2] = [
-            points.iter().map(|point| point.amplitude).collect(),
-            points.iter().map(|point| point.energy).collect(),
-        ];
-        let missed = Even::new(&amplitudes, &energies, None)?.at(at_saddle)[0];
-        if !(warmest * missed.abs() < MISSED) {
-            return Err(SiError::runtime(
-                "the path along the bend from the straight molecule passes the saddle",
-            ));
+            return Err(SiError::runtime(format!(
+                "the path along the bend from the straight molecule does not reach the saddle{}",
+                because(&stopped)
+            )));
         }
         let mut moments = principal_inertia(system.x_ts, system.masses)?.moments;
         moments.sort_by(f64::total_cmp);
         let turning = &moments[usize::from(linear)..];
-        Ok(Some(Self {
+        Ok(Ok(Self {
             linear,
             points,
+            stopped,
+            warmest,
+            straight: straight.energy - system.e_ts,
+            at_saddle,
             saddle: (modes.values.iter().copied())
                 .filter(|value| *value > 0.0)
                 .collect(),
@@ -634,9 +666,30 @@ impl BendPath {
     /// Whether the molecule becomes straight at `beta`. A saddle that does not has
     /// a bend of its own, and its rotations are those of a rigid molecule.
     pub fn straightens(&self, beta: f64) -> bool {
-        let energies = self.points.iter().map(|point| point.energy);
-        let lowest = energies.fold(f64::INFINITY, f64::min);
-        beta * (self.points[0].energy - lowest) <= REACH
+        beta * self.straight <= REACH
+    }
+
+    /// The points that a path for `beta` alone would have.
+    fn needed(&self, beta: f64) -> Result<&[Held], SiError> {
+        if beta < self.warmest {
+            return Err(SiError::value(
+                "the path along the bend is for colder temperatures than this one",
+            ));
+        }
+        let all = self.points.len();
+        let count = (1..all).find(|&count| ends(&self.points[..count], self.at_saddle, beta));
+        let points = &self.points[..count.unwrap_or(all)];
+        let [amplitudes, energies]: [Vec<f64>; 2] = [
+            points.iter().map(|point| point.amplitude).collect(),
+            points.iter().map(|point| point.energy).collect(),
+        ];
+        let missed = Even::new(&amplitudes, &energies, None)?.at(self.at_saddle)[0];
+        if !(beta * missed.abs() < MISSED) {
+            return Err(SiError::runtime(
+                "the path along the bend from the straight molecule passes the saddle",
+            ));
+        }
+        Ok(points)
     }
 
     /// `ln κ` at `beta` with the uniform rate of the barrier at each point.
@@ -653,9 +706,10 @@ impl BendPath {
         beta: f64,
         rate: impl Fn(HeldBarrier) -> Result<f64, SiError>,
     ) -> Result<BendAverage, SiError> {
-        let [ln_kappa, inverse, tail] = self.integrate(beta, &rate, FULL)?;
+        let path = self.needed(beta)?;
+        let [ln_kappa, inverse, tail] = self.integrate(path, beta, &rate, FULL)?;
         let change = |manner: Manner| -> Result<f64, SiError> {
-            Ok((self.integrate(beta, &rate, manner)?[0] - ln_kappa).abs())
+            Ok((self.integrate(path, beta, &rate, manner)?[0] - ln_kappa).abs())
         };
         let smearing = change(Manner {
             smeared: false,
@@ -678,14 +732,15 @@ impl BendPath {
     /// `ln κ`, the mean of `1/A`, and the share beyond the last point.
     fn integrate(
         &self,
+        path: &[Held],
         beta: f64,
         rate: &impl Fn(HeldBarrier) -> Result<f64, SiError>,
         manner: Manner,
     ) -> Result<[f64; 3], SiError> {
-        let end = self.points.len() - 1;
+        let end = path.len() - 1;
         let mut kept: Vec<usize> = (0..end).step_by(manner.stride).collect();
         kept.push(end);
-        let points: Vec<&Held> = kept.iter().map(|&i| &self.points[i]).collect();
+        let points: Vec<&Held> = kept.iter().map(|&i| &path[i]).collect();
         let amplitudes: Vec<f64> = points.iter().map(|point| point.amplitude).collect();
         let over = |point: &Held| point.quartic / (8.0 * PI * point.omega.powi(3));
         let least = over(points[0]) * (-manner.widest).exp();
@@ -770,12 +825,26 @@ impl BendPath {
         };
         let ln_kappa = whole.ln() + highest + turns - harmonic;
         if !(ln_kappa.is_finite() && tail <= LARGEST_TAIL) {
-            return Err(SiError::runtime(
-                "the path along the bend ends before the integral over it does",
-            ));
+            return Err(SiError::runtime(format!(
+                "the path along the bend ends before the integral over it does{}",
+                because(&self.stopped)
+            )));
         }
         Ok([ln_kappa, weighted / whole, tail])
     }
+}
+
+/// Whether the path has all that `beta` needs. Colder temperatures need less of it.
+fn ends(points: &[Held], at_saddle: f64, beta: f64) -> bool {
+    let last = &points[points.len() - 1];
+    let lowest = (points.iter()).fold(f64::INFINITY, |least, point| least.min(point.energy));
+    points.len() >= FEWEST_POINTS
+        && last.amplitude > at_saddle
+        && beta * (last.energy - lowest) > TOP
+}
+
+fn because(stopped: &Option<String>) -> String {
+    (stopped.as_ref()).map_or_else(String::new, |reason| format!(": {reason}"))
 }
 
 /// `ln Π x/sinh x`, `x = β√λ/2`, and `x/sin x` where `λ < 0`.
@@ -972,7 +1041,18 @@ mod tests {
         masses: &[f64],
         x_ts: &[f64],
         beta: f64,
-    ) -> Result<Option<BendAverage>, SiError> {
+    ) -> Result<Result<BendAverage, OtherBend>, SiError> {
+        path(&mut pes, masses, x_ts, beta)?
+            .map(|path| path.ln_kappa(beta))
+            .map_or_else(|other| Ok(Err(other)), |rate| rate.map(Ok))
+    }
+
+    fn path<P: Pes>(
+        pes: &mut P,
+        masses: &[f64],
+        x_ts: &[f64],
+        warmest: f64,
+    ) -> Result<Result<BendPath, OtherBend>, SiError> {
         let system = ColdSystem {
             masses,
             x_ts,
@@ -980,9 +1060,8 @@ mod tests {
             molecule: true,
             periodic: false,
         };
-        let modes = saddle_modes(&mut pes, x_ts, masses, system_motion(&system)?)?;
-        let path = BendPath::new(&mut pes, &system, &modes, beta)?;
-        path.map(|path| path.ln_kappa(beta)).transpose()
+        let modes = saddle_modes(pes, x_ts, masses, system_motion(&system)?)?;
+        BendPath::new(pes, &system, &modes, warmest)
     }
 
     /// The path integral over all nine coordinates has 64 beads, and its error of the
@@ -1099,7 +1178,96 @@ mod tests {
         let masses = masses(&[12.0, 1.0, 12.0]);
         let saddle = Row::STRAIGHTENS.saddle();
         let rate = at(Row::STRAIGHTENS, &masses, &saddle, 1e7);
-        assert!(rate?.is_none());
+        assert_eq!(rate?.err(), Some(OtherBend::Rigid));
+        Ok(())
+    }
+
+    /// Another temperature in the input makes the path longer, and no more.
+    #[test]
+    fn a_warmer_temperature_changes_no_rate() -> Result<(), SiError> {
+        let masses = masses(&[12.0, 1.0, 12.0]);
+        let saddle = Row::STRAIGHTENS.saddle();
+        let beta = |kelvin: f64| 1.0 / (KB_DEFAULT * kelvin);
+        let find = |warmest: f64| {
+            path(
+                &mut Row::STRAIGHTENS.with_noise(0.0),
+                &masses,
+                &saddle,
+                beta(warmest),
+            )
+        };
+        let warm = find(188.0)?.expect("a bend");
+        let places = |points: &[Held]| -> Vec<[f64; 2]> {
+            (points.iter().map(|point| [point.amplitude, point.energy])).collect()
+        };
+        for kelvin in [30.0, 45.0] {
+            let alone = find(kelvin)?.expect("a bend");
+            assert!(alone.points.len() < warm.points.len());
+            let needed = warm.needed(beta(kelvin))?;
+            assert_eq!(places(needed), places(&alone.points));
+        }
+        assert!(warm.ln_kappa(beta(200.0)).is_err());
+        Ok(())
+    }
+
+    /// A bend that is not found is an error, and no bend of another kind.
+    #[test]
+    fn a_failed_search_is_not_another_bend() -> Result<(), SiError> {
+        struct Fails(Row, usize);
+        impl Pes for Fails {
+            fn evaluate(&mut self, xs: &[f64], a: usize, b: usize, order: u8) -> PesDeriv {
+                self.0.evaluate(xs, a, b, order)
+            }
+
+            fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+                self.1 = (self.1.checked_sub(1)).ok_or_else(|| SiError::runtime("no force"))?;
+                self.0.settled(x)
+            }
+
+            fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+                self.0.product(x, v)
+            }
+
+            fn has_directional_second_derivative(&self) -> bool {
+                self.0.has_directional_second_derivative()
+            }
+        }
+        let masses = masses(&[12.0, 1.0, 12.0]);
+        let saddle = Row::STRAIGHTENS.saddle();
+        let beta = 1.0 / (KB_DEFAULT * 195.0);
+        let mut counted = Fails(Row::STRAIGHTENS, usize::MAX);
+        let whole = path(&mut counted, &masses, &saddle, 0.3 * beta)?.expect("a bend");
+        let calls = usize::MAX - counted.1;
+        for left in [1, calls / 8] {
+            let mut pes = Fails(Row::STRAIGHTENS, left);
+            assert!(path(&mut pes, &masses, &saddle, beta).is_err(), "{left}");
+        }
+        // Beyond what the colder temperature needs.
+        let mut pes = Fails(Row::STRAIGHTENS, calls - 1);
+        let short = path(&mut pes, &masses, &saddle, 0.3 * beta)?.expect("a bend");
+        assert!(short.stopped.is_some());
+        assert_eq!(short.ln_kappa(beta)?, whole.ln_kappa(beta)?);
+        Ok(())
+    }
+
+    /// In H + CH4 the hydrogens beside the axis would lie on each other. This is known
+    /// from the geometry, without a force.
+    #[test]
+    fn a_molecule_whose_atoms_would_meet_has_another_bend() -> Result<(), SiError> {
+        let text = include_str!("../examples/geometries/h-ch4-cbe.xyz");
+        let x_ts: Vec<f64> = (text.lines().skip(2))
+            .flat_map(|line| line.split_whitespace().skip(1))
+            .map(|value| value.parse().expect("a coordinate"))
+            .collect();
+        let system = ColdSystem {
+            masses: &masses(&[1.0, 12.0, 1.0, 1.0, 1.0, 1.0]),
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let found = Frame::new(&mut Row::STRAIGHTENS.with_noise(0.0), &system, 1.0, 1000.0)?;
+        assert_eq!(found.err(), Some(OtherBend::AtomsMeet));
         Ok(())
     }
 

@@ -2278,6 +2278,7 @@ impl Molecule {
             state_sum: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
+        let least_error = found.map_or(0.0, |total| total.least_error);
         let crossed = match (record.refusal.is_none(), prepared, solved) {
             (true, Ok((channels, ..)), Ok(solved)) => channels
                 .into_iter()
@@ -2286,7 +2287,7 @@ impl Molecule {
                     let solved = solved.ok()?;
                     Some(Crossed {
                         log_rate: solved.log + per_second + ln_certified(channel.kind.count as f64),
-                        error: solved.error,
+                        error: solved.error.map(|error| error.max(least_error)),
                         log_internal: channel.log_internal_flux(&solved.path, beta),
                         log_ratio_to_exact: solved.log_ratio_to_exact(),
                         path: solved.path,
@@ -3821,6 +3822,7 @@ pub(super) struct Crossed<'a> {
     pub path: LobattoGoldenRate,
     /// `ln k` of all of them, in atomic units.
     pub log_rate: f64,
+    /// Error of `log_rate`, at least the one that the whole row has for the choice of its path.
     pub error: Option<f64>,
     /// `ln(k Q)` of one of them with the partition function `Q` of the vibrations of the
     /// reactant, without the turn of the molecule as a rigid body.
@@ -7804,11 +7806,13 @@ mod tests {
         let orders = "the minimum of the product is 3.32 kcal/mol above that of the reactant, and \
                       its lowest level is 1.67 kcal/mol below that of the reactant";
         let soft = in_opposite_orders();
-        let row = soft.thermal_row(2_000.0, 1e-4);
+        let (row, crossed) = soft.thermal(2_000.0, 1e-4);
         assert_eq!(
             (row.status, row.ln_rate_error),
             ("ok", Some(CHOICE_OF_PATH))
         );
+        // The rate at any coupling has the error from here.
+        assert_eq!(crossed[0].error, Some(CHOICE_OF_PATH));
         assert_eq!(row.channels.unwrap()[0].ln_error, Some(CHOICE_OF_PATH));
         let warning = row.warning.unwrap();
         assert!(warning.contains(orders), "{warning}");

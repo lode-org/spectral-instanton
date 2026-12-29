@@ -1589,6 +1589,7 @@ impl Diabatic {
                 Some(found) => Some(TimeIntegralRecord::new(found, log_unit, beta)),
                 None => self.records_over_time(wells, log_unit, beta),
             },
+            level_mean: None,
             reach: None,
             state_sum: None,
             wall_seconds: started.elapsed().as_secs_f64(),

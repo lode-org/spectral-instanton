@@ -247,7 +247,7 @@ masses_amu = [12.0, 15.9949146, 1.00782503, 1.00782503, 1.00782503]
 coupling_cm1 = 40.8
 #+end_src
 
-$k_\mathrm{GR}$ is the rate of the golden-rule command, with the rotation of the molecule, all equivalent crossings and the noise of the forces. So the limit of a weak coupling is that rate. The coupling is the same at every geometry. States from potlibc have one that changes, see [[*A coupling that changes with the geometry][below]].
+$k_\mathrm{GR}$ is the rate of the golden-rule command, with the rotation of the molecule, all equivalent crossings and the noise of the forces. So the limit of a weak coupling is that rate. Two atoms with engines are the exception: the golden-rule command has the [[file:golden-rule-command.org::*Two atoms at a temperature][mean over their levels]], and the limit here is the instanton, which is =ln_instanton_rate= in =level_mean= there. For S-H at 300 K it is 8 % below the mean. The coupling is the same at every geometry. States from potlibc have one that changes, see [[*A coupling that changes with the geometry][below]].
 
 The rate on the lower surface needs both states at thousands of geometries, too many for an engine. The command makes a smooth state from a few Hessians for it:
 

@@ -134,20 +134,16 @@ impl Channel<'_> {
     /// these are changes of the fluctuations with the time, which would count twice. A straight
     /// crossing leaves its bends out here, and one close to a line in [`Self::twice`].
     fn fixed_correlation(&self, beta: f64, has_bend: bool) -> Option<(Correlation, f64)> {
-        // An inverted path has a negative time on one surface and no closed form.
-        let time = match closed_path(&self.internal, beta) {
-            Some(path) => beta * (1.0 - path.share),
-            None => self.quadratic_path(beta, 1.0).leading?.product_time,
-        };
-        let surfaces = self.internal.each_ref().map(Quadratic::parts);
+        let whole = self.correlation(beta).ok()?;
+        let time = self.harmonic_path(&whole).ok()?.time;
         if self.split.modes == 5 && has_bend {
-            let along = within(surfaces, &self.along_the_line()?);
+            let along = within(self.surfaces(), &self.along_the_line()?);
             let along = along
                 .each_ref()
                 .map(|(energy, slope, hessian)| (*energy, &slope[..], &hessian[..]));
             return Some((Correlation::new(along, beta).ok()?, time));
         }
-        Some((Correlation::new(surfaces, beta).ok()?, time))
+        Some((whole, time))
     }
 
     /// The internal directions of a straight crossing that keep it straight.
@@ -181,8 +177,7 @@ impl Channel<'_> {
             return Some(0.0);
         }
         let time = beta - path.orbit.tau();
-        let surfaces = self.internal.each_ref().map(Quadratic::parts);
-        let whole = Correlation::new(surfaces, beta).ok()?.log_start(time)?;
+        let whole = self.correlation(beta).ok()?.log_start(time)?;
         Some(whole - self.fixed_correlation(beta, has_bend)?.0.log_start(time)?)
     }
 
@@ -218,7 +213,7 @@ impl Channel<'_> {
         let belongs = check
             .quadratic
             .as_ref()
-            .is_none_or(|own| matches!(own.integral, Integral::OfPath(_)));
+            .map_or(true, |own| matches!(own.integral, Integral::OfPath(_)));
         let log = first.filter(|_| belongs).and_then(|first| {
             let (_, time) = self.fixed_correlation(beta, has_bend)?;
             let distance = (first.time - time).abs() * first.curvature.sqrt();
@@ -298,17 +293,25 @@ impl Channel<'_> {
             keep_coarse: true,
             ..self.options(beta)
         };
-        let closed = self.molecule.engines.is_none().then(|| {
-            let mut surfaces = self.internal.clone();
-            surfaces[1].energy += lift;
-            closed_path(&surfaces, beta).map(|start| self.placed(start))
+        let own = Start::of_path(path, beta);
+        let raised = self.correlation(beta).and_then(|surfaces| {
+            let [still, raised] = [0.0, lift].map(|lift| {
+                let surfaces = surfaces.lifted(lift);
+                let path = self.harmonic_path(&surfaces)?;
+                Ok::<_, SiError>(self.placed(Start::of_harmonic(&surfaces, &path)))
+            });
+            Ok([still?, raised?])
         });
-        let mut starts = closed
-            .flatten()
-            .into_iter()
-            .chain([Start::of_path(path, beta)]);
-        starts.find_map(|start| {
-            self.lifted(lift, start, beta, coupling, &options, thorough)
+        let starts = match raised {
+            Ok([_, raised]) if self.molecule.engines.is_none() => {
+                vec![[raised.clone(), raised], [own.clone(), own]]
+            }
+            // The path of the engines moves about as the one on the quadratic surfaces does.
+            Ok([still, raised]) => vec![[own.clone().moved(&still, &raised), own]],
+            Err(_) => vec![[own.clone(), own]],
+        };
+        starts.into_iter().find_map(|starts| {
+            self.lifted(lift, starts, beta, coupling, &options, thorough)
                 .ok()
         })
     }
@@ -545,14 +548,14 @@ impl Channel<'_> {
     fn free_rotation(&self) -> Option<FreeRotation> {
         let masses: Vec<f64> = self.masses.iter().step_by(3).copied().collect();
         let tensors = self.internal.each_ref().map(|surface| {
-            let state = Principal::new(surface).ok()?;
-            let mut bottom = vec![0.0; surface.gradient.len()];
-            let modes = state.curvatures.iter().zip(&state.slopes);
-            for ((curvature, slope), direction) in modes.zip(&state.directions) {
-                if *curvature > 0.0 {
-                    for (value, part) in bottom.iter_mut().zip(direction) {
-                        *value -= slope / curvature * part;
-                    }
+            let count = surface.gradient.len();
+            let (curvatures, columns) = linalg::eigh(&surface.hessian, count).ok()?;
+            let mut bottom = vec![0.0; count];
+            for (k, curvature) in curvatures.iter().enumerate().filter(|(_, own)| **own > 0.0) {
+                let direction: Vec<f64> = columns.iter().skip(k).step_by(count).copied().collect();
+                let step = exact_dot_f64(&direction, &surface.gradient) / curvature;
+                for (value, part) in bottom.iter_mut().zip(&direction) {
+                    *value -= step * part;
                 }
             }
             Some(inertia_tensor(&self.geometry(&bottom), &masses))

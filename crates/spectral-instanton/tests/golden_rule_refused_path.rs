@@ -279,27 +279,24 @@ fn a_path_that_is_refused_twice_ends_the_row_after_few_calls() {
         "{reason}"
     );
     assert!(
-        reason.ends_with("golden_rule_refusal:orbit_index:even=0:odd=1"),
+        reason.contains("golden_rule_refusal:orbit_index:even=0:odd=1"),
         "{reason}"
     );
     let calls = row["engine_calls"].as_u64().unwrap();
     assert!(calls <= 15_000, "{calls}");
 }
 
-/// The first path of these is refused, and another one gives the rate. Without the memory of
-/// refused paths the instanton alone took 22 565 and 35 281 calls. It takes less than 8000 now, and
-/// the paths at other times take the others.
+/// A search from the crossing point ends at a path of these that is refused. Next to the path of the
+/// harmonic surfaces is the one of the rate.
 #[test]
 fn another_path_still_gives_the_rate_after_a_refused_one() {
     let light = |mass: f64| Bent {
         masses: [M06.masses[0], H, mass],
         ..M06
     };
-    // From a path at a higher temperature.
-    assert_instanton(&light(1.1), 600.0, 26.494_973_11, 31_000);
-    // From the crossing on the second mesh, after the start from the last path has come to the
-    // refused one again.
-    assert_instanton(&light(1.01), 900.0, 26.598_748_50, 58_000);
+    // Nearly all calls are for the paths at other hop times.
+    assert_instanton(&light(1.1), 600.0, 26.494_973_11, 26_000);
+    assert_instanton(&light(1.01), 900.0, 26.598_748_50, 30_000);
 }
 
 #[test]

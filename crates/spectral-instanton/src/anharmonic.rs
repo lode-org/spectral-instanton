@@ -544,7 +544,7 @@ impl<'m> Placed<'m> {
         match held {
             Held::Nothing => {}
             Held::Bend(pair) => {
-                let (_, plane) = pair.on(&ring.sector(&blocks, -1.0, &border, k))?;
+                let (_, plane) = pair.on(&ring.sector(&blocks, -1.0, &border, k), &ring.root)?;
                 border = orthonormal(&joined(&border, k, &plane, 2), k + 2)?;
                 k += 2;
             }

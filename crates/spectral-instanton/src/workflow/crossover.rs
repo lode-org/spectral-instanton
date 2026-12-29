@@ -1004,6 +1004,7 @@ fn unknown_pairs(row: &RateRecord) -> Option<&str> {
 /// is no estimate of its error. This comes after every step that can take the bar away,
 /// because the reason says that the bar has the shift.
 fn charge_harmonic_modes(row: &mut RateRecord, counts: f64) {
+    row.bend_left_out = None;
     let formula = row.recommended.as_ref().map(|best| best.formula);
     let harmonic = matches!(formula, Some(Formula::Plain | Formula::Uniform));
     let bend = matches!(
@@ -1014,13 +1015,14 @@ fn charge_harmonic_modes(row: &mut RateRecord, counts: f64) {
     if !known {
         return;
     }
-    let made = soft_shift(row).map(|shift| (shift + counts).abs());
+    let made = soft_shift(row).filter(|_| harmonic);
+    let made = made.map(|shift| (shift + counts).abs());
     // Beside a refused integral the warning says that the bar has no shift.
     let refused = (row.bend.as_ref()).is_some_and(|bend| bend.integrated.ln_kappa.is_none());
-    let guessed = (row.bend_estimate.as_ref()).filter(|_| !refused);
-    let guessed = guessed.and_then(|bend| Some((bend.shift?.abs(), bend.bar.unwrap_or(0.0))));
-    let gap = made.or(guessed.map(|(size, error)| size + error));
-    let gap = gap.filter(|_| harmonic);
+    let guessed = harmonic && made.is_none() && !refused;
+    let guessed = row.bend_estimate.as_ref().filter(|_| guessed);
+    let guessed = guessed.and_then(|bend| Some((bend.shift?, bend.bar.unwrap_or(0.0))));
+    let gap = made.or(guessed.map(|(shift, error)| shift.abs() + error));
     let beside = other_pairs(row).map(|others| others.shift);
     let at_saddle = soft_part(row).filter(|_| formula == Some(Formula::Uniform));
     let held = at_saddle.and_then(Result::ok).unwrap_or(0.0);
@@ -1031,21 +1033,22 @@ fn charge_harmonic_modes(row: &mut RateRecord, counts: f64) {
         return;
     };
     *bar += (gap.unwrap_or(0.0) + beside.unwrap_or(0.0) - held).max(0.0);
-    if let Some(gap) = gap {
-        let _ = if made.is_some() {
-            write!(
-                best.reason,
-                ". The integral over the soft mode is not used, because it moves ln kappa by only \
-                 {gap:.2}{}, which the bar contains",
-                with_counts(counts)
-            )
-        } else {
-            write!(
-                best.reason,
-                ". The integral over the bend would move ln kappa by up to about {gap:.2}, which \
-                 the bar contains"
-            )
-        };
+    if let Some(gap) = made {
+        let _ = write!(
+            best.reason,
+            ". The integral over the soft mode is not used, because it moves ln kappa by only \
+             {gap:.2}{}, which the bar contains",
+            with_counts(counts)
+        );
+    }
+    if let Some((shift, error)) = guessed {
+        let _ = write!(
+            best.reason,
+            ". The bar contains how far the integral over the bend would move ln kappa, {:.2} \
+             with an error of {error:.2}",
+            shift.abs()
+        );
+        row.bend_left_out = Some(shift);
     }
     if let Some(shift) = beside.filter(|shift| *shift > 0.0) {
         let _ = write!(
@@ -1907,6 +1910,75 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_bend_that_is_only_estimated_widens_the_bar_by_its_shift_and_error() {
+        let config = turning();
+        let settled = |formula, ratio, soft: Option<f64>, shift: Option<f64>| {
+            let mut row = row(80.0, 80.0);
+            row.bend = None;
+            row.bend_estimate = Some(BendEstimate {
+                shift,
+                bar: shift.map(|_| 0.02),
+                ..BendEstimate::default()
+            });
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(80.0),
+                temperature_ratio: ratio,
+                soft_modes: soft.map(Ok),
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(Recommendation {
+                bar: Some(0.25),
+                ..best(formula, 80.0)
+            });
+            settle(&config, &mut row);
+            // Settling again must not add it twice.
+            settle_counts(&config, &mut row, 0.0);
+            row
+        };
+        for (formula, ratio, soft, expected) in [
+            (Formula::Plain, 0.5, None, 0.25 + 0.17),
+            (Formula::Plain, 0.5, Some(0.05), 0.25 + 0.17),
+            (Formula::Uniform, 0.8, None, 0.25 + 0.17),
+            // The part of the soft modes at the saddle counts once.
+            (Formula::Uniform, 0.8, Some(0.05), 0.25 + 0.17),
+            (Formula::Uniform, 0.8, Some(0.2), 0.25 + 0.2),
+            (Formula::Uniform, 1.2, None, 0.25 + 0.17),
+            (Formula::Uniform, 1.2, Some(0.2), 0.25 + 0.2),
+        ] {
+            for shift in [0.15, -0.15] {
+                let row = settled(formula, ratio, soft, Some(shift));
+                let best = row.recommended.as_ref().expect("rate");
+                let bar = best.bar.expect("bar");
+                assert_eq!((best.formula, best.ln_kappa), (formula, 80.0));
+                assert!(
+                    (bar - expected).abs() < 1.0e-12,
+                    "{formula:?} {soft:?} {bar}"
+                );
+                assert!(best.reason.contains("0.15 with an error of 0.02"));
+                assert_eq!(row.status, "ok");
+            }
+        }
+        // Too soft for the estimate: the row warns, and its bar still has the estimate.
+        for shift in [-0.24, -0.5_f64] {
+            let row = settled(Formula::Plain, 0.5, None, Some(shift));
+            let bar = row.recommended.as_ref().and_then(|best| best.bar);
+            assert!((bar.expect("bar") - 0.27 - shift.abs()).abs() < 1.0e-12);
+            assert_eq!(row.bend_left_out, Some(shift));
+            let warning = row.warning.expect("a soft bend");
+            assert!(
+                warning.contains("The bar contains this estimate"),
+                "{warning}"
+            );
+        }
+        let row = settled(Formula::Plain, 0.5, None, None);
+        let best = row.recommended.as_ref().expect("rate");
+        assert!((best.bar.expect("bar") - 0.25).abs() < 1.0e-12);
+        assert_eq!(row.bend_left_out, None);
+        assert!(!best.reason.contains("The bar contains"), "{}", best.reason);
+        assert!(row.warning.expect("a soft bend").contains("not contain"));
+    }
+
+    #[test]
     fn only_a_system_with_another_mode_has_one_across_the_path() {
         let system = |rigid: &str| -> SystemConfig {
             toml::from_str(&format!("name = \"s\"\n{rigid}")).expect("system")
@@ -2476,8 +2548,8 @@ pub(super) mod tests {
         assert!(reason.contains("bend_integral = true"), "{reason}");
         assert!(warning.is_none());
         let (reason, warning) = settled(Some(-0.1), Formula::Uniform);
-        assert!(reason.contains("about 0.10, which the bar contains"));
-        assert!(warning.is_none(), "{reason}");
+        assert!(reason.contains("The bar contains"), "{reason}");
+        assert!(warning.is_none());
         for shift in [Some(-0.31), None] {
             let warning = settled(shift, Formula::Uniform).1.expect("a soft bend");
             assert!(warning.contains("not integrated"), "{warning}");
@@ -2759,6 +2831,7 @@ pub(super) mod tests {
         );
         // A rate with the integral over the bend keeps it.
         for formula in [Formula::Uniform, Formula::UniformBendIntegrated] {
+            // It holds more than the shift at the saddle already.
             let (own, total, _, _) = settled(Ok(0.7), formula, 1.2, Some(0.05));
             near(own, 0.8);
             near(total, 0.8);

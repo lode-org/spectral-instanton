@@ -159,7 +159,8 @@ pub struct AnharmonicBar {
     pub noise: Option<f64>,
     /// The size of the last order that is kept, as the estimate of what the
     /// left ones add: `correction`, or `largest_mode`, `resummation` or
-    /// `zero_point_push` where that is larger.
+    /// `zero_point_push` where that is larger. On a curved path it also has what
+    /// `resonance.curvature` says the orbit can miss.
     pub next_order: Option<f64>,
     /// Next to the crossover, the bar of the orbits and the largest change when
     /// one is left out of the integral over the energy, or the energies past

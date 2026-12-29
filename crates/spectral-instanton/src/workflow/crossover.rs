@@ -29,12 +29,11 @@ const SAME_RATE: f64 = 0.1;
 /// Distance in `ln κ` between a plain rate next to the crossover and the one
 /// its neighbours give that marks the plain one as wrong.
 const NEIGHBOUR_TOLERANCE: f64 = 0.1;
-/// Error that the estimate of the bend may have, as a factor, before a rate that
-/// needs the integral goes without it. On H + CH4 it was off by less than a tenth
-/// from 300 to 120 K.
+/// Factor by which the estimate of the bend stays below what a rate allows that
+/// goes without the integral. Its own error can ask for more.
 const ESTIMATE_MARGIN: f64 = 1.5;
-/// Largest estimate that is trusted. It grows too slowly for a softer bend: on
-/// H + CH4 at 100 K it is 0.40, and the integral gives 0.59.
+/// Largest estimate that a rate goes without the integral for, whatever its bar
+/// is. A softer bend is close to the temperature where the orbit splits.
 const ESTIMATE_LIMIT: f64 = 0.3;
 
 /// Where the plain rate ends, and the orbits that carry the uniform one there.
@@ -812,13 +811,17 @@ pub(super) fn needs_bend(row: &RateRecord) -> bool {
     let best = row.recommended.as_ref();
     let estimate = row.bend_estimate.as_ref();
     best.is_some()
-        && estimate.is_some_and(|bend| !stays_within(bend, allowed(best) / ESTIMATE_MARGIN))
+        && estimate.is_some_and(|bend| !stays_within(bend, allowed(best), ESTIMATE_MARGIN))
 }
 
-/// Whether the bend moves the rate by no more than `allowed`, by its estimate.
-fn stays_within(bend: &BendEstimate, allowed: f64) -> bool {
-    bend.shift
-        .is_some_and(|shift| shift.abs() <= allowed.min(ESTIMATE_LIMIT))
+/// Whether the bend moves the rate by no more than `allowed`, by its estimate
+/// times `margin` and by its estimate with its error.
+fn stays_within(bend: &BendEstimate, allowed: f64, margin: f64) -> bool {
+    bend.shift.is_some_and(|shift| {
+        let size = shift.abs();
+        let most = (margin * size).max(size + bend.bar.unwrap_or(0.0));
+        most <= allowed && size <= ESTIMATE_LIMIT
+    })
 }
 
 /// Whether the uniform rate of a row comes from the orbits of the crossover.
@@ -1446,14 +1449,15 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
 /// The warning of a row whose bend was not integrated because the recommended
 /// rate would not change.
 fn left_out(bend: &BendEstimate, allowed: f64, held: f64) -> Option<String> {
-    if stays_within(bend, allowed + held) {
+    if stays_within(bend, allowed + held, 1.0) {
         return None;
     }
     let what = match (bend.shift, &bend.refusal) {
         (Some(shift), _) => format!(
-            "is soft and is not integrated. That would {} ln kappa by about {:.2} or more",
+            "is soft and is not integrated. That would {} ln kappa by about {:.2}{}",
             if shift < 0.0 { "lower" } else { "raise" },
-            shift.abs()
+            shift.abs(),
+            (bend.bar).map_or(String::new(), |bar| format!(", with an error of {bar:.2}"))
         ),
         (None, refusal) => format!(
             "may be soft and is not integrated, and the estimate of what that would change was \

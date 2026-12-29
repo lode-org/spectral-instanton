@@ -136,6 +136,16 @@ pub(crate) fn change(logs: &[f64], misfits: &[f64]) -> f64 {
     sum(0.0) - sum(1.0)
 }
 
+/// Largest effect of `changes` of the integral on a rate. The rate stands on an orbit
+/// whose action less the one of the slope is `reference`. Its own action drops out of
+/// the rate, so the change of the integral is the whole error. Where the bar of that
+/// orbit has the way from the saddle to it, the rest is the change with `reference`.
+pub(crate) fn largest(changes: &[f64], reference: f64) -> f64 {
+    changes.iter().fold(0.0, |most, change| {
+        most.max(change.abs()).max((change + reference).abs())
+    })
+}
+
 /// `misfit`, the change of a rate at `beta` by its energies. Refused where that is more
 /// than [`LARGEST_ENERGY_JUMP`] does to a rate.
 pub(crate) fn within_limit(misfit: f64, beta: f64) -> Result<f64, SiError> {
@@ -209,6 +219,13 @@ mod tests {
         let half = -(0.5 * (1.0 + 0.2_f64.exp())).ln();
         assert!((change(&logs, &[0.0, 0.2, 5.0]) - half).abs() < 1e-9);
         assert!((change(&logs, &[0.3; 3]) + 0.3).abs() < 1e-14);
+    }
+
+    #[test]
+    fn the_misfit_of_the_orbit_takes_nothing_off_the_integral() {
+        assert_eq!(largest(&[0.11, -0.05], -0.21), 0.26);
+        assert_eq!(largest(&[0.11], -0.21), 0.11);
+        assert_eq!(largest(&[], 0.3), 0.0);
     }
 
     #[test]

@@ -1064,7 +1064,10 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
                 misfit(angle, self.ring.gradient(y)?.0)
             }
         };
-        Ok((held_action::change(&logs, &misfits) + reference).abs())
+        Ok(held_action::largest(
+            &[held_action::change(&logs, &misfits)],
+            reference,
+        ))
     }
 }
 
@@ -1277,11 +1280,14 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
         )));
     }
     let mut circle = Circle::new(&mut ring, &turn, coarse.saddle.clone(), false)?;
+    let stable = coarse.turned.as_ref().map(|(y, _)| y.as_slice());
     let fall = settings.fall;
     let mut angles = 2;
     let mut low = circle.integral(angles, fall)?;
     let (high, change) = loop {
         if 2 * angles > settings.maximum_angles {
+            // No number of angles resolves a step of the energy.
+            held_action::within_limit(circle.misfit(stable)?, beta)?;
             return Err(SiError::runtime(format!(
                 "{angles} angles do not resolve the rotation"
             )));
@@ -1303,7 +1309,7 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
             (least.min(held.action), most.max(held.action))
         });
     let inertia = inertia(&circle);
-    let energies = circle.misfit(coarse.turned.as_ref().map(|(y, _)| y.as_slice()))?;
+    let energies = circle.misfit(stable)?;
 
     let tilted =
         Circle::new(&mut ring, &turn, coarse.saddle.clone(), true)?.integral(angles, fall)?;

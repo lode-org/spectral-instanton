@@ -1001,10 +1001,9 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Largest change of a rate when the actions along the rays come from their
-    /// slopes. `reference` is the action of the orbit of its Gaussian rate less the
-    /// one of the slope.
+    /// slopes, see [`held_action::largest`].
     fn largest_misfit(&self, reference: f64) -> f64 {
-        (self.misfits.iter()).fold(0.0, |most, misfit| most.max((misfit + reference).abs()))
+        held_action::largest(&self.misfits, reference)
     }
 
     fn weight_of(&mut self, y: &[f64], frame: &Frame, held: bool) -> Result<Weight, SiError> {

@@ -6935,7 +6935,8 @@ mod tests {
         let row = molecule.thermal_row(200.0, 1e-4);
         assert_eq!(row.status, "ok");
         assert!(row.ln_rate_error.is_some() && row.correlation_return.is_none());
-        let warning = row.warning.unwrap();
+        assert_eq!(row.warning, None);
+        let warning = row.level_mean.unwrap().instanton_warning.unwrap();
         assert!(warning.contains("takes it apart"), "{warning}");
         assert!(!warning.contains("comes back"), "{warning}");
         // Above the energy where the bond breaks there are no levels to count.

@@ -174,24 +174,26 @@ fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
         let exact = number(without_fit, "exact_rate_per_s");
         assert_eq!(row["status"], "ok", "{row:#}");
         let off = (number(row, "rate_per_s") / exact).ln().abs();
-        assert!(
-            off < 0.18 && off < number(row, "ln_rate_error"),
-            "{off}: {row:#}"
-        );
-        // Two for the Hessian of the product, and then one for each geometry of the fit.
-        assert!(number(row, "engine_calls") < 30.0, "{row:#}");
+        // The one coordinate has the rotation in first order only.
+        assert!(off < 0.01, "{off}: {row:#}");
+        assert!(number(row, "engine_calls") < 400.0, "{row:#}");
+        let integral = &row["level_mean"];
+        assert_eq!(integral["instanton_status"], "ok", "{row:#}");
+        let bar = number(integral, "ln_instanton_rate_error");
+        let left = (number(integral, "ln_instanton_rate") - exact.ln()).abs();
+        assert!(left < 0.18 && left < bar, "{left}: {row:#}");
         let time = &row["time_integral"];
         let fit = &time["surface_fit"];
         assert_eq!(row["target_met"], true, "{row:#}");
         assert!(number(fit, "gradients") >= 4.0, "{row:#}");
-        assert!(number(fit, "ln_error") + number(time, "ln_error") <= number(row, "ln_rate_error"));
+        assert!(number(fit, "ln_error") + number(time, "ln_error") <= bar);
         let hop = time["hop_bohr"].as_array().unwrap();
         assert!(hop.len() == 6, "{row:#}");
         // The same method on the surfaces themselves, which have the rotation of the bond.
-        let apart = number(row, "ln_rate") - number(without_fit, "ln_rate");
+        let apart = number(integral, "ln_instanton_rate") - number(without_fit, "ln_rate");
         let left = number(fit, "ln_error");
         assert!(apart.abs() < left && left < 0.15, "{apart}: {row:#}");
-        let wider = number(row, "ln_rate_error") - number(without_fit, "ln_rate_error");
+        let wider = bar - number(without_fit, "ln_rate_error");
         assert!(wider < left + 0.03, "{wider}: {row:#}");
     }
 }

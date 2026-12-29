@@ -174,10 +174,7 @@ pub(in super::super) enum AtAnEnergy {
 #[derive(Clone, Copy, Debug)]
 pub(in super::super) struct TurningLevel {
     /// Square of this angular momentum.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only the tests read it")
-    )]
+    #[cfg_attr(not(test), expect(dead_code, reason = "only the tests read it"))]
     pub square: f64,
     /// Change of the energy with `square`.
     pub change: f64,

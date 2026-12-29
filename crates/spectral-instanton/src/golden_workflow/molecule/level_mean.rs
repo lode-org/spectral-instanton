@@ -330,7 +330,8 @@ impl Molecule {
             ln_rate: Some(log),
             ln_rate_error: error,
             noise_bar: noise.filter(|noise| noise.is_finite()),
-            target_met: None,
+            target_met: (row.target_met)
+                .map(|_| error.is_some_and(|error| error <= std::f64::consts::LN_2)),
             gradients: Some(row.gradients.unwrap_or(0) + cost.gradients),
             engine_calls: self.engine_calls_since(calls_before),
             warning: joined(warnings),
@@ -457,19 +458,30 @@ impl Channel<'_> {
 
 impl GoldenRecord {
     /// The row with its instanton, which can miss the rate of two atoms by any factor without a
-    /// sign. Its error does not hold that.
+    /// sign. Its error does not hold that. An integral over real time has an error that is
+    /// estimated against the exact rate, and keeps it.
     fn without_levels(self, reason: &str) -> Self {
         if self.refusal.is_some() {
             return self;
         }
-        let missing = format!(
-            "the rate is that of an instanton, which can be wrong by any factor for two atoms, \
-             because the mean over the levels of the bond has no result: {reason}"
-        );
+        let no_mean = format!("the mean over the levels of the bond has no result: {reason}");
+        let (missing, ln_rate_error) = match self.time_integral {
+            Some(_) => (
+                format!("the rate is that of an integral over real time, because {no_mean}"),
+                self.ln_rate_error,
+            ),
+            None => (
+                format!(
+                    "the rate is that of an instanton, which can be wrong by any factor for two \
+                     atoms, because {no_mean}"
+                ),
+                None,
+            ),
+        };
         Self {
             status: "approximate",
-            ln_rate_error: None,
-            target_met: self.target_met.map(|_| false),
+            ln_rate_error,
+            target_met: (self.target_met).map(|met| met && ln_rate_error.is_some()),
             warning: joined([missing].into_iter().chain(self.warning)),
             ..self
         }

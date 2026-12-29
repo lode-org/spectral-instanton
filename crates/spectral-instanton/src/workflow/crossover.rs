@@ -136,6 +136,10 @@ pub struct UniformSummary {
     /// The orbit of the row, where it has one.
     #[serde(skip)]
     pub own: Option<OwnOrbit>,
+    /// Whether the rate comes from the orbits of the crossover and not from the
+    /// orbit of the row alone.
+    #[serde(skip)]
+    pub shared: bool,
     /// The part of the bar for the soft modes, until [`settle`] puts it into the
     /// bars. No formula is chosen by it either.
     #[serde(skip)]
@@ -588,6 +592,7 @@ pub(super) fn add_uniform<P: Pes>(
             ..UniformCalls::default()
         };
         let mut own = None;
+        let mut shared = true;
         let rate = if integrated_formula(row).is_some() {
             Err(
                 "the plain orbit is unstable against the integrated mode at this temperature"
@@ -651,6 +656,7 @@ pub(super) fn add_uniform<P: Pes>(
                 calls = spent;
                 let measured = row.stopping_bar.products.unwrap_or(0.0);
                 rate = (alone.map(|rate| (rate, measured))).map_err(|error| error.to_string());
+                shared = rate.is_err();
             }
             if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio) {
                 let closer = closer.get_or_insert_with(|| {
@@ -702,6 +708,7 @@ pub(super) fn add_uniform<P: Pes>(
         apply(row, rate, ratio, calls);
         if let Some(uniform) = &mut row.uniform {
             uniform.own = own;
+            uniform.shared = shared;
             uniform.force_jump = force_jump;
         }
     }
@@ -814,12 +821,9 @@ fn stays_within(bend: &BendEstimate, allowed: f64) -> bool {
         .is_some_and(|shift| shift.abs() <= allowed.min(ESTIMATE_LIMIT))
 }
 
-/// Whether the uniform rate of a row can come from the orbits of the family.
+/// Whether the uniform rate of a row comes from the orbits of the crossover.
 pub(super) fn shares_orbits(row: &RateRecord) -> bool {
-    (row.uniform.as_ref()).is_some_and(|uniform| {
-        let near = uniform.temperature_ratio * CrossoverFamily::OWN_ORBIT_FROM > 1.0;
-        uniform.ln_kappa.is_some() && (near || row.ln_kappa.is_none())
-    })
+    (row.uniform.as_ref()).is_some_and(|uniform| uniform.shared && uniform.ln_kappa.is_some())
 }
 
 /// Finish the recommendation of a row whose integrals are done, and its warning.

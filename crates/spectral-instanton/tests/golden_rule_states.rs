@@ -1438,6 +1438,46 @@ fn a_well_far_behind_a_near_crossing_is_found() {
     assert!(log10_ratio_to_exact(row).abs() < 0.3, "{row}");
 }
 
+/// The crossing is lower than the middle well, which has a third of the reactant. Without this well
+/// the rate is 1.4 times too high.
+#[test]
+fn a_well_above_a_low_crossing_counts() {
+    let mut model = Model {
+        product: vec![
+            constant(-0.047_323_780_164_621_44),
+            term(-0.027_364_485_109_518_482, "x", 1),
+            term(0.008_308_181_922_603_894, "x", 2),
+        ],
+        crossings: json!([[-1.296_828_289_530_221_7], [-1.273_903_412_493_380_6]]),
+        ..one_barrier_more(
+            [
+                0.003_905_366_492_774_031,
+                0.001_076_764_273_076_113,
+                0.065_159_763_092_059_41,
+                0.0,
+                -0.091_677_845_139_776_06,
+                0.0,
+                0.031_396_176_827_441_62,
+            ],
+            [0.0; 2],
+            json!([[-1.218_002_619_624_885_9], [1.214_179_851_092_319_4]]),
+            0.0,
+        )
+    };
+    let run = |model: &Model, name: &str| {
+        let report = model.run(name, &[2.01410178], &[300.0]);
+        number(&report["results"][0], "rate_per_s")
+    };
+    let unlisted = run(&model, "above-crossing");
+    let middle = json!([-0.008_264_081_889_665_235]);
+    model.minima.as_array_mut().unwrap().push(middle);
+    let listed = run(&model, "above-crossing-listed");
+    assert!(
+        (unlisted / listed - 1.0).abs() < 1e-3,
+        "{unlisted:e} {listed:e}"
+    );
+}
+
 /// The well has almost no curvature at its minimum, and its harmonic partition function is far too
 /// large. The path is a normal one, and its rate is 0.0039 times the exact one.
 #[test]

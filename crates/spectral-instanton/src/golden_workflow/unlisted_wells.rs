@@ -17,6 +17,9 @@ const SAME_WELL: f64 = 1e-3;
 /// Energy above the crossing, in hartree, at which the search on a line ends. A well behind a
 /// higher barrier is not in equilibrium with the others.
 const HIGHEST_BARRIER: f64 = 0.1;
+/// Energy above the lowest known well, in hartree, up to which a well counts that is not below the
+/// crossing. At 1000 K a higher one has less than 0.2 % of the population of an equal well.
+const HIGHEST_WELL: f64 = 0.02;
 /// Step of the search over the distance from the well, the smallest one over the distance of the
 /// crossing, and the largest distance over that of the crossing. A crossing can be much closer to
 /// the well than the next well is, so the distance of the crossing is no measure for the range.
@@ -38,8 +41,8 @@ pub(super) struct Unlisted {
     pub flat: Vec<Vec<f64>>,
 }
 
-/// The wells below a crossing on the straight lines from the known wells through the crossings,
-/// each moved to its minimum. In one coordinate these are all wells around the crossings. With
+/// The wells on the straight lines from the known wells through the crossings that are below a
+/// crossing or can have a part of the population, each moved to its minimum. In one coordinate these are all wells around the crossings. With
 /// more a well away from the lines is not found.
 pub(super) fn unlisted_wells(states: &DiabaticStates) -> Unlisted {
     let listed: Vec<Vec<f64>> = std::iter::once(&states.minimum)
@@ -52,8 +55,10 @@ pub(super) fn unlisted_wells(states: &DiabaticStates) -> Unlisted {
     let mut flat: Vec<Vec<f64>> = Vec::new();
     let mut next = 0;
     while next < known.len() {
+        let energies = known.iter().map(|x| states.states[0].energy(x));
+        let highest = energies.fold(f64::INFINITY, f64::min) + HIGHEST_WELL;
         for crossing in &states.crossings {
-            for (minimum, is_flat) in on_the_line(states, &known[next], crossing) {
+            for (minimum, is_flat) in on_the_line(states, &known[next], crossing, highest) {
                 let own = if is_flat { &mut flat } else { &mut known };
                 if is_new(own, &minimum) {
                     own.push(minimum);
@@ -69,7 +74,12 @@ pub(super) fn unlisted_wells(states: &DiabaticStates) -> Unlisted {
     }
 }
 
-fn on_the_line(states: &DiabaticStates, well: &[f64], crossing: &[f64]) -> Vec<(Vec<f64>, bool)> {
+fn on_the_line(
+    states: &DiabaticStates,
+    well: &[f64],
+    crossing: &[f64],
+    highest: f64,
+) -> Vec<(Vec<f64>, bool)> {
     let roots: Vec<f64> = states.masses.iter().map(|mass| mass.sqrt()).collect();
     let ends = crossing.iter().zip(well).zip(&roots);
     let way: Vec<f64> = ends.map(|((x, start), root)| (x - start) * root).collect();
@@ -84,19 +94,20 @@ fn on_the_line(states: &DiabaticStates, well: &[f64], crossing: &[f64]) -> Vec<(
     let along = reactant.on_line(well, &direction, length, ROUNDING);
     let top = reactant.energy(crossing);
     let longest = LONGEST_STEP * distance(well, crossing);
-    minima_below(&along, length)
+    let counts = |energy: f64, is_flat: bool| energy < top || (!is_flat && energy < highest);
+    minima_below(&along, length, top.max(highest))
         .into_iter()
         .filter_map(|(part, is_flat)| {
             let place = well.iter().zip(&direction).map(|(x, e)| x + part * e);
             let minimum = lowest_point(reactant, place.collect(), longest)?;
-            (reactant.energy(&minimum) < top).then_some((minimum, is_flat))
+            counts(reactant.energy(&minimum), is_flat).then_some((minimum, is_flat))
         })
         .collect()
 }
 
-/// The minima of a state on the line that are lower than its energy at `crossing`, without the one
-/// at 0, and whether the lowest level of each is above the barrier around it.
-fn minima_below(reactant: &Polynomial, crossing: f64) -> Vec<(f64, bool)> {
+/// The minima of a state on the line that are lower than `highest`, without the one at 0, and
+/// whether the lowest level of each is above the barrier around it.
+fn minima_below(reactant: &Polynomial, crossing: f64, highest: f64) -> Vec<(f64, bool)> {
     let top = reactant.energy(&[crossing]);
     let side = |sign: f64| {
         let next = |s: &f64| Some(s + STEP * s.max(crossing));
@@ -127,7 +138,7 @@ fn minima_below(reactant: &Polynomial, crossing: f64) -> Vec<(f64, bool)> {
             }
         }
         let [bottom, _, curvature] = reactant.along(high);
-        if bottom < top {
+        if bottom < highest {
             let level = bottom + 0.5 * curvature.max(0.0).sqrt();
             let before = barrier(points[..i].iter().rev(), bottom);
             let barrier = before.min(barrier(points[i..].iter(), bottom));

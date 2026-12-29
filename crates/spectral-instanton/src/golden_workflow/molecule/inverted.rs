@@ -4,16 +4,25 @@
 //! can miss the rate by far where the reactant softens towards the crossing. So the row has the
 //! integral over real time, on the surfaces that [`FittedSurfaces`] fits around the minimum.
 
+use faer::linalg::solvers::DenseSolveCore;
+use faer::{c64, Mat};
 use serde::Serialize;
 
 use super::*;
 use crate::golden_workflow::fitted_surfaces::{
-    Curvature, Difference, Engine, FittedRate, FittedSurfaces, DIFFERENCED, MOST_MODES,
+    Curvature, Difference, Engine, FittedRate, FittedSurfaces, MOST_MODES,
 };
 use crate::golden_workflow::diabatic::APPROXIMATE;
 use crate::golden_workflow::real_time::Unsure;
 use crate::golden_workflow::{refused, TimeIntegralRecord};
+use crate::spectral::{present_moments, principal_inertia};
+use crate::ward::mass_center;
 
+/// Warning of a row whose molecule comes back to the crossing point after the integral has ended.
+const FIRST_PASS: &str =
+    "the molecule vibrates in the product and comes back to the crossing point. The rate and its \
+     error bar are for the first pass only. The later ones can make the true rate larger or \
+     smaller, and by how much is not known here";
 /// Smallest noise of a component of a force that is told apart from none, in hartree/bohr.
 const LEAST_NOISE: f64 = 1e-9;
 
@@ -23,6 +32,9 @@ pub struct SurfaceFitRecord {
     /// Gradients that the fit has besides those for the two Hessians at the minimum, with those of
     /// the rows before.
     pub gradients: usize,
+    /// Error of a component of a force that the fit counts with, from its roughness and from its
+    /// distance to the slope of the energies of the engine.
+    pub force_error_hartree_per_bohr: f64,
     /// Standard deviation of `ln k` by what the fit leaves open.
     pub ln_deviation: f64,
     /// Distance of the last gradients from what the fit had predicted, over its expected size.
@@ -87,8 +99,92 @@ impl Engine for Displaced<'_> {
     }
 }
 
+/// Watson's reciprocal inertia of a molecule at displacements from its minimum.
+///
+/// A rotation with the angular momentum `J` adds `J mu J / 2` to both surfaces. With `I` for the
+/// inertia at the minimum, `mu` is `I''^-1 I I''^-1`, where `I''` is linear in the displacements. So
+/// it has a value at complex ones too, and in first order the rotation of a rate has the mean of `mu`
+/// over the paths. A linear molecule turns about two axes.
+struct Reciprocal {
+    /// The rows of all atoms in the coordinates of the principal axes, times the root of the mass: the
+    /// place at the minimum, and the change by each vibration.
+    atoms: Vec<[(f64, Vec<f64>); 3]>,
+    /// The axes with a rotation, and the roots of the moments there.
+    axes: Vec<(usize, f64)>,
+}
+
+impl Reciprocal {
+    fn new(minimum: &[f64], widths: &[f64], masses: &[f64]) -> Result<Self, SiError> {
+        let linear = molecule_is_linear(minimum, masses)?;
+        let inertia = principal_inertia(minimum, masses)?;
+        let centre = mass_center(minimum, masses)?;
+        let modes = widths.len() / masses.len();
+        let atoms = 0..masses.len() / 3;
+        let atoms = atoms.map(|atom| {
+            let root = masses[3 * atom].sqrt();
+            [0, 1, 2].map(|axis| {
+                let axis = &inertia.axes[axis];
+                let along = |of: &dyn Fn(usize) -> f64| -> f64 {
+                    root * (0..3).map(|c| axis[c] * of(c)).sum::<f64>()
+                };
+                let moved = (0..modes).map(|k| along(&|c| widths[(3 * atom + c) * modes + k]));
+                (
+                    along(&|c| minimum[3 * atom + c] - centre[c]),
+                    moved.collect(),
+                )
+            })
+        });
+        let kept = present_moments(&inertia, linear).into_iter();
+        Ok(Self {
+            atoms: atoms.collect(),
+            axes: kept.map(|k| (k, inertia.moments[k].sqrt())).collect(),
+        })
+    }
+
+    /// `mu` times the roots of the moments of the minimum on both sides, where it is the unit matrix.
+    fn at(&self, along: &[c64]) -> Vec<c64> {
+        let n = self.axes.len();
+        let mut inertia = Mat::<c64>::zeros(n, n);
+        for atom in &self.atoms {
+            let place = atom.each_ref().map(|(rest, moved)| {
+                let moved = moved.iter().zip(along).map(|(width, x)| *x * *width);
+                moved.sum::<c64>() + *rest
+            });
+            let both: c64 = place
+                .iter()
+                .zip(atom)
+                .map(|(x, (rest, _))| *x * *rest)
+                .sum();
+            for (i, (row, root)) in self.axes.iter().enumerate() {
+                inertia[(i, i)] += both / root.powi(2);
+                for (j, (column, other)) in self.axes.iter().enumerate() {
+                    inertia[(i, j)] -= place[*row] * (atom[*column].0 / (root * other));
+                }
+            }
+        }
+        let inverse = inertia.partial_piv_lu().inverse();
+        let square = &inverse * &inverse;
+        (0..n * n).map(|k| square[(k / n, k % n)]).collect()
+    }
+
+    /// Logarithm of the partition function of the rotation over that at the minimum for a mean of
+    /// [`Self::at`]. `None` for a mean that is not positive.
+    fn log_partition(&self, mean: &[f64]) -> Result<Option<f64>, SiError> {
+        let n = self.axes.len();
+        if !mean.iter().all(|entry| entry.is_finite()) {
+            return Ok(None);
+        }
+        let symmetric: Vec<f64> = (0..n * n)
+            .map(|k| 0.5 * (mean[k] + mean[k % n * n + k / n]))
+            .collect();
+        let parts = linalg::eigvalsh_values(&symmetric, n)?;
+        let logs = parts.iter().map(|part| ln_certified(*part));
+        Ok((parts.iter().all(|part| *part > 0.0)).then(|| -0.5 * logs.sum::<f64>()))
+    }
+}
+
 impl Engines {
-    /// Noise of a component of a force.
+    /// Roughness of a component of a force. A force that is smooth and wrong has none.
     fn force_noise(&self) -> f64 {
         let Ok(Some(noise)) = &self.noise else {
             return GRADIENT_ERROR;
@@ -143,7 +239,7 @@ impl FittedMolecule {
         let differences = differences.collect();
         let curvature = Curvature {
             hessian: columns.collect::<Vec<_>>().concat(),
-            noise: DIFFERENCED * noise / FOUR_CALL_STEP_BOHR,
+            step: FOUR_CALL_STEP_BOHR,
             // A step of one atom turns the molecule too, which the fit does not know.
             share: 0.5 * (FOUR_CALL_STEP_BOHR / half_length(&molecule.minimum)).powi(2),
             differences,
@@ -174,18 +270,20 @@ pub(super) struct InvertedRate {
     pub error: Option<f64>,
     /// Why the rate is approximate, besides its error.
     pub doubt: Option<String>,
+    /// Whether the molecule comes back, so that the error is that of the first pass only.
+    pub comes_back: bool,
     /// Return of the correlation function.
     pub returned: Option<f64>,
     pub record: TimeIntegralRecord,
 }
 
 impl InvertedRate {
-    /// The rate of a molecule that comes back when the product is `held`: its error is that of the
-    /// first pass, which says nothing about the later ones.
+    /// The rate of a molecule that comes back when the product is `held`. The integral has the first
+    /// pass and so has its error, and a warning says that the later ones are missing.
     pub(super) fn with_return(mut self, held: Option<Held>) -> Self {
         if let Some(held) = held {
-            self.error = None;
-            self.doubt = joined([COMES_BACK.to_string()].into_iter().chain(self.doubt));
+            self.comes_back = true;
+            self.doubt = joined([FIRST_PASS.to_string()].into_iter().chain(self.doubt));
             self.returned = held.returned;
         }
         self
@@ -248,7 +346,14 @@ impl Molecule {
             return Ok(None);
         };
         let hop = displaced(&self.minimum, &fit.widths, &found.hop);
-        let turned = self.turned(&hop, &masses)?;
+        let at_hop = self.turned(&hop, &masses)?;
+        // The paths without a mean inertia keep the geometry of the hop, and all of its factor is open.
+        let turning = Reciprocal::new(&self.minimum, &fit.widths, &masses)?;
+        let along = turning.log_partition(&found.mean(|x| turning.at(x)))?;
+        let (turned, left) = match along {
+            Some(along) => (along, (along - at_hop).abs()),
+            None => (at_hop, at_hop.abs()),
+        };
         let FittedRate {
             integral,
             spread,
@@ -259,12 +364,13 @@ impl Molecule {
         } = &found;
         // An instanton on the engines would take many thousand calls, so none checks the rate.
         let taken = integral.next_to(None);
-        let more = found.fit_error() + turned.abs() + self.minimum_error(beta)?;
+        let more = found.fit_error() + left + self.minimum_error(beta)?;
         let unit = log_partition + per_second - turned;
         let record = TimeIntegralRecord {
             hop_bohr: Some(hop),
             surface_fit: Some(SurfaceFitRecord {
                 gradients: fit.surfaces.geometries(),
+                force_error_hartree_per_bohr: fit.surfaces.noise(),
                 ln_deviation: *spread,
                 miss: *miss,
                 ln_error: found.fit_error(),
@@ -288,6 +394,7 @@ impl Molecule {
                 .flatten()
                 .map(str::to_string),
             ),
+            comes_back: false,
             returned: None,
             record,
         }))
@@ -309,6 +416,7 @@ impl Molecule {
                 "the rate is that of the integral over real time, because there is no instanton: {}",
                 unsure.reason
             )),
+            comes_back: false,
             returned: None,
             record: TimeIntegralRecord::new(&Err(unsure.clone()), None, beta),
         })
@@ -333,7 +441,7 @@ impl Molecule {
                 format!("the rate is approximate: its error bar is a factor of {factor:.1}")
             }),
         };
-        let target_met = wide.is_none();
+        let target_met = wide.is_none() && !found.comes_back;
         let is_doubtful = found.doubt.is_some() || wide.is_some();
         // The integral over real time has no factor for the bends of a geometry near a line.
         let almost_linear = self.almost_linear(&Ok(Vec::new()));
@@ -382,5 +490,43 @@ impl Molecule {
             true => 0.5 * (hop.log_det - minimum.log_det),
             false => 0.0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A molecule whose only coordinate makes it larger has the inertia of its size, and the mean over
+    /// two complex geometries is a number for that of their real parts.
+    #[test]
+    fn a_molecule_that_grows_turns_slower() {
+        let masses = coordinate_masses(&[15.994_915, 1.007_825, 1.007_825]);
+        let bent = [0.0, 0.3, 0.1, 1.4, 0.3, 1.2, -1.5, 0.3, 1.0];
+        let straight = [0.0, 0.0, 0.1, 0.0, 0.0, 1.9, 0.0, 0.0, -2.2];
+        for (minimum, axes) in [(bent, 3.0), (straight, 2.0)] {
+            let centre = mass_center(&minimum, &masses).unwrap();
+            let widths: Vec<f64> = (0..9).map(|k| minimum[k] - centre[k % 3]).collect();
+            let turning = Reciprocal::new(&minimum, &widths, &masses).unwrap();
+            let of = |x: [c64; 2]| {
+                let both = x.map(|x| turning.at(&[x]));
+                let mean: Vec<f64> = both[0]
+                    .iter()
+                    .zip(&both[1])
+                    .map(|(a, b)| 0.5 * (a + b).re)
+                    .collect();
+                turning.log_partition(&mean).unwrap()
+            };
+            let real = of([c64::new(0.2, 0.0); 2]).unwrap();
+            assert!((real - axes * 1.2_f64.ln()).abs() < 1e-12, "{real}");
+            let complex = of([c64::new(0.2, 0.3), c64::new(0.2, -0.3)]).unwrap();
+            let square = (c64::new(1.2, 0.3) * c64::new(1.2, 0.3)).inv().re;
+            assert!(
+                (complex + 0.5 * axes * square.ln()).abs() < 1e-12,
+                "{complex}"
+            );
+            // The mean of the squares has no sign that a rotation can have.
+            assert_eq!(of([c64::new(-1.0, 0.3), c64::new(-1.0, -0.3)]), None);
+        }
     }
 }

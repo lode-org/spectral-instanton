@@ -735,9 +735,9 @@ struct Check {
     second: Option<SecondPath>,
 }
 
-/// A product that holds the molecule although it bends down at the crossing point.
+/// A product that holds the molecule, so that it comes back to the crossing point.
 struct Held {
-    /// Return of the correlation function without the vibrations that bend down. It is above
+    /// Return of the correlation function without the vibrations that bend down there. It is above
     /// [`DOUBTFUL_RETURN`], or `None` where the other vibrations have none.
     returned: Option<f64>,
 }
@@ -1954,7 +1954,7 @@ impl Molecule {
         // The integral over real time has the first pass only, like an instanton.
         let held = |cost: &mut Cost| {
             let mut channels = prepared.iter().flat_map(|(channels, ..)| channels);
-            channels.find_map(|own| own.held(beta, cost))
+            channels.find_map(|own| own.comes_back(beta, cost))
         };
         let inverted = prepared.as_ref().ok().and_then(|(channels, ..)| {
             let classical = channels
@@ -4781,6 +4781,25 @@ impl<'a> Channel<'a> {
         }
     }
 
+    /// Whether the engine of the product takes the molecule apart from the crossing point.
+    fn falls_apart(&self, cost: &mut Cost) -> bool {
+        self.molecule.engines.as_ref().is_some_and(|engines| {
+            let masses = coordinate_masses(&self.molecule.masses_amu);
+            engines.product_falls_apart(&self.molecule.crossing, &masses, cost)
+        })
+    }
+
+    /// The return of the molecule for a rate without a path: that of [`Self::held`], or the one that
+    /// the quadratic surfaces have when both hold the molecule and the engine does not take it apart.
+    fn comes_back(&self, beta: f64, cost: &mut Cost) -> Option<Held> {
+        self.held(beta, cost).or_else(|| {
+            let share = self.correlation(beta).ok()?.returned_without_path()?;
+            (share > DOUBTFUL_RETURN && !self.falls_apart(cost)).then_some(Held {
+                returned: Some(share),
+            })
+        })
+    }
+
     /// The part of a thermal rate from energies where the reactant has no states.
     ///
     /// On quadratic surfaces the mean energy of the rate is `-d ln(kZ) / d beta` and its variance
@@ -4919,15 +4938,10 @@ impl<'a> Channel<'a> {
         let time = self.harmonic_path(&correlation)?.time;
         let behaviour = correlation.behaviour(time);
         let returned = behaviour.and_then(|behaviour| behaviour.returned);
-        let mut falls_apart = || {
-            self.molecule.engines.as_ref().is_some_and(|engines| {
-                let masses = coordinate_masses(&self.molecule.masses_amu);
-                engines.product_falls_apart(&self.molecule.crossing, &masses, cost)
-            })
-        };
         Ok(QuadraticCheck {
             returned,
-            falls_apart: returned.is_some_and(|share| share > DOUBTFUL_RETURN) && falls_apart(),
+            falls_apart: returned.is_some_and(|share| share > DOUBTFUL_RETURN)
+                && self.falls_apart(cost),
             integral: match behaviour {
                 Some(behaviour) => Integral::OfPath(behaviour.log_integral),
                 None => self
@@ -7111,9 +7125,12 @@ mod tests {
 
         let row = molecule.thermal_row(1_000.0, 10.0 * INVERSE_CM);
         assert!(row.time_integral.is_some() && row.rate_per_s.is_some());
-        assert_eq!((row.status, row.ln_rate_error), ("approximate", None));
+        assert_eq!((row.status, row.target_met), ("approximate", Some(false)));
+        // The bar is that of the first pass.
+        assert!(row.ln_rate_error.unwrap() < 0.6, "{:?}", row.ln_rate_error);
         let warning = row.warning.unwrap();
         assert!(warning.contains("comes back"), "{warning}");
+        assert!(warning.contains("for the first pass only"), "{warning}");
     }
 
     /// The saddle falls apart on one side and has a well on the other. The sign of a vibration

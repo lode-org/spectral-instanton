@@ -1441,13 +1441,17 @@ fn pairs_among(
 /// holds all modes up to twice the limit. Their number is counted, because the
 /// highest value of a block is only an upper bound.
 fn block_up_to(sector: &Sector, limit: f64) -> Result<usize, SiError> {
-    let mut shifted = sector.clone();
-    for bead in &mut shifted.diag {
-        for value in bead.iter_mut().step_by(sector.d + 1) {
-            *value -= 2.0 * limit;
+    let modes_below = |end: f64| -> Result<usize, SiError> {
+        let mut shifted = sector.clone();
+        for bead in &mut shifted.diag {
+            for value in bead.iter_mut().step_by(sector.d + 1) {
+                *value -= end;
+            }
         }
-    }
-    let below = shifted.factor()?.negative.saturating_sub(sector.k);
+        Ok(shifted.factor()?.negative.saturating_sub(sector.k))
+    };
+    // A mode exactly at the end has a pivot of zero, which has no sign.
+    let below = modes_below(2.0 * limit).or_else(|_| modes_below(2.0 * limit * (1.0 + 1e-6)))?;
     let all = sector.m * sector.d - sector.k;
     Ok(below.max(PAIR_BLOCK).min(all))
 }
@@ -3998,6 +4002,8 @@ mod tests {
             69
         );
         assert_eq!(block_up_to(&uncoupled(&values), 1.0).expect("a block"), 24);
+        // One mode lies exactly at twice the limit.
+        assert_eq!(block_up_to(&uncoupled(&crowded), 9.0).expect("a block"), 44);
         // A pair past its split is the bend.
         let split = [-7.0, -2.2, -2.2, 1.7, 1.7, 5.0, 9.0, 11.0, 14.0];
         assert_eq!(found(&uncoupled(&split)), [-2.2]);

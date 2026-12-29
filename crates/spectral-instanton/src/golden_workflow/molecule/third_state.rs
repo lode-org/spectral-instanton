@@ -24,6 +24,7 @@ use crate::golden_workflow::bridge::{
 };
 use crate::golden_workflow::{INVERSE_CM, KCAL_MOL};
 use crate::units::KB_HARTREE;
+use crate::workflow::FOUR_CALL_STEP_BOHR;
 
 /// Largest error of the rate through the bridge in a row that is `ok`.
 const LARGEST_ERROR: f64 = 0.7;
@@ -68,8 +69,9 @@ impl BridgedMolecule {
             (SurfacesConfig::Rgpot { crossing, .. }, Some(engine), Some(config), None) => {
                 let crossing = read_xyz(crossing, Some(masses_amu))?;
                 let hessians = Some(HvpMethod::FourCall);
+                let step = Some(FOUR_CALL_STEP_BOHR);
                 let (gate, engine, _): (EngineGate, _, _) =
-                    engine_gate(engine, config, hessians, None, false, None, &crossing)?;
+                    engine_gate(engine, config, hessians, step, false, None, &crossing)?;
                 let mut state = State::of_engine(&RefCell::new(gate), &molecule.crossing)?;
                 let engines = molecule.engines.as_mut();
                 let engines =

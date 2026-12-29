@@ -2,8 +2,8 @@
 
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64, ln_certified};
 
-use super::orders::{covariance, over_points, over_time};
-use super::quadratic::log_step_from_levels;
+use super::orders::{covariance, over_points, over_time, spread_at};
+use super::quadratic::{log_step_from_levels, Hop};
 use super::ring::{
     log_weight, ClosedPath, Grid, Ring, Smooth, Surface, BRIDGE, DIRECT, REACTANT, THROUGH_BRIDGE,
 };
@@ -157,15 +157,9 @@ pub(crate) struct Step {
     /// `ln(k Z)`.
     pub log: f64,
     pub from: StepFrom,
-    pub hop: Option<PathHop>,
-}
-
-/// Where the path of a step changes the state.
-#[derive(Debug, Clone)]
-pub(crate) struct PathHop {
-    pub place: Vec<f64>,
-    /// Time of the path on the second state.
-    pub time: f64,
+    /// Where the path changes the state. `None` without a path, and for one whose action is not
+    /// the least one among the paths around it.
+    pub hop: Option<Hop>,
 }
 
 impl StepFrom {
@@ -394,9 +388,9 @@ impl<S: Surface> ThreeStates<'_, S> {
             });
             let log = log_weight(&path)? + at(hops[0]) + at(hops[1]);
             log.is_finite().then(|| {
-                let place = hops[0].to_vec();
-                let time = path.times[1];
-                (log, PathHop { place, time })
+                let spread = spread_at(&ring, &DIRECT, &path, ring.end_of(&DIRECT, 0));
+                let mean = hops[0].to_vec();
+                (log, spread.map(|spread| Hop { mean, spread }))
             })
         });
         let levels = (!second)
@@ -419,8 +413,8 @@ impl<S: Surface> ThreeStates<'_, S> {
             });
         let (log, from, hop) = match (tunnelling, classical) {
             // Tunnelling does not make a rate smaller, so a path with less is another one.
-            (Some((log, hop)), Ok(classical)) => (log.max(classical), StepFrom::Path, Some(hop)),
-            (Some((log, hop)), Err(_)) => (log, StepFrom::Path, Some(hop)),
+            (Some((log, hop)), Ok(classical)) => (log.max(classical), StepFrom::Path, hop),
+            (Some((log, hop)), Err(_)) => (log, StepFrom::Path, hop),
             (None, Ok(classical)) => (classical, StepFrom::Crossing, None),
             (None, Err(error)) => {
                 let log = levels.ok_or(error)?;
@@ -619,6 +613,44 @@ mod tests {
                     log <= levels + 1e-9,
                     "{gap} {place} {from:?} {log} {levels}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_without_the_least_action_has_no_spread() {
+        // Across the path the reactant bends down, and the bridge holds it only when it is stiff.
+        let surface = |bottom: f64, across: f64| {
+            let own = Local {
+                energy: 0.0,
+                gradient: vec![0.0; 2],
+                hessian: vec![1e-4, 0.0, 0.0, across],
+            };
+            Expanded::new(vec![(vec![bottom, 0.0], own)]).unwrap()
+        };
+        let one = |_: usize, _: &[f64]| (0.0, vec![0.0; 2]);
+        for (across, held) in [(1e-4, true), (1e-6, false)] {
+            let [reactant, bridge] = [surface(0.0, -5e-6), surface(12.0, across)];
+            let model = ThreeStates {
+                reactant: &reactant,
+                bridge: &bridge,
+                product: &bridge,
+                minimum: &[0.0, 0.0],
+                frequencies: &[1e-2],
+                crossings: [&[6.0, 0.0]; 3],
+                log_couplings: &one,
+            };
+            let step = model.log_step_on(COARSE, false, BETA).unwrap();
+            assert_eq!((step.from, step.hop.is_some()), (StepFrom::Path, held));
+            if let Some(hop) = step.hop {
+                // As in equilibrium on one parabola, because both have the same curvature.
+                let width = 0.5 / (1e-2 * (0.5 * BETA * 1e-2_f64).tanh());
+                assert!(
+                    (hop.spread[0] / width - 1.0).abs() < 1e-3,
+                    "{:?}",
+                    hop.spread
+                );
+                assert!((hop.mean[0] - 6.0).abs() < 1e-6, "{:?}", hop.mean);
             }
         }
     }

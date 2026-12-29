@@ -284,7 +284,8 @@ pub(crate) fn at_crossing(
     })
 }
 
-/// Where the paths between two quadratic surfaces change the state.
+/// Where the paths between two surfaces change the state.
+#[derive(Debug, Clone)]
 pub(crate) struct Hop {
     pub mean: Vec<f64>,
     /// Row-major covariance of the place, thermal and of the zero-point motion.

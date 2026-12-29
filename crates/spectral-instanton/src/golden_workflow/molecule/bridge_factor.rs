@@ -66,6 +66,9 @@ const NO_LEVELS: &str = "the energy of the bridge falls along a vibration at the
 const FARTHEST: f64 = 0.3;
 const TOO_FAR: &str = "the first step to the bridge is not known: its path changes the state too \
                        far from the crossing point, where the bridge has its only Hessian";
+/// Without the least action there is no spread around the path, and no rate from it.
+const NOT_LEAST: &str = "the first step to the bridge is not known: the action of its path is not \
+                         the least one among the paths around it";
 
 /// The molecule at one kind of crossing points, with the bridge.
 pub(super) struct Place<'a, 'm> {
@@ -318,18 +321,10 @@ impl Place<'_, '_> {
             let paths = [&along, &still].into_iter().flatten();
             paths.filter_map(|own| own.steps[which].clone()).next()
         });
-        // The spread of the hop is that of the quadratic surfaces for a path of its own too.
         let hop = |time: f64| hop_between([&reactant, &bridge], self.beta, time);
         let [first, second] = steps;
         let first = match first {
-            Some(step) => {
-                let own = step.hop.and_then(|own| {
-                    let Hop { spread, .. } = hop(own.time)?;
-                    let mean = own.place;
-                    Some(Hop { mean, spread })
-                });
-                Some((step.log, step.from, own))
-            }
+            Some(step) => Some((step.log, step.from, step.hop)),
             None => (closed.steps[0].zip(closed.first_time))
                 .map(|(log, time)| (log, StepFrom::Path, hop(time))),
         };
@@ -355,10 +350,11 @@ impl Place<'_, '_> {
             (Some((log, StepFrom::Path, _)), Some(most)) if log > most => {
                 Ok((most, StepFrom::LevelsBelowPath))
             }
-            (Some((log, StepFrom::Path, hop)), Some(_)) => (hop.as_ref())
-                .is_some_and(|hop| self.distance(hop) < FARTHEST)
-                .then_some((log, StepFrom::Path))
-                .ok_or(TOO_FAR),
+            (Some((log, StepFrom::Path, hop)), Some(_)) => match hop {
+                None => Err(NOT_LEAST),
+                Some(hop) if self.distance(&hop) < FARTHEST => Ok((log, StepFrom::Path)),
+                Some(_) => Err(TOO_FAR),
+            },
             (_, Some(most)) => Ok((most, StepFrom::Levels)),
         };
         Ok(AtKind {

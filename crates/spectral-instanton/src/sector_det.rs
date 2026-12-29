@@ -7345,6 +7345,8 @@ struct NodeSumErrors {
     defects: Vec<f64>,
     /// Error from the places of the jumps that the grid is divided at.
     placed: f64,
+    /// Whether the grid is divided where the legs meet and nowhere else.
+    corner_alone: bool,
 }
 
 /// The level of a table to return where noise in the products ended its
@@ -7365,6 +7367,12 @@ struct NodeSumErrors {
 /// what it does to one sum. The bar still holds [`curvature_defect`], in the
 /// place of `F_k` where that is smaller, and so the error of a jump that shifts
 /// the sums as much.
+///
+/// It leaves the defect out where the grid is divided at a corner alone. The
+/// end terms of the two legs take derivatives from noisy samples there, and
+/// their error is most of the defect. That a jump beside the corner stays
+/// inside the bar without it was tested and does not follow from this. With a
+/// jump in the grid another one may be hidden, and the defect stays.
 ///
 /// `None` unless the noise explains what the table shows: the newest gap and
 /// the shifts of the node sums need no more than that, every later extrapolant
@@ -7416,7 +7424,8 @@ fn noisy_level(
             continue;
         }
         let truncation = (level.gap + twice) * q / (1.0 - q);
-        let unseen = defect + sums.placed;
+        let jump = if sums.corner_alone { 0.0 } else { defect };
+        let unseen = jump + sums.placed;
         let bar = truncation.max(product.offset + noise(level).max(unseen));
         let agrees = levels[at + 1..].iter().all(|later| {
             let apart = (later.extrapolant - level.extrapolant).abs();
@@ -7760,6 +7769,7 @@ where
         let sums = NodeSumErrors {
             defects,
             placed: table.jumps.iter().map(|jump| jump.error).sum(),
+            corner_alone: table.divided && table.jumps.is_empty(),
         };
         let room = if self.options.noisy_forces {
             NOISY_SCATTER_ROOM
@@ -14910,6 +14920,7 @@ mod tests {
         let sums = |times: f64| NodeSumErrors {
             defects: rows.iter().map(|row| times * row.3).collect(),
             placed: 0.0,
+            corner_alone: false,
         };
         let (at, bar, _) =
             noisy_level(&levels, &sums(1.0), noise, SCATTER_ROOM, 5.0e-5).expect("a rate");
@@ -14917,6 +14928,17 @@ mod tests {
         assert!(bar > 1.2e-3 && bar < 1.3e-3, "{bar:e}");
         // A jump shifts the node sums by more than the noise does.
         assert!(noisy_level(&levels, &sums(10.0), noise, SCATTER_ROOM, 5.0e-5).is_none());
+
+        // Beside a corner alone the bar is the noise, and a jump is still seen.
+        let beside = |times: f64| NodeSumErrors {
+            corner_alone: true,
+            ..sums(times)
+        };
+        let (at, bar, _) =
+            noisy_level(&levels, &beside(1.0), noise, SCATTER_ROOM, 5.0e-5).expect("a rate");
+        let own = noise.offset + levels[at].lebesgue * noise.scatter;
+        assert!((bar - own).abs() < 1.0e-12, "{bar:e} {own:e}");
+        assert!(noisy_level(&levels, &beside(10.0), noise, SCATTER_ROOM, 5.0e-5).is_none());
     }
 
     /// Gaps that noise of the measured size does not make are no noise.
@@ -14949,6 +14971,7 @@ mod tests {
         let quiet = NodeSumErrors {
             defects: vec![0.0; 6],
             placed: 0.0,
+            corner_alone: false,
         };
         let noisy = table(&[1.0e-1, 1.0e-3, 5.0e-5, 1.0e-4, 3.0e-4]);
         assert!(noisy_level(&noisy, &quiet, noise, SCATTER_ROOM, 5.0e-5).is_some());

@@ -657,6 +657,7 @@ fn noise_from_a_second_way_to_the_products_does_not_hide_a_corner() {
         let place = format!("{noise:e}: {change:e} {:e} {measured:e}", noisy.bar);
         assert!(change < noisy.bar + measured, "{place}");
         assert!(noisy.bar < 3e-3, "{place}");
+        assert!(noise > 1e-5 || noisy.bar < 2e-4, "{place}");
     }
 }
 

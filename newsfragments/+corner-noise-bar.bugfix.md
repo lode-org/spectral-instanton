@@ -1,0 +1,1 @@
+The error bar of a rate with noisy Hessians or Hessian-vector products is several times narrower where the second derivative of the surface has a corner. It held the error of a jump that nobody had found there, and what it took for that error was mostly the noise in the slope of the curvature at the corner. A row where a jump was found keeps the wider bar.

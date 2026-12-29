@@ -1678,53 +1678,60 @@ fn a_corner_that_hides_others_is_taken_out_of_the_places_around_it() -> Result<(
 /// distances that change along one path pass their knots at places of their own.
 #[test]
 fn the_knots_of_a_cubic_spline_are_found_along_the_path() -> Result<(), SiError> {
-    const SPACE: f64 = 0.1;
-    let beta = 24.0;
-    let along =
-        move |(middle, reach): (f64, f64), tau: f64| middle + reach * (2.0 * PI * tau / beta).cos();
-    let distances = [(2.0, 1.13), (1.93, 0.94)];
-    let course = |q: f64| 1.0 / (0.4 + (q - 1.6).powi(2));
-    let between_knots = move |q: f64| {
-        let knot = (q / SPACE).floor() * SPACE;
-        let part = (q - knot) / SPACE;
-        course(knot) * (1.0 - part) + course(knot + SPACE) * part
-    };
-    let mut knots: Vec<f64> = Vec::new();
-    for (middle, reach) in distances {
-        let knot = |k: i32| (f64::from(k) * SPACE - middle) / reach;
-        let passed = (0..40).map(knot).filter(|cosine| cosine.abs() < 1.0);
-        knots.extend(passed.map(|cosine| cosine.acos() * beta / (2.0 * PI)));
-    }
-    let mut direction = harmonic(1.0, beta);
-    direction.w = Box::new(move |tau| {
-        1.0 + distances
-            .map(|distance| between_knots(along(distance, tau)))
-            .iter()
-            .sum::<f64>()
-    });
-    let problem = Problem::new(beta, 2.5, vec![direction, harmonic(1.1, beta)]);
-    let sharp = problem.at_all(&knots, 1e-8)?;
-    let found = problem.propagated(problem.panels(), problem.tau_star, |own, pes| {
-        curvature_corners(own, pes, SectorOptions::default())
-    })?;
-    assert!(found.len() > 24, "{} of {} knots", found.len(), knots.len());
-    for at in &found {
-        let nearest = knots
-            .iter()
-            .map(|knot| (knot - at).abs())
-            .fold(1.0, f64::min);
+    for (space, fewest) in [(0.1, 25), (0.05, 65)] {
+        let beta = 24.0;
+        let along = move |(middle, reach): (f64, f64), tau: f64| {
+            middle + reach * (2.0 * PI * tau / beta).cos()
+        };
+        let distances = [(2.0, 1.13), (1.93, 0.94)];
+        let course = |q: f64| 1.0 / (0.4 + (q - 1.6).powi(2));
+        let between_knots = move |q: f64| {
+            let knot = (q / space).floor() * space;
+            let part = (q - knot) / space;
+            course(knot) * (1.0 - part) + course(knot + space) * part
+        };
+        let mut knots: Vec<f64> = Vec::new();
+        for (middle, reach) in distances {
+            let knot = |k: i32| (f64::from(k) * space - middle) / reach;
+            let passed = (0..80).map(knot).filter(|cosine| cosine.abs() < 1.0);
+            knots.extend(passed.map(|cosine| cosine.acos() * beta / (2.0 * PI)));
+        }
+        let mut direction = harmonic(1.0, beta);
+        direction.w = Box::new(move |tau| {
+            1.0 + distances
+                .map(|distance| between_knots(along(distance, tau)))
+                .iter()
+                .sum::<f64>()
+        });
+        let problem = Problem::new(beta, 2.5, vec![direction, harmonic(1.1, beta)]);
+        let sharp = problem.at_all(&knots, 1e-8)?;
+        let found = problem.propagated(problem.panels(), problem.tau_star, |own, pes| {
+            curvature_corners(own, pes, SectorOptions::default())
+        })?;
         assert!(
-            nearest < 2e-3,
-            "a corner at {at} is {nearest:e} from a knot"
+            found.len() >= fewest,
+            "{} of {} knots",
+            found.len(),
+            knots.len()
+        );
+        for at in &found {
+            let nearest = knots
+                .iter()
+                .map(|knot| (knot - at).abs())
+                .fold(1.0, f64::min);
+            assert!(
+                nearest < 2e-3,
+                "a corner at {at} is {nearest:e} from a knot"
+            );
+        }
+        let det = problem.at_all(&found, 5e-5)?;
+        let error = (det.raw - sharp.raw).abs();
+        assert!(
+            error <= det.bar + sharp.bar,
+            "off by {error:e}, bar {:e}",
+            det.bar
         );
     }
-    let det = problem.at_all(&found, 5e-5)?;
-    let error = (det.raw - sharp.raw).abs();
-    assert!(
-        error <= det.bar + sharp.bar,
-        "off by {error:e}, bar {:e}",
-        det.bar
-    );
     Ok(())
 }
 

@@ -8045,8 +8045,9 @@ const CORNER_REACH: usize = 2;
 /// found: its curvature may bend as well, which looks like a corner beside it.
 const CORNER_TRIES: usize = 24;
 /// The most corners. A spline has a knot every tenth of a bohr, and three
-/// distances change along the path of three atoms.
-const MOST_CORNERS: usize = 64;
+/// distances change along the path of three atoms: 75 knots in half a period for
+/// H + H2 at 80 K, and more in the cold, where the orbit is longer.
+const MOST_CORNERS: usize = 256;
 /// The corners of a switching function that the orbit crosses there and back.
 /// More of them mean a spline, which has weak corners as well.
 const FEW_CORNERS: usize = 4;
@@ -8266,6 +8267,10 @@ where
                 nodes *= 2;
                 step *= 0.5;
             }
+        }
+        // The search ended early, and nobody would see that in the rate.
+        if self.kinks.len() == MOST_CORNERS {
+            return Ok(Vec::new());
         }
         Ok(self.kinks.iter().map(|kink| kink.at).collect())
     }

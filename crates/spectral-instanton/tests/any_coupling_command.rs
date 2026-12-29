@@ -805,7 +805,30 @@ fn a_rate_that_depends_on_the_count_of_wide_levels_is_not_ok() {
     assert!(error > 0.35 && error < 0.44, "{found}");
     let warning = found["warning"].as_str().unwrap();
     assert!(
-        warning.contains("other ways to count give 21 % less to 25 % more"),
+        warning.contains(
+            "other ways to count give 21 % less to 25 % more, a range wider than rate_error"
+        ),
+        "{warning}"
+    );
+}
+
+/// The levels leave so that the count matters, and the error covers all of the ways to count.
+#[test]
+fn a_rate_whose_error_holds_every_count_is_ok_and_says_so() {
+    let change = [
+        ("double-harmonic\"", "biased-harmonic\"\nbias = 5.2027"),
+        ("x0 = 4.0", "x0 = 2.2017"),
+        ("[6.0]", "[13.0]"),
+        (COUPLINGS, "[0.46]"),
+    ];
+    let report = report(&any_coupling(&well("counted-levels", &change), &[]));
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["rate_method"], "levels");
+    assert!(close(number(row, "ratio_to_projected"), 1.0, 0.01), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("ways to count give") && warning.contains("a range that rate_error holds"),
         "{warning}"
     );
 }

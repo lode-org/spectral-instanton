@@ -726,7 +726,7 @@ impl References {
 const NO_EXACT_RATE: &str =
     "there is no exact rate to compare this rate with, for the reason in exact_refusal";
 
-fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String> {
+fn warning(rate: &GeneralizedNaRate, rate_error: f64, golden_rule: Option<f64>) -> Option<String> {
     let excess = rate.return_excess.filter(|&x| x > LARGE_RETURN_EXCESS);
     // A sum over levels has no error from the energy of a path.
     let energies = rate.energy_ratio.zip(rate.product_energy_ratio);
@@ -794,15 +794,20 @@ fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String>
         .filter(|&error| error > LARGE_GROWTH_ERROR);
     let counts = rate.other_counts.filter(|counts| {
         let largest = counts[0].abs().max(counts[1]);
-        depends_on_the_count(rate) || growth.is_some_and(|error| largest > 0.5 * error)
+        depends_on_the_count(rate, rate_error) || growth.is_some_and(|error| largest > 0.5 * error)
     });
     let counted = counts.map(|[fewer, more]| {
         format!(
             "the reactant leaves some of its levels within about one vibration, and the rate \
              depends on how these decays are counted: other ways to count give {:.0} % less to \
-             {:.0} % more",
+             {:.0} % more, {}",
             -100.0 * fewer.exp_m1(),
-            100.0 * more.exp_m1()
+            100.0 * more.exp_m1(),
+            if depends_on_the_count(rate, rate_error) {
+                "a range wider than rate_error"
+            } else {
+                "a range that rate_error holds"
+            }
         )
     });
     let growth = growth.filter(|_| counted.is_none()).map(|error| {
@@ -842,8 +847,8 @@ fn warning(rate: &GeneralizedNaRate, golden_rule: Option<f64>) -> Option<String>
 }
 
 /// Whether the ways to count the decays of wide levels differ by more than the error of the rate.
-fn depends_on_the_count(rate: &GeneralizedNaRate) -> bool {
-    (rate.other_counts).is_some_and(|[fewer, more]| more - fewer > rate.relative_error())
+fn depends_on_the_count(rate: &GeneralizedNaRate, rate_error: f64) -> bool {
+    (rate.other_counts).is_some_and(|[fewer, more]| more - fewer > rate_error)
 }
 
 fn rate_method(rate: &GeneralizedNaRate) -> &'static str {
@@ -982,7 +987,8 @@ fn row(
     let rate_error = rate_error.map(|error| error.max(distance.unwrap_or(0.0)));
     let doubtful = (low.is_some() || distance.is_some())
         && rate_error.is_some_and(|error| error > LARGE_ERROR);
-    let doubtful = doubtful || solved.is_some_and(depends_on_the_count);
+    let doubtful = doubtful
+        || (solved.zip(rate_error)).is_some_and(|(rate, error)| depends_on_the_count(rate, error));
     let with_path = solved.filter(|rate| rate.path_refusal.is_none());
     let of_path = |value: fn(&GeneralizedNaRate) -> f64| {
         with_path.map(value).filter(|value| value.is_finite())
@@ -1043,7 +1049,8 @@ fn row(
         next_order: solved.and_then(|rate| rate.next_order),
         return_excess: solved.and_then(|rate| rate.return_excess),
         warning: {
-            let own = solved.and_then(|rate| warning(rate, golden_rule));
+            let own = (solved.zip(rate_error))
+                .and_then(|(rate, error)| warning(rate, error, golden_rule));
             let differ = other_ratio.map(|ratio| {
                 let other = match found.as_ref().ok().filter(|_| low.is_some()) {
                     Some(rate) if rate.levels.is_some() => "the sum over the levels",

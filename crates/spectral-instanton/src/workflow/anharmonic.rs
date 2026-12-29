@@ -150,8 +150,9 @@ struct Shared {
 struct Through {
     /// `ln κ` with `e^g`, with `g` to first order only, and without it.
     ln_kappa: [f64; 3],
-    /// Before the reactants are taken off.
-    path: Terms,
+    /// Before the reactants are taken off. The rate does not need it, and a
+    /// vibration that cancels in the rate can spoil it.
+    path: Option<Terms>,
     /// Largest change when one orbit is left out, or the energies below the
     /// coldest one.
     fewer: f64,
@@ -575,7 +576,7 @@ impl Crossing {
         let of_reactants = reactants.tops.iter().chain(&reactants.orbits);
         Ok(Through {
             ln_kappa,
-            path: self.terms(row, reactants, &|sum, _| sum.gamma, None, false)?,
+            path: (self.terms(row, reactants, &|sum, _| sum.gamma, None, false)).ok(),
             fewer,
             noise: std::array::from_fn(|draw| {
                 let noisy =
@@ -1063,8 +1064,8 @@ pub(super) fn finish(
         summary.bar.beads = Some(summary.bar.beads.unwrap_or(0.0) + through.beads);
         (whole, leading) = (with - base.ln_kappa, without - base.ln_kappa);
         resummation = with - linear;
-        summary.path = Some((through.path.orbits_whole / through.path.orbits).ln());
-        summary.saddle = Some(through.path.top_first);
+        summary.path = (through.path).map(|path| (path.orbits_whole / path.orbits).ln());
+        summary.saddle = through.path.map(|path| path.top_first);
         summary.crossover_shape = Some(leading);
     } else {
         for (_, sum) in &terms {
@@ -1680,6 +1681,48 @@ mod tests {
                 assert!(once.abs() > 0.03, "{once}");
             }
         }
+    }
+
+    /// What the path and the reactants share can be so large that the fit through the
+    /// path alone fails. The rate needs only the difference.
+    #[test]
+    fn a_path_without_a_fit_of_its_own_keeps_the_corrected_rate() {
+        let barrier = Asymmetric::new(22.0, -1.0);
+        let beta_c = 1.0 / (KB_DEFAULT * CROSSOVER);
+        // Turns the sign of the double pole at the crossover.
+        let shared = |ratio: f64| (1.0 - ratio).powi(-2);
+        let mut rows = barrier.unfinished(&mut barrier.surface.clone(), &[0.7], |_| {
+            SurfaceSnapshot::default()
+        });
+        let row = &mut rows[0];
+        let finished = |row: &RateRecord, reactants: &dyn Fn(f64) -> f64| {
+            let mut row = row.clone();
+            let beta = 1.0 / (KB_DEFAULT * row.temperature_k);
+            finish(&mut row, beta, &mut |beta| {
+                let sum = PathSum {
+                    gamma: reactants(beta / beta_c),
+                    ..PathSum::default()
+                };
+                Ok(vec![("beside".to_string(), sum)])
+            });
+            row.anharmonic.expect("a correction")
+        };
+        let alone = finished(row, &|_| 0.0);
+        assert!(alone.path.is_some() && alone.saddle.is_some());
+        let own = row.anharmonic.as_mut().expect("a sum");
+        let crossing = own.parts.crossing.as_mut().expect("the orbits");
+        let crossing = Arc::make_mut(&mut crossing.crossing);
+        for (sum, ratio) in crossing.tops.iter_mut().zip(TOPS) {
+            sum.gamma += shared(ratio);
+        }
+        for (sample, sum) in &mut crossing.orbits {
+            sum.gamma += shared(sample.ratio);
+        }
+        let beside = finished(row, &shared);
+        assert_eq!(beside.refusal, None);
+        assert_eq!((beside.path, beside.saddle), (None, None));
+        let change = beside.ln_kappa.expect("a rate") - alone.ln_kappa.expect("a rate");
+        assert!(change.abs() < 1e-8, "{change}");
     }
 
     #[test]

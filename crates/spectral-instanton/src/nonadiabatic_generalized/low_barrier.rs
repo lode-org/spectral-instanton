@@ -95,6 +95,8 @@ pub struct LowBarrierRate {
     pub end_error: f64,
     /// The same by the size of the sectors.
     pub numerical_error: f64,
+    /// Whether the two wells on the lower surface are equal, so that no level is emptied.
+    pub equal_wells: bool,
 }
 
 impl LowBarrierRate {
@@ -363,6 +365,7 @@ pub fn low_barrier_rate(
         level_error: passage.level_error(ends, 2.0 * SECTOR)?,
         end_error,
         numerical_error: (coarse - ln_rate).abs(),
+        equal_wells: passage.equal,
     };
     if rate_zr.is_normal() && found.error().is_finite() {
         Ok(LowBarrier::Rate(found))

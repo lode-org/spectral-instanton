@@ -902,7 +902,7 @@ struct OverLowBarrier {
 /// The levels of a biased well have every order of the coupling too. Their sum has the row at any
 /// growth where its error is at most [`CLEARLY_SMALLER`] of the other one and the ways to count its
 /// wide levels differ by at most [`LARGEST_COUNT_RANGE`]. For bonds the sum was no better than the
-/// transmission.
+/// transmission, and between equal wells no level is emptied.
 ///
 /// Without a barrier a rate of the solver stays too: where the states cross close to the minimum
 /// of the reactant, a coupling far below `k_B T` removes the barrier, and the golden rule holds.
@@ -956,6 +956,7 @@ fn over_a_low_barrier(
     let apart = ln_certified(ratio).abs() > low.error() + rate.relative_error();
     let strong = (rate.growth).is_some_and(|growth| ln_certified(growth).abs() > LEAST_GROWTH);
     let counted = matches!(model, Model::Biased(_))
+        && !low.equal_wells
         && rate.levels.is_some()
         && rate.relative_error() <= CLEARLY_SMALLER * low.error()
         && (rate.other_counts).is_some_and(|[fewer, more]| more - fewer <= LARGEST_COUNT_RANGE);

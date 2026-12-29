@@ -708,6 +708,30 @@ fn a_biased_well_over_a_low_barrier_can_keep_the_transmission() {
     assert!(row["levels"].is_null(), "{row}");
 }
 
+/// Without a bias the wells are those of `double-harmonic`, and so is the rate.
+#[test]
+fn wells_without_a_bias_have_the_transmission_of_equal_wells() {
+    let kinds = ["double-harmonic\"", "biased-harmonic\"\nbias = 0.0"];
+    let [equal, unbiased] = kinds.map(|kind| {
+        let change = [
+            ("double-harmonic\"", kind),
+            ("x0 = 4.0", "x0 = 3.18947"),
+            ("[6.0]", "[11.0561]"),
+            (COUPLINGS, "[8.26244]"),
+        ];
+        let report = report(&any_coupling(&well("low-equal", &change), &[]));
+        report["results"][0].clone()
+    });
+    for row in [&equal, &unbiased] {
+        assert_eq!(row["rate_method"], "transmission", "{row}");
+    }
+    let expected = number(&equal, "rate_zr");
+    assert!(
+        close(number(&unbiased, "rate_zr"), expected, 1e-9),
+        "{unbiased}"
+    );
+}
+
 /// The states cross close to the minimum of the reactant, and no coupling of these leaves a
 /// barrier. The exact rate at the first one is the decay of the reactant state in wave packets.
 #[test]

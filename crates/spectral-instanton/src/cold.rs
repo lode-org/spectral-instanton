@@ -42705,7 +42705,8 @@ pub(crate) mod tests {
         let strict = cbe_rate_at(335.55)?;
         // The strict rate on 192 cosines, whose residual is 6e-16.
         assert_referee(&strict, 2.272_732_913_092_209_4, 1);
-        assert_eq!(strict.forces, 1_270);
+        // 118 of them ask whether the force jumps on the orbit.
+        assert_eq!(strict.forces, 1_388);
         assert_eq!(strict.newton_steps, 17);
         assert_eq!(strict.k_count, 24);
         let default = cbe_rate_at_with_options(335.55, false)?;

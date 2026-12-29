@@ -23,6 +23,7 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified};
 
 use crate::diabatic_states::Surface;
 use crate::pes::{Pes, PesDeriv};
+use crate::rearrangements::distance;
 
 /// Samples of the energy on a line.
 const SAMPLES: usize = 4_000;
@@ -39,6 +40,12 @@ const ENERGY_STEP: f64 = 0.1;
 const BISECTIONS: usize = 60;
 /// Height of a barrier that is none, over the height of the crossing.
 const FLAT: f64 = 1e-9;
+/// Distance of two places that are one, in the units of the coordinates.
+const SAME_PLACE: f64 = 1e-6;
+/// Depth of a well below the crossing, over its quantum, from which on the integral over the energy
+/// corrects its path. The value is from models with three wells: up to 1.23 the path was closer to
+/// the exact rate, and at 1.37 a path that merges was 2.9 times too high and the integral right.
+const ENOUGH_LEVELS: f64 = 1.25;
 
 /// A state along a straight line from the crossing.
 struct Line<'a> {
@@ -320,6 +327,8 @@ pub(super) struct CrossingLines<'a> {
     /// Energies of the well and of the crossing.
     pub(super) bottom: f64,
     pub(super) top: f64,
+    /// Whether the states cross again between the crossing and the well.
+    crosses_again: bool,
     sign: f64,
 }
 
@@ -359,13 +368,27 @@ impl<'a> CrossingLines<'a> {
             (sign * onward, line)
         };
         let length = blue_norm2(&away);
+        let gap = |i: usize| {
+            let part = i as f64 / SAMPLES as f64;
+            let place = crossing.iter().zip(well).map(|(x, w)| x + part * (w - x));
+            let place: Vec<f64> = place.collect();
+            states[1].energy(&place) - states[0].energy(&place)
+        };
+        let near = SAMPLES / 100;
+        let crosses_again = (near..=SAMPLES).any(|i| gap(i) * gap(near) < 0.0);
         Self {
+            crosses_again,
             reactant: Line::new(states[0], crossing, unit(&away, masses), length, 0.0),
             products: [product(1.0), product(-1.0)],
             bottom: states[0].energy(well),
             top: states[0].energy(crossing),
             sign: 1.0,
         }
+    }
+
+    /// Mass-weighted distance of the well from the crossing.
+    pub(super) fn distance(&self) -> f64 {
+        self.reactant.length
     }
 
     /// The same lines for the inverted paths that turn on the reactant. They have the time on the
@@ -378,6 +401,14 @@ impl<'a> CrossingLines<'a> {
     /// Whether the reactant is higher between the crossing and the well than at the crossing.
     pub(super) fn is_behind_barrier(&self) -> bool {
         self.barrier() - self.top > FLAT * (self.top - self.bottom)
+    }
+
+    /// Whether both states fall on the way to the well with no barrier in between, and the integral
+    /// over the energies below the crossing has no meaning for it: the well has about one
+    /// level there, or the states cross again before it.
+    pub(super) fn has_no_flow_below(&self) -> bool {
+        let shallow = self.top - self.bottom < ENOUGH_LEVELS * self.frequency();
+        self.products[0].0 < 0.0 && !self.is_behind_barrier() && (shallow || self.crosses_again)
     }
 
     fn barrier(&self) -> f64 {
@@ -397,6 +428,32 @@ impl<'a> CrossingLines<'a> {
             .map(|height| 2.0 * (2.0 * height).sqrt() * step)
             .sum();
         Some(exp_certified(-decay))
+    }
+
+    /// Where the region of the well ends on the way to the crossing at this energy, and `None`
+    /// when nothing is in the way.
+    fn region_end(&self, energy: f64) -> Option<Vec<f64>> {
+        let line = &self.reactant;
+        let last = line.energies.iter().rposition(|value| *value > energy)?;
+        let (mut above, mut below) = (line.sample(last), line.sample((last + 1).min(SAMPLES)));
+        for _ in 0..BISECTIONS {
+            let middle = 0.5 * (above + below);
+            if line.energy(middle) > energy {
+                above = middle;
+            } else {
+                below = middle;
+            }
+        }
+        Some(line.place(above))
+    }
+
+    /// Whether this well is one with the other at this energy, as seen from the crossing.
+    pub(super) fn is_one_with(&self, other: &Self, energy: f64) -> bool {
+        match (self.region_end(energy), other.region_end(energy)) {
+            (Some(own), Some(other)) => distance(&own, &other) < SAME_PLACE,
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// Second derivative of the reactant at the crossing on the way to the well.

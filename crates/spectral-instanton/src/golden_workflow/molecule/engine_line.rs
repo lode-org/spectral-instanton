@@ -6,6 +6,7 @@
 //! compares the instanton with the exact rate there, as [`crate::golden_workflow::line_check`] does
 //! for states from a file.
 
+use super::nearest_image::nearest_image;
 use super::*;
 use crate::diabatic_states::Surface;
 use crate::golden_workflow::bound_to_free::{BoundToFree, ExactRate};
@@ -28,6 +29,9 @@ const SMOOTH: f64 = 0.01;
 const GAIN: f64 = 64.0;
 /// Largest distance of an atom, in bohr, between two hops with the same line.
 const SAME_HOP: f64 = 1e-3;
+/// Largest difference of the energies of a minimum and its image, in hartree: 0.1 kcal/mol, which
+/// the noise of an engine does not reach.
+const SAME_MINIMUM_ENERGY: f64 = 1.6e-4;
 /// Error of the logarithm of the corrected rate of a bond by its rotation, which the line does not
 /// know.
 const ROTATION: f64 = 0.05;
@@ -162,15 +166,20 @@ pub(super) struct KnownLine {
     hop: Vec<f64>,
     /// Of the atoms, which the isotopes of another crossing can have in another order.
     masses_amu: Vec<f64>,
+    /// Thermal time that it was taken for.
+    beta: f64,
     line: Result<EngineLine, SiError>,
 }
 
 impl KnownLine {
     fn serves(&self, hop: &[f64], masses_amu: &[f64], beta: f64) -> bool {
-        let is_long = |line: &EngineLine| line.above() >= (ABOVE - 1e-6) / beta;
+        // The temperature decides where the engines are asked, and so whether one of them fails.
         self.masses_amu == masses_amu
             && distance(hop, &self.hop) < SAME_HOP
-            && self.line.as_ref().map_or(true, is_long)
+            && match &self.line {
+                Ok(line) => line.above() >= (ABOVE - 1e-6) / beta,
+                Err(_) => self.beta == beta,
+            }
     }
 }
 
@@ -598,10 +607,17 @@ impl Molecule {
         rgmin::align_rigid(&mut hop, &self.minimum, Some(masses_amu), [false; 3]);
         let mut lines = engines.lines.borrow_mut();
         if !lines.iter().any(|line| line.serves(&hop, masses_amu, beta)) {
-            let line = EngineLine::sample(engines, &self.minimum, &masses, &hop, beta, cost);
+            let image = self.nearer_minimum(&hop, masses_amu, cost);
+            let mut end = hop.clone();
+            if let Some(image) = &image {
+                rgmin::align_rigid(&mut end, image, Some(masses_amu), [false; 3]);
+            }
+            let start = image.as_ref().unwrap_or(&self.minimum);
+            let line = EngineLine::sample(engines, start, &masses, &end, beta, cost);
             lines.push(KnownLine {
                 hop: hop.clone(),
                 masses_amu: masses_amu.to_vec(),
+                beta,
                 line,
             });
         }
@@ -610,12 +626,35 @@ impl Molecule {
             .find(|line| line.serves(&hop, masses_amu, beta))?;
         Some(known.line.as_ref().map_err(Clone::clone).and_then(of))
     }
+
+    /// The image of the minimum that lies nearest to a hop. `None` when it is the minimum of the
+    /// file, also for a surface that knows equal atoms by their numbers and has no minimum there.
+    fn nearer_minimum(&self, hop: &[f64], masses_amu: &[f64], cost: &mut Cost) -> Option<Vec<f64>> {
+        let engines = self.engines.as_ref()?;
+        let own = [&self.minimum[..], &self.masses_amu];
+        let image = nearest_image(&self.elements, own, [hop, masses_amu])?;
+        cost.gradients += 1;
+        let (energy, _) = engines.states[0].borrow_mut().settled(&image).ok()?;
+        ((energy - engines.zero).abs() < SAME_MINIMUM_ENERGY).then_some(image)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::diabatic_states::Polynomial;
+
+    #[test]
+    fn a_line_without_a_result_is_asked_again_at_another_temperature() {
+        let failed = KnownLine {
+            hop: vec![0.0, 0.0, 2.0],
+            masses_amu: vec![1.0, 2.0],
+            beta: 1000.0,
+            line: Err(SiError::value("no energy")),
+        };
+        assert!(failed.serves(&[0.0, 0.0, 2.0], &[1.0, 2.0], 1000.0));
+        assert!(!failed.serves(&[0.0, 0.0, 2.0], &[1.0, 2.0], 2000.0));
+    }
 
     /// A polynomial is its own interpolation, also in its derivatives.
     #[test]

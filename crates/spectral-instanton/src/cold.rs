@@ -13825,8 +13825,11 @@ fn finish_with_hill<P: Pes>(
     // The share also covers what the finite basis leaves, which no correction
     // shows, so a smaller measured error does not lower the bar.
     let orbit_bar = tol.max(orbit_error);
-    // The products can be all of it then, and their noise refuses no rate here.
-    let noise_bar = if orbit_error <= products_error {
+    // The products can be all of it then, and their noise refuses no rate here. Noise of the
+    // forces can move the orbit by more than that, and no further step gets below it.
+    let by_noise = orbit_error <= products_error
+        || orbit.force_noise.is_some() && orbit_error <= sector_options.noise_limit();
+    let noise_bar = if by_noise {
         noise_bar + (orbit_bar - tol)
     } else {
         noise_bar

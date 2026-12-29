@@ -688,20 +688,26 @@ mod tests {
             noise,
         };
         let clean = slightly(0.0).rate(1.6, ColdRotors::Any)?.0.log_kappa;
-        for noise in [3.0e-6, 5.0e-6, 1.0e-5] {
+        let mut rates = 0;
+        for noise in (32..104).step_by(3).map(|at| 9.375e-8 * f64::from(at)) {
             match slightly(noise).rate(1.6, ColdRotors::Any) {
-                Ok((rate, _)) => assert!(
-                    (rate.log_kappa - clean).abs() <= rate.bar,
-                    "{noise:e}: {} ± {}, {clean} without noise",
-                    rate.log_kappa,
-                    rate.bar
-                ),
+                Ok((rate, _)) => {
+                    assert!(
+                        (rate.log_kappa - clean).abs() <= rate.bar,
+                        "{noise:e}: {} ± {}, {clean} without noise",
+                        rate.log_kappa,
+                        rate.bar
+                    );
+                    rates += 1;
+                }
                 Err(error) => {
                     let error = error.to_string();
                     assert!(error.contains("leaves open how far"), "{noise:e}: {error}");
                 }
             }
         }
+        // About three of four draws have a rate.
+        assert!(rates >= 10, "{rates} of 24 have a rate");
         Ok(())
     }
 

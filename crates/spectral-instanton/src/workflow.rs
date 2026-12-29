@@ -760,7 +760,17 @@ fn above_target(
     let jump = parts.force_jump.unwrap_or(0.0);
     let added = parts.added_after_the_check();
     let noisy = bar - added > target.max(added);
+    // Behind a jump of the force the cosines of a path fall so slowly that its
+    // own error can be above the target without any noise.
+    let path = parts.orbit.filter(|error| *error > target);
     let source = match formula {
+        Some(RateFormula::Gaussian) if noisy && jump > 0.0 && noise.is_none() && path.is_some() => {
+            format!(
+                "the force of the surface jumps on the orbit. The path is found less exactly there, \
+                 which leaves an estimated error of {:.1e} that the target does not limit",
+                path.unwrap_or(0.0)
+            )
+        }
         Some(RateFormula::Gaussian) if noisy => {
             "the forces are noisy, and what that does to the rate is not limited by the \
              target"
@@ -10688,6 +10698,20 @@ mod tests {
             reason.contains("The bar of this row holds the error"),
             "{reason}"
         );
+
+        // An orbit behind a jump of the force is not called noisy.
+        for (force_jump, cause) in [(Some(2e-4), "force of the surface jumps"), (None, "noisy")] {
+            let mut bar = StoppingBar {
+                total: Some(7.3e-3),
+                orbit: Some(7e-3),
+                force_jump,
+                ..StoppingBar::default()
+            };
+            bar.compare(1e-3, Some(RateFormula::Gaussian), "ok");
+            let reason = bar.above_target.expect("a reason");
+            assert!(reason.contains(cause), "{reason}");
+            assert_eq!(reason.contains("7.0e-3"), force_jump.is_some(), "{reason}");
+        }
 
         let (bar, _) = shown(RateFormula::BendIntegrated, 3e-4);
         let reason = bar.above_target.expect("a reason");

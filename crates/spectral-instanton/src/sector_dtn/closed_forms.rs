@@ -543,10 +543,10 @@ impl Problem {
             curvature_corner(problem, pes, options)
         })?;
         let corner = found.ok_or_else(|| SiError::runtime("no corner"))?;
-        let det = self.propagated(panels, corner.at, |problem, pes| {
-            sector_ratio_at_corner(problem, pes, tol, options, &corner)
+        let det = self.propagated(panels, corner, |problem, pes| {
+            sector_ratio_at_corner(problem, pes, tol, options)
         })?;
-        Ok((corner.at, det))
+        Ok((corner, det))
     }
 
     /// Poses the propagated determinant with the match at `tau_star`.

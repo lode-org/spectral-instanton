@@ -13218,7 +13218,7 @@ fn finish_with_hill<P: Pes>(
         })
     };
     // A corner of the curvature at which the determinant was matched.
-    let mut corner: Option<sector_det::Corner> = None;
+    let mut corner = None;
     let panel_determinant = |pes: &mut NodeHessians<'_, dyn Pes>,
                              coeff: &[f64],
                              dirichlet: &SectorModes,
@@ -13295,13 +13295,9 @@ fn finish_with_hill<P: Pes>(
             let det = match determinant {
                 ColdDeterminant::UniformStormer => {
                     let asked = pes.products;
-                    let at_corner =
-                        |pes: &mut NodeHessians<'_, dyn Pes>,
-                         options,
-                         corner: &sector_det::Corner| {
-                            let at = matched_at(corner.at)?;
-                            sector_det::sector_ratio_at_corner(&at, pes, tol, options, corner)
-                        };
+                    let at_corner = |pes: &mut NodeHessians<'_, dyn Pes>, options, tau: f64| {
+                        sector_det::sector_ratio_at_corner(&matched_at(tau)?, pes, tol, options)
+                    };
                     // Products with different steps leave a table without a series,
                     // or pass for noise. A row without a determinant then starts
                     // again, and nothing measured before that counts.
@@ -13317,8 +13313,8 @@ fn finish_with_hill<P: Pes>(
                     // The certificate of the Lobatto route and the reflection
                     // are those of the uniform mesh.
                     let mut ratio = |options| {
-                        if let Some(corner) = &corner {
-                            return at_corner(&mut *pes, options, corner);
+                        if let Some(tau) = corner {
+                            return at_corner(&mut *pes, options, tau);
                         }
                         if let Some(matrix) = reflected {
                             let found = sector_det::sector_ratio_with_reflection(
@@ -13359,14 +13355,14 @@ fn finish_with_hill<P: Pes>(
                             return found;
                         }
                         corner = sector_det::curvature_corner(&problem, &mut *pes, options)?;
-                        let Some(corner) = &corner else {
+                        let Some(tau) = corner else {
                             return found;
                         };
                         eprintln!(
                             "sector determinant: the curvature has a corner at {:.6} of the half period, matching there",
-                            corner.at / half
+                            tau / half
                         );
-                        at_corner(&mut *pes, options, corner)
+                        at_corner(&mut *pes, options, tau)
                     };
                     let removed = ratio(sector_options);
                     has_one.set(removed.is_ok());
@@ -13495,7 +13491,7 @@ fn finish_with_hill<P: Pes>(
             let path = chirp::grid_series(&before, k_count, d, grid, 0)?;
             // The corner of the other path is a little beside this one. Matched
             // here too, it changes the measured error by a share of order h.
-            let match_at = corner.as_ref().map_or(tau_star, |corner| corner.at);
+            let match_at = corner.unwrap_or(tau_star);
             let (dirichlet, neumann) = zero_modes(&before, &path, match_at)?;
             let kinetic = dirichlet.norm[0] / problem.dirichlet.norm[0];
             let log_rot_before = match rotor {

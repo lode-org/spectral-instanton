@@ -99,7 +99,8 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
   Far below it is `ln_kappa`, the plain rate of the single orbit.
 - `status` is `ok`, `noise-limited`, `bend-unfinished`, `uncertain` or `refused`. A `noise-limited` row has
   a rate, but the forces are too noisy for the `certified` that was asked
-  for: it has the rate of `"production"`. A `bend-unfinished` row has a rate
+  for, or products from their differences are not exact enough: it has the
+  rate of `"production"`. A `bend-unfinished` row has a rate
   whose bar lacks what a soft bend does. An `uncertain` row has a rate whose
   error the run could not measure: its bar reaches to the rate without
   tunnelling. It has no bar where the potential has a second pass or a shoulder

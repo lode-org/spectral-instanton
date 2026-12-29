@@ -1354,9 +1354,24 @@ mod cbe {
                     k.lower.unwrap() < exact && exact < k.upper.unwrap(),
                     "{k:?}"
                 );
-                assert!(k.numerical_bar.unwrap() < 1.0e-3);
             }
+            assert!(k.plain_instanton.unwrap().numerical_bar.unwrap() < 1.0e-3);
         }
+        let bar_of = |row: &RateRecord| {
+            let k = row.rate_constant.as_ref().unwrap();
+            k.recommended.unwrap().numerical_bar.unwrap()
+        };
+        let [between, on_an_orbit, _] = &report.results[..] else {
+            unreachable!()
+        };
+        assert!(bar_of(on_an_orbit) < 1.0e-3);
+        // At 300 K the rate is read from four orbits with few calls each. Their
+        // bars are far wider than their errors. The value of the same four orbits,
+        // each solved from the saddle, is good to 6e-5.
+        let uniform = between.uniform.as_ref().unwrap();
+        let error = (uniform.ln_kappa.unwrap() - 1.692_804).abs();
+        assert!(error < 1.0e-3 && error < bar_of(between), "{error:e}");
+        assert!(bar_of(between) < 2.0e-2);
         let shared = report.rate_constant.as_ref().unwrap();
         let reaction = shared.reaction.as_ref().expect("reaction");
         assert!((reaction.barrier_kcal_mol - 15.01).abs() < 0.01);

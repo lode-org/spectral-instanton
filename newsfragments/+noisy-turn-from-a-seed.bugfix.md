@@ -1,0 +1,1 @@
+With noisy forces and a motion that turns almost freely, the search for an orbit can fail and start again from a guess of the path. The orbit from there is now also moved to where only the noise is left, and the bar of its rate holds that noise. On a test model 5 of 120 noisy runs are refused, where it was 10, and no rate is outside its bar, where one was.

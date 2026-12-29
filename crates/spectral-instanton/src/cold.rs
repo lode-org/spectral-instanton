@@ -10026,6 +10026,7 @@ fn correct_seeded_orbit<P: Pes>(
             attempts,
         )?;
     }
+    let corrected = machine.refined(corrected)?;
     let contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
         SiError::runtime("the seeded cold orbit ended without a contraction diagnostic")
     })?;

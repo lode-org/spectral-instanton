@@ -28974,8 +28974,11 @@ pub(crate) mod tests {
                 "{name} after {steps} Newton steps"
             );
         }
-        assert_eq!(cases[0].1, 0, "the converged case takes no Newton step");
-        assert!(cases[1].1 > 0, "the perturbed case takes a Newton step");
+        assert_eq!(cases[0].1, 1, "the converged case moves in its last stage");
+        assert!(
+            cases[1].1 > 1,
+            "the perturbed case takes a Newton step before"
+        );
         Ok(())
     }
 
@@ -29698,6 +29701,7 @@ pub(crate) mod tests {
         }
         let residual = inf_norm(&machine.local(&start)?.rq)?;
         let mut radius = RtrRadius::new(1.0);
+        let held = radius.radius;
         let Outcome::Accepted(corrected) = machine.correct(
             start,
             CorrectParams {
@@ -29721,13 +29725,14 @@ pub(crate) mod tests {
         let distance = machine.correction_norm(&gap, 0.0, k_count);
         let steps = std::mem::take(&mut machine.newton);
         assert_eq!(steps.len(), machine.newton_steps);
+        // A refused corrector runs again on the mirrored paths, from index zero.
+        assert_eq!(steps[0].iteration, 0);
+        assert!(steps
+            .windows(2)
+            .all(|pair| [0, pair[0].iteration + 1].contains(&pair[1].iteration)));
         assert!(steps
             .iter()
-            .enumerate()
-            .all(|(at, step)| step.iteration == at));
-        assert!(steps
-            .iter()
-            .all(|step| step.accepted && step.trust_radius == Some(1.0)));
+            .all(|step| step.accepted && step.trust_radius == Some(held)));
         assert!(steps
             .last()
             .is_some_and(|step| step.residual_norm <= target));
@@ -29754,8 +29759,8 @@ pub(crate) mod tests {
         for at in [2, 3, 7, 21] {
             let (residual, distance, steps) = strict_from_beside(35.0, 1.0e-5, Some((at, 1.0e-9)))?;
             assert!(residual > 1.0, "residual {residual:e} of the start");
-            // The step into the target and the one along the soft direction.
-            assert!(steps.len() > 1, "{steps:?}");
+            // The step into the target is not the last one.
+            assert!(steps.len() > 1, "coefficient {at}: {steps:?}");
             assert!(
                 distance <= 2.0,
                 "coefficient {at}: {distance:e} targets from the orbit"

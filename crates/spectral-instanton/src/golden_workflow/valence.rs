@@ -728,6 +728,17 @@ impl<'a> Model<'a> {
         sum
     }
 
+    fn energies(&self, x: &[f64]) -> Vec<f64> {
+        let values = self.coordinates.iter().map(|own| own.at(x).0);
+        let values = Array1::from(values.collect::<Vec<_>>());
+        let inner = self.spread.t().dot(&values);
+        let energy = |state: &Surface| {
+            let half = 0.5 * inner.dot(&state.stiffness.dot(&inner));
+            state.energy + state.slope.dot(&values) + half
+        };
+        self.states.iter().map(energy).collect()
+    }
+
     /// The states at a place. Their curvatures are without the ones of the coordinates.
     fn at(&self, place: &Place) -> Vec<Local> {
         let inner = self.spread.t().dot(&place.along);
@@ -955,6 +966,26 @@ pub(super) fn point_behind(
     }))
 }
 
+/// The energies of `states`, which belong to the structure `x`, at other places. They are to second
+/// order in the bonds and angles of the structure, so a bond that breaks gets softer on the way.
+/// `None` where these coordinates do not describe the molecule.
+pub(super) fn energies_at(
+    elements: &[String],
+    x: &[f64],
+    states: &[State],
+    masses: &[f64],
+    places: &[Vec<f64>],
+) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    let bound = neighbours(elements, x);
+    let straight = Straight::of(&bound, x, states, masses)?;
+    let (start, bare, axis) = match &straight {
+        Some(line) => (&line.x[..], &line.states[..], Some(line.axis)),
+        None => (x, states, None),
+    };
+    let model = Model::new(&bound, start, bare, masses, axis)?;
+    Ok(model.map(|model| places.iter().map(|place| model.energies(place)).collect()))
+}
+
 /// Largest way of an atom in bohr along a mass-weighted direction.
 fn way_along(direction: &[f64], length: f64, masses: &[f64]) -> f64 {
     let step = per_root_mass(direction, masses);
@@ -1157,6 +1188,58 @@ mod tests {
     /// `ln Z` from the energy of the minimum.
     fn log_partition(omegas: &[f64], beta: f64) -> f64 {
         log_vibrational_partition(omegas, beta) - 0.5 * beta * exact_sum_f64(omegas)
+    }
+
+    /// Close to the structure the energy is the one of its own derivatives, a turn does not change
+    /// it, and far away it is that of the bonds: a hydrogen that goes around its bond keeps it.
+    #[test]
+    fn the_energy_at_another_place_is_that_of_the_bonds_and_angles() {
+        let elements = elements("HOOH");
+        let masses = coordinate_masses(&[1.0, 16.0, 16.0, 1.0]);
+        let x = peroxide([1.9, 2.8, 1.8], [1.8, 1.7], 2.0);
+        let (gradient, hessian) = derivatives(energy, &x);
+        let state = State {
+            energy: energy(&x),
+            gradient,
+            hessian,
+        };
+        let moved = |by: f64| -> Vec<f64> {
+            let steps = x.iter().enumerate();
+            steps
+                .map(|(k, x)| x + by * (1.7 * k as f64).sin())
+                .collect()
+        };
+        let turned = |x: &[f64]| -> Vec<f64> {
+            let (sin, cos) = 1.0_f64.sin_cos();
+            let turn = |place: &[f64]| {
+                [
+                    cos * place[0] - sin * place[1],
+                    sin * place[0] + cos * place[1],
+                    place[2],
+                ]
+            };
+            x.chunks(3).flat_map(turn).collect()
+        };
+        let around = peroxide([1.9, 2.8, 1.8], [1.8, 1.7], 0.7);
+        let places = [
+            x.clone(),
+            moved(0.01),
+            moved(0.02),
+            turned(&moved(0.02)),
+            around,
+        ];
+        let found = energies_at(&elements, &x, &[state], &masses, &places);
+        let found: Vec<f64> = found.unwrap().unwrap().concat();
+        let off = |k: usize| (found[k] - energy(&places[k])).abs();
+        assert!(off(0) < 1e-12, "{}", off(0));
+        assert!(
+            off(1) < 1e-6 && off(1) < off(2) / 6.0,
+            "{} {}",
+            off(1),
+            off(2)
+        );
+        assert!((found[2] - found[3]).abs() < 1e-10, "{found:?}");
+        assert!(off(4) < 0.01, "{}", off(4));
     }
 
     #[test]

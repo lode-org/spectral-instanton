@@ -323,7 +323,9 @@ pub(super) fn counted<P: Pes, T>(
 /// The uniform route returns no orbit that this rate could use, so each row
 /// would solve the chirped one as well.
 pub(super) fn is_asked(config: &WorkflowConfig) -> bool {
-    config.uniform.unwrap_or(config.route == RateRoute::Chirped)
+    config
+        .uniform
+        .unwrap_or(config.route == RateRoute::Chirped && config.surrogate.is_none())
 }
 
 /// The formula of a row whose `ln_kappa` is integrated over a soft mode. The
@@ -1441,6 +1443,10 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
     let missing = match refusal {
         Some(reason) => format!("was refused: {reason}"),
         None if wanted => "needs the plain orbit, which was refused".to_string(),
+        None if config.surrogate.is_some() => {
+            "is not computed with [surrogate] (bend_integral = true gives it without that table)"
+                .to_string()
+        }
         None if surface_takes_bend(&config.pes) => {
             "is not computed (bend_integral = true gives it for a free nonlinear molecule whose \
              straight orbit has a threefold axis)"
@@ -2397,6 +2403,9 @@ pub(super) mod tests {
                 "{text}"
             );
         }
+        let process = "[surrogate]\nlibrary = \"libgpridge.so\"";
+        let text = warning(process, &with(None, None)).expect("off");
+        assert!(text.contains("is not computed with [surrogate]"), "{text}");
         let refused = with(Some(BendSummary::refused("no path".to_string())), None);
         let text = warning("", &refused).expect("refused");
         assert!(text.contains("was refused: no path"), "{text}");

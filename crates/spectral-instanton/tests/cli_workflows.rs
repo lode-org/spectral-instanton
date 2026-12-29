@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use h_ch4::h_ch4_cbe_example;
+use h_ch4::{cbe_example, h_ch4_cbe_example};
 
 const PROTON_150K_REFEREE: f64 = 1_114.397_094_521_986;
 /// 2.27340607912810677 on the surface with the rounded unit of its forces. The
@@ -938,6 +938,38 @@ fn h_ch4_cbe_example_runs_end_to_end() {
         .expect("integrated rate");
     // Multiplied by the stiffening of the bend, which is weak at 300 K.
     assert!(integrated < ln_kappa && integrated > ln_kappa - 0.1);
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
+/// `ln κ` of H + CH4 at 280 K with `strictness = "certified"`, whose bar is 6e-8.
+const CBE_280K: f64 = 2.413_900_784;
+
+#[test]
+#[ignore = "needs GPR_CAPI and the H + CH4 surface"]
+fn a_learned_rate_holds_its_error_estimate_with_few_surface_calls() {
+    let directory = temporary_directory("spectral-instanton-surrogate");
+    let config = directory.join("cbe.toml");
+    let library = std::env::var("GPR_CAPI").expect("GPR_CAPI");
+    let text = cbe_example("h-ch4-cbe-surrogate.toml")
+        .replace("[300.0]", "[280.0]")
+        .replace("/opt/gpridge/lib/libgpridge.so", &library);
+    assert!(text.contains(&library), "{text}");
+    std::fs::write(&config, text).expect("write config");
+    let output = run("rate", &config, "json");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+    let row = &report["results"][0];
+    let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
+    let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
+    assert!((ln_kappa - CBE_280K).abs() <= bar && bar <= 1e-2, "{row}");
+    let calls = &row["evaluations"];
+    let forces = calls["forces"].as_u64().expect("forces");
+    let products = calls["hvps"].as_u64().expect("products");
+    assert!(forces + 2 * products < 1000, "{calls}");
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 

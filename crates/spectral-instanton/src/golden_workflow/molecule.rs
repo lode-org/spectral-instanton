@@ -1226,6 +1226,7 @@ fn relaxed_reactant(
         false,
         None,
         f64::INFINITY,
+        0.0,
     )
     .map_err(|error| engine.remedies().added_to_error(error))?;
     let forces = engine.calls() - before;
@@ -1366,6 +1367,7 @@ impl Molecule {
                         &state.config,
                         Some(HvpMethod::FourCall),
                         Some(FOUR_CALL_STEP_BOHR),
+                        0.0,
                         check_images,
                         None,
                         &minimum,

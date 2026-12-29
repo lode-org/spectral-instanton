@@ -47,7 +47,8 @@ const STEPS: [f64; 2] = [0.075, 0.2];
 const RELAXED: f64 = 1e-3;
 const LONGEST: f64 = 0.25;
 const NEWTON_STEPS: usize = 40;
-const MOST_POINTS: usize = 60;
+/// The longest steps reach [`TOP`] in 100 points where the bend has a shallow well.
+const MOST_POINTS: usize = 200;
 /// Fewest points that carry a curve and its curvature.
 const FEWEST_POINTS: usize = 6;
 /// Times that a step without a next point is halved.
@@ -57,11 +58,25 @@ const ACTION: f64 = 0.25;
 /// Largest `ln A` over that of the straight molecule. Where the bend is far out the
 /// quartic part of the barrier can vanish, and `A` has no value.
 const WIDEST_BARRIER: f64 = 1.5;
+/// The same limit where the bar looks at what it does.
+const NARROWER: f64 = WIDEST_BARRIER - 1.0;
 /// Largest energy over `kT` that the path may miss the saddle by.
 const MISSED: f64 = 0.05;
-/// Largest share of the integral beyond the last point.
+/// Largest share of the integral beyond the last point. A path that ends below [`TOP`]
+/// may go on as flat as it ends, so all of its length counts again at the last weight.
 const LARGEST_TAIL: f64 = 0.3;
+/// Largest `h` that exact rates were compared with. It has no limit where another mode
+/// is about to become unstable, far from the saddle and above the crossover of the
+/// barrier there, and the rate hardly depends on it.
+const LARGEST_H: f64 = 3.0;
 const NODES: usize = 4000;
+/// Skew angles between which the part of the bar for a light atom between heavy ones
+/// falls from [`REAL_TIME`] to nothing. An atom that goes over along so sharp a turn
+/// can cross at once and recross, which no orbit has. Exact rates of models with two
+/// bond lengths at 0.87 to 0.95 `T_c` lie up to 0.94 above their uniform rate at 19°
+/// to 26°, and within 0.3 of it from 46° on.
+const SKEWS: [f64; 2] = [20.0, 45.0];
+const REAL_TIME: f64 = 1.0;
 /// The first correction in `ħ` along the symmetric Eckart barrier is `π²/4A` at the
 /// crossover and below, and the bar has it twice, as that of the uniform rate.
 const NEXT_ORDER: f64 = 2.0 * PI * PI / 4.0;
@@ -77,6 +92,8 @@ struct Held {
     omega: f64,
     /// `v` of the barrier with the bend held.
     quartic: f64,
+    /// `−h v` of [`crate::uniform_rate`], from the modes that stiffen along the orbit.
+    stiffening: f64,
     /// `ln` of the volume of the rotations over the amplitude.
     ln_volume: f64,
     /// Curvatures with the bend and the rotations held. The unstable one is first.
@@ -88,12 +105,31 @@ struct Held {
     around: Vec<f64>,
 }
 
+impl Held {
+    /// `1/A` of [`crate::uniform_rate`].
+    fn inverse(&self) -> f64 {
+        self.quartic / (8.0 * PI * self.omega.powi(3))
+    }
+
+    /// The barrier here with `inverse` as its `1/A`.
+    fn barrier(&self, inverse: f64) -> HeldBarrier {
+        HeldBarrier {
+            omega: self.omega,
+            ln_a: -inverse.ln(),
+            h: (-self.stiffening / (inverse * 8.0 * PI * self.omega.powi(3)))
+                .clamp(-LARGEST_H, LARGEST_H),
+        }
+    }
+}
+
 /// The barrier that is left where the bend is held.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HeldBarrier {
     pub omega: f64,
     /// `ln A` of [`crate::uniform_rate`], `A = 4 β_c ω⁴/v`.
     pub ln_a: f64,
+    /// `h` of [`crate::uniform_rate`] from the modes across the barrier.
+    pub h: f64,
 }
 
 /// `ln κ` averaged over the bend, and the parts of its error estimate.
@@ -107,11 +143,13 @@ pub(crate) struct BendAverage {
     /// Change with every second point of the path, change with the largest `A`,
     /// and what lies beyond the last point.
     pub path: f64,
+    /// What a light atom between heavy ones can add, see [`SKEWS`].
+    pub skew: f64,
 }
 
 impl BendAverage {
     pub fn bar(&self) -> f64 {
-        self.next_order + self.smearing + self.path
+        self.next_order + self.smearing + self.path + self.skew
     }
 }
 
@@ -144,6 +182,8 @@ pub(crate) struct BendPath {
     ln_rotations: f64,
     /// Whether the saddle itself is straight.
     linear: bool,
+    /// Skew angle of the straight molecule in degrees, where an atom goes over.
+    skew: Option<f64>,
 }
 
 /// How [`BendPath::integrate`] does its integral.
@@ -152,12 +192,15 @@ struct Manner {
     smeared: bool,
     widest: f64,
     stride: usize,
+    /// The path reaches [`TOP`].
+    complete: bool,
 }
 
 const FULL: Manner = Manner {
     smeared: true,
     widest: WIDEST_BARRIER,
     stride: 1,
+    complete: true,
 };
 
 /// The directions that stay the same along the path, each mass-weighted.
@@ -469,7 +512,7 @@ impl<'a> Frame<'a> {
             return Ok(Err("there is no barrier"));
         }
         let omega = (-curvature).sqrt();
-        let quartic = self.quartic(pes, &found, omega)?;
+        let [quartic, stiffening] = self.quartic(pes, &found, omega)?;
         let ln_volume = self.volume(&rotations, amplitude).ln();
         let width = self.n - 3;
         let inner = |v: &[f64]| crate::bend::gram(&self.inner, width, v, 1);
@@ -479,13 +522,14 @@ impl<'a> Frame<'a> {
             slope: dot(&found.gradient, &self.along),
             omega,
             quartic,
+            stiffening,
             ln_volume,
             hessian: within(&found.hessian, &self.inner, self.n, width),
             along: inner(&self.along),
             around: inner(&self.around),
             values: found.values,
         };
-        let whole = [point.energy, point.slope, quartic, ln_volume];
+        let whole = [point.energy, point.slope, quartic, stiffening, ln_volume];
         let finite = whole.iter().all(|value| value.is_finite());
         Ok((finite.then_some((point, found.x))).ok_or("the surface gives no finite value"))
     }
@@ -527,11 +571,22 @@ impl<'a> Frame<'a> {
     }
 
     /// `v` of a path `a cos ντ` along the barrier, `v a⁴ β/64`, with the other modes
-    /// relaxed and only the second harmonic of the bend free to follow.
-    fn quartic<P: Pes>(&self, pes: &mut P, found: &Relaxed, omega: f64) -> Result<f64, SiError> {
+    /// relaxed and only the second harmonic of the bend free to follow, and what the
+    /// path does to the frequencies `w` of these modes.
+    ///
+    /// Its square is `a² = 16 ω² δ/v` at `δ = β/β_c − 1`. To that order the Floquet
+    /// exponent of a mode moves by `δ(w²)/2w`, where `δ(w²)` is `a²/4` times the change
+    /// of its curvature along the path and with the static part of what follows it,
+    /// less the coupling to every other mode by one quantum of the path.
+    fn quartic<P: Pes>(
+        &self,
+        pes: &mut P,
+        found: &Relaxed,
+        omega: f64,
+    ) -> Result<[f64; 2], SiError> {
         let path = &found.vectors[0];
         let step = (ACTION / (PI * omega)).sqrt();
-        let mut at = |sign: f64| -> Result<Vec<f64>, SiError> {
+        let mut gradient = |sign: f64| -> Result<Vec<f64>, SiError> {
             let place: Vec<f64> = (moved(&found.x, sign * step, path).iter().zip(&self.root))
                 .map(|(x, root)| x / root)
                 .collect();
@@ -542,20 +597,56 @@ impl<'a> Frame<'a> {
                 .map(|(g, r)| g / r)
                 .collect())
         };
-        let (plus, minus) = (at(1.0)?, at(-1.0)?);
+        let (plus, minus) = (gradient(1.0)?, gradient(-1.0)?);
         let second: Vec<f64> = (plus.iter().zip(&minus).zip(&found.gradient))
             .map(|((plus, minus), here)| (plus + minus - 2.0 * here) / (step * step))
             .collect();
         let slope = (dot(&plus, path) - dot(&minus, path)) / (2.0 * step);
         let whole = 6.0 * (slope - found.values[0]) / (step * step);
-        let faster = 4.0 * omega * omega;
+        let square = omega * omega;
         let taken: f64 = (found.values.iter().zip(&found.vectors))
             .map(|(value, vector)| {
-                dot(&second, vector).powi(2) * (2.0 / value + 1.0 / (value + faster))
+                dot(&second, vector).powi(2) * (2.0 / value + 1.0 / (value + 4.0 * square))
             })
             .sum();
         let bend = within(&found.hessian, &self.along, self.n, 1)[0].max(0.0);
-        Ok(whole - taken - dot(&second, &self.along).powi(2) / (bend + faster))
+        let quartic = whole - taken - dot(&second, &self.along).powi(2) / (bend + 4.0 * square);
+
+        let mut aside = found.x.clone();
+        for (value, vector) in found.values.iter().zip(&found.vectors) {
+            let by = -0.5 * step * step * dot(&second, vector) / value;
+            aside = moved(&aside, by, vector);
+        }
+        let mut curvatures = |sign: f64| -> Result<Vec<f64>, SiError> {
+            Ok(measured(pes, &self.root, &moved(&aside, sign * step, path))?.2)
+        };
+        let (plus, minus) = (curvatures(1.0)?, curvatures(-1.0)?);
+        let (change, coupling): (Vec<f64>, Vec<f64>) =
+            (plus.iter().zip(&minus).zip(&found.hessian))
+                .map(|((plus, minus), here)| {
+                    let change = (plus + minus - 2.0 * here) / (step * step);
+                    (change, (plus - minus) / (2.0 * step))
+                })
+                .unzip();
+        let stiffening = (found.values.iter().zip(&found.vectors).skip(1))
+            .map(|(own, mode)| {
+                let row = columns(&[mode], self.n);
+                let coupled: Vec<f64> = (coupling.chunks_exact(self.n))
+                    .map(|coupling| dot(coupling, mode))
+                    .collect();
+                let follows: f64 = (found.values.iter().zip(&found.vectors))
+                    .map(|(value, vector)| {
+                        let off = value - own + square;
+                        let shape = 2.0 * off / (off * off + 4.0 * own * square);
+                        dot(&coupled, vector).powi(2) * shape
+                    })
+                    .sum();
+                let frequency = own.sqrt();
+                let moved = within(&change, &row, self.n, 1)[0] - follows;
+                2.0 * PI * omega * moved / (frequency * (PI * frequency / omega).tanh())
+            })
+            .sum();
+        Ok([quartic, stiffening])
     }
 }
 
@@ -651,6 +742,7 @@ impl BendPath {
         let turning = &moments[usize::from(linear)..];
         Ok(Ok(Self {
             linear,
+            skew: skew(&frame, &straight),
             points,
             stopped,
             warmest,
@@ -669,15 +761,15 @@ impl BendPath {
         beta * self.straight <= REACH
     }
 
-    /// The points that a path for `beta` alone would have.
-    fn needed(&self, beta: f64) -> Result<&[Held], SiError> {
+    /// The points that a path for `beta` alone would have, and whether they reach [`TOP`].
+    fn needed(&self, beta: f64) -> Result<(&[Held], bool), SiError> {
         if beta < self.warmest {
             return Err(SiError::value(
                 "the path along the bend is for colder temperatures than this one",
             ));
         }
         let all = self.points.len();
-        let count = (1..all).find(|&count| ends(&self.points[..count], self.at_saddle, beta));
+        let count = (1..=all).find(|&count| ends(&self.points[..count], self.at_saddle, beta));
         let points = &self.points[..count.unwrap_or(all)];
         let [amplitudes, energies]: [Vec<f64>; 2] = [
             points.iter().map(|point| point.amplitude).collect(),
@@ -689,13 +781,13 @@ impl BendPath {
                 "the path along the bend from the straight molecule passes the saddle",
             ));
         }
-        Ok(points)
+        Ok((points, count.is_some()))
     }
 
     /// `ln κ` at `beta` with the uniform rate of the barrier at each point.
     pub fn ln_kappa(&self, beta: f64) -> Result<BendAverage, SiError> {
         self.average(beta, |barrier| {
-            quartic_ln_kappa(beta * barrier.omega / (2.0 * PI), barrier.ln_a)
+            quartic_ln_kappa(beta * barrier.omega / (2.0 * PI), barrier.ln_a, barrier.h)
         })
     }
 
@@ -706,19 +798,36 @@ impl BendPath {
         beta: f64,
         rate: impl Fn(HeldBarrier) -> Result<f64, SiError>,
     ) -> Result<BendAverage, SiError> {
-        let path = self.needed(beta)?;
-        let [ln_kappa, inverse, tail] = self.integrate(path, beta, &rate, FULL)?;
+        let (path, complete) = self.needed(beta)?;
+        let mut held = path.len();
+        for widest in [WIDEST_BARRIER, NARROWER] {
+            let least = self.least(widest)?;
+            let without = (path[..held].iter())
+                .position(|point| rate(point.barrier(point.inverse().max(least))).is_err());
+            held = without.unwrap_or(held);
+        }
+        if held < FEWEST_POINTS {
+            return Err(SiError::runtime(
+                "the barrier next to the straight molecule has no rate at this temperature",
+            ));
+        }
+        let full = Manner {
+            complete: complete && held == path.len(),
+            ..FULL
+        };
+        let path = &path[..held];
+        let [ln_kappa, inverse, tail] = self.integrate(path, beta, &rate, full)?;
         let change = |manner: Manner| -> Result<f64, SiError> {
             Ok((self.integrate(path, beta, &rate, manner)?[0] - ln_kappa).abs())
         };
         let smearing = change(Manner {
             smeared: false,
-            ..FULL
+            ..full
         })?;
-        let sparse = change(Manner { stride: 2, ..FULL })?;
+        let sparse = change(Manner { stride: 2, ..full })?;
         let narrow = change(Manner {
-            widest: WIDEST_BARRIER - 1.0,
-            ..FULL
+            widest: NARROWER,
+            ..full
         })?;
         let ratio = beta * self.points[0].omega / (2.0 * PI);
         Ok(BendAverage {
@@ -726,7 +835,23 @@ impl BendPath {
             next_order: NEXT_ORDER * inverse * ratio.min(1.0),
             smearing,
             path: sparse + narrow + tail,
+            skew: self.skew.map_or(0.0, |angle| {
+                REAL_TIME * ((SKEWS[1] - angle) / (SKEWS[1] - SKEWS[0])).clamp(0.0, 1.0)
+            }),
         })
+    }
+
+    /// Least `1/A` of a point for barriers up to `e^widest` times as wide in `A` as
+    /// that of the straight molecule.
+    fn least(&self, widest: f64) -> Result<f64, SiError> {
+        let least = self.points[0].inverse() * (-widest).exp();
+        if !(least > 0.0) {
+            return Err(SiError::runtime(
+                "the barrier of the straight molecule is wider than its parabola, and its rate \
+                 below the crossover temperature does not follow from the derivatives at its top",
+            ));
+        }
+        Ok(least)
     }
 
     /// `ln κ`, the mean of `1/A`, and the share beyond the last point.
@@ -742,22 +867,14 @@ impl BendPath {
         kept.push(end);
         let points: Vec<&Held> = kept.iter().map(|&i| &path[i]).collect();
         let amplitudes: Vec<f64> = points.iter().map(|point| point.amplitude).collect();
-        let over = |point: &Held| point.quartic / (8.0 * PI * point.omega.powi(3));
-        let least = over(points[0]) * (-manner.widest).exp();
-        if !(least > 0.0) {
-            return Err(SiError::runtime(
-                "the barrier of the straight molecule is wider than its parabola, and its rate \
-                 below the crossover temperature does not follow from the derivatives at its top",
-            ));
-        }
-        let inverse: Vec<f64> = points.iter().map(|point| over(point).max(least)).collect();
+        let least = self.least(manner.widest)?;
+        let inverse: Vec<f64> = (points.iter())
+            .map(|point| point.inverse().max(least))
+            .collect();
         let mut factor = Vec::with_capacity(points.len());
         let mut inside = Vec::with_capacity(points.len());
         for (point, inverse) in points.iter().zip(&inverse) {
-            let kappa = rate(HeldBarrier {
-                omega: point.omega,
-                ln_a: -inverse.ln(),
-            })?;
+            let kappa = rate(point.barrier(*inverse))?;
             let stable = &point.values[1..];
             let fluctuations = quantum(stable, beta)?;
             inside.push(fluctuations);
@@ -808,7 +925,9 @@ impl BendPath {
         }
         let falls = -(exponent.at(last)[1] + 1.0 / last);
         let spacing = last - amplitudes[amplitudes.len() - 2];
-        let reach = if falls > 0.0 {
+        let reach = if !manner.complete {
+            last
+        } else if falls > 0.0 {
             (1.0 / falls).min(3.0 * spacing)
         } else {
             3.0 * spacing
@@ -832,6 +951,43 @@ impl BendPath {
         }
         Ok([ln_kappa, weighted / whole, tail])
     }
+}
+
+/// Angle in degrees between the valleys of `AB + C` and `A + BC` in mass-weighted
+/// coordinates, `cos² = m_A m_C/((m_A + m_B)(m_B + m_C))`. `B` is the part of the line
+/// that goes over along the unstable mode of the `straight` molecule.
+fn skew(frame: &Frame<'_>, straight: &Relaxed) -> Option<f64> {
+    let read = |v: &[f64], atom: usize| {
+        dot(&frame.axes[0], &v[3 * atom..3 * atom + 3]) / frame.root[3 * atom]
+    };
+    let mut atoms: Vec<[f64; 3]> = (0..frame.n / 3)
+        .map(|atom| {
+            let mass = frame.masses[3 * atom];
+            [
+                read(&straight.x, atom),
+                read(&straight.vectors[0], atom),
+                mass,
+            ]
+        })
+        .collect();
+    atoms.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let longer: Vec<f64> = atoms
+        .windows(2)
+        .map(|pair| pair[1][1] - pair[0][1])
+        .collect();
+    let cuts =
+        (0..longer.len()).flat_map(|left| (left + 1..longer.len()).map(move |right| (left, right)));
+    let (left, right) = cuts
+        .filter(|&(left, right)| longer[left] * longer[right] < 0.0)
+        .min_by(|a, b| (longer[a.0] * longer[a.1]).total_cmp(&(longer[b.0] * longer[b.1])))?;
+    let mass = |part: &[[f64; 3]]| part.iter().map(|atom| atom[2]).sum::<f64>();
+    let [a, b, c] = [
+        &atoms[..=left],
+        &atoms[left + 1..=right],
+        &atoms[right + 1..],
+    ]
+    .map(mass);
+    Some((a * c / ((a + b) * (b + c))).sqrt().acos().to_degrees())
 }
 
 /// Whether the path has all that `beta` needs. Colder temperatures need less of it.
@@ -1075,10 +1231,51 @@ mod tests {
             let rate = at(Row::STRAIGHTENS, &masses, &saddle, beta)?.expect("a bend");
             let off = rate.ln_kappa - exact;
             assert!(off.abs() < 0.26, "{kelvin}: {off}");
-            assert!(
-                off.abs() < rate.bar() && rate.bar() < 0.6,
-                "{kelvin}: {rate:?}"
-            );
+            // The path integral has no real time, so that part of the bar is not for it.
+            let bar = rate.bar() - rate.skew;
+            assert!(off.abs() < bar && bar < 0.6, "{kelvin}: {rate:?}");
+        }
+        Ok(())
+    }
+
+    /// `A` and `h` of the straight molecule from its derivatives by the two bond lengths.
+    /// The differences here are as wide as the zero-point motion and are 1% off. A
+    /// symmetric molecule has no coupling between its stretches.
+    #[test]
+    fn a_held_barrier_has_the_modes_across_it() -> Result<(), SiError> {
+        for (atoms, expected) in [
+            ([12.0, 1.0, 12.0], [26.284, 0.0]),
+            ([2.0, 2.0, 1.0], [28.821, -0.0979]),
+            ([1.0, 2.0, 35.0], [31.429, -0.7687]),
+        ] {
+            let beta = 1.0 / (KB_DEFAULT * 240.0);
+            let saddle = Row::STRAIGHTENS.saddle();
+            let mut pes = Row::STRAIGHTENS;
+            let path = path(&mut pes, &masses(&atoms), &saddle, beta)?.expect("a bend");
+            let straight = &path.points[0];
+            let barrier = straight.barrier(straight.inverse());
+            let [a, h] = [barrier.ln_a.exp(), barrier.h];
+            assert!((a / expected[0] - 1.0).abs() < 0.02, "{atoms:?}: {a}");
+            assert!((h - expected[1]).abs() < 0.03, "{atoms:?}: {h}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_light_atom_between_heavy_ones_has_a_wider_bar() -> Result<(), SiError> {
+        for (atoms, angle, part) in [
+            ([12.0, 1.0, 12.0], 22.62, 0.895),
+            ([2.0, 1.0, 12.0], 38.33, 0.267),
+            ([1.0, 1.0, 1.0], 60.0, 0.0),
+        ] {
+            let beta = 1.0 / (KB_DEFAULT * 200.0);
+            let saddle = Row::STRAIGHTENS.saddle();
+            let mut pes = Row::STRAIGHTENS;
+            let path = path(&mut pes, &masses(&atoms), &saddle, beta)?.expect("a bend");
+            let found = path.skew.expect("an atom goes over");
+            assert!((found - angle).abs() < 0.01, "{atoms:?}: {found}");
+            let rate = path.ln_kappa(beta)?;
+            assert!((rate.skew - part).abs() < 1e-3, "{atoms:?}: {rate:?}");
         }
         Ok(())
     }
@@ -1203,7 +1400,7 @@ mod tests {
         for kelvin in [30.0, 45.0] {
             let alone = find(kelvin)?.expect("a bend");
             assert!(alone.points.len() < warm.points.len());
-            let needed = warm.needed(beta(kelvin))?;
+            let (needed, _) = warm.needed(beta(kelvin))?;
             assert_eq!(places(needed), places(&alone.points));
         }
         assert!(warm.ln_kappa(beta(200.0)).is_err());

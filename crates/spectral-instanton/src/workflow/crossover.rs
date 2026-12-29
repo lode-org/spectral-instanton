@@ -803,6 +803,7 @@ fn average_bends<P: Pes>(
                     next_order: Some(rate.next_order),
                     smearing: Some(rate.smearing),
                     path: Some(rate.path),
+                    skew: Some(rate.skew),
                 },
                 refusal: None,
             },

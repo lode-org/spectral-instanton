@@ -588,14 +588,14 @@ impl Shape {
 }
 
 /// The uniform `ln κ` at `ratio` times `β_c` of a barrier whose orbits have the
-/// same `A` at every temperature and no modes across them.
-pub(crate) fn quartic_ln_kappa(ratio: f64, ln_a: f64) -> Result<f64, SiError> {
+/// same `A` at every temperature, and the same `h` from the modes across them.
+pub(crate) fn quartic_ln_kappa(ratio: f64, ln_a: f64, h: f64) -> Result<f64, SiError> {
     let shape = Shape {
         ln_a: vec![ln_a],
-        h: vec![0.0],
+        h: vec![h],
         flat: false,
     };
-    shape.uniform(ratio)
+    Ok(shape.pushed(ratio)?.0)
 }
 
 /// Vibrations of the saddle from its mass-weighted Hessian `known`, which is

@@ -825,6 +825,8 @@ pub struct BendAverageBar {
     pub smearing: Option<f64>,
     /// The points along the bend and the end of the path.
     pub path: Option<f64>,
+    /// What a light atom that goes over between heavy ones can add to any rate from an orbit.
+    pub skew: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

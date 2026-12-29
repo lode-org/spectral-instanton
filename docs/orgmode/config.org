@@ -20,7 +20,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =[system]=       | table                            | required       | What is being computed.                                                     |
 | =[pes]=          | table                            | required       | The potential energy surface.                                               |
 | =[output]=       | table                            | none           | Default output format and path.                                             |
-| =bend_integral=  | boolean                          | see below      | Integrate the rate over a soft, doubly degenerate bend of the orbit.        |
+| =bend_integral=  | boolean                          | see below      | Integrate the rate over the soft bend of the orbit, or over the two softest. |
 | =[internal_rotation]= | table                       | none           | Integrate the rate over a hindered internal rotation. See below.            |
 | =[rate_constant]= | table                            | none           | The reactants of an absolute rate constant. See below.                      |
 | =[anharmonic]=    | table                            | none           | First-order anharmonic correction of the rate. See below.                   |
@@ -29,7 +29,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
 ** =bend_integral=
-Without this key, a run with =kind = "cbe"= and =route = "chirped"= integrates over the bend only at the temperatures where the recommended rate needs it, and a run with any other surface or route does not. =true= integrates at every temperature below the crossover, and =false= at none. It can be set to =true= with =cbe=, =rgpot= and =potlibc=, for a free molecule whose straight orbit has a threefold axis. At and above the crossover the path rests at the saddle, and the integral over the bend there runs unless the key is =false= or the surface or route leaves the bend out by default. It takes some thousand Hessian-vector products.
+Without this key, a run with =kind = "cbe"= and =route = "chirped"= integrates over the bend only at the temperatures where the recommended rate needs it, and a run with any other surface or route does not. =true= integrates at every temperature below the crossover, and =false= at none. It can be set to =true= with =cbe=, =rgpot= and =potlibc=, for a free nonlinear molecule. Without a threefold axis the two softest modes across the path take the place of the bend, see [[file:method.org][the method page]]. At and above the crossover the path rests at the saddle, and the integral over the bend there runs unless the key is =false= or the surface or route leaves the bend out by default. It takes some thousand Hessian-vector products.
 
 The integral takes some hundred thousand gradients and up to about two million Hessian-vector products per temperature. An estimate for about a hundredth of that decides whether it is needed, see [[file:output.org][=bend_estimate=]]. H + CH4 on the =cbe= surface takes about 11,000 gradient equivalents at 300 K without this key, with two for a product, and about 440,000 with =true=, and the recommended rate is the same. The integral is needed from about 130 K down. A row that goes without it says so where the bend matters. With =true= a row has the integrated rate also where the recommended one goes without it.
 

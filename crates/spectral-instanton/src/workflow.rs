@@ -18,7 +18,7 @@ use rgpot_core::engine::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::bend::NEAR_SPLIT;
+use crate::bend::{AT_CROSSOVER, NEAR_SPLIT, NO_BEND};
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::line;
 use crate::pes::unit_directions;
@@ -162,8 +162,8 @@ pub struct WorkflowConfig {
     /// solve every orbit a second time.
     #[serde(default)]
     pub uniform: Option<bool>,
-    /// Integrate the rate over a soft, doubly degenerate bend of the orbit: at
-    /// every temperature or at none. Default: with `kind = "cbe"` on the chirped
+    /// Integrate the rate over the soft bend of the orbit, or over the two softest
+    /// ones: at every temperature or at none. Default: with `kind = "cbe"` on the chirped
     /// route where the recommended rate needs it, and nowhere otherwise.
     #[serde(default)]
     pub bend_integral: Option<bool>,
@@ -3106,8 +3106,13 @@ fn run_rows<P: Pes>(
         if record.refusal.is_none() {
             record.evaluations.forces += std::mem::take(&mut saddle_calls);
         }
-        let undecided =
-            integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
+        // The estimate says what a rate goes without where the integral was refused.
+        let undecided = integrates_bend(config)
+            && (record.bend.as_ref()).is_none_or(|bend| {
+                (bend.refusal.as_ref()).is_some_and(|reason| !reason.contains(NO_BEND))
+            })
+            && record.refusal.is_none()
+            && !failed;
         straight.push(orbit.clone().filter(|_| undecided));
         let asks = own_rotor && !failed && record.refusal.is_none();
         if let Some(Orbit {
@@ -3213,6 +3218,11 @@ fn run_rows<P: Pes>(
             let beta = 1.0 / (KB_DEFAULT * kelvin);
             let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
                 crate::bend::estimated_shift(pes, &system, beta, &orbit, &mut saddle_hessian)
+                    .or_else(|error| match error.to_string().contains(AT_CROSSOVER) {
+                        // The path all but rests at the saddle there.
+                        true => crate::bend::shift_at_rest(pes, &system, beta),
+                        false => Err(error),
+                    })
             });
             row.bend_estimate = Some(BendEstimate {
                 shift: shift.as_ref().ok().map(|(shift, _)| *shift),
@@ -3220,7 +3230,7 @@ fn run_rows<P: Pes>(
                 evaluations,
                 refusal: shift.err().map(|error| error.to_string()),
             });
-            if crossover::needs_bend(row) {
+            if row.bend.is_none() && crossover::needs_bend(row) {
                 let before = monitor(pes);
                 integrate_bend(
                     pes,

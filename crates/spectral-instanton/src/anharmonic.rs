@@ -544,8 +544,13 @@ impl<'m> Placed<'m> {
         match held {
             Held::Nothing => {}
             Held::Bend => {
-                let (_, plane) = bend_of(&ring.sector(&blocks, -1.0, &border, k), &ring.root)?;
-                border = orthonormal(&joined(&border, k, &plane, 2), k + 2)?;
+                let bend = bend_of(&ring.sector(&blocks, -1.0, &border, k), &ring.root, &y)?;
+                if !bend.equal() {
+                    return Err(SiError::runtime(
+                        "the straight orbit has no doubly degenerate soft bend",
+                    ));
+                }
+                border = orthonormal(&joined(&border, k, &bend.plane, 2), k + 2)?;
                 k += 2;
             }
             Held::Turn(angle) => {

@@ -12,7 +12,7 @@ use super::{
     SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
-use crate::bend::{NEAR_SPLIT, UNFINISHED};
+use crate::bend::{NEAR_SPLIT, NO_BEND, UNFINISHED};
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
@@ -905,9 +905,38 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     }
 }
 
-/// Why the integral over the soft mode of the row was begun and has no end.
+/// Why the row lacks the integral over its soft mode.
+///
+/// The integral was begun and has no end. Or it was refused at the start, on a bend
+/// beside a plain rate whose estimated shift is larger than the bar or unknown.
 fn unfinished<'a>(config: &WorkflowConfig, row: &'a RateRecord) -> Option<&'a str> {
-    soft_refusal(config, row).filter(|why| why.contains(UNFINISHED) || why.contains(NEAR_SPLIT))
+    let begun = |why: &str| why.contains(UNFINISHED) || why.contains(NEAR_SPLIT);
+    let tried = config.internal_rotation.is_none() && refused_beside_plain(row).is_some();
+    soft_refusal(config, row).filter(|why| {
+        if tried {
+            why.contains(NEAR_SPLIT) || !(why.contains(NO_BEND) || estimate_fits(row))
+        } else {
+            begun(why)
+        }
+    })
+}
+
+/// Why the integral over the bend was refused beside a plain rate.
+fn refused_beside_plain(row: &RateRecord) -> Option<&str> {
+    row.bend.as_ref()?.refusal.as_deref()
+}
+
+/// Whether the bar can take what the estimate says of a bend whose integral was refused.
+fn estimate_fits(row: &RateRecord) -> bool {
+    let held = soft_part(row).filter(|_| rests_on_uniform(row));
+    fits_refused(row, held.and_then(Result::ok).unwrap_or(0.0))
+}
+
+/// [`estimate_fits`] where the bar has `held` for the soft modes.
+fn fits_refused(row: &RateRecord, held: f64) -> bool {
+    let bend = row.bend_estimate.as_ref();
+    let size = bend.and_then(|bend| Some(bend.shift?.abs() + bend.bar?));
+    size.is_some_and(|size| size <= allowed(row.unsettled.as_ref()) + held)
 }
 
 /// Why the integral over the soft mode of the row was refused.
@@ -1035,8 +1064,11 @@ fn shift_left_out(row: &RateRecord, held: f64) -> Option<(f64, f64)> {
     if is_at_rest(row) {
         return shift_at_rest(row);
     }
-    let bend = row.bend_estimate.as_ref().filter(|_| row.bend.is_none())?;
-    let small = stays_within(bend, allowed(row.unsettled.as_ref()) + held, 1.0);
+    let bend = row.bend_estimate.as_ref()?;
+    let small = match &row.bend {
+        None => stays_within(bend, allowed(row.unsettled.as_ref()) + held, 1.0),
+        Some(_) => refused_beside_plain(row).is_some() && fits_refused(row, held),
+    };
     Some((bend.shift.filter(|_| small)?, bend.bar.unwrap_or(0.0)))
 }
 
@@ -1408,8 +1440,7 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
     let missing = match refusal {
         Some(reason) => format!("was refused: {reason}"),
         None if surface_takes_bend(&config.pes) => {
-            "is not computed (bend_integral = true gives it for a free nonlinear molecule whose \
-             saddle has a threefold axis)"
+            "is not computed (bend_integral = true gives it for a free nonlinear molecule)"
                 .to_string()
         }
         None => "is not available on this surface".to_string(),
@@ -1473,6 +1504,12 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
             )
         });
     }
+    if refused_beside_plain(row).is_some()
+        && unfinished(config, row).is_none()
+        && estimate_fits(row)
+    {
+        return None;
+    }
     if let Some(bend) = row.bend_estimate.as_ref().filter(|_| row.bend.is_none()) {
         let held = part.and_then(Result::ok).unwrap_or(0.0);
         return left_out(bend, allowed(row.recommended.as_ref()), held);
@@ -1502,8 +1539,7 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
         Some(reason) => format!("was refused: {reason}"),
         None if wanted => "needs the plain orbit, which was refused".to_string(),
         None if surface_takes_bend(&config.pes) => {
-            "is not computed (bend_integral = true gives it for a free nonlinear molecule whose \
-             straight orbit has a threefold axis)"
+            "is not computed (bend_integral = true gives it for a free nonlinear molecule)"
                 .to_string()
         }
         None => "is not available on this surface".to_string(),
@@ -2543,12 +2579,31 @@ pub(super) mod tests {
         // A row is not ok where the integral was begun and has no end. One that
         // does not apply to the molecule says nothing about the bend.
         let unfinished = format!("{UNFINISHED}: the ring was lost");
-        for (reason, status) in [(&unfinished[..], BEND_UNFINISHED), ("no path", "ok")] {
+        let linear = format!("{NO_BEND}: a linear molecule");
+        let sizes = [(-0.05, 0.02), (-0.05, 0.5), (-0.4, 0.02)];
+        let estimates = sizes.map(|(shift, bar)| BendEstimate {
+            shift: Some(shift),
+            bar: Some(bar),
+            ..BendEstimate::default()
+        });
+        let [small, vague, large] = estimates.map(Some);
+        for (reason, estimate, status) in [
+            (&unfinished[..], None, BEND_UNFINISHED),
+            (&linear[..], None, "ok"),
+            ("no path", None, BEND_UNFINISHED),
+            ("no path", small, "ok"),
+            ("no path", vague, BEND_UNFINISHED),
+            ("no path", large, BEND_UNFINISHED),
+        ] {
             let mut row = with(Some(BendSummary::refused(reason.to_string())), None);
+            let fits = status == "ok" && estimate.is_some();
+            row.bend_estimate = estimate;
             row.recommended = Some(best(Formula::Plain, 78.0));
             settle(&config(""), &mut row);
-            assert_eq!(row.status, status);
-            assert!(row.warning.expect("a warning").contains(reason));
+            assert_eq!(row.status, status, "{reason}");
+            let warning = row.warning.unwrap_or_default();
+            assert_eq!(warning.contains(reason), !fits, "{warning}");
+            assert_eq!(row.bend_left_out.is_some(), fits);
         }
 
         // No plain orbit: the uniform rate tells the side of the crossover.

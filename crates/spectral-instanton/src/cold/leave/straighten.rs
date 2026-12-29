@@ -87,7 +87,12 @@ pub(crate) fn straightening_shift<P: Pes>(
     match linear {
         // The search below bends the path, so its shape is not fixed.
         Some(true) => put_on_its_line(&mut coeff, masses, beta, k_count, map)?,
-        Some(false) => rotor.shape = Some(KnownShape::Bent { error: 0.0 }),
+        Some(false) => {
+            rotor.shape = Some(KnownShape::Bent {
+                error: 0.0,
+                force: 0.0,
+            })
+        }
         None => {}
     }
     let mut machine = machine(pes, system, &found.saddle, rotor.into(), found.omega_b);
@@ -412,6 +417,8 @@ mod tests {
         second: f64,
         /// Typical error of a component of the gradient in hartree/bohr.
         noise: f64,
+        /// The same for an error across the line that is the same at every geometry.
+        push: f64,
     }
 
     const PAIRS: [(usize, usize); 3] = [(0, 1), (1, 2), (0, 2)];
@@ -421,11 +428,13 @@ mod tests {
             first: 0.02,
             second: -0.046,
             noise: 0.0,
+            push: 0.0,
         };
         const STRAIGHTENS: Self = Self {
             first: -0.01,
             second: 0.05,
             noise: 0.0,
+            push: 0.0,
         };
 
         fn saddle(&self) -> [f64; 9] {
@@ -546,6 +555,9 @@ mod tests {
                 .map(|x| {
                     let mut at = self.at(x, &[0.0; 9]);
                     add_noise(x, &mut at.1, self.noise, 1);
+                    for (atom, share) in [0.5, -1.0, 0.5].into_iter().enumerate() {
+                        at.1[3 * atom] += share * self.push;
+                    }
                     at
                 })
                 .collect();
@@ -644,6 +656,7 @@ mod tests {
             first: -1.0e-4,
             second: -0.01,
             noise,
+            push: 0.0,
         };
         let clean = slightly(0.0).rate(1.6, ColdRotors::Any)?.0.log_kappa;
         for noise in [3.0e-6, 5.0e-6, 1.0e-5] {
@@ -718,6 +731,46 @@ mod tests {
         assert_eq!(same.0.log_kappa.to_bits(), any.0.log_kappa.to_bits());
         assert_eq!((same.0.forces, same.0.hvps), (any.0.forces, any.0.hvps));
         assert_eq!((same.1, any.1), (None, None));
+        Ok(())
+    }
+
+    /// An error that is the same at every geometry bends a straight orbit, and a longer
+    /// average does not see it. On the line of the orbit it is all that acts across.
+    #[test]
+    fn a_constant_error_does_not_bend_a_straight_orbit() -> Result<(), SiError> {
+        for (surface, ratio) in [
+            (Row::BENDS, 1.2),
+            (Row::BENDS, 1.7),
+            (Row::STRAIGHTENS, 1.5),
+        ] {
+            let clean = surface.rate(ratio, ColdRotors::Any)?.0;
+            for push in [1.0e-7, 1.0e-6, 1.0e-5] {
+                let rate = Row { push, ..surface }.rate(ratio, ColdRotors::Any)?.0;
+                let apart = (rate.log_kappa - clean.log_kappa).abs();
+                assert_eq!(rate.linear, Some(true), "{ratio} {push:e}");
+                assert!(apart <= clean.bar, "{ratio} {push:e}: {apart:e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// This orbit is bent in truth, and the error moves its bend.
+    #[test]
+    fn a_constant_error_does_not_straighten_a_bent_orbit() -> Result<(), SiError> {
+        for ratio in [1.9, 3.0] {
+            let clean = Row::BENDS.rate(ratio, ColdRotors::Any)?.0.log_kappa;
+            for push in [1.0e-6, 1.0e-5, 1.0e-4] {
+                let pushed = Row { push, ..Row::BENDS };
+                let rate = pushed.rate(ratio, ColdRotors::Any)?.0;
+                assert_eq!(rate.linear, Some(false), "{ratio} {push:e}");
+                let apart = (rate.log_kappa - clean).abs();
+                assert!(
+                    apart <= rate.bar,
+                    "{ratio} {push:e}: {apart:e} {:e}",
+                    rate.bar
+                );
+            }
+        }
         Ok(())
     }
 

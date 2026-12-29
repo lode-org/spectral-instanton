@@ -6,7 +6,7 @@
 //! order at the time where the whole integrand is smallest.
 
 use super::super::correlation::{within, Behaviour, Correlation, FreeRotation, Settled};
-use super::super::hop_time::{hop_time, reached, Lifted, Polynomial};
+use super::super::hop_time::{hop_time, next_order_at_the_end, reached, Lifted, Polynomial};
 use super::super::miss::USELESS;
 use super::super::near_line::axis_of;
 use super::*;
@@ -51,6 +51,9 @@ pub(super) struct Beyond {
     pub returned: Option<f64>,
     /// Whether the rate has every later pass.
     pub settled: bool,
+    /// Whether the paths at other times end so close to the one of the rate that their integral
+    /// says nothing about it.
+    pub paths_end: bool,
     /// Standard deviation of the logarithm of the rate by the noise of all paths. `None` for
     /// the instanton alone and without noise.
     pub deviation: Option<f64>,
@@ -251,19 +254,34 @@ impl Channel<'_> {
         Some(Carried::new(&correlation, time, None)?.log()? - correlation.log_leading(time)?)
     }
 
-    /// Difference that lengths, angles and torsions as coordinates make to the integral of files,
-    /// in `ln k`. The files do not say which steps the molecule takes. In surfaces of an engine the
-    /// straight ones are closer, and in surfaces that are harmonic in angles the others.
+    /// What lengths, angles and torsions as coordinates add to the integral of files in straight
+    /// steps, in `ln k`.
     ///
     /// `None` where only one kind of steps has an integral that belongs to the path.
-    fn between_steps(&self, first: &Lifted, beta: f64, has_bend: bool) -> Option<f64> {
+    fn by_other_steps(&self, first: &Lifted, beta: f64, has_bend: bool) -> Option<f64> {
+        if !self.takes_bonds() {
+            return None;
+        }
         let of = |surfaces| {
             let (correlation, time) = self.fixed(surfaces, beta, has_bend)?;
             let distance = (first.time - time).abs() * first.curvature.sqrt();
             let still = Carried::new(&correlation, time, None).filter(|_| distance < SAME_PATH)?;
             Some(still.log()? - correlation.log_leading(time)?)
         };
-        Some((of(self.surfaces())? - of(self.best_surfaces())?).abs())
+        Some(of(self.best_surfaces())? - of(self.surfaces())?)
+    }
+
+    /// [`Self::fixed_factor`] as the rate of files has it, the mean over both kinds of steps.
+    pub(super) fn factor_of_files(
+        &self,
+        path: &LobattoGoldenRate,
+        beta: f64,
+        has_bend: bool,
+    ) -> Option<f64> {
+        let straight = self.fixed_factor(beta, has_bend)?;
+        let first = Lifted::of_path(path, 0.0, beta, 0.0);
+        let more = first.and_then(|first| self.by_other_steps(&first, beta, has_bend));
+        Some(straight + 0.5 * more.unwrap_or(0.0))
     }
 
     /// Logarithm of the integral of the quadratic surfaces over the part of it that belongs to the
@@ -309,7 +327,11 @@ impl Channel<'_> {
             self.fixed_factor(beta, has_bend)
                 .filter(|_| distance < SAME_PATH)
         });
-        let error = log.map(|log| (log - others).abs() + others);
+        // That of files gets what the integral changes in `beyond`.
+        let error = log.map(|log| match self.molecule.engines {
+            Some(_) => (log - others).abs() + others,
+            None => others,
+        });
         let log = log.unwrap_or(0.0);
         Beyond {
             log: log - self.twice(ln_bend, log)[0],
@@ -317,6 +339,7 @@ impl Channel<'_> {
             first_pass: error,
             returned: None,
             settled: false,
+            paths_end: false,
             deviation: None,
             others,
             calls: SurfaceCalls::default(),
@@ -463,6 +486,16 @@ impl Channel<'_> {
     }
 
     /// The rate beyond the instanton.
+    ///
+    /// Files do not say which steps the molecule takes. In surfaces of an engine straight ones are
+    /// closer, and in surfaces that are harmonic in lengths and angles the others. So the rate has
+    /// the mean of both.
+    ///
+    /// The integral is the next order after the instanton as far as second derivatives have it. The
+    /// third and fourth ones, which files do not have, belong to the same order, and nothing says
+    /// that they are smaller. So they are taken to change as large a share of the rate as the
+    /// integral does with the steps where it changes more. For a small change this is what it does
+    /// to the logarithm in the mean, and half of the difference between the two kinds of steps.
     pub(super) fn beyond(
         &self,
         path: &LobattoGoldenRate,
@@ -472,13 +505,17 @@ impl Channel<'_> {
         ln_bend: Option<f64>,
     ) -> Beyond {
         let mut beyond = self.beyond_by_paths(path, check, beta, coupling, ln_bend);
-        if self.molecule.engines.is_some() || !self.takes_bonds() {
+        if self.molecule.engines.is_some() || beyond.first_pass.is_none() || beyond.paths_end {
             return beyond;
         }
         let first = Lifted::of_path(path, 0.0, beta, ln_certified(coupling.abs()));
-        let steps = first.and_then(|first| self.between_steps(&first, beta, ln_bend.is_some()));
+        let more = first.and_then(|first| self.by_other_steps(&first, beta, ln_bend.is_some()));
+        let straight = beyond.log;
+        let other = straight + more.unwrap_or(0.0);
+        beyond.log = 0.5 * (straight + other);
+        let changed = 1.0 - exp_certified(-straight.abs().max(other.abs()));
         for error in [&mut beyond.error, &mut beyond.first_pass] {
-            *error = error.map(|error| error + steps.unwrap_or(0.0));
+            *error = error.map(|error| error + changed);
         }
         beyond
     }
@@ -594,6 +631,26 @@ impl Channel<'_> {
             };
             lift = another(&points, wanted / unit) * unit;
         }
+        if own.is_none() && next_order_at_the_end(&points).is_some_and(|next| next >= LARGE_ERROR) {
+            let found = found.filter(|found| reached(&points, found.time));
+            let error = found.map(|found| {
+                let log = found.log - instanton;
+                found.error + change + left + log.abs() + self.twice(ln_bend, 0.0)[1]
+            });
+            let error = error.filter(|error| *error < ln_certified(USELESS));
+            let beyond = Beyond {
+                log: 0.0,
+                error,
+                first_pass: error,
+                returned: None,
+                settled: false,
+                paths_end: true,
+                deviation: None,
+                others,
+                calls,
+            };
+            return self.with_later_passes(beyond, &points[..1], check, beta, has_bend);
+        }
         let mut points = &points[..];
         let far = found;
         let mut found = found.filter(|found| points.len() > 1 && reached(points, found.time));
@@ -653,6 +710,7 @@ impl Channel<'_> {
                 first_pass: Some(error),
                 returned: None,
                 settled: false,
+                paths_end: false,
                 deviation: deviation_by_paths(points, drawn),
                 others,
                 calls,
@@ -681,6 +739,7 @@ impl Channel<'_> {
             first_pass: Some(numerical + turned),
             returned,
             settled: false,
+            paths_end: false,
             deviation: None,
             others,
             calls,

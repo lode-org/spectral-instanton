@@ -3282,7 +3282,15 @@ impl Molecule {
                 exp_certified(first)
             ));
         }
-        let unknown_first = |beyond: &Beyond| beyond.first_pass.is_none();
+        let ends = factors().any(|one| one.beyond.is_some_and(|beyond| beyond.paths_end));
+        if ends {
+            warnings.push(
+                "the paths with other times on the product end next to that of the rate, so the \
+                 integral over the time does not say more than the instanton, which is the rate"
+                    .to_string(),
+            );
+        }
+        let unknown_first = |beyond: &Beyond| beyond.first_pass.is_none() && !beyond.paths_end;
         let of_others = factors()
             .filter_map(|one| Some(one.beyond?.others))
             .fold(0.0, f64::max);
@@ -5916,7 +5924,7 @@ impl<'a> Channel<'a> {
         // instanton. The turning does not matter for this difference.
         let factors = factors_of_the_mean(
             [MEAN_ENERGY_STEP, 0.0, -MEAN_ENERGY_STEP]
-                .map(|step| self.fixed_factor(beta * (1.0 + step), has_bend)),
+                .map(|step| self.factor_of_files(path, beta * (1.0 + step), has_bend)),
         );
         let logs = factors.and_then(|[colder, middle, hotter]| {
             Some([
@@ -8421,35 +8429,67 @@ mod tests {
         assert!(!hot.warning.unwrap_or_default().contains("comes back"));
     }
 
+    /// Numbers of [`far_product`].
+    #[derive(Clone, Copy)]
+    struct FarProduct {
+        mass: f64,
+        /// Depth and steepness of the Morse bond.
+        morse: [f64; 2],
+        /// Where the two curves of the first bond meet.
+        meets: f64,
+        /// Height and steepness of the exponential of the product.
+        falls: [f64; 2],
+        /// Force constant of the second bond and its change of length.
+        second: [f64; 2],
+        /// The two bonds in the crossing point.
+        crossing: [f64; 2],
+    }
+
+    const COMES_BACK_LATE: FarProduct = FarProduct {
+        mass: 8.700_930_962,
+        morse: [0.133_575_53, 1.198_201_9],
+        meets: 2.400_465_5,
+        falls: [0.115_795, 0.089_034_282],
+        second: [0.559_293_470_5, 0.112_027_85],
+        crossing: [2.370_500_000, 2.499_188_917],
+    };
+
     /// A Morse bond, a second bond and their angle on a heavy atom, whose product falls far out.
     /// The energy of the crossing point is where the Morse bond is nearly flat.
-    fn far_product() -> Molecule {
+    fn far_product(numbers: FarProduct) -> Molecule {
         const REST: f64 = 2.4;
-        const SECOND_BOND: f64 = 0.559_293_470_5;
+        let FarProduct {
+            mass,
+            morse: [depth, steepness],
+            meets,
+            falls: [height, decay],
+            second: [second_bond, longer],
+            crossing,
+        } = numbers;
         let surface = |x: &[f64], product: bool| -> (f64, Vec<f64>) {
             let bonds = [3, 6].map(|j| [0, 1, 2].map(|k| x[j + k] - x[k]));
             let [a, b] = bonds.map(|bond| blue_norm2(&bond));
-            let morse = |r: f64| 1.0 - (-1.198_201_9 * (r - 1.83)).exp();
-            let (at, crossing) = (morse(a), morse(2.400_465_5));
+            let morse = |r: f64| 1.0 - (-steepness * (r - 1.83)).exp();
+            let (at, there) = (morse(a), morse(meets));
             let (energy, slope) = if product {
-                let fall = 0.115_795 * (-0.089_034_282 * (a - 2.400_465_5)).exp();
-                let level = 0.133_575_53 * crossing * crossing - 0.115_795;
-                (level + fall, -0.089_034_282 * fall)
+                let fall = height * (-decay * (a - meets)).exp();
+                let level = depth * there * there - height;
+                (level + fall, -decay * fall)
             } else {
-                let slope = 2.0 * 0.133_575_53 * 1.198_201_9 * at * (1.0 - at);
-                (0.133_575_53 * at * at, slope)
+                let slope = 2.0 * depth * steepness * at * (1.0 - at);
+                (depth * at * at, slope)
             };
-            let away = b - REST - if product { 0.112_027_85 } else { 0.0 };
+            let away = b - REST - if product { longer } else { 0.0 };
             let cosine = (0..3).map(|k| bonds[0][k] * bonds[1][k]).sum::<f64>() / (a * b);
             let bend = cosine.acos() - 1.9;
-            let energy = energy + 0.5 * SECOND_BOND * away * away + 0.075 * bend * bend;
+            let energy = energy + 0.5 * second_bond * away * away + 0.075 * bend * bend;
             let turn = 0.15 * bend / (1.0 - cosine * cosine).sqrt();
             let mut gradient = vec![0.0; 9];
             for k in 0..3 {
                 let along = [bonds[0][k] / a, bonds[1][k] / b];
                 let first = slope * along[0] - turn * (along[1] - cosine * along[0]) / a;
                 let second =
-                    SECOND_BOND * away * along[1] - turn * (along[0] - cosine * along[1]) / b;
+                    second_bond * away * along[1] - turn * (along[0] - cosine * along[1]) / b;
                 gradient[3 + k] = first;
                 gradient[6 + k] = second;
                 gradient[k] = -first - second;
@@ -8493,7 +8533,7 @@ mod tests {
         };
         let elements = || ["Xe", "H", "O"].map(String::from).to_vec();
         let minimum = place(1.83, REST);
-        let crossing = place(2.370_500_000, 2.499_188_917);
+        let crossing = place(crossing[0], crossing[1]);
         let at_minimum = state(&minimum, false);
         let crossed = [false, true].map(|product| state(&crossing, product));
         let engines = [false, true].map(|product| {
@@ -8501,7 +8541,7 @@ mod tests {
             RefCell::new(RgpotGate::new(surface))
         });
         Molecule::new(
-            &[1000.0, 8.700_930_962, 15.994_914_62],
+            &[1000.0, mass, 15.994_914_62],
             (elements(), minimum, at_minimum),
             (elements(), crossing, crossed),
             Some(Engines::new(engines, 0.0, 0)),
@@ -8515,10 +8555,35 @@ mod tests {
     #[test]
     fn a_return_with_the_vibration_of_the_minimum_is_in_the_error() {
         const EXACT: f64 = 4.262;
-        let row = far_product().thermal_row(500.0, 10.0 * INVERSE_CM);
+        let row = far_product(COMES_BACK_LATE).thermal_row(500.0, 10.0 * INVERSE_CM);
         let miss = row.ln_rate.unwrap() - EXACT;
         assert!(miss > 0.2, "{miss}");
         assert!(row.ln_rate_error.unwrap() > miss, "{:?}", row.ln_rate_error);
+    }
+
+    /// The path of the rate has nearly the last time on the product that a path can have. A
+    /// polynomial through the paths at other times was `e^-191` times the instanton. The exact rate
+    /// is from the levels of both bonds and the free energy of the bend.
+    #[test]
+    fn paths_that_end_next_to_that_of_the_rate_leave_the_instanton() {
+        const EXACT: f64 = -13.499;
+        let molecule = far_product(FarProduct {
+            mass: 1.007_825_03,
+            morse: [0.141_483_13, 1.274_879_1],
+            meets: 2.513_617_3,
+            falls: [0.416_315_43, 0.045_085_08],
+            second: [0.452_913_423_7, 0.142_590_402_3],
+            crossing: [2.485500000, 2.517872381],
+        });
+        let row = molecule.thermal_row(300.0, 10.0 * INVERSE_CM);
+        assert!((row.ln_rate.unwrap() - EXACT).abs() < 0.35);
+        assert_eq!(row.integral_over_leading, Some(1.0));
+        assert_eq!(row.status, "approximate");
+        assert_eq!(row.ln_rate_error, None);
+        assert!(row
+            .warning
+            .unwrap()
+            .contains("end next to that of the rate"));
     }
 
     /// The molecule with engines that have the energy of its quadratic files, as a function of

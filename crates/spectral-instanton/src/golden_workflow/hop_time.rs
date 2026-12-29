@@ -201,6 +201,24 @@ fn ends(points: &[Lifted]) -> [f64; 2] {
     ]
 }
 
+/// Size of the first term beyond the leading order that the end of the paths gives, from the first
+/// path and the one next to it.
+///
+/// A product that takes the molecule apart holds no path that stays there too long. At the last
+/// time the softest fluctuation of a path with that time vanishes as the root of the distance `d`,
+/// and the curvature grows as `d^(-1/2)`, so its inverse square is a straight line that ends there.
+/// The term is then `1 / (24 curvature d^2)`. The time and this fluctuation cancel each other in
+/// the instanton, which stays regular. So where the term is large, the integral over the time
+/// alone is further from the rate than the instanton.
+pub(super) fn next_order_at_the_end(points: &[Lifted]) -> Option<f64> {
+    let (first, others) = points.split_first()?;
+    let away = |point: &&Lifted| (point.time - first.time).abs();
+    let next = others.iter().min_by(|a, b| away(a).total_cmp(&away(b)))?;
+    let ratio = (first.curvature / next.curvature).powi(2);
+    let per_width = (ratio - 1.0) / (next.time - first.time) / first.curvature.sqrt();
+    Some(per_width * per_width / 24.0).filter(|next| next.is_finite())
+}
+
 /// Whether the paths reach to `time`.
 pub(super) fn reached(points: &[Lifted], time: f64) -> bool {
     let [first, last] = ends(points);
@@ -268,5 +286,30 @@ mod tests {
     fn a_minimum_far_from_the_paths_is_not_reached() {
         let paths = points(-9.0, 6.0, 6.0, &[0.0, 0.1]);
         assert!(hop_time(&paths).is_none_or(|found| !reached(&paths, found.time)));
+    }
+
+    /// Curvatures that grow as the inverse root of the distance to the last time.
+    #[test]
+    fn the_end_of_the_paths_is_seen_from_two_of_them() {
+        let path = |distance: f64| Lifted {
+            lift: 0.0,
+            time: 100.0 - distance,
+            curvature: 0.04 / distance.sqrt(),
+            action: 0.0,
+            log: 0.0,
+        };
+        for (distance, others) in [(0.5, [2.0, 9.0]), (40.0, [70.0, 45.0])] {
+            let first = path(distance);
+            let paths = [first, path(others[0]), path(others[1])];
+            let expected = 1.0 / (24.0 * first.curvature * distance * distance);
+            let found = next_order_at_the_end(&paths).unwrap();
+            assert!((found / expected - 1.0).abs() < 1e-9, "{found} {expected}");
+        }
+        assert_eq!(next_order_at_the_end(&[path(1.0)]), None);
+        let even = Lifted {
+            time: 0.0,
+            ..path(1.0)
+        };
+        assert_eq!(next_order_at_the_end(&[path(1.0), even]), Some(0.0));
     }
 }

@@ -6928,7 +6928,11 @@ where
                 }
                 let length = row.spacing * sides.span;
                 let whole = whole * sides.span;
-                let jump = self.locate_jump(from, length, &sides, &response, whole, tol)?;
+                // Noise can show one right behind a turning point, where the
+                // grid has nothing to divide.
+                let jump = self
+                    .locate_jump(from, length, &sides, &response, whole, tol)?
+                    .filter(|jump| jump.at > 0.0 && jump.at < half);
                 found[at..at + span].fill(jump.is_some());
                 misses += usize::from(jump.is_none());
                 // The mirrored half repeats the jumps of the other one.

@@ -123,7 +123,7 @@ The error then has the whole change of the rate against that without the fast mo
 
 - =formula=: 30 % where the lower surface matters.
 - =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates. That of the limit counts with =adiabatic_weight= when the rate on the lower surface is =from-limit=. This is so at a weak coupling, and where the coupling changes the limit so little that its orbit could tell nothing more. A rate from its own orbit has the larger one of this weight and what is left to one: the two orbits have some of their errors in common, and it is not known how much.
-- =reactant=: the anharmonicity of the reactant.
+- =reactant=: the anharmonicity of the reactant. What a well can change that the file does not list is in this part too, see [[*A crossing next to a barrier][the section on barriers]].
 - =growth=: the formula lets the golden rule grow with the coupling, by the growth of the lower surface times $f$. This is the change of the rate when it does not grow.
 - =effective_states=: the difference of the smooth states of a [[*Molecule][molecule]] from the engine. It is zero for the other models.
 - =coupling_change=: $\ln (1 + c)$ with the weight of the golden rule, where $c$ is the mean square of the relative change of the coupling over the thermal widths of the vibrations. The golden rule has the coupling only at the hop. Vibrations that change the gap of the states do not count, because the gap is zero there. This part is zero for one coordinate and for a constant coupling.
@@ -237,6 +237,8 @@ The theory has a rate only below its own crossover temperature, where the ring i
 
 ** A crossing next to a barrier
 The reactant of a file of states can have a barrier next to the crossing, on the way to a second well. Give only the well where the reaction starts. The rate then goes from the golden rule in the cold to the rate over the barrier of the lower surface, with the second well in equilibrium. A particle without friction can react far more slowly, because it can go back before it hops.
+
+The command finds the second well itself and names it in =warning=. The rate and the partition function count only the well of the file, and the exact golden rule of one coordinate has both. What the second well can change is in the part =reactant= of the error: its part of the population, and without an exact golden rule also the distance to the row of the [[file:golden-rule-command.org][golden-rule command]], which counts all wells, plus the error of that row. A refused row there leaves no rate here. Above a tenth of the rate the row is =approximate=. A second well that is lower by more than about half of $k_B T$ leaves no rate at a coupling where the lower surface matters. Then give the lower well.
 
 Near some temperatures two paths next to the barrier merge, and steepest descent does not hold for them. With one coordinate the row is then =approximate=, and =warning= has the size of the effect. Its golden rule is the exact one. The limit of the lower surface comes from the path, and its error includes the distance of the path from the integral over the energy.
 
@@ -370,7 +372,7 @@ The exit status and the first fields are those of the other models below, and =s
 | Field                                        | Meaning                                                                                        |
 |----------------------------------------------+------------------------------------------------------------------------------------------------|
 | =temperature_k=, =coupling_factor=           | The row.                                                                                       |
-| =status=                                     | =ok=, =refused=, or =approximate= for a rate over a low barrier with an error above 0.5, and where [[*A crossing next to a barrier][paths merge]]. |
+| =status=                                     | =ok=, =refused=, or =approximate= for a rate over a low barrier with an error above 0.5, and where [[*A crossing next to a barrier][paths merge]] or a well that the file does not list can change the rate by more than a tenth. |
 | =coupling_cm1=, =coupling_over_kt=           | The coupling where the golden-rule path changes the state.                                     |
 | =rate_per_s=                                 | Joined rate in s⁻¹.                                                                            |
 | =log10_reduced_rate=, =log10_error=          | $\log_{10}(k \beta \hbar)$ and its estimated error.                                            |
@@ -397,7 +399,7 @@ The exit status and the first fields are those of the other models below, and =s
 | =effective_misfit_over_kt=                   | Largest difference between a smooth state and the engine at the places without a Hessian, over $k_B T$. |
 | =effective_places=                           | Hessians of the reactant and of the product in the smooth states.                              |
 | =engine_calls=                               | Energies with forces that the engines calculated at this temperature, for the golden rule and for the smooth states. |
-| =warning=                                    | Null, or why the golden rule is less certain than =status= says.                               |
+| =warning=                                    | Null, or why the golden rule is less certain than =status= says, and wells that the file does not list. |
 | =refusal=, =wall_seconds=                    | Null or the reason of a missing rate, and the wall time.                                       |
 
 The report also has =keep_fast_modes= of the configuration. CSV has one line for each row, after =system=, =command=, =model= and =modes=. The parts of the error are the columns that begin with =error_=. A row takes a few seconds, and up to two minutes with a very strong friction. The three lines between fast and slow modes run in parallel, on =RAYON_NUM_THREADS= threads.

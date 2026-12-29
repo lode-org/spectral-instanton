@@ -38,6 +38,8 @@ const MOST_POINTS: usize = 2_000;
 const MOST_STEPS: usize = 20_000_000;
 /// Rounding error of the functions of the reactant, relative to their norm.
 const ROUNDING: f64 = 1e-15;
+/// Probability of a level in a well below which the well does not have it.
+const TAIL: f64 = 0.1;
 /// Largest estimated error of `ln k`.
 const LARGEST_ERROR: f64 = 0.01;
 
@@ -94,8 +96,7 @@ impl BoundToFree<'_> {
                 -below.signum()
             }
         };
-        let bottoms = self.minima.map(|x| self.reactant.energy(&[x]));
-        let highest = self.crossing.max(bottoms[0]).max(bottoms[1]) + HIGHEST_LEVEL / beta;
+        let highest = self.highest(beta);
         let (coarse, highest) = self.with_width(beta, open, 1.0, highest)?;
         let (fine, _) = self.with_width(beta, open, 1.25, highest)?;
         let error = (fine.log_rate - coarse.log_rate).abs() + fine.error;
@@ -106,6 +107,60 @@ impl BoundToFree<'_> {
             )));
         }
         Ok(ExactRate { error, ..fine })
+    }
+
+    /// `ln Z` of each part of the reactant between the `tops`, which are in ascending order.
+    ///
+    /// A level counts in a part by the square of its probability there, so that the tail of a low
+    /// level from another part does not count.
+    pub fn log_partitions(&self, tops: &[f64], beta: f64) -> Result<Vec<f64>, SiError> {
+        let highest = self.highest(beta);
+        let grid = self.grid(highest, 1.0)?;
+        let n = grid.points;
+        let (levels, functions) = self.levels(&grid)?;
+        let part: Vec<usize> = (0..n)
+            .map(|i| tops.partition_point(|top| *top < grid.at(i)))
+            .collect();
+        let mut own = vec![Vec::new(); tops.len() + 1];
+        let mut with_tails = own.clone();
+        for (level, energy) in levels.iter().enumerate() {
+            if *energy > highest {
+                break;
+            }
+            let mut within = vec![0.0; tops.len() + 1];
+            for (part, value) in part.iter().zip(functions.iter().skip(level).step_by(n)) {
+                within[*part] += value * value;
+            }
+            let weight = exp_certified(-beta * (energy - levels[0]));
+            let add = |sums: &mut [Vec<f64>], least: f64| {
+                let square = |own: &f64| if *own < least { 0.0 } else { own * own };
+                let squares: Vec<f64> = within.iter().map(square).collect();
+                let all = exact_sum_f64(&squares);
+                for (sum, square) in sums.iter_mut().zip(squares) {
+                    sum.push(weight * square / all);
+                }
+            };
+            add(&mut own, TAIL);
+            add(&mut with_tails, 0.0);
+        }
+        // The tail of a level from a far deeper well is not a level of this one, and its weight can
+        // be larger than those of all that are. A well without any level has only tails.
+        let sums = own.into_iter().zip(with_tails).map(|(own, with_tails)| {
+            let has_levels = own.iter().any(|part| *part > 0.0);
+            if has_levels {
+                own
+            } else {
+                with_tails
+            }
+        });
+        let log = |sum: &Vec<f64>| ln_certified(exact_sum_f64(sum)) - beta * levels[0];
+        Ok(sums.map(|sum| log(&sum)).collect())
+    }
+
+    /// Energy up to which the levels always count.
+    fn highest(&self, beta: f64) -> f64 {
+        let bottoms = self.minima.map(|x| self.reactant.energy(&[x]));
+        self.crossing.max(bottoms[0]).max(bottoms[1]) + HIGHEST_LEVEL / beta
     }
 
     /// The side on which the polynomial of the product falls for ever.

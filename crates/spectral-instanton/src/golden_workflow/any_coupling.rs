@@ -87,6 +87,8 @@ const DOUBTFUL_RETURN: f64 = 0.05;
 /// factor of two. The change of the rate is a part of its error. At half of its place nearly
 /// every mode of a damped bath is fast, and rows are lost where the golden rule holds.
 const MOVED_LINES: [f64; 2] = [FRAC_1_SQRT_2, SQRT_2];
+/// Largest change of `ln k` by wells that the file does not list for a row with `ok`.
+const SMALL_UNLISTED: f64 = 0.1;
 /// Largest error of a rate, in its log10. It is a factor of three.
 const LARGEST_ERROR: f64 = 0.5;
 
@@ -226,8 +228,9 @@ pub struct JoinedRecord {
     pub temperature_k: f64,
     pub coupling_factor: f64,
     /// `ok`, `refused`, or `approximate`. This is a rate over a barrier below `2 k_B T` whose error
-    /// is larger than a factor of three, or one where the paths next to a barrier of the reactant
-    /// merge.
+    /// is larger than a factor of three, one where the paths next to a barrier of the reactant
+    /// merge, or one of a reactant with a well that the file does not list and that can change the
+    /// rate by more than a tenth.
     pub status: &'static str,
     /// The coupling where the golden-rule path changes the state.
     pub coupling_cm1: Option<f64>,
@@ -305,7 +308,8 @@ pub struct JoinedErrors {
     pub golden_rule: f64,
     pub lower_surface: f64,
     pub lower_surface_limit: f64,
-    /// Anharmonicity of the reactant on the lower surface.
+    /// Anharmonicity of the reactant on the lower surface. What wells that the file does not list
+    /// can change is in here too.
     pub reactant: f64,
     /// The formula lets the golden rule grow with the coupling. This is the change of the rate
     /// when it does not.
@@ -345,7 +349,10 @@ impl JoinedErrors {
                 self.lower_surface_limit,
                 "the rate on the lower surface for a vanishing coupling",
             ),
-            (self.reactant, "the anharmonicity of the reactant"),
+            (
+                self.reactant,
+                "the reactant, by its anharmonicity or a well that the file does not list",
+            ),
             (
                 self.growth,
                 "the growth of the golden rule with the coupling",
@@ -470,9 +477,29 @@ struct Golden {
     /// merge and steepest descent does not hold. The limit of the lower surface has the same
     /// error.
     merging: Option<f64>,
+    /// What wells of the reactant that the file does not list can change in the logarithm of the
+    /// rate, and whether the golden rule has them.
+    unlisted: (f64, bool),
 }
 
 impl Golden {
+    /// The joined rate. `numerical` is an error of the slow modes alone.
+    fn join(&self, ln_golden: f64, numerical: f64, lower: LowerRate) -> Joined {
+        let mut joined = join(ln_golden, self.error.hypot(numerical), lower);
+        let reactant = &mut joined.errors.reactant;
+        *reactant = reactant.hypot(self.change_by_unlisted(joined.weight));
+        joined
+    }
+
+    /// What the wells that the file does not list can change in the logarithm of a rate with the
+    /// `weight` of the lower surface.
+    fn change_by_unlisted(&self, weight: f64) -> f64 {
+        match self.unlisted {
+            (change, true) => ln_certified(1.0 + weight * expm1_certified(change)),
+            (change, false) => change,
+        }
+    }
+
     /// This instanton with the orders after the leading one. They come from the harmonic
     /// surfaces, so they are exact for quadratic states. For other ones they only widen the
     /// error.
@@ -554,6 +581,7 @@ fn golden_of(
             returned: None,
             warning: None,
             merging: None,
+            unlisted: (0.0, true),
         },
         None => Golden {
             log_rate: instanton,
@@ -567,6 +595,7 @@ fn golden_of(
             returned: None,
             warning: None,
             merging: None,
+            unlisted: (0.0, true),
         },
     })
 }
@@ -598,7 +627,8 @@ impl<'a> Reaction<'a, Bath<'a>> {
 }
 
 impl<'a> Reaction<'a, Diabatic> {
-    fn new(states: &'a Diabatic, beta: f64) -> Result<Self, SiError> {
+    /// `states` has the wells that the file lists, and `all` also those that it does not.
+    fn new(states: &'a Diabatic, all: &Diabatic, beta: f64) -> Result<Self, SiError> {
         let [crossing] = states.crossings.as_slice() else {
             return Err(SiError::value(format!(
                 "the two states have {} crossings, and any-coupling joins the limits of one",
@@ -639,6 +669,27 @@ impl<'a> Reaction<'a, Diabatic> {
             let orders = states.harmonic_orders(beta, time, path.orbit.hop())?;
             Ok(golden_of(path, log_rate, None)?.with_orders(orders, states.is_harmonic()))
         };
+        let golden = golden().and_then(|golden| {
+            let is_exact = golden.method == "exact";
+            let alone = (!is_exact).then_some(golden.instanton);
+            let further = all.wells_not_in_the_file(if is_exact {
+                "only the exact golden rule has it: the rate on the lower surface counts the well \
+                 of the file"
+            } else {
+                "the rate and the partition function count only the well of the file"
+            });
+            let warnings = golden
+                .warning
+                .into_iter()
+                .chain(further)
+                .chain(all.flat_minima());
+            let warnings: Vec<String> = warnings.collect();
+            Ok(Golden {
+                warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
+                unlisted: (all.change_by_unlisted(alone, beta)?, is_exact),
+                ..golden
+            })
+        });
         Ok(Self {
             states,
             beta,
@@ -646,7 +697,7 @@ impl<'a> Reaction<'a, Diabatic> {
             minimum: states.minimum.clone(),
             crossing: crossing.clone(),
             frequencies: frequencies.clone(),
-            golden: golden(),
+            golden,
         })
     }
 }
@@ -670,6 +721,7 @@ impl<'a> Reaction<'a, Effective> {
                 returned: None,
                 warning: None,
                 merging: None,
+                unlisted: (0.0, true),
             }
         });
         Self {
@@ -771,7 +823,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
             lower.limit_error = lower.limit_error.hypot(merging);
             lower.ln_rate += golden.scale;
             lower.limit += golden.scale;
-            return Ok(join(ln_golden, golden.error, lower));
+            return Ok(golden.join(ln_golden, 0.0, lower));
         };
         let path = instanton(&slow, beta, 1.0)?;
         let numerical = path.error.total().unwrap_or(GOLDEN_ERROR);
@@ -794,7 +846,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         lower.ln_rate += ln_golden - ln_slow;
         lower.limit += ln_golden - ln_slow;
         lower.limit_error = lower.limit_error.hypot(merging);
-        Ok(join(ln_golden, golden.error.hypot(numerical), lower))
+        Ok(golden.join(ln_golden, numerical, lower))
     }
 
     fn row(&self, temperature: f64, factor: f64, keep_fast_modes: bool) -> JoinedRecord {
@@ -808,8 +860,11 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         if let Err(error) = self.fill(&mut row, factor, keep_fast_modes) {
             row.status = "refused";
             row.refusal = Some(refused(&error));
-        } else if matches!(&self.golden, Ok(golden) if golden.merging.is_some()) {
-            row.status = "approximate";
+        } else if let Ok(golden) = &self.golden {
+            let unlisted = golden.change_by_unlisted(row.adiabatic_weight.unwrap_or(1.0));
+            if golden.merging.is_some() || unlisted > SMALL_UNLISTED {
+                row.status = "approximate";
+            }
         }
         row.wall_seconds = started.elapsed().as_secs_f64();
         row
@@ -1176,11 +1231,14 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
                     temperature,
                 )
             }
-            Model::Diabatic(states) => rows(
-                &Reaction::<Diabatic>::new(states, beta)?,
-                config,
-                temperature,
-            ),
+            Model::Diabatic(states) => {
+                let listed = states.as_listed()?;
+                rows(
+                    &Reaction::<Diabatic>::new(&listed, states, beta)?,
+                    config,
+                    temperature,
+                )
+            }
             Model::Molecule(molecule) => {
                 molecule_rows(molecule, &places, config, (temperature, coupling))
             }

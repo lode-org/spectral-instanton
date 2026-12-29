@@ -7836,6 +7836,72 @@ mod tests {
         }
     }
 
+    /// A row whose own orbit gives no uniform rate takes it from the shared orbits,
+    /// also when no other row has asked for them.
+    #[test]
+    fn a_row_alone_has_the_uniform_rate_that_it_has_in_a_list() {
+        let rate = |temperatures: &[f64]| {
+            let config: WorkflowConfig = toml::from_str(&format!(
+                "schema_version = 1\ntemperatures = {temperatures:?}\nuniform = false\n\
+                 [system]\nname = \"eckart\"\n\
+                 [pes]\nkind = \"eckart\"\nopacity = 12.0\ncrossover_temperature = 300.0\n"
+            ))
+            .expect("config");
+            let mut barrier = crate::Eckart::from_opacity(12.0, 300.0).expect("barrier");
+            let masses = [barrier.mass];
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &[0.0],
+                e_ts: barrier.barrier,
+                molecule: false,
+                periodic: false,
+            };
+            let mut report = execute(&config, WorkflowCommand::Rate).expect("report");
+            let config = WorkflowConfig {
+                uniform: Some(true),
+                ..config
+            };
+            let beta = 1.0 / (KB_DEFAULT * temperatures[0]);
+            let mut orbit = crate::cold_ln_kappa_with_options(
+                &mut barrier,
+                &system,
+                beta,
+                eckart_options(&config),
+            )
+            .expect("orbit");
+            // It lies above the barrier now, and is refused.
+            orbit.b_int = orbit.action - 1.0;
+            // The four usual orbits are found, and no closer one.
+            let asked = std::cell::Cell::new(0);
+            let options = || {
+                asked.set(asked.get() + 1);
+                ColdOptions {
+                    ln_kappa_target: if asked.get() > 4 {
+                        1.0e-300
+                    } else {
+                        target(&config)
+                    },
+                    ..eckart_options(&config)
+                }
+            };
+            crossover::add_uniform(
+                &config,
+                &mut barrier,
+                &system,
+                &saddle::Left::default(),
+                options,
+                vec![Some(orbit)],
+                &[],
+                &mut None,
+                &mut report,
+                &mut |_| SurfaceSnapshot::default(),
+            );
+            let found = report.results.swap_remove(0).uniform.expect("uniform");
+            (found.ln_kappa, found.bar.total)
+        };
+        assert_eq!(rate(&[240.0]), rate(&[240.0, 330.0]));
+    }
+
     /// A rate from the orbits near the crossover leaves out what a jump of the force
     /// does, as the plain one does. A row without a plain rate, above the crossover
     /// or below it, has that in its bar, and where the part is unknown it stays

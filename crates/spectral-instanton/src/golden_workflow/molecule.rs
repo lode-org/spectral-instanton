@@ -2248,7 +2248,9 @@ impl Molecule {
                     "approximate"
                 }
                 Some(_) if open_bends(&solved).is_some() => "approximate",
-                Some(_) if misses(&solved, error) => "approximate",
+                Some(_) if misses(&solved, error) || self.is_far_from_integral(&solved) => {
+                    "approximate"
+                }
                 Some(_) if self.is_doubtful(1.0, beta) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) => "ok",
@@ -3083,6 +3085,16 @@ impl Molecule {
         &self,
         solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
     ) -> Option<f64> {
+        self.over_integrals(solved, Solved::log_ratio_to_exact)
+    }
+
+    /// The rate of the row over what is left of it when each kind of crossing is divided by its own
+    /// ratio. `None` where a kind has no ratio.
+    fn over_integrals(
+        &self,
+        solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
+        log_ratio: impl Fn(&Solved) -> Option<f64>,
+    ) -> Option<f64> {
         let channels = solved.as_ref().ok()?.iter().zip(&self.crossings.kinds);
         let open: Vec<(&Solved, f64)> = channels
             .filter_map(|(solved, kind)| Some((solved.as_ref().ok()?, kind.count as f64)))
@@ -3095,9 +3107,26 @@ impl Molecule {
         for (solved, count) in open {
             let rate = count * exp_certified(solved.log - largest);
             rates.push(rate);
-            exact.push(rate * exp_certified(-solved.log_ratio_to_exact()?));
+            exact.push(rate * exp_certified(-log_ratio(solved)?));
         }
         Some(exact_sum_f64(&rates) / exact_sum_f64(&exact))
+    }
+
+    /// Whether the instanton is more than a factor of [`WRONG`] from the integral over the time on
+    /// the harmonic surfaces. Where one kind of crossing does not know it, each of the others counts
+    /// alone.
+    fn is_far_from_integral(
+        &self,
+        solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
+    ) -> bool {
+        let ratio = |own: &Solved| own.miss.and_then(|miss| miss.log_ratio);
+        match self.over_integrals(solved, ratio) {
+            Some(row) => !within(WRONG, ln_certified(row)),
+            None => {
+                let mut known = solved.iter().flatten().flatten().filter_map(ratio);
+                known.any(|log| !within(WRONG, log))
+            }
+        }
     }
 
     /// Rate of all crossings over that of those which the minimum has for certain. Isotopes have
@@ -6471,30 +6500,24 @@ mod tests {
         assert!(warning.contains("second crossing"), "{warning}");
     }
 
-    /// The light atom in the bond that breaks and a heavy one there have different errors. At a
-    /// curvature of 1.276 only the one of a heavy atom is above a factor of 2, and that of the
-    /// row is not. At 1.3 the harmonic surfaces of a heavy atom cross again, so its miss is not
-    /// known, and the light atom is above a factor of 2 alone.
+    /// The ratio of the row is 0.70 at a curvature of 1.24 and 0.62 at 1.26. At 1.3 the harmonic
+    /// surfaces of a heavy atom in the bond that breaks cross again, so its miss is not known. The
+    /// error of the row is then too small, and the ratio of the light atom counts alone.
     #[test]
-    fn the_status_follows_the_error_of_all_crossings_together() {
+    fn a_rate_far_from_its_integral_is_approximate() {
         for (curvature, status, second) in [
-            (1.276, "ok", false),
-            (1.28, "approximate", false),
+            (1.24, "ok", false),
+            (1.26, "approximate", false),
             (1.3, "approximate", true),
         ] {
             let mut molecule = pyramid([LIGHT, HEAVY, HEAVY], false);
             let along = molecule.crossed[1].gradient.clone();
             curve_down(&mut molecule.crossed[1], &along, curvature);
             let row = molecule.thermal_row(300.0, 1e-4);
-            let channels = row.channels.unwrap();
-            let far = |error: f64| error > valence::LARGEST_ERROR;
-            let above = channels.iter().filter(|own| far(own.ln_error.unwrap()));
-            assert_eq!(above.count(), 1, "{curvature}");
             let warning = row.warning.unwrap();
             assert_eq!(row.status, status, "{curvature}: {warning}");
             assert_eq!(warning.contains("second crossing"), second, "{warning}");
-            let error = row.ln_rate_error.unwrap();
-            assert_eq!(far(error), curvature == 1.28, "{curvature}: {error}");
+            assert!(row.ln_rate_error.unwrap() < valence::LARGEST_ERROR);
         }
     }
 

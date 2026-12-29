@@ -30699,28 +30699,28 @@ pub(crate) mod tests {
         let coefficients = orbit.point.coeff.len();
         let tol = Accuracy::PRODUCTION.share();
         let bar = tol / (coefficients as f64).sqrt();
-        // Loose continuation rungs record `tol`, so every tighter tolerance
-        // belongs to the terminal rung. All of them must equal the bar at the
-        // final count: a terminal doubling would record a second bar and
-        // fail here. This orbit takes no terminal doubling, so the target
-        // `march_to` resets after one is not pinned by this test.
-        let mut tighter = Vec::new();
-        for event in &events {
-            if let SolverEvent::NonlinearResidual { tolerance, .. } = *event {
-                if tolerance.to_bits() != tol.to_bits() {
-                    tighter.push(tolerance);
-                }
-            }
-        }
-        assert!(
-            !tighter.is_empty(),
-            "the terminal bar is tighter than the rung allowance"
-        );
-        for recorded in &tighter {
+        // Loose continuation rungs record `tol`, or a limit of their own where
+        // `settle_lambda` corrects one further. The terminal rung comes last, and
+        // from its first record on all of them must equal the bar at the final
+        // count. This orbit takes no terminal doubling, so the target `march_to`
+        // resets after one is not pinned by this test.
+        let recorded: Vec<f64> = events
+            .iter()
+            .filter_map(|event| match event {
+                SolverEvent::NonlinearResidual { tolerance, .. } => Some(*tolerance),
+                _ => None,
+            })
+            .collect();
+        let terminal = recorded
+            .iter()
+            .position(|tolerance| tolerance.to_bits() == bar.to_bits())
+            .expect("the terminal rung records the bar of the final count");
+        assert!(bar < tol && recorded[0].to_bits() == tol.to_bits());
+        for tolerance in &recorded[terminal..] {
             assert_eq!(
-                recorded.to_bits(),
+                tolerance.to_bits(),
                 bar.to_bits(),
-                "n {coefficients} recorded {recorded:.6e} bar {bar:.6e}"
+                "n {coefficients} recorded {tolerance:.6e} bar {bar:.6e}"
             );
         }
         let by_count = tol / (coefficients as f64);

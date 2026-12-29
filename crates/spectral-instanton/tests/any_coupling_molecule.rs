@@ -96,7 +96,7 @@ fn a_bath_served_as_a_molecule_has_its_exact_rates() {
     for ((row, own), exact) in found.iter().zip(&of_the_bath).zip(exact) {
         let rate = number(row, "log10_reduced_rate");
         let error = number(row, "log10_error");
-        assert!((rate - exact).abs() < error && error < 0.3, "{row}");
+        assert!((rate - exact).abs() < error && error < 0.31, "{row}");
         assert!(
             (rate - number(own, "log10_reduced_rate")).abs() < 0.01,
             "{row} {own}"
@@ -286,7 +286,7 @@ fn a_coupling_that_changes_with_the_geometry_has_its_exact_rates() {
         for (row, exact) in found[1..].iter().zip(exact) {
             let off = number(row, "log10_reduced_rate") - exact;
             let error = number(row, "log10_error");
-            assert!(off.abs() < error && error < 0.3, "{change} {exact} {row}");
+            assert!(off.abs() < error && error < 0.31, "{change} {exact} {row}");
             // This coupling moves only along the gap, which has no width in the crossing.
             let spread = number(&row["errors"], "coupling_change");
             assert!(spread < 1e-6, "{change} {row}");

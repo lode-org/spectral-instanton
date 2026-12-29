@@ -311,6 +311,8 @@ struct Problem {
     directions: Vec<Direction>,
     tau_star: f64,
     omega_max: f64,
+    /// Whether the propagated determinant is a certified one.
+    precise: bool,
     /// Factor on the reported zero modes.
     scale: f64,
     /// Angle by which the reported rotations lean into the first direction
@@ -454,6 +456,7 @@ impl Problem {
             directions,
             tau_star: 0.25 * beta,
             omega_max,
+            precise: true,
             scale: 1.0,
             lean: 0.0,
             offset: 0.0,
@@ -576,7 +579,7 @@ impl Problem {
             dirichlet: modes(&posed.kinks),
             neumann: modes(&posed.rotations),
             removed: posed.kinks.len() + posed.rotations.len() + free,
-            precise: true,
+            precise: self.precise,
         };
         run(&problem, &mut posed.surface())
     }
@@ -1344,6 +1347,7 @@ fn no_place_of_a_jump_or_a_cusp_gives_a_value_outside_its_bar() {
                     Err(SiError::Sector(
                         SectorRefusal::Stalled { .. }
                         | SectorRefusal::UnboundedGap { .. }
+                        | SectorRefusal::LevelLimit { .. }
                         | SectorRefusal::CurvatureUnresolved { .. },
                     )) if shape.contains("cusp") => {}
                     Err(other) => panic!("{name}: {other}"),
@@ -1351,6 +1355,114 @@ fn no_place_of_a_jump_or_a_cusp_gives_a_value_outside_its_bar() {
             }
         }
     }
+}
+
+/// A curvature that changes within `width` around `at`, or has a corner there. The
+/// solutions are integrated in pieces with short steps near that place.
+fn narrow(w: Function, at: f64, width: f64, beta: f64) -> Direction {
+    let half = 0.5 * beta;
+    let mut ends: Vec<f64> = [-40.0, -10.0, -3.0, 0.0, 3.0, 10.0, 40.0]
+        .map(|k| at + k * width)
+        .into_iter()
+        .filter(|end| *end > 0.0 && *end < half)
+        .collect();
+    ends.extend([0.0, half]);
+    ends.sort_by(f64::total_cmp);
+    let solved = |steps: usize| {
+        let mut y = [[1.0, 0.0], [0.0, 1.0]];
+        for pair in ends.windows(2) {
+            let n = steps.max(((pair[1] - pair[0]) * steps as f64 / 3.0) as usize);
+            let h = (pair[1] - pair[0]) / n as f64;
+            for i in 0..n {
+                let s = pair[0] + h * i as f64;
+                let [first, middle, last] = [s, s + 0.5 * h, s + h].map(&w);
+                for [q, p] in &mut y {
+                    let (k1, l1) = (*p, first * *q);
+                    let (k2, l2) = (*p + 0.5 * h * l1, middle * (*q + 0.5 * h * k1));
+                    let (k3, l3) = (*p + 0.5 * h * l2, middle * (*q + 0.5 * h * k2));
+                    let (k4, l4) = (*p + h * l3, last * (*q + h * k3));
+                    *q += h / 6.0 * (k1 + 2.0 * (k2 + k3) + k4);
+                    *p += h / 6.0 * (l1 + 2.0 * (l2 + l3) + l4);
+                }
+            }
+        }
+        -0.5 * (4.0 * y[0][1] * y[1][0]).ln()
+    };
+    let (coarse, fine) = (solved(300), solved(600));
+    assert!((fine - coarse).abs() < 1e-5, "{fine} {coarse}");
+    Direction {
+        w,
+        zero: Zero::None,
+        mode: Box::new(|_| 0.0),
+        norm: 0.0,
+        raw: fine + (fine - coarse) / 15.0,
+    }
+}
+
+/// Half the step gives a value where the curvature is smooth or bends weakly, and
+/// none at a corner whose defect falls too slowly.
+#[test]
+fn half_the_step_gives_no_value_outside_its_bar() {
+    let beta = 16.0;
+    let mut halved = [0; 4];
+    for place in 0..25 {
+        let at = 0.3 + 0.2946 * f64::from(place);
+        let shapes: [(f64, Function); 4] = [
+            (
+                0.05,
+                Box::new(move |s| 1.0 + 4.0 / ((s - at) / 0.05).cosh().powi(2)),
+            ),
+            (
+                0.02,
+                Box::new(move |s| 1.0 + 0.5 / (1.0 + ((s - at) / 0.02).exp())),
+            ),
+            (
+                0.05,
+                Box::new(move |s| {
+                    let beyond = (s - at).clamp(0.0, 1.0);
+                    1.0 + 2.0 * (beyond * (1.0 - beyond).powi(2)).powi(2)
+                }),
+            ),
+            (0.05, Box::new(move |s| 2.0 + 0.03 * (s - at).abs())),
+        ];
+        for (shape, (width, w)) in shapes.into_iter().enumerate() {
+            let problem = Problem::new(beta, 3.5, vec![narrow(w, at, width, beta)]);
+            match problem.shoot(problem.panels(), 5e-5, 0) {
+                Ok(det) => {
+                    let error = problem.covered_by(&format!("{shape} at {at}"), &det);
+                    if det.coarse_steps > problem.panels() {
+                        halved[shape] += 1;
+                        println!("{shape} at {at}: {:.2e}, bar {:.2e}", error, det.bar);
+                    }
+                }
+                Err(SiError::Sector(_)) => {}
+                Err(other) => panic!("{shape} at {at}: {other}"),
+            }
+        }
+    }
+    println!("{halved:?}");
+    assert!(halved[..3].iter().all(|count| *count > 0), "{halved:?}");
+}
+
+/// The bend parts the courses of the two sides by more than the jump does, except
+/// at the jump. In the third case the gaps of the table grow before it shows, and in
+/// the last one it shows only across two steps.
+#[test]
+fn a_small_jump_is_found_where_the_curvature_bends_too() -> Result<(), SiError> {
+    let beta = 16.0;
+    for (jump, at, precise) in [
+        (1e-4, 5.4555, true),
+        (3e-4, 5.4555, true),
+        (1e-4, 5.0136, true),
+        (1e-4, 2.2149, false),
+    ] {
+        let direction = bent([1.0, 1.0 + jump], [0.3, 0.0], at, beta);
+        let mut problem = Problem::new(beta, 3.5, vec![direction]);
+        problem.precise = precise;
+        let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+        problem.covered_by(&format!("{jump} at {at}"), &det);
+    }
+    Ok(())
 }
 
 #[test]

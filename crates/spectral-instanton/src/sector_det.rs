@@ -1380,6 +1380,22 @@ struct Jump {
     average: f64,
 }
 
+impl Jump {
+    /// A place that divides the grid, before the surface is read beside it.
+    fn unread(at: f64) -> Self {
+        Self {
+            at,
+            before: at,
+            after: at,
+            clear: 0.0,
+            error: 0.0,
+            most: 0.0,
+            beside: Default::default(),
+            average: 0.0,
+        }
+    }
+}
+
 /// What the curvature has close to a place at which the grid is divided, beyond
 /// its continuation from points further away.
 ///
@@ -1401,6 +1417,48 @@ struct StretchNodes {
     stretch: Stretch,
     values: Vec<Vec<f64>>,
 }
+
+impl StretchNodes {
+    fn end(&self) -> f64 {
+        self.stretch.start + self.stretch.h * self.stretch.steps as f64
+    }
+
+    /// The curvature one, two, … times `step` before the end, from the nodes
+    /// around each time. The one at the end itself has no part in it. `step` is at
+    /// least that of the stretch.
+    fn before_the_end(&self, step: f64) -> Vec<Vec<f64>> {
+        let backwards: Vec<&[f64]> = self.values.iter().rev().map(Vec::as_slice).collect();
+        let last = backwards.len().saturating_sub(1);
+        let steps = step / self.stretch.h.abs();
+        (1..=MOST_SIDE_NODES)
+            .map(|count| count as f64 * steps)
+            .take_while(|at| *at <= last as f64 * (1.0 + 8.0 * f64::EPSILON))
+            .map(|at| {
+                let latest = (last + 1).saturating_sub(COURSE_NODES).max(1);
+                let first = (at as usize).saturating_sub(COURSE_NODES / 2 - 1);
+                let first = first.clamp(1, latest);
+                let few = &backwards[first..=last.min(first + COURSE_NODES - 1)];
+                extrapolate(few, first as f64 - at)
+            })
+            .collect()
+    }
+}
+
+/// A change of the curvature where the legs meet on a grid that is divided elsewhere.
+struct MeetingChange {
+    /// The most that it moves the logarithm of the ratio.
+    most: f64,
+    /// Times from there, short of the next node, and the curvature that the nodes
+    /// beyond predict at them.
+    courses: Vec<(f64, Vec<f64>)>,
+}
+
+/// Distances from the place where the legs meet at which the curvature is compared
+/// with its course, in steps.
+const BEFORE_THE_NODE: [f64; 3] = [0.25, 0.5, 0.75];
+
+/// Nodes of a stretch that give the curvature between them.
+const COURSE_NODES: usize = 6;
 
 /// The curvature that the legs of one level sampled.
 struct CurvatureRecord {
@@ -7380,6 +7438,135 @@ where
         rows
     }
 
+    /// The change of the curvature where the legs meet, if one shows that matters at
+    /// `tol`.
+    ///
+    /// On a grid that is divided elsewhere every stretch is a row of its own, so
+    /// [`Self::find_jumps`] looks at each side of that place alone, and
+    /// [`periodic_sums`] takes away what a corner there adds to the node sums. This
+    /// compares the two sides and takes no products.
+    fn change_at_the_meeting(
+        &mut self,
+        record: Option<&CurvatureRecord>,
+        sums: &[Vec<f64>],
+        tol: f64,
+    ) -> Result<Option<MeetingChange>, SiError> {
+        let half = 0.5 * self.problem.beta;
+        let Some(stretches) = record.and_then(|record| record.nodes.as_ref()) else {
+            return Ok(None);
+        };
+        let Some(response) = Response::to(sums, self.problem.dim, half)? else {
+            return Ok(None);
+        };
+        let close = 8.0 * f64::EPSILON * half;
+        let legs: Vec<&StretchNodes> = stretches
+            .iter()
+            .filter(|nodes| (nodes.end() - self.problem.tau_star).abs() <= close)
+            .collect();
+        let step = legs
+            .iter()
+            .fold(0.0_f64, |step, leg| step.max(leg.stretch.h.abs()));
+        let mut sides: Vec<Vec<Vec<f64>>> =
+            legs.iter().map(|leg| leg.before_the_end(step)).collect();
+        if let (Some(reflection), [forward]) = (self.quarter_reflection, &sides[..]) {
+            let mut turned = vec![vec![0.0; self.problem.dim.pow(2)]; forward.len()];
+            for (out, value) in turned.iter_mut().zip(forward) {
+                add_turned(out, value, reflection, self.problem.dim)?;
+            }
+            sides.push(turned);
+        }
+        let ([left, right], Some(meeting)) =
+            (&sides[..], legs.first().and_then(|leg| leg.values.last()))
+        else {
+            return Ok(None);
+        };
+        let mut row = NodeRow {
+            start: self.problem.tau_star - step * left.len() as f64,
+            spacing: step,
+            values: (left.iter().rev())
+                .chain(std::iter::once(meeting))
+                .chain(right)
+                .map(Vec::as_slice)
+                .collect(),
+            even: false,
+            noise: Vec::new(),
+            scatter: Vec::new(),
+        };
+        // The few nodes here do not tell their noise, those of a whole leg do.
+        if self.pes.redraw_noise(1) {
+            for leg in &legs {
+                let scatter = NodeRow {
+                    values: leg.values.iter().map(Vec::as_slice).collect(),
+                    noise: Vec::new(),
+                    scatter: Vec::new(),
+                    ..row
+                }
+                .scatter();
+                if scatter.iter().all(|noise| noise.is_finite()) {
+                    row.noise.resize(scatter.len(), 0.0);
+                    for (most, noise) in row.noise.iter_mut().zip(scatter) {
+                        *most = most.max(noise);
+                    }
+                }
+            }
+        }
+        let place = left.len();
+        let mut most = 0.0_f64;
+        for (span, at) in row.intervals() {
+            if at <= place && place <= at + span {
+                if let Some((sides, whole)) = row.jump_beyond(at, span, &response, tol)? {
+                    most = most.max(0.5 * whole * sides.span);
+                }
+            }
+        }
+        if most == 0.0 {
+            return Ok(None);
+        }
+        let mut courses = Vec::new();
+        for (side, way) in [(left, -1.0), (right, 1.0)] {
+            let nodes: Vec<&[f64]> = side.iter().map(Vec::as_slice).collect();
+            for away in BEFORE_THE_NODE {
+                let course = extrapolate(&nodes, 1.0 - away);
+                courses.push((way * away * step, course));
+            }
+        }
+        Ok(Some(MeetingChange { most, courses }))
+    }
+
+    /// The place where the legs meet, read beside it because of the `change` there,
+    /// among the `jumps` that divide the grid. `None` where the reading shows
+    /// nothing that matters at `tol`.
+    fn beside_the_meeting(
+        &mut self,
+        change: &MeetingChange,
+        jumps: &[Jump],
+        step: f64,
+        response: &Response,
+        tol: f64,
+    ) -> Result<Option<Vec<Jump>>, SiError> {
+        let star = self.problem.tau_star;
+        let mut read = jumps.to_vec();
+        let place = read.partition_point(|jump| jump.at < star);
+        read.insert(place, Jump::unread(star));
+        self.look_beside(&mut read, step, response, tol)?;
+        // What lies between the reading and the next node is on neither course and
+        // in neither of the two. Nothing then says how much it moves the ratio.
+        let clear = read[place].clear;
+        for (away, course) in &change.courses {
+            if away.abs() <= clear {
+                continue;
+            }
+            let off = difference(&self.curvature_at(star + away)?, course);
+            let moved = CURVATURE_DEFECT_MARGIN * away.abs() * response.of(&off)?;
+            if moved > JUMP_SHARE * tol {
+                read[place].error += change.most;
+                break;
+            }
+        }
+        let there = &read[place];
+        Ok((there.clear > 0.0 || there.error > 0.0).then_some(read))
+    }
+
     /// [`Self::find_jumps`] on a finer grid than the newest `level` has, where it
     /// found none. Further levels cost more, and the weights of the extrapolation
     /// grow with them. `known` holds the curvature at the nodes of that level.
@@ -7870,11 +8057,16 @@ where
         let places: Vec<f64> = jumps.iter().map(|jump| jump.at).collect();
         for (number, jump) in jumps.iter_mut().enumerate() {
             let at = jump.at;
-            // The curvature repeats beyond a turning point.
+            // The curvature repeats beyond a turning point, and beyond the middle
+            // of a reflected path.
+            let middle = 2.0 * self.problem.tau_star;
             let mut free = f64::INFINITY;
             for (other, place) in places.iter().enumerate() {
                 for image in [-place, 2.0 * half - place] {
                     free = free.min((at - image).abs());
+                }
+                if self.quarter_reflection.is_some() && *place != self.problem.tau_star {
+                    free = free.min((at - (middle - place)).abs());
                 }
                 if other != number {
                     free = free.min((at - place).abs());
@@ -9249,6 +9441,7 @@ where
     // With half the step, the defect that the longer one left.
     let mut finer: Option<f64> = None;
     let mut beside_the_corner = !matches!(place, SectorMatch::Corner);
+    let mut read_the_meeting = false;
     'grids: loop {
         let scale = 1usize
             .checked_shl(u32::from(doubling) + u32::from(finer.is_some()))
@@ -9339,16 +9532,7 @@ where
                 });
             }
             if !std::mem::replace(&mut beside_the_corner, true) {
-                let mut corner = [Jump {
-                    at: problem.tau_star,
-                    before: problem.tau_star,
-                    after: problem.tau_star,
-                    clear: 0.0,
-                    error: 0.0,
-                    most: 0.0,
-                    beside: Default::default(),
-                    average: 0.0,
-                }];
+                let mut corner = [Jump::unread(problem.tau_star)];
                 if let Some(response) = Response::to(&sums, problem.dim, half)? {
                     prop.look_beside(&mut corner, half / coarse as f64, &response, tol)?;
                 }
@@ -9489,6 +9673,29 @@ where
                         along_axes = Some(axes);
                     }
                     searched = level;
+                    let parted = matches!(place, SectorMatch::Corner)
+                        || jumps.iter().any(|jump| jump.at == problem.tau_star);
+                    if divided && !parted && !read_the_meeting && more.is_empty() {
+                        let record = along_axes.as_ref().map_or(&newest, |axes| &axes.newest);
+                        let change = prop.change_at_the_meeting(record.as_ref(), &periodic, tol)?;
+                        if let (Some(change), Some(response)) =
+                            (change, Response::to(&periodic, problem.dim, half)?)
+                        {
+                            read_the_meeting = true;
+                            let coarsest = half / coarse as f64;
+                            if let Some(read) =
+                                prop.beside_the_meeting(&change, &jumps, coarsest, &response, tol)?
+                            {
+                                eprintln!(
+                                    "sector determinant: the curvature changes where the two halves of the integration meet, splitting the grid there"
+                                );
+                                jumps = read;
+                                // What passed before has the same gap.
+                                fallback = None;
+                                continue 'grids;
+                            }
+                        }
+                    }
                     if defect > tol.max(bar) {
                         eprintln!(
                             "sector determinant level {level}: the curvature between the nodes leaves {defect:.3e} beside {bar:.3e}"

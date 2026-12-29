@@ -1,0 +1,1 @@
+A rate with ``determinant = "direct"`` holds a corner and a small jump of the curvature in the middle of the half orbit when the curvature jumps in another place too. No time step saw them there, and `ln_kappa` was off by seven times its printed error with the status ``ok``.

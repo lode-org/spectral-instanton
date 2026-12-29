@@ -6243,6 +6243,9 @@ const TRIED_NODES: usize = 5;
 /// The error of an interpolated Hessian is a smaller part of its norm.
 const MODEL_ERROR: f64 = 0.25;
 
+/// Two corners closer than this part of the half period are one.
+const SAME_CORNER: f64 = 1e-4;
+
 /// The size of the change of `ln κ` with the cosines left out of an orbit of
 /// `n` coefficients, where they change its residual by `shift`.
 ///
@@ -13220,6 +13223,12 @@ fn finish_with_hill<P: Pes>(
             let det = match determinant {
                 ColdDeterminant::UniformStormer => {
                     let asked = pes.products;
+                    let tell = |corners: &[f64]| {
+                        let places: Vec<f64> = corners.iter().map(|tau| tau / half).collect();
+                        eprintln!(
+                            "sector determinant: the curvature has corners at {places:.6?} of the half period, matching at the first"
+                        );
+                    };
                     let at_corners =
                         |pes: &mut NodeHessians<'_, dyn Pes>, options, corners: &[f64]| {
                             let (at, others) = (matched_at(corners[0])?, &corners[1..]);
@@ -13237,11 +13246,32 @@ fn finish_with_hill<P: Pes>(
                         Ok::<_, SiError>(starts_again.get())
                     };
                     let mut reflected = reflection.as_deref();
+                    // One corner is found with few products and is the only one on most
+                    // orbits, so the others are looked for when its table is refused.
+                    let all_sought = Cell::new(false);
+                    let with_corners =
+                        |pes: &mut NodeHessians<'_, dyn Pes>, options, corners: &mut Vec<f64>| {
+                            let found = at_corners(&mut *pes, options, corners);
+                            let refused = found.as_ref().is_err_and(|refusal| {
+                                refusal.has_no_series() || refusal.is_product_noise()
+                            });
+                            if !refused || all_sought.replace(true) {
+                                return found;
+                            }
+                            let all = sector_det::curvature_corners(&problem, &mut *pes, options)?;
+                            let known = |tau: &f64| (tau - corners[0]).abs() < SAME_CORNER * half;
+                            if all.iter().all(known) {
+                                return found;
+                            }
+                            *corners = all;
+                            tell(corners);
+                            at_corners(&mut *pes, options, corners)
+                        };
                     // The certificate of the Lobatto route and the reflection
                     // are those of the uniform mesh.
                     let mut ratio = |options| {
                         if !corners.is_empty() {
-                            return at_corners(&mut *pes, options, &corners);
+                            return with_corners(&mut *pes, options, &mut corners);
                         }
                         if let Some(matrix) = reflected {
                             let found = sector_det::sector_ratio_with_reflection(
@@ -13278,30 +13308,36 @@ fn finish_with_hill<P: Pes>(
                                 return found;
                             }
                         }
-                        // Only noise that is read from stored Hessians can be a corner.
-                        let refusal = found.as_ref().err().filter(|_| pes.is_active());
-                        let noisy_at = refusal.and_then(SiError::product_noise_level);
+                        let Some(refusal) = found.as_ref().err() else {
+                            return found;
+                        };
                         if !matches!(hill, HillHessian::SectorProducts) {
                             return found;
                         }
-                        corners = match noisy_at {
-                            _ if without_series => {
-                                sector_det::curvature_corners(&problem, &mut *pes, options)?
-                            }
-                            Some(levels) => sector_det::corners_behind_noise(
-                                &problem, &mut *pes, options, levels,
-                            )?,
-                            None => return found,
-                        };
+                        if without_series {
+                            let one = sector_det::curvature_corner(&problem, &mut *pes, options)?;
+                            corners.extend(one);
+                        }
+                        if corners.is_empty() {
+                            // Only noise that is read from stored Hessians can be a corner.
+                            let noisy_at = refusal.product_noise_level();
+                            corners = match noisy_at.filter(|_| pes.is_active()) {
+                                _ if without_series => {
+                                    sector_det::curvature_corners(&problem, &mut *pes, options)?
+                                }
+                                Some(levels) => sector_det::corners_behind_noise(
+                                    &problem, &mut *pes, options, levels,
+                                )?,
+                                None => return found,
+                            };
+                            all_sought.set(true);
+                        }
                         if corners.is_empty() {
                             return found;
                         }
-                        let places: Vec<f64> = corners.iter().map(|tau| tau / half).collect();
-                        eprintln!(
-                            "sector determinant: the curvature has corners at {places:.6?} of the half period, matching at the first"
-                        );
-                        let divided = at_corners(&mut *pes, options, &corners);
-                        if noisy_at.is_some() && divided.is_err() {
+                        tell(&corners);
+                        let divided = with_corners(&mut *pes, options, &mut corners);
+                        if refusal.is_product_noise() && divided.is_err() {
                             corners.clear();
                             return found;
                         }

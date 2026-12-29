@@ -129,9 +129,10 @@
 //! shorter than the step lose most of their defect there. What is still above
 //! the tolerance, or has not fallen with the step, is refused as
 //! [`SectorRefusal::CurvatureUnresolved`].
-//! The caller then looks for corners ([`curvature_corners`]), lets the two legs
-//! meet at one and makes the others nodes ([`sector_ratio_at_corner`]). It does
-//! so too where the table is refused for noise that lies at a few nodes only
+//! The caller then looks for a corner ([`curvature_corner`]) and lets the two
+//! legs meet there ([`sector_ratio_at_corner`]). Where that table is refused as
+//! well, it looks for all of them ([`curvature_corners`]) and makes the others
+//! nodes. It does so too where the table is refused for noise that lies at a few nodes only
 //! ([`corners_behind_noise`]).
 //!
 //! Products from differences of forces carry the noise of those forces, which
@@ -8060,9 +8061,6 @@ const CORNER_LEAST: f64 = 1e-3;
 /// fourfold. The jump of the slope stays at a corner and falls 64-fold per
 /// round where the curvature is smooth. Two corners in one window are told
 /// apart on a finer mesh.
-///
-/// Where noise leaves no corner that is found twice, the one at the largest
-/// difference counts when it is found once.
 pub(crate) fn curvature_corners<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
@@ -8075,11 +8073,24 @@ where
     let Some(mut scan) = CornerScan::open(problem, pes, options)? else {
         return Ok(Vec::new());
     };
-    let corners = scan.corners()?;
-    if corners.is_empty() {
-        return Ok(scan.corner_found_once()?.into_iter().collect());
+    scan.corners()
+}
+
+/// The corner at the largest fourth difference of a uniform mesh. It takes few
+/// products more than that mesh and is not looked at twice.
+pub(crate) fn curvature_corner<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    options: SectorOptions,
+) -> Result<Option<f64>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    match CornerScan::open(problem, pes, options)? {
+        Some(mut scan) => scan.corner_found_once(),
+        None => Ok(None),
     }
-    Ok(corners)
 }
 
 /// Part of the summed squares of the fourth differences that the failing nodes
@@ -8094,7 +8105,8 @@ const GATHERED_NODES: [f64; 2] = [0.3, 0.15];
 /// Noise is read from the scatter of stored Hessians, and a corner raises it as
 /// noise does. Noise scatters all along the orbit, a corner moves the few nodes
 /// beside it, on a finer mesh a smaller part of them. Only then it is looked for.
-/// Most noise shows on the mesh of the table, whose Hessians are known.
+/// Most noise shows on the mesh of the table, whose Hessians are known. A table
+/// with half the step has those of both meshes.
 pub(crate) fn corners_behind_noise<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
@@ -8108,8 +8120,11 @@ where
     let Some(mut scan) = CornerScan::open(problem, pes, options)? else {
         return Ok(Vec::new());
     };
+    // Legs that meet at the middle have an even number of panels.
+    let middle = (problem.tau_star / scan.half - 0.5).abs() < 4.0 * f64::EPSILON;
+    let coarse = scan.coarse + if middle { scan.coarse % 2 } else { 0 };
     for (finer, most) in [1, 2].into_iter().zip(GATHERED_NODES) {
-        let nodes = finer * scan.coarse * levels;
+        let nodes = finer * coarse * levels;
         let failing = scan.failing_nodes(nodes)? as f64;
         if failing > most * nodes as f64 {
             return Ok(Vec::new());
@@ -8201,8 +8216,8 @@ where
         Ok(failing.count())
     }
 
-    /// See [`curvature_corners`].
-    fn corners(&mut self) -> Result<Vec<f64>, SiError> {
+    /// The panels of the uniform mesh of the search and their length.
+    fn expect_the_mesh(&mut self) -> Result<(usize, f64), SiError> {
         let nodes = self.coarse * CORNER_SCAN;
         let step = self.half / nodes as f64;
         let problem = self.prop.problem;
@@ -8213,6 +8228,12 @@ where
             }),
             self.half,
         )?;
+        Ok((nodes, step))
+    }
+
+    /// See [`curvature_corners`].
+    fn corners(&mut self) -> Result<Vec<f64>, SiError> {
+        let (nodes, step) = self.expect_the_mesh()?;
         // The places of the uniform mesh that have no corner.
         let mut smooth: Vec<Bend> = Vec::new();
         let mut least = None;
@@ -8267,8 +8288,7 @@ where
 
     /// The corner at the largest fourth difference, found without a check.
     fn corner_found_once(&mut self) -> Result<Option<f64>, SiError> {
-        let nodes = self.coarse * CORNER_SCAN;
-        let step = self.half / nodes as f64;
+        let (nodes, step) = self.expect_the_mesh()?;
         let ends = 2.5 * step;
         let places = self.bends(0.0, step, nodes)?;
         let inside = |bend: &Bend| bend.at > ends && self.half - bend.at > ends;

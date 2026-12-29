@@ -1191,8 +1191,11 @@ fn an_orbit_whose_determinant_stalls_is_not_solved_again() {
     )
     .expect_err("the curvature has corners between the time steps");
     assert!(refusal.to_string().contains("stalled"), "{refusal}");
-    // Three orbits are the fewest that give a family, so two refusals end it.
-    assert_eq!(solves.get(), 2, "{refusal}");
+    // Three orbits are the fewest that give a family, so two refusals end it. The orbit between
+    // them has a rate, with what the corners leave open in its bar.
+    let found = "only 1 of 4 orbits below the crossover were found";
+    assert!(refusal.to_string().contains(found), "{refusal}");
+    assert_eq!(solves.get(), 3, "{refusal}");
 }
 
 /// The curvature of a `production` run cannot be certified, so the second try

@@ -5,7 +5,10 @@ use std::fmt::Write;
 
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
-use super::{above_target, crossover, further_hill, Formula, RateFormula, RateRecord, WorkflowReport, NOISE_LIMITED};
+use super::{
+    above_target, crossover, further_hill, Formula, RateFormula, RateRecord, WorkflowReport,
+    NOISE_LIMITED,
+};
 
 const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
                       calculation, not a bound. Where they are missing, nothing here estimates \

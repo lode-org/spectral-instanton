@@ -184,6 +184,18 @@ fn a_further_hill_takes_its_loss_off_unless_the_well_is_an_end() {
 }
 
 #[test]
+fn a_temperature_without_a_loss_leaves_the_others_theirs() {
+    // Above the barrier, and at 24 K above all energies that count.
+    let level = "reactant_level_hartree = 0.0225";
+    let report = run(false, level, "", "[45.0, 24.0]");
+    let crossover = report.crossover.expect("a crossover");
+    let search = crossover.further_hill.expect("a search");
+    let refusal = search.refusal.expect("a refusal");
+    assert!(refusal.starts_with("24 K: "), "{refusal}");
+    assert_eq!(search.ends, [Some("flat"); 2]);
+}
+
+#[test]
 fn the_well_that_holds_the_given_reactant_is_an_end() {
     let directory =
         std::env::temp_dir().join(format!("spectral-instanton-hill-{}", std::process::id()));

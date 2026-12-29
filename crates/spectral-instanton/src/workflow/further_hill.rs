@@ -403,7 +403,7 @@ impl Search<'_> {
                 .collect();
             let profile = Profile::new(&stations, path.ending == Ending::Flat);
             for hill in profile.hills(size.barrier) {
-                if !self.is_felt(&profile, hill, rows)? {
+                if !self.is_felt(&profile, hill, rows) {
                     continue;
                 }
                 if !self.separates(pes, &path, &profile, &hill)? {
@@ -428,20 +428,18 @@ impl Search<'_> {
     }
 
     /// Whether the hill takes something off the rate of a row if it is a little
-    /// higher.
-    fn is_felt(&self, profile: &Profile, hill: Hill, rows: &[RateRecord]) -> Result<bool, SiError> {
+    /// higher. A row without a loss says why in [`Self::apply`], and the others go on.
+    fn is_felt(&self, profile: &Profile, hill: Hill, rows: &[RateRecord]) -> bool {
         let lifted = Across::Constant(self.zero_point() + LIFTED * self.size.barrier);
         let behind = [Behind {
             profile,
             hills: vec![(hill, lifted)],
         }];
-        for row in rows {
-            let Some(own) = orbit_of(row) else { continue };
-            if rough_loss(&own, &behind, self.terms(row))? >= VISIBLE {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        rows.iter().any(|row| {
+            orbit_of(row).is_some_and(|own| {
+                rough_loss(&own, &behind, self.terms(row)).map_or(true, |loss| loss >= VISIBLE)
+            })
+        })
     }
 
     /// Whether the hill stands between its flanks. Every line from one side of a hill

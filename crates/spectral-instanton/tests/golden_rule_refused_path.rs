@@ -306,7 +306,8 @@ fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
         (M11, 1520.0, 24.673_846_97, 424),
         (M12, 1300.0, 23.417_442_07, 389),
         (M13, 1000.0, 23.670_178_02, 426),
-        (SPRINGS, 1000.0, 22.851_266_39, 63),
+        // The fit has gradients beside its line too, so it calls the engines more often.
+        (SPRINGS, 1000.0, 22.864_964_93, 80),
     ] {
         assert_rate(&molecule, temperature, ln_rate, calls);
     }

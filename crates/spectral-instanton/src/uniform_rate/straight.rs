@@ -129,51 +129,44 @@ pub(crate) fn may_be_soft(ratio: f64, ln_kappa: f64, action_gap: f64) -> bool {
     transverse_share(ratio, ln_kappa, action_gap) > SOFT_SHARE
 }
 
-/// Whether the harmonic bend fails on the first of the orbits `ratios` that is found.
+/// Whether the harmonic bend fails on an orbit where the bend has `left` of its curvature
+/// at the saddle, and `share` is the `δh` with that bend harmonic. A bend that is
+/// unstable there has no such share.
+fn fails(left: f64, share: f64) -> bool {
+    left <= 0.0 || (left < SOFT && share > SOFT_SHARE)
+}
+
+/// Whether the harmonic bend fails on the coldest orbit within [`FARTHEST_SOFT`], or on
+/// the next one where that is not found.
 fn is_soft<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     saddle: &SaddleModes,
     options: &impl Fn() -> ColdOptions<'static>,
-    ratios: &[f64],
 ) -> Result<bool, SiError> {
     let beta_c = crossover_beta_of(saddle)?;
     let bend = SaddleBend::new(pes, system, beta_c)?;
     let stiffest = stiffest_of(saddle);
-    let mut found = Err(SiError::runtime("no orbit shows the bend"));
-    for ratio in ratios {
-        found = straight_orbit(pes, system, ratio * beta_c, &bend, stiffest, options);
-        if found.is_ok() {
-            break;
-        }
-    }
-    Ok(found?.2 < SOFT)
+    let mut at = |ratio: f64| {
+        let (rate, _, left) =
+            straight_orbit(pes, system, ratio * beta_c, &bend, stiffest, options)?;
+        let harmonic = rate.log_kappa - left.abs().ln();
+        Ok(fails(left, transverse_share(ratio, harmonic, -rate.action)))
+    };
+    at(1.0 + FARTHEST_SOFT).or_else(|_: SiError| at(1.0 + FAMILY[0]))
 }
 
 impl StraightFamily {
     /// The family where the harmonic bend fails on an orbit next to the crossover, and
-    /// `None` elsewhere. That takes no call of the surface where the `usual` orbits
-    /// leave no room for so soft a bend.
+    /// `None` elsewhere. The usual family has no say in it: whether it was built depends
+    /// on the other rows, and it can hold the orbit that a soft bend splits off.
     pub(crate) fn where_soft<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
         saddle: &SaddleModes,
         options: &impl Fn() -> ColdOptions<'static>,
-        usual: Option<&CrossoverFamily>,
     ) -> Result<Option<Self>, SiError> {
-        let suspect = |orbit: &&OwnOrbit| {
-            let delta = orbit.ratio - 1.0;
-            delta <= FARTHEST_SOFT && delta * orbit.h > SOFT_SHARE
-        };
-        let soft = match usual.map(|usual| usual.orbits.iter().filter(suspect).last()) {
-            Some(None) => Ok(false),
-            Some(Some(orbit)) => is_soft(pes, system, saddle, options, &[orbit.ratio]),
-            None => {
-                let ratios = [FARTHEST_SOFT, FAMILY[0]].map(|delta| 1.0 + delta);
-                is_soft(pes, system, saddle, options, &ratios)
-            }
-        };
-        if soft.unwrap_or(false) {
+        if is_soft(pes, system, saddle, options).unwrap_or(false) {
             Self::new(pes, system, saddle, options).map(Some)
         } else {
             Ok(None)
@@ -414,6 +407,18 @@ mod tests {
             ln_a: vec![a.ln()],
             h: vec![h],
             flat: false,
+        }
+    }
+
+    #[test]
+    fn a_harmonic_bend_fails_where_it_is_soft_and_adds_much() {
+        for (left, share, expected) in [
+            (0.4, 0.5, true),
+            (0.4, 0.3, false),
+            (0.6, 0.5, false),
+            (-2.0, 0.0, true),
+        ] {
+            assert_eq!(fails(left, share), expected, "{left} {share}");
         }
     }
 

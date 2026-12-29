@@ -2500,3 +2500,48 @@ impl<'a> Solver<'a> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// From a second saddle over a shoulder to none, and from a low place to a high one.
+    #[test]
+    fn the_share_of_a_shoulder_has_no_jump() {
+        const BETA: f64 = 1500.0;
+        const OWN: f64 = 1.0e-5;
+        let share = |least: f64, height: f64| {
+            let energy = height * (1.0 / BETA + 0.5 * OWN.sqrt());
+            let kind = Kind::Shoulder { least };
+            let (x, own, distance) = (Vec::new(), OWN, 1.0);
+            Pass {
+                x,
+                kind,
+                own,
+                energy,
+                distance,
+            }
+            .share(BETA)
+        };
+        let saddle = Pass {
+            x: Vec::new(),
+            kind: Kind::Saddle,
+            own: OWN,
+            energy: 0.0,
+            distance: 1.0,
+        };
+        assert_eq!(
+            [saddle.share(BETA), share(0.0, 0.0), share(-OWN, 3.0)],
+            [1.0; 3]
+        );
+        assert_eq!([share(0.5 * OWN, 0.0), share(0.0, 4.0)], [0.0; 2]);
+        for step in 0..200 {
+            let at = |i: i32| 0.005 * f64::from(i);
+            let least = [share(at(step) * OWN, 1.0), share(at(step + 1) * OWN, 1.0)];
+            let height = [share(0.0, 5.0 * at(step)), share(0.0, 5.0 * at(step + 1))];
+            for [a, b] in [least, height] {
+                assert!(a >= b && a - b < 0.03, "{a} and {b}");
+            }
+        }
+    }
+}

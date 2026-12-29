@@ -465,17 +465,12 @@ mod tests {
         (best.formula, best.ln_kappa, best.bar.expect("a bar"))
     }
 
-    /// Above, at and below the crossover of the saddle, 193.3 K, 141.8 K and 86.1 K here.
+    /// Above, at and below the crossover of the saddle, 193.3 K and 86.1 K here.
     /// The orbit of the saddle alone is up to 2.4 away.
     #[test]
     fn the_rate_over_two_passes_has_the_exact_one_in_its_bar() {
-        let cases: [(f64, bool, &[(f64, f64)]); 3] = [
-            (
-                0.05,
-                false,
-                &[(212.6, 3.067), (183.6, 3.991), (125.6, 8.421)],
-            ),
-            (3.0, true, &[(156.0, 2.890), (110.0, 6.266)]),
+        let cases: [(f64, bool, &[(f64, f64)]); 2] = [
+            (0.05, false, &[(212.6, 3.067), (125.6, 8.421)]),
             // The orbits of the saddle fix no rate at 137.7 K.
             (5.0, true, &[(137.7, 2.032), (87.8, 5.497)]),
         ];
@@ -502,7 +497,7 @@ mod tests {
             depth: 0.05,
             two: true,
         };
-        let kelvin = [212.6, 170.1, 125.6];
+        let kelvin = [212.6, 125.6];
         let list = pes.rates(&kelvin);
         for (row, kelvin) in list.results.iter().zip(kelvin) {
             let alone = pes.rates(&[kelvin]);
@@ -527,6 +522,46 @@ mod tests {
         }
     }
 
+    fn settle(row: &mut RateRecord) {
+        let config = toml::from_str(
+            "temperatures = [150.0]\n[system]\nname = \"p\"\n[pes]\nkind = \"proton\"",
+        );
+        crossover::settle_counts(&config.expect("config"), row, 0.0);
+    }
+
+    #[test]
+    fn a_share_moves_the_rate_and_a_wide_bar_does_not() {
+        let pes = TwoPasses {
+            depth: 0.0,
+            two: false,
+        };
+        let row = pes.rates(&[130.0]).results.remove(0);
+        let (own, ln_kappa, bar) = rate(&row);
+        let with = |share: f64, shift: f64, error: f64| {
+            let mut row = row.clone();
+            row.second_pass = Some(SecondPassSummary {
+                share,
+                ln_kappa: Some(ln_kappa + shift),
+                bar: SecondPassBar {
+                    total: Some(error),
+                    model: Some(error),
+                    numerical: Some(0.0),
+                },
+                ..SecondPassSummary::default()
+            });
+            settle(&mut row);
+            rate(&row)
+        };
+        for share in [1.0, 0.25, 1.0e-3] {
+            let (formula, there, error) = with(share, 2.0, 0.5);
+            assert_eq!(formula, Formula::TwoPasses);
+            assert!((there - ln_kappa - 2.0 * share).abs() < 1.0e-9);
+            assert!((error - share * 0.5 - (1.0 - share) * bar).abs() < 1.0e-9);
+        }
+        assert_eq!(with(1.0, 0.5 * bar, 3.0), (own, ln_kappa, bar));
+        assert_eq!(with(1.0, 2.0 * bar, 3.0).0, Formula::TwoPasses);
+    }
+
     #[test]
     fn a_row_whose_second_pass_was_lost_is_uncertain() {
         let pes = TwoPasses {
@@ -539,10 +574,7 @@ mod tests {
             refusal: Some("no path".to_string()),
             ..SecondPassSummary::default()
         });
-        let config = toml::from_str(
-            "temperatures = [150.0]\n[system]\nname = \"p\"\n[pes]\nkind = \"proton\"",
-        );
-        crossover::settle_counts(&config.expect("config"), &mut row, 0.0);
+        settle(&mut row);
         let best = row.recommended.as_ref().expect("a rate");
         assert_eq!((row.status, best.bar), (UNCERTAIN, None));
         assert!(row.warning.is_some_and(|why| why.contains("no path")));

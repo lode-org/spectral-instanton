@@ -27,6 +27,9 @@ const DESCENT_STEPS: usize = 60;
 /// search over all of the time.
 const STEP: f64 = 1e-3;
 const SETTLED: f64 = 1e-6;
+/// Largest difference of the energies of the two states along a path of the first step, over the
+/// thermal energy.
+const STATIONARY: f64 = 0.1;
 
 /// A surface along the directions of its own curvatures.
 struct Principal {
@@ -129,6 +132,19 @@ impl Principal {
 /// `ln` of the integral over all points of a closed path with these times on the surfaces.
 /// `None` where it is infinite.
 fn log_trace(pieces: &[(&Principal, f64)]) -> Option<f64> {
+    Some(closed_path(pieces)?.log)
+}
+
+/// A closed path with given times on the surfaces.
+struct Closed {
+    /// `ln` of the integral over all of its points.
+    log: f64,
+    factor: linalg::SpdFactor,
+    /// Where each piece starts, on average over the paths, with the sign reversed.
+    shift: Vec<f64>,
+}
+
+fn closed_path(pieces: &[(&Principal, f64)]) -> Option<Closed> {
     let d = pieces.first()?.0.slopes.len();
     let size = pieces.len() * d;
     let mut matrix = vec![0.0; size * size];
@@ -153,7 +169,11 @@ fn log_trace(pieces: &[(&Principal, f64)]) -> Option<f64> {
     let factor = linalg::factor_spd(&matrix, size).ok()?;
     let shift = linalg::solve_spd(&factor, &pull).ok()?;
     logs.extend([-0.5 * factor.log_det(), 0.5 * exact_dot_f64(&pull, &shift)]);
-    Some(exact_sum_f64(&logs))
+    Some(Closed {
+        log: exact_sum_f64(&logs),
+        factor,
+        shift,
+    })
 }
 
 /// `ln` of the integral of `exp(value)` over the real time by steepest descent, and the place on
@@ -179,12 +199,16 @@ fn over_real_time(value: impl Fn(f64) -> Option<f64>, end: f64, start: f64) -> O
 }
 
 /// `ln(k Z)` of the golden rule between two quadratic surfaces at a coupling of 1, and the time
-/// on the second one. The path that starts from `near` comes first.
-fn between([first, second]: [&Principal; 2], beta: f64, near: Option<f64>) -> Option<(f64, f64)> {
-    let value = |time: f64| log_trace(&[(first, beta - time), (second, time)]);
+/// on the second one, from each start. The path that starts from `near` comes first.
+fn between<'a>(
+    [first, second]: [&'a Principal; 2],
+    beta: f64,
+    near: Option<f64>,
+) -> impl Iterator<Item = (f64, f64)> + 'a {
+    let value = move |time: f64| log_trace(&[(first, beta - time), (second, time)]);
     let starts = near.into_iter().chain(STARTS.map(|share| share * beta));
-    let mut inside = starts.filter(|time| *time > 0.0 && *time < beta);
-    inside.find_map(|start| over_real_time(value, beta, start))
+    let inside = starts.filter(move |time| *time > 0.0 && *time < beta);
+    inside.filter_map(move |start| over_real_time(value, beta, start))
 }
 
 /// Three quadratic surfaces in mass-weighted coordinates.
@@ -219,6 +243,8 @@ pub(crate) struct AtCrossing {
     pub factor: Option<Integral<f64>>,
     /// `ln(k Z)` of the first and of the second step at couplings of 1.
     pub steps: [Option<f64>; 2],
+    /// Time on the bridge in the path of the first step.
+    pub first_time: Option<f64>,
 }
 
 /// Rates between the quadratic surfaces of the reactant, the bridge and the product.
@@ -241,16 +267,50 @@ pub(crate) fn at_crossing(
         product,
         ..
     } = &principal;
-    let first = between([reactant, bridge], beta, None).map(|(log, _)| log);
-    let second = between([bridge, product], beta, None).map(|(log, _)| log);
-    let factor = between([reactant, product], beta, product_time).and_then(|direct| {
+    // Without a time where the path is stationary, the search can stop close to one of the ends,
+    // where the curvature is only noise.
+    let first = between([reactant, bridge], beta, None).find(|(_, time)| {
+        let h = STEP * time.min(beta - time);
+        let value = |time: f64| log_trace(&[(reactant, beta - time), (bridge, time)]);
+        (value(time + h).zip(value(time - h)))
+            .is_some_and(|(after, before)| beta * (after - before).abs() < STATIONARY * 2.0 * h)
+    });
+    let second = between([bridge, product], beta, None).next();
+    let direct = between([reactant, product], beta, product_time).next();
+    let factor = direct.and_then(|direct| {
         let mut found = over_bridge_times(&mut principal, beta, gap, NODES, direct).ok()?;
         found.log -= direct.0;
         Some(found)
     });
     Ok(AtCrossing {
         factor,
-        steps: [first, second],
+        steps: [first, second].map(|step| Some(step?.0)),
+        first_time: first.map(|(_, time)| time),
+    })
+}
+
+/// Where the paths between two surfaces change the state.
+#[derive(Debug, Clone)]
+pub(crate) struct Hop {
+    pub mean: Vec<f64>,
+    /// Row-major covariance of the place, thermal and of the zero-point motion.
+    pub spread: Vec<f64>,
+}
+
+/// The hop of the paths that are on the second surface for this time.
+pub(crate) fn hop_between(surfaces: [&Local; 2], beta: f64, time: f64) -> Option<Hop> {
+    let [first, second] = surfaces.map(|surface| Principal::new(surface).ok());
+    let path = closed_path(&[(&first?, beta - time), (&second?, time)])?;
+    let d = surfaces[0].gradient.len();
+    let mut spread = Vec::with_capacity(d * d);
+    for k in 0..d {
+        let mut unit = vec![0.0; path.shift.len()];
+        unit[k] = 1.0;
+        spread.extend_from_slice(&linalg::solve_spd(&path.factor, &unit).ok()?[..d]);
+    }
+    Some(Hop {
+        mean: path.shift[..d].iter().map(|shift| -shift).collect(),
+        spread,
     })
 }
 
@@ -319,6 +379,43 @@ mod tests {
             (found.unwrap() - expected).abs() < 1e-9,
             "{found:?} {expected}"
         );
+    }
+
+    #[test]
+    fn the_first_step_changes_the_state_at_the_crossing() {
+        // Equal curvatures, so that all paths of the step change the state at the same place
+        // along the first coordinate, and as in equilibrium along the second one.
+        let hessian = [2.5e-5, 0.0, 0.0, 9e-6];
+        let reactant = local(0.02, [9e-4, 0.0], hessian);
+        let bridge = local(0.026, [-3e-4, 0.0], hessian);
+        let found = at_crossing([&reactant, &bridge, &reactant], BETA, None).unwrap();
+        let hop = hop_between([&reactant, &bridge], BETA, found.first_time.unwrap()).unwrap();
+        let mean = &hop.mean;
+        assert!(
+            (mean[0] - 5.0).abs() < 1e-4 && mean[1].abs() < 1e-9,
+            "{mean:?}"
+        );
+        let frequency = 9e-6_f64.sqrt();
+        let width = 0.5 / (frequency * (0.5 * BETA * frequency).tanh());
+        assert!(
+            (hop.spread[3] / width - 1.0).abs() < 1e-9,
+            "{:?}",
+            hop.spread
+        );
+    }
+
+    #[test]
+    fn a_first_step_without_a_stationary_time_has_no_path() {
+        // The bridge is half as stiff and above the reactant, which it meets in the spread only.
+        let reactant = local(0.0, [0.0, 0.0], [2e-5, 0.0, 0.0, 2e-5]);
+        let bridge = |above: f64| local(above, [0.0, 0.0], [1e-5, 0.0, 0.0, 1e-5]);
+        for (above, met) in [(1.4e-3, true), (5e-3, false)] {
+            let found = at_crossing([&reactant, &bridge(above), &reactant], BETA, None).unwrap();
+            assert_eq!(
+                (found.steps[0].is_some(), found.first_time.is_some()),
+                (met, met)
+            );
+        }
     }
 
     #[test]

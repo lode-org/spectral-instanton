@@ -16,7 +16,7 @@ use super::{
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
 use crate::laplace_inversion::{
-    inverse_laplace_at, inverse_laplace_with_noise, AtEnergy, ThermalLog, WithoutNoise,
+    inverse_laplace_at, inverse_laplace_with_noise, AtEnergy, ThermalLog, WithoutNoise, INTERVALS,
 };
 use crate::nonadiabatic_lobatto::{
     ElementLengths, LobattoGoldenOptions, LobattoGoldenRate, ReactantCheck,
@@ -66,11 +66,11 @@ pub struct EnergyRecord {
     pub ln_cumulative_probability: Option<f64>,
     /// Estimated distance of `ln k(E)` from the exact golden-rule rate over smooth densities of
     /// states: the errors of the equations, the logarithm of `time_integral_factor`, and what
-    /// steepest descent leaves of `N(E)` and of the density of states. The smooth density of a
-    /// molecule is exact for harmonic vibrations, and its distance from the one of steepest descent
-    /// takes the place of that. Two atoms with engines have the density of their real bond. That
-    /// the vibrations of a larger molecule are not harmonic is not in the error. `None` when one of
-    /// them is not known. The separate levels of a small molecule are not in it, see
+    /// steepest descent leaves of `N(E)` and of the density of states. The density of a molecule is
+    /// that of its harmonic levels, smooth or counted, and its distance from the one of steepest
+    /// descent takes the place of that. Two atoms with engines have the density of their real bond.
+    /// That the vibrations of a larger molecule are not harmonic is not in the error. `None` when one
+    /// of them is not known. The separate levels of a small molecule are not in it, see
     /// `level_scatter`.
     pub ln_error: Option<f64>,
     /// Of a molecule, the [`level_scatter`] of the reactant for a window of `k_B T` at the
@@ -78,6 +78,7 @@ pub struct EnergyRecord {
     pub level_scatter: Option<f64>,
     /// `N(E)` with the whole integral over the time of the hop, divided by the one of the
     /// instanton, which has the leading order. A molecule has it from its harmonic surfaces.
+    /// `ln_error` also has what steepest descent leaves of `N(E)` with this integral.
     pub time_integral_factor: Option<f64>,
     /// Part of `ln_error` that the noise of the forces of an engine sets.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -86,7 +87,7 @@ pub struct EnergyRecord {
     /// in `N(E)`, see [`crate::laplace_inversion`].
     pub next_order: Option<f64>,
     /// The same for the density of states. `None` for a molecule, unless it has so many vibrations
-    /// that the exact smooth density is lost in the rounding.
+    /// that its own density is lost in the rounding.
     pub reactant_next_order: Option<f64>,
     /// Temperature at which the thermal instanton has this energy.
     pub stationary_temperature_k: Option<f64>,
@@ -113,7 +114,8 @@ pub struct EnergyRecord {
     /// Of a molecule, the levels that a smooth `N(E)` does not contain. The sum over them of
     /// `weight exp(-beta energy)` and the integral of `N(E) exp(-beta E)` of
     /// `without_lowest_levels` are together the thermal rate times `2 pi hbar Q`, when each of
-    /// them has its `time_integral_factor`.
+    /// them has its `time_integral_factor`. Two atoms without the whole rotation have every level
+    /// of the bond here, and `Q` is then the sum over the same levels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lowest_levels: Option<Vec<SharpLevel>>,
     /// `N(E)` of all other levels. A refused row has it too, when the energy is above the lowest
@@ -134,7 +136,9 @@ pub struct EnergyRecord {
 #[derive(Clone, Debug, Serialize)]
 pub struct BondOverlap {
     /// `ln N(E)` of the instanton, which above the crossing is the mean over the interference.
-    pub ln_instanton_probability: f64,
+    /// Absent where there is no instanton.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_instanton_probability: Option<f64>,
     /// The two levels that `N(E)` is interpolated between. Absent at a level, and for a sum over
     /// the angular momenta.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,21 +241,50 @@ pub(super) struct Flux {
     /// Its errors leave out those of the Hessians, which finer elements do not make smaller.
     pub at: AtEnergy,
     pub path: LobattoGoldenRate,
-    /// Logarithm of [`EnergyRecord::time_integral_factor`].
-    pub log_time_factor: Option<f64>,
+    /// The same as `at` with the whole integral over the time of the hop.
+    whole: Option<AtEnergy>,
     /// Largest error of `ln k` from the Hessians between the points where they are known.
     of_hessians: f64,
 }
 
 impl Flux {
-    /// Estimated distance of the logarithm from the exact one.
+    /// Logarithm of [`EnergyRecord::time_integral_factor`].
+    pub fn log_time_factor(&self) -> Option<f64> {
+        Some(self.whole?.log - self.at.log)
+    }
+
+    /// Estimated distance of the logarithm from the exact one. The whole integral depends on the
+    /// temperature in another way than the instanton, so steepest descent leaves another part of
+    /// each, and the larger one alone can be a little less than the distance. Where the integral
+    /// changes nothing, both are the same part, so the smaller one counts up to that change.
     pub fn error(&self) -> Option<f64> {
-        let error = self.total_error() + self.at.remainder + self.log_time_factor?.abs();
-        Some(error).filter(|error| error.is_finite())
+        let [at, whole] = [self.at.remainder, self.whole?.remainder];
+        let change = self.log_time_factor()?.abs();
+        let remainder = at.max(whole) + at.min(whole).min(change);
+        Some(self.total_error() + remainder + change).filter(|error| error.is_finite())
     }
 
     pub fn total_error(&self) -> f64 {
         self.at.total_error() + self.of_hessians
+    }
+
+    /// Takes the noise of an engine out of what steepest descent leaves. Every sample of `at` has
+    /// it with the standard deviation `sample`. `harmonic` is the logarithm of a similar flux
+    /// without noise and that of its whole integral over it.
+    pub fn take_noise_out(
+        &mut self,
+        sample: f64,
+        harmonic: [(f64, f64); INTERVALS + 1],
+    ) -> Option<WithoutNoise> {
+        let found = (self.at).without_noise(sample, harmonic.map(|(flux, _)| flux))?;
+        self.at.remainder = found.remainder;
+        if let Some(whole) = &mut self.whole {
+            let similar = harmonic.map(|(flux, factor)| flux + factor);
+            if let Some(found) = whole.without_noise(sample, similar) {
+                whole.remainder = found.remainder;
+            }
+        }
+        Some(found)
     }
 }
 
@@ -260,7 +293,7 @@ pub(super) struct Density {
     pub log: f64,
     pub error: f64,
     pub next_order: Option<f64>,
-    /// What steepest descent leaves of `log`, or how far it is from the exact smooth density.
+    /// What steepest descent leaves of `log`, or how far it is from that of the harmonic levels.
     pub remainder: f64,
 }
 
@@ -284,6 +317,63 @@ pub(super) fn thermal_density(
             error: 0.0,
         })
     })
+}
+
+/// The partition function of these vibrations and of the levels of a rotation at `beta + i time`,
+/// over its value at `beta`: the modulus and the phase.
+fn partition_decay(
+    omega: &[f64],
+    levels_of_turning: &dyn Fn(f64) -> (f64, f64),
+    beta: f64,
+    time: f64,
+) -> (f64, f64) {
+    let (mut size, mut phase) = levels_of_turning(time);
+    for omega in omega {
+        let filled = exp_certified(-beta * omega);
+        let empty = -expm1_certified(-beta * omega);
+        let turn = omega * time;
+        size *= empty / empty.hypot(2.0 * filled.sqrt() * (0.5 * turn).sin());
+        phase -= (filled * turn.sin()).atan2(1.0 - filled * turn.cos());
+    }
+    (size, phase)
+}
+
+/// Logarithm of the levels of a body in a unit of energy, counted in a window around `energy`.
+///
+/// The window has the thermal width `1 / beta`. It averages the levels with their Boltzmann
+/// factors, which change little around the energy that belongs to `beta`, and has no second moment,
+/// so that a density with a curvature stays right. `turning` is that of [`level_scatter`], and
+/// `log_partition` the logarithm of the whole partition function at `beta`. `None` where the window
+/// has no positive number of levels.
+///
+/// The sum over the times is the count itself: with these steps it adds the same window at energies
+/// that are far below the lowest level, or so far above that they have no weight.
+pub(super) fn counted_density(
+    omega: &[f64],
+    turning: (f64, &dyn Fn(f64) -> (f64, f64)),
+    log_partition: f64,
+    beta: f64,
+    energy: f64,
+) -> Option<f64> {
+    /// The window leaves less than 1e-9 of the partition function after this time over `beta`.
+    const LONGEST: f64 = 7.0;
+    /// Distance in energy to the next window, over the thermal width and beyond the energy.
+    const APART: f64 = 50.0;
+    let (power, levels_of_turning) = turning;
+    let step = 2.0 * PI * beta / (beta * energy + APART);
+    let count = (LONGEST * beta / step).ceil() as usize;
+    let terms = (0..=count).map(|k| {
+        let time = k as f64 * step;
+        let (size, phase) = partition_decay(omega, levels_of_turning, beta, time);
+        let share = if k == 0 { 0.5 } else { 1.0 };
+        let half_square = 0.5 * (time / beta).powi(2);
+        let window = (1.0 + half_square) * exp_certified(-half_square);
+        let classical = (beta / beta.hypot(time)).powf(power);
+        let angle = phase - power * (time / beta).atan() + time * energy;
+        share * size * classical * window * angle.cos()
+    });
+    let sum = exact_sum_f64(&terms.collect::<Vec<_>>()) * step / PI;
+    (sum > 0.0).then(|| ln_certified(sum) + log_partition + beta * energy)
 }
 
 /// How far the separate levels of a body are from its smooth density of states at `energy`: the
@@ -313,17 +403,7 @@ pub(super) fn level_scatter(
     let step = (beta / (omega.len() as f64).sqrt()).min(2.0 * PI / fastest) / VALUES;
     let count = (LONGEST / (width * step)).ceil() as usize;
     let (power, levels_of_turning) = turning;
-    let partition = |time: f64| {
-        let (mut size, mut phase) = levels_of_turning(time);
-        for omega in omega {
-            let filled = exp_certified(-beta * omega);
-            let empty = -expm1_certified(-beta * omega);
-            let turn = omega * time;
-            size *= empty / empty.hypot(2.0 * filled.sqrt() * (0.5 * turn).sin());
-            phase -= (filled * turn.sin()).atan2(1.0 - filled * turn.cos());
-        }
-        (size, phase)
-    };
+    let partition = |time: f64| partition_decay(omega, levels_of_turning, beta, time);
     let times: Vec<f64> = (0..=count).map(|k| k as f64 * step).collect();
     let values: Vec<(f64, f64)> = times.iter().map(|time| partition(*time)).collect();
     let mut end = 0;
@@ -693,7 +773,7 @@ pub(super) fn flux(
             Ok(Flux {
                 at,
                 path,
-                log_time_factor: log_time_factor(model, &at, &paths.borrow(), coupling),
+                whole: with_whole_integral(model, &at, &paths.borrow(), coupling),
                 of_hessians: of_hessians.get(),
             })
         });
@@ -724,20 +804,20 @@ fn sampled(paths: &[(f64, LobattoGoldenRate)], beta: f64) -> Option<&LobattoGold
         .map(|(_, path)| path)
 }
 
-/// The change of `ln N(E)` when each of its thermal instantons gets the whole integral over the
-/// time of the hop. `paths` are those of the samples.
-fn log_time_factor(
+/// `N(E)` when each of its thermal instantons gets the whole integral over the time of the hop.
+/// `paths` are those of the samples.
+fn with_whole_integral(
     model: &(impl ThermalPaths + ?Sized),
     at: &AtEnergy,
     paths: &[(f64, LobattoGoldenRate)],
     coupling: f64,
-) -> Option<f64> {
+) -> Option<AtEnergy> {
     let betas = at.betas();
     let mut factors = betas;
     for (factor, beta) in factors.iter_mut().zip(betas) {
         *factor = model.log_time_factor(sampled(paths, beta)?, beta, coupling)?;
     }
-    Some(at.log_with(factors)? - at.log)
+    at.with(factors)
 }
 
 /// `ln k` in inverse seconds from `ln N` and the density of states: `k = N / (2 pi hbar rho)`.
@@ -831,6 +911,12 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         .all(|log_ratio| within(WRONG, log_ratio));
     let at_energy = at_energy.and_then(|ratio| far_from_exact("the instanton rate", ratio));
     let thermal = thermal.and_then(|(rate, log_ratio)| far_from_exact(&rate, log_ratio));
+    let descent = flux.and_then(|flux| {
+        descent_warning("N(E)", Some(flux.at.next_order), flux.at.remainder, None)
+    });
+    let states = density.and_then(|one| {
+        descent_warning("the density of states", one.next_order, one.remainder, None)
+    });
     let near = flux.and_then(|flux| near_the_lowest_level(energy / flux.at.spread));
     let next_order = flux.map(|flux| flux.at.next_order);
     let reactant_next_order = density.and_then(|density| density.next_order);
@@ -870,9 +956,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
             .and_then(Flux::error)
             .map(|error| error + density.map_or(0.0, |density| density.error + density.remainder)),
         level_scatter: None,
-        time_integral_factor: flux
-            .and_then(|flux| flux.log_time_factor)
-            .map(exp_certified),
+        time_integral_factor: flux.and_then(Flux::log_time_factor).map(exp_certified),
         noise_bar: None,
         next_order,
         reactant_next_order,
@@ -885,7 +969,14 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         gradients: cost.gradients,
         hessians: cost.hessians,
         engine_calls: None,
-        warning: joined(at_energy.into_iter().chain(thermal).chain(near)),
+        warning: joined(
+            at_energy
+                .into_iter()
+                .chain(thermal)
+                .chain(descent)
+                .chain(states)
+                .chain(near),
+        ),
         refusal: solved.as_ref().err().map(NoResult::refusal),
         exact_refusal: exact.as_ref().err().map(NoResult::refusal),
         lowest_levels: None,
@@ -1071,6 +1162,57 @@ mod tests {
         levels
     }
 
+    /// The count is the sum over the levels themselves, also where the smooth density is wrong because
+    /// the energy does not reach a quantum of the fast vibrations.
+    #[test]
+    fn the_counted_density_is_the_sum_over_the_levels() {
+        let rotor = Rotor::new([3e4, 8e4, 9e4]).unwrap();
+        let frozen = [300.0, 1600.0, 1900.0, 3400.0];
+        for (molecule, energy, apart) in [
+            (&frozen[..], 1.0, 0.52),
+            (&frozen[..], 20.0, 0.0),
+            (&SMALL_MOLECULE[..], 20.0, 0.0),
+        ] {
+            let omega: Vec<f64> = molecule.iter().map(|one| one / 219_474.63).collect();
+            let energy = energy * KCAL_MOL;
+            for rotation in [Rotation::Without, Rotation::Momentum(3)] {
+                let turning = rotor.log_partition(rotation).unwrap();
+                let log_partition =
+                    |beta: f64| log_vibrational_partition(&omega, beta) + turning(beta);
+                let beta = thermal_density(omega.len(), energy, &log_partition)
+                    .unwrap()
+                    .beta;
+                let decay = rotor.decay(rotation, beta).unwrap();
+                let found =
+                    counted_density(&omega, (0.0, &decay), log_partition(beta), beta, energy);
+                let bodies = match rotation {
+                    Rotation::Momentum(momentum) => rotor.levels(momentum).unwrap(),
+                    _ => vec![0.0],
+                };
+                let vibrations = levels(&omega, energy + 9.0 / beta);
+                let in_window = |level: f64| {
+                    let above = beta * (level - energy);
+                    let window = (1.5 - 0.5 * above * above) * (-0.5 * above * above).exp();
+                    window * (-above).exp() * beta / (2.0 * PI).sqrt()
+                };
+                let sum: f64 = (bodies.iter())
+                    .flat_map(|body| vibrations.iter().map(move |level| in_window(level + body)))
+                    .sum();
+                let distance = found.unwrap() - sum.ln();
+                assert!(distance.abs() < 1e-6, "{energy} {rotation:?}: {distance:e}");
+                let (smooth, _) =
+                    crate::state_count::log_smooth_density(&omega, (&rotor, rotation), energy)
+                        .unwrap()
+                        .unwrap();
+                let distance = (found.unwrap() - smooth).abs();
+                assert!(
+                    (distance - apart).abs() < 0.2 * apart + 0.01,
+                    "{energy}: {distance}"
+                );
+            }
+        }
+    }
+
     /// The levels themselves in a Gaussian average against the smooth density, over an interval of
     /// energies.
     #[test]
@@ -1152,6 +1294,24 @@ mod tests {
         }
     }
 
+    /// A factor of the whole integral that changes with the temperature adds to what steepest
+    /// descent leaves, and the error has to hold that too.
+    #[test]
+    fn the_error_has_what_is_left_of_the_whole_integral() {
+        let bath = SpinBoson::debye(12, 40.0 * KCAL_MOL, 2.278e-3, 10.0 * KCAL_MOL).unwrap();
+        let energy = 10.0 * KCAL_MOL;
+        let start = FixedEnergy::start(&bath, energy).unwrap();
+        let level = bath.surface_energy(energy);
+        let mut flux = flux(&bath, level, start, 5e-5, &mut Cost::default()).unwrap();
+        let bent = |beta: f64| 20.0 * ln_certified(beta / flux.at.beta).powi(4);
+        let whole = flux.at.with(flux.at.betas().map(bent)).unwrap();
+        assert!(whole.remainder > 3.0 * flux.at.remainder, "{whole:?}");
+        flux.whole = Some(whole);
+        let error = flux.error().unwrap();
+        let expected = whole.remainder + flux.log_time_factor().unwrap().abs();
+        assert!(error >= expected, "{error} {expected}");
+    }
+
     /// The exact thermal rate of the bath has the same descent as the instanton, so only the
     /// integral over the time of the hop is between the two.
     #[test]
@@ -1185,7 +1345,7 @@ mod tests {
     fn an_energy_close_to_the_lowest_level_has_a_warning() {
         let cutoff = 1000.0 * crate::golden_workflow::INVERSE_CM;
         let bath = SpinBoson::debye(12, 25.0 * KCAL_MOL, cutoff, 35.0 * KCAL_MOL).unwrap();
-        for (energy, close) in [(0.5, true), (20.0, false)] {
+        for (energy, close) in [(0.1, true), (20.0, false)] {
             let row = row(&bath, energy, 5e-5);
             let warning = row.warning.unwrap_or_default();
             assert!(row.cumulative_probability.is_some(), "{:?}", row.refusal);
@@ -1194,6 +1354,10 @@ mod tests {
                 close,
                 "{energy}: {warning}"
             );
+            for of in ["N(E)", "the density of states"] {
+                let reason = format!("steepest descent for {of} makes the rate approximate");
+                assert_eq!(warning.contains(&reason), close, "{energy}: {warning}");
+            }
         }
     }
 

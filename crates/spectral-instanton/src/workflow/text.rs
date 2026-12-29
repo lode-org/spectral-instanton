@@ -4,9 +4,10 @@
 use std::fmt::Write;
 
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
+use super::remedy::Remedies;
 use super::{
-    above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, NOISE_LIMITED,
-    UNCERTAIN,
+    above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, BEND_UNFINISHED,
+    NOISE_LIMITED, UNCERTAIN,
 };
 
 const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
@@ -60,6 +61,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     let mut notes = Vec::new();
     // The same text at several temperatures is one note.
     let mut warnings: Vec<(String, String)> = Vec::new();
+    let remedies = Remedies::of_forces(report.hvp);
     for row in &report.results {
         let mut cells = vec![row.temperature_k.to_string()];
         match crossover::best(row) {
@@ -69,13 +71,15 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 let carried = (row.resonance.as_ref()).is_some_and(|check| check.approximate);
                 let mark = match row.status {
                     UNCERTAIN => " (uncertain)",
+                    BEND_UNFINISHED => " (bend-unfinished)",
                     _ if carried => " (approximate)",
                     _ => "",
                 };
                 cells.push(format!("{:.6}{error}{mark}", best.ln_kappa));
                 let above = best
                     .numerical
-                    .and_then(|bar| missed_target(row, report.target, bar));
+                    .and_then(|bar| missed_target(row, report.target, bar))
+                    .map(|text| remedies.added_to(text));
                 let mark = match &above {
                     Some(_) if row.status == NOISE_LIMITED => " (noise-limited)",
                     Some(_) => " (above the target)",

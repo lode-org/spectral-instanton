@@ -41,7 +41,9 @@ use serde::{Deserialize, Serialize};
 use crate::bound::{add_bar, publish_cold_split, widen_bar, ColdBarSplit};
 use crate::chirp::ChirpMap;
 use crate::cold::leave::{self, NearOrbit};
-use crate::cold::{orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem};
+use crate::cold::{
+    CountedPes, orbit_rate, ColdCurvature, ColdFluctuation, ColdOptions, ColdRate, ColdSystem,
+};
 use crate::error::SiError;
 use crate::node_hessians::{corners_of, noise_in, with_noise, Noise, EXACT, POINTS_FOR_CORNERS};
 use crate::orbit_hessians::{self, LastOrbit, Missed};
@@ -147,19 +149,21 @@ pub fn cold_ln_kappa_interpolated<P: Pes>(
     beta: f64,
     options: ColdOptions<'_>,
 ) -> Result<InterpolatedRate, SiError> {
-    interpolated_with_orbit(pes, system, beta, options, Missed::Searched, |_, _, _| {
-        Ok(())
-    })
+    let missed = Missed::Searched;
+    interpolated_with_orbit(pes, system, beta, options, missed, None, |_, _, _| Ok(()))
 }
 
 /// [`cold_ln_kappa_interpolated`] that hands out the orbit before each
-/// determinant, so also when its Morse index is refused.
+/// determinant, so also when its Morse index is refused. With `most`, a rate that does
+/// not settle with so many points is refused: neither the direct determinant follows, nor
+/// another search for the orbit.
 pub(crate) fn interpolated_with_orbit<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     mut options: ColdOptions<'_>,
     missed: Missed,
+    most: Option<usize>,
     observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
     if options.certify.strict
@@ -173,18 +177,16 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
         ));
     }
     let mut orbit = LastOrbit::default();
-    let found = orbit_hessians::or_on_the_surface(
-        pes,
-        (system, beta),
-        &mut options,
-        missed,
-        |pes, options, start| {
-            orbit.forget();
-            converged(pes, system, beta, options, start, |coeff, k_count, map| {
-                orbit.keep(coeff, k_count, map)
-            })
-        },
-    );
+    let mut run = |pes: &mut CountedPes<'_>, options: &mut ColdOptions<'_>, start: Option<&_>| {
+        orbit.forget();
+        let keep = |coeff: &[f64], k_count, map| orbit.keep(coeff, k_count, map);
+        converged(pes, system, beta, options, start, most, keep)
+    };
+    let found = if most.is_some() {
+        run(&mut CountedPes::new(pes), &mut options, None).map(|found| (found, None))
+    } else {
+        orbit_hessians::or_on_the_surface(pes, (system, beta), &mut options, missed, run)
+    };
     let handed = orbit.hand_to(observe);
     let (mut found, abandoned) = found?;
     handed?;
@@ -200,15 +202,22 @@ fn converged<P: Pes>(
     beta: f64,
     options: &mut ColdOptions<'_>,
     start: Option<&NearOrbit>,
+    most: Option<usize>,
     mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
     // One type for every surface, so that the solver is compiled once for them.
     let mut surface: &mut dyn Pes = pes;
     let session = RefCell::new(Session::new(&mut surface, system.masses));
-    let refused = match on_points(&session, system, beta, options, start, &mut observe) {
-        Err(error) if session.borrow().has_orbit() => error,
+    let refused = match on_points(&session, system, beta, options, start, most, &mut observe) {
+        Err(error) if most.is_none() && session.borrow().has_orbit() => error,
         found => return found,
     };
+    // Products with different steps scatter in the Hessians, and would in the
+    // direct determinant. The row starts again when the step became shorter.
+    let scatters = refused.has_no_series() || refused.is_product_noise();
+    if scatters && session.borrow_mut().surface.shorten_a_mixed_step()? {
+        return Err(refused);
+    }
     let (nodes, products) = {
         let mut session = session.borrow_mut();
         session.rewind(false);
@@ -246,8 +255,10 @@ fn on_points<P: Pes>(
     beta: f64,
     options: &mut ColdOptions<'_>,
     start: Option<&NearOrbit>,
+    most: Option<usize>,
     mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
+    let most = most.map_or(MOST_POINTS, |most| most.min(MOST_POINTS));
     let mut previous: Option<f64> = None;
     let mut trend = Trend::default();
     let mut refusal: Option<SiError> = None;
@@ -348,7 +359,7 @@ fn on_points<P: Pes>(
         }
         points = 2 * points - 1;
         let dearer = session.borrow().is_dearer_with(points);
-        if dearer || points > MOST_POINTS {
+        if dearer || points > most {
             options.curvature = searched;
             let why = if dearer {
                 ", and more points cost more than the direct determinant"
@@ -1557,6 +1568,8 @@ mod tests {
     use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
     use crate::{coupled_masses, dense_hessian, CoupledWell, KB_DEFAULT};
 
+    const LEVELS: [usize; 6] = [9, 17, 33, 65, 129, 257];
+
     /// [`CoupledWell`] with a count of every call.
     struct Counted {
         well: CoupledWell,
@@ -1952,7 +1965,7 @@ mod tests {
     fn a_turn_far_past_the_measured_path_is_refused() {
         let map = ChirpMap::plain(0.5 * PI).expect("map");
         let path = Path::new(&[1.0], &[0.0, 1.0], 2, map, 2_000, 400).expect("path");
-        for points in [9, 17, 33, 65, 129, 257] {
+        for &points in &LEVELS {
             // The measured values that grow fastest behind the end.
             let sign = |j: usize| if j % 2 == 0 { 1.0 } else { -1.0 };
             let measured: Vec<Vec<f64>> = (0..points).map(|j| vec![sign(j)]).collect();
@@ -2261,6 +2274,7 @@ mod tests {
                 &system,
                 beta,
                 &mut options,
+                None,
                 None,
                 |_, _, _| {
                     pass += 1;

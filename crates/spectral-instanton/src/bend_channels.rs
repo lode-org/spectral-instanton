@@ -21,6 +21,7 @@ use crate::pes::Pes;
 use crate::spectral::{self, ExternalMotion};
 use rayon::prelude::*;
 use rustfft::num_complex::Complex;
+use serde::Serialize;
 use std::f64::consts::PI;
 
 /// Hartree per cm⁻¹.
@@ -46,6 +47,11 @@ const RISE: f64 = WAVENUMBER;
 const AT_MINIMUM: f64 = 0.05;
 /// A bend below this frequency at an end of the path has become free motion.
 const FREE_BEND: f64 = 50.0 * WAVENUMBER;
+/// How well an end of the path is known to be the lowest level of its side. With a
+/// mode below [`FREE_BEND`] the parts are separate, and there the path of H + CH4 ends
+/// 28 cm⁻¹ above the two relaxed species.
+const END_BAR: f64 = WAVENUMBER;
+const SEPARATE_END_BAR: f64 = 30.0 * WAVENUMBER;
 /// Modes below this do not relax along the bend.
 const SLOW_MODE: f64 = 150.0 * WAVENUMBER;
 /// Difference between the two sides of a path that is taken as symmetric.
@@ -76,6 +82,8 @@ const ENERGY_TOLERANCE: f64 = 3e-4;
 /// Step of the resonant phase between two energies that can hide a resonance.
 const HIDDEN_PHASE: f64 = 0.3;
 const HIDDEN_PART: f64 = 1e-3;
+/// Energies of the semiclassical count of one channel.
+const COUNTED: usize = 4000;
 
 /// Width of the energy window whose part of the rate is reported, in cm⁻¹.
 pub(crate) const WINDOW: f64 = 2.0;
@@ -91,6 +99,28 @@ pub(crate) struct ChannelRate {
     /// Middle of that window above the lowest open channel, in cm⁻¹.
     pub energy: f64,
     pub channels: usize,
+    /// `ln` of the rate over that of the same channels as separate semiclassical
+    /// barriers, each open from the higher of its two ends up. It has what the wave
+    /// does at that level and what the coupling does. The curvature of the path is in
+    /// neither of the two rates.
+    pub wave: f64,
+}
+
+/// The lowest level on one side of the barrier.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct PathEnd {
+    /// Energy of the end with half the frequencies of all modes, on the scale of the
+    /// surface.
+    pub level_hartree: f64,
+    pub level_bar_hartree: f64,
+    /// Number of rotations of the saddle whose energy is there for the reaction. A
+    /// rotation keeps its angular momentum. Its energy at the end of the path is lower
+    /// by the ratio of the moments of inertia about its axis, and zero where the parts
+    /// are separate.
+    pub free_rotations: f64,
+    /// Whether the end is the bottom of a well. The vibration along the path is not in
+    /// the level then.
+    pub well: bool,
 }
 
 /// One point of the path. Energies are relative to the saddle.
@@ -104,6 +134,54 @@ struct Station {
     /// Squared frequency of the bend.
     bend: f64,
     quartic: f64,
+    /// Lowest squared frequency of all modes across the path.
+    softest: f64,
+    /// Lowest squared frequency of all modes, that along the path included.
+    lowest: f64,
+    turns: Turns,
+}
+
+/// Principal moments of inertia, the smallest first, and their axes.
+#[derive(Clone, Copy, Debug)]
+struct Turns {
+    moments: [f64; 3],
+    axes: [[f64; 3]; 3],
+}
+
+impl Turns {
+    /// Number of rotations whose energy is released on the way to `end`. The angular
+    /// momentum of each rotation has the same thermal energy at the saddle. The matrix has
+    /// what is left of it at `end` taken from that, and its eigenvalues do not depend on
+    /// how the axes of a symmetric saddle were chosen. The path does not turn the molecule,
+    /// so both sets of axes are in one frame. A linear molecule has a moment of zero.
+    fn released(&self, end: &Turns) -> Result<f64, SiError> {
+        let least = self.least();
+        let mut lost = [0.0; 9];
+        for (i, (one, axis)) in self.moments.iter().zip(&self.axes).enumerate() {
+            for (j, (two, other)) in self.moments.iter().zip(&self.axes).enumerate() {
+                if one.min(*two) <= least {
+                    continue;
+                }
+                let left: f64 = (end.moments.iter().zip(&end.axes))
+                    .map(|(moment, own)| dot(axis, own) * dot(other, own) / moment.max(least))
+                    .sum();
+                let whole = if i == j { 1.0 } else { 0.0 };
+                lost[i * 3 + j] = whole - (one * two).sqrt() * left;
+            }
+        }
+        Ok(eigh(&lost, 3)?.0.iter().map(|share| share.max(0.0)).sum())
+    }
+
+    /// Two for a linear molecule, three for any other.
+    fn count(&self) -> f64 {
+        let turning = self.moments.iter().filter(|moment| **moment > self.least());
+        turning.count() as f64
+    }
+
+    /// The largest moment that counts as that of a linear molecule about its own axis.
+    fn least(&self) -> f64 {
+        1.0e-6 * self.moments[2]
+    }
 }
 
 /// The potential of the path and of the bend across it.
@@ -113,6 +191,8 @@ pub(crate) struct BendPath {
     crossover: f64,
     bend: f64,
     others: f64,
+    ends: [PathEnd; 2],
+    shapes: [Vec<f64>; 2],
 }
 
 /// `None` where the saddle has no degenerate bend or `beta` is not below the
@@ -162,8 +242,10 @@ pub(crate) fn bend_path<P: Pes>(
         slope: 0.0,
         ..middle
     }];
-    for sign in [-1.0, 1.0] {
-        let side = walker.descend(&start, &mode, sign, pair.clone(), bend)?;
+    let mut shapes = [Vec::new(), Vec::new()];
+    for (sign, shape) in [-1.0, 1.0].into_iter().zip(&mut shapes) {
+        let side;
+        (side, *shape) = walker.descend(&start, &mode, sign, pair.clone(), bend)?;
         stations.extend(side.into_iter().map(|station| Station {
             s: sign * station.s,
             slope: -sign * station.slope,
@@ -171,12 +253,30 @@ pub(crate) fn bend_path<P: Pes>(
         }));
     }
     stations.sort_by(|a, b| a.s.total_cmp(&b.s));
+    let end = |station: &Station| path_end(station, system.e_ts, &middle.turns);
+    let ends = [end(&stations[0])?, end(&stations[stations.len() - 1])?];
     Ok(Some(BendPath {
         stations,
+        ends,
+        shapes,
         crossover,
         bend,
         others,
     }))
+}
+
+fn path_end(end: &Station, e_ts: f64, of_saddle: &Turns) -> Result<PathEnd, SiError> {
+    let separate = end.softest < FREE_BEND.powi(2);
+    Ok(PathEnd {
+        level_hartree: e_ts + end.energy + level(end).max(end.others),
+        level_bar_hartree: if separate { SEPARATE_END_BAR } else { END_BAR },
+        free_rotations: if separate {
+            of_saddle.count()
+        } else {
+            of_saddle.released(&end.turns)?
+        },
+        well: end.lowest > FREE_BEND.powi(2),
+    })
 }
 
 /// Follows the path in mass-weighted coordinates.
@@ -251,6 +351,23 @@ impl<P: Pes> Walker<'_, P> {
         Ok(h)
     }
 
+    fn turns(&self, y: &[f64]) -> Result<Turns, SiError> {
+        let mut turns = Turns {
+            moments: [0.0; 3],
+            axes: [[0.0; 3]; 3],
+        };
+        if matches!(self.motion, ExternalMotion::Molecule { .. }) {
+            let found = spectral::principal_inertia(&self.plain(y), self.masses)?;
+            let mut order: Vec<usize> = (0..found.moments.len()).collect();
+            order.sort_by(|&a, &b| found.moments[a].total_cmp(&found.moments[b]));
+            for (k, &from) in order.iter().enumerate() {
+                turns.moments[k] = found.moments[from];
+                turns.axes[k] = found.axes[from];
+            }
+        }
+        Ok(turns)
+    }
+
     /// Orthonormal rigid motions of the whole molecule.
     fn rigid(&self, y: &[f64]) -> Result<Vec<Vec<f64>>, SiError> {
         let d = y.len();
@@ -273,6 +390,7 @@ impl<P: Pes> Walker<'_, P> {
     ) -> Result<Station, SiError> {
         let d = y.len();
         let mut out = self.rigid(y)?;
+        let lowest = eigh(&restricted(hessian, d, &out, true), d)?.0[0];
         add_orthonormal(&mut out, tangent);
         let kept = d - out.len();
         let (values, vectors) = eigh(&restricted(hessian, d, &out, true), d)?;
@@ -284,6 +402,9 @@ impl<P: Pes> Walker<'_, P> {
             others: 0.0,
             bend: 0.0,
             quartic: 0.0,
+            softest: (values[..kept].iter()).fold(f64::INFINITY, |least, v| least.min(*v)),
+            lowest,
+            turns: self.turns(y)?,
         };
         let mut chosen = Vec::new();
         if let Some(held) = pair.take() {
@@ -337,7 +458,7 @@ impl<P: Pes> Walker<'_, P> {
         sign: f64,
         pair: Pair,
         bend: f64,
-    ) -> Result<Vec<Station>, SiError> {
+    ) -> Result<(Vec<Station>, Vec<f64>), SiError> {
         let mut y: Vec<f64> = (saddle.iter().zip(mode))
             .map(|(y, v)| y + sign * FIRST_STATION * v)
             .collect();
@@ -346,6 +467,7 @@ impl<P: Pes> Walker<'_, P> {
         let mut pair = Some(pair);
         let mut former = bend;
         let mut side: Vec<Station> = Vec::new();
+        let mut shape = Vec::new();
         let mut tangent: Vec<f64> = mode.iter().map(|v| -sign * v).collect();
         let (mut stopped, mut flat) = (false, false);
         loop {
@@ -406,6 +528,7 @@ impl<P: Pes> Walker<'_, P> {
             }
             let across = self.across(&y, &hessian, &tangent, &mut pair, former)?;
             former = across.bend.max(0.0).sqrt();
+            shape = self.plain(&y);
             let settled = side
                 .last()
                 .is_some_and(|before| (level(before) - level(&across)).abs() < SETTLED);
@@ -444,7 +567,7 @@ impl<P: Pes> Walker<'_, P> {
                 STATION
             };
         }
-        Ok(side)
+        Ok((side, shape))
     }
 }
 
@@ -590,6 +713,15 @@ impl BendPath {
     /// The inverse temperature of the crossover.
     pub(crate) fn crossover(&self) -> f64 {
         self.crossover
+    }
+
+    pub(crate) fn ends(&self) -> [PathEnd; 2] {
+        self.ends
+    }
+
+    /// The geometry at both ends in bohr.
+    pub(crate) fn shapes(&self) -> &[Vec<f64>; 2] {
+        &self.shapes
     }
 
     fn profile(&self) -> Result<Profile, SiError> {
@@ -828,6 +960,52 @@ impl Momentum {
             }
         }
         ((self.weight * flux).max(1e-300).ln() + 2.0 * size, phase)
+    }
+
+    /// `ln` of the integral over the energies for each of `betas`, with the `n`
+    /// channels as separate semiclassical barriers, up to `top` above the threshold.
+    fn ln_semiclassical(&self, n: usize, betas: &[f64], top: f64) -> Vec<f64> {
+        let last = self.levels.len() - 1;
+        let of_channel = |a: usize| -> Vec<f64> {
+            let start = self.levels[0][a].max(self.levels[last][a]);
+            let step = (self.threshold + top * WAVENUMBER - start) / COUNTED as f64;
+            if step.is_nan() || step <= 0.0 {
+                return vec![f64::NEG_INFINITY; betas.len()];
+            }
+            let passed: Vec<(f64, f64)> = (0..COUNTED)
+                .map(|i| {
+                    let energy = start + (i as f64 + 0.5) * step;
+                    let twice = 2.0 * self.action(a, energy);
+                    (energy, -twice.exp().ln_1p())
+                })
+                .collect();
+            (betas.iter())
+                .map(|beta| ln_sum(passed.iter().map(|(e, ln)| ln - beta * e)) + step.ln())
+                .collect()
+        };
+        let channels: Vec<Vec<f64>> = (0..n).into_par_iter().map(of_channel).collect();
+        (0..betas.len())
+            .map(|i| self.weight.ln() + ln_sum(channels.iter().map(|channel| channel[i])))
+            .collect()
+    }
+
+    /// `∫ √(2(V - E)) ds` of channel `a` where it lies above `energy`, linear between
+    /// the grid points.
+    fn action(&self, a: usize, energy: f64) -> f64 {
+        let area = |x: f64| (2.0 * x.max(0.0)).powf(1.5) / 3.0;
+        (self.levels.windows(2))
+            .map(|pair| {
+                let (from, to) = (pair[0][a] - energy, pair[1][a] - energy);
+                let (low, high) = (from.min(to), from.max(to));
+                if high <= 0.0 {
+                    0.0
+                } else if high - low < 1.0e-9 * high {
+                    GRID * (2.0 * high).sqrt()
+                } else {
+                    GRID * (area(high) - area(low)) / (high - low)
+                }
+            })
+            .sum()
     }
 
     fn spectrum(
@@ -1191,7 +1369,7 @@ pub(crate) fn channel_rates(path: &BendPath, betas: &[f64]) -> Result<Vec<Channe
                 momenta.push(Momentum::new(&profile, l, 0.55 * path.bend)?);
             }
             let momentum = &momenta[l];
-            let top = ((highest - momentum.threshold) / WAVENUMBER).max(0.0) + ABOVE_BARRIER;
+            let top = top_above(momentum, highest);
             let spectrum = momentum.spectrum(channels, betas, top, spectra.get(l), &sums);
             let mut small = l > 0;
             for (sum, &beta) in sums.iter_mut().zip(betas) {
@@ -1224,8 +1402,12 @@ pub(crate) fn channel_rates(path: &BendPath, betas: &[f64]) -> Result<Vec<Channe
         former = Some(sums);
         channels += 1;
     };
+    let counts: Vec<Vec<f64>> = (momenta[..spectra.len()].iter())
+        .map(|momentum| momentum.ln_semiclassical(channels, betas, top_above(momentum, highest)))
+        .collect();
     Ok((betas.iter().zip(values).zip(steps))
-        .map(|((&beta, value), step)| {
+        .enumerate()
+        .map(|(i, ((&beta, value), step))| {
             let (share, energy) = richest_window(&spectra, beta);
             let bend = 2.0 * (2.0 * (0.5 * beta * path.bend).sinh()).ln();
             ChannelRate {
@@ -1234,9 +1416,15 @@ pub(crate) fn channel_rates(path: &BendPath, betas: &[f64]) -> Result<Vec<Channe
                 share,
                 energy,
                 channels,
+                wave: value - ln_sum(counts.iter().map(|count| count[i])),
             }
         })
         .collect())
+}
+
+/// Highest energy above the threshold of `momentum` that the rate needs, in cm⁻¹.
+fn top_above(momentum: &Momentum, highest: f64) -> f64 {
+    ((highest - momentum.threshold) / WAVENUMBER).max(0.0) + ABOVE_BARRIER
 }
 
 #[cfg(test)]
@@ -1245,6 +1433,14 @@ mod tests {
     use crate::pes::{DirectionalProduct, PesDeriv};
 
     const KELVIN: f64 = 3.166_811_563_455_6e-6;
+
+    /// Moments about the given axes of the laboratory.
+    fn about(moments: [f64; 3], axes: [usize; 3]) -> Turns {
+        Turns {
+            moments,
+            axes: axes.map(|k| [0, 1, 2].map(|i| if i == k { 1.0 } else { 0.0 })),
+        }
+    }
 
     /// A path of 240 on both sides from its potential, the squared frequency of its
     /// bend and the quartic term.
@@ -1260,6 +1456,9 @@ mod tests {
                     others: 0.0,
                     bend: w2,
                     quartic,
+                    softest: w2,
+                    lowest: 0.0,
+                    turns: about([1.0; 3], [0, 1, 2]),
                 }
             })
             .collect();
@@ -1267,6 +1466,9 @@ mod tests {
             crossover: 0.0,
             bend: bend(0.0).0.sqrt(),
             others: 0.0,
+            ends: [&stations[0], &stations[stations.len() - 1]]
+                .map(|end| path_end(end, energy(0.0), &about([1.0; 3], [0, 1, 2])).unwrap()),
+            shapes: Default::default(),
             stations,
         }
     }
@@ -1313,6 +1515,79 @@ mod tests {
         let exact = (beta * integral * step).ln();
         assert!((rate.ln_kappa - exact).abs() < 0.05, "{rate:?} for {exact}");
         assert!(rate.share < 0.05, "{rate:?}");
+        // Channels without coupling differ from separate barriers by the wave alone,
+        // here the known difference between the exact and the semiclassical barrier.
+        let semiclassical: f64 = (1..60_000)
+            .map(|k| {
+                let energy = k as f64 * step;
+                let action = 2.0 * PI * width * ((2.0 * height).sqrt() - (2.0 * energy).sqrt());
+                (-beta * (energy - height)).exp() / (1.0 + action.exp())
+            })
+            .sum();
+        let wave = exact - (beta * semiclassical * step).ln();
+        assert!((rate.wave - wave).abs() < 0.01, "{rate:?} for {wave}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_rotation_gives_its_energy_as_far_as_the_moment_grows() -> Result<(), SiError> {
+        let end = |softest: f64, turns: Turns| {
+            let station = Station {
+                s: 0.0,
+                energy: -0.02,
+                slope: 0.0,
+                others: 0.004,
+                bend: 1.0e-6,
+                quartic: 0.0,
+                softest,
+                lowest: softest,
+                turns,
+            };
+            path_end(&station, 0.1, &about([1.0, 2.0, 4.0], [0, 1, 2]))
+        };
+        let bound = end(1.0e-6, about([2.0, 2.0, 3.0], [0, 1, 2]))?;
+        assert!((bound.level_hartree - 0.085).abs() < 1e-15, "{bound:?}");
+        assert!((bound.free_rotations - 0.5).abs() < 1e-14, "{bound:?}");
+        assert!(bound.well);
+        assert_eq!(bound.level_bar_hartree, WAVENUMBER);
+        let separate = end(1.0e-9, about([2.0, 1.0e4, 1.0e4], [0, 1, 2]))?;
+        assert_eq!(separate.free_rotations, 3.0);
+        assert!(!separate.well);
+        assert_eq!(separate.level_bar_hartree, 30.0 * WAVENUMBER);
+        // A linear saddle has two rotations.
+        let station = path(|_| 0.0, |_| (1.0e-6, 0.0)).stations[0];
+        let linear = path_end(&station, 0.0, &about([0.0, 1.0, 1.0], [0, 1, 2]))?;
+        assert!(linear.free_rotations < 1e-14, "{linear:?}");
+        // The moment about the first axis grows past the second, which stays.
+        let crossed = end(1.0e-6, about([2.0, 4.0, 5.0], [1, 0, 2]))?;
+        assert!((crossed.free_rotations - 0.95).abs() < 1e-14, "{crossed:?}");
+        // No energy can turn a linear end about its own axis.
+        let straight = end(1.0e-6, about([0.0, 4.0, 8.0], [0, 1, 2]))?;
+        assert!((straight.free_rotations - 1.0).abs() < 1e-9, "{straight:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_axes_of_a_symmetric_saddle_can_be_chosen_freely() -> Result<(), SiError> {
+        for (moments, end, free) in [
+            // One of the two equal moments grows and the other shrinks.
+            ([1.0, 1.0, 2.0], [0.5, 2.0, 2.5], 0.5 + 0.2),
+            ([0.0, 1.0, 1.0], [0.5, 2.0, 0.5], 0.5),
+        ] {
+            let at_end = about(end, [0, 1, 2]);
+            for turn in [0.0_f64, 0.3, 0.8, 1.5] {
+                let mut saddle = about(moments, [0, 1, 2]);
+                let first = if moments[0] == moments[1] { 0 } else { 1 };
+                saddle.axes[first] = [0.0; 3];
+                saddle.axes[first + 1] = [0.0; 3];
+                saddle.axes[first][first] = turn.cos();
+                saddle.axes[first][first + 1] = turn.sin();
+                saddle.axes[first + 1][first] = -turn.sin();
+                saddle.axes[first + 1][first + 1] = turn.cos();
+                let found = saddle.released(&at_end)?;
+                assert!((found - free).abs() < 1e-13, "{moments:?} {turn}: {found}");
+            }
+        }
         Ok(())
     }
 
@@ -1450,6 +1725,11 @@ mod tests {
         }
         let ends = [&path.stations[0], &path.stations[path.stations.len() - 1]];
         assert!(ends.iter().all(|end| end.s.abs() > 150.0), "{ends:?}");
+        let zero_point = 0.5 * CurvedValley::STIFF + CurvedValley::BEND;
+        for end in path.ends() {
+            let off = (end.level_hartree - zero_point) / WAVENUMBER;
+            assert!(off.abs() < 2.0 && !end.well, "{off} {end:?}");
+        }
         Ok(())
     }
 

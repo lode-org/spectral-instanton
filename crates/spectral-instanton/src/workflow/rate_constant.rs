@@ -891,18 +891,19 @@ impl Reaction {
         }
     }
 
-    /// Energy of the lowest level of two separate reactants. One reactant is
-    /// bound, and its levels are not the energies from one of them up.
-    pub(super) fn lowest_level(&self, saddle_energy: f64) -> Option<Level> {
-        (self.reactants.len() == 2).then(|| {
-            let vibrations = self.reactants.iter().flat_map(|body| &body.curvatures);
-            let zero_point: f64 = vibrations.map(|curvature| 0.5 * curvature.sqrt()).sum();
-            let offsets: f64 = self.reactants.iter().map(|body| body.offset).sum();
-            Level {
-                energy: saddle_energy - self.summary.barrier_hartree + zero_point,
-                bar: self.interaction + offsets,
-            }
-        })
+    /// Energy of the lowest level of the reactants. One reactant is bound, and its
+    /// levels are not the energies from one of them up.
+    pub(super) fn lowest_level(&self, saddle_energy: f64) -> Level {
+        let vibrations = self.reactants.iter().flat_map(|body| &body.curvatures);
+        let zero_point: f64 = vibrations.map(|curvature| 0.5 * curvature.sqrt()).sum();
+        let offsets: f64 = self.reactants.iter().map(|body| body.offset).sum();
+        Level {
+            bound: self.reactants.len() == 1,
+            ..Level::of_reactants(
+                saddle_energy - self.summary.barrier_hartree + zero_point,
+                self.interaction + offsets,
+            )
+        }
     }
 
     /// `left` is the error from the distance to the saddle that noisy forces

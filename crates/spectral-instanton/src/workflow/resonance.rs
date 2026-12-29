@@ -9,11 +9,14 @@ use super::{
     effective_temperature, integrates_bend, row_is_refused, RateRecord, SurfaceSnapshot,
     WorkflowConfig, WorkflowReport,
 };
-use crate::bend_channels::{bend_path, channel_rates, ChannelRate, WINDOW};
+use crate::bend_channels::{bend_path, channel_rates, ChannelRate, PathEnd, WINDOW};
 use crate::{ColdSystem, Pes, KB_DEFAULT};
 
 /// Part of the rate in [`WINDOW`] above which the row is approximate.
 const CARRIED: f64 = 0.1;
+/// How much farther apart two reactants are on their own side than on the other. Below
+/// that the sides cannot be told apart.
+const SIDES_DIFFER: f64 = 1.2;
 
 /// The rate over the coupled channels of the bend, which holds the resonances and
 /// leaves out the curvature of the path.
@@ -32,6 +35,15 @@ pub struct ResonanceSummary {
     pub channels: Option<usize>,
     /// Change of `ln_kappa` by the last channel.
     pub channel_step: Option<f64>,
+    /// `ln_kappa` less that of the same channels as separate semiclassical barriers. A
+    /// rate that is cut at the level of an end of the path has it in the bar.
+    pub wave: Option<f64>,
+    /// The lowest level on both sides of the barrier. The higher one is the lowest
+    /// energy at which anything can react.
+    pub ends: Option<[PathEnd; 2]>,
+    /// Which of the two `ends` is on the side of the reactants, 0 or 1. `None` where
+    /// the input does not name two reactants or both ends have them equally far apart.
+    pub reactant_end: Option<usize>,
     /// What a resonance adds to the bar. `None` where none carries the rate and on
     /// a refused row.
     pub bar: Option<f64>,
@@ -72,6 +84,11 @@ pub(super) fn check<P: Pes>(
                 Ok(rates) => summaries.extend(below.into_iter().zip(rates.iter().map(of_rate))),
                 Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
             }
+            let reactant_end = reactant_end(config, path.shapes());
+            for (_, summary) in &mut summaries {
+                summary.ends = Some(path.ends());
+                summary.reactant_end = reactant_end;
+            }
         }
         Err(error) => {
             let below = (0..report.results.len()).filter(|&i| !is_above(&report.results[i]));
@@ -84,6 +101,28 @@ pub(super) fn check<P: Pes>(
         crossover.count(calls);
         crossover.wall_seconds += seconds;
     }
+}
+
+/// The end where the two reactants are farther apart. A reaction makes a bond between
+/// them, so their closest atoms are near each other on the side of the products.
+pub(super) fn reactant_end(config: &WorkflowConfig, shapes: &[Vec<f64>; 2]) -> Option<usize> {
+    let [one, other] = config.rate_constant.as_ref()?.reactants.as_slice() else {
+        return None;
+    };
+    let gaps = shapes.each_ref().map(|x| {
+        let place = |atom: &usize| x.chunks_exact(3).nth(*atom);
+        let from = |a: &[f64]| {
+            let others = other.atoms.iter().filter_map(place);
+            others
+                .map(|b| a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f64>())
+                .fold(f64::INFINITY, f64::min)
+        };
+        (one.atoms.iter().filter_map(place).map(from))
+            .fold(f64::INFINITY, f64::min)
+            .sqrt()
+    });
+    let far = usize::from(gaps[1] > gaps[0]);
+    (gaps[far] > SIDES_DIFFER * gaps[1 - far]).then_some(far)
 }
 
 /// Whether the row is known to lie above the crossover, where nothing is checked.
@@ -130,6 +169,7 @@ fn of_rate(rate: &ChannelRate) -> ResonanceSummary {
         ln_kappa: Some(rate.ln_kappa),
         channels: Some(rate.channels),
         channel_step: Some(rate.step),
+        wave: Some(rate.wave),
         ..Default::default()
     }
 }
@@ -141,7 +181,8 @@ pub(super) fn charge(report: &mut WorkflowReport) {
 }
 
 /// The channels have the resonance and the rate over the orbit does not, so their
-/// distance holds all of it.
+/// distance holds all of it. It also holds what the wave does at the level of the
+/// higher side, which is in the bar already.
 fn mark(row: &mut RateRecord) {
     let Some(best) = crossover::best(row) else {
         return;
@@ -152,12 +193,15 @@ fn mark(row: &mut RateRecord) {
     let (Some(channels), Some(step)) = (summary.ln_kappa, summary.channel_step) else {
         return;
     };
+    let level = row.reactant_level.as_ref();
+    let held = level.filter(|level| level.from_path);
+    let held = held.and_then(|level| level.bar.threshold).unwrap_or(0.0);
     let bar = (best.ln_kappa - channels).abs() + step;
     summary.bar = Some(bar);
     let whole = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut());
     let end = match whole {
         Some(whole) => {
-            *whole += bar;
+            *whole += (bar - held).max(0.0);
             "The bar holds the change of ln kappa by it".to_string()
         }
         None => format!("This rate has no bar, and the resonance moves ln kappa by about {bar:.1}"),
@@ -195,6 +239,7 @@ mod tests {
             share,
             energy: 350.0,
             channels: 5,
+            wave: 0.2,
         })
     }
 
@@ -208,6 +253,25 @@ mod tests {
         assert!((best.bar.expect("a bar") - 5.0).abs() < 1e-12);
         assert!(row.warning.expect("a warning").contains("approximate"));
         assert!(row.resonance.expect("a check").approximate);
+    }
+
+    #[test]
+    fn the_wave_at_the_higher_side_counts_once() {
+        let bar = |from_path: bool| {
+            let mut row = recommended(10.0);
+            row.resonance = Some(rate(0.9));
+            let mut level = super::super::LevelSummary {
+                from_path,
+                ..Default::default()
+            };
+            level.bar.threshold = Some(0.6);
+            row.reactant_level = Some(level);
+            mark(&mut row);
+            assert_eq!(row.resonance.and_then(|check| check.bar), Some(4.6));
+            row.recommended.and_then(|best| best.bar).expect("a bar")
+        };
+        assert!((bar(true) - 4.4).abs() < 1e-12);
+        assert!((bar(false) - 5.0).abs() < 1e-12);
     }
 
     #[test]

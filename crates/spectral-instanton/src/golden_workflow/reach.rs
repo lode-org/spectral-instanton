@@ -62,8 +62,30 @@ pub struct CouplingChange {
     /// Coupling at the two ends of its thermal width over the one at the hop. A negative number
     /// has a zero of the coupling between the end and the hop.
     pub ratios: Option<[f64; 2]>,
-    /// Error of the logarithm of the rate because it has the coupling at the hop only.
+    /// Error of the logarithm of the rate because it has the coupling at the hop only. Null when
+    /// it is not known.
     pub ln_error: f64,
+}
+
+impl CouplingChange {
+    /// `vibrations` have their wavenumbers and the couplings at both ends of their thermal widths.
+    /// Without these the valley of the vibration ends before, and the error is not known.
+    fn new(center: f64, vibrations: &[(f64, Option<Sides>)], across: Sides) -> Self {
+        let sides = vibrations
+            .iter()
+            .map(|(_, ends)| ends.unwrap_or([f64::NAN; 2]));
+        let ln_error = coupling_error(center, &sides.collect::<Vec<_>>(), across);
+        let alone = |ends: Sides| coupling_error(center, &[ends], [0.0; 2]);
+        let most = vibrations
+            .iter()
+            .filter_map(|(wavenumber, ends)| ends.map(|ends| (*wavenumber, ends)))
+            .max_by(|(_, a), (_, b)| alone(*a).total_cmp(&alone(*b)));
+        Self {
+            wavenumber_cm1: most.map(|(wavenumber, _)| wavenumber),
+            ratios: most.map(|(_, ends)| ends),
+            ln_error,
+        }
+    }
 }
 
 /// Coupling at the two ends of the thermal width of one direction.
@@ -487,7 +509,6 @@ impl<'a> Vibrations<'a> {
         covered: usize,
     ) -> Result<(Option<Departure>, Option<CouplingChange>), SiError> {
         let mut worst: Option<Departure> = None;
-        let mut most: Option<(f64, f64, Sides)> = None;
         let mut sides = Vec::with_capacity(self.modes.len());
         let ratio =
             |x: &[f64]| hop.map(|(coupling, at_hop)| coupling(x).map(|value| value / at_hop));
@@ -517,19 +538,12 @@ impl<'a> Vibrations<'a> {
                     excess_over_kt: excess,
                 });
             }
-            let [(first, _), (second, _)] = ends.as_slice() else {
-                continue;
+            let found = match ends.as_slice() {
+                [(first, _), (second, _)] => ratio(first).zip(ratio(second)),
+                _ => None,
             };
-            let (Some(one), Some(other), Some(center)) = (ratio(first), ratio(second), center)
-            else {
-                continue;
-            };
-            let ends = [one?, other?];
-            sides.push(ends);
-            let change = coupling_error(center, &[ends], [0.0; 2]);
-            if most.is_none_or(|(largest, ..)| largest < change) {
-                most = Some((change, wavenumber_cm1, ends));
-            }
+            let found = found.map(|(one, other)| Ok::<_, SiError>([one?, other?]));
+            sides.push((wavenumber_cm1, found.transpose()?));
         }
         let Some(center) = center else {
             return Ok((worst, None));
@@ -545,12 +559,7 @@ impl<'a> Vibrations<'a> {
                 };
             }
         }
-        let change = CouplingChange {
-            wavenumber_cm1: most.map(|(_, wavenumber, _)| wavenumber),
-            ratios: most.map(|(.., ratios)| ratios),
-            ln_error: coupling_error(center, &sides, across),
-        };
-        Ok((worst, Some(change)))
+        Ok((worst, Some(CouplingChange::new(center, &sides, across))))
     }
 
     /// Energy of the lowest level: that at the center with half a quantum of each vibration.
@@ -643,6 +652,25 @@ pub(super) mod tests {
         let shared = coupling_error(1.0, &[[1.0 - part, 1.0 + part]; 2], [0.0; 2]);
         assert!((line - across).abs() < 1e-12 && (line - shared).abs() < 1e-12);
         assert!(coupling_error(1.0, &[], [f64::NAN; 2]).is_nan());
+    }
+
+    /// A vibration without a coupling at its thermal width can be the one with the zero.
+    #[test]
+    fn a_valley_that_ends_leaves_the_error_of_the_coupling_unknown() {
+        let mut vibrations = vec![(800.0, Some([0.9, 1.1])), (1300.0, Some([0.4, 1.6]))];
+        let whole = CouplingChange::new(1.0, &vibrations, [0.0; 2]);
+        assert!(whole.ln_error > 0.0);
+        for (place, wavenumber) in [(0, 60.0), (3, 2000.0)] {
+            vibrations.insert(place, (wavenumber, None));
+            let open = CouplingChange::new(1.0, &vibrations, [0.0; 2]);
+            assert!(open.ln_error.is_nan());
+            assert!(serde_json::to_value(&open).unwrap()["ln_error"].is_null());
+            assert_eq!(open.ratios, whole.ratios);
+            assert_eq!(
+                (open.wavenumber_cm1, open.ratios),
+                (Some(1300.0), Some([0.4, 1.6]))
+            );
+        }
     }
 
     /// The error of a row has the part of the coupling and of the vibrations, and is not known

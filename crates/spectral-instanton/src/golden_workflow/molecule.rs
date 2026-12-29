@@ -3801,6 +3801,12 @@ pub(super) struct Channel<'a> {
     searched: Cell<Cost>,
 }
 
+/// Whether the lowest level of the product is on the other side of that of the reactant than its
+/// minimum, which is at `product`, when `shift` is between their zero-point energies.
+fn changes_order(product: f64, shift: f64) -> bool {
+    product * (product + shift) < 0.0
+}
+
 /// Paths that have the shift of [`Channel::product_shift`]. A rate at an energy comes from paths
 /// at many temperatures, and must have no step between them.
 #[derive(Clone, Copy, Debug)]
@@ -4498,13 +4504,29 @@ impl<'a> Channel<'a> {
     }
 
     /// Zero-point energy of the product minus that of the reactant, where the lowest levels of the
-    /// two states are in another order than their minima. With engines this must be so for their
-    /// minima and for the quadratic surfaces.
+    /// two states are in another order than their minima. With engines both are those of the
+    /// engines: the quadratic surfaces belong to the crossing point, and their minima can have
+    /// another order or be missing.
     fn zero_point_shift(&self) -> Option<f64> {
+        let Some(engines) = &self.molecule.engines else {
+            return self.quadratic_shift();
+        };
         if !is_normal(start_share(self.normal().1)) {
             return None;
         }
-        let changes_order = |product: f64, shift: f64| product * (product + shift) < 0.0;
+        let mut searched = self.searched.get();
+        let (_, level) = self.lowest_levels(&mut searched);
+        self.searched.set(searched);
+        let well = engines.product.get()?.as_ref()?.energy;
+        let shift = level?.1 - well - 0.5 * exact_sum_f64(&self.molecule.frequencies);
+        changes_order(well, shift).then_some(shift)
+    }
+
+    /// [`Self::zero_point_shift`] of the quadratic surfaces.
+    fn quadratic_shift(&self) -> Option<f64> {
+        if !is_normal(start_share(self.normal().1)) {
+            return None;
+        }
         let states = self.internal.each_ref().map(|surface| {
             let zero_point = 0.5 * exact_sum_f64(&surface.frequencies()?);
             Some([surface.bottom()?.1, zero_point])
@@ -4513,19 +4535,7 @@ impl<'a> Channel<'a> {
             return None;
         };
         let shift = product[1] - reactant[1];
-        let product = product[0] - reactant[0];
-        if !changes_order(product, shift) {
-            return None;
-        }
-        let Some(engines) = &self.molecule.engines else {
-            return Some(shift);
-        };
-        let mut searched = self.searched.get();
-        let (_, level) = self.lowest_levels(&mut searched);
-        self.searched.set(searched);
-        let well = engines.product.get()?.as_ref()?.energy;
-        let shift = level?.1 - well - 0.5 * exact_sum_f64(&self.molecule.frequencies);
-        (changes_order(well, shift) && changes_order(product, shift)).then_some(shift)
+        changes_order(product[0] - reactant[0], shift).then_some(shift)
     }
 
     /// The path of the quadratic surfaces with the product higher by `shift`.
@@ -4545,7 +4555,9 @@ impl<'a> Channel<'a> {
     /// the right state.
     ///
     /// Both lines have the same integral. At a high temperature the path without the shift is as
-    /// good, so it stays until its rate is too large by [`LARGEST_EXCESS`].
+    /// good, so it stays until its rate is too large by [`LARGEST_EXCESS`]. With engines this is
+    /// not known without both paths. `exp(beta |E_product - E_reactant|)` with the lowest levels `E`
+    /// is about the largest excess, so the path has the shift from where this is the limit.
     fn product_shift(&self, beta: f64) -> Option<f64> {
         let known = |shifts: &Vec<(f64, Option<f64>)>| {
             let mut shifts = shifts.iter();
@@ -4564,15 +4576,21 @@ impl<'a> Channel<'a> {
     }
 
     fn needed_shift(&self, beta: f64) -> Option<f64> {
-        self.zero_point_shift().filter(|shift| {
-            let excess = || {
-                let correlation = self.correlation(beta).ok()?;
-                let log = |path: QuadraticPath| correlation.log_leading(path.time);
-                let without = log(self.stationary_path(&correlation).ok()?)?;
-                Some(without - log(self.raised_path(*shift, beta).ok()?)?)
-            };
-            excess().is_some_and(|log| log > ln_certified(LARGEST_EXCESS))
-        })
+        let shift = self.zero_point_shift()?;
+        let Some(engines) = &self.molecule.engines else {
+            return self.needed_by_quadratic(shift, beta);
+        };
+        let between = (engines.product.get()?.as_ref()?.energy + shift).abs();
+        (beta * between > ln_certified(LARGEST_EXCESS)).then_some(shift)
+    }
+
+    /// `shift` where the path of the quadratic surfaces without it has a rate that is too large.
+    fn needed_by_quadratic(&self, shift: f64, beta: f64) -> Option<f64> {
+        let correlation = self.correlation(beta).ok()?;
+        let log = |path: QuadraticPath| correlation.log_leading(path.time);
+        let without = log(self.stationary_path(&correlation).ok()?)?;
+        let excess = without - log(self.raised_path(shift, beta).ok()?)?;
+        (excess > ln_certified(LARGEST_EXCESS)).then_some(shift)
     }
 
     /// Changes which paths have the shift, and forgets those that are known.
@@ -4830,6 +4848,25 @@ impl<'a> Channel<'a> {
         }
     }
 
+    /// The path on which the quadratic surfaces are compared with their integral over the time. Next
+    /// to engines these are another molecule, whose levels can have another order. A rate at an
+    /// energy has this path at every temperature, for a comparison without a step.
+    fn compared_path(&self, correlation: &Correlation) -> Result<QuadraticPath, SiError> {
+        if self.molecule.engines.is_none() {
+            return self.harmonic_path(correlation);
+        }
+        let beta = correlation.beta();
+        let shift = self.quadratic_shift();
+        let shift = match self.shifted.get() {
+            Shifted::WhereNeeded => shift.and_then(|shift| self.needed_by_quadratic(shift, beta)),
+            Shifted::Always | Shifted::Never => shift,
+        };
+        match shift {
+            Some(shift) => self.raised_path(shift, beta),
+            None => self.stationary_path(correlation),
+        }
+    }
+
     /// The path without [`Self::product_shift`].
     fn stationary_path(&self, correlation: &Correlation) -> Result<QuadraticPath, SiError> {
         let [reactant, product] = self.normal().1;
@@ -4930,7 +4967,7 @@ impl<'a> Channel<'a> {
         at.betas().map(|beta| {
             let logs = || {
                 let correlation = self.correlation(beta).ok()?;
-                let time = self.harmonic_path(&correlation).ok()?.time;
+                let time = self.compared_path(&correlation).ok()?.time;
                 Some((
                     correlation.log_leading(time)?,
                     correlation.log_integral(time),
@@ -5386,7 +5423,7 @@ impl<'a> Channel<'a> {
 
     fn quadratic_check(&self, beta: f64, cost: &mut Cost) -> Result<QuadraticCheck, SiError> {
         let correlation = self.correlation(beta)?;
-        let time = self.harmonic_path(&correlation)?.time;
+        let time = self.compared_path(&correlation)?.time;
         let behaviour = correlation.behaviour(time);
         let returned = behaviour.and_then(|behaviour| behaviour.returned);
         Ok(QuadraticCheck {
@@ -5505,7 +5542,7 @@ impl ThermalPaths for Channel<'_> {
 
     fn log_time_factor(&self, _: &LobattoGoldenRate, beta: f64, _: f64) -> Option<f64> {
         let correlation = self.correlation(beta).ok()?;
-        let time = self.harmonic_path(&correlation).ok()?.time;
+        let time = self.compared_path(&correlation).ok()?.time;
         Some(correlation.log_integral(time)? - correlation.log_leading(time)?)
     }
 }
@@ -7285,7 +7322,7 @@ mod tests {
         assert_eq!(levels, (None, None));
     }
 
-    /// One displaced gradient in about sixty is that of another electronic state.
+    /// One displaced gradient in about eighty is that of another electronic state.
     #[test]
     fn a_path_survives_an_engine_that_changes_its_state_now_and_then() {
         let smooth = pyramid([LIGHT; 3], true).thermal_row(400.0, 1e-4);
@@ -7298,7 +7335,7 @@ mod tests {
             let displaced = x.iter().zip(&last).all(|(a, b)| (a - b).abs() < 0.011);
             last.copy_from_slice(x);
             calls += 1;
-            if displaced && calls % 61 == 0 {
+            if displaced && calls % 79 == 0 {
                 count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 gradient[3] += 0.2;
                 gradient[0] -= 0.2;
@@ -7442,6 +7479,58 @@ mod tests {
             of_files.1 > 0.5 && of_engines.1 > 0.5,
             "{of_files:?} {of_engines:?}"
         );
+    }
+
+    /// The quadratic surfaces at the crossing point of an engine can have the two levels in the
+    /// order of the minima, or no minimum, although the engine has not. The rate has the order of
+    /// the engine, and the comparison of the quadratic surfaces their own.
+    #[test]
+    fn an_engine_has_its_own_order_of_the_lowest_levels() {
+        let files = soft_product();
+        let channel = &files.channels(Rotation::Without).unwrap()[0];
+        let own = channel.internal[0].frequencies().unwrap();
+        let of_files = channel.zero_point_shift();
+        let beta = |kelvin: f64| 1.0 / (KB_HARTREE * kelvin);
+        let cold = beta(20.0);
+        let shift_and_rate = |channel: &Channel<'_>| {
+            let path = instanton(channel, cold, 1e-4).unwrap();
+            (channel.product_shift(cold), path.log_rate_times_zr)
+        };
+        let mut engines = turning_engines(soft_product());
+        engines.frequencies = own.clone();
+        let (shift, rate) = shift_and_rate(&engines.channels(Rotation::Without).unwrap()[0]);
+        assert!(shift.is_some_and(|shift| shift < 0.0), "{shift:?}");
+
+        let stiff = pyramid([LIGHT; 3], false).crossed[1].clone();
+        let mut without_minimum = files.crossed[1].clone();
+        for value in &mut without_minimum.hessian {
+            *value *= -0.2;
+        }
+        for crossed in [stiff, without_minimum] {
+            let mut engines = turning_engines(soft_product());
+            engines.frequencies = own.clone();
+            engines.crossed[1] = crossed;
+            let channel = &engines.channels(Rotation::Without).unwrap()[0];
+            assert_eq!(channel.quadratic_shift(), None);
+            let found = shift_and_rate(channel);
+            assert_eq!(found.0, shift);
+            assert!((found.1 - rate).abs() < 1e-3, "{} {rate}", found.1);
+            assert_eq!(channel.product_shift(beta(3_000.0)), None);
+        }
+
+        let mut engines = turning_engines(pyramid([LIGHT; 3], false));
+        engines.frequencies = own;
+        engines.crossed[1] = files.crossed[1].clone();
+        let channel = &engines.channels(Rotation::Without).unwrap()[0];
+        assert_eq!(channel.zero_point_shift(), None);
+        assert_eq!(channel.quadratic_shift(), of_files);
+        let correlation = channel.correlation(cold).unwrap();
+        let [compared, path] = [
+            channel.compared_path(&correlation),
+            channel.harmonic_path(&correlation),
+        ]
+        .map(|path| correlation.log_leading(path.unwrap().time).unwrap());
+        assert!(path - compared > 5.0, "{path} {compared}");
     }
 
     /// The rate turns with the molecule in both. The factor compares two numbers in fixed

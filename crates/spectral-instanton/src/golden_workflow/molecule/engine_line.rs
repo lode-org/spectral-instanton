@@ -166,15 +166,20 @@ pub(super) struct KnownLine {
     hop: Vec<f64>,
     /// Of the atoms, which the isotopes of another crossing can have in another order.
     masses_amu: Vec<f64>,
+    /// Thermal time that it was taken for.
+    beta: f64,
     line: Result<EngineLine, SiError>,
 }
 
 impl KnownLine {
     fn serves(&self, hop: &[f64], masses_amu: &[f64], beta: f64) -> bool {
-        let is_long = |line: &EngineLine| line.above() >= (ABOVE - 1e-6) / beta;
+        // The temperature decides where the engines are asked, and so whether one of them fails.
         self.masses_amu == masses_amu
             && distance(hop, &self.hop) < SAME_HOP
-            && self.line.as_ref().map_or(true, is_long)
+            && match &self.line {
+                Ok(line) => line.above() >= (ABOVE - 1e-6) / beta,
+                Err(_) => self.beta == beta,
+            }
     }
 }
 
@@ -612,6 +617,7 @@ impl Molecule {
             lines.push(KnownLine {
                 hop: hop.clone(),
                 masses_amu: masses_amu.to_vec(),
+                beta,
                 line,
             });
         }
@@ -637,6 +643,18 @@ impl Molecule {
 mod tests {
     use super::*;
     use crate::diabatic_states::Polynomial;
+
+    #[test]
+    fn a_line_without_a_result_is_asked_again_at_another_temperature() {
+        let failed = KnownLine {
+            hop: vec![0.0, 0.0, 2.0],
+            masses_amu: vec![1.0, 2.0],
+            beta: 1000.0,
+            line: Err(SiError::value("no energy")),
+        };
+        assert!(failed.serves(&[0.0, 0.0, 2.0], &[1.0, 2.0], 1000.0));
+        assert!(!failed.serves(&[0.0, 0.0, 2.0], &[1.0, 2.0], 2000.0));
+    }
 
     /// A polynomial is its own interpolation, also in its derivatives.
     #[test]

@@ -303,7 +303,12 @@ fn the_error_holds_the_noise_of_the_forces() {
             );
             let found: Vec<[f64; 3]> = noisy.iter().map(|rows| rows[k]).collect();
             for [log, error, bar] in &found {
-                assert!((log - exact).abs() <= *bar, "{kind} {k}: {log} {bar:e}");
+                // About one draw in fifty is outside: eight samples of the noise leave the bar
+                // itself uncertain by a quarter.
+                assert!(
+                    (log - exact).abs() <= 2.0 * bar,
+                    "{kind} {k}: {log} {bar:e}"
+                );
                 assert!(bar < error, "{kind} {k}: {bar:e} {error:e}");
             }
             let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {

@@ -97,7 +97,6 @@ pub(in super::super) enum Product {
 pub(in super::super) struct LevelRate {
     pub level: Level,
     /// Estimated error of the energy of the level.
-    #[expect(dead_code, reason = "a sum over the levels needs it")]
     pub energy_error: f64,
     pub product: Product,
     /// `int phi psi dq` with the function of the product normalized in energy. Both functions are
@@ -157,7 +156,7 @@ fn mean_weight(levels: &[TurningLevel]) -> Option<Probability> {
 /// What the bond has at an energy.
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "a sum over the levels needs the energies")
+    expect(dead_code, reason = "only the tests read the levels and the limit")
 )]
 pub(in super::super) enum AtAnEnergy {
     /// No level: this is the lowest one, and it is higher.
@@ -177,7 +176,7 @@ pub(in super::super) struct TurningLevel {
     /// Square of this angular momentum.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "a sum over the levels needs it")
+        expect(dead_code, reason = "only the tests read it")
     )]
     pub square: f64,
     /// Change of the energy with `square`.
@@ -598,9 +597,13 @@ impl BondStates {
     }
 
     /// The harmonic quantum of the reactant.
-    #[expect(dead_code, reason = "a sum over the levels needs it")]
     pub fn quantum(&self) -> f64 {
         self.omega
+    }
+
+    /// The moment of inertia at the crossing.
+    pub fn moment_of_inertia(&self) -> f64 {
+        self.turning[0] * self.turning[0]
     }
 
     /// Every level that has this energy at some angular momentum, from the lowest one, there. For

@@ -151,11 +151,12 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =exact_refusal=                   | Null, or the same for a missing exact rate.                                                      |
 | =wall_seconds=                    | Wall time of the row.                                                                            |
 | =reach=                           | For states from potlibc only: [[*What the instanton leaves out][what the instanton leaves out]].  |
+| =level_mean=                      | For two atoms with engines only: the instanton beside a rate that is the [[*Two atoms at a temperature][mean over the levels]]. |
 | =target_met=                      | Only with =time_integral=: whether =ln_rate_error= is at most a factor of 2. It is false too when there is no error bar, and when a molecule comes back to the crossing point. |
 | =time_integral=                   | For states from a file and for a molecule with engines: the [[*The integral over real time][integral over real time]] of an inverted crossing. |
 | =state_sum=                       | For three atoms with states from potlibc: [[*Three atoms: the sum over the quantum states][the sum over the quantum states]], which is the rate of the row then. |
 
-CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. =git_sha= is last, and there is no wall time. A table with energies and temperatures has the columns of the rows at the energies and then those that only the averages have. An average has no =energy_kcal_mol=, a row at an energy has no =temperature_k=, and a cell without a value is empty.
+CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. Two atoms with engines have =ln_instanton_rate= after these. =git_sha= is last, and there is no wall time. A table with energies and temperatures has the columns of the rows at the energies and then those that only the averages have. An average has no =energy_kcal_mol=, a row at an energy has no =temperature_k=, and a cell without a value is empty.
 
 =ln_rate_error= says how well the instanton equations are solved. Only with states from potlibc does it have more, see [[*What the instanton leaves out][there]]. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example. It is null when a [[*Warnings of a molecule][molecule comes back]] to the crossing point.
 
@@ -349,7 +350,7 @@ k(\beta) = \frac{1}{2 \pi \hbar} \frac{\sum_n w_n\, e^{-\beta E_n}}{\sum_n e^{-\
 - *Energies:* they count from the lowest harmonic level, as those of the rows. The lowest level of a real bond is a little below zero, for OH at −0.07 kcal/mol.
 - *The time of the hop:* the wave functions contain it, so =time_integral_factor= is 1.
 - *Closed levels:* a level below the limit of the product has a weight of zero.
-- *Without the rotation:* the sum is the rate of a bond that does not turn. The rate of the command at a temperature has the rotation. For OH and OD on Morse curves this makes the exact rate 1.4 times higher at 1200 K.
+- *Without the rotation:* the sum is the rate of a bond that does not turn. The rate of the command [[*Two atoms at a temperature][at a temperature]] has the rotation. For OH and OD on Morse curves this makes the exact rate 1.4 times higher at 1200 K.
 - *What it takes:* the calls of the two engines for one row, and no thermal path of its own.
 
 With =rotation = true=, and where the product holds the bond on both sides, two atoms have the lowest level and the smooth rest of the other molecules.
@@ -633,7 +634,7 @@ The search for the path learns the Hessians from the gradients of its steps. It 
 A long time can have a second path, on which the molecule rests in the product and only passes the crossing point. The search can then end at a path that does not give the rate. The correlation function is a sum over all closed paths with the same times on the two surfaces, and the two times can be changed together without a change of the rate. A path gives the rate when it has the lowest action at its own times or at others close to them. The command compares each path that it finds with a molecule at rest, at up to six places from the hop through the turning point on the product and up to 10 bohr away. This takes one gradient at each place, and a second one when the product is low enough. When the path would lose more than 0.3 of its action before it is the lowest one, it does not count:
 
 - *The product comes down to the minimum of the reactant.* A second search starts from there. When it ends at the first path again, the row keeps this one. When it ends at another one, the row has this path if it passes the same comparison with a product that is nowhere below the minimum of the reactant, and is refused with the kind =numerical-refusal= otherwise. Where a molecule at rest has a lower action than the path of the row, only the second search says that this path gives the rate. The row is then =approximate=, has a warning, and its error is null, because nothing checks the leading order of the instanton there. In 11 molecules of three atoms with a product that falls all the way out, $\ln k$ was 0.03 to 0.5 above the exact one. The path that passes can have the higher action of the two where they change over. The calls of both searches are in =engine_calls=. A row whose first path was right takes about ten more calls, and one with a second search about two to four times those of the first, and more in the cold.
-- *The product stays above the minimum of the reactant.* The rate then comes from the first levels of the reactant above the product, and no path knows where they are. The row keeps its path, is =approximate= and has a warning. For a molecule of two atoms with the product 7.7 kcal/mol above, $\ln k$ was off by 32 at 100 K and by 10 at 150 K.
+- *The product stays above the minimum of the reactant.* The rate then comes from the first levels of the reactant above the product, and no path knows where they are. The row keeps its path, is =approximate= and has a warning. Two atoms have the rate of [[*Two atoms at a temperature][these levels]] instead.
 
 The comparison sees a path that is wrong in this way only. A lower path elsewhere can stay unseen.
 
@@ -783,7 +784,51 @@ A path that leaves the symmetry of its crossing point is refused, because its mi
 ** Fields of a molecule
 =molecule= in the report has the elements, the masses, the wavenumbers of the reactant, the height of the crossing point and the difference of the two energies there. With engines it also has =engine_calls=. =minimum= and =crossing= are the points that belong to the rate, where these are not the structures of the files. =modes= is the number of vibrations.
 
-=classical_rate_per_s= is nonadiabatic transition-state theory: classical motion through the lowest crossing with quantum vibrations of the reactant and in the crossing. =classical_refusal= says why it is missing. =exact_rate_per_s= is always null.
+=classical_rate_per_s= is nonadiabatic transition-state theory: classical motion through the lowest crossing with quantum vibrations of the reactant and in the crossing. =classical_refusal= says why it is missing. =exact_rate_per_s= is always null. For two atoms with engines =rate_per_s= is itself the [[*Two atoms at a temperature][exact golden-rule rate]] within its error.
+
+** Two atoms at a temperature
+Two atoms with engines need no instanton. The command integrates the wave functions of both states along the bond, and the rate is the mean over the levels $E_{vJ}$ of the reactant with their rotation:
+\[
+k(\beta) = \frac{\sum_{vJ} (2 J + 1)\, e^{-\beta E_{vJ}}\, k_{vJ}}{\sum_{vJ} (2 J + 1)\, e^{-\beta E_{vJ}}} , \qquad
+k_{vJ} = \frac{2 \pi}{\hbar} V^2 \left| \langle \chi_{vJ} | \phi_{E J} \rangle \right|^2 ,
+\]
+with the function $\phi_{E J}$ of the product at the energy of the level, normalized in energy. This is the golden-rule rate itself. =rate_per_s=, =ln_rate= and =ln_rate_error= are those of this mean, and =level_mean= has the instanton beside it:
+
+| Field                                             | Meaning                                                                          |
+|---------------------------------------------------+----------------------------------------------------------------------------------|
+| =ln_instanton_rate=, =ln_instanton_rate_error=    | $\ln k$ of the instanton and the error of its solution. CSV has the first one too. |
+| =instanton_status=, =instanton_warning=           | What a row with the instanton alone would have.                                  |
+| =instanton_refusal=                               | Why there is no instanton.                                                       |
+| =levels=, =highest_angular_momentum=              | How many levels the mean has, and up to which $J$.                               |
+
+=action=, =product_time_fraction=, =newton_steps=, =harmonic_ratio_to_exact=, =correlation_return= and =channels= still belong to the instanton.
+
+*What each partition function has.* Both numbers are called a rate of the reactant in equilibrium, but their denominators differ:
+- *The mean over the levels* has the real levels of the bond, with the real change of the bond by the rotation. Levels below the limit of the product have the rate zero and count in the denominator.
+- *The instanton* has harmonic levels at the minimum and the classical rotation of a rigid body, as every molecule with more atoms.
+- =exact_rate_per_s= of [[*The exact rate][states from a file]] has the real levels of the one coordinate, as the mean here, and no rotation because the file has none.
+
+*How far off the instanton is.* It has the leading order of the hop time. For OH and OD on a Morse curve, with a product that repels, it is 1.35 to 1.62 times the mean at 40 to 400 K. Where the product stays above the minimum of the reactant it can miss the rate by any factor: with the product 7.7 kcal/mol above, $\ln k$ was off by 32 at 100 K and by 10 at 150 K.
+
+- *The error:* =ln_rate_error= is the change of the mean with half of the samples and twice the step, 3e-4 or more for each overlap, and what the levels above the last one can add. A bump of a curve that is 0.005 bohr wide gets more samples and stays within it. =noise_bar= is from 32 copies of the samples with noise on every slope, and a part of the error.
+- *What it takes:* 110 to 300 calls of each engine beside those of the instanton, and up to 540 at 1000 K. Narrow bumps need the most.
+- *Long and heavy bonds:* these have hundreds of angular momenta. The command integrates the levels at a part of them, at least 8 up to $k_B T$, and interpolates the energies and the overlaps in $J (J + 1)$. When half of these change $\ln k$ by more than 1e-4 it takes more, and the change is in the error. The copies with noise have a quarter of these angular momenta. A level that crosses the limit of the product has every $J$ there.
+- *Where there is no mean:* the row keeps the instanton, is =approximate= without an error and says why. This happens when the product holds the bond as far as its surface is known, so that its levels are separate, when the coupling depends on the length of the bond, when an engine fails on the way, when the product has no wall at short bonds, and when the bond breaks below the levels that carry the rate.
+
+Two atoms from files alone have only their quadratic surfaces. Their row has the instanton, with =harmonic_ratio_to_exact= for its distance to the exact rate of these surfaces. A [[file:any-coupling-command.org][rate at any coupling]] still takes the instanton as its limit at weak coupling.
+
+** First levels above an open product
+An instanton takes the levels of the reactant as if they were dense. When the product takes the molecule apart at an energy next to the lowest levels of the reactant or above them, a few separate levels have the whole rate. Where they lie decides it, and no path knows that. Two atoms have the [[*Two atoms at a temperature][mean over these levels]]. Three atoms with states from potlibc have the [[*Three atoms: the sum over the quantum states][sum over their quantum states]]. Another molecule has no such sum here, so the command says when its instanton is one of these. All of this has to hold:
+
+- The product falls apart when it relaxes from the crossing point. When it relaxes into a well that is not deeper than the next condition, it falls apart when it moves from the crossing point as a classical molecule that starts at rest. This takes up to 400 calls, once in a run.
+- Its energy apart is less than 1.25 $\hbar \Omega$ below the minimum of the reactant, or above it.
+- $\hbar \Omega$ is above 4 $k_B T$.
+
+$\Omega$ is the quantum of the vibrations that lead to the crossing. With the mass-weighted displacement $d$ from the minimum to the crossing point and the Hessian $H$ of the minimum it is $\Omega^2 = d^T H^2 d / d^T H d$. The row is then =approximate=, =ln_rate_error= is null, and =warning= has both energies.
+
+The limits come from 132 rows of two atoms with exact rates. The instanton was off by more than a factor of 2 in 55 of them, and these conditions find 54. They also mark 30 rows that were better than that. The one they miss was off by a factor of 2.4.
+
+*Which molecules this is:* a bond that breaks uphill or close to level, with a hydrogen atom in it below about 1000 K, or with heavy atoms only in the cold. At 300 K the limit for $\Omega$ is 834 cm⁻¹, so the stretch of C-H, N-H and O-H has it and that of C-Cl does not. A product that holds the molecule, as in a change of spin without a broken bond, is not concerned. Its levels come back in the correlation function, which has [[*Warnings of a molecule][a warning of its own]].
 
 ** Error on the harmonic surfaces
 =harmonic_ratio_to_exact= is the instanton divided by the integral over the first decay of the correlation function, both on the quadratic surfaces at the crossing point. This integral is the exact golden-rule rate of these surfaces. It does not depend on the line in the complex time as long as the function exists there. The function has a sharp peak on the line of a path that is next to a singularity, and the integral is then taken where the function is smallest. That of a row counts each kind of crossing with its rate.
@@ -813,6 +858,7 @@ A molecule is no bath, and its instanton can have an error that the bath command
 | Two paths have close actions.                | 3                 | With engines only. The first path of the search was not the one of the rate, and the row has that of a second search. The warning has both actions. Where the two change over, the other one can add to the rate. |
 | Only a second search confirms the path.      | 0.3               | With engines only. A molecule at rest in the product has a lower action, by the same measure as in the next line. The row is =approximate= and has no error. |
 | The product stays above the reactant.        | 0.3               | With engines only. The path would lose more than this of its action before it is the lowest one, and there is no other one to search. The row is =approximate=. |
+| The product falls apart next to the lowest levels. | 1.25 quanta, 4 | With engines only, for three and more atoms. The row is =approximate= and has no error, see [[*First levels above an open product][First levels above an open product]]. |
 | An image of the crossing point is close.     | 0.1 to 0.2 bohr   | A rearrangement moves an atom of the crossing point by this distance. The image counts as the same crossing. If it is another one, the rate is up to twice as large. |
 | An image of the path is close.               | 0.1 to 0.2 bohr   | The same for a path that is less symmetric than its crossing point.                      |
 | The minimum may not be symmetric.            | 0.1 to 1 kcal/mol | A rearrangement takes the minimum to a structure with this energy on its harmonic surface. The structure counts as the same minimum. If it is another one, the rate is too large by the factor in the warning. A tighter optimization of the minimum decides it. |
@@ -1191,7 +1237,7 @@ A heavier or a hotter molecule has more states. At most 5500 stretch states of b
 The memory was at most 7 GB. Such a refusal took between half a minute and 200 s. Set =state_sum = false= for molecules that are too heavy.
 
 ** What the instanton leaves out
-Molecules with two or with more than three atoms have the rate of the instanton, and so have three atoms where the sum over the states is refused. The instanton takes the vibrations as harmonic, apart from [[*The bend of a linear crossing][the bend of a linear crossing]], the coupling at the hop only, and one path. The command looks on the surface how far this holds, and =reach= in a row has what it finds:
+Two atoms have the [[*Two atoms at a temperature][mean over their levels]]. Molecules with more than three atoms have the rate of the instanton, and so have two or three atoms where the mean or the sum is refused. The instanton takes the vibrations as harmonic, apart from [[*The bend of a linear crossing][the bend of a linear crossing]], the coupling at the hop only, and one path. The command looks on the surface how far this holds, and =reach= in a row has what it finds:
 
 | Field                   | Meaning                                                                                                      |
 |-------------------------+--------------------------------------------------------------------------------------------------------------|

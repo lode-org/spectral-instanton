@@ -1,0 +1,1 @@
+The orbit next to the crossover temperature that `rate` takes from its second search has the bar of that search. Where noise had sent the first search to a smaller target, the second one was left out, and the bar of the orbit was that of the larger target.

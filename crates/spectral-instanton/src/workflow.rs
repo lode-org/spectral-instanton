@@ -450,7 +450,8 @@ pub struct RateRecord {
     /// for. [`StoppingBar::above_target`] then has the reason. `bend-unfinished`
     /// when the integral over the bend was begun and could not be finished, so the
     /// bar of the rate does not hold what the bend does. `uncertain` when the run
-    /// could not measure the error of the approximation for another reason, see
+    /// could not measure the error of the approximation for another reason, or when
+    /// the bar is so wide that it says nothing about the rate, see
     /// [`RateRecord::warning`].
     pub status: &'static str,
     /// The value to use, and why.
@@ -519,7 +520,7 @@ const NOISE_LIMITED: &str = "noise-limited";
 const BEND_UNFINISHED: &str = "bend-unfinished";
 
 /// `status` of a row with a rate and no measure of its error but the size of the
-/// tunnelling itself.
+/// tunnelling itself, or with a bar as wide as that.
 const UNCERTAIN: &str = "uncertain";
 
 /// What noise of the forces keeps from the accuracy `asked`, and by how much.
@@ -729,7 +730,7 @@ fn above_target(
     let noisy = bar - added > target.max(added);
     let source = match formula {
         Some(RateFormula::Gaussian) if noisy => {
-            "the forces are noisy, and what that does to the determinant is not limited by the \
+            "the forces are noisy, and what that does to the rate is not limited by the \
              target"
                 .to_string()
         }
@@ -1464,6 +1465,7 @@ pub fn execute(
     for row in &mut report.results {
         row.stopping_bar.compare(target, row.formula, row.status);
     }
+    crossover::mark_wide_bars(&mut report.results);
     Remedies::of(config, report.hvp).add_to_report(&mut report);
     Ok(report)
 }
@@ -8496,6 +8498,36 @@ mod tests {
             (numericals[3] - numericals[1]).abs() < 1.0e-3,
             "{numericals:?}"
         );
+    }
+
+    /// The barrier is a third of the quantum of its top, so the bar is about 2.5
+    /// at every temperature. In the cold there is more tunnelling than that.
+    #[test]
+    fn a_rate_with_a_bar_wider_than_its_tunnelling_is_uncertain() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                temperatures = [270.0, 100.0]
+                [system]
+                name = "eckart"
+                [pes]
+                kind = "eckart"
+                opacity = 2.0
+                crossover_temperature = 300.0
+            "#,
+        )
+        .expect("config");
+        let report = execute(&config, WorkflowCommand::Rate).unwrap();
+        let [warm, cold] = &report.results[..] else {
+            panic!("two rows");
+        };
+        let bar = |row: &RateRecord| crossover::best(row).and_then(|best| best.bar);
+        assert_eq!((warm.status, cold.status), (UNCERTAIN, "ok"));
+        assert!(bar(warm) > Some(2.0) && bar(cold) > Some(2.0));
+        let warning = warm.warning.as_ref().expect("a warning");
+        assert!(warning.contains("without tunnelling"), "{warning}");
+        let text = render(&report, OutputFormat::Text).unwrap();
+        assert_eq!(text.matches(" (uncertain)").count(), 1, "{text}");
     }
 
     #[test]

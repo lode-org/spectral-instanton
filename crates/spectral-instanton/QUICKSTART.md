@@ -282,7 +282,7 @@ cargo run --release --bin spectral-instanton -- \
 ```
 
 Expected: one row at 150 K with `status` `ok`, `ln_kappa`
-`1114.3970945219687`, `stopping_bar.total` `5.063848518096467e-8`,
+`1114.397094522047`, `stopping_bar.total` `8.540447553495715e-8`,
 `orbit.cosines` 48 and `orbit.morse_index` 1.
 
 ## Exit status

@@ -89,7 +89,7 @@ cargo run --release --bin spectral-instanton -- rate examples/config/proton.toml
 ```
 
 This is a two-coordinate model at 150 K. Expected: one row with `status`
-`ok`, `ln_kappa` 1114.3970945219687, `stopping_bar.total` 5.1e-8,
+`ok`, `ln_kappa` 1114.397094522047, `stopping_bar.total` 8.5e-8,
 `orbit.cosines` 48 and `orbit.morse_index` 1.
 
 ### Reading the result

@@ -6730,6 +6730,15 @@ const JUMP_SHARE: f64 = 0.05;
 /// Longest smear on one side of a jump, as a part of the interval between two
 /// nodes. A wider change is none that the grid can be divided at.
 const MOST_SMEAR: f64 = 0.125;
+/// Halvings of the interval that find the place of a jump. More than these leave no
+/// number between its two ends.
+const MOST_HALVINGS: usize = 50;
+/// A reading is on neither course where it is off both by more than this many times
+/// what the noise does to their distance.
+const OFF_BY_NOISE: f64 = 4.0;
+/// Two courses cross at a corner where they are apart by more than this part of the
+/// same. On a coarse grid a corner itself passes for so much noise.
+const APART_BY_NOISE: f64 = 0.25;
 /// Halvings of the distance beside a corner at which its smear is looked for.
 const MOST_SMEAR_HALVINGS: i32 = 8;
 /// Distances from the crossing of the two courses at which a corner is
@@ -6823,13 +6832,16 @@ struct NodeRow<'r> {
     even: bool,
     /// Noise in each entry of the values, empty where the products have none.
     noise: Vec<f64>,
+    /// What [`NodeRow::scatter`] reads from the values, whether it is noise or not.
+    scatter: Vec<f64>,
 }
 
 impl NodeRow<'_> {
     /// The noise of every entry from the differences along the row. A smooth
     /// course leaves the high ones, and a jump is in few of them, so the median
     /// of one order holds neither. The least of the orders has the least of both.
-    fn read_noise(&mut self) {
+    /// Infinite in a row that is too short to tell.
+    fn scatter(&self) -> Vec<f64> {
         let size = self.values[0].len();
         let mut noise = vec![f64::INFINITY; size];
         for order in NOISE_ORDERS {
@@ -6854,9 +6866,7 @@ impl NodeRow<'_> {
                 *least = least.min(sizes[sizes.len() / 2] / (NORMAL_MEDIAN * gain));
             }
         }
-        if noise.iter().all(|noise| noise.is_finite()) {
-            self.noise = noise;
-        }
+        noise
     }
 
     fn node(&self, at: isize) -> Option<&[f64]> {
@@ -6896,6 +6906,7 @@ impl NodeRow<'_> {
                     span: 2.0,
                     left,
                     right,
+                    scatter: self.scatter_of(&entries),
                     entries,
                 };
                 let turn = sides.only(turn);
@@ -6936,9 +6947,16 @@ impl NodeRow<'_> {
                     span: span as f64,
                     left,
                     right,
+                    scatter: self.scatter_of(&entries),
                     entries,
                 })
             })
+    }
+
+    fn scatter_of(&self, entries: &[bool]) -> f64 {
+        let scatter = self.scatter.iter().zip(entries);
+        let squares = scatter.map(|(noise, shows)| if *shows { noise * noise } else { 0.0 });
+        squares.sum::<f64>().sqrt()
     }
 
     /// The span and the first node of every interval that a jump can lie in.
@@ -6978,6 +6996,8 @@ struct Sides<'r> {
     right: Vec<&'r [f64]>,
     /// The entries of the curvature that show a jump.
     entries: Vec<bool>,
+    /// Noise of these entries at one node, as far as the row shows it.
+    scatter: f64,
 }
 
 impl Sides<'_> {
@@ -6992,6 +7012,14 @@ impl Sides<'_> {
     /// The second course less the first one.
     fn apart(&self, t: f64) -> Vec<f64> {
         difference(&self.predicted(1, t), &self.predicted(0, t))
+    }
+
+    /// What noise does to the distance of a reading at `t` from the two courses.
+    fn blur(&self, t: f64) -> f64 {
+        let weights = extrapolating(self.left.len(), self.span * t)
+            .chain(extrapolating(self.right.len(), self.span * (1.0 - t)));
+        let squares: f64 = weights.map(|weight| weight * weight).sum();
+        self.scatter * (1.0 + squares).sqrt()
     }
 
     /// Where the two courses are closest in the interval, by Gauss and Newton, and
@@ -7226,6 +7254,7 @@ where
                     values: ahead.chain(behind).map(Vec::as_slice).collect(),
                     even: true,
                     noise: Vec::new(),
+                    scatter: Vec::new(),
                 });
             }
         }
@@ -7241,6 +7270,7 @@ where
                     .collect(),
                 even: true,
                 noise: Vec::new(),
+                scatter: Vec::new(),
             });
         }
         if rows.is_empty() {
@@ -7258,11 +7288,16 @@ where
                     values,
                     even: false,
                     noise: Vec::new(),
+                    scatter: Vec::new(),
                 });
             }
         }
-        if self.pes.redraw_noise(1) {
-            rows.iter_mut().for_each(NodeRow::read_noise);
+        let noisy = self.pes.redraw_noise(1);
+        for row in &mut rows {
+            row.scatter = row.scatter();
+            if noisy && row.scatter.iter().all(|noise| noise.is_finite()) {
+                row.noise.clone_from(&row.scatter);
+            }
         }
         rows
     }
@@ -7295,8 +7330,8 @@ where
 
     /// Whether the curvature goes from one course to the other where the two cross,
     /// without a jump larger than `least`. A corner in the interval or next to it
-    /// does this, and a few readings tell it from a jump. `low` and `high` keep the
-    /// last places that were on the first and on the second course.
+    /// does this, and a few readings tell it from a jump. They say nothing about the
+    /// place of a jump: so close to the crossing, noise is enough to swap the courses.
     fn only_crosses(
         &mut self,
         from: f64,
@@ -7304,14 +7339,15 @@ where
         sides: &Sides<'_>,
         response: &Response,
         least: f64,
-        [low, high]: [&mut f64; 2],
     ) -> Result<bool, SiError> {
         let (place, slope) = sides.crossing();
         let apart = sides.apart(place);
         let missed = response.of(&apart)?;
         let far = BESIDE_A_CORNER[0];
         let near = least.max(2.0 * missed) / response.of(&slope)?;
-        if near.is_nan() || near >= far {
+        // Noise puts readings on the sides of a corner that is not there.
+        let hidden = far * norm(&slope) <= APART_BY_NOISE * sides.blur(place);
+        if near.is_nan() || near >= far || hidden {
             return Ok(false);
         }
         let mut step = apart.clone();
@@ -7323,11 +7359,6 @@ where
                 let own = difference(&value, &sides.predicted(side, t));
                 let on_its_own =
                     norm(&own) <= norm(&difference(&value, &sides.predicted(1 - side, t)));
-                if (side == 0) == on_its_own {
-                    *low = t;
-                } else {
-                    *high = t;
-                }
                 if !on_its_own {
                     return Ok(false);
                 }
@@ -7357,19 +7388,20 @@ where
         let (mut low, mut high) = (0.0_f64, 1.0_f64);
         let mut between = 0;
         let least = JUMP_SHARE * tol / (0.5 * CURVATURE_DEFECT_MARGIN * h);
-        if self.only_crosses(from, h, sides, response, least, [&mut low, &mut high])? {
+        if self.only_crosses(from, h, sides, response, least)? {
             return Ok(None);
         }
-        while whole * (high - low) > close {
-            let middle = 0.5 * (low + high);
-            if middle <= low || middle >= high {
+        for _ in 0..MOST_HALVINGS {
+            if whole * (high - low) <= close {
                 break;
             }
+            let middle = 0.5 * (low + high);
             let value = sides.only(self.curvature_at(from + h * middle)?);
             let off = |side| norm(&difference(&value, &sides.predicted(side, middle)));
             // Two readings further apart than a smear is wide are not both in one.
             let nearest = off(0).min(off(1));
-            between += usize::from(nearest > LEFT_THE_SMEAR * norm(&sides.apart(middle)));
+            let smeared = LEFT_THE_SMEAR * norm(&sides.apart(middle));
+            between += usize::from(nearest > smeared.max(OFF_BY_NOISE * sides.blur(middle)));
             if between == 2 && high - low >= 2.0 * MOST_SMEAR {
                 return Ok(None);
             }
@@ -7410,7 +7442,9 @@ where
             }
             let mut away = high - low;
             let mut value = sides.only(self.curvature_at(from + h * (place + way * away))?);
-            loop {
+            let mut ended = false;
+            // As many doublings lead back over the whole interval.
+            for _ in 0..MOST_HALVINGS {
                 let further = place + 2.0 * way * away;
                 let next = sides.only(self.curvature_at(from + h * further)?);
                 let smooth = difference(
@@ -7421,15 +7455,19 @@ where
                 let left_it = norm(&difference(&next, &sides.predicted(side, further)))
                     < LEFT_THE_SMEAR * step;
                 let level = norm(&difference(&next, &value)) <= 2.0 * norm(&smooth) + 1e-3 * step;
-                if left_it && level {
+                ended = left_it && level;
+                if ended {
                     outside += norm(&difference(&next, &value));
                     break;
                 }
                 away *= 2.0;
                 value = next;
                 if away > MOST_SMEAR {
-                    return Ok(None);
+                    break;
                 }
+            }
+            if !ended {
+                return Ok(None);
             }
             let there = place + way * away;
             let moved = difference(&sides.predicted(side, place), &sides.predicted(side, there));
@@ -7535,12 +7573,14 @@ where
             return Ok(None);
         };
         let at = self.problem.tau_star;
-        let step = left.h.abs().min(right.h.abs());
+        // Each leg gives the node half of its own step.
+        let halves = [left, right].map(|leg| 0.5 * leg.h.abs());
+        let step = 2.0 * halves[0].min(halves[1]);
         let least = JUMP_SHARE * tol;
         let mut best = (0.0, f64::INFINITY);
         for halving in 0..MOST_SMEAR_HALVINGS {
             let clear = step * 0.5_f64.powi(halving);
-            let error = self.error_beside(at, clear, 0.5 * step, response)?;
+            let error = self.error_beside(at, clear, halves, response)?;
             if error > best.1 / LEAST_FALL {
                 break;
             }
@@ -7552,9 +7592,9 @@ where
         let (clear, error) = best;
         let at_node = self.curvature_at(at)?;
         let mut shift = 0.0;
-        for way in [-clear, clear] {
+        for (way, length) in [-clear, clear].into_iter().zip(halves) {
             let beside = self.curvature_from(&continued(at + way, way, 1.0))?;
-            shift += 0.5 * step * response.of(&difference(&beside, &at_node))?;
+            shift += length * response.of(&difference(&beside, &at_node))?;
         }
         let seen = CURVATURE_DEFECT_MARGIN * shift > least.max(LEAST_FALL * error);
         Ok(seen.then_some(Jump {
@@ -7567,17 +7607,17 @@ where
         }))
     }
 
-    /// Error of the ratio where the curvature over a `length` on both sides of
+    /// Error of the ratio where the curvature over the `lengths` before and behind
     /// `at` is continued from points that begin `clear` beside it.
     fn error_beside(
         &mut self,
         at: f64,
         clear: f64,
-        length: f64,
+        lengths: [f64; 2],
         response: &Response,
     ) -> Result<f64, SiError> {
         let mut total = 0.0;
-        for way in [-clear, clear] {
+        for (way, length) in [-clear, clear].into_iter().zip(lengths) {
             let points: Vec<(f64, f64)> = (1..)
                 .zip(NEXT_ORDER)
                 .map(|(point, weight)| (at + way * f64::from(point), weight))
@@ -14690,6 +14730,11 @@ mod tests {
         /// The second channel is stiffer by this part of itself beyond `place`.
         jump: f64,
         place: f64,
+        /// The first channel is stiffer by this part of itself beyond the place next
+        /// to it.
+        other: (f64, f64),
+        /// What the second channel is softer by everywhere.
+        soft: f64,
         independent: bool,
         /// Independent products before the first one that fails.
         working: usize,
@@ -14707,6 +14752,8 @@ mod tests {
                 shift: 0.0,
                 jump: 0.0,
                 place: 0.0,
+                other: (0.0, 0.0),
+                soft: 0.0,
                 independent: false,
                 working: usize::MAX,
                 failing: usize::MAX,
@@ -14714,11 +14761,29 @@ mod tests {
             }
         }
 
+        /// The second channel softer by `soft`, and a jump in each at a place that
+        /// `seed` gives, by `size` in the first and by `jump` in the second.
+        fn with_two_jumps(soft: f64, size: f64, jump: f64, noise: f64, seed: u64) -> Self {
+            let place = |by: f64| 0.03 + 0.438 * ((seed + 1) as f64 * by).fract();
+            Self {
+                seed,
+                noise,
+                jump,
+                place: place(0.754_877_666_2),
+                other: (size, place(0.569_840_290_9)),
+                soft,
+                independent: true,
+                ..Self::quiet()
+            }
+        }
+
         fn differenced(&self, x: &[f64], v: &[f64], salt: u64) -> Vec<f64> {
             let step = if x[0] > self.place { self.jump } else { 0.0 };
+            let (size, place) = self.other;
+            let other = if x[0] > place { size } else { 0.0 };
             let curvature = [
-                16.0 + 6.0 * (3.0 * x[0]).sin(),
-                (9.0 - 5.0 * x[0]) * (1.0 + step),
+                (16.0 + 6.0 * (3.0 * x[0]).sin()) * (1.0 + other),
+                (9.0 - 5.0 * x[0]) * (1.0 + step) - self.soft,
             ];
             let length = v.iter().map(|value| value * value).sum::<f64>().sqrt();
             let mut state = self.seed ^ salt;
@@ -15521,6 +15586,89 @@ mod tests {
         Ok(())
     }
 
+    /// Refuses its products once there are more than any search needs.
+    struct Counted(NoisyPair);
+
+    impl Pes for Counted {
+        fn evaluate(&mut self, _: &[f64], n: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            blank_deriv(n)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            if self.0.products == 20_000 {
+                return Err(SiError::runtime("the search does not end"));
+            }
+            self.0.product(x, v)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            self.0.independent_product(x, v)
+        }
+    }
+
+    /// With noise the two courses can cross at an end of the interval, where the
+    /// reading is on the wrong one. That says nothing about the place of a jump.
+    #[test]
+    fn the_search_for_a_jump_ends_with_noisy_products() {
+        let problem = noisy_problem(false);
+        let mut endless = Vec::new();
+        for (soft, size, jump, seed) in [
+            (42.0, 1.0e-2, 2.0e-3, 1382),
+            (45.0, 1.0e-1, 6.0e-3, 1390),
+            (42.0, 1.0e-2, 6.0e-3, 1478),
+            (46.5, 3.0e-3, 5.0e-4, 1480),
+            (46.5, 3.0e-3, 5.0e-4, 1482),
+            (46.5, 3.0e-3, 2.0e-2, 1482),
+            (45.0, 5.0e-1, 2.0e-2, 1505),
+            (0.0, 1.0e-1, 5.0e-4, 2357),
+            (0.0, 5.0e-1, 6.0e-3, 2223),
+            (42.0, 0.0, 2.0e-2, 2319),
+            (42.0, 1.0e-2, 6.0e-3, 2312),
+            (42.0, 5.0e-1, 2.0e-3, 2222),
+            (45.0, 1.0e-1, 6.0e-3, 2271),
+            (45.0, 5.0e-1, 2.0e-2, 2271),
+        ] {
+            let mut surface = Counted(NoisyPair::with_two_jumps(soft, size, jump, 1.0e-3, seed));
+            match sector_ratio(&problem, &mut surface, 5.0e-5) {
+                Ok(_) | Err(SiError::Sector(_)) => {}
+                Err(error) => endless.push((soft, size, jump, seed, error.to_string())),
+            }
+        }
+        assert!(endless.is_empty(), "{endless:?}");
+    }
+
+    /// Noise puts readings next to a jump on the sides of a corner, or between the
+    /// two courses. Neither may end the search for the jump.
+    #[test]
+    fn noise_hides_no_jump_that_a_longer_search_finds() {
+        let problem = noisy_problem(false);
+        let rows = [
+            (0.0, 1.0e-2, 6.0e-3, 1.0e-3, 1385),
+            (0.0, 3.0e-3, 2.0e-3, 1.0e-3, 2027),
+            (42.0, 0.0, 6.0e-3, 1.0e-3, 2071),
+            (42.0, 3.0e-3, 2.0e-3, 1.0e-4, 2081),
+            (42.0, 1.0e-2, 2.0e-2, 1.0e-3, 2101),
+            (45.0, 5.0e-1, 2.0e-2, 1.0e-3, 2139),
+            (35.0, 3.0e-3, 2.0e-3, 1.0e-4, 2168),
+            (46.5, 3.0e-3, 6.0e-3, 1.0e-3, 2180),
+            (45.0, 3.0e-3, 2.0e-2, 1.0e-3, 2198),
+            (42.0, 0.0, 2.0e-3, 1.0e-4, 2230),
+            (46.5, 0.0, 5.0e-4, 1.0e-4, 2327),
+            (35.0, 3.0e-3, 2.0e-2, 1.0e-4, 2393),
+        ];
+        let found = rows.iter().filter(|&&(soft, size, jump, noise, seed)| {
+            let mut surface = NoisyPair::with_two_jumps(soft, size, jump, noise, seed);
+            sector_ratio(&problem, &mut surface, 5.0e-5).is_ok()
+        });
+        // The last bits of the orbit decide on the noise of a row.
+        let found = found.count();
+        assert!(found >= 8, "{found} of {} rows have a value", rows.len());
+    }
+
     /// A constant curvature with a jump. Its products become noisy once the jump
     /// was found.
     struct LoudAfterAJump {
@@ -15710,6 +15858,7 @@ mod tests {
                 values: values.iter().map(Vec::as_slice).collect(),
                 even: false,
                 noise: Vec::new(),
+                scatter: Vec::new(),
             };
             let places = |row: &NodeRow<'_>| -> Vec<(usize, usize)> {
                 (0..nodes - 1)
@@ -15722,7 +15871,7 @@ mod tests {
                     .collect()
             };
             noise_passed |= places(&row).iter().any(|(i, _)| *i != at);
-            row.read_noise();
+            row.noise = row.scatter();
             for noise in &row.noise {
                 assert!((0.3 * SIZE..3.0 * SIZE).contains(noise), "{noise:e}");
             }

@@ -1569,21 +1569,33 @@ fn a_jump_that_force_differences_smear_out_is_certified() -> Result<(), SiError>
     Ok(())
 }
 
-/// The products read the mean of the curvature over their step, which shifts the
-/// one node at the corner. The exact ratio is that of the sharp corner.
+/// A product from two force calls is the mean `a` of the curvature over its step
+/// `h`, and one from four calls is `(4 a(h) - a(2h)) / 3`. Both shift the one node at
+/// the corner. The exact ratio is that of the sharp corner.
 #[test]
 fn a_corner_that_force_differences_smear_out_has_a_value() -> Result<(), SiError> {
     let beta = 16.0;
     let mut refused = 0;
-    for smear in [1e-4, 1e-3, 1e-2] {
+    for (smear, four) in [1e-4, 1e-3, 1e-2]
+        .into_iter()
+        .flat_map(|smear| [(smear, false), (smear, true)])
+    {
         for place in 0..12 {
             let at = 2.1 + 0.31 * f64::from(place);
             for slopes in [[0.6, 0.6], [1.5, 0.2]] {
                 let mut corner = bent([2.0, 2.0], slopes, at, beta);
-                let sharp = corner.w;
-                corner.w = Box::new(move |tau| 0.5 * (sharp(tau - smear) + sharp(tau + smear)));
+                let integral = move |tau: f64| {
+                    let slope = slopes[usize::from(tau > at)];
+                    2.0 * tau + 0.5 * slope * (tau - at) * (tau - at).abs()
+                };
+                let mean =
+                    move |tau: f64, h: f64| (integral(tau + h) - integral(tau - h)) / (2.0 * h);
+                corner.w = Box::new(move |tau| match four {
+                    true => (4.0 * mean(tau, smear) - mean(tau, 2.0 * smear)) / 3.0,
+                    false => mean(tau, smear),
+                });
                 let problem = Problem::new(beta, 2.0, vec![corner, harmonic(1.1, beta)]);
-                let name = format!("{slopes:?} at {at}, smear {smear}");
+                let name = format!("{slopes:?} at {at}, smear {smear}, four calls {four}");
                 match problem.at_corner(5e-5) {
                     Ok((_, det)) => {
                         problem.covered_by(&name, &det);
@@ -1595,7 +1607,8 @@ fn a_corner_that_force_differences_smear_out_has_a_value() -> Result<(), SiError
             }
         }
     }
-    assert!(refused < 12, "{refused} of 24 corners have no value");
+    println!("refused {refused} of 48 long steps");
+    assert!(refused < 24, "{refused} of 48 corners have no value");
     Ok(())
 }
 

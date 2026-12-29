@@ -370,7 +370,9 @@ impl Quadratic {
     /// The curvatures, each with the slope along its direction.
     fn curvatures_and_slopes(&self) -> Result<Vec<[f64; 2]>, SiError> {
         let vibrations = self.vibrations()?.into_iter();
-        Ok(vibrations.map(|(curvature, slope, _)| [curvature, slope]).collect())
+        Ok(vibrations
+            .map(|(curvature, slope, _)| [curvature, slope])
+            .collect())
     }
 
     /// Frequencies at the minimum, or `None` without a minimum.

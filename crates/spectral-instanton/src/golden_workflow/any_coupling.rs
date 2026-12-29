@@ -1156,7 +1156,7 @@ fn molecule_rows(
         // Of all kinds of crossings, also where the row has no other rate.
         row.log10_golden_rule = log10_golden_rule(row.coupling_factor);
         row.golden_rule_method = Some(weak.method);
-        if row.refusal.is_none() {
+        if row.status == "ok" {
             row.status = weak.status;
         }
         row.engine_calls = calls();

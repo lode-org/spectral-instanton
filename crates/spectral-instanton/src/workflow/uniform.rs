@@ -672,7 +672,9 @@ mod tests {
         for (row, full) in used.results.iter().zip(&full.results) {
             assert_eq!(value(row), value(full), "{} K", row.temperature_k);
             assert_eq!(value(row).0, Formula::UniformBendIntegrated);
-            assert!(row.warning.is_none());
+            // The higher side is a well, and the input names no reactants.
+            let of_well = |warning: &String| warning.contains("that side is a well");
+            assert!(row.warning.iter().all(of_well), "{:?}", row.warning);
             assert_eq!(row.bend.is_some(), row.temperature_k < 250.0);
             let own = row.uniform.as_ref().and_then(|rate| rate.ln_kappa);
             let shift = row.bend_estimate.as_ref().and_then(|bend| bend.shift);

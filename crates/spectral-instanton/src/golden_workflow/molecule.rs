@@ -5526,17 +5526,29 @@ mod tests {
 
     /// The product falls so steeply at a curvature of 1.6 that it meets the reactant again close
     /// to its minimum. The integral over the time belongs to that crossing and is ten times as
-    /// large. The rate of the crossing in the file hardly changes.
+    /// large. The rate of the crossing in the file hardly changes. At a curvature of 1.3 no
+    /// singularity separates the integral from the path, and it is more than twice the rate,
+    /// which the error holds.
     #[test]
     fn a_rate_stays_at_its_crossing_where_the_surfaces_cross_again() {
-        let [once, twice] = [1.3, 1.6].map(|curvature| {
-            let row = steep_pyramid(1, curvature).thermal_row(300.0, 1e-4);
-            assert_eq!(row.status, "ok", "{:?}", row.refusal);
-            (row.ln_rate.unwrap(), row.warning.unwrap())
-        });
-        assert!((once.0 - twice.0).abs() < 0.01, "{} {}", once.0, twice.0);
-        assert!(!once.1.contains("second crossing"), "{}", once.1);
-        assert!(twice.1.contains("second crossing"), "{}", twice.1);
+        let [once, twice] =
+            [1.3, 1.6].map(|curvature| steep_pyramid(1, curvature).thermal_row(300.0, 1e-4));
+        let [first, second] = [&once, &twice].map(|row| row.ln_rate.unwrap());
+        assert!((first - second).abs() < 0.01, "{first} {second}");
+
+        let warning = once.warning.unwrap();
+        assert_eq!(once.status, "approximate", "{warning}");
+        let missing = -ln_certified(once.harmonic_ratio_to_exact.unwrap());
+        let error = once.ln_rate_error.unwrap();
+        assert!(
+            missing > valence::LARGEST_ERROR && error > missing,
+            "{missing} {error}"
+        );
+        assert!(!warning.contains("second crossing"), "{warning}");
+
+        let warning = twice.warning.unwrap();
+        assert_eq!(twice.status, "ok", "{warning}");
+        assert!(warning.contains("second crossing"), "{warning}");
     }
 
     /// The moments are the second derivatives of the action of a separate closed path by the

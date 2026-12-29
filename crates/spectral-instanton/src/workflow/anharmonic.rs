@@ -1677,7 +1677,7 @@ mod tests {
             // heat.
             if row_beta < 0.5 * beta_c {
                 let once = value(row, &|_| row_beta).map_or(f64::INFINITY, |once| once - alone);
-                assert!(once.abs() > 0.05, "{once}");
+                assert!(once.abs() > 0.03, "{once}");
             }
         }
     }

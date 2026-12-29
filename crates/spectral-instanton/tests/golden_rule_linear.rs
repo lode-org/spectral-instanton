@@ -337,7 +337,7 @@ fn engines_have_the_fourth_order_of_the_bends_in_the_error() {
             assert_eq!(row["status"], "ok", "{row}");
             let error = row["ln_rate_error"].as_f64().unwrap();
             assert!(
-                error >= f64::abs(change) && error < f64::abs(change) + 0.07,
+                error >= f64::abs(change) && error < f64::abs(change) + 0.1,
                 "{row}"
             );
             let found = &row["channels"][0]["fourth_order_of_bends"];

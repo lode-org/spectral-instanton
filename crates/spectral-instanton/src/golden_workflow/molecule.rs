@@ -1623,12 +1623,13 @@ impl Molecule {
             }
             .map(Some)
         };
+        let calls_before = engines.as_ref().map_or(0, Engines::calls);
         let fourth_orders = [
             fourth_order(0, &minimum, std::slice::from_ref(&reactant), &[1.0])?,
             fourth_order(1, &crossing, &crossed, &shares)?,
         ];
-        if let (Some(engines), true) = (&mut engines, fourth_orders.iter().any(Option::is_some)) {
-            engines.first_calls = engines.first_calls.max(engines.calls());
+        if let Some(engines) = &mut engines {
+            engines.first_calls += engines.calls() - calls_before;
         }
         for state in &mut crossed {
             state.energy -= reactant.energy;
@@ -8314,6 +8315,49 @@ mod tests {
         let crossing = [0.0, 0.0, -2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0];
         let engines = Engines::new(states, 0.0, 0);
         assert!(engines.product_holds(&crossing, &masses, &mut Cost::default()));
+    }
+
+    /// Three atoms in a row with springs on both bonds and a push between the outer atoms. The
+    /// calls along their bends come before the first row, and the record has them.
+    #[test]
+    fn the_calls_along_the_bends_are_counted() {
+        let engine = |lengths: [f64; 2], energy: f64| -> RefCell<EngineGate> {
+            let surface: EngineEval = Box::new(move |x: &[f64]| {
+                let (mut sum, mut gradient) = (energy, vec![0.0; 9]);
+                let pairs = [(0, 1), (1, 2), (0, 2)];
+                for ((i, j), at) in pairs.into_iter().zip(0..) {
+                    let apart = [0, 1, 2].map(|k| x[3 * j + k] - x[3 * i + k]);
+                    let length = blue_norm2(&apart);
+                    let step = lengths.get(at).map(|rest| length - rest);
+                    let slope = step.map_or(-0.01, |step| 0.5 * step);
+                    sum += step.map_or(-0.01 * length, |step| 0.25 * step * step);
+                    for (k, part) in apart.into_iter().enumerate() {
+                        gradient[3 * j + k] += slope * part / length;
+                        gradient[3 * i + k] -= slope * part / length;
+                    }
+                }
+                Ok((sum, gradient))
+            });
+            RefCell::new(RgpotGate::new(surface))
+        };
+        let states = [engine([2.08, 2.28], 0.0), engine([2.48, 2.08], -0.01)];
+        let place = |first: f64, both: f64| vec![0.0, 0.0, 0.0, 0.0, 0.0, first, 0.0, 0.0, both];
+        let elements = || ["O", "C", "S"].map(String::from).to_vec();
+        let [bottom, middle] = [place(2.1, 4.4), place(2.25, 4.48)];
+        let minimum = (
+            elements(),
+            bottom.clone(),
+            State::of_engine(&states[0], &bottom).unwrap(),
+        );
+        let crossed = [0, 1].map(|state| State::of_engine(&states[state], &middle).unwrap());
+        let engines = Engines::new(states, 0.0, 5);
+        let before = engines.calls();
+        let crossing = (elements(), middle, crossed);
+        let masses = [1599.49, 1200.0, 3197.207];
+        let molecule = Molecule::new(&masses, minimum, crossing, Some(engines)).unwrap();
+        let along = molecule.engine_calls().unwrap() - before;
+        assert!((3..=15).contains(&along), "{along}");
+        assert_eq!(molecule.summary().engine_calls, Some(5 + along));
     }
 
     /// The product bends down a little along the bond that breaks, so nothing comes back. The

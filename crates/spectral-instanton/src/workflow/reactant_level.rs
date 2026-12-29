@@ -13,7 +13,7 @@ use super::{
     cold_options, integrates_bend, Formula, RateFormula, RateRecord, SurfaceSnapshot,
     WorkflowConfig, WorkflowReport,
 };
-use crate::bend::{straight_orbit_over_bend, BendSettings};
+use crate::bend::straight_orbit_over_bend;
 use crate::bend_channels::PathEnd;
 use crate::cbe::saddle_modes;
 use crate::cold::system_motion;
@@ -458,7 +458,8 @@ fn orbit_at<P: Pes>(
 ) -> Result<OwnOrbit, SiError> {
     let beta = beta_c * ratio;
     if reach == Reach::SoftMode {
-        return straight_orbit_over_bend(pes, system, beta, &BendSettings::default());
+        let options = || cold_options(config);
+        return straight_orbit_over_bend(pes, system, beta, options);
     }
     let rate = cold_ln_kappa_with_options(pes, system, beta, cold_options(config))?;
     OwnOrbit::new(pes, system, beta, beta_c, &rate)

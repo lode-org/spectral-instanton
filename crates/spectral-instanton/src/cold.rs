@@ -5739,6 +5739,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         self.linear.corrector = self.linear.correctors;
         self.linear.correctors += 1;
         let mut previous_forcing: Option<(f64, f64)> = None;
+        let mut shortened_before = false;
         let mut point = start;
         let mut local = self.local(&point)?;
         let mut built: Option<Precond> = None;
@@ -5870,6 +5871,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 .tolerance(g, previous_forcing, target, derived)?;
             let rel = if self.interpolation.is_some() && local.curvature.is_some() {
                 rel.min(orbit_hessians::FORCING)
+            } else if shortened_before {
+                rel.min(FORCING_BESIDE_A_SOFT_MODE)
             } else {
                 rel
             };
@@ -6007,6 +6010,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         s1 = short_s;
                         actual = short_actual;
                         g1 = inf_norm(&trial_local.rq)?;
+                        shortened_before = true;
                         break;
                     }
                 }
@@ -6625,6 +6629,11 @@ const RELAXATIONS: usize = 4;
 /// Largest relative residual of the linear solve for the last correction of
 /// an orbit, by which the orbit's error is measured.
 const LAST_CORRECTION_FORCING: f64 = 0.1;
+
+/// The same for the steps of a corrector that had to shorten one. The residual
+/// can meet its target there while the orbit is still far off along its softest
+/// direction, which holds almost nothing of the residual.
+const FORCING_BESIDE_A_SOFT_MODE: f64 = 1e-6;
 
 /// Lowest crossover temperature in kelvin at which the plain limit of the
 /// residual keeps the error of an orbit well inside its bar.
@@ -8618,6 +8627,7 @@ fn with_own_rotor<P: Pes>(
         accuracy,
         SEEDED_RETRIES,
         ColdRotors::Any,
+        false,
     )?;
     let total = |a: u64, b: u64| {
         a.checked_add(b)
@@ -9103,6 +9113,7 @@ fn cold_ln_kappa_seeded<P: Pes>(
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
         options.determinant,
+        false,
         |_, _, _| Ok(()),
     )
 }
@@ -9136,6 +9147,7 @@ pub fn cold_ln_kappa_from_orbit<P: Pes>(
         false,
         false,
         ColdDeterminant::UniformStormer,
+        false,
         |_, _, _| Ok(()),
     )
 }
@@ -9163,6 +9175,45 @@ pub fn cold_ln_kappa_from_uniform_on_map<P: Pes>(
     uniform: &[f64],
     seed_k: usize,
     prescribed: Option<ChirpMap>,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
+    let seed = (uniform, seed_k);
+    rate_from_uniform(pes, system, beta, options, seed, prescribed, false, observe)
+}
+
+/// [`cold_ln_kappa_from_uniform`] for a caller with nothing to fall back on. A
+/// step that overshoots is halved: an orbit about to split has directions so
+/// soft that the first step from a good seed is a long one.
+pub(crate) fn cold_ln_kappa_from_ring<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: ColdOptions<'_>,
+    uniform: &[f64],
+    seed_k: usize,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
+    rate_from_uniform(
+        pes,
+        system,
+        beta,
+        options,
+        (uniform, seed_k),
+        None,
+        true,
+        observe,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rate_from_uniform<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: ColdOptions<'_>,
+    (uniform, seed_k): (&[f64], usize),
+    prescribed: Option<ChirpMap>,
+    halve: bool,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     if options.fluctuation == ColdFluctuation::DtnPanels {
@@ -9216,6 +9267,7 @@ pub fn cold_ln_kappa_from_uniform_on_map<P: Pes>(
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
         options.determinant,
+        halve,
         observe,
     )
 }
@@ -9298,6 +9350,7 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
         options.determinant,
+        false,
         observe,
     )
 }
@@ -9433,6 +9486,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
         options.accuracy()?,
         SEEDED_RETRIES,
         options.rotors,
+        false,
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     Ok(ChirpedOrbit {
@@ -9456,9 +9510,10 @@ fn correct_seeded_rate<P: Pes>(
     fairgrieve_jepson: bool,
     flow_gate: bool,
     determinant: ColdDeterminant,
+    halve: bool,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    // One attempt: the callers of the seeded rate fall back on its refusal.
+    // One attempt: the other callers of the seeded rate fall back on its refusal.
     let orbit = correct_seeded_orbit(
         pes,
         system,
@@ -9470,6 +9525,7 @@ fn correct_seeded_rate<P: Pes>(
         accuracy,
         1,
         ColdRotors::Same,
+        halve,
     )?;
     let accuracy = accuracy.beside(orbit.force_noise);
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
@@ -9509,6 +9565,7 @@ fn correct_seeded_orbit<P: Pes>(
     accuracy: Accuracy,
     attempts: usize,
     rotors: ColdRotors,
+    halve: bool,
 ) -> Result<ColdOrbit, SiError> {
     let d = system.masses.len();
     if system.x_ts.len() != d || d == 0 {
@@ -9568,7 +9625,7 @@ fn correct_seeded_orbit<P: Pes>(
         reference: None,
         stale: false,
         interpolation: None,
-        shorten_overshoot: false,
+        shorten_overshoot: halve,
         trace: None,
     };
     let mut point = Point {

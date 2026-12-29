@@ -1171,6 +1171,7 @@ pub(crate) fn rate_from<P: Pes>(
         accuracy,
         SEEDED_RETRIES,
         options.rotors,
+        false,
     )?;
     let accuracy = accuracy.beside(orbit.force_noise);
     options.noisy_forces |= orbit.force_noise.is_some();

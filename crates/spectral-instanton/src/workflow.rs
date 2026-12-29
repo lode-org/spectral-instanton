@@ -50,6 +50,7 @@ const LARGEST_STEP_CHANGE: f64 = 0.05;
 
 mod anharmonic;
 mod crossover;
+mod line_noise;
 mod rate_constant;
 mod reactant_level;
 pub(crate) mod remedy;
@@ -5088,7 +5089,6 @@ impl EngineSurface {
         if !self.own_step || self.measured || self.factor != 1.0 || norm <= f64::EPSILON {
             return Ok(false);
         }
-        self.measured = true;
         let line = |node: i32| -> Vec<f64> {
             let place = 2.0 * FOUR_CALL_STEP_BOHR * f64::from(node) / f64::from(NODES);
             (x.iter().zip(v))
@@ -5096,8 +5096,10 @@ impl EngineSurface {
                 .collect()
         };
         let points: Vec<_> = (-NODES..=NODES).map(line).collect();
-        let (_, size) = fifth_differences(&self.many(&points)?);
-        let worth_it = (NOISE_FOR_LONGER_STEPS[1]..=LARGEST_NOISE).contains(&size);
+        let size = line_noise::noise_on(&self.many(&points)?)?;
+        // More than noise can be says nothing about the noise elsewhere.
+        self.measured = size <= LARGEST_NOISE;
+        let worth_it = self.measured && size >= NOISE_FOR_LONGER_STEPS[1];
         Ok(worth_it && self.take_noise(size))
     }
 

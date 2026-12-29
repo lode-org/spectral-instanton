@@ -6,6 +6,11 @@
 //! `ħ` this moves `ln κ` by the part of `Γ` with a leg along the path
 //! ([`crate::anharmonic::coupling_sum`]). The recommended rate keeps its value, and
 //! its bar holds the change.
+//!
+//! The vibrations across the path have an anharmonicity of their own, which can take
+//! most of that part back. Where the part is large, the whole first order of the path
+//! is taken as well, and the smaller of the two counts. Neither says much about the
+//! orders after it once it is large, so such a rate is not `ok`.
 
 use std::time::Instant;
 
@@ -15,10 +20,19 @@ use super::anharmonic::Rigid;
 use super::crossover::{self, counted, Formula, UniformCalls};
 use super::{
     effective_temperature, row_is_refused, RateRecord, SurfaceSnapshot, WorkflowConfig,
-    WorkflowReport,
+    WorkflowReport, UNCERTAIN,
 };
+use crate::anharmonic::{noise_bar, PathSum};
 use crate::step_error::Orbit;
 use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
+
+/// Largest size of the first order with which a rate is `ok`. On models with an exact
+/// rate, what is left after a larger one can be as large as the first order itself.
+const LARGEST: f64 = 0.25;
+/// Part of the bar that the coupling may add before the whole first order is looked at.
+const ADDED: f64 = 1.0 / 3.0;
+const ORBIT: &str = "orbit";
+const CROSSOVER: &str = "crossover";
 
 /// The first order of the coupling between the motion along the path and across it.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -28,11 +42,69 @@ pub struct CouplingSummary {
     pub first_order: Option<f64>,
     /// Numerical error of `first_order`.
     pub numerical: Option<f64>,
+    /// Change of `ln κ` by the whole first order of the path, with what the vibrations
+    /// across it do by themselves. Only where `first_order` is large. Next to the
+    /// crossover it is what the rate through it has more to first order. The reactants
+    /// have a part of it too, which is not taken off.
+    pub whole: Option<f64>,
+    /// Numerical error of `whole`.
+    pub whole_numerical: Option<f64>,
+    /// `"orbit"`, or `"crossover"` next to the crossover.
+    pub whole_from: Option<&'static str>,
     /// What it adds to the bar of `recommended`. `None` on a refused row.
     pub bar: Option<f64>,
     pub evaluations: UniformCalls,
-    /// Why it is not known. The bar then leaves it out.
+    /// Why it is not known. The bar then leaves it out, and the row is not `ok`.
     pub refusal: Option<String>,
+}
+
+impl CouplingSummary {
+    /// The smaller of the two first orders, with its numerical error.
+    fn smaller(&self) -> Option<(f64, f64)> {
+        let along = (self.first_order?, self.numerical.unwrap_or(0.0));
+        let whole = self.whole.zip(self.whole_numerical);
+        Some(match whole {
+            Some(whole) if size(whole) < size(along) => whole,
+            _ => along,
+        })
+    }
+}
+
+/// What the whole first order took. It can be more than the rate itself.
+pub(super) fn cost(summary: &CouplingSummary) -> Option<String> {
+    let from = summary.whole_from?;
+    let calls = &summary.evaluations;
+    let mut parts = vec![
+        format!("{} forces", calls.forces),
+        format!("{} Hessian-vector products", calls.hvps),
+    ];
+    parts.extend(calls.hessians.map(|n| format!("{n} Hessians")));
+    let shared = if from == CROSSOVER {
+        ". The orbits next to the crossover are in the first such row, and the others share them"
+    } else {
+        ""
+    };
+    Some(format!(
+        "the bar needed the whole first order of the path (path_coupling), which took {}{shared}",
+        parts.join(", ")
+    ))
+}
+
+fn size((change, numerical): (f64, f64)) -> f64 {
+    change.abs() + numerical
+}
+
+/// The bar holds the first correction along the path twice, once for itself and once
+/// for what comes after it. Only what the coupling is larger than it is new.
+fn new_part(row: &RateRecord, size: f64) -> f64 {
+    let along = (row.uniform.as_ref()).and_then(|uniform| uniform.bar.next_order);
+    (size - 0.5 * along.unwrap_or(0.0)).max(0.0)
+}
+
+/// Whether the part along the path is large enough to look at the whole.
+fn is_large(row: &RateRecord, size: f64) -> bool {
+    let bar = crossover::best(row).and_then(|best| best.bar);
+    size > LARGEST || bar.is_some_and(|bar| new_part(row, size) > ADDED * bar)
 }
 
 /// Whether the row recommends the plain rate, which has nothing in its bar for the
@@ -57,25 +129,51 @@ pub(super) fn measure<P: Pes>(
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
 ) {
     let mut rigid: Option<Rigid> = None;
+    // The rows next to the crossover share these orbits.
+    let mut crossing = None;
     for (row, orbit) in report.results.iter_mut().zip(orbits) {
         let Some(orbit) = orbit.as_ref().filter(|_| is_open(row)) else {
             continue;
         };
         let started = Instant::now();
         let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
-        let (sum, evaluations) = counted(pes, monitor, |pes| {
+        let (sums, evaluations) = counted(pes, monitor, |pes| {
             let rigid = match &mut rigid {
                 Some(rigid) => rigid,
                 none => none.insert(Rigid::of(pes, system)?),
             };
-            rigid.coupling(pes, system, beta, orbit)
-        });
-        row.path_coupling = match sum {
             // Nothing lies across a path of one coordinate.
+            let Some(along) = rigid.coupling(pes, system, beta, orbit, false)? else {
+                return Ok(None);
+            };
+            let along = (along.gamma, along.beads_bar);
+            if !is_large(row, size(along)) {
+                return Ok(Some((along, None)));
+            }
+            // Without the whole the part along the path counts.
+            let sum = rigid
+                .coupling(pes, system, beta, orbit, true)
+                .ok()
+                .flatten();
+            let mut whole = sum.map(|sum| ((sum.gamma, numerical(&sum)), ORBIT));
+            let large = whole.is_none_or(|(whole, _)| size(whole) > LARGEST);
+            if let Some(plain) = row.ln_kappa.filter(|_| large && size(along) > LARGEST) {
+                let options = || super::cold_options(config);
+                whole = rigid
+                    .beyond_plain(pes, system, beta, plain, &options, &mut crossing)
+                    .map(|whole| (whole, CROSSOVER))
+                    .or(whole);
+            }
+            Ok(Some((along, whole)))
+        });
+        row.path_coupling = match sums {
             Ok(None) => None,
-            Ok(Some(sum)) => Some(CouplingSummary {
-                first_order: Some(sum.gamma),
-                numerical: Some(sum.beads_bar),
+            Ok(Some((along, whole))) => Some(CouplingSummary {
+                first_order: Some(along.0),
+                numerical: Some(along.1),
+                whole: whole.map(|(whole, _)| whole.0),
+                whole_numerical: whole.map(|(whole, _)| whole.1),
+                whole_from: whole.map(|(_, from)| from),
                 evaluations,
                 ..CouplingSummary::default()
             }),
@@ -83,6 +181,10 @@ pub(super) fn measure<P: Pes>(
         };
         row.wall_seconds += started.elapsed().as_secs_f64();
     }
+}
+
+fn numerical(sum: &PathSum) -> f64 {
+    sum.beads_bar + sum.step.abs() + noise_bar(&sum.noise)
 }
 
 fn refused(error: &SiError, evaluations: UniformCalls) -> CouplingSummary {
@@ -95,28 +197,59 @@ fn refused(error: &SiError, evaluations: UniformCalls) -> CouplingSummary {
 
 /// Widen the bars. A rate that is still moved after this has the wrong bar.
 pub(super) fn charge(report: &mut WorkflowReport) {
-    report.results.iter_mut().for_each(widen);
+    for row in &mut report.results {
+        widen(row);
+        mark(row);
+    }
 }
 
-/// The bar holds the first correction along the path twice, once for itself and once
-/// for what comes after it. Only what the coupling is larger than it is new.
 fn widen(row: &mut RateRecord) {
     if crossover::best(row).is_none() {
         return;
     }
-    let Some(summary) = &mut row.path_coupling else {
+    let Some(smaller) = row
+        .path_coupling
+        .as_ref()
+        .and_then(CouplingSummary::smaller)
+    else {
         return;
     };
-    let Some(change) = summary.first_order else {
-        return;
-    };
-    let along = (row.uniform.as_ref()).and_then(|uniform| uniform.bar.next_order);
-    let size = change.abs() + summary.numerical.unwrap_or(0.0);
-    let part = (size - 0.5 * along.unwrap_or(0.0)).max(0.0);
-    summary.bar = Some(part);
+    let part = new_part(row, size(smaller));
+    if let Some(summary) = &mut row.path_coupling {
+        summary.bar = Some(part);
+    }
     let held = (row.reactant_level.as_ref()).and_then(|level| level.bar.first_order);
     if let Some(whole) = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut()) {
         *whole += (part - held.unwrap_or(0.0)).max(0.0);
+    }
+}
+
+/// Say what the rate leaves out where that is unknown or large, and take the `ok`.
+fn mark(row: &mut RateRecord) {
+    let Some(summary) = row.path_coupling.as_ref() else {
+        return;
+    };
+    let what = "what the motion along the path and the one across it do to each other";
+    let text = match summary.smaller() {
+        Some(change) if size(change) <= LARGEST => return,
+        Some((change, _)) => format!(
+            "this rate is uncertain: it leaves out {what}. To first order that changes ln kappa by \
+             {change:+.2}, and above {LARGEST} the first order is no measure of the rest"
+        ),
+        None => {
+            let why = summary
+                .refusal
+                .as_deref()
+                .unwrap_or("it was not calculated");
+            format!(
+                "this rate is uncertain: it leaves out {what}, and the size of that is unknown, \
+                 so the bar does not contain it: {why}"
+            )
+        }
+    };
+    row.warn(&text);
+    if row.status == "ok" {
+        row.status = UNCERTAIN;
     }
 }
 
@@ -153,7 +286,7 @@ mod tests {
         for (kelvin, exact) in [(41.78, 18.806), (32.5, 47.636), (25.43, 91.031)] {
             let beta = 1.0 / (KB_DEFAULT * kelvin);
             let (rate, orbit) = orbit_of(&mut tube, &system, beta);
-            let sum = rigid.coupling(&mut tube, &system, beta, &orbit);
+            let sum = rigid.coupling(&mut tube, &system, beta, &orbit, false);
             let sum = sum.expect("a sum").expect("modes across the path");
             let miss = exact - rate;
             println!("{kelvin} {miss} {}", sum.gamma);
@@ -209,6 +342,75 @@ mod tests {
         row.reactant_level = Some(level);
         let bar = widened(row).0.expect("a bar");
         assert!((bar - 0.051).abs() < 1e-12, "{bar}");
+    }
+
+    #[test]
+    fn the_smaller_first_order_counts() {
+        let with = |whole: f64| {
+            let mut row = plain(Some(0.4));
+            let summary = row.path_coupling.as_mut().expect("a coupling");
+            (summary.whole, summary.whole_numerical) = (Some(whole), Some(0.004));
+            row
+        };
+        for (whole, part) in [(-0.1, 0.089), (0.9, 0.386)] {
+            let (bar, found) = widened(with(whole));
+            assert!((found.expect("a part") - part).abs() < 1e-12);
+            assert!((bar.expect("a bar") - 0.04 - part).abs() < 1e-12);
+        }
+        let status = |mut row: RateRecord| {
+            mark(&mut row);
+            row.status
+        };
+        assert_eq!((status(with(-0.1)), status(with(0.9))), ("ok", UNCERTAIN));
+    }
+
+    #[test]
+    fn a_rate_with_a_large_or_unknown_first_order_is_not_ok() {
+        let marked = |mut row: RateRecord| {
+            mark(&mut row);
+            (row.status, row.warning)
+        };
+        assert_eq!(marked(plain(Some(0.249))), ("ok", None));
+        let (status, warning) = marked(plain(Some(-3.87)));
+        assert_eq!(status, UNCERTAIN);
+        assert!(warning.expect("a warning").contains("by -3.87"));
+
+        let mut unknown = plain(None);
+        unknown.path_coupling.as_mut().expect("a coupling").refusal = Some("no ring".to_string());
+        let (status, warning) = marked(unknown);
+        assert_eq!(status, UNCERTAIN);
+        let warning = warning.expect("a warning");
+        assert!(warning.contains("is unknown") && warning.contains("no ring"));
+
+        let mut other = plain(None);
+        other.path_coupling = None;
+        assert_eq!(marked(other), ("ok", None));
+        let mut noisy = plain(Some(0.5));
+        noisy.status = super::super::NOISE_LIMITED;
+        assert_eq!(marked(noisy).0, super::super::NOISE_LIMITED);
+    }
+
+    #[test]
+    fn the_whole_is_asked_for_where_the_part_is_large_beside_the_bar() {
+        let row = plain(None);
+        assert!(!is_large(&row, 0.028));
+        assert!(is_large(&row, 0.029));
+        let mut wide = plain(None);
+        wide.recommended.as_mut().expect("a rate").bar = Some(2.0);
+        assert!(!is_large(&wide, 0.25));
+        assert!(is_large(&wide, 0.251));
+    }
+
+    #[test]
+    fn the_report_says_what_the_whole_first_order_took() {
+        let mut summary = CouplingSummary::default();
+        assert_eq!(cost(&summary), None);
+        (summary.evaluations.forces, summary.evaluations.hvps) = (8103, 13288);
+        summary.whole_from = Some(ORBIT);
+        let text = cost(&summary).expect("a note");
+        assert!(text.ends_with("8103 forces, 13288 Hessian-vector products"));
+        summary.whole_from = Some(CROSSOVER);
+        assert!(cost(&summary).expect("a note").contains("share them"));
     }
 
     #[test]

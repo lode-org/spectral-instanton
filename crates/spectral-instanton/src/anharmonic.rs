@@ -219,6 +219,10 @@ pub(crate) struct PathSettings {
     pub largest: usize,
     /// Accepted change of the extrapolated value at a doubling.
     pub settled: f64,
+    /// Accepted change at the finest ring, for a sum of which only the size counts.
+    /// The value is then taken with that error, and an orbit whose first ring has a
+    /// wrong number of negative modes gets more beads. `None` refuses both.
+    pub at_finest: Option<f64>,
 }
 
 impl Default for PathSettings {
@@ -228,6 +232,7 @@ impl Default for PathSettings {
             minimum_beads: 16,
             largest: 4700,
             settled: 2e-3,
+            at_finest: None,
         }
     }
 }
@@ -324,6 +329,8 @@ pub(crate) fn path_sum_with<P: Pes>(
     }
     let mut last: Option<(Diagrams, f64, bool)> = None;
     let mut previous: Option<f64> = None;
+    // `out.beads_bar` where two extrapolated values are there to compare.
+    let mut compared: Option<f64> = None;
     let mut of_times = 0.0;
     let mut out = PathSum::default();
     let mut step_of_flux = 0.0;
@@ -331,17 +338,24 @@ pub(crate) fn path_sum_with<P: Pes>(
     let saddle = matches!(path, Path::Saddle(..));
     loop {
         if n * d > settings.largest {
-            return Err(SiError::coarse(format!(
-                "the anharmonic correction still changes by {:.1e} at {n} beads",
-                out.beads_bar
-            )));
+            let rough = settings.at_finest.zip(compared);
+            if rough.is_some_and(|(most, change)| change <= most) {
+                return Ok(out);
+            }
+            return Err(SiError::coarse(match compared {
+                None => format!("the anharmonic correction needs more than {} beads", n / 2),
+                _ => format!(
+                    "the anharmonic correction still changes by {:.1e} at {n} beads",
+                    out.beads_bar
+                ),
+            }));
         }
         let (mut ring, (now, coarse, tensors)) = if last.is_none() {
             resolved(
                 pes,
                 system,
                 beta,
-                n,
+                &mut n,
                 motions,
                 path,
                 along,
@@ -392,6 +406,7 @@ pub(crate) fn path_sum_with<P: Pes>(
             if let Some(previous) = previous {
                 let change = (value - previous).abs();
                 out.beads_bar = change + of_times;
+                compared = Some(out.beads_bar);
                 if change <= settings.settled {
                     return Ok(out);
                 }
@@ -416,7 +431,7 @@ fn resolved<'m, 'p, P: Pes>(
     pes: &'p mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    n: usize,
+    beads: &mut usize,
     motions: &'m [Generator],
     path: &'m Path<'_>,
     along: &mut PathDerivatives<'_>,
@@ -425,10 +440,19 @@ fn resolved<'m, 'p, P: Pes>(
     of_times: &mut f64,
 ) -> Result<(Loop<'m, 'p, P>, Sums), SiError> {
     let mut last: Option<f64> = None;
+    let finer = settings.at_finest.is_some() && matches!(path, Path::Orbit { .. });
     loop {
+        let n = *beads;
         let mut ring = Loop::new(&mut *pes, system, beta, n, motions, path, along)?;
         let sums = ring.sum(along);
         *hvps += ring.ring.hvps;
+        // An error needs three rings, this one and the next two.
+        let room = 8 * n * system.masses.len() <= settings.largest;
+        if finer && room && matches!(sums, Err(SiError::Index { .. })) {
+            *beads *= 2;
+            last = None;
+            continue;
+        }
         let settled = match sums {
             Ok((ref now, shorter, _)) => {
                 let before = last.replace(now.total());
@@ -2064,6 +2088,39 @@ pub(crate) mod tests {
         let settings = PathSettings::default();
         let sum = path_sum(&mut valley, &system, beta, stiffest, &[], &path, &settings);
         assert!((sum.expect("sum").gamma - limit).abs() < 1e-3);
+
+        // Rings that end too early give a value only where its size is all that counts.
+        let mut at_most = |largest, at_finest| {
+            let settings = PathSettings {
+                largest,
+                at_finest,
+                settled: 1e-7,
+                ..PathSettings::default()
+            };
+            path_sum(&mut valley, &system, beta, stiffest, &[], &path, &settings)
+        };
+        let refusal = at_most(512, None).expect_err("not settled").to_string();
+        assert!(refusal.contains("still changes by"), "{refusal}");
+        assert!(at_most(512, Some(1e-7)).is_err());
+        let rough = at_most(512, Some(0.1)).expect("a rough sum");
+        println!("{} {:.1e}", rough.gamma, rough.beads_bar);
+        assert!(rough.beads_bar > 1e-7 && rough.beads_bar < 0.1);
+        assert!((rough.gamma - limit).abs() < rough.beads_bar);
+
+        // Four beads do not have the one negative mode of the path.
+        let mut from_four = |at_finest| {
+            let settings = PathSettings {
+                minimum_beads: 4,
+                stiffest_step: 1e3,
+                at_finest,
+                ..PathSettings::default()
+            };
+            path_sum(&mut valley, &system, beta, stiffest, &[], &path, &settings)
+        };
+        assert!(matches!(from_four(None), Err(SiError::Index { .. })));
+        let more = from_four(Some(0.1)).expect("a sum");
+        println!("{} {:.1e} {}", more.gamma, more.beads_bar, more.beads);
+        assert!((more.gamma - limit).abs() < 1e-3 + more.beads_bar);
     }
 
     /// A ring that is no orbit: every atom of a chain goes its own way and back.

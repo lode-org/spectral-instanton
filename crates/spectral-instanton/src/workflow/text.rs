@@ -3,6 +3,7 @@
 
 use std::fmt::Write;
 
+use super::coupling;
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
 use super::{
@@ -99,10 +100,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         let unchecked = (row.resonance.as_ref())
             .and_then(|check| check.refusal.as_ref())
             .map(|reason| format!("not checked for a resonance of the bend: {reason}"));
-        let uncoupled = (row.path_coupling.as_ref())
-            .and_then(|coupling| coupling.refusal.as_ref())
-            .map(|reason| format!("the bar leaves out what the bend of the path does: {reason}"));
-        for text in warning.into_iter().chain(unchecked).chain(uncoupled) {
+        for text in warning.into_iter().chain(unchecked) {
             match warnings.iter_mut().find(|(_, same)| *same == text) {
                 Some((kelvin, _)) => *kelvin += &format!(", {}", row.temperature_k),
                 None => warnings.push((row.temperature_k.to_string(), text)),
@@ -128,6 +126,9 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                     row.temperature_k
                 ));
             }
+        }
+        if let Some(note) = row.path_coupling.as_ref().and_then(coupling::cost) {
+            notes.push(format!("{} K: {note}", row.temperature_k));
         }
         if let Some(excess) = k.and_then(|k| k.soft_mirror_mode) {
             notes.push(format!(

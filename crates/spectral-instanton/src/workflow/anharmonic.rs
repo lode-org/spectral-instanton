@@ -42,6 +42,8 @@ const COLDEST_RATIO: f64 = 0.6;
 const SADDLE_SETTLED: f64 = 2e-4;
 /// The same for the coupling along the path, of which only the bar of a rate is made.
 const COUPLING_SETTLED: f64 = 5e-3;
+/// What the finest ring may still change that coupling by. It is added to its size.
+const COUPLING_AT_FINEST: f64 = 0.1;
 /// Displacement in bohr off the line of a linear run that is still rounding.
 const OFF_LINE: f64 = 1e-6;
 
@@ -144,6 +146,39 @@ struct Through {
     shorter: Option<Terms>,
     /// Numerical bar of the orbits.
     bar: f64,
+}
+
+/// `ln κ` of a [`Through`] with `Γ` of the reactants taken off.
+struct Corrected {
+    with: f64,
+    /// With `g` to first order only.
+    linear: f64,
+    without: f64,
+    /// Errors of `with` by the choice of the orbits, the noise and the step.
+    orbits: f64,
+    noise: f64,
+    step: f64,
+}
+
+impl Through {
+    fn corrected(&self, apart: f64) -> Result<Corrected, SiError> {
+        let [with, linear, without] = self.terms.ln_kappa(apart)?;
+        let change = (self.others.iter()).map(|other| {
+            (other.ln_kappa(apart)).map_or(f64::INFINITY, |[other, ..]| (other - with).abs())
+        });
+        let from_here = |moved: Option<Terms>| {
+            (moved.and_then(|moved| moved.ln_kappa(apart).ok()))
+                .map_or(f64::INFINITY, |[moved, ..]| moved - with)
+        };
+        Ok(Corrected {
+            with,
+            linear,
+            without,
+            orbits: self.bar + change.fold(0.0, f64::max),
+            noise: noise_bar(&self.noisy.map(from_here)),
+            step: from_here(self.shorter).abs(),
+        })
+    }
 }
 
 /// Estimates, not bounds.
@@ -412,30 +447,62 @@ impl Rigid {
         })
     }
 
-    /// [`coupling_sum`] of an orbit. `None` where nothing lies across the path.
+    /// [`coupling_sum`] of an orbit, or its [`path_sum`] for the `whole` first order.
+    /// `None` where nothing lies across the path.
     pub(super) fn coupling<P: Pes>(
         &self,
         pes: &mut P,
         system: &ColdSystem<'_>,
         beta: f64,
         orbit: &Orbit,
+        whole: bool,
     ) -> Result<Option<PathSum>, SiError> {
         if system.masses.len() <= self.motions.len() + 1 {
             return Ok(None);
         }
-        coupling_sum(
-            pes,
-            system,
-            beta,
-            self.stiffest,
-            &self.motions,
-            orbit,
-            &PathSettings {
-                settled: COUPLING_SETTLED,
-                ..PathSettings::default()
-            },
-        )
+        let settings = PathSettings {
+            settled: COUPLING_SETTLED,
+            at_finest: Some(COUPLING_AT_FINEST),
+            ..PathSettings::default()
+        };
+        let (stiffest, motions) = (self.stiffest, &self.motions);
+        if whole {
+            let path = Path::Orbit {
+                orbit,
+                held: Held::Nothing,
+            };
+            path_sum(pes, system, beta, stiffest, motions, &path, &settings)
+        } else {
+            coupling_sum(pes, system, beta, stiffest, motions, orbit, &settings)
+        }
         .map(Some)
+    }
+
+    /// What the rate through the crossover to first order has more than `plain`, with
+    /// its numerical error. The sum about one orbit alone grows without limit towards
+    /// the crossover. `None` where that is far. The rows share `crossing`.
+    pub(super) fn beyond_plain<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        plain: f64,
+        options: &impl Fn() -> ColdOptions<'static>,
+        crossing: &mut Option<Result<Crossing, SiError>>,
+    ) -> Option<(f64, f64)> {
+        let ratio = beta / self.beta_c;
+        if ratio > COLDEST || Top::needs_own(ratio) {
+            return None;
+        }
+        let crossing = crossing.get_or_insert_with(|| {
+            let root = system.masses.iter().map(|m| m.sqrt()).collect();
+            let mut at_top = PathDerivatives::at_rest(system.x_ts, root, &self.motions);
+            Crossing::new(self, pes, system, options, &mut at_top)
+        });
+        let crossing = crossing.as_ref().ok()?;
+        let rate = crossing.through(ratio, None).ok()?.corrected(0.0).ok()?;
+        let error = crossing.beads_bar() + rate.orbits + rate.noise + rate.step;
+        error.is_finite().then_some((rate.with - plain, error))
     }
 
     fn sum<P: Pes>(
@@ -458,7 +525,7 @@ impl Rigid {
 }
 
 /// The orbits and barrier tops that every row next to the crossover shares.
-struct Crossing {
+pub(super) struct Crossing {
     top: Top,
     whole: Table,
     fewer: Vec<Table>,
@@ -536,6 +603,10 @@ impl Crossing {
             tops,
             bar,
         })
+    }
+
+    fn beads_bar(&self) -> f64 {
+        (self.orbits.iter()).fold(0.0, |most, (_, sum)| most.max(sum.beads_bar))
     }
 
     /// `own` is the sum of the barrier top at `ratio` where the table needs it.
@@ -696,8 +767,7 @@ pub(super) fn near_crossover<P: Pes>(
             if let Some(own) = &own {
                 summary.count(own);
             }
-            let worst = |bar: fn(&PathSum) -> f64| sums().map(bar).fold(0.0, f64::max);
-            summary.bar.beads = Some(worst(|sum| sum.beads_bar));
+            summary.bar.beads = Some(crossing.beads_bar());
             let nearest = (crossing.orbits.iter())
                 .min_by(|a, b| (a.0 - ratio).abs().total_cmp(&(b.0 - ratio).abs()));
             // The integral takes the push to another energy at every energy.
@@ -956,27 +1026,18 @@ pub(super) fn finish(
     let integrated = summary.path_of_integrated_mode.unwrap_or(0.0);
     let (whole, resummation, leading);
     if let Some(through) = &parts.crossing {
-        let [with, linear, without] = match through.terms.ln_kappa(apart) {
-            Ok(values) => values,
+        let rate = match through.corrected(apart) {
+            Ok(rate) => rate,
             Err(error) => {
                 summary.refusal = Some(error.to_string());
                 return;
             }
         };
-        let change = (through.others.iter()).map(|other| {
-            (other.ln_kappa(apart)).map_or(f64::INFINITY, |[other, ..]| (other - with).abs())
-        });
-        summary.bar.orbits = Some(through.bar + change.fold(0.0, f64::max));
-        let from_here = |moved: Option<Terms>| {
-            (moved.and_then(|moved| moved.ln_kappa(apart).ok()))
-                .map_or(f64::INFINITY, |[moved, ..]| moved - with)
-        };
-        let noise = noise_bar(&through.noisy.map(from_here));
-        summary.bar.noise = Some(summary.bar.noise.unwrap_or(0.0) + noise);
-        let step = from_here(through.shorter).abs();
-        summary.bar.step = Some(summary.bar.step.unwrap_or(0.0) + step);
-        (whole, leading) = (with - base.ln_kappa, without - base.ln_kappa);
-        resummation = with - linear;
+        summary.bar.orbits = Some(rate.orbits);
+        summary.bar.noise = Some(summary.bar.noise.unwrap_or(0.0) + rate.noise);
+        summary.bar.step = Some(summary.bar.step.unwrap_or(0.0) + rate.step);
+        (whole, leading) = (rate.with - base.ln_kappa, rate.without - base.ln_kappa);
+        resummation = rate.with - rate.linear;
         summary.path = Some((through.terms.orbits_whole / through.terms.orbits).ln());
         summary.saddle = Some(through.terms.top_first);
         summary.crossover_shape = Some(leading);
@@ -1401,6 +1462,54 @@ mod tests {
                 });
             }
             report.results
+        }
+    }
+
+    /// The rate over a barrier without anything across it is known. The sum about the
+    /// orbit is not what the plain rate misses next to the crossover, and the integral
+    /// over the energy is.
+    #[test]
+    fn the_integral_through_the_crossover_is_what_the_plain_rate_misses() {
+        let mut barrier = Asymmetric::new(12.0, 0.0);
+        let masses = [barrier.surface.mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[barrier.top.0],
+            e_ts: barrier.top.1,
+            molecule: false,
+            periodic: false,
+        };
+        let rigid = Rigid::of(&mut barrier.surface, &system).expect("the modes");
+        let mut shared = None;
+        for ratio in [1.1, 1.2, 1.35] {
+            let beta = ratio * rigid.beta_c;
+            let (plain, orbit) =
+                crate::anharmonic::tests::orbit_of(&mut barrier.surface, &system, beta);
+            let miss = barrier.exact(beta) - plain;
+            let path = Path::Orbit {
+                orbit: &orbit,
+                held: Held::Nothing,
+            };
+            let about = rigid.sum(&mut barrier.surface, &system, beta, &path);
+            let mut beyond = |beta: f64| {
+                let options = ColdOptions::default;
+                rigid.beyond_plain(
+                    &mut barrier.surface,
+                    &system,
+                    beta,
+                    plain,
+                    &options,
+                    &mut shared,
+                )
+            };
+            let (change, error) = beyond(beta).expect("next to the crossover");
+            println!(
+                "{ratio} {miss} {change} {error:.1e} {:?}",
+                about.as_ref().map(|sum| sum.gamma)
+            );
+            assert!((change - miss).abs() < error, "{change} {miss}");
+            assert!((about.expect("sum").gamma - miss).abs() > 0.1);
+            assert_eq!(beyond(1.6 * rigid.beta_c), None);
         }
     }
 

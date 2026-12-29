@@ -68,7 +68,7 @@ const FEWEST: usize = 8;
 const MOST: usize = 1024;
 /// The same for [`PathDerivatives::coupling_only`]. A second derivative along the
 /// path is not known better with more times where the Hessians have noise.
-const MOST_OF_COUPLING: usize = 128;
+const MOST_OF_COUPLING: usize = 256;
 
 /// Third derivatives and `V⁗(s,s,t,u)` at one time.
 struct Orders {

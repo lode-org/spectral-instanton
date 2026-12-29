@@ -139,8 +139,8 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
         }
         let check = row.resonance.as_ref();
         let refusal = check.and_then(|check| check.refusal.clone());
-        let coupling = row.path_coupling.as_ref();
-        let curved = coupling.is_some_and(|coupling| coupling.first_order.is_some());
+        // Where it was refused the row says so itself.
+        let curved = row.path_coupling.is_some();
         if check.is_some_and(|check| check.ends.is_some()) {
             if let Some(refusal) = refusal.filter(|_| !curved) {
                 row.warn(&format!(

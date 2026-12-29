@@ -645,9 +645,10 @@ fn apply(
             );
         }
         best.formula = match best.formula {
-            Formula::BendIntegrated | Formula::UniformBendIntegrated | Formula::BendAveraged => {
+            Formula::BendIntegrated | Formula::UniformBendIntegrated => {
                 Formula::BendIntegratedFromReactantLevel
             }
+            Formula::BendAveraged => Formula::BendAveraged,
             _ => Formula::FromReactantLevel,
         };
     }

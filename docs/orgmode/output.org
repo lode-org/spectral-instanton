@@ -281,7 +281,7 @@ This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar
 
 Where the integral moves the rate by no more than that part of the bar, the rate stays as it is, and the =bar= grows by the size of the shift, as =reason= says. A uniform rate has what the soft modes do at the saddle in its bar already, so there only the rest is added.
 
-=from-reactant-level= is the plain or the uniform rate without the energies below the lowest level of the reactants, see =reactant_level= below. =bend-integrated-from-reactant-level= is the same for the rate integrated over the bend.
+=from-reactant-level= is the plain or the uniform rate without the energies below the lowest level of the reactants, see =reactant_level= below. =bend-integrated-from-reactant-level= is the same for the rate integrated over the bend. A =bend-averaged= rate keeps its name there, and =reactant_level.shift= says what was left out.
 
 ** =warning=
 A row whose rate a resonance carries has a warning, see [[*=resonance=][resonance]]. A saddle or a reactant that is almost linear has a warning too, see [[file:limitations.org][the limitations]].

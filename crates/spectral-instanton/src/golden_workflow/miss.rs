@@ -18,6 +18,10 @@ use super::fixed_energy::NoResult;
 /// Most that the logarithm of the ratio and the error of the path lack of the miss. It is chosen
 /// and not derived: in 268 rows of models of three atoms with a known rate it was 0.066.
 const REST: f64 = 0.07;
+/// The same for the integral of a path on the surfaces of engines, whose fluctuations and partition
+/// function are not harmonic. In 40 models of a Morse bond whose product falls far out it was 0.082
+/// where nothing comes back, and the partition function alone was up to 0.27 from the harmonic one.
+const REST_OF_ENGINES: f64 = 0.12;
 /// Factor between the instanton and the integral, in either direction, from which on the instanton
 /// is no rate. On cooling from 80 to 50 K such a one rose by 200 times where the exact rate is flat.
 const USELESS: f64 = 10.0;
@@ -42,8 +46,9 @@ impl Miss {
     }
 
     /// The part of the error of `ln k`.
-    pub fn log_error(self) -> f64 {
-        REST + self.log_ratio.map_or(0.0, f64::abs)
+    pub fn log_error(self, has_engines: bool) -> f64 {
+        let rest = if has_engines { REST_OF_ENGINES } else { REST };
+        rest + self.log_ratio.map_or(0.0, f64::abs)
     }
 
     /// Refuses an instanton that is far from the integral.
@@ -81,10 +86,11 @@ mod tests {
             log_ratio: ratio.map(f64::ln),
             of_first_pass: true,
         };
-        assert_eq!(miss(None).log_error(), REST);
+        assert_eq!(miss(None).log_error(false), REST);
+        assert_eq!(miss(None).log_error(true), REST_OF_ENGINES);
         for ratio in [0.5, 2.0] {
             let known = miss(Some(ratio));
-            assert!((known.log_error() - 2.0_f64.ln() - REST).abs() < 1e-15);
+            assert!((known.log_error(false) - 2.0_f64.ln() - REST).abs() < 1e-15);
             assert!(known.require_rate().is_ok());
         }
         assert!(miss(None).require_rate().is_ok());

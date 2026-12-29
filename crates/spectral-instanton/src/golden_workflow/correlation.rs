@@ -463,6 +463,33 @@ impl Correlation {
         exp_certified(self.log(s, t).log_modulus() - start.log)
     }
 
+    /// How much of the function comes back after its first decay, over what the first pass has, on
+    /// the line of the product time `s`.
+    ///
+    /// It counts what the modulus is above its smallest value so far, over two periods of the
+    /// slowest vibration of the reactant. So a slow decay is no return, and neither is the end of
+    /// the first pass over a product that is nearly straight and has no period of its own.
+    pub fn returned_to_reactant(&self, s: f64) -> Option<f64> {
+        let line = self.line(s)?;
+        let start = self.start(line)?;
+        let slowest = (self.states[0].frequencies.iter())
+            .map(|w| w.re)
+            .filter(|w| *w * self.beta > FLAT)
+            .fold(f64::INFINITY, f64::min);
+        let step = 0.25 / start.width;
+        let count = (4.0 * PI / slowest / step).ceil().min(MOST_TIMES as f64) as usize;
+        let mut lowest = 1.0_f64;
+        let (mut first, mut later) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        for k in 0..count {
+            let value = self.modulus(line, start, (k as f64 + 0.5) * step);
+            lowest = lowest.min(value);
+            first.push(lowest);
+            later.push(value - lowest);
+        }
+        let share = exact_sum_f64(&later) / exact_sum_f64(&first);
+        share.is_finite().then_some(share)
+    }
+
     /// The function along the line of the product time `s`, or `None` as for
     /// [`Self::log_start`].
     pub fn behaviour(&self, s: f64) -> Option<Behaviour> {
@@ -954,6 +981,31 @@ mod tests {
         assert!(settled(1.0).is_none());
         let all = settled(1.4).unwrap();
         assert!(all.log.is_finite(), "{all:?}");
+    }
+
+    /// A molecule on a gentle slope is still close to the crossing point after one vibration of the
+    /// reactant, and on a steep one it is far away.
+    #[test]
+    fn a_straight_product_has_a_return_where_its_slope_is_gentle() {
+        let frequency = 1_000.0 * super::super::INVERSE_CM;
+        let beta = 1.0 / (crate::units::KB_HARTREE * 500.0);
+        let returned = |slope: f64| {
+            let slope = slope * frequency.powf(1.5);
+            let surfaces = [
+                (
+                    0.0,
+                    &[4.0 * frequency.powf(1.5)][..],
+                    &[frequency * frequency][..],
+                ),
+                (0.0, &[-slope][..], &[0.0][..]),
+            ];
+            let correlation = Correlation::new(surfaces, beta).unwrap();
+            let from = correlation.path(0.5).unwrap().time;
+            let time = correlation.smallest(from, |_| 0.0).unwrap();
+            correlation.returned_to_reactant(time).unwrap()
+        };
+        let [gentle, steep] = [0.3, 2.0].map(returned);
+        assert!(gentle > 0.1 && steep < 1e-3, "{gentle} and {steep}");
     }
 
     /// A product without a force constant along one vibration never comes back in it. With a very

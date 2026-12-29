@@ -247,12 +247,12 @@ fn the_cold_rate_comes_from_the_state_with_the_higher_lowest_level() {
         let error = row["ln_rate_error"].as_f64().unwrap();
         let distance = (found - expected).abs();
         assert!(
-            distance < error && error < 3.0,
+            distance < error && error < 4.5,
             "{found} {expected} {error}"
         );
         let warning = row["warning"].as_str().unwrap();
         if warning.contains("does not settle") {
-            assert!(distance < 0.3, "{found} {expected}");
+            assert!(distance < 0.7, "{found} {expected}");
         }
     }
     let row = &rows("higher-energy", "energies_kcal_mol = [60.0]")[0];

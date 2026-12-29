@@ -132,6 +132,22 @@ struct Estimate {
     error: f64,
 }
 
+/// Second derivatives without those along `slope`, or `None` where the surface does not bend up
+/// along it.
+fn without_rise(slope: &[f64], hessian: &[f64]) -> Option<Vec<f64>> {
+    let n = slope.len();
+    let square = exact_dot_f64(slope, slope);
+    let along: Vec<f64> = (hessian.chunks_exact(n))
+        .map(|row| exact_dot_f64(row, slope) / square)
+        .collect();
+    let rise = exact_dot_f64(&along, slope) / square;
+    let cell = |(k, value): (usize, &f64)| {
+        let (i, j) = (k / n, k % n);
+        value - along[i] * slope[j] - slope[i] * along[j] + rise * slope[i] * slope[j]
+    };
+    (rise > 0.0).then(|| hessian.iter().enumerate().map(cell).collect())
+}
+
 impl Channel<'_> {
     /// The function of the quadratic surfaces that do not turn, and the time of their path.
     ///
@@ -147,9 +163,16 @@ impl Channel<'_> {
     /// The paths of files take straight steps, and those of engines the real surfaces.
     fn surfaces_of_the_paths(&self) -> [(f64, &[f64], &[f64]); 2] {
         match self.molecule.engines {
-            Some(_) => self.best_surfaces(),
-            None => self.surfaces(),
+            Some(_) if self.takes_bonds() => self.best_surfaces(),
+            _ => self.surfaces(),
         }
+    }
+
+    /// Whether the integral has the lengths, angles and torsions as coordinates. With one linear
+    /// structure and one bent one the bend is a pair in one of them, which no harmonic angle
+    /// describes. A model with a known rate shows that straight steps are closer.
+    fn takes_bonds(&self) -> bool {
+        self.in_bonds.is_some() && !self.only_one_is_linear()
     }
 
     /// The same of other surfaces.
@@ -202,7 +225,8 @@ impl Channel<'_> {
             return Some(0.0);
         }
         let time = beta - path.orbit.tau();
-        let whole = Correlation::new(self.surfaces_of_the_paths(), beta).ok()?;
+        // The fluctuations of a straight path are those of straight steps across it.
+        let whole = Correlation::new(self.surfaces(), beta).ok()?;
         let whole = whole.log_start(time)?;
         Some(whole - self.fixed_correlation(beta, has_bend)?.0.log_start(time)?)
     }
@@ -316,6 +340,52 @@ impl Channel<'_> {
         }
     }
 
+    /// The part of the correlation function that comes back with the vibrations that the reactant
+    /// of an engine has at its minimum.
+    ///
+    /// The second derivatives at the crossing point do not have the period of a bond that is far
+    /// out there: a Morse curve is flat close to it, and the surfaces of the crossing point then
+    /// show no return. Here the reactant is quadratic around its minimum and goes through the
+    /// crossing point with the energy of the product. A product that falls more and more slowly
+    /// has a minimum on its quadratic surface only, so one that takes the molecule apart is
+    /// straight along its slope. `None` where this function has no line.
+    fn returned_to_minimum(&self, beta: f64, calls: &mut SurfaceCalls) -> Option<f64> {
+        let molecule = self.molecule;
+        let engines = molecule.engines.as_ref()?;
+        let (place, reactant) = self.reduced(&molecule.minimum, &molecule.reactant)?;
+        let slope: Vec<f64> = (reactant.hessian.chunks_exact(place.len()))
+            .map(|row| -exact_dot_f64(row, &place))
+            .collect();
+        let [_, (energy, fall, hessian)] = self.best_surfaces();
+        let share = |hessian: &[f64]| {
+            let surfaces = [
+                (energy, &slope[..], &reactant.hessian[..]),
+                (energy, fall, hessian),
+            ];
+            let correlation = Correlation::new(surfaces, beta).ok()?;
+            let from = self.stationary_path(&correlation).ok()?.time;
+            correlation.returned_to_reactant(correlation.smallest(from, |_| 0.0)?)
+        };
+        let held = share(hessian);
+        let Some(straight) = without_rise(fall, hessian) else {
+            return held;
+        };
+        let open = share(&straight);
+        if [held, open].iter().flatten().all(|share| *share < SMALL) {
+            return held;
+        }
+        let mut cost = Cost::default();
+        let masses = coordinate_masses(&molecule.masses_amu);
+        let apart = engines.product_falls_apart(&molecule.crossing, &masses, &mut cost);
+        calls.gradients += cost.gradients;
+        calls.hessians += cost.hessians;
+        if apart {
+            open
+        } else {
+            held
+        }
+    }
+
     /// Puts the later passes of an engine into the error, which has the first one until then.
     ///
     /// Their phase depends on the energy of the product, so what they change on the harmonic
@@ -328,7 +398,9 @@ impl Channel<'_> {
         beta: f64,
         has_bend: bool,
     ) -> Beyond {
+        let unseen = (self.returned_to_minimum(beta, &mut beyond.calls)).unwrap_or(0.0);
         if !check.returns() {
+            beyond.error = beyond.error.map(|first| first + unseen);
             return beyond;
         }
         // Where the product bends down, its harmonic surface takes the molecule away for good,
@@ -358,7 +430,7 @@ impl Channel<'_> {
         beyond.error = beyond
             .error
             .zip(later())
-            .map(|(first, later)| first + later);
+            .map(|(first, later)| first + later.max(unseen));
         beyond
     }
 
@@ -409,7 +481,7 @@ impl Channel<'_> {
         ln_bend: Option<f64>,
     ) -> Beyond {
         let straight = self.beyond_by_paths(path, check, beta, coupling, ln_bend);
-        if self.molecule.engines.is_some() || self.in_bonds.is_none() {
+        if self.molecule.engines.is_some() || !self.takes_bonds() {
             return straight;
         }
         let log_coupling = ln_certified(coupling.abs());
@@ -423,21 +495,28 @@ impl Channel<'_> {
             .iter()
             .flatten()
             .any(|share| *share > DOUBTFUL_RETURN);
-        if !much && !check.returns() {
-            // The files do not say which steps the molecule takes, so the error has all that the
-            // integral in straight steps changes, and its own error.
-            let with_straight = |own: Option<f64>, other: Option<f64>| match (own, other) {
-                (Some(own), Some(other)) => Some(own.max(other + straight.log.abs())),
-                (own, _) => own,
-            };
-            found.error = with_straight(found.error, straight.error);
-            found.first_pass = with_straight(found.first_pass, straight.first_pass);
+        // The files do not say which steps the molecule takes, so the error has that of the rate in
+        // straight steps too. Where nothing comes back it also has all that the integral changes
+        // there.
+        let much = much || check.returns();
+        let moved = if much {
+            found.log - straight.log
+        } else {
+            straight.log
+        };
+        let larger = |own: Option<f64>, other: Option<f64>| {
+            let other = other.map(|error| error + moved.abs());
+            own.into_iter().chain(other).reduce(f64::max)
+        };
+        found.error = larger(found.error, straight.error);
+        if !much {
+            found.first_pass = larger(found.first_pass, straight.first_pass);
         }
         found
     }
 
     /// The rate from paths at other times and the integral of the surfaces that they are on.
-    fn beyond_by_paths(
+    pub(super) fn beyond_by_paths(
         &self,
         path: &LobattoGoldenRate,
         check: &Check,
@@ -780,7 +859,7 @@ fn another(points: &[Lifted], wanted: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::counted_twice;
+    use super::{counted_twice, without_rise};
 
     #[test]
     fn no_more_counts_twice_than_the_factor_or_the_integral_has() {
@@ -789,5 +868,22 @@ mod tests {
         assert_eq!(counted_twice(0.25, 0.5), [0.25, 0.25]);
         assert_eq!(counted_twice(0.25, -0.5), [0.0, 0.0]);
         assert_eq!(counted_twice(0.25, 0.0), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_surface_without_its_rise_is_straight_along_its_slope() {
+        let slope = [3.0, 4.0];
+        let straight = without_rise(&slope, &[2.0, 0.5, 0.5, 1.0]).unwrap();
+        for row in straight.chunks_exact(2) {
+            assert!((row[0] * slope[0] + row[1] * slope[1]).abs() < 1e-14);
+        }
+        let across = [-0.8, 0.6];
+        let bend = |hessian: &[f64]| -> f64 {
+            let cells = hessian.iter().enumerate();
+            cells.map(|(k, h)| h * across[k / 2] * across[k % 2]).sum()
+        };
+        let before = bend(&[2.0, 0.5, 0.5, 1.0]);
+        assert!((bend(&straight) - before).abs() < 1e-14);
+        assert!(without_rise(&slope, &[-2.0, 0.0, 0.0, -1.0]).is_none());
     }
 }

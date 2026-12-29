@@ -277,6 +277,10 @@ fn a_bond_whose_second_path_has_the_rate_gets_the_exact_one() {
         (off_warm - on_line(warm).ln()).abs() < 0.03,
         "{off_warm}: {warm:#}"
     );
+    assert!(
+        off_warm.abs() < number(warm, "ln_rate_error"),
+        "{off_warm}: {warm:#}"
+    );
     assert_eq!(cold["status"], "approximate", "{cold:#}");
     assert!((on_line(cold) - 0.109).abs() < 0.005, "{cold:#}");
     assert!(
@@ -386,7 +390,7 @@ const METHYL: &str = "spring 0 2 0.35 2.071834935510070\n\
     spring 2 4 0.05 3.377499074759310\n\
     spring 3 4 0.05 3.377499074759310\n";
 
-/// The row of a methyl group whose minimum has its hydrogens in this order.
+/// The rows of a methyl group whose minimum has its hydrogens in this order.
 fn methyl(name: &str, order: [usize; 3]) -> Value {
     let place = directory(name);
     let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
@@ -423,7 +427,7 @@ fn methyl(name: &str, order: [usize; 3]) -> Value {
         "config.toml",
         r#"
             schema_version = 1
-            temperatures = [120.0]
+            temperatures = [120.0, 200.0]
             [system]
             name = "methyl group"
             [model]
@@ -439,7 +443,7 @@ fn methyl(name: &str, order: [usize; 3]) -> Value {
         "#
         .to_string(),
     );
-    golden_rule(&place.join("config.toml"))["results"][0].clone()
+    golden_rule(&place.join("config.toml"))["results"].clone()
 }
 
 /// The hydrogens of a methyl group have their numbers by chance. In the other order two of them
@@ -449,9 +453,14 @@ fn the_order_of_equal_atoms_does_not_change_the_check_on_the_line() {
     let [same, other] = [("methyl", [0, 1, 2]), ("methyl-exchanged", [0, 2, 1])]
         .map(|(name, order)| methyl(name, order));
     let ratio = |row: &Value| number(&row["channels"][0], "instanton_over_exact_on_line");
-    assert!((ratio(&same) - 1.47).abs() < 0.02, "{same}");
-    assert!((ratio(&other) / ratio(&same) - 1.0).abs() < 1e-6, "{other}");
-    for row in [&same, &other] {
-        assert_eq!(row["status"], "approximate", "{row}");
+    for (place, expected, status) in [(0, 1.47, "approximate"), (1, 1.32, "ok")] {
+        let [same, other] = [&same[place], &other[place]];
+        assert!((ratio(same) - expected).abs() < 0.02, "{same}");
+        assert!((ratio(other) / ratio(same) - 1.0).abs() < 1e-6, "{other}");
+        for row in [same, other] {
+            assert_eq!(row["status"], status, "{row}");
+            // The distance on the line is in the error, also of a row that is ok.
+            assert!(number(row, "ln_rate_error") >= ratio(row).ln(), "{row}");
+        }
     }
 }

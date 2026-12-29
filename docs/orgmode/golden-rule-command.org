@@ -139,7 +139,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =rate_per_s=, =exact_rate_per_s=  | Both rates in s⁻¹.                                                                               |
 | =classical_rate_per_s=            | Marcus theory, $\frac{\Delta^2}{\hbar} \sqrt{\pi \beta / \lambda}\, e^{-\beta (\lambda - \epsilon)^2 / 4 \lambda}$, in s⁻¹. |
 | =ln_rate=                         | Logarithm of =rate_per_s=.                                                                       |
-| =ln_rate_error=                   | Estimated numerical error of =ln_rate=. With an [[*The integral over real time][integral over real time]] it is the estimated distance to the exact rate, or null when nothing can estimate it. When a molecule comes back, this is the error of the first pass, see [[*A molecule with engines][there]]. With states from potlibc it also has [[*What the instanton leaves out][what the first pass leaves out]]. |
+| =ln_rate_error=                   | Estimated numerical error of =ln_rate=. With an [[*The integral over real time][integral over real time]] it is the estimated distance to the exact rate, or null when nothing can estimate it. When a molecule comes back, this is the error of the first pass, see [[*A molecule with engines][there]]. With states from potlibc it also has [[*What the instanton leaves out][what the first pass leaves out]]. With two engines an instanton also has its [[*Check of an instanton between engines][distance from the exact rate on a line]] in it. |
 | =noise_bar=                       | The part of =ln_rate_error= that [[*Noise of the forces][noise of the forces and energies]] makes. Only for a molecule with engines. |
 | =action=                          | $S / \hbar$ of the path.                                                                         |
 | =product_time_fraction=           | Share of $\beta\hbar$ that the path spends on the product. It is negative for $\epsilon > \lambda$. |
@@ -157,7 +157,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 
 CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. =git_sha= is last, and there is no wall time. A table with energies and temperatures has the columns of the rows at the energies and then those that only the averages have. An average has no =energy_kcal_mol=, a row at an energy has no =temperature_k=, and a cell without a value is empty.
 
-=ln_rate_error= says how well the instanton equations are solved. Only with states from potlibc does it have more, see [[*What the instanton leaves out][there]]. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example. It is null when a [[*Warnings of a molecule][molecule comes back]] to the crossing point.
+=ln_rate_error= says how well the instanton equations are solved. Only with states from potlibc and [[*Check of an instanton between engines][between two engines]] does it have more, see [[*What the instanton leaves out][there]] for the first. It does not contain the error of the instanton itself, which is the [[*Distance to the exact rate][distance to the exact rate]]: 0.9 % in the example. It is null when a [[*Warnings of a molecule][molecule comes back]] to the crossing point.
 
 * The exact rate
 The rate is $\Delta^2$ times the integral of the flux correlation function over real time. It is taken along the line of the stationary imaginary time, where the integrand has no phase to first order. The integral ends at the first decay, where the integrand is below $10^{-12}$, as for the continuous bath. When this takes longer than half a period of the slowest mode, =exact_refusal= says so.
@@ -1111,11 +1111,13 @@ An instanton is one path with harmonic fluctuations around it. In a well that is
 
 | Ratio                                                     | Row                                                                                                                                           |
 |-----------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|
-| Within a factor of 1.1                                    | As without the check.                                                                                                                         |
-| Within a factor of 1.5 for two atoms, or of 1.35 for more | The same rate and =status=, with the ratio in =warning=.                                                                                      |
+| Within a factor of 1.1                                    | The same rate and =status=. =ln_rate_error= has the logarithm of the ratio.                                                                   |
+| Within a factor of 1.5 for two atoms, or of 1.35 for more | The same, with the ratio in =warning=.                                                                                                        |
 | Further away, two atoms                                   | The rate is divided by the ratio, because the line is the only vibration. It is =approximate=, and =ln_rate_error= has 0.05 for the rotation. |
-| Further away, more atoms                                  | The rate of the instanton, =approximate=, and =ln_rate_error= has the logarithm of the ratio.                                                 |
+| Further away, more atoms                                  | The rate of the instanton, =approximate=, with the logarithm of the ratio in =ln_rate_error=.                                                 |
 | Further away than a factor of 100, more atoms             | =refused=, with the ratio in the reason.                                                                                                      |
+
+An instanton that stays the rate has its distance from the exact rate on the line in =ln_rate_error=, however small it is. For two atoms the line is the whole molecule but its rotation, so the error has 0.05 for that too and holds the exact rate. With more atoms the vibrations beside the line can add to it.
 
 Equal atoms can have other numbers in the file of the minimum than in that of the crossing point, and on a line between the two they would go through each other. The line therefore starts at the image of the minimum that lies nearest to the hop, with atoms of the same element and mass exchanged and with the mirror image where that is nearer. When the engine of the reactant has another energy there, because it tells equal atoms apart by their numbers, the line starts at the minimum of the file.
 

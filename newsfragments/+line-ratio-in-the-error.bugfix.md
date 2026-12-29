@@ -1,0 +1,1 @@
+The error of a `golden-rule` instanton between two engines now holds its distance from the exact rate on the line from the minimum to the hop. The ratio of the two was printed, but it came into `ln_rate_error` only from a factor of 1.35 on, so a row could be `ok` with an error of 0.0002 beside a ratio of 1.32.

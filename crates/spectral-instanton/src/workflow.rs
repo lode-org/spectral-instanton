@@ -5215,11 +5215,19 @@ impl EngineSurface {
     /// Refuse an orbit on which the surface jumps, where the products have a shorter step. The
     /// step was too long where a product failed first, and the jump can be at another place that
     /// the shorter displacements do not reach.
+    ///
+    /// With the first step nothing is refused. Where products took different steps, the first
+    /// one then stays for an orbit with a jump.
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
-        if self.factor >= 1.0 || self.jumped {
+        let first_step = self.factor >= 1.0;
+        if self.jumped || first_step && self.mixed.is_none() {
             return Ok(());
         }
         let rough = self.roughness(&ORBIT_INTERVALS, |share| at(share * std::f64::consts::PI))?;
+        if first_step {
+            self.mixed.take_if(|_| rough == Rough::Jump);
+            return Ok(());
+        }
         self.jumped = rough == Rough::Jump;
         if !self.jumped {
             return Ok(());
@@ -7553,6 +7561,23 @@ mod tests {
         // The direct determinant with the first step would take as many again.
         let forces = found.evaluations.forces;
         assert!(forces < 20_000, "{forces}");
+    }
+
+    /// A shorter step fits the last product that needed another one, and would be refused for
+    /// the kink on the orbit. The points gave a rate with the first step, and it stays.
+    #[test]
+    fn a_kink_on_the_orbit_costs_no_rate_from_points() {
+        quartic::JUMP.set([0.0150, 1.02e-3, 0.0]);
+        quartic::WIDER.set(0.0199 / quartic::NARROW[1]);
+        let mut config = barrier_config(&[274.8], Strictness::Production);
+        config.determinant = crate::DeterminantRoute::Interpolated;
+        let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+        quartic::JUMP.set([0.0; 3]);
+        quartic::WIDER.set(1.0);
+        let value = row.ln_kappa.expect("a rate");
+        let bar = row.stopping_bar.total.expect("a bar");
+        assert!((value - 24.568_244_2).abs() <= bar, "{value} {bar:e}");
+        assert_eq!(row.evaluations.hvp_step_bohr, None);
     }
 
     /// Displacements meet a kink that the orbit does not reach. That is no jump for the other

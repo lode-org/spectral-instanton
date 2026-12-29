@@ -264,7 +264,9 @@ with $\delta$ the change by the last channel. The recommended rate has none of t
 V'''(e,a,b) = \frac{d}{ds} V''(a,b), \qquad V''''(e,a,b,c) = \frac{d}{ds} V'''(a,b,c) ,
 \]
 
-so Hessians on the path are enough. Everything purely across the path is taken as zero. On a straight path whose spring changes along it, this is the whole first order. On a strongly bent one it is most of it: the orbit cuts the corner, and what is harmonic across the valley is then not quite harmonic across the orbit.
+so Hessians on the path are enough. Everything purely across the path is taken as zero. On a straight path whose spring changes along it and is harmonic, this is the whole first order. On a strongly bent one it is most of it: the orbit cuts the corner, and what is harmonic across the valley is then not quite harmonic across the orbit.
+
+A real vibration across the path is anharmonic by itself, often with the other sign. Where the part above is large, the bar therefore gets the whole sum if that is smaller. Towards the crossover the orbit shrinks to the saddle and the mode along it turns soft, so the sum about it grows without limit while the rate stays finite. There the integral over the energy of [[*Through the crossover temperature][the rate through the crossover]] takes its place. Each orbit in it gets the first order of its own fluctuations with the period held, and the difference to the plain rate is the whole first order.
 
 *The higher side of the barrier.* The path has two ends, and nothing reacts at an energy below the lowest level $E_0$ of the higher one. The orbits do not know this: a cold orbit can lie below $E_0$, and the rate over it is then too high. The recommended rate is therefore the integral over the energies from $E_0$ up. A rotation counts with the part $1 - I_\mathrm{saddle}/I_\mathrm{end}$ of its $k_B T / 2$, because its angular momentum stays and the rest of its energy never leaves the rotation.
 

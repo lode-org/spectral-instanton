@@ -62,11 +62,14 @@ impl CouplingSummary {
     /// The smaller of the two first orders, with its numerical error.
     fn smaller(&self) -> Option<(f64, f64)> {
         let along = (self.first_order?, self.numerical.unwrap_or(0.0));
+        Some(self.smaller_whole().unwrap_or(along))
+    }
+
+    /// The whole first order where it is the smaller one.
+    fn smaller_whole(&self) -> Option<(f64, f64)> {
+        let along = (self.first_order?, self.numerical.unwrap_or(0.0));
         let whole = self.whole.zip(self.whole_numerical);
-        Some(match whole {
-            Some(whole) if size(whole) < size(along) => whole,
-            _ => along,
-        })
+        whole.filter(|whole| size(*whole) < size(along))
     }
 }
 
@@ -207,14 +210,16 @@ fn widen(row: &mut RateRecord) {
     if crossover::best(row).is_none() {
         return;
     }
-    let Some(smaller) = row
-        .path_coupling
-        .as_ref()
-        .and_then(CouplingSummary::smaller)
-    else {
+    let Some(summary) = &row.path_coupling else {
         return;
     };
-    let part = new_part(row, size(smaller));
+    let Some(smaller) = summary.smaller() else {
+        return;
+    };
+    // The whole has the bend with its own potential, and the estimate of that is in the
+    // bar already.
+    let bend = (summary.smaller_whole()).and(row.bend_left_out);
+    let part = (new_part(row, size(smaller)) - bend.map_or(0.0, f64::abs)).max(0.0);
     if let Some(summary) = &mut row.path_coupling {
         summary.bar = Some(part);
     }
@@ -356,6 +361,12 @@ mod tests {
             let (bar, found) = widened(with(whole));
             assert!((found.expect("a part") - part).abs() < 1e-12);
             assert!((bar.expect("a bar") - 0.04 - part).abs() < 1e-12);
+        }
+        // The whole has the estimate of the bend in it, and the part along the path not.
+        for (whole, part) in [(-0.1, 0.059), (-0.02, 0.0), (0.9, 0.386)] {
+            let mut row = with(whole);
+            row.bend_left_out = Some(-0.03);
+            assert!((widened(row).1.expect("a part") - part).abs() < 1e-12);
         }
         let status = |mut row: RateRecord| {
             mark(&mut row);

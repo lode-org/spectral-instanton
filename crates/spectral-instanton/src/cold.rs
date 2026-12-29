@@ -27494,13 +27494,6 @@ pub(crate) mod tests {
             let system = barrier.system();
             let apart = Some(apart);
             let mut pes = TwiceMeasuredBarrier { barrier, apart };
-            let orbit = cold_orbit(
-                &mut pes,
-                &system,
-                beta,
-                ColdOptions::default(),
-                ColdPreconditioner::Saddle,
-            )?;
             let rate = cold_ln_kappa(&mut pes, &system, beta)?;
             let error = (rate.log_kappa - 7.064_836_795).abs();
             assert_eq!(error < 1.0e-5, moves, "{apart:?}: {error:e}");

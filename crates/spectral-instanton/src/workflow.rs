@@ -457,6 +457,10 @@ pub struct RateRecord {
     /// the products.
     #[serde(skip)]
     pub unsettled: Option<Recommendation>,
+    /// How far the integral over the bend would move the recommended rate, where its bar
+    /// has the estimate of that.
+    #[serde(skip)]
+    pub bend_left_out: Option<f64>,
     /// What can make the rate wrong by more than its bar.
     pub warning: Option<String>,
     /// The plain rate of the single orbit at this temperature.
@@ -1485,6 +1489,7 @@ fn run_surface(
                         status: "ok",
                         recommended: None,
                         unsettled: None,
+                        bend_left_out: None,
                         warning: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
@@ -3703,6 +3708,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         status: "ok",
         recommended: None,
         unsettled: None,
+        bend_left_out: None,
         warning: None,
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
@@ -3767,6 +3773,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         status: "refused",
         recommended: None,
         unsettled: None,
+        bend_left_out: None,
         warning: None,
         formula: None,
         ln_kappa: None,
@@ -7956,6 +7963,7 @@ mod tests {
             refusal: None,
             recommended: None,
             unsettled: None,
+            bend_left_out: None,
             warning: None,
             uniform: None,
             plain_refusal: None,
@@ -8631,6 +8639,7 @@ mod tests {
             refusal,
             recommended: None,
             unsettled: None,
+            bend_left_out: None,
             warning: None,
             uniform: None,
             plain_refusal: None,

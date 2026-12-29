@@ -989,6 +989,7 @@ fn charge_soft_modes(row: &mut RateRecord) {
 /// error. This comes after every step that can take the bar away, because the reason
 /// says that the bar has the shift.
 fn charge_unused_integral(row: &mut RateRecord, counts: f64) {
+    row.bend_left_out = None;
     let unused = (row.recommended.as_ref())
         .is_some_and(|best| matches!(best.formula, Formula::Plain | Formula::Uniform));
     if !unused || plain_is_wrong(row) || missing_error(row).is_some() {
@@ -1005,6 +1006,7 @@ fn charge_unused_integral(row: &mut RateRecord, counts: f64) {
         );
         (gap, 0.0, what)
     } else if let Some((shift, error)) = shift_left_out(row, held) {
+        row.bend_left_out = Some(shift);
         let gap = shift.abs();
         let what = format!(
             "The bar contains how far the integral over the bend would move ln kappa, {gap:.2} \

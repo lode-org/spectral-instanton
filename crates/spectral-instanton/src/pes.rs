@@ -2214,7 +2214,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 35);
+        assert_eq!(methods.len(), 36);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();

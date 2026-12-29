@@ -403,7 +403,7 @@ static void softens_product(const double *x, const double *v, double *product)
  * follow. */
 static double stiffness(const surface *s, double x, double *slope, double *curvature)
 {
-    double wave = 38.0 / width(), high = is(s, "ripples") ? 0.1 * across : 0.0;
+    double wave = 41.0 / width(), high = is(s, "ripples") ? 0.02 * across : 0.0;
     *slope = high * wave * cos(wave * x);
     *curvature = -high * wave * wave * sin(wave * x);
     return across + high * sin(wave * x);

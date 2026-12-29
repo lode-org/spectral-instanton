@@ -7,7 +7,7 @@ use std::time::Instant;
 use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certified};
 use serde::Serialize;
 
-use super::correlation::{window, WIDTHS};
+use super::correlation::{window, Average, WIDTHS, WINDOWS};
 use super::lowest_levels::{SharpLevel, SmoothPart};
 use super::molecule::PATH_GOAL;
 use super::{
@@ -74,9 +74,9 @@ pub struct EnergyRecord {
     /// of them is not known. The separate levels of a small molecule are not in it, see
     /// `level_scatter`.
     ///
-    /// A molecule with an `energy_average` has the largest distance in it that this one has, in place
-    /// of the parts that steepest descent and the integral over the time leave. With engines the
-    /// larger one of both counts.
+    /// A molecule with an `energy_average` has the distance to its exact rate at the width `k_B T` in
+    /// place of the parts that steepest descent and the integral over the time leave. With engines
+    /// the larger one of both counts. It is `None` where this exact rate depends on the window.
     pub ln_error: Option<f64>,
     /// How far the row is from the exact rate of the harmonic surfaces of a molecule.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,40 +145,84 @@ pub struct EnergyRecord {
 /// the width of the average.
 #[derive(Clone, Debug, Serialize)]
 pub struct EnergyAverage {
-    /// `k_B T` at the stationary temperature, and the narrower widths that `ln_error` covers too.
-    /// These are one half and one quarter of it, where they do not take too many times.
+    /// `k_B T` at the stationary temperature, which `ln_error` has, and one half and one quarter of
+    /// it, where they do not take too many times.
     pub widths_kcal_mol: Vec<f64>,
-    /// Instanton over exact rate for each of them.
-    pub ratios_to_exact: Vec<f64>,
+    /// Instanton over exact rate for each of them. `None` where the average is not positive.
+    pub ratios_to_exact: Vec<Option<f64>>,
+    /// The first average, as the logarithm of the exact rate over that of the instanton.
+    #[serde(skip)]
+    thermal: Average,
 }
 
 /// Differences of the logarithm between the widths from which on a row has a warning.
 const DOUBTFUL_WIDTHS: f64 = 0.1;
 
 impl EnergyAverage {
-    /// `distances` are the logarithms of the exact rate over that of the instanton.
-    pub(super) fn new(thermal: f64, distances: &[f64]) -> Self {
+    /// `distances` are the logarithms of the exact rate over that of the instanton, the first one for
+    /// the width `thermal`.
+    pub(super) fn new(thermal: f64, distances: &[Average]) -> Option<Self> {
         let widths = WIDTHS.iter().zip(distances);
-        Self {
+        let ratio = |one: &Average| one.own().map(|log| exp_certified(-log));
+        Some(Self {
             widths_kcal_mol: widths
                 .map(|(width, _)| width * thermal / KCAL_MOL)
                 .collect(),
-            ratios_to_exact: distances.iter().map(|log| exp_certified(-log)).collect(),
-        }
+            ratios_to_exact: distances.iter().map(ratio).collect(),
+            thermal: *distances.first()?,
+        })
     }
 
-    pub(super) fn warning(&self) -> Option<String> {
-        let ends = |values: &[f64]| {
-            let least = values.iter().copied().fold(f64::INFINITY, f64::min);
-            (least, values.iter().copied().fold(0.0, f64::max))
+    /// Whether the exact rate at the first width is one that can check a rate.
+    pub(super) fn is_steady(&self) -> bool {
+        self.thermal.steady().is_some()
+    }
+
+    /// `estimate` is the error that the row would have without this comparison.
+    pub(super) fn warning(&self, estimate: Option<f64>) -> Option<String> {
+        let ends = |values: &mut dyn Iterator<Item = f64>| {
+            values.fold((f64::INFINITY, 0.0_f64), |(least, most), value| {
+                (least.min(value), most.max(value))
+            })
         };
-        let (least, most) = ends(&self.ratios_to_exact);
-        let (narrow, wide) = ends(&self.widths_kcal_mol);
-        (ln_certified(most / least) > DOUBTFUL_WIDTHS).then(|| {
+        if !self.is_steady() {
+            let thermal = self.widths_kcal_mol[0];
+            let [wide, narrow] = [WINDOWS[0], WINDOWS[2]].map(|window| window * thermal);
+            let found = if self.thermal.0.contains(&None) {
+                "it is not always positive".to_string()
+            } else {
+                let mut ratios = self
+                    .thermal
+                    .0
+                    .iter()
+                    .flatten()
+                    .map(|log| exp_certified(-log));
+                let (least, most) = ends(&mut ratios);
+                format!("the instanton is {least:.2} to {most:.2} times it")
+            };
+            let estimate = estimate.map_or_else(String::new, |estimate| {
+                format!(". The estimate of the error without this check is {estimate:.2}")
+            });
+            return Some(format!(
+                "the levels of the harmonic surfaces show one by one, so the average of their exact \
+                 rate over the energy depends on its window: for {narrow:.2} to {wide:.2} kcal/mol \
+                 {found}. It cannot check this rate, and the row has no ln_error{estimate}"
+            ));
+        }
+        let (least, most) = ends(&mut self.ratios_to_exact.iter().flatten().copied());
+        let (narrow, wide) = ends(&mut self.widths_kcal_mol.iter().copied());
+        let vanishes = self.ratios_to_exact.contains(&None);
+        (vanishes || ln_certified(most / least) > DOUBTFUL_WIDTHS).then(|| {
+            let vanishes = if vanishes {
+                ", and for a narrow one this rate is not positive"
+            } else {
+                ""
+            };
             format!(
                 "the exact rate of the harmonic surfaces depends on the width of the average over \
                  the energy, because the levels show one by one: from {narrow:.2} to {wide:.2} \
-                 kcal/mol the instanton is {least:.2} to {most:.2} times this rate"
+                 kcal/mol the instanton is {least:.2} to {most:.2} times this rate{vanishes}. \
+                 ln_error is for {wide:.2} kcal/mol"
             )
         })
     }
@@ -487,19 +531,25 @@ pub(super) fn level_scatter(
 }
 
 /// Warning of a rate at an energy where the separate levels of the reactant count. `width` is that
-/// of [`level_scatter`], and `measured` says that the row has an [`EnergyAverage`].
-pub(super) fn separate_levels(scatter: f64, width: f64, measured: bool) -> Option<String> {
+/// of [`level_scatter`].
+pub(super) fn separate_levels(
+    scatter: f64,
+    width: f64,
+    average: Option<&EnergyAverage>,
+) -> Option<String> {
     (scatter > DOUBTFUL_SCATTER).then(|| {
-        let within = if measured {
-            "ln_error has this on the harmonic surfaces, for the widths in energy_average"
-        } else {
-            "ln_error does not contain it"
+        let within = match average {
+            Some(average) if average.is_steady() => {
+                ". ln_error has this on the harmonic surfaces, for this width"
+            }
+            Some(_) => "",
+            None => ". ln_error does not contain it",
         };
         format!(
             "the reactant has separate levels at this energy: averaged over {:.2} kcal/mol, the width \
              in which N(E) changes by a factor of e, their number differs by about {:.0} % from the \
-             smooth density of states, and the exact rate can differ by twice as much from this one. \
-             {within}",
+             smooth density of states, and the exact rate can differ by twice as much from this \
+             one{within}",
             width / KCAL_MOL,
             100.0 * scatter
         )
@@ -1093,9 +1143,9 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         values.join(";")
     };
     let smooth = row.without_lowest_levels;
-    let averages = |values: fn(&EnergyAverage) -> &Vec<f64>| {
+    let averages = |values: fn(&EnergyAverage) -> Vec<Option<f64>>| {
         let values = row.energy_average.as_ref().map(values);
-        let values: Vec<String> = values.into_iter().flatten().map(f64::to_string).collect();
+        let values: Vec<String> = values.into_iter().flatten().map(optional).collect();
         values.join(";")
     };
     let cells: [String; CSV_COLUMNS.len()] = [
@@ -1131,8 +1181,8 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         optional(smooth.map(|part| part.cumulative_probability)),
         optional(smooth.and_then(|part| part.time_integral_factor)),
         optional(smooth.and_then(|part| part.ln_error)),
-        averages(|average| &average.widths_kcal_mol),
-        averages(|average| &average.ratios_to_exact),
+        averages(|average| average.widths_kcal_mol.iter().copied().map(Some).collect()),
+        averages(|average| average.ratios_to_exact.clone()),
     ];
     cells.into()
 }

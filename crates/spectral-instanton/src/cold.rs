@@ -13142,8 +13142,8 @@ fn finish_with_hill<P: Pes>(
             precise: strict,
         })
     };
-    // A corner of the curvature at which the determinant was matched.
-    let mut corner = None;
+    // Corners of the curvature. The determinant was matched at the first one.
+    let mut corners: Vec<f64> = Vec::new();
     let panel_determinant = |pes: &mut NodeHessians<'_, dyn Pes>,
                              coeff: &[f64],
                              dirichlet: &SectorModes,
@@ -13220,9 +13220,11 @@ fn finish_with_hill<P: Pes>(
             let det = match determinant {
                 ColdDeterminant::UniformStormer => {
                     let asked = pes.products;
-                    let at_corner = |pes: &mut NodeHessians<'_, dyn Pes>, options, tau: f64| {
-                        sector_det::sector_ratio_at_corner(&matched_at(tau)?, pes, tol, options)
-                    };
+                    let at_corners =
+                        |pes: &mut NodeHessians<'_, dyn Pes>, options, corners: &[f64]| {
+                            let (at, others) = (matched_at(corners[0])?, &corners[1..]);
+                            sector_det::sector_ratio_at_corner(&at, pes, tol, options, others)
+                        };
                     // Products with different steps leave a table without a series,
                     // or pass for noise. A row without a determinant then starts
                     // again, and nothing measured before that counts.
@@ -13238,8 +13240,8 @@ fn finish_with_hill<P: Pes>(
                     // The certificate of the Lobatto route and the reflection
                     // are those of the uniform mesh.
                     let mut ratio = |options| {
-                        if let Some(tau) = corner {
-                            return at_corner(&mut *pes, options, tau);
+                        if !corners.is_empty() {
+                            return at_corners(&mut *pes, options, &corners);
                         }
                         if let Some(matrix) = reflected {
                             let found = sector_det::sector_ratio_with_reflection(
@@ -13279,15 +13281,15 @@ fn finish_with_hill<P: Pes>(
                         if !(without_series && matches!(hill, HillHessian::SectorProducts)) {
                             return found;
                         }
-                        corner = sector_det::curvature_corner(&problem, &mut *pes, options)?;
-                        let Some(tau) = corner else {
+                        corners = sector_det::curvature_corners(&problem, &mut *pes, options)?;
+                        if corners.is_empty() {
                             return found;
-                        };
+                        }
+                        let places: Vec<f64> = corners.iter().map(|tau| tau / half).collect();
                         eprintln!(
-                            "sector determinant: the curvature has a corner at {:.6} of the half period, matching there",
-                            tau / half
+                            "sector determinant: the curvature has corners at {places:.6?} of the half period, matching at the first"
                         );
-                        at_corner(&mut *pes, options, tau)
+                        at_corners(&mut *pes, options, &corners)
                     };
                     let removed = ratio(sector_options);
                     has_one.set(removed.is_ok());
@@ -13416,7 +13418,7 @@ fn finish_with_hill<P: Pes>(
             let path = chirp::grid_series(&before, k_count, d, grid, 0)?;
             // The corner of the other path is a little beside this one. Matched
             // here too, it changes the measured error by a share of order h.
-            let match_at = corner.unwrap_or(tau_star);
+            let match_at = corners.first().copied().unwrap_or(tau_star);
             let (dirichlet, neumann) = zero_modes(&before, &path, match_at)?;
             let kinetic = dirichlet.norm[0] / problem.dirichlet.norm[0];
             let log_rot_before = match rotor {

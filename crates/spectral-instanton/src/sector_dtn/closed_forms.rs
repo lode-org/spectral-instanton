@@ -31,7 +31,7 @@ use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::pes::{Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{
-    curvature_corner, sector_ratio_at_corner, sector_ratio_change, sector_ratio_with_options,
+    curvature_corners, sector_ratio_at_corner, sector_ratio_change, sector_ratio_with_options,
     sector_ratio_with_reflection, SectorDet, SectorModes, SectorOptions, SectorProblem,
 };
 use crate::sector_dtn::{dtn_ratio, DtnDet, DtnModes, DtnProblem};
@@ -538,11 +538,11 @@ impl Problem {
         let options = SectorOptions::default();
         let panels = self.panels();
         let found = self.propagated(panels, self.tau_star, |problem, pes| {
-            curvature_corner(problem, pes, options)
+            curvature_corners(problem, pes, options)
         })?;
-        let corner = found.ok_or_else(|| SiError::runtime("no corner"))?;
+        let corner = *(found.first()).ok_or_else(|| SiError::runtime("no corner"))?;
         let det = self.propagated(panels, corner, |problem, pes| {
-            sector_ratio_at_corner(problem, pes, tol, options)
+            sector_ratio_at_corner(problem, pes, tol, options, &found[1..])
         })?;
         Ok((corner, det))
     }
@@ -1572,9 +1572,38 @@ fn a_smooth_curvature_has_no_corner_that_stops_its_determinant() -> Result<(), S
     let (kink, beta) = pendulum(1.0, 0.1);
     let problem = Problem::new(beta, 1.3, vec![kink, harmonic(0.4, beta), free()]);
     let found = problem.propagated(problem.panels(), problem.tau_star, |problem, pes| {
-        curvature_corner(problem, pes, SectorOptions::default())
+        curvature_corners(problem, pes, SectorOptions::default())
     })?;
-    assert_eq!(found, None);
+    assert!(found.is_empty(), "{found:?}");
+    Ok(())
+}
+
+/// The slope jumps by 1 and 0.6 at places that lie closer together than the mesh
+/// of the search, and by 0.3 far from them.
+#[test]
+fn corners_that_lie_close_together_are_all_found() -> Result<(), SiError> {
+    let beta = 16.0;
+    for apart in [0.01, 0.03, 0.1, 0.4] {
+        for at in [2.0, 2.05, 2.11, 3.3] {
+            let places = [(at, 1.0), (at + apart, 0.6), (6.1, 0.3)];
+            let mut kinked = harmonic(1.0, beta);
+            kinked.w = Box::new(move |tau: f64| {
+                let bend = |(place, slope): (f64, f64)| slope * (tau - place).max(0.0);
+                1.0 + 0.2 * (2.0 * PI * tau / beta).cos() + places.map(bend).iter().sum::<f64>()
+            });
+            let problem = Problem::new(beta, 2.5, vec![kinked, harmonic(0.4, beta)]);
+            let mut found =
+                problem.propagated(problem.panels(), problem.tau_star, |own, pes| {
+                    curvature_corners(own, pes, SectorOptions::default())
+                })?;
+            found.sort_by(f64::total_cmp);
+            let near = |(found, (place, _)): (&f64, (f64, f64))| (found - place).abs() < 1e-3;
+            assert!(
+                found.len() == places.len() && found.iter().zip(places).all(near),
+                "{apart} at {at}: {found:?}"
+            );
+        }
+    }
     Ok(())
 }
 

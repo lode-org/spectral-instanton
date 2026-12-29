@@ -679,12 +679,15 @@ mod tests {
         assert!(soft.bend.is_some());
         assert_eq!(value(uniform).0, Formula::UniformBendIntegrated);
         // The path shows both sides, and the higher one is a well. Only the reactants,
-        // which this input does not name, tell whether anything is bound in it.
+        // which this input does not name, tell whether anything is bound in it. The sign
+        // of the unstable mode, which is arbitrary, decides which end comes first.
         for row in [soft, uniform] {
-            let [one, other] = (row.resonance.as_ref())
+            let mut ends = (row.resonance.as_ref())
                 .and_then(|check| check.ends)
                 .expect("both sides");
-            assert!(one.well && one.level_hartree > other.level_hartree);
+            ends.sort_by(|a, b| a.level_hartree.total_cmp(&b.level_hartree));
+            let [lower, higher] = ends;
+            assert!(higher.well && higher.level_hartree > lower.level_hartree);
             let warning = row.warning.as_ref().expect("a well on the higher side");
             assert!(warning.contains("that side is a well"), "{warning}");
             assert!(!warning.contains("was not looked at"), "{warning}");
@@ -729,21 +732,21 @@ mod tests {
         assert_eq!([forces + 2, hvps + 24], received);
     }
 
-    #[test]
-    fn the_estimate_gives_up_on_a_bend_about_to_split() {
-        let mut found = None;
-        let geometry = SoftBend::geometry();
-        let system = ColdSystem {
+    fn system_of<'a>(geometry: &'a Geometry, x_ts: &'a [f64]) -> ColdSystem<'a> {
+        ColdSystem {
             masses: &geometry.masses_au,
-            x_ts: &geometry.coordinates_bohr,
-            e_ts: SoftBend::at(&geometry.coordinates_bohr).0,
+            x_ts,
+            e_ts: SoftBend::at(x_ts).0,
             molecule: true,
             periodic: false,
-        };
-        let beta = 1.0 / (KB_DEFAULT * 200.0);
+        }
+    }
+
+    fn orbit_of_soft_bend(system: &ColdSystem<'_>, beta: f64) -> Orbit {
+        let mut found = None;
         crate::cold::cold_ln_kappa_with_orbit(
             &mut SoftBend,
-            &system,
+            system,
             beta,
             ColdOptions::default(),
             |coeff, k_count, map| {
@@ -752,16 +755,79 @@ mod tests {
             },
         )
         .expect("a rate");
-        let orbit = found.expect("an orbit");
+        found.expect("an orbit")
+    }
+
+    /// Cartesian coordinates or coefficients of atoms, turned by `about` around
+    /// the axis `(1, 2, 3)`.
+    fn turned(x: &[f64], about: f64) -> Vec<f64> {
+        let axis = [1.0, 2.0, 3.0].map(|a: f64| a / 14.0_f64.sqrt());
+        let (s, c) = about.sin_cos();
+        x.chunks_exact(3)
+            .flat_map(|p| {
+                let along: f64 = p.iter().zip(&axis).map(|(p, a)| p * a).sum();
+                std::array::from_fn::<_, 3, _>(|i| {
+                    let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                    let across = axis[j] * p[k] - axis[k] * p[j];
+                    c * p[i] + s * across + (1.0 - c) * along * axis[i]
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_estimate_gives_up_on_a_bend_about_to_split() {
+        let geometry = SoftBend::geometry();
+        let system = system_of(&geometry, &geometry.coordinates_bohr);
+        let beta = 1.0 / (KB_DEFAULT * 220.0);
+        let orbit = orbit_of_soft_bend(&system, beta);
         let mut saddle = None;
         let mut estimate =
             |beta| crate::bend::estimated_shift(&mut SoftBend, &system, beta, &orbit, &mut saddle);
-        let measured = estimate(beta).expect("an estimate");
+        let (measured, _) = estimate(beta).expect("an estimate");
         assert!(measured < -0.3);
         // The second one takes the saddle of the first.
-        assert!((estimate(beta).expect("an estimate") - measured).abs() < 1.0e-8);
+        assert!((estimate(beta).expect("an estimate").0 - measured).abs() < 1.0e-8);
         // The ring of a colder orbit is unstable or lost.
-        assert!(estimate(beta * 200.0 / 120.0).is_err());
+        assert!(estimate(beta * 220.0 / 120.0).is_err());
+    }
+
+    /// The axes of the bend plane do not turn with the molecule, so each of these
+    /// looks along another direction.
+    #[test]
+    fn the_estimate_is_the_same_however_the_molecule_lies_and_holds_its_error() {
+        let geometry = SoftBend::geometry();
+        let kelvin = 220.0;
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        let system = system_of(&geometry, &geometry.coordinates_bohr);
+        let orbit = orbit_of_soft_bend(&system, beta);
+        let estimates = [0.0, 0.7, 1.9, 2.6].map(|about| {
+            let x_ts = turned(&geometry.coordinates_bohr, about);
+            let orbit = Orbit::new(
+                &turned(&orbit.coeff, about),
+                orbit.k_count,
+                orbit.map.clone(),
+            );
+            let system = system_of(&geometry, &x_ts);
+            crate::bend::estimated_shift(&mut SoftBend, &system, beta, &orbit, &mut None)
+                .expect("an estimate")
+        });
+        let (first, _) = estimates[0];
+        let rate = crate::bend_integrated_rate(
+            &mut SoftBend,
+            &system,
+            kelvin,
+            &crate::BendSettings::default(),
+        )
+        .expect("an integral");
+        let integral = rate.log_kappa - rate.gaussian.log_kappa;
+        for (shift, error) in estimates {
+            assert!((shift - first).abs() < 5.0e-4, "{shift} {first}");
+            assert!(
+                (shift - integral).abs() < error,
+                "{shift} {error} {integral}"
+            );
+        }
     }
 
     #[test]

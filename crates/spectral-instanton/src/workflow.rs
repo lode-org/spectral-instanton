@@ -1139,9 +1139,13 @@ impl StoppingBar {
             return;
         };
         self.target_met = Some(total <= target && status != NOISE_LIMITED);
-        // The noise is in the other parts of the bar too, which shrink with it at best.
-        if let Some((noise, allowed)) = self.force_noise.zip(self.force_noise_allowed.as_mut()) {
-            *allowed = allowed.min(noise * target / total);
+        // Noise that kept this orbit from the target is in the other parts of the bar too,
+        // which shrink with it at best.
+        let noise = self.force_noise.filter(|_| !self.noise_of_neighbours);
+        if let Some((noise, allowed)) = noise.zip(self.force_noise_allowed.as_mut()) {
+            if noise > *allowed {
+                *allowed = allowed.min(noise * target / total);
+            }
         }
         // The noise that limits a row has given its reason where it was found.
         if status != NOISE_LIMITED || self.above_target.is_none() {

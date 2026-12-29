@@ -745,12 +745,10 @@ pub(super) fn add_uniform<P: Pes>(
     report.crossover = Some(summary);
 }
 
-/// Whether the row has a plain rate, and no uniform one to compare it with.
+/// Whether the row has a rate, and no uniform one to compare it with.
 fn lacks_uniform(row: &RateRecord) -> bool {
     let refused = |uniform: &UniformSummary| uniform.ln_kappa.is_none();
-    row.ln_kappa.is_some()
-        && integrated_formula(row).is_none()
-        && row.uniform.as_ref().is_some_and(refused)
+    row.ln_kappa.is_some() && row.uniform.as_ref().is_some_and(refused)
 }
 
 /// A refusal for noise holds for the orbits of the crossover too.
@@ -895,8 +893,12 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     }
     forget_bar(row);
     charge_unused_integral(row, counts);
-    if row.status == "ok" && unfinished(config, row).is_some() {
-        row.status = BEND_UNFINISHED;
+    if row.status == "ok" {
+        if unfinished(config, row).is_some() {
+            row.status = BEND_UNFINISHED;
+        } else if row.stopping_bar.products_failure.is_some() {
+            row.status = UNCERTAIN;
+        }
     }
 }
 
@@ -1074,9 +1076,14 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     }
 }
 
-/// Which error of the recommended rate the run could not measure. A rate that is
-/// integrated over a soft mode below the temperature where the orbit splits is not
-/// among them: it has no bar for the path, and its integral has one.
+/// Why the rate of a row that is integrated in place of the plain one has no error
+/// for the path. The bar of the integral is `stopping_bar.total`.
+const ONLY_INTEGRATED: &str = "the plain orbit is unstable against a soft mode, so only the rate \
+                               integrated over that mode is left. Nothing here measures the rest \
+                               of its error";
+
+/// Which error of the recommended rate the run could not measure. That of the
+/// products is the matter of [`forget_bar`].
 fn missing_error(row: &RateRecord) -> Option<String> {
     let too_high = "it can be far too high, because the orbits near the crossover temperature are \
                     straight where the saddle is bent, or bent where it is straight. The bend and \
@@ -1087,6 +1094,9 @@ fn missing_error(row: &RateRecord) -> Option<String> {
         return Some(format!(
             "{too_high}. The integral over the bend was refused: {reason}"
         ));
+    }
+    if integrated_formula(row).is_some() {
+        return Some(ONLY_INTEGRATED.to_string());
     }
     if let Some(Err(reason)) = needed_part(row) {
         return Some(format!(
@@ -1507,9 +1517,7 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
             bar: None,
             zero_point_push: 0.0,
             numerical: 0.0,
-            reason: "the plain orbit is unstable against a soft mode, so only the rate integrated \
-                     over that mode is left. Nothing here measures the rest of its error"
-                .to_string(),
+            reason: ONLY_INTEGRATED.to_string(),
         });
     }
     row.ln_kappa.map(|ln_kappa| Recommendation {
@@ -2161,6 +2169,36 @@ pub(super) mod tests {
             assert!(warning.contains("this rate is uncertain"), "{warning}");
             assert_eq!(warning.matches(&reason).count(), 1, "{warning}");
         }
+
+        // Only the integral over a soft mode is left. Asked or not, nothing measures
+        // the error of the path.
+        for recommended in [true, false] {
+            let mut integral = alone(4.5, "unstable", Ok(0.25));
+            integral.formula = Some(RateFormula::BendIntegrated);
+            integral.recommended = plain_alone(&integral, "unstable").filter(|_| recommended);
+            settle(&config, &mut integral);
+            settle_counts(&config, &mut integral, 0.0);
+            assert_eq!(integral.status, UNCERTAIN);
+            let bar = integral.recommended.as_ref().map(|best| best.bar);
+            assert_eq!(bar, recommended.then_some(Some(4.75)));
+            let warning = integral.warning.expect("a warning");
+            assert!(warning.contains(ONLY_INTEGRATED), "{warning}");
+        }
+
+        // A rate with a bar until the products of the surface failed, and again after.
+        let mut failed = alone(4.5, "", Ok(0.25));
+        failed.recommended = Some(best(Formula::Plain, 4.5));
+        failed.stopping_bar.products_failure = Some("no products".to_string());
+        settle(&config, &mut failed);
+        assert_eq!(seen(&failed), (UNCERTAIN, 4.5, None));
+        assert!(failed
+            .warning
+            .as_ref()
+            .expect("a warning")
+            .contains("no products"));
+        failed.stopping_bar.products_failure = None;
+        settle_counts(&config, &mut failed, 0.0);
+        assert_eq!(seen(&failed), ("ok", 4.5, Some(0.1)));
 
         for (soft_modes, status, bar) in [
             (Ok(0.5), "ok", 0.6),

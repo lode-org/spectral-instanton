@@ -914,6 +914,73 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
     assert_eq!(low["thermal_paths"], 0);
 }
 
+/// The product is a straight fall, so the molecule does not come back. Close to the lowest level
+/// the levels show one by one, and the exact rate depends on the width of the average.
+#[test]
+fn the_error_at_a_fixed_energy_has_the_exact_rate_for_every_width() {
+    let falls = changed_point("product", "falls", |point| {
+        point["hessian_hartree_bohr2"] = json!(vec![0.0; 144]);
+    });
+    let shipped = "../../testdata/model_pyramid_product.json";
+    let energies = "energies_kcal_mol = [3.0, 6.0, 8.0, 25.0]";
+    let changes = [(shipped, &falls[..]), ("temperatures = [600.0]", energies)];
+    let config = molecule("every-width", &changes);
+    let found = report(&golden_rule(&config, &[]));
+    let rows = found["results"].as_array().unwrap();
+    let values = |row: &Value, key: &str| -> Vec<f64> {
+        let values = row["energy_average"][key].as_array().unwrap().iter();
+        values.map(|value| value.as_f64().unwrap()).collect()
+    };
+    let warning = |row: &Value| row["warning"].as_str().unwrap().to_string();
+    for row in &rows[1..] {
+        let widths = values(row, "widths_kcal_mol");
+        // The gas constant in kcal/mol/K.
+        let thermal = 1.987_204e-3 * number(row, "stationary_temperature_k");
+        for (width, share) in widths.into_iter().zip([1.0, 0.5, 0.25]) {
+            assert_close("width", width, share * thermal, 1e-5);
+        }
+        let error = number(row, "ln_error");
+        let ratios = values(row, "ratios_to_exact");
+        let most = ratios
+            .iter()
+            .fold(0.0, |most, ratio: &f64| ratio.ln().abs().max(most));
+        assert!(most <= error && error < most + 0.05, "{row:#}");
+        let [least, largest] =
+            [f64::min, f64::max].map(|ends| ratios.iter().copied().reduce(ends).unwrap());
+        let depends = warning(row).contains("depends on the width of the average");
+        assert_eq!(depends, (largest / least).ln() > 0.1, "{row:#}");
+        let expected = if most < 1.5_f64.ln() {
+            "ok"
+        } else {
+            "approximate"
+        };
+        assert_eq!(row["status"], expected, "{row:#}");
+    }
+    // Next to the lowest level the average is not positive, and the row says that it has no check.
+    assert!(rows[0]["energy_average"].is_null(), "{:#}", rows[0]);
+    assert!(warning(&rows[0]).contains("ln_error only has an estimate"));
+    // Far above it no width matters.
+    let far = values(&rows[3], "ratios_to_exact");
+    assert_close("width", far[0], far[2], 0.01);
+
+    let output = golden_rule(&config, &["--format", "csv"]);
+    let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+    let header = reader.headers().unwrap().clone();
+    let place = |name: &str| header.iter().position(|item| item == name).unwrap();
+    let cells: Vec<_> = reader.records().map(Result::unwrap).collect();
+    for (column, key) in [
+        ("average_widths_kcal_mol", "widths_kcal_mol"),
+        ("average_ratios_to_exact", "ratios_to_exact"),
+    ] {
+        assert_eq!(&cells[0][place(column)], "");
+        for (row, cells) in rows.iter().zip(&cells).skip(1) {
+            let cell = cells[place(column)].split(';');
+            let cell: Vec<f64> = cell.map(|value| value.parse().unwrap()).collect();
+            assert_eq!(cell, values(row, key));
+        }
+    }
+}
+
 #[test]
 fn energies_and_temperatures_together_give_rows_and_averages() {
     let change = [(

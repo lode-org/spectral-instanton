@@ -1082,6 +1082,9 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     let at_saddle = (uniform.filter(|_| lost_second_pass(row).is_none()))
         .and_then(|own| own.at_saddle.clone().or(own.soft_modes.clone()));
     let harmonic = row.unsettled.as_ref().map(|best| best.ln_kappa);
+    let on_the_line = (row.second_pass.as_ref())
+        .filter(|_| lost_second_pass(row).is_some())
+        .and_then(|second| second.bar.on_the_line);
     // `forget_bar` takes the bar away then, and says so.
     let forgotten = row.stopping_bar.products_failure.is_some();
     // The uniform rate of the own orbit has these two for its first bar.
@@ -1108,6 +1111,13 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
             })
         }
         (_, Some(Err(reason))) => Some(format!("It has no bar either: {reason}")),
+        (Some(Recommendation { bar: Some(_), .. }), None) if on_the_line.is_some() => {
+            let change = on_the_line.unwrap_or(0.0);
+            Some(format!(
+                "The bar contains the {change:.2} by which the levels on a straight line over the \
+                 ridge between the passes move ln kappa. That is an estimate"
+            ))
+        }
         (_, None) => Some("It has no bar either".to_string()),
     };
     let uncertain = format!("this rate is uncertain: {missing}");
@@ -1291,7 +1301,11 @@ fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
         ..best.clone()
     };
     if let Some(why) = lost_second_pass(row) {
-        return unknown(why);
+        let bar = (best.bar.zip(second.bar.on_the_line)).map(|(bar, change)| bar + change);
+        return Recommendation {
+            bar,
+            ..unknown(why)
+        };
     }
     if second.in_orbit {
         return Recommendation {

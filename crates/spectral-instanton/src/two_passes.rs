@@ -608,7 +608,7 @@ pub(crate) fn image(
 }
 
 /// Farthest move of an atom along an axis from one geometry to the other.
-fn farthest(from: &[f64], to: &[f64]) -> f64 {
+pub(crate) fn farthest(from: &[f64], to: &[f64]) -> f64 {
     (from.iter().zip(to)).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()))
 }
 

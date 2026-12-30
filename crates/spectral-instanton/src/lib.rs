@@ -47,6 +47,7 @@ mod interpolated;
 mod node_hessians;
 mod orbit_hessians;
 mod jet;
+mod ridge_line;
 mod kink_nufft;
 mod morse_index;
 mod newton;

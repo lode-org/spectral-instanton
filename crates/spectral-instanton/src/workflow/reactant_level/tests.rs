@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::workflow::crossover::Recommendation;
-use crate::workflow::{refused, StraighteningSummary};
+use crate::workflow::{refused, CouplingSummary, StraighteningSummary};
 
 fn row(bar: f64) -> RateRecord {
     let mut row = refused(60.0, SiError::runtime("none"), Instant::now());
@@ -470,11 +470,25 @@ fn a_row_says_that_the_other_side_was_not_looked_at() {
     );
     let mut half = checked(Some([end(0.0, 0.0), end(0.0, 0.0)]), None);
     half.resonance.as_mut().expect("a check").refusal = Some("no states".to_string());
-    let found = text("bend_integral = true", false, half).expect("a sentence");
+    let found = text("bend_integral = true", false, half.clone()).expect("a sentence");
     assert!(
         found.starts_with("how strongly") && found.contains("was refused: no states"),
         "{found}"
     );
+
+    let coupled = |mut row: RateRecord| {
+        row.path_coupling = Some(CouplingSummary {
+            first_order: Some(-0.05),
+            ..Default::default()
+        });
+        row
+    };
+    let found = text("", false, coupled(plain.clone())).expect("a sentence");
+    assert!(
+        found.contains("was not looked at") && !found.contains("curved"),
+        "{found}"
+    );
+    assert_eq!(text("bend_integral = true", false, coupled(half)), None);
 
     let known = checked(Some([end(0.0, 0.0), end(0.0, 0.0)]), None);
     assert_eq!(text("bend_integral = true", false, known), None);

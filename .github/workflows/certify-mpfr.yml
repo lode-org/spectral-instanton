@@ -4,12 +4,12 @@ name: certify_mpfr
 # sources that the tests with the feature execute or take constants from, and what
 # builds them. The other tests that this job repeats run in ci.yml too. A
 # certificate that reads another module needs that module in the list. develop and
-# main run it always.
+# main run it always. A draft does not start it until it is marked ready.
 on:
   push:
     branches: [develop, main]
   pull_request:
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
     paths:
       - "crates/spectral-instanton/Cargo.toml"
       - "crates/spectral-instanton/Cargo.lock"
@@ -75,7 +75,7 @@ jobs:
   # GMP and MPFR from source, which needs m4.
   certify:
     name: feature certify_mpfr
-    if: github.event.action != 'closed'
+    if: github.event.action != 'closed' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     defaults:
       run:

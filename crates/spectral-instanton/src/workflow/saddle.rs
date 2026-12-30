@@ -40,7 +40,9 @@ const STALLS: usize = 6;
 /// The error of `ln κ` by the largest change that one of these steps makes. Few
 /// steps show the noise, and all of them can be small by chance.
 pub(super) const NOISE_FACTOR: f64 = 2.0;
-/// Largest error of `ln κ` from a saddle that noisy forces leave uncertain.
+/// Largest error of the logarithm of a golden-rule rate from a minimum that noisy
+/// forces leave uncertain. [`Left::error`] of a saddle is in the bar of its rate, whatever
+/// its size.
 const LARGEST_LEFT: f64 = 0.05;
 /// Largest component of the gradient, in hartree per bohr, with which a
 /// curvature that is not that of a saddle is left to the solver to refuse.
@@ -174,9 +176,20 @@ impl Left {
             vibrations = vibrations.max((sum(there)? - here).abs() * share);
         }
         let error = NOISE_FACTOR * (vibrations + beta * left.offset + left.turn);
-        if error <= LARGEST_LEFT {
+        if error.is_finite() {
             return Ok(error);
         }
+        Err(SiError::NonFinite {
+            quantity: format!("error of the {}", left.target.name()).into(),
+        })
+    }
+
+    /// [`Self::error`] where it is small.
+    pub fn small_error(&self, beta: f64) -> Result<f64, SiError> {
+        let error = self.error(beta)?;
+        let Some(left) = self.0.as_ref().filter(|_| error > LARGEST_LEFT) else {
+            return Ok(error);
+        };
         Err(SiError::runtime(format!(
             "{TOO_NOISY} to find the {}: the logarithm of the rate stays uncertain by {error:.2}, \
              and at most {LARGEST_LEFT} is accepted",
@@ -640,7 +653,17 @@ pub(crate) fn locate_within<P: Pes>(
                 stall.steps.push(step.clone());
                 stall.offset = stall.offset.max(offset);
                 if stall.steps.len() == STALLS {
-                    break;
+                    if !pes.lengthen_steps(&x, &step)? {
+                        break;
+                    }
+                    // Other products can come closer.
+                    x.clone_from(&best.1);
+                    best.0 = f64::INFINITY;
+                    stall = Stall::default();
+                    again = true;
+                    forces += 1;
+                    (energy, gradient) = pes.settled(&x)?;
+                    continue;
                 }
             }
             if length <= FOUND {
@@ -770,6 +793,7 @@ mod tests {
     use super::*;
     use crate::cbe::AMU;
     use crate::held::FreeSurface;
+    use crate::pes::noise_place;
     use crate::{PesDeriv, KB_DEFAULT};
 
     /// Barrier of an atom along x with a stiff and a soft mode across it. The
@@ -800,7 +824,7 @@ mod tests {
 
         fn error(&self, x: &[f64], component: u64) -> f64 {
             let mut bits = x.iter().fold(component, |hash, x| {
-                (hash ^ x.to_bits())
+                (hash ^ noise_place(*x))
                     .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                     .rotate_left(29)
             });
@@ -1146,8 +1170,10 @@ mod tests {
             assert!(largest < 3.0e3 * noise, "{noise}: {largest}");
         }
         let found = search(1.0e-3, [0.02, 0.0, 0.01]).expect("a stationary region");
-        let reason = found.left.error(beta).expect_err("too noisy").to_string();
-        assert!(reason.contains("too noisy"), "{reason}");
+        let error = found.left.error(beta).expect("a bar that holds it");
+        assert!(error > LARGEST_LEFT, "{error}");
+        let reason = found.left.small_error(beta).expect_err("too noisy");
+        assert!(reason.to_string().contains("too noisy"), "{reason}");
     }
 
     /// `Σ ½ k (c·(x − saddle))²` over pairs of `c` and `k`.

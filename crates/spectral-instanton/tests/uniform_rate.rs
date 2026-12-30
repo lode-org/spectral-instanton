@@ -567,6 +567,13 @@ fn a_strong_corner_on_a_time_step_is_no_noise() {
     assert_no_part_of_the_mode(ridge::<10>, 1.6, [0.6, -0.8], 6.0);
 }
 
+/// At the second level the part of the error between the ends of the stretches is by
+/// chance above the first and above the tolerance. The whole error still falls.
+#[test]
+fn an_error_that_falls_as_a_whole_costs_no_rate() {
+    assert_no_part_of_the_mode(ridge::<10>, 1.4, [0.6, -0.8], 1.0);
+}
+
 /// The barrier along `direction`, with a mode across it, has the rate of one
 /// coordinate at `ratio` times `β_c`.
 fn assert_no_part_of_the_mode(profile: Profile, ratio: f64, direction: [f64; 2], side: f64) {

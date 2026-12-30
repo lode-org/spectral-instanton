@@ -554,6 +554,59 @@ fn an_inverted_second_step_next_to_a_morse_curve_has_the_surfaces_of_its_engines
     assert!(both.ln().abs() < 0.3, "{both} {row:#}");
 }
 
+/// The path moves away from the crossing point until `ln k` changes by 0.07 only, and is too far
+/// there. The next ones come back to just inside the limit, where the rate was 11 000 times below
+/// the classical one.
+#[test]
+fn a_first_step_that_is_too_far_stays_out_where_a_later_path_is_near_enough() {
+    let states = [
+        (
+            "reactant",
+            "morse 0 1 0.2777415880581941 0.946729474869839 2.1\n\
+             morse 1 2 0.1326341157333649 1.315369870595917 2.3\n\
+             cosine 0 1 2 0 0.23527075169466063 -0.8793407367198004\n",
+        ),
+        (
+            "bridge",
+            "energy 0.03542829605914383\n\
+             morse 0 1 0.08360884542195915 1.3892856481108253 2.387054177787823\n\
+             morse 1 2 0.2575300221192792 0.9669451654272827 2.4315882106696005\n\
+             cosine 0 1 2 0.010296349238261606 0.039196835710970523 -0.95\n",
+        ),
+        (
+            "product",
+            "energy 0.004265440819490983\n\
+             morse 0 1 0.23089446092843893 0.9475008313222453 2.3701323181937703\n\
+             morse 1 2 0.15464287182451775 1.1140186517474682 2.454259221564451\n\
+             cosine 0 1 2 0.013537292661211635 0.099064820692145 -0.95\n",
+        ),
+    ];
+    let row = three_atoms(
+        "path-too-far",
+        [500.0, 25.148928620640625, 26.932293182865823],
+        [1500.0, 4800.0, 3000.0],
+        states,
+        [
+            (
+                "minimum",
+                "0.52918012696985 0 -0.97718686483062",
+                1.2171075850769,
+            ),
+            (
+                "crossing",
+                "0.3737762121982 0 -1.13718980111556",
+                1.26421786446278,
+            ),
+        ],
+    );
+    assert!(row["first_step_rate_per_s"].is_null(), "{row:#}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("the first step to the bridge is not known: its path changes the state"),
+        "{warning}"
+    );
+}
+
 /// A molecule of two atoms of this length with quadratic surfaces along its bond, at its minimum
 /// and at the crossing of the outer states. The bridge has this energy there, and the product this
 /// slope.

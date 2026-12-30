@@ -271,6 +271,11 @@ impl Place<'_, '_> {
             if has_settled(if second { &changes[last..] } else { &changes }) {
                 return self.near_enough(step);
             }
+            // A path that is as good as at its end and too far stays out, also where a later one is
+            // just near enough.
+            if (changes.last()).is_some_and(|last| last.abs() < SETTLED) {
+                self.near_enough(step.clone())?;
+            }
             if !self.ask_along(&path.halves, known, engines, same, true)? {
                 if !has_rate {
                     return Err(Unknown::NoPath);
@@ -278,6 +283,7 @@ impl Place<'_, '_> {
                 if second {
                     return self.near_enough(step);
                 }
+                self.near_enough(step.clone())?;
                 // The path still moves, by less than the distance of two places.
                 self.ask_along(&path.halves, known, engines, same, false)?;
             }

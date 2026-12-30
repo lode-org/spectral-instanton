@@ -3907,9 +3907,14 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     }
 
     fn saddle_precond(&self, local: &Local, k_count: usize) -> Result<Precond, SiError> {
+        self.saddle_precond_on(&local.grid, k_count)
+    }
+
+    /// [`Machine::saddle_precond`] with the integrals on `grid`.
+    fn saddle_precond_on(&self, grid: &ChirpGrid, k_count: usize) -> Result<Precond, SiError> {
         let mut blocks = SaddleBlocks::new(
             self.saddle,
-            &local.grid,
+            grid,
             k_count,
             self.d(),
             system_motion_for(self.pes, self.system)?,
@@ -3917,7 +3922,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         if declared_symmetry(self.pes, self.system)?
             .is_some_and(|symmetry| symmetry.translations > 0)
         {
-            blocks.enable_translation_root(&local.grid)?;
+            blocks.enable_translation_root(grid)?;
         }
         Ok(Precond::Saddle(blocks))
     }

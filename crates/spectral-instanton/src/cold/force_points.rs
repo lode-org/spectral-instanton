@@ -11,13 +11,17 @@
 //! [`Machine::with_more_force_points`] compares the integral with the one on
 //! every second point, which asks for no force. Where the two agree the orbit
 //! stays as it is, to the last bit.
+//!
+//! The path past a corner also has more of the higher cosines than the search
+//! sees. Its finest forces give them, and the orbit is corrected for them last.
 
 use super::{
-    every_second_node, inf_norm, keep_mirrored, mass_scaled, norm, project, LastCorrection, Local,
-    Machine, Point, Precond, HALVING, ORBIT_ERROR_SHARE,
+    every_second_node, inf_norm, keep_mirrored, lift, mass_scaled, norm, project, LastCorrection,
+    Local, Machine, Point, Precond, HALVING, ORBIT_ERROR_SHARE,
 };
 use crate::chirp::{self, ChirpGrid};
 use crate::error::SiError;
+use crate::orbit::COSINE_LIMIT;
 use crate::pes::Pes;
 
 /// Factor by which twice the points lower the error where the curvature jumps,
@@ -62,6 +66,14 @@ const SOLVE: f64 = 1e-3;
 /// Corrections on the finer force integral.
 const CORRECTIONS: usize = 6;
 
+/// Least share of the last half of the cosines that the ones beyond them have. A
+/// jump of the curvature leaves about a twelfth.
+const LEFT_OF_COSINES: f64 = 1.0 / 8.0;
+
+/// That share where the forces at hand do not show it. Next to a turning point
+/// the cosines fall that slowly.
+const LEFT_UNSEEN: f64 = 0.35;
+
 /// The step that measures the rest, in units of its estimate. Half of the change
 /// that it makes goes into the bar.
 const MEASURED_STEP: f64 = 4.0;
@@ -87,6 +99,24 @@ struct Finer {
     noise: bool,
     /// Whether there is no sign of anything but noise.
     only_noise: bool,
+}
+
+/// An orbit corrected for the forces between its points.
+struct Settled {
+    /// The correction that is left.
+    correction: Vec<f64>,
+    residual: Vec<f64>,
+    size: f64,
+    /// Whether it is no longer than what the points leave open.
+    settled: bool,
+}
+
+/// What the finest forces say beyond the cosines of an orbit.
+struct Beyond {
+    /// The correction in as many cosines again.
+    tail: Vec<f64>,
+    /// The share of it that the cosines beyond those can have.
+    share: f64,
 }
 
 impl<P: Pes> Machine<'_, '_, '_, P> {
@@ -136,38 +166,22 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         let mut paths = 0;
         loop {
             let start = point.clone();
-            let mut rest = self.correction_to(&local, &pre, &finer.rest, k_count)?;
+            let rest = self.correction_to(&local, &pre, &finer.rest, k_count)?;
             let beside = self.correction_norm(&rest, 0.0, k_count);
-            let mut size_before = f64::INFINITY;
-            let mut steps = 0;
-            let (correction, residual, size, settled) = loop {
-                let mut residual = mass_scaled(&local.eval.residual, self.system.masses);
-                project(&mut residual, &local.rigid);
-                for (slot, added) in residual.iter_mut().zip(&finer.added) {
-                    *slot += added;
-                }
-                let correction = self.correction_to(&local, &pre, &residual, k_count)?;
-                let size = self.correction_norm(&correction, 0.0, k_count);
-                let settled = size <= beside.max(close);
-                // With noise each point has other forces, and no further one is closer.
-                if settled || finer.noise || !(size <= HALVING * size_before) {
-                    break (correction, residual, size, settled);
-                }
-                if steps == CORRECTIONS {
-                    return Err(unsettled());
-                }
-                (steps, size_before) = (steps + 1, size);
-                point = self.moved(&point, &correction);
-                let from_half = local.from_half;
-                local = self.local(&point)?;
-                local.from_half = from_half;
-                self.newton_steps += 1;
-            };
+            let Settled {
+                correction,
+                residual,
+                size,
+                settled,
+            } = self.settle(&mut point, &mut local, &pre, &finer, beside.max(close))?;
             // The interpolated Jacobian can be too far off for this orbit.
             // The search with the one of the surface follows its refusal.
             if !(settled || finer.noise) && self.interpolation.is_some() {
                 return Err(unsettled());
             }
+            // The last step changes the integral as well, by as much less as it is
+            // shorter.
+            let mut more = None;
             let moved = self.weighted(&difference(&point.coeff, &start.coeff), k_count);
             let moved = self.correction_norm(&moved, 0.0, k_count);
             if settled && !finer.noise && moved > close {
@@ -178,47 +192,270 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
                     (finer, paths) = (again, paths + 1);
                     continue;
                 }
-                // The last step changes the integral as well, by as much less as
-                // it is shorter.
                 if let (Some(share), Some((_, change))) = (share, &before) {
-                    let more: Vec<f64> = change.iter().map(|value| share * value).collect();
-                    let more = self.correction_to(&local, &pre, &more, k_count)?;
-                    rest = longest_with_both(rest, more);
+                    let change: Vec<f64> = change.iter().map(|value| share * value).collect();
+                    more = Some(self.correction_to(&local, &pre, &change, k_count)?);
                 }
             }
-            // The rest can have either sign, so the two never cancel here.
-            let along: f64 = correction.iter().zip(&rest).map(|(a, b)| a * b).sum();
-            let step: Vec<f64> = (correction.iter().zip(&rest))
-                .map(|(a, b)| MEASURED_STEP * (a + if along < 0.0 { -b } else { *b }))
-                .collect();
-            let length = self.correction_norm(&step, 0.0, k_count);
-            let step = self.scaled(&step, k_count);
-            local.correction = Some(LastCorrection {
-                size: length,
-                // The orbit is as likely on the other side, and `ln κ` can change by
-                // more there.
-                ahead: Some(step.clone()),
-                step,
-                left: HALVING,
-                measure: true,
-                noise: finer.noise || !settled,
-            });
-            return Ok(Some(Refined {
-                residual_norm: inf_norm(&residual)?,
-                distance: size + self.correction_norm(&rest, 0.0, k_count),
+            let found = Settled {
+                correction,
+                residual,
+                size,
+                settled,
+            };
+            if settled && !finer.noise {
+                let more = more.as_deref();
+                if let Some(wider) = self.with_more_cosines(&point, &local, more, close, tol)? {
+                    return Ok(Some(wider));
+                }
+            }
+            let rest = match more {
+                Some(more) => longest_with_both(rest, more),
+                None => rest,
+            };
+            return Ok(Some(self.with_error(
                 point,
                 local,
-            }));
+                found,
+                &rest,
+                None,
+                finer.noise,
+            )?));
         }
+    }
+
+    /// The orbit at `point` with twice the cosines, or `None` where they do not
+    /// matter for `tol` of `ln κ`.
+    ///
+    /// The path beside a corner has more of the higher cosines than the search
+    /// sees, and `ln κ` feels them more than a shift of the whole path. The finest
+    /// forces give them without a call, and only the corrected path is calculated.
+    /// `more` is what the last step of the orbit can have changed in them.
+    fn with_more_cosines(
+        &mut self,
+        point: &Point,
+        local: &Local,
+        more: Option<&[f64]>,
+        close: f64,
+        tol: f64,
+    ) -> Result<Option<Refined>, SiError> {
+        let d = self.d();
+        let k_count = 2 * point.k_count;
+        let Some(finest) = self.linear.noise.finest.take() else {
+            return Ok(None);
+        };
+        let beyond = if k_count > COSINE_LIMIT {
+            None
+        } else {
+            self.beyond(point, local, &finest)?
+        };
+        let Some(Beyond { tail, share }) = beyond else {
+            self.linear.noise.finest = Some(finest);
+            return Ok(None);
+        };
+        if !matters(
+            self.correction_norm(&tail, 0.0, k_count),
+            ORBIT_ERROR_SHARE * tol,
+        ) {
+            self.linear.noise.finest = Some(finest);
+            return Ok(None);
+        }
+        let lifted = Point {
+            coeff: lift(&point.coeff, point.k_count, d, k_count),
+            k_count,
+            ..*point
+        };
+        let mut point = self.moved(&lifted, &tail);
+        let mut local = self.local(&point)?;
+        local.from_half = true;
+        self.newton_steps += 1;
+        let pre = self.saddle_precond(&local, k_count)?;
+        // The forces at hand in the cosines that the orbit has now.
+        let length = |change: &[f64]| norm(&pre.apply(change));
+        let (mut grid, mut gradient) = (
+            ChirpGrid::new(local.grid.map, local.grid.beta, finest.len() / d - 1)?,
+            finest.clone(),
+        );
+        let last = self.force_integral(&gradient, &grid, &local.rigid, k_count)?;
+        let (mut integral, mut changes) = (last.clone(), vec![]);
+        while grid.m > local.grid.m / 2 {
+            gradient = every_second_node(&gradient, d);
+            grid = ChirpGrid::new(grid.map, grid.beta, grid.m / 2)?;
+            let coarser = self.force_integral(&gradient, &grid, &local.rigid, k_count)?;
+            let change = difference(&integral, &coarser);
+            // Fewer points than twice the cosines hold the lower ones only.
+            changes.push(if grid.m < local.grid.m {
+                self.lowest(&change, k_count)
+            } else {
+                integral = coarser;
+                change
+            });
+        }
+        changes.reverse();
+        let finer = Finer {
+            added: difference(&last, &integral),
+            doubled: vec![],
+            rest: left_of(&changes, length),
+            noise: false,
+            only_noise: false,
+        };
+        self.linear.noise.finest = Some(finest);
+        let open = self.correction_to(&local, &pre, &finer.rest, k_count)?;
+        let beside = self.correction_norm(&open, 0.0, k_count);
+        let found = self.settle(&mut point, &mut local, &pre, &finer, beside.max(close))?;
+        if !found.settled && self.interpolation.is_some() {
+            return Err(unsettled());
+        }
+        let open = match more {
+            Some(more) => longest_with_both(open, lift(more, k_count / 2, d, k_count)),
+            None => open,
+        };
+        let left: Vec<f64> = tail.iter().map(|value| share * value).collect();
+        self.with_error(point, local, found, &open, Some(&left), false)
+            .map(Some)
+    }
+
+    /// What `finest`, the forces on the most points of a path, make of the
+    /// cosines beyond those of `point`. There the orbit follows the saddle's
+    /// Jacobian, because the kinetic part is most of it.
+    fn beyond(
+        &self,
+        point: &Point,
+        local: &Local,
+        finest: &[f64],
+    ) -> Result<Option<Beyond>, SiError> {
+        let d = self.d();
+        let grid = ChirpGrid::new(local.grid.map, local.grid.beta, finest.len() / d - 1)?;
+        // The correction in the upper half of `k_count` cosines.
+        let upper = |k_count: usize| -> Result<Vec<f64>, SiError> {
+            let coeff = lift(&point.coeff, point.k_count, d, k_count);
+            let kinetic = chirp::kinetic_gradient(&coeff, k_count, self.system.masses, &grid)?;
+            let forces = self.force_integral(finest, &grid, &[], k_count)?;
+            let mut residual: Vec<f64> = (mass_scaled(&kinetic, self.system.masses).iter())
+                .zip(&forces)
+                .map(|(a, b)| -(a + b))
+                .collect();
+            residual
+                .iter_mut()
+                .take(k_count / 2 * d)
+                .for_each(|v| *v = 0.0);
+            keep_mirrored(&mut residual, self.linear.mirror.as_deref());
+            let pre = self.saddle_precond_on(&grid, k_count)?;
+            Ok(pre.apply(&pre.apply(&residual)))
+        };
+        let k_count = 2 * point.k_count;
+        if grid.m < 2 * k_count {
+            return Ok(None);
+        }
+        let tail = upper(k_count)?;
+        let length = self.correction_norm(&tail, 0.0, k_count);
+        let share = if grid.m < 4 * k_count {
+            LEFT_UNSEEN
+        } else {
+            let next = self.correction_norm(&upper(2 * k_count)?, 0.0, 2 * k_count);
+            (next / length).max(LEFT_OF_COSINES)
+        };
+        Ok(Some(Beyond { tail, share }))
+    }
+
+    /// Moves the orbit at `point` until the correction that is left is no longer
+    /// than `open`, with the force integral of `finer`.
+    fn settle(
+        &mut self,
+        point: &mut Point,
+        local: &mut Local,
+        pre: &Precond,
+        finer: &Finer,
+        open: f64,
+    ) -> Result<Settled, SiError> {
+        let k_count = point.k_count;
+        let mut size_before = f64::INFINITY;
+        let mut steps = 0;
+        loop {
+            let mut residual = mass_scaled(&local.eval.residual, self.system.masses);
+            project(&mut residual, &local.rigid);
+            for (slot, added) in residual.iter_mut().zip(&finer.added) {
+                *slot += added;
+            }
+            let correction = self.correction_to(local, pre, &residual, k_count)?;
+            let size = self.correction_norm(&correction, 0.0, k_count);
+            let settled = size <= open;
+            // With noise each point has other forces, and no further one is closer.
+            if settled || finer.noise || !(size <= HALVING * size_before) {
+                return Ok(Settled {
+                    correction,
+                    residual,
+                    size,
+                    settled,
+                });
+            }
+            if steps == CORRECTIONS {
+                return Err(unsettled());
+            }
+            (steps, size_before) = (steps + 1, size);
+            *point = self.moved(point, &correction);
+            let from_half = local.from_half;
+            *local = self.local(point)?;
+            local.from_half = from_half;
+            self.newton_steps += 1;
+        }
+    }
+
+    /// The orbit at `point` with the step that measures its error. `rest` is what
+    /// the points leave open and `beyond` what the cosines do.
+    fn with_error(
+        &self,
+        point: Point,
+        mut local: Local,
+        found: Settled,
+        rest: &[f64],
+        beyond: Option<&[f64]>,
+        noise: bool,
+    ) -> Result<Refined, SiError> {
+        let k_count = point.k_count;
+        // The rest can have either sign, so the two never cancel here.
+        let along: f64 = found.correction.iter().zip(rest).map(|(a, b)| a * b).sum();
+        let both: Vec<f64> = (found.correction.iter().zip(rest))
+            .map(|(a, b)| MEASURED_STEP * (a + if along < 0.0 { -b } else { *b }))
+            .collect();
+        // One side has `beyond` with it and the other against it. The larger of
+        // the two changes is that of both parts together.
+        let side = |sign: f64| -> Vec<f64> {
+            match beyond {
+                Some(beyond) => (both.iter().zip(beyond))
+                    .map(|(a, b)| a + sign * MEASURED_STEP * b)
+                    .collect(),
+                None => both.clone(),
+            }
+        };
+        let step = side(1.0);
+        local.correction = Some(LastCorrection {
+            size: self.correction_norm(&step, 0.0, k_count),
+            // The orbit is as likely on the other side, and `ln κ` can change by
+            // more there.
+            ahead: Some(self.scaled(&side(-1.0), k_count)),
+            step: self.scaled(&step, k_count),
+            left: HALVING,
+            measure: true,
+            noise: noise || !found.settled,
+        });
+        let open = beyond.map_or(0.0, |beyond| self.correction_norm(beyond, 0.0, k_count));
+        Ok(Refined {
+            residual_norm: inf_norm(&found.residual)?,
+            distance: found.size + self.correction_norm(rest, 0.0, k_count) + open,
+            point,
+            local,
+        })
     }
 
     /// How far the force integral of `local` is from the one on every second
     /// point, in the cosines that both have.
     fn shown(&self, local: &Local, k_count: usize) -> Result<Vec<f64>, SiError> {
-        let first = self.force_integral(&local.eval.gradient, &local.grid, local, k_count)?;
+        let first =
+            self.force_integral(&local.eval.gradient, &local.grid, &local.rigid, k_count)?;
         let half = ChirpGrid::new(local.grid.map, local.grid.beta, local.grid.m / 2)?;
         let coarse = every_second_node(&local.eval.gradient, self.d());
-        let coarse = self.force_integral(&coarse, &half, local, k_count)?;
+        let coarse = self.force_integral(&coarse, &half, &local.rigid, k_count)?;
         // The higher cosines of the coarse integral hold those of the force
         // beyond the basis.
         Ok(self.lowest(&difference(&first, &coarse), k_count))
@@ -248,7 +485,8 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
     ) -> Result<Finer, SiError> {
         let k_count = point.k_count;
         let length = |change: &[f64]| norm(&pre.apply(change));
-        let first = self.force_integral(&local.eval.gradient, &local.grid, local, k_count)?;
+        let first =
+            self.force_integral(&local.eval.gradient, &local.grid, &local.rigid, k_count)?;
         let mut changes = vec![self.shown(local, k_count)?];
         let mut shown = vec![length(&changes[0])];
         let (mut grid, mut gradient) = (local.grid.clone(), local.eval.gradient.clone());
@@ -257,7 +495,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         let doublings = known.map_or(DOUBLINGS, |_| DOUBLINGS_AGAIN);
         for _ in 0..doublings {
             (grid, gradient) = self.between(point, &grid, &gradient)?;
-            let integral = self.force_integral(&gradient, &grid, local, k_count)?;
+            let integral = self.force_integral(&gradient, &grid, &local.rigid, k_count)?;
             let change = difference(&integral, &finest);
             finest = integral;
             if let (Some(known), [_]) = (known, &changes[..]) {
@@ -315,12 +553,12 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         &self,
         gradient: &[f64],
         grid: &ChirpGrid,
-        local: &Local,
+        rigid: &[Vec<f64>],
         k_count: usize,
     ) -> Result<Vec<f64>, SiError> {
         let integral = chirp::potential_projection(gradient, k_count, self.d(), grid)?;
         let mut integral = mass_scaled(&integral, self.system.masses);
-        project(&mut integral, &local.rigid);
+        project(&mut integral, rigid);
         Ok(integral)
     }
 

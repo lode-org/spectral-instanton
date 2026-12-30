@@ -160,13 +160,16 @@ fn an_orbit_without_a_corner_takes_no_more_points() {
     }
 }
 
-/// `V = h exp(−u² − c max(u − a, 0)²)` with `u = x/l`, whose curvature jumps at
-/// `u = a`, and an even vibration across the path. With `noise` each force is
-/// off by up to that much, by an amount that depends on the point alone.
+/// `V = h exp(−u² − c p² / (1 + r p²))` with `u = x/l` and `p = max(u − a, 0)`,
+/// whose curvature jumps at `u = a`, and an even vibration across the path. With
+/// `noise` each force is off by up to that much, by an amount that depends on the
+/// point alone.
 struct Jump {
     height: f64,
     width: f64,
     strength: f64,
+    /// `r`, by which the wall behind the corner levels off.
+    levels: f64,
     corner: f64,
     noise: f64,
 }
@@ -205,9 +208,14 @@ impl Jump {
     fn at(&self, x: f64, y: f64) -> (f64, [f64; 2], [f64; 4]) {
         let u = x / self.width;
         let past = (u - self.corner).max(0.0);
-        let top = self.height * (-u * u - self.strength * past * past).exp();
-        let slope = 2.0 * (u + self.strength * past);
-        let bend = 2.0 + if past > 0.0 { 2.0 * self.strength } else { 0.0 };
+        let square = past * past;
+        let level = 1.0 + self.levels * square;
+        let top = self.height * (-u * u - self.strength * square / level).exp();
+        let slope = 2.0 * (u + self.strength * past / level.powi(2));
+        let mut bend = 2.0;
+        if past > 0.0 {
+            bend += self.strength * (2.0 - 6.0 * self.levels * square) / level.powi(3);
+        }
         (
             top + 0.025 * y * y,
             [-top * slope / self.width, 0.05 * y],
@@ -232,18 +240,20 @@ impl Jump {
     }
 }
 
-/// The turning points are 2.7e-4, 7.3e-4 and 4.6e-4 of the way past the corner.
-/// `ln κ` comes from the integrals between the turning points with 30 digits. It
-/// was off by 9.6e-4 with a bar of 1.1e-4 in the first row, where the changes
-/// between more and more points were taken for noise. In the other two the
-/// forces between the points have to be taken on the path of the corrected orbit.
+/// The turning points are at most 0.8 percent of the way past the corner. `ln κ`
+/// comes from the integrals between the turning points with 30 digits. It was off
+/// by 9.6e-4 with a bar of 1.1e-4 in the first row, where the changes between more
+/// and more points were taken for noise. In the next two the forces between the
+/// points have to be taken on the path of the corrected orbit, and in the last two
+/// the orbit needs twice the cosines.
 #[test]
 fn a_turning_point_just_past_a_corner_keeps_the_bar() {
-    for (height, width, strength, corner, beta, expected) in [
+    for (height, width, strength, levels, corner, beta, expected) in [
         (
             0.011028326529536201,
             0.6,
             3.0,
+            0.0,
             0.7,
             1306.5951772878368,
             3.0541357911791374,
@@ -252,6 +262,7 @@ fn a_turning_point_just_past_a_corner_keeps_the_bar() {
             0.007377268909423079,
             0.620852926471713,
             4.950635501606047,
+            0.0,
             0.6866973517237323,
             1641.9684896924591,
             2.9315821709815424,
@@ -260,15 +271,35 @@ fn a_turning_point_just_past_a_corner_keeps_the_bar() {
             0.017938692178643464,
             0.8581879669472143,
             3.907396794999536,
+            0.0,
             0.6141826860752306,
             1405.1485383676015,
             3.479303337497901,
+        ),
+        (
+            0.021526087727557965,
+            0.6613284845208454,
+            4.023876918101229,
+            0.0,
+            0.7062937311590982,
+            1034.5021238953157,
+            3.6404350579364926,
+        ),
+        (
+            0.01723310275356043,
+            0.45955798753899585,
+            3.475769543676965,
+            1.0,
+            0.6523939423950491,
+            782.9914508001939,
+            3.1670101226665373,
         ),
     ] {
         let mut surface = Jump {
             height,
             width,
             strength,
+            levels,
             corner,
             noise: 0.0,
         };
@@ -292,6 +323,7 @@ fn noise_beside_a_corner_is_in_the_bar() {
             height: 0.011028326529536201,
             width: 0.6,
             strength: 3.0,
+            levels: 0.0,
             corner: 0.7,
             noise,
         };

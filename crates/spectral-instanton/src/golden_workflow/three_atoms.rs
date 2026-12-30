@@ -13,7 +13,7 @@
 
 use ndarray::{s, Array2, Axis};
 use rayon::prelude::*;
-use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified, log_sum_exp_certified};
+use rgsafemath_core::{blue_norm2, exact_sum_f64, exp_certified, ln_certified, log_sum_exp_certified};
 use serde::Serialize;
 
 use super::near_line::AlmostStraight;
@@ -169,18 +169,30 @@ pub struct StateSum {
     /// What the rate has in place of the harmonic bend and the turn of a reactant that is almost
     /// straight.
     pub reactant: Option<AlmostStraight>,
+    /// Whether that is from the energies along the whole bend.
+    pub reactant_over_all_angles: bool,
     /// Lowest energy of the reactant on the grid, and where it is.
     #[serde(skip)]
     pub(super) lowest: (f64, [f64; 9]),
 }
 
 impl StateSum {
-    /// With the `factor` of the partition function of the reactant.
-    pub(super) fn over_reactant(self, factor: Option<AlmostStraight>) -> Self {
+    /// With the `factor` of the partition function of the reactant. The error of an integral
+    /// `over_all_angles` has nothing to do with that of the sum.
+    pub(super) fn over_reactant(
+        self,
+        factor: Option<AlmostStraight>,
+        over_all_angles: bool,
+    ) -> Self {
         let own = factor.unwrap_or_default();
         Self {
             ln_rate: self.ln_rate - own.ln_factor,
-            ln_rate_error: self.ln_rate_error + own.ln_error,
+            ln_rate_error: if over_all_angles {
+                blue_norm2(&[self.ln_rate_error, own.ln_error])
+            } else {
+                self.ln_rate_error + own.ln_error
+            },
+            reactant_over_all_angles: over_all_angles,
             reactant: factor,
             ..self
         }
@@ -1655,6 +1667,7 @@ impl ThreeAtoms<'_> {
             largest_projection: sum.largest,
             geometries: fine.geometries,
             reactant: None,
+            reactant_over_all_angles: false,
             lowest: fine.lowest,
         })
     }

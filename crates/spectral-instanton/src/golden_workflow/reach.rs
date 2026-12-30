@@ -138,6 +138,8 @@ fn coupling_error(center: f64, sides: &[Sides], across: Sides) -> f64 {
 #[derive(Clone, Debug, Serialize)]
 pub struct ReachRecord {
     pub reactant: Option<Departure>,
+    #[serde(skip)]
+    pub(super) reactant_of_sum: Option<Departure>,
     pub crossing: Option<Departure>,
     pub coupling: Option<CouplingChange>,
     /// The integral over the softest bend of a linear crossing, which the rates of the row have
@@ -162,6 +164,13 @@ fn far(value: f64) -> bool {
 }
 
 impl Departure {
+    /// The least harmonic one of some vibrations, each with a mark that does not count here.
+    pub(super) fn largest<'a>(of: impl Iterator<Item = (&'a Self, bool)>) -> Option<Self> {
+        let size = |own: &Self| own.excess_over_kt.map_or(f64::INFINITY, f64::abs);
+        let larger = |a: &&Self, b: &&Self| size(b).total_cmp(&size(a));
+        of.map(|(own, _)| own).min_by(larger).cloned()
+    }
+
     fn remark(&self, place: &str) -> Option<String> {
         let is = match self.excess_over_kt {
             None => "its valley ends within its thermal width".to_string(),
@@ -183,6 +192,8 @@ impl Departure {
 #[derive(Default)]
 pub(super) struct Around {
     pub reactant: Option<Departure>,
+    /// The same without the bend that a sum over quantum states has in an integral.
+    pub reactant_of_sum: Option<Departure>,
     pub crossing: Option<Departure>,
     pub coupling: Option<CouplingChange>,
 }
@@ -206,6 +217,7 @@ impl ReachRecord {
         let mut not_covered = Vec::new();
         let Around {
             reactant,
+            reactant_of_sum,
             crossing,
             coupling,
         } = around.unwrap_or_else(|error| {
@@ -252,6 +264,7 @@ impl ReachRecord {
         not_covered.push(OTHER_PLACES.to_string());
         Self {
             reactant,
+            reactant_of_sum,
             crossing,
             coupling,
             bend: bend.unwrap_or(None),
@@ -500,15 +513,16 @@ impl<'a> Vibrations<'a> {
         Ok((left <= VALLEY_TOLERANCE * step).then_some(change))
     }
 
-    /// The vibration whose energy departs most from the harmonic one, and how `coupling` changes
-    /// from its value at the `hop`. The softest ones up to `covered` are left out.
+    /// How far the energy along each vibration departs from the harmonic one, the softest first, and
+    /// how `coupling` changes from its value at the `hop`. The softest ones up to `covered` are left
+    /// out.
     pub fn look(
         &self,
         beta: f64,
         hop: Option<(&Coupling, f64)>,
         covered: usize,
-    ) -> Result<(Option<Departure>, Option<CouplingChange>), SiError> {
-        let mut worst: Option<Departure> = None;
+    ) -> Result<(Vec<Departure>, Option<CouplingChange>), SiError> {
+        let mut departures = Vec::with_capacity(self.modes.len());
         let mut sides = Vec::with_capacity(self.modes.len());
         let ratio =
             |x: &[f64]| hop.map(|(coupling, at_hop)| coupling(x).map(|value| value / at_hop));
@@ -528,16 +542,10 @@ impl<'a> Vibrations<'a> {
                 }
                 _ => None,
             };
-            let size = |excess: Option<f64>| excess.map_or(f64::INFINITY, f64::abs);
-            if worst
-                .as_ref()
-                .is_none_or(|worst| size(worst.excess_over_kt) < size(excess))
-            {
-                worst = Some(Departure {
-                    wavenumber_cm1,
-                    excess_over_kt: excess,
-                });
-            }
+            departures.push(Departure {
+                wavenumber_cm1,
+                excess_over_kt: excess,
+            });
             let found = match ends.as_slice() {
                 [(first, _), (second, _)] => ratio(first).zip(ratio(second)),
                 _ => None,
@@ -546,7 +554,7 @@ impl<'a> Vibrations<'a> {
             sides.push((wavenumber_cm1, found.transpose()?));
         }
         let Some(center) = center else {
-            return Ok((worst, None));
+            return Ok((departures, None));
         };
         let mut across = [0.0; 2];
         if let Some((frequency, direction)) = &self.across {
@@ -559,12 +567,48 @@ impl<'a> Vibrations<'a> {
                 };
             }
         }
-        Ok((worst, Some(CouplingChange::new(center, &sides, across))))
+        Ok((
+            departures,
+            Some(CouplingChange::new(center, &sides, across)),
+        ))
     }
 
     /// The frequency and the direction of each vibration.
     pub fn modes(&self) -> &[(f64, Vec<f64>)] {
         &self.modes
+    }
+
+    /// Which vibrations are the bends of three atoms, whose number is `count`. A bend changes the
+    /// lengths of the two shorter distances least.
+    pub fn bends(&self, count: usize) -> Vec<bool> {
+        let mut marks = vec![false; self.modes.len()];
+        if self.center.len() != 9 {
+            return marks;
+        }
+        let apart =
+            |of: &[f64], [i, j]: [usize; 2]| [0, 1, 2].map(|k| of[3 * j + k] - of[3 * i + k]);
+        let mut pairs = [[0, 1], [0, 2], [1, 2]].map(|pair| {
+            let line = apart(&self.center, pair);
+            (blue_norm2(&line), pair, line)
+        });
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let change_of_bonds = |direction: &[f64]| {
+            let own = direction.iter().zip(self.masses);
+            let moved: Vec<f64> = own.map(|(part, mass)| part / mass.sqrt()).collect();
+            let of_bonds = [0, 1].map(|bond| {
+                let (length, pair, line) = &pairs[bond];
+                exact_dot_f64(line, &apart(&moved, *pair)) / length
+            });
+            blue_norm2(&of_bonds) / blue_norm2(&moved)
+        };
+        let mut order: Vec<(f64, usize)> = (self.modes.iter().enumerate())
+            .map(|(k, (_, direction))| (change_of_bonds(direction), k))
+            .collect();
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, k) in order.into_iter().take(count) {
+            marks[k] = true;
+        }
+        marks
     }
 
     /// Energy of the lowest level: that at the center with half a quantum of each vibration.
@@ -626,7 +670,7 @@ pub(super) mod tests {
             let vibrations = Vibrations::new(&APART, &PAIR, &surfaces).unwrap();
             let coupling = |x: &[f64]| Ok(1.0 + 3.0 * stretch(x));
             let (found, change) = vibrations.look(beta, Some((&coupling, 1.0)), 0).unwrap();
-            let found = found.unwrap().excess_over_kt.unwrap();
+            let found = found[0].excess_over_kt.unwrap();
             let expected = beta * quartic * square.powi(2);
             assert!((found - expected).abs() < 1e-3, "{found} {expected}");
             let (change, slope) = (change.unwrap(), 3.0 * square.sqrt());
@@ -725,10 +769,9 @@ pub(super) mod tests {
         let surfaces = |x: &[f64]| Ok(vec![state(&reactant, x), state(&product, x)]);
         let vibrations = Vibrations::new(&APART, &PAIR, &surfaces).unwrap();
         let found = vibrations.look(1000.0, None, 0).unwrap();
-        assert!(found.0.is_none());
+        assert!(found.0.is_empty());
         assert!((vibrations.lowest_level() - 0.0375).abs() < 1e-9);
         let around = Around {
-            crossing: found.0,
             coupling: found.1,
             ..Around::default()
         };
@@ -780,6 +823,7 @@ pub(super) mod tests {
         };
         let surfaces = |x: &[f64]| Ok(vec![state(&energy, x)]);
         let vibrations = Vibrations::new(&row, &masses, &surfaces).unwrap();
+        assert_eq!(vibrations.bends(2), [true, true, false, false]);
         let (frequency, direction) = &vibrations.modes[0];
         let width = mean_square(*frequency, beta).sqrt();
         let (end, _) = vibrations
@@ -790,7 +834,7 @@ pub(super) mod tests {
         assert!((0.7..1.0).contains(&angle), "{angle}");
         assert!((a - 3.0).abs() < 0.01 && (b - 2.0).abs() < 0.01, "{a} {b}");
         let (found, _) = vibrations.look(beta, None, 0).unwrap();
-        let found = found.unwrap();
+        let found = Departure::largest(found.iter().map(|own| (own, true))).unwrap();
         assert!(!far(found.excess_over_kt.unwrap()), "{found:?}");
     }
 }

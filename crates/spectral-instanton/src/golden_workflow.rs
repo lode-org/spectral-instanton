@@ -11,6 +11,7 @@
 //! instanton.
 
 pub mod any_coupling;
+mod bend_integral;
 mod bond;
 mod bound_to_bound;
 mod bound_to_free;
@@ -915,7 +916,7 @@ const HARMONIC: f64 = 0.25;
 /// Why the partition function of the reactant is not the harmonic one that a sum over quantum
 /// states is divided by.
 fn harmonic_reactant(reach: &ReachRecord) -> Option<String> {
-    let found = reach.reactant.as_ref()?;
+    let found = reach.reactant_of_sum.as_ref()?;
     let harmonic = found
         .excess_over_kt
         .is_some_and(|excess| excess.abs() <= HARMONIC);

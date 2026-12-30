@@ -1580,10 +1580,7 @@ fn a_normal_rate_far_from_the_exact_one_is_refused() {
     assert!(reason.contains("times the exact one"), "{reason}");
 }
 
-/// The first well is 17 kcal/mol deeper than the others. The tails of its levels counted as levels
-/// of the others and made the rate 21 times the exact one.
-#[test]
-fn a_deep_well_gives_no_levels_to_the_others() {
+fn deep_neighbour() -> Model {
     let mut model = one_barrier_more(
         [
             0.0,
@@ -1603,10 +1600,76 @@ fn a_deep_well_gives_no_levels_to_the_others() {
         .as_array_mut()
         .unwrap()
         .push(json!([0.544_489_819_005_569_3]));
+    model
+}
+
+/// The first well is 17 kcal/mol deeper than the others. The tails of its levels counted as levels
+/// of the others and made the rate 21 times the exact one.
+#[test]
+fn a_deep_well_gives_no_levels_to_the_others() {
+    let model = deep_neighbour();
     let report = model.run("deep-neighbour", &[1.007_192_7], &[157.3]);
     // The program has no exact rate here. This one is from steps with 45 digits.
     let ratio = number(&report["results"][0], "rate_per_s") / 2.9553e-09;
     assert!(ratio.ln().abs() < 0.3, "{report}");
+}
+
+const DEEP_WELL_FAR_AWAY: [f64; 7] = [
+    0.0,
+    0.013_542_030_854_431_857,
+    -0.018_789_324_641_797_892,
+    -0.014_637_909_707_765_418,
+    0.009_702_018_686_975_379,
+    0.008_501_793_150_314_298,
+    0.001_458_479_166_172_498_2,
+];
+
+/// The rates of the paths over the exact ones on the line, from the paths that have both.
+fn on_the_line(row: &Value) -> Vec<f64> {
+    let paths = row["paths"].as_array().unwrap().iter();
+    paths
+        .filter(|path| path["rate_per_s"].is_f64())
+        .filter_map(|path| path["instanton_over_exact_on_line"].as_f64())
+        .collect()
+}
+
+/// The first well is eleven times as far from the third one as the crossing is, and it has nearly
+/// all of the population. Without it the instanton was 8e6 times the exact rate on the line.
+#[test]
+fn the_check_on_the_line_finds_a_deep_well_far_behind_the_crossing() {
+    let model = one_barrier_more(
+        DEEP_WELL_FAR_AWAY,
+        [0.049_254_428_431_691_97, -0.095_108_855_921_864_55],
+        json!([
+            [-3.0],
+            [-1.054_094_544_366_912_7],
+            [0.852_221_698_709_019_2]
+        ]),
+        0.506_482_447_146_310_5,
+    );
+    let one = model.run("far-deep-well", &[12.0], &[300.0]);
+    let exact = number(&one["results"][0], "exact_rate_per_s");
+    let two = with_a_vibration(model, None).run("far-deep-well-two", &[12.0; 2], &[300.0]);
+    let row = &two["results"][0];
+    assert!(row["exact_rate_per_s"].is_null(), "{row}");
+    let rate = number(row, "rate_per_s");
+    assert!((rate / exact).ln().abs() < 0.3, "{row}");
+    let ratios = on_the_line(row);
+    assert!(!ratios.is_empty(), "{row}");
+    assert!(ratios.iter().all(|ratio| ratio.ln().abs() < 0.3), "{row}");
+}
+
+/// The path from the second well has most of the rate, and this well has no level below the barrier
+/// around it. Without it the instanton was 0.09 times the exact rate on the lines from the others.
+#[test]
+fn the_check_on_the_line_has_the_path_of_a_listed_well_without_a_level() {
+    let model = with_a_vibration(deep_neighbour(), None);
+    let report = model.run("deep-neighbour-two", &[1.007_192_7; 2], &[196.6]);
+    let row = &report["results"][0];
+    assert!(row["exact_rate_per_s"].is_null(), "{row}");
+    let ratios = on_the_line(row);
+    assert_eq!(ratios.len(), 3, "{row}");
+    assert!(ratios.iter().all(|ratio| ratio.ln().abs() < 0.3), "{row}");
 }
 
 /// The third minimum has no level of its own. The rate is 1.35 times the exact one, which shows it.

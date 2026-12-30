@@ -134,3 +134,68 @@ fn a_complex_with_a_low_barrier_inside_keeps_its_own_level() {
     assert!((free + 0.161_615_44).abs() < 1.0e-6, "{free}");
     assert_eq!(row["status"], "ok", "{row}");
 }
+
+/// CN + HO with a coupling `strength (r(CN) - 2.2)^2 (r(HO) - relaxed)` that is still there at
+/// 20 angstrom and gone at twice that.
+fn coupled(name: &str, [strength, relaxed]: [f64; 2], order: [&str; 2]) -> Value {
+    let surface = format!(
+        "leps 0 1 2 0.17 1.2 1.8 0.0 0.17 1.2 1.8 0.0 0.07 1.0 2.7 0.0
+        spring 0 3 0.35 2.2
+        link 1 3 0.15 4.5 0 1 2.0 3.4
+        couple 0 3 1 2 {strength} {relaxed} 1.8 20.0 60.0\n"
+    );
+    let places = [
+        ("N", -0.031_141_555_797),
+        ("H", 1.110_394_293_52),
+        ("O", 2.307_127_997_811),
+        ("C", -1.216_754_170_832),
+    ];
+    let reactant = |name: &str| {
+        let atoms = if name == "CN" { [0, 3] } else { [1, 2] };
+        format!("[[rate_constant.reactants]]\nname = \"{name}\"\natoms = {atoms:?}\n")
+    };
+    let tables = format!("[rate_constant]\n{}", order.map(reactant).concat());
+    rate(name, &surface, &places, 300.0, &tables)
+}
+
+fn frequency(report: &Value, name: &str) -> f64 {
+    let reactants = report["rate_constant"]["reactants"].as_array();
+    let one = (reactants.expect("reactants").iter()).find(|one| one["name"] == name);
+    number(&one.expect("a reactant")["frequencies_cm1"][0])
+}
+
+#[test]
+fn two_molecules_that_still_feel_each_other_have_one_rate_in_both_orders() {
+    // `ln k` without the coupling, and the frequencies of both at rest beside each other.
+    let alone = -62.238_102;
+    for (name, coupling, at_rest, warned) in [
+        ("none", [0.05, 2.2], [1196.323, 3694.034], false),
+        ("weak", [0.05, 2.1], [1196.148, 3700.820], false),
+        ("medium", [0.05, 1.9], [1194.768, 3754.746], false),
+        ("strong", [0.1, 1.6], [1172.046, 4178.636], true),
+    ] {
+        let orders = [["CN", "HO"], ["HO", "CN"]];
+        let reports = orders.map(|order| coupled(&format!("{name}-{}", order[0]), coupling, order));
+        let constants = |i: usize| &reports[i]["results"][0]["rate_constant"];
+        for of in ["harmonic_tst", "recommended"] {
+            let [one, other] = [0, 1].map(|i| number(&constants(i)[of]["ln_value"]));
+            assert!((one - other).abs() < 1.0e-6, "{name} {of}: {one} {other}");
+        }
+        for (report, i) in reports.iter().zip(0..) {
+            for (molecule, exact) in ["CN", "HO"].iter().zip(at_rest) {
+                let found = frequency(report, molecule);
+                assert!((found - exact).abs() < 1.5e-3, "{name} {molecule}: {found}");
+            }
+            let tst = &constants(i)["harmonic_tst"];
+            let (value, bar) = (number(&tst["ln_value"]), number(&tst["numerical_bar"]));
+            assert!(
+                (value - alone).abs() < bar + 1.0e-6,
+                "{name}: {value} {bar}"
+            );
+            assert!(number(&constants(i)["leftover_coupling"]) <= bar);
+            let warning = report["results"][0]["warning"].as_str().unwrap_or_default();
+            let says = warning.contains("the two reactants still change");
+            assert_eq!(says, warned, "{name}: {warning}");
+        }
+    }
+}

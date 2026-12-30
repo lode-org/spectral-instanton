@@ -56,6 +56,17 @@ const MINIMUM_OFFSET: f64 = 1.0e-20;
 /// descent between the two.
 const LARGEST_OFFSET: f64 = 1.0e-10;
 const NEWTON_STEPS: usize = 12;
+/// Change of the distances in two molecules, in bohr, below which both are at rest beside
+/// each other.
+const AT_REST: f64 = 1.0e-7;
+/// The same where noise of the forces keeps moving them.
+const RESTLESS: f64 = 1.0e-3;
+const MOST_ROUNDS: usize = 20;
+/// The pull of a charge falls off as the inverse square, so twice the distance takes three
+/// quarters of what another molecule does to one.
+const OF_DOUBLED: f64 = 4.0 / 3.0;
+/// Smallest part of `ln k` that is worth a sentence.
+const VISIBLE: f64 = 0.005;
 /// Least slope of the energy between two reactants at twice their distance,
 /// over what the doubling changed and in units of the inverse distance. It is
 /// 1 where the energy falls off as 1/r, 2/3 as 1/r² and 4/15 as 1/r⁴. Two
@@ -170,6 +181,10 @@ pub struct RowRateConstants {
     /// of `recommended` where no integral over a soft mode replaces it. `None`
     /// where it is below 0.1 or does not apply.
     pub soft_mirror_mode: Option<f64>,
+    /// What two molecules still do to the vibrations and the rotation of each other at the
+    /// distance where they are relaxed, in the logarithm. The bars have it. `None` where one
+    /// of the two is an atom, or where there is one reactant.
+    pub leftover_coupling: Option<f64>,
 }
 
 /// What the symmetry of the orbits of one row does to its rate constants.
@@ -506,6 +521,10 @@ pub(super) fn attach<P: Pes>(
     let (reaction, refusal) = match constants {
         Ok((summary, rows, almost_linear)) => {
             for (row, constants) in report.results.iter_mut().zip(rows) {
+                let of_kappa = crossover::recommended(row).and_then(|kappa| kappa.bar);
+                if let Some(text) = constants.as_ref().and_then(|k| coupled(k, of_kappa)) {
+                    row.warn(&text);
+                }
                 row.rate_constant = constants;
                 if let Some(text) = &almost_linear {
                     row.warn(text);
@@ -520,6 +539,24 @@ pub(super) fn attach<P: Pes>(
         reaction,
         refusal,
     });
+}
+
+/// A warning where what two molecules still do to each other is more than `of_kappa`, the
+/// error of the rate without its reactants.
+fn coupled(row: &RowRateConstants, of_kappa: Option<f64>) -> Option<String> {
+    let coupling = row.leftover_coupling?;
+    if coupling <= of_kappa.unwrap_or(0.0).max(VISIBLE) {
+        return None;
+    }
+    let than = match of_kappa {
+        Some(bar) => format!("That is more than the {bar:.2} of ln kappa. The error has it"),
+        None => "Nothing measures the error of ln kappa beside it".to_string(),
+    };
+    Some(format!(
+        "the two reactants still change the vibrations and the rotation of each other where they \
+         are relaxed, which moves the logarithm of the rate constant by about {coupling:.2}. \
+         {than}. A surface may not hold as far out as rate_constant.separation_angstrom puts them"
+    ))
 }
 
 /// One geometry with its harmonic vibrations.
@@ -603,6 +640,19 @@ impl Body {
         Ok(bar)
     }
 
+    /// `ln 2 sinh(βω/2)` of each vibration.
+    fn log_vibrations(&self, beta: f64) -> Result<Vec<f64>, SiError> {
+        (self.curvatures.iter())
+            .map(|curvature| spectral::log_two_sinh(0.5 * beta * curvature.sqrt()))
+            .collect()
+    }
+
+    /// `ln` of the partition function of the vibrations and the rotation.
+    fn log_internal(&self, beta: f64) -> Result<f64, SiError> {
+        let vibrations: f64 = self.log_vibrations(beta)?.iter().sum();
+        Ok(self.log_rotation(beta)? - vibrations)
+    }
+
     /// `ln` of the rotational partition function without the symmetry number.
     fn log_rotation(&self, beta: f64) -> Result<f64, SiError> {
         if self.atoms() == 1 {
@@ -659,6 +709,8 @@ pub(super) struct Reaction {
     /// its energy was extrapolated and the bound of it is too small to hold
     /// what that does to the vibrations.
     moved: [f64; 2],
+    /// Two molecules relaxed at twice the distance.
+    farther: Option<Vec<Body>>,
     /// Magnitude of the energies whose difference is the barrier.
     energy_scale: f64,
 }
@@ -690,6 +742,7 @@ impl Reaction {
         let reactants = relax_apart(settings, &seeds, pes, &mut full, &mut calls)?;
         let mut whole = Part::new(pes, &full, &everything, &mut calls);
         let at_rest = whole.point(&full)?.0;
+        let mut farther = None;
         let apart = if let Some(shift) = shift {
             let members = settings.reactants.iter().map(|r| r.atoms.as_slice());
             let pair = Pair {
@@ -698,7 +751,12 @@ impl Reaction {
                 shift,
                 farther: fits(settings, geometry, &seeds, 5.0),
             };
-            pair.apart(&mut whole, at_rest, accuracy)?
+            let apart = pair.apart(&mut whole, at_rest, accuracy)?;
+            if has_two_molecules(settings) {
+                let mut full = pair.placed(2.0);
+                farther = Some(relax_each(settings, &seeds, pes, &mut full, &mut calls));
+            }
+            apart
         } else {
             Apart {
                 energy: at_rest,
@@ -718,6 +776,15 @@ impl Reaction {
         {
             left_out.push(UNREPORTED_PRODUCTS.to_string());
         }
+        let farther = farther.and_then(|farther| {
+            let missing = |error| {
+                left_out.push(format!(
+                    "what the reactants still do to the vibrations of each other: at twice the \
+                     distance, {error}"
+                ));
+            };
+            farther.map_err(missing).ok()
+        });
         let mode = (saddle.curvatures.iter().zip(&saddle.modes))
             .find_map(|(curvature, mode)| (*curvature < 0.0).then_some(mode))
             .ok_or_else(|| SiError::index(1, 0))?;
@@ -763,6 +830,7 @@ impl Reaction {
             reactants,
             interaction: apart.bar,
             moved: apart.moved,
+            farther,
             // An extrapolated energy has twice one of them and once another.
             energy_scale: saddle_energy.abs()
                 + if apart.extrapolated { 3.0 } else { 1.0 } * energy.abs(),
@@ -929,9 +997,7 @@ impl Reaction {
             -ATOMIC_UNIT_OF_TIME_S.ln(),
         ];
         for body in &self.reactants {
-            for curvature in &body.curvatures {
-                terms.push(spectral::log_two_sinh(0.5 * beta * curvature.sqrt())?);
-            }
+            terms.extend(body.log_vibrations(beta)?);
             terms.push(-body.log_rotation(beta)?);
         }
         if let [first, second] = self.reactants.as_slice() {
@@ -944,8 +1010,15 @@ impl Reaction {
         // The terms take far fewer than 64 rounded operations each.
         let rounding = gamma(64) * magnitude + gamma(4) * beta * self.energy_scale;
         let mut vibrations = 0.0;
-        for (body, moved) in self.reactants.iter().zip(self.moved) {
-            vibrations += body.vibration_bar(beta)? + body.stretch_bar(beta, moved);
+        let mut leftover_coupling = self.farther.as_ref().map(|_| 0.0);
+        for (i, (body, moved)) in self.reactants.iter().zip(self.moved).enumerate() {
+            let mut coupling = body.stretch_bar(beta, moved);
+            if let (Some(farther), Some(whole)) = (&self.farther, &mut leftover_coupling) {
+                let change = body.log_internal(beta)? - farther[i].log_internal(beta)?;
+                *whole += OF_DOUBLED * change.abs();
+                coupling = coupling.max(OF_DOUBLED * change.abs());
+            }
+            vibrations += body.vibration_bar(beta)? + coupling;
         }
         let reactants = exact_sum_f64(&[
             rounding,
@@ -973,6 +1046,7 @@ impl Reaction {
             recommended_orbits: kappas[0].and(counted.orbits[0]),
             plain_orbits: kappas[1].and(counted.orbits[1]),
             soft_mirror_mode: counted.soft_mirror_mode,
+            leftover_coupling,
         })
     }
 }
@@ -1001,19 +1075,24 @@ struct Apart {
 }
 
 impl Pair<'_> {
-    /// Energy and gradient at `times` the distance.
-    fn point<P: Pes>(
-        &self,
-        whole: &mut Part<'_, P>,
-        times: f64,
-    ) -> Result<(f64, Vec<f64>), SiError> {
+    /// Both of them at `times` the distance.
+    fn placed(&self, times: f64) -> Vec<f64> {
         let (atoms, body) = self.bodies[1];
         let moved: Vec<f64> = (body.x.iter().enumerate())
             .map(|(i, value)| value + (times - 1.0) * self.shift[i % 3])
             .collect();
         let mut apart = self.full.to_vec();
         put(&mut apart, atoms, &moved);
-        whole.point(&apart)
+        apart
+    }
+
+    /// Energy and gradient at `times` the distance.
+    fn point<P: Pes>(
+        &self,
+        whole: &mut Part<'_, P>,
+        times: f64,
+    ) -> Result<(f64, Vec<f64>), SiError> {
+        whole.point(&self.placed(times))
     }
 
     /// Energy that the reactants give back when the other one no longer
@@ -1108,7 +1187,8 @@ fn placed(
     Ok((seeds, full, shift))
 }
 
-/// Relax the reactants one after the other in the geometry `full`.
+/// Relax the reactants in the geometry `full`. A surface can still couple two molecules
+/// there, and then each of them is relaxed until both are at rest beside each other.
 fn relax_apart<P: Pes + Send>(
     settings: &RateConstantConfig,
     seeds: &[Seed],
@@ -1116,16 +1196,69 @@ fn relax_apart<P: Pes + Send>(
     full: &mut [f64],
     calls: &mut Calls,
 ) -> Result<Vec<Body>, SiError> {
-    let mut reactants = Vec::with_capacity(seeds.len());
+    let mut reactants = relax_each(settings, seeds, pes, full, calls)?;
+    if !has_two_molecules(settings) {
+        return Ok(reactants);
+    }
+    let mut last = f64::INFINITY;
+    for _ in 0..MOST_ROUNDS {
+        let again = relax_each(settings, seeds, pes, full, calls)?;
+        let moved = (again.iter().zip(&reactants))
+            .map(|(now, before)| largest_change(&now.x, &before.x))
+            .fold(0.0, f64::max);
+        reactants = again;
+        if moved <= AT_REST || (moved <= RESTLESS && moved >= last) {
+            return Ok(reactants);
+        }
+        last = moved;
+    }
+    Err(SiError::runtime(
+        "the two reactants do not come to rest beside each other. A surface may not hold as far \
+         out as rate_constant.separation_angstrom puts them",
+    ))
+}
+
+fn has_two_molecules(settings: &RateConstantConfig) -> bool {
+    let molecules = settings.reactants.iter().filter(|one| one.atoms.len() > 1);
+    molecules.count() == 2
+}
+
+/// Relax each reactant beside the others as they are in `full`, so that their order does not
+/// matter, and put all of them there.
+fn relax_each<P: Pes + Send>(
+    settings: &RateConstantConfig,
+    seeds: &[Seed],
+    pes: &mut P,
+    full: &mut [f64],
+    calls: &mut Calls,
+) -> Result<Vec<Body>, SiError> {
+    let start = full.to_vec();
+    let mut reactants = Vec::with_capacity(settings.reactants.len());
     for (reactant, seed) in settings.reactants.iter().zip(seeds) {
-        let start = take(full, &reactant.atoms);
-        let mut part = Part::new(pes, full, &reactant.atoms, calls);
-        let body = relax(&mut part, &start, &seed.masses)
+        let mut part = Part::new(pes, &start, &reactant.atoms, calls);
+        let body = relax(&mut part, &take(&start, &reactant.atoms), &seed.masses)
             .map_err(|error| SiError::runtime(format!("{}: {error}", reactant.name)))?;
         put(full, &reactant.atoms, &body.x);
         reactants.push(body);
     }
     Ok(reactants)
+}
+
+/// Largest change of a distance between two atoms.
+fn largest_change(now: &[f64], before: &[f64]) -> f64 {
+    let distances = |x: &[f64]| -> Vec<f64> {
+        let atoms: Vec<&[f64]> = x.chunks_exact(3).collect();
+        let pairs = (0..atoms.len()).flat_map(|i| (0..i).map(move |j| (i, j)));
+        pairs
+            .map(|(i, j)| {
+                let square = (0..3).map(|k| (atoms[i][k] - atoms[j][k]).powi(2));
+                square.sum::<f64>().sqrt()
+            })
+            .collect()
+    };
+    (distances(now).iter().zip(distances(before)))
+        .map(|(now, before)| (now - before).abs())
+        .fold(0.0, f64::max)
 }
 
 /// The relaxed reactants, far apart in one geometry.
@@ -1446,7 +1579,8 @@ fn place(
     if length > 1.0e-3 {
         shift = shift.map(|value| value * distance / length);
     } else {
-        shift = [distance, 0.0, 0.0];
+        let first = settings.reactants[0].atoms.first() < settings.reactants[1].atoms.first();
+        shift = [if first { distance } else { -distance }, 0.0, 0.0];
     }
     let moved: Vec<f64> = seeds[1]
         .x
@@ -1630,6 +1764,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         "plain_orbits",
         "geometric_symmetry_factor",
         "soft_mirror_mode",
+        "leftover_coupling",
     ]);
     writer.write_record(&header).map_err(failed)?;
     for (record, row) in reader.records().zip(&report.results) {
@@ -1661,6 +1796,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         record.push_field(&number(own.and_then(|k| k.plain_orbits)));
         record.push_field(&number(reaction.map(|r| r.geometric_symmetry_factor)));
         record.push_field(&number(own.and_then(|k| k.soft_mirror_mode)));
+        record.push_field(&number(own.and_then(|k| k.leftover_coupling)));
         writer.write_record(&record).map_err(failed)?;
     }
     let bytes = writer

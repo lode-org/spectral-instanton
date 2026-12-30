@@ -350,7 +350,7 @@ Each reactant has:
 | =symmetry_number=       | number            | =1=      | Rotational symmetry number. An atom has 1.                                                                                                                                    |
 | =electronic_degeneracy= | number            | =1=      | Electronic degeneracy.                                                                                                                                                        |
 
-The surface, the masses and the atoms are those of the saddle. Each reactant is relaxed to its minimum on that surface, and its frequencies come from there. A reactant that does not relax to a minimum gives no rate constant, and the report says why. =ln κ= stays.
+The surface, the masses and the atoms are those of the saddle. Each reactant is relaxed to its minimum on that surface, and its frequencies come from there. Two molecules are relaxed =separation_angstrom= apart, in turns until neither moves, so their order in the input does not matter. A reactant that does not relax to a minimum gives no rate constant, and the report says why. =ln κ= stays.
 
 The symmetry numbers enter as $\sigma_A\sigma_B/\sigma^{\ddagger}$ and the degeneracies as $g^{\ddagger}/(g_A g_B)$. Give each kind for the saddle and every molecule, or for none of them. The report lists the values that were assumed. Two cases need care:
 

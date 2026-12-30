@@ -223,6 +223,7 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
         let k = reaction
             .rate_constants("cm3/s", beta, 0.0, kappas, Counted::default())
             .unwrap();
+        assert_eq!(k.leftover_coupling, None);
         let tst = k.harmonic_tst;
         close(tst.ln_value, reference, tst.numerical_bar.unwrap());
         assert_eq!((tst.bar, tst.lower, tst.upper), (None, None, None));

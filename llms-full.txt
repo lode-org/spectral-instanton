@@ -1188,7 +1188,7 @@ Each reactant has:
 | =symmetry_number=       | number            | =1=      | Rotational symmetry number. An atom has 1.                                                                                                                                    |
 | =electronic_degeneracy= | number            | =1=      | Electronic degeneracy.                                                                                                                                                        |
 
-The surface, the masses and the atoms are those of the saddle. Each reactant is relaxed to its minimum on that surface, and its frequencies come from there. A reactant that does not relax to a minimum gives no rate constant, and the report says why. =ln κ= stays.
+The surface, the masses and the atoms are those of the saddle. Each reactant is relaxed to its minimum on that surface, and its frequencies come from there. Two molecules are relaxed =separation_angstrom= apart, in turns until neither moves, so their order in the input does not matter. A reactant that does not relax to a minimum gives no rate constant, and the report says why. =ln κ= stays.
 
 The symmetry numbers enter as $\sigma_A\sigma_B/\sigma^{\ddagger}$ and the degeneracies as $g^{\ddagger}/(g_A g_B)$. Give each kind for the saddle and every molecule, or for none of them. The report lists the values that were assumed. Two cases need care:
 
@@ -4550,6 +4550,7 @@ Each =ok= row has a =rate_constant= with =unit= (=cm3/s= or =1/s=) and up to thr
 | =harmonic_tst=    | The harmonic transition-state rate constant, without tunnelling along the path.                                                                                                                      |
 | =recommended_orbits=, =plain_orbits= | How many orbits for each saddle =recommended= and =plain_instanton= count: 1 for most reactions, 1/2 for a twisted saddle whose orbit is planar, 2 for a planar saddle whose orbit is not. See [[file:method.org][the method page]]. Null where the command does not count them, and the rate constant then counts one: the saddle has another symmetry number in the configuration than in its geometry, or it is straight and the orbit is not. |
 | =soft_mirror_mode= | By how much the logarithm of =plain_instanton= is too large by estimate, because the mode from the orbit to its mirror image is soft. Its size is in the bar of =plain_instanton=, and in that of =recommended= unless this one is integrated over a soft mode. Null below 0.1 and where it does not apply. See [[file:method.org][the method page]]. |
+| =leftover_coupling= | How far the logarithm of the rate constants can be off because two molecular reactants still change the vibrations and the rotation of each other where they are relaxed. It comes from their relaxation at twice the distance and is in every bar. Where it is more than the error of =ln κ= the row has a warning. Null where one of the two is an atom, and for one reactant: it is not looked for there. |
 
 Each has these fields:
 
@@ -4563,7 +4564,7 @@ Each has these fields:
 
 =bar= of =recommended= is =recommended.bar= of the row plus the numerical errors of the reactants, and the size of =soft_mirror_mode= where it applies. A row between the crossover and its orbits takes the number of orbits of the next colder row, and =bar= then holds the logarithm of that number as well. =bar= of =plain_instanton= also has the distance between the two rate constants, so it grows towards the crossover, where the plain formula breaks down. Both are null where =recommended.bar= is, because nothing in the report measures the approximation then, and always for =harmonic_tst=.
 
-=numerical_bar= takes =uniform.bar.numerical= for the uniform rate, =stopping_bar.total= for the plain one and the bar of the integral for an integrated one. For the reactants it adds their distance from their minima, a bound of the energy that two of them still have between them, the rounding, and the error of the frequencies when the surface reports the error of its Hessian products.
+=numerical_bar= takes =uniform.bar.numerical= for the uniform rate, =stopping_bar.total= for the plain one and the bar of the integral for an integrated one. For the reactants it adds their distance from their minima, a bound of the energy that two of them still have between them, the rounding, the error of the frequencies when the surface reports the error of its Hessian products, and =leftover_coupling=.
 
 The energy between two reactants comes from its change when their distance is doubled. Its bound holds for charged reactants and for anything that falls off faster. Where the change would take more than =target= of =ln k= and the force falls off as that of two charges does, the energy is calculated at four times the distance too and extrapolated to infinity with $1/r$. =barrier_hartree= is then without it, =extrapolated_hartree= says how much it was, and the bar holds the error of the extrapolation and what the field of one reactant does to the vibrations of the other. An ion with a neutral molecule and two neutral ones are not extrapolated.
 
@@ -4643,7 +4644,8 @@ k_plain_instanton, k_plain_instanton_lower, k_plain_instanton_upper,
 ln_k_plain_instanton, ln_k_plain_instanton_bar, ln_k_plain_instanton_numerical_bar,
 barrier_hartree, symmetry_factor, electronic_factor,
 rate_constant_assumed, rate_constant_left_out, rate_constant_refusal,
-recommended_orbits, plain_orbits, geometric_symmetry_factor, soft_mirror_mode
+recommended_orbits, plain_orbits, geometric_symmetry_factor, soft_mirror_mode,
+leftover_coupling
 #+end_src
 
 With =[anharmonic]= these are the last ones:

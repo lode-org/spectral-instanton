@@ -1,0 +1,1 @@
+`rate` counts the gradients that it takes to measure and correct the error of an orbit. Where the orbit was corrected, or a correction did not help, some tens of gradients were missing from the count.

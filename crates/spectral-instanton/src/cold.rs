@@ -9076,8 +9076,8 @@ impl ColdOrbit {
         system: &ColdSystem<'_>,
         principal_axes: bool,
         last: &LastCorrection,
-        spent: u64,
-    ) -> Result<Option<Self>, SiError> {
+        (gradients, products): (u64, u64),
+    ) -> Result<Result<Self, u64>, SiError> {
         let mut point = self.point.clone();
         for (slot, step) in point.coeff.iter_mut().zip(&last.step) {
             *slot += step;
@@ -9086,7 +9086,7 @@ impl ColdOrbit {
         let rotor = self.rotor.as_ref();
         let mut local = local_at(pes, &mut counter, system, rotor, principal_axes, &point)?;
         if !(inf_norm(&local.rq)? < inf_norm(&self.local.rq)?) {
-            return Ok(None);
+            return Ok(Err(counter.gradient));
         }
         let left = last.left - 1.0;
         local.from_half = self.local.from_half;
@@ -9102,15 +9102,15 @@ impl ColdOrbit {
             a.checked_add(b)
                 .ok_or_else(|| SiError::runtime("the surface call count overflowed"))
         };
-        Ok(Some(Self {
+        Ok(Ok(Self {
             saddle: self.saddle.clone(),
             rotor: self.rotor.clone(),
             residual_norm: inf_norm(&mass_scaled(&local.eval.residual, system.masses))?,
             contraction_diagnostic: left * last.size,
             point,
             local,
-            forces: total(self.forces, counter.gradient)?,
-            hvps: total(self.hvps, spent)?,
+            forces: total(total(self.forces, counter.gradient)?, gradients)?,
+            hvps: total(self.hvps, products)?,
             newton: self.newton.clone(),
             rung_lams: self.rung_lams.clone(),
             ..*self
@@ -14052,13 +14052,6 @@ fn finish_with_hill<P: Pes>(
         .and_then(|sum| sum.checked_add(saddle_again))
         .and_then(|sum| sum.checked_add(index_hvps))
         .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
-    // A product that was read from a known Hessian is not a call.
-    let det_hvps = if reads_nodes {
-        index_hvps + pes.products
-    } else {
-        det_hvps
-    };
-    let node_gradients = pes.gradients;
     let measured = local
         .correction
         .as_ref()
@@ -14136,6 +14129,13 @@ fn finish_with_hill<P: Pes>(
     let det_hvps = det_hvps
         .checked_add(error_products)
         .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+    // A product that was read from a known Hessian is not a call.
+    let det_hvps = if reads_nodes {
+        index_hvps + pes.products
+    } else {
+        det_hvps
+    };
+    let mut node_gradients = pes.gradients;
     // Products from noisy forces have an error of their own, and the measured
     // error of the orbit holds it as well. Below it the two cannot be told
     // apart, and moving the orbit would only draw the noise again.
@@ -14154,18 +14154,21 @@ fn finish_with_hill<P: Pes>(
             && correction.left >= 1.0
             && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
     }) {
-        let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
-        if let Some(orbit) = moved {
-            // The wrapper above is rebuilt on the surface underneath, so a
-            // corrected orbit does not nest another NodeHessians.
-            return finish_with_hill(
-                &mut pes.surface,
-                FinishParams {
-                    orbit: &orbit,
-                    ..params
-                },
-                hill,
-            );
+        let spent = (node_gradients + link_forces, det_hvps);
+        match orbit.corrected(pes, system, principal_axes, correction, spent)? {
+            Err(more) => node_gradients += more,
+            Ok(orbit) => {
+                // The wrapper above is rebuilt on the surface underneath, so a
+                // corrected orbit does not nest another NodeHessians.
+                return finish_with_hill(
+                    &mut pes.surface,
+                    FinishParams {
+                        orbit: &orbit,
+                        ..params
+                    },
+                    hill,
+                );
+            }
         }
     }
     let log_kappa = det_raw + phase + log_rot.value + log_2sinh - action;

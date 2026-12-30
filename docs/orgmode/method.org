@@ -258,6 +258,16 @@ with $\delta$ the change by the last channel. The recommended rate has none of t
 
 *A strongly curved path.* Without a resonance the distance $D = \ln\kappa - \ln\kappa_\mathrm{channels}$ is mostly what the orbit gains by cutting the corners of the path. Steepest descent takes too little of a large gain, so the bar gets $\min(0.02 D^2, 0.12 D)$ for a positive $D$. Both numbers come from models with an exact rate. The rate itself stays. The channels have the quartic term of the bend and the orbit has not, so $D$ also has what the integral over the bend would change. Where the bar has the estimate of that already, the part of it in $D$, or in the distance above, is not added again.
 
+*The bend of any other path.* Where the channels of the bend were not solved, the bar of the plain rate gets the first order in $\hbar$ of what the motion along the path and across it do to each other. That is the sum of =[anharmonic]=, but of the third and fourth derivatives it has only those with a leg along the path. With the unit vector $e$ along the path and the length $s$ on it these are
+
+\[
+V'''(e,a,b) = \frac{d}{ds} V''(a,b), \qquad V''''(e,a,b,c) = \frac{d}{ds} V'''(a,b,c) ,
+\]
+
+so Hessians on the path are enough. Everything purely across the path is taken as zero. On a straight path whose spring changes along it and is harmonic, this is the whole first order. On a strongly bent one it is most of it: the orbit cuts the corner, and what is harmonic across the valley is then not quite harmonic across the orbit.
+
+A real vibration across the path is anharmonic by itself, often with the other sign. Where the part above is large, the bar therefore gets the whole sum if that is smaller. Towards the crossover the orbit shrinks to the saddle and the mode along it turns soft, so the sum about it grows without limit while the rate stays finite. There the integral over the energy of [[*Through the crossover temperature][the rate through the crossover]] takes its place. Each orbit in it gets the first order of its own fluctuations with the period held, and the difference to the plain rate is the whole first order.
+
 *The higher side of the barrier.* The path has two ends, and nothing reacts at an energy below the lowest level $E_0$ of the higher one. The orbits do not know this: a cold orbit can lie below $E_0$, and the rate over it is then too high. The recommended rate is therefore the integral over the energies from $E_0$ up. A rotation counts with the part $1 - I_\mathrm{saddle}/I_\mathrm{end}$ of its $k_B T / 2$, because its angular momentum stays and the rest of its energy never leaves the rotation.
 
 At $E_0$ the wave does what no orbit shows. It is reflected by the potential beside the barrier or held by a well there, and the states of the bend exchange energy. The channels above have all of this. The same channels as separate barriers with the transmission $1/(1 + e^{2S(E)})$, each from the higher of its own ends up, have none of it. The size of

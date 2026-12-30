@@ -10,7 +10,7 @@ use super::{
     bend_may_apply, effective_temperature, integrates_bend, optional, reactant_level,
     row_is_refused, surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal,
     SurfaceSnapshot, SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_SKIPPED,
-    BEND_UNFINISHED, FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
+    BEND_UNFINISHED, FORCE_JUMP_SHARE, FORCE_NOISE, NOISE_LIMITED, REFUSED_TOO, UNCERTAIN,
 };
 use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
 use crate::cbe::SaddleModes;
@@ -21,6 +21,7 @@ use crate::loose_modes::LooseModes;
 use crate::rotation::angle_slope;
 use crate::uniform_rate::{crossover_beta_of, known_saddle, RestBends, SolvedOrbit, Source};
 use crate::uniform_rate::straight::{may_be_soft, OverBend, SoftBend, StraightFamily};
+use crate::uniform_rate::strong::StrongBends;
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
     ForceNoise, OwnOrbit, Pes, SiError, KB_DEFAULT,
@@ -71,12 +72,30 @@ pub(super) struct Families {
     usual: Option<Result<CrossoverFamily, String>>,
     closer: Option<Option<CrossoverFamily>>,
     straight: Option<Box<StraightFamily>>,
+    /// The orbit that showed whether the bend is soft.
+    tested: Option<SolvedOrbit>,
     /// The integral over the bend at fixed temperatures, for the bend that is harmonic
     /// in a family and for the one that is held straight.
     bends: [Option<Result<RestBends, String>>; 2],
 }
 
 impl Families {
+    /// The path of an orbit near the crossover, for what strong bends do.
+    fn strong<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        options: &impl Fn() -> ColdOptions<'static>,
+    ) -> Result<Option<StrongBends>, SiError> {
+        let usual = self.usual.as_ref().and_then(|family| family.as_ref().ok());
+        let known: Vec<SolvedOrbit> = (usual.into_iter().flat_map(|family| &family.paths))
+            .chain(&self.tested)
+            .cloned()
+            .collect();
+        let beta_c = crossover_beta_of(&self.modes)?;
+        StrongBends::new(pes, system, &self.modes, beta_c, &known, options)
+    }
+
     /// The rate of `row` as a function of the temperature. `ratio` is its `β/β_c`. The
     /// orbits that no row has needed so far are solved here, so the other temperatures
     /// of the input change nothing.
@@ -660,11 +679,42 @@ pub(super) fn add_uniform<P: Pes>(
     system: &ColdSystem<'_>,
     left: &Left,
     options: impl Fn() -> ColdOptions<'static>,
+    orbits: Vec<Option<ColdRate>>,
+    lost_to_noise: &[bool],
+    saddle: &mut Option<Vec<f64>>,
+    report: &mut WorkflowReport,
+    monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+) {
+    add_uniform_held(
+        config,
+        pes,
+        system,
+        left,
+        options,
+        orbits,
+        lost_to_noise,
+        saddle,
+        report,
+        monitor,
+        false,
+    );
+}
+
+/// [`add_uniform`]. With `held` every row takes the rate with the bend held straight on
+/// each orbit, where it has one.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn add_uniform_held<P: Pes>(
+    config: &WorkflowConfig,
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    left: &Left,
+    options: impl Fn() -> ColdOptions<'static>,
     mut orbits: Vec<Option<ColdRate>>,
     lost_to_noise: &[bool],
     saddle: &mut Option<Vec<f64>>,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+    held: bool,
 ) {
     if !is_asked(config) || report.command == WorkflowCommand::Orbit {
         return;
@@ -730,17 +780,20 @@ pub(super) fn add_uniform<P: Pes>(
             family
         });
     let allows_soft: Vec<bool> = (report.results.iter())
-        .map(|row| may_have_soft_bend(row, beta_of(row) / beta_c))
+        .map(|row| {
+            let ratio = beta_of(row) / beta_c;
+            (held && ratio <= CrossoverFamily::COLDEST) || may_have_soft_bend(row, ratio)
+        })
         .collect();
     let (mut too_soft, mut unknown_bend) = (None, None);
-    let mut straight = None;
+    let (mut straight, mut tested) = (None, None);
     if looks_at_bends(config) && allows_soft.contains(&true) {
         let (bend, calls) = counted(pes, monitor, |pes| {
-            StraightFamily::where_soft(pes, system, &modes, &options)
+            StraightFamily::where_soft(pes, system, &modes, &options, held)
         });
         summary.count(calls);
         match bend {
-            Ok(SoftBend::Harmonic) => {}
+            Ok(SoftBend::Harmonic(orbit)) => tested = orbit,
             Err(error) => unknown_bend = Some(error.to_string()),
             Ok(SoftBend::Refused(error)) => too_soft = Some(error.to_string()),
             Ok(SoftBend::Soft(family)) => {
@@ -1008,6 +1061,7 @@ pub(super) fn add_uniform<P: Pes>(
         usual: family,
         closer,
         straight: straight.map(|(straight, _)| straight),
+        tested,
         bends: [None, None],
     });
     summary.wall_seconds = started.elapsed().as_secs_f64();
@@ -1243,6 +1297,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     row.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
     charge_soft_modes(row);
     mark_uncertain(config, row);
+    charge_strong_bends(row);
     let uniform = row.uniform.as_ref();
     let products = uniform.map_or(0.0, |uniform| uniform.products + uniform.charged);
     if let Some(bar) = row.recommended.as_mut().and_then(|best| best.bar.as_mut()) {
@@ -1517,14 +1572,7 @@ pub(super) fn mark_wide_bars(rows: &mut [RateRecord]) {
         let Some(best) = &row.recommended else {
             continue;
         };
-        let Some(bar) = best.bar else {
-            continue;
-        };
-        let why = if bar > best.ln_kappa.abs().max(1.0) {
-            "is larger than ln kappa itself, so it reaches past the rate without tunnelling"
-        } else if bar > WIDEST_BAR {
-            "leaves a factor of more than 100 in the rate open"
-        } else {
+        let Some((bar, why)) = best.bar.zip(too_wide(best)) else {
             continue;
         };
         let text = format!("this rate is uncertain: its bar of {bar:.1} {why}");
@@ -1533,6 +1581,18 @@ pub(super) fn mark_wide_bars(rows: &mut [RateRecord]) {
             None => text,
         });
         row.status = UNCERTAIN;
+    }
+}
+
+/// Why the bar of `best` says nothing about the rate, where it does not.
+fn too_wide(best: &Recommendation) -> Option<&'static str> {
+    let bar = best.bar?;
+    if bar > best.ln_kappa.abs().max(1.0) {
+        Some("is larger than ln kappa itself, so it reaches past the rate without tunnelling")
+    } else if bar > WIDEST_BAR {
+        Some("leaves a factor of more than 100 in the rate open")
+    } else {
+        None
     }
 }
 
@@ -1565,6 +1625,9 @@ fn missing_error(row: &RateRecord) -> Option<String> {
              rate with the bend held straight was refused: {reason}"
         ));
     }
+    if let Some(reason) = unknown_strong_bends(row) {
+        return Some(reason);
+    }
     if let Some(Err(reason)) = needed_part(row) {
         return Some(format!(
             "it can be far too high, because what the soft modes across the path do to it is \
@@ -1591,6 +1654,179 @@ pub(super) fn soft_modes(row: &RateRecord) -> Option<f64> {
 /// recommends.
 pub(super) fn soft_formula(row: &RateRecord) -> Option<Formula> {
     over_soft_mode(row).map(|(formula, ..)| formula)
+}
+
+/// What the strong bends of the molecule do to a rate near the crossover temperature
+/// beside what a harmonic bend does.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct StrongBendSummary {
+    /// Estimate of what the harmonic bend leaves out of `ln κ`. `null` where it is not
+    /// known, or where the integral over the bend has no end.
+    pub left_out: Option<f64>,
+    /// The part of `recommended.bar` for it. `null` where the bend is held at every
+    /// orbit, so that the rate has its strong bends.
+    pub in_bar: Option<f64>,
+    pub refusal: Option<String>,
+}
+
+/// Part of the bar that [`StrongBendSummary::left_out`] may be without any change.
+const STRONG_FREE: f64 = 0.25;
+/// The same up to which it goes into the bar. Above it the bend is held at every orbit.
+const STRONG_IN_BAR: f64 = 0.5;
+
+/// Estimate what the strong bends do to the rows that are `ok`, and return those that
+/// need the bend held at every orbit.
+pub(super) fn check_strong_bends<P: Pes>(
+    config: &WorkflowConfig,
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    options: &impl Fn() -> ColdOptions<'static>,
+    report: &mut WorkflowReport,
+    monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+) -> Vec<usize> {
+    let mut again = Vec::new();
+    let Some(summary) = report.crossover.as_mut().filter(|_| config.system.molecule) else {
+        return again;
+    };
+    let Some(families) = summary.families.take() else {
+        return again;
+    };
+    let mut bends: Option<Result<Option<StrongBends>, String>> = None;
+    for (at, row) in report.results.iter_mut().enumerate() {
+        let ratio = (row.uniform.as_ref()).map(|uniform| 1.0 / uniform.temperature_ratio);
+        let near = ratio.is_some_and(|ratio| ratio <= StrongBends::COLDEST);
+        let has_known_error = row.status == "ok" || row.status == NOISE_LIMITED;
+        let asks = near && has_known_error && over_bend(row).is_none();
+        let best = (row.recommended.as_ref()).filter(|best| asks && too_wide(best).is_none());
+        let Some(bar) = best.and_then(|best| best.bar) else {
+            continue;
+        };
+        let bends = bends.get_or_insert_with(|| {
+            let (bends, calls) = counted(pes, monitor, |pes| families.strong(pes, system, options));
+            summary.count(calls);
+            bends.map_err(|error| error.to_string())
+        });
+        let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+        let size = match bends {
+            Ok(None) => continue,
+            Ok(Some(bends)) => {
+                let (size, calls) = counted(pes, monitor, |pes| bends.missing(pes, beta));
+                summary.count(calls);
+                size.map_err(|error| error.to_string())
+            }
+            Err(reason) => Err(reason.clone()),
+        };
+        let mut strong = StrongBendSummary::default();
+        match size {
+            Ok(size) if size.is_finite() => {
+                strong.left_out = Some(size);
+                let part = size.abs();
+                strong.in_bar = Some(if part > STRONG_FREE * bar { part } else { 0.0 });
+                if part > STRONG_IN_BAR * bar {
+                    again.push(at);
+                }
+            }
+            Ok(_) => {
+                strong.refusal =
+                    Some("the strongest bends take over the integral over the bend".to_string());
+                again.push(at);
+            }
+            Err(reason) => strong.refusal = Some(reason),
+        }
+        row.strong_bends = Some(strong);
+        settle_counts(config, row, 0.0);
+    }
+    summary.families = Some(families);
+    if looks_at_bends(config) {
+        again
+    } else {
+        Vec::new()
+    }
+}
+
+/// Put the rows that hold the bend at every orbit in the place of those at `at`, where
+/// they have a rate with a bar.
+pub(super) fn take_held(
+    report: &mut WorkflowReport,
+    (mut rows, summary): (Vec<RateRecord>, Option<CrossoverSummary>),
+    at: &[usize],
+) {
+    let held = std::mem::take(&mut report.results);
+    let of_held = std::mem::replace(&mut report.crossover, summary);
+    if let (Some(summary), Some(of_held)) = (&mut report.crossover, of_held) {
+        summary.count(of_held.evaluations);
+        summary.wall_seconds += of_held.wall_seconds;
+        summary.orbits_at.extend(of_held.orbits_at);
+        summary.orbits_at.sort_by(f64::total_cmp);
+        summary.orbits_at.dedup();
+        if let (Some(families), Some(of_held)) = (&mut summary.families, of_held.families) {
+            families.straight = of_held.straight;
+        }
+    }
+    for (mut row, &at) in held.into_iter().zip(at) {
+        let before = &mut rows[at];
+        let has_bar = row
+            .recommended
+            .as_ref()
+            .is_some_and(|best| best.bar.is_some());
+        let left_out = before
+            .strong_bends
+            .as_ref()
+            .and_then(|strong| strong.left_out);
+        let dropped = if over_bend(&row).is_some() && has_bar {
+            row.strong_bends = Some(StrongBendSummary {
+                left_out,
+                ..StrongBendSummary::default()
+            });
+            std::mem::replace(before, row)
+        } else {
+            row
+        };
+        // The calls of the row that is not used.
+        if let Some(summary) = &mut report.crossover {
+            let bend = dropped.bend.as_ref().map(|bend| UniformCalls {
+                forces: bend.evaluations.forces,
+                hvps: bend.evaluations.hvps,
+                hessians: bend.evaluations.hessians,
+            });
+            let uniform = dropped.uniform.as_ref().map(|uniform| uniform.evaluations);
+            let estimate = dropped.bend_estimate.as_ref().map(|bend| bend.evaluations);
+            for calls in uniform.into_iter().chain(estimate).chain(bend) {
+                summary.count(calls);
+            }
+        }
+    }
+    report.results = rows;
+}
+
+/// Why nothing measures what the strong bends do to the rate.
+fn unknown_strong_bends(row: &RateRecord) -> Option<String> {
+    if over_bend(row).is_some() {
+        return None;
+    }
+    let reason = row.strong_bends.as_ref()?.refusal.as_ref()?;
+    Some(format!(
+        "what strong bends do to it beside a harmonic bend is not known: {reason}"
+    ))
+}
+
+/// Put what strong bends do beside a harmonic one into the bar.
+fn charge_strong_bends(row: &mut RateRecord) {
+    let part = row.strong_bends.as_ref().and_then(|strong| strong.in_bar);
+    let Some(part) = part.filter(|part| *part > 0.0) else {
+        return;
+    };
+    let Some(best) = &mut row.recommended else {
+        return;
+    };
+    if let Some(bar) = &mut best.bar {
+        *bar += part;
+        let _ = write!(
+            best.reason,
+            ". Strong bends would move ln kappa by about {part:.2} beside what the harmonic bend \
+             does, which the bar contains"
+        );
+    }
 }
 
 /// Without the size of one error there is no bar.

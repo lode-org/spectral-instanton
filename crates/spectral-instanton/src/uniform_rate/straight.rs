@@ -139,8 +139,8 @@ fn fails(left: f64, share: f64) -> bool {
 
 /// Whether a harmonic bend describes the orbits next to the crossover.
 pub(crate) enum SoftBend {
-    /// It does, or the saddle has no bend.
-    Harmonic,
+    /// It does, or the saddle has no bend. With the orbit that showed it.
+    Harmonic(Option<SolvedOrbit>),
     /// It does not, and this holds the bend straight.
     Soft(Box<StraightFamily>),
     /// It does not, and nothing else was found.
@@ -148,19 +148,22 @@ pub(crate) enum SoftBend {
 }
 
 /// Whether the harmonic bend fails on the coldest orbit within [`FARTHEST_SOFT`], or on
-/// the next one where that is not found.
+/// the next one where that is not found. Also returns that orbit.
 fn is_soft<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     saddle: &SaddleModes,
     (beta_c, bend): (f64, &SaddleBend),
     options: &impl Fn() -> ColdOptions<'static>,
-) -> Result<bool, SiError> {
+) -> Result<(bool, SolvedOrbit), SiError> {
     let stiffest = stiffest_of(saddle);
     let mut at = |ratio: f64| {
-        let (rate, _, left) = straight_orbit(pes, system, ratio * beta_c, bend, stiffest, options)?;
+        let (rate, orbit, left) =
+            straight_orbit(pes, system, ratio * beta_c, bend, stiffest, options)?;
         let harmonic = rate.log_kappa - left.abs().ln();
-        Ok(fails(left, transverse_share(ratio, harmonic, -rate.action)))
+        let hvps = rate.hvps;
+        let soft = fails(left, transverse_share(ratio, harmonic, -rate.action));
+        Ok((soft, SolvedOrbit { ratio, orbit, hvps }))
     };
     at(1.0 + FARTHEST_SOFT).or_else(|_: SiError| at(1.0 + FAMILY[0]))
 }
@@ -169,21 +172,25 @@ impl StraightFamily {
     /// The family where the harmonic bend fails on an orbit next to the crossover. The
     /// usual family has no say in it: whether it was built depends on the other rows, and
     /// it can hold the orbit that a soft bend splits off. It is an error where no orbit
-    /// tells whether the bend is soft.
+    /// tells whether the bend is soft. `held` asks for the family whatever the bend is.
     pub(crate) fn where_soft<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
         saddle: &SaddleModes,
         options: &impl Fn() -> ColdOptions<'static>,
+        held: bool,
     ) -> Result<SoftBend, SiError> {
         let Ok(beta_c) = crossover_beta_of(saddle) else {
-            return Ok(SoftBend::Harmonic);
+            return Ok(SoftBend::Harmonic(None));
         };
         let Ok(bend) = SaddleBend::new(pes, system, beta_c) else {
-            return Ok(SoftBend::Harmonic);
+            return Ok(SoftBend::Harmonic(None));
         };
-        if !is_soft(pes, system, saddle, (beta_c, &bend), options)? {
-            return Ok(SoftBend::Harmonic);
+        if !held {
+            let (soft, orbit) = is_soft(pes, system, saddle, (beta_c, &bend), options)?;
+            if !soft {
+                return Ok(SoftBend::Harmonic(Some(orbit)));
+            }
         }
         let family = Self::new(pes, system, saddle, (beta_c, &bend), options);
         Ok(family.map_or_else(SoftBend::Refused, |family| SoftBend::Soft(Box::new(family))))

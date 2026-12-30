@@ -573,7 +573,20 @@ mod tests {
     /// ```
     ///
     /// with 40 kJ/mol for `D`, a bend of 200 cm⁻¹, a crossover at 150 K and `cD = 0.7k`.
-    struct ThinnedByBend;
+    /// The strong bends can make it thinner still, by `py/(1 + y)` in the bracket with `√y`
+    /// for the energy `½kr²` over the thermal one at 200 K.
+    #[derive(Clone, Copy)]
+    struct ThinnedByBend {
+        /// `cD/k`
+        soft: f64,
+        /// `p`
+        strong: f64,
+    }
+
+    const THINNED: ThinnedByBend = ThinnedByBend {
+        soft: 0.7,
+        strong: 0.0,
+    };
 
     impl ThinnedByBend {
         const HEIGHT: f64 = 40.0 / 2625.4996;
@@ -581,14 +594,14 @@ mod tests {
         const SIDE: f64 = 4.0;
 
         /// `[a, k, c]`.
-        fn shape() -> [f64; 3] {
+        fn shape(self) -> [f64; 3] {
             let a = 2.0
                 * std::f64::consts::PI
                 * KB_DEFAULT
                 * 150.0
                 * (Self::MASS / (2.0 * Self::HEIGHT)).sqrt();
             let k = Self::MASS * (200.0 / 219_474.631_363_2_f64).powi(2);
-            [a, k, 0.7 * k / Self::HEIGHT]
+            [a, k, self.soft * k / Self::HEIGHT]
         }
 
         fn geometry() -> Geometry {
@@ -619,9 +632,13 @@ mod tests {
         }
 
         /// The energy, and its derivatives by `s` and by `r²`.
-        fn model(s: f64, u: f64) -> [f64; 3] {
-            let [a, k, c] = Self::shape();
-            let thinner = 1.0 + c * u / (1.0 + u);
+        fn model(self, s: f64, u: f64) -> [f64; 3] {
+            let [a, k, c] = self.shape();
+            let over = k / (2.0 * KB_DEFAULT * 200.0);
+            let y = (over * u).powi(2);
+            let thinner = 1.0 + c * u / (1.0 + u) + self.strong * y / (1.0 + y);
+            let thins =
+                c / (1.0 + u).powi(2) + self.strong * 2.0 * over * over * u / (1.0 + y).powi(2);
             let tanh = (a * s * thinner).tanh();
             let barrier = Self::HEIGHT * (1.0 - tanh * tanh);
             let fall = -2.0 * a * tanh * barrier;
@@ -632,11 +649,11 @@ mod tests {
             [
                 0.5 * k * u + barrier + stiffer * u,
                 fall * thinner + rise * u,
-                0.5 * k + stiffer + fall * s * c / (1.0 + u).powi(2),
+                0.5 * k + stiffer + fall * s * thins,
             ]
         }
 
-        fn at(x: &[f64]) -> (f64, Vec<f64>) {
+        fn at(self, x: &[f64]) -> (f64, Vec<f64>) {
             let atom = |i: usize| [x[3 * i], x[3 * i + 1], x[3 * i + 2]];
             let minus = |a: [f64; 3], b: [f64; 3]| [0, 1, 2].map(|k| a[k] - b[k]);
             let dot = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| a[k] * b[k]).sum::<f64>();
@@ -654,7 +671,7 @@ mod tests {
             let from = minus(atom(3), centre);
             let height = dot(from, normal);
             let off = [0, 1, 2].map(|k| from[k] - height * normal[k]);
-            let [mut energy, along, across] = Self::model(height - 2.5, dot(off, off));
+            let [mut energy, along, across] = self.model(height - 2.5, dot(off, off));
             let pull = [0, 1, 2].map(|k| along * normal[k] + 2.0 * across * off[k]);
             // The plane of the triangle turns with it.
             let turn = (along - 2.0 * height * across) / area;
@@ -681,7 +698,7 @@ mod tests {
     impl Pes for ThinnedByBend {
         fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, deriv: u8) -> PesDeriv {
             let (energy, gradients): (Vec<_>, Vec<_>) =
-                xs.chunks_exact(n_dof).map(Self::at).unzip();
+                xs.chunks_exact(n_dof).map(|x| self.at(x)).unzip();
             PesDeriv {
                 energy,
                 gradient: (deriv > 0).then(|| gradients.concat()),
@@ -694,7 +711,7 @@ mod tests {
             let mut out = vec![0.0; x.len()];
             for (at, weight) in [(1.0, 8.0), (-1.0, -8.0), (2.0, -1.0), (-2.0, 1.0)] {
                 let moved: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + at * step * v).collect();
-                for (out, g) in out.iter_mut().zip(Self::at(&moved).1) {
+                for (out, g) in out.iter_mut().zip(self.at(&moved).1) {
                     *out += weight * g / (12.0 * step);
                 }
             }
@@ -715,7 +732,7 @@ mod tests {
         let geometry = ThinnedByBend::geometry();
         let exact = [(200.0, 1.1193), (222.0, 0.8773), (300.0, 0.4520)];
         let temperatures = exact.map(|(kelvin, _)| kelvin);
-        let (report, _) = report_on(&mut ThinnedByBend, &geometry, &temperatures, "");
+        let (report, _) = report_on(&mut { THINNED }, &geometry, &temperatures, "");
         for (row, (kelvin, exact)) in report.results.iter().zip(exact) {
             let best = row.recommended.as_ref().expect("a rate");
             assert_eq!(best.formula, Formula::UniformBendIntegrated, "{kelvin} K");
@@ -723,6 +740,62 @@ mod tests {
             assert!(miss < 0.1, "{kelvin} K: {} {exact}", best.ln_kappa);
             let bar = best.bar.expect("a bar");
             assert!(miss < bar && bar < 0.3, "{kelvin} K: {miss} {bar}");
+        }
+    }
+
+    /// A barrier that only strong bends make much thinner. The bend stays as stiff as it is
+    /// along the orbits, so nothing else tells. The exact rates are from the program of
+    /// [`a_barrier_that_a_bend_makes_thinner_has_its_exact_rate`].
+    #[test]
+    fn strong_bends_change_the_rate_or_its_bar() {
+        let geometry = ThinnedByBend::geometry();
+        let mut barrier = ThinnedByBend {
+            soft: 0.2,
+            strong: 0.4,
+        };
+        let exact = [(155.0, 3.2230), (200.0, 1.6189)];
+        let temperatures = exact.map(|(kelvin, _)| kelvin);
+        for settings in ["", "bend_integral = false"] {
+            let (report, _) = report_on(&mut barrier, &geometry, &temperatures, settings);
+            for (row, (kelvin, exact)) in report.results.iter().zip(exact) {
+                let best = row.recommended.as_ref().expect("a rate");
+                let bar = best.bar.expect("a bar");
+                let miss = (best.ln_kappa - exact).abs();
+                assert!(miss < bar, "{settings} {kelvin} K: {miss} {bar}");
+                let strong = row.strong_bends.as_ref().expect("an estimate");
+                let left_out = strong.left_out.expect("a size");
+                assert!(left_out > 0.4, "{kelvin} K: {left_out}");
+                if settings.is_empty() {
+                    assert_eq!(best.formula, Formula::UniformBendIntegrated);
+                    assert_eq!(row.status, "ok");
+                    assert_eq!(strong.in_bar, None);
+                    assert!(miss < 0.15 && bar < 0.5, "{kelvin} K: {miss} {bar}");
+                } else {
+                    assert_eq!(best.formula, Formula::Uniform);
+                    assert_eq!(strong.in_bar, Some(left_out));
+                    assert!(best.reason.contains("Strong bends"), "{}", best.reason);
+                }
+            }
+        }
+    }
+
+    /// The straight molecule keeps its rate where a strong bend does what a harmonic one
+    /// does.
+    #[test]
+    fn a_bend_without_strong_effects_keeps_its_rate() {
+        let geometry = ThinnedByBend::geometry();
+        let mut barrier = ThinnedByBend {
+            soft: 0.1,
+            strong: 0.0,
+        };
+        let (report, _) = report_on(&mut barrier, &geometry, &[155.0, 200.0], "");
+        for row in &report.results {
+            let best = row.recommended.as_ref().expect("a rate");
+            assert_eq!((row.status, best.formula), ("ok", Formula::Uniform));
+            let strong = row.strong_bends.as_ref().expect("an estimate");
+            assert_eq!((strong.in_bar, &strong.refusal), (Some(0.0), &None));
+            let left_out = strong.left_out.expect("a size");
+            assert!(left_out.abs() < 0.05, "{left_out}");
         }
     }
 

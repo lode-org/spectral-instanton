@@ -2690,7 +2690,10 @@ fn run_rows<P: Pes>(
             })
         });
         let mut loosened = noisy.as_ref().map(announce);
-        if let Some(products) = shared.left_out(report.results.len()) {
+        // An earlier row can leave a shorter step than that of the shared orbits.
+        let same_step = previous.shorter_step == first_step;
+        let left_out = shared.left_out(report.results.len());
+        if let Some(products) = left_out.filter(|_| same_step) {
             let mut row = refused(temperature, SiError::runtime(""), started);
             row.refusal = Some(crossover::first::not_searched());
             row.stopping_bar.set_products(products);
@@ -7302,6 +7305,27 @@ mod tests {
                 (best.ln_kappa, best.bar, row.ln_kappa)
             };
             assert_eq!(rate(&short), rate(&long), "{wider}");
+        }
+    }
+
+    /// Displacements around the orbit of the colder row alone meet a kink, and its shorter
+    /// step stays for the next row.
+    #[test]
+    fn a_row_behind_one_with_a_shorter_step_searches_for_its_own_orbit() {
+        quartic::WIDER.set(3.5);
+        let mut config = narrow_config(&[1500.0], Strictness::Production);
+        let hot = &narrow_rows(&config, true, 0).0[0];
+        let ratio = hot.uniform.as_ref().expect("a rate").temperature_ratio;
+        config.determinant = crate::DeterminantRoute::Interpolated;
+        config.temperatures = [0.35, 0.995].map(|share| share * 1500.0 / ratio).to_vec();
+        let turn = (1.0f64 / 0.35).acosh() * 3.5 * quartic::NARROW[1];
+        quartic::JUMP.set([turn + 0.002, 5.0e-3, 0.0]);
+        let rows = narrow_rows(&config, true, 0).0;
+        quartic::JUMP.set([0.0; 3]);
+        quartic::WIDER.set(1.0);
+        for row in rows {
+            assert!(row.ln_kappa.is_some() && row.recommended.is_some());
+            assert!(row.evaluations.hvp_step_bohr.is_some());
         }
     }
 

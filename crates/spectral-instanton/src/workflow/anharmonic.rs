@@ -584,10 +584,6 @@ impl Crossing {
         options: &impl Fn() -> ColdOptions<'static>,
         at_top: &mut PathDerivatives<'_>,
     ) -> Result<Self, SiError> {
-        let mut tops = Vec::with_capacity(TOPS.len());
-        for ratio in TOPS {
-            tops.push(rigid.top(pes, system, ratio, at_top)?);
-        }
         let mut orbits = Vec::with_capacity(ORBITS.len());
         let mut refused = Vec::new();
         let mut bar = 0.0_f64;
@@ -607,6 +603,13 @@ impl Crossing {
                 ORBITS.len(),
                 refused.join("; ")
             )));
+        }
+        // A point has no width of its own.
+        let widths = orbits.iter().filter_map(|(_, sum)| sum.width);
+        at_top.set_width(widths.reduce(f64::min));
+        let mut tops = Vec::with_capacity(TOPS.len());
+        for ratio in TOPS {
+            tops.push(rigid.top(pes, system, ratio, at_top)?);
         }
         Ok(Self {
             beta_c: rigid.beta_c,

@@ -392,6 +392,10 @@ impl Pes for Counted<'_> {
         self.pes.shorten_a_mixed_step()
     }
 
+    fn product_step(&self) -> Option<f64> {
+        self.pes.product_step()
+    }
+
     fn try_evaluate(
         &mut self,
         xs: &[f64],

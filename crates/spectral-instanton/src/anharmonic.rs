@@ -41,7 +41,7 @@ use crate::bead_times::BeadTimes;
 use crate::bend::{beside, combine, dot, gram, is_pair, orthonormal, softest, Pair, Ring};
 use crate::cbe_ring::{Factor, Sector};
 use crate::error::SiError;
-use crate::path_derivatives::{blend, cosine_weights, PathDerivatives, REDRAWN};
+use crate::path_derivatives::{blend, cosine_weights, PathDerivatives, FROM_HESSIANS, REDRAWN};
 use crate::pes::Pes;
 use crate::rotation::Turn;
 use crate::spectral::{self, ExternalMotion};
@@ -197,9 +197,13 @@ pub(crate) struct PathSum {
     /// the sum at the last doubling of the times at which the surface is
     /// differentiated.
     pub beads_bar: f64,
-    /// Change of `gamma` when the shorter difference step is taken alone. Zero for a
+    /// Change of `gamma` when the shorter difference step is taken alone, or when the
+    /// change of the Hessians gives the third derivatives along the path, whichever is
+    /// larger. Both steps can be too long for the surface and still agree. Zero for a
     /// surface that gives its third and fourth derivatives itself.
     pub step: f64,
+    /// See [`PathDerivatives::width`].
+    pub width: Option<f64>,
     /// Change of `gamma` by each draw of the noise of the products, through the
     /// third and fourth derivatives. Zero for a surface that gives those itself.
     pub noise: [f64; NOISE_DRAWS],
@@ -397,6 +401,8 @@ pub(crate) fn path_sum_with<P: Pes>(
     let mut of_times = 0.0;
     let mut out = PathSum::default();
     let mut step_of_flux = 0.0;
+    // Change of the sum with the derivatives along the path from the Hessians.
+    let mut along_the_path = 0.0_f64;
     let extrapolated = |a: f64, b: f64| b + (b - a) / 3.0;
     let saddle = matches!(path, Path::Saddle(..));
     loop {
@@ -447,6 +453,9 @@ pub(crate) fn path_sum_with<P: Pes>(
                 // Every ring takes the same derivatives, so their noise is not in
                 // the change with the beads.
                 out.noise = ring.noise(along, now.total(), |_| Ok(0.0))?;
+                if along.has_shorter() {
+                    along_the_path = ring.with_hessians_along(along)? - now.total();
+                }
                 out.largest_mode = ring.largest_mode(along, &tensors, now.total())?;
                 (out.push, out.push_at_energy) = ring.push(&tensors)?.unzip();
             }
@@ -454,6 +463,7 @@ pub(crate) fn path_sum_with<P: Pes>(
         out.hvps += ring.ring.hvps;
         out.forces += ring.ring.forces;
         out.beads = 2 * n;
+        out.width = along.width();
         // Rings with beads at equal times and at others have no common limit law.
         previous = previous.filter(|_| last.is_some_and(|(.., at_rest)| at_rest == ring.at_rest));
         if let Some((before, whole, _)) = last.filter(|(.., at_rest)| *at_rest == ring.at_rest) {
@@ -464,6 +474,9 @@ pub(crate) fn path_sum_with<P: Pes>(
                 jacobian: extrapolated(before.jacobian, now.jacobian),
             };
             out.step = coarse.map_or(0.0, |coarse| coarse - now.total() + step_of_flux);
+            if along_the_path.abs() > out.step.abs() {
+                out.step = along_the_path;
+            }
             let value = extrapolated(whole, now.total());
             out.gamma = value + out.flux;
             if let Some(previous) = previous {
@@ -917,6 +930,13 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
     ) -> Result<f64, SiError> {
         let tensors = self.tensors(along, which, own, green)?;
         Ok(self.evaluate(&tensors, green)?.total())
+    }
+
+    /// The sum with the third derivatives along the path from the Hessians on it.
+    fn with_hessians_along(&self, along: &PathDerivatives<'_>) -> Result<f64, SiError> {
+        let green = self.green(&self.placed.even.factor()?, &self.placed.odd.factor()?);
+        let own = self.own_at_times(along, &green)?;
+        self.total(along, FROM_HESSIANS, &own, &green)
     }
 
     /// What each draw of the noise changes the sum by. `more` is added to it, and

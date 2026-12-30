@@ -1443,6 +1443,10 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         session.on_orbit && session.priced && session.fit.redraw(draw).unwrap_or(false)
     }
 
+    fn product_step(&self) -> Option<f64> {
+        self.0.borrow().surface.product_step()
+    }
+
     fn product_noise(&self) -> Option<f64> {
         let session = self.0.borrow();
         if session.asks_directly() {

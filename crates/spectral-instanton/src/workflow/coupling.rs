@@ -335,9 +335,10 @@ mod tests {
     use super::super::crossover::tests::row;
     use super::super::crossover::Recommendation;
     use super::super::reactant_level::LevelSummary;
-    use super::super::ResonanceSummary;
+    use super::super::{ResonanceSummary, FOUR_CALL_STEP_BOHR};
     use super::*;
     use crate::anharmonic::tests::{orbit_of, BentTube};
+    use crate::{DirectionalProduct, PesDeriv};
 
     /// The first order is nearly all that the rate lacks. The exact rates come from
     /// coupled channels in the coordinates of the tube.
@@ -370,6 +371,200 @@ mod tests {
             assert!(miss > 0.03);
             assert!((0.8 * miss..1.1 * miss).contains(&sum.gamma));
         }
+    }
+
+    /// Barrier of Eckart along a straight line that is turned out of every coordinate, and
+    /// harmonic vibrations across it. The whole first order is that of the line alone.
+    struct Turned {
+        /// `[v1, v2, l]`: the heights from both sides and the length, in mass-weighted
+        /// coordinates.
+        barrier: [f64; 3],
+        /// Squares of the frequencies across.
+        squares: Vec<f64>,
+        root: Vec<f64>,
+        /// Unit vectors along the line and across it.
+        axes: Vec<Vec<f64>>,
+        /// The displacement of a product from four gradients. `None` for an exact one.
+        displacement: Option<f64>,
+    }
+
+    impl Turned {
+        fn new(barrier: [f64; 3], line: &[f64], squares: &[f64], masses: &[f64]) -> Self {
+            let d = line.len();
+            let size = line.iter().map(|v| v * v).sum::<f64>().sqrt();
+            // The mirror that takes the first axis to the line, up to its sign.
+            let mut normal: Vec<f64> = line.iter().map(|v| v / size).collect();
+            normal[0] += normal[0].signum();
+            let square: f64 = normal.iter().map(|v| v * v).sum();
+            let axes = (0..d)
+                .map(|k| {
+                    (0..d)
+                        .map(|i| f64::from(u8::from(i == k)) - 2.0 * normal[i] * normal[k] / square)
+                        .collect()
+                })
+                .collect();
+            Self {
+                barrier,
+                squares: squares.to_vec(),
+                root: masses.iter().map(|m| m.sqrt()).collect(),
+                axes,
+                displacement: None,
+            }
+        }
+
+        /// Along the axis `k`, `v` as a mass-weighted vector.
+        fn part(&self, k: usize, v: &[f64]) -> f64 {
+            let weighted = v.iter().zip(&self.root).map(|(v, r)| v * r);
+            weighted.zip(&self.axes[k]).map(|(v, a)| v * a).sum()
+        }
+
+        /// Energy, slope and curvature along the line from its top.
+        fn along(&self, s: f64) -> [f64; 3] {
+            let [v1, v2, l] = self.barrier;
+            let (a, b) = (v1 - v2, (v1.sqrt() + v2.sqrt()).powi(2));
+            let u = s / l + ((b + a) / (b - a)).ln();
+            let (w, v) = (1.0 / (1.0 + (-u).exp()), 1.0 / (1.0 + u.exp()));
+            let first = w * v / l;
+            let second = first * (v - w) / l;
+            [
+                a * w + b * w * v,
+                (a + b * (v - w)) * first,
+                (a + b * (v - w)) * second - 2.0 * b * first * first,
+            ]
+        }
+
+        /// Sum of the axes with `weights` as a gradient.
+        fn joined(&self, weights: &[f64]) -> Vec<f64> {
+            let along =
+                |i: usize| -> f64 { weights.iter().zip(&self.axes).map(|(w, a)| w * a[i]).sum() };
+            (0..self.root.len())
+                .map(|i| self.root[i] * along(i))
+                .collect()
+        }
+
+        fn energy_and_gradient(&self, x: &[f64]) -> (f64, Vec<f64>) {
+            let [mut energy, slope, _] = self.along(self.part(0, x));
+            let mut weights = vec![slope];
+            for (k, square) in self.squares.iter().enumerate() {
+                let q = self.part(k + 1, x);
+                energy += 0.5 * square * q * q;
+                weights.push(square * q);
+            }
+            (energy, self.joined(&weights))
+        }
+    }
+
+    impl Pes for Turned {
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, _: u8) -> PesDeriv {
+            let (energy, gradient): (Vec<f64>, Vec<Vec<f64>>) = xs
+                .chunks_exact(d)
+                .map(|x| self.energy_and_gradient(x))
+                .unzip();
+            PesDeriv {
+                energy,
+                gradient: Some(gradient.concat()),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let value = if let Some(step) = self.displacement {
+                let size = v.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let at = |share: f64| -> Vec<f64> {
+                    let moved = x.iter().zip(v).map(|(x, v)| x + share * step * v / size);
+                    self.energy_and_gradient(&moved.collect::<Vec<_>>()).1
+                };
+                let [near, back, far, behind] = [1.0, -1.0, 2.0, -2.0].map(at);
+                (0..x.len())
+                    .map(|i| {
+                        let four = 8.0 * (near[i] - back[i]) - (far[i] - behind[i]);
+                        size * four / (12.0 * step)
+                    })
+                    .collect()
+            } else {
+                let mut weights = vec![self.along(self.part(0, x))[2] * self.part(0, v)];
+                let across = self.squares.iter().enumerate();
+                weights.extend(across.map(|(k, square)| square * self.part(k + 1, v)));
+                self.joined(&weights)
+            };
+            Ok(DirectionalProduct {
+                value,
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 64,
+                scale: 1.0,
+            })
+        }
+
+        fn product_step(&self) -> Option<f64> {
+            self.displacement
+        }
+    }
+
+    /// `first_order` and `whole` of [`Turned`], each with its numerical error. The orbit has
+    /// exact products, and the sums have those with `displacement`.
+    fn both_orders(
+        surface: &mut Turned,
+        masses: &[f64],
+        kelvin: f64,
+        displacement: Option<f64>,
+    ) -> [(f64, f64); 2] {
+        let x_ts = vec![0.0; masses.len()];
+        let system = ColdSystem {
+            masses,
+            x_ts: &x_ts,
+            e_ts: surface.along(0.0)[0],
+            molecule: false,
+            periodic: false,
+        };
+        let rigid = Rigid::of(surface, &system).expect("the modes of the saddle");
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        let orbit = orbit_of(surface, &system, beta).1;
+        surface.displacement = displacement;
+        let part = rigid.coupling(surface, &system, beta, &orbit);
+        let part = part.expect("a sum").expect("modes across the path").0;
+        let whole = rigid.whole(surface, &system, beta, &orbit).expect("a sum");
+        [part, whole].map(|sum| (sum.gamma, numerical(&sum)))
+    }
+
+    /// The barrier is 0.010 bohr wide. A step of 0.02 bohr goes over it, and gives -0.36.
+    #[test]
+    fn the_whole_first_order_takes_a_step_inside_a_thin_barrier() {
+        let masses = [355_609.0; 3];
+        let mut surface = Turned::new(
+            [0.018_277, 0.026_938, 6.0141],
+            &[-0.5598, -0.7790, -0.2826],
+            &[5.0092e-6, 3.3842e-5],
+            &masses,
+        );
+        let [first, whole] = both_orders(&mut surface, &masses, 328.4, None);
+        println!("{first:?} {whole:?}");
+        assert!((first.0 - 0.277).abs() < 0.002, "{first:?}");
+        assert!((whole.0 - first.0).abs() <= whole.1 + first.1, "{whole:?}");
+        assert!(whole.1 < 0.01, "{whole:?}");
+    }
+
+    /// Products from gradients at 0.005 bohr cannot take a much shorter step, so the step
+    /// stays too long here and the error has to say so.
+    #[test]
+    fn the_whole_first_order_knows_that_its_step_is_too_long() {
+        let heavy = [5_262_965.0, 54_337.4, 431_518.4].map(|m| [m; 3]).concat();
+        let masses = [heavy, vec![323_742.0]].concat();
+        let mut surface = Turned::new(
+            [0.013_195_7, 0.010_222_2, 6.7595],
+            &[
+                -0.0041, 0.2356, -0.3781, 0.2719, -0.1803, 0.4103, -0.1333, 0.7099, 0.0677, 0.0232,
+            ],
+            &[
+                4.5416e-5, 2.6308e-5, 1.4650e-5, 1.7513e-4, 6.5862e-5, 1.4696e-4, 6.1673e-7,
+                7.0530e-7, 7.5068e-5,
+            ],
+            &masses,
+        );
+        let [first, whole] = both_orders(&mut surface, &masses, 282.05, Some(FOUR_CALL_STEP_BOHR));
+        println!("{first:?} {whole:?}");
+        assert!((first.0 - 0.347).abs() < 0.003, "{first:?}");
+        assert!((whole.0 - first.0).abs() <= whole.1 + first.1, "{whole:?}");
     }
 
     fn plain(change: Option<f64>) -> RateRecord {

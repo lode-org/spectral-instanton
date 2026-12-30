@@ -227,6 +227,12 @@ pub trait Pes {
         Ok(false)
     }
 
+    /// Displacement in bohr of the forces that [`Self::product`] is a difference of, as it is
+    /// now. `None` where products are exact.
+    fn product_step(&self) -> Option<f64> {
+        None
+    }
+
     /// The whole Hessian at `x`, row-major, from a surface that makes one for
     /// less than its products along every coordinate. `None` from any other.
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -612,6 +618,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).shorten_a_mixed_step()
     }
 
+    fn product_step(&self) -> Option<f64> {
+        (**self).product_step()
+    }
+
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         (**self).whole_hessian(x)
     }
@@ -837,6 +847,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.shorten_a_mixed_step()
     }
 
+    fn product_step(&self) -> Option<f64> {
+        self.surface.product_step()
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.surface.product(x, v)
     }
@@ -1035,6 +1049,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
+    }
+
+    fn product_step(&self) -> Option<f64> {
+        self.surface.product_step()
     }
 
     fn try_evaluate(
@@ -2041,6 +2059,11 @@ mod tests {
             Ok(false)
         }
 
+        fn product_step(&self) -> Option<f64> {
+            self.hear("product_step");
+            None
+        }
+
         fn noise_is_open(&self) -> bool {
             self.hear("noise_is_open");
             true
@@ -2184,6 +2207,7 @@ mod tests {
         pes.expect_independent_products(&mut std::iter::empty());
         pes.expect_jumps(&[]);
         let _ = pes.shorten_a_mixed_step();
+        pes.product_step();
         pes.noise_is_open();
         pes.products_are_smooth();
         pes.product_noise();
@@ -2211,7 +2235,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 36);
+        assert_eq!(methods.len(), 37);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();

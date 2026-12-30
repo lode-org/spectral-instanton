@@ -456,7 +456,7 @@ pub(super) fn of_path<P: Pes>(
                 &rigid.motions,
                 split,
                 orbit,
-                gain.filter(|_| rest.is_some()),
+                bend.zip(gain).filter(|_| rest.is_some()),
             );
             // The first order does not depend on this term, so it stays without it.
             let (found, [hvps, forces]) =

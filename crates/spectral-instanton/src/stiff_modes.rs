@@ -26,7 +26,7 @@
 //! of a Hessian joins `P` and `X`.
 
 use crate::anharmonic::{placed_beads, Generator, Path};
-use crate::bend::{bend_of, combine, dot, gram, Ring};
+use crate::bend::{combine, dot, gram, Pair, Ring};
 use crate::cbe_ring::{Factor, Sector};
 use crate::error::SiError;
 use crate::path_derivatives::{cosine_weights, PathDerivatives, STEP};
@@ -314,7 +314,8 @@ pub(crate) struct Found {
 }
 
 /// `B` of one orbit, and the Hessian-vector products and forces that it took. `bend` is
-/// what the integral over the softest pair adds to the harmonic `ln κ`, where the rate has it.
+/// the pair of modes that the rate integrates over, and what that adds to the harmonic
+/// `ln κ`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn beyond_first_order<P: Pes>(
     pes: &mut P,
@@ -324,7 +325,7 @@ pub(crate) fn beyond_first_order<P: Pes>(
     motions: &[Generator],
     split: &Split,
     orbit: &Orbit,
-    bend: Option<f64>,
+    bend: Option<(&Pair, f64)>,
 ) -> Result<(Beyond, [u64; 2]), SiError> {
     let mut n = FEWEST;
     while beta * stiffest / (2 * n) as f64 > STIFFEST_STEP {
@@ -1219,13 +1220,13 @@ impl<P: Pes> Problem<'_, '_, P> {
     }
 
     /// `B` on this ring. `starts` are where the ring at rest is looked for and `moved`,
-    /// where they are known, the paths `q*`. The integral over a bend, `gain` over the harmonic one,
-    /// has what the bend alone does to the path. So only the rest counts.
+    /// where they are known, the paths `q*`. The integral over `bend` has what the bend alone
+    /// does to the path. So only the rest counts.
     fn beyond(
         &mut self,
         starts: [Option<&Vec<f64>>; 2],
         moved: &[Option<Vec<f64>>; 2],
-        gain: Option<f64>,
+        bend: Option<(&Pair, f64)>,
         first: bool,
     ) -> Result<Outcome, SiError> {
         let mut rest = None;
@@ -1239,9 +1240,9 @@ impl<P: Pes> Problem<'_, '_, P> {
             return Ok(Outcome::Skipped(reason));
         };
         let rest = rest.c;
-        if let Some(gain) = gain {
+        if let Some((pair, gain)) = bend {
             let state = self.state(&rest, false, false)?;
-            let plane = self.soft_plane(&state)?;
+            let plane = self.plane_of(pair, &state)?;
             self.bend = Some(Bend::new(plane, 0.0, gain)?);
         }
         let state = self.state(&rest, true, false)?;
@@ -1337,13 +1338,13 @@ impl<P: Pes> Problem<'_, '_, P> {
         }))
     }
 
-    /// The softest degenerate pair of the ring at rest, in the coordinates of `X`.
-    fn soft_plane(&mut self, rest: &State) -> Result<Vec<f64>, SiError> {
+    /// The integrated pair on the ring at rest, in the coordinates of `X`.
+    fn plane_of(&mut self, pair: &Pair, rest: &State) -> Result<Vec<f64>, SiError> {
         let (d, m) = (self.ring.d, self.split.m);
         let blocks = self.ring.blocks(&rest.y)?;
         let k = self.motions.len();
         let rigid = whitened(self.motions, &rest.y, d)?;
-        let (_, plane) = bend_of(&self.ring.sector(&blocks, -1.0, &rigid, k))?;
+        let (_, plane) = pair.on(&self.ring.sector(&blocks, -1.0, &rigid, k), &self.ring.root)?;
         crate::bend::orthonormal(&columns_inside(&plane, 2, &self.split.x, m, d), 2)
     }
 }

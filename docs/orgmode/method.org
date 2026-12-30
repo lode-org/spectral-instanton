@@ -281,7 +281,7 @@ and at least 0.45, goes into the bar. Adding $\ln\Phi$ to the rate does not make
 * A rate integrated over an internal rotation
 In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.
 
-With =[internal_rotation]= in the configuration the =rate= command integrates over the turn (=rotation_integrated_rate= in the library). With $\varphi$ the mean over the orbit of the dihedral angle between the two groups, and every other mode relaxed and Gaussian at fixed $\varphi$,
+The =rate= command integrates over such a turn where it finds one at the saddle or =[internal_rotation]= names it (=rotation_integrated_rate= in the library). With $\varphi$ the mean over the orbit of the dihedral angle between the two groups, and every other mode relaxed and Gaussian at fixed $\varphi$,
 
 \[
 \ln\kappa = \ln\kappa_G + \ln\!\int_0^{2\pi/\sigma}\! d\varphi\, e^{-\Delta S(\varphi)} P(\varphi) - \ln\!\int_G .

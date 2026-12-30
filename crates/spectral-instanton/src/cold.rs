@@ -844,6 +844,9 @@ pub struct ColdRate {
     /// against the propagated one, or zero where both legs are propagated.
     pub symmetry_bar: f64,
     pub forces: u64,
+    /// Part of `forces` that the orbit took at a corner of the curvature after its
+    /// points were doubled once. Zero on a rate read from a checkpoint.
+    pub corner_forces: u64,
     pub hvps: u64,
     pub action: f64,
     pub log_det: f64,
@@ -8686,6 +8689,7 @@ fn with_own_rotor<P: Pes>(
     };
     Ok(ColdOrbit {
         forces: total(orbit.forces, own.forces)?,
+        corner_forces: total(orbit.corner_forces, own.corner_forces)?,
         hvps: total(orbit.hvps, own.hvps)?,
         force_noise: ForceNoise::of_both(own.force_noise, orbit.force_noise),
         measured_noise: ForceNoise::of_both(own.measured_noise, orbit.measured_noise),
@@ -9064,6 +9068,8 @@ pub(crate) struct ColdOrbit {
     residual_norm: f64,
     contraction_diagnostic: f64,
     forces: u64,
+    /// The part of them behind [`ColdRate::corner_forces`].
+    corner_forces: u64,
     hvps: u64,
     rungs: usize,
     rejected: usize,
@@ -9740,6 +9746,7 @@ fn correct_seeded_orbit<P: Pes>(
     let mut contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
         SiError::runtime("the seeded cold orbit ended without a contraction diagnostic")
     })?;
+    let mut corner_forces = 0;
     if !strict {
         corrected = machine.refined(corrected)?;
         let tol = accuracy.share();
@@ -9750,6 +9757,7 @@ fn correct_seeded_orbit<P: Pes>(
             corrected.local = refined.local;
             corrected.residual_norm = refined.residual_norm;
             contraction_diagnostic = refined.distance;
+            corner_forces = refined.further;
         }
     }
     let (coeff, k_count) = stored_orbit_coefficients(
@@ -9782,6 +9790,7 @@ fn correct_seeded_orbit<P: Pes>(
         residual_norm: corrected.residual_norm,
         contraction_diagnostic,
         forces,
+        corner_forces,
         hvps,
         rungs: 1,
         rejected: 0,
@@ -11337,6 +11346,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         residual_norm: corrected.residual_norm,
         contraction_diagnostic,
         forces,
+        corner_forces: 0,
         hvps,
         rungs: 1,
         rejected: 0,
@@ -11719,6 +11729,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         residual_norm,
         contraction_diagnostic,
         forces: orbit_forces,
+        corner_forces: 0,
         hvps: orbit_hvps,
         rungs,
         rejected,
@@ -12739,6 +12750,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         Ok(map) => map,
         Err(error) => return Err(refuse(error, linear)),
     };
+    let mut corner_forces = 0;
     let (
         point,
         local,
@@ -12902,6 +12914,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 marched.local = refined.local;
                 marched.residual_norm = refined.residual_norm;
                 marched.contraction_diagnostic = refined.distance;
+                corner_forces = refined.further;
             }
         }
         (
@@ -12930,6 +12943,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         residual_norm,
         contraction_diagnostic,
         forces: orbit_forces,
+        corner_forces,
         hvps: orbit_hvps,
         rungs,
         rejected,
@@ -13136,6 +13150,7 @@ fn finish_with_hill<P: Pes>(
         residual_norm,
         contraction_diagnostic,
         forces: orbit_forces,
+        corner_forces,
         hvps: orbit_hvps,
         rungs,
         rejected,
@@ -14272,6 +14287,7 @@ fn finish_with_hill<P: Pes>(
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
         forces,
+        corner_forces: *corner_forces,
         hvps,
         action,
         log_det: det_raw,
@@ -15628,6 +15644,7 @@ fn read_rate(
         roundoff_bar,
         symmetry_bar,
         forces,
+        corner_forces: 0,
         hvps,
         action,
         log_det,
@@ -21610,6 +21627,7 @@ pub(crate) mod tests {
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
             forces: 1,
+            corner_forces: 0,
             hvps: 2,
             action: 0.3,
             log_det: 0.4,
@@ -25115,6 +25133,7 @@ pub(crate) mod tests {
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             action: 0.0,
             log_det: 0.0,
@@ -28610,6 +28629,7 @@ pub(crate) mod tests {
                 roundoff_bar,
                 symmetry_bar,
                 forces: _,
+                corner_forces: _,
                 hvps: _,
                 action,
                 log_det,
@@ -32576,6 +32596,7 @@ pub(crate) mod tests {
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             action: 0.0,
             log_det: 0.0,
@@ -39128,6 +39149,7 @@ pub(crate) mod tests {
             residual_norm: 0.0,
             contraction_diagnostic: 1.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             rungs: 1,
             rejected: 0,
@@ -40972,6 +40994,7 @@ pub(crate) mod tests {
             residual_norm: 0.0,
             contraction_diagnostic: 1.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             rungs: 1,
             rejected: 0,

@@ -81,6 +81,8 @@ pub(super) struct Refined {
     pub residual_norm: f64,
     /// Length of the correction that is left.
     pub distance: f64,
+    /// Forces that it took after the first doubling of the points.
+    pub further: u64,
 }
 
 /// What more points change in the force integral on the path of an orbit.
@@ -142,6 +144,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         if !matters(LEFT_AT_A_KINK * shown, ORBIT_ERROR_SHARE * tol) {
             return Ok(None);
         }
+        let doubled = self.counter.gradient + local.grid.m as u64;
         let mut finer = self.finer(point, local, &pre, None, tol)?;
         // A reflection that the warmer orbits have is gone behind a corner.
         if !finer.only_noise {
@@ -202,21 +205,17 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             if settled && !finer.noise {
                 let more = more.as_deref();
                 if let Some(wider) = self.with_more_cosines(&point, &local, more, close, tol)? {
-                    return Ok(Some(wider));
+                    let further = self.counter.gradient - doubled;
+                    return Ok(Some(Refined { further, ..wider }));
                 }
             }
             let rest = match more {
                 Some(more) => longest_with_both(rest, more),
                 None => rest,
             };
-            return Ok(Some(self.with_error(
-                point,
-                local,
-                found,
-                &rest,
-                None,
-                finer.noise,
-            )?));
+            let further = self.counter.gradient - doubled;
+            let refined = self.with_error(point, local, found, &rest, None, finer.noise)?;
+            return Ok(Some(Refined { further, ..refined }));
         }
     }
 
@@ -439,6 +438,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         Ok(Refined {
             residual_norm: inf_norm(&found.residual)?,
             distance: found.size + self.correction_norm(rest, 0.0, k_count) + open,
+            further: 0,
             point,
             local,
         })

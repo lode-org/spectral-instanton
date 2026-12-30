@@ -137,7 +137,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
           "orbits": 0.0,
           "soft_modes": null,
           "total": 0.409486481552352,
-          "zero_point_push": 6.242497295688075e-22
+          "zero_point_push": 6.242497295688075e-22,
+          "zero_point_slope": null
         },
         "evaluations": {
           "forces": 1425,
@@ -147,7 +148,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "ln_kappa": 8.159157151364308,
         "refusal": null,
         "temperature_ratio": 0.5,
-        "zero_point_push": 0.0
+        "zero_point_push": 0.0,
+        "zero_point_slope": null
       },
       "wall_seconds": 0.019914352,
       "warning": null
@@ -223,7 +225,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
           "orbits": 0.0,
           "soft_modes": null,
           "total": 0.41507821716736193,
-          "zero_point_push": 1.4832388670386095e-21
+          "zero_point_push": 1.4832388670386095e-21,
+          "zero_point_slope": null
         },
         "evaluations": {
           "forces": 2463,
@@ -233,7 +236,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "ln_kappa": 17.958647171174967,
         "refusal": null,
         "temperature_ratio": 0.3333333333333333,
-        "zero_point_push": 0.0
+        "zero_point_push": 0.0,
+        "zero_point_slope": null
       },
       "wall_seconds": 0.081669826,
       "warning": null

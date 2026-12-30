@@ -311,6 +311,7 @@ mod mean_field;
 pub mod spin_boson;
 pub mod crossed_lines;
 mod state_count;
+mod zero_point_slope;
 pub mod laplace_inversion;
 pub mod rearrangements;
 #[cfg(feature = "conf")]

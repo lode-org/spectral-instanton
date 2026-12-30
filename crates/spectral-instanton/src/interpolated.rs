@@ -1513,6 +1513,11 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         session.asks_directly() && session.surface.noise_is_open()
     }
 
+    fn averages_over_a_step(&self) -> bool {
+        let session = self.0.borrow();
+        session.asks_directly() && session.surface.averages_over_a_step()
+    }
+
     fn products_are_smooth(&self) -> bool {
         let session = self.0.borrow();
         session.fitted() || session.surface.products_are_smooth()
@@ -2429,9 +2434,9 @@ mod tests {
     #[test]
     fn the_points_split_at_a_corner_of_the_curvature() {
         let (found, asked, _, direct) = rates_across(|x| {
-            let from_the_corner = x - 0.15;
+            let from_the_corner = x - 0.154;
             let side = from_the_corner.signum();
-            [40.0 + 60.0 * from_the_corner.abs(), 60.0 * side]
+            [40.0 + 50.0 * from_the_corner.abs(), 76.0 * side]
         });
         assert_eq!(found.direct, None);
         assert!(found.change <= 1.0e-3, "{:.3e}", found.change);

@@ -1,0 +1,1 @@
+A rate with ``determinant = "direct"`` holds the curvature between two corners that lie very close together on the path, and between a corner and a small jump, as where two switching functions begin almost at once. No time step saw it, and the rate could be off by many times its printed error with the status ``ok``.

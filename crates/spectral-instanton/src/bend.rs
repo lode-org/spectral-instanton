@@ -330,6 +330,10 @@ impl Pes for Counted<'_> {
         self.pes.product_noise()
     }
 
+    fn averages_over_a_step(&self) -> bool {
+        self.pes.averages_over_a_step()
+    }
+
     fn charge_noise(&mut self, noise: f64) {
         self.pes.charge_noise(noise);
     }

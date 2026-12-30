@@ -2488,7 +2488,7 @@ fn the_levels_of_a_product_that_a_barrier_closes_have_no_known_error() {
     assert!(row["ln_rate_error"].is_null(), "{row}");
     let warning = row["warning"].as_str().unwrap();
     let named =
-        "a barrier of 32.3 kcal/mol above the lowest level of the reactant closes the product";
+        "a barrier of 33.4 kcal/mol above the lowest level of the reactant closes the product";
     assert!(warning.contains(named), "{warning}");
 }
 

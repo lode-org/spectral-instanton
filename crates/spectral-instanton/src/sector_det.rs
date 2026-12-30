@@ -8932,7 +8932,6 @@ where
         sums: &[Vec<f64>],
         periodic: &[Vec<f64>],
         finest: Option<&CurvatureRecord>,
-        divided: bool,
         measured: Option<ProductNoise>,
     ) -> Result<f64, SiError> {
         let noise = if self.pes.noise_is_open() {
@@ -9905,7 +9904,6 @@ where
                                 &sums,
                                 &periodic,
                                 newest.as_ref(),
-                                divided,
                                 None,
                             )? > tol;
                     }
@@ -10129,7 +10127,7 @@ where
                 periodic_sums(&sums, newest.as_ref(), divided, quarter_reflection, problem)?;
             let noise = product_noise.flatten();
             let finest = newest.as_ref();
-            let left = prop.defect_of_noise(&levels, &sums, &periodic, finest, divided, noise)?;
+            let left = prop.defect_of_noise(&levels, &sums, &periodic, finest, noise)?;
             let shown = if unresolved {
                 let integral = periodic.last().map_or(&[][..], Vec::as_slice);
                 let at_the_mean = Response::new(integral, half, &[])?;
@@ -10686,6 +10684,22 @@ mod tests {
         })
     }
 
+    /// The mean for which the lowest mode without a slope at the ends is at zero.
+    fn mean_with_a_zero_mode(wave: f64, half: f64) -> f64 {
+        // The next mode is five times as far below `wave` where the well is deep.
+        let below = std::f64::consts::PI * (0.5 * wave).sqrt() / half;
+        let (mut low, mut high) = ((wave - 3.0 * below).max(0.0), wave);
+        for _ in 0..60 {
+            let middle = 0.5 * (low + high);
+            if shot(middle, wave, half, [1.0, 0.0])[1] > 0.0 {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        high
+    }
+
     /// Where the curvature varies, its mean does not show that a mode is close to
     /// zero. The response is at least the slope of the exact determinants.
     #[test]
@@ -10696,23 +10710,14 @@ mod tests {
         };
         let half = 0.5 * problem.beta;
         let wave = 4.0 / (half * half);
-        // The lowest mode without a slope at the ends is at zero for this mean.
-        let (mut low, mut high) = (0.0, wave);
-        for _ in 0..60 {
-            let middle = 0.5 * (low + high);
-            if shot(middle, wave, half, [1.0, 0.0])[1] > 0.0 {
-                high = middle;
-            } else {
-                low = middle;
-            }
-        }
+        let zero = mean_with_a_zero_mode(wave, half);
         let logs = |mean: f64| {
             let neumann = shot(mean, wave, half, [1.0, 0.0])[1];
             let dirichlet = shot(mean, wave, half, [0.0, 1.0])[0];
             0.5 * (neumann.abs().ln() + dirichlet.abs().ln())
         };
         for lowest in [0.3, 0.1, 0.03, 0.01] {
-            let mean = high + lowest / (half * half);
+            let mean = zero + lowest / (half * half);
             let change = 1.0e-3 * lowest;
             let exact = (logs(mean + change) - logs(mean - change)) / (2.0 * change * half);
             let record = waved_record(mean, wave, half);
@@ -10729,43 +10734,75 @@ mod tests {
         Ok(())
     }
 
-    /// A cold path binds its lowest mode in a place too narrow for the waves. What
-    /// they give for its eigenvalue crosses zero elsewhere than the eigenvalue.
+    /// A cold path binds its lowest mode in a narrow place. The mode responds more
+    /// than the mean curvature also where its eigenvalue is far above one.
     #[test]
-    fn a_mode_that_the_waves_miss_does_not_carry_the_response() -> Result<(), SiError> {
+    fn a_mode_of_a_cold_path_carries_its_response() -> Result<(), SiError> {
         let problem = SectorProblem {
             dim: 1,
             ..pair_problem(false)
         };
         let half = 0.5 * problem.beta;
-        let mut left_out = 0;
-        for depth in [3.0e3, 6.0e3, 1.2e4] {
+        for depth in [3.0e2, 3.0e3, 1.2e4] {
             let wave = depth / (half * half);
-            let (mut low, mut high) = (0.0, wave);
-            for _ in 0..60 {
-                let middle = 0.5 * (low + high);
-                if shot(middle, wave, half, [1.0, 0.0])[1] > 0.0 {
-                    high = middle;
-                } else {
-                    low = middle;
-                }
-            }
-            for step in -400..=400 {
-                let lowest = 0.0201 * f64::from(step) + 0.01;
-                let mean = high + lowest / (half * half);
+            let zero = mean_with_a_zero_mode(wave, half);
+            for lowest in [-2.0, -0.1, 0.1, 0.9, 2.0, 5.0, 20.0] {
+                let mean = zero + lowest / (half * half);
+                // A shift at the end changes the slope there by the value.
+                let [value, slope] = shot(mean, wave, half, [1.0, 0.0]);
+                let exact = 0.5 * (value / slope).abs();
                 let record = waved_record(mean, wave, half);
                 let sums = [record.sum.clone()];
                 let response = Response::to(&sums, Some(&record), Grid::Uniform, None, &problem)?
-                    .expect("sums");
-                let mean_alone = response.at_the_mean().of(&[1.0])?;
-                // The lowest mode is all within a tenth of the half period.
-                let most = mean_alone + 20.0 * 0.5 * half / lowest.abs();
-                let all = response.of(&[1.0])?;
-                assert!(all <= most, "{depth} {lowest}: {all} {most}");
-                left_out += u32::from(lowest.abs() < 0.5 && all == mean_alone);
+                    .expect("finite sums");
+                let (all, mean_alone) = (response.of(&[1.0])?, response.at_the_mean().of(&[1.0])?);
+                assert!(
+                    all >= 0.9 * exact && all <= 1.5 * exact,
+                    "{depth} {lowest}: {all} {exact}"
+                );
+                assert!(
+                    mean_alone < 0.5 * exact,
+                    "{depth} {lowest}: {mean_alone} {exact}"
+                );
             }
         }
-        assert!(left_out > 0);
+        Ok(())
+    }
+
+    /// With many directions the waves can be too few for a narrow mode. What they
+    /// give for its eigenvalue says nothing, and it is left to the mean curvature.
+    #[test]
+    fn a_mode_that_the_waves_miss_does_not_carry_the_response() -> Result<(), SiError> {
+        let dim = MOST_SOFT_UNKNOWNS / LEAST_SOFT_WAVES;
+        let problem = SectorProblem {
+            dim,
+            ..pair_problem(false)
+        };
+        let half = 0.5 * problem.beta;
+        let wave = 1.2e4 / (half * half);
+        let mean = mean_with_a_zero_mode(wave, half) + 0.1 / (half * half);
+        let mut record = waved_record(mean, wave, half);
+        // The other directions are stiff and do not vary.
+        let spread = |first: f64, other: f64| {
+            let mut matrix = vec![0.0; dim * dim];
+            matrix
+                .iter_mut()
+                .step_by(dim + 1)
+                .for_each(|own| *own = other);
+            matrix[0] = first;
+            matrix
+        };
+        record.sum = spread(record.sum[0], 4.0 * wave * half);
+        for stretch in record.nodes.iter_mut().flatten() {
+            for value in &mut stretch.values {
+                *value = spread(value[0], 4.0 * wave);
+            }
+        }
+        let sums = [record.sum.clone()];
+        let response = Response::to(&sums, Some(&record), Grid::Uniform, None, &problem)?
+            .expect("finite sums");
+        let shift = spread(1.0, 0.0);
+        assert_eq!(response.of(&shift)?, response.at_the_mean().of(&shift)?);
         Ok(())
     }
 

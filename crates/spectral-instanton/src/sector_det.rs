@@ -7062,8 +7062,6 @@ impl SectorWaves<'_> {
 /// next level although it falls in the long run.
 #[derive(Default)]
 struct SteadyFall {
-    /// Least defect.
-    defect: Option<f64>,
     /// Least defect without the ends of the stretches.
     inside: Option<f64>,
     /// Least part of the ends, and its level.
@@ -7072,22 +7070,18 @@ struct SteadyFall {
 
 impl SteadyFall {
     /// Adds the `defect` of a `level`, of which `ends` is the part of the ends. What
-    /// is `enough` need not fall further. One part may rise while the other falls by
-    /// more.
+    /// is `enough` need not fall further.
     fn falls(&mut self, level: usize, defect: f64, ends: f64, enough: f64) -> bool {
-        let lowest = self.defect.unwrap_or(f64::INFINITY);
-        self.defect = Some(defect.min(lowest));
         let inside = defect - ends;
         let before = self.inside.unwrap_or(f64::INFINITY);
         self.inside = Some(inside.min(before));
         if ends == 0.0 {
-            return inside < before || defect < lowest;
+            return inside < before;
         }
         let (at, least) = self.ends.unwrap_or((level, f64::INFINITY));
         let last = if ends < least { level } else { at };
         self.ends = Some((last, ends.min(least)));
-        defect < lowest
-            || (inside < before || inside <= enough) && level - last <= LEVELS_BESIDE_A_DIP
+        (inside < before || inside <= enough) && level - last <= LEVELS_BESIDE_A_DIP
     }
 }
 
@@ -11409,14 +11403,6 @@ mod tests {
             [1.0e-5, 4.0e-4],
         ]);
         assert_eq!(dip, [true; 4]);
-        // From another: the part inside rises above what is enough, and the whole falls.
-        let whole = run(&[
-            [2.4914e-5, 4.6150e-3],
-            [5.4835e-5, 4.2228e-3],
-            [1.6713e-5, 7.6075e-4],
-            [5.4214e-6, 2.3575e-4],
-        ]);
-        assert_eq!(whole, [true; 4]);
         // A part that stays is no dip.
         let stays = run(&[[1.0e-5, 1.0e-3]; 5]);
         assert_eq!(stays, [true, true, true, true, false]);

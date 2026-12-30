@@ -271,19 +271,18 @@ impl Channel<'_> {
         Some(of(self.best_surfaces())? - of(self.surfaces())?)
     }
 
-    /// Logarithms of the integral over its leading order for files at three temperatures. An
-    /// integral that belongs to the path at one of them only would be a jump between them, so the
-    /// second kind of steps counts at all of them or at none.
+    /// Logarithms of the integral over its leading order for files at three temperatures, of which
+    /// the second is that of `path`. An integral that belongs to the path at one of them only would
+    /// be a jump between them, so the second kind of steps counts at all of them or at none.
     pub(super) fn factors_of_files(
         &self,
         path: &LobattoGoldenRate,
         betas: [f64; 3],
         has_bend: bool,
     ) -> [Option<f64>; 3] {
-        let more = |beta: f64| {
-            let first = Lifted::of_path(path, 0.0, beta, 0.0)?;
-            self.by_other_steps(&first, beta, has_bend)
-        };
+        // The time of the path on the product is that at its own temperature.
+        let first = Lifted::of_path(path, 0.0, betas[1], 0.0);
+        let more = |beta: f64| self.by_other_steps(first.as_ref()?, beta, has_bend);
         let more = match betas.map(more) {
             [Some(colder), Some(middle), Some(hotter)] => [colder, middle, hotter],
             _ => [0.0; 3],

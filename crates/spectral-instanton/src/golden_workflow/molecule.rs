@@ -6618,8 +6618,18 @@ mod tests {
         let Excess::BelowLevel(below) = excess(3.0) else {
             panic!("a level far below is not refused");
         };
-        // In bonds and angles the product has a lower level, and the rate is the mean of both.
-        assert!(below / thermal > 2.8, "{}", below / thermal);
+        assert!((below / thermal - 3.0).abs() < 0.2, "{}", below / thermal);
+        // In the cold neither kind of steps changes the mean energy. One that counts at some of the
+        // three temperatures only would.
+        let molecule = shifted_pyramid(3.0 * thermal);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let betas = [1.01, 1.0, 0.99].map(|part| part / thermal);
+        let path = instanton(channel, betas[1], 1e-4).unwrap();
+        let straight = channel.fixed_factor(betas[1], false).unwrap();
+        for factor in channel.factors_of_files(&path, betas, false) {
+            let other = factor.unwrap() - straight;
+            assert!((other - 0.1747).abs() < 1e-3, "{other}");
+        }
     }
 
     #[test]

@@ -1,0 +1,1 @@
+`golden-rule` gives the exact rate for states from a file where the instanton is refused and only one coordinate differs between the states. Such a row was `refused` before. `known_rate` has the refusal of the instanton.

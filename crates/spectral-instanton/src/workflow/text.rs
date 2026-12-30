@@ -3,6 +3,7 @@
 
 use std::fmt::Write;
 
+use super::coupling;
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
 use super::{
@@ -125,6 +126,9 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                     row.temperature_k
                 ));
             }
+        }
+        if let Some(note) = row.path_coupling.as_ref().and_then(coupling::cost) {
+            notes.push(format!("{} K: {note}", row.temperature_k));
         }
         if let Some(excess) = k.and_then(|k| k.soft_mirror_mode) {
             notes.push(format!(
@@ -289,7 +293,8 @@ fn first_order(out: &mut String, report: &WorkflowReport) {
         line(
             out,
             "The estimate of the next order is the size of the largest part of the first one, and on \
-             a curved path what the orbit can miss of its corners on top. It is not a bound.",
+             a curved path what the orbit can miss of its corners on top. It is not a bound. The \
+             numerical error is that of the calculation only and says nothing about the higher orders.",
         );
         line(out, "The correction is the sum of:");
         aligned(out, &parts);

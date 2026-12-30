@@ -348,6 +348,8 @@ impl Table {
     }
 }
 
+/// What the two sides may differ by at the saddle, in quantum energies.
+const SAME_TOP: f64 = 1.0e-3;
 const VARIANTS: usize = 6;
 /// Part of the quantum energy up to which a dip of the zero-point energy changes
 /// nothing.
@@ -385,6 +387,15 @@ impl Outside {
         if !(shift.abs() < 0.5 * quantum) {
             return Err(SiError::runtime(
                 "the path from the saddle does not end at the level of the reactants",
+            ));
+        }
+        let [one, two] = sides.map(|side| {
+            let saddle = &side.stations[0];
+            [saddle.total(), saddle.held, saddle.dips]
+        });
+        if (one.iter().zip(two)).any(|(one, two)| (one - two).abs() > SAME_TOP * quantum) {
+            return Err(SiError::runtime(
+                "the two sides of the path do not have the same barrier",
             ));
         }
         let table = |doubt: f64, falls: [f64; 2]| {

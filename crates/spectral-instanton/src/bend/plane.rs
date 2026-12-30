@@ -70,17 +70,21 @@ const SOFTEST: f64 = 0.1;
 /// The most steps over the plane to a bent orbit, and what the tolerances of a
 /// ring are divided by there.
 const BENT_STEPS: usize = 30;
-const BENT_TIGHT: f64 = 1e3;
+const BENT_TIGHT: f64 = 1e4;
 /// A bend in bohr below which these tolerances are divided further.
 const BENT_SMALL: f64 = 0.05;
 /// The largest last steps: a Cartesian component along the amplitude, and an
 /// angle. The Gaussian factor of the orbit is linear in the first and quadratic
-/// in the second.
-const BENT_LEFT: [f64; 2] = [1e-5, 3e-3];
+/// in the second. With ten times as much of both it moves by up to 0.01 on H + CH4
+/// at 50 K when the start is changed in its last digits.
+const BENT_LEFT: [f64; 2] = [1e-6, 3e-4];
 /// The rings of [`coarse_shift`] have tolerances four times as large.
 const ROUGH: f64 = 0.25;
 /// Largest Cartesian component between two rings of the first ray.
 const APART: f64 = 0.1;
+/// The full integral takes this many times as many rings there. The integrand is
+/// interpolated between them, and most calls go into the rings of the other rays.
+const CLOSER: f64 = 4.0;
 /// The most that the logarithm of the prefactor may rise from one ring of the
 /// first ray to the next where the integrand counts, and the shortest step that
 /// this leads to, over the one that moves an atom by [`APART`]. The prefactor
@@ -97,6 +101,9 @@ const WEIGHTY: f64 = 6.0;
 const COMPARED: f64 = 3.0;
 /// Angles of the sum over the directions.
 const ANGLES: usize = 48;
+/// Two orders of the radial sum. The integrand is interpolated there, so they take
+/// no calls.
+const RADII: [usize; 2] = [32, 48];
 
 /// A ring that is stationary at fixed values along a border.
 struct Relaxed {
@@ -944,9 +951,10 @@ fn swept<P: Pes>(
     ring: &mut Ring<'_, P>,
     frame: &Frame,
     settings: &BendSettings,
+    closer: f64,
 ) -> Result<Swept, SiError> {
     let ahead = toward(0.0);
-    let trail = first_ray(ring, frame, ahead, settings.fall)?;
+    let trail = first_ray(ring, frame, ahead, settings.fall, closer)?;
     let first = First::new(&trail, frame, ahead, 1);
     let radius = first.r[first.r.len() - 1];
     let mut picks = picked(&trail, frame);
@@ -977,7 +985,7 @@ fn swept<P: Pes>(
             }
         })
         .collect();
-    let nodes = radial_rule(settings.radial[1], radius)?;
+    let nodes = radial_rule(RADII[1], radius)?;
     let log_integral = sum_over(&nodes, &first, &sides, true)?;
 
     // The tail of the slowest direction beyond the last radius. Where the ring ends
@@ -1056,7 +1064,6 @@ fn checked<P: Pes>(
     ring: &mut Ring<'_, P>,
     frame: &Frame,
     swept: &Swept,
-    settings: &BendSettings,
     fine: impl FnOnce(&mut P) -> Result<Vec<f64>, SiError>,
 ) -> Result<Checked, SiError> {
     let ahead = toward(0.0);
@@ -1070,7 +1077,7 @@ fn checked<P: Pes>(
         nodes,
         ..
     } = swept;
-    let coarse_rule = radial_rule(settings.radial[0], swept.radius)?;
+    let coarse_rule = radial_rule(RADII[0], swept.radius)?;
     let coarse_rule = sum_over(&coarse_rule, first, sides, true)?;
     // Half of the stations leave 16 times the error of a rule of fourth order.
     // A quarter of the change allows for the distance from that limit.
@@ -1248,15 +1255,17 @@ fn before_the_turn(trail: &mut Trail, frame: &Frame, low: f64) {
 }
 
 /// The rings from the straight one to where the integrand has fallen by `fall`.
+/// They are [`APART`] over `closer` from each other.
 fn first_ray<P: Pes>(
     ring: &mut Ring<'_, P>,
     frame: &Frame,
     direction: [f64; 2],
     fall: f64,
+    closer: f64,
 ) -> Result<Trail, SiError> {
     let (mut ray, mut trail) = Ray::new(ring, frame, direction)?;
     let unit = ray.unit;
-    let mut step = unit;
+    let mut step = unit / closer;
     let mut top = f64::NEG_INFINITY;
     for _ in 0..200 {
         let before = trail.len();
@@ -1302,7 +1311,7 @@ fn first_ray<P: Pes>(
         }
         step = last.r - trail[trail.len() - 2].r;
         if last.sweeps <= 4 {
-            step = (1.3 * step).min(1.5 * unit);
+            step = (1.3 * step).min(1.5 * unit / closer);
         }
     }
     Err(SiError::runtime("the action does not confine the bend"))
@@ -1696,11 +1705,12 @@ fn coarse<P: Pes>(
     ring: &mut Ring<'_, P>,
     (orbit, index): (&Orbit, usize),
     settings: &BendSettings,
+    closer: f64,
     pair: Option<&Pair>,
 ) -> Result<Coarse, SiError> {
     let (frame, eigenvalue) = straight_frame(ring, orbit, pair, None, None)?;
     require_index(eigenvalue, index)?;
-    let swept = swept(ring, &frame, settings).map_err(unfinished)?;
+    let swept = swept(ring, &frame, settings, closer).map_err(unfinished)?;
     let (gaussian, bent) = if index == 1 {
         (straight_gaussian(ring, &frame)?, None)
     } else {
@@ -1735,7 +1745,7 @@ pub(crate) fn coarse_shift<P: Pes>(
     };
     let mut ring = Ring::new(pes, system, beta, beads(beta, stiffest, &settings));
     ring.tight = ROUGH;
-    let found = coarse(&mut ring, orbit, &settings, pair)?;
+    let found = coarse(&mut ring, orbit, &settings, 1.0, pair)?;
     let bent = (found.bent.as_ref()).map(|(bent, _)| super::cosines_of(&ring, &bent.y));
     let shift = found.swept.log_integral - found.gaussian;
     Ok((shift, found.swept.cut, bent))
@@ -1755,7 +1765,7 @@ pub(crate) fn shift_over_plane<P: Pes>(
 ) -> Result<BendShift, SiError> {
     let n = beads(beta, stiffest, settings);
     let mut ring = Ring::new(pes, system, beta, n);
-    let coarse = coarse(&mut ring, orbit, settings, pair)?;
+    let coarse = coarse(&mut ring, orbit, settings, CLOSER, pair)?;
     let (frame, swept) = (&coarse.frame, &coarse.swept);
     let pair = Pair {
         beads: n,
@@ -1763,7 +1773,7 @@ pub(crate) fn shift_over_plane<P: Pes>(
     };
 
     let mut fine_side = None;
-    let checked = checked(&mut ring, frame, swept, settings, |pes| {
+    let checked = checked(&mut ring, frame, swept, |pes| {
         let mut ring = Ring::new(pes, system, beta, 2 * n);
         let onto = super::refine(&frame.plane, n, 2 * ring.d);
         let known = frame.along.as_ref();
@@ -2114,8 +2124,14 @@ mod tests {
             let orbit = orbit.expect("orbit");
             let mut pes = SoftBend;
             let mut ring = Ring::new(&mut pes, &system, beta, beads);
-            let found =
-                coarse(&mut ring, (&orbit, 3), &BendSettings::default(), None).expect("coarse");
+            let found = coarse(
+                &mut ring,
+                (&orbit, 3),
+                &BendSettings::default(),
+                CLOSER,
+                None,
+            )
+            .expect("coarse");
             let (bent, _) = found.bent.expect("bent orbit");
             assert!(bent.action < found.frame.centre.action);
             let mut force = |part: f64| {

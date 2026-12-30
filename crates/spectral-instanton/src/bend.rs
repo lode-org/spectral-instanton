@@ -178,8 +178,10 @@ pub struct BendSettings {
     pub stiffest_step: f64,
     /// Smallest number of distinct beads.
     pub minimum_beads: usize,
-    /// Orders of the radial rule over the interpolated integrand. The rate uses
-    /// the second and the bar the change from the first.
+    /// Orders of the radial rule over the interpolated integrand, where every
+    /// direction is followed on its own. The rate uses the second and the bar the
+    /// change from the first. The integral over one direction and the differences of
+    /// the others from it has orders of its own.
     pub radial: [usize; 2],
     /// Directions measured beside the first one, two at least. The harmonics of
     /// three times the angle up to this one are then known.

@@ -518,7 +518,8 @@ impl GoldenConfig {
             )));
         }
         config.scales()?;
-        input_range::require(&config)?;
+        let temperatures = config.temperatures.as_deref().unwrap_or_default();
+        input_range::require(temperatures, &config.model)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
             // The files are read once, for the report.
@@ -1224,7 +1225,7 @@ fn energy_rows(
 
 pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     let scales = config.scales()?;
-    input_range::require(config)?;
+    input_range::require(scales.temperatures.unwrap_or_default(), &config.model)?;
     let (model, coupling) = config.model.build()?;
     input_range::require_warm(scales.temperatures.unwrap_or_default(), &model)?;
     let at_energies = scales

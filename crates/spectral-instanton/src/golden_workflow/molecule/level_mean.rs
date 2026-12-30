@@ -312,7 +312,11 @@ impl Molecule {
                 return (row, paths);
             }
         };
-        let (row, paths) = row(false);
+        let (row, mut paths) = row(false);
+        // The levels of a lower well on the way to the crossing are in the mean.
+        for path in &mut paths {
+            path.is_open = false;
+        }
         let count = self.crossings.kinds[0].count as f64;
         // One that changes along the bond is in the overlaps.
         let coupling = if self.has_coupling() { 1.0 } else { coupling };

@@ -855,9 +855,13 @@ crossover. It also has a twentieth of the change itself for the error of the uni
 rate. On \(\operatorname{sech}^2\) barriers of 16 to 60 \(kT_c\) with the level 6 to 9
 \(kT_c\) below the top, the part below the level was off by 0.034 at most.
 
-A soft bend can have no integral at the colder temperatures, and a level that lies far
-below the top is reached by none of these orbits. Such a rate keeps the energies below
-the level and has a warning.
+A level that lies far below the top is reached by none of these orbits. Past the coldest
+one, at \(\beta_1\), the energies then count as a normal distribution:
+\(\beta_0=\beta_1+\langle E\rangle/\sigma^2\) with both taken at \(\beta_1\). No orbit
+has shown that, so the bar has the whole change, also where only the reading with one
+orbit left out goes past the coldest one. A rate whose
+mean energy does not fall on cooling keeps the energies below the level and has a
+warning, and so does one whose soft bend has no integral at the colder temperatures.
 
 Exact rates on \(\operatorname{sech}^2\) barriers of depth \(\gamma\) that end in a flat
 potential 8.4 \(kT_c\) below the top, with the end four widths from it:

@@ -251,6 +251,10 @@ fn end(level_hartree: f64, free_rotations: f64) -> PathEnd {
     }
 }
 
+fn sides(ends: [PathEnd; 2], reactant_end: Option<usize>) -> Option<Sides> {
+    Some(Sides { ends, reactant_end })
+}
+
 fn checked(ends: Option<[PathEnd; 2]>, wave: Option<f64>) -> RateRecord {
     let mut row = row(0.2);
     row.uniform = Some(crate::workflow::crossover::UniformSummary {
@@ -275,10 +279,10 @@ fn molecule(top: &str) -> WorkflowConfig {
 
 #[test]
 fn the_higher_side_is_the_level_unless_the_reactants_are_as_high() {
-    let ends = Some([end(0.010, 0.0), end(0.012, 1.5)]);
+    let ends = sides([end(0.010, 0.0), end(0.012, 1.5)], None);
     let found = |known: Option<f64>, ends| {
         let known = known.map(|energy| Level::of_reactants(energy, 2.0e-4));
-        let level = highest(known, &[checked(ends, None)])?;
+        let level = highest(known, ends)?;
         Some((level.energy, level.bar, level.free_rotations))
     };
     let of_path = Some((0.012, 1.0e-4, Some(1.5)));
@@ -298,13 +302,13 @@ fn a_bound_reactant_keeps_its_rate_and_a_higher_product_does_not() {
         well: true,
         ..end(level_hartree, 0.0)
     };
-    let rows = [checked(Some([well(0.010), well(0.012)]), None)];
+    let ends = sides([well(0.010), well(0.012)], None);
     let found = |known: Option<(f64, bool)>| {
         let known = known.map(|(energy, bound)| Level {
             bound,
             ..Level::of_reactants(energy, 0.0)
         });
-        highest(known, &rows).map(|level| (level.energy, level.bound))
+        highest(known, ends).map(|level| (level.energy, level.bound))
     };
     assert_eq!(found(None), Some((0.012, true)));
     assert_eq!(found(Some((0.010, true))), Some((0.012, false)));
@@ -317,9 +321,8 @@ fn a_bound_reactant_keeps_its_rate_and_a_higher_product_does_not() {
 fn the_end_of_the_reactants_does_not_count_against_their_known_level() {
     let known = Level::of_reactants(0.010, 1.0e-5);
     let found = |ends: [f64; 2], side: Option<usize>, known: Option<Level>| {
-        let mut row = checked(Some(ends.map(|level| end(level, 0.5))), None);
-        row.resonance.as_mut().expect("ends").reactant_end = side;
-        highest(known, &[row]).expect("a level").energy
+        let ends = ends.map(|level| end(level, 0.5));
+        highest(known, sides(ends, side)).expect("a level").energy
     };
     // The path stops above the separate reactants, and the products are lower.
     assert_eq!(found([0.0102, 0.002], Some(0), Some(known)), 0.010);
@@ -366,7 +369,7 @@ fn two_ends_within_their_bars_share_one_level() {
             well: upper,
             ..end(0.010 + apart, 1.5)
         };
-        let level = highest(None, &[checked(Some([lower, upper]), None)]).expect("two ends");
+        let level = highest(None, sides([lower, upper], None)).expect("two ends");
         assert_eq!(level.energy, upper.level_hartree);
         (level.bar, level.free_rotations, level.bound)
     };

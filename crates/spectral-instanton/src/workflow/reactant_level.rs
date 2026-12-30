@@ -9,6 +9,7 @@ use serde::Serialize;
 use super::anharmonic;
 use super::crossover::{self, counted, Families, PathSummary};
 use super::rate_constant::HARTREE_TO_WAVENUMBER;
+use super::resonance::Sides;
 use super::{
     cold_options, integrates_bend, Formula, RateFormula, RateRecord, SurfaceSnapshot,
     WorkflowConfig, WorkflowReport,
@@ -77,12 +78,8 @@ impl Level {
 /// where a reactant that is known to be bound is the highest. The path can stop above the
 /// level of the separate reactants, so an end that is known to be on their side does not
 /// count against that level.
-pub(super) fn highest(known: Option<Level>, rows: &[RateRecord]) -> Option<Level> {
-    let mut checks = rows.iter().filter_map(|row| {
-        let check = row.resonance.as_ref()?;
-        Some((check.ends?, check.reactant_end))
-    });
-    let Some((ends, reactant_end)) = checks.next() else {
+pub(super) fn highest(known: Option<Level>, sides: Option<Sides>) -> Option<Level> {
+    let Some(Sides { ends, reactant_end }) = sides else {
         return known.filter(|known| !known.bound);
     };
     let [one, other] = match reactant_end {
@@ -529,7 +526,11 @@ impl Behind {
         Ok(match (warm, orbits) {
             (Ok(warm), Some(orbits)) if part < 1.0 => Ok(warm.joined(orbits, part)),
             (Ok(warm), _) => Ok(warm),
-            (Err(_), Some(orbits)) => Ok(orbits),
+            (Err((plain, reason)), Some(orbits)) => {
+                let mut energies = orbits.no_better_known_than(plain)?;
+                energies.refusal.get_or_insert(reason);
+                Ok(energies)
+            }
             (Err((plain, reason)), None) => {
                 let of_orbit = (self.own.as_ref())
                     .map(|own| threshold.of_one_orbit(own))

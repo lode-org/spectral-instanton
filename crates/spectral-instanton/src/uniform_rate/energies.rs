@@ -188,6 +188,18 @@ impl Energies {
         }
     }
 
+    /// The same where the rate itself has another mean energy and spread than its orbit
+    /// and says no more. What a normal distribution of those has below the level is left
+    /// open.
+    pub fn no_better_known_than(mut self, rate: Option<[f64; 2]>) -> Result<Self, SiError> {
+        if let Some([mean, spread]) = rate.filter(|[_, spread]| *spread > 0.0) {
+            let open = ln_share(mean / spread)?.abs();
+            let known = self.shift.abs() + self.rest.orbits;
+            self.rest.orbits += (open - known).max(0.0);
+        }
+        Ok(self)
+    }
+
     /// `weight` is the part of [`SOFT_LOSS`] that the bar takes.
     fn allow_for_soft_mode(&mut self, outside: Option<&Outside>, weight: f64) {
         if outside.is_some_and(|outside| outside.soft) {

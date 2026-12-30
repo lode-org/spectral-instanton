@@ -117,24 +117,44 @@ fn a_barrier_on_a_level_loses_what_lies_below_on_both_sides_of_the_crossover() {
     }
 }
 
+/// The orbits end at twice `β_c`, and there the mean energy is still above the level.
 #[test]
-fn a_level_out_of_reach_leaves_the_rate_and_says_why() {
+fn a_level_past_the_coldest_orbit_is_reached_as_a_normal_distribution_falls() {
+    let (a, barrier) = (16.0, 14.0);
     let threshold = Threshold {
         beta_c: 1.0,
-        barrier: 14.0,
+        barrier,
         frequencies: Vec::new(),
         half_rotations: 0.0,
     };
-    let source = Source::of_one_coordinate(vec![f64::ln(16.0)]);
-    let warm = threshold
-        .energies_of_source(&source, 1.0, None)
-        .expect("energies");
-    assert_eq!(warm.shift, 0.0);
-    let cold = threshold
-        .energies_of_source(&source, 1.6, None)
-        .expect("energies");
-    assert_eq!(cold.shift, 0.0);
-    assert!(cold
-        .refusal
-        .is_some_and(|reason| reason.contains("still above the level")));
+    let source = Source::of_one_coordinate(vec![f64::ln(a)]);
+    let at = |ratio| {
+        threshold
+            .energies_of_source(&source, ratio, None)
+            .expect("energies")
+    };
+    assert!(at(1.0).shift.abs() < 1.0e-3);
+    let cold = at(1.6);
+    assert_eq!(cold.refusal, None);
+    let exact = exact_part_above(a, barrier, 1.6).ln();
+    assert!(cold.shift < 0.0 && exact < 0.0, "{} {exact}", cold.shift);
+    assert!(
+        (cold.shift - exact).abs() < cold.rest.orbits,
+        "{cold:?} {exact}"
+    );
+    assert!(cold.rest.orbits >= -cold.shift, "{cold:?}");
+}
+
+#[test]
+fn a_rate_whose_mean_energy_rises_on_cooling_stays_and_says_why() {
+    let threshold = Threshold {
+        beta_c: 1.0,
+        barrier: 6.0,
+        frequencies: Vec::new(),
+        half_rotations: 0.0,
+    };
+    let source = Source::of_one_coordinate(vec![f64::ln(30.0), -4.0]);
+    let cold = threshold.energies_of_source(&source, 1.4, None);
+    let reason = cold.expect_err("no energies").to_string();
+    assert!(reason.contains("does not fall on cooling"), "{reason}");
 }

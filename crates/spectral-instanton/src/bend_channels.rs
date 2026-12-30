@@ -195,12 +195,10 @@ pub(crate) struct BendPath {
     shapes: [Vec<f64>; 2],
 }
 
-/// `None` where the saddle has no degenerate bend or `beta` is not below the
-/// crossover temperature.
+/// `None` where the saddle has no degenerate bend.
 pub(crate) fn bend_path<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
-    beta: f64,
 ) -> Result<Option<BendPath>, SiError> {
     let motion = system_motion(system)?;
     let saddle = cbe::saddle_modes(pes, system.x_ts, system.masses, motion)?;
@@ -215,9 +213,6 @@ pub(crate) fn bend_path<P: Pes>(
         return Err(SiError::runtime("the saddle has no unstable mode"));
     }
     let crossover = 2.0 * PI / (-values[0]).sqrt();
-    if beta <= crossover {
-        return Ok(None);
-    }
     let pair = [vector(first), vector(first + 1)];
     let bend = values[first].sqrt();
     let mut walker = Walker {
@@ -1717,8 +1712,7 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let beta = 1.0 / (KELVIN * 100.0);
-        let path = bend_path(&mut CurvedValley, &system, beta)?.expect("a path");
+        let path = bend_path(&mut CurvedValley, &system)?.expect("a path");
         for station in &path.stations {
             let bent = station.others / (0.5 * CurvedValley::STIFF);
             assert!((0.99..1.06).contains(&bent), "{bent} at {}", station.s);

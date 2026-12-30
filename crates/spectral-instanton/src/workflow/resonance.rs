@@ -56,26 +56,35 @@ pub struct ResonanceSummary {
     pub refusal: Option<String>,
 }
 
+/// The lowest level on both sides of the barrier, as in [`ResonanceSummary`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Sides {
+    pub ends: [PathEnd; 2],
+    pub reactant_end: Option<usize>,
+}
+
 /// Check the rows below the crossover temperature of a molecule whose bend is
-/// integrated.
+/// integrated. A uniform rate needs the levels at both sides above it too, and must not
+/// depend on whether the input has a colder row.
 pub(super) fn check<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
     system: &ColdSystem<'_>,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-) {
+) -> Option<Sides> {
     if !system.molecule || config.internal_rotation.is_some() || !integrates_bend(config) {
-        return;
+        return None;
     }
-    if report.results.is_empty() || monitor(pes).failure.is_some() {
-        return;
+    let asks = |row: &RateRecord| !is_above(row) || crossover::best(row).is_some();
+    if !report.results.iter().any(asks) || monitor(pes).failure.is_some() {
+        return None;
     }
     let started = Instant::now();
     let beta =
         |row: &RateRecord| 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
-    let coldest = report.results.iter().map(beta).fold(0.0, f64::max);
-    let (path, evaluations) = counted(pes, monitor, |pes| bend_path(pes, system, coldest));
+    let (path, evaluations) = counted(pes, monitor, |pes| bend_path(pes, system));
+    let mut sides = None;
     let mut summaries: Vec<(usize, ResonanceSummary)> = Vec::new();
     match path {
         Ok(None) => {}
@@ -84,15 +93,19 @@ pub(super) fn check<P: Pes>(
                 .filter(|&i| beta(&report.results[i]) > path.crossover())
                 .collect();
             let betas: Vec<f64> = below.iter().map(|&i| beta(&report.results[i])).collect();
-            match channel_rates(&path, &betas) {
-                Ok(rates) => summaries.extend(below.into_iter().zip(rates.iter().map(of_rate))),
-                Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
+            if !below.is_empty() {
+                match channel_rates(&path, &betas) {
+                    Ok(rates) => summaries.extend(below.into_iter().zip(rates.iter().map(of_rate))),
+                    Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
+                }
             }
             let reactant_end = reactant_end(config, path.shapes());
+            let ends = path.ends();
             for (_, summary) in &mut summaries {
-                summary.ends = Some(path.ends());
+                summary.ends = Some(ends);
                 summary.reactant_end = reactant_end;
             }
+            sides = Some(Sides { ends, reactant_end });
         }
         Err(error) => {
             let below = (0..report.results.len()).filter(|&i| !is_above(&report.results[i]));
@@ -105,6 +118,7 @@ pub(super) fn check<P: Pes>(
         crossover.count(calls);
         crossover.wall_seconds += seconds;
     }
+    sides
 }
 
 /// The end where the two reactants are farther apart. A reaction makes a bond between

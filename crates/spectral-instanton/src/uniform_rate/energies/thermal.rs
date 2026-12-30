@@ -98,7 +98,18 @@ impl Threshold {
         Ok(self.ln_harmonic(beta)? + source.ln_kappa(way, ratio)? - beta.ln())
     }
 
+    /// Past the coldest temperature of `source` the mean energy goes on falling as it
+    /// does there, for a normal distribution.
     fn tilt(&self, source: &Source, way: usize, ratio: f64) -> Result<Tilt, SiError> {
+        let colder = ratio - source.coldest();
+        if colder > 0.0 {
+            let last = self.tilt(source, way, source.coldest())?;
+            let variance = last.variance()?;
+            return Ok(Tilt {
+                ln: last.ln + colder * (last.slopes[0] + 0.5 * colder * variance),
+                slopes: [last.slopes[0] + colder * variance, variance, 0.0, 0.0],
+            });
+        }
         // The orbits below the crossover and the continuation above it have a slope of
         // their own, so the five points lie on the side of `ratio`.
         let middle = if ratio < 1.0 {
@@ -146,11 +157,8 @@ impl Threshold {
         }
         let mut cold = loop {
             if warm >= source.coldest() {
-                return Err(SiError::runtime(format!(
-                    "the mean energy of the rate is still above the level at T/Tc = {:.2}, the \
-                     coldest temperature that the orbits near the crossover answer for",
-                    1.0 / source.coldest()
-                )));
+                let last = self.tilt(source, way, source.coldest())?;
+                return Ok(source.coldest() + last.mean() / last.variance()?);
             }
             let next = (warm + SEARCH).min(source.coldest());
             if mean(next)? <= 0.0 {
@@ -208,11 +216,17 @@ impl Threshold {
         };
         let (wave, bound) = self.wave_above(source, [ratio, level_at], outside)?;
         let factor = (wave[0] / wave[1]).ln();
-        let mut change = 0.0_f64;
+        // No orbit has shown how the energy falls on to a level past the coldest one.
+        let shown = |level_at: f64| level_at <= source.coldest();
+        let mut change = if shown(level_at) { 0.0 } else { above.abs() };
         let mut flat = 0.0;
         for way in 1..source.ways() {
             // What cannot be read in another way is known to its size.
-            let apart = ln_above(way).map_or(above.abs(), |(other, _)| (other - above).abs());
+            let apart = match ln_above(way) {
+                Ok((other, at)) if shown(at) => (other - above).abs(),
+                Ok((other, _)) => (other - above).abs().max(above.abs()),
+                Err(_) => above.abs(),
+            };
             if way == Source::FLAT {
                 flat = apart;
             } else {

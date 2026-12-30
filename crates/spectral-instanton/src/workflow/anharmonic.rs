@@ -489,7 +489,7 @@ impl Rigid {
         beta: f64,
         orbit: &Orbit,
         (sum, along): (&PathSum, &mut PathDerivatives<'_>),
-    ) -> Result<f64, SiError> {
+    ) -> Result<(f64, f64), SiError> {
         coupling_with_temperature(pes, system, beta, &self.motions, orbit, sum, along)
     }
 
@@ -587,10 +587,6 @@ impl Crossing {
         options: &impl Fn() -> ColdOptions<'static>,
         at_top: &mut PathDerivatives<'_>,
     ) -> Result<Self, SiError> {
-        let mut tops = Vec::with_capacity(TOPS.len());
-        for ratio in TOPS {
-            tops.push(rigid.top(pes, system, ratio, at_top)?);
-        }
         let mut orbits = Vec::with_capacity(ORBITS.len());
         let mut refused = Vec::new();
         let mut bar = 0.0_f64;
@@ -610,6 +606,13 @@ impl Crossing {
                 ORBITS.len(),
                 refused.join("; ")
             )));
+        }
+        // A point has no width of its own.
+        let widths = orbits.iter().filter_map(|(_, sum)| sum.width);
+        at_top.set_width(widths.reduce(f64::min));
+        let mut tops = Vec::with_capacity(TOPS.len());
+        for ratio in TOPS {
+            tops.push(rigid.top(pes, system, ratio, at_top)?);
         }
         Ok(Self {
             beta_c: rigid.beta_c,
@@ -1740,7 +1743,7 @@ mod tests {
             assert!(step > 1e-5, "{steps:?}");
             assert!((value - exact).abs() < step, "{value} {exact} {bar:?}");
         }
-        assert!(steps[0] < 0.7 * steps[3], "{steps:?}");
+        assert!(steps[2] < 0.7 * steps[0], "{steps:?}");
     }
 
     /// The shape of this orbit changes with temperature, so that a rate that

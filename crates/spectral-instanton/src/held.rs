@@ -453,8 +453,17 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
             .check_orbit(&|angle| self.free.point(&at(angle)))
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.surface
+            .lengthen_steps(&self.free.point(x), &self.free.direction(v))
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
+    }
+
+    fn product_step(&self) -> Option<f64> {
+        self.surface.product_step()
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

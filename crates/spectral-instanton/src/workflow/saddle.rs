@@ -142,6 +142,8 @@ struct Remainder {
     /// The same a longer way along each step that came no closer, and the
     /// length of the step by that way.
     beyond: Vec<(Vec<f64>, f64)>,
+    /// These steps, in bohr.
+    steps: Vec<Vec<f64>>,
     /// Largest distance in energy from the stationary point, in hartree.
     offset: f64,
     /// Error of the logarithm of the rotation about the long axis of a molecule
@@ -182,6 +184,24 @@ impl Left {
              and at most {LARGEST_LEFT} is accepted",
             left.target.name()
         )))
+    }
+
+    /// The same for a rate that has nothing but the stationary point in it, and so
+    /// not the vibrations of one place over those of another. `change` gives how
+    /// far a step moves the logarithm of that rate.
+    pub fn error_at_rest(
+        &self,
+        beta: f64,
+        change: impl Fn(&[f64]) -> Result<f64, SiError>,
+    ) -> Result<f64, SiError> {
+        let Some(left) = &self.0 else {
+            return Ok(0.0);
+        };
+        let mut largest = 0.0_f64;
+        for step in &left.steps {
+            largest = largest.max(change(step)?.abs());
+        }
+        Ok(NOISE_FACTOR * (largest + beta * left.offset))
     }
 }
 
@@ -747,6 +767,7 @@ pub(crate) fn locate_within<P: Pes>(
             target,
             here,
             beyond,
+            steps: stall.steps,
             offset: stall.offset,
             turn,
         }));
@@ -1148,6 +1169,15 @@ mod tests {
         let found = search(1.0e-3, [0.02, 0.0, 0.01]).expect("a stationary region");
         let reason = found.left.error(beta).expect_err("too noisy").to_string();
         assert!(reason.contains("too noisy"), "{reason}");
+        // The rate from the saddle alone has its own measure and no limit.
+        let alone = |change: f64| {
+            let error = found.left.error_at_rest(beta, |_| Ok(change));
+            error.expect("an error")
+        };
+        assert!(alone(0.0) > 0.0);
+        assert!((alone(-0.3) - alone(0.0) - 0.3 * NOISE_FACTOR).abs() < 1e-12);
+        let smooth = Left::default().error_at_rest(beta, |_| Ok(0.3));
+        assert_eq!(smooth.expect("no error"), 0.0);
     }
 
     /// `Σ ½ k (c·(x − saddle))²` over pairs of `c` and `k`.

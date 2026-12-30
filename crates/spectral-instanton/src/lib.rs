@@ -26,6 +26,7 @@
 mod acc1x;
 mod action;
 mod anharmonic;
+mod barrier_top;
 mod bead_times;
 mod bend;
 mod bend_channels;
@@ -141,6 +142,7 @@ pub mod tensor_prefix;
 pub mod log_jet;
 pub mod feshbach;
 pub mod soft_mode;
+mod soft_saddle;
 pub mod certified_orbit;
 pub mod symbol_tail;
 pub mod ohtst_response;

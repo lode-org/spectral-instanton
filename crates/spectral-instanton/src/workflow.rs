@@ -661,11 +661,21 @@ impl NoisyForces {
     }
 
     /// Mark a row that takes its rate from the orbits near the crossover, which
-    /// were calculated for a row with this noise.
+    /// were calculated for a row with this noise, or from the barrier top where the
+    /// noise keeps it from the accuracy.
     fn mark_shared(&self, row: &mut RateRecord) {
-        let how = "The orbits near the crossover temperature that its rate rests on were \
-                   calculated with strictness = \"production\" instead";
-        self.mark_with(row, numerical_of_uniform(row), how);
+        let numerical = numerical_of_uniform(row);
+        let source = row.uniform.as_ref().and_then(|uniform| uniform.source);
+        let how = if source == Some(crossover::UniformSource::BarrierTop) {
+            if numerical.is_some_and(|bar| bar <= crate::hill::ln_kappa_target()) {
+                return;
+            }
+            "Its rate rests on derivatives at the saddle from the same forces"
+        } else {
+            "The orbits near the crossover temperature that its rate rests on were calculated \
+             with strictness = \"production\" instead"
+        };
+        self.mark_with(row, numerical, how);
     }
 
     fn mark_with(&self, row: &mut RateRecord, shown: Option<f64>, how: &str) {
@@ -825,6 +835,10 @@ pub struct BendEstimate {
     /// estimate was refused.
     pub bar: Option<f64>,
     pub evaluations: UniformCalls,
+    /// The integral goes over each soft mode at the saddle alone, and not over a
+    /// degenerate bend.
+    #[serde(skip)]
+    pub(crate) of_one_mode: bool,
     /// Why there is no estimate. The bend then counts as soft.
     pub refusal: Option<String>,
     /// The pairs of modes that can be the bend too and move the rate less.
@@ -852,6 +866,7 @@ impl BendEstimate {
             shift: shift.and_then(|shift| Some(shift.as_ref().ok()?.0)),
             bar: shift.and_then(|shift| Some(shift.as_ref().ok()?.1)),
             evaluations,
+            of_one_mode: false,
             refusal: shift.and_then(|shift| Some(shift.as_ref().err()?.to_string())),
             other_pairs: OtherPairs::beside(candidates, chosen),
             pair: best.map(|best| best.pair.clone()),
@@ -3278,11 +3293,12 @@ fn run_rows<P: Pes>(
             let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
                 crate::bend::shift_at_rest(pes, &system, beta)
             });
-            row.bend_estimate = Some(match shift {
+            let of_pair = match shift {
                 Ok(rest) => BendEstimate {
                     shift: Some(rest.shift),
                     bar: Some(rest.error),
                     evaluations,
+                    of_one_mode: false,
                     refusal: None,
                     other_pairs: rest.others,
                     pair: Some(rest.pair),
@@ -3292,7 +3308,8 @@ fn run_rows<P: Pes>(
                     refusal: Some(error.to_string()),
                     ..BendEstimate::default()
                 },
-            });
+            };
+            crossover::keep_better_bend(row, of_pair);
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
         crossover::settle(config, row);
@@ -8320,11 +8337,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,uniform_source,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -8571,10 +8588,11 @@ mod tests {
     /// A rate from the orbits near the crossover leaves out what a jump of the force
     /// does, as the plain one does. A row without a plain rate, above the crossover
     /// or below it, has that in its bar, and where the part is unknown it stays
-    /// refused.
+    /// refused. The barrier top needs no orbit, and its own bar covers the jump.
     #[test]
     fn a_rate_without_an_orbit_of_its_own_has_the_jump_of_the_force() {
         use crate::force_jump::tests::{BentBarrier, MASSES};
+        use crossover::UniformSource;
         const KELVIN: [f64; 3] = [28.0, 40.0, 60.0];
         /// Coupled channels.
         const EXACT: [f64; 3] = [51.747, 12.233, 1.828];
@@ -8582,8 +8600,8 @@ mod tests {
             "temperatures = [28.0]\n[system]\nname = \"crease\"\n[pes]\nkind = \"proton\"\n",
         )
         .expect("config");
-        // The monitor is read before and after each step: the crossover, its
-        // orbits, and then the first search for a jump.
+        // The monitor is read before and after each step: the crossover, the barrier
+        // top, its orbits, and then the first search for a jump.
         let rows = |jump: f64, answers: usize, curvature: ColdCurvature| {
             let mut pes = BentBarrier::new(jump, [0.7, 0.16], [0.0, 1.0]);
             let saddle = pes.saddle();
@@ -8631,12 +8649,16 @@ mod tests {
             for (row, exact) in found.iter().zip(EXACT) {
                 let kelvin = row.temperature_k;
                 let uniform = row.uniform.as_ref().expect("uniform");
-                let jump = uniform.force_jump.expect("a jump");
-                let left = uniform.bar.numerical.expect("a bar") - jump;
-                assert!(
-                    jump > 0.05 && left > 0.0 && left < limit,
-                    "{kelvin} K: {jump} {left}"
-                );
+                let of_top = uniform.source == Some(UniformSource::BarrierTop);
+                assert_eq!(of_top, kelvin == 60.0, "{kelvin} K");
+                assert_eq!(uniform.force_jump.is_none(), of_top, "{kelvin} K");
+                if let Some(jump) = uniform.force_jump {
+                    let left = uniform.bar.numerical.expect("a bar") - jump;
+                    assert!(
+                        jump > 0.05 && left > 0.0 && left < limit,
+                        "{kelvin} K: {jump} {left}"
+                    );
+                }
                 let best = row.recommended.as_ref().expect("a rate");
                 assert_eq!(best.bar, uniform.bar.total);
                 let off = (best.ln_kappa - exact).abs();
@@ -8647,7 +8669,9 @@ mod tests {
                 assert_eq!(row.status, "ok");
             }
         }
-        for row in rows(-1.2e-3, 4, ColdCurvature::Surface) {
+        let found = rows(-1.2e-3, 8, ColdCurvature::Surface);
+        assert!(found[2].recommended.is_some());
+        for row in found.into_iter().take(2) {
             assert_eq!(row.status, "refused");
             assert!(row.recommended.is_none());
             let reason = row.uniform.and_then(|uniform| uniform.refusal);
@@ -9116,7 +9140,7 @@ mod tests {
         }
     }
 
-    fn report_of(row: RateRecord) -> WorkflowReport {
+    pub(super) fn report_of(row: RateRecord) -> WorkflowReport {
         WorkflowReport {
             schema_version: 1,
             command: WorkflowCommand::Rate,
@@ -10123,7 +10147,7 @@ mod tests {
     }
 
     /// The cell of the first row in the column `name`.
-    fn csv_cell(csv: &str, name: &str) -> String {
+    pub(super) fn csv_cell(csv: &str, name: &str) -> String {
         let mut reader = csv::Reader::from_reader(csv.as_bytes());
         let names = reader.headers().expect("names").clone();
         let at = names.iter().position(|n| n == name).expect("a column");
@@ -10306,32 +10330,29 @@ mod tests {
         }
     }
 
-    /// Above the crossover only the uniform rate is left. The orbits below it have
-    /// measured the noise.
+    /// The barrier top has no orbit that measures the noise. Its bar holds what the
+    /// noise does to the derivatives at the saddle.
     #[test]
-    fn a_row_with_the_uniform_rate_alone_has_the_noise_of_its_orbits() {
+    fn a_rate_from_the_barrier_top_has_the_noise_in_its_bar_alone() {
         let mut config = proton("target = 1e-2");
         config.uniform = Some(true);
         let quiet = report_on(&mut ColdNoise::new(0.0, 1), config.clone());
         let ratio = quiet.results[0].uniform.as_ref().unwrap().temperature_ratio;
         config.temperatures = vec![1.02 * 150.0 / ratio];
-        for noise in [0.0, 1.0e-5] {
+        let [quiet, noisy] = [0.0, 1.0e-5].map(|noise| {
             let report = report_on(&mut ColdNoise::new(noise, 1), config.clone());
-            let row = &report.results[0];
+            let row = report.results.into_iter().next().expect("a row");
             assert_eq!((row.status, row.ln_kappa), ("ok", None), "{noise:e}");
-            let size = row.stopping_bar.force_noise;
-            assert_eq!(size.is_some(), noise > 0.0, "{noise:e}: {size:?}");
-            assert!(size.is_none_or(|size| (0.5 * noise..2.0 * noise).contains(&size)));
-
-            let csv = render(&report, OutputFormat::Csv).expect("CSV");
-            assert_eq!(csv_cell(&csv, "force_noise").parse().ok(), size);
-            let json = render(&report, OutputFormat::Json).expect("JSON");
-            let json: serde_json::Value = serde_json::from_str(&json).expect("JSON");
-            let bar = &json["results"][0]["stopping_bar"];
-            assert_eq!(bar["force_noise"].as_f64(), size);
-            assert_eq!(bar["force_noise_allowed"].is_null(), size.is_none());
-            assert!(bar["total"].is_null() && bar["target_met"].is_null());
-        }
+            assert_eq!(row.stopping_bar.force_noise, None, "{noise:e}");
+            let rate = row.uniform.expect("a uniform rate");
+            assert_eq!(rate.source, Some(crossover::UniformSource::BarrierTop));
+            (
+                rate.ln_kappa.expect("a rate"),
+                rate.bar.numerical.expect("a bar"),
+            )
+        });
+        assert!(quiet.1 < 1.0e-9 && noisy.1 < 1.0e-2, "{quiet:?} {noisy:?}");
+        assert!((quiet.0 - noisy.0).abs() < noisy.1, "{quiet:?} {noisy:?}");
     }
 
     #[test]
@@ -10505,14 +10526,20 @@ mod tests {
 
     /// The colder row alone has noise in its products, and the warmer one takes
     /// its rate from orbits that the colder one made the run search for as
-    /// `production`.
+    /// `production`. A row from the barrier top does not have that noise.
     #[test]
     fn a_run_marks_the_row_that_shares_the_orbits_of_a_noisy_one() {
         let mut config = proton("strictness = \"certified\"");
         config.uniform = Some(true);
         let quiet = run_with_noise(&config, 0.0, 0.0);
         let ratio = quiet.results[0].uniform.as_ref().unwrap().temperature_ratio;
-        let warm = 1.02 * 150.0 / ratio;
+        let [warm, hot] = [1.001, 1.02].map(|warmth| warmth * 150.0 / ratio);
+        config.temperatures = vec![150.0, hot];
+        let mixed = run_with_noise(&config, 1.0e-6, 1.0e-2).results;
+        let source = mixed[1].uniform.as_ref().and_then(|rate| rate.source);
+        assert_eq!(source, Some(crossover::UniformSource::BarrierTop));
+        assert_eq!([mixed[0].status, mixed[1].status], [NOISE_LIMITED, "ok"]);
+
         for temperatures in [vec![150.0, warm], vec![warm, 150.0]] {
             config.temperatures = temperatures;
             let quiet = run_with_noise(&config, 0.0, 0.0);

@@ -12,7 +12,9 @@ use super::{
     SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
+use crate::barrier_top::{BarrierTop, Shift, TopRate};
 use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
+use crate::cbe::SaddleModes;
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
@@ -40,6 +42,14 @@ const ESTIMATE_MARGIN: f64 = 1.5;
 /// Largest estimate that a rate goes without the integral for, whatever its bar
 /// is. A softer bend is close to the temperature where the orbit splits.
 const ESTIMATE_LIMIT: f64 = 0.3;
+
+/// Bar of the rate from the barrier top below which no orbits are looked for,
+/// and the same over the error of the integral over the soft modes.
+const NO_ORBITS_NEEDED: [f64; 2] = [0.01, 0.1];
+/// `β/β_c` up to which the bar of a rate below the crossover covers its distance
+/// from the integral over the soft modes at the saddle. Farther below, the first
+/// order at the saddle is wrong itself, and the distance measures that.
+const COVERED: f64 = 1.1;
 
 /// Where the plain rate ends, and the orbits that carry the uniform one there.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -72,10 +82,7 @@ pub struct PathSummary {
 
 impl CrossoverSummary {
     pub(super) fn count(&mut self, calls: UniformCalls) {
-        self.evaluations.forces += calls.forces;
-        self.evaluations.hvps += calls.hvps;
-        let hessians = self.evaluations.hessians.zip(calls.hessians);
-        self.evaluations.hessians = hessians.map(|(before, more)| before + more);
+        self.evaluations.add(calls);
     }
 
     /// Counts and lists the four usual orbits.
@@ -126,9 +133,37 @@ pub struct UniformCalls {
     pub hessians: Option<u64>,
 }
 
+impl UniformCalls {
+    fn add(&mut self, more: Self) {
+        self.forces += more.forces;
+        self.hvps += more.hvps;
+        self.hessians = (self.hessians.zip(more.hessians)).map(|(before, more)| before + more);
+    }
+}
+
+/// Where the uniform rate of a row has the shape of the barrier from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UniformSource {
+    /// The orbit of the temperature or those just below the crossover.
+    Orbits,
+    /// Third and fourth derivatives at the saddle.
+    BarrierTop,
+}
+
+impl UniformSource {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Orbits => "orbits",
+            Self::BarrierTop => "barrier-top",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct UniformSummary {
     pub ln_kappa: Option<f64>,
+    pub source: Option<UniformSource>,
     /// How much of `ln_kappa` is the second order of the zero-point energy
     /// across the path. A correction that holds that term has to take it off.
     pub zero_point_push: Option<f64>,
@@ -142,6 +177,10 @@ pub struct UniformSummary {
     /// Surface calls of this row beyond `evaluations` and `crossover`.
     pub evaluations: UniformCalls,
     pub refusal: Option<String>,
+    /// `ln κ` below the crossover from the integral over the soft modes at the
+    /// saddle, and its error. The rate there leaves this integral out.
+    #[serde(skip)]
+    pub soft_at_saddle: Option<(f64, f64)>,
     /// The plain rate of this row does not follow the orbits farther below the
     /// crossover.
     #[serde(skip)]
@@ -241,7 +280,7 @@ pub struct Recommendation {
     pub numerical: f64,
 }
 
-const CSV_COLUMNS: [&str; 23] = [
+const CSV_COLUMNS: [&str; 24] = [
     "recommended",
     "recommended_ln_kappa",
     "recommended_bar",
@@ -255,6 +294,7 @@ const CSV_COLUMNS: [&str; 23] = [
     "uniform_bar_zero_point_push",
     "uniform_zero_point_push",
     "uniform_refusal",
+    "uniform_source",
     "temperature_ratio",
     "plain_refusal_kind",
     "plain_refusal_reason",
@@ -297,6 +337,9 @@ pub(super) fn cells(row: &RateRecord, plain: impl IntoIterator<Item = String>) -
         optional(bar.zero_point_push),
         optional(uniform.and_then(|u| u.zero_point_push)),
         uniform.and_then(|u| u.refusal.clone()).unwrap_or_default(),
+        uniform
+            .and_then(|u| u.source)
+            .map_or_else(String::new, |source| source.name().to_string()),
         optional(uniform.map(|u| u.temperature_ratio)),
         refusal.map(|r| r.kind.clone()).unwrap_or_default(),
         refusal.map(|r| r.reason.clone()).unwrap_or_default(),
@@ -598,15 +641,31 @@ pub(super) fn add_uniform<P: Pes>(
         });
         (family.map_err(|error| error.to_string()), calls)
     };
+    let mut tops = Tops::new(config, pes);
+    let mut from_top: Vec<AtTop> = Vec::new();
+    from_top.resize_with(report.results.len(), AtTop::default);
+    // The coldest row first: its points along a soft mode serve the hotter ones.
+    let mut order: Vec<usize> = (0..report.results.len()).collect();
+    order.sort_by(|&a, &b| beta_of(&report.results[b]).total_cmp(&beta_of(&report.results[a])));
+    for i in order {
+        let row = &report.results[i];
+        let beta = beta_of(row);
+        if integrated_formula(row).is_none() && beta < COVERED * beta_c {
+            let rests = beta <= beta_c;
+            from_top[i] = tops.look(pes, system, &modes, beta, rests, left, monitor);
+        }
+    }
+    summary.count(tops.calls);
     let mut neighbours = Neighbours::default();
     let mut family = report
         .results
         .iter()
+        .zip(&from_top)
         .enumerate()
-        .filter(|(_, row)| integrated_formula(row).is_none() && !has_noisy_forces(row))
-        .any(|(at, row)| {
+        .filter(|(_, (row, _))| integrated_formula(row).is_none() && !has_noisy_forces(row))
+        .any(|(at, (row, top))| {
             let ratio = beta_of(row) / beta_c;
-            if is_lost(at, ratio) {
+            if is_lost(at, ratio) || top.needs_no_orbits() {
                 return false;
             }
             ratio < CrossoverFamily::OWN_ORBIT_FROM
@@ -618,7 +677,9 @@ pub(super) fn add_uniform<P: Pes>(
             family
         });
     let mut closer: Option<Option<CrossoverFamily>> = None;
-    for (at, (row, mut orbit)) in report.results.iter_mut().zip(orbits).enumerate() {
+    for (at, ((row, mut orbit), top)) in
+        (report.results.iter_mut().zip(orbits).zip(from_top)).enumerate()
+    {
         let beta = beta_of(row);
         let ratio = beta / beta_c;
         summary.temperature_k = Some(row.temperature_k * ratio);
@@ -675,6 +736,7 @@ pub(super) fn add_uniform<P: Pes>(
                     1.0 / ratio
                 )),
             };
+            let without = !matches!(top.rate, Some(Ok(_)));
             // Next to the crossover the orbits of a family go before the one of the
             // row: they meet it where it takes over, and nowhere before.
             let is_far = ratio >= CrossoverFamily::OWN_ORBIT_FROM;
@@ -700,7 +762,7 @@ pub(super) fn add_uniform<P: Pes>(
                         .map_err(|error| error.to_string());
                     shared = rate.is_err();
                 }
-                if !takes_own && rate.is_err() && is_near {
+                if !takes_own && rate.is_err() && is_near && without {
                     // The rate must not depend on whether another row needed them.
                     let family = &*family.get_or_insert_with(|| {
                         let (family, calls) = usual(pes, monitor);
@@ -752,7 +814,18 @@ pub(super) fn add_uniform<P: Pes>(
             }
             rate => rate,
         };
-        apply(row, rate, ratio, calls);
+        calls.add(top.calls);
+        let soft = top.soft.clone();
+        let rests = ratio <= 1.0 || top.rate.is_some();
+        let (rate, source) = top.or_orbits(rate);
+        force_jump = force_jump.filter(|_| source.0 == UniformSource::Orbits);
+        apply(row, rate, source.0, ratio, calls);
+        if rests {
+            row.bend_estimate = soft.map(|soft| estimate_of(soft, source));
+        } else if let Some(uniform) = &mut row.uniform {
+            uniform.soft_at_saddle =
+                soft.and_then(|soft| soft.ok().map(|soft| (soft.ln_kappa, soft.error)));
+        }
         if let Some(uniform) = &mut row.uniform {
             uniform.own = own;
             uniform.shared = shared;
@@ -778,7 +851,11 @@ pub(super) fn add_uniform<P: Pes>(
             };
             if let Some(uniform) = &mut row.uniform {
                 if uniform.ln_kappa.is_some() {
-                    uniform.soft_modes = Some(read(&|loose| loose.size(beta)));
+                    let size = match uniform.source {
+                        Some(UniformSource::BarrierTop) => LooseModes::size_at_top,
+                        _ => LooseModes::size,
+                    };
+                    uniform.soft_modes = Some(read(&|loose| size(loose, beta)));
                 }
                 if !matches!(uniform.soft_modes, Some(Ok(_))) {
                     uniform.at_saddle = Some(read(&|loose| loose.at_saddle(beta)));
@@ -803,9 +880,199 @@ fn has_noisy_forces(row: &RateRecord) -> bool {
     (row.refusal.as_ref()).is_some_and(|refusal| refusal.kind == FORCE_NOISE)
 }
 
+/// What the saddle alone gives.
+struct Tops<'a> {
+    top: Option<Result<BarrierTop<'a>, String>>,
+    /// Whether to integrate the soft modes: for a free molecule without a named
+    /// internal rotation.
+    integrate: bool,
+    /// Calls for the derivatives that the rows share.
+    calls: UniformCalls,
+}
+
+/// A uniform rate, the error of the products that is not in its bar, and the noise
+/// of the forces that its orbits measured.
+type Uniform = (CrossoverRate, f64, Option<ForceNoise>);
+
+/// What the barrier top gives for one row.
+#[derive(Default)]
+struct AtTop {
+    /// `None` below the crossover, as the barrier top has it.
+    rate: Option<Result<TopRate, String>>,
+    /// The integral over the soft modes, where the saddle has any.
+    soft: Option<Result<Shift, String>>,
+    calls: UniformCalls,
+}
+
+impl<'a> Tops<'a> {
+    fn new<P: Pes>(config: &WorkflowConfig, pes: &P) -> Self {
+        Self {
+            top: None,
+            integrate: config.system.molecule
+                && config.internal_rotation.is_none()
+                && !pes.curvature_without_surface_calls(),
+            calls: UniformCalls {
+                hessians: Some(0),
+                ..UniformCalls::default()
+            },
+        }
+    }
+
+    /// What the barrier top gives at `beta`. A surface that fails returns finite
+    /// numbers, and the monitor reports the failure only once, so the next row takes
+    /// every point again.
+    #[allow(clippy::too_many_arguments)]
+    fn look<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'a>,
+        modes: &SaddleModes,
+        beta: f64,
+        rests: bool,
+        left: &Left,
+        monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+    ) -> AtTop {
+        let mut failed = false;
+        let mut watch = |pes: &mut P| {
+            let snapshot = monitor(pes);
+            failed |= snapshot.failure.is_some();
+            snapshot
+        };
+        let found = self.look_on(pes, system, modes, beta, rests, left, &mut watch);
+        if failed {
+            self.top = None;
+        }
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn look_on<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'a>,
+        modes: &SaddleModes,
+        beta: f64,
+        rests: bool,
+        left: &Left,
+        monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+    ) -> AtTop {
+        if self.top.is_none() {
+            let integrate = self.integrate;
+            let (top, calls) = counted(pes, monitor, |pes| {
+                BarrierTop::new(pes, system, modes, integrate)
+            });
+            self.top = Some(top.map_err(|error| error.to_string()));
+            self.calls.add(calls);
+        }
+        let Some(Ok(top)) = &mut self.top else {
+            let reason = (self.top.as_ref()).and_then(|top| top.as_ref().err().cloned());
+            return AtTop {
+                rate: rests.then(|| Err(reason.unwrap_or_default())),
+                ..AtTop::default()
+            };
+        };
+        let text = |error: SiError| error.to_string();
+        // Noise of the forces moves the crossover, and the longer steps of the
+        // barrier top move it less.
+        if !(rests || beta <= top.beta_c()) {
+            let (shift, calls) = counted(pes, monitor, |pes| top.soft_shift(pes, beta));
+            return AtTop {
+                rate: None,
+                soft: shift.map_err(text).transpose(),
+                calls,
+            };
+        }
+        let (both, calls) = counted(pes, monitor, |pes| {
+            let (mut rate, shift) = top.rate(pes, beta)?;
+            rate.bar.numerical += left.error_at_rest(beta, |step| top.moved_by(beta, step))?;
+            Ok((rate, shift))
+        });
+        let (rate, soft) = match both {
+            Ok((rate, shift)) => (Ok(rate), shift.map_err(text).transpose()),
+            Err(error) => (Err(text(error)), None),
+        };
+        AtTop {
+            rate: Some(rate),
+            soft,
+            calls,
+        }
+    }
+}
+
+impl AtTop {
+    fn along(&self) -> f64 {
+        let rate = self.rate.as_ref().and_then(|rate| rate.as_ref().ok());
+        rate.map_or(f64::INFINITY, |rate| rate.bar.along())
+    }
+
+    /// Whether orbits could not make the bar much smaller.
+    fn needs_no_orbits(&self) -> bool {
+        let Some(Ok(rate)) = &self.rate else {
+            return false;
+        };
+        let soft = (self.soft.as_ref()).and_then(|soft| soft.as_ref().ok());
+        let [alone, share] = NO_ORBITS_NEEDED;
+        let enough = soft.map_or(alone, |soft| {
+            alone.max(share * soft.error).max(soft.apart())
+        });
+        rate.parabolic || rate.bar.along() <= enough
+    }
+
+    /// The rate with the smaller bar, and whether it leaves the soft modes out.
+    /// What only the bar of the barrier top holds does not count against it.
+    fn or_orbits(
+        self,
+        orbits: Result<Uniform, String>,
+    ) -> (Result<Uniform, String>, (UniformSource, bool)) {
+        // An orbit has the soft modes to first order, and taking them out has an error.
+        let apart = (self.soft.as_ref())
+            .and_then(|soft| soft.as_ref().ok())
+            .map_or(0.0, Shift::apart);
+        let along = self.along();
+        let of_orbits = (UniformSource::Orbits, false);
+        match (self.rate, orbits) {
+            (Some(Err(reason)), Err(orbits)) => (
+                Err(format!("{orbits}. The barrier top gives no rate: {reason}")),
+                of_orbits,
+            ),
+            (Some(Ok(top)), orbits)
+                if orbits.as_ref().map_or(true, |(o, products, _)| {
+                    along < o.bar.total() + products + apart
+                }) =>
+            {
+                let source = (UniformSource::BarrierTop, top.without_soft);
+                // Its bar has the noise of the forces already.
+                (Ok((top.into(), 0.0, None)), source)
+            }
+            (_, orbits) => (orbits, of_orbits),
+        }
+    }
+}
+
+/// The integral over the soft modes for the rate that the row takes.
+fn estimate_of(
+    soft: Result<Shift, String>,
+    (_, without_soft): (UniformSource, bool),
+) -> BendEstimate {
+    let soft = soft.and_then(|shift| match without_soft {
+        true => Ok((shift.of_top, shift.error)),
+        false if shift.apart().is_finite() => Ok((shift.of_orbits, shift.error + shift.apart())),
+        false => Err("the first order at the saddle has no value with this mode in it".to_string()),
+    });
+    let shift = soft.as_ref().ok();
+    BendEstimate {
+        shift: shift.map(|(shift, _)| *shift),
+        bar: shift.map(|(_, error)| *error),
+        of_one_mode: true,
+        refusal: soft.err(),
+        ..BendEstimate::default()
+    }
+}
+
 fn apply(
     row: &mut RateRecord,
-    rate: Result<(CrossoverRate, f64, Option<ForceNoise>), String>,
+    rate: Result<Uniform, String>,
+    source: UniformSource,
     ratio: f64,
     calls: UniformCalls,
 ) {
@@ -824,6 +1091,7 @@ fn apply(
                 row.stopping_bar.noise_of_neighbours = true;
             }
             summary.ln_kappa = Some(rate.ln_kappa);
+            summary.source = Some(source);
             summary.zero_point_push = Some(rate.zero_point_push);
             summary.bar = UniformBar {
                 total: Some(rate.bar.total()),
@@ -914,6 +1182,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     }
     row.recommended = row.unsettled.clone().map(|best| {
         let mut best = or_integrated(row, best, counts);
+        cover_soft_mode(row, &mut best);
         let skipped = row.bend_estimate.as_ref().filter(|_| row.bend.is_none());
         let shift = skipped.and_then(|bend| bend.shift);
         if let (Formula::Plain, Some(shift)) = (best.formula, shift) {
@@ -997,10 +1266,20 @@ fn rests_on_uniform(row: &RateRecord) -> bool {
     })
 }
 
+/// Whether the row integrates over each soft mode at the saddle. The error of that
+/// integral has what the modes do, so the bar does not need their size.
+fn integrated_at_saddle(row: &RateRecord) -> bool {
+    shift_at_rest(row).is_some()
+        && (row.bend_estimate.as_ref()).is_some_and(|bend| bend.of_one_mode)
+}
+
 /// What the bar of the recommended rate needs for the soft modes. `None` where the
-/// rate rests on neither the uniform one nor the integral over a rotation.
+/// rate rests on neither the uniform one nor the integral over a rotation, and where
+/// it has every soft mode integrated.
 fn needed_part(row: &RateRecord) -> Option<Result<f64, &str>> {
-    if rests_on_uniform(row) {
+    if integrated_at_saddle(row) {
+        None
+    } else if rests_on_uniform(row) {
         soft_part(row)
     } else if rests_on_rotation(row) {
         row.uniform.as_ref()?.beside_rotation.as_ref().map(borrowed)
@@ -1011,9 +1290,9 @@ fn needed_part(row: &RateRecord) -> Option<Result<f64, &str>> {
 
 /// Put what the soft modes do at the saddle into the bar of the recommended rate
 /// where it rests on the uniform one. Where it is unknown [`mark_uncertain`] has the
-/// bar and the warning. A rate with the integral over a bend or an internal
-/// rotation gets it too: the orbits of the family have a part of what the integral
-/// takes off, and with a bend it was up to 0.4 too low.
+/// bar and the warning. A rate with the integral over a degenerate bend or an
+/// internal rotation gets it too: the orbits of the family have a part of what the
+/// integral takes off, and with a bend it was up to 0.4 too low.
 ///
 /// The integral over a rotation on top of the plain rate needs no orbit of the
 /// family. It holds the potential of the rotated mode and the path that relaxes in
@@ -1331,6 +1610,48 @@ fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
     }
 }
 
+/// `ln κ` from the integral over the soft modes at the saddle, which a row just
+/// below the crossover leaves out, and its error. Only where nothing else looks at
+/// these modes.
+fn left_out_at_saddle(row: &RateRecord) -> Option<(f64, f64)> {
+    let nothing_else =
+        row.bend_estimate.is_none() && row.straightening.is_none() && over_soft_mode(row).is_none();
+    (row.uniform.as_ref())
+        .and_then(|uniform| uniform.soft_at_saddle)
+        .filter(|_| nothing_else)
+}
+
+/// At the crossover the path rests at the saddle, and the rate takes the shift
+/// by the soft modes there. Just below it the bar covers what the rate leaves
+/// out, so the rate has no step beyond its bars. [`charge_soft_modes`] puts a part of
+/// it there already.
+fn cover_soft_mode(row: &RateRecord, best: &mut Recommendation) {
+    let Some((integrated, own)) = left_out_at_saddle(row) else {
+        return;
+    };
+    let ratio = (row.uniform.as_ref()).map_or(1.0, |uniform| 1.0 / uniform.temperature_ratio);
+    let share = ((COVERED - ratio) / (COVERED - 1.0)).clamp(0.0, 1.0);
+    let gap = (best.ln_kappa - integrated).abs();
+    let charged = match best.formula {
+        Formula::Uniform => soft_part(row).and_then(Result::ok).unwrap_or(0.0),
+        _ => 0.0,
+    };
+    if gap <= allowed(Some(best)) + charged {
+        return;
+    }
+    best.bar = (best.bar).map(|bar| bar + share * (gap + own - charged).max(0.0));
+    let covered = if best.bar.is_some() {
+        "and the bar covers it at the crossover, and less of it below"
+    } else {
+        "and has no bar that could cover it"
+    };
+    let _ = write!(
+        best.reason,
+        ". A mode across the path is soft at the saddle: the integral over its potential there \
+         gives ln kappa = {integrated:.2}. This rate leaves that out, {covered}"
+    );
+}
+
 /// How far the integral over the soft mode of the row moves its plain rate.
 pub(super) fn soft_shift(row: &RateRecord) -> Option<f64> {
     let (_, integrated, _) = over_soft_mode(row)?;
@@ -1364,6 +1685,9 @@ fn with_counts(counts: f64) -> &'static str {
 /// logarithm of that of the integral over that of the plain rate.
 fn or_integrated(row: &RateRecord, best: Recommendation, counts: f64) -> Recommendation {
     if let Some((shift, own)) = shift_at_rest(row) {
+        if (row.bend_estimate.as_ref()).is_some_and(|bend| bend.of_one_mode) {
+            return with_soft_modes(best, shift, own);
+        }
         return or_integrated_at_rest(best, shift, own);
     }
     let (Some((integral, integrated, own)), Some(shift)) = (over_soft_mode(row), soft_shift(row))
@@ -1461,6 +1785,47 @@ fn or_integrated_at_rest(best: Recommendation, shift: f64, own: f64) -> Recommen
     }
 }
 
+/// The uniform rate with the integral over each soft mode at the saddle. The rate
+/// from the barrier top leaves these modes out, so a small shift counts too.
+fn with_soft_modes(best: Recommendation, shift: f64, own: f64) -> Recommendation {
+    if best.formula != Formula::Uniform {
+        return best;
+    }
+    let bar = best.bar.map(|bar| bar + own);
+    if shift == 0.0 {
+        return Recommendation { bar, ..best };
+    }
+    Recommendation {
+        formula: Formula::UniformBendIntegrated,
+        ln_kappa: best.ln_kappa + shift,
+        bar,
+        zero_point_push: best.zero_point_push,
+        numerical: best.numerical,
+        reason: format!(
+            "a mode across the path is soft at the saddle: the integral over its potential there \
+             moves ln kappa by {shift:.2}, and this is the uniform rate moved by as much. The \
+             uniform one is used because {}",
+            best.reason
+        ),
+    }
+}
+
+/// Take the integral over the degenerate bend of the saddle, unless it has none
+/// and the one over each soft mode is known.
+pub(super) fn keep_better_bend(row: &mut RateRecord, mut of_pair: BendEstimate) {
+    let known = row.bend_estimate.take();
+    if let Some(known) = &known {
+        of_pair.evaluations.add(known.evaluations);
+    }
+    row.bend_estimate = Some(match known {
+        Some(known) if of_pair.shift.is_none() && known.shift.is_some() => BendEstimate {
+            evaluations: of_pair.evaluations,
+            ..known
+        },
+        _ => of_pair,
+    });
+}
+
 /// Whether to look at the potential of the bend at the saddle.
 pub(super) fn needs_bend_at_rest(config: &WorkflowConfig, row: &RateRecord) -> bool {
     is_at_rest(row)
@@ -1480,6 +1845,9 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
              and no setting corrects it at or above the crossover temperature"
                 .to_string(),
         );
+    }
+    if integrated_at_saddle(row) {
+        return None;
     }
     match soft_part(row) {
         Some(Err(_)) => return None,
@@ -1602,10 +1970,21 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
              temperature where the orbit splits it grows without limit"
         ));
     }
+    let covered = (row.recommended.as_ref())
+        .zip(left_out_at_saddle(row))
+        .is_some_and(|(best, (integrated, _))| {
+            best.bar
+                .is_some_and(|bar| (best.ln_kappa - integrated).abs() <= bar)
+        });
+    let contained = if covered {
+        "contains only as much as it is at the saddle"
+    } else {
+        "does not contain that"
+    };
     Some(format!(
         "a soft {mode} would not show: the rate integrated over it {missing}. Where it is soft \
          this rate can be too high or too low by more than the bar. Towards the temperature where \
-         the orbit splits it grows without limit"
+         the orbit splits it grows without limit, and the bar {contained}"
     ))
 }
 
@@ -1758,9 +2137,15 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{refused, BendSummary, RotationSummary, StraighteningSummary, NOISE_LIMITED};
-    use crate::CrossoverBar;
+    use super::super::tests::{csv_cell, report_of};
+    use super::super::{
+        refused, render, BendSummary, OutputFormat, RotationSummary, StraighteningSummary,
+        NOISE_LIMITED,
+    };
     use super::*;
+    use crate::barrier_top::tests::{bent, OXYGEN};
+    use crate::barrier_top::TopBar;
+    use crate::{CrossoverBar, PesDeriv};
 
     pub(in crate::workflow) fn row(plain: f64, integrated: f64) -> RateRecord {
         let mut row = refused(60.0, SiError::runtime("none"), Instant::now());
@@ -1812,6 +2197,49 @@ pub(super) mod tests {
         assert_eq!((far.ln_kappa, far.bar), (1.0, Some(1000.0)));
         assert!(far.reason.contains("22.75 from it"), "{}", far.reason);
         assert!(!far.reason.contains("are the same rate"), "{}", far.reason);
+    }
+
+    /// The orbits below the crossover have measured the noise for a row that has
+    /// only the uniform rate.
+    #[test]
+    fn a_row_with_the_uniform_rate_alone_has_the_noise_of_its_orbits() {
+        let measured = ForceNoise {
+            size: 1.0e-5,
+            allowed: 2.0e-6,
+            target: 1.0e-3,
+        };
+        for noise in [None, Some(measured)] {
+            let rate = CrossoverRate {
+                ln_kappa: 3.0,
+                bar: CrossoverBar::default(),
+                zero_point_push: 0.0,
+                neighbours_plain: None,
+            };
+            let mut row = refused(60.0, SiError::runtime("none"), Instant::now());
+            let calls = UniformCalls::default();
+            apply(
+                &mut row,
+                Ok((rate, 0.0, noise)),
+                UniformSource::Orbits,
+                0.98,
+                calls,
+            );
+            assert_eq!((row.status, row.ln_kappa), ("ok", None));
+            assert!(row.stopping_bar.total.is_none() && row.stopping_bar.target_met.is_none());
+
+            let report = report_of(row);
+            let csv = render(&report, OutputFormat::Csv).expect("CSV");
+            let json = render(&report, OutputFormat::Json).expect("JSON");
+            let json: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+            let bar = &json["results"][0]["stopping_bar"];
+            for (name, value) in [
+                ("force_noise", noise.map(|noise| noise.size)),
+                ("force_noise_allowed", noise.map(|noise| noise.allowed)),
+            ] {
+                assert_eq!(csv_cell(&csv, name).parse().ok(), value, "{name}");
+                assert_eq!(bar[name].as_f64(), value, "{name}");
+            }
+        }
     }
 
     #[test]
@@ -1887,6 +2315,140 @@ pub(super) mod tests {
         let soft = alone(78.0);
         assert_eq!((soft.formula, soft.bar), (Formula::BendIntegrated, None));
         assert!(soft.reason.contains("why"), "{}", soft.reason);
+    }
+
+    fn from_top(bar: f64, parabolic: bool) -> TopRate {
+        TopRate {
+            ln_kappa: 1.0,
+            bar: TopBar {
+                shape: bar,
+                ..TopBar::default()
+            },
+            without_soft: true,
+            parabolic,
+        }
+    }
+
+    fn at_top(rate: Result<TopRate, String>, error: Option<f64>) -> AtTop {
+        AtTop {
+            rate: Some(rate),
+            soft: error.map(|error| {
+                Ok(Shift {
+                    ln_kappa: 0.6,
+                    of_top: -0.4,
+                    of_orbits: -0.5,
+                    error,
+                })
+            }),
+            calls: UniformCalls::default(),
+        }
+    }
+
+    #[test]
+    fn orbits_are_looked_for_only_where_they_can_help() {
+        let needless =
+            |bar, parabolic, error| at_top(Ok(from_top(bar, parabolic)), error).needs_no_orbits();
+        assert!(needless(0.009, false, None));
+        assert!(!needless(0.05, false, None));
+        assert!(needless(0.05, true, None));
+        // The orbits have the soft mode to an error of 0.1 here.
+        assert!(needless(0.09, false, Some(0.4)));
+        assert!(!needless(0.15, false, Some(1.4)));
+        assert!(needless(0.15, false, Some(1.6)));
+        assert!(!at_top(Err("why".into()), None).needs_no_orbits());
+        assert!(!AtTop::default().needs_no_orbits());
+    }
+
+    #[test]
+    fn the_uniform_rate_with_the_smaller_bar_is_taken() {
+        let orbits = || Ok((CrossoverRate::from(from_top(0.2, false)), 0.0, None));
+        let source = |top: AtTop, orbits| {
+            let (rate, (source, without_soft)) = top.or_orbits(orbits);
+            (
+                rate.map(|(rate, ..)| rate.bar.total()),
+                source,
+                without_soft,
+            )
+        };
+        let better = source(at_top(Ok(from_top(0.1, false)), None), orbits());
+        assert_eq!(better, (Ok(0.1), UniformSource::BarrierTop, true));
+        let worse = source(at_top(Ok(from_top(0.3, false)), None), orbits());
+        assert_eq!(worse, (Ok(0.2), UniformSource::Orbits, false));
+        let alone = source(
+            at_top(Ok(from_top(0.3, false)), None),
+            Err("no orbit".into()),
+        );
+        assert_eq!(alone, (Ok(0.3), UniformSource::BarrierTop, true));
+        let none = source(at_top(Err("too soft".into()), None), Err("no orbit".into()));
+        let reason = none.0.expect_err("neither has a rate");
+        assert!(
+            reason.contains("no orbit") && reason.contains("too soft"),
+            "{reason}"
+        );
+        // The orbits have the smaller bar, and taking the mode out of them has 0.1 more.
+        let nearly = source(at_top(Ok(from_top(0.29, false)), Some(0.0)), orbits());
+        assert_eq!(nearly.1, UniformSource::BarrierTop);
+        let far = source(at_top(Ok(from_top(0.31, false)), Some(0.0)), orbits());
+        assert_eq!(far.1, UniformSource::Orbits);
+        // Below the crossover only the orbits count.
+        let below = source(AtTop::default(), Err("no orbit".into()));
+        assert_eq!(below.0, Err("no orbit".to_string()));
+    }
+
+    /// At the crossover the rate moves by the integral over the soft modes. Just
+    /// below it the bar grows by as much, so the two agree.
+    #[test]
+    fn a_soft_mode_of_the_saddle_leaves_no_step_at_the_crossover() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [300.0]
+                [system]
+                name = "bend"
+                molecule = true
+                [pes]
+                kind = "cbe"
+                library = "libcbe.so"
+            "#,
+        )
+        .expect("config");
+        let settled = |temperature_ratio: f64, shift: f64| {
+            let mut row = row(2.0, 2.0);
+            row.bend = None;
+            let above = temperature_ratio >= 1.0;
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(1.5),
+                temperature_ratio,
+                soft_at_saddle: (!above).then_some((1.5 + shift, 0.15)),
+                ..UniformSummary::default()
+            });
+            row.bend_estimate = above.then(|| BendEstimate {
+                shift: Some(shift),
+                bar: Some(0.15),
+                of_one_mode: true,
+                ..BendEstimate::default()
+            });
+            row.recommended = Some(best(Formula::Uniform, 1.5));
+            settle(&config, &mut row);
+            row.recommended.expect("a rate")
+        };
+        let near = |value: f64, expected: f64| (value - expected).abs() < 1.0e-12;
+        let above = settled(1.001, -0.4);
+        assert_eq!(above.formula, Formula::UniformBendIntegrated);
+        assert!(near(above.ln_kappa, 1.1) && near(above.bar.expect("bar"), 0.25));
+        // The barrier top leaves the mode out, so a small shift counts as well.
+        assert!(near(settled(1.001, -0.01).ln_kappa, 1.49));
+        let below = settled(0.999, -0.4);
+        assert_eq!((below.formula, below.ln_kappa), (Formula::Uniform, 1.5));
+        let share = (COVERED - 1.0 / 0.999) / (COVERED - 1.0);
+        assert!(near(below.bar.expect("bar"), 0.1 + share * (0.4 + 0.15)));
+        assert!(share > 0.98);
+        assert!(near(settled(0.9, -0.4).bar.expect("bar"), 0.1));
+        assert!(
+            below.reason.contains("soft at the saddle"),
+            "{}",
+            below.reason
+        );
+        assert_eq!(settled(0.999, -0.05).bar, Some(0.1));
     }
 
     #[test]
@@ -3088,5 +3650,115 @@ pub(super) mod tests {
         row.recommended = Some(best(Formula::Plain, 80.0));
         let read = super::best(&row).expect("a rate");
         assert_eq!((read.ln_kappa, read.numerical), (80.0, Some(1.0e-5)));
+    }
+
+    /// O + HO with one request that the surface does not answer. Like an engine behind
+    /// rgpot it returns finite numbers there and reports the failure once.
+    struct Interrupted {
+        fails_at: usize,
+        requests: usize,
+        failed: bool,
+    }
+
+    impl Pes for Interrupted {
+        fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, _: u8) -> PesDeriv {
+            self.requests += 1;
+            let fails = self.requests == self.fails_at;
+            self.failed |= fails;
+            let (mut energy, mut gradient) = (Vec::new(), Vec::new());
+            for x in xs.chunks_exact(n_dof) {
+                let (value, slope, _) = bent(&OXYGEN, x);
+                energy.push(if fails { 0.0 } else { value });
+                gradient.extend(slope.iter().map(|g| if fails { 0.0 } else { *g }));
+            }
+            PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let (_, _, hessian) = bent(&OXYGEN, x);
+            Ok((hessian.chunks_exact(x.len()))
+                .map(|row| row.iter().zip(v).map(|(h, v)| h * v).sum())
+                .collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The points at the saddle and along its soft modes serve every row, and the
+    /// coldest row asks for most of them. Those that the surface did not answer must
+    /// not reach a hotter one.
+    #[test]
+    fn a_failure_of_the_surface_stays_in_its_row() {
+        let config: WorkflowConfig = toml::from_str(
+            "temperatures = [400.0]\n[system]\nname = \"O + HO\"\nmolecule = true\n\
+             [pes]\nkind = \"cbe\"\nlibrary = \"not opened\"\n",
+        )
+        .expect("config");
+        let (masses, saddle) = (OXYGEN.masses(), OXYGEN.saddle());
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &saddle,
+            e_ts: bent(&OXYGEN, &saddle).0,
+            molecule: true,
+            periodic: false,
+        };
+        let look = |ratios: &[f64], fails_at: usize| {
+            let mut pes = Interrupted {
+                fails_at,
+                requests: 0,
+                failed: false,
+            };
+            let modes = known_saddle(&mut pes, &system, &mut None).expect("modes");
+            let beta_c = crossover_beta_of(&modes).expect("a crossover");
+            let mut monitor = |pes: &mut Interrupted| SurfaceSnapshot {
+                failure: std::mem::take(&mut pes.failed).then(|| "no answer".to_string()),
+                ..SurfaceSnapshot::default()
+            };
+            let mut tops = Tops::new(&config, &pes);
+            let mut requests = Vec::new();
+            let mut rows = Vec::new();
+            for ratio in ratios {
+                let (beta, rests) = (ratio * beta_c, *ratio <= 1.0);
+                let left = Left::default();
+                let at = tops.look(&mut pes, &system, &modes, beta, rests, &left, &mut monitor);
+                let rate = at
+                    .rate
+                    .map(|rate| rate.map(|rate| (rate.ln_kappa, rate.bar.total())));
+                let soft = at
+                    .soft
+                    .map(|soft| soft.map(|soft| (soft.ln_kappa, soft.error)));
+                rows.push((rate, soft));
+                requests.push(pes.requests);
+            }
+            (rows, requests)
+        };
+        for colder in [0.7, 1.05] {
+            let ratios = [colder, 0.4];
+            let (_, requests) = look(&ratios, usize::MAX);
+            let (alone, _) = look(&ratios[1..], usize::MAX);
+            assert!(alone[0].0.as_ref().expect("a rate").is_ok(), "{alone:?}");
+            assert!(
+                alone[0].1.as_ref().expect("a soft mode").is_ok(),
+                "{alone:?}"
+            );
+            // The first requests are for the derivatives and the others follow a mode.
+            assert!(requests[0] > 20, "{requests:?}");
+            for fails_at in (1..=6)
+                .chain((7..=requests[0]).step_by(9))
+                .chain([requests[0]])
+            {
+                let (rows, _) = look(&ratios, fails_at);
+                let (rate, soft) = &rows[0];
+                let is_given = |of: &Option<Result<(f64, f64), String>>| matches!(of, Some(Ok(_)));
+                assert!(!is_given(rate) && !is_given(soft), "{fails_at}: {rows:?}");
+                assert_eq!(rows[1], alone[0], "{fails_at} of {requests:?}");
+            }
+        }
     }
 }

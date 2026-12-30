@@ -734,8 +734,9 @@ mod tests {
             hvps += total.hvps;
         }
         // No row counts the energy at the saddle, the gradient that shows that
-        // geometry to be stationary, nor the two Hessians of the refusal at 300 K.
-        assert_eq!([forces + 2, hvps + 24], received);
+        // geometry to be stationary, the energies that the barrier top reads along the
+        // unstable mode, nor the two Hessians of the refusal at 300 K.
+        assert_eq!([forces + 2 + 12, hvps + 24], received);
     }
 
     fn system_of<'a>(geometry: &'a Geometry, x_ts: &'a [f64]) -> ColdSystem<'a> {

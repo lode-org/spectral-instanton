@@ -38,6 +38,10 @@ pub(crate) const LARGEST_ASYMMETRY: f64 = 0.05;
 pub(crate) const LARGEST_ENERGY_JUMP: f64 = 1.0e-4;
 /// Hartree/bohr. What an electronic-structure code leaves in a gradient is smaller.
 pub(crate) const SMALLEST_GRADIENT_JUMP: f64 = 1.0e-4;
+/// The same two by the size of the energy and of the gradient. A search that goes astray can ask
+/// for geometries far away from the molecule, with energies of which the last digit is larger
+/// than the two above.
+const ROUNDING: f64 = 1.0e-10;
 
 /// The same between two neighbours on a path, in hartree. They can be far apart, so it is
 /// larger. A pair above it is only taken again.
@@ -434,11 +438,14 @@ where
                 let moved: Vec<f64> = geometry(at).iter().map(|x| x + nudge).collect();
                 calls.push(self.one(&moved)?);
             }
+            let energy = LARGEST_ENERGY_JUMP.max(ROUNDING * calls[0].0.abs());
+            let steepest = (calls[0].1.iter()).fold(0.0_f64, |most, slope| most.max(slope.abs()));
+            let slope = SMALLEST_GRADIENT_JUMP.max(ROUNDING * steepest);
             let agree = |point: &(f64, Vec<f64>)| {
                 let same = |other: &&(f64, Vec<f64>)| {
                     let mut slopes = other.1.iter().zip(&point.1);
-                    (other.0 - point.0).abs() <= LARGEST_ENERGY_JUMP
-                        && slopes.all(|(a, b)| (a - b).abs() <= SMALLEST_GRADIENT_JUMP)
+                    (other.0 - point.0).abs() <= energy
+                        && slopes.all(|(a, b)| (a - b).abs() <= slope)
                 };
                 calls.iter().filter(same).count() >= 3
             };
@@ -885,6 +892,54 @@ mod tests {
         changing.evaluate(&[0.0, 0.1], 2, 1, 1);
         let error = changing.take_failure().unwrap().to_string();
         assert!(error.contains("electronic state"), "{error}");
+    }
+
+    /// A search that goes astray asks for a path far away from the molecule. The
+    /// energies there are so large that their last digit is more than any
+    /// change that counts elsewhere.
+    #[test]
+    fn rounding_of_a_huge_energy_is_no_change_of_the_engine() {
+        let run = |change: f64| {
+            let mut call = 0;
+            let mut gate = RgpotGate::new(|x: &[f64]| {
+                call += 1;
+                let shift = 1.0 + change * f64::from(call);
+                Ok((shift * x[0].powi(4), vec![shift * 4.0 * x[0].powi(3)]))
+            });
+            gate.evaluate(&[1.0e6, 1.0e7, 1.0e8], 3, 1, 1);
+            gate.take_failure()
+        };
+        assert!(run(0.0).is_none());
+        assert!(run(4.0 * f64::EPSILON).is_none());
+        let refused = run(1.0e-6).expect("another energy at each call");
+        assert!(
+            refused.to_string().contains("from call to call"),
+            "{refused}"
+        );
+    }
+
+    /// An engine that changes its answer at an ordinary geometry is refused from
+    /// the same change on as before, in the energy and in the gradient alone.
+    #[test]
+    fn a_change_at_an_ordinary_geometry_is_still_refused() {
+        // Energies of a molecule are large next to a barrier.
+        let run = |energy: f64, slope: f64| {
+            let mut call = 0;
+            let mut gate = RgpotGate::new(|x: &[f64]| {
+                call += 1;
+                let calls = f64::from(call);
+                Ok((-100.0 + x[0] + energy * calls, vec![-1.0 + slope * calls]))
+            });
+            gate.evaluate(&[0.0, 0.1], 2, 1, 1);
+            gate.take_failure().map(|refused| refused.to_string())
+        };
+        let (kept, changed) = (0.4 * LARGEST_ENERGY_JUMP, 1.1 * LARGEST_ENERGY_JUMP);
+        assert_eq!(run(kept, 0.0), None);
+        assert_eq!(run(0.0, kept), None);
+        for refused in [run(changed, 0.0), run(0.0, changed)] {
+            let refused = refused.expect("an engine that changes");
+            assert!(refused.contains("from call to call"), "{refused}");
+        }
     }
 
     /// Shifts of the energy and of the gradient at some calls of a path.

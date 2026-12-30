@@ -473,9 +473,16 @@ fn on_finer_grids<P: Pes>(
     }
     let last = weighted_noise(&finer[1].eval.gradient, masses)?;
     let forces = &finer[1].eval.gradient;
-    if !(NOISE_LEFT * first..=NOISE_SHOWN * first).contains(&last)
-        || (scatter(forces, d).is_none() && !jumps(forces, d))
-    {
+    // Beside a jump of the surface noise leaves less than alone. [`scatter`] does
+    // not see the jump, and [`jumps`] cannot tell it from noise.
+    let least = if scatter(forces, d).is_some() {
+        UNRESOLVED_LEFT
+    } else if jumps(forces, d) {
+        NOISE_LEFT
+    } else {
+        return Ok(None);
+    };
+    if !(least * first..=NOISE_SHOWN * first).contains(&last) {
         return Ok(None);
     }
     // The two grids have the same path, so all that differs in its residual
@@ -485,7 +492,13 @@ fn on_finer_grids<P: Pes>(
         .zip(&finer[1].rq[..count])
         .map(|(a, b)| a - b)
         .collect();
-    let fast = in_the_residual(last, &finer[1].grid) * (point.k_count as f64).sqrt();
+    // Where they disagree about the size of the noise, the larger one counts.
+    let level = if last < NOISE_LEFT * first {
+        first
+    } else {
+        last
+    };
+    let fast = in_the_residual(level, &finer[1].grid) * (point.k_count as f64).sqrt();
     Ok(Some(Shown {
         size: path_noise(&finer[1].eval.gradient, d)? / (d as f64).sqrt(),
         distance: dot(&apart, &apart).sqrt().max(fast),
@@ -1372,5 +1385,99 @@ pub(crate) mod tests {
             assert_eq!(found.force_noise, None, "{jump}");
         }
         Ok(())
+    }
+
+    /// A barrier across one bond that is narrower than 0.02 Å, whose force jumps
+    /// at `AT` and carries noise.
+    struct JumpingBarrier {
+        noise: f64,
+        seed: u32,
+    }
+
+    impl JumpingBarrier {
+        const HEIGHT: f64 = 0.051449;
+        const WIDTH: f64 = 0.026267;
+        const AT: f64 = 0.030992;
+        const JUMP: f64 = 1.6e-5;
+        const BONDS: [f64; 2] = [0.206, 0.412];
+
+        fn curvature(x: f64) -> f64 {
+            let (s, t) = ((x / Self::WIDTH).cosh().recip(), (x / Self::WIDTH).tanh());
+            Self::HEIGHT * s * s * (4.0 * t * t - 2.0 * s * s) / Self::WIDTH.powi(2)
+        }
+    }
+
+    impl Pes for JumpingBarrier {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let [a, b] = Self::BONDS;
+            let mut made = PesDeriv {
+                energy: Vec::with_capacity(n),
+                gradient: (deriv > 0).then(Vec::new),
+                hessian: (deriv > 1).then(Vec::new),
+            };
+            for x in xs.chunks_exact(d) {
+                let along = x[0] / Self::WIDTH;
+                let top = Self::HEIGHT / along.cosh().powi(2);
+                let past = x[0] - Self::AT;
+                let jump = if past > 0.0 { Self::JUMP } else { 0.0 };
+                let bonds = 0.5 * (a * x[1] * x[1] + b * x[2] * x[2]);
+                made.energy.push(top + bonds + jump * past);
+                if let Some(all) = &mut made.gradient {
+                    let slope = -2.0 * top * along.tanh() / Self::WIDTH + jump;
+                    let mut gradient = [slope, a * x[1], b * x[2]];
+                    add_noise(x, &mut gradient, self.noise, self.seed);
+                    all.extend(gradient);
+                }
+                if let Some(all) = &mut made.hessian {
+                    all.extend([Self::curvature(x[0]), 0.0, 0.0, 0.0, a, 0.0, 0.0, 0.0, b]);
+                }
+            }
+            made
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let [a, b] = Self::BONDS;
+            Ok(DirectionalProduct {
+                value: vec![Self::curvature(x[0]) * v[0], a * v[1], b * v[2]],
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 1,
+                scale: 0.0,
+            })
+        }
+    }
+
+    /// The force jumps by 80 times its noise. A finer grid then leaves less of the
+    /// last cosines than noise alone does, and the search did not find the noise.
+    #[test]
+    fn noise_is_found_beside_a_jump_of_the_force() {
+        let x_ts = [0.0; 3];
+        let system = ColdSystem {
+            masses: &[3.645777e5; 3],
+            x_ts: &x_ts,
+            e_ts: JumpingBarrier::HEIGHT,
+            molecule: false,
+            periodic: false,
+        };
+        let rate = |noise: f64, seed: u32| {
+            let mut barrier = JumpingBarrier { noise, seed };
+            let beta = 1.0 / (KB_DEFAULT * 418.7);
+            cold_ln_kappa_with_options(&mut barrier, &system, beta, ColdOptions::default())
+        };
+        let clean = rate(0.0, 0).expect("rate");
+        assert_eq!(clean.measured_noise, None);
+        let mut found_noise = 0;
+        for seed in 0..20 {
+            let found = rate(1.9e-7, seed).unwrap_or_else(|error| panic!("draw {seed}: {error}"));
+            let error = (found.log_kappa - clean.log_kappa).abs();
+            assert!(
+                error <= found.bar,
+                "draw {seed}: {error:e}, bar {:e}",
+                found.bar
+            );
+            found_noise += usize::from(found.measured_noise.is_some());
+        }
+        // Some searches end before noise stops them.
+        assert!(found_noise >= 12, "{found_noise} of 20 draws");
     }
 }

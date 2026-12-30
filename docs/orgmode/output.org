@@ -193,7 +193,7 @@ The bend is integrated where the shift with its bar, or 1.5 times the shift, exc
 At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
 ** =energy_integral=
-The plain rate and the integral over the bend take the energies at which the reaction tunnels as a normal distribution about the energy of the orbit. Where that energy nearly jumps with the temperature, as on a barrier with a shoulder, it is none. A free molecule that is not linear has this object where the bend is integrated or estimated below the crossover and the plain rate was the choice before the bend was looked at.
+The plain rate and the integral over the bend take the energies at which the reaction tunnels as a normal distribution about the energy of the orbit. Where that energy nearly jumps with the temperature, as on a barrier with a shoulder, it is none. A free molecule that is not linear has this object where the bend is integrated or estimated below the crossover and the plain rate was the choice before the bend was looked at. It also has it where the uniform rate was the choice and the plain one lies within 0.05 of it.
 
 | Field            | Meaning                                                                                                                  |
 |------------------+--------------------------------------------------------------------------------------------------------------------------|
@@ -204,7 +204,7 @@ The plain rate and the integral over the bend take the energies at which the rea
 | =evaluations=    | Gradients, products and whole Hessians that it took. The rows of a run share the orbits, and the first row that needs one has its calls. |
 | =refusal=        | Why there is no =size= or no =shift=.                                                                                    |
 
-The energies are integrated where the =size= exceeds 0.3. The rate is a sum over the bend, and at each bend the relaxed rings of several temperatures give the density of the energies by steepest descent. The rate is then the sum over the bends and the energies. A ring that goes over to a longer orbit at some bend enters with its own energy, so nothing counts twice. Where =shift= is null, the =size= is in =recommended.bar=, also a small one, unless the rate leaves out the energies below the reactants, which is an integral over the energies too. A row whose =size= was refused is =uncertain=.
+The energies are integrated where the plain rate was the choice and the =size= exceeds 0.3. Beside a uniform rate the =size= only goes into the bar. The rate is a sum over the bend, and at each bend the relaxed rings of several temperatures give the density of the energies by steepest descent. The rate is then the sum over the bends and the energies. A ring that goes over to a longer orbit at some bend enters with its own energy, so nothing counts twice. Where =shift= is null, the =size= is in =recommended.bar=, also a small one, unless the rate leaves out the energies below the reactants, which is an integral over the energies too. A row whose =size= was refused is =uncertain=.
 
 The densities have to fall to a tenth of their largest value at both ends of the temperatures. The integral is refused where they do not, for example because the warmer orbits have no ring or the bend is lost on them.
 

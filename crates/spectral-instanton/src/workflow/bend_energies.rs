@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 
-use super::crossover::{counted, Formula, UniformCalls, ESTIMATE_LIMIT};
+use super::crossover::{counted, Formula, UniformCalls, ESTIMATE_LIMIT, SAME_RATE_WITHIN};
 use super::{RateRecord, SurfaceSnapshot, UNCERTAIN};
 use crate::bend::{Family, Size, Spectrum};
 use crate::step_error::Orbit;
@@ -76,7 +76,7 @@ impl Families {
 
     /// Compare the Gaussian of energies behind the plain rate of `row` with those of the
     /// straight orbits. Returns what an integral over the energies needs, where it is worth
-    /// it.
+    /// it. It replaces the plain rate only.
     pub(super) fn look<P: Pes>(
         &mut self,
         pes: &mut P,
@@ -86,8 +86,7 @@ impl Families {
         row: &mut RateRecord,
         monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
     ) -> Option<Size> {
-        let plain = (row.recommended.as_ref()).is_some_and(|best| best.formula == Formula::Plain);
-        let ln_kappa = row.ln_kappa.filter(|_| plain)?;
+        let (plain, ln_kappa) = plain_rate(row)?;
         // The rings behind the size are those of the bend.
         crate::bend::require_molecule(system).ok()?;
         let beta = 1.0 / (KB_DEFAULT * kelvin);
@@ -104,7 +103,8 @@ impl Families {
             Err(error) => found.refusal = Some(error.to_string()),
         }
         row.energy_integral = Some(found);
-        size.ok().filter(|size| size.shift.abs() > ESTIMATE_LIMIT)
+        size.ok()
+            .filter(|size| plain && size.shift.abs() > ESTIMATE_LIMIT)
     }
 
     /// Put the integral over the energies at each bend into the integrated rate of `row`.
@@ -152,6 +152,16 @@ impl Families {
     }
 }
 
+/// The plain `ln κ` of `row` where the recommended rate rests on it, or is the uniform
+/// one and as good as the same. The first says which.
+fn plain_rate(row: &RateRecord) -> Option<(bool, f64)> {
+    let (best, ln_kappa) = (row.recommended.as_ref()?, row.ln_kappa?);
+    let plain = best.formula == Formula::Plain;
+    let same =
+        best.formula == Formula::Uniform && (best.ln_kappa - ln_kappa).abs() <= SAME_RATE_WITHIN;
+    (plain || same).then_some((plain, ln_kappa))
+}
+
 /// Say what the energies did to the recommended rate of each row. Where they are not
 /// integrated the bar takes what the straight orbits show, and a row whose orbits do
 /// not show it is not `ok`.
@@ -181,8 +191,8 @@ pub(super) fn charge(rows: &mut [RateRecord]) {
         if level.is_some_and(|shift| shift != 0.0) {
             continue;
         }
-        let why = found.refusal.clone().unwrap_or_default();
         let Some(size) = found.size else {
+            let why = found.refusal.clone().unwrap_or_default();
             if row.status == "ok" {
                 row.status = UNCERTAIN;
             }
@@ -200,10 +210,14 @@ pub(super) fn charge(rows: &mut [RateRecord]) {
             ));
         }
         if size.abs() > ESTIMATE_LIMIT {
+            let why = match &found.refusal {
+                Some(why) => format!("They could not be integrated at each bend: {why}"),
+                None => "They are integrated at each bend only for the plain rate".to_string(),
+            };
             row.warn(&format!(
                 "the energies at which this rate reacts are no normal distribution about that of \
                  the orbit. The straight orbits of other temperatures move ln kappa by {size:.2} \
-                 for that. They could not be integrated at each bend: {why}"
+                 for that. {why}"
             ));
         }
     }
@@ -254,6 +268,32 @@ mod tests {
                 .is_some_and(|text| text.contains("an end is open"));
             assert_eq!(warned, size.abs() > ESTIMATE_LIMIT);
         }
+    }
+
+    #[test]
+    fn a_uniform_rate_is_looked_at_where_the_plain_one_is_the_same() {
+        for (formula, ln_kappa, expected) in [
+            (Formula::Plain, 9.0, Some((true, 10.0))),
+            (Formula::Uniform, 9.96, Some((false, 10.0))),
+            (Formula::Uniform, 10.04, Some((false, 10.0))),
+            (Formula::Uniform, 9.94, None),
+            (Formula::UniformBendIntegrated, 10.0, None),
+        ] {
+            let mut row = charged(formula, refused(Some(0.2)));
+            row.ln_kappa = Some(10.0);
+            row.recommended.as_mut().expect("a rate").ln_kappa = ln_kappa;
+            assert_eq!(plain_rate(&row), expected, "{formula:?} {ln_kappa}");
+        }
+        let unasked = EnergyIntegral {
+            size: Some(0.4),
+            ..EnergyIntegral::default()
+        };
+        let row = charged(Formula::Uniform, unasked);
+        assert_eq!(row.recommended.and_then(|best| best.bar), Some(0.8));
+        assert!(row
+            .warning
+            .expect("a warning")
+            .contains("only for the plain rate"));
     }
 
     #[test]

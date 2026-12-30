@@ -28,7 +28,7 @@ use crate::{
 /// distance in `ln κ` that this may be at most. A wide bar would else hide a step in
 /// the temperature.
 const SAME_RATE: f64 = 0.1;
-const SAME_RATE_WITHIN: f64 = 0.05;
+pub(super) const SAME_RATE_WITHIN: f64 = 0.05;
 /// Widest bar of a rate that is `ok`, a factor of 150.
 const WIDEST_BAR: f64 = 5.0;
 /// Distance in `ln κ` between a plain rate next to the crossover and the one

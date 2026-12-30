@@ -8389,9 +8389,6 @@ where
     /// an averaged corner beside an averaged jump does. The points have to lie
     /// outside all of them. A wide window whose continuation is off at the points
     /// of a narrower one shows such a place between the two.
-    ///
-    /// The third result is the curvature at the points that [`continued`] reads
-    /// before and after `at`, in the order away from there.
     fn window_beside(
         &mut self,
         at: f64,
@@ -8400,7 +8397,7 @@ where
         response: &Response,
         allowed: f64,
         least: f64,
-    ) -> Result<(f64, f64, [Vec<Vec<f64>>; 2]), SiError> {
+    ) -> Result<Window, SiError> {
         let points = NEXT_ORDER.len();
         let mut unit = (BESIDE_WINDOW * step).min(free / points as f64);
         // By the number of units from the place. The windows share most points.
@@ -8472,20 +8469,31 @@ where
                 best -= 1;
             }
             let wide = 1 << best;
-            return Ok((unit * f64::from(wide), errors[best], samples(&known, wide)));
+            return Ok(Window {
+                clear: unit * f64::from(wide),
+                error: errors[best],
+                noisy: false,
+                samples: samples(&known, wide),
+            });
         }
         let good_enough = errors.iter().position(|error| *error <= allowed);
         let least_off = || (0..errors.len()).min_by(|a, b| errors[*a].total_cmp(&errors[*b]));
-        let mut best = match good_enough.or_else(least_off) {
-            Some(at) => {
-                let wide = 1 << at;
-                (unit * f64::from(wide), errors[at], samples(&known, wide))
-            }
-            None => (unit, f64::INFINITY, Default::default()),
+        let mut best = Window {
+            clear: unit,
+            error: f64::INFINITY,
+            noisy: false,
+            samples: Default::default(),
         };
+        if let Some(at) = good_enough.or_else(least_off) {
+            let wide = 1 << at;
+            best.clear = unit * f64::from(wide);
+            best.error = errors[at];
+            best.samples = samples(&known, wide);
+        }
         let mut before = errors.first().copied().unwrap_or(f64::INFINITY);
+        let mut slow = 0;
         for _ in 0..NARROWER_WINDOWS {
-            if best.1 <= allowed {
+            if best.error <= allowed || slow == 2 {
                 break;
             }
             unit *= BESIDE_RATIO;
@@ -8497,9 +8505,22 @@ where
             if error > before {
                 break;
             }
+            // One jump lies between the points of at most two windows in a row, and
+            // noise between those of each. The error is then that of the values
+            // times the width.
+            slow = if error > before / SMOOTH_FALL {
+                slow + 1
+            } else {
+                0
+            };
             before = error;
-            if error < best.1 {
-                best = (unit, error, samples(&known, 1));
+            if error < best.error {
+                best = Window {
+                    clear: unit,
+                    error,
+                    noisy: slow > 0,
+                    samples: samples(&known, 1),
+                };
             }
         }
         Ok(best)
@@ -8518,13 +8539,15 @@ where
     ) -> Result<Option<Jump>, SiError> {
         let at = jump.at;
         let least = BESIDE_LEAST * JUMP_SHARE * tol;
-        let (clear, unlike, samples) =
-            self.window_beside(at, free, step, response, JUMP_SHARE * tol, least)?;
+        let Window {
+            clear,
+            error: unlike,
+            noisy,
+            samples,
+        } = self.window_beside(at, free, step, response, JUMP_SHARE * tol, least)?;
         if !unlike.is_finite() {
             return Ok(None);
         }
-        let mut sides = [Beside::default(), Beside::default()];
-        let mut unknown = 0.0;
         let mut at_nodes = 0.0;
         let mut whole = vec![0.0; self.problem.dim * self.problem.dim];
         let before = self.curvature_at(jump.before)?;
@@ -8553,30 +8576,52 @@ where
             })
             .collect();
         let angle = response.of(&bend)?;
-        for (((side, way), read), samples) in (sides.iter_mut())
-            .zip([-1.0, 1.0])
-            .zip([before, after])
-            .zip(&samples)
-        {
-            let line = |away: f64| course(samples, away);
-            // What is closer than this moves the ratio by less than `least`,
-            // also where it is as large as the curvature.
-            let largest = response.of(&line(0.0))?.max(response.of(&samples[0])?);
-            let close = least / largest;
-            let off = difference(&line(0.0), &read);
+        for (read, samples) in [before, after].iter().zip(&samples) {
+            let off = difference(&course(samples, 0.0), read);
             at_nodes += 0.5 * step * response.of(&off)?;
-            let (rest, left) = read_rest(way * clear, [close, angle], least, response, |away| {
-                Ok(difference(&self.curvature_at(at + away)?, &line(away)))
-            })?;
-            unknown += JUMP_MARGIN * left;
-            for piece in &rest {
-                for (total, area) in whole.iter_mut().zip(piece.area()) {
-                    *total += area;
-                }
-            }
-            *side = Beside::between(&rest, line, self.problem.dim);
         }
-        let area = response.of(&whole)?;
+        // The curvature at the place is off by no more than the noise of the points
+        // makes the continuation uncertain, which would magnify it.
+        let drawn = noisy && at_nodes <= 0.5 * step * unlike / clear;
+        let mut rest_beside = |least: f64| -> Result<_, SiError> {
+            let mut sides = [Beside::default(), Beside::default()];
+            let mut unknown = 0.0;
+            whole.fill(0.0);
+            for ((side, way), samples) in sides.iter_mut().zip([-1.0, 1.0]).zip(&samples) {
+                let line = |away: f64| course(samples, away);
+                // What is closer than this moves the ratio by less than `least`,
+                // also where it is as large as the curvature.
+                let largest = response.of(&line(0.0))?.max(response.of(&samples[0])?);
+                let close = least / largest;
+                let (rest, left) =
+                    read_rest(way * clear, [close, angle], least, response, |away| {
+                        Ok(difference(&self.curvature_at(at + away)?, &line(away)))
+                    })?;
+                unknown += JUMP_MARGIN * left;
+                for piece in &rest {
+                    for (total, area) in whole.iter_mut().zip(piece.area()) {
+                        *total += area;
+                    }
+                }
+                *side = Beside::between(&rest, line, self.problem.dim);
+            }
+            Ok((sides, unknown, response.of(&whole)?))
+        };
+        if drawn {
+            let (_, unknown, area) = rest_beside(least.max(unlike / JUMP_MARGIN))?;
+            if area <= unknown + unlike {
+                eprintln!(
+                    "sector determinant: beside {:.6e} the curvature is as uncertain as what it differs by, up to {:.2e} in ln kappa",
+                    at / (0.5 * self.problem.beta),
+                    area + unknown + at_nodes
+                );
+                return Ok(Some(Jump {
+                    error: jump.error + area + unknown + at_nodes,
+                    ..jump.clone()
+                }));
+            }
+        }
+        let (sides, unknown, area) = rest_beside(least)?;
         let moved = area + at_nodes;
         eprintln!(
             "sector determinant: beside {:.6e} the curvature within {clear:.2e} moves ln kappa by {area:.2e} and {at_nodes:.2e}, known to {unknown:.1e} and {unlike:.1e}",
@@ -8762,6 +8807,20 @@ impl AlongAxes {
         }
         Ok(())
     }
+}
+
+/// The points that the curvature beside a place is continued from. See
+/// [`Propagator::window_beside`].
+struct Window {
+    /// How far away the nearest are.
+    clear: f64,
+    /// Error of the ratio from the continuation.
+    error: f64,
+    /// The values scatter by the same amount at any distance.
+    noisy: bool,
+    /// The curvature at the points that [`continued`] reads before and after the
+    /// place, in the order away from there.
+    samples: [Vec<Vec<f64>>; 2],
 }
 
 /// Error of the ratio where the curvature within `clear` of a place is continued

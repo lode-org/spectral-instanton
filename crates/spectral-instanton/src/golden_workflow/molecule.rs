@@ -170,6 +170,16 @@ const DOUBTFUL_FACTOR: f64 = 1.2;
 const DOUBTFUL_SUM: f64 = 1.15;
 /// Largest factor that the energies below the lowest level of the reactant can add to a rate.
 const LARGEST_EXCESS: f64 = 2.0;
+/// Least error of `ln k` where the minima and the lowest levels of the engines have opposite orders.
+/// The two paths differ there, and neither has the exact rate. In harmonic models of three
+/// vibrations this covers 94 % of 723 rates.
+const CHOICE_OF_PATH: f64 = 0.3;
+/// The same for `ln N(E)`, whose paths are colder at a low energy. This covers 99 % of 363 rates of
+/// the same models, and at least 91 % at each energy.
+const CHOICE_AT_ENERGY: f64 = 0.5;
+/// The same error from which on it is in the row. Two equal states have levels and minima whose
+/// orders are rounding, and an error of about `1e-12` for it.
+const SMALLEST_CHOICE: f64 = 0.01;
 /// Relative change of `beta` for the mean energy of a rate.
 const MEAN_ENERGY_STEP: f64 = 0.01;
 /// Largest change of a distance between two atoms at the hop, in bohr, in one step of the shift of
@@ -639,6 +649,54 @@ struct Solved {
     /// The instanton of an engine at a temperature on the line from the minimum to its hop, or why
     /// it is not checked there.
     line: Option<Result<LineRatio, SiError>>,
+    /// `None` where both orders of the states agree, or where the rate is not that of the path.
+    opposite: Option<OppositeOrders>,
+}
+
+/// A product whose minimum is on the other side of that of the reactant than its lowest level.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct OppositeOrders {
+    /// The minimum of the product relative to that of the reactant.
+    minimum: f64,
+    /// The same for the lowest vibrational levels.
+    level: f64,
+    /// Least error of the logarithm of the rate.
+    error: f64,
+}
+
+impl OppositeOrders {
+    fn worst(all: impl Iterator<Item = Self>) -> Option<Self> {
+        all.reduce(|a, b| if b.error > a.error { b } else { a })
+    }
+
+    fn warning(&self) -> String {
+        let place = |energy: f64| {
+            let side = if energy < 0.0 { "below" } else { "above" };
+            format!("{:.2} kcal/mol {side}", energy.abs() / KCAL_MOL)
+        };
+        format!(
+            "the minima and the lowest vibrational levels of the two states have opposite orders: \
+             the minimum of the product is {} that of the reactant, and its lowest level is {} that \
+             of the reactant. Two paths can give the rate then, and for the choice between them the \
+             error of its logarithm is at least {}",
+            place(self.minimum),
+            place(self.level),
+            (100.0 * self.error).round() / 100.0
+        )
+    }
+}
+
+/// About the largest difference in `ln k` between the paths with and without `shift` in the energy
+/// of the product, from `beta`, the time `tau` on the reactant and `S''` of one of them, and the
+/// highest frequency of the states.
+///
+/// The shift changes the action by at most itself times the longest time of the path, which is more
+/// than `beta` in the inverted region. It also moves the hop by the shift over `S''`, and `ln S''`
+/// changes with this time by at most the frequency. In the cold `S''` is so small that the paths
+/// can differ by a factor of 5 where the first part is 0.001.
+fn between_paths(shift: f64, [beta, tau]: [f64; 2], curvature: f64, highest: f64) -> f64 {
+    let longest = beta.max(tau.abs()).max((beta - tau).abs());
+    shift.abs() * (longest + highest / curvature.abs())
 }
 
 /// Both states of two atoms along the bond.
@@ -999,6 +1057,9 @@ struct Total {
     /// `None` where no channel has a [`Measured`], or where one is not compared because its molecule
     /// comes back.
     measured: Option<MeasuredSum>,
+    /// The largest [`Solved::least_error`] of the channels. A mean would leave the row less than its
+    /// warning says.
+    least_error: f64,
 }
 
 /// [`Measured`] for the sum of the channels. One without an exact rate counts with the rate of its
@@ -2485,6 +2546,9 @@ impl Molecule {
                         miss,
                         check: checked,
                         excess,
+                        // A correction makes the rate of two atoms the exact one.
+                        opposite: (channel.opposite_orders(&path, beta, CHOICE_OF_PATH))
+                            .filter(|_| correction == 0.0),
                         path,
                         line,
                     })
@@ -2581,7 +2645,7 @@ impl Molecule {
         // The integral says how far an instanton can be off.
         let error = found.and_then(|total| match &unknown {
             Some(unsure) => Some(unsure.error(total.log).max(total.error.unwrap_or(0.0))),
-            None => total.error,
+            None => total.error.map(|error| error.max(total.least_error)),
         });
         let single = self.single(&solved);
         let rate = found.map(|total| exp_certified(total.log));
@@ -2963,6 +3027,7 @@ impl Molecule {
                     excess,
                     path: flux.path.clone(),
                     line: None,
+                    opposite: channel.opposite_orders(&flux.path, flux.at.beta, CHOICE_AT_ENERGY),
                 };
                 // Two atoms have separate levels at every energy, and the overlap knows these.
                 if self.modes() > 1 && !solved.comes_back() {
@@ -2993,6 +3058,9 @@ impl Molecule {
                     }
                     let twice = energy > channel.bond_crossing();
                     solved.take_overlap(overlap, coupling, twice);
+                    if solved.passages.is_overlap() {
+                        solved.opposite = None;
+                    }
                 }
                 Ok(solved)
             };
@@ -3052,7 +3120,7 @@ impl Molecule {
                         }),
                 };
                 [estimate, error].map(|error| {
-                    let error = error.map(|error| error + density.error);
+                    let error = error.map(|error| (error + density.error).max(total.least_error));
                     error.filter(|error| error.is_finite())
                 })
             });
@@ -3526,6 +3594,7 @@ impl Molecule {
             noise: mean(&|solved| known(solved.noise)),
             unknown_error,
             measured: measured(),
+            least_error: (parts.iter()).fold(0.0, |most, (_, one)| one.least_error().max(most)),
         })
     }
 
@@ -3758,6 +3827,8 @@ impl Molecule {
                 exp_certified(ratio)
             ));
         }
+        let opposite = OppositeOrders::worst(factors().filter_map(|solved| solved.opposite));
+        warnings.extend(opposite.map(|orders| orders.warning()));
         let mut only_quadratic = false;
         let mut other: Option<(f64, &OtherCrossing)> = None;
         for check in quadratic() {
@@ -4165,6 +4236,11 @@ impl Solved {
             }
             None => with_measured(self.error, None, harmonic),
         }
+        .map(|error| error.max(self.least_error()))
+    }
+
+    fn least_error(&self) -> f64 {
+        self.opposite.map_or(0.0, |orders| orders.error)
     }
 
     /// Take the overlap of the wave functions where it is more certain than the instanton, which
@@ -5556,6 +5632,31 @@ impl<'a> Channel<'a> {
         let well = engines.product.get()?.as_ref()?.energy;
         let shift = level?.1 - well - 0.5 * exact_sum_f64(&self.molecule.frequencies);
         changes_order(well, shift).then_some(shift)
+    }
+
+    /// The two orders of the engines where they are opposite, with the least error of the rate of
+    /// `path`: `largest`, or less where the shift between the two paths is small.
+    fn opposite_orders(
+        &self,
+        path: &LobattoGoldenRate,
+        beta: f64,
+        largest: f64,
+    ) -> Option<OppositeOrders> {
+        let engines = self.molecule.engines.as_ref()?;
+        let shift = self.zero_point_shift()?;
+        let minimum = engines.product.get()?.as_ref()?.energy;
+        let of_states = self.internal.iter().filter_map(Quadratic::frequencies);
+        let highest = of_states
+            .flatten()
+            .chain(self.molecule.frequencies.iter().copied())
+            .fold(0.0, f64::max);
+        let times = [beta, path.orbit.tau()];
+        let error = largest.min(between_paths(shift, times, path.tau_curvature, highest));
+        (error >= SMALLEST_CHOICE).then_some(OppositeOrders {
+            minimum,
+            level: minimum + shift,
+            error,
+        })
     }
 
     /// [`Self::zero_point_shift`] of the quadratic surfaces.
@@ -9492,6 +9593,83 @@ mod tests {
         assert!(path - compared > 5.0, "{path} {compared}");
     }
 
+    /// Engines with the surfaces that the files have at the crossing point. The minimum is that of
+    /// these surfaces, which is another one than in the files, and has the energy zero.
+    fn engines_of(files: fn() -> Molecule) -> Molecule {
+        let bottom = {
+            let molecule = turning_engines(files());
+            let engine = &molecule.engines.as_ref().unwrap().states[0];
+            let bottom = {
+                let gate = &mut *engine.borrow_mut();
+                let forces = RgpotGate::new(|x: &[f64]| gate.one(x));
+                let motion = ExternalMotion::Molecule { linear: false };
+                let relaxed = relax_downhill(forces, &molecule.minimum, motion);
+                let (bottom, _, converged) = relaxed.unwrap();
+                assert!(converged);
+                bottom
+            };
+            State::of_engine(engine, &bottom).map(|well| (bottom, well))
+        };
+        let (minimum, mut well) = bottom.unwrap();
+        let mut molecule = files();
+        for state in &mut molecule.crossed {
+            state.energy -= well.energy;
+        }
+        well.energy = 0.0;
+        let molecule = turning_engines(molecule);
+        let elements = || molecule.elements.clone();
+        Molecule::new(
+            &molecule.masses_amu,
+            (elements(), minimum, well),
+            (
+                elements(),
+                molecule.crossing.clone(),
+                molecule.crossed.clone(),
+            ),
+            molecule.engines,
+        )
+        .unwrap()
+    }
+
+    pub(super) fn in_opposite_orders() -> Molecule {
+        engines_of(soft_product)
+    }
+
+    /// The path itself has an error of about 1e-6 at 2000 K. Files have no such error, and neither
+    /// have engines whose two orders agree.
+    #[test]
+    fn opposite_orders_of_an_engine_leave_an_error_for_the_choice_of_the_path() {
+        let orders = "the minimum of the product is 2.76 kcal/mol above that of the reactant, and \
+                      its lowest level is 2.27 kcal/mol below that of the reactant";
+        let soft = in_opposite_orders();
+        let row = soft.thermal_row(2_000.0, 1e-4);
+        assert_eq!(
+            (row.status, row.ln_rate_error),
+            ("ok", Some(CHOICE_OF_PATH))
+        );
+        assert_eq!(row.channels.unwrap()[0].ln_error, Some(CHOICE_OF_PATH));
+        let warning = row.warning.unwrap();
+        assert!(warning.contains(orders), "{warning}");
+        assert!(warning.contains("is at least 0.3"), "{warning}");
+
+        let row = soft.energy_row(30.0, None, 1e-4);
+        assert!(row.ln_error.unwrap() >= CHOICE_AT_ENERGY, "{row:?}");
+        assert_eq!(row.channels.unwrap()[0].ln_error, Some(CHOICE_AT_ENERGY));
+        let warning = row.warning.unwrap();
+        assert!(warning.contains(orders), "{warning}");
+        assert!(warning.contains("is at least 0.5"), "{warning}");
+
+        for molecule in [soft_product(), engines_of(|| pyramid([LIGHT; 3], false))] {
+            let row = molecule.thermal_row(4_000.0, 1e-4);
+            assert!(
+                row.ln_rate_error.unwrap() < CHOICE_OF_PATH,
+                "{:?}",
+                row.ln_rate_error
+            );
+            assert!(!row.warning.unwrap_or_default().contains("opposite orders"));
+        }
+    }
+
     /// The shift of an engine says nothing about the quadratic surfaces, whose integral is compared
     /// with their own path.
     #[test]
@@ -9512,6 +9690,82 @@ mod tests {
         assert!((shifted - compared).abs() > 1e-2, "{shifted} {compared}");
         let with = channel.log_exact_over_instanton(&own, energy).unwrap();
         assert_eq!(with, without);
+    }
+
+    /// Two equal states have opposite orders in the last digit, and their two paths are the same.
+    #[test]
+    fn opposite_orders_in_the_last_digit_leave_no_error() {
+        let beta = 1.0 / (KB_HARTREE * 2_000.0);
+        let mut molecule = in_opposite_orders();
+        let (path, shift) = {
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let path = instanton(channel, beta, 1e-4).unwrap();
+            (path, channel.zero_point_shift().unwrap())
+        };
+        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let frequencies = molecule.frequencies.clone();
+        let mut with_shift = |new: f64| {
+            let scale = (zero_point + shift - new) / zero_point;
+            molecule.frequencies = frequencies.iter().map(|one| scale * one).collect();
+            molecule.raised_frequencies = molecule.frequencies.clone();
+            let product = molecule.engines.as_mut().unwrap().product.get_mut();
+            product.unwrap().as_mut().unwrap().energy = -0.5 * new;
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            assert!(channel.zero_point_shift().is_some(), "{new}");
+            let found = channel.opposite_orders(&path, beta, CHOICE_OF_PATH);
+            (found, molecule.thermal_row(2_000.0, 1e-4))
+        };
+        for shift in [1e-16, -1e-16] {
+            let (found, row) = with_shift(shift);
+            assert_eq!(found, None);
+            assert!(
+                row.ln_rate_error.unwrap() < CHOICE_OF_PATH,
+                "{:?}",
+                row.ln_rate_error
+            );
+            assert!(!row.warning.unwrap_or_default().contains("opposite orders"));
+        }
+        for shift in [0.1 / beta, -0.1 / beta] {
+            let (found, row) = with_shift(shift);
+            let error = found.unwrap().error;
+            assert!(error > 0.1 && error < CHOICE_OF_PATH, "{error}");
+            assert!(row.ln_rate_error.unwrap() > 0.1, "{:?}", row.ln_rate_error);
+            assert!(row.warning.unwrap().contains("opposite orders"));
+        }
+        let (found, _) = with_shift(-1.0 / beta);
+        assert_eq!(found.unwrap().error, CHOICE_OF_PATH);
+    }
+
+    #[test]
+    fn a_long_time_or_a_flat_action_sets_the_paths_apart() {
+        let of = |tau: f64, curvature: f64| between_paths(-0.01, [10.0, tau], curvature, 0.5);
+        let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} {b}");
+        close(of(4.0, f64::INFINITY), 0.1);
+        close(of(15.0, f64::INFINITY), 0.15);
+        close(of(-5.0, f64::INFINITY), 0.15);
+        close(of(4.0, 1e-3), 5.1);
+        close(of(4.0, -1e-3), 5.1);
+    }
+
+    /// The rate is the sum over two kinds of crossing, and one of them has the opposite orders.
+    #[test]
+    fn one_kind_of_crossing_in_opposite_orders_is_enough_for_the_least_error() {
+        let molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let of = |channel: &Channel<'_>, opposite| {
+            Ok(Solved {
+                opposite,
+                ..solved_with_rate_one(channel, beta)
+            })
+        };
+        let orders = OppositeOrders {
+            minimum: -1e-4,
+            level: 1e-4,
+            error: CHOICE_OF_PATH,
+        };
+        let solved = Ok(vec![of(&channels[0], Some(orders)), of(&channels[1], None)]);
+        assert_eq!(molecule.total(&solved).unwrap().least_error, CHOICE_OF_PATH);
     }
 
     /// The product of an engine rises along the paths of one crossing, and a rate that has no such
@@ -10198,6 +10452,7 @@ mod tests {
             excess: Excess::Small(0.0),
             path,
             line: None,
+            opposite: None,
         }
     }
 

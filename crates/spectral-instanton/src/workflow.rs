@@ -5938,17 +5938,17 @@ impl Pes for WorkflowOracle {
         }
     }
 
-    fn product_step(&self) -> Option<f64> {
-        match self {
-            Self::Cbe(pes) => pes.product_step(),
-            Self::Rgpot(pes) => pes.product_step(),
-        }
-    }
-
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         match self {
             Self::Cbe(pes) => pes.independent_product(x, v),
             Self::Rgpot(pes) => pes.independent_product(x, v),
+        }
+    }
+
+    fn product_step(&self) -> Option<f64> {
+        match self {
+            Self::Cbe(pes) => pes.product_step(),
+            Self::Rgpot(pes) => pes.product_step(),
         }
     }
 

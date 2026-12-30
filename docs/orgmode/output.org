@@ -128,6 +128,7 @@ Null on a refused row and where the bend is not integrated. Without =bend_integr
 | =integrated.bar.cut=                | Estimate: the integral beyond the largest bend, in the direction that falls most slowly.                                                                 |
 | =integrated.bar.coordinate=         | Estimate: the larger change under two other choices of the bend coordinates. It shows part of what the Gaussian treatment of the other modes leaves out.   |
 | =integrated.bar.energy_integral=    | Estimate, only where the energies were integrated at each bend: see =energy_integral= below.                                                             |
+| =integrated.bar.fold=               | Estimate, only where two orbits have the same bend and nothing else holds their difference: see =warning= below.                                         |
 | =gaussian.orbit=                    | =straight=, or =one-bent-orbit= for one of the three equivalent bent orbits.                                                                             |
 | =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that one orbit. It is *not* multiplied by three. It is the returned =ln_kappa= of a =gaussian= row.                                 |
 | =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                 |
@@ -274,7 +275,7 @@ Towards the crossover the integrated rate fails with the plain one that it is bu
 
 This is =uniform-bend-integrated= or =uniform-rotation-integrated=, and its =bar= is the same sum. The integral lets the path follow the mode and so has =uniform.zero_point_push= for it. That share is therefore taken off the uniform rate and added to the bar. [[file:limitations.org][Limitations]] has its error against exact rates. At and above the crossover there is no orbit to integrate over, and the =shift= of =bend_estimate= from the saddle takes the place of the bracket. The two approximations meet at the crossover to within 0.1 in the models that were tested. Where the plain rate does not follow the orbits farther below the crossover, the uniform one is kept and =warning= names the shift that it leaves out.
 
-Where the integral moves the rate by no more than that part of the bar, the rate stays as it is, and the =bar= grows by the size of the shift, as =reason= says. Where the bend is not integrated, the =bar= grows by the size of =bend_estimate.shift= and by its error, =bend_estimate.bar=. That also holds at and above the crossover. A uniform rate has what the soft modes do at the saddle in its bar already, so there only the rest is added. An estimate that is too large for the bar without it is added too, and =warning= says that the bend is soft. One that was refused is not in the bar, and =warning= says so.
+Where the integral moves the rate by no more than that part of the bar, the rate stays as it is, and the =bar= grows by the size of the shift, as =reason= says. It also grows by what can lie beyond the end of the integral, =bend.integrated.bar.cut=, where that adds to the shift. Where the bend is not integrated, the =bar= grows by the size of =bend_estimate.shift= and by its error, =bend_estimate.bar=. That also holds at and above the crossover. A uniform rate has what the soft modes do at the saddle in its bar already, so there only the rest is added. An estimate that is too large for the bar without it is added too, and =warning= says that the bend is soft. One that was refused is not in the bar, and =warning= says so.
 
 =from-reactant-level= is the plain or the uniform rate without the energies below the lowest level of the reactants, see =reactant_level= below. =bend-integrated-from-reactant-level= is the same for the rate integrated over the bend.
 
@@ -287,7 +288,9 @@ The bar of a recommended uniform rate contains what the soft modes do at the sad
 
 At and above the crossover the warning is set where that size is above 0.1 and the integral over the bend at the saddle was not computed or was refused. With =[internal_rotation]= it is always set there, because the rotation is harmonic in the rate and no setting corrects that.
 
-The integral follows the relaxed orbit to larger and larger bends. At some bend that orbit can end, because its unstable mode goes to zero and it merges with a minimum. The integral then stops at 0.95 of that bend, and =bend.integrated.bar.cut= has an estimate of the rest: twice the integrand there, over its mean decay up to there or its decay at the end, whichever is slower. Where that is more than 0.02 of the integral, or the integrand does not fall at the end, the integral is refused with "the bend integral was not finished". The row keeps the rate without it, and its =status= is =bend-unfinished=. A row that is =noise-limited= too has that =status=, and its =warning= says that the integral was refused. The =status= is the same where the temperature is too close to the one where the orbit splits.
+The integral follows the relaxed orbit to larger and larger bends. At some bend that orbit can end, because its unstable mode goes to zero and it merges with a minimum. The integral then stops at 0.95 of that bend, and =bend.integrated.bar.cut= has an estimate of the rest: twice the integrand there, over its mean decay up to there or its decay at the end, whichever is slower. Where that is more than 0.1 of the integral, or the integrand does not fall at the end, the integral is refused with "the bend integral was not finished". The row keeps the rate without it, and its =status= is =bend-unfinished=. A row that is =noise-limited= too has that =status=, and its =warning= says that the integral was refused. The =status= is the same where the temperature is too close to the one where the orbit splits.
+
+A second orbit can go on beyond the end of the first one, with the same bend as the first one before it. The integral then goes over to it at the end, so it is not cut there. It does the same where the first one gets a second unstable mode. Before that bend it has the first one only. The energies of the two orbits differ, so =energy_integral= has a part for this in the bar. A row without one has =bend.integrated.bar.fold= in both bars: how far the second orbit would move the rate if the integral had it before that bend too.
 
 The integral over another pair of modes can be refused while the one over the bend is not. The rate is then the integrated one, and its =status= is =bend-unfinished= too, because nothing measures what that pair does to it.
 
@@ -566,7 +569,8 @@ reactant_level_bar_orbits, reactant_level_bar_level,
 reactant_level_bar_first_order, reactant_level_refusal, charge,
 charge_note, bar_energies, force_noise, force_noise_allowed,
 uniform_bar_soft_modes, energy_integral_size, energy_integral_shift,
-energy_integral_bar, energy_integral_refusal, bend_bar_energy_integral
+energy_integral_bar, energy_integral_refusal, bend_bar_energy_integral,
+bend_bar_fold
 #+end_src
 
 With =[rate_constant]= these follow:

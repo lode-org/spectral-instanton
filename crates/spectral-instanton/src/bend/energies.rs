@@ -856,13 +856,9 @@ fn rays_of<P: Pes>(
                 frame: &frame,
                 direction: along,
             };
-            let Ok(next) = ray.follow(held, r) else {
+            let Ok((next, weight)) = ray.go(held, r) else {
                 break;
             };
-            let weight = ring.weight(next.ring(), &frame, true)?;
-            if weight.require_index_one().is_err() {
-                break;
-            }
             let mut actions = [0.0, weight.action, 0.0];
             let kept = ring.kept.clone();
             for ((beta, curvature, other), place) in beside.iter().zip([0, 2]) {

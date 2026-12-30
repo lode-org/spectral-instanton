@@ -1166,8 +1166,8 @@ pub struct StoppingBar {
     pub force_jump: Option<f64>,
     /// Change of `ln κ` by the jumps on the orbit that the determinant leaves
     /// out, because the orbit turns round closer to them than its fluctuations
-    /// are wide, or because noise of the products hides what they do.
-    /// `force_jump` is at least as large.
+    /// are wide, or because noise of the products hides what they do, or because
+    /// the determinant with them is refused. `force_jump` is at least as large.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kicks_left_out: Option<f64>,
     /// Expected size of what the jumps in the determinant do to `ln κ` at the
@@ -7654,6 +7654,33 @@ mod tests {
             let bar = row.stopping_bar.total.expect("a bar");
             assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
             assert!(bar < 3.0e-3, "{bar:e}");
+        }
+    }
+
+    /// The determinant with the kick of the kink is refused in these rows. In the first two the
+    /// kink is worth less than the tolerance and gets no kick, and in the last one the
+    /// determinant is asked for again without it.
+    #[test]
+    fn a_kick_that_is_refused_costs_no_rate() {
+        // The exact values are integrals over the barrier, without a determinant.
+        for (kelvin, kink, exact, most) in [
+            (276.174, [0.0150, 1.02e-3, 0.0], 24.320_893, 3.0e-3),
+            (280.296, [0.0150, 1.02e-3, 0.0], 23.596_062, 3.0e-3),
+            (273.7, [0.0191, 2.83e-3, 0.0], 24.768_197, 2.0e-2),
+        ] {
+            quartic::JUMP.set(kink);
+            quartic::WIDER.set(0.0199 / quartic::NARROW[1]);
+            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            config.determinant = crate::DeterminantRoute::Interpolated;
+            let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+            quartic::JUMP.set([0.0; 3]);
+            quartic::WIDER.set(1.0);
+            let (value, bar) = (row.ln_kappa.expect("a rate"), row.stopping_bar);
+            let total = bar.total.expect("a bar");
+            assert!((value - exact).abs() <= total, "{value} {exact} {total:e}");
+            assert!(total < most, "{total:e}");
+            let left_out = bar.kicks_left_out.expect("a kick that is left out");
+            assert!(left_out > 0.0 && left_out < 2.0e-4, "{left_out:e}");
         }
     }
 

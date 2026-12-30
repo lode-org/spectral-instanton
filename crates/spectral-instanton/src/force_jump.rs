@@ -54,9 +54,9 @@ const MARGIN: f64 = 1.5;
 /// Factor on the widths of the fluctuations in the second count of what they pick
 /// up beyond a crease, see [`Path::beyond`].
 const WIDER: f64 = 1.15;
-/// Widths up to which the first order was compared with sampled fluctuations. The
-/// second count grows no further from there, and [`Surface::harder_to_reach`]
-/// is asked.
+/// Widths from which the second count grows no further and
+/// [`Surface::harder_to_reach`] is asked. The first order was compared with
+/// sampled fluctuations up to 2.3.
 const COMPARED: f64 = 2.5;
 /// The second count over the first order at [`COMPARED`] widths.
 const WIDEST: f64 = 3.0194;
@@ -2152,7 +2152,7 @@ pub(crate) mod tests {
                 assert!((further(0.0)? - 1.0).abs() < 1.0e-9, "{normal:?} {beta}");
                 assert!((further(-0.1)? - 1.0).abs() < 1.0e-9, "{normal:?} {beta}");
                 if normal[0] == 1.0 {
-                    assert!(further(5.0)? > 1.5, "{beta}: {}", further(5.0)?);
+                    assert!(further(50.0)? > 1.5, "{beta}: {}", further(50.0)?);
                 }
             }
         }

@@ -485,6 +485,7 @@ mod tests {
                     fluctuation: ColdFluctuation::DtnPanels,
                     curvature: ColdCurvature::Surface,
                     flow_gate: false,
+                    without_kicks: false,
                 },
             );
             let text = refusal

@@ -30,6 +30,10 @@ const NEAREST_TURN: f64 = 1.0;
 const HESSIANS: usize = 8;
 /// Share of the tolerance of `ln κ` below which a kick is left out.
 const SMALLEST_KICK: f64 = 0.05;
+/// Share of the tolerance of `ln κ` up to which all the kicks together go into
+/// the bar and not into the determinant. A kick divides its grid and moves the
+/// place where its halves meet, which costs more there than it is worth.
+const SMALL_KICKS: f64 = 0.5;
 /// Points of the half period at which the distance to the crease is taken.
 const DISTANCES: usize = 512;
 /// Steps of the search for the crossing on a path beside the orbit.
@@ -141,6 +145,8 @@ pub(super) fn missed_by_the_nodes(
 #[derive(Default)]
 pub(super) struct Kicks {
     found: Vec<Found>,
+    /// Whether the determinant takes the path as one without crossings.
+    ignored: bool,
     pub calls: Calls,
 }
 
@@ -212,12 +218,14 @@ impl super::ColdRate {
 
 impl Kicks {
     /// Look for the crossings of the orbit. A smooth surface is asked nothing.
+    /// With `ignored` the determinant takes none of them, however large.
     pub fn find<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
         orbit: &Orbit,
         beta: f64,
         tol: f64,
+        ignored: bool,
     ) -> Self {
         let masses = system.masses;
         let (crossings, mut calls) = crossings_that_matter(pes, masses, orbit, beta, tol, 0.0);
@@ -226,10 +234,13 @@ impl Kicks {
         let crossings = crossings.unwrap_or_default();
         if crossings.is_empty() {
             return Self {
-                found: Vec::new(),
                 calls,
+                ..Self::default()
             };
         }
+        let all: f64 = (crossings.iter())
+            .map(|crossing| most(crossing, masses, beta))
+            .sum();
         // Where the path is furthest from the crease before and behind the
         // crossing, and how far.
         let furthest: Vec<[(f64, f64); 2]> = (crossings.iter())
@@ -277,7 +288,15 @@ impl Kicks {
                 found
             })
             .collect();
-        Self { found, calls }
+        let kicks = Self {
+            found,
+            ignored: ignored || all <= SMALL_KICKS * tol,
+            calls,
+        };
+        if kicks.ignored {
+            kicks.take_none();
+        }
+        kicks
     }
 
     /// Widths of the fluctuations across the crease of each crossing: at the two
@@ -405,9 +424,9 @@ impl Kicks {
         Ok(missed)
     }
 
-    /// Times of all crossings.
+    /// Times of the crossings that the grid of the determinant has to see.
     pub fn times(&self, map: ChirpMap, omega: f64) -> Result<Vec<f64>, SiError> {
-        (self.found.iter())
+        (self.found.iter().filter(|_| !self.ignored))
             .map(|found| Ok(map.inverse(found.crossing.phi)?.theta / omega))
             .collect()
     }
@@ -430,6 +449,9 @@ impl Kicks {
     ) -> Result<Vec<Kick>, SiError> {
         let d = masses.len();
         let mut kicks = Vec::new();
+        if self.ignored {
+            return Ok(kicks);
+        }
         for (at, found) in self.found.iter().enumerate() {
             let counts = found.taken.get() != but.contains(&at);
             let jump = &found.crossing.jump;
@@ -509,7 +531,7 @@ mod tests {
         };
         let kicks = Kicks {
             found: vec![found(0.1, false), found(1.0, true), found(0.2, false)],
-            calls: Calls::default(),
+            ..Kicks::default()
         };
         assert_eq!(kicks.left_out(), [0, 2]);
         let changes = [Some(0.4), Some(0.3), Some(0.2)];
@@ -591,7 +613,7 @@ mod tests {
                     reach: 0.0,
                     widths: [0.0; 2],
                 }],
-                calls: Calls::default(),
+                ..Kicks::default()
             };
             let summed = |m: usize| {
                 let grid = ChirpGrid::new(map, beta, m).unwrap();

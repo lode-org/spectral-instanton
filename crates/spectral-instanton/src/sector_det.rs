@@ -9559,7 +9559,22 @@ where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Node)
+    sector_ratio_from(problem, pes, tol, options, &mut FirstGrid::finer(1))
+}
+
+/// [`sector_ratio_with_options`] with a choice of the first `grid`.
+pub(crate) fn sector_ratio_from<X, P>(
+    problem: &SectorProblem<'_, X>,
+    pes: &mut P,
+    tol: f64,
+    options: SectorOptions,
+    grid: &mut FirstGrid,
+) -> Result<SectorDet, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Node, grid)
 }
 
 /// The Hill ratio with both legs propagated on the nodes that
@@ -9570,12 +9585,13 @@ pub(crate) fn sector_ratio_at_middle<X, P>(
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
+    grid: &mut FirstGrid,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Middle)
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Middle, grid)
 }
 
 /// [`sector_ratio_at_middle`] with the second leg taken as the image of the
@@ -9587,13 +9603,14 @@ pub(crate) fn sector_ratio_with_reflection<X, P>(
     tol: f64,
     options: SectorOptions,
     reflection: &[f64],
+    grid: &mut FirstGrid,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
     let place = SectorMatch::Reflection(reflection);
-    sector_ratio_impl(problem, pes, tol, options, place)
+    sector_ratio_impl(problem, pes, tol, options, place, grid)
 }
 
 /// The Hill ratio on a mesh that has a node at `τ*` on every level, wherever
@@ -9607,12 +9624,13 @@ pub(crate) fn sector_ratio_at_corner<X, P>(
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
+    grid: &mut FirstGrid,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
     P: Pes,
 {
-    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner)
+    sector_ratio_impl(problem, pes, tol, options, SectorMatch::Corner, grid)
 }
 
 /// Panels of the corner search per panel of the coarse mesh. `ω h ≤ 1/8` there,
@@ -9825,12 +9843,31 @@ where
     Ok(both)
 }
 
+/// The coarsest grid of the tables of a determinant, and how the last table ended.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FirstGrid {
+    /// How many times more panels it has than the largest frequency asks for.
+    pub finer: usize,
+    /// The smallest gap of the last table, infinite without one.
+    pub closest: f64,
+}
+
+impl FirstGrid {
+    pub fn finer(finer: usize) -> Self {
+        Self {
+            finer,
+            closest: f64::INFINITY,
+        }
+    }
+}
+
 fn sector_ratio_impl<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
     tol: f64,
     options: SectorOptions,
     place: SectorMatch<'_>,
+    grid: &mut FirstGrid,
 ) -> Result<SectorDet, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
@@ -9861,6 +9898,9 @@ where
             .checked_add(1)
             .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
     }
+    base_coarse = base_coarse
+        .checked_mul(grid.finer)
+        .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
     if let Some(r_mat) = quarter_reflection {
         if r_mat.len() != problem.dim * problem.dim {
             return Err(SiError::value(
@@ -9924,6 +9964,7 @@ where
         let mut records = LevelRecords::default();
         let mut more: Vec<Jump> = Vec::new();
         let mut levels: Vec<TableLevel> = Vec::new();
+        grid.closest = f64::INFINITY;
         prop.first_legs.clear();
         let mut product_noise: Option<Option<ProductNoise>> = None;
         let mut searched = 0usize;
@@ -10012,6 +10053,7 @@ where
                 // coarse levels sit outside the asymptotic range, ω h near the
                 // radius of Störmer's series, and both carry the same error.
                 let gap = precise((table[0] - previous).abs());
+                grid.closest = grid.closest.min(gap);
                 eprintln!(
                     "sector determinant level {level}: {n_steps} panels, extrapolant {:.12e}, gap {gap:.3e}, rounding {roundoff:.3e}, cond {:.3e}/{:.3e}",
                     precise(table[0]),
@@ -10105,7 +10147,7 @@ where
                     // The gaps do not show what the curvature does between
                     // the nodes before they have reached it.
                     let placed: f64 = jumps.iter().map(|jump| jump.error).sum();
-                    let grid = |sums: &[Vec<f64>], newest: Option<&CurvatureRecord>| {
+                    let errors = |sums: &[Vec<f64>], newest: Option<&CurvatureRecord>| {
                         let sums =
                             periodic_sums(sums, newest, divided, quarter_reflection, problem)?;
                         let response =
@@ -10117,8 +10159,8 @@ where
                         axes.follow(&mut prop, &levels)?;
                     }
                     let (mut periodic, mut defect, mut response) = match &along_axes {
-                        Some(axes) => grid(&axes.sums, axes.records.newest.as_ref())?,
-                        None => grid(&sums, records.newest.as_ref())?,
+                        Some(axes) => errors(&axes.sums, axes.records.newest.as_ref())?,
+                        None => errors(&sums, records.newest.as_ref())?,
                     };
                     // The shifts of the node sums by a jump can cancel by
                     // chance, so a jump that shows is never left in the grid.
@@ -10137,7 +10179,7 @@ where
                         let mut axes = AlongAxes::default();
                         axes.follow(&mut prop, &levels)?;
                         (periodic, defect, response) =
-                            grid(&axes.sums, axes.records.newest.as_ref())?;
+                            errors(&axes.sums, axes.records.newest.as_ref())?;
                         more =
                             prop.find_jumps(axes.records.newest.as_ref(), &periodic, &jumps, tol)?;
                         along_axes = Some(axes);
@@ -16641,9 +16683,11 @@ mod tests {
                         5.0e-8,
                         options,
                         &reflection,
+                        &mut FirstGrid::finer(1),
                     )?
                 } else {
-                    sector_ratio_at_middle(&problem, &mut surface, 5.0e-8, options)?
+                    let grid = &mut FirstGrid::finer(1);
+                    sector_ratio_at_middle(&problem, &mut surface, 5.0e-8, options, grid)?
                 };
                 assert_eq!(det.products, surface.products as u64);
                 Ok::<_, SiError>(det)

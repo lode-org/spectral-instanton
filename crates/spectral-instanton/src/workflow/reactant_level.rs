@@ -193,11 +193,14 @@ pub struct LevelBar {
     pub orbits: Option<f64>,
     /// What the bar of the level itself changes.
     pub level: Option<f64>,
-    /// Size of the first order of `[anharmonic]`, which this rate leaves out.
+    /// Size of the first order of `[anharmonic]`, which this rate leaves out. It is
+    /// `anharmonic.correction` alone, because other parts of the bar are held against it.
     pub first_order: Option<f64>,
+    /// Size of `anharmonic.stiff_vibrations`, which this rate leaves out too.
+    pub stiff_modes: Option<f64>,
 }
 
-pub(super) const CSV_COLUMNS: [&str; 10] = [
+pub(super) const CSV_COLUMNS: [&str; 11] = [
     "reactant_level_hartree",
     "reactant_level_bar_hartree",
     "reactant_level_mean_energy_hartree",
@@ -207,6 +210,7 @@ pub(super) const CSV_COLUMNS: [&str; 10] = [
     "reactant_level_bar_orbits",
     "reactant_level_bar_level",
     "reactant_level_bar_first_order",
+    "reactant_level_bar_stiff_modes",
     "reactant_level_refusal",
 ];
 
@@ -223,6 +227,7 @@ pub(super) fn cells(row: &RateRecord) -> [String; CSV_COLUMNS.len()] {
         of(|level| level.bar.orbits),
         of(|level| level.bar.level),
         of(|level| level.bar.first_order),
+        of(|level| level.bar.stiff_modes),
         level
             .and_then(|level| level.refusal.clone())
             .unwrap_or_default(),
@@ -614,21 +619,21 @@ fn apply(
         orbits: Some(energies.rest.orbits),
         level: Some(moved),
         first_order: None,
+        stiff_modes: None,
     };
     if energies.shift != 0.0 {
-        summary.bar.first_order = row
-            .anharmonic
-            .as_mut()
-            .and_then(anharmonic::AnharmonicSummary::leave_out);
+        (summary.bar.first_order, summary.bar.stiff_modes) = (row.anharmonic.as_mut())
+            .map_or((None, None), anharmonic::AnharmonicSummary::leave_out);
     }
     summary.orbits_at = energies.orbits_at;
     summary.refusal = energies.refusal;
     let Some(best) = &mut row.recommended else {
         return;
     };
+    let left_out = summary.bar.first_order.unwrap_or(0.0) + summary.bar.stiff_modes.unwrap_or(0.0);
     best.bar = best
         .bar
-        .map(|bar| bar + energies.rest.total() + moved + summary.bar.first_order.unwrap_or(0.0));
+        .map(|bar| bar + energies.rest.total() + moved + left_out);
     if energies.shift != 0.0 {
         best.ln_kappa += energies.shift;
         if energies.shift.abs() >= VISIBLE {

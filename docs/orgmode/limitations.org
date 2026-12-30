@@ -50,9 +50,9 @@ It does not include:
 |   500 | 2.72e-16 | 2.98e-16                  | 0.18          | 1.80e-16 | 2.57e-16 |
 |   300 | 1.03e-19 | 1.25e-19                  | 0.28          | 8.4e-20  | 1.14e-19 |
 |   250 | 3.47e-21 | 4.59e-21                  | 0.36          | 3.1e-21  | -        |
-|   200 | 5.53e-23 | 7.39e-23                  | 0.37          | -        | 6.15e-23 |
+|   200 | 5.53e-23 | -                         | -             | -        | 6.15e-23 |
 
-  The correction moves the rate *away* from MCTDH, by 0.09 at 500 K and by 0.20 and 0.28 at 300 and 250 K. The bar leaves out the MCTDH rate at all three, by 0.32, 0.12 and 0.03. It holds all three RPMD rates. The uniform rate without the correction is closer to MCTDH because errors cancel in it.
+  The correction moves the rate *away* from MCTDH, by 0.09 at 500 K and by 0.20 and 0.28 at 300 and 250 K. The bar leaves out the MCTDH rate at all three, by 0.32, 0.12 and 0.03. It holds both RPMD rates. At 200 K there is no corrected rate: the vibrations that keep still along the path change so much there that no path with their force was found, see =stiff_vibrations= in [[file:output.org][the output]]. Without that term it was 7.39e-23, with a bar of 0.37 that said nothing of this. The uniform rate without the correction is closer to MCTDH because errors cancel in it.
 - D + D2 on the CCI surface of potlibc, collinear, less the exact quantum rate on the same surface. Values are $\ln\kappa$. The rate without the correction is the recommended one, and the bar is =next_order= and =numerical= together:
 
 | T (K) | exact | without the correction | with it | bar  |

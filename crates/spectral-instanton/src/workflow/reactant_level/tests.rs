@@ -466,7 +466,17 @@ fn a_row_says_that_the_other_side_was_not_looked_at() {
     let mut lost = checked(None, None);
     lost.resonance.as_mut().expect("a check").refusal = Some("no end".to_string());
     let found = text("bend_integral = true", false, lost).expect("a sentence");
-    assert!(found.contains("was refused: no end"), "{found}");
+    assert!(
+        found.contains("was refused: no end") && found.contains("curved was not looked at either"),
+        "{found}"
+    );
+    let mut half = checked(Some([end(0.0, 0.0), end(0.0, 0.0)]), None);
+    half.resonance.as_mut().expect("a check").refusal = Some("no states".to_string());
+    let found = text("bend_integral = true", false, half).expect("a sentence");
+    assert!(
+        found.starts_with("how strongly") && found.contains("was refused: no states"),
+        "{found}"
+    );
 
     let known = checked(Some([end(0.0, 0.0), end(0.0, 0.0)]), None);
     assert_eq!(text("bend_integral = true", false, known), None);

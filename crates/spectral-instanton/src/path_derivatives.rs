@@ -31,9 +31,11 @@
 use std::f64::consts::PI;
 
 use crate::anharmonic::Generator;
+use crate::bead_times::BeadTimes;
 use crate::bend::{combine, dot, gram, Ring};
 use crate::error::SiError;
 use crate::linalg;
+use crate::line::MolecularLine;
 use crate::node_hessians::random_sign;
 use crate::pes::Pes;
 use crate::step_error::Orbit;
@@ -61,6 +63,11 @@ pub(crate) const REDRAWN: usize = 2;
 /// derivative has a peak as narrow as [`STEP`], which takes hundreds.
 const FEWEST: usize = 8;
 const MOST: usize = 1024;
+
+/// A bent molecule whose atoms all come this close to one line, in bohr, has no turn
+/// about that line there. The basis across the rigid motions then jumps from one time
+/// to the next, and the interpolated derivatives have no meaning.
+const ALMOST_STRAIGHT: f64 = 1.0e-4;
 
 /// Third derivatives and `V⁗(s,s,t,u)` at one time.
 struct Orders {
@@ -154,20 +161,40 @@ impl<'m> PathDerivatives<'m> {
         out
     }
 
-    /// Mass-weighted positions of the `n` distinct beads of a ring on the path.
-    pub(crate) fn beads(&self, n: usize) -> Result<Vec<f64>, SiError> {
-        let mut out = Vec::with_capacity(n * self.root.len());
-        for k in 0..n {
+    /// Mass-weighted positions of the distinct beads of a ring on the path.
+    pub(crate) fn beads(&self, times: &BeadTimes) -> Result<Vec<f64>, SiError> {
+        let mut out = Vec::with_capacity(times.n * self.root.len());
+        for angle in times.angles() {
             match &self.source {
                 Source::Rest => out.extend_from_slice(&self.times[0].y),
                 Source::Orbit(orbit) => {
-                    let x = orbit.at(bead_angle(k, n))?;
+                    let x = orbit.at(angle)?;
                     out.extend(x.iter().zip(&self.root).map(|(x, r)| x * r));
                 }
-                Source::Ring(beads) => out.extend(self.between(beads, bead_angle(k, n))),
+                Source::Ring(beads) => out.extend(self.between(beads, angle)),
             }
         }
         Ok(out)
+    }
+
+    /// First and second derivatives of an orbit by the angle `2πτ/β` at the beads,
+    /// in mass-weighted coordinates. `None` for a path that is no orbit.
+    pub(crate) fn motion(&self, times: &BeadTimes) -> Result<Option<[Vec<f64>; 2]>, SiError> {
+        let Source::Orbit(orbit) = &self.source else {
+            return Ok(None);
+        };
+        let mut out = [Vec::new(), Vec::new()];
+        for angle in times.angles() {
+            let phi = orbit.map.forward(angle)?;
+            let at = orbit.map.inverse(phi)?;
+            let first = orbit.derivative_mapped(phi, 1);
+            let second = orbit.derivative_mapped(phi, 2);
+            for ((first, second), root) in first.iter().zip(second).zip(&self.root) {
+                out[0].push(root * first / at.g);
+                out[1].push(root * (second - first * at.g_phi / at.g) / (at.g * at.g));
+            }
+        }
+        Ok(Some(out))
     }
 
     fn between(&self, beads: &[f64], angle: f64) -> Vec<f64> {
@@ -216,18 +243,18 @@ impl<'m> PathDerivatives<'m> {
         true
     }
 
-    /// Weights of the times in the values at the `n` beads, row by row.
-    pub(crate) fn to_beads(&self, n: usize) -> Result<Vec<f64>, SiError> {
+    /// Weights of the times in the values at the beads, row by row.
+    pub(crate) fn to_beads(&self, beads: &BeadTimes) -> Result<Vec<f64>, SiError> {
         if matches!(self.source, Source::Rest) {
-            return Ok(vec![1.0; n]);
+            return Ok(vec![1.0; beads.n]);
         }
         let steps = self.steps;
         let at = |m: usize| PI * m as f64 / steps as f64;
-        let mut out = Vec::with_capacity(n * (steps + 1));
-        for k in 0..n {
+        let mut out = Vec::with_capacity(beads.n * (steps + 1));
+        for angle in beads.angles() {
             let phi = match &self.source {
-                Source::Orbit(orbit) => orbit.map.forward(bead_angle(k, n))?,
-                _ => bead_angle(k, n),
+                Source::Orbit(orbit) => orbit.map.forward(angle)?,
+                _ => angle,
             };
             let halved = |m: usize| if m == 0 || m == steps { 0.5 } else { 1.0 };
             out.extend(barycentric(phi, (0..=steps).map(|m| (at(m), halved(m)))));
@@ -235,27 +262,32 @@ impl<'m> PathDerivatives<'m> {
         Ok(out)
     }
 
-    /// Weights of the times in the mean of a value over imaginary time, by the
-    /// trapezoidal rule. It converges as fast as the interpolation where the value
+    /// Weights of the times in the mean of a value over the beads, by the trapezoidal
+    /// rule over imaginary time. It converges as fast as the interpolation where the value
     /// is smooth, and averages over narrow peaks that a few beads can miss.
-    pub(crate) fn mean_over_time(&self) -> Result<Vec<f64>, SiError> {
+    pub(crate) fn mean_over_beads(&self, beads: &BeadTimes) -> Result<Vec<f64>, SiError> {
         let end = |m: usize| if m == 0 || m == self.steps { 0.5 } else { 1.0 };
         let mut out = Vec::with_capacity(self.times.len());
         for (m, time) in self.times.iter().enumerate() {
-            let rate = match &self.source {
+            let phi = PI * time.at as f64 / MOST as f64;
+            let (angle, rate) = match &self.source {
                 Source::Rest => return Ok(vec![1.0]),
-                Source::Orbit(orbit) => orbit.map.inverse(PI * time.at as f64 / MOST as f64)?.g,
-                Source::Ring(_) => 1.0,
+                Source::Orbit(orbit) => {
+                    let at = orbit.map.inverse(phi)?;
+                    (at.theta, at.g)
+                }
+                Source::Ring(_) => (phi, 1.0),
             };
-            out.push(end(m) * rate / self.steps as f64);
+            let (_, beads_over_time) = beads.label_at(angle);
+            out.push(end(m) * rate * beads_over_time / self.steps as f64);
         }
         Ok(out)
     }
 
-    /// Weights of the `n` beads in the values at the times, row by row. At rest
-    /// one bead stands for all.
-    pub(crate) fn beads_to_times(&self, n: usize) -> Result<Vec<f64>, SiError> {
-        let mut out = Vec::with_capacity(n * self.times.len());
+    /// Weights of the beads in the values at the times, row by row. At rest one bead
+    /// stands for all.
+    pub(crate) fn beads_to_times(&self, beads: &BeadTimes) -> Result<Vec<f64>, SiError> {
+        let mut out = Vec::with_capacity(beads.n * self.times.len());
         for time in &self.times {
             let phi = PI * time.at as f64 / MOST as f64;
             let angle = match &self.source {
@@ -263,7 +295,7 @@ impl<'m> PathDerivatives<'m> {
                 Source::Orbit(orbit) => orbit.map.inverse(phi)?.theta,
                 Source::Ring(_) => phi,
             };
-            out.extend(cosine_weights(angle, n));
+            out.extend(cosine_weights(beads.label_at(angle).0, beads.n));
         }
         Ok(out)
     }
@@ -442,6 +474,19 @@ impl<'m> PathDerivatives<'m> {
         Ok(out)
     }
 
+    /// Refuses a molecule with three rotations that has only two at `y`.
+    fn keeps_its_turns(&self, y: &[f64]) -> Result<(), SiError> {
+        let turns = self.motions.iter().filter(|m| m.turn.is_some()).count();
+        if turns == 3 && MolecularLine::through(&self.light(y))?.off_axis < ALMOST_STRAIGHT {
+            return Err(SiError::runtime(format!(
+                "the path passes a shape in which all atoms of the bent molecule lie within \
+                 {ALMOST_STRAIGHT:.0e} bohr of one line. It loses a rotation there, and the \
+                 first order has no value"
+            )));
+        }
+        Ok(())
+    }
+
     /// The basis across the rigid motions at `y`, those motions and their turns.
     #[allow(clippy::type_complexity)]
     fn frame(
@@ -449,6 +494,7 @@ impl<'m> PathDerivatives<'m> {
         y: &[f64],
         own: &[f64],
     ) -> Result<(Vec<f64>, Vec<f64>, Vec<Vec<f64>>), SiError> {
+        self.keeps_its_turns(y)?;
         let (d, k) = (y.len(), self.motions.len());
         let m = d - k;
         let mut rigid = Vec::new();
@@ -893,6 +939,7 @@ pub(crate) fn blend(weights: &[f64], values: &[&[f64]]) -> Vec<Vec<f64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ExternalMotion;
 
     #[test]
     fn a_short_cosine_series_is_carried_between_times_and_beads() {
@@ -910,10 +957,42 @@ mod tests {
                 assert!(along.refine());
             }
             let values: Vec<f64> = along.times.iter().map(|time| time.y[0]).collect();
-            let weights = along.to_beads(n).unwrap();
+            let weights = along.to_beads(&BeadTimes::uniform(n)).unwrap();
             for (row, value) in weights.chunks_exact(steps + 1).zip(&ring) {
                 assert!((dot(row, &values) - value).abs() < 1e-13);
             }
         }
+    }
+
+    #[test]
+    fn a_bent_molecule_that_gets_straight_on_its_path_is_refused() {
+        let masses: Vec<f64> = [2.0, 1.0, 2.0].map(|m: f64| [1822.9 * m; 3]).concat();
+        let root: Vec<f64> = masses.iter().map(|m| m.sqrt()).collect();
+        let shape = |aside: f64| vec![-1.9, 0.0, 0.0, 0.1, aside, 0.0, 1.8, 0.0, 0.0];
+        let motions = |linear| {
+            let at = if linear { shape(0.0) } else { shape(0.4) };
+            crate::anharmonic::generators(&at, &masses, ExternalMotion::Molecule { linear })
+                .expect("the motions")
+        };
+        // The middle atom crosses to `closest` at a quarter of the period.
+        let refused = |closest: f64, motions: &[Generator]| {
+            let beads: Vec<f64> = (0..8)
+                .flat_map(|k| {
+                    let x = shape(closest + 0.4 * bead_angle(k, 8).cos());
+                    x.into_iter()
+                        .zip(&root)
+                        .map(|(x, r)| x * r)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let path = PathDerivatives::through(beads, root.clone(), motions);
+            let own = linalg::eye(root.len());
+            (path.times.iter()).find_map(|time| path.frame(&time.y, &own).err())
+        };
+        let bent = motions(false);
+        let reason = refused(5.0e-5, &bent).expect("a refusal").to_string();
+        assert!(reason.contains("1e-4 bohr of one line"), "{reason}");
+        assert!(refused(5.0e-4, &bent).is_none());
+        assert!(refused(5.0e-5, &motions(true)).is_none());
     }
 }

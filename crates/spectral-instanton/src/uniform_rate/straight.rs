@@ -294,7 +294,7 @@ impl StraightFamily {
         held: (f64, f64),
     ) -> Result<f64, SiError> {
         let (shape, own) = Self::bent(shape, &self.held, ratio, held);
-        shape.blended(own, share)
+        shape.near(own, share)
     }
 
     /// The rate at `beta` integrated over the bend.
@@ -305,14 +305,23 @@ impl StraightFamily {
         beta: f64,
     ) -> Result<OverBend, SiError> {
         let ratio = self.family.ratio(beta)?;
-        let straight = self.family.uniform(beta)?;
+        // No row reads one of these orbits alone, so the rate meets the family.
+        let straight = if ratio < CrossoverFamily::OWN_ORBIT_FROM {
+            self.family.meeting(ratio, CrossoverFamily::near, None)?
+        } else {
+            self.family.colder(ratio)?
+        };
         let fit = &self.family.fit;
-        let share = fit.share_multiplied(ratio, straight.ln_kappa);
+        let near = self.family.near(ratio).ok();
+        let form = Form {
+            multiplied: near.map_or(1.0, |near| fit.share_multiplied(ratio, near.ln_kappa)),
+            held: fit.share_held(ratio),
+        };
         let uniform = |shape: &Shape, held: &HeldPair| {
             let (shape, held) = (shape.clone(), held.clone());
             move |bend: f64, faster: f64| {
                 let (shape, own) = Self::bent(&shape, &held, ratio, (bend, faster));
-                shape.blended(own, share)
+                shape.blended(own, form)
             }
         };
         let plain = |shape: &Shape, held: &HeldPair| {
@@ -386,9 +395,30 @@ impl Shape {
         }
     }
 
+    /// Weight of [`Self::held`] in the rate of the straight path. Below the crossover it
+    /// grows until the family has the form of an orbit alone.
+    fn share_held(&self, ratio: f64) -> f64 {
+        let whole = CrossoverFamily::OWN_ORBIT_FROM;
+        let grown = ((ratio - 1.0) / (whole - 1.0)).clamp(0.0, 1.0);
+        grown * self.held_weight(ratio.max(whole))
+    }
+
+    /// The rate in the `form` of the straight path, which every bend has. Without a value
+    /// of [`Self::uniform`] the integral stands for it.
+    fn blended(&self, ratio: f64, form: Form) -> Result<f64, SiError> {
+        if form.held == 1.0 {
+            return Ok(self.held(ratio)?.0);
+        }
+        let near = self.near(ratio, form.multiplied)?;
+        if form.held == 0.0 {
+            return Ok(near);
+        }
+        Ok(near + form.held * (self.held(ratio)?.0 - near))
+    }
+
     /// [`Self::uniform`] with that `share`, and the integral for the rest of it or where
-    /// it has no value. Every bend has the form of the straight path.
-    pub(super) fn blended(&self, ratio: f64, share: f64) -> Result<f64, SiError> {
+    /// it has no value.
+    pub(super) fn near(&self, ratio: f64, share: f64) -> Result<f64, SiError> {
         let outside = self.uniform(ratio);
         if ratio >= CrossoverFamily::REPEATED_FROM || (share == 1.0 && outside.is_ok()) {
             return outside;
@@ -396,6 +426,15 @@ impl Shape {
         let under = self.under_the_integral(ratio, 1.0)?;
         Ok(outside.map_or(under, |outside| under + share * (outside - under)))
     }
+}
+
+/// What the rate of the straight path is made of.
+#[derive(Clone, Copy, Debug)]
+struct Form {
+    /// Share of [`Shape::uniform`], next to the integral with the modes under it.
+    multiplied: f64,
+    /// Share of [`Shape::held`].
+    held: f64,
 }
 
 #[cfg(test)]
@@ -434,8 +473,18 @@ mod tests {
                 let rate = under + share * (outside - under);
                 let found = shape.share_multiplied(ratio, rate);
                 assert!((found - share).abs() < 1.0e-9, "{found} {share}");
-                let blended = shape.blended(ratio, found).expect("a rate");
+                let form = |held| Form {
+                    multiplied: found,
+                    held,
+                };
+                let blended = shape.blended(ratio, form(0.0)).expect("a rate");
                 assert!((blended - rate).abs() < 1.0e-9, "{blended} {rate}");
+                if ratio > 1.0 {
+                    let held = shape.held(ratio).expect("a rate").0;
+                    let blended = shape.blended(ratio, form(0.25)).expect("a rate");
+                    let expected = rate + 0.25 * (held - rate);
+                    assert!((blended - expected).abs() < 1.0e-9, "{blended} {expected}");
+                }
             }
         }
     }

@@ -13,7 +13,7 @@ use super::{
     cold_options, integrates_bend, Formula, RateFormula, RateRecord, SurfaceSnapshot,
     WorkflowConfig, WorkflowReport,
 };
-use crate::bend::{straight_orbit_over_bend, BendSettings};
+use crate::bend::{straight_orbit_over_bend, BendSettings, Pair};
 use crate::bend_channels::PathEnd;
 use crate::cbe::saddle_modes;
 use crate::cold::{system_motion, CountedPes};
@@ -115,7 +115,8 @@ pub(super) fn highest(known: Option<Level>, rows: &[RateRecord]) -> Option<Level
 }
 
 /// Say on every row below the crossover that nobody looked at the other side of the
-/// barrier. `known` is whether the level of the reactants is.
+/// barrier or at the curvature of the path, which both take the same walk. `known` is
+/// whether the level of the reactants is.
 pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut [RateRecord]) {
     // Both sides of that barrier lie at zero.
     if config.pes.kind() == "eckart" {
@@ -140,17 +141,25 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
             continue;
         }
         let check = row.resonance.as_ref();
+        let refusal = check.and_then(|check| check.refusal.clone());
         if check.is_some_and(|check| check.ends.is_some()) {
+            if let Some(refusal) = refusal {
+                row.warn(&format!(
+                    "how strongly the path over the barrier is curved was not looked at. Where it \
+                     is, this rate can be too low, and the bar does not contain that. The rate \
+                     over the states of the bend was refused: {refusal}"
+                ));
+            }
             continue;
         }
-        let refusal = check.and_then(|check| check.refusal.as_ref());
         let how = refusal.map_or(how.to_string(), |refusal| {
             format!("The path to both sides was refused: {refusal}")
         });
         row.warn(&format!(
             "the lowest level on both sides of the barrier was not looked at. Where {than}, this \
              rate has energies at which nothing can react and is too high, and the bar does not \
-             contain that. {how}"
+             contain that. How strongly the path is curved was not looked at either. Where it \
+             is, this rate can be too low, and the bar does not contain that. {how}"
         ));
     }
 }
@@ -280,7 +289,7 @@ pub(super) fn cut<P: Pes>(
     let mut families = (report.crossover.as_mut()).and_then(|crossover| crossover.families.take());
     let mut saddle: Option<Result<(Threshold, Vec<f64>), String>> = None;
     let mut outside: Option<Option<Outside>> = None;
-    let mut solved: Vec<((Reach, f64), Result<OwnOrbit, String>)> = Vec::new();
+    let mut solved: Vec<((Reach, f64), Option<Pair>, Result<OwnOrbit, String>)> = Vec::new();
     for row in &mut report.results {
         if row.recommended.is_none() {
             continue;
@@ -293,6 +302,10 @@ pub(super) fn cut<P: Pes>(
         };
         let kelvin = super::effective_temperature(config, row.temperature_k);
         let at = Behind::of(row, level.bound);
+        // The pair of modes that the integrals at the other temperatures run over.
+        let pair = (row.bend.as_ref())
+            .filter(|_| at.reach == Ok(Reach::SoftMode))
+            .and_then(|bend| bend.pair.clone());
         let beta_c = known(level, kelvin).and_then(|()| at.beta_c(kelvin));
         let energies = match beta_c {
             Err(reason) => Err(reason),
@@ -336,15 +349,22 @@ pub(super) fn cut<P: Pes>(
                         .map_err(|reason| SiError::runtime(reason.clone()))?;
                     let along_orbits = |reach: Reach, own: &OwnOrbit, pes: &mut CountedPes<'_>| {
                         threshold.energies(own, reach, beside, |ratio| {
-                            let known = solved.iter().find(|(at, _)| *at == (reach, ratio));
+                            let known = solved.iter().find(|(at, over, _)| {
+                                let same = match (over, &pair) {
+                                    (Some(over), Some(pair)) => over.is(pair),
+                                    (over, pair) => over.is_none() && pair.is_none(),
+                                };
+                                *at == (reach, ratio) && same
+                            });
                             let orbit = match known {
-                                Some((_, orbit)) => orbit.clone(),
+                                Some((.., orbit)) => orbit.clone(),
                                 None => {
                                     let beta_c = threshold.beta_c;
-                                    let orbit =
-                                        orbit_at(config, pes, system, reach, [beta_c, ratio])
-                                            .map_err(|error| error.to_string());
-                                    solved.push(((reach, ratio), orbit.clone()));
+                                    let over = pair.as_ref();
+                                    let at = [beta_c, ratio];
+                                    let orbit = orbit_at(config, pes, system, reach, over, at)
+                                        .map_err(|error| error.to_string());
+                                    solved.push(((reach, ratio), pair.clone(), orbit.clone()));
                                     orbit
                                 }
                             };
@@ -625,11 +645,12 @@ fn orbit_at<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     reach: Reach,
+    pair: Option<&Pair>,
     [beta_c, ratio]: [f64; 2],
 ) -> Result<OwnOrbit, SiError> {
     let beta = beta_c * ratio;
     if reach == Reach::SoftMode {
-        return straight_orbit_over_bend(pes, system, beta, &BendSettings::default());
+        return straight_orbit_over_bend(pes, system, beta, &BendSettings::default(), pair);
     }
     let rate = cold_ln_kappa_with_options(pes, system, beta, cold_options(config))?;
     OwnOrbit::new(pes, system, beta, beta_c, &rate)

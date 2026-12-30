@@ -30,8 +30,9 @@ pub(crate) struct Source {
     /// The value, then the same with a flat barrier above the crossover, then one for
     /// each orbit left out.
     ways: Vec<Way>,
-    /// See [`Shape::blended`]. It is that of the row at every temperature, because a
-    /// change of the form is no change of the energies.
+    /// See [`Shape::near`]. It is that of the row at every temperature, because a
+    /// change of the form is no change of the energies. That holds for the way over to
+    /// the form of an orbit alone too, which is therefore left out.
     share: f64,
     coldest: f64,
 }
@@ -87,7 +88,7 @@ impl RestBends {
         family: &CrossoverFamily,
     ) -> Result<Self, SiError> {
         Self::new(pes, system, family.beta_c, |at, _, faster| {
-            family.fit.blended(at * faster, 1.0)
+            family.fit.near(at * faster, 1.0)
         })
     }
 
@@ -109,8 +110,8 @@ impl Source {
 
     /// The rate of `family` around `ratio`, with the modes across the path harmonic.
     pub fn of(family: &CrossoverFamily, ratio: f64) -> Result<Self, SiError> {
-        let rate = family.uniform(ratio * family.beta_c)?;
-        let share = family.fit.share_multiplied(ratio, rate.ln_kappa);
+        let near = family.near(ratio)?;
+        let share = family.fit.share_multiplied(ratio, near.ln_kappa);
         let shapes = [family.fit.clone(), family.fit.flat()];
         let farthest = family.orbits[family.orbits.len() - 1].ratio;
         Ok(Self {
@@ -131,7 +132,7 @@ impl Source {
     pub fn over_harmonic_bend(self, bends: &RestBends) -> Result<Self, SiError> {
         let share = self.share;
         self.over(bends, |shape, at, (_, faster)| {
-            shape.blended(at * faster, share)
+            shape.near(at * faster, share)
         })
     }
 
@@ -179,7 +180,7 @@ impl Source {
 
     pub fn ln_kappa(&self, way: usize, ratio: f64) -> Result<f64, SiError> {
         let way = &self.ways[way];
-        Ok(way.shape.blended(ratio, self.share)? + way.bend(ratio))
+        Ok(way.shape.near(ratio, self.share)? + way.bend(ratio))
     }
 
     /// One coordinate whose `ln A` is `ln_a` in powers of `β/β_c - 1`.

@@ -1,0 +1,1 @@
+The first-order correction of `[anharmonic]` is refused where all atoms of a bent molecule come within 1e-4 bohr of one line on the path. The molecule loses a rotation there, and the value had no meaning.

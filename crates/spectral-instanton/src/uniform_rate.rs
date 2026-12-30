@@ -27,7 +27,7 @@ use crate::cbe::{saddle_modes, SaddleModes};
 use crate::chirp::ChirpMap;
 use crate::cold::{
     found_leaving_the_options, system_motion, ColdCurvature, ColdMap, ColdOptions, ColdRate,
-    ColdSystem,
+    ColdSystem, ForceNoise,
 };
 use crate::crossover_orbits::Ladder;
 use crate::error::SiError;
@@ -87,6 +87,11 @@ const MODEL_LIMIT: f64 = 0.3;
 /// the saddle may then no longer be what limits the rate.
 const TAKEN_LIMIT: f64 = 0.75;
 
+/// `β/β_c` until which a rate below the crossover has the factor of a mode that
+/// stiffens under the integral over the energies, and from where on it has none of
+/// that. In the cold the formula is the plain rate, which multiplies with it.
+const HELD_UNTIL: [f64; 2] = [1.5, 2.0];
+
 /// What the uniform formula reads from one orbit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OwnOrbit {
@@ -113,6 +118,8 @@ pub struct OwnOrbit {
     /// the symmetric Eckart barrier. On one that narrows fast the correction
     /// grows with the depth, and this is the larger.
     pub next_order_here: f64,
+    /// Noise of the forces that its search measured.
+    pub(crate) force_noise: Option<ForceNoise>,
 }
 
 /// Parts of the error estimate of `ln κ`. None is a bound.
@@ -364,7 +371,7 @@ impl Shape {
     /// Lawrence Eq. (51), with [`Shape::repeated`] for the orbits that run three
     /// times or more.
     fn uniform(&self, ratio: f64) -> Result<f64, SiError> {
-        let (lead, sum) = self.scaled_sum(ratio)?;
+        let (lead, sum) = self.scaled_sum(ratio, 3)?;
         if !(sum > 0.0 && sum.is_finite()) {
             return Err(SiError::runtime(
                 "the uniform rate is not positive with these orbits",
@@ -373,8 +380,59 @@ impl Shape {
         Ok(lead + sum.ln())
     }
 
-    /// That sum over `e^lead`, and `lead`.
-    fn scaled_sum(&self, ratio: f64) -> Result<(f64, f64), SiError> {
+    /// The same with [`Shape::repeated`] for every orbit, also those that run once
+    /// and twice, and how much of it is [`Shape::push`]. The factor that is under
+    /// the integral has that by itself.
+    fn held(&self, ratio: f64) -> Result<(f64, f64), SiError> {
+        let (lead, sum) = self.scaled_sum(ratio, 1)?;
+        if !(sum > 0.0 && sum.is_finite()) {
+            return Err(SiError::runtime(
+                "the integral over the energies is not positive with this orbit",
+            ));
+        }
+        let delta = ratio - 1.0;
+        let [orbit, ..] = self.turned(1.0, delta, self.at(delta).1, None)?;
+        let share = share_of((orbit - lead).exp(), self.push(ratio), sum);
+        Ok((lead + sum.ln(), share))
+    }
+
+    /// Largest change of [`Shape::held`] when `A` is continued as in `other`: that
+    /// of the rate, and that of a barrier without modes across the path. The
+    /// integral does not cure what the slope of `ln A` leaves open.
+    fn held_change(&self, other: &Self, ratio: f64) -> Result<f64, SiError> {
+        let bare = |shape: &Self| {
+            Self {
+                h: vec![self.ln_a[1]],
+                ..shape.clone()
+            }
+            .uniform(ratio)
+        };
+        let whole = self.held(ratio)?.0 - other.held(ratio)?.0;
+        Ok(whole.abs().max((bare(self)? - bare(other)?).abs()))
+    }
+
+    /// What the second order of the zero-point energy leaves open in a rate from
+    /// [`Shape::held`]: its distance from the one of [`Shape::pushed`], and no less
+    /// than its size.
+    fn held_open(&self, ln_kappa: f64, ratio: f64) -> f64 {
+        let apart = (self.pushed(ratio)).map_or(0.0, |(other, _)| (other - ln_kappa).abs());
+        apart.max(self.push(ratio))
+    }
+
+    /// Weight of [`Shape::held`] below the crossover, for a mode that stiffens
+    /// along the orbit.
+    fn held_weight(&self, ratio: f64) -> f64 {
+        if self.across(ratio) < 0.0 {
+            let [whole, none] = HELD_UNTIL;
+            ((none - ratio) / (none - whole)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// The sum of [`Shape::uniform`] over `e^lead`, and `lead`, with
+    /// [`Shape::repeated`] for the orbits that run `from` times or more.
+    fn scaled_sum(&self, ratio: f64, from: u32) -> Result<(f64, f64), SiError> {
         let nearest = ratio.round().max(1.0);
         let last = nearest as u32 + 1;
         let mut positive = vec![];
@@ -384,9 +442,20 @@ impl Shape {
             let sign = if n % 2 == 1 { 1.0 } else { -1.0 };
             let own = ratio / turns;
             let delta = own - 1.0;
-            if let Some((whole, own_part)) = self.repeated(turns, delta)? {
-                positive.push((sign, whole));
-                linear.push(-sign * own_part);
+            let repeated = if n >= from {
+                self.repeated(turns, delta)?
+            } else {
+                None
+            };
+            if let Some(Repeated {
+                whole,
+                alone,
+                product,
+                boundary,
+            }) = repeated
+            {
+                positive.extend([(sign, whole), (-sign, alone), (sign, product)]);
+                linear.push(sign * boundary);
                 if turns == nearest {
                     linear.push(-sign);
                     linear.push(-sign * ratio * regular_csc(ratio - turns)?.value);
@@ -471,15 +540,15 @@ impl Shape {
 
     /// The orbit that runs `turns` times, for modes that give it the factor of
     /// `h`: `ln` of its integral over the energies with that factor under it, and
-    /// what [`Shape::uniform`] has in its place, which multiplies with the factor
-    /// and has the boundary term. `second` replaces the second order in `h`.
+    /// what [`Shape::uniform`] has in its place, `ln` of the integral times the
+    /// factor and the boundary term. `second` replaces the second order in `h`.
     fn turned(
         &self,
         turns: f64,
         delta: f64,
         h: f64,
         second: Option<f64>,
-    ) -> Result<[f64; 2], SiError> {
+    ) -> Result<[f64; 3], SiError> {
         let ([ln_a, slope, _], own) = self.at(delta);
         let root = (turns / (1.0 + delta)).sqrt() * (0.5 * ln_a).exp();
         let integral = |factor: f64| -> Result<f64, SiError> {
@@ -499,23 +568,28 @@ impl Shape {
         let second = second.map_or(0.0, |second| second - (0.5 * factor / root).powi(2));
         Ok([
             integral(factor)? + second,
-            (integral(0.0)? + exponent).exp() + boundary,
+            integral(0.0)? + exponent,
+            boundary,
         ])
     }
 
-    /// The third and every further repetition where a mode stiffens along the
-    /// orbit. Its factor `e^{nδh}` grows without a limit above `nβ_c`, and is
-    /// under the integral here. Returns `ln` of the integral and what the change
-    /// of the form gives a barrier without modes across, which is taken off: such
-    /// a barrier keeps its rate.
-    fn repeated(&self, turns: f64, delta: f64) -> Result<Option<(f64, f64)>, SiError> {
+    /// The orbit that runs `turns` times where a mode stiffens along it. Its
+    /// factor `e^{nδh}` grows without a limit above `nβ_c`, and is under the
+    /// integral here. What the change of the form gives a barrier without modes
+    /// across is taken off: such a barrier keeps its rate.
+    fn repeated(&self, turns: f64, delta: f64) -> Result<Option<Repeated>, SiError> {
         let ([_, slope, _], h) = self.at(delta);
-        if turns < 3.0 || h >= slope {
+        if h >= slope {
             return Ok(None);
         }
-        let [whole, _] = self.turned(turns, delta, h, None)?;
-        let [alone, multiplied] = self.turned(turns, delta, slope, None)?;
-        Ok(Some((whole, alone.exp() - multiplied)))
+        let [whole, ..] = self.turned(turns, delta, h, None)?;
+        let [alone, product, boundary] = self.turned(turns, delta, slope, None)?;
+        Ok(Some(Repeated {
+            whole,
+            alone,
+            product,
+            boundary,
+        }))
     }
 
     /// `ln κ` below the crossover with [`Shape::push`], and how much of it that
@@ -526,26 +600,19 @@ impl Shape {
         let push = self.push(ratio);
         let term = |turns: f64, second: Option<f64>| -> Result<[f64; 2], SiError> {
             let delta = ratio / turns - 1.0;
-            let [whole, multiplied] = self.turned(turns, delta, self.at(delta).1, second)?;
-            Ok([whole.exp() - multiplied, whole.exp()])
+            let [whole, product, boundary] = self.turned(turns, delta, self.at(delta).1, second)?;
+            Ok([whole.exp() - (product.exp() + boundary), whole.exp()])
         };
         let ([once, orbit], [twice, _]) = (term(1.0, Some(push))?, term(2.0, None)?);
-        let (lead, sum) = self.scaled_sum(ratio)?;
+        let (lead, sum) = self.scaled_sum(ratio, 3)?;
         let scale = (-lead).exp();
         let sum = exact_sum_f64(&[sum, once * scale, -twice * scale]);
-        let without = sum + orbit * scale * (-push).exp_m1();
         if !(sum > 0.0 && sum.is_finite()) {
             return Err(SiError::runtime(
                 "the integral over the energies is not positive with this orbit",
             ));
         }
-        let ln_kappa = lead + sum.ln();
-        let share = if without > 0.0 {
-            sum.ln() - without.ln()
-        } else {
-            push
-        };
-        Ok((ln_kappa, share))
+        Ok((lead + sum.ln(), share_of(orbit * scale, push, sum)))
     }
 
     /// `ln κ` with the transverse factor under the integral over the energies,
@@ -587,6 +654,27 @@ impl Shape {
     fn taken(&self, ratio: f64) -> f64 {
         let ([ln_a, ..], h) = self.at(0.0);
         -h * (-ln_a).exp() / ratio.min(1.0)
+    }
+}
+
+/// The orbit that runs several times, with the factor of the modes across the path
+/// under the integral: `e^whole - e^alone + e^product + boundary`.
+struct Repeated {
+    whole: f64,
+    /// `whole` of a barrier without modes across, and what the formula has there.
+    alone: f64,
+    product: f64,
+    boundary: f64,
+}
+
+/// How much of `ln sum` the term `orbit` has of the push, which is a factor `e^push`
+/// of it.
+fn share_of(orbit: f64, push: f64, sum: f64) -> f64 {
+    let without = sum + orbit * (-push).exp_m1();
+    if without > 0.0 {
+        sum.ln() - without.ln()
+    } else {
+        push
     }
 }
 
@@ -708,6 +796,12 @@ pub(crate) fn transverse_share(ratio: f64, ln_kappa: f64, action_gap: f64) -> f6
 }
 
 impl OwnOrbit {
+    /// Whether this is the orbit at `ratio`. Its own ratio went through a
+    /// temperature, and came back with the rounding of that.
+    fn is_at(&self, ratio: f64) -> bool {
+        (self.ratio - ratio).abs() < 1.0e-9
+    }
+
     /// Hessian products that [`OwnOrbit::with_rate`] takes, each with an energy.
     pub(crate) const PRODUCTS: u64 = CURVATURE_NODES as u64;
 
@@ -722,14 +816,18 @@ impl OwnOrbit {
     ) -> Result<Self, SiError> {
         let orbit = path_of(rate)?;
         let path = [-rate.action, (rate.b_int - rate.action) / beta];
-        Self::read(
+        let own = Self::read(
             pes,
             system,
             [beta, beta_c],
             &orbit,
             path,
             [rate.log_kappa, rate.bar, rate.orbit_bar],
-        )
+        )?;
+        Ok(Self {
+            force_noise: rate.measured_noise,
+            ..own
+        })
     }
 
     /// `orbit` with a rate `ln_kappa` that is not its own Gaussian one, such as
@@ -812,6 +910,7 @@ impl OwnOrbit {
             h: transverse_share(ratio, ln_kappa, action_gap) / delta,
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
+            force_noise: None,
         };
         let read = [
             own.ln_a,
@@ -861,6 +960,39 @@ impl OwnOrbit {
             ln_a: vec![self.ln_a],
             ..shape.clone()
         };
+        faded(
+            shape.held_weight(self.ratio),
+            || self.held(&shape, &steady),
+            || self.multiplied(&shape, &steady),
+        )
+    }
+
+    fn part(&self, change: f64, zero_point_push: f64) -> CrossoverBar {
+        CrossoverBar {
+            next_order: self.next_order.abs() + self.next_order_here.abs(),
+            continuation: ALONE_MARGIN * change,
+            orbits: 0.0,
+            zero_point_push,
+            numerical: self.bar,
+        }
+    }
+
+    fn held(&self, shape: &Shape, steady: &Shape) -> Result<CrossoverRate, SiError> {
+        let (ln_kappa, zero_point_push) = shape.held(self.ratio)?;
+        let change = shape.held_change(steady, self.ratio)?;
+        Ok(CrossoverRate {
+            ln_kappa,
+            bar: self
+                .part(change, shape.held_open(ln_kappa, self.ratio))
+                .checked(change)?,
+            zero_point_push,
+            neighbours_plain: None,
+        })
+    }
+
+    /// The rate that multiplies with the factor, or with the second order of the
+    /// zero-point energy.
+    fn multiplied(&self, shape: &Shape, steady: &Shape) -> Result<CrossoverRate, SiError> {
         let deep = self.action_gap > DEEP_GAP;
         let push = shape.push(self.ratio);
         let with_push = if deep {
@@ -875,13 +1007,6 @@ impl OwnOrbit {
                 .uniform(self.ratio)
                 .and_then(|value| Ok((value, (value - steady.uniform(self.ratio)?).abs())))
         };
-        let part = |change: f64, zero_point_push: f64| CrossoverBar {
-            next_order: self.next_order.abs() + self.next_order_here.abs(),
-            continuation: ALONE_MARGIN * change,
-            orbits: 0.0,
-            zero_point_push,
-            numerical: self.bar,
-        };
         let stiffens = shape.across(self.ratio) < 0.0;
         let (pushed, share) = match (with_push, &formula) {
             (Err(_), Ok((value, _))) if !stiffens => (value + push, push),
@@ -889,7 +1014,7 @@ impl OwnOrbit {
         };
         let (value, kept, change) = match formula {
             Ok((value, change)) => {
-                let apart = (value - pushed).abs() / part(change, 0.0).total();
+                let apart = (value - pushed).abs() / self.part(change, 0.0).total();
                 let kept = if stiffens {
                     (2.0 - apart).clamp(0.0, 1.0)
                 } else {
@@ -912,11 +1037,41 @@ impl OwnOrbit {
             } else {
                 pushed + kept * (value - pushed)
             },
-            bar: part(change, open).checked(change)?,
+            bar: self.part(change, open).checked(change)?,
             zero_point_push: (1.0 - kept) * share,
             neighbours_plain: None,
         })
     }
+}
+
+/// `held` with its `weight`, and `colder` with the rest.
+fn faded(
+    weight: f64,
+    held: impl FnOnce() -> Result<CrossoverRate, SiError>,
+    colder: impl FnOnce() -> Result<CrossoverRate, SiError>,
+) -> Result<CrossoverRate, SiError> {
+    if weight == 0.0 {
+        return colder();
+    }
+    let held = held()?;
+    if weight == 1.0 {
+        return Ok(held);
+    }
+    let colder = colder()?;
+    let mean = |held: f64, colder: f64| colder + weight * (held - colder);
+    let (own, other) = (held.bar, colder.bar);
+    Ok(CrossoverRate {
+        ln_kappa: mean(held.ln_kappa, colder.ln_kappa),
+        bar: CrossoverBar {
+            next_order: mean(own.next_order, other.next_order),
+            continuation: mean(own.continuation, other.continuation),
+            orbits: mean(own.orbits, other.orbits),
+            zero_point_push: mean(own.zero_point_push, other.zero_point_push),
+            numerical: mean(own.numerical, other.numerical),
+        },
+        zero_point_push: mean(held.zero_point_push, colder.zero_point_push),
+        neighbours_plain: held.neighbours_plain,
+    })
 }
 
 impl CrossoverFamily {
@@ -990,7 +1145,7 @@ impl CrossoverFamily {
         let mut ladder = None;
         let mut paths = vec![];
         for delta in family {
-            if let Some(orbit) = known.iter().find(|orbit| orbit.ratio == 1.0 + delta) {
+            if let Some(orbit) = known.iter().find(|orbit| orbit.is_at(1.0 + delta)) {
                 orbits.push(*orbit);
                 continue;
             }
@@ -1118,9 +1273,77 @@ impl CrossoverFamily {
         Ok(pair.ln() + ln_erfcx(phi)?)
     }
 
-    /// The uniform rate at any temperature, from the fit alone.
+    /// The uniform rate at any temperature, from the orbits of the family alone.
+    /// From [`CrossoverFamily::OWN_ORBIT_FROM`] on it has the form of
+    /// [`OwnOrbit::uniform`], and next to the crossover it meets that rate there.
     pub fn uniform(&self, beta: f64) -> Result<CrossoverRate, SiError> {
         let ratio = self.ratio(beta)?;
+        if ratio < Self::OWN_ORBIT_FROM {
+            return self.meeting(ratio, Self::near, self.last_shared());
+        }
+        self.colder(ratio)
+    }
+
+    /// The orbit at [`CrossoverFamily::OWN_ORBIT_FROM`].
+    fn last_shared(&self) -> Option<&OwnOrbit> {
+        self.orbits
+            .iter()
+            .find(|orbit| orbit.is_at(Self::OWN_ORBIT_FROM))
+    }
+
+    /// The form of [`OwnOrbit::uniform`] with the orbits of the family.
+    fn colder(&self, ratio: f64) -> Result<CrossoverRate, SiError> {
+        faded(
+            self.fit.held_weight(ratio),
+            || self.held(ratio),
+            || self.near(ratio),
+        )
+    }
+
+    /// `rate` at `ratio`, moved below the crossover so that it goes over into the
+    /// rate from [`CrossoverFamily::OWN_ORBIT_FROM`] on without a step: that of `own`,
+    /// the orbit there, or of the family where that orbit gives none. Nothing moves
+    /// at the crossover.
+    fn meeting(
+        &self,
+        ratio: f64,
+        rate: impl Fn(&Self, f64) -> Result<CrossoverRate, SiError>,
+        own: Option<&OwnOrbit>,
+    ) -> Result<CrossoverRate, SiError> {
+        let mut found = rate(self, ratio)?;
+        let end = Self::OWN_ORBIT_FROM;
+        if ratio > 1.0 && ratio < end {
+            let colder = match own.map(OwnOrbit::uniform) {
+                Some(Ok(own)) => Ok(own),
+                _ => self.colder(end),
+            };
+            if let (Ok(colder), Ok(fit)) = (colder, rate(self, end)) {
+                found.ln_kappa += (ratio - 1.0) / (end - 1.0) * (colder.ln_kappa - fit.ln_kappa);
+            }
+        }
+        Ok(found)
+    }
+
+    fn held(&self, ratio: f64) -> Result<CrossoverRate, SiError> {
+        let (ln_kappa, share) = self.fit.held(ratio)?;
+        let change = |shape: &Shape| Ok((shape.held(ratio)?.0 - ln_kappa).abs());
+        let continuation = self.fit.held_change(&self.fit.flat(), ratio)?;
+        let mut orbits = 0.0_f64;
+        for shape in &self.dropped {
+            orbits = orbits.max(change(shape)?);
+        }
+        let numerical = self.numerical(change)?;
+        let open = self.fit.held_open(ln_kappa, ratio);
+        let rate = self.rate(ratio, ln_kappa, [continuation, orbits, numerical], open);
+        CrossoverRate {
+            zero_point_push: share,
+            ..rate
+        }
+        .checked(continuation)
+    }
+
+    /// The formula where it and the integral agree, and else the integral.
+    fn near(&self, ratio: f64) -> Result<CrossoverRate, SiError> {
         let rate = self.multiplied(ratio);
         if ratio >= Self::REPEATED_FROM {
             return rate;
@@ -1142,7 +1365,7 @@ impl CrossoverFamily {
         // No step in the temperature where the integral takes over.
         let kept = (2.0 - apart.abs() / bar).clamp(0.0, 1.0) * apart;
         if kept == 0.0 {
-            return self.bounded(beta);
+            return self.alone_under(ratio);
         }
         let mut blend = self.integrated(ratio)?;
         blend.ln_kappa += kept;
@@ -1157,7 +1380,10 @@ impl CrossoverFamily {
     /// It answers where the factor grows so fast above the crossover that
     /// [`CrossoverFamily::uniform`] gives nothing.
     pub fn bounded(&self, beta: f64) -> Result<CrossoverRate, SiError> {
-        let ratio = self.ratio(beta)?;
+        self.meeting(self.ratio(beta)?, Self::alone_under, self.last_shared())
+    }
+
+    fn alone_under(&self, ratio: f64) -> Result<CrossoverRate, SiError> {
         if ratio >= Self::REPEATED_FROM {
             return Err(SiError::runtime(format!(
                 "β/β_c = {ratio:.4} is too cold for the orbits that run once and twice alone"
@@ -1214,6 +1440,12 @@ impl CrossoverFamily {
         };
         self.rate(ratio, ln_kappa, [continuation, orbits, numerical], push)
             .checked(continuation)
+    }
+
+    /// The measured noise of the forces that asks for the largest target.
+    pub(crate) fn force_noise(&self) -> Option<ForceNoise> {
+        (self.orbits.iter().filter_map(|orbit| orbit.force_noise))
+            .max_by(|a, b| a.target.total_cmp(&b.target))
     }
 
     fn largest_bar(&self) -> f64 {

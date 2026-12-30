@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::spin_boson::log_vibrational_partition;
 
+use super::close_crossings::{self, CloseImage};
 use super::bond::level_rates::{AtAnEnergy, Product};
 use super::bond::{unknown_interference, BondStates, Level, Probability};
 use super::correlation::{without_free_bends, Average, Correlation, QuadraticPath, SUM_ERROR, WIDTHS};
@@ -74,6 +75,7 @@ use crate::nonadiabatic_lobatto::{
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
     distance, equivalent_crossings, rearrangements, CrossingStates, Crossings, EquivalentCrossings,
+    FileCrossing,
 };
 use crate::potlibc::states::{Part, PotlibcStates, SecondOrder, StatesReader};
 use crate::potlibc::{PotlibcStatesConfig, SurfaceCharge};
@@ -967,6 +969,22 @@ struct Check {
     second: Option<SecondPath>,
 }
 
+impl Check {
+    /// Whether the farthest image of the path can be a path of its own.
+    fn has_open_image(&self) -> bool {
+        self.image > DOUBTFUL_PATHS
+    }
+
+    /// Error of the logarithm of the rate from this image, which the rate does not have.
+    fn image_error(&self) -> f64 {
+        if self.has_open_image() {
+            std::f64::consts::LN_2
+        } else {
+            0.0
+        }
+    }
+}
+
 /// A product that holds the molecule, so that it comes back to the crossing point.
 struct Held {
     /// Return of the correlation function without the vibrations that bend down there. It is above
@@ -1220,6 +1238,8 @@ pub(super) struct Molecule {
     /// From the crossing point to the image that adds a well, and to the nearest one that would add
     /// one if it were the same crossing point. `None` also where a vibration there curves down.
     images: [Option<WayToImage>; 2],
+    /// The images so close to the crossing point that it overlaps with them, and that count.
+    close: Vec<CloseImage>,
     /// Whether an energy contains the rotation.
     rotates: bool,
     source: Option<StatesSource>,
@@ -1802,6 +1822,7 @@ impl Molecule {
                     crossed[1].energy = crossed[0].energy;
                 }
                 let elements = &minimum.elements;
+                let file = (crossing.clone(), crossed.clone());
                 let found = [
                     Found::of_file(elements, &mut minimum.coordinates_bohr, &mut well, &masses)?,
                     Found::of_file(elements, crossing, &mut crossed, &masses)?,
@@ -1843,7 +1864,8 @@ impl Molecule {
                          reactant in the files of the surfaces, and it has to be above it"
                     )));
                 }
-                Self::new(
+                let file = matches!(found[1], Found::Behind { .. }).then_some(file);
+                Self::from_file(
                     masses_amu,
                     (
                         minimum.elements.clone(),
@@ -1855,6 +1877,7 @@ impl Molecule {
                         reactant.coordinates_bohr.clone(),
                         crossed,
                     ),
+                    file,
                     None,
                 )
                 .map(|molecule| Self { found, ..molecule })
@@ -1910,8 +1933,19 @@ impl Molecule {
 
     fn new(
         masses_amu: &[f64],
+        minimum: (Vec<String>, Vec<f64>, State),
+        crossing: (Vec<String>, Vec<f64>, [State; 2]),
+        engines: Option<Engines>,
+    ) -> Result<Self, SiError> {
+        Self::from_file(masses_amu, minimum, crossing, None, engines)
+    }
+
+    /// `file` has the crossing point of the file and its states when `crossing` is another one.
+    fn from_file(
+        masses_amu: &[f64],
         (elements, mut minimum, mut reactant): (Vec<String>, Vec<f64>, State),
         (at_crossing, mut crossing, mut crossed): (Vec<String>, Vec<f64>, [State; 2]),
+        file: Option<(Vec<f64>, [State; 2])>,
         mut engines: Option<Engines>,
     ) -> Result<Self, SiError> {
         if elements != at_crossing {
@@ -1985,7 +2019,14 @@ impl Molecule {
             gradients,
             hessians,
         };
-        let crossings = equivalent_crossings(&elements, masses_amu, well, &crossing, both)?;
+        let file = file.as_ref().map(|(crossing, states)| FileCrossing {
+            crossing,
+            states: CrossingStates {
+                gradients: states.each_ref().map(|state| &state.gradient[..]),
+                hessians: states.each_ref().map(|state| &state.hessian[..]),
+            },
+        });
+        let crossings = equivalent_crossings(&elements, masses_amu, well, &crossing, both, file)?;
         let shared = match crossings.wells {
             1 => None,
             _ => SharedWells::new(&crossing, &masses, crossed[0].energy, gradients, hessians)?,
@@ -1998,6 +2039,16 @@ impl Molecule {
             let modes = step.zip(vibrations);
             modes.map(|(step, seam)| WayToImage::new(step, &masses, seam.modes()))
         });
+        let split = RigidSplit::new(&crossing, &masses, true)?;
+        let close = crossings.close_images.iter().map(|step| {
+            let State {
+                energy,
+                gradient,
+                hessian,
+            } = &crossed[0];
+            CloseImage::new(step, &masses, &split, *energy, gradient, hessian)
+        });
+        let close = close.collect();
         let mut molecule = Self {
             elements,
             masses_amu: masses_amu.to_vec(),
@@ -2011,6 +2062,7 @@ impl Molecule {
             crossings,
             shared,
             images,
+            close,
             rotates: false,
             source: None,
             found: [Found::There, Found::There],
@@ -2529,12 +2581,58 @@ impl Molecule {
     /// The same from all other wells of equal atoms: those that share a crossing point, and those
     /// that count as one minimum.
     fn wells_error(&self, beta: f64) -> f64 {
-        self.sharing_error(beta) + self.crossings.ln_of_wells(beta)
+        self.sharing_error(beta) + self.crossings.ln_of_wells(beta) + self.images_error(beta)
     }
 
-    /// Whether the images of the minimum can change the rate too much for a row that is `ok`.
-    fn wells_may_meet(&self, beta: f64) -> bool {
+    /// Error of the logarithm of a rate from the images close to the crossing point.
+    fn images_error(&self, beta: f64) -> f64 {
+        let overlap = close_crossings::overlap(&self.close, beta);
+        ln_certified(1.0 + self.crossings.open_images.len() as f64)
+            + overlap.map_or(0.0, |overlap| overlap.ln_error)
+    }
+
+    /// Whether the images of the minimum or those of the crossing point can change the rate too
+    /// much for a row that is `ok`.
+    fn count_is_open(&self, beta: f64) -> bool {
         self.crossings.ln_of_wells(beta) > WELLS_THAT_MEET
+            || !self.crossings.open_images.is_empty()
+            || close_crossings::overlap(&self.close, beta).is_some_and(|overlap| overlap.is_open)
+    }
+
+    /// What a row says about the images close to the crossing point.
+    fn close_warnings(&self, beta: f64) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let open = &self.crossings.open_images;
+        if !open.is_empty() {
+            let away = open.iter().copied().fold(f64::INFINITY, f64::min);
+            let more = open.len() + 1;
+            warnings.push(format!(
+                "an image of the crossing point is {away:.2} bohr away and counts as the same one, \
+                 but the forces do not tell the two apart. If it is another one, the rate is up to \
+                 {more} times as large, and the error has this factor. To decide it, optimize the \
+                 crossing point with symmetry or with tighter limits"
+            ));
+        }
+        if let Some(overlap) = close_crossings::overlap(&self.close, beta) {
+            let away = self.close.iter().map(|image| image.away);
+            let away = away.fold(f64::INFINITY, f64::min);
+            let widths = overlap.widths.map_or_else(
+                || "the width of the vibration between them is not known".to_string(),
+                |widths| {
+                    format!("that is {widths:.1} times the width of the vibration between them")
+                },
+            );
+            let what = if overlap.is_open {
+                ". So close to each other they do not simply add, and the error has that"
+            } else {
+                ""
+            };
+            warnings.push(format!(
+                "an image of the crossing point is {away:.2} bohr away and counts as another one, \
+                 because no force leads to the middle between them, and {widths}{what}"
+            ));
+        }
+        warnings
     }
 
     /// What a row says about images of the minimum that count as the minimum itself.
@@ -2576,10 +2674,11 @@ impl Molecule {
             .map(|(_, beta)| beta)
     }
 
-    /// Whether [`Self::wells_may_meet`] at the temperature of a rate in the row.
-    fn any_wells_may_meet(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+    /// Whether [`Self::count_is_open`] at the temperature of a rate in the row, or its path has an
+    /// image that can be another one.
+    fn any_count_is_open(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
         let mut solved = solved.iter().flatten().flatten();
-        solved.any(|own| self.wells_may_meet(own.beta))
+        solved.any(|own| self.count_is_open(own.beta) || own.check.has_open_image())
     }
 
     /// What a row says about such an error.
@@ -2937,7 +3036,7 @@ impl Molecule {
             solved.fourth_orders =
                 FourthOrders::new(&self.fourth_orders, &solved.near_line, beta, bend.is_some());
             let error = error + solved.near_line.ln_error() + solved.fourth_orders.ln_error;
-            let error = error + self.wells_error(beta);
+            let error = error + self.wells_error(beta) + solved.check.image_error();
             solved.error = (solved.error.map(|known| known + error)).filter(|sum| sum.is_finite());
             // The error of a rate whose molecule comes back stays unknown.
             if let Some(reach) = reach.as_ref().filter(|_| !solved.comes_back()) {
@@ -2998,7 +3097,7 @@ impl Molecule {
                 Some(_) if is_unconfirmed(&solved) => "approximate",
                 Some(_) if open_bends(&solved).is_some() || may_be_far => "approximate",
                 Some(_) if self.open_wells(&solved).is_some() => "approximate",
-                Some(_) if self.any_wells_may_meet(&solved) => "approximate",
+                Some(_) if self.any_count_is_open(&solved) => "approximate",
                 Some(_) if has_unknown_error(&solved) => "approximate",
                 Some(_) if misses(&solved, error) || self.is_far_from_integral(&solved) => {
                     "approximate"
@@ -3348,6 +3447,7 @@ impl Molecule {
                     + fourth_orders.ln_error
                     + self.wells_error(flux.at.beta);
                 let check = channel.check(&flux.path, flux.at.beta, &mut cost);
+                let rest = rest + check.image_error();
                 let mut solved = Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
                     error: (flux.error())
@@ -3519,7 +3619,7 @@ impl Molecule {
                         && open_bends(&solved).is_none()
                         && !large_bends(&solved)
                         && self.open_wells(&solved).is_none()
-                        && !self.any_wells_may_meet(&solved)
+                        && !self.any_count_is_open(&solved)
                         && !rests_above(&solved)
                         && !is_unconfirmed(&solved)
                         && (total.measured.as_ref()).is_none_or(|sum| is_confirmed(&sum.rate))
@@ -4323,17 +4423,11 @@ impl Molecule {
             ));
         }
         let path = checks().map(|check| check.image).fold(0.0, f64::max);
-        let images = [
-            ("crossing point", self.crossings.undecided_image),
-            ("path", Some(path).filter(|image| *image > DOUBTFUL_PATHS)),
-        ];
-        for (what, image) in images {
-            if let Some(image) = image {
-                warnings.push(format!(
-                    "an image of the {what} is {image:.2} bohr away and counts as the same one: if \
-                     it is another one, the rate is up to twice as large"
-                ));
-            }
+        if path > DOUBTFUL_PATHS {
+            warnings.push(format!(
+                "an image of the path is {path:.2} bohr away and counts as the same one: if it is \
+                 another one, the rate is up to twice as large, and the error has this factor"
+            ));
         }
         let nearest = self.crossings.undecided_sharing.as_ref();
         // Close to it in widths the image has its warning from the error of the wells.
@@ -4373,6 +4467,12 @@ impl Molecule {
             warnings.push(format!("{doubt} not symmetric, {error}"));
         }
         warnings.extend(self.meeting_warning(coldest));
+        let betas = solved.iter().flatten().flatten().map(|own| own.beta);
+        let widest = betas.max_by(|a, b| {
+            let [a, b] = [a, b].map(|beta| self.images_error(*beta));
+            a.total_cmp(&b)
+        });
+        warnings.extend(self.close_warnings(widest.unwrap_or(coldest)));
         joined(warnings)
     }
 
@@ -6884,8 +6984,10 @@ impl<'a> Channel<'a> {
             elements, crossing, ..
         } = self.molecule;
         let masses = &self.kind.masses;
+        let apart = &self.molecule.crossings.apart;
         rearrangements(elements, Some(masses), crossing)
             .iter()
+            .filter(|operation| !apart.contains(operation))
             .filter(|operation| {
                 let mut places = operation.places.iter().zip(masses);
                 places.all(|(place, mass)| masses[*place] == *mass)
@@ -10884,11 +10986,20 @@ mod tests {
     #[test]
     fn an_image_that_can_be_a_second_crossing_has_a_warning() {
         let mut molecule = pyramid([LIGHT; 3], false);
-        assert_eq!(molecule.crossings.undecided_image, None);
-        molecule.crossings.undecided_image = Some(0.15);
-        let warning = molecule.thermal_row(8_000.0, 1e-4).warning.unwrap();
+        assert!(molecule.crossings.open_images.is_empty());
+        let certain = molecule.thermal_row(8_000.0, 1e-4);
+        assert!(!certain
+            .warning
+            .unwrap_or_default()
+            .contains("an image of the crossing"));
+        molecule.crossings.open_images = vec![0.15];
+        let row = molecule.thermal_row(8_000.0, 1e-4);
+        let warning = row.warning.unwrap();
         assert!(warning.contains("crossing point is 0.15 bohr"), "{warning}");
-        assert!(warning.contains("twice"), "{warning}");
+        assert!(warning.contains("up to 2 times"), "{warning}");
+        assert_eq!((row.status, row.ln_rate), ("approximate", certain.ln_rate));
+        let more = row.ln_rate_error.unwrap() - certain.ln_rate_error.unwrap();
+        assert!((more - 2.0_f64.ln()).abs() < 1e-9, "{more}");
         let both = molecule.thermal_row(600.0, 1e-4).warning.unwrap();
         assert!(both.contains("comes back"), "{both}");
         assert!(both.contains("; an image of the crossing point"), "{both}");
@@ -11024,6 +11135,20 @@ mod tests {
             path,
             line: None,
             opposite: None,
+        }
+    }
+
+    #[test]
+    fn an_image_of_the_path_that_can_be_another_one_is_in_the_error() {
+        let molecule = pyramid([LIGHT; 3], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        for (image, error) in [(0.05, 0.0), (0.15, 2.0_f64.ln())] {
+            let mut one = solved_with_rate_one(&channels[0], beta);
+            one.check.image = image;
+            assert_eq!(one.check.image_error(), error);
+            let solved = Ok(vec![Ok(one)]);
+            assert_eq!(molecule.any_count_is_open(&solved), error > 0.0);
         }
     }
 

@@ -515,7 +515,7 @@ impl Molecule {
         let is_open = self.sharing_error(beta) > ln_certified(DOUBTFUL_FACTOR);
         let wells = is_open.then(|| self.wells_warning(beta));
         let is_doubtful = found.doubt.is_some() || wide.is_some() || wells.is_some();
-        let is_doubtful = is_doubtful || self.wells_may_meet(beta);
+        let is_doubtful = is_doubtful || self.count_is_open(beta);
         let warnings = [
             found.doubt,
             wide,
@@ -523,7 +523,8 @@ impl Molecule {
             self.meeting_warning(beta),
             almost_linear,
         ];
-        let warning = joined(warnings.into_iter().flatten());
+        let warnings = warnings.into_iter().flatten();
+        let warning = joined(warnings.chain(self.close_warnings(beta)));
         GoldenRecord {
             temperature_k: temperature,
             status: if is_doubtful { "approximate" } else { "ok" },

@@ -4,6 +4,7 @@
 use std::fmt::Write;
 
 use super::anharmonic::AnharmonicSummary;
+use super::coupling;
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
 use super::{
@@ -126,6 +127,9 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                     row.temperature_k
                 ));
             }
+        }
+        if let Some(note) = row.path_coupling.as_ref().and_then(coupling::cost) {
+            notes.push(format!("{} K: {note}", row.temperature_k));
         }
         if let Some(excess) = k.and_then(|k| k.soft_mirror_mode) {
             notes.push(format!(

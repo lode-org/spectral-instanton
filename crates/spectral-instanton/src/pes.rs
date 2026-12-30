@@ -363,6 +363,13 @@ pub trait Pes {
         false
     }
 
+    /// Whether [`Self::product`] is smooth along the orbit although
+    /// [`Self::redraw_noise`] has noise to draw, as in a fit of noisy Hessians.
+    /// Noise then never keeps a table of the determinant from converging.
+    fn products_are_smooth(&self) -> bool {
+        false
+    }
+
     /// Noise of one component of [`Self::product`] along a unit vector, where
     /// the surface has measured it and the saddle spectrum is to be charged with
     /// it.
@@ -653,6 +660,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).noise_is_open()
     }
 
+    fn products_are_smooth(&self) -> bool {
+        (**self).products_are_smooth()
+    }
+
     fn product_noise(&self) -> Option<f64> {
         (**self).product_noise()
     }
@@ -814,6 +825,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
     fn noise_is_open(&self) -> bool {
         self.surface.noise_is_open()
+    }
+
+    fn products_are_smooth(&self) -> bool {
+        self.surface.products_are_smooth()
     }
 
     fn product_noise(&self) -> Option<f64> {
@@ -1009,6 +1024,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn noise_is_open(&self) -> bool {
         self.surface.noise_is_open()
+    }
+
+    fn products_are_smooth(&self) -> bool {
+        self.surface.products_are_smooth()
     }
 
     fn product_noise(&self) -> Option<f64> {
@@ -2045,6 +2064,11 @@ mod tests {
             true
         }
 
+        fn products_are_smooth(&self) -> bool {
+            self.hear("products_are_smooth");
+            true
+        }
+
         fn product_noise(&self) -> Option<f64> {
             self.hear("product_noise");
             Some(1.0)
@@ -2179,6 +2203,7 @@ mod tests {
         pes.expect_jumps(&[]);
         let _ = pes.shorten_a_mixed_step();
         pes.noise_is_open();
+        pes.products_are_smooth();
         pes.product_noise();
         pes.charge_noise(1.0);
         let _ = pes.directional(&x, &v);
@@ -2204,7 +2229,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 35);
+        assert_eq!(methods.len(), 36);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();

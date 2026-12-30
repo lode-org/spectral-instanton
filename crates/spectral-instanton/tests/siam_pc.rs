@@ -90,16 +90,26 @@ fn read_le_f64(path: &std::path::Path) -> Result<Vec<f64>, SiError> {
 
 fn assert_rate_certified(label: &str, rate: &ColdRate) {
     let orbit_budget = 0.5 * LN_KAPPA_CERTIFICATION_BAR;
+    // The certification bar does not limit the part of the orbit's unstable mode.
+    let limited = rate.det_bar + rate.orbit_bar + rate.roundoff_bar + rate.symmetry_bar;
     assert!(
-        rate.bar.is_finite() && rate.bar <= LN_KAPPA_CERTIFICATION_BAR,
-        "{label}: bar {} is non-finite or exceeds {LN_KAPPA_CERTIFICATION_BAR:.3e}",
+        rate.bar.is_finite() && limited <= LN_KAPPA_CERTIFICATION_BAR,
+        "{label}: bar {} is non-finite, or {limited} of it exceeds {LN_KAPPA_CERTIFICATION_BAR:.3e}",
         rate.bar
     );
-    assert_eq!(
-        rate.bar.to_bits(),
-        (rate.det_bar + rate.orbit_bar + rate.roundoff_bar + rate.symmetry_bar).to_bits(),
-        "{label}: bar breakdown does not sum bitwise"
-    );
+    match rate.unstable_bar {
+        None => assert_eq!(
+            rate.bar.to_bits(),
+            limited.to_bits(),
+            "{label}: bar breakdown does not sum bitwise"
+        ),
+        // The last sum is rounded up.
+        Some(own) => assert!(
+            own > 0.0 && [limited + own, (limited + own).next_up()].contains(&rate.bar),
+            "{label}: bar {} is not the sum of {limited} and {own}",
+            rate.bar
+        ),
+    }
     assert_eq!(rate.orbit_bar, orbit_budget);
     assert!(rate.det_bar >= 0.0 && rate.roundoff_bar >= 0.0 && rate.symmetry_bar >= 0.0);
     assert!(rate.residual_norm <= orbit_budget);

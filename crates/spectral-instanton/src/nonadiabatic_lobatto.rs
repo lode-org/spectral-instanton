@@ -88,6 +88,7 @@ pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub(crate) use dense::{mass_weighted, row_major};
 pub(crate) use guided::{lobatto_golden_rule_guided_rate, Guide};
 pub(crate) use mesh::PanelSamples;
+pub(crate) use noise::HessianChange;
 pub(crate) use partition::{
     harmonic_minimum, height_of_minimum, largest_component, log_extra_turn, log_rigid_factor,
     minimum_offset, per_root_mass, raised_by_noise, reactant_partition, rigid_part, RigidSplit,
@@ -656,6 +657,9 @@ pub struct LobattoGoldenRate {
     /// Evaluations for the path, the determinant and the reactant. Hessians that the
     /// caller brings along with [`Curvature::Path`] are not among them.
     pub calls: SurfaceCalls,
+    /// `S''` with the whole path relaxed. [`Self::tau_curvature`] is another number where the
+    /// hop is held, and the determinant has the rest. `None` where it could not be solved for.
+    pub(crate) relaxed_time_curvature: Option<f64>,
     hessians: Option<Arc<TakenHessians>>,
 }
 
@@ -1027,6 +1031,8 @@ fn path_rate<R: Pes, P: Pes>(
 struct PathFactor {
     dtn: DtnTwoPanelResult,
     time: TimeCurvature,
+    /// [`LobattoGoldenRate::relaxed_time_curvature`].
+    relaxed: Option<f64>,
     hessian_source: [HessianSource; 2],
     hessians: Arc<TakenHessians>,
     keep_hessians: bool,
@@ -1054,22 +1060,27 @@ impl PathFactor {
         )?;
         let (masses, period, held) = (pair.masses.clone(), pair.period, options.hop_held);
         let curvature_by_time =
-            || path_time_curvature(&masses, period, mesh, z, samples, &hessians, free, held);
+            |held| path_time_curvature(&masses, period, mesh, z, samples, &hessians, free, held);
         // Without a held hop an unstable fluctuation is the first thing to be refused.
-        let held = held.then(curvature_by_time).transpose()?;
+        let held = held.then(|| curvature_by_time(true)).transpose()?;
         let time = held.clone().unwrap_or_else(|| 0.0.into());
         let mut swept = SweptHessians::default();
         let kept = options.keep_hessians.then_some(&mut swept);
         let dtn = two_panel_determinant(
             pair, mesh, z, samples, &sweep, free, &time, curvature, &hessians, calls, kept,
         )?;
-        let time = match held {
-            Some(time) => time,
-            None => curvature_by_time()?,
+        let (time, relaxed) = match held {
+            Some(time) => (time, curvature_by_time(false).ok().map(|time| time.value)),
+            None => {
+                let time = curvature_by_time(false)?;
+                let relaxed = time.value;
+                (time, Some(relaxed))
+            }
         };
         Ok(Self {
             dtn,
             time,
+            relaxed,
             hessian_source,
             hessians: Arc::new(TakenHessians {
                 path: hessians,
@@ -1121,6 +1132,7 @@ impl PathFactor {
             branch: None,
             hessian_source: self.hessian_source,
             calls,
+            relaxed_time_curvature: self.relaxed,
             hessians: self.keep_hessians.then(|| Arc::clone(&self.hessians)),
         })
     }

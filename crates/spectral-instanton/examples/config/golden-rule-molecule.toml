@@ -1,5 +1,5 @@
 schema_version = 1
-temperatures = [600.0]
+temperatures = [1000.0]
 
 [system]
 name = "model of a pyramid that loses one of three hydrogen atoms"

@@ -251,14 +251,17 @@ fn row(molecule: &Bent, temperature: f64) -> Value {
     report["results"][0].clone()
 }
 
-/// `ln_rate` stays, and the row takes at most `calls` calls of the engines.
-fn assert_rate(molecule: &Bent, temperature: f64, ln_rate: f64, calls: u64) {
+/// The instanton has this `ln_instanton`, and the row takes at most `calls` calls of the engines.
+fn assert_instanton(molecule: &Bent, temperature: f64, ln_instanton: f64, calls: u64) {
     let row = row(molecule, temperature);
     let name = molecule.name;
-    let found = row["ln_rate"]
+    let rate = row["ln_rate"]
         .as_f64()
         .unwrap_or_else(|| panic!("{name}: {row:#}"));
-    assert!((found - ln_rate).abs() < 1e-5, "{name}: {found}");
+    // A rate from an integral over real time has no paths at other times.
+    let over_instanton = row["integral_over_leading"].as_f64().unwrap_or(1.0);
+    let found = rate - over_instanton.ln();
+    assert!((found - ln_instanton).abs() < 1e-5, "{name}: {found}");
     let engine_calls = row["engine_calls"].as_u64().unwrap();
     assert!(engine_calls <= calls, "{name}: {engine_calls}");
 }
@@ -291,23 +294,22 @@ fn another_path_still_gives_the_rate_after_a_refused_one() {
         masses: [M06.masses[0], H, mass],
         ..M06
     };
-    // It took 5 623 calls from the crossing point.
-    assert_rate(&light(1.1), 600.0, 26.494_973_11, 600);
-    // It took 5 793 calls from the crossing point.
-    assert_rate(&light(1.01), 900.0, 26.598_748_50, 600);
+    // Nearly all calls are for the paths at other hop times.
+    assert_instanton(&light(1.1), 600.0, 26.494_973_11, 26_000);
+    assert_instanton(&light(1.01), 900.0, 26.598_748_50, 30_000);
 }
 
 #[test]
 fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
-    for (molecule, temperature, ln_rate, calls) in [
-        (M05, 1300.0, 22.869_332_10, 532),
-        (M09, 1000.0, 23.207_994_73, 532),
-        (M10, 1000.0, 24.613_266_61, 422),
-        (M11, 1520.0, 24.673_846_97, 424),
-        (M12, 1300.0, 23.417_442_07, 389),
-        (M13, 1000.0, 23.670_178_02, 426),
+    for (molecule, temperature, ln_instanton, calls) in [
+        (M05, 1300.0, 22.869_332_10, 1_900),
+        (M09, 1000.0, 23.207_994_73, 2_150),
+        (M10, 1000.0, 24.613_266_61, 8_700),
+        (M11, 1520.0, 24.673_846_97, 8_000),
+        (M12, 1300.0, 23.417_442_07, 1_800),
+        (M13, 1000.0, 23.670_178_02, 3_700),
         (SPRINGS, 1000.0, 22.931_765_60, 69),
     ] {
-        assert_rate(&molecule, temperature, ln_rate, calls);
+        assert_instanton(&molecule, temperature, ln_instanton, calls);
     }
 }

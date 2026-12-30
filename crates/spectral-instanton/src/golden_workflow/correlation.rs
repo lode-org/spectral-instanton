@@ -53,7 +53,20 @@ const GROWTH: f64 = 1.0 + 1.0 / 16.0;
 /// Most strides of this search, to 2000 times the whole time.
 const MOST_STRIDES: i32 = 128;
 
+/// First stride from the time of a path to the smallest value on the real axis, over `beta`.
+const FIRST_STRIDE: f64 = 1.0 / 1024.0;
+/// Longest window for the later passes, 0.5 ps in atomic units. A slow vibration has one of its
+/// own period. The lines of a rotation that is not classical come together later.
+const LONGEST_WINDOW: f64 = 20_670.7;
+/// Error of the logarithm of the integral up to which it has settled.
+const SETTLED: f64 = 0.2;
+/// Largest exponent of a level of the rotation.
+const LARGEST_EXPONENT: f64 = 40.0;
+/// Most angular momenta for the rotation of one molecule.
+const MOST_MOMENTA: usize = 2000;
+
 /// One surface in its vibrations. An unstable one has an imaginary frequency.
+#[derive(Clone)]
 struct Vibrations {
     frequencies: Vec<c64>,
     /// Gradient in the directions of the vibrations, and the energy, where it was taken.
@@ -130,6 +143,7 @@ impl Propagator {
 }
 
 /// `C(z)` of a reactant and a product at one temperature.
+#[derive(Clone)]
 pub(super) struct Correlation {
     beta: f64,
     states: [Vibrations; 2],
@@ -137,6 +151,7 @@ pub(super) struct Correlation {
     directions: Vec<f64>,
     /// Directions of the vibrations of the product in those of the reactant, row-major.
     turn: Vec<f64>,
+    most_times: usize,
 }
 
 /// `ln C`: the part that is analytic in the time, and the part with a phase that is known up
@@ -174,6 +189,68 @@ impl Behaviour {
     /// Logarithm of the integral over its leading order.
     pub fn log_factor(self) -> Option<f64> {
         Some(self.log_integral? - self.log_leading?)
+    }
+}
+
+/// The free rotation of a rigid molecule on both states.
+#[derive(Clone, Debug)]
+pub(super) struct FreeRotation {
+    /// Rotational constants of the product over those of the reactant. There are two equal ones
+    /// for a linear molecule.
+    pub ratios: Vec<f64>,
+    /// Geometric mean of the constants of the reactant, half the inverse moments of inertia.
+    pub constant: f64,
+}
+
+impl FreeRotation {
+    /// Logarithm of the classical trace for the times on both states.
+    fn log_classical(ratios: &[f64], [reactant, product]: [c64; 2]) -> c64 {
+        let logs = ratios
+            .iter()
+            .map(|ratio| (reactant + product * *ratio).ln());
+        logs.fold(c64::new(0.0, 0.0), |sum, log| sum - log * 0.5)
+    }
+
+    fn mean_ratio(&self) -> f64 {
+        let logs: Vec<f64> = self
+            .ratios
+            .iter()
+            .map(|ratio| ln_certified(*ratio))
+            .collect();
+        exp_certified(exact_sum_f64(&logs) / logs.len() as f64)
+    }
+
+    /// The trace over the levels of a round body, or of a linear one.
+    /// A body with three moments has no closed form for its levels, and its lines are less
+    /// regular.
+    fn quantum(&self, ratio: f64, [reactant, product]: [c64; 2]) -> c64 {
+        let time = (reactant + product * ratio) * self.constant;
+        let power = self.ratios.len() as i32 - 1;
+        let mut sum = c64::new(0.0, 0.0);
+        for j in 0..MOST_MOMENTA {
+            let j = j as f64;
+            let exponent = time * (j * (j + 1.0));
+            if exponent.re > LARGEST_EXPONENT {
+                break;
+            }
+            sum += (-exponent).exp() * (2.0 * j + 1.0).powi(power);
+        }
+        sum
+    }
+}
+
+/// The integral with every later pass.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Settled {
+    pub log: f64,
+    /// Largest change of `log` with the window and with the levels of the rotation.
+    pub spread: f64,
+}
+
+impl Settled {
+    /// Whether the integral does not depend on its end.
+    pub fn is_settled(&self) -> bool {
+        self.spread < SETTLED
     }
 }
 
@@ -219,11 +296,28 @@ impl Correlation {
             states: [reactant, product],
             turn: (0..n * n).map(|cell| overlap(cell / n, cell % n)).collect(),
             directions: from,
+            most_times: MOST_TIMES,
         })
+    }
+
+    /// The function for a product with an energy higher by `lift`.
+    pub fn lifted(&self, lift: f64) -> Self {
+        let mut lifted = self.clone();
+        lifted.states[1].energy += lift;
+        lifted
     }
 
     pub fn beta(&self) -> f64 {
         self.beta
+    }
+
+    /// Looks for a return at up to eight times as many times, for one very soft vibration beside
+    /// stiff ones.
+    pub fn with_more_times(self) -> Self {
+        Self {
+            most_times: 8 * MOST_TIMES,
+            ..self
+        }
     }
 
     /// Whether the reactant bends down in a direction. It then has no levels.
@@ -369,6 +463,33 @@ impl Correlation {
         exp_certified(self.log(s, t).log_modulus() - start.log)
     }
 
+    /// How much of the function comes back after its first decay, over what the first pass has, on
+    /// the line of the product time `s`.
+    ///
+    /// It counts what the modulus is above its smallest value so far, over two periods of the
+    /// slowest vibration of the reactant. So a slow decay is no return, and neither is the end of
+    /// the first pass over a product that is nearly straight and has no period of its own.
+    pub fn returned_to_reactant(&self, s: f64) -> Option<f64> {
+        let line = self.line(s)?;
+        let start = self.start(line)?;
+        let slowest = (self.states[0].frequencies.iter())
+            .map(|w| w.re)
+            .filter(|w| *w * self.beta > FLAT)
+            .fold(f64::INFINITY, f64::min);
+        let step = 0.25 / start.width;
+        let count = (4.0 * PI / slowest / step).ceil().min(MOST_TIMES as f64) as usize;
+        let mut lowest = 1.0_f64;
+        let (mut first, mut later) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        for k in 0..count {
+            let value = self.modulus(line, start, (k as f64 + 0.5) * step);
+            lowest = lowest.min(value);
+            first.push(lowest);
+            later.push(value - lowest);
+        }
+        let share = exact_sum_f64(&later) / exact_sum_f64(&first);
+        share.is_finite().then_some(share)
+    }
+
     /// The function along the line of the product time `s`, or `None` as for
     /// [`Self::log_start`].
     pub fn behaviour(&self, s: f64) -> Option<Behaviour> {
@@ -378,6 +499,110 @@ impl Correlation {
             returned: self.returned(&|t| self.modulus(line, start, t), start.half, start.width),
             log_integral: self.log_integral(s),
             log_leading: self.log_leading(s),
+        })
+    }
+
+    /// The time of the minimum of `ln C(s) + more(s)` that is downhill from `from`, on the part of
+    /// the real axis where the trace converges. `None` where it diverges at `from` or where the
+    /// function falls up to an end.
+    ///
+    /// `ln C` is convex there and infinite at the ends, see [`Self::log_start`], and has this
+    /// minimum only, also beyond the times of a path. `more` can bend it down, and is known near
+    /// `from` only. The integral is far smaller than its leading order at a time where the function
+    /// is still large, and a line there loses it to the end of the first decay.
+    pub fn smallest(&self, from: f64, more: impl Fn(f64) -> f64) -> Option<f64> {
+        self.log_start(from)?;
+        let step = 1e-6 * self.beta;
+        let searched = -self.beta + step..=2.0 * self.beta - step;
+        let value = |s: f64| self.log_start(s).map_or(f64::INFINITY, |log| log + more(s));
+        let rises = |s: f64| value(s + step) > value(s - step);
+        let side = if rises(from) { -1.0 } else { 1.0 };
+        let falls = |s: f64| {
+            searched.contains(&s) && self.log_start(s).is_some() && rises(s) == (side < 0.0)
+        };
+        let place = |k: i32| from + side * FIRST_STRIDE * self.beta * strides(k);
+        let behind = (1..=MOST_STRIDES).find(|k| !falls(place(*k)))?;
+        let time = bisect(place(behind - 1), place(behind), falls);
+        searched.contains(&(time + side * step)).then_some(time)
+    }
+
+    /// Minus the second derivative of `ln C` along the line from `s`.
+    pub fn curvature(&self, s: f64) -> Option<f64> {
+        Some(self.start(s)?.width.powi(2))
+    }
+
+    /// Logarithm of the integral of `C(s + i t)` over all `t`, with a molecule that turns
+    /// freely. `None` where one of the integrals has no value above zero.
+    ///
+    /// The trace of the rotation falls with the time where the two states have different moments
+    /// of inertia. Without it a molecule that both states hold has separate levels and no rate.
+    /// The rotation is rigid and classical. Windows of three lengths, each a normal
+    /// distribution, show whether the integral has settled, and so does a round body of the same
+    /// size with its levels.
+    ///
+    /// A vibration can be too slow to follow until it comes back. The rotation has made the
+    /// function smaller by then, and the first return on both sides, as large as the start without
+    /// the rotation, is in the spread. `None` where this is as much as the integral.
+    pub fn log_settled(&self, s: f64, rotation: &FreeRotation) -> Option<Settled> {
+        let start = self.start(s)?;
+        let period = 2.0 * start.half;
+        let step = 0.25 / start.width;
+        let longest = LONGEST_WINDOW
+            .max(period)
+            .min(step * MOST_TIMES as f64 / 3.0);
+        if longest < LONGEST_WINDOW {
+            return None;
+        }
+        let windows = [0.25 * longest, 0.5 * longest, longest];
+        let count = (3.0 * longest / step).ceil();
+        let times = |t: f64| [c64::new(self.beta - s, -t), c64::new(s, t)];
+        let ratio = rotation.mean_ratio();
+        let round = vec![ratio; rotation.ratios.len()];
+        let classical = FreeRotation::log_classical(&rotation.ratios, times(0.0));
+        let smooth = FreeRotation::log_classical(&round, times(0.0));
+        let levels = rotation.quantum(ratio, times(0.0)).re;
+        let first = self.log(s, 0.0);
+        let mut phase = 0.0;
+        let mut sums: [Vec<f64>; 5] = Default::default();
+        for k in 0..=count as usize {
+            let t = k as f64 * step;
+            let log = self.log(s, t);
+            let turn = log.log_determinant.im - phase;
+            phase += turn - 2.0 * PI * (turn / (2.0 * PI)).round();
+            let size = exp_certified(log.log_modulus() - start.log);
+            let angle = log.analytic.im - first.analytic.im - 0.5 * phase;
+            let share = if k == 0 { 0.5 } else { 1.0 };
+            let vibrations = c64::new(angle.cos(), angle.sin()) * (share * size);
+            let window = |length: f64| exp_certified(-0.5 * (t / length).powi(2));
+            let turned =
+                (FreeRotation::log_classical(&rotation.ratios, times(t)) - classical).exp();
+            for (sum, length) in sums.iter_mut().zip(windows) {
+                sum.push((vibrations * turned).re * window(length));
+            }
+            let smooth = (FreeRotation::log_classical(&round, times(t)) - smooth).exp();
+            let levels = rotation.quantum(ratio, times(t)) / levels;
+            for (sum, turned) in sums[3..].iter_mut().zip([smooth, levels]) {
+                sum.push((vibrations * turned).re * window(longest));
+            }
+        }
+        let found = sums.map(|values| 2.0 * step * exact_sum_f64(&values));
+        if !found.iter().all(|value| *value > 0.0) {
+            return None;
+        }
+        let logs = found.map(ln_certified);
+        let changes = [logs[0] - logs[2], logs[1] - logs[2], logs[4] - logs[3]];
+        let spread = changes
+            .iter()
+            .fold(0.0, |most: f64, change| most.max(change.abs()));
+        let missed = if longest < period {
+            let turned = FreeRotation::log_classical(&rotation.ratios, times(period)) - classical;
+            2.0 * exp_certified(turned.re) * (2.0 * PI).sqrt() / (start.width * found[2])
+        } else {
+            0.0
+        };
+        (missed < 1.0).then(|| Settled {
+            log: start.log + logs[2],
+            spread: spread + missed,
         })
     }
 
@@ -396,7 +621,7 @@ impl Correlation {
         let stride = -half.copysign(rise(half)?) / STRIDES;
         let falls = |s: f64| rise(s).is_some_and(|rise| rise * stride < 0.0);
         // The function also rises towards the singularity where the trace stops to converge.
-        let place = |k: i32| half + stride * (GROWTH.powi(k) - 1.0) / (GROWTH - 1.0);
+        let place = |k: i32| half + stride * strides(k);
         let behind = (1..=MOST_STRIDES).find(|k| !falls(place(*k)))?;
         self.behaviour(bisect(place(behind - 1), place(behind), falls))?
             .returned
@@ -404,7 +629,7 @@ impl Correlation {
 
     fn returned(&self, modulus: &impl Fn(f64) -> f64, half: f64, width: f64) -> Option<f64> {
         let count = (2.0 * half * width).ceil().max(16.0);
-        if count * (2 * PERIODS) as f64 > MOST_TIMES as f64 {
+        if count * (2 * PERIODS) as f64 > self.most_times as f64 {
             return None;
         }
         let count = count as usize;
@@ -586,6 +811,11 @@ impl Correlation {
     }
 }
 
+/// The length of `count` strides, each longer than the last one by [`GROWTH`].
+fn strides(count: i32) -> f64 {
+    (GROWTH.powi(count) - 1.0) / (GROWTH - 1.0)
+}
+
 /// The last place from `from` to `to` where `holds` is true, which it is at `from`.
 fn bisect(mut from: f64, mut to: f64, holds: impl Fn(f64) -> bool) -> f64 {
     for _ in 0..HALVINGS {
@@ -631,7 +861,13 @@ pub(super) fn without_free_bends(
         return Ok(None);
     }
     let kept: Vec<Vec<f64>> = kept.into_iter().map(mode).collect();
-    Ok(Some(surfaces.map(|(energy, gradient, hessian)| {
+    Ok(Some(within(surfaces, &kept)))
+}
+
+/// Both surfaces along these directions, with no step along any other one.
+pub(super) fn within(surfaces: [(f64, &[f64], &[f64]); 2], kept: &[Vec<f64>]) -> [Surface; 2] {
+    surfaces.map(|(energy, gradient, hessian)| {
+        let n = gradient.len();
         let rows: Vec<&[f64]> = hessian.chunks_exact(n).collect();
         let bent = |b: &[f64]| -> Vec<f64> { rows.iter().map(|r| exact_dot_f64(r, b)).collect() };
         let bent: Vec<Vec<f64>> = kept.iter().map(|b| bent(b)).collect();
@@ -641,7 +877,7 @@ pub(super) fn without_free_bends(
             .flat_map(|a| bent.iter().map(|b| exact_dot_f64(a, b)))
             .collect();
         (energy, slopes, within)
-    })))
+    })
 }
 
 /// Logarithm of the determinant of a complex symmetric matrix, whose lower part `a` has, and
@@ -722,6 +958,84 @@ mod tests {
         }
     }
 
+    /// Two bound states of one vibration have separate lines, and an integral only where the
+    /// rotation spreads them.
+    #[test]
+    fn the_later_passes_settle_with_another_moment_of_inertia() {
+        let frequency = 1_000.0 * super::super::INVERSE_CM;
+        let slope = 1.5 * frequency.powf(1.5);
+        let hessian = [frequency * frequency];
+        let surfaces = [
+            (0.0, &[slope][..], &hessian[..]),
+            (-0.3 * frequency, &[-slope][..], &hessian[..]),
+        ];
+        let beta = 1.0 / (crate::units::KB_HARTREE * 500.0);
+        let correlation = Correlation::new(surfaces, beta).unwrap();
+        let time = correlation.smallest(0.5 * beta, |_| 0.0).unwrap();
+        let settled = |ratio: f64| {
+            let constant = 2.0 * super::super::INVERSE_CM;
+            let ratios = vec![ratio; 3];
+            let all = correlation.log_settled(time, &FreeRotation { ratios, constant });
+            all.filter(Settled::is_settled)
+        };
+        assert!(settled(1.0).is_none());
+        let all = settled(1.4).unwrap();
+        assert!(all.log.is_finite(), "{all:?}");
+    }
+
+    /// A molecule on a gentle slope is still close to the crossing point after one vibration of the
+    /// reactant, and on a steep one it is far away.
+    #[test]
+    fn a_straight_product_has_a_return_where_its_slope_is_gentle() {
+        let frequency = 1_000.0 * super::super::INVERSE_CM;
+        let beta = 1.0 / (crate::units::KB_HARTREE * 500.0);
+        let returned = |slope: f64| {
+            let slope = slope * frequency.powf(1.5);
+            let surfaces = [
+                (
+                    0.0,
+                    &[4.0 * frequency.powf(1.5)][..],
+                    &[frequency * frequency][..],
+                ),
+                (0.0, &[-slope][..], &[0.0][..]),
+            ];
+            let correlation = Correlation::new(surfaces, beta).unwrap();
+            let from = correlation.path(0.5).unwrap().time;
+            let time = correlation.smallest(from, |_| 0.0).unwrap();
+            correlation.returned_to_reactant(time).unwrap()
+        };
+        let [gentle, steep] = [0.3, 2.0].map(returned);
+        assert!(gentle > 0.1 && steep < 1e-3, "{gentle} and {steep}");
+    }
+
+    /// A product without a force constant along one vibration never comes back in it. With a very
+    /// small one it does after nanoseconds, when the rotation has made the function small.
+    #[test]
+    fn a_vibration_too_slow_to_come_back_counts_as_flat() {
+        let frequency = 1_000.0 * super::super::INVERSE_CM;
+        let slope = 1.5 * frequency.powf(1.5);
+        let reactant = [frequency * frequency, 0.0, 0.0, frequency * frequency];
+        let beta = 1.0 / (crate::units::KB_HARTREE * 300.0);
+        let settled = |slow: f64, ratio: f64| {
+            let slow = slow * super::super::INVERSE_CM;
+            let product = [frequency * frequency, 0.0, 0.0, slow * slow];
+            let surfaces = [
+                (0.0, &[slope, slope][..], &reactant[..]),
+                (-0.3 * frequency, &[-slope, -slope][..], &product[..]),
+            ];
+            let correlation = Correlation::new(surfaces, beta).unwrap();
+            let time = correlation.smallest(0.5 * beta, |_| 0.0).unwrap();
+            let constant = 0.4 * super::super::INVERSE_CM;
+            let ratios = vec![ratio; 3];
+            correlation.log_settled(time, &FreeRotation { ratios, constant })
+        };
+        let flat = settled(0.0, 1.4).unwrap();
+        let slow = settled(0.01, 1.4).unwrap();
+        assert!(flat.is_settled() && slow.is_settled(), "{flat:?} {slow:?}");
+        assert!((flat.log - slow.log).abs() < 1e-4, "{flat:?} {slow:?}");
+        assert!(settled(0.01, 1.0).is_none());
+    }
+
     /// Two coordinates with other frequencies and directions on each surface. The values are
     /// from an independent program with an integral over a fine grid. The second product is
     /// unstable, and the integral does not depend on the line there.
@@ -752,6 +1066,28 @@ mod tests {
             assert!((integral + 11.063_069).abs() < 1e-4, "{s}: {integral}");
             assert!(behaviour.returned.unwrap() < 1e-3);
         }
+    }
+
+    /// What the turning adds is a polynomial, which can fall without end far from the paths.
+    #[test]
+    fn the_smallest_value_is_the_one_downhill_from_the_path() {
+        let reactant = [1.0, 0.2, 0.2, 0.5];
+        let product = [1.3, -0.1, -0.1, 0.8];
+        let surfaces = [
+            (12.0, &[8.0, 3.2][..], &reactant[..]),
+            (12.0, &[-9.6, 2.4][..], &product[..]),
+        ];
+        let correlation = Correlation::new(surfaces, 3.0).unwrap();
+        let alone = correlation.smallest(1.0, |_| 0.0).unwrap();
+        let slope = |s: f64| correlation.log_start(s + 1e-4).unwrap();
+        assert!((slope(alone) - slope(alone - 2e-4)).abs() < 1e-6);
+        let steep = 10.0 * correlation.curvature(alone).unwrap();
+        for from in [alone - 0.3, alone + 0.02] {
+            let found = correlation.smallest(from, |s| -steep * (s - alone).powi(3));
+            assert!((found.unwrap() - alone).abs() < 1e-4, "{found:?} {alone}");
+        }
+        let beside = correlation.smallest(alone + 0.1, |s| -steep * (s - alone).powi(3));
+        assert!(beside.unwrap() > alone + 0.5);
     }
 
     /// The stationary point of the action alone is at a singularity here, so the line has to start

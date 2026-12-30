@@ -791,9 +791,10 @@ fn a_weak_coupling_has_the_golden_rule_of_the_same_molecule() {
     assert_eq!(joined["golden_rule_method"], "time-integral", "{joined}");
     let ratio = number(golden, "harmonic_ratio_to_exact");
     assert!((ratio - 0.9867).abs() < 1e-4, "{golden}");
-    // The molecule also turns, with a larger moment of inertia at the crossing.
+    // The rate is the integral and not the leading order that the ratio is of. The molecule also
+    // turns, with a larger moment of inertia at the crossing.
     let turning = (bond / rest).powi(2);
-    let exact = number(golden, "rate_per_s") / ratio / turning;
+    let exact = number(golden, "rate_per_s") / turning;
     let distance = number(joined, "rate_per_s") / exact - 1.0;
     assert!(distance.abs() < 1e-5, "{distance}: {golden} {joined}");
 }

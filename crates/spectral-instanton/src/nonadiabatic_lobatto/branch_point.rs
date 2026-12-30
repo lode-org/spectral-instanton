@@ -33,7 +33,7 @@ use std::sync::Arc;
 use super::dtn::{path_fluctuations, DtnTwoPanelResult, Fluctuations, SurfacePart, SweepMesh};
 use super::path_hessian::only_diagonal;
 use super::noise::{SweptHessians, TakenHessians};
-use super::mesh::{LobattoAction, PanelMesh, SurfaceCalls};
+use super::mesh::{path_time_curvature, LobattoAction, PanelMesh, SurfaceCalls};
 use super::newton::{find_stationary_path, DiscreteAction, NewtonOptions};
 use super::partition::{log_unnormalized_rate, reactant_factor};
 use super::path_curvature::{nodal_hessians, orbit_hessians, Curvature};
@@ -89,6 +89,8 @@ struct HeldPath {
     slope: f64,
     determinant: DtnTwoPanelResult,
     stable: bool,
+    /// [`LobattoGoldenRate::relaxed_time_curvature`].
+    relaxed: Option<f64>,
     hessians: Option<Arc<TakenHessians>>,
 }
 
@@ -125,6 +127,8 @@ struct Minimum {
     determinant: DtnTwoPanelResult,
     /// `S''` of the whole `c`.
     curvature: f64,
+    /// [`LobattoGoldenRate::relaxed_time_curvature`].
+    relaxed: Option<f64>,
     hessians: Option<Arc<TakenHessians>>,
 }
 
@@ -316,8 +320,12 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
                 }
             },
         )?;
+        let period = self.pair.period;
+        let relaxed =
+            path_time_curvature(&masses, period, mesh, &z, &samples, &hessians, free, false);
         Ok(HeldPath {
             time,
+            relaxed: relaxed.ok().map(|time| time.value),
             action: found.action / hbar,
             slope: if self.backward_reactant {
                 -by_tau
@@ -512,6 +520,7 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
                 error: (log(&derivatives) - log(&fewer)).abs(),
                 determinant: there.determinant,
                 curvature,
+                relaxed: there.relaxed,
                 hessians: there.hessians,
             });
         }
@@ -636,6 +645,7 @@ fn rate_in_front<R: Pes, P: Pes>(
         })),
         hessian_source: [HessianSource::Surface; 2],
         calls: *calls,
+        relaxed_time_curvature: found.relaxed,
         hessians: found.hessians,
     })
 }

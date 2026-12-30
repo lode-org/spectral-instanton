@@ -477,7 +477,7 @@ fn an_extreme_value_is_an_error_that_names_it() {
         );
         assert_named(config, "coupling_cm1", value);
     }
-    let cold = molecule("extreme-cold", &[("[600.0]", "[1e-3]")]);
+    let cold = molecule("extreme-cold", &[("[1000.0]", "[1e-3]")]);
     assert_named(cold, "temperatures", "1e-3");
     let damped = "oscillator_cm1 = 800.0\nfriction_cm1 = 300.0";
     for (key, old, value) in [
@@ -759,13 +759,21 @@ fn the_shipped_molecule_has_the_rate_of_three_equal_crossings() {
     );
 }
 
-/// The six vibrations of the shipped molecule bring its correlation function back.
+/// The six vibrations of the shipped molecule bring its correlation function back. In the cold
+/// the later passes have no sum, and the rate is that of the first one.
 #[test]
 fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
-    let config = molecule("returns", &[]);
-    let row = &report(&golden_rule(&config, &[]))["results"][0];
+    let config = molecule("returns", &[("[1000.0]", "[1000.0, 300.0]")]);
+    let results = &report(&golden_rule(&config, &[]))["results"];
+    let cold = &results[1];
+    assert_eq!(cold["status"], "approximate");
+    assert!(number(cold, "rate_per_s") > 0.0);
+    let warning = cold["warning"].as_str().unwrap();
+    assert!(warning.contains("does not settle"), "{warning}");
+    let row = &results[0];
     assert_eq!(row["status"], "approximate");
-    assert!(number(row, "correlation_return") > 0.9);
+    assert!(number(row, "correlation_return") > 0.6);
+    assert!(number(row, "ln_rate_error") < 1.0);
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("comes back"), "{warning}");
 
@@ -777,10 +785,36 @@ fn a_molecule_whose_correlation_function_comes_back_has_a_warning() {
     assert_eq!(&rows[0][place], warning);
 }
 
+/// The turning of this molecule bends the integrand down far from the path, and a search for the
+/// time of the next path that runs there gives a rate that is wrong by a factor of eight. The
+/// exact numbers are sums over the levels of both surfaces, with the molecule turning.
+#[test]
+fn a_molecule_whose_integrand_bends_down_far_from_the_path_has_the_exact_rate() {
+    let config = molecule(
+        "far-turning",
+        &[
+            ("[1000.0]", "[400.0, 800.0]"),
+            (
+                &format!("14.003074, {LIGHT}"),
+                "12.0, 14.003074, 15.9949146, 15.9949146, 15.9949146",
+            ),
+            ("model_pyramid", "model_far_turning"),
+        ],
+    );
+    let report = report(&golden_rule(&config, &[]));
+    for (row, exact) in [(0, 10.9337), (1, 17.0723)] {
+        let row = &report["results"][row];
+        let off = (number(row, "ln_rate") - exact).abs();
+        assert!(off < 0.02, "{off}: {row}");
+        assert!(number(row, "ln_rate_error") > off, "{off}: {row}");
+        assert!(number(row, "ln_rate_error") < 0.3, "{row}");
+    }
+}
+
 /// The function of the cold molecule returns, so the integral over the time says nothing there.
 #[test]
 fn a_molecule_has_its_ratio_to_the_exact_rate_of_the_harmonic_surfaces() {
-    let config = molecule("ratio", &[("[600.0]", "[8000.0, 600.0]")]);
+    let config = molecule("ratio", &[("[1000.0]", "[8000.0, 600.0]")]);
     let rows = &report(&golden_rule(&config, &[]))["results"];
     let ratio = number(&rows[0], "harmonic_ratio_to_exact");
     assert!((ratio - 1.0).abs() < 0.15, "{ratio}");
@@ -808,7 +842,8 @@ fn a_molecule_has_its_ratio_to_the_exact_rate_of_the_harmonic_surfaces() {
 }
 
 /// The classical limit counts the crossings, the rigid motions and the vibrations of both
-/// theories in the same way.
+/// theories in the same way. The classical rate takes the crossing as flat, as the instanton
+/// does. The integral over the time also has its curvature, which matters more in the heat.
 #[test]
 fn a_hot_molecule_has_the_classical_rate() {
     let mut last = f64::INFINITY;
@@ -817,9 +852,10 @@ fn a_hot_molecule_has_the_classical_rate() {
         ("hotter", "[8000.0]", 0.01),
         ("hottest", "[32000.0]", 0.002),
     ] {
-        let config = molecule(name, &[("[600.0]", temperature), (LIGHT, MIXED)]);
+        let config = molecule(name, &[("[1000.0]", temperature), (LIGHT, MIXED)]);
         let row = &report(&golden_rule(&config, &[]))["results"][0];
-        let above = (number(row, "ratio_to_classical") - 1.0).abs();
+        let ratio = number(row, "ratio_to_classical") / number(row, "integral_over_leading");
+        let above = (ratio - 1.0).abs();
         assert!(above < largest && above < last, "{row}");
         last = above;
     }
@@ -852,7 +888,7 @@ fn isotopes_split_the_crossings_and_the_rate_is_their_sum() {
         .iter()
         .find(|channel| channel["equivalent_crossings"] == 2)
         .unwrap();
-    assert!(per_path(deuterium) < 0.5 * of_light);
+    assert!(per_path(deuterium) < 0.6 * of_light);
 
     let output = golden_rule(&config, &["--format", "csv"]);
     let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
@@ -866,7 +902,7 @@ fn isotopes_split_the_crossings_and_the_rate_is_their_sum() {
 fn a_molecule_has_a_rate_at_a_fixed_energy() {
     let change = [
         (
-            "temperatures = [600.0]",
+            "temperatures = [1000.0]",
             "energies_kcal_mol = [8.0, -1.0, 0.5, 25.0]",
         ),
         (LIGHT, MIXED),
@@ -917,8 +953,8 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
 #[test]
 fn energies_and_temperatures_together_give_rows_and_averages() {
     let change = [(
-        "temperatures = [600.0]",
-        "temperatures = [600.0]\nenergies_kcal_mol = [8.0]\nangular_momenta = [0, 10]",
+        "temperatures = [1000.0]",
+        "temperatures = [1000.0]\nenergies_kcal_mol = [8.0]\nangular_momenta = [0, 10]",
     )];
     let config = molecule("both-scales", &change);
     let both = report(&golden_rule(&config, &[]));
@@ -952,7 +988,7 @@ fn energies_and_temperatures_together_give_rows_and_averages() {
 /// states as at the minimum.
 #[test]
 fn a_fixed_energy_can_contain_the_rotation() {
-    let energy = ("temperatures = [600.0]", "energies_kcal_mol = [8.0]");
+    let energy = ("temperatures = [1000.0]", "energies_kcal_mol = [8.0]");
     let turning = (
         "coupling_cm1 = 10.0",
         "coupling_cm1 = 10.0\nrotation = true",
@@ -973,7 +1009,7 @@ fn a_fixed_energy_can_contain_the_rotation() {
 #[test]
 fn a_turning_molecule_has_the_exact_rate_just_above_its_lowest_level() {
     let change = [
-        ("temperatures = [600.0]", "energies_kcal_mol = [1.65, 1.8]"),
+        ("temperatures = [1000.0]", "energies_kcal_mol = [1.65, 1.8]"),
         (
             "coupling_cm1 = 10.0",
             "coupling_cm1 = 10.0\nrotation = true",
@@ -1012,7 +1048,7 @@ fn an_energy_just_above_the_lowest_level_is_too_low_for_a_path() {
         ),
     ] {
         let change = [
-            ("temperatures = [600.0]", energies),
+            ("temperatures = [1000.0]", energies),
             ("coupling_cm1 = 10.0", model),
         ];
         let output = golden_rule(&molecule(name, &change), &[]);

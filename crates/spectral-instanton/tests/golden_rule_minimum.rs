@@ -254,7 +254,7 @@ fn a_single_bond_has_every_level_with_its_exact_rate() {
 /// with the energy.
 #[test]
 fn the_error_holds_the_noise_of_the_forces() {
-    for (kind, rows, log, error, noise, seeds) in [
+    for (kind, rows, log, error, noise, seeds, least) in [
         (
             "thermal",
             "temperatures = [200.0]",
@@ -262,6 +262,7 @@ fn the_error_holds_the_noise_of_the_forces() {
             "ln_rate_error",
             1e-5,
             12,
+            0.5,
         ),
         (
             "energy",
@@ -270,6 +271,7 @@ fn the_error_holds_the_noise_of_the_forces() {
             "ln_error",
             1e-4,
             12,
+            1.5,
         ),
         // So much noise takes the wide range of temperatures, which the overlap does not need.
         (
@@ -279,6 +281,7 @@ fn the_error_holds_the_noise_of_the_forces() {
             "ln_error",
             1e-5,
             12,
+            1.5,
         ),
     ] {
         let run = |level: f64, seed: u64| -> Vec<[f64; 3]> {
@@ -298,15 +301,26 @@ fn the_error_holds_the_noise_of_the_forces() {
             );
             let found: Vec<[f64; 3]> = noisy.iter().map(|rows| rows[k]).collect();
             for [log, error, bar] in &found {
-                assert!((log - exact).abs() <= *bar, "{kind} {k}: {log} {bar:e}");
+                let held = if kind == "thermal" { error } else { bar };
+                assert!((log - exact).abs() <= *held, "{kind} {k}: {log} {held:e}");
                 assert!(bar < error, "{kind} {k}: {bar:e} {error:e}");
             }
             let mean = |values: &dyn Fn(&[f64; 3]) -> f64| {
                 (found.iter().map(|row| values(row).powi(2)).sum::<f64>() / seeds as f64).sqrt()
             };
-            // The bar is three times the standard deviation.
+            // The bar is three times the standard deviation by the noise of the energies and
+            // Hessians. At a temperature the forces also move the paths at other times, which only
+            // the error has.
             let ratio = mean(&|row| row[2]) / mean(&|row| row[0] - exact);
-            assert!((1.5..8.0).contains(&ratio), "{kind} {noise:e} {k}: {ratio}");
+            assert!(
+                (least..8.0).contains(&ratio),
+                "{kind} {noise:e} {k}: {ratio}"
+            );
+            let smallest = found.iter().map(|row| row[1]).fold(f64::INFINITY, f64::min);
+            assert!(
+                3.0 * mean(&|row| row[0] - exact) < smallest,
+                "{kind} {k}: {smallest}"
+            );
         }
     }
 }

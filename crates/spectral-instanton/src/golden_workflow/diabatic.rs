@@ -478,25 +478,64 @@ impl Diabatic {
         own.map(Self::with_further_wells).transpose()
     }
 
-    /// Why there is no rate when the model without the coordinates that cancel has an exact one far
-    /// from `log_rate`. The limits are those of the row without these coordinates, so a vibration
-    /// that takes no part does not decide whether a row has a rate.
+    /// Why there is no rate when the model without the coordinates that take no part, or almost
+    /// none, has an exact one far from `log_rate`. The limits are those of the row without these
+    /// coordinates, so a vibration that takes no part does not decide whether a row has a rate.
     fn far_without_spectators(&self, log_rate: f64, beta: f64) -> Option<String> {
-        let moving = self.without_spectators().ok()??;
-        let log_ratio = log_rate - moving.exact(beta).ok()?.log_rate;
-        let largest = match moving.other_minima.is_empty() {
-            true => USELESS_RATE,
-            false => USELESS_WELLS,
+        // A well that the file does not list does not decide which coordinates take part.
+        let listed = self.listed_states();
+        let (cancelled, small): (Vec<usize>, Vec<usize>) = (0..self.masses.len())
+            .filter(|k| listed.cancels(*k) || listed.takes_almost_no_part(*k, beta))
+            .partition(|k| listed.cancels(*k));
+        let out = [cancelled, small.clone()].concat();
+        let held = |at: &[f64]| {
+            let own = Self::with_further_wells(listed.held(&out, at).ok()??).ok()?;
+            Some((own.exact(beta).ok()?.log_rate, own.other_minima.len()))
         };
-        (!within(largest, log_ratio)).then(|| {
-            let left_out = self.coordinates.iter();
-            let left_out = left_out.filter(|own| !moving.coordinates.contains(own));
-            let left_out: Vec<&str> = left_out.map(String::as_str).collect();
+        let (exact, others) = held(&self.minimum)?;
+        let log_ratio = log_rate - exact;
+        let largest = if others == 0 {
+            USELESS_RATE
+        } else {
+            USELESS_WELLS
+        };
+        if within(largest, log_ratio) {
+            return None;
+        }
+        let names = |own: &[usize]| {
+            let names = own.iter().map(|k| self.coordinates[*k].as_str());
+            names.collect::<Vec<_>>().join(" and ")
+        };
+        let text = format!(
+            "the rate is {:.1e} times the exact one of the states without {}",
+            exp_certified(log_ratio),
+            names(&out)
+        );
+        if small.is_empty() {
+            return Some(format!(
+                "{text}, which is the same in both states and cancels in the rate"
+            ));
+        }
+        // How far each of them moves the exact rate one thermal width from the minimum.
+        let moved = |k: usize| {
+            let changes = [-1.0, 1.0].map(|side| {
+                let mut at = self.minimum.clone();
+                at[k] += side * self.width(k, beta);
+                held(&at).map(|(moved, _)| (moved - exact).abs())
+            });
+            Some(changes[0]?.max(changes[1]?))
+        };
+        let effect: Option<f64> = small.iter().map(|k| moved(*k)).sum();
+        let beyond = (log_ratio.abs() - effect.unwrap_or(0.0)).max(0.0);
+        (!within(largest, beyond)).then(|| {
+            let part = effect.map(|effect| {
+                let factor = exp_certified(effect);
+                format!(", and that exact rate by a factor of at most {factor:.1}")
+            });
             format!(
-                "the rate is {:.1e} times the exact one of the states without {}, which is the same \
-                 in both states and cancels in the rate",
-                exp_certified(log_ratio),
-                left_out.join(" and ")
+                "{text}. The terms of {} change the states by less than k_B T{}",
+                names(&small),
+                part.unwrap_or_default()
             )
         })
     }

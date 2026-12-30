@@ -1618,9 +1618,14 @@ fn a_vibration_that_takes_no_part_does_not_bring_back_a_refused_rate() {
         row["refusal"]["reason"].as_str().unwrap().to_string()
     };
     refused("open-behind-a-far-barrier", &model, &[2.0]);
-    let both = with_a_vibration(model, None);
+    let mut both = with_a_vibration(model, None);
     let reason = refused("open-with-a-vibration", &both, &[2.0, 2.0]);
-    let named = reason.contains("times the exact one of the states without y");
+    let named = reason.contains("times the exact one of the states without y, which is the same");
+    assert!(named, "{reason}");
+    both.product
+        .push(json!({ "coefficient": 0.001, "powers": { "x": 1, "y": 2 } }));
+    let reason = refused("open-with-a-small-term", &both, &[2.0, 2.0]);
+    let named = reason.contains("times the exact one of the states without y. The terms of y");
     assert!(named, "{reason}");
 }
 

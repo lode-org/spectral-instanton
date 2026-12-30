@@ -923,6 +923,45 @@ fn a_far_off_path_with_coupled_coordinates_is_marked_as_the_golden_rule_marks_it
     assert!(!warning.contains("instanton equations alone"), "{warning}");
 }
 
+/// The exact rate of the states without the vibration is 1e-88 times that of the path, and a small
+/// term of the vibration does not hide this.
+#[test]
+fn a_small_term_of_a_vibration_does_not_bring_back_a_refused_rate() {
+    let reactant = [
+        0.010_833_236_407_175_189,
+        -5.761_467_266_436_633e-6,
+        -0.032_657_560_506_266_14,
+        0.0,
+        0.024_622_798_153_279_84,
+    ];
+    let product = [
+        -0.003_403_896_321_994_719,
+        -0.049_662_765_543_574_38,
+        -0.032_657_560_506_266_14,
+        0.0,
+        0.023_336_994_615_213_02,
+        -0.004_484_691_738_547_705,
+    ];
+    let config = open_product(
+        "open-with-a-small-term",
+        &reactant,
+        &product,
+        -0.286_709_458_091_585_6,
+    );
+    let states = config.with_file_name("states.json");
+    let file = std::fs::read_to_string(&states).unwrap();
+    let file = file.replace("[[-3.0]]", "[[-0.8143003954458438]]");
+    std::fs::write(&states, file).unwrap();
+    with_vibration(&config, 1e-3);
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let row = report(&output)["results"][0].clone();
+    assert_eq!(row["status"], "refused", "{row}");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    let named = reason.contains("times the exact one of the states without y. The terms of y");
+    assert!(named, "{reason}");
+}
+
 /// A well with the quartic terms `x4` and `y4` that crosses `product` at 0.5 bohr on `x`, where the
 /// product is `[slope, curvature]` along `x`. `mixed` is its term in `x y^2`.
 fn well_and_product(

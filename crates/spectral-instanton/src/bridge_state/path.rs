@@ -494,11 +494,6 @@ fn fastest_at<S: Surface>(state: &S, places: &[&Vec<f64>]) -> Option<f64> {
 }
 
 impl StepPath {
-    /// Whether the time on one of the two states is negative.
-    pub fn is_inverted(&self, beta: f64) -> bool {
-        self.time < 0.0 || self.time > beta
-    }
-
     fn on<S: Surface>(ring: &Ring<'_, S>, path: &ClosedPath) -> Self {
         let (d, points) = (ring.dimension, ring.count(&DIRECT));
         let hop = ring.end_of(&DIRECT, 0);
@@ -1039,7 +1034,7 @@ mod tests {
             shares: vec![1.0],
             time: around.time,
         };
-        assert!(near.is_inverted(beta));
+        assert!(!(0.0..=beta).contains(&near.time));
         let step = inverted_step(states, beta, &near, 0.3 * place.abs()).unwrap();
         (step, around.log)
     }

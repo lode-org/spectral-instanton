@@ -105,7 +105,7 @@ impl Place<'_, '_> {
         let mut known = [reactants, there()];
         let first = self.step_on_engines(false, &mut known, engines, first_start);
         let engines = [engine, &outer.states[1]];
-        let start = (second_start.as_ref()).and_then(|step| Some((step.log, step.path.clone()?)));
+        let start = (second_start.as_ref()).and_then(|step| step.path.clone());
         let mut known = [there(), products];
         let second = self.step_on_engines(true, &mut known, engines, second_start);
         let is_known = match &second {
@@ -120,16 +120,17 @@ impl Place<'_, '_> {
     }
 
     /// The inverted step on the engines of its two states, from a path on any surfaces. The states
-    /// slope the same way where they cross, and the time on one of them is negative.
+    /// slope the same way where they cross, and the time on one of them is negative. The rate is
+    /// from two paths of this search that agree.
     fn inverted_on_engines(
         &self,
         mut known: [Known; 2],
         engines: [&RefCell<EngineGate>; 2],
-        (log, mut path): (f64, StepPath),
+        mut path: StepPath,
     ) -> Option<Step> {
         let minimum = self.minimum().ok()?;
         let same = SAME_PLACE * blue_norm2(&minimum);
-        let mut before = path.is_inverted(self.beta).then_some(log);
+        let mut before: Option<f64> = None;
         for round in 0..REFINED {
             let mut changed = false;
             for (which, half) in path.halves.iter().enumerate() {
@@ -151,9 +152,12 @@ impl Place<'_, '_> {
                 }
             };
             let log = step.as_ref().map(|step| step.log);
-            let settled = (before.zip(log)).is_some_and(|(a, b)| (a - b).abs() < SETTLED);
-            if settled || !changed {
+            if (before.zip(log)).is_some_and(|(a, b)| (a - b).abs() < SETTLED) {
                 return self.near_enough(step?).ok();
+            }
+            // The places of the first path can be known from the search before this one.
+            if !changed && round > 0 {
+                return None;
             }
             before = log;
             let found = step.and_then(|step| step.path).or(around)?;

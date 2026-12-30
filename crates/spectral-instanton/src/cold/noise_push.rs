@@ -312,29 +312,39 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_push_takes_the_larger_side() -> Result<(), SiError> {
-        let push = Push {
+    fn push() -> Push {
+        Push {
             noise: 1e-8,
             step: vec![1.0],
-        };
-        let mut sides = |step: &[f64], sign: f64| Ok((sign * step[0] - 2.0, 5));
-        assert_eq!(push.error(&mut sides)?, (3.0, 10));
+            left: vec![3.0],
+        }
+    }
+
+    #[test]
+    fn a_push_takes_the_larger_side_and_adds_the_step_that_is_left() -> Result<(), SiError> {
+        let mut sides = |step: &[f64], share: f64| Ok((share * step[0] - 2.0, 5));
+        assert_eq!(push().error(&mut sides)?, (3.0 + 5.0, 30));
         let mut lost = |_: &[f64], _: f64| Ok((f64::NAN, 5));
-        assert_eq!(push.error(&mut lost)?.0, f64::INFINITY);
+        assert_eq!(push().error(&mut lost)?.0, f64::INFINITY);
         let mut stops = |_: &[f64], _: f64| Err(SiError::value("the engine stopped"));
-        assert!(push.error(&mut stops).is_err());
+        assert!(push().error(&mut stops).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_change_that_vanishes_at_the_whole_step_counts_from_the_way_to_it() -> Result<(), SiError> {
+        let mut between = |step: &[f64], share: f64| {
+            let halfway = step[0] == 1.0 && share.abs() < 1.0;
+            Ok((if halfway { -0.25 } else { 0.0 }, 5))
+        };
+        assert_eq!(push().error(&mut between)?, (0.25, 30));
         Ok(())
     }
 
     #[test]
     fn a_refused_push_names_the_noise() {
-        let push = Push {
-            noise: 1e-8,
-            step: vec![],
-        };
         for (error, target) in [(0.25, 0.25), (f64::INFINITY, 1.0)] {
-            match push.refusal(error, 1e-4) {
+            match push().refusal(error, 1e-4) {
                 SiError::ForceNoise {
                     noise,
                     allowed,
@@ -346,48 +356,5 @@ mod tests {
                 other => panic!("{other}"),
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn push() -> Push {
-        Push {
-            noise: 1e-9,
-            step: vec![1.0],
-            left: vec![3.0],
-        }
-    }
-
-    #[test]
-    fn a_change_that_vanishes_at_the_whole_step_counts_from_the_way_to_it() {
-        let mut calls = 0;
-        let (error, products) = push()
-            .error(&mut |step: &[f64], share: f64| {
-                calls += 1;
-                let at = share * step[0];
-                let change = if step[0] == 3.0 { 0.5 } else { at * (1.0 - at) };
-                Ok((change, 10))
-            })
-            .unwrap();
-        // 2 at the whole step to the left, and the step that is left.
-        assert_eq!(error, 2.5);
-        assert_eq!((calls, products), (6, 60));
-
-        let (error, _) = push()
-            .error(&mut |step: &[f64], share: f64| {
-                let whole = step[0] == 3.0 || share.abs() == 1.0;
-                Ok((if whole { 0.0 } else { -0.25 }, 1))
-            })
-            .unwrap();
-        assert_eq!(error, 0.25);
-    }
-
-    #[test]
-    fn a_change_that_is_no_number_has_no_size() {
-        let (error, _) = push().error(&mut |_, _| Ok((f64::NAN, 1))).unwrap();
-        assert_eq!(error, f64::INFINITY);
     }
 }

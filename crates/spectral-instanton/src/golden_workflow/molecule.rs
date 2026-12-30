@@ -9300,9 +9300,16 @@ mod tests {
             );
         }
         let open = molecule(0.0, true);
-        // On its harmonic surfaces the instanton is 2.1 times the integral, and the error has that.
+        // On its harmonic surfaces the instanton is 2.1 times the integral, and the error has that
+        // and the distance on the line.
         assert_eq!(open.status, "approximate", "{:?}", open.refusal);
-        assert!((open.ln_rate_error.unwrap() - 0.81).abs() < 0.02);
+        let on_line = open.channels.as_ref().unwrap()[0].instanton_over_exact_on_line;
+        let error = open.ln_rate_error.unwrap();
+        let of_line = on_line.unwrap().ln().abs();
+        assert!(
+            (error - of_line - 0.81).abs() < 0.02,
+            "{error}, {on_line:?}"
+        );
         assert!(open
             .correlation_return
             .is_none_or(|share| share < DOUBTFUL_RETURN));

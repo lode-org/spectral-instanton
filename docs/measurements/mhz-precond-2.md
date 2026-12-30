@@ -235,7 +235,7 @@ archived minimum and saddle. The surface is rgpot's generic XTB engine,
 `libxtb_engine`, built from the rgpot revision pinned in `Cargo.toml` against
 libxtb 6.6.1 (the library each run maps, per `/proc/PID/maps`:
 `logs/libxtb-proof.txt`) with `-Dwith_xtb=true -Dwith_rpc=true`, configured with
-`testdata/malonaldehyde_xtb.capnp` (GFN2, `d = 27`, run as a molecule). Every
+`testdata/malonaldehyde_xtb.capnp.txt` (GFN2, `d = 27`, run as a molecule). Every
 energy and force is an rgpot engine call. libxtb has no analytic Hessian, so a
 product `H v` is the driver's four-point Richardson difference of engine
 forces, four forces per product. The count of engine force calls is therefore

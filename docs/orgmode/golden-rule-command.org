@@ -616,7 +616,7 @@ An engine does not read the text of its settings. =capnp= encodes it with the sc
 #+begin_src sh
 for state in triplet singlet; do
   capnp encode rgpot/CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
-    < crates/spectral-instanton/testdata/ch3o_am1_$state.capnp \
+    < crates/spectral-instanton/testdata/ch3o_am1_$state.capnp.txt \
     > build/ch3o_am1_$state.bin
 done
 #+end_src

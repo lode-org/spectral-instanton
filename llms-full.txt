@@ -1747,7 +1747,7 @@ An engine does not read the text of its settings. =capnp= encodes it with the sc
 #+begin_src sh
 for state in triplet singlet; do
   capnp encode rgpot/CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
-    < crates/spectral-instanton/testdata/ch3o_am1_$state.capnp \
+    < crates/spectral-instanton/testdata/ch3o_am1_$state.capnp.txt \
     > build/ch3o_am1_$state.bin
 done
 #+end_src
@@ -4781,17 +4781,17 @@ cargo run --release --bin spectral-instanton -- \
 =pes.surface= names the surface. This one, =ch52008=, is the surface of the H + CH4 example above, and gives the same =ln κ=. For another surface change the name, the geometry and the masses.
 
 * Optional: malonaldehyde with an rgpot xtb engine
-*Needs:* the generic xtb engine shared library from the [[https://github.com/OmniPotentRPC/rgpot][rgpot]] project, built separately. This repository does not build it. Set =pes.engine= in =examples/config/malonaldehyde-xtb.toml= to the path of that library. The text of the engine configuration (=testdata/malonaldehyde_xtb.capnp=) and the saddle geometry (=testdata/malonaldehyde_saddle.con=) are in the repository. The engine reads an encoded message and refuses the text. =capnp= encodes it with the schema of the same rgpot:
+*Needs:* the generic xtb engine shared library from the [[https://github.com/OmniPotentRPC/rgpot][rgpot]] project, built separately. This repository does not build it. Set =pes.engine= in =examples/config/malonaldehyde-xtb.toml= to the path of that library. The text of the engine configuration (=testdata/malonaldehyde_xtb.capnp.txt=) and the saddle geometry (=testdata/malonaldehyde_saddle.con=) are in the repository. The engine reads an encoded message and refuses the text. =capnp= encodes it with the schema of the same rgpot:
 
 #+begin_src sh
 mkdir -p ../../build
 capnp encode /path/to/rgpot/CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
-  < testdata/malonaldehyde_xtb.capnp > ../../build/malonaldehyde_xtb.bin
+  < testdata/malonaldehyde_xtb.capnp.txt > ../../build/malonaldehyde_xtb.bin
 cargo run --release --bin spectral-instanton -- \
   scan examples/config/malonaldehyde-xtb.toml
 #+end_src
 
-=malonaldehyde_xtb.capnp= sets the SCF limit =accuracy = 0.0001=. The products are differences of forces, so their error comes from this limit. With libxtb 6.6.1 behind the interface of rgpot, 100 K then takes about 44,000 force calls, and =ln κ= is 6.587957 with a numerical error of =8.4e-5=. With =target = 1e-5= it takes 61,000 calls and the error is =7.4e-6=.
+=malonaldehyde_xtb.capnp.txt= sets the SCF limit =accuracy = 0.0001=. The products are differences of forces, so their error comes from this limit. With libxtb 6.6.1 behind the interface of rgpot, 100 K then takes about 44,000 force calls, and =ln κ= is 6.587957 with a numerical error of =8.4e-5=. With =target = 1e-5= it takes 61,000 calls and the error is =7.4e-6=.
 
 This engine does not reach =strictness = "certified"=. A larger =hvp_step_bohr= did not help. Asked for it, the program gives the rate with the error that it reaches and says that the noise of the forces is the reason.
 

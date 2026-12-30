@@ -328,7 +328,6 @@ fn scalar_linear_trace_comparator(
     v: &[f64],
     x: &[f64],
 ) -> f64 {
-    // L = [U; V^T] has shape (p + q) x r, so L^T L = U^T U + V V^T (r x r).
     let mut ltl = vec![0.0_f64; r * r];
     for i in 0..r {
         for j in 0..=i {
@@ -345,7 +344,6 @@ fn scalar_linear_trace_comparator(
     }
     let op_ltl = symmetric_spectral_norm(r, &ltl);
 
-    // ||X||_2^2 = ||X^T X||_2 (q x q).
     let mut xtx = vec![0.0_f64; q * q];
     for i in 0..q {
         for j in 0..=i {
@@ -522,7 +520,6 @@ pub fn certify_schur_rails(
         None => verified_gershgorin_or_diag_gap(p, &p_rm).ok_or(SchurRailsError::NoVerifiedGap)?,
     };
 
-    // 1. Exact single-rounding residuals R_X = B - P X and R_Y = U - P Y.
     let mut rx = vec![0.0_f64; p * q];
     let mut ry = vec![0.0_f64; p * r];
     gemm_exact_residual(&p_rm, &x_rm, &b_rm, p, p, q, &mut rx)
@@ -536,7 +533,6 @@ pub fn certify_schur_rails(
     let rx_frob = frob_upper_with_err(&rx, &err_rx).ok_or(SchurRailsError::InvalidInput)?;
     let ry_frob = frob_upper_with_err(&ry, &err_ry).ok_or(SchurRailsError::InvalidInput)?;
 
-    // 2. D_hat = sym(U^T Y), eta = ||D_hat||_inf + ||U||_F ||R_Y||_F / g.
     let mut neg_ut = transpose_rm(p, r, &u_rm);
     for w in &mut neg_ut {
         *w = -*w;
@@ -574,7 +570,6 @@ pub fn certify_schur_rails(
         return Err(SchurRailsError::EtaNotContracting);
     }
 
-    // 3. Exact symmetric congruence Q = sym(C - B^T X - X^T R_X).
     let mut m_left = vec![0.0_f64; q * 2 * p];
     let mut m_right = vec![0.0_f64; 2 * p * q];
     for i in 0..q {
@@ -636,7 +631,6 @@ pub fn certify_schur_rails(
         }
     }
 
-    // 4. Z_hat = V - U^T X and G = Z_hat^T Z_hat.
     let ut = transpose_rm(p, r, &u_rm);
     let mut zh = vec![0.0_f64; r * q];
     gemm_exact_residual(&ut, &x_rm, &v_rm, r, p, q, &mut zh)
@@ -681,7 +675,6 @@ pub fn certify_schur_rails(
         }
     }
 
-    // 5. Final structured envelope coefficients and trace width.
     let e_z = div_up(mul_up(u_frob, rx_frob), g);
     let rz = add_up(
         add_up(mul_up(mul_up(2.0, zh_frob), e_z), mul_up(e_z, e_z)),
@@ -792,7 +785,6 @@ pub fn sharp_schur_rails(
     let y_rm =
         solve_symmetric_proposal(p, r, &p_rm, &u_rm).ok_or(SchurRailsError::ProposalSolveFailed)?;
 
-    // D = sym(U^T Y)
     let mut d = vec![0.0_f64; r * r];
     for i in 0..r {
         for j in 0..=i {
@@ -809,7 +801,6 @@ pub fn sharp_schur_rails(
         return Err(SchurRailsError::EtaNotContracting);
     }
 
-    // S = sym(C - B^T X)
     let mut s_mat = vec![0.0_f64; q * q];
     for i in 0..q {
         for j in 0..=i {
@@ -822,7 +813,6 @@ pub fn sharp_schur_rails(
         }
     }
 
-    // Z = V - U^T X
     let mut z = vec![0.0_f64; r * q];
     for i in 0..r {
         for j in 0..q {
@@ -834,7 +824,6 @@ pub fn sharp_schur_rails(
         }
     }
 
-    // I - D and I + D are SPD since ||D||_2 = eta < 1.
     let mut imd = vec![0.0_f64; r * r];
     let mut ipd = vec![0.0_f64; r * r];
     for i in 0..r {
@@ -905,7 +894,6 @@ mod tests {
 
     #[test]
     fn signed_and_positive_pivots_enclose_400_exact_perturbed_cases() {
-        // 80 deterministic dyadic 3x3 pivots (half indefinite, half SPD) x 5 J choices.
         let mut seed = 0x2026_1229_u64;
         let mut next_dyadic = || -> f64 {
             seed = seed
@@ -1007,7 +995,6 @@ mod tests {
             let b = Array2::from_shape_vec((3, 2), vec![0.4, -0.3, 0.2, 0.5, -0.1, 0.6]).unwrap();
             let c = Array2::from_diag_elem(2, 10.0);
 
-            // eta = 0.99: sharp rails are ~1.99x tighter than symmetric envelope.
             let u99 =
                 Array2::from_shape_vec((3, 1), vec![(0.99 * 0.01_f64).sqrt(), 0.0, 0.0]).unwrap();
             let v99 = Array2::from_shape_vec((1, 2), vec![1.0, -2.0]).unwrap();
@@ -1021,7 +1008,6 @@ mod tests {
             let cert = solve_and_certify_schur_rails(&p, &b, &c, &u99, &v99, None).unwrap();
             assert!(cert.eta < 1.0 && cert.gap == 0.01);
 
-            // eta = 1.01: must refuse contraction!
             let u101 =
                 Array2::from_shape_vec((3, 1), vec![(1.01 * 0.01_f64).sqrt(), 0.0, 0.0]).unwrap();
             assert_eq!(

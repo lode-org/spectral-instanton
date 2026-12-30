@@ -26,6 +26,7 @@ build = { changelog_title = "Build & Packaging" }
 ci = { changelog_title = "CI & Automation" }
 style = { changelog_title = "Code Style", omit_from_changelog = true }
 chore = { changelog_title = "Maintenance", omit_from_changelog = true }
+news = { changelog_title = "News", omit_from_changelog = true }
 revert = { changelog_title = "Reverts", bump_patch = true }
 
 [changelog]

@@ -384,7 +384,7 @@ name, the geometry and the masses.
 [rgpot](https://github.com/OmniPotentRPC/rgpot) project, built separately.
 This repository does not build it. Set `pes.engine` in
 `examples/config/malonaldehyde-xtb.toml` to the path of that library. The
-text of the engine configuration (`testdata/malonaldehyde_xtb.capnp`) and
+text of the engine configuration (`testdata/malonaldehyde_xtb.capnp.txt`) and
 the saddle geometry (`testdata/malonaldehyde_saddle.con`) are in the
 repository. The engine reads an encoded message and refuses the text.
 `capnp` encodes it with the schema of the same rgpot:
@@ -392,12 +392,12 @@ repository. The engine reads an encoded message and refuses the text.
 ```sh
 mkdir -p ../../build
 capnp encode /path/to/rgpot/CppCore/rgpot/rpc/Potentials.capnp BuiltinParams \
-  < testdata/malonaldehyde_xtb.capnp > ../../build/malonaldehyde_xtb.bin
+  < testdata/malonaldehyde_xtb.capnp.txt > ../../build/malonaldehyde_xtb.bin
 cargo run --release --bin spectral-instanton -- \
   scan examples/config/malonaldehyde-xtb.toml
 ```
 
-`malonaldehyde_xtb.capnp` sets the SCF limit `accuracy = 0.0001`. The
+`malonaldehyde_xtb.capnp.txt` sets the SCF limit `accuracy = 0.0001`. The
 products are differences of forces, so their error comes from this
 limit. With libxtb 6.6.1 behind the interface of rgpot, 100 K then takes
 about 44,000 force calls, and `ln κ` is 6.587957 with a numerical error

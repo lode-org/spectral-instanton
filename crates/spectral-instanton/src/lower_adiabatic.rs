@@ -67,6 +67,14 @@ const STEPS: usize = 200;
 const HALVINGS: usize = 12;
 /// Distance of a stationary point from the exact one, as an energy over `k_B T`.
 const AT_REST: f64 = 1e-14;
+/// Steps of a search without progress that show the rounding in the states.
+const WITHOUT_PROGRESS: usize = 8;
+/// Largest rounding in which a search may end, over the thermal width of a coordinate or over
+/// `k_B T`. The logarithm of a rate changes by about as much.
+pub(crate) const LARGEST_ROUNDING: f64 = 1e-4;
+/// Places that show the rounding in an energy, and the step between them.
+const ROUNDING_PLACES: usize = 24;
+const ROUNDING_STEP: f64 = 1e-7;
 /// Displacement along a vibration for its third and fourth derivatives, over its width.
 const DISPLACEMENT: f64 = 0.05;
 
@@ -78,6 +86,55 @@ pub(crate) struct Local {
     pub hessian: Vec<f64>,
 }
 
+/// The rounding in the states as a search meets it: what its steps leave once they no longer make
+/// it smaller. The smooth states of a molecule are sums of large terms that cancel, so theirs
+/// depends on the molecule and can be far above that of the numbers themselves.
+#[derive(Default)]
+pub(crate) struct Rounding {
+    smallest: Option<f64>,
+    /// What the steps since then have left.
+    since: Vec<f64>,
+}
+
+impl Rounding {
+    /// Whether the search has met it, and this point `left` no more than most of them.
+    pub fn is_reached(&mut self, left: f64) -> bool {
+        if self.smallest.is_none_or(|smallest| left < 0.5 * smallest) {
+            self.smallest = Some(left);
+            self.since.clear();
+            return false;
+        }
+        self.since.push(left);
+        if self.since.len() < WITHOUT_PROGRESS {
+            return false;
+        }
+        let mut sorted = self.since.clone();
+        sorted.sort_by(f64::total_cmp);
+        let rounding = sorted[sorted.len() / 2];
+        rounding <= LARGEST_ROUNDING && left <= rounding
+    }
+}
+
+/// Rounding error of the energies of the states next to `x`: the scatter over a way so short that
+/// they are parabolas on it. It is the larger one of the two states.
+pub(crate) fn rounding_at<S: TwoStates>(states: &S, x: &[f64]) -> f64 {
+    let of = |which: usize| {
+        let energies: Vec<f64> = (0..ROUNDING_PLACES)
+            .map(|k| {
+                let place: Vec<f64> = x.iter().map(|x| x + k as f64 * ROUNDING_STEP).collect();
+                states.state(which, &place).energy
+            })
+            .collect();
+        let thirds = energies
+            .windows(4)
+            .map(|e| (e[3] - e[0]) - 3.0 * (e[2] - e[1]));
+        let thirds: Vec<f64> = thirds.collect();
+        // The square of a third difference has twenty times that of one energy.
+        blue_norm2(&thirds) / (20.0 * thirds.len() as f64).sqrt()
+    };
+    of(0).max(of(1))
+}
+
 /// Two diabatic states with their coupling, in atomic units.
 pub(crate) trait TwoStates {
     fn masses(&self) -> &[f64];
@@ -87,9 +144,10 @@ pub(crate) trait TwoStates {
 
     fn coupling(&self, x: &[f64]) -> Local;
 
-    /// Accepted gradient of the action of a golden-rule path on these states.
-    fn path_tolerance(&self) -> f64 {
-        LobattoGoldenOptions::default().newton_tolerance
+    /// Accepted gradient of the action of a golden-rule path on these states, and the smaller one
+    /// to which the search goes on while it can.
+    fn path_tolerance(&self, _beta: f64) -> (f64, Option<f64>) {
+        (LobattoGoldenOptions::default().newton_tolerance, None)
     }
 }
 
@@ -392,6 +450,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         };
         let mut x = start.to_vec();
         let mut local = self.local(&x);
+        let mut rounding = Rounding::default();
         for _ in 0..STEPS {
             let (gradient, hessian) = weighted(&local, masses);
             if !gradient.iter().chain(&hessian).all(|v| v.is_finite()) {
@@ -410,7 +469,8 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                     .zip(&mode)
                     .for_each(|(s, m)| *s += length * m);
             }
-            if distance * beta <= AT_REST {
+            let left = distance * beta;
+            if left <= AT_REST || rounding.is_reached(left.sqrt()) {
                 let below = curvatures.iter().filter(|c| **c <= 0.0).count();
                 if below != unstable {
                     return missing("the search ended at a point of another kind");
@@ -900,6 +960,28 @@ mod tests {
                 hessian: vec![0.0; 4],
             }
         }
+    }
+
+    #[test]
+    fn a_search_ends_at_the_rounding_and_not_before() {
+        let ends_at = |left: &dyn Fn(usize) -> f64| {
+            let mut rounding = Rounding::default();
+            (0..STEPS).find(|step| rounding.is_reached(left(*step)))
+        };
+        // A slow search still halves what is left now and then.
+        assert_eq!(ends_at(&|step| 0.9_f64.powi(step as i32)), None);
+        // Four quadratic steps, and then rounding between 1 and 3 times its size.
+        let rounded = |size: f64| {
+            move |step: usize| match step {
+                0..4 => 0.1_f64.powi(1 << step).max(size),
+                _ => size * (1 + step % 3) as f64,
+            }
+        };
+        for size in [1e-12, 1e-7, 3e-5] {
+            let step = ends_at(&rounded(size)).unwrap();
+            assert!(step < 20 && rounded(size)(step) <= 2.0 * size, "{size}");
+        }
+        assert_eq!(ends_at(&rounded(1e-3)), None);
     }
 
     #[test]

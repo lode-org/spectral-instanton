@@ -204,7 +204,7 @@ A saddle can be straight while its orbit is bent, or bent while its orbit is str
 ** =resonance=
 A bend that is stiff on both sides of a soft place of the barrier can hold a level between two barriers. The rate then passes at the energy of that level. No orbit shows it, and =ln_kappa= can be too low by several units.
 
-The check runs once per command where the bend is integrated. It follows the steepest-descent path and solves the coupled states of the bend along it with waves. Null at and above the crossover temperature, without a degenerate bend at the saddle, with =bend_integral = false=, with =[internal_rotation]=, and on a surface or route that leaves the bend out by default.
+The check runs once per command where the bend is integrated. It follows the steepest-descent path and solves the coupled states of the bend along it with waves. The modes across the path are measured at every third point and where the others do not predict them. Where 2 cm⁻¹ hold 3 % of the rate or more, they are measured at every point. Null at and above the crossover temperature, without a degenerate bend at the saddle, with =bend_integral = false=, with =[internal_rotation]=, and on a surface or route that leaves the bend out by default.
 
 | Field          | Meaning                                                                                                             |
 |----------------+---------------------------------------------------------------------------------------------------------------------|

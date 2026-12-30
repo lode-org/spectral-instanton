@@ -2504,8 +2504,8 @@ fn an_instanton_in_the_rate_is_checked_on_the_line() {
 }
 
 /// The product has a well behind the crossing and is open only behind a barrier. The levels do not get
-/// there, and at 150 K no instanton says so. The exact rate of the states without `y` is 5.443e-16
-/// per second, and that of the levels is 6.8e-26.
+/// there, and at 150 K no instanton says so. The exact rate, from the flux of outgoing waves in both
+/// coordinates, is 3.786e-16 per second, and that of the levels is 3.7e-26.
 #[test]
 fn the_levels_of_a_product_that_a_barrier_closes_have_no_known_error() {
     let model = Model {
@@ -2524,7 +2524,9 @@ fn the_levels_of_a_product_that_a_barrier_closes_have_no_known_error() {
         crossings: json!([[0.612_662_674_078_447_9]]),
         ..Model::shipped()
     };
-    let both = with_a_vibration(model, None);
+    let mut both = with_a_vibration(model, None);
+    both.product
+        .push(json!({ "coefficient": 0.01, "powers": { "x": 1, "y": 2 } }));
     let masses = [1.399_869_622_360_485_6, 2.0];
     let row = &both.run("levels-behind-a-barrier", &masses, &[150.0])["results"][0];
     assert_eq!(row["status"], "approximate", "{row}");
@@ -2535,7 +2537,7 @@ fn the_levels_of_a_product_that_a_barrier_closes_have_no_known_error() {
     assert!(row["ln_rate_error"].is_null(), "{row}");
     let warning = row["warning"].as_str().unwrap();
     let named =
-        "a barrier of 33.4 kcal/mol above the lowest level of the reactant closes the product";
+        "a barrier of 33.7 kcal/mol above the lowest level of the reactant closes the product";
     assert!(warning.contains(named), "{warning}");
 }
 

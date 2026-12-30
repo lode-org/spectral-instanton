@@ -845,6 +845,9 @@ pub struct ColdRate {
     /// against the propagated one, or zero where both legs are propagated.
     pub symmetry_bar: f64,
     pub forces: u64,
+    /// Part of `forces` that the orbit took at a corner of the curvature after its
+    /// points were doubled once. Zero on a rate read from a checkpoint.
+    pub corner_forces: u64,
     pub hvps: u64,
     pub action: f64,
     pub log_det: f64,
@@ -1360,6 +1363,45 @@ fn saddle_length(
         square += length(&rigid_block(&kin, k_count), k_count - 1, &rest[d..])?;
     }
     Ok(square.sqrt())
+}
+
+/// What [`SaddleBlocks::apply`] makes of `v` when it is applied twice, with one
+/// Cholesky factor for each block like [`saddle_length`]. `grid` may have many more
+/// points than `k_count`.
+fn saddle_solve(
+    saddle: &SaddleModes,
+    grid: &ChirpGrid,
+    k_count: usize,
+    rigid: bool,
+    v: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = v.len() / k_count;
+    let (kin, pot) = chirp::gram_matrices_on_many_nodes(k_count, grid)?;
+    let mut rest = v.to_vec();
+    let mut out = vec![0.0; v.len()];
+    for (mode, value) in saddle.vectors.iter().zip(&saddle.values) {
+        let along: Vec<f64> = v.chunks_exact(d).map(|row| dot(row, mode)).collect();
+        for (row, along) in rest.chunks_exact_mut(d).zip(&along) {
+            (row.iter_mut().zip(mode)).for_each(|(x, u)| *x -= along * u);
+        }
+        let factor = linalg::factor_positive_definite(&saddle_block(&kin, &pot, *value), k_count)?;
+        let along = linalg::solve_spd(&factor, &along).map_err(SiError::Spd)?;
+        for (row, along) in out.chunks_exact_mut(d).zip(&along) {
+            (row.iter_mut().zip(mode)).for_each(|(x, u)| *x += along * u);
+        }
+    }
+    if rigid {
+        let n = k_count - 1;
+        let factor = linalg::factor_positive_definite(&rigid_block(&kin, k_count), n)?;
+        for i in 0..d {
+            let column: Vec<f64> = rest[d..].iter().skip(i).step_by(d).copied().collect();
+            let column = linalg::solve_spd(&factor, &column).map_err(SiError::Spd)?;
+            for (row, x) in out[d..].chunks_exact_mut(d).zip(column) {
+                row[i] += x;
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3911,14 +3953,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     }
 
     fn saddle_precond(&self, local: &Local, k_count: usize) -> Result<Precond, SiError> {
-        self.saddle_precond_on(&local.grid, k_count)
-    }
-
-    /// [`Machine::saddle_precond`] with the integrals on `grid`.
-    fn saddle_precond_on(&self, grid: &ChirpGrid, k_count: usize) -> Result<Precond, SiError> {
         let mut blocks = SaddleBlocks::new(
             self.saddle,
-            grid,
+            &local.grid,
             k_count,
             self.d(),
             system_motion_for(self.pes, self.system)?,
@@ -3926,7 +3963,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         if declared_symmetry(self.pes, self.system)?
             .is_some_and(|symmetry| symmetry.translations > 0)
         {
-            blocks.enable_translation_root(grid)?;
+            blocks.enable_translation_root(&local.grid)?;
         }
         Ok(Precond::Saddle(blocks))
     }
@@ -8697,6 +8734,7 @@ fn with_own_rotor<P: Pes>(
     };
     Ok(ColdOrbit {
         forces: total(orbit.forces, own.forces)?,
+        corner_forces: total(orbit.corner_forces, own.corner_forces)?,
         hvps: total(orbit.hvps, own.hvps)?,
         force_noise: ForceNoise::of_both(own.force_noise, orbit.force_noise),
         measured_noise: ForceNoise::of_both(own.measured_noise, orbit.measured_noise),
@@ -9075,6 +9113,8 @@ pub(crate) struct ColdOrbit {
     residual_norm: f64,
     contraction_diagnostic: f64,
     forces: u64,
+    /// The part of them behind [`ColdRate::corner_forces`].
+    corner_forces: u64,
     hvps: u64,
     rungs: usize,
     rejected: usize,
@@ -9752,6 +9792,7 @@ fn correct_seeded_orbit<P: Pes>(
     let mut contraction_diagnostic = corrected.contraction_diagnostic.ok_or_else(|| {
         SiError::runtime("the seeded cold orbit ended without a contraction diagnostic")
     })?;
+    let mut corner_forces = 0;
     if !strict {
         corrected = machine.refined(corrected)?;
         let tol = accuracy.share();
@@ -9762,6 +9803,7 @@ fn correct_seeded_orbit<P: Pes>(
             corrected.local = refined.local;
             corrected.residual_norm = refined.residual_norm;
             contraction_diagnostic = refined.distance;
+            corner_forces = refined.further;
         }
         corrected.local.push = machine.pushed_by_noise(&corrected.point, &corrected.local, tol)?;
     }
@@ -9795,6 +9837,7 @@ fn correct_seeded_orbit<P: Pes>(
         residual_norm: corrected.residual_norm,
         contraction_diagnostic,
         forces,
+        corner_forces,
         hvps,
         rungs: 1,
         rejected: 0,
@@ -11350,6 +11393,7 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         residual_norm: corrected.residual_norm,
         contraction_diagnostic,
         forces,
+        corner_forces: 0,
         hvps,
         rungs: 1,
         rejected: 0,
@@ -11732,6 +11776,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         residual_norm,
         contraction_diagnostic,
         forces: orbit_forces,
+        corner_forces: 0,
         hvps: orbit_hvps,
         rungs,
         rejected,
@@ -12752,6 +12797,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         Ok(map) => map,
         Err(error) => return Err(refuse(error, linear)),
     };
+    let mut corner_forces = 0;
     let (
         point,
         local,
@@ -12912,6 +12958,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 marched.local = refined.local;
                 marched.residual_norm = refined.residual_norm;
                 marched.contraction_diagnostic = refined.distance;
+                corner_forces = refined.further;
             }
             marched.local.push = match machine.pushed_by_noise(&marched.point, &marched.local, tol)
             {
@@ -12948,6 +12995,7 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         residual_norm,
         contraction_diagnostic,
         forces: orbit_forces,
+        corner_forces,
         hvps: orbit_hvps,
         rungs,
         rejected,
@@ -13154,6 +13202,7 @@ fn finish_with_hill<P: Pes>(
         residual_norm,
         contraction_diagnostic,
         forces: orbit_forces,
+        corner_forces,
         hvps: orbit_hvps,
         rungs,
         rejected,
@@ -14307,6 +14356,7 @@ fn finish_with_hill<P: Pes>(
         roundoff_bar: split.roundoff_bar,
         symmetry_bar: split.symmetry_bar,
         forces,
+        corner_forces: *corner_forces,
         hvps,
         action,
         log_det: det_raw,
@@ -15663,6 +15713,7 @@ fn read_rate(
         roundoff_bar,
         symmetry_bar,
         forces,
+        corner_forces: 0,
         hvps,
         action,
         log_det,
@@ -21645,6 +21696,7 @@ pub(crate) mod tests {
             roundoff_bar: 1e-10,
             symmetry_bar: 0.0,
             forces: 1,
+            corner_forces: 0,
             hvps: 2,
             action: 0.3,
             log_det: 0.4,
@@ -25150,6 +25202,7 @@ pub(crate) mod tests {
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             action: 0.0,
             log_det: 0.0,
@@ -28645,6 +28698,7 @@ pub(crate) mod tests {
                 roundoff_bar,
                 symmetry_bar,
                 forces: _,
+                corner_forces: _,
                 hvps: _,
                 action,
                 log_det,
@@ -32613,6 +32667,7 @@ pub(crate) mod tests {
             roundoff_bar: 0.0,
             symmetry_bar: 0.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             action: 0.0,
             log_det: 0.0,
@@ -35617,8 +35672,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The Cholesky factors give the length that the roots of the preconditioner
-    /// give, with and without rigid motion.
+    /// The Cholesky factors give the length and the step that the roots of the
+    /// preconditioner give, with and without rigid motion.
     #[test]
     fn a_length_needs_no_root_of_the_preconditioner() -> Result<(), SiError> {
         let (k_count, d) = (24, 3);
@@ -35642,10 +35697,16 @@ pub(crate) mod tests {
             if rigid {
                 blocks.enable_translation_root(&grid)?;
             }
-            let root = norm(&blocks.apply(&v));
+            let applied = blocks.apply(&v);
+            let root = norm(&applied);
             let length = saddle_length(&saddle, &grid, k_count, rigid, &v)?;
             assert!((length - root).abs() < 1e-11 * root, "{length:e} {root:e}");
             lengths.push(length);
+            let twice = blocks.apply(&applied);
+            let step = saddle_solve(&saddle, &grid, k_count, rigid, &v)?;
+            let apart: Vec<f64> = step.iter().zip(&twice).map(|(a, b)| a - b).collect();
+            let apart = norm(&apart);
+            assert!(apart < 1e-11 * norm(&twice), "{apart:e}");
         }
         assert!(lengths[0] > 1.01 * lengths[1]);
         saddle.values[1] = f64::NAN;
@@ -39170,6 +39231,7 @@ pub(crate) mod tests {
             residual_norm: 0.0,
             contraction_diagnostic: 1.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             rungs: 1,
             rejected: 0,
@@ -41015,6 +41077,7 @@ pub(crate) mod tests {
             residual_norm: 0.0,
             contraction_diagnostic: 1.0,
             forces: 0,
+            corner_forces: 0,
             hvps: 0,
             rungs: 1,
             rejected: 0,

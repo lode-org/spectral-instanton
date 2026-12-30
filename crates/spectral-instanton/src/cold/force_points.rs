@@ -16,8 +16,8 @@
 //! sees. Its finest forces give them, and the orbit is corrected for them last.
 
 use super::{
-    every_second_node, inf_norm, keep_mirrored, lift, mass_scaled, norm, project, LastCorrection,
-    Local, Machine, Point, Precond, HALVING, ORBIT_ERROR_SHARE,
+    every_second_node, inf_norm, keep_mirrored, lift, mass_scaled, norm, project, saddle_solve,
+    LastCorrection, Local, Machine, Point, Precond, HALVING, ORBIT_ERROR_SHARE,
 };
 use crate::chirp::{self, ChirpGrid};
 use crate::error::SiError;
@@ -81,6 +81,8 @@ pub(super) struct Refined {
     pub residual_norm: f64,
     /// Length of the correction that is left.
     pub distance: f64,
+    /// Forces that it took after the first doubling of the points.
+    pub further: u64,
 }
 
 /// What more points change in the force integral on the path of an orbit.
@@ -142,6 +144,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         if !matters(LEFT_AT_A_KINK * shown, ORBIT_ERROR_SHARE * tol) {
             return Ok(None);
         }
+        let doubled = self.counter.gradient + local.grid.m as u64;
         let mut finer = self.finer(point, local, &pre, None, tol)?;
         // A reflection that the warmer orbits have is gone behind a corner.
         if !finer.only_noise {
@@ -202,21 +205,17 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             if settled && !finer.noise {
                 let more = more.as_deref();
                 if let Some(wider) = self.with_more_cosines(&point, &local, more, close, tol)? {
-                    return Ok(Some(wider));
+                    let further = self.counter.gradient - doubled;
+                    return Ok(Some(Refined { further, ..wider }));
                 }
             }
             let rest = match more {
                 Some(more) => longest_with_both(rest, more),
                 None => rest,
             };
-            return Ok(Some(self.with_error(
-                point,
-                local,
-                found,
-                &rest,
-                None,
-                finer.noise,
-            )?));
+            let further = self.counter.gradient - doubled;
+            let refined = self.with_error(point, local, found, &rest, None, finer.noise)?;
+            return Ok(Some(Refined { further, ..refined }));
         }
     }
 
@@ -321,6 +320,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         finest: &[f64],
     ) -> Result<Option<Beyond>, SiError> {
         let d = self.d();
+        let rigid = self.saddle_has_rigid_root()?;
         let grid = ChirpGrid::new(local.grid.map, local.grid.beta, finest.len() / d - 1)?;
         // The correction in the upper half of `k_count` cosines.
         let upper = |k_count: usize| -> Result<Vec<f64>, SiError> {
@@ -336,8 +336,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
                 .take(k_count / 2 * d)
                 .for_each(|v| *v = 0.0);
             keep_mirrored(&mut residual, self.linear.mirror.as_deref());
-            let pre = self.saddle_precond_on(&grid, k_count)?;
-            Ok(pre.apply(&pre.apply(&residual)))
+            saddle_solve(self.saddle, &grid, k_count, rigid, &residual)
         };
         let k_count = 2 * point.k_count;
         if grid.m < 2 * k_count {
@@ -439,6 +438,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         Ok(Refined {
             residual_norm: inf_norm(&found.residual)?,
             distance: found.size + self.correction_norm(rest, 0.0, k_count) + open,
+            further: 0,
             point,
             local,
         })

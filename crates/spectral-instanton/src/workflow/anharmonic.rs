@@ -1174,8 +1174,15 @@ impl Base {
         // Where the row recommends the plain rate, the uniform one agrees with it
         // within a bar that is wider than the one here. What the continued shape
         // and the choice of orbits change is not in the correction. What the uniform
-        // rate can have of the push of the zero-point energy is in it.
+        // rate can have of the push of the zero-point energy is in it. So is what a row
+        // with its own orbit has of the orbits near the crossover.
         let uniform = row.uniform.as_ref().and_then(|own| {
+            if let Some(alone) = &own.without_step {
+                let bar = alone.bar.continuation + alone.bar.orbits + alone.bar.numerical;
+                let charged = own.products + own.charged;
+                let bar = own.bar.numerical.map(|_| bar + charged);
+                return Some((alone.ln_kappa - alone.zero_point_push, bar));
+            }
             let parts = [own.bar.continuation, own.bar.orbits, own.bar.numerical];
             let without_push = own.ln_kappa? - own.zero_point_push.unwrap_or(0.0);
             Some((without_push, parts.into_iter().sum()))

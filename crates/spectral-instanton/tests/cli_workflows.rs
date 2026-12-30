@@ -327,6 +327,53 @@ fn one_rate_is_recommended_through_the_crossover() {
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
+/// Where the rows begin to take the orbit of their own temperature, and where they no
+/// longer have a part of the orbits near the crossover.
+#[test]
+fn the_recommended_rate_has_no_step_where_the_own_orbit_takes_over() {
+    let directory = temporary_directory("spectral-instanton-no-step");
+    let config = directory.join("eckart.toml");
+    let rates = |opacity: f64, temperatures: &[f64]| -> Vec<[f64; 3]> {
+        let text = THROUGH_THE_CROSSOVER
+            .replace(
+                "[330.0, 300.0, 299.0, 270.0, 240.0, 150.0]",
+                &format!("{temperatures:?}"),
+            )
+            .replace("opacity = 12.0", &format!("opacity = {opacity:?}"));
+        std::fs::write(&config, text).expect("write config");
+        let output = run("rate", &config, "json");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+        let rows = report["results"].as_array().expect("rows").iter();
+        rows.map(|row| {
+            assert_eq!(row["status"], "ok");
+            let best = &row["recommended"];
+            let values = [&best["ln_kappa"], &best["bar"], &row["ln_kappa"]];
+            values.map(|value| value.as_f64().expect("a number"))
+        })
+        .collect()
+    };
+    for opacity in [6.0, 12.0, 40.0] {
+        let around = |ratio: f64| [ratio - 1.0e-4, ratio, ratio + 1.0e-4].map(|at| 300.0 / at);
+        let rows = rates(opacity, &[around(1.22), around(2.0)].concat());
+        for side in rows.chunks(3) {
+            for pair in side.windows(2) {
+                // What the plain rate changes by has no step.
+                let own = pair[1][2] - pair[0][2];
+                let step = pair[1][0] - pair[0][0] - own;
+                assert!(step.abs() < 2.0e-3 * pair[0][1], "{opacity}: {step}");
+                let wider = pair[1][1] - pair[0][1];
+                assert!(wider.abs() < 2.0e-3, "{opacity}: {wider}");
+            }
+        }
+    }
+    let between = 300.0 / 1.5;
+    assert_eq!(
+        rates(12.0, &[between])[0],
+        rates(12.0, &[290.0, between, 100.0])[1]
+    );
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
 #[test]
 fn the_uniform_rate_leaves_the_plain_one_and_the_orbit_command_alone() {
     let directory = temporary_directory("spectral-instanton-uniform-off");
@@ -1052,7 +1099,7 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
 fn h_ch4_has_a_rate_at_and_above_the_crossover() {
     let directory = temporary_directory("spectral-instanton-cbe-crossover");
     let text = h_ch4_cbe_example()
-        .replace("[300.0]", "[341.0, 300.0]")
+        .replace("[300.0]", "[341.0, 300.0, 280.0, 279.0]")
         .replace("\"certified\"", "\"production\"");
     let config = directory.join("h-ch4.toml");
     std::fs::write(&config, text).expect("write config");
@@ -1068,6 +1115,10 @@ fn h_ch4_has_a_rate_at_and_above_the_crossover() {
     assert_eq!(recommended["formula"], "uniform");
     let error = recommended["ln_kappa"].as_f64().expect("rate") - 1.486;
     assert!(error.abs() < recommended["bar"].as_f64().expect("bar"));
+    // The rows from 279 K down have an orbit of their own. That was a step of 0.17.
+    let [above, below] =
+        [2, 3].map(|at| rows[at]["recommended"]["ln_kappa"].as_f64().expect("rate"));
+    assert!((0.0..0.05).contains(&(below - above)), "{above} {below}");
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 

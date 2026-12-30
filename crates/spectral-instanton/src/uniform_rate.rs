@@ -1287,8 +1287,7 @@ impl CrossoverFamily {
         let mut found = rate(self, ratio)?;
         let end = Self::OWN_ORBIT_FROM;
         if ratio > 1.0 && ratio < end {
-            let own = self.orbits.iter().find(|orbit| orbit.is_at(end));
-            let colder = match own.map(OwnOrbit::uniform) {
+            let colder = match self.orbit_at_end().map(OwnOrbit::uniform) {
                 Some(Ok(own)) => Ok(own),
                 _ => self.colder(end),
             };
@@ -1297,6 +1296,12 @@ impl CrossoverFamily {
             }
         }
         Ok(found)
+    }
+
+    /// The orbit at [`CrossoverFamily::OWN_ORBIT_FROM`].
+    pub(crate) fn orbit_at_end(&self) -> Option<&OwnOrbit> {
+        let end = Self::OWN_ORBIT_FROM;
+        self.orbits.iter().find(|orbit| orbit.is_at(end))
     }
 
     fn held(&self, ratio: f64) -> Result<CrossoverRate, SiError> {

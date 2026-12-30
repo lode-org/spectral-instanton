@@ -22,8 +22,8 @@ use crate::loose_modes::LooseModes;
 use crate::rotation::angle_slope;
 use crate::uniform_rate::{crossover_beta_of, known_saddle, SolvedOrbit};
 use crate::{
-    cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
-    ForceNoise, OwnOrbit, Pes, SiError, KB_DEFAULT,
+    cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverBar, CrossoverFamily,
+    CrossoverRate, ForceNoise, OwnOrbit, Pes, SiError, KB_DEFAULT,
 };
 
 /// Part of the bar below which the plain and the uniform rate count as one, and the
@@ -42,6 +42,9 @@ const ESTIMATE_MARGIN: f64 = 1.5;
 /// Largest estimate that a rate goes without the integral for, whatever its bar
 /// is. A softer bend is close to the temperature where the orbit splits.
 const ESTIMATE_LIMIT: f64 = 0.3;
+
+/// Just above the temperature from which a row has its own orbit.
+const HOTTER: f64 = CrossoverFamily::OWN_ORBIT_FROM * (1.0 - 1.0e-9);
 
 /// Bar of the rate from the barrier top below which no orbits are looked for,
 /// and the same over the error of the integral over the soft modes.
@@ -181,6 +184,10 @@ pub struct UniformSummary {
     /// saddle, and its error. The rate there leaves this integral out.
     #[serde(skip)]
     pub soft_at_saddle: Option<(f64, f64)>,
+    /// The uniform rate of the orbit of the row alone, where `ln_kappa` has a part of
+    /// the [`Step`].
+    #[serde(skip)]
+    pub without_step: Option<CrossoverRate>,
     /// Why the bar lacks what the zero-point energy does to the barrier top.
     #[serde(skip)]
     pub across_lost: Option<String>,
@@ -464,6 +471,7 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
     }
     let (ln_kappa, numerical) = match (formula, &row.uniform, over_soft_mode(row)) {
         (Some(Formula::Uniform), Some(uniform), _) => (uniform.ln_kappa?, uniform.bar.numerical),
+        (Some(Formula::Plain), ..) => (row.recommended.as_ref()?.ln_kappa, row.stopping_bar.total),
         (Some(Formula::FromReactantLevel), Some(uniform), _) => {
             (row.recommended.as_ref()?.ln_kappa, uniform.bar.numerical)
         }
@@ -484,8 +492,8 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
                 uniform.bar.numerical.zip(bar).map(|(own, bar)| own + bar),
             )
         }
-        (Some(formula), _, Some((integrated, ln_kappa, bar))) if formula == integrated => {
-            (ln_kappa, bar)
+        (Some(formula), _, Some((integrated, _, bar))) if formula == integrated => {
+            (row.recommended.as_ref()?.ln_kappa, bar)
         }
         _ => (row.ln_kappa?, row.stopping_bar.total),
     };
@@ -644,6 +652,22 @@ pub(super) fn add_uniform<P: Pes>(
         });
         (family.map_err(|error| error.to_string()), calls)
     };
+    let closer_to = |family: &Result<CrossoverFamily, String>,
+                     pes: &mut P,
+                     monitor: &mut _,
+                     summary: &mut CrossoverSummary,
+                     neighbours: &mut Neighbours| {
+        let known = family.as_ref().map_or(&[][..], |family| &family.orbits);
+        let (closer, calls) = counted(pes, monitor, |pes| {
+            CrossoverFamily::of_saddle(pes, system, &modes, &options, Some(known))
+        });
+        summary.count(calls);
+        let closer = closer.ok()?;
+        summary.list(&closer);
+        neighbours.add(&closer, true);
+        summary.refusal = None;
+        Some(closer)
+    };
     let mut tops = Tops::new(config, pes);
     let mut from_top: Vec<AtTop> = Vec::new();
     from_top.resize_with(report.results.len(), AtTop::default);
@@ -671,8 +695,8 @@ pub(super) fn add_uniform<P: Pes>(
             if is_lost(at, ratio) || top.needs_no_orbits() {
                 return false;
             }
-            ratio < CrossoverFamily::OWN_ORBIT_FROM
-                || (row.ln_kappa.is_none() && ratio <= CrossoverFamily::COLDEST)
+            ratio < CrossoverFamily::COLDEST
+                || (row.ln_kappa.is_none() && ratio == CrossoverFamily::COLDEST)
         })
         .then(|| {
             let (family, calls) = usual(pes, monitor);
@@ -680,6 +704,7 @@ pub(super) fn add_uniform<P: Pes>(
             family
         });
     let mut closer: Option<Option<CrossoverFamily>> = None;
+    let mut step: Option<Option<Step>> = None;
     for (at, ((row, mut orbit), top)) in
         (report.results.iter_mut().zip(orbits).zip(from_top)).enumerate()
     {
@@ -693,6 +718,7 @@ pub(super) fn add_uniform<P: Pes>(
         let mut own = None;
         let mut off_closer = false;
         let mut shared = true;
+        let mut over = None;
         let rate = if integrated_formula(row).is_some() {
             Err(
                 "the plain orbit is unstable against the integrated mode at this temperature"
@@ -770,18 +796,7 @@ pub(super) fn add_uniform<P: Pes>(
                         family
                     });
                     let closer = closer.get_or_insert_with(|| {
-                        let known = family.as_ref().map_or(&[][..], |family| &family.orbits);
-                        let (closer, calls) = counted(pes, monitor, |pes| {
-                            CrossoverFamily::of_saddle(pes, system, &modes, &options, Some(known))
-                        });
-                        summary.count(calls);
-                        let closer = closer.ok();
-                        if let Some(closer) = &closer {
-                            summary.list(closer);
-                            neighbours.add(closer, true);
-                            summary.refusal = None;
-                        }
-                        closer
+                        closer_to(family, pes, monitor, &mut summary, &mut neighbours)
                     });
                     let tries: [(_, Form, _); 3] = [
                         (closer.as_ref(), CrossoverFamily::uniform, true),
@@ -819,6 +834,18 @@ pub(super) fn add_uniform<P: Pes>(
                 shared |= taken;
                 off_closer &= !taken;
             }
+            if let (Some(family), true) = (&family, is_far && !shared) {
+                let step = step.get_or_insert_with(|| {
+                    let mut closer = || {
+                        let found = closer.get_or_insert_with(|| {
+                            closer_to(family, pes, monitor, &mut summary, &mut neighbours)
+                        });
+                        found.clone()
+                    };
+                    Step::between(family.as_ref().ok(), &mut closer)
+                });
+                over = step.filter(|_| ratio < CrossoverFamily::COLDEST);
+            }
             rate
         };
         // A row without a plain rate had no orbit to search for a jump.
@@ -842,7 +869,7 @@ pub(super) fn add_uniform<P: Pes>(
         let across_lost = (top.across.as_ref()).and_then(|across| across.as_ref().err().cloned());
         let (rate, source) = top.or_orbits(rate);
         force_jump = force_jump.filter(|_| source.0 == UniformSource::Orbits);
-        apply(row, rate, source.0, ratio, calls);
+        apply(row, rate, source.0, ratio, calls, over);
         if rests {
             row.bend_estimate = soft.map(|soft| estimate_of(soft, source));
         } else if let Some(uniform) = &mut row.uniform {
@@ -1129,6 +1156,7 @@ fn apply(
     source: UniformSource,
     ratio: f64,
     calls: UniformCalls,
+    over: Option<Step>,
 ) {
     let mut summary = UniformSummary {
         temperature_ratio: 1.0 / ratio,
@@ -1137,6 +1165,13 @@ fn apply(
     };
     match rate {
         Ok((rate, products, noise)) => {
+            let mut best = recommend(row, &rate, ratio);
+            summary.plain_is_wrong = contradicted(row.ln_kappa, &rate).is_some();
+            summary.without_step = over.map(|_| rate);
+            let rate = match over {
+                Some(step) => step.carry(rate, ratio, &mut best),
+                None => rate,
+            };
             summary.products = products;
             // A row whose own search measured the noise keeps that.
             if let (None, Some(noise)) = (row.stopping_bar.force_noise, noise) {
@@ -1156,8 +1191,7 @@ fn apply(
                 numerical: Some(rate.bar.numerical),
                 soft_modes: None,
             };
-            summary.plain_is_wrong = contradicted(row, &rate).is_some();
-            row.recommended = Some(recommend(row, &rate, ratio));
+            row.recommended = Some(best);
             if row_is_refused(row.status, row.refusal.is_some()) {
                 row.status = "ok";
                 row.plain_refusal = row.refusal.take();
@@ -1169,6 +1203,112 @@ fn apply(
         }
     }
     row.uniform = Some(summary);
+}
+
+/// How the rate and its bar change where the rows begin to take the orbit of their own
+/// temperature: from that orbit alone to what a row just above it recommends, which
+/// rests on the orbits of the family together. Down to
+/// [`CrossoverFamily::COLDEST`] the rows with their own orbit go over from the one to
+/// the other, so that `ln κ` has no step in the temperature.
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    ln_kappa: f64,
+    zero_point_push: f64,
+    bar: CrossoverBar,
+}
+
+impl Step {
+    /// `closer` finds the other family, for a rate that the usual one refuses. `None`
+    /// where one of the two sides has no rate.
+    fn between(
+        family: Option<&CrossoverFamily>,
+        closer: &mut dyn FnMut() -> Option<CrossoverFamily>,
+    ) -> Option<Self> {
+        let mut hotter = family.and_then(|family| family.uniform(HOTTER * family.beta_c).ok());
+        let mut own = family.and_then(CrossoverFamily::orbit_at_end).copied();
+        if hotter.is_none() {
+            let closer = closer();
+            own = own.or_else(|| closer.as_ref()?.orbit_at_end().copied());
+            let read = |family: Option<&CrossoverFamily>, form: Form| {
+                family.and_then(|family| form(family, HOTTER * family.beta_c).ok())
+            };
+            hotter = read(closer.as_ref(), CrossoverFamily::uniform)
+                .or_else(|| read(closer.as_ref(), CrossoverFamily::bounded))
+                .or_else(|| read(family, CrossoverFamily::bounded));
+        }
+        let own = own?;
+        let colder = own.uniform().ok()?;
+        let of_energies = family.and_then(|f| f.over_energies(HOTTER * f.beta_c).ok());
+        let hotter = hotter.unwrap_or(colder);
+        let hotter = of_energies.map_or(hotter, |other| hotter.beside(other).0);
+        let best = beside_plain(own.ln_kappa, &hotter);
+        let is_plain = best.formula == Formula::Plain;
+        let apart = (best.ln_kappa - hotter.ln_kappa).abs();
+        let push = if is_plain {
+            0.0
+        } else {
+            hotter.zero_point_push
+        };
+        Some(Self {
+            ln_kappa: best.ln_kappa - colder.ln_kappa,
+            zero_point_push: push - colder.zero_point_push,
+            bar: CrossoverBar {
+                next_order: hotter.bar.next_order - colder.bar.next_order,
+                continuation: hotter.bar.continuation + apart - colder.bar.continuation,
+                orbits: hotter.bar.orbits - colder.bar.orbits,
+                zero_point_push: hotter.bar.zero_point_push - colder.bar.zero_point_push,
+                numerical: hotter.bar.numerical - colder.bar.numerical,
+            },
+        })
+    }
+
+    /// The rate of an orbit at `ratio` with its part of the step, and the same for `best`,
+    /// the recommendation that rests on it.
+    fn carry(&self, own: CrossoverRate, ratio: f64, best: &mut Recommendation) -> CrossoverRate {
+        let [hot, cold] = [CrossoverFamily::OWN_ORBIT_FROM, CrossoverFamily::COLDEST];
+        let share = ((cold - ratio) / (cold - hot)).clamp(0.0, 1.0);
+        let part = |own: f64, step: f64| (own + share * step).max(0.0);
+        let mut bar = CrossoverBar {
+            next_order: part(own.bar.next_order, self.bar.next_order),
+            continuation: part(own.bar.continuation, self.bar.continuation),
+            orbits: part(own.bar.orbits, self.bar.orbits),
+            zero_point_push: part(own.bar.zero_point_push, self.bar.zero_point_push),
+            numerical: part(own.bar.numerical, self.bar.numerical),
+        };
+        // One part can lose more than it has. The others of the formula give that back.
+        let whole = own.bar.total() + share * self.bar.total();
+        let formula = bar.next_order + bar.continuation + bar.orbits;
+        let rest = whole - bar.zero_point_push - bar.numerical;
+        if formula > 0.0 {
+            let scale = (rest / formula).clamp(0.0, 1.0);
+            bar.next_order *= scale;
+            bar.continuation *= scale;
+            bar.orbits *= scale;
+        }
+        let rate = CrossoverRate {
+            ln_kappa: own.ln_kappa + share * self.ln_kappa,
+            zero_point_push: own.zero_point_push + share * self.zero_point_push,
+            bar,
+            ..own
+        };
+        let before = best.ln_kappa;
+        let of_plain = match best.formula {
+            Formula::Plain => 1.0 - share,
+            _ => 0.0,
+        };
+        best.ln_kappa = of_plain * before + (1.0 - of_plain) * rate.ln_kappa;
+        best.bar = Some(rate.bar.total() + of_plain * (before - own.ln_kappa).abs());
+        best.zero_point_push = rate.bar.zero_point_push;
+        best.numerical = rate.bar.numerical;
+        let _ = write!(
+            best.reason,
+            ". From {hot} to {cold} times the inverse crossover temperature the rate goes over \
+             from that of the orbits near the crossover to that of its own orbit, which moves \
+             ln kappa by {:+.1e} here",
+            best.ln_kappa - before
+        );
+        rate
+    }
 }
 
 /// Largest distance of the plain rate from the one over a soft mode at which the
@@ -1786,7 +1926,8 @@ fn or_integrated(row: &RateRecord, best: Recommendation, counts: f64) -> Recomme
     match best.formula {
         Formula::Plain => Recommendation {
             formula: integral,
-            ln_kappa: integrated,
+            // The plain rate can have a part of the uniform one, see [`Step`].
+            ln_kappa: integrated + (best.ln_kappa - row.ln_kappa.unwrap_or(best.ln_kappa)),
             bar,
             zero_point_push,
             numerical: best.numerical,
@@ -2142,27 +2283,15 @@ fn plain_alone(row: &RateRecord, reason: &str) -> Option<Recommendation> {
 
 /// The plain rate that the orbits farther below the crossover give for the row,
 /// where its own does not follow them.
-fn contradicted(row: &RateRecord, rate: &CrossoverRate) -> Option<f64> {
-    let gap = (row.ln_kappa? - rate.neighbours_plain?).abs();
+fn contradicted(plain: Option<f64>, rate: &CrossoverRate) -> Option<f64> {
+    let gap = (plain? - rate.neighbours_plain?).abs();
     let agrees = gap <= NEIGHBOUR_TOLERANCE;
     rate.neighbours_plain.filter(|_| !agrees)
 }
 
 fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendation {
-    let total = rate.bar.total();
-    let zero_point_push = rate.bar.zero_point_push;
-    let numerical = rate.bar.numerical;
-    let bar = total - zero_point_push;
-    let uniform = |reason: String| Recommendation {
-        formula: Formula::Uniform,
-        ln_kappa: rate.ln_kappa,
-        bar: Some(total),
-        reason,
-        zero_point_push,
-        numerical,
-    };
     let Some(plain) = row.ln_kappa else {
-        return uniform(if ratio <= 1.0 {
+        let reason = if ratio <= 1.0 {
             "the plain rate needs a tunnelling orbit, and there is none at or above the crossover \
              temperature"
                 .to_string()
@@ -2172,11 +2301,32 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
                 .as_ref()
                 .map_or("", |Refusal { reason, .. }| reason);
             format!("the plain rate was refused at this temperature: {why}")
-        });
+        };
+        return uniform_for(rate, reason);
     };
+    beside_plain(plain, rate)
+}
+
+fn uniform_for(rate: &CrossoverRate, reason: String) -> Recommendation {
+    Recommendation {
+        formula: Formula::Uniform,
+        ln_kappa: rate.ln_kappa,
+        bar: Some(rate.bar.total()),
+        reason,
+        zero_point_push: rate.bar.zero_point_push,
+        numerical: rate.bar.numerical,
+    }
+}
+
+/// The one of the two rates that a row with both recommends.
+fn beside_plain(plain: f64, rate: &CrossoverRate) -> Recommendation {
+    let total = rate.bar.total();
+    let zero_point_push = rate.bar.zero_point_push;
+    let bar = total - zero_point_push;
+    let uniform = |reason| uniform_for(rate, reason);
     let gap = (plain - rate.ln_kappa).abs();
     let differ = gap > (SAME_RATE * bar).min(SAME_RATE_WITHIN);
-    if let Some(expected) = contradicted(row, rate) {
+    if let Some(expected) = contradicted(Some(plain), rate) {
         return uniform(format!(
             "the plain rate does not follow the orbits farther below the crossover temperature, \
              which give ln kappa = {expected:.3} for it"
@@ -2206,7 +2356,7 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
         ln_kappa: plain,
         bar: Some(total + gap),
         zero_point_push,
-        numerical,
+        numerical: rate.bar.numerical,
         reason: format!(
             "far below the crossover temperature the two are the same rate: they differ by \
              {gap:.1e}, less than a tenth of the bar"
@@ -2302,6 +2452,7 @@ pub(super) mod tests {
                 UniformSource::Orbits,
                 0.98,
                 calls,
+                None,
             );
             assert_eq!((row.status, row.ln_kappa), ("ok", None));
             assert!(row.stopping_bar.total.is_none() && row.stopping_bar.target_met.is_none());
@@ -2317,6 +2468,57 @@ pub(super) mod tests {
             ] {
                 assert_eq!(csv_cell(&csv, name).parse().ok(), value, "{name}");
                 assert_eq!(bar[name].as_f64(), value, "{name}");
+            }
+        }
+    }
+
+    /// At the hot end of its range a row gets the rate and the bar of the row above it,
+    /// at the cold end it keeps its own, and the parts of the bar stay its sum.
+    #[test]
+    fn a_row_with_its_own_orbit_goes_over_from_the_rate_above_it() {
+        let rate = |ln_kappa, [next_order, continuation, orbits, numerical]: [f64; 4]| {
+            let bar = CrossoverBar {
+                next_order,
+                continuation,
+                orbits,
+                numerical,
+                zero_point_push: 0.0,
+            };
+            CrossoverRate {
+                ln_kappa,
+                bar,
+                zero_point_push: 0.0,
+                neighbours_plain: None,
+            }
+        };
+        let own = rate(4.0, [0.5, 0.0, 0.0, 0.25]);
+        let step = Step {
+            ln_kappa: 0.25,
+            zero_point_push: 0.0,
+            // The continuation of the row is smaller than what it loses here.
+            bar: rate(0.0, [0.125, -0.25, 0.0625, 0.0]).bar,
+        };
+        let [hot, cold] = [CrossoverFamily::OWN_ORBIT_FROM, CrossoverFamily::COLDEST];
+        for (plain, formula) in [(4.03125, Formula::Plain), (4.5, Formula::Uniform)] {
+            for (ratio, share) in [(hot, 1.0), (0.5 * (hot + cold), 0.5), (cold, 0.0)] {
+                let mut best = recommend(&row(plain, plain), &own, ratio);
+                assert_eq!(best.formula, formula);
+                let moved = step.carry(own, ratio, &mut best);
+                let of_plain = if formula == Formula::Plain {
+                    1.0 - share
+                } else {
+                    0.0
+                };
+                let close = |a: f64, b: f64| assert!((a - b).abs() < 1.0e-12, "{a} {b}");
+                close(moved.ln_kappa, 4.0 + 0.25 * share);
+                close(moved.bar.total(), 0.75 - 0.0625 * share);
+                close(
+                    best.ln_kappa,
+                    of_plain * plain + (1.0 - of_plain) * moved.ln_kappa,
+                );
+                let apart = of_plain * (plain - own.ln_kappa);
+                close(best.bar.expect("a bar"), moved.bar.total() + apart);
+                assert_eq!((moved.bar.continuation, moved.bar.numerical), (0.0, 0.25));
             }
         }
     }

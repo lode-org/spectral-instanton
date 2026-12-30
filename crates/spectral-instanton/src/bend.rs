@@ -4402,11 +4402,16 @@ mod tests {
         let split = [-7.0, -2.2, -2.2, 1.7, 1.7, 5.0, 9.0, 11.0, 14.0];
         assert_eq!(found(&uncoupled(&split)), [-2.2]);
         // Two unequal modes far below every pair are the only ones, softer than 2.7.
-        let unequal = [-7.0, 1.2, 2.7, 8.4, 8.4, 9.6, 9.6, 14.0, 19.0];
-        assert_eq!(found(&uncoupled(&unequal)), [1.8]);
+        // The stiff modes make room for the wider blocks, where the pairs converge.
+        let with_pair = |pair: f64| -> Vec<f64> {
+            [-7.0, 1.2, 2.7, pair, pair, 9.6, 9.6, 14.0, 19.0]
+                .into_iter()
+                .chain((0..20).map(|i| 40.0 + f64::from(i * i)))
+                .collect()
+        };
+        assert_eq!(found(&uncoupled(&with_pair(8.4))), [1.8]);
         // With a pair within the limit they are none.
-        let beside = [-7.0, 1.2, 2.7, 7.8, 7.8, 9.6, 9.6, 14.0, 19.0];
-        assert_eq!(found(&uncoupled(&beside)), [7.8, 9.6]);
+        assert_eq!(found(&uncoupled(&with_pair(7.8))), [7.8, 9.6]);
     }
 
     #[test]

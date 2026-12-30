@@ -155,8 +155,8 @@ The error then has the whole change of the rate against that without the fast mo
 =log10_error= is an estimate of the whole error, and no bound. =errors= has its parts, which add up in squares:
 
 - =formula=: 30 % where the lower surface matters.
-- =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates. That of the limit counts with =adiabatic_weight= when the rate on the lower surface is =from-limit=. This is so at a weak coupling, and where the coupling changes the limit so little that its orbit could tell nothing more. A rate from its own orbit has the larger one of this weight and what is left to one: the two orbits have some of their errors in common, and it is not known how much.
-- =reactant=: the anharmonicity of the reactant. What a well can change that the file does not list is in this part too, see [[*A crossing next to a barrier][the section on barriers]].
+- =golden_rule=, =lower_surface= and =lower_surface_limit=: the errors of the three rates. =golden_rule= is null when the golden rule of a molecule has no error. That of the limit counts with =adiabatic_weight= when the rate on the lower surface is =from-limit=. This is so at a weak coupling, and where the coupling changes the limit so little that its orbit could tell nothing more. A rate from its own orbit has the larger one of this weight and what is left to one: the two orbits have some of their errors in common, and it is not known how much.
+- =reactant=: the anharmonicity of the reactant. A golden rule from levels has it. This part is then the larger one of its share with =adiabatic_weight= and of the change of the rate if the levels belonged to the golden rule alone, see [[*Molecule][below]]. What a well can change that the file does not list is in this part too, see [[*A crossing next to a barrier][the section on barriers]].
 - =growth=: the formula lets the golden rule grow with the coupling, by the growth of the lower surface times $f$. This is the change of the rate when it does not grow.
 - =effective_states=: the difference of the smooth states of a [[*Molecule][molecule]] from the engine. It is zero for the other models.
 - =coupling_change=: $\ln (1 + c)$ with the weight of the golden rule, where $c$ is the mean square of the relative change of the coupling over the thermal widths of the vibrations. The golden rule has the coupling only at the hop. Vibrations that change the gap of the states do not count, because the gap is zero there. This part is zero for one coordinate and for a constant coupling.
@@ -298,7 +298,14 @@ masses_amu = [12.0, 15.9949146, 1.00782503, 1.00782503, 1.00782503]
 coupling_cm1 = 40.8
 #+end_src
 
-$k_\mathrm{GR}$ is the rate of the golden-rule command, with the rotation of the molecule, all equivalent crossings and the noise of the forces. So the limit of a weak coupling is that rate. Two atoms with engines are the exception: the golden-rule command has the [[file:golden-rule-command.org::*Two atoms at a temperature][mean over their levels]], and the limit here is the instanton, which is =ln_instanton_rate= in =level_mean= there. For S-H at 300 K it is 8 % below the mean. The coupling is the same at every geometry. States from potlibc have one that changes, see [[*A coupling that changes with the geometry][below]].
+$k_\mathrm{GR}$ is the rate of the golden-rule command, with the rotation of the molecule, all equivalent crossings and the noise of the forces. So the limit of a weak coupling is that rate, with the error and the =status= that the row of that command has:
+
+- *Two atoms with engines* have the [[file:golden-rule-command.org::*Two atoms at a temperature][mean over their levels]], and =golden_rule_method= is =levels=. An instanton can miss it by far without a sign: for S-H it is 8 % too small at 300 K, and 19 times too large at 100 K.
+- *Three atoms on quadratic surfaces of files* have the sum over their quantum states where the golden-rule command has it, and =golden_rule_method= is =state-sum=.
+- *All other molecules* have the instanton. Its error here has 10 % and twice what it leaves out for the harmonic surfaces on top. When nothing says what it leaves out, the error has a factor of 2 in its place, the largest one that a row with =ok= can have. =harmonic_ratio_to_exact= of the golden-rule command is null then, and =warning= has the reason.
+- *A golden rule without an error* is one whose distance to the exact rate nothing says, and it can be off by any factor. The row here is =approximate= too then, with null for =log10_error=. The other parts of =errors= stay.
+
+The levels and the quantum states change the rate on the lower surface by the same factor as the golden rule, because they belong to the reactant, which both have. So the change of the rate with the coupling stays that of the instanton. For S-H at 99 K the factor is 0.05, and the exact rates show that it belongs to both: at 700 cm^{-1} the rate has grown by 1.37 with it on both, by 1.74 with it on the golden rule alone, and the exact growth is 1.28. The coupling is the same at every geometry. States from potlibc have one that changes, see [[*A coupling that changes with the geometry][below]].
 
 The rate on the lower surface needs both states at thousands of geometries, too many for an engine. The command makes a smooth state from a few Hessians for it:
 
@@ -311,20 +318,22 @@ Isotopes can make several kinds of crossings. Each kind has its own rate, and th
 
 *A bath as a molecule has its exact rates.* An engine for the test turns and moves the 15 vibrations of the bath above as a molecule of seven atoms. The rates are within 0.004 in $\log_{10}$ of those of the bath itself, so the exact ones are within 0.03 and inside all error bars.
 
-*A bond has its exact growth inside the error.* The engine has the two curves of SH of the example =any-coupling-predissociation.toml=, and the molecule turns. Its rate is divided by its golden rule, and the exact rate of the curves by the exact golden rule. The error bar has everything but the error of the golden rule:
+*A bond has its exact rate inside the error.* The engine has the two curves of SH of the example =any-coupling-predissociation.toml=, and the molecule turns. The exact rate is the mean of the widths of all levels, from the poles of the two coupled curves for every angular momentum. Its reactant has the levels with the coupling, as the reactant of the lower surface has. At a thousandth of 100 cm^{-1} the rate is within 0.0004 of the exact one in $\ln k$ from 99 to 1000 K, with an error of 0.0007 to 0.016. The growth is that over the golden rule:
 
 | Temperature | Coupling in cm^{-1} | Coupling over $k_B T$ | Growth | Error bar | Exact growth |
 |-------------+---------------------+-----------------------+--------+-----------+--------------|
-| 300 K       |                 100 |                   0.5 |   1.02 |      1.14 |         1.01 |
-| 300 K       |                 200 |                   1.0 |   1.05 |      1.18 |         1.05 |
-| 300 K       |                 400 |                   1.9 |   1.10 |      1.50 |         1.20 |
-| 300 K       |                 700 |                   3.4 |   1.33 |      1.73 |         1.72 |
-| 300 K       |                1000 |                   4.8 |   1.68 |      1.81 |         2.96 |
-| 500 K       |                 200 |                   0.6 |   1.12 |      1.65 | 1.03 $\pm$ 0.02 |
-| 500 K       |                 400 |                   1.2 |   1.09 |      1.63 | 1.13 $\pm$ 0.07 |
-| 500 K       |                 700 |                   2.0 |   1.12 |      1.53 | 1.45 $\pm$ 0.22 |
+| 300 K       |                 100 |                   0.5 |   1.02 |      1.03 |         1.01 |
+| 300 K       |                 200 |                   1.0 |   1.05 |      1.10 |         1.02 |
+| 300 K       |                 400 |                   1.9 |   1.10 |      1.47 |         1.09 |
+| 300 K       |                 700 |                   3.4 |   1.33 |      1.71 |         1.28 |
+| 300 K       |                1000 |                   4.8 |   1.68 |      1.79 |         1.63 |
+| 500 K       |                 100 |                   0.3 |   1.01 |      1.09 |         1.00 |
+| 500 K       |                 200 |                   0.6 |   1.12 |      1.64 |         1.02 |
+| 500 K       |                 400 |                   1.2 |   1.09 |      1.62 |         1.07 |
+| 500 K       |                 700 |                   2.0 |   1.11 |      1.53 |         1.21 |
+| 500 K       |                1000 |                   2.9 |   1.17 |      1.50 |         1.46 |
 
-At a strong coupling the growth is too small here, by a factor of 1.76 in the row with 1000 cm^{-1}. For one bond the predissociation model below is the better choice.
+At a strong coupling and 500 K the growth is too small, by a factor of 1.25 at 1000 cm^{-1}. For one bond the predissociation model below is the better choice.
 
 *The methoxy cation* has no exact rate. At a thousandth of its coupling the rate is the golden rule within $10^{-8}$. The coupling changes it little up to 400 cm^{-1}:
 
@@ -358,7 +367,7 @@ minimum = "minimum.xyz"
 crossing = "crossing.xyz"
 #+end_src
 
-- The golden rule has the coupling at the hop, as in the golden-rule command.
+- An instanton has the coupling at the hop, as in the golden-rule command. The sum over quantum states has it at every geometry.
 - The lower surface has the coupling of each geometry, with its slope and curvature.
 - For states from potlibc the coupling is a third smooth function beside the [[*Molecule][two states]]. potlibc gives it in the same call, so it needs no more calls. It is tested at the same places, with the same limit of 0.02 $k_B T$ for what it changes in the lower surface.
 - A =coupling_factor= multiplies the coupling at all geometries. =coupling_cm1= is the one at the hop.
@@ -391,6 +400,7 @@ A row has no rate when one of the limits is missing or the error is too large. =
 - The lower adiabatic surface has no saddle, or no minimum on the side of the reactant. A lower temperature or a smaller coupling helps. Otherwise the reactant is no state of its own, and the populations have to be followed in time. A barrier below 2 $k_B T$ is no reason any more.
 - The reaction is in the inverted regime. The golden-rule path has no real hop there.
 - The golden rule has no rate. The [[file:golden-rule-command.org][golden-rule command]] has the reasons. A crossing next to a barrier of the reactant is one of them when the path is gone at this temperature, or when two [[file:golden-rule-command.org::*Paths that merge][paths merge]] in a model with several coordinates.
+- The golden rule of a molecule has a rate and no instanton, as in an inverted crossing whose rate is an integral over real time. Only the path of an instanton says how the rate changes with the coupling. =log10_golden_rule= has the rate at a weak coupling.
 - A molecule comes close to a line of atoms on its way, or has no minimum within 3 bohr of the turning point of its path.
 - One of the two other lines between fast and slow modes leaves no barrier. This happens for a fast bath with a driving force. A lower temperature or a smaller coupling helps here too. With =keep_fast_modes= it is the rate without the fast modes that is missing.
 - The estimated error is above 0.5, a factor of three, and the barrier is above 2 $k_B T$. The reason names its largest part. A smaller coupling usually has a smaller error, and an exact method for the bath has none of these. Over a lower barrier such a row is =approximate= and keeps its rate.
@@ -405,11 +415,11 @@ The exit status and the first fields are those of the other models below, and =s
 | Field                                        | Meaning                                                                                        |
 |----------------------------------------------+------------------------------------------------------------------------------------------------|
 | =temperature_k=, =coupling_factor=           | The row.                                                                                       |
-| =status=                                     | =ok=, =refused=, or =approximate= for a rate over a low barrier with an error above 0.5, and where [[*A crossing next to a barrier][paths merge]] or a well that the file does not list can change the rate by more than a tenth. |
+| =status=                                     | =ok=, =refused=, or =approximate= for a rate over a low barrier with an error above 0.5, where [[*A crossing next to a barrier][paths merge]] or a well that the file does not list can change the rate by more than a tenth, and when the golden rule of a molecule is. |
 | =coupling_cm1=, =coupling_over_kt=           | The coupling where the golden-rule path changes the state.                                     |
 | =rate_per_s=                                 | Joined rate in s⁻¹.                                                                            |
-| =log10_reduced_rate=, =log10_error=          | $\log_{10}(k \beta \hbar)$ and its estimated error.                                            |
-| =log10_golden_rule=, =golden_rule_method=    | The same for $k_\mathrm{GR}$, which is =exact=, from the =time-integral= or from the =instanton=. |
+| =log10_reduced_rate=, =log10_error=          | $\log_{10}(k \beta \hbar)$ and its estimated error. The error is null when the golden rule of a molecule has none. |
+| =log10_golden_rule=, =golden_rule_method=    | The same for $k_\mathrm{GR}$, which is =exact=, from the =time-integral=, from the =instanton=, from the =levels= of two atoms or from the =state-sum= of three. |
 | =correlation_return=                         | The part of the correlation function of the harmonic surfaces that comes back, for states from a file. |
 | =log10_lower_surface=                        | The same for $k_\mathrm{BO}(\Delta)$.                                                          |
 | =lower_surface_method=                       | =uniform-instanton=, =instanton= for the orbit alone, =barrier-top= for the integral over the unstable mode, =from-limit= for $k_\mathrm{BO}(0)$ and its change with the coupling, or =low-barrier= for a barrier below 2 $k_B T$. |
@@ -432,7 +442,7 @@ The exit status and the first fields are those of the other models below, and =s
 | =effective_misfit_over_kt=                   | Largest difference between a smooth state and the engine at the places without a Hessian, over $k_B T$. |
 | =effective_places=                           | Hessians of the reactant and of the product in the smooth states.                              |
 | =engine_calls=                               | Energies with forces that the engines calculated at this temperature, for the golden rule and for the smooth states. |
-| =warning=                                    | Null, or why the golden rule is less certain than =status= says, and wells that the file does not list. |
+| =warning=                                    | Null, or what the golden rule is less certain of, and wells that the file does not list.       |
 | =refusal=, =wall_seconds=                    | Null or the reason of a missing rate, and the wall time.                                       |
 
 The report also has =keep_fast_modes= of the configuration. CSV has one line for each row, after =system=, =command=, =model= and =modes=. The parts of the error are the columns that begin with =error_=. A row takes a few seconds, and up to two minutes with a very strong friction. The three lines between fast and slow modes run in parallel, on =RAYON_NUM_THREADS= threads.
@@ -2179,7 +2189,7 @@ with the function $\phi_{E J}$ of the product at the energy of the level, normal
 - *Long and heavy bonds:* these have hundreds of angular momenta. The command integrates the levels at a part of them, at least 8 up to $k_B T$, and interpolates the energies and the overlaps in $J (J + 1)$. When half of these change $\ln k$ by more than 1e-4 it takes more, and the change is in the error. The copies with noise have a quarter of these angular momenta. A level that crosses the limit of the product has every $J$ there.
 - *Where there is no mean:* the row keeps the instanton, is =approximate= without an error and says why. An inverted crossing with an [[*A molecule with engines][integral over real time]] keeps the error of that integral. This happens when the product holds the bond as far as its surface is known, so that its levels are separate, when the coupling depends on the length of the bond, when an engine fails on the way, when the product has no wall at short bonds, and when the bond breaks below the levels that carry the rate.
 
-Two atoms from files alone have only their quadratic surfaces. Their row has the instanton, with =harmonic_ratio_to_exact= for its distance to the exact rate of these surfaces. A [[file:any-coupling-command.org][rate at any coupling]] still takes the instanton as its limit at weak coupling, and a rate through a [[*A molecule with a bridge][bridge]] is that of the instanton too. Compare it with =ln_instanton_rate= of the direct coupling and not with =ln_rate=.
+Two atoms from files alone have only their quadratic surfaces. Their row has the instanton, with =harmonic_ratio_to_exact= for its distance to the exact rate of these surfaces. A [[file:any-coupling-command.org][rate at any coupling]] has the mean as its limit at weak coupling. A rate through a [[*A molecule with a bridge][bridge]] is that of the instanton. Compare it with =ln_instanton_rate= of the direct coupling and not with =ln_rate=.
 
 ** First levels above an open product
 An instanton takes the levels of the reactant as if they were dense. When the product takes the molecule apart at an energy next to the lowest levels of the reactant or above them, a few separate levels have the whole rate. Where they lie decides it, and no path knows that. Two atoms have the [[*Two atoms at a temperature][mean over these levels]]. Three atoms with states from potlibc have the [[*Three atoms: the sum over the quantum states][sum over their quantum states]]. Another molecule has no such sum here, so the command says when its instanton is one of these. All of this has to hold:
@@ -2205,7 +2215,7 @@ With engines and three or more atoms the command looks at the energies of the re
 
 The limit comes from molecules of two atoms with a bump or a dip at a random place, where the mean over the levels is exact. In 827 rows the instanton was off by more than a factor of 2 in 133. The limit finds 121 of them, and all 82 that were off by more than a factor of 3.5. It also marks 174 rows that were better than a factor of 2.
 
-A feature between these six places is not seen, and for a soft vibration neither is one outside its zero-point width that the thermal energy reaches. A look at the surface along the bond that breaks shows both. The command looks in the same way for a rate through a [[*A molecule with a bridge][bridge]], also with two atoms. A rate [[file:any-coupling-command.org][at any coupling]] has the =warning= too, but no other =status=.
+A feature between these six places is not seen, and for a soft vibration neither is one outside its zero-point width that the thermal energy reaches. A look at the surface along the bond that breaks shows both. The command looks in the same way for a rate through a [[*A molecule with a bridge][bridge]], also with two atoms. A rate [[file:any-coupling-command.org][at any coupling]] has the =warning= and the =status= too.
 
 ** Error on the harmonic surfaces
 =harmonic_ratio_to_exact= is the instanton divided by the integral over the first decay of the correlation function, both on the quadratic surfaces at the crossing point. This integral is the exact golden-rule rate of these surfaces. It does not depend on the line in the complex time as long as the function exists there. The function has a sharp peak on the line of a path that is next to a singularity, and the integral is then taken where the function is smallest. That of a row counts each kind of crossing with its rate.

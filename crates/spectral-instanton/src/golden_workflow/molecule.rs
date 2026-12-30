@@ -4342,6 +4342,15 @@ impl<'a> Channel<'a> {
         self.with_planes_between(states, |planes| self.log_bends_over(planes, beta))
     }
 
+    /// The same for the vibrations of one state at the crossing point.
+    fn log_bends_of(&self, state: &State, beta: f64) -> Result<f64, SiError> {
+        let hessian = mass_weighted(&state.hessian, &self.masses)?;
+        let x = &self.molecule.crossing;
+        let own = BendPlane::new(x, &self.masses, &self.split, &hessian, None)?;
+        let [reactant, other] = self.planes();
+        Ok(self.log_bends_over([reactant, own.as_ref().or(other)], beta))
+    }
+
     /// Whether the second derivatives leave the bends of this crossing too open for a rate. See
     /// [`NearLine::new`].
     fn has_open_bends_between(&self, states: &[State; 2], beta: f64) -> bool {

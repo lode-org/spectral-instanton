@@ -518,6 +518,10 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         self.surface.noise_is_open()
     }
 
+    fn products_are_smooth(&self) -> bool {
+        self.surface.products_are_smooth()
+    }
+
     fn product_noise(&self) -> Option<f64> {
         self.surface.product_noise()
     }

@@ -363,6 +363,13 @@ pub trait Pes {
         false
     }
 
+    /// Whether [`Self::product`] is smooth along the orbit although
+    /// [`Self::redraw_noise`] has noise to draw, as in a fit of noisy Hessians.
+    /// Noise then never keeps a table of the determinant from converging.
+    fn products_are_smooth(&self) -> bool {
+        false
+    }
+
     /// Noise of one component of [`Self::product`] along a unit vector, where
     /// the surface has measured it and the saddle spectrum is to be charged with
     /// it.
@@ -654,6 +661,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).noise_is_open()
     }
 
+    fn products_are_smooth(&self) -> bool {
+        (**self).products_are_smooth()
+    }
+
     fn product_noise(&self) -> Option<f64> {
         (**self).product_noise()
     }
@@ -815,6 +826,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
     fn noise_is_open(&self) -> bool {
         self.surface.noise_is_open()
+    }
+
+    fn products_are_smooth(&self) -> bool {
+        self.surface.products_are_smooth()
     }
 
     fn product_noise(&self) -> Option<f64> {
@@ -1010,6 +1025,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn noise_is_open(&self) -> bool {
         self.surface.noise_is_open()
+    }
+
+    fn products_are_smooth(&self) -> bool {
+        self.surface.products_are_smooth()
     }
 
     fn product_noise(&self) -> Option<f64> {
@@ -2046,6 +2065,11 @@ mod tests {
             true
         }
 
+        fn products_are_smooth(&self) -> bool {
+            self.hear("products_are_smooth");
+            true
+        }
+
         fn product_noise(&self) -> Option<f64> {
             self.hear("product_noise");
             Some(1.0)
@@ -2185,6 +2209,7 @@ mod tests {
         pes.expect_jumps(&[]);
         let _ = pes.shorten_a_mixed_step();
         pes.noise_is_open();
+        pes.products_are_smooth();
         pes.product_noise();
         pes.averages_over_a_step();
         pes.charge_noise(1.0);

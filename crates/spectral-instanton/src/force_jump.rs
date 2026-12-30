@@ -255,10 +255,10 @@ pub(crate) struct Crossing {
 /// Where the force jumps along the half period, about the largest jump first, and the
 /// calls that it took to find out.
 ///
-/// A smooth orbit costs no call where its sixth difference is small. `small`
-/// says of a coordinate and a jump of the gradient there whether it is too
-/// small to matter. It also sees estimates of a jump, and most of them are of a
-/// smooth force. Jumps below `least` are left out as soon as gradients show them:
+/// A smooth orbit whose sixth difference is small costs only a gradient at each
+/// turning point. `small` says of a coordinate and a jump of the gradient there
+/// whether it is too small to matter. It also sees estimates of a jump, and most
+/// of them are of a smooth force. Jumps below `least` are left out as soon as gradients show them:
 /// the series of an orbit, which costs no call, can smear a larger one.
 pub(crate) fn crossings<P: Pes>(
     pes: &mut P,
@@ -695,6 +695,9 @@ impl<'a, P: Pes> Surface<'a, P> {
                 }
             }
             peaks(&mut found, step);
+            if finer == 0 {
+                found.extend(self.unseen_turns(orbit, beta, masses, &small, gradients)?);
+            }
         }
         let step = PI / last as f64 * (widest >> FINER) as f64;
         let mut kept: Vec<Suspect> = Vec::new();
@@ -706,6 +709,39 @@ impl<'a, P: Pes> Surface<'a, P> {
             }
         }
         Ok(kept)
+    }
+
+    /// The turning points where the orbit does not feel the force that is there,
+    /// with the difference of the two.
+    ///
+    /// An orbit that turns round just behind a crease can have its first node
+    /// before it. Then no node has the force behind the crease, and the series of
+    /// the orbit is as smooth as if there were none.
+    fn unseen_turns(
+        &mut self,
+        orbit: &Orbit,
+        beta: f64,
+        masses: &[f64],
+        small: impl Fn(f64, &[f64]) -> bool,
+        gradients: &mut BTreeMap<i64, Vec<f64>>,
+    ) -> Result<Vec<(i64, Vec<f64>)>, SiError> {
+        let last = orbit.k_count as i64 * (2_i64 << FINER);
+        let mut unseen = Vec::new();
+        for (place, phi) in [(0, 0.0), (last, PI)] {
+            if !gradients.contains_key(&place) {
+                gradients.insert(place, self.gradient(&orbit.at_mapped(phi))?);
+            }
+            // The path has no velocity here, so this is the whole force on it.
+            let rate = 2.0 * PI / (beta * orbit.map.inverse(phi)?.g);
+            let missed: Vec<f64> = (orbit.derivative_mapped(phi, 2).iter().zip(masses))
+                .zip(&gradients[&place])
+                .map(|((curvature, mass), gradient)| gradient - mass * curvature * rate * rate)
+                .collect();
+            if norm(&missed) >= self.least && !small(phi, &missed) {
+                unseen.push((place, missed));
+            }
+        }
+        Ok(unseen)
     }
 
     /// The work of [`crossings`].
@@ -1646,7 +1682,7 @@ pub(crate) mod tests {
             assert_eq!(crossings.len(), count, "{jump} at {at:?}: {crossings:?}");
             // The gradients at the nodes, and those around each place.
             let most = if count == 0 {
-                0
+                2
             } else {
                 orbit.k_count + 45 * count
             };
@@ -1689,10 +1725,7 @@ pub(crate) mod tests {
             let saddle = surface.hessian(&start, &MASSES)?;
             let along = surface.hessians_along(&orbit, &MASSES, 16)?;
             let crossings = surface.crossings(&orbit, beta, &MASSES, |_, g| norm(g) < 5.0e-5)?;
-            let Some(crossing) = crossings.first() else {
-                assert!(before < 0.01, "no crossing {before} before the turn");
-                continue;
-            };
+            let crossing = (crossings.first()).expect("a crossing before the turn");
             let normal: &[f64] = &[1.0, 0.0, 0.0];
             let phi = [crossing.phi];
             let width = widths_across(&system, beta, &orbit, &along, &saddle, &[normal], &phi)?;
@@ -1707,6 +1740,42 @@ pub(crate) mod tests {
                 },
                 "{before}: {limit} {part}"
             );
+        }
+        Ok(())
+    }
+
+    /// The first node of an orbit lies `π/2K` behind its turning point. Between
+    /// the two it goes `(π/2K)²/4` of its length, and a crease there shows at no
+    /// node. The orbit is that of the smooth barrier, which the search must not
+    /// take for the answer.
+    #[test]
+    fn a_crease_between_the_turning_point_and_the_first_node_is_found() -> Result<(), SiError> {
+        let (jump, small) = (6.0e-4, |_: f64, g: &[f64]| norm(g) < 5.0e-5);
+        let mut barrier = BentBarrier::new(0.0, [0.0; 2], [1.0, 0.0]);
+        barrier.ridge = 0.0;
+        let (_, orbit) = found(&mut barrier, BETA)?;
+        let ends = [0.0, PI].map(|phi| orbit.at_mapped(phi)[0]);
+        let node = orbit.at_mapped(0.5 * PI / orbit.k_count as f64)[0];
+        for share in [0.9, 0.5, 0.1, 0.01, 0.001] {
+            let depth = share * (node - ends[0]).abs();
+            for end in ends {
+                let mut barrier =
+                    BentBarrier::new(jump, [end - depth.copysign(end), 0.0], [1.0, 0.0]);
+                barrier.ridge = 0.0;
+                let (crossings, calls) = crossings(&mut barrier, &orbit, BETA, &MASSES, small, 0.0);
+                let crossings = crossings?;
+                assert_eq!(crossings.len(), 1, "{share} at {end}: {crossings:?}");
+                let found = &crossings[0];
+                assert!(
+                    (found.at[0] - barrier.at[0]).abs() < 0.05 * depth,
+                    "{share} at {end}"
+                );
+                assert!(
+                    (found.jump[0].abs() - jump).abs() < 0.02 * jump,
+                    "{found:?}"
+                );
+                assert!(calls.forces <= 70, "{share} at {end}: {calls:?}");
+            }
         }
         Ok(())
     }

@@ -244,8 +244,9 @@ impl Jump {
 /// comes from the integrals between the turning points with 30 digits. It was off
 /// by 9.6e-4 with a bar of 1.1e-4 in the first row, where the changes between more
 /// and more points were taken for noise. In the next three the forces between
-/// the points have to be taken on the path of the corrected orbit, and in the last two
-/// the orbit needs twice the cosines.
+/// the points have to be taken on the path of the corrected orbit, and in the two after
+/// those the orbit needs twice the cosines. In the last three it moves so far with
+/// them that the forces between the points have to be taken again.
 #[test]
 fn a_turning_point_just_past_a_corner_keeps_the_bar() {
     for (height, width, strength, levels, corner, beta, expected) in [
@@ -302,6 +303,33 @@ fn a_turning_point_just_past_a_corner_keeps_the_bar() {
             0.6523939423950491,
             782.9914508001939,
             3.1670101226665373,
+        ),
+        (
+            0.01942938924877768,
+            0.6408730432329341,
+            20.050473277001966,
+            1.0,
+            1.0566515151477698,
+            1326.1303272392443,
+            6.294360668021564,
+        ),
+        (
+            0.007646280118044819,
+            0.5147920989112185,
+            12.012747150453238,
+            1.0,
+            0.839815730517109,
+            1459.2818910614887,
+            3.375522105139302,
+        ),
+        (
+            0.02264963614899137,
+            0.7398130224661512,
+            7.420025481333736,
+            0.0,
+            0.7128964590314053,
+            1131.881317449366,
+            3.8771398300513216,
         ),
     ] {
         let mut surface = Jump {

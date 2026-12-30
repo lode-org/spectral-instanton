@@ -75,8 +75,8 @@ pub use fixed_energy::EnergyRecord;
 pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
 pub use molecule::{
-    ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource, SurfaceFitRecord,
-    SurfacesConfig,
+    ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource,
+    StraightLevelsRecord, SurfaceFitRecord, SurfacesConfig,
 };
 pub use fourth_order::FourthOrders;
 pub use near_line::{AlmostStraight, NearLine};
@@ -719,6 +719,10 @@ pub struct GoldenRecord {
     /// `None` when a molecule comes back to the crossing point, because the rate has the first
     /// pass only. An integral over real time keeps the error of the first pass then.
     pub ln_rate_error: Option<f64>,
+    /// Lowest and highest `ln k` by the error, where the line from the minimum to the hop adds to
+    /// one side only. `ln_rate_error` is the distance to the farther one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_rate_range: Option<[f64; 2]>,
     /// Whether `ln_rate_error` is at most a factor of 2 and no molecule comes back, for a row with an
     /// integral over real time.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -758,6 +762,9 @@ pub struct GoldenRecord {
     /// The instanton of two atoms, whose rate is the mean over the levels of their bond.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level_mean: Option<LevelMeanRecord>,
+    /// The instanton beside the rate of a straight molecule of three atoms from its levels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub straight_levels: Option<StraightLevelsRecord>,
     /// What the rate leaves out, for the states of a potlibc surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<ReachRecord>,
@@ -1196,6 +1203,8 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         paths: None,
         time_integral: None,
         level_mean: None,
+        ln_rate_range: None,
+        straight_levels: None,
         target_met: None,
         reach: None,
         state_sum: None,
@@ -1215,11 +1224,14 @@ fn thermal_rows(
         Model::SpinBoson(bath) => {
             GoldenResults::Temperatures(kelvin.map(|at| row(bath, at, coupling)).collect())
         }
-        Model::Molecule(molecule) => GoldenResults::Temperatures(
-            kelvin
-                .map(|at| molecule.thermal_row(at, coupling))
-                .collect(),
-        ),
+        Model::Molecule(molecule) => {
+            molecule.expect_rows_at(temperatures);
+            GoldenResults::Temperatures(
+                kelvin
+                    .map(|at| molecule.thermal_row(at, coupling))
+                    .collect(),
+            )
+        }
         Model::CrossingPoint(crossing) => GoldenResults::CrossingTemperatures(
             kelvin
                 .map(|at| crossing.thermal_row(at, coupling))
@@ -1410,11 +1422,15 @@ impl Table {
         };
         let mut table = Self { columns, rows };
         if let GoldenResults::Temperatures(records) = results {
-            if records.iter().any(|row| row.level_mean.is_some()) {
+            let beside = |row: &GoldenRecord| match (&row.level_mean, &row.straight_levels) {
+                (Some(mean), _) => Some(mean.ln_instanton_rate),
+                (_, Some(levels)) if levels.refusal.is_none() => Some(levels.ln_instanton_rate),
+                _ => None,
+            };
+            if records.iter().any(|row| beside(row).is_some()) {
                 table.columns.push("ln_instanton_rate");
                 for (cells, record) in table.rows.iter_mut().zip(records) {
-                    let beside = record.level_mean.as_ref();
-                    cells.push(optional(beside.and_then(|mean| mean.ln_instanton_rate)));
+                    cells.push(optional(beside(record).flatten()));
                 }
             }
         }

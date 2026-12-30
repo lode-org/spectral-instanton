@@ -514,8 +514,11 @@ impl Molecule {
         let beta = 1.0 / (KB_HARTREE * temperature);
         let is_open = self.wells_error(beta) > ln_certified(DOUBTFUL_FACTOR);
         let wells = is_open.then(|| self.wells_warning(beta));
-        let is_doubtful = found.doubt.is_some() || wide.is_some() || wells.is_some();
-        let warnings = [found.doubt, wide, wells, almost_linear];
+        let light = self.bent_and_light();
+        let is_doubtful = [&found.doubt, &wide, &wells, &light]
+            .iter()
+            .any(|reason| reason.is_some());
+        let warnings = [found.doubt, wide, wells, light, almost_linear];
         let warning = joined(warnings.into_iter().flatten());
         GoldenRecord {
             temperature_k: temperature,
@@ -546,6 +549,8 @@ impl Molecule {
             paths: None,
             time_integral: Some(found.record),
             level_mean: None,
+            ln_rate_range: None,
+            straight_levels: None,
             reach: None,
             state_sum: None,
             level_average: None,

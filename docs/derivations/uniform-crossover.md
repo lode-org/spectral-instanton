@@ -262,18 +262,20 @@ they see only the tip of the barrier, while the particle is spread over more
 than that. On \(e^{-x^2-0.45x^4}\) with \(\gamma=12\) the \(A\) of the orbit at
 \(\delta=0.09\), continued with its slope, gives a \(\ln\kappa\) that is 0.45 too
 low. The four orbits give one that is 0.28 too low, and the formula without its
-first correction in \(\hbar\) accounts for that. Where the four give no rate, one
-orbit from \(\delta=0.06\) on still does, with a larger bar. Closer in, the
+first correction in \(\hbar\) accounts for that. Where no set of orbits gives a rate,
+one orbit from \(\delta=0.06\) on can still do so, with a larger bar. Closer in, the
 bifurcating eigenvalue is too small for the index test of the solver.
 
 A mode across the path that changes fast along the orbit is the opposite case: its
 share at the crossover does not follow from orbits as far away as \(\delta=1\).
 For collinear D + D\(_2\) the four orbits leave \(\ln\kappa\) open by 0.3 to 0.6
-above the crossover. Where the four orbits, and the one of the temperature itself,
-give no rate, orbits at \(\delta=0.06,0.12,0.22,0.36\) are therefore tried last,
-with the same limit on what they may leave open. For D + D\(_2\) at twice the
-crossover temperature they give \(0.63\pm0.53\), where exact scattering gives 0.38.
-Barriers that narrow fast stay refused.
+above the crossover. Where the four orbits give no rate, orbits at
+\(\delta=0.06,0.12,0.22,0.36\) are therefore tried, with the same limit on what they
+may leave open. Up to \(\delta=0.22\) they go before the orbit of the temperature, and
+from there on after it. They meet it only there: where it came in before, \(\ln\kappa\)
+of collinear H + H\(_2\) on BKMP2 would fall by 0.17 between 304 and 302 K. For
+D + D\(_2\) at twice the crossover temperature they give \(0.63\pm0.53\), where exact
+scattering gives 0.38. Barriers that narrow fast stay refused.
 
 **How the orbits are found.** With \(v=\delta/(1+\delta)\) the cosines of the orbit
 at \(\delta\) are \(c_k=v^{k/2}y_k(v)\), with \(v\) for \(k=0\), and \(y_k\) is smooth
@@ -331,7 +333,7 @@ is of a higher order in \(\hbar\) than the rest of it. For \(h<0\) this form sta
 bounded. It lacks the first correction in \(\hbar\) too, and was between 0.17 too low
 and 0.15 too high in 60 models with one such mode.
 
-The formula stays where the two differ by no more than its own bar. From one to two
+Up to \(\rho=1.22\) the formula stays where the two differ by no more than its own bar. From one to two
 bars the rate goes over to the integral, whose bar also holds the change when the
 modes across the path are classical (\(h/\rho\) for \(h\)) and what is left of the
 distance between the two. Where no choice of orbits gives a rate, the integral is
@@ -367,7 +369,8 @@ formula as \(I_1\) and \(I_2\), and gives \(I_1\) the factor
 \(\exp[s-h^2\rho/(4A)]\). Far below the crossover \(I_1\) contains
 \(h^2\rho/(4A)\) by itself, so that exactly \(s\) is left.
 
-Where a row has its own orbit and \(\tilde h<0\), the formula stays the value as long
+Where a row has its own orbit and \(\tilde h<0\), the value is the one of the next
+section up to \(\rho=3/2\). From \(\rho=2\) on the formula stays the value as long
 as the two differ by no more than its bar without this part. From one to two bars the
 value goes over to the second rate. The bar gets the distance between the two while the
 formula is the value, \(s\) where the second rate is, and a mean in between. For
@@ -379,6 +382,30 @@ An anharmonic correction of second order around the orbit contains \(s\).
 `CrossoverRate::zero_point_push` is what the value has of it, and such a correction has
 to take that off first. The integral over a soft bend contains it for the bend. Where a
 rate is moved by that integral, the share goes from the value into the bar.
+
+**One form on both sides of \(\rho=1.22\).** Next to the crossover the four orbits give
+the rate with the factor of a stiffening mode under the integral, and farther below it
+the orbit of the temperature gave the rate with the factor in front. The two forms do not
+meet. On collinear H + H\(_2\) and BKMP2 \(\ln\kappa\) went from 1.158 at 278 K to
+1.652 at 276 K, and of 265 barriers 35 had such a step above 0.1. Where
+\(\tilde h<0\), the rate of one orbit therefore has
+
+\[
+I_n-\left[I_n-M_n\right]_{h=\mathrm{d}\ln A/\mathrm{d}\rho}
+\]
+
+in place of the term \(M_n\) of the formula for every \(n\), not only for the orbits that
+run three times or more (below). The bracket is what the change of the form would do to a
+barrier without modes across the path, so that such a barrier keeps its rate. \(I_1\)
+contains most of \(s\) by itself. The part of the bar for \(s\) is the distance from the
+second rate above, and never less than \(s\).
+
+This form counts fully up to \(\rho=3/2\) and fades out until \(\rho=2\). In the cold the
+formula goes over into the plain rate, which has the factor in front. From
+\(\rho=1.22\) on the four orbits use the same form where a row has no orbit of its own.
+Between the crossover and there the rate of the four orbits gets
+\((\rho-1)/0.22\) times what the two differ by at 1.22. At the crossover itself nothing
+changes.
 
 **A mode that is softer than the barrier.** The formula keeps every mode across
 the path harmonic twice. Its partition function at the saddle is that of a parabola,
@@ -445,6 +472,17 @@ forces for each of these modes and two along the path. A pair takes four, six ab
 axis of four positions, and two about one of more. Where a coupled path has
 \(v\le0\), the size does not exist and the rate has no bar.
 
+A force error \(\varepsilon\) makes a fourth derivative of about \(6\varepsilon/s^3\)
+over one step \(s\). A surface whose Hessian-vector products are differences of forces
+therefore has six steps, each twice as long as the last. The change from one step to the next, over
+that of \(s^2\), has no error of the saddle point and of \(\lambda\), and two of these
+changes give one without the next order in \(s^2\). The noise falls by four or more with
+each step and the orders that are left grow by sixteen, so the derivative is the one that
+differs least from the next. That takes six times as many forces. For a mode that is
+mostly quartic the longer steps can give the wrong derivative and the short one the right
+one. The short step is one of the six, so the bar has the larger of the two sizes, and
+none where one of them does not exist.
+
 The frequency of the barrier changes along the mode as well. That is not in the bar,
 because \(h\) has it: put on top of the formula it made the rates worse near the
 crossover. For the same reason \(s_1\) stays in the bar of a rate with the integral over
@@ -466,7 +504,7 @@ have
 I_n-\left[I_n-M_n\right]_{h=\mathrm{d}\ln A/\mathrm{d}\rho}
 \]
 
-in place of the term \(M_n\) of the formula, where the factor multiplies. The
+in place of the term \(M_n\) of the formula, where the factor multiplies, also in the cold. The
 bracket is what the change would do to a barrier without modes across the path. It is
 taken off, so that such a barrier keeps its rate and nothing jumps at
 \(\tilde h=0\).
@@ -518,7 +556,7 @@ times \(\varepsilon_i\) at the crossover, and \(-0.14\), \(1.00\), \(-0.27\) and
 squares. The tolerance of the orbit search, which all orbits share, is added once.
 The bar is not below the largest one of the orbits. An orbit of the four may carry
 noise of up to 0.1 and not 0.01 as a single one: without one of them the rate at
-300 K moves by 0.005, and with the orbit of the temperature alone by 0.04.
+300 K moves by 0.009.
 
 Where a model changes \(\ln\kappa\) by more than 0.3 the rate is refused. Of the
 anharmonicity of the modes across the path the bar has only \(s\).
@@ -607,6 +645,9 @@ Below the coldest straight orbit the usual formula takes over.
 on the other temperatures of the input. From
 \(\rho=1.06\) on, where the integral over the bend along the orbit exists, that
 integral is the value, plus what the uniform formula has beyond the single orbit.
+\(F\) has the form of the other rows on both sides of \(\rho=1.22\), for the bent molecule
+too. It is always read from the four straight orbits and never from the one orbit of the
+temperature.
 
 **No first-order correction yet.** `[anharmonic]` gives no corrected value for these
 rows. Its integral over the energy next to the crossover takes the modes across the
@@ -637,9 +678,9 @@ integral along the orbit takes over, neighbouring rows go on smoothly within the
 | 270 | 2.280 | 2.102 | 0.41 | 2.589 |
 | 240 | 2.956 | 2.768 | 0.41 | 2.996 |
 
-H + CH4 has its crossover at 340.7 K. At 300 K the uniform rate is 1.693 with a
-bar of 0.40, the plain one is 2.273, and MCTDH on the same surface gives 1.486.
-At 250 K the three are 2.736 with a bar of 0.31, 2.933 and 2.623.
+H + CH4 has its crossover at 340.7 K. At 300 K the uniform rate is 1.658 with a
+bar of 0.46, the plain one is 2.273, and MCTDH on the same surface gives 1.486.
+At 250 K the three are 2.737 with a bar of 0.31, 2.933 and 2.623.
 
 On an Eckart barrier with \(\gamma=12\) and a mode of frequency
 \((17.6-8.6\operatorname{sech}^2x)/\beta_c\) across it, against two-dimensional
@@ -652,7 +693,7 @@ scattering:
 | 1.5 | 0.509 | 2.022 | 0.434 | 0.37 |
 | 1.25 | 0.715 | 1.944 | 0.638 | 0.40 |
 | 1 | 1.096 | 1.862 | 1.020 | 0.41 |
-| 0.91 | 1.320 | 1.854 | 1.584 | 0.99 |
+| 0.91 | 1.320 | 1.854 | 1.430 | 0.99 |
 
 The same with \(\gamma=30\) and a mode of frequency
 \((30-14\operatorname{sech}^2x)/\beta_c\), below the crossover:
@@ -660,9 +701,9 @@ The same with \(\gamma=30\) and a mode of frequency
 | \(\beta/\beta_c\) | exact | formula | uniform | bar |
 |---|---|---|---|---|
 | 1.11 | 2.011 | 1.995 | 1.995 | 0.37 |
-| 1.22 | 2.594 | 3.226 | 2.495 | 0.57 |
-| 1.35 | 3.468 | 3.426 | 3.426 | 0.24 |
-| 1.49 | 4.670 | 4.254 | 4.457 | 0.54 |
+| 1.22 | 2.594 | 3.226 | 2.592 | 0.57 |
+| 1.35 | 3.468 | 3.426 | 3.495 | 0.57 |
+| 1.49 | 4.670 | 4.254 | 4.739 | 0.57 |
 
 On \(e^{-x^2-0.45x^4}\), smooth and narrower than its parabola, with
 \(\gamma=12\):
@@ -681,16 +722,16 @@ in cm³/s:
 
 | \(T\) (K) | exact | uniform | bar on \(\ln\kappa\) |
 |---|---|---|---|
-| 200 | 2.01e-18 | 2.11e-18 | 0.35 |
-| 250 | 3.67e-17 | 3.37e-17 | 0.66 |
-| 300 | 3.24e-16 | 2.60e-16 | 0.99 |
-| 400 | 6.30e-15 | 5.55e-15 | 0.79 |
-| 600 | 1.57e-13 | 1.32e-13 | 0.59 |
-| 1000 | 2.69e-12 | 2.25e-12 | 0.42 |
+| 200 | 2.01e-18 | 2.24e-18 | 0.37 |
+| 250 | 3.67e-17 | 3.60e-17 | 0.69 |
+| 300 | 3.24e-16 | 2.75e-16 | 1.06 |
+| 400 | 6.30e-15 | 5.54e-15 | 0.89 |
+| 600 | 1.57e-13 | 1.32e-13 | 0.72 |
+| 1000 | 2.69e-12 | 2.25e-12 | 0.62 |
 
 On the same surface D + D\(_2\), H + DH and H + HD \(\to\) H\(_2\) + D were
 compared at ten temperatures each from 200 K to 1000 K. Every exact value lies
-inside the bar, and the largest difference in \(\ln\kappa\) is 0.22.
+inside the bar, and the largest difference in \(\ln\kappa\) is 0.19.
 
 ## Energies from the reactant level up
 

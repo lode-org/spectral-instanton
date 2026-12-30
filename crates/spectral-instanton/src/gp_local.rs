@@ -494,6 +494,10 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
         self.inner.expect_independent_products(pairs)
     }
 
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        self.inner.energies_of_product()
+    }
+
     fn redraw_noise(&mut self, draw: u64) -> bool {
         self.inner.redraw_noise(draw)
     }
@@ -516,6 +520,10 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
 
     fn noise_is_open(&self) -> bool {
         self.inner.noise_is_open()
+    }
+
+    fn products_are_smooth(&self) -> bool {
+        self.inner.products_are_smooth()
     }
 
     fn product_noise(&self) -> Option<f64> {

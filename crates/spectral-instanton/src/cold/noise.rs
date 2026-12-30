@@ -77,6 +77,26 @@ impl ForceNoise {
         }
     }
 
+    /// The same noise beside another `target` of the rate. A search that was
+    /// repeated with the default target measures it against that one.
+    pub(crate) fn beside(self, target: f64) -> Self {
+        Self {
+            allowed: self.size * target / self.target,
+            ..self
+        }
+    }
+
+    /// What two searches for one orbit measured, beside the target of the `first`.
+    /// The bar of the orbit has the larger of their targets.
+    pub(super) fn of_both(later: Option<Self>, first: Option<Self>) -> Option<Self> {
+        match (later, first) {
+            (Some(later), Some(first)) if later.target > first.target => {
+                Some(later.beside(first.target * first.allowed / first.size))
+            }
+            (later, first) => first.or(later),
+        }
+    }
+
     fn refusal(self) -> SiError {
         SiError::ForceNoise {
             noise: self.size,
@@ -116,6 +136,11 @@ impl Known {
     pub(super) fn lifted(&self) -> Option<ForceNoise> {
         let asked = self.asked?.target;
         self.found.filter(|found| found.target > asked)
+    }
+
+    /// The noise that the search measured, also where the target has room for it.
+    pub(super) fn measured(&self) -> Option<ForceNoise> {
+        self.asked.and(self.found)
     }
 
     /// Whether noise is in the targets. It can be below the one that was asked for.
@@ -421,19 +446,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// Add an error of the typical `size` to every component of the gradient at `x`.
+    pub(crate) fn add_noise(x: &[f64], gradient: &mut [f64], size: f64, seed: u32) {
+        let at: f64 = (x.iter().zip(2_u32..))
+            .map(|(x, i)| 1.0e6 * x * f64::from(i).sqrt())
+            .sum();
+        for (g, i) in gradient.iter_mut().zip(1_u32..) {
+            let phase = f64::from(seed) * f64::from(i + 2).sqrt();
+            *g += size * 2.0_f64.sqrt() * (at * f64::from(i) + phase).sin();
+        }
+    }
+
     impl Pes for NoisyForces {
         fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
             let mut made = self.well.evaluate(xs, n, d, deriv);
             if let Some(gradient) = &mut made.gradient {
                 self.gradients += n;
                 for (x, g) in xs.chunks_exact(d).zip(gradient.chunks_exact_mut(d)) {
-                    let at: f64 = (x.iter().zip(2_u32..))
-                        .map(|(x, i)| 1.0e6 * x * f64::from(i).sqrt())
-                        .sum();
-                    for (g, i) in g.iter_mut().zip(1_u32..) {
-                        let phase = f64::from(self.seed) * f64::from(i + 2).sqrt();
-                        *g += self.size * 2.0_f64.sqrt() * (at * f64::from(i) + phase).sin();
-                    }
+                    add_noise(x, g, self.size, self.seed);
                 }
             }
             made
@@ -484,7 +514,9 @@ pub(crate) mod tests {
                         .unwrap_or_else(|error| panic!("{what}: {error}"));
                     let error = (found.log_kappa - clean.log_kappa).abs();
                     assert!(error <= found.bar, "{what}: {error:.1e} {:.1e}", found.bar);
-                    assert!(noisy.gradients < 5000, "{what}: {}", noisy.gradients);
+                    // Rounding decides which noise a search meets. Over 500 seeds one
+                    // took up to 7,900 calls, and a search without end above 20,000.
+                    assert!(noisy.gradients < 9000, "{what}: {}", noisy.gradients);
                     let noise = found.force_noise.unwrap_or_else(|| panic!("{what}"));
                     assert!((3.0e-7..=3.0e-6).contains(&noise.size), "{what}: {noise:?}");
                     assert!(noise.allowed < noise.size, "{what}: {noise:?}");
@@ -580,6 +612,115 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A barrier along `x` that stretches an arm, which lies in the plane of the
+    /// other two coordinates and hardly resists a turn. A straight step along the
+    /// turn makes the arm longer.
+    struct Arm {
+        noise: f64,
+        seed: u32,
+    }
+
+    impl Arm {
+        const MASS: f64 = 5000.0;
+        const LENGTH: f64 = 2.0;
+        const SPRING: f64 = 0.3;
+        /// The turn has 8 cm⁻¹ and the barrier 620 cm⁻¹.
+        const TURN: f64 = 7.0e-6;
+
+        /// Energy, gradient and Hessian.
+        fn at(x: &[f64]) -> (f64, [f64; 3], [f64; 9]) {
+            let (height, width, pull) = (0.02, 1.0, 0.1);
+            let (s, t) = ((x[0] / width).cosh().recip().powi(2), (x[0] / width).tanh());
+            let long = x[1].hypot(x[2]);
+            let (a, b) = (x[1] / long, x[2] / long);
+            let tension = Self::SPRING * (long - Self::LENGTH - pull * s);
+            let ds = -2.0 * s * t / width;
+            let dds = (4.0 * s * t * t - 2.0 * s * s) / (width * width);
+            let energy = height * s
+                + 0.5 * tension * tension / Self::SPRING
+                + 0.5 * Self::TURN * x[1] * x[1];
+            let gradient = [
+                (height - pull * tension) * ds,
+                tension * a + Self::TURN * x[1],
+                tension * b,
+            ];
+            let xx = (height - pull * tension) * dds + Self::SPRING * (pull * ds).powi(2);
+            let (xa, xb) = (-Self::SPRING * pull * ds * a, -Self::SPRING * pull * ds * b);
+            let bend = tension / long;
+            let ab = (Self::SPRING - bend) * a * b;
+            let aa = Self::SPRING * a * a + bend * b * b + Self::TURN;
+            let bb = Self::SPRING * b * b + bend * a * a;
+            (energy, gradient, [xx, xa, xb, xa, aa, ab, xb, ab, bb])
+        }
+    }
+
+    impl Pes for Arm {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let mut made = PesDeriv {
+                energy: Vec::with_capacity(n),
+                gradient: (deriv > 0).then(Vec::new),
+                hessian: (deriv > 1).then(Vec::new),
+            };
+            for x in xs.chunks_exact(d) {
+                let (energy, mut gradient, hessian) = Self::at(x);
+                made.energy.push(energy);
+                if let Some(all) = &mut made.gradient {
+                    add_noise(x, &mut gradient, self.noise, self.seed);
+                    all.extend(gradient);
+                }
+                if let Some(all) = &mut made.hessian {
+                    all.extend(hessian);
+                }
+            }
+            made
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let (_, _, hessian) = Self::at(x);
+            let value = hessian.chunks_exact(3).map(|row| dot(row, v)).collect();
+            Ok(DirectionalProduct {
+                value,
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 1,
+                scale: 0.0,
+            })
+        }
+    }
+
+    #[test]
+    fn noise_does_not_stretch_what_turns_freely() {
+        let rate = |noise: f64, seed: u32| {
+            let x_ts = [0.0, 0.0, Arm::LENGTH + 0.1];
+            let system = ColdSystem {
+                masses: &[1837.0, Arm::MASS, Arm::MASS],
+                x_ts: &x_ts,
+                e_ts: Arm::at(&x_ts).0,
+                molecule: false,
+                periodic: false,
+            };
+            let mut arm = Arm { noise, seed };
+            let beta = 1.0 / (KB_DEFAULT * 140.0);
+            cold_ln_kappa_with_options(&mut arm, &system, beta, ColdOptions::default())
+        };
+        let clean = rate(0.0, 0).expect("rate");
+        // A straight step leaves the arm stretched in the first two, with errors
+        // of 4.4e-4 and 1.5e-4, and in the others it measures an error of the
+        // orbit that refuses the rate.
+        let draws = [(1.0e-8, 0), (1.0e-8, 4)];
+        for (noise, seed) in draws.into_iter().chain((2..10).map(|seed| (1.0e-7, seed))) {
+            let found =
+                rate(noise, seed).unwrap_or_else(|error| panic!("{noise:e}, draw {seed}: {error}"));
+            let error = (found.log_kappa - clean.log_kappa).abs();
+            let most = found.bar.min(1.0e4 * noise);
+            assert!(
+                error < most,
+                "{noise:e}, draw {seed}: {error:e}, bar {:e}",
+                found.bar
+            );
+        }
+    }
+
     #[test]
     fn noise_that_no_target_allows_is_refused() {
         for curvature in [ColdCurvature::Interpolated, ColdCurvature::Surface] {
@@ -652,6 +793,69 @@ pub(crate) mod tests {
             .moment;
         assert!(clean < 1.0e-9 * moment, "{clean:e}");
         assert!(noisy > moment, "{noisy:e}");
+    }
+
+    /// The noise of a search that was repeated with the default target is compared
+    /// with the target that the caller asked for.
+    #[test]
+    fn the_allowed_noise_belongs_to_the_target_that_was_asked_for() {
+        struct FailsOnce(NoisyForces, bool);
+        impl Pes for FailsOnce {
+            fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+                self.0.evaluate(xs, n, d, deriv)
+            }
+
+            fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+                if std::mem::replace(&mut self.1, false) {
+                    return Err(SiError::runtime("no product"));
+                }
+                self.0.directional(x, v)
+            }
+        }
+        let asked = 1.0e-2;
+        for fails in [false, true] {
+            let options = ColdOptions {
+                ln_kappa_target: asked,
+                ..on(ColdCurvature::Surface)
+            };
+            let mut pes = FailsOnce(NoisyForces::new(1.0e-6, 1), fails);
+            let found = rate(&mut pes, 150.0, options).expect("rate");
+            assert_eq!(found.carried_fallback.is_some(), fails);
+            // The search with the larger target need not meet the noise.
+            let Some(noise) = found.measured_noise else {
+                assert!(!fails, "no noise was measured");
+                continue;
+            };
+            let ratio = noise.allowed / noise.size * noise.target / asked;
+            assert!((ratio - 1.0).abs() < 1e-12, "{fails}: {noise:?}");
+            assert!(noise.size < noise.allowed, "{fails}: {noise:?}");
+        }
+    }
+
+    #[test]
+    fn two_searches_for_one_orbit_leave_the_noise_with_the_larger_target() {
+        let noise = |size, allowed, target| ForceNoise {
+            size,
+            allowed,
+            target,
+        };
+        // Beside a target of 1e-2 that the first search kept, and of 2e-2 that it
+        // had to take.
+        let kept = noise(1.0e-7, 2.0e-7, 5.0e-3);
+        let raised = noise(2.0e-7, 1.0e-7, 2.0e-2);
+        for (first, later, size, target) in [
+            (kept, noise(0.9e-7, 3.0e-7, 3.0e-3), 1.0e-7, 5.0e-3),
+            (kept, noise(1.5e-7, 1.0e-7, 1.5e-2), 1.5e-7, 1.5e-2),
+            (raised, noise(0.8e-7, 1.6e-7, 1.0e-2), 2.0e-7, 2.0e-2),
+            (raised, noise(3.0e-7, 2.0e-7, 3.0e-2), 3.0e-7, 3.0e-2),
+        ] {
+            let both = ForceNoise::of_both(Some(later), Some(first)).unwrap();
+            assert_eq!((both.size, both.target), (size, target));
+            let allowed = size * 1.0e-2 / target;
+            assert!((both.allowed / allowed - 1.0).abs() < 1e-12, "{both:?}");
+        }
+        assert_eq!(ForceNoise::of_both(Some(kept), None), Some(kept));
+        assert_eq!(ForceNoise::of_both(None, Some(kept)), Some(kept));
     }
 
     /// Forces that jump at one place on the path.

@@ -11139,8 +11139,8 @@ mod tests {
         );
     }
 
-    /// Far below the crossover the unstable mode of the orbit responds so strongly
-    /// that its part alone is above the target. The row keeps its rate and says why.
+    /// The part of the orbit's unstable mode is added after the target was checked. Where
+    /// it takes the bar above the target, the row keeps its rate and says why.
     #[test]
     fn a_rate_above_the_target_for_the_unstable_mode_is_kept_and_says_so() {
         let config: WorkflowConfig = toml::from_str(
@@ -11165,7 +11165,7 @@ mod tests {
             bar.unstable_mode.expect("a part"),
         );
         assert!(row.status == "ok" && row.ln_kappa.is_some());
-        assert!(unstable > 1.0e-4 && total - unstable <= 1.0e-4, "{bar:?}");
+        assert!(total > 1.0e-4 && total - unstable <= 1.0e-4, "{bar:?}");
         assert_eq!(bar.target_met, Some(false));
         let reason = bar.above_target.as_deref().expect("a reason");
         assert!(reason.contains("unstable mode"), "{reason}");

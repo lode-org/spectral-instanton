@@ -7,11 +7,12 @@ use std::time::Instant;
 use serde::Serialize;
 
 use super::anharmonic;
-use super::crossover::{self, counted, PathSummary};
+use super::crossover::{self, counted, CrossoverSummary, PathSummary};
 use super::rate_constant::HARTREE_TO_WAVENUMBER;
+use super::second_pass::BothPasses;
 use super::{
     cold_options, integrates_bend, Formula, RateFormula, RateRecord, SurfaceSnapshot,
-    WorkflowConfig, WorkflowReport,
+    WorkflowConfig, WorkflowReport, UNCERTAIN,
 };
 use crate::bend::{straight_orbit_over_bend, BendSettings, Pair};
 use crate::bend_channels::PathEnd;
@@ -30,6 +31,9 @@ const VISIBLE: f64 = 0.005;
 const LEAST_WAVE: f64 = 0.45;
 /// Change of `ln κ` by the level from which on all of that is in the bar.
 const WHOLE_WAVE: f64 = 0.05;
+/// Distance of the energies of one orbit from the level, in spreads, from which on a rate
+/// over two passes stays as it is. That one orbit can miss the energies of both by one.
+const FAR: f64 = UNTOUCHED + 1.0;
 
 /// The lowest level at which anything can react, in hartree on the scale of the
 /// surface, and the most that it is known to.
@@ -279,10 +283,11 @@ pub(super) fn cut<P: Pes>(
         return;
     }
     let started = Instant::now();
-    let mut saddle: Option<Result<(Threshold, Vec<f64>), String>> = None;
+    let mut saddle: Saddle = None;
     let mut outside: Option<Option<Outside>> = None;
     let mut solved: Vec<((Reach, f64), Option<Pair>, Result<OwnOrbit, String>)> = Vec::new();
-    for row in &mut report.results {
+    let mut over_both: Vec<(f64, Result<f64, String>)> = Vec::new();
+    for (index, row) in report.results.iter_mut().enumerate() {
         if row.recommended.is_none() {
             continue;
         }
@@ -305,6 +310,33 @@ pub(super) fn cut<P: Pes>(
                  as reactant_level_hartree",
             );
         }
+        let both = (report.second_pass.as_mut())
+            .and_then(|second| second.both.as_deref_mut())
+            .filter(|_| crossover::recommends(row, Formula::TwoPasses) && !level.bound);
+        if let (Some(both), Ok(())) = (both, known(level, kelvin)) {
+            let mut rates = RatesOverBoth {
+                both,
+                known: &mut over_both,
+                index,
+            };
+            let mut plain = None;
+            let found = energies_over_both(
+                pes,
+                system,
+                level,
+                (row, own.as_ref(), 1.0 / (super::KB_DEFAULT * kelvin)),
+                &mut rates,
+                (&mut saddle, &mut report.crossover),
+                &mut plain,
+                &mut monitor,
+            );
+            match found {
+                Ok((energies, moved)) => apply(row, &mut summary, energies, moved, false),
+                Err(reason) => lose(row, &mut summary, plain, &reason.to_string()),
+            }
+            row.reactant_level = Some(summary);
+            continue;
+        }
         let energies = match (known(level, kelvin), own) {
             (Err(reason), _) => Err(reason),
             (Ok(()), None) => match whole {
@@ -318,7 +350,8 @@ pub(super) fn cut<P: Pes>(
             (Ok(()), Some(own)) => {
                 let (close, calls) = counted(pes, &mut monitor, |pes| {
                     let saddle = saddle.get_or_insert_with(|| {
-                        against(pes, system, level, &own, row.temperature_k, config)
+                        let beta = 1.0 / (super::KB_DEFAULT * kelvin);
+                        against(pes, system, level, Some(own.ratio), beta)
                             .map_err(|error| error.to_string())
                     });
                     let (threshold, _) = saddle
@@ -407,6 +440,100 @@ pub(super) fn cut<P: Pes>(
     }
 }
 
+/// The rates over two passes at the temperatures that several rows share.
+struct RatesOverBoth<'a> {
+    both: &'a mut BothPasses,
+    /// By `β/β_c`.
+    known: &'a mut Vec<(f64, Result<f64, String>)>,
+    /// Of the row whose orbit starts the search for the path.
+    index: usize,
+}
+
+impl RatesOverBoth<'_> {
+    fn at<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta_c: f64,
+        ratio: f64,
+    ) -> Result<f64, SiError> {
+        let known = self.known.iter().find(|(at, _)| *at == ratio);
+        let rate = match known {
+            Some((_, rate)) => rate.clone(),
+            None => {
+                let rate = (self.both.ln_kappa(pes, system, beta_c * ratio, self.index))
+                    .map_err(|error| error.to_string());
+                self.known.push((ratio, rate.clone()));
+                rate
+            }
+        };
+        rate.map_err(SiError::runtime)
+    }
+}
+
+type Saddle = Option<Result<(Threshold, Vec<f64>), String>>;
+
+/// The energies of the rate over two passes, and what the bar of the level changes. `plain`
+/// gets the mean energy and the spread where only the rest was refused.
+///
+/// The wave beside the barrier is only in the bar. The path there has harmonic modes, and
+/// the one that leads from pass to pass is not harmonic where the two merge: on ten barriers
+/// with a known rate that wave moved the cold ones 0.1 to 0.3 too high.
+#[allow(clippy::too_many_arguments)]
+fn energies_over_both<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    level: Level,
+    (row, own, beta): (&RateRecord, Option<&OwnOrbit>, f64),
+    rates: &mut RatesOverBoth<'_>,
+    (saddle, crossover): (&mut Saddle, &mut Option<CrossoverSummary>),
+    plain: &mut Option<[f64; 2]>,
+    monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+) -> Result<(Energies, f64), SiError> {
+    let count = |calls, crossover: &mut Option<CrossoverSummary>| {
+        if let Some(crossover) = crossover {
+            crossover.count(calls);
+        }
+    };
+    let (found, calls) = counted(pes, monitor, |pes| {
+        let ratio = own.map(|own| own.ratio);
+        let found = saddle.get_or_insert_with(|| {
+            against(pes, system, level, ratio, beta).map_err(|error| error.to_string())
+        });
+        found.clone().map_err(SiError::runtime)
+    });
+    count(calls, crossover);
+    let (threshold, _) = found?;
+    let of_orbit = match own {
+        Some(own) => Some(threshold.of_one_orbit(own)?).filter(|[_, spread]| *spread > 0.0),
+        None => None,
+    };
+    if let Some(far) = of_orbit.filter(|[mean, spread]| *mean >= FAR * *spread) {
+        return Ok((Energies::untouched(far), 0.0));
+    }
+    let (share, ln_kappa) = (row.second_pass.as_ref())
+        .and_then(|second| Some((second.share, second.ln_kappa?)))
+        .ok_or_else(|| SiError::runtime("the rate over both passes is not there"))?;
+    let beta_c = threshold.beta_c;
+    let (found, calls) = counted(pes, monitor, |pes| {
+        threshold.of_rates(beta, ln_kappa, |ratio| rates.at(pes, system, beta_c, ratio))
+    });
+    count(calls, crossover);
+    *plain = Some(found?);
+    let (found, calls) = counted(pes, monitor, |pes| {
+        threshold.energies_of_rates(beta, ln_kappa, |ratio| rates.at(pes, system, beta_c, ratio))
+    });
+    count(calls, crossover);
+    let mut energies = found?;
+    // The rest of the rate is that of the orbit, which has other energies.
+    if share < 1.0 {
+        let shift = of_orbit.map_or(Ok(0.0), |[mean, spread]| ln_share(mean / spread))?;
+        energies.rest.orbits += (1.0 - share) * (shift - energies.shift).abs();
+    }
+    let moved = energies.if_level_moves(level.bar)?;
+    Ok((energies, moved))
+}
+
 enum Found {
     /// With what the bar of the level changes, and whether the potential beside
     /// the barrier is known.
@@ -480,23 +607,24 @@ fn orbit_at<P: Pes>(
     OwnOrbit::new(pes, system, beta, beta_c, &rate)
 }
 
+/// `ratio` is that of `beta` to the one of the crossover. Without it the unstable mode
+/// has that.
 fn against<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     level: Level,
-    own: &OwnOrbit,
-    temperature: f64,
-    config: &WorkflowConfig,
+    ratio: Option<f64>,
+    beta: f64,
 ) -> Result<(Threshold, Vec<f64>), SiError> {
     let modes = saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?;
-    let kelvin = super::effective_temperature(config, temperature);
+    let least = (modes.values.iter()).fold(0.0_f64, |least, value| least.min(*value));
     let rotations = if system.molecule && !system.periodic {
         system.x_ts.len().saturating_sub(modes.values.len() + 3)
     } else {
         0
     };
     let threshold = Threshold {
-        beta_c: 1.0 / (super::KB_DEFAULT * kelvin * own.ratio),
+        beta_c: ratio.map_or(2.0 * PI / (-least).sqrt(), |ratio| beta / ratio),
         barrier: system.e_ts - level.energy,
         frequencies: (modes.values.iter())
             .filter(|curvature| **curvature > 0.0)
@@ -590,6 +718,27 @@ fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2
     );
 }
 
+/// A rate over two passes that can have energies below the level, and nothing takes them out.
+fn lose(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2]>, reason: &str) {
+    summary.refusal = Some(reason.to_string());
+    if let Some([mean, spread]) = plain {
+        summary.mean_energy_hartree = Some(mean);
+        summary.spread_hartree = Some(spread);
+    }
+    warn(
+        row,
+        format!(
+            "this rate is uncertain: it can have energies below {} and be too high for that, and \
+             they could not be taken out of the rate over two passes: {reason}. The bar does not \
+             contain that",
+            name(summary.from_path)
+        ),
+    );
+    if row.status == "ok" {
+        row.status = UNCERTAIN;
+    }
+}
+
 fn name(from_path: bool) -> &'static str {
     if from_path {
         "the lowest level of the higher side of the barrier"
@@ -661,6 +810,7 @@ fn apply(
             Formula::BendIntegrated | Formula::UniformBendIntegrated => {
                 Formula::BendIntegratedFromReactantLevel
             }
+            Formula::TwoPasses => Formula::TwoPassesFromReactantLevel,
             _ => Formula::FromReactantLevel,
         };
     }

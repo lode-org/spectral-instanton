@@ -65,7 +65,7 @@ The default is =true= with =route = "chirped"= and =false= with =route = "unifor
 A row whose =ln_kappa= is integrated over a soft bend or an internal rotation has no such rate, because the formula is Gaussian in every mode.
 
 ** =reactant_level_hartree=
-The energy of the lowest level of the separate reactants, zero-point energy included, on the scale of the surface. Two free reactants have no energies below it. Where both sides of the barrier have a well, orbits below it exist, and the plain rate counts them. With this key the recommended rate has only the energies from there up, see [[file:output.org][=reactant_level=]].
+The energy of the lowest level of the separate reactants, zero-point energy included, on the scale of the surface. Two free reactants have no energies below it. Where both sides of the barrier have a well, orbits below it exist, and the plain rate counts them. With this key the recommended rate has only the energies from there up, also the one over two passes, see [[file:output.org][=reactant_level=]].
 
 With =[rate_constant]= and two reactants the command finds the level itself, and the key is refused. With one reactant only a product that lies higher changes the rate, because the reactant is bound. Without the key and without =[rate_constant]= the higher side of the barrier is the level wherever the command follows the path to both sides, see [[file:output.org][=reactant_level=]]. That needs a saddle with a degenerate bend and =bend_integral=. The key needs the uniform rate, and =kind = "eckart"= refuses it because that barrier has no wells.
 

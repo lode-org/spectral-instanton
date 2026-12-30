@@ -862,7 +862,10 @@ impl Reaction {
         let (recommended, bar) = match formula {
             _ if crossover::is_at_rest(row) => (one, 0.0),
             // It holds both images of the saddle, whatever the orbit of the row is.
-            Some(Formula::TwoPasses) if row.second_pass.as_ref().is_some_and(|both| both.image) => {
+            Some(formula)
+                if formula.has_both_passes()
+                    && row.second_pass.as_ref().is_some_and(|both| both.image) =>
+            {
                 (one, 0.0)
             }
             Some(
@@ -873,7 +876,11 @@ impl Reaction {
             Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => (turned, 0.0),
             _ if crossover::plain(row).is_some() => (own, excess),
             Some(
-                Formula::Plain | Formula::Uniform | Formula::TwoPasses | Formula::FromReactantLevel,
+                Formula::Plain
+                | Formula::Uniform
+                | Formula::TwoPasses
+                | Formula::FromReactantLevel
+                | Formula::TwoPassesFromReactantLevel,
             )
             | None => {
                 let colder = (rows.iter())

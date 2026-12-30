@@ -273,7 +273,7 @@ impl Placement {
 }
 
 /// The orbit of a row, with what its rate says about its energy.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Probe {
     pub orbit: Orbit,
     pub beta: f64,

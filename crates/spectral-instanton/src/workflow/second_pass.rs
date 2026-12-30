@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use super::crossover::{counted, integrated_formula, is_asked, take_over, waits, UniformCalls};
+use super::crossover::{
+    counted, integrated_formula, is_asked, take_over, too_wide, waits, UniformCalls,
+};
 use super::rate_constant::HARTREE_TO_KCAL_MOL;
 use super::saddle::{locate_within, Target};
 use super::{
@@ -14,8 +16,9 @@ use super::{
 use crate::loose_modes::LooseModes;
 use crate::two_passes::{
     between, compare, holds_both, image, pointer, second_valley, shared_rate, straightens, Anchor,
-    Kind, Other, Pass, Pointer, Probe, Valley,
+    Kind, Other, Pass, Pointer, Probe, Shared, Valley,
 };
+use crate::step_error::Orbit;
 use crate::uniform_rate::known_saddle;
 use crate::units::BOHR_TO_ANGSTROM;
 use crate::{ColdSystem, CrossoverFamily, Pes, SiError, KB_DEFAULT};
@@ -38,6 +41,92 @@ pub struct SecondPassReport {
     pub evaluations: UniformCalls,
     pub wall_seconds: f64,
     pub refusal: Option<String>,
+    /// What the rate over both passes at another temperature takes.
+    #[serde(skip)]
+    pub(super) both: Option<Box<BothPasses>>,
+}
+
+/// The second pass and the orbits from which the search for the path over both starts.
+#[derive(Clone, Debug)]
+pub(super) struct BothPasses {
+    second: Pass,
+    hessian: Vec<f64>,
+    probes: Vec<Option<Probe>>,
+    /// Of the orbits that the rows next to the crossover share.
+    warmest: Option<Probe>,
+    coldest: Option<Probe>,
+    /// The path close to the crossover starts from the same orbit in every run, and is
+    /// the same for all rows that need it.
+    close: Option<Result<Anchor, String>>,
+}
+
+impl BothPasses {
+    /// `start` is an orbit of about this `β`.
+    fn rate<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        start: Option<&Orbit>,
+    ) -> Result<Shared, SiError> {
+        let Self {
+            second,
+            hessian,
+            warmest,
+            coldest,
+            close,
+            ..
+        } = self;
+        let mut anchor = |pes: &mut P| {
+            let known = close.get_or_insert_with(|| {
+                let orbits = warmest.iter().chain(&*coldest);
+                let starts = orbits.map(|start| Some((&start.orbit, start.beta)));
+                let mut known = Err(String::new());
+                for start in starts.chain([None]) {
+                    known = Anchor::new(pes, system, hessian, start, second)
+                        .map_err(|error| error.to_string());
+                    if known.is_ok() {
+                        break;
+                    }
+                }
+                known
+            });
+            known.clone().map_err(SiError::runtime)
+        };
+        let share = second.share(beta);
+        shared_rate(
+            pes,
+            system,
+            hessian,
+            beta,
+            start,
+            second,
+            share,
+            &mut anchor,
+        )
+    }
+
+    /// `ln κ` over both passes at `beta`, for the energies of the row `index`.
+    pub fn ln_kappa<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        index: usize,
+    ) -> Result<f64, SiError> {
+        let own = self.probes.get(index).and_then(Option::as_ref);
+        let start = own
+            .or(self.coldest.as_ref())
+            .or(self.warmest.as_ref())
+            .map(|start| start.orbit.clone());
+        let rate = self.rate(pes, system, beta, start.as_ref())?;
+        match too_wide(rate.ln_kappa, rate.model + rate.numerical) {
+            None => Ok(rate.ln_kappa),
+            Some(why) => Err(SiError::runtime(format!(
+                "the bar of the rate over both passes at another temperature {why}"
+            ))),
+        }
+    }
 }
 
 /// The rate over both passes at the temperature of a row.
@@ -205,9 +294,15 @@ pub(super) fn add<P: Pes>(
     });
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.second_pass = Some(summary);
-    // The path close to the crossover starts from the same orbit in every run, and is
-    // the same for all rows that need it.
-    let mut close: Option<Result<Anchor, String>> = None;
+    let mut both = BothPasses {
+        second,
+        hessian: hessian.clone(),
+        probes: probes.to_vec(),
+        warmest,
+        coldest,
+        close: None,
+    };
+    let second = both.second.clone();
     let direction = between(system, &second);
     let mut soft = soft.map(Ok);
     let rows = report.results.iter_mut().zip(probes).zip(points);
@@ -223,36 +318,12 @@ pub(super) fn add<P: Pes>(
         if !points || !served || integrated_formula(row).is_some() {
             continue;
         }
-        let start = probe.as_ref().or(warmest.as_ref()).filter(|_| !alone);
+        let start = (probe.as_ref().or(both.warmest.as_ref()))
+            .filter(|_| !alone)
+            .map(|start| start.orbit.clone());
         let started = Instant::now();
         let (rate, evaluations) = counted(pes, monitor, |pes| {
-            let mut anchor = |pes: &mut _| {
-                let known = close.get_or_insert_with(|| {
-                    let orbits = warmest.iter().chain(&coldest);
-                    let starts = orbits.map(|start| Some((&start.orbit, start.beta)));
-                    let mut known = Err(String::new());
-                    for start in starts.chain([None]) {
-                        known = Anchor::new(pes, system, hessian, start, &second)
-                            .map_err(|error| error.to_string());
-                        if known.is_ok() {
-                            break;
-                        }
-                    }
-                    known
-                });
-                known.clone().map_err(SiError::runtime)
-            };
-            let orbit = start.map(|start| &start.orbit);
-            shared_rate(
-                pes,
-                system,
-                hessian,
-                beta,
-                orbit,
-                &second,
-                share,
-                &mut anchor,
-            )
+            both.rate(pes, system, beta, start.as_ref())
         });
         row.second_pass = Some(match rate {
             Ok(rate) => {
@@ -316,6 +387,9 @@ pub(super) fn add<P: Pes>(
             },
         });
         row.wall_seconds += started.elapsed().as_secs_f64();
+    }
+    if let Some(summary) = &mut report.second_pass {
+        summary.both = Some(Box::new(both));
     }
 }
 
@@ -502,6 +576,10 @@ mod tests {
         }
 
         fn rates(&self, temperatures: &[f64]) -> WorkflowReport {
+            self.rates_with(temperatures, "")
+        }
+
+        fn rates_with(&self, temperatures: &[f64], keys: &str) -> WorkflowReport {
             let read = |text: String| toml::from_str::<WorkflowConfig>(&text).expect("config");
             let start = read(
                 "temperatures = [300.0]\n[system]\nname = \"p\"\n[pes]\nkind = \"proton\"".into(),
@@ -510,8 +588,8 @@ mod tests {
             report.results.clear();
             (report.crossover, report.second_pass) = (None, None);
             let config = read(format!(
-                "temperatures = {temperatures:?}\n[system]\nname = \"two passes\"\n[pes]\nkind = \
-                 \"cbe\"\nlibrary = \"not opened\""
+                "temperatures = {temperatures:?}\n{keys}\n[system]\nname = \"two passes\"\n\
+                 [pes]\nkind = \"cbe\"\nlibrary = \"not opened\""
             ));
             let saddle = self.saddle();
             let geometry = Geometry {
@@ -598,6 +676,49 @@ mod tests {
                 "{kelvin} K: {a:?} and {b:?}"
             );
         }
+    }
+
+    /// The exact rates have the energies from the level up alone. With all of them `ln κ` is
+    /// 8.420 and 16.968.
+    #[test]
+    fn the_rate_over_two_passes_leaves_out_the_energies_below_the_reactants() {
+        let pes = TwoPasses {
+            depth: 0.05,
+            two: true,
+        };
+        let level = "reactant_level_hartree = 0.007";
+        let cases = [(125.6, 7.586), (87.8, 13.627)];
+        let list = pes.rates_with(&cases.map(|(kelvin, _)| kelvin), level);
+        for (row, (kelvin, exact)) in list.results.iter().zip(cases) {
+            let (formula, ln_kappa, bar) = rate(row);
+            assert_eq!(
+                (formula, row.status),
+                (Formula::TwoPassesFromReactantLevel, "ok")
+            );
+            let off = (ln_kappa - exact).abs();
+            assert!(
+                off < bar && off < 0.3 && bar < 2.2,
+                "{kelvin} K: {ln_kappa} ± {bar}, exact {exact}"
+            );
+            let alone = rate(&pes.rates_with(&[kelvin], level).results[0]);
+            assert!(
+                (ln_kappa - alone.1).abs() < 1.0e-3 && (bar - alone.2).abs() < 1.0e-2,
+                "{kelvin} K: {ln_kappa} ± {bar} and {alone:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_level_far_below_the_energies_leaves_the_rate_over_two_passes() {
+        let pes = TwoPasses {
+            depth: 0.05,
+            two: true,
+        };
+        let plain = pes.rates(&[125.6]);
+        let level = pes.rates_with(&[125.6], "reactant_level_hartree = -0.02");
+        assert_eq!(rate(&level.results[0]), rate(&plain.results[0]));
+        let found = level.results[0].reactant_level.as_ref().expect("a level");
+        assert!(found.shift.is_none_or(|shift| shift == 0.0) && found.orbits_at.is_empty());
     }
 
     #[test]

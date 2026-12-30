@@ -1063,6 +1063,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         index_margin,
         spectrum_bar,
         carried_fallback,
+        hidden_jump: 0.0,
         cosine_tail_fraction,
         theta_star,
         sigma,
@@ -1391,6 +1392,7 @@ mod tests {
             index_hvps: 9,
             index_margin: Some((-0.0, 1e-9)),
             spectrum_bar: 4e-8,
+            hidden_jump: 0.0,
             carried_fallback: Some(CarriedFallback {
                 reason: "abandoned".to_string(),
                 forces: 2,

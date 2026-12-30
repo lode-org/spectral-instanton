@@ -50,6 +50,7 @@ use crate::orbit_hessians::{self, LastOrbit, Missed};
 use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
+use crate::sector_det::SectorOptions;
 
 /// Points at first. The even points of a level are the level before.
 const FIRST_POINTS: usize = 9;
@@ -180,13 +181,19 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
     let mut run = |pes: &mut CountedPes<'_>, options: &mut ColdOptions<'_>, start: Option<&_>| {
         orbit.forget();
         let keep = |coeff: &[f64], k_count, map| orbit.keep(coeff, k_count, map);
-        converged(pes, system, beta, options, start, most, keep)
+        let found = converged(pes, system, beta, options, start, most, keep)?;
+        Ok((found, std::mem::take(&mut orbit)))
     };
     let found = if most.is_some() {
         run(&mut CountedPes::new(pes), &mut options, None).map(|found| (found, None))
     } else {
-        orbit_hessians::or_on_the_surface(pes, (system, beta), &mut options, missed, run)
+        let wide = |(found, _): &(InterpolatedRate, _)| found.rate.last_resort();
+        orbit_hessians::or_on_the_surface(pes, (system, beta), &mut options, missed, run, wide)
     };
+    let found = found.map(|((rate, of_rate), abandoned)| {
+        orbit = of_rate;
+        (rate, abandoned)
+    });
     let handed = orbit.hand_to(observe);
     let (mut found, abandoned) = found?;
     handed?;
@@ -384,12 +391,14 @@ fn rate_from_or_found<P: Pes>(
     start: Option<&NearOrbit>,
     measure: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
+    // The Hessians between points have the determinant of the surface behind them.
+    let sector = SectorOptions {
+        wide_for_a_jump: surface.0.borrow().direct,
+        ..SectorOptions::default()
+    };
     match start {
-        Some(start) => {
-            let sector = Default::default();
-            leave::rate_from(surface, system, beta, options, start, sector, measure)
-        }
-        None => orbit_rate(surface, system, beta, options, Default::default(), measure),
+        Some(start) => leave::rate_from(surface, system, beta, options, start, sector, measure),
+        None => orbit_rate(surface, system, beta, options, sector, measure),
     }
 }
 

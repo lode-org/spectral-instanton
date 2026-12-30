@@ -252,6 +252,10 @@ pub struct SectorOptions {
     /// [`crate::CrossoverFamily`]. Noise of the products may then take up to 0.1
     /// of `ln κ` and not 0.01, because the fit changes by more without the orbit.
     pub behind_a_fit: bool,
+    /// What an unresolved jump of the curvature may do to `ln κ` can be up to 0.1
+    /// and not 0.01. The noise itself keeps its limit. [`SectorDet::jump`] marks
+    /// such a value, for a caller that has other ways to try first.
+    pub wide_for_a_jump: bool,
 }
 
 impl SectorOptions {
@@ -389,9 +393,14 @@ pub struct SectorDet {
     pub step_estimate: f64,
     /// Part of [`SectorDet::bar`] that the noise of the products sets, at most
     /// [`PRODUCT_NOISE_LIMIT`] unless [`SectorOptions::behind_a_fit`] or
-    /// [`SectorOptions::noisy_forces`]. Zero where the table converged without
-    /// it and no stored Hessian carries it.
+    /// [`SectorOptions::noisy_forces`], and without [`SectorDet::jump`]. Zero
+    /// where the table converged without it and no stored Hessian carries it.
     pub noise: f64,
+    /// Part of [`SectorDet::noise`] above what the noise alone would leave, which
+    /// an unresolved jump of the curvature needs, where
+    /// [`SectorOptions::wide_for_a_jump`] let it in. Zero elsewhere, also where a
+    /// jump is in the bar.
+    pub jump: f64,
     pub products: u64,
     pub levels: usize,
     pub coarse_steps: usize,
@@ -4614,6 +4623,7 @@ where
                 continuum_estimate: 0.5 * gap,
                 step_estimate: 0.5 * gap,
                 noise: 0.0,
+                jump: 0.0,
                 products: prop.products,
                 levels: level,
                 coarse_steps: coarse,
@@ -8429,6 +8439,10 @@ const NOISY_FORCES_LIMIT: f64 = 1.0;
 /// orbit of the temperature itself, and moves by 0.04.
 const FITTED_NOISE_LIMIT: f64 = 1.0e-1;
 
+/// The same where an unresolved jump of the curvature takes more than the noise,
+/// and nothing else gives the rate.
+pub(crate) const UNRESOLVED_JUMP_LIMIT: f64 = 1.0e-1;
+
 /// Levels that are propagated a second time to measure the noise.
 pub(crate) const NOISE_LEVELS: usize = 4;
 
@@ -8548,7 +8562,8 @@ struct NodeSumErrors {
 }
 
 /// The level of a table to return where noise in the products ended its
-/// convergence, as `(index, bar, truncation)`.
+/// convergence, as `(index, bar, truncation, least bar without a jump)`. The last
+/// can be that of another level.
 ///
 /// The extrapolants of level `k` scatter by `F_k = Λ_k σ`, and never less than
 /// the rounding error. Each level is priced as in
@@ -8575,7 +8590,7 @@ fn noisy_level(
     product: ProductNoise,
     room: f64,
     tol: f64,
-) -> Option<(usize, f64, f64)> {
+) -> Option<(usize, f64, f64, f64)> {
     let explained = |level: &TableLevel, defect: f64| {
         let one = sums.margin * level.lebesgue * product.shift;
         defect <= SCATTER_ROOM * one
@@ -8593,6 +8608,7 @@ fn noisy_level(
     let scatter = shown.max(product.scatter);
     let noise = |level: &TableLevel| (level.lebesgue * scatter).max(level.roundoff);
     let mut best: Option<(usize, f64, f64)> = None;
+    let mut without = f64::INFINITY;
     let errors = sums.jumps.iter().zip(&sums.shown);
     for (at, (level, (&jump, &shown))) in levels.iter().zip(errors).enumerate().skip(2) {
         if !explained(level, shown) {
@@ -8622,11 +8638,14 @@ fn noisy_level(
             let apart = (later.extrapolant - level.extrapolant).abs();
             apart <= truncation.max(noise(level)) + noise(later)
         });
+        if agrees {
+            without = without.min(truncation.max(product.offset + noise(level)));
+        }
         if agrees && best.is_none_or(|(_, least, _)| bar < least) {
             best = Some((at, bar, truncation.max(unseen)));
         }
     }
-    best
+    best.map(|(at, bar, truncation)| (at, bar, truncation, without))
 }
 
 impl<X, P> Propagator<'_, '_, X, P>
@@ -8906,6 +8925,7 @@ where
         &mut self,
         table: &NoisyTable<'_>,
         noise: &mut Option<Option<ProductNoise>>,
+        wide: &mut LastResort,
         tol: f64,
     ) -> Result<Option<SectorDet>, SiError> {
         let problem = self.problem;
@@ -8987,15 +9007,15 @@ where
             product.scatter,
             found.map_or_else(
                 || "which does not explain the table".to_owned(),
-                |(at, bar, _)| format!("bar {bar:.3e} at level {}", at + 1)
+                |(at, bar, ..)| format!("bar {bar:.3e} at level {}", at + 1)
             )
         );
-        let Some((at, bar, truncation)) = found else {
+        let Some((at, bar, truncation, without)) = found else {
             return Ok(None);
         };
-        let bar = match self.shared_noise(&levels[..=at], bar)? {
-            0.0 => bar,
-            noise => truncation + noise,
+        let (bar, without) = match self.shared_noise(&levels[..=at], bar)? {
+            0.0 => (bar, without),
+            noise => (truncation + noise, without + noise),
         };
         if problem.precise {
             return Err(SiError::sector(SectorRefusal::ProductNoise {
@@ -9004,7 +9024,14 @@ where
                 limit: tol,
             }));
         }
-        within_noise_limit(at + 1, bar, self.options.noise_limit())?;
+        let limit = self.options.noise_limit();
+        let jump = if self.options.wide_for_a_jump && without <= limit && bar > limit {
+            within_noise_limit(at + 1, bar, limit.max(UNRESOLVED_JUMP_LIMIT))?;
+            bar - without
+        } else {
+            within_noise_limit(at + 1, bar, limit)?;
+            0.0
+        };
         let level = &levels[at];
         let [dirichlet, neumann, kink] = level.conditions;
         let reflection_error = self.reflection_error(levels)?;
@@ -9014,13 +9041,14 @@ where
         } else {
             None
         };
-        Ok(Some(SectorDet {
+        let det = SectorDet {
             raw: -0.5 * (problem.masses.len() as f64 * 4.0_f64.ln() + level.extrapolant)
                 + problem.removed as f64 * problem.beta.ln(),
             bar: summed_sector_bar(bar, level.column_bar)?,
             continuum_estimate: truncation,
             step_estimate: truncation,
             noise: bar,
+            jump,
             products: self.products,
             levels: at + 1,
             coarse_steps: table.coarse,
@@ -9029,7 +9057,8 @@ where
             kink_schur_abs: Some(kink),
             product_change,
             reflection_error,
-        }))
+        };
+        wide.pass(det, limit).map(Some)
     }
 
     /// `det` with what the gaps of its table do not show: the noise that all of
@@ -9123,6 +9152,35 @@ struct NoisyTable<'t> {
     expanded: bool,
     /// Whether no level follows.
     last: bool,
+}
+
+/// The narrowest value of a determinant so far that has a jump in its bar
+/// ([`SectorDet::jump`]). It counts as a refusal until nothing else gives a value.
+#[derive(Default)]
+pub(crate) struct LastResort(Option<SectorDet>);
+
+impl LastResort {
+    /// `det`, or the refusal that it stands for where a jump is in its bar.
+    pub(crate) fn pass(&mut self, det: SectorDet, limit: f64) -> Result<SectorDet, SiError> {
+        if det.jump == 0.0 {
+            return Ok(det);
+        }
+        let refusal = SectorRefusal::ProductNoise {
+            level: det.levels,
+            bar: det.noise,
+            limit,
+        };
+        if self.0.as_ref().is_none_or(|other| det.bar < other.bar) {
+            self.0 = Some(det);
+        }
+        Err(SiError::sector(refusal))
+    }
+
+    /// The value it holds where noise is what refused the others, and `error`
+    /// elsewhere.
+    pub(crate) fn in_place_of(self, error: SiError) -> Result<SectorDet, SiError> {
+        self.0.filter(|_| error.is_product_noise()).ok_or(error)
+    }
 }
 
 /// Bar stored on a certified gap.
@@ -9536,6 +9594,7 @@ where
         let mut levels: Vec<TableLevel> = Vec::new();
         prop.first_legs.clear();
         let mut product_noise: Option<Option<ProductNoise>> = None;
+        let mut wide = LastResort::default();
         let mut searched = 0usize;
         let mut jump_shows = false;
         let mut along_axes: Option<AlongAxes> = None;
@@ -9734,6 +9793,7 @@ where
                         continuum_estimate: truncation.max(defect),
                         step_estimate: steps.max(defect),
                         noise: 0.0,
+                        jump: 0.0,
                         products: prop.products,
                         levels: level,
                         coarse_steps: coarse,
@@ -9777,7 +9837,7 @@ where
                             expanded: options.fairgrieve_jepson,
                             last: false,
                         };
-                        match prop.noisy_ratio(&table, &mut product_noise, tol) {
+                        match prop.noisy_ratio(&table, &mut product_noise, &mut wide, tol) {
                             Ok(Some(det)) => return Ok(det),
                             // A later level may come below the limit.
                             Ok(None) | Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => {
@@ -9862,14 +9922,14 @@ where
                                 expanded: options.fairgrieve_jepson,
                                 last: false,
                             };
-                            match prop.noisy_ratio(&table, &mut product_noise, tol) {
+                            match prop.noisy_ratio(&table, &mut product_noise, &mut wide, tol) {
                                 Ok(Some(det)) => return Ok(det),
                                 Ok(None) => {}
                                 // At a first rise the noise may be a jump that only
                                 // finer levels show.
                                 Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))
                                     if stored => {}
-                                Err(error) => return Err(error),
+                                Err(error) => return wide.in_place_of(error),
                             }
                         }
                         gaps.refine_past(gap, roundoff, tol)
@@ -9953,6 +10013,7 @@ where
                     continuum_estimate: bar,
                     step_estimate: bar,
                     noise: 0.0,
+                    jump: 0.0,
                     products: prop.products,
                     levels: at,
                     coarse_steps: coarse,
@@ -10009,7 +10070,7 @@ where
             // would be refused for it.
             let unclear = of_this_grid && more.is_empty() && !problem.precise && det.bar > tol;
             if unclear || unexplained {
-                match prop.noisy_ratio(&table, &mut product_noise, tol) {
+                match prop.noisy_ratio(&table, &mut product_noise, &mut wide, tol) {
                     Ok(Some(noisy)) if noisy.bar < det.bar => return Ok(noisy),
                     Ok(noisy) => explained = noisy.is_some(),
                     Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => {
@@ -10018,8 +10079,12 @@ where
                     Err(error) => return Err(error),
                 }
             }
-        } else if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
-            return Ok(det);
+        } else {
+            match prop.noisy_ratio(&table, &mut product_noise, &mut wide, tol) {
+                Ok(Some(det)) => return Ok(det),
+                Ok(None) => {}
+                Err(error) => return wide.in_place_of(error),
+            }
         }
         if let Some(least) = least.filter(|_| unexplained && !explained) {
             let periodic =
@@ -16363,6 +16428,53 @@ mod tests {
         );
     }
 
+    /// A jump beside a soft mode that noise hides is refused, and has a bar that
+    /// holds it where the caller has nothing else left.
+    #[test]
+    fn a_jump_that_nothing_resolves_has_a_wide_bar_as_the_last_resort() -> Result<(), SiError> {
+        let problem = noisy_problem(false);
+        let narrow = SectorOptions::default();
+        let wide = SectorOptions {
+            wide_for_a_jump: true,
+            ..narrow
+        };
+        let (mut answered, mut back) = (0, 0);
+        for seed in 0..200 {
+            let surface = |noise: f64| NoisyPair::with_two_jumps(45.0, 3.0e-3, 2.0e-2, noise, seed);
+            let run = |noise: f64, options| {
+                sector_ratio_with_options(&problem, &mut surface(noise), 5.0e-5, options)
+            };
+            let found = run(1.0e-3, wide);
+            match run(1.0e-3, narrow) {
+                Ok(before) => {
+                    let found = found?;
+                    assert_eq!((found.raw, found.bar), (before.raw, before.bar), "{seed}");
+                    assert_eq!(found.jump, 0.0, "{seed}");
+                    answered += 1;
+                }
+                Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => {
+                    let Ok(found) = found else { continue };
+                    let Ok(exact) = run(0.0, narrow) else {
+                        continue;
+                    };
+                    let miss = (found.raw - exact.raw).abs();
+                    assert!(
+                        miss <= found.bar + exact.bar,
+                        "{seed}: {miss:e} {:e}",
+                        found.bar
+                    );
+                    assert!(found.noise > PRODUCT_NOISE_LIMIT, "{seed}");
+                    assert!(found.noise <= UNRESOLVED_JUMP_LIMIT, "{seed}");
+                    assert!(found.noise - found.jump <= PRODUCT_NOISE_LIMIT, "{seed}");
+                    back += 1;
+                }
+                Err(_) => assert!(found.is_err(), "{seed}"),
+            }
+        }
+        assert!(answered > 0 && back > 0, "{answered} {back}");
+        Ok(())
+    }
+
     /// The noise of a surface that is known only once it was asked for finer
     /// points.
     struct OpenNoise {
@@ -16779,7 +16891,7 @@ mod tests {
             placed: 0.0,
             margin: 2.0,
         };
-        let (at, bar, _) =
+        let (at, bar, ..) =
             noisy_level(&levels, &sums(1.0), noise, SCATTER_ROOM, 5.0e-5).expect("a rate");
         assert_eq!(at, 3);
         assert!(bar > 1.2e-3 && bar < 1.3e-3, "{bar:e}");
@@ -16922,7 +17034,7 @@ mod tests {
         let stalled = table(&[1.0e-1, 1.0e-3, 5.0e-5, 1.0e-4, 5.0e-3]);
         assert!(noisy_level(&stalled, &quiet, noise, SCATTER_ROOM, 5.0e-5).is_none());
         // Forces with noise leave room for it, and the bar then holds it.
-        let (at, bar, _) =
+        let (at, bar, ..) =
             noisy_level(&stalled, &quiet, noise, NOISY_SCATTER_ROOM, 5.0e-5).expect("noise");
         let shown = 5.0e-3 / (stalled[4].lebesgue + stalled[5].lebesgue);
         assert!(bar >= stalled[at].lebesgue * shown, "{bar}");

@@ -26,10 +26,11 @@ use crate::cold::leave::{may_have_missed, near_orbit, NearOrbit};
 use crate::cold::{CarriedFallback, ColdCurvature, ColdOptions, ColdSystem, CountedPes};
 use crate::counter::CallCounter;
 use crate::dct::cc_synthesize;
-use crate::error::SiError;
+use crate::error::{SectorRefusal, SiError};
 use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::interpolated::{chebyshev_lobatto, lengths_along, HessianTable};
 use crate::pes::Pes;
+use crate::sector_det::PRODUCT_NOISE_LIMIT;
 
 /// Points on the path at the first measurement.
 const POINTS: usize = 9;
@@ -290,6 +291,10 @@ impl LastOrbit {
 /// argument of `run`. When that path leads to no orbit of index one either, the
 /// refusal before it stands.
 ///
+/// A rate for which `wide` gives its levels and its bar counts as refused for
+/// the noise of the products until every other run is, and the one with the
+/// smallest bar then stands.
+///
 /// The second value is the first refusal and what all abandoned runs cost.
 pub(crate) fn or_on_the_surface<P: Pes, R>(
     pes: &mut P,
@@ -301,38 +306,61 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
         &mut ColdOptions<'_>,
         Option<&NearOrbit>,
     ) -> Result<R, SiError>,
+    wide: impl Fn(&R) -> Option<(usize, f64)>,
 ) -> Result<(R, Option<CarriedFallback>), SiError> {
     let mut counted = CountedPes::new(pes);
     let mut abandoned: Option<CarriedFallback> = None;
     let mut start: Option<(NearOrbit, SiError)> = None;
-    loop {
+    let mut last_resort: Option<LastResort<R>> = None;
+    let refused = loop {
         let near = start.as_ref().map(|(near, _)| near);
+        let before = (counted.counter.gradient, counted.counter.hessian);
         let error = match run(&mut counted, options, near) {
-            Ok(rate) => return Ok((rate, abandoned)),
+            Ok(rate) => match wide(&rate) {
+                None => return Ok((rate, abandoned)),
+                Some((level, bar)) => {
+                    if last_resort.as_ref().is_none_or(|other| bar < other.bar) {
+                        last_resort = Some(LastResort {
+                            rate,
+                            bar,
+                            target: options.ln_kappa_target,
+                            curvature: options.curvature,
+                            forces: counted.counter.gradient - before.0,
+                            hvps: counted.counter.hessian - before.1,
+                        });
+                    }
+                    SiError::sector(SectorRefusal::ProductNoise {
+                        level,
+                        bar,
+                        limit: PRODUCT_NOISE_LIMIT,
+                    })
+                }
+            },
             Err(error) => error,
         };
         if matches!(error, SiError::ForceNoise { .. }) {
-            return Err(error);
+            break error;
         }
         if let Some((_, before)) = start {
-            return Err(if may_have_missed(&error) {
+            break if may_have_missed(&error) {
                 before
             } else {
                 error
-            });
+            };
         }
-        let reason = abandoned.map_or_else(|| error.to_string(), |first| first.reason);
+        let reason =
+            (abandoned.as_ref()).map_or_else(|| error.to_string(), |first| first.reason.clone());
         if !options.certify.strict && has_loose_target(options) {
             options.ln_kappa_target = LN_KAPPA_CERTIFICATION_BAR;
         } else if !options.certify.strict && options.curvature == ColdCurvature::Interpolated {
             options.curvature = ColdCurvature::Surface;
         } else if missed == Missed::Searched && may_have_missed(&error) {
             let Ok(near) = near_orbit(&mut counted, system, beta, options) else {
-                return Err(error);
+                break error;
             };
             start = Some((near, error));
         } else {
-            return Err(error);
+            break error;
         }
         let spent = &counted.counter;
         abandoned = Some(CarriedFallback {
@@ -340,7 +368,27 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
             forces: spent.gradient,
             hvps: spent.hessian,
         });
+    };
+    let Some(found) = last_resort.filter(|_| refused.is_product_noise()) else {
+        return Err(refused);
+    };
+    options.ln_kappa_target = found.target;
+    options.curvature = found.curvature;
+    if let Some(abandoned) = &mut abandoned {
+        abandoned.forces = counted.counter.gradient - found.forces;
+        abandoned.hvps = counted.counter.hessian - found.hvps;
     }
+    Ok((found.rate, abandoned))
+}
+
+/// A rate that stands where no other search gives one, and what it took.
+struct LastResort<R> {
+    rate: R,
+    bar: f64,
+    target: f64,
+    curvature: ColdCurvature,
+    forces: u64,
+    hvps: u64,
 }
 
 /// What follows a refusal that leaves open whether an orbit of index one exists.
@@ -1027,8 +1075,64 @@ mod tests {
                 options,
                 Missed::Refused,
                 |pes, options, _| run(pes, options),
+                |_| None,
             )
         })
+    }
+
+    /// Two runs with these bars, the wide ones above 0.01. `None` is refused for
+    /// noise.
+    fn with_bars(
+        bars: [Option<f64>; 2],
+    ) -> (
+        Result<(f64, Option<CarriedFallback>), SiError>,
+        ColdCurvature,
+    ) {
+        let mut well = CoupledWell::new(1.0);
+        let mut options = on(ColdCurvature::Interpolated);
+        let found = proton(150.0, |system, beta| {
+            or_on_the_surface(
+                &mut well,
+                (system, beta),
+                &mut options,
+                Missed::Searched,
+                |pes, options, _| {
+                    let second = options.curvature == ColdCurvature::Surface;
+                    for _ in 0..=usize::from(second) {
+                        pes.evaluate(&[0.1, 0.0], 1, 2, 1);
+                    }
+                    bars[usize::from(second)].ok_or_else(|| {
+                        SiError::sector(SectorRefusal::ProductNoise {
+                            level: 4,
+                            bar: 0.5,
+                            limit: PRODUCT_NOISE_LIMIT,
+                        })
+                    })
+                },
+                |bar| (*bar > PRODUCT_NOISE_LIMIT).then_some((3, *bar)),
+            )
+        });
+        (found, options.curvature)
+    }
+
+    #[test]
+    fn a_wide_bar_stands_only_where_no_other_run_has_a_rate() -> Result<(), SiError> {
+        let (surface, points) = (ColdCurvature::Surface, ColdCurvature::Interpolated);
+        for (bars, bar, curvature, others) in [
+            ([Some(3.0e-3), None], 3.0e-3, points, None),
+            ([Some(3.0e-2), Some(5.0e-3)], 5.0e-3, surface, Some(1)),
+            ([Some(3.0e-2), Some(2.0e-2)], 2.0e-2, surface, Some(1)),
+            ([Some(3.0e-2), Some(4.0e-2)], 3.0e-2, points, Some(2)),
+            ([Some(3.0e-2), None], 3.0e-2, points, Some(2)),
+            ([None, Some(3.0e-2)], 3.0e-2, surface, Some(1)),
+        ] {
+            let (found, used) = with_bars(bars);
+            let (rate, abandoned) = found?;
+            assert_eq!((rate, used), (bar, curvature), "{bars:?}");
+            assert_eq!(abandoned.map(|run| run.forces), others, "{bars:?}");
+        }
+        assert!(with_bars([None, None]).0.is_err());
+        Ok(())
     }
 
     #[test]

@@ -729,8 +729,8 @@ fn above_target(
     let noisy = bar - added > target.max(added);
     let source = match formula {
         Some(RateFormula::Gaussian) if noisy => {
-            "the forces are noisy, and what that does to the rate is not limited by the \
-             target"
+            "the forces are noisy or their derivative jumps, and what that does to the rate is not \
+             limited by the target"
                 .to_string()
         }
         Some(RateFormula::Gaussian) if jump >= energies && jump >= products && jump > 0.0 => {

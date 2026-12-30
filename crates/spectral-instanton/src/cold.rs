@@ -22,7 +22,7 @@
 //! integers disagree. The default leaves that gate off.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -927,6 +927,10 @@ pub struct ColdRate {
     /// or before the temperature. The orbit is then the one that a search at
     /// fixed temperatures found, and the calls of that search are counted here.
     pub carried_fallback: Option<CarriedFallback>,
+    /// Part of [`Self::det_bar`] from a jump of the curvature that noise hides,
+    /// where it lifts the bar above the limit for that noise. No other search gave
+    /// the rate then. Zero elsewhere.
+    pub hidden_jump: f64,
     /// Mass-weighted derivative energy in the last quarter of cosine modes.
     pub cosine_tail_fraction: f64,
     pub theta_star: f64,
@@ -984,6 +988,11 @@ pub struct ColdRate {
 }
 
 impl ColdRate {
+    /// The levels and the bar of a rate that another search may do better than.
+    pub(crate) fn last_resort(&self) -> Option<(usize, f64)> {
+        (self.hidden_jump > 0.0).then_some((self.det_levels, self.bar))
+    }
+
     /// The per-iteration Newton record of every corrector call, in the order
     /// the steps were scored.
     pub fn newton_history(&self) -> &[NewtonIterate] {
@@ -8068,6 +8077,10 @@ pub(crate) fn found_leaving_the_options<P: Pes>(
     observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     let asked = options.ln_kappa_target;
+    let sector_options = sector_det::SectorOptions {
+        wide_for_a_jump: true,
+        ..sector_options
+    };
     let mut orbit = LastOrbit::default();
     let found = orbit_hessians::or_on_the_surface(
         pes,
@@ -8077,14 +8090,20 @@ pub(crate) fn found_leaving_the_options<P: Pes>(
         |pes, options, start| {
             orbit.forget();
             let keep = |coeff: &[f64], k_count, map| orbit.keep(coeff, k_count, map);
-            match start {
+            let rate = match start {
                 Some(start) => {
                     leave::rate_from(pes, system, beta, options, start, sector_options, keep)
                 }
                 None => orbit_rate(pes, system, beta, options, sector_options, keep),
-            }
+            }?;
+            Ok((rate, std::mem::take(&mut orbit)))
         },
+        |(rate, _)| rate.last_resort(),
     );
+    let found = found.map(|((rate, of_rate), abandoned)| {
+        orbit = of_rate;
+        (rate, abandoned)
+    });
     let handed = orbit.hand_to(observe);
     let (mut rate, abandoned) = found?;
     handed?;
@@ -13772,6 +13791,8 @@ fn finish_with_hill<P: Pes>(
     };
     // A corner of the curvature at which the determinant was matched.
     let mut corner = None;
+    // What an unresolved jump adds to the noise of the products.
+    let mut jump_bar = 0.0;
     let panel_determinant = |pes: &mut NodeHessians<'_, dyn Pes>,
                              coeff: &[f64],
                              dirichlet: &SectorModes,
@@ -13848,8 +13869,15 @@ fn finish_with_hill<P: Pes>(
             let det = match determinant {
                 ColdDeterminant::UniformStormer => {
                     let asked = pes.products;
+                    let wide = RefCell::new(sector_det::LastResort::default());
+                    let kept = |found: Result<sector_det::SectorDet, SiError>| {
+                        wide.borrow_mut().pass(found?, sector_options.noise_limit())
+                    };
                     let at_corner = |pes: &mut NodeHessians<'_, dyn Pes>, options, tau: f64| {
-                        sector_det::sector_ratio_at_corner(&matched_at(tau)?, pes, tol, options)
+                        let problem = matched_at(tau)?;
+                        kept(sector_det::sector_ratio_at_corner(
+                            &problem, pes, tol, options,
+                        ))
                     };
                     // Products with different steps leave a table without a series,
                     // or pass for noise. A row without a determinant then starts
@@ -13870,8 +13898,13 @@ fn finish_with_hill<P: Pes>(
                             return at_corner(&mut *pes, options, tau);
                         }
                         if let Some(matrix) = reflected {
+                            // Both halves follow a refusal here.
+                            let narrow = sector_det::SectorOptions {
+                                wide_for_a_jump: false,
+                                ..options
+                            };
                             let found = sector_det::sector_ratio_with_reflection(
-                                &problem, &mut *pes, tol, options, matrix,
+                                &problem, &mut *pes, tol, narrow, matrix,
                             );
                             let allowed = reflection::ERROR_SHARE * tol;
                             match &found {
@@ -13896,6 +13929,7 @@ fn finish_with_hill<P: Pes>(
                         } else {
                             sector_det::sector_ratio_with_options(&problem, &mut *pes, tol, options)
                         };
+                        let found = kept(found);
                         // A corner of the curvature between two nodes leaves a
                         // table without a series in h².
                         let without_series = found.as_ref().is_err_and(SiError::has_no_series);
@@ -13920,12 +13954,19 @@ fn finish_with_hill<P: Pes>(
                     let removed = ratio(sector_options);
                     has_one.set(removed.is_ok());
                     let limited = !starts_again.get() && expanded_may_help(&removed, tol, strict);
-                    let mut det = if limited && !sector_options.fairgrieve_jepson {
+                    let found = if limited && !sector_options.fairgrieve_jepson {
                         let expanded = ratio(sector_options.with_fairgrieve_jepson(true));
-                        better_determinant(removed, expanded)?
+                        better_determinant(removed, expanded)
                     } else {
-                        removed?
+                        removed
                     };
+                    let mut det = match found {
+                        Err(error) if !starts_again.get() => {
+                            wide.into_inner().in_place_of(error)?
+                        }
+                        found => found?,
+                    };
+                    jump_bar = det.jump;
                     det.products = pes.products - asked;
                     product_change = det.product_change.clone();
                     symmetry_bar = det.reflection_error;
@@ -13982,8 +14023,10 @@ fn finish_with_hill<P: Pes>(
     let (det_bar, noise_bar) = match pes.product_noise() {
         Some(size) => {
             let spread = saddle_spread(&saddle.values, &saddle.vectors, masses, beta)?;
-            let noise = noise_bar.hypot(sector_det::NOISE_ROOM * size * spread);
-            sector_det::within_noise_limit(det_levels, noise, sector_options.noise_limit())?;
+            let of_saddle = sector_det::NOISE_ROOM * size * spread;
+            let alone = (noise_bar - jump_bar).hypot(of_saddle);
+            sector_det::within_noise_limit(det_levels, alone, sector_options.noise_limit())?;
+            let noise = noise_bar.hypot(of_saddle);
             (det_bar + (noise - noise_bar), noise)
         }
         None => (det_bar, noise_bar),
@@ -14294,6 +14337,7 @@ fn finish_with_hill<P: Pes>(
         index_margin,
         spectrum_bar,
         carried_fallback: None,
+        hidden_jump: jump_bar,
         cosine_tail_fraction,
         theta_star: map.theta_star,
         sigma: map.sigma,
@@ -15661,6 +15705,7 @@ fn read_rate(
         index_margin,
         spectrum_bar,
         carried_fallback,
+        hidden_jump: 0.0,
         map,
         amplitude_mode,
         amplitude,
@@ -21632,6 +21677,7 @@ pub(crate) mod tests {
             index_margin: None,
             spectrum_bar: 0.0,
             carried_fallback: None,
+            hidden_jump: 0.0,
             cosine_tail_fraction: 0.01,
             theta_star: 1.0,
             sigma: 0.5,
@@ -25137,6 +25183,7 @@ pub(crate) mod tests {
             index_margin: None,
             spectrum_bar: 0.0,
             carried_fallback: None,
+            hidden_jump: 0.0,
             cosine_tail_fraction: 0.0,
             theta_star: 1.0,
             sigma: 0.5,
@@ -28632,6 +28679,7 @@ pub(crate) mod tests {
                 index_margin,
                 spectrum_bar,
                 carried_fallback: _,
+                hidden_jump: _,
                 cosine_tail_fraction,
                 theta_star,
                 sigma,
@@ -31705,6 +31753,7 @@ pub(crate) mod tests {
             continuum_estimate: 0.0,
             step_estimate: 0.0,
             noise: 0.0,
+            jump: 0.0,
             products: 3,
             levels: 2,
             coarse_steps: 8,
@@ -31763,6 +31812,7 @@ pub(crate) mod tests {
                 continuum_estimate: bar,
                 step_estimate,
                 noise: 0.0,
+                jump: 0.0,
                 products: 3,
                 levels: 13,
                 coarse_steps: 56,
@@ -32597,6 +32647,7 @@ pub(crate) mod tests {
             index_margin: None,
             spectrum_bar: 0.0,
             carried_fallback: None,
+            hidden_jump: 0.0,
             cosine_tail_fraction: 0.0,
             theta_star: 0.0,
             sigma: 0.0,

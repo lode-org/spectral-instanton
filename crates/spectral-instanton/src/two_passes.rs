@@ -426,11 +426,12 @@ pub(crate) fn pointer(
         far *= 2.0;
     }
     let distance = far * unit;
-    // The temperature of the row does not count here, so that no row between two that find
-    // the place misses it.
+    // No row colder than the crossover misses a place that the one there finds: this energy is
+    // an estimate, and that of the surface decides for each row.
+    let warm = row.min(2.0 * PI / (-curvature).max(f64::MIN_POSITIVE).sqrt());
     if !(REACH[0]..=REACH[1]).contains(&distance)
         || least > (0.5 + DOUBT) * own
-        || lowness(energy, own, row) <= 0.0
+        || lowness(energy, own, warm) <= 0.0
     {
         return Ok(None);
     }
@@ -1135,8 +1136,10 @@ fn follow<P: Pes>(
         let curvature = (here.slope - last.slope) / (here.y - last.y);
         bends.push((curvature, 0.5 * (here.y + last.y)));
         // What lies this high or behind it has no part in the motion about the first pass.
-        // A flat place on the way here can have one, so the floor is not judged up there.
-        if lowness(here.energy - system.e_ts, own, hottest) <= 0.0 {
+        // A flat place on the way here can have one, so the floor is not judged up there. A
+        // step over a narrow valley ends on its far side, and the valley is on the way.
+        let over_a_valley = fell && here.slope > 0.0;
+        if !over_a_valley && lowness(here.energy - system.e_ts, own, hottest) <= 0.0 {
             break;
         }
         // What follows is the turn of the bend through the line, or the first pass turned
@@ -1157,7 +1160,7 @@ fn follow<P: Pes>(
             }
             return to(Valley::Rises);
         }
-        if fell && here.slope > 0.0 {
+        if over_a_valley {
             // Onto the place where the slope is zero, from both sides.
             let mut sides = [last, here];
             for _ in 0..VALLEY_GRADIENTS {
@@ -2876,6 +2879,7 @@ impl<'a> Solver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chirp::ChirpMap;
 
     /// From a second saddle over a shoulder to none, and from a low place to a high one.
     #[test]
@@ -2917,23 +2921,60 @@ mod tests {
         }
     }
 
-    /// A barrier with one direction across it, whose floor bends least at `FLAT`, in
-    /// mass-weighted coordinates, and a little less still three times as far away.
-    struct TwoFlatPlaces;
+    /// A barrier with one direction across it. This is the floor there in mass-weighted
+    /// coordinates, its slope and how it bends, in units of `OWN`.
+    #[derive(Clone, Copy)]
+    struct Across(fn(f64) -> [f64; 3]);
 
     const AMU: f64 = 1822.888486;
+    const OWN: f64 = 3.0e-5;
     const FLAT: f64 = 15.0;
 
-    impl TwoFlatPlaces {
+    /// It bends least at `FLAT`, and a little less still three times as far away.
+    fn two_flat_places(u: f64) -> [f64; 3] {
+        const FALLS: f64 = 0.04 / FLAT;
+        let q = PI / FLAT;
+        let floor = 0.25 * u * u + 0.5 * (1.0 - (q * u).cos()) / (q * q);
+        [
+            floor - FALLS * u.powi(3) / 6.0,
+            0.5 * u + 0.5 * (q * u).sin() / q - 0.5 * FALLS * u * u,
+            0.5 + 0.5 * (q * u).cos() - FALLS * u,
+        ]
+    }
+
+    impl Across {
+        fn system(&self) -> ColdSystem<'static> {
+            ColdSystem {
+                masses: &[AMU; 2],
+                x_ts: &[0.0; 2],
+                e_ts: 0.0,
+                molecule: false,
+                periodic: false,
+            }
+        }
+
+        /// Where the floor leads from the saddle, for a place this far away.
+        fn towards(mut self, far: f64) -> Result<Valley, SiError> {
+            let system = self.system();
+            let hessian: Vec<f64> = (self.hessian(system.x_ts).iter())
+                .map(|value| value / AMU)
+                .collect();
+            let distance = far / AMU.sqrt();
+            let start = vec![0.0, distance];
+            let pointer = Pointer { start, distance };
+            second_valley(&mut self, &system, &hessian, &pointer, 2100.0)
+        }
+
         /// Not mass-weighted.
-        fn hessian(x: &[f64]) -> Vec<f64> {
-            Self.evaluate(x, 1, 2, 2).hessian.expect("asked")
+        fn hessian(&self, x: &[f64]) -> Vec<f64> {
+            let mut surface = *self;
+            surface.evaluate(x, 1, 2, 2).hessian.expect("asked")
         }
     }
 
-    impl Pes for TwoFlatPlaces {
+    impl Pes for Across {
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
-            Ok((Self::hessian(x).chunks_exact(2).map(|row| dot(row, v))).collect())
+            Ok((self.hessian(x).chunks_exact(2).map(|row| dot(row, v))).collect())
         }
 
         fn has_directional_second_derivative(&self) -> bool {
@@ -2941,16 +2982,12 @@ mod tests {
         }
 
         fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> crate::PesDeriv {
-            const OWN: f64 = 3.0e-5;
-            const FALLS: f64 = 0.04 / FLAT;
-            let (root, q) = (AMU.sqrt(), PI / FLAT);
+            let root = AMU.sqrt();
             let mut all = [Vec::new(), Vec::new(), Vec::new()];
             for x in xs.chunks_exact(2) {
                 let [x, u] = [x[0], x[1]].map(|x| x * root);
-                let floor = 0.25 * u * u + 0.5 * (1.0 - (q * u).cos()) / (q * q);
-                let slope = 0.5 * u + 0.5 * (q * u).sin() / q - 0.5 * FALLS * u * u;
-                let bend = 0.5 + 0.5 * (q * u).cos() - FALLS * u;
-                all[0].push(OWN * (floor - FALLS * u.powi(3) / 6.0 - x * x));
+                let [floor, slope, bend] = self.0(u);
+                all[0].push(OWN * (floor - x * x));
                 all[1].extend([-2.0 * OWN * x * root, OWN * slope * root]);
                 all[2].extend([-2.0 * OWN * AMU, 0.0, 0.0, OWN * bend * AMU]);
             }
@@ -2965,27 +3002,69 @@ mod tests {
 
     #[test]
     fn a_flatter_place_that_lies_too_high_does_not_hide_the_shoulder() {
-        let mut pes = TwoFlatPlaces;
-        let system = ColdSystem {
-            masses: &[AMU; 2],
-            x_ts: &[0.0; 2],
-            e_ts: 0.0,
-            molecule: false,
-            periodic: false,
-        };
-        let hessian: Vec<f64> = (TwoFlatPlaces::hessian(system.x_ts).iter())
-            .map(|value| value / AMU)
-            .collect();
-        let distance = FLAT / AMU.sqrt();
-        let pointer = Pointer {
-            start: vec![0.0, distance],
-            distance,
-        };
-        let found = second_valley(&mut pes, &system, &hessian, &pointer, 2100.0);
-        let Ok(Valley::Shoulder(place)) = found else {
+        let Ok(Valley::Shoulder(place)) = Across(two_flat_places).towards(FLAT) else {
             panic!("no shoulder");
         };
-        assert!((place.x[1] / distance - 1.0).abs() < 0.2, "{:?}", place.x);
+        let far = place.x[1] * AMU.sqrt() / FLAT;
+        assert!((far - 1.0).abs() < 0.2, "{far}");
+    }
+
+    /// The second pass of this floor is too high for a cold row and low enough for one at the
+    /// crossover, by what the orbit shows.
+    #[test]
+    fn a_cold_row_points_where_one_at_the_crossover_does() {
+        // Energy and place of that pass, the place in units of that of the orbit.
+        const HIGH: f64 = 0.014;
+        const FAR: f64 = 3.0;
+        let barrier = Across(two_flat_places);
+        let system = barrier.system();
+        let hessian: Vec<f64> = (barrier.hessian(system.x_ts).iter())
+            .map(|value| value / AMU)
+            .collect();
+        let whole = 8.0 * HIGH;
+        let aside = (2.0 * whole / OWN).sqrt() / FAR;
+        let [second, third, fourth] = [
+            whole / FAR.powi(2),
+            (4.0 * HIGH - 2.0 * whole) / FAR.powi(3),
+            (whole - 3.0 * HIGH) / FAR.powi(4),
+        ];
+        let slope = (2.0 * second + 3.0 * third + 4.0 * fourth) / aside;
+        let (beta, ahead) = (1000.0, 50.0);
+        let rate = 2.0 * PI / beta;
+        let sways = slope / (2.0 * rate).powi(2);
+        let coeff = [0.0, aside + sways, ahead, 0.0, 0.0, sways].map(|q| q / AMU.sqrt());
+        let probe = Probe {
+            orbit: Orbit::new(&coeff, 3, ChirpMap::plain(0.5 * PI).expect("a map")),
+            beta,
+            depth: 0.5 * (ahead * rate).powi(2) - (second + third + fourth),
+        };
+        let crossover = PI * (2.0 / OWN).sqrt();
+        for row in [crossover, 2.0 * crossover, 10.0 * crossover] {
+            let found = pointer(&system, &hessian, row, &probe).expect("a look");
+            let far = found.expect("a place").start[1] * AMU.sqrt() / aside;
+            assert!((far - FAR).abs() < 1.0e-3, "{far}");
+        }
+    }
+
+    /// Two valleys with a ridge of one quantum halfway. The step from the near side of the
+    /// second one ends far up on its other side.
+    #[test]
+    fn a_valley_that_a_step_goes_over_is_found() {
+        const HALF: f64 = 38.0;
+        let floor = |u: f64| {
+            let z = u / HALF - 1.0;
+            [
+                0.125 * HALF * HALF * (z * z - 1.0).powi(2),
+                0.5 * HALF * z * (z * z - 1.0),
+                0.5 * (3.0 * z * z - 1.0),
+            ]
+        };
+        let found = Across(floor).towards(3.6 * HALF);
+        let Ok(Valley::Second(place)) = found else {
+            panic!("no second valley");
+        };
+        let far = place[1] * AMU.sqrt() / HALF;
+        assert!((far - 2.0).abs() < 0.2, "{far}");
     }
 
     /// Three atoms with a barrier in the difference of their two distances. The potential of

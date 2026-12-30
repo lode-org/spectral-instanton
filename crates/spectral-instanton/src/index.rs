@@ -1083,12 +1083,15 @@ mod tests {
 
     #[test]
     fn a_mode_within_the_noise_comes_with_its_bar() -> Result<(), SiError> {
-        let report = soft_bend(0.05, 1e-2, 0)?;
-        assert_eq!(report.negative, 0, "{:?}", report.values);
-        assert!(report.unresolved > 0 && !report.is_first_order());
-        let open = (report.values.iter().zip(&report.residuals))
-            .filter(|&(value, bar)| value - bar < -1e-4 && -1e-4 <= value + bar);
-        assert_eq!(open.count(), report.unresolved);
+        for draw in 0..50 {
+            let report = soft_bend(0.05, 1e-2, draw)?;
+            // The steep mode can be certain, the soft one never is.
+            assert!(report.negative <= 1, "{draw}: {:?}", report.values);
+            assert!(report.unresolved > 0 && !report.is_first_order(), "{draw}");
+            let open = (report.values.iter().zip(&report.residuals))
+                .filter(|&(value, bar)| value - bar < -1e-4 && -1e-4 <= value + bar);
+            assert_eq!(open.count(), report.unresolved, "{draw}");
+        }
         Ok(())
     }
 

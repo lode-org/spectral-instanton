@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use super::crossover::{counted, integrated_formula, is_asked, take_over, waits, UniformCalls};
+use super::crossover::{
+    counted, integrated_formula, is_asked, take_over, waits, UniformCalls, WIDEST_BAR,
+};
 use super::rate_constant::HARTREE_TO_KCAL_MOL;
 use super::saddle::{locate_within, Target};
 use super::{
@@ -12,9 +14,10 @@ use super::{
     WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
 use crate::loose_modes::LooseModes;
+use crate::ridge_line::{self, RidgeLine};
 use crate::two_passes::{
     between, compare, holds_both, image, pointer, second_valley, shared_rate, straightens, Anchor,
-    Kind, Other, Pass, Pointer, Probe, Valley,
+    Kind, Other, Pass, Pointer, Probe, Shared, Valley,
 };
 use crate::uniform_rate::known_saddle;
 use crate::units::BOHR_TO_ANGSTROM;
@@ -79,12 +82,19 @@ pub struct SecondPassBar {
     /// the passes. It is not in `total`. The bar of `recommended` has it where that of the
     /// rate without the second pass has such a part.
     pub soft_modes: Option<f64>,
+    /// Where a line along a vibration of the saddle shows the second pass and the rate over
+    /// both was not found: what the levels on that line change in `ln κ`. It is in the bar of
+    /// `recommended` then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_the_line: Option<f64>,
 }
 
 /// Follows the pointers of the rows to a second pass, and puts the rate over both
 /// passes into every row that has a rate, and into one next to or above the crossover whose
-/// orbits do not fix one. A row without an orbit takes those of the `family`. A run whose rows point to none asks the
-/// surface for nothing here and reports nothing.
+/// orbits do not fix one. A row without an orbit takes those of the `family`. Where a row has
+/// no pointer, or the pointers led to nothing, the run takes two energies along each vibration
+/// of the saddle, which show a low ridge that no orbit leans over. A run that finds none
+/// reports nothing.
 pub(super) fn add<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
@@ -147,27 +157,72 @@ pub(super) fn add<P: Pes>(
         })
         .collect();
     // The orbit that leads farthest away from the saddle knows most of the rest.
-    let Some((_, first)) = (pointers.iter().flatten()).max_by(|(a, _), (b, _)| a.total_cmp(b))
-    else {
-        return;
-    };
-    let points: Vec<bool> = pointers.iter().map(Option::is_some).collect();
+    let first = (pointers.iter().flatten()).max_by(|(a, _), (b, _)| a.total_cmp(b));
     let started = Instant::now();
     let slowest = betas.iter().fold(0.0_f64, |most, beta| most.max(*beta));
     let hottest = betas
         .iter()
         .fold(f64::INFINITY, |least, beta| least.min(*beta));
     let slowest = 2.0 * std::f64::consts::PI / slowest;
-    let (found, evaluations) = counted(pes, monitor, |pes| {
-        search(pes, system, hessian, first, [slowest, hottest])
-    });
     let mut summary = SecondPassReport {
-        evaluations,
+        evaluations: UniformCalls {
+            hessians: (report.crossover.as_ref())
+                .and_then(|own| own.evaluations.hessians.map(|_| 0)),
+            ..UniformCalls::default()
+        },
         ..SecondPassReport::default()
     };
+    let mut found = first.map(|(_, first)| {
+        let (found, calls) = counted(pes, monitor, |pes| {
+            search(pes, system, hessian, first, [slowest, hottest], false)
+        });
+        summary.evaluations.add(calls);
+        found
+    });
+    // This does not depend on the temperature, so that a row alone has what it has in a list.
+    let open = (pointers.iter().zip(&report.results))
+        .any(|(pointer, row)| pointer.is_none() && (has_rate(row) || waits(row)));
+    let mut line = None;
+    let mut beside = Beside::default();
+    if open || !matches!(found, Some(Ok(Search::Pass(_)))) {
+        let (seen, calls) = counted(pes, monitor, |pes| ridge_line::look(pes, system, hessian));
+        summary.evaluations.add(calls);
+        // An energy that the surface does not give leaves the rows as they are.
+        line = seen.ok().flatten();
+        beside.line = Some(line.clone());
+        if let Some(line) = line
+            .as_ref()
+            .filter(|_| !matches!(found, Some(Ok(Search::Pass(_)))))
+        {
+            let (there, calls) = counted(pes, monitor, |pes| {
+                search(
+                    pes,
+                    system,
+                    hessian,
+                    &line.pointer,
+                    [slowest, hottest],
+                    true,
+                )
+            });
+            summary.evaluations.add(calls);
+            found = match there {
+                Ok(Search::TurnedOver) => found,
+                there => Some(there),
+            };
+        }
+    }
+    let Some(found) = found else {
+        if let Some(shared) = &mut report.crossover {
+            shared.evaluations.add(summary.evaluations);
+        }
+        return;
+    };
+    let points: Vec<bool> = (pointers.iter())
+        .map(|pointer| pointer.is_some() || line.is_some())
+        .collect();
     let second = match found {
-        Ok(Some(second)) => second,
-        Ok(None) => {
+        Ok(Search::Pass(second)) => second,
+        Ok(Search::None | Search::TurnedOver) => {
             summary.refusal = Some(
                 "the orbits pointed to a second pass or a shoulder, and the surface has none that \
                  is low enough to be one motion with the saddle"
@@ -179,10 +234,19 @@ pub(super) fn add<P: Pes>(
         }
         Err(error) => {
             let reason = error.to_string();
-            for (row, points) in report.results.iter_mut().zip(&points) {
+            let rows = report.results.iter_mut().zip(&points).zip(&betas);
+            for ((row, points), beta) in rows {
                 if *points && has_rate(row) {
+                    let (on_the_line, calls) = counted(pes, monitor, |pes| {
+                        Ok(beside.change(pes, system, hessian, *beta))
+                    });
+                    summary.evaluations.add(calls);
                     row.second_pass = Some(SecondPassSummary {
                         share: 1.0,
+                        bar: SecondPassBar {
+                            on_the_line: on_the_line.ok().flatten(),
+                            ..SecondPassBar::default()
+                        },
                         refusal: Some(reason.clone()),
                         ..SecondPassSummary::default()
                     });
@@ -253,6 +317,7 @@ pub(super) fn add<P: Pes>(
                 share,
                 &mut anchor,
             )
+            .and_then(with_known_error)
         });
         row.second_pass = Some(match rate {
             Ok(rate) => {
@@ -296,6 +361,7 @@ pub(super) fn add<P: Pes>(
                         model: Some(rate.model),
                         numerical: Some(rate.numerical),
                         soft_modes: soft_modes.as_ref().ok().copied(),
+                        on_the_line: None,
                     },
                     weight: Some(rate.second_side),
                     ridge_kcal_mol: Some(rate.ridge * HARTREE_TO_KCAL_MOL),
@@ -306,17 +372,76 @@ pub(super) fn add<P: Pes>(
                     soft_modes: Some(soft_modes),
                 }
             }
-            Err(error) => SecondPassSummary {
-                share,
-                in_orbit: (probe.as_ref().filter(|_| second.kind == Kind::Image))
-                    .is_some_and(|own| holds_both(system, &second, &own.orbit).unwrap_or(false)),
-                evaluations,
-                refusal: Some(error.to_string()),
-                ..SecondPassSummary::default()
-            },
+            Err(error) => {
+                let (on_the_line, calls) = counted(pes, monitor, |pes| {
+                    Ok(beside.change(pes, system, hessian, beta))
+                });
+                let mut evaluations = evaluations;
+                evaluations.add(calls);
+                SecondPassSummary {
+                    share,
+                    bar: SecondPassBar {
+                        on_the_line: on_the_line.ok().flatten().map(|change| share * change),
+                        ..SecondPassBar::default()
+                    },
+                    in_orbit: (probe.as_ref().filter(|_| second.kind == Kind::Image)).is_some_and(
+                        |own| holds_both(system, &second, &own.orbit).unwrap_or(false),
+                    ),
+                    evaluations,
+                    refusal: Some(error.to_string()),
+                    ..SecondPassSummary::default()
+                }
+            }
         });
         row.wall_seconds += started.elapsed().as_secs_f64();
     }
+}
+
+/// A rate whose bar leaves everything open is none, and the one of the orbit stays.
+fn with_known_error(rate: Shared) -> Result<Shared, SiError> {
+    let bar = rate.model + rate.numerical;
+    if bar <= WIDEST_BAR {
+        return Ok(rate);
+    }
+    Err(SiError::runtime(format!(
+        "its error of {bar:.1} says nothing about it"
+    )))
+}
+
+/// What the levels on the line over a low ridge say of a rate that has only one pass.
+#[derive(Default)]
+struct Beside {
+    /// `None` before the look.
+    line: Option<Option<RidgeLine>>,
+    levels: Option<Result<Vec<f64>, SiError>>,
+}
+
+impl Beside {
+    fn change<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        hessian: &[f64],
+        beta: f64,
+    ) -> Option<f64> {
+        let look = || ridge_line::look(pes, system, hessian).ok().flatten();
+        let line = self.line.get_or_insert_with(look).as_ref()?;
+        if !line.measures {
+            return None;
+        }
+        let levels = self.levels.get_or_insert_with(|| line.levels(pes, system));
+        let change = line.change(levels.as_ref().ok()?, beta).abs();
+        change.is_finite().then_some(change)
+    }
+}
+
+/// Where a search from a [`Pointer`] ends.
+enum Search {
+    Pass(Pass),
+    /// At the first pass turned over about a line.
+    TurnedOver,
+    /// The surface has nothing low enough there.
+    None,
 }
 
 /// The bends of a linear saddle belong together, and the orbits that leave it can bend to
@@ -343,29 +468,40 @@ fn joined_image<P: Pes>(
     Ok(joined.then_some(pass))
 }
 
-/// The second pass or the shoulder, or `None` where the surface has neither. An error says
-/// that there is one and that no search found its place.
+/// The second pass or the shoulder. An error says that there is one and that no search found
+/// its place. `behind_ridge` says that the pointer is a low place that the surface showed, and
+/// not one that an orbit points to.
 fn search<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     hessian: &[f64],
     pointer: &Pointer,
     [slowest, hottest]: [f64; 2],
-) -> Result<Option<Pass>, SiError> {
+    behind_ridge: bool,
+) -> Result<Search, SiError> {
+    let unless_turned = |pass: Pass| {
+        Ok(if straightens(system, &pass.x)? {
+            Search::TurnedOver
+        } else {
+            Search::Pass(pass)
+        })
+    };
     let valley = match second_valley(pes, system, hessian, pointer, hottest) {
+        // The ridge before that place can be too high for the floor to be followed over it.
+        Ok(Valley::Rises) if behind_ridge => Valley::Second(pointer.start.clone()),
         Ok(valley) => valley,
         // The floor can turn too much to be followed to a place that the symmetry gives.
         Err(error) => {
             let pass = joined_image(pes, system, hessian, &pointer.start, hottest)?;
-            return pass.map(Some).ok_or(error);
+            return pass.map(Search::Pass).ok_or(error);
         }
     };
     let start = match valley {
         // No search has to find out that the valley is that of the first pass turned over.
-        Valley::Second(start) if straightens(system, &start)? => return Ok(None),
+        Valley::Second(start) if straightens(system, &start)? => return Ok(Search::TurnedOver),
         Valley::Second(start) => start,
-        Valley::Shoulder(pass) => return Ok((!straightens(system, &pass.x)?).then_some(pass)),
-        Valley::Rises => return Ok(None),
+        Valley::Shoulder(pass) => return unless_turned(pass),
+        Valley::Rises => return Ok(Search::None),
     };
     let found = locate_within(
         pointer.distance.max(0.5),
@@ -384,16 +520,14 @@ fn search<P: Pes>(
                 Some(found) => (found.x, found.energy),
                 None => {
                     let pass = joined_image(pes, system, hessian, &start, hottest)?;
-                    if pass.is_some() {
-                        return Ok(pass);
+                    if let Some(pass) = pass {
+                        return Ok(Search::Pass(pass));
                     }
                     (start.clone(), pes.settled(&start)?.0)
                 }
             };
             match compare(system, hessian, &x, energy, &start, pointer)? {
-                Other::Second(pass) => {
-                    return Ok((!straightens(system, &pass.x)?).then_some(pass));
-                }
+                Other::Second(pass) => return unless_turned(pass),
                 Other::Same => "the search led back to the first one".to_string(),
             }
         }
@@ -401,7 +535,7 @@ fn search<P: Pes>(
     };
     // A soft mode can lead the search away from a saddle whose place the symmetry gives.
     if let Some(pass) = joined_image(pes, system, hessian, &start, hottest)? {
-        return Ok(Some(pass));
+        return Ok(Search::Pass(pass));
     }
     let distance =
         (start.iter().zip(system.x_ts)).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
@@ -502,32 +636,39 @@ mod tests {
         }
 
         fn rates(&self, temperatures: &[f64]) -> WorkflowReport {
-            let read = |text: String| toml::from_str::<WorkflowConfig>(&text).expect("config");
-            let start = read(
-                "temperatures = [300.0]\n[system]\nname = \"p\"\n[pes]\nkind = \"proton\"".into(),
-            );
-            let mut report = execute(&start, WorkflowCommand::Rate).expect("report");
-            report.results.clear();
-            (report.crossover, report.second_pass) = (None, None);
-            let config = read(format!(
-                "temperatures = {temperatures:?}\n[system]\nname = \"two passes\"\n[pes]\nkind = \
-                 \"cbe\"\nlibrary = \"not opened\""
-            ));
             let saddle = self.saddle();
-            let geometry = Geometry {
-                symbols: vec!["H".to_string()],
-                coordinates_bohr: saddle.clone(),
-                masses_au: vec![AMU; 3],
-                cell_angstrom: [0.0; 9],
-                periodic_axes: [false; 3],
-                fixed: Vec::new(),
-            };
-            let energy = self.at(&saddle).0;
-            let command = WorkflowCommand::Rate;
             let mut pes = Self { ..*self };
-            run_generic(&config, command, &geometry, energy, &mut pes, &mut report);
-            report
+            report_of(&mut pes, &saddle, self.at(&saddle).0, temperatures)
         }
+    }
+
+    fn report_of<P: Pes + Send>(
+        pes: &mut P,
+        saddle: &[f64],
+        energy: f64,
+        temperatures: &[f64],
+    ) -> WorkflowReport {
+        let read = |text: String| toml::from_str::<WorkflowConfig>(&text).expect("config");
+        let start =
+            read("temperatures = [300.0]\n[system]\nname = \"p\"\n[pes]\nkind = \"proton\"".into());
+        let mut report = execute(&start, WorkflowCommand::Rate).expect("report");
+        report.results.clear();
+        (report.crossover, report.second_pass) = (None, None);
+        let config = read(format!(
+            "temperatures = {temperatures:?}\n[system]\nname = \"two passes\"\n[pes]\nkind = \
+                 \"cbe\"\nlibrary = \"not opened\""
+        ));
+        let geometry = Geometry {
+            symbols: vec!["H".to_string()],
+            coordinates_bohr: saddle.to_vec(),
+            masses_au: vec![AMU; saddle.len()],
+            cell_angstrom: [0.0; 9],
+            periodic_axes: [false; 3],
+            fixed: Vec::new(),
+        };
+        let command = WorkflowCommand::Rate;
+        run_generic(&config, command, &geometry, energy, pes, &mut report);
+        report
     }
 
     impl Pes for TwoPasses {
@@ -600,6 +741,145 @@ mod tests {
         }
     }
 
+    /// Two mirror images with a ridge between them, and a surface that is the same on both
+    /// sides, so that no orbit leans over.
+    struct Uncoupled {
+        /// Height of the ridge in kcal/mol, and half the way between the passes in bohr.
+        ridge: f64,
+        apart: f64,
+        /// Whether the surface refuses gradients beyond the ridge, so that no search ends.
+        closed: bool,
+    }
+
+    impl Uncoupled {
+        /// A ridge of 0.21 quanta.
+        const LOW: Self = Self {
+            ridge: 0.6,
+            apart: 0.45,
+            closed: false,
+        };
+
+        fn at(&self, q: &[f64]) -> (f64, [f64; 2], [f64; 4]) {
+            const KCAL: f64 = 1.0 / HARTREE_TO_KCAL_MOL;
+            const WIDTH: f64 = 0.8;
+            let tanh = (q[0] / WIDTH).tanh();
+            let c = 1.0 - tanh * tanh;
+            let c1 = -2.0 * c * tanh / WIDTH;
+            let c2 = (4.0 * c * tanh * tanh - 2.0 * c * c) / (WIDTH * WIDTH);
+            let (height, ridge) = (8.0 * KCAL, self.ridge * KCAL);
+            let z = q[1] / self.apart;
+            let across = [
+                ridge * (z * z - 1.0).powi(2),
+                4.0 * ridge * z * (z * z - 1.0) / self.apart,
+                ridge * (12.0 * z * z - 4.0) / self.apart.powi(2),
+            ];
+            (
+                height * c + across[0],
+                [height * c1, across[1]],
+                [height * c2, 0.0, 0.0, across[2]],
+            )
+        }
+
+        fn rates(&self, kelvin: &[f64]) -> WorkflowReport {
+            let x = [0.0, self.apart];
+            let mut pes = Self { ..*self };
+            report_of(&mut pes, &x, self.at(&x).0, kelvin)
+        }
+    }
+
+    impl Pes for Uncoupled {
+        fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let all: Vec<_> = xs.chunks_exact(n_dof).map(|x| self.at(x)).collect();
+            let refused = |x: &[f64]| self.closed && deriv > 0 && x[1] < -0.1;
+            let lost = xs.chunks_exact(n_dof).any(refused);
+            let kept = |value: f64| if lost { f64::NAN } else { value };
+            PesDeriv {
+                energy: all.iter().map(|at| at.0).collect(),
+                gradient: (deriv > 0).then(|| all.iter().flat_map(|at| at.1.map(kept)).collect()),
+                hessian: (deriv > 1).then(|| all.iter().flat_map(|at| at.2.map(kept)).collect()),
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let rows = self.at(x).2;
+            let along = |row: &[f64]| row.iter().zip(v).map(|(h, v)| h * v).sum();
+            Ok(rows.chunks_exact(2).map(along).collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_low_ridge_that_no_orbit_leans_over_is_found() {
+        let kelvin = [260.0, 170.0];
+        let pes = Uncoupled::LOW;
+        let list = pes.rates(&kelvin);
+        let found = list.second_pass.as_ref().expect("a second pass");
+        assert_eq!((&found.refusal, found.shoulder), (&None, false));
+        for (row, kelvin) in list.results.iter().zip(kelvin) {
+            let (formula, ln_kappa, bar) = rate(row);
+            assert_eq!((formula, row.status), (Formula::TwoPasses, "ok"));
+            let alone = rate(&pes.rates(&[kelvin]).results[0]);
+            assert!((ln_kappa - alone.1).abs() < 1.0e-3 && (bar - alone.2).abs() < 1.0e-2);
+        }
+    }
+
+    #[test]
+    fn a_pass_behind_a_ridge_of_two_quanta_is_found() {
+        let pes = Uncoupled {
+            ridge: 16.0,
+            apart: 0.9,
+            closed: false,
+        };
+        let row = &pes.rates(&[260.0]).results[0];
+        let second = row.second_pass.as_ref().expect("a second pass");
+        assert_eq!((&second.refusal, row.status), (&None, "ok"));
+        assert_eq!(rate(row).0, Formula::TwoPasses);
+    }
+
+    #[test]
+    fn a_pass_behind_a_low_ridge_that_no_search_finds_makes_the_row_uncertain() {
+        let kelvin = [260.0, 170.0];
+        let open = Uncoupled::LOW.rates(&kelvin);
+        let lost = Uncoupled {
+            closed: true,
+            ..Uncoupled::LOW
+        }
+        .rates(&kelvin);
+        for (row, open) in lost.results.iter().zip(&open.results) {
+            let (formula, ln_kappa, bar) = rate(row);
+            assert!(row.status == UNCERTAIN && formula != Formula::TwoPasses);
+            let second = row.second_pass.as_ref().expect("a second pass");
+            let change = second.bar.on_the_line.expect("levels on the line");
+            assert!(change > 0.1 && bar > change);
+            assert!((rate(open).1 - ln_kappa).abs() < bar);
+            let why = row.warning.as_deref().unwrap_or("");
+            assert!(
+                why.contains("second pass") && why.contains("levels"),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_rate_whose_bar_says_nothing_is_none() {
+        let known = |model| {
+            with_known_error(Shared {
+                ln_kappa: 72.3,
+                numerical: 0.1,
+                model,
+                hessians: 12,
+                second_side: 0.9,
+                ridge: 1.0e-3,
+            })
+        };
+        assert!(known(4.0).is_ok());
+        let why = known(136.0).err().expect("no rate").to_string();
+        assert!(why.contains("136.1"), "{why}");
+    }
+
     #[test]
     fn a_saddle_with_one_pass_is_not_searched() {
         let report = TwoPasses {
@@ -638,6 +918,7 @@ mod tests {
                     model: Some(error),
                     numerical: Some(0.0),
                     soft_modes: None,
+                    on_the_line: None,
                 },
                 ..SecondPassSummary::default()
             });
@@ -689,6 +970,7 @@ mod tests {
                     model: Some(0.5 - error),
                     numerical: Some(error),
                     soft_modes: None,
+                    on_the_line: None,
                 },
                 ..SecondPassSummary::default()
             });
@@ -723,6 +1005,7 @@ mod tests {
                     model: Some(0.5),
                     numerical: Some(0.0),
                     soft_modes: Some(0.2),
+                    on_the_line: None,
                 },
                 soft_modes: Some(Ok(0.2)),
                 ..SecondPassSummary::default()

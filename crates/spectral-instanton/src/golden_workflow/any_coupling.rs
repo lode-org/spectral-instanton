@@ -1299,6 +1299,7 @@ fn limit_weight(weight: f64, lower: &LowerRate) -> f64 {
 fn join(ln_golden: f64, golden_error: Option<f64>, lower: LowerRate) -> Joined {
     let golden_weight = 1.0 / (1.0 + exp_certified(ln_golden - lower.limit));
     let weight = 1.0 / (1.0 + exp_certified(lower.limit - ln_golden));
+    let lower = lower.with_weight(weight);
     let formula = ln_certified(1.0 + LARGEST_THEORY_ERROR);
     let upper = 1.0 + 0.5 * golden_weight * expm1_certified(-2.0 * lower.thermal_growth());
     let ln_upper = ln_certified(upper);
@@ -1744,6 +1745,38 @@ mod tests {
         // The particle crosses with less than the whole growth of the rate.
         assert_eq!(joined(-60.0, 0.5, 0.8).0, joined(-60.0, 0.5, 0.5).0);
         assert_eq!(joined(-60.0, -0.1, 0.3).0, joined(-60.0, -0.1, 0.0).0);
+    }
+
+    /// Over a low barrier the rate on the lower surface can be far below its own limit.
+    #[test]
+    fn a_low_barrier_goes_from_the_golden_rule_to_the_lower_surface() {
+        let limit = -3.0;
+        let over = |ln_golden: f64, change: f64| {
+            let lower = LowerRate {
+                ln_rate: limit + change,
+                error: 0.0,
+                reactant: 0.0,
+                method: Method::LowBarrier,
+                limit,
+                limit_error: 0.0,
+                follows_limit: false,
+                thermal_rise: 0.2,
+                crossover_ratio: 0.5,
+                barrier: 1.0,
+            };
+            join(ln_golden, Some(0.0), lower)
+        };
+        let weak = over(-60.0, -4.0);
+        assert!((weak.ln_rate + 60.0).abs() < 1e-13, "{}", weak.ln_rate);
+        assert!(weak.errors.growth < 1e-13);
+        let strong = over(60.0, -4.0);
+        assert!((strong.ln_rate - (limit - 4.0)).abs() < 1e-13);
+        let middle = over(limit, -4.0);
+        let expected = limit - 0.5 * 4.0 + 0.5_f64.ln();
+        assert!((middle.ln_rate - expected).abs() < 1e-13);
+        // A growth with the coupling stays.
+        let grown = over(-60.0, 0.1).ln_rate + 60.0;
+        assert!((grown - 0.1_f64.cosh().ln()).abs() < 1e-13, "{grown}");
     }
 
     #[test]

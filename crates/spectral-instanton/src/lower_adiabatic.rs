@@ -336,6 +336,23 @@ impl LowerRate {
     pub fn thermal_growth(&self) -> f64 {
         self.thermal_rise.min(self.ln_rate - self.limit).max(0.0)
     }
+
+    /// This rate as it joins the golden rule, where the lower surface has the `weight`.
+    ///
+    /// Over a low barrier `ln_rate` has the harmonic formula for the curve along the gap. The top
+    /// of that curve gets sharper with a smaller coupling, so the formula has no limit, and
+    /// `ln_rate` can fall below its own limit. Such a fall is no change with the coupling, and
+    /// the share of the golden rule does not have it.
+    pub fn with_weight(self, weight: f64) -> Self {
+        let change = self.ln_rate - self.limit;
+        if self.method != Method::LowBarrier || change >= 0.0 {
+            return self;
+        }
+        Self {
+            ln_rate: self.limit + weight * change,
+            ..self
+        }
+    }
 }
 
 impl LowerRate {

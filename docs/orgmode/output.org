@@ -451,8 +451,19 @@ Where the plain rate was refused each of these fields is null.
 ** =refusal= and =plain_refusal=
 | Field    | Meaning                                                                                                                                                      |
 |----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =insufficient-memory=, =force-noise=, =numerical-refusal=. |
+| =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =insufficient-memory=, =force-noise=, =numerical-refusal=, and in =plain_refusal= also =not-searched=. |
 | =reason= | The message of the underlying error.                                                                                                                         |
+
+=not-searched= is not an error. Within 1 % below the crossover temperature the plain rate breaks down, and its orbit takes more calls the closer the temperature is. The =rate= and =scan= commands therefore solve the orbits of =crossover.orbits_at= first. Where these give the uniform rate, the row goes without an orbit of its own. With differenced products the error of the products in its bar is then the one along the nearest of these orbits, the larger one where two enclose the temperature. An error along the orbit of the row itself would grow without limit towards the crossover, and the recommended rate does not have it.
+
+The orbit of the row is still solved:
+- where these orbits give no uniform rate, or one of them is straight beside a bent saddle or bent beside a straight one,
+- where the products along these orbits need a shorter step than the first one, or a row before it left them a shorter one,
+- with =uniform = false= or =route = "uniform"=,
+- for the =orbit= command and with an orbit file,
+- where the bend is integrated: on the =cbe= surface by default, and with =bend_integral = true=,
+- with =[internal_rotation]= or =[rate_constant]=,
+- on the =gpridge= surface, which learns from its own calls.
 
 * Rate constants
 Each =ok= row has a =rate_constant= with =unit= (=cm3/s= or =1/s=) and up to three rate constants:

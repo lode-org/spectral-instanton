@@ -275,6 +275,17 @@ pub enum HvpMethod {
     Exact,
 }
 
+impl HvpMethod {
+    /// Forces that one product takes.
+    fn forces(self) -> u64 {
+        match self {
+            Self::FourCall => 4,
+            Self::TwoCall => 2,
+            Self::Exact => 0,
+        }
+    }
+}
+
 /// The products that a run used.
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 pub struct HvpSource {
@@ -1160,6 +1171,28 @@ enum ProductError {
 }
 
 impl ProductError {
+    /// The larger of two errors. An unknown one leaves both unknown.
+    fn larger(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Estimate(a), Self::Estimate(b)) => {
+                Self::Estimate(a.map_or(b, |a| Some(b.map_or(a, |b| a.max(b)))))
+            }
+            (unknown @ Self::Unknown(_), _) | (_, unknown) => unknown,
+        }
+    }
+
+    /// With what the noise that shows in the products leaves uncertain at the saddle.
+    fn with_saddle(self, left: f64) -> Self {
+        match self {
+            Self::Estimate(error) => Self::Estimate(
+                error
+                    .map(|error| error + left)
+                    .or((left > 0.0).then_some(left)),
+            ),
+            unknown => unknown,
+        }
+    }
+
     fn known(&self) -> f64 {
         match self {
             Self::Estimate(size) => size.unwrap_or(0.0),
@@ -1562,6 +1595,7 @@ fn run_surface(
                 || eckart_options(config),
                 vec![],
                 &[],
+                Default::default(),
                 &mut None,
                 report,
                 &mut |_| SurfaceSnapshot::default(),
@@ -2523,19 +2557,6 @@ fn run_rows<P: Pes>(
     ) -> Result<ProductError, SiError>,
     sample: impl Fn(&mut P, f64, &CosineOrbit<'_>) -> Result<(OrbitFile, u64), SiError>,
 ) {
-    // The noise that shows in the products also leaves the saddle uncertain.
-    let mut step_error =
-        |system: &ColdSystem<'_>, beta: f64, products: Differenced<'_>, calls: u64, free| {
-            let left = left.error(beta)?;
-            Ok::<_, SiError>(match step_error(system, beta, products, calls, free)? {
-                ProductError::Estimate(error) => ProductError::Estimate(
-                    error
-                        .map(|error| error + left)
-                        .or((left > 0.0).then_some(left)),
-                ),
-                unknown => unknown,
-            })
-        };
     let writes_orbit = config.orbit_file(command).is_some();
     let turning = |orbit: Option<&Orbit>| orbit.and_then(|orbit| turning_points(orbit, free));
     let mut previous = monitor(pes);
@@ -2568,11 +2589,66 @@ fn run_rows<P: Pes>(
     let mut lost_to_noise = Vec::new();
     let mut orbits = Vec::new();
     let mut straight = Vec::new();
+    let mut saddle_hessian = None;
+    let temperatures = command_temperatures(config, command);
+    let needs_loose = |kelvin: &f64| {
+        let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, *kelvin));
+        (noise.as_ref())
+            .is_some_and(|noise| (noise.above(beta, crate::hill::action_tolerance())).is_some())
+    };
+    let loose = temperatures.iter().any(needs_loose);
+    let first_step = previous.shorter_step;
+    let mut shared = crossover::first::search(
+        config,
+        command,
+        pes,
+        &system,
+        left,
+        temperatures,
+        || {
+            if loose {
+                production_options(config)
+            } else {
+                cold_options(config)
+            }
+        },
+        &mut saddle_hessian,
+        &mut monitor,
+        |beta, solved, whole| {
+            let noise = solved.force_noise;
+            let differenced = if whole {
+                Differenced::Saddle { noise }
+            } else {
+                Differenced::Along {
+                    orbit: &solved.orbit,
+                    change: solved.product_change.as_ref(),
+                    noise,
+                }
+            };
+            let each = source.map_or(0, |source| source.method.forces());
+            let calls = solved.forces + each * solved.hvps;
+            step_error(&system, beta, differenced, calls, free)
+        },
+    );
+    previous = monitor(pes);
+    if previous.shorter_step != first_step {
+        // Each row looks for its step from the first one, with a Hessian of that step.
+        shared.forget();
+        saddle_hessian = None;
+        if let Err(error) = step_error(&system, 0.0, Differenced::Again, 0, free) {
+            eprintln!("the first step of the products was not taken again: {error}");
+        }
+        previous = monitor(pes);
+    }
+    // The noise that shows in the products also leaves the saddle uncertain.
+    let mut step_error =
+        |system: &ColdSystem<'_>, beta: f64, products: Differenced<'_>, calls: u64, free| {
+            let left = left.error(beta)?;
+            Ok::<_, SiError>(step_error(system, beta, products, calls, free)?.with_saddle(left))
+        };
     // `execute` asked for the energy at the saddle before this loop. The first
     // accepted row of the uniform route counts it.
     let mut saddle_calls = u64::from(config.route == RateRoute::Uniform);
-    let mut saddle_hessian = None;
-    let temperatures = command_temperatures(config, command);
     // Start and calls before a row that starts again with a shorter step.
     let mut again: Option<(Instant, SurfaceSnapshot)> = None;
     // The first rate of a row that starts again because its step alone misses the target.
@@ -2614,6 +2690,32 @@ fn run_rows<P: Pes>(
             })
         });
         let mut loosened = noisy.as_ref().map(announce);
+        // An earlier row can leave a shorter step than that of the shared orbits.
+        let same_step = previous.shorter_step == first_step;
+        let left_out = shared.left_out(report.results.len());
+        if let Some(products) = left_out.filter(|_| same_step) {
+            let mut row = refused(temperature, SiError::runtime(""), started);
+            row.refusal = Some(crossover::first::not_searched());
+            row.stopping_bar.set_products(products);
+            if command == WorkflowCommand::Rate {
+                // Next to the crossover the sums are those of orbits that rows share.
+                row.anharmonic = anharmonic::of_path(config, pes, &system, &row, None);
+                previous = monitor(pes);
+                if let (Some(summary), Some(reason)) =
+                    (&mut row.anharmonic, previous.failure.clone())
+                {
+                    *summary = AnharmonicSummary::refused(reason);
+                }
+                row.wall_seconds = started.elapsed().as_secs_f64();
+            }
+            report.results.push(row);
+            limited.push(noisy);
+            orbit_limit.push(None);
+            lost_to_noise.push(false);
+            orbits.push(None);
+            straight.push(None);
+            continue;
+        }
         let integrates = integrates_bend(config) || config.internal_rotation.is_some();
         let missed = if integrates && !searches {
             Missed::Refused
@@ -3182,6 +3284,9 @@ fn run_rows<P: Pes>(
         .max_by(|a, b| a.ln_kappa_error.total_cmp(&b.ln_kappa_error))
         .cloned();
     let config = if any_limited { &loosened } else { config };
+    if (any_limited && !loose) || previous.shorter_step != first_step {
+        shared.forget();
+    }
     crossover::add_uniform(
         config,
         pes,
@@ -3196,6 +3301,7 @@ fn run_rows<P: Pes>(
         },
         orbits,
         &lost_to_noise,
+        shared,
         &mut saddle_hessian,
         report,
         &mut monitor,
@@ -7124,6 +7230,121 @@ mod tests {
         (report.results, calls)
     }
 
+    /// The temperatures at `ratios` times the crossover temperature of a barrier that no
+    /// step is too long for, with the noise `noise` of its slope in eV/Angstrom.
+    fn wide_rows(
+        noise: f64,
+        ratios: &[f64],
+        change: impl Fn(&mut WorkflowConfig),
+    ) -> Vec<RateRecord> {
+        quartic::WIDER.set(20.0);
+        quartic::MASS.set(1.0);
+        let mut config = narrow_config(&[1500.0], Strictness::Production);
+        let hot = &narrow_rows(&config, false, 0).0[0];
+        let crossover = 1500.0
+            / hot
+                .uniform
+                .as_ref()
+                .expect("a uniform rate")
+                .temperature_ratio;
+        config.temperatures = ratios.iter().map(|ratio| ratio * crossover).collect();
+        change(&mut config);
+        quartic::NOISE.set(noise);
+        let rows = narrow_rows(&config, false, 0).0;
+        quartic::NOISE.set(0.0);
+        quartic::WIDER.set(1.0);
+        quartic::MASS.set(200.0);
+        rows
+    }
+
+    #[test]
+    fn a_row_just_below_the_crossover_goes_without_its_own_orbit() {
+        let ratios = [1.003, 0.9999, 0.995, 0.98, 0.5];
+        let short = wide_rows(0.0, &ratios, |_| ());
+        let long = wide_rows(0.0, &ratios, |config| config.bend_integral = Some(true));
+        for ((row, whole), ratio) in short.iter().zip(&long).zip(ratios) {
+            let kind = row.plain_refusal.as_ref().map(|plain| plain.kind.as_str());
+            let near = (0.99..1.0).contains(&ratio);
+            assert_eq!(kind == Some("not-searched"), near, "{ratio}: {kind:?}");
+            assert_eq!(whole.ln_kappa.is_some(), ratio < 1.0, "{ratio}");
+            let (best, other) = (row.recommended.as_ref(), whole.recommended.as_ref());
+            let (best, other) = (best.expect("a rate"), other.expect("a rate"));
+            assert_eq!(best.formula, other.formula, "{ratio}");
+            assert!((best.ln_kappa - other.ln_kappa).abs() < 1e-9, "{ratio}");
+            if near {
+                assert_eq!((row.status, row.ln_kappa), ("ok", None));
+                assert!(best
+                    .reason
+                    .starts_with("the orbit at this temperature was not"));
+                assert_eq!(row.total_evaluations.map(|all| all.forces), Some(0));
+            }
+        }
+        // Without a uniform rate the plain one is all there is.
+        for row in wide_rows(0.0, &[0.995], |config| config.uniform = Some(false)) {
+            assert!(row.ln_kappa.is_some() && row.plain_refusal.is_none());
+        }
+    }
+
+    /// On this narrow barrier the products need a shorter step, for the shared orbits too.
+    #[test]
+    fn the_shared_orbits_leave_the_step_of_the_rows_alone() {
+        for wider in [1.5, 1.9] {
+            quartic::WIDER.set(wider);
+            let mut config = narrow_config(&[1500.0], Strictness::Production);
+            let hot = &narrow_rows(&config, true, 0).0[0];
+            let ratio = hot.uniform.as_ref().expect("a rate").temperature_ratio;
+            config.temperatures = vec![0.995 * 1500.0 / ratio];
+            let [short, long] = [None, Some(true)].map(|bend| {
+                config.bend_integral = bend;
+                narrow_rows(&config, true, 0).0.remove(0)
+            });
+            quartic::WIDER.set(1.0);
+            assert!(short.evaluations.hvp_step_bohr.is_some());
+            let rate = |row: &RateRecord| {
+                let best = row.recommended.as_ref().expect("a rate");
+                (best.ln_kappa, best.bar, row.ln_kappa)
+            };
+            assert_eq!(rate(&short), rate(&long), "{wider}");
+        }
+    }
+
+    /// Displacements around the orbit of the colder row alone meet a kink, and its shorter
+    /// step stays for the next row.
+    #[test]
+    fn a_row_behind_one_with_a_shorter_step_searches_for_its_own_orbit() {
+        quartic::WIDER.set(3.5);
+        let mut config = narrow_config(&[1500.0], Strictness::Production);
+        let hot = &narrow_rows(&config, true, 0).0[0];
+        let ratio = hot.uniform.as_ref().expect("a rate").temperature_ratio;
+        config.determinant = crate::DeterminantRoute::Interpolated;
+        config.temperatures = [0.35, 0.995].map(|share| share * 1500.0 / ratio).to_vec();
+        let turn = (1.0f64 / 0.35).acosh() * 3.5 * quartic::NARROW[1];
+        quartic::JUMP.set([turn + 0.002, 5.0e-3, 0.0]);
+        let rows = narrow_rows(&config, true, 0).0;
+        quartic::JUMP.set([0.0; 3]);
+        quartic::WIDER.set(1.0);
+        for row in rows {
+            assert!(row.ln_kappa.is_some() && row.recommended.is_some());
+            assert!(row.evaluations.hvp_step_bohr.is_some());
+        }
+    }
+
+    #[test]
+    fn the_error_of_the_products_is_that_of_the_nearest_shared_orbit() {
+        let charged = |row: &RateRecord| row.uniform.as_ref().expect("a rate").charged;
+        let rate = |row: &RateRecord| row.recommended.as_ref().expect("a rate").ln_kappa;
+        // That of the row's own orbit is 25 and 150 times as large here.
+        let ratios = [0.991, 0.999];
+        let short = wide_rows(1e-5, &ratios, |_| ());
+        let long = wide_rows(1e-5, &ratios, |config| config.bend_integral = Some(true));
+        for (row, whole) in short.iter().zip(&long) {
+            assert!(row.ln_kappa.is_none() && whole.ln_kappa.is_some());
+            let (shared, own) = (charged(row), charged(whole));
+            assert!(shared > 0.0 && 5.0 * shared < own, "{shared:e} {own:e}");
+            assert!((rate(row) - rate(whole)).abs() < own);
+        }
+    }
+
     #[test]
     fn a_row_starts_again_with_a_shorter_step() {
         let config = narrow_config(&[900.0, 700.0], Strictness::Production);
@@ -7353,9 +7574,9 @@ mod tests {
     fn a_certified_row_starts_again_with_a_shorter_step() {
         quartic::WIDER.set(1.9);
         let certified = narrow_config(&[700.0], Strictness::Certified);
-        // A failure that is found where a certified row is refused for noise. Three
+        // A failure that is found where a certified row is refused for noise. Six
         // questions come before the rows.
-        let row = narrow_rows(&certified, false, 4).0.pop().expect("a row");
+        let row = narrow_rows(&certified, false, 7).0.pop().expect("a row");
         let reason = row.refusal.expect("a refusal").reason;
         assert!(reason.contains("the engine stopped"), "{reason}");
         let row = narrow_rows(&certified, true, 0).0.pop().expect("a row");
@@ -8186,6 +8407,7 @@ mod tests {
             || eckart_options(&config),
             vec![],
             &[],
+            Default::default(),
             &mut None,
             &mut report,
             &mut |_| SurfaceSnapshot::default(),
@@ -8246,6 +8468,7 @@ mod tests {
                 || eckart_options(&config),
                 vec![],
                 &[],
+                Default::default(),
                 &mut None,
                 &mut report,
                 &mut |_| SurfaceSnapshot::default(),
@@ -8313,6 +8536,7 @@ mod tests {
                 },
                 vec![],
                 &[],
+                Default::default(),
                 &mut None,
                 &mut report,
                 &mut |_| {
@@ -8581,6 +8805,7 @@ mod tests {
             || eckart_options(&config),
             vec![],
             &[],
+            Default::default(),
             &mut None,
             &mut report,
             &mut |_| SurfaceSnapshot::default(),
@@ -10272,6 +10497,7 @@ mod tests {
                 || cold_options(&config),
                 vec![],
                 &[lost],
+                Default::default(),
                 &mut None,
                 &mut report,
                 &mut |_| SurfaceSnapshot::default(),

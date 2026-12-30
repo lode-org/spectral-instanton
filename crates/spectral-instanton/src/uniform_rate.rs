@@ -209,6 +209,11 @@ pub(crate) struct SolvedOrbit {
     pub orbit: Orbit,
     /// Products of the surface that its rate took.
     pub hvps: u64,
+    /// Forces that it took beside them.
+    pub forces: u64,
+    /// [`ColdRate::product_change`].
+    pub product_change: Option<Result<f64, String>>,
+    pub force_noise: Option<ForceNoise>,
 }
 
 impl SolvedOrbit {
@@ -217,6 +222,9 @@ impl SolvedOrbit {
             ratio,
             orbit: path_of(rate)?,
             hvps,
+            forces: rate.forces,
+            product_change: rate.product_change.clone(),
+            force_noise: rate.force_noise,
         })
     }
 }

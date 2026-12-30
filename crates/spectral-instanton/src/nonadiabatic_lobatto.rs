@@ -918,6 +918,7 @@ fn surrogate_orbit_from<R: Pes, P: Pes>(
                     &mesh,
                     &z,
                     &best.samples,
+                    base.free_cartesian,
                     2,
                     None,
                     hessians,
@@ -1067,12 +1068,17 @@ impl PathFactor {
             Some(time) => time,
             None => curvature_by_time()?,
         };
+        let sampled = match curvature {
+            Curvature::Path(sampled) if options.keep_hessians => Some(sampled.clone()),
+            _ => None,
+        };
         Ok(Self {
             dtn,
             time,
             hessian_source,
             hessians: Arc::new(TakenHessians {
                 path: hessians,
+                sampled,
                 swept,
                 sweep,
                 free,

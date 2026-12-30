@@ -201,6 +201,20 @@ const NEXT_ORDER_OF_THE_TURN: f64 = 0.15;
 /// The most that is expected of the share.
 const MOST_NEXT_ORDER: f64 = 0.5;
 
+/// Raise the sum of the changes by the kicks that are left out by `more`, each
+/// by its share.
+pub(super) fn raise(kicks: &mut [ForceKick], more: f64) {
+    let sum: f64 = (kicks.iter().filter(|kick| !kick.taken))
+        .map(|kick| kick.change)
+        .sum();
+    let factor = 1.0 + more / sum;
+    if factor > 1.0 && factor.is_finite() {
+        for kick in kicks.iter_mut().filter(|kick| !kick.taken) {
+            kick.change *= factor;
+        }
+    }
+}
+
 impl super::ColdRate {
     /// Expected size of what the jumps of the force that `log_det` holds do to
     /// `ln κ` at the next order in `ħ`, which `log_kappa` leaves out and `bar`
@@ -386,13 +400,19 @@ impl Kicks {
         let sum: f64 = (kicks.iter().filter(|kick| !kick.taken))
             .map(|kick| kick.change)
             .sum();
-        let more = together.map_or(1.0, |together| together / sum);
-        if more > 1.0 && more.is_finite() {
-            for kick in kicks.iter_mut().filter(|kick| !kick.taken) {
-                kick.change *= more;
-            }
-        }
+        raise(&mut kicks, together.map_or(0.0, |together| together - sum));
         kicks
+    }
+
+    /// Upper estimate of what the kicks that are left out do to `ln κ`, for an
+    /// orbit that turns round right at the crease.
+    pub fn most_of_those_left_out(&self, masses: &[f64], beta: f64) -> f64 {
+        (self.found.iter().filter(|found| !found.taken.get()))
+            .map(|found| {
+                let (size, normal) = across(&found.crossing.jump);
+                2.0 * first_order(size, free_square(masses, beta, &normal), 0.0, beta)
+            })
+            .sum()
     }
 
     /// Where the slope of the energy along the orbit jumps, and by how much.

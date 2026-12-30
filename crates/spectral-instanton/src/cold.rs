@@ -812,6 +812,8 @@ pub struct ForceKick {
     /// Size of the change of `ln κ` by both passes of the crossing. It is
     /// measured where the route can take kicks, and an upper estimate otherwise.
     /// Several kicks that are left out change it together by at most their sum.
+    /// For a kick that is left out it also holds how much the error of the orbit
+    /// changes that.
     pub change: f64,
     /// How far the orbit goes past the crease, in widths of the fluctuations
     /// there, on the side where that is less. Zero where no width is known.
@@ -14669,8 +14671,13 @@ fn finish_once<P: Pes>(
         .correction
         .as_ref()
         .filter(|correction| !correction.negligible(tol));
-    // What `ln κ` is at another path less what it is at this one.
-    let mut change_to = |other: &[f64]| -> Result<(f64, u64), SiError> {
+    // What `ln κ` is at another path less what it is at this one, both with the
+    // kicks of `but` as in `kicks_on`.
+    let change_to = |pes: &mut NodeHessians<'_, dyn Pes>,
+                     pushes: &mut u64,
+                     other: &[f64],
+                     but: &[usize]|
+     -> Result<(f64, u64), SiError> {
         let path = chirp::grid_series(other, k_count, d, grid, 0)?;
         // The corner of the other path is a little beside this one. Matched
         // here too, it changes the measured error by a share of order h.
@@ -14678,7 +14685,7 @@ fn finish_once<P: Pes>(
         let (mut dirichlet, neumann) = zero_modes(other, &path, match_at)?;
         if beside_a_jump && corner.is_none() {
             dirichlet.psi_dot = pushed(&mut *pes, other)?;
-            pushes += 1;
+            *pushes += 1;
         }
         let kinetic = dirichlet.norm[0] / problem.dirichlet.norm[0];
         let log_rot_there = match rotor {
@@ -14726,28 +14733,30 @@ fn finish_once<P: Pes>(
                 pes,
                 panels,
                 sector_options,
-                [&kicks_on(coeff, &[])?, &kicks_on(other, &[])?],
+                [&kicks_on(coeff, but)?, &kicks_on(other, but)?],
             )?
         };
         Ok((change + rest, products))
     };
-    let (orbit_error, error_products) = match measured {
-        None => (0.0, 0),
+    let beside = |step: &[f64], sign: f64| -> Vec<f64> {
+        let steps = step.iter().copied().chain(std::iter::repeat(0.0));
+        coeff.iter().zip(steps).map(|(c, s)| c + sign * s).collect()
+    };
+    let (orbit_error, moved_back, error_products) = match measured {
+        None => (0.0, 0.0, 0),
         Some(correction) => {
-            let mut beside = |step: &[f64], sign: f64| {
-                let steps = step.iter().copied().chain(std::iter::repeat(0.0));
-                let other: Vec<f64> = coeff.iter().zip(steps).map(|(c, s)| c + sign * s).collect();
-                change_to(&other)
-            };
-            let (mut change, mut products) = beside(&correction.step, -1.0)?;
+            let back = beside(&correction.step, -1.0);
+            let (moved_back, mut products) = change_to(pes, &mut pushes, &back, &[])?;
+            let mut change = moved_back;
             // `ln κ` has an extremum along a soft motion, and can be the same on
             // both sides of it.
             if let Some(ahead) = &correction.ahead {
-                let (ahead, more) = beside(ahead, 1.0)?;
+                let (ahead, more) = change_to(pes, &mut pushes, &beside(ahead, 1.0), &[])?;
                 change = change.abs().max(ahead.abs());
                 products += more;
             }
-            (orbit_error(change, correction.distance())?, products)
+            let error = orbit_error(change, correction.distance())?;
+            (error, moved_back, products)
         }
     };
     let det_hvps = det_hvps
@@ -14787,6 +14796,35 @@ fn finish_once<P: Pes>(
             );
         }
     }
+    let mut force_kicks = kicks.measured(&kick_changes, left_out_together, masses, beta);
+    // A kick that is left out grows as the orbit turns round closer to the
+    // crease, and the place of the turn is only as good as the orbit.
+    let left_out = kicks.left_out();
+    let mut kick_products = 0;
+    if let Some(correction) =
+        measured.filter(|_| takes_kicks && !left_out.is_empty() && !kicks_here.is_empty())
+    {
+        let mut change = |sign: f64| -> Result<f64, SiError> {
+            let other = beside(&correction.step, sign);
+            let (with, products) = change_to(pes, &mut pushes, &other, &left_out)?;
+            kick_products += products;
+            let without = if sign < 0.0 {
+                moved_back
+            } else {
+                let (without, products) = change_to(pes, &mut pushes, &other, &[])?;
+                kick_products += products;
+                without
+            };
+            Ok(correction.distance() * (with - without).abs())
+        };
+        // A path beside the orbit can turn round before the crease.
+        let more = (change(-1.0).or_else(|_| change(1.0)).ok()).filter(|more| more.is_finite());
+        let more = more.unwrap_or_else(|| kicks.most_of_those_left_out(masses, beta));
+        kick::raise(&mut force_kicks, more);
+    }
+    let det_hvps = det_hvps
+        .checked_add(kick_products)
+        .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
     let log_kappa = det_raw + phase + log_rot.value + log_2sinh - action;
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("ln κ was not finite"));
@@ -14890,7 +14928,6 @@ fn finish_once<P: Pes>(
     };
     // The value steps by this much where the orbit starts to take the kick, and
     // the bars on both sides of the step have to meet. It refuses no rate.
-    let force_kicks = kicks.measured(&kick_changes, left_out_together, masses, beta);
     let left_out = force_kicks.iter().filter(|kick| !kick.taken);
     let kicks_left_out =
         (left_out.clone().count() > 0).then(|| left_out.map(|kick| kick.change).sum::<f64>());

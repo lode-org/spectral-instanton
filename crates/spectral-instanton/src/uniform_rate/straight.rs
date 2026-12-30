@@ -18,7 +18,8 @@
 //! gives exactly the part of `h` that holding the bend takes out of it: the mean of
 //! `e^{ΔS(ω)}` over the bend is the curvature that the action loses along it. A strong
 //! bend has another `A` and `h` than the straight path. Orbits with the bend held there
-//! give both. The derivation is in `docs/derivations/uniform-crossover.md`.
+//! give both, each at the same distance from the crossover of its own bent molecule.
+//! The derivation is in `docs/derivations/uniform-crossover.md`.
 
 use super::{
     crossover_beta_of, transverse_share, CrossoverFamily, CrossoverRate, OwnOrbit, Shape,
@@ -48,8 +49,8 @@ type HeldPair = [(f64, HeldBends); 2];
 #[derive(Clone, Debug)]
 pub(crate) struct StraightFamily {
     family: CrossoverFamily,
-    /// How `A` and `h` change with the bend, at two orbits next to the crossover, and their
-    /// `β/β_c - 1`.
+    /// How `A` and `h` change with the bend, at two distances `β/β_c - 1` of each bent
+    /// molecule from its own crossover, and these distances.
     held: HeldPair,
     /// Curvature of the bend at the saddle, in atomic units of a squared frequency.
     curvature: f64,
@@ -134,20 +135,28 @@ fn fails(left: f64, share: f64) -> bool {
     left <= 0.0 || (left < SOFT && share > SOFT_SHARE)
 }
 
+/// Whether a harmonic bend describes the orbits next to the crossover.
+pub(crate) enum SoftBend {
+    /// It does, or the saddle has no bend.
+    Harmonic,
+    /// It does not, and this holds the bend straight.
+    Soft(Box<StraightFamily>),
+    /// It does not, and nothing else was found.
+    Refused(SiError),
+}
+
 /// Whether the harmonic bend fails on the coldest orbit within [`FARTHEST_SOFT`], or on
 /// the next one where that is not found.
 fn is_soft<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     saddle: &SaddleModes,
+    (beta_c, bend): (f64, &SaddleBend),
     options: &impl Fn() -> ColdOptions<'static>,
 ) -> Result<bool, SiError> {
-    let beta_c = crossover_beta_of(saddle)?;
-    let bend = SaddleBend::new(pes, system, beta_c)?;
     let stiffest = stiffest_of(saddle);
     let mut at = |ratio: f64| {
-        let (rate, _, left) =
-            straight_orbit(pes, system, ratio * beta_c, &bend, stiffest, options)?;
+        let (rate, _, left) = straight_orbit(pes, system, ratio * beta_c, bend, stiffest, options)?;
         let harmonic = rate.log_kappa - left.abs().ln();
         Ok(fails(left, transverse_share(ratio, harmonic, -rate.action)))
     };
@@ -155,30 +164,36 @@ fn is_soft<P: Pes>(
 }
 
 impl StraightFamily {
-    /// The family where the harmonic bend fails on an orbit next to the crossover, and
-    /// `None` elsewhere. The usual family has no say in it: whether it was built depends
-    /// on the other rows, and it can hold the orbit that a soft bend splits off.
+    /// The family where the harmonic bend fails on an orbit next to the crossover. The
+    /// usual family has no say in it: whether it was built depends on the other rows, and
+    /// it can hold the orbit that a soft bend splits off. It is an error where no orbit
+    /// tells whether the bend is soft.
     pub(crate) fn where_soft<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
         saddle: &SaddleModes,
         options: &impl Fn() -> ColdOptions<'static>,
-    ) -> Result<Option<Self>, SiError> {
-        if is_soft(pes, system, saddle, options).unwrap_or(false) {
-            Self::new(pes, system, saddle, options).map(Some)
-        } else {
-            Ok(None)
+    ) -> Result<SoftBend, SiError> {
+        let Ok(beta_c) = crossover_beta_of(saddle) else {
+            return Ok(SoftBend::Harmonic);
+        };
+        let Ok(bend) = SaddleBend::new(pes, system, beta_c) else {
+            return Ok(SoftBend::Harmonic);
+        };
+        if !is_soft(pes, system, saddle, (beta_c, &bend), options)? {
+            return Ok(SoftBend::Harmonic);
         }
+        let family = Self::new(pes, system, saddle, (beta_c, &bend), options);
+        Ok(family.map_or_else(SoftBend::Refused, |family| SoftBend::Soft(Box::new(family))))
     }
 
     fn new<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
         saddle: &SaddleModes,
+        (beta_c, bend): (f64, &SaddleBend),
         options: &impl Fn() -> ColdOptions<'static>,
     ) -> Result<Self, SiError> {
-        let beta_c = crossover_beta_of(saddle)?;
-        let bend = SaddleBend::new(pes, system, beta_c)?;
         let stiffest = stiffest_of(saddle);
         let mut paths: Vec<(OwnOrbit, SolvedOrbit)> = vec![];
         let mut refused: Vec<(f64, String)> = vec![];
@@ -195,7 +210,7 @@ impl StraightFamily {
                     continue;
                 }
                 let beta = beta_c * ratio;
-                let found = straight_orbit(pes, system, beta, &bend, stiffest, options).and_then(
+                let found = straight_orbit(pes, system, beta, bend, stiffest, options).and_then(
                     |(rate, orbit, _)| {
                         let own = OwnOrbit::new(pes, system, beta, beta_c, &rate)?;
                         let hvps = rate.hvps;
@@ -222,7 +237,7 @@ impl StraightFamily {
         let near = paths.partition_point(|(orbit, _)| orbit.ratio <= 1.0 + FARTHEST_SOFT);
         let mut held = vec![];
         for (orbit, path) in &paths[near.saturating_sub(2)..][..2] {
-            let at = (orbit.ratio * beta_c, orbit.ratio, orbit.h);
+            let at = (orbit.ratio * beta_c, orbit.ratio);
             let bends = bend.held(pes, system, at, stiffest, &path.orbit)?;
             held.push((orbit.ratio - 1.0, bends));
         }
@@ -251,26 +266,36 @@ impl StraightFamily {
         ratio >= NEAREST_ORBIT
     }
 
-    /// The shape at `ratio` for a molecule with the `bend` whose barrier has `faster`
-    /// times the frequency, and `β/β_c` of that barrier. The change with the bend is
-    /// carried on in a line through the two orbits of `held`.
+    /// The shape for a molecule with the `bend` whose barrier has `faster` times the
+    /// frequency, and `β/β_c` of that barrier where the straight one has `ratio`. The
+    /// change with the bend is carried on in a line through the two orbits of `held`.
+    ///
+    /// Everything counts from the crossover of the bent molecule. The strong bends of a
+    /// barrier that they make thinner are below theirs where the straight molecule is
+    /// above its own, and an orbit there needs no continuation. Past `end`, where the
+    /// straight orbits end, the shape stays as it is there.
     fn bent(
         shape: &Shape,
-        held: &HeldPair,
+        (held, end): (&HeldPair, f64),
         ratio: f64,
         (bend, faster): (f64, f64),
     ) -> (Shape, f64) {
-        let ([ln_a, ..], h) = shape.at(ratio - 1.0);
+        let own = ratio * faster;
         let [(near, first), (far, second)] = held;
-        let along = ((ratio - 1.0).clamp(0.0, *far) - near) / (far - near);
         let (first, second) = (first.at(bend), second.at(bend));
-        let [more_a, more_h] = [0, 1].map(|i| first[i] + along * (second[i] - first[i]));
-        let shape = Shape {
-            ln_a: vec![ln_a + more_a],
-            h: vec![h + more_h],
-            flat: shape.flat,
-        };
-        (shape, ratio * faster)
+        let mut shape = shape.clone();
+        for (which, fit) in [&mut shape.ln_a, &mut shape.h].into_iter().enumerate() {
+            let slope = (second[which] - first[which]) / (far - near);
+            fit.resize(fit.len().max(2), 0.0);
+            fit[0] += first[which] - near * slope;
+            fit[1] += slope;
+        }
+        if own - 1.0 > end {
+            let ([ln_a, ..], h) = shape.at(end);
+            shape.ln_a = vec![ln_a];
+            shape.h = vec![h];
+        }
+        (shape, own)
     }
 
     fn held_by(&self, change: impl Fn(&HeldBends) -> HeldBends) -> HeldPair {
@@ -302,17 +327,18 @@ impl StraightFamily {
             multiplied: near.map_or(1.0, |near| fit.share_multiplied(ratio, near.ln_kappa)),
             held: fit.share_held(ratio),
         };
+        let end = self.coldest() - 1.0;
         let uniform = |shape: &Shape, held: &HeldPair| {
             let (shape, held) = (shape.clone(), held.clone());
             move |bend: f64, faster: f64| {
-                let (shape, own) = Self::bent(&shape, &held, ratio, (bend, faster));
-                shape.blended(own, form)
+                let (bent, own) = Self::bent(&shape, (&held, end), ratio, (bend, faster));
+                bent.blended_beside(&shape, own, form)
             }
         };
         let plain = |shape: &Shape, held: &HeldPair| {
             let (shape, held) = (shape.clone(), held.clone());
             move |bend: f64, faster: f64| -> Result<f64, SiError> {
-                let (shape, own) = Self::bent(&shape, &held, ratio, (bend, faster));
+                let (shape, own) = Self::bent(&shape, (&held, end), ratio, (bend, faster));
                 if own <= 1.0 {
                     return Err(SiError::runtime("this bend has no orbit"));
                 }
@@ -400,6 +426,23 @@ impl Shape {
         Ok(near + form.held * (self.held(ratio)?.0 - near))
     }
 
+    /// [`Self::blended`] for a bent molecule, where `straight` is the shape without the
+    /// bend. Where the other motions stiffen along the orbit, a factor outside the
+    /// integral over the energies grows without a limit above the crossover, and that of
+    /// the orbit that runs twice does so above twice its time. Under the integral of
+    /// [`Self::held`] it fades, and the smaller of the two is the rate. What the two forms
+    /// differ by without the bend stays in it.
+    fn blended_beside(&self, straight: &Self, ratio: f64, form: Form) -> Result<f64, SiError> {
+        let outside = self.blended(ratio, form)?;
+        let stiffens = |shape: &Self| shape.at(ratio - 1.0).1;
+        if stiffens(self) >= stiffens(straight).min(0.0) {
+            return Ok(outside);
+        }
+        let under = |shape: &Self| shape.held(ratio).map(|(rate, _)| rate);
+        let under = under(self)? + straight.blended(ratio, form)? - under(straight)?;
+        Ok(outside.min(under))
+    }
+
     fn near(&self, ratio: f64, share: f64) -> Result<f64, SiError> {
         let outside = self.uniform(ratio);
         if ratio >= CrossoverFamily::REPEATED_FROM || (share == 1.0 && outside.is_ok()) {
@@ -422,6 +465,7 @@ struct Form {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bend::held_bends;
 
     fn shape(a: f64, h: f64) -> Shape {
         Shape {
@@ -468,6 +512,84 @@ mod tests {
                     assert!((blended - expected).abs() < 1.0e-9, "{blended} {expected}");
                 }
             }
+        }
+    }
+
+    /// A straight shape, and a change with the bend that is linear in the distance from
+    /// the crossover: `[a, b, c, d]` for `a + bδ` in `ln A` and `c + dδ` in `h`.
+    fn bent_shape([a, b, c, d]: [f64; 4]) -> (Shape, HeldPair) {
+        let straight = Shape {
+            ln_a: vec![2.0, -0.7, 0.4],
+            h: vec![-0.5, 3.0],
+            flat: false,
+        };
+        let held = [0.22, 0.36].map(|at| {
+            let change = move |r: f64| [(a + b * at) * r * r, (c + d * at) * r * r];
+            (at, held_bends(1.0, change))
+        });
+        (straight, held)
+    }
+
+    /// `A` keeps its slope, so the action of the bent orbits is that of one family.
+    #[test]
+    fn a_bent_molecule_has_its_shape_at_its_own_crossover() {
+        let (straight, held) = bent_shape([0.3, 0.8, -0.2, 1.5]);
+        let at = |ratio: f64, bend: f64, faster: f64| {
+            StraightFamily::bent(&straight, (&held, 1.0), ratio, (bend, faster))
+        };
+        let close = |found: f64, wanted: f64| {
+            assert!((found - wanted).abs() < 1.0e-12, "{found} {wanted}");
+        };
+        for (ratio, faster) in [(0.8, 1.5), (0.9, 1.2), (1.1, 1.3), (0.9, 0.8)] {
+            let (shape, own) = at(ratio, 1.0, faster);
+            close(own, ratio * faster);
+            let delta = own - 1.0;
+            let ([ln_a, slope, second], h) = shape.at(delta);
+            let ([ln_a_0, slope_0, second_0], h_0) = straight.at(delta);
+            close(ln_a - ln_a_0, 0.3 + 0.8 * delta);
+            close(slope - slope_0, 0.8);
+            close(second, second_0);
+            close(h - h_0, -0.2 + 1.5 * delta.max(0.0));
+            // A straight molecule keeps the straight shape.
+            let (shape, _) = at(ratio, 0.0, 1.0);
+            assert_eq!(shape.at(0.3), straight.at(0.3));
+        }
+        // Past the coldest orbit nothing is carried on.
+        let (shape, own) = at(1.5, 1.0, 1.6);
+        let (last, _) = at(1.0, 1.0, 2.0);
+        let ([ln_a, slope, _], h) = shape.at(own - 1.0);
+        close(ln_a, last.at(1.0).0[0]);
+        close(h, last.at(1.0).1);
+        assert_eq!(slope, 0.0);
+    }
+
+    /// The factor outside the integral over the energies grows with the distance above
+    /// the crossover where the other motions stiffen.
+    #[test]
+    fn a_bent_molecule_far_above_its_own_crossover_has_no_large_rate() {
+        let (straight, held) = bent_shape([1.0, 0.0, -10.0, 0.0]);
+        let form = Form {
+            multiplied: 1.0,
+            held: 0.0,
+        };
+        let rates = |faster: f64, bend: f64| {
+            let (bent, own) = StraightFamily::bent(&straight, (&held, 1.0), 0.8, (bend, faster));
+            let beside = bent.blended_beside(&straight, own, form).expect("a rate");
+            (beside, bent.blended(own, form).expect("a rate"))
+        };
+        let [above, below] = [-1.0e-9, 1.0e-9].map(|off| rates(1.25 + off, 1.0).0);
+        assert!((above - below).abs() < 1.0e-6, "{above} {below}");
+        // The second turn of the orbit has the same factor.
+        let (found, alone) = rates(2.2, 1.0);
+        assert!(found < alone && alone - found < 0.5, "{found} {alone}");
+        let mut last = above;
+        for faster in [1.0, 0.8, 0.6, 0.4] {
+            let (found, alone) = rates(faster, 1.0);
+            assert!(found < last && found < 1.0, "{found} {last}");
+            assert!(alone > found + 1.0, "{alone} {found}");
+            last = found;
+            let (found, alone) = rates(faster, 0.0);
+            assert_eq!(found, alone, "the straight molecule keeps its rate");
         }
     }
 }

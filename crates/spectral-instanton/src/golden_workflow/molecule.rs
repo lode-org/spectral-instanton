@@ -3073,9 +3073,9 @@ impl Molecule {
                 let minimum =
                     self.deviation_at_energy(*above, rotation, flux.at.beta, at_minimum)?;
                 let of_bends = channel.deviation_by_bends(bends.as_ref())?;
-                let noise = along
-                    .zip(minimum)
-                    .map(|(along, minimum)| noise_bar(&[flux.at.noise(along), minimum, of_bends]));
+                let noise = along.zip(minimum).map(|(along, minimum)| {
+                    bar_from_samples(DIRECTIONS, &[flux.at.noise(along), minimum, of_bends])
+                });
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
                 let loose = [at_minimum, left, noise.unwrap_or(0.0)];
                 let rest = exact_sum_f64(&loose) + near_line.ln_error() + fourth_orders.ln_error;
@@ -3424,7 +3424,7 @@ impl Molecule {
                 )
             });
             let of_samples = deviation_of(Ok(changes.collect()), 1.0);
-            let of_level = shifted(noise_bar(&[deviation, energy_noise[0]]));
+            let of_level = shifted(bar_from_samples(DIRECTIONS, &[deviation, energy_noise[0]]));
             blue_norm2(&[of_level, noise_bar(&[of_samples])])
         });
         let place = shifted(minimum) + shifted(self.zero_point_noise());
@@ -5517,7 +5517,7 @@ impl<'a> Channel<'a> {
             changes[0].max(changes[1])
         };
         let noise = molecule.deviation_of_the_lowest_level()?.map(|deviation| {
-            let of_level = change(noise_bar(&[deviation]));
+            let of_level = change(bar_from_samples(DIRECTIONS, &[deviation]));
             let of_samples =
                 noise_bar(&[self.deviation_by_samples(&bond, &found, |b| on(b, energy))]);
             blue_norm2(&[of_level, of_samples])

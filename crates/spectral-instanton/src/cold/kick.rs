@@ -21,6 +21,7 @@ use crate::force_jump::{crossings, widths_across, Calls, Crossing, Surface};
 use crate::pes::Pes;
 use crate::sector_det::Kick;
 use crate::step_error::Orbit;
+use std::cell::Cell;
 
 /// Least distance from the crease, in widths of the fluctuations, that the
 /// orbit reaches on both sides of a crossing with a kick.
@@ -39,7 +40,7 @@ const PLACE_ERROR: f64 = 1.0e-3;
 /// A crossing and whether the determinant takes its kick.
 struct Found {
     crossing: Crossing,
-    taken: bool,
+    taken: Cell<bool>,
     /// [`ForceKick::reach`] and [`ForceKick::widths`].
     reach: f64,
     widths: [f64; 2],
@@ -259,7 +260,7 @@ impl Kicks {
             .map(|(i, crossing)| {
                 let mut found = Found {
                     crossing,
-                    taken: false,
+                    taken: Cell::new(false),
                     reach: 0.0,
                     widths: [0.0; 2],
                 };
@@ -271,7 +272,7 @@ impl Kicks {
                     let [first, second] = [0, 1].map(|end| furthest[i][end].1);
                     found.reach = (first / before).min(second / behind);
                     found.widths = [before.max(here), behind.max(here)];
-                    found.taken = found.reach >= NEAREST_TURN;
+                    found.taken.set(found.reach >= NEAREST_TURN);
                 }
                 found
             })
@@ -307,14 +308,21 @@ impl Kicks {
 
     /// Whether some crossing has its kick, or lacks it.
     pub fn any(&self, taken: bool) -> bool {
-        self.found.iter().any(|found| found.taken == taken)
+        self.found.iter().any(|found| found.taken.get() == taken)
     }
 
     /// Leave every kick out.
-    pub fn take_none(&mut self) {
-        for found in &mut self.found {
-            found.taken = false;
+    pub fn take_none(&self) {
+        for found in &self.found {
+            found.taken.set(false);
         }
+    }
+
+    /// Upper estimate of what all the kicks together do to `ln κ`.
+    pub fn most(&self, masses: &[f64], beta: f64) -> f64 {
+        (self.found.iter())
+            .map(|found| most(&found.crossing, masses, beta))
+            .sum()
     }
 
     pub fn len(&self) -> usize {
@@ -324,7 +332,7 @@ impl Kicks {
     /// The crossings whose kicks are left out.
     pub fn left_out(&self) -> Vec<usize> {
         (self.found.iter().enumerate())
-            .filter(|(_, found)| !found.taken)
+            .filter(|(_, found)| !found.taken.get())
             .map(|(at, _)| at)
             .collect()
     }
@@ -343,7 +351,7 @@ impl Kicks {
             .map(|(at, found)| ForceKick {
                 phi: found.crossing.phi,
                 jump: found.crossing.jump.clone(),
-                taken: found.taken,
+                taken: found.taken.get(),
                 change: (changes.get(at).copied().flatten())
                     .unwrap_or_else(|| most(&found.crossing, masses, beta)),
                 reach: found.reach,
@@ -423,7 +431,7 @@ impl Kicks {
         let d = masses.len();
         let mut kicks = Vec::new();
         for (at, found) in self.found.iter().enumerate() {
-            let counts = found.taken != but.contains(&at);
+            let counts = found.taken.get() != but.contains(&at);
             let jump = &found.crossing.jump;
             let Some(phi) = place_on(&found.crossing, coeff, k_count, map) else {
                 if !counts {
@@ -458,7 +466,7 @@ impl Kicks {
     ) {
         let d = masses.len();
         let n = k_count * d;
-        for found in self.found.iter().filter(|found| found.taken) {
+        for found in self.found.iter().filter(|found| found.taken.get()) {
             let Crossing {
                 phi,
                 jump,
@@ -495,7 +503,7 @@ mod tests {
                 jump: vec![1.0e-3],
                 velocity: vec![1.0],
             },
-            taken,
+            taken: Cell::new(taken),
             reach: if taken { 2.0 } else { 0.5 },
             widths: [0.1; 2],
         };
@@ -579,7 +587,7 @@ mod tests {
                         jump: vec![jump, 0.0],
                         velocity: vec![-1.0, 0.0],
                     },
-                    taken: false,
+                    taken: Cell::new(false),
                     reach: 0.0,
                     widths: [0.0; 2],
                 }],

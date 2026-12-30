@@ -13537,7 +13537,7 @@ fn finish_with_hill<P: Pes>(
         && determinant == ColdDeterminant::UniformStormer
         && sector_options.integrator == sector_det::SymplecticIntegrator::StormerTwoStep;
     pes.set_phase(Phase::Hill);
-    let mut kicks = kick::Kicks::find(
+    let kicks = kick::Kicks::find(
         pes,
         system,
         &crate::step_error::Orbit::new(&point.coeff, point.k_count, local.grid.map),
@@ -14269,22 +14269,12 @@ fn finish_with_hill<P: Pes>(
                         starts_again.set(asks && pes.shorten_a_mixed_step()?);
                         Ok::<_, SiError>(starts_again.get())
                     };
+                    // Whether the determinant has the kicks, once that is decided.
+                    let with_kicks = Cell::new(None);
                     let mut reflected = reflection.as_deref();
                     // The certificate of the Lobatto route and the reflection
                     // are those of the uniform mesh.
-                    let mut ratio = |options| {
-                        if !kicks_here.is_empty() {
-                            let found = sector_det::sector_ratio_with_kicks(
-                                &problem,
-                                &mut *pes,
-                                tol,
-                                options,
-                                &kicks_here,
-                            );
-                            if found.is_ok() || kicks.any(true) {
-                                return found;
-                            }
-                        }
+                    let mut without = |pes: &mut NodeHessians<'_, dyn Pes>, options| {
                         if let Some(tau) = corner {
                             return at_corner(&mut *pes, options, tau);
                         }
@@ -14336,6 +14326,39 @@ fn finish_with_hill<P: Pes>(
                         );
                         at_corner(&mut *pes, options, tau)
                     };
+                    let mut ratio = |options| {
+                        // The determinant with the kicks, where noise sets its bar.
+                        let mut noisy = None;
+                        if !kicks_here.is_empty() && with_kicks.get() != Some(false) {
+                            let found = sector_det::sector_ratio_with_kicks(
+                                &problem,
+                                &mut *pes,
+                                tol,
+                                options,
+                                &kicks_here,
+                            );
+                            let undecided = with_kicks.replace(Some(true)).is_none();
+                            match found {
+                                Ok(det) if undecided && kicks.any(true) && det.noise > tol => {
+                                    has_one.set(true);
+                                    noisy = Some(det);
+                                }
+                                found if found.is_ok() || kicks.any(true) => return found,
+                                _ => {}
+                            }
+                        }
+                        let found = without(&mut *pes, options);
+                        let Some(noisy) = noisy else {
+                            return found;
+                        };
+                        match found {
+                            Ok(det) if det.bar + kicks.most(masses, beta) < noisy.bar => {
+                                with_kicks.set(Some(false));
+                                Ok(det)
+                            }
+                            _ => Ok(noisy),
+                        }
+                    };
                     let removed = ratio(sector_options);
                     has_one.set(removed.is_ok());
                     let limited = !starts_again.get() && expanded_may_help(&removed, tol, strict);
@@ -14357,12 +14380,18 @@ fn finish_with_hill<P: Pes>(
                         });
                         other.ok().map(|other| (other.raw - det.raw).abs())
                     };
-                    kick_changes = (0..kicks.len()).map(|at| change(&[at])).collect();
-                    // Where the force falls at two creases, each kick makes the
-                    // other one larger.
-                    let left_out = kicks.left_out();
-                    if left_out.len() > 1 {
-                        left_out_together = change(&left_out);
+                    if with_kicks.get() == Some(false) {
+                        // The noise hides what they do, and the estimate of the
+                        // most that they can do goes into the bar.
+                        kicks.take_none();
+                    } else {
+                        kick_changes = (0..kicks.len()).map(|at| change(&[at])).collect();
+                        // Where the force falls at two creases, each kick makes
+                        // the other one larger.
+                        let left_out = kicks.left_out();
+                        if left_out.len() > 1 {
+                            left_out_together = change(&left_out);
+                        }
                     }
                     det.products = pes.products - asked;
                     product_change = det.product_change.clone();
@@ -14527,7 +14556,7 @@ fn finish_with_hill<P: Pes>(
                 pes,
                 panels,
                 sector_options,
-                [&kicks_here, &kicks_on(other, &[])?],
+                [&kicks_on(coeff, &[])?, &kicks_on(other, &[])?],
             )?
         };
         Ok((change + rest, products))

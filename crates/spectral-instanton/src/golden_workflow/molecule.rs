@@ -174,7 +174,7 @@ const GAPS: usize = 8;
 /// fewer than ten.
 const NEAR_ITERATIONS: usize = 15;
 /// Factor between the instanton and the integral over the time from which a rate has a warning.
-const DOUBTFUL_FACTOR: f64 = 1.2;
+pub(super) const DOUBTFUL_FACTOR: f64 = 1.2;
 /// Largest way to an image of the crossing point that is the same one without a doubt, in widths of
 /// the vibrations there. Two equal crossing points this close have 0.95 times the flux of one, for
 /// a quartic between them.

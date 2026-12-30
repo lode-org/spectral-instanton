@@ -66,6 +66,7 @@ static const surface surfaces[] = {
     {"two-wells", 3, {6, 8, 16}}, {"flat-reactant", 3, {6, 8, 16}},
     {"soft-reactant", 3, {6, 8, 16}},
     {"almost-straight", 3, {6, 8, 16}}, {"lower-well", 3, {6, 8, 16}},
+    {"lower-middle", 3, {8, 6, 8}},
     {"softens", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
@@ -100,7 +101,7 @@ static int bends(const surface *s)
 {
     return is(s, "tight-bend") || is(s, "wide-bend") || is(s, "short-bend") || is(s, "two-wells") ||
            is(s, "flat-reactant") || is(s, "soft-reactant") || is(s, "almost-straight") ||
-           is(s, "lower-well");
+           is(s, "lower-well") || is(s, "lower-middle");
 }
 
 /* The force on the first of two atoms on a spring that nothing else holds. */
@@ -162,7 +163,9 @@ static double complex apart(const double complex *x, int i, int j);
  * of the line, and its bend is stiff. "flat-reactant" and "soft-reactant" are "two-wells" with
  * another bend at the reactant. That of "almost-straight" has its minimum at u = 0.01, 8 degrees
  * off the line. The reactant of "lower-well" has a second well at a longer first bond, 0.0309
- * hartree below the first, and the lowest crossing is above that one. The last value is the
+ * hartree below the first, and the lowest crossing is above that one. The equal bonds of
+ * "lower-middle" have two wells that are images, and between them, where both have the same length,
+ * a third one 0.002 hartree lower. The crossings are above the two. The last value is the
  * coupling. */
 static void bend_energies(const surface *s, const double complex *x, double complex *values)
 {
@@ -191,6 +194,12 @@ static void bend_energies(const surface *s, const double complex *x, double comp
         double complex d = s1 + 0.2;
         values[0] = (0.17 - 0.5 * d + 0.3 * d * d) * d * d + both + 0.06 * u;
         values[1] = 0.03 + 0.17 * (d - 1.6) * (d - 1.6) + both + 0.06 * u;
+    }
+    if (is(s, "lower-middle")) {
+        double complex mean = (a + b) / 2 - 2.25, t = (a - b) * (a - b) / 0.25;
+        double complex bend = 0.063 * u + 0.02 * u * u;
+        values[0] = 0.2 * mean * mean + (1 - t) * (1 - t) * (0.006 * t - 0.002) + bend;
+        values[1] = 0.2 * (mean - 0.5) * (mean - 0.5) + 0.02 * (1 - t) * (1 - t) + bend;
     }
     values[2] = 2e-4 * (1.0 + u);
 }

@@ -796,13 +796,21 @@ fn golden_rule_with(
     std::fs::create_dir_all(&directory).expect("create the directory of the case");
     let masses = vec![mass.to_string(); atoms.len()].join(", ");
     // Distance of the first two atoms, and how far the third is off their line.
+    let second = |file: &str| {
+        if (surface, file) == ("lower-middle", "crossing") {
+            1.19
+        } else {
+            1.06
+        }
+    };
     let starts = match surface {
         "almost-straight" => [(1.33, 0.15), (1.53, 0.0)],
         "lower-well" => [(1.24, 0.0), (1.9, 0.0)],
+        "lower-middle" => [(1.33, 0.0), (1.46, 0.0)],
         _ => [(1.33, 0.0), (1.53, 0.0)],
     };
     for (file, (distance, off)) in ["minimum", "crossing"].iter().zip(starts) {
-        let row = [(0.0, 0.0), (0.0, distance), (off, distance + 1.06)];
+        let row = [(0.0, 0.0), (0.0, distance), (off, distance + second(file))];
         let lines: String = (atoms.iter().zip(row))
             .map(|(atom, (x, z))| format!("{atom} {x} 0.0 {z}\n"))
             .collect();
@@ -1099,6 +1107,31 @@ fn a_lower_well_on_the_way_to_the_crossing_leaves_the_error_open() {
     let output = golden_rule_with(&libraries()[1], "two-wells", &atoms, [1, 2], 2.0, "");
     let warning = rows(&output)[0]["warning"].to_string();
     assert!(!warning.contains("lower well"), "{warning}");
+}
+
+/// The levels of the reactant have the molecules of all its wells. Between the two images of the
+/// minimum is another isomer 0.002 hartree lower, and over its levels the rate would be smaller by
+/// 2.06 in `ln k`. The rate counts from the minimum of the file, so it stays over the harmonic
+/// partition function of the two images.
+#[test]
+fn a_lower_isomer_between_two_images_is_not_in_the_partition_function() {
+    let atoms = ["O", "C", "O"];
+    let output = golden_rule_with(&libraries()[1], "lower-middle", &atoms, [1, 2], 2.0, "");
+    let row = &rows(&output)[0];
+    let sum = &row["state_sum"];
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    assert_eq!(sum["reactant_levels"], false);
+    assert!((number(&sum["ln_rate"]) - 21.4116).abs() < 0.01, "{row:#}");
+    assert!(
+        (number(&sum["error"]["partition"]) - 2.06).abs() < 0.01,
+        "{row:#}"
+    );
+    assert_eq!(row["status"], "approximate");
+    assert!(row["ln_rate_error"].is_null(), "{row:#}");
+    let warning = row["warning"].as_str().expect("a warning");
+    for part in ["lower well", "1.10 kcal/mol"] {
+        assert!(warning.contains(part), "{warning}");
+    }
 }
 
 #[test]

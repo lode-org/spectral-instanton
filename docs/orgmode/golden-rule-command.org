@@ -1449,7 +1449,7 @@ The command calculates the two stretches at fixed angles of the bend first. Thei
 
 Where these changes are above 0.1 together, the grid gets 2 bohr more in the direction in which the molecule comes apart, and then 4 bohr. A longer grid has at most 1500 stretch states, and else the shorter one stays.
 
-The rate is over the partition function of the reactant. A reactant with one well has that of its own levels, with all projections of the angular momentum coupled, and a classical estimate from the surface for the levels above the highest one. One well means that the reactant has one minimum below the highest level on the grid, that the grid ends above this level on every side, and that no other numbering of equal atoms is a second minimum. Any other reactant has the harmonic partition function, and the error has the distance between both.
+The rate is over the partition function of the reactant. It is that of the levels of the reactant, with all projections of the angular momentum coupled, and a classical estimate from the surface for the levels above the highest one. This needs a grid that ends above the highest level on every side, and below this level no other minima than the one of the file and its images, which other numberings of equal atoms make. Images that lie close together run into one well, and the harmonic partition function would count each of them. In the tests a rate was then too low by up to 2.1 in $\ln k$. Any other reactant has the harmonic partition function for each image, and the error has the distance between both. So has one with an isomer below its minimum, because the rate counts from the minimum of the file.
 
 =state_sum= in a row has these fields:
 

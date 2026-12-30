@@ -255,7 +255,7 @@ The bar has the first correction along the path twice already, as =uniform.bar.n
 
 *What it costs.* =first_order= takes only Hessians on the path. On model barriers they add about a tenth to the calls of the row. =whole= can take more than the rate:
 
-- About the orbit it takes Hessian-vector products. H + CH4 on the CBE surface at 200 K takes 8,000 of them with =bend_integral = false=, and the row 2.8 times the calls that it has without. With the default this row has no =path_coupling=.
+- About the orbit it takes Hessian-vector products. H + CH4 on the CBE surface at 180 K takes 8,000 of them with =bend_integral = false=, and the row 2.6 times the calls that it has without. With the default this row has no =path_coupling=.
 - Next to the crossover temperature it takes about 8,000 forces and 14,000 Hessian-vector products, once in a run. The first such row has them, and each other one takes 500 to 1,100 products more. For collinear D + D_{2} the row at 180 K has 9,000 forces with it and 900 without.
 
 The text output names each row that has =whole= and what it took. No key turns =whole= off alone. Where each call is expensive there are two ways around it. The =scan= command gives the same rates without =path_coupling=. Its bar then lacks this part, and the row is =ok= with a warning that the curvature was not looked at. =uniform = false= leaves it out as well, but such a run recommends no rate and has no bar.

@@ -1550,12 +1550,17 @@ impl CrossoverFamily {
         )))
     }
 
+    /// `β/β_c` of the coldest orbit, past which there is no rate.
+    pub fn coldest(&self) -> f64 {
+        self.orbits[self.orbits.len() - 1].ratio
+    }
+
     fn ratio(&self, beta: f64) -> Result<f64, SiError> {
         let ratio = beta / self.beta_c;
         if !(ratio > 0.0 && ratio.is_finite()) {
             return Err(SiError::value("the uniform rate needs a positive β"));
         }
-        let farthest = self.orbits[self.orbits.len() - 1].ratio;
+        let farthest = self.coldest();
         if ratio > farthest {
             return Err(SiError::runtime(format!(
                 "β/β_c = {ratio:.4} lies past the coldest orbit of the family at {farthest:.4}"

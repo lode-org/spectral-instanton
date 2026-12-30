@@ -840,6 +840,21 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_behind_a_ridge_of_five_quanta_is_found() {
+        // Quanta are `apart·(m·ridge/8)^½`.
+        let ridge = 8.0 * (5.0_f64 / 0.9).powi(2) / AMU * HARTREE_TO_KCAL_MOL;
+        let pes = Uncoupled {
+            ridge,
+            apart: 0.9,
+            closed: false,
+        };
+        let row = &pes.rates(&[260.0]).results[0];
+        let second = row.second_pass.as_ref().expect("a second pass");
+        assert_eq!((&second.refusal, row.status), (&None, "ok"));
+        assert_eq!(rate(row).0, Formula::TwoPasses);
+    }
+
+    #[test]
     fn a_pass_behind_a_low_ridge_that_no_search_finds_makes_the_row_uncertain() {
         let kelvin = [260.0, 170.0];
         let open = Uncoupled::LOW.rates(&kelvin);

@@ -243,8 +243,8 @@ impl Jump {
 /// The turning points are at most 0.8 percent of the way past the corner. `ln κ`
 /// comes from the integrals between the turning points with 30 digits. It was off
 /// by 9.6e-4 with a bar of 1.1e-4 in the first row, where the changes between more
-/// and more points were taken for noise. In the next two the forces between the
-/// points have to be taken on the path of the corrected orbit, and in the last two
+/// and more points were taken for noise. In the next three the forces between
+/// the points have to be taken on the path of the corrected orbit, and in the last two
 /// the orbit needs twice the cosines.
 #[test]
 fn a_turning_point_just_past_a_corner_keeps_the_bar() {
@@ -266,6 +266,15 @@ fn a_turning_point_just_past_a_corner_keeps_the_bar() {
             0.6866973517237323,
             1641.9684896924591,
             2.9315821709815424,
+        ),
+        (
+            0.007377268909423079,
+            0.620852926471713,
+            4.950635501606047,
+            0.0,
+            0.6866973517237323,
+            1642.4610802393668,
+            2.999423803804996,
         ),
         (
             0.017938692178643464,

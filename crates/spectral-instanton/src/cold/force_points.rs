@@ -44,10 +44,6 @@ const SOFTEST_ORBIT_FACTOR: f64 = 1e4;
 /// Times that the points are doubled. What is left after that goes into the bar.
 const DOUBLINGS: usize = 4;
 
-/// Times that the points are doubled on the path of a corrected orbit, where
-/// noise has been looked for already.
-const DOUBLINGS_AGAIN: usize = 3;
-
 /// Corrected orbits on which the forces between the points are taken again.
 const PATHS: usize = 2;
 
@@ -492,8 +488,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         let (mut grid, mut gradient) = (local.grid.clone(), local.eval.gradient.clone());
         let mut finest = first.clone();
         let mut noise = false;
-        let doublings = known.map_or(DOUBLINGS, |_| DOUBLINGS_AGAIN);
-        for _ in 0..doublings {
+        for _ in 0..DOUBLINGS {
             (grid, gradient) = self.between(point, &grid, &gradient)?;
             let integral = self.force_integral(&gradient, &grid, &local.rigid, k_count)?;
             let change = difference(&integral, &finest);

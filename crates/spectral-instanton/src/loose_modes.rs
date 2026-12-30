@@ -111,6 +111,15 @@ pub(crate) struct LooseModes {
     short: Option<Box<LooseModes>>,
 }
 
+/// The modes beside a coordinate that a rate is integrated over.
+struct Beside {
+    /// `∂φ/∂q` of every vibration, and `Σ (∂φ/∂q)²/λ`.
+    moves: Vec<f64>,
+    whole: f64,
+    /// Part of the thermal motion of each soft mode that does not move the coordinate.
+    shares: Vec<f64>,
+}
+
 /// Inertia over its moments at the saddle, `1 + q S`, linear along a mode.
 #[derive(Clone, Debug)]
 struct Volume(Vec<f64>);
@@ -414,6 +423,55 @@ impl LooseModes {
     /// Such a rate is far below the crossover, where the zero-point part of a mode
     /// that is mostly quartic is the larger one. It is in here.
     pub fn size_beside(&self, beta: f64, slope: &[f64], drop: Option<f64>) -> Result<f64, SiError> {
+        let Beside {
+            moves,
+            whole,
+            shares,
+        } = self.beside(slope)?;
+        let shift: f64 = (moves.iter().zip(&self.pull).zip(&self.all.values))
+            .map(|((along, pull), value)| along * pull / value)
+            .sum();
+        let left = self.quartic + 2.0 * shift * shift / whole;
+        let ratio = beta / self.beta_c;
+        let on_path = drop
+            .filter(|drop| *drop > 0.0 && ratio > 1.0)
+            .map(|drop| (ratio - 1.0).powi(2) / (ratio * drop) * self.quartic_scale());
+        let mut sum = 0.0;
+        for (mode, share) in self.modes.iter().zip(shares) {
+            let taken = share * mode.taken;
+            let left = on_path.map_or(left, |path| left.max(path.min(taken)));
+            let of_path = self.of_path(left, taken, beta)?;
+            sum += share * mode.quantum_shift(beta).abs() + of_path * mode.classical(beta);
+        }
+        finite(sum)
+    }
+
+    /// How far the potential of the modes themselves moves `ln κ`, each with the same
+    /// part of its thermal motion as in [`Self::size_beside`], and the sum of the sizes.
+    /// Of two sets of derivatives it is the larger one, and the size then holds the
+    /// other one too where it has the opposite sign.
+    pub fn shift_beside(&self, beta: f64, slope: &[f64]) -> Result<[f64; 2], SiError> {
+        let of = |set: &Self| -> Result<[f64; 2], SiError> {
+            let shares = set.beside(slope)?.shares;
+            let shifts = (set.modes.iter().zip(shares)).map(|(mode, share)| {
+                let shift = share * mode.quantum_shift(beta);
+                [shift, shift.abs()]
+            });
+            let [shift, size] = shifts.fold([0.0, 0.0], |a, b| [a[0] + b[0], a[1] + b[1]]);
+            Ok([finite(shift)?, size])
+        };
+        let own = of(self)?;
+        let Some(short) = &self.short else {
+            return Ok(own);
+        };
+        let short = of(short)?;
+        let apart = (own[0] - short[0]).abs();
+        let [shift, size] = if short[1] > own[1] { short } else { own };
+        Ok([shift, size.max(apart)])
+    }
+
+    /// How the vibrations move an integrated coordinate of gradient `slope`.
+    fn beside(&self, slope: &[f64]) -> Result<Beside, SiError> {
         let moves: Vec<f64> = (self.all.values.iter().zip(&self.all.vectors))
             .map(|(value, vector)| {
                 let parts = vector.iter().zip(slope).zip(&self.root);
@@ -438,23 +496,12 @@ impl LooseModes {
             let modes = own.clone().count() as f64;
             1.0 - own.map(|&k| spreads[k]).sum::<f64>() / whole / modes
         };
-        let shift: f64 = (moves.iter().zip(&self.pull).zip(&self.all.values))
-            .map(|((along, pull), value)| along * pull / value)
-            .sum();
-        let left = self.quartic + 2.0 * shift * shift / whole;
-        let ratio = beta / self.beta_c;
-        let on_path = drop
-            .filter(|drop| *drop > 0.0 && ratio > 1.0)
-            .map(|drop| (ratio - 1.0).powi(2) / (ratio * drop) * self.quartic_scale());
-        let mut sum = 0.0;
-        for mode in &self.modes {
-            let share = share(mode);
-            let taken = share * mode.taken;
-            let left = on_path.map_or(left, |path| left.max(path.min(taken)));
-            let of_path = self.of_path(left, taken, beta)?;
-            sum += share * mode.quantum_shift(beta).abs() + of_path * mode.classical(beta);
-        }
-        finite(sum)
+        let shares = self.modes.iter().map(share).collect();
+        Ok(Beside {
+            moves,
+            whole,
+            shares,
+        })
     }
 
     /// Size 1 alone: what the potential of the modes and the rotations along them do

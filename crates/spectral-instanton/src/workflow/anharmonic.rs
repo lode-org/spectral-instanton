@@ -1236,7 +1236,9 @@ impl Base {
         if let Some(formula) = crossover::integrated_formula(row) {
             return Some(Self {
                 formula: formula.name(),
-                ln_kappa: best.ln_kappa,
+                // The recommended one can have the potential of the other soft modes,
+                // which the first order has too.
+                ln_kappa: row.ln_kappa?,
                 bar: best.numerical,
                 holds_mode: true,
                 integral: None,

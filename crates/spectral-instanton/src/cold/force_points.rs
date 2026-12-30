@@ -839,6 +839,7 @@ mod tests {
             interpolation: None,
             shorten_overshoot: false,
             trace: None,
+            secant: None,
         };
         let local = machine.local(&point)?;
         // A corner of the force in the middle of the path.

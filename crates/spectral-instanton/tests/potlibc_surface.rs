@@ -889,10 +889,17 @@ fn two_states_give_the_rate_of_the_same_states_in_one_coordinate() {
         let error = ratio(field) / inertia - 1.0;
         assert!(error.abs() < 0.03, "{field}: {error}");
     }
-    // The product falls apart, so what the first pass leaves out is in the error of the rate.
-    let [left_out, error] = [&molecule["reach"]["ln_error"], &molecule["ln_rate_error"]]
-        .map(|value| value.as_f64().expect("error"));
-    assert!(left_out > 0.4 && error >= left_out, "{left_out} {error}");
+    // From the wave functions of every angular momentum with the coupling inside the integral, by
+    // Numerov's method and by the Green's function of the product. The coupling at the crossing
+    // alone gives 11.38409.
+    let exact = 11.382_07;
+    let [found, error] = ["ln_rate", "ln_rate_error"].map(|field| {
+        let number = molecule[field].as_f64();
+        number.unwrap_or_else(|| panic!("{molecule}"))
+    });
+    assert_eq!(molecule["status"], "ok");
+    assert!(error < 1.5e-3, "{error}");
+    assert!((found - exact).abs() < error, "{found} {error}");
 }
 
 /// Two surfaces with the same harmonic vibrations, one with less room for its bend. The bond

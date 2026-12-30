@@ -305,7 +305,7 @@ Where the orbit and the saddle are not both straight or both bent and =straighte
 
 Just above the temperature where the orbit splits, two counts of its negative modes can disagree. The integral is then refused with both routes, and the rate that is left diverges; the warning says so. Below that temperature only =route = "chirped"= integrates over an internal rotation.
 
-Six warnings belong to =reactant_level=. Two are about the other side of the barrier: one says that the energies below the higher side were left out, and by how much that moves the rate. The other says that nobody looked at the other side, and why. The rate is then too high where that side lies higher, and the bar does not contain it. One says that the energies below the level were not taken out of the rate, and why. One says that orbits lie below the lowest level of the reactants, and whether the wells there were taken from the path. One says that a mode across the path turns soft beside the barrier, see below. The last one says that more than half of the bar is its part =reactant_level.bar.threshold=.
+Seven warnings belong to =reactant_level=. Two are about the other side of the barrier: one says that the energies below the higher side were left out, and by how much that moves the rate. The other says that nobody looked at the other side, and why. The rate is then too high where that side lies higher, and the bar does not contain it. One says that the energies below the level were not taken out of the rate, and why. One says that orbits lie below the lowest level of the reactants, and whether the wells there were taken from the path. One says that a mode across the path turns soft beside the barrier, see below. One says that a bend which stays stiff there takes energy that the orbits miss, and by how much the rate was moved for that, see there too. The last one says that more than half of the bar is its part =reactant_level.bar.threshold=.
 
 ** =reactant_level=
 Nothing can react below the lowest level of the reactants, and nothing below that of the products. This object has the rate without the energies below the higher of the two. It is present where the lowest level of two separate reactants is known, from =[rate_constant]= or from =reactant_level_hartree=, or where [[*=resonance=][=resonance=]] followed the path to both sides. Energies are in hartree and are total energies: the orbit, the vibrations across it and the rotation.
@@ -318,7 +318,8 @@ Nothing can react below the lowest level of the reactants, and nothing below tha
 | =mean_energy_hartree=   | Mean energy of the plain rate above the level. Negative where there is a well on both sides and it is cold. |
 | =spread_hartree=        | Standard deviation of the energies.                                                       |
 | =shift=                 | What =recommended.ln_kappa= has for the energies from the level up alone.                 |
-| =bar.threshold=         | Part of =recommended.bar=: what is not known of the wave beside the barrier. With =crossover.path= it is what a soft mode there, or its zero-point energy, leaves open. Without it, it is what a level of a well close to the reactant level, or the reflection of slow reactants, can change. At an end of the path it is the size of =resonance.wave=, and at least 0.45. |
+| =bend_shift=            | What =recommended.ln_kappa= has beside =shift= for a bend that is far from harmonic on the barrier, see below. Zero where there is none. |
+| =bar.threshold=         | Part of =recommended.bar=: what is not known of the wave beside the barrier. With =crossover.path= it is what a soft mode there or its zero-point energy leaves open, and half the size of =bend_shift=. Without it, it is what a level of a well close to the reactant level, or the reflection of slow reactants, can change. At an end of the path it is the size of =resonance.wave=, and at least 0.45. |
 | =bar.orbits=            | Part of =recommended.bar=: what one orbit less changes, and the energies beyond the orbits. |
 | =bar.level=             | Part of =recommended.bar=: what =level_bar_hartree= changes.                              |
 | =bar.first_order=       | Part of =recommended.bar=: the size of =anharmonic.correction=, where =shift= changes the rate. Null otherwise. |
@@ -330,6 +331,8 @@ The rate stays as it is where the mean energy lies three or more spreads above t
 Slow reactants are reflected or trapped by the potential beside the barrier. For the rows below three spreads the path is followed once from the saddle to both sides, through the wells and out to where the potential is flat. The wave on it gives the integral a factor for each energy, with every angular momentum of the two reactants. =crossover.path= has what it cost and why there is none. Without a path the factor is one, and =bar.threshold= stands for it.
 
 Where a mode across the path turns soft beside the barrier, as a bend that becomes a rotation, it is far from harmonic on the barrier too, and the rate has only a part of that. =bar.threshold= has 0.4 for it, less where =shift= goes over to zero, and =warning= says so. The size is no calculation for the surface at hand. It comes from models of an atom and a rotor with an exact rate, where =ln κ= was 0.15 to 0.36 too high at 60 and 40 K.
+
+A bend that stays stiff beside the barrier can still be far from harmonic on it. It takes energy from the motion along the path too, and the rate has only a part of that. Where the rate is integrated over the bend, =bend_shift= moves =ln κ= on in the direction in which that integral moved it, by the same size where most energies lie near the level, by less where =shift= goes over to zero, and by 0.4 at most. Half of it is in =bar.threshold=, and =warning= names both from 0.005 on. *This is an empirical correction.* It was chosen on models of an atom and a rotor with an exact rate, and nothing shows that the change by the integral is the cause of the error. [[file:limitations.org][Limitations]] has the test. A bend that turns soft has the 0.4 in the bar and not this correction.
 
 The rate integrated over the bend has its own energies, from the same integral over the bend at other temperatures. They are integrated already where the mean energy lies less than four spreads above the level, because one orbit does not show how fast that integral changes with the temperature. A rate integrated over an internal rotation keeps the energies below the level, because only those of the plain rate are known. =refusal= says so, and =mean_energy_hartree= and =spread_hartree= are those of the plain rate. The row has a =warning= as well where that mean energy lies less than three spreads above the level or is not known.
 
@@ -576,7 +579,7 @@ reactant_level_shift, reactant_level_bar_threshold,
 reactant_level_bar_orbits, reactant_level_bar_level,
 reactant_level_bar_first_order, reactant_level_refusal, charge,
 charge_note, bar_energies, force_noise, force_noise_allowed,
-uniform_bar_soft_modes
+uniform_bar_soft_modes, reactant_level_bend_shift
 #+end_src
 
 With =[rate_constant]= these follow:

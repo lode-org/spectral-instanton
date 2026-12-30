@@ -148,6 +148,9 @@ pub struct Energies {
     /// Part of `rest.threshold` for a mode that turns soft beside the barrier,
     /// see [`SOFT_LOSS`].
     pub soft: f64,
+    /// Part of the factor of the wave beside the barrier that `shift` holds, or zero
+    /// without a path there.
+    pub wave: f64,
     /// An orbit of the integral lies below the level, so there is a well on
     /// both sides.
     pub below: bool,
@@ -162,11 +165,15 @@ pub struct Energies {
 /// it takes only a part of that. The wave beside the barrier is not the reason: the
 /// error is as large where every reactant is fast. Close coupling on models of an
 /// atom and a rotor gave 0.15 to 0.36 at 60 and 40 K.
-const SOFT_LOSS: f64 = 0.4;
+pub(crate) const SOFT_LOSS: f64 = 0.4;
 
 impl Energies {
     fn allow_for_soft_mode(&mut self, outside: Option<&Outside>, weight: f64) {
-        if outside.is_some_and(|outside| outside.soft) {
+        let Some(outside) = outside else {
+            return;
+        };
+        self.wave = weight;
+        if outside.soft {
             self.soft = weight * SOFT_LOSS;
             self.rest.threshold += self.soft;
         }
@@ -514,6 +521,7 @@ impl Threshold {
             shift: 0.0,
             rest: Rest::default(),
             soft: 0.0,
+            wave: 0.0,
             below: mean < self.heat(beta),
             orbits_at: Vec::new(),
             refusal: None,

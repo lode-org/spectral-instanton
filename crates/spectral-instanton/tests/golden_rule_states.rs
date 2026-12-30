@@ -1587,9 +1587,8 @@ fn a_normal_rate_far_from_the_exact_one_is_refused() {
 
 /// A deuterium atom whose product has a well behind the crossing and is open only behind a far barrier.
 /// The exact rate is 1e-88 times that of the path. The second well of the reactant is not listed.
-#[test]
-fn a_vibration_that_takes_no_part_does_not_bring_back_a_refused_rate() {
-    let model = Model {
+fn open_behind_a_far_barrier() -> Model {
+    Model {
         reactant: vec![
             constant(0.010_833_236_407_175_189),
             term(-5.761_467_266_436_633e-6, "x", 1),
@@ -1607,7 +1606,12 @@ fn a_vibration_that_takes_no_part_does_not_bring_back_a_refused_rate() {
         minima: json!([[-0.814_300_395_445_843_8]]),
         crossings: json!([[-0.286_709_458_091_585_6]]),
         ..Model::shipped()
-    };
+    }
+}
+
+#[test]
+fn a_vibration_that_takes_no_part_does_not_bring_back_a_refused_rate() {
+    let model = open_behind_a_far_barrier();
     let refused = |name: &str, model: &Model, masses: &[f64]| {
         let config = states(name, &model.file(), masses, &[1000.0]);
         let output = golden_rule(&config, &[]);
@@ -1668,6 +1672,58 @@ fn a_rate_from_the_levels_is_compared_with_the_states_without_a_vibration_too() 
     let reason = row["refusal"]["reason"].as_str().unwrap();
     let named = reason.contains("times the exact one of the states without y");
     assert!(named, "{reason}");
+}
+
+/// The vibration has a large term with the coordinate of the reaction, so no exact rate says that the
+/// first pass is wrong.
+#[test]
+fn a_path_into_a_product_that_a_barrier_closes_has_no_known_error() {
+    let mut closed = with_a_vibration(open_behind_a_far_barrier(), None);
+    for state in [&mut closed.reactant, &mut closed.product] {
+        state.push(json!({ "coefficient": 0.015, "powers": { "x": 1, "y": 2 } }));
+    }
+    let row = &closed.run("closed-to-a-path", &[2.0; 2], &[300.0])["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(number(row, "rate_per_s") > 1e9, "{row}");
+    assert!(row["ln_rate_error"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("the energy of the path closes the product"),
+        "{warning}"
+    );
+    assert!(!warning.contains("error bar"), "{warning}");
+}
+
+/// The product turns up behind the crossing too, but the path is above the barrier. The exact rate of
+/// the states without the vibration is within 2 % of that of the path.
+#[test]
+fn a_path_above_the_barrier_of_the_product_keeps_its_status() {
+    let open = Model {
+        reactant: vec![
+            term(0.009_302_128_574_791_606, "x", 2),
+            term(0.000_125_436_708_248_927_2, "x", 4),
+        ],
+        product: vec![
+            constant(0.423_124_438_522_787_2),
+            term(-0.355_702_073_947_697_76, "x", 1),
+            term(0.094_319_984_024_12, "x", 2),
+            term(-0.007_955_323_257_837_602, "x", 3),
+        ],
+        coupling: vec![constant(1e-5)],
+        minima: json!([[0.0]]),
+        crossings: json!([[1.883_756_113_847_802_3]]),
+        ..Model::shipped()
+    };
+    let masses = [1.455_069_239_661_226_1, 2.0];
+    let one = &open.run("above-the-barrier", &masses[..1], &[1000.0])["results"][0];
+    let exact = number(one, "exact_rate_per_s");
+    let two = with_a_vibration(open, None).run("above-the-barrier-two", &masses, &[1000.0]);
+    let two = &two["results"][0];
+    assert_eq!(two["status"], "ok", "{two}");
+    assert!(
+        (number(two, "rate_per_s") / exact - 1.0).abs() < 0.02,
+        "{two}"
+    );
 }
 
 fn deep_neighbour() -> Model {

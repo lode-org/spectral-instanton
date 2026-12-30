@@ -141,15 +141,16 @@ impl Line {
         kept_product(reactant, product, self.hop)
     }
 
-    /// Height above the lowest level of the reactant of the barrier that closes the product at that
-    /// level, or `None` for a product that is open there or that rises on both sides for good.
+    /// Height of the barrier that closes the product, above the lowest level of the reactant or above
+    /// `energy` when that is higher. `None` for a product that is open there or that rises on both
+    /// sides for good.
     ///
     /// The integral over real time ends before the system comes back, and the instanton has only the
     /// first pass, so both take such a product for an open one.
-    pub fn closing_barrier(&self) -> Option<f64> {
+    pub fn closing_barrier(&self, energy: f64) -> Option<f64> {
         let [reactant, product] = &self.model.states;
         let [bottom, _, curvature] = reactant.along(0.0);
-        let level = bottom + 0.5 * curvature.max(0.0).sqrt();
+        let level = energy.max(bottom + 0.5 * curvature.max(0.0).sqrt());
         let falling = -product.along(self.hop)[1].signum();
         let ways = [falling, -falling].map(|sign| self.top_before_way_out(sign, level));
         let lowest = ways.into_iter().flatten().fold(f64::INFINITY, f64::min);

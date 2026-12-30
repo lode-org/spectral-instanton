@@ -2503,6 +2503,68 @@ pub(super) mod tests {
         }
     }
 
+    /// The orbit errs by more than the uniform rate here. Else that error caps
+    /// what the two share, and hides it when the products are taken off twice.
+    #[test]
+    fn the_error_of_the_products_is_in_the_bar_once_after_a_choice_with_other_counts() {
+        const PRODUCTS: f64 = 0.5;
+        const ORBIT: f64 = 0.25 + PRODUCTS;
+        const INTEGRAL: f64 = ORBIT + 0.125;
+        const NUMERICAL: f64 = 0.125;
+        const START: f64 = NUMERICAL + 0.5;
+        let config = turning();
+        // The plain rate counts 1 and the turn 1/2, or 1/2 and the bend 1.
+        let turn = (true, 0.5_f64.ln());
+        let bend = (false, 2.0_f64.ln());
+        for (turns, counts) in [turn, bend] {
+            for start in [Formula::Plain, Formula::Uniform] {
+                // The counts alone make the second one choose the integral.
+                for (integrated, first) in [(4.0, INTEGRAL - NUMERICAL), (8.0, PRODUCTS)] {
+                    let mut row = row(8.0, integrated);
+                    row.stopping_bar.total = Some(ORBIT);
+                    let bend = row.bend.as_mut().expect("bend");
+                    bend.integrated.bar.gaussian = Some(ORBIT);
+                    bend.integrated.bar.total = Some(INTEGRAL);
+                    if turns {
+                        let mut turn = RotationSummary::default();
+                        turn.integrated.ln_kappa = Some(integrated);
+                        turn.integrated.bar.gaussian = Some(ORBIT);
+                        turn.integrated.bar.total = Some(INTEGRAL);
+                        (row.bend, row.internal_rotation) = (None, Some(turn));
+                    }
+                    row.uniform = Some(UniformSummary {
+                        ln_kappa: Some(8.0),
+                        bar: UniformBar {
+                            next_order: Some(START - NUMERICAL),
+                            numerical: Some(NUMERICAL),
+                            total: Some(START),
+                            ..UniformBar::default()
+                        },
+                        products: PRODUCTS,
+                        ..UniformSummary::default()
+                    });
+                    row.recommended = Some(Recommendation {
+                        bar: Some(START),
+                        ..best(start, 8.0)
+                    });
+                    settle(&config, &mut row);
+                    let bar = |row: &RateRecord| row.recommended.as_ref().expect("rate").bar;
+                    assert_eq!(bar(&row), Some(START + first), "{start:?}, {integrated}");
+
+                    settle_counts(&config, &mut row, counts);
+                    let formula = match (start, turns) {
+                        (Formula::Plain, true) => Formula::RotationIntegrated,
+                        (Formula::Plain, false) => Formula::BendIntegrated,
+                        (_, true) => Formula::UniformRotationIntegrated,
+                        (_, false) => Formula::UniformBendIntegrated,
+                    };
+                    assert_eq!(row.recommended.as_ref().expect("rate").formula, formula);
+                    assert_eq!(bar(&row), Some(START + INTEGRAL - NUMERICAL), "{formula:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_row_alone_says_whether_its_bend_may_be_soft() {
         let at = |share: f64| {

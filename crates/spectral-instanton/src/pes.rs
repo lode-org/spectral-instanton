@@ -218,6 +218,16 @@ pub trait Pes {
         Ok(())
     }
 
+    /// Take longer steps for products that are differences of forces, where the
+    /// forces beside `x` along `v` carry noise. Whether the products are others
+    /// from here on.
+    ///
+    /// The search for the saddle asks when it comes no closer.
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        let _ = (x, v);
+        Ok(false)
+    }
+
     /// Makes the products from now on with a shorter step where some of those
     /// before took another step than the rest. They scatter as noise does.
     ///
@@ -608,6 +618,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).check_orbit(at)
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        (**self).lengthen_steps(x, v)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         (**self).shorten_a_mixed_step()
     }
@@ -833,6 +847,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.check_orbit(at)
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.surface.lengthen_steps(x, v)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
     }
@@ -1031,6 +1049,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         self.surface.check_orbit(at)
+    }
+
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.surface.lengthen_steps(x, v)
     }
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
@@ -1608,6 +1630,15 @@ where
     }
 }
 
+/// The number from which a test surface draws its noise at the coordinate `x`.
+///
+/// It is the same within about 1e-9. Drawn from the last bits of `x`, the noise
+/// would be another one with each mathematics library.
+#[cfg(test)]
+pub(crate) fn noise_place(x: f64) -> u64 {
+    (x * f64::from(1 << 30)).round() as i64 as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2036,6 +2067,11 @@ mod tests {
             self.hear("expect_jumps");
         }
 
+        fn lengthen_steps(&mut self, _: &[f64], _: &[f64]) -> Result<bool, SiError> {
+            self.hear("lengthen_steps");
+            Ok(false)
+        }
+
         fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
             self.hear("shorten_a_mixed_step");
             Ok(false)
@@ -2183,6 +2219,7 @@ mod tests {
         pes.expect_products(&mut std::iter::empty());
         pes.expect_independent_products(&mut std::iter::empty());
         pes.expect_jumps(&[]);
+        let _ = pes.lengthen_steps(&x, &v);
         let _ = pes.shorten_a_mixed_step();
         pes.noise_is_open();
         pes.products_are_smooth();
@@ -2211,7 +2248,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 36);
+        assert_eq!(methods.len(), 37);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();

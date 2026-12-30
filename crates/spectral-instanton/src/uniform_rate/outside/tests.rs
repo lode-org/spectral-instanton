@@ -94,6 +94,7 @@ fn a_well_beside_the_barrier_changes_the_flux_of_its_side() {
 /// against the exact sum over the angular momenta. The semiclassical sum has the
 /// actions of negative energies, as the rate of an orbit that turns.
 #[test]
+#[allow(clippy::approx_constant)]
 fn the_partial_waves_share_one_energy() {
     let quantum = (2.0 * PI * KB_DEFAULT * 340.71).powi(2) / (4.0 * HEIGHT);
     let radius = 8.0 * (0.95 * 1_822.888_486_209_f64).sqrt();

@@ -69,6 +69,7 @@ static const surface surfaces[] = {
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
     {"noisy", 1, {1}},
+    {"noisier", 1, {1}},
     {"ripples", 1, {1}},
 };
 
@@ -497,9 +498,10 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
         product[0] = product[1] = product[2] = 0.0;
         return SUCCESS;
     }
-    if (is(s, "noisy")) {
-        /* An error of up to a hundredth that changes with the last digits of the place. */
-        curvature *= 1.0 + 1e-2 * sin(1e9 * x[0]);
+    if (is(s, "noisy") || is(s, "noisier")) {
+        /* An error of up to a hundredth, or as large as the curvature, that changes with the
+           last digits of the place. */
+        curvature *= 1.0 + (is(s, "noisy") ? 1e-2 : 1.0) * sin(1e9 * x[0]);
     }
     product[0] = (curvature + 0.5 * bent * x[1] * x[1]) * v[0] + slope * x[1] * v[1];
     product[1] = slope * x[1] * v[0] + stiff_y * v[1];

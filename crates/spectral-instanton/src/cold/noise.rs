@@ -58,6 +58,15 @@ const FEWEST: usize = 25;
 /// a path that ends just beyond a corner leave up to 5e-10 on model barriers.
 const ROUNDING: f64 = 2e-9;
 
+/// Least share of the differences between every second point that those between
+/// neighbours have where the forces jump. A jump has all of it, and a corner of the
+/// curvature at most 0.69, wherever it is between the points.
+const JUMP_STAYS: f64 = 0.8;
+
+/// Points beside a turning point that [`jumps`] leaves out. A corner just before it
+/// changes the last point alone, and that looks like a jump on every grid.
+const TURNING: usize = 2;
+
 /// Median of the size of a normal variable, in standard deviations.
 const MEDIAN: f64 = 0.6745;
 
@@ -264,17 +273,16 @@ impl Aside {
 /// period of four points. The higher difference leaves that period out, and a
 /// ripple beside it is weaker in one half of the path.
 ///
-/// Noise that is alike at neighbouring points does not show.
+/// Noise that is alike at neighbouring points does not show here, see [`jumps`].
 pub(super) fn scatter(forces: &[f64], d: usize) -> Option<f64> {
     if forces.len() < FEWEST * d {
         return None;
     }
     // The size of the difference at every point, a list for each component.
     let sizes = |order: usize, ripple: bool| -> Vec<Vec<f64>> {
-        let mut weights = vec![1.0];
-        let steps = std::iter::repeat_n(&[-1.0, 1.0][..], order);
-        for step in steps.chain(ripple.then_some(&[1.0, 0.0, 1.0][..])) {
-            weights = convolved(&weights, step);
+        let mut weights = difference(order);
+        if ripple {
+            weights = convolved(&weights, &[1.0, 0.0, 1.0]);
         }
         let gain = norm(&weights);
         (0..d)
@@ -296,8 +304,54 @@ pub(super) fn scatter(forces: &[f64], d: usize) -> Option<f64> {
     let first = level(&mut high.iter().map(|part| &part[..half]));
     let second = level(&mut high.iter().map(|part| &part[half..]));
     let found = level(&mut high.iter().map(Vec::as_slice));
-    let largest = (forces.iter()).fold(0.0_f64, |most, value| most.max(value.abs()));
-    (found > ROUNDING * largest && first.min(second) >= NOISE_STAYS * low).then_some(found)
+    (found > ROUNDING * largest(forces) && first.min(second) >= NOISE_STAYS * low).then_some(found)
+}
+
+/// Whether the `forces` at evenly spaced phases of half a period, both turning
+/// points included, jump between the turning points.
+///
+/// The error that a self-consistent field leaves is smooth along a path and jumps
+/// where the number of iterations changes, so that [`scatter`] does not see it. A
+/// jump has the same differences whether the points are close or far apart, and a
+/// corner of the curvature has smaller ones between close points. A small jump does
+/// not show beside a corner, and a surface whose force jumps itself is not told
+/// from noise here.
+pub(super) fn jumps(forces: &[f64], d: usize) -> bool {
+    let count = forces.len() / d;
+    if count < FEWEST {
+        return false;
+    }
+    let weights = difference(ORDERS[1]);
+    let gain = norm(&weights);
+    let squares = |stride: usize, starts: std::ops::Range<isize>| -> f64 {
+        let last = count as isize - 1;
+        (starts.flat_map(|start| (0..d).map(move |a| (start, a))))
+            .map(|(start, a)| {
+                let sum: f64 = (weights.iter().enumerate())
+                    .map(|(k, weight)| {
+                        // The path runs back from a turning point.
+                        let at = (start + (stride * k) as isize).abs();
+                        let at = if at > last { 2 * last - at } else { at };
+                        weight * forces[at as usize * d + a]
+                    })
+                    .sum();
+                (sum / gain).powi(2)
+            })
+            .sum()
+    };
+    let (reach, ends) = (ORDERS[1] as isize, TURNING as isize);
+    let near = squares(1, ends..count as isize - ends - reach).sqrt();
+    let far = (squares(2, -reach..count as isize - reach) / 2.0).sqrt();
+    near > ROUNDING * largest(forces) && near >= JUMP_STAYS * far
+}
+
+fn largest(forces: &[f64]) -> f64 {
+    (forces.iter()).fold(0.0, |most, value| most.max(value.abs()))
+}
+
+/// Weights of the difference of this `order` between evenly spaced points.
+fn difference(order: usize) -> Vec<f64> {
+    (0..order).fold(vec![1.0], |weights, _| convolved(&weights, &[-1.0, 1.0]))
 }
 
 fn convolved(a: &[f64], b: &[f64]) -> Vec<f64> {
@@ -330,11 +384,11 @@ fn smallest_target(distance: f64, unit: f64) -> f64 {
 }
 
 /// Two finer grids on the path of `point` tell noise from a path that is not
-/// resolved and from a jump of the surface, and [`scatter`] on the last of them
-/// tells it from a corner. `None` where it is not noise. A path that only the
-/// grid of the search does not resolve gets a third one. `first` is what the grid
-/// of the search shows, and `explains` says whether as much on another grid is
-/// still enough for the question.
+/// resolved and from a jump of the surface, and [`scatter`] and [`jumps`] on the
+/// last of them tell it from a corner. `None` where it is not noise. A path that
+/// only the grid of the search does not resolve gets a third one. `first` is what
+/// the grid of the search shows, and `explains` says whether as much on another
+/// grid is still enough for the question.
 fn on_finer_grids<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
@@ -375,8 +429,9 @@ fn on_finer_grids<P: Pes>(
         }
     }
     let last = weighted_noise(&finer[1].eval.gradient, masses)?;
+    let forces = &finer[1].eval.gradient;
     if !(NOISE_LEFT * first..=NOISE_SHOWN * first).contains(&last)
-        || scatter(&finer[1].eval.gradient, d).is_none()
+        || (scatter(forces, d).is_none() && !jumps(forces, d))
     {
         return Ok(None);
     }
@@ -1057,6 +1112,30 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(scatter(&along_a_corner(23, 2.0, 1.0e-6), 2), None);
+    }
+
+    #[test]
+    fn a_corner_is_no_jump_and_a_step_is() {
+        for points in [96, 384] {
+            for at in 1..200 {
+                let corner = (at as f64 * PI / 200.0).cos();
+                let forces = along_a_corner(points, corner, 0.0);
+                assert!(!jumps(&forces, 2), "{points}, {corner}");
+            }
+            for past in 1..60 {
+                let phase = past as f64 / 10.0 * PI / points as f64;
+                let forces = along_a_corner(points, phase.cos(), 0.0);
+                assert!(!jumps(&forces, 2), "{points}, {past}");
+            }
+            // An error that is the same at a third of the points, in one piece.
+            let mut forces = along_a_corner(points, 2.0, 0.0);
+            assert!(!jumps(&forces, 2), "{points}");
+            for value in &mut forces[2 * points / 3..4 * points / 3] {
+                *value += 1.0e-7;
+            }
+            assert_eq!(scatter(&forces, 2), None, "{points}");
+            assert!(jumps(&forces, 2), "{points}");
+        }
     }
 
     /// The barrier `H exp(-q² - c max(q - a, 0)²)` with `q = x / L`. Its forces

@@ -1000,6 +1000,9 @@ enum Found {
     Behind {
         behind: Behind,
         point: StationaryPoint,
+        /// Height of a crossing in a file above the lowest one behind it, in hartree. Zero for a
+        /// minimum.
+        height: f64,
     },
     /// The structure of a file is not the point, and the file does not show where that is. It can
     /// show how much its vibrations may be wrong.
@@ -1031,16 +1034,27 @@ impl Found {
             forces: 0,
             hvps: 0,
         };
+        let height = height_on_seam(states, &behind.states, masses);
         x.clone_from(&behind.coordinates);
         states.clone_from_slice(&behind.states);
-        Ok(Self::Behind { behind, point })
+        Ok(Self::Behind {
+            behind,
+            point,
+            height,
+        })
     }
 
     /// Error of the logarithm of the rate, infinite where it is not known.
+    ///
+    /// The way to the lowest crossing has the first and the second order of the surfaces. The higher
+    /// ones change its energy by less than the way itself as long as the orders get smaller, so the
+    /// whole height is the error. For minima the constants of [`Doubted::log_error`] have it.
     fn log_error(&self, beta: f64) -> f64 {
         match self {
             Self::There => 0.0,
-            Self::Behind { behind, .. } => behind.vibrations.log_error(beta),
+            Self::Behind { behind, height, .. } => {
+                behind.vibrations.log_error(beta) + beta * height.abs()
+            }
             Self::Hidden(Some(vibrations)) => vibrations.log_error(beta),
             Self::Hidden(None) => f64::INFINITY,
         }
@@ -1057,13 +1071,19 @@ impl Found {
     fn warning(&self, name: &str, place: &str, beta: f64) -> Option<String> {
         let error = self.log_error(beta);
         let what = match self {
-            Self::Behind { point, .. } if error > ln_certified(DOUBTFUL_FACTOR) => format!(
-                "the structure of {name} is not optimized well enough: {place} is {:.3} angstrom \
-                 away, and what the gradients and the Hessians of the files leave open there can \
-                 change the rate by a factor of {:.1}",
-                point.moved_angstrom,
-                exp_certified(error)
-            ),
+            Self::Behind { point, height, .. } if error > ln_certified(DOUBTFUL_FACTOR) => {
+                let lower = match height.abs() / KCAL_MOL {
+                    height if height < 0.01 => String::new(),
+                    height => format!(" and {height:.2} kcal/mol lower"),
+                };
+                format!(
+                    "the structure of {name} is not optimized well enough: {place} is {:.3} \
+                     angstrom away{lower}, and what the gradients and the Hessians of the files \
+                     leave open there can change the rate by a factor of {:.1}",
+                    point.moved_angstrom,
+                    exp_certified(error)
+                )
+            }
             Self::Hidden(vibrations) => {
                 let known = match vibrations {
                     Some(_) => format!(
@@ -1087,6 +1107,18 @@ impl Found {
              engines"
         ))
     }
+}
+
+/// Height of the crossing of a file above the lowest one behind it, for the mixture of both states
+/// that has no slope there. A gap between the states of the file is not height along the seam and
+/// has no part in it. Zero for a minimum.
+fn height_on_seam(file: &[State], lowest: &[State], masses: &[f64]) -> f64 {
+    let [[a, b], [c, d]] = [file, lowest].map(|states| [states.first(), states.get(1)]);
+    let (Some(a), Some(b), Some(c), Some(d)) = (a, b, c, d) else {
+        return 0.0;
+    };
+    let share = valence::seam_share(lowest, masses);
+    (1.0 - share) * (a.energy - c.energy) + share * (b.energy - d.energy)
 }
 
 /// A molecule with the energies of both states from the minimum of the reactant.

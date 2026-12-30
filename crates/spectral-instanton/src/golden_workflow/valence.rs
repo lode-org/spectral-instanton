@@ -1070,7 +1070,7 @@ mod tests {
     use super::*;
     use crate::dft::AMU_TO_AU;
     use crate::golden_workflow::molecule::{Molecule, SurfacesConfig};
-    use crate::golden_workflow::GoldenRecord;
+    use crate::golden_workflow::{GoldenRecord, KCAL_MOL};
     use crate::units::KB_HARTREE;
 
     fn elements(symbols: &str) -> Vec<String> {
@@ -1449,6 +1449,22 @@ mod tests {
             );
             assert!(apart < 0.1, "{name} {apart}");
         }
+    }
+
+    /// The way to the lowest crossing is longer than what the second order of a file is good for.
+    #[test]
+    fn a_crossing_far_above_the_lowest_one_makes_no_ok_rate() {
+        let turn = (-0.4_f64).acos();
+        let at = |oo: f64, angles: [f64; 2]| peroxide([1.83, oo, 1.83], angles, turn);
+        let minimum = at(2.74, [1.75; 2]);
+        let lowest = rate("lowest", &minimum, &at(CROSSED.0, [1.75; 2]));
+        assert_eq!(lowest.status, "ok");
+        let high = rate("high", &minimum, &at(CROSSED.0, [1.88, 1.63]));
+        assert_eq!(high.status, "approximate", "{high:?}");
+        let warning = high.warning.unwrap();
+        assert!(warning.contains("and 1.43 kcal/mol lower"), "{warning}");
+        let height = 1.43 * KCAL_MOL / (KB_HARTREE * 600.0);
+        assert!(high.ln_rate_error.unwrap() > height, "{height}");
     }
 
     /// The turn is on top of its barrier, and the stretched bonds hide it from the Hessian.

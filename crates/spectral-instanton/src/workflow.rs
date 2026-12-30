@@ -2334,15 +2334,17 @@ fn run_generic_monitored<P: Pes + Send>(
         }
         step = after.shorter_step;
     };
+    // A failed engine call answers with zeros, which may look like a saddle, and
+    // explains more.
+    let found = match &after.failure {
+        Some(reason) => Err(SiError::runtime(reason.clone())),
+        None => found,
+    };
     let (settled, saddle_energy, left) = match found {
         Ok(found) => found,
         Err(error) => {
-            // A failed engine call answers with zeros and explains more.
-            let reason = after.failure;
             for &temperature in command_temperatures(config, command) {
-                let error = (reason.as_ref())
-                    .map_or_else(|| error.clone(), |reason| SiError::runtime(reason.clone()));
-                (report.results).push(refused(temperature, error, Instant::now()));
+                (report.results).push(refused(temperature, error.clone(), Instant::now()));
             }
             return;
         }
@@ -2593,7 +2595,7 @@ fn run_rows<P: Pes>(
     let writes_orbit = config.orbit_file(command).is_some();
     let turning = |orbit: Option<&Orbit>| orbit.and_then(|orbit| turning_points(orbit, free));
     let mut previous = monitor(pes);
-    if let Some(reason) = previous.failure.as_deref() {
+    let refuse_all = |report: &mut WorkflowReport, reason: &str| {
         for &temperature in command_temperatures(config, command) {
             report.results.push(refused(
                 temperature,
@@ -2601,6 +2603,9 @@ fn run_rows<P: Pes>(
                 Instant::now(),
             ));
         }
+    };
+    if let Some(reason) = previous.failure.as_deref() {
+        refuse_all(report, reason);
         return;
     }
     let system = cold_system(config, geometry, free, saddle_energy);
@@ -2632,13 +2637,25 @@ fn run_rows<P: Pes>(
     let mut parabola = None;
     if crossover::runs(config, report.command) && !pes.curvature_without_surface_calls() {
         let coldest = temperatures.iter().map(|&t| beta_at(t)).fold(0.0, f64::max);
-        let (found, calls) = crossover::counted(pes, &mut monitor, |pes| {
+        // The monitor reports a failure once, and the rows would go on with the finite
+        // numbers that the surface returned.
+        let mut failure = None;
+        let mut watch = |pes: &mut P| {
+            let snapshot = monitor(pes);
+            failure = failure.take().or_else(|| snapshot.failure.clone());
+            snapshot
+        };
+        let (found, calls) = crossover::counted(pes, &mut watch, |pes| {
             Parabola::find(pes, &system, &mut saddle_hessian, coldest)
         });
+        previous = watch(pes);
+        report.crossover = Some(crossover::CrossoverSummary::of_saddle(calls));
+        if let Some(reason) = failure {
+            refuse_all(report, &reason);
+            return;
+        }
         // The rows say what is wrong with a saddle.
         parabola = found.ok().flatten();
-        report.crossover = Some(crossover::CrossoverSummary::of_saddle(calls));
-        previous = monitor(pes);
     }
     // Start and calls before a row that starts again with a shorter step.
     let mut again: Option<(Instant, SurfaceSnapshot)> = None;
@@ -7336,6 +7353,22 @@ mod tests {
         );
         let calls = lock_engine(&handle).expect("engine").calls;
         (report.results, calls)
+    }
+
+    /// Six questions of the monitor come before the first row, three of them around the
+    /// look at the barrier top.
+    #[test]
+    fn a_surface_that_fails_before_the_first_row_refuses_every_row() {
+        let config = narrow_config(&[900.0, 700.0], Strictness::Production);
+        for stops in 1..=6 {
+            let (rows, _) = narrow_rows(&config, true, stops);
+            assert_eq!(rows.len(), 2);
+            for row in rows {
+                assert!(row.recommended.is_none(), "{stops}: {:?}", row.recommended);
+                let reason = row.refusal.expect("a refusal").reason;
+                assert!(reason.contains("the engine stopped"), "{stops}: {reason}");
+            }
+        }
     }
 
     #[test]

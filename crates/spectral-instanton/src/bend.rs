@@ -1,4 +1,4 @@
-//! Instanton rate integrated over a soft, doubly degenerate bend.
+//! Instanton rate integrated over a soft bend.
 //!
 //! The orbit of a reaction with a threefold axis is straight at high
 //! temperature. Its softest fluctuation can be a degenerate pair, the bend.
@@ -43,6 +43,10 @@
 //! Gauss–Chebyshev in `cos 3φ`, which is the only angle a threefold axis with
 //! a mirror plane leaves. The relaxed rings are followed outwards with
 //! [`rgmin::continuation`].
+//!
+//! A molecule without a threefold axis has two unequal bends. Its rays are
+//! scaled by the stiffness of each, and go in [`UNEQUAL_RAYS`] directions with
+//! an end of their own.
 
 use std::f64::consts::PI;
 
@@ -73,6 +77,12 @@ use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 /// temperature where the orbit splits. The Gaussian rate diverges there.
 pub(crate) const NEAR_SPLIT: &str = "the temperature is too close to";
 
+/// Starts the refusal of an orbit that is about to shrink to the saddle.
+pub(crate) const AT_CROSSOVER: &str = "the temperature is that of the crossover";
+
+/// Starts the refusal of a system without a bend, which has nothing to integrate.
+pub(crate) const NO_BEND: &str = "no bend here";
+
 /// Start of every refusal of an integral over the bend that was begun and could
 /// not be finished. The bend can then move the rate by any amount.
 pub(crate) const UNFINISHED: &str = "the bend integral was not finished";
@@ -91,6 +101,8 @@ pub(crate) const RIGID: usize = 6;
 /// turn until the bend is among them.
 const SOFT_BLOCKS: [usize; 3] = [6, 12, 24];
 const SOFT_SWEEPS: usize = 12;
+/// What a converged mode may leave of the eigenvalue equation, relative to its eigenvalue.
+const SETTLED: f64 = 1e-3;
 /// Least block for all pairs that can be the bend.
 const PAIR_BLOCK: usize = 24;
 /// Two eigenvalues closer than this, relative to the gap to the next one, are
@@ -99,7 +111,8 @@ const DEGENERACY: f64 = 1e-3;
 /// Two pairs closer than this, relative to their curvature, are one level of four
 /// modes. Any two vectors of it look like a pair.
 const ONE_LEVEL: f64 = 1e-6;
-/// Pairs up to this many times as stiff as the softest one can be the bend.
+/// Pairs of equal modes up to this many times as stiff as the softest one can be the
+/// bend. A pair stiffer than this over the second softest mode is equal by accident.
 const STIFFEST_PAIR: f64 = 3.0;
 /// `cm⁻¹` in a hartree.
 const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_2;
@@ -145,6 +158,13 @@ const REST_FALL: f64 = 10.0;
 /// Rays of [`shift_at_rest`]. Four of them leave no error from the third and the
 /// sixth harmonic of the direction, whatever the first one is.
 const REST_RAYS: [[f64; 2]; 4] = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+
+/// Least overlap of the planes of two unequal bends on two rings, as a determinant.
+const SAME_PLANE: f64 = 0.5;
+/// Rays around the circle for two unequal bends. The first lies along the softer
+/// one. Every second ray lies along one of the two, and the error over the
+/// directions is the change from those four to all.
+const UNEQUAL_RAYS: usize = 8;
 
 /// Steps of [`first_order_at_rest`] along a ray, over the radius where a harmonic
 /// bend has fallen by one natural logarithm. The second is twice the first.
@@ -1001,20 +1021,19 @@ impl<'p, P: Pes> Ring<'p, P> {
         ))
     }
 
-    /// The bend of the straight ring `y`: its eigenvalue and vectors. `rigid` are
-    /// the columns of the rigid motions.
-    /// With `pair` it is the one that this pair is on another ring.
+    /// The bend of the straight ring `y`. `rigid` are the columns of the rigid
+    /// motions. With `pair` it is the one that this pair is on another ring.
     pub(crate) fn soft_pair(
         &mut self,
         y: &[f64],
         rigid: &[f64],
         pair: Option<&Pair>,
-    ) -> Result<(f64, Vec<f64>), SiError> {
+    ) -> Result<Pair, SiError> {
         let blocks = self.blocks(y)?;
         let sector = self.sector(&blocks, -1.0, rigid, rigid.len() / y.len());
         match pair {
-            None => bend_of(&sector, &self.root),
-            Some(pair) => pair.on(&sector, &self.root),
+            None => bend_of(&sector, &self.root, y),
+            Some(pair) => pair.on(&sector, &self.root, y),
         }
     }
 
@@ -1277,48 +1296,55 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 }
 
-/// Lowest pair of equal eigenvalues of `sector` outside its border, and its
-/// vectors.
-///
-/// The lowest pair is the bend on both sides of the split. Pairs of one
-/// symmetry repel each other on cooling, so the pair that falls through zero
-/// stays the lowest one. The pair nearest zero can be another once the bend is
-/// well below zero. `root` has the square roots of the masses.
-pub(crate) fn bend_of(sector: &Sector, root: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
-    let factor = sector.factor()?;
-    // One negative mode is the unstable motion of the orbit. More of them hold
-    // a pair, which a narrow block can miss.
-    let split = factor.negative > sector.k + 1;
-    for width in SOFT_BLOCKS {
-        if width + sector.k > sector.m * sector.d {
-            break;
-        }
-        let (values, block) = nearest_zero(sector, &factor, width)?;
-        let plane = |pair: usize| -> Vec<f64> {
-            block
-                .chunks_exact(width)
-                .flat_map(|row| [row[pair], row[pair + 1]])
-                .collect()
-        };
-        let pair = (0..width).find(|&i| is_pair(&values, i) && !is_translation(&plane(i), root));
-        if let Some(pair) = pair.filter(|&i| !split || values[i] < 0.0) {
-            return Ok((0.5 * (values[pair] + values[pair + 1]), plane(pair)));
-        }
-    }
-    Err(SiError::runtime(
-        "the straight orbit has no doubly degenerate soft bend",
-    ))
-}
-
-/// Two modes across a path, by which they are found again on another ring.
+/// The two modes that are the bend, by which they are found again on another ring.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Pair {
     beads: usize,
-    /// Their vectors as columns.
-    plane: Vec<f64>,
+    /// Their eigenvalue. Where the two are not equal, their geometric mean.
+    pub(crate) value: f64,
+    /// Their vectors, in two columns. Of unequal ones the softer comes first.
+    pub(crate) plane: Vec<f64>,
+    /// How far a ray of radius one goes along each of them. A harmonic bend then
+    /// falls equally fast in every direction. Both are 1 for equal modes, and
+    /// their product is 1 for all.
+    stretch: [f64; 2],
 }
 
 impl Pair {
+    pub(crate) fn equal(&self) -> bool {
+        self.stretch == [1.0; 2]
+    }
+
+    /// A ray of radius one at `angle` from the first mode.
+    fn ray(&self, angle: f64) -> [f64; 2] {
+        let (s, c) = angle.sin_cos();
+        [c * self.stretch[0], s * self.stretch[1]]
+    }
+
+    /// The same modes with the vectors that `frame` has for them.
+    fn within(self, frame: &Frame) -> Self {
+        Self {
+            plane: frame.plane.clone(),
+            ..self
+        }
+    }
+
+    /// `count` rays around the circle, the first along the first mode.
+    fn rays(&self, count: usize) -> Vec<[f64; 2]> {
+        (0..count)
+            .map(|i| self.ray(2.0 * PI * i as f64 / count as f64))
+            .collect()
+    }
+
+    /// The rays of an integral at the saddle.
+    fn rays_at_rest(&self) -> Vec<[f64; 2]> {
+        if self.equal() {
+            REST_RAYS.to_vec()
+        } else {
+            self.rays(UNEQUAL_RAYS)
+        }
+    }
+
     /// The vectors on `beads` beads, by linear interpolation.
     fn spread(&self, beads: usize) -> Result<Vec<f64>, SiError> {
         let width = self.plane.len() / self.beads;
@@ -1351,13 +1377,17 @@ impl Pair {
             && (self.share(&other.plane, width)).is_ok_and(|share| share > 0.5)
     }
 
-    /// The eigenvalue and the vectors of this pair on the ring of `sector`. `root` has
-    /// the square roots of the masses.
-    pub(crate) fn on(&self, sector: &Sector, root: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+    /// This pair on the ring `y` with `sector`. `root` has the square roots of the
+    /// masses. Two unequal modes are only looked for as the bend of that ring.
+    pub(crate) fn on(&self, sector: &Sector, root: &[f64], y: &[f64]) -> Result<Pair, SiError> {
         let width = 2 * sector.d;
-        let lowest = bend_of(sector, root)?;
-        if self.share(&lowest.1, width)? > 0.5 {
+        let lowest = bend_of(sector, root, y)?;
+        if self.share(&lowest.plane, width)? > 0.5 {
             return Ok(lowest);
+        }
+        let lost = "the pair of modes of the bend was not found on another ring";
+        if !self.equal() {
+            return Err(SiError::runtime(lost));
         }
         let factor = sector.factor()?;
         let all = sector.m * sector.d - sector.k;
@@ -1365,7 +1395,7 @@ impl Pair {
         for wide in [false, true] {
             let modes = if wide {
                 // On its own ring the pair is within `STIFFEST_PAIR` of the lowest one.
-                block_up_to(sector, 2.0 * STIFFEST_PAIR * lowest.0.abs())?
+                block_up_to(sector, 2.0 * STIFFEST_PAIR * lowest.value.abs())?
             } else {
                 narrow
             };
@@ -1373,37 +1403,136 @@ impl Pair {
                 break;
             }
             let mut best = (0.5, None);
-            for (value, plane) in pairs_among(sector, &factor, modes, root)? {
-                let share = self.share(&plane, width)?;
+            for pair in pairs_among(sector, &factor, modes, root)? {
+                let share = self.share(&pair.plane, width)?;
                 if share > best.0 {
-                    best = (share, Some((value, plane)));
+                    best = (share, Some(pair));
                 }
             }
             if let Some(found) = best.1 {
                 return Ok(found);
             }
         }
-        Err(SiError::runtime(
-            "the pair of modes of the bend was not found on another ring",
-        ))
+        Err(SiError::runtime(lost))
     }
+}
+
+/// The bend among the modes of `sector` outside its border.
+///
+/// It is the lowest pair of equal eigenvalues, on both sides of the split. Pairs
+/// of one symmetry repel each other on cooling, so the pair that falls through
+/// zero stays the lowest one. The pair nearest zero can be another once the bend
+/// is well below zero. A molecule without a threefold axis has no such pair, or
+/// one that is equal by accident. There the bend is the two softest stable modes
+/// across the path. `root` has the square roots of the masses, and `y` the ring.
+pub(crate) fn bend_of(sector: &Sector, root: &[f64], y: &[f64]) -> Result<Pair, SiError> {
+    let factor = sector.factor()?;
+    // One negative mode is the unstable motion of the orbit. More of them hold
+    // a pair, which a narrow block can miss.
+    let split = factor.negative > sector.k + 1;
+    let mut softest = None;
+    let mut at_crossover = false;
+    for width in SOFT_BLOCKS {
+        if width + sector.k > sector.m * sector.d {
+            break;
+        }
+        let (values, block) = nearest_zero(sector, &factor, width)?;
+        let plane = |[one, other]: [usize; 2]| -> Vec<f64> {
+            block
+                .chunks_exact(width)
+                .flat_map(|row| [row[one], row[other]])
+                .collect()
+        };
+        let column =
+            |i: usize| -> Vec<f64> { block.iter().skip(i).step_by(width).copied().collect() };
+        // The modes at the edge of a block can still be mixed with those outside it.
+        let settled = |i: usize| {
+            let mode = column(i);
+            let rest = sector.product(&mode).into_iter().zip(&mode);
+            let rest: Vec<f64> = rest.map(|(a, v)| a - values[i] * v).collect();
+            dot(&rest, &rest).sqrt() < SETTLED * values[i]
+        };
+        let mut across = (0..width).filter(|&i| {
+            values[i] > 0.0
+                && settled(i)
+                && keeps_direction(&column(i), root.len())
+                && !runs_along(&column(i), y, root.len())
+                && !is_translation(&plane([i, i]), root)
+        });
+        let two = across.next().zip(across.next());
+        let pair =
+            (0..width).find(|&i| is_pair(&values, i) && !is_translation(&plane([i, i + 1]), root));
+        if let Some(i) = pair.filter(|&i| !split || values[i] < 0.0) {
+            let equal = Pair {
+                beads: sector.m,
+                value: 0.5 * (values[i] + values[i + 1]),
+                plane: plane([i, i + 1]),
+                stretch: [1.0; 2],
+            };
+            // The turns of a heavy molecule as a whole come with ring modes that are
+            // close to equal, and these change their sign along the path.
+            let overtone = !split && !keeps_direction(&column(i), root.len());
+            let most = if overtone { 1.0 } else { STIFFEST_PAIR };
+            match two {
+                Some((_, second)) if !split && values[i] > most * values[second] => {}
+                None if overtone => {
+                    softest = Some(equal);
+                    continue;
+                }
+                _ => return Ok(equal),
+            }
+        }
+        if let Some((one, other)) = two {
+            let value = (values[one] * values[other]).sqrt();
+            softest = Some(Pair {
+                beads: sector.m,
+                value,
+                plane: plane([one, other]),
+                stretch: [one, other].map(|i| (value / values[i]).sqrt()),
+            });
+        }
+        if pair.is_some() && two.is_some() && !split {
+            break;
+        }
+        at_crossover |= factor.negative == sector.k + 2
+            && (0..width).any(|i| values[i] < 0.0 && !keeps_direction(&column(i), root.len()));
+    }
+    if at_crossover {
+        return Err(SiError::runtime(format!(
+            "{AT_CROSSOVER}: a second negative mode is the amplitude of the orbit itself, and \
+             no bend"
+        )));
+    }
+    if split {
+        return Err(SiError::runtime(format!(
+            "the ring at the straight orbit has {} negative modes besides the one of an orbit, \
+             and they are no doubly degenerate bend",
+            factor.negative - sector.k - 1
+        )));
+    }
+    softest.ok_or_else(|| {
+        SiError::runtime(format!(
+            "{NO_BEND}: the orbit has no two stable modes across the path"
+        ))
+    })
 }
 
 /// Every pair of equal eigenvalues of `sector` that can be the bend: the one of
 /// [`bend_of`] and those up to [`STIFFEST_PAIR`] times as stiff. The softest comes
-/// first.
-fn bends_of(sector: &Sector, root: &[f64]) -> Result<Vec<(f64, Vec<f64>)>, SiError> {
-    let lowest = bend_of(sector, root)?;
-    if !(lowest.0 > 0.0) {
+/// first. Where [`bend_of`] finds two unequal modes no equal pair is that soft, and
+/// these two are the only one.
+fn bends_of(sector: &Sector, root: &[f64], y: &[f64]) -> Result<Vec<Pair>, SiError> {
+    let lowest = bend_of(sector, root, y)?;
+    if !(lowest.value > 0.0 && lowest.equal()) {
         return Ok(vec![lowest]);
     }
     let factor = sector.factor()?;
-    let mut softest = lowest.0;
+    let mut softest = lowest.value;
     let mut pairs = loop {
         let modes = block_up_to(sector, STIFFEST_PAIR * softest)?;
         let mut pairs = pairs_among(sector, &factor, modes, root)?;
-        let first = pairs.first().map_or(softest, |(low, _)| *low);
-        pairs.retain(|(value, _)| *value <= STIFFEST_PAIR * first);
+        let first = pairs.first().map_or(softest, |low| low.value);
+        pairs.retain(|pair| pair.value <= STIFFEST_PAIR * first);
         // The lowest pair can be part of a level that is none.
         if first <= (1.0 + ONE_LEVEL) * softest {
             break pairs;
@@ -1412,7 +1541,7 @@ fn bends_of(sector: &Sector, root: &[f64]) -> Result<Vec<(f64, Vec<f64>)>, SiErr
     };
     match pairs.first_mut() {
         // The vectors of the narrow block.
-        Some(first) if (first.0 / lowest.0 - 1.0).abs() < ONE_LEVEL => *first = lowest,
+        Some(first) if (first.value / lowest.value - 1.0).abs() < ONE_LEVEL => *first = lowest,
         Some(_) => {}
         None => pairs.push(lowest),
     }
@@ -1427,17 +1556,19 @@ fn pairs_among(
     factor: &Factor,
     width: usize,
     root: &[f64],
-) -> Result<Vec<(f64, Vec<f64>)>, SiError> {
+) -> Result<Vec<Pair>, SiError> {
     let (values, block) = nearest_zero(sector, factor, width)?;
     Ok((0..width)
         .filter(|&i| values[i] > 0.0 && is_pair(&values, i) && !is_of_many(&values, i))
-        .map(|i| {
-            let plane = (block.chunks_exact(width))
+        .map(|i| Pair {
+            beads: sector.m,
+            value: 0.5 * (values[i] + values[i + 1]),
+            plane: (block.chunks_exact(width))
                 .flat_map(|row| [row[i], row[i + 1]])
-                .collect();
-            (0.5 * (values[i] + values[i + 1]), plane)
+                .collect(),
+            stretch: [1.0; 2],
         })
-        .filter(|(_, plane): &(f64, Vec<f64>)| !is_translation(plane, root))
+        .filter(|pair| !is_translation(&pair.plane, root))
         .collect())
 }
 
@@ -1524,6 +1655,49 @@ fn is_translation(plane: &[f64], root: &[f64]) -> bool {
         }
     }
     share > 1.0
+}
+
+/// Whether the beads all move about the same way in the ring mode `mode`.
+///
+/// Every vibration across the path comes with a series of ring modes. They change
+/// their sign along the path, except for the first one. In the series of a free
+/// translation the first one is among the rigid motions. So this leaves one mode for
+/// each vibration, and none for a translation.
+fn keeps_direction(mode: &[f64], d: usize) -> bool {
+    let mut sum = vec![0.0; d];
+    let mut lengths = 0.0;
+    for bead in mode.chunks_exact(d) {
+        for (s, v) in sum.iter_mut().zip(bead) {
+            *s += v;
+        }
+        lengths += dot(bead, bead).sqrt();
+    }
+    dot(&sum, &sum).sqrt() > 0.5 * lengths
+}
+
+/// Whether the ring mode `mode` moves the beads of the ring `y` mostly along its path.
+fn runs_along(mode: &[f64], y: &[f64], d: usize) -> bool {
+    let last = (y.len() / d).max(1) - 1;
+    let mut along = 0.0;
+    for (j, bead) in mode.chunks_exact(d).enumerate() {
+        let (before, after) = (j.saturating_sub(1), (j + 1).min(last));
+        let tangent: Vec<f64> = (0..d)
+            .map(|a| y[after * d + a] - y[before * d + a])
+            .collect();
+        let length = dot(&tangent, &tangent);
+        if length > 0.0 {
+            along += dot(bead, &tangent).powi(2) / length;
+        }
+    }
+    along > 0.5 * dot(mode, mode)
+}
+
+/// Logarithm of the mean of the numbers whose logarithms are `values`.
+fn log_mean(values: &[f64]) -> f64 {
+    match values {
+        [one] => *one,
+        _ => (values.iter().map(|v| v.exp()).sum::<f64>() / values.len() as f64).ln(),
+    }
 }
 
 /// Whether the ascending `values` at `i` and `i + 1` are a degenerate pair.
@@ -1959,17 +2133,16 @@ fn straight_beads<P: Pes>(ring: &mut Ring<'_, P>, orbit: &Orbit) -> Result<Vec<f
     ring.relax(start)
 }
 
-/// [`straight_beads`] with the eigenvalue and the vectors of `pair`, or of the
-/// lowest one.
+/// [`straight_beads`] with `pair` as it is on that ring, or with its own bend.
 fn straight_ring<P: Pes>(
     ring: &mut Ring<'_, P>,
     orbit: &Orbit,
     pair: Option<&Pair>,
-) -> Result<(Vec<f64>, f64, Vec<f64>), SiError> {
+) -> Result<(Vec<f64>, Pair), SiError> {
     let y = straight_beads(ring, orbit)?;
     let rigid = orthonormal(&ring.generators(&y), RIGID)?;
-    let (eigenvalue, plane) = ring.soft_pair(&y, &rigid, pair)?;
-    Ok((y, eigenvalue, plane))
+    let pair = ring.soft_pair(&y, &rigid, pair)?;
+    Ok((y, pair))
 }
 
 /// Cosines of a ring, for a seed of the orbit solver.
@@ -2038,9 +2211,9 @@ fn bent_ring<P: Pes>(
 fn require_molecule(system: &ColdSystem<'_>) -> Result<(), SiError> {
     match system_motion(system)? {
         spectral::ExternalMotion::Molecule { linear: false } => Ok(()),
-        _ => Err(SiError::value(
-            "the bend integral is defined for a free nonlinear molecule",
-        )),
+        _ => Err(SiError::value(format!(
+            "{NO_BEND}: the bend integral is defined for a free nonlinear molecule"
+        ))),
     }
 }
 
@@ -2063,9 +2236,8 @@ fn turns_freely<P: Pes>(
 /// integral over it.
 #[derive(Clone, Debug)]
 pub(crate) struct Candidate {
+    /// As it is on the ring of the estimate.
     pub pair: Pair,
-    /// Eigenvalue of the pair on the ring of the estimate.
-    pub eigenvalue: f64,
     /// The change and its error.
     pub shift: Result<(f64, f64), SiError>,
 }
@@ -2087,7 +2259,7 @@ impl OtherPairs {
         match &other.shift {
             Ok((shift, error)) => self.shift += shift.abs() + error,
             Err(error) => {
-                let wavenumber = other.eigenvalue.max(0.0).sqrt() * HARTREE_TO_WAVENUMBER;
+                let wavenumber = other.pair.value.max(0.0).sqrt() * HARTREE_TO_WAVENUMBER;
                 let refusal = format!("the pair at {wavenumber:.0} cm-1: {error}");
                 self.refusal = Some(match self.refusal.take() {
                     Some(before) => format!("{before}; {refusal}"),
@@ -2247,31 +2419,41 @@ struct Side {
     kept: Option<(Sector, Factor)>,
 }
 
+/// What [`Bent::axis`] finds.
+struct Axis {
+    /// `ln κ` integrated along it less the Gaussian one.
+    shift: f64,
+    /// What the second point says of the prefactor beyond the first.
+    fluctuations: f64,
+    /// What lies beyond the second point.
+    beyond: f64,
+    /// Both points of the first way, and how far the bend has moved the ring there.
+    ahead: [Look; 2],
+    moved: [Vec<f64>; 2],
+}
+
 /// A small straight ring that is bent along a few rays.
 struct Bent<'r, 'p, P: Pes> {
     ring: &'r mut Ring<'p, P>,
     frame: Frame,
+    pair: Pair,
     /// The action rises as `curvature r²/2`.
     curvature: f64,
 }
 
 impl<'r, 'p, P: Pes> Bent<'r, 'p, P> {
-    fn new(
-        ring: &'r mut Ring<'p, P>,
-        y: Vec<f64>,
-        eigenvalue: f64,
-        plane: Vec<f64>,
-    ) -> Result<Self, SiError> {
-        let curvature = 2.0 * ring.step * eigenvalue;
+    fn new(ring: &'r mut Ring<'p, P>, y: Vec<f64>, pair: Pair) -> Result<Self, SiError> {
+        let curvature = 2.0 * ring.step * pair.value;
         if !(curvature > 0.0) {
             return Err(SiError::runtime(
                 "the straight ring is unstable against the bend",
             ));
         }
-        let frame = ring.frame(y, plane)?;
+        let frame = ring.frame(y, pair.plane.clone())?;
         Ok(Self {
             ring,
             frame,
+            pair,
             curvature,
         })
     }
@@ -2315,6 +2497,44 @@ impl<'r, 'p, P: Pes> Bent<'r, 'p, P> {
             rise: weight.action - centre.action,
             slope: side.held.slope * r / (2.0 * u),
             prefactor: weight.log_prefactor - centre.log_prefactor,
+        })
+    }
+
+    /// Both ways along one axis of the bend plane, to two points each.
+    fn axis(&mut self, [mut one, mut other]: [Side; 2]) -> Result<Axis, SiError> {
+        let mut both = |u: f64| -> Result<([Look; 2], Vec<f64>), SiError> {
+            let here = self.look(&mut one, u, None)?;
+            let guess = self.opposite(&one, u);
+            let there = self.look(&mut other, u, Some(guess))?;
+            Ok(([here, there], self.moved(&one)))
+        };
+        let (near, near_move) = both(ESTIMATE_FIRST)?;
+        let first = Look::mean(near);
+        if !(first.fall() < ESTIMATE_SPLITS) {
+            return Err(SiError::runtime(format!(
+                "the bend is about to split: where a harmonic one has fallen by {ESTIMATE_FIRST}, \
+                 the logarithm of the integrand has fallen by {:.2}, and the estimate holds up to \
+                 {ESTIMATE_SPLITS}",
+                first.fall()
+            )));
+        }
+        let (far, far_move) = both(first.next())?;
+        let last = Look::mean(far);
+        if !(last.fall() > 0.0) {
+            return Err(SiError::runtime(
+                "the integrand of the bend does not fall, so its estimate has no end",
+            ));
+        }
+        let fall = Fall::through([first, last]);
+        let shift = fall.shift();
+        let prefactor = first.prefactor * last.u / first.u;
+        let steady = Fall::through([first, Look { prefactor, ..last }]);
+        Ok(Axis {
+            shift,
+            fluctuations: (shift - steady.shift()).abs(),
+            beyond: (shift - fall.log_integral(fall.last)).abs(),
+            ahead: [near[0], far[0]],
+            moved: [near_move, far_move],
         })
     }
 
@@ -2382,84 +2602,87 @@ impl<'p, P: Pes> Unbent<'p, P> {
         })
     }
 
-    /// The ring with the frame of the pair that has the vectors `plane`.
-    fn bent(&mut self, eigenvalue: f64, plane: Vec<f64>) -> Result<Bent<'_, 'p, P>, SiError> {
+    /// The ring with the frame of `pair`.
+    fn bent(&mut self, pair: Pair) -> Result<Bent<'_, 'p, P>, SiError> {
         self.ring.thrift.clone_from(&self.thrift);
-        self.ring.most_hvps = self.ring.hvps + self.left;
-        Bent::new(&mut self.ring, self.y.clone(), eigenvalue, plane)
+        let axes = if pair.equal() { 1 } else { UNEQUAL_RAYS / 2 };
+        self.ring.most_hvps = self.ring.hvps + axes as u64 * self.left;
+        Bent::new(&mut self.ring, self.y.clone(), pair)
     }
 }
 
 /// The bend of one pair of modes on the finer ring of [`estimated_shifts`].
 struct Swing {
     shift: f64,
-    /// What the second point says of the prefactor beyond the first, and what lies
-    /// beyond the second.
+    /// What the second points say of the prefactor beyond the first ones, what lies
+    /// beyond the second ones, and for two unequal bends the change from the two axes
+    /// along the modes to all four.
     open: f64,
-    /// The two points on the first ray.
-    looks: [Look; 2],
-    /// How far the ring has moved at each of them.
-    moves: [Vec<f64>; 2],
-    /// The first ray at the first bead, which rings of any size share.
-    along: Vec<f64>,
+    equal: bool,
+    /// The axes that the smaller ring follows again.
+    axes: Vec<([f64; 2], Axis)>,
+    /// The bend plane at the first bead, which rings of any size share.
+    first_bead: Vec<f64>,
 }
 
 impl Swing {
     fn new<P: Pes>(mut fine: Bent<'_, '_, P>) -> Result<Self, SiError> {
-        let mut sides = [[1.0, 0.0], [-1.0, 0.0]].map(|direction| fine.side(direction));
-        let mut both = |u: f64| -> Result<([Look; 2], Vec<f64>), SiError> {
-            let [one, other] = &mut sides;
-            let here = fine.look(one, u, None)?;
-            let guess = fine.opposite(one, u);
-            let there = fine.look(other, u, Some(guess))?;
-            Ok(([here, there], fine.moved(one)))
+        let equal = fine.pair.equal();
+        let axes = if equal {
+            vec![[1.0, 0.0]]
+        } else {
+            fine.pair.rays(UNEQUAL_RAYS)[..UNEQUAL_RAYS / 2].to_vec()
         };
-        let (near, near_move) = both(ESTIMATE_FIRST)?;
-        let first = Look::mean(near);
-        if !(first.fall() < ESTIMATE_SPLITS) {
-            return Err(SiError::runtime(format!(
-                "the bend is about to split: where a harmonic one has fallen by {ESTIMATE_FIRST}, \
-                 the logarithm of the integrand has fallen by {:.2}, and the estimate holds up to \
-                 {ESTIMATE_SPLITS}",
-                first.fall()
-            )));
+        let sides: Vec<[Side; 2]> = (axes.iter())
+            .map(|&[one, other]| [[one, other], [-one, -other]].map(|way| fine.side(way)))
+            .collect();
+        let mut found = Vec::with_capacity(axes.len());
+        for sides in sides {
+            found.push(fine.axis(sides)?);
         }
-        let (far, far_move) = both(first.next())?;
-        let last = Look::mean(far);
-        if !(last.fall() > 0.0) {
-            return Err(SiError::runtime(
-                "the integrand of the bend does not fall, so its estimate has no end",
-            ));
-        }
-        let fall = Fall::through([first, last]);
-        let shift = fall.shift();
-        let beyond = (shift - fall.log_integral(fall.last)).abs();
-        let prefactor = first.prefactor * last.u / first.u;
-        let steady = Fall::through([first, Look { prefactor, ..last }]);
-        let fluctuations = (shift - steady.shift()).abs();
+        let shifts: Vec<f64> = found.iter().map(|axis| axis.shift).collect();
+        let shift = log_mean(&shifts);
+        let along_modes: Vec<f64> = shifts.iter().step_by(2).copied().collect();
+        let directions = (shift - log_mean(&along_modes)).abs();
+        let open: f64 = found
+            .iter()
+            .map(|axis| axis.fluctuations + axis.beyond)
+            .sum();
         Ok(Self {
             shift,
-            open: fluctuations + beyond,
-            looks: [near[0], far[0]],
-            moves: [near_move, far_move],
-            along: fine.first_bead().iter().step_by(2).copied().collect(),
+            open: open / found.len() as f64 + directions,
+            equal,
+            axes: axes.into_iter().zip(found).step_by(2).collect(),
+            first_bead: fine.first_bead().to_vec(),
         })
     }
 
-    /// The shift with its error, once the same ray is followed on a smaller ring.
+    /// The shift with its error, once the same rays are followed on a smaller ring.
     fn with_error<P: Pes>(&self, mut coarse: Bent<'_, '_, P>) -> Result<(f64, f64), SiError> {
-        // The axes of the two bend planes differ, and the ray has to be the same.
-        let along = gram(coarse.first_bead(), 2, &self.along, 1);
-        let length = dot(&along, &along).sqrt();
-        let mut side = coarse.side([along[0] / length, along[1] / length]);
-        let [near, far] = self.looks;
-        let again = [
-            coarse.look(&mut side, near.u, Some(coarse.copied(&self.moves[0])))?,
-            coarse.look(&mut side, far.u, Some(coarse.copied(&self.moves[1])))?,
-        ];
-        let change = Fall::through(self.looks).shift() - Fall::through(again).shift();
+        // The axes of the two bend planes differ, and the rays have to be the same.
+        let onto = gram(coarse.first_bead(), 2, &self.first_bead, 2);
+        let turn = polar(&onto);
+        let mut sides: Vec<Side> = (self.axes.iter())
+            .map(|([a, b], _)| {
+                coarse.side(if self.equal {
+                    let along = [onto[0], onto[2]];
+                    along.map(|part| part / dot(&along, &along).sqrt())
+                } else {
+                    [turn[0] * a + turn[1] * b, turn[2] * a + turn[3] * b]
+                })
+            })
+            .collect();
+        let mut change = 0.0;
+        for ((_, axis), side) in self.axes.iter().zip(&mut sides) {
+            let mut again = axis.ahead;
+            for (look, moved) in again.iter_mut().zip(&axis.moved) {
+                *look = coarse.look(side, look.u, Some(coarse.copied(moved)))?;
+            }
+            change += (Fall::through(axis.ahead).shift() - Fall::through(again).shift())
+                / self.axes.len() as f64;
+        }
         // The error of a ring falls as the square of its beads.
-        let finer = self.moves[0].len() as f64 / coarse.frame.y.len() as f64;
+        let finer = self.axes[0].1.moved[0].len() as f64 / coarse.frame.y.len() as f64;
         let error = change.abs() / (finer.powi(2) - 1.0) + self.open;
         if !(self.shift + error).is_finite() {
             return Err(SiError::NonFinite {
@@ -2479,11 +2702,16 @@ impl Swing {
 /// `A cos 3φ` in it, which the mean over the two ways does not have. What is left
 /// depends on the direction by less than `A²/4`, under 1e-3 on H + CH4 at 100 K.
 ///
+/// The directions of two unequal bends differ to first order in the anharmonicity.
+/// There the estimate is the mean over four such axes. That is exact for any quartic
+/// action, while the two axes along the modes would miss a term `x²y²`.
+///
 /// The error has three parts: the change from a smaller ring, what the second
 /// point says of the prefactor beyond the first, and what lies beyond the second.
-/// This takes about a hundredth of the calls of the integral. `saddle` keeps the
-/// mass-weighted Hessian of the saddle. A pair that has no other beside it is left
-/// without an estimate where `lone` is false, and then the list is empty.
+/// Two unequal bends add the change from the two axes along the modes to all four.
+/// For equal ones this takes about a hundredth of the calls of the integral. `saddle`
+/// keeps the mass-weighted Hessian of the saddle. A pair that has no other beside it is
+/// left without an estimate where `lone` is false, and then the list is empty.
 pub(crate) fn estimated_shifts<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -2509,39 +2737,33 @@ pub(crate) fn estimated_shifts<P: Pes>(
         .ceil()
         .max(8.0) as usize;
     let mut fine = Unbent::new(thrifty_ring(pes, system, beta, n, free), orbit)?;
-    let pairs = bends_of(&fine.sector, &fine.ring.root)?;
+    let pairs = bends_of(&fine.sector, &fine.ring.root, &fine.y)?;
     if pairs.len() == 1 && !lone {
         return Ok(Vec::new());
     }
     let mut found = Vec::with_capacity(pairs.len());
-    for (eigenvalue, plane) in pairs {
-        let pair = Pair {
-            beads: n,
-            plane: plane.clone(),
-        };
-        let swing = fine.bent(eigenvalue, plane).and_then(Swing::new);
-        found.push((pair, eigenvalue, swing));
+    for pair in pairs {
+        let swing = fine.bent(pair.clone()).and_then(Swing::new);
+        found.push((pair, swing));
     }
 
-    let mut coarse = found.iter().any(|(.., swing)| swing.is_ok()).then(|| {
+    let mut coarse = found.iter().any(|(_, swing)| swing.is_ok()).then(|| {
         let m = (ESTIMATE_COARSE * n as f64).ceil() as usize;
         Unbent::new(thrifty_ring(pes, system, beta, m, free), orbit)
     });
     let mut candidates = Vec::with_capacity(found.len());
-    for (pair, eigenvalue, swing) in found {
+    for (pair, swing) in found {
         let shift = match (swing, &mut coarse) {
             (Err(error), _) => Err(error),
             (Ok(_), Some(Err(error))) => Err(error.clone()),
-            (Ok(swing), Some(Ok(coarse))) => (pair.on(&coarse.sector, &coarse.ring.root))
-                .and_then(|(eigenvalue, plane)| coarse.bent(eigenvalue, plane))
-                .and_then(|coarse| swing.with_error(coarse)),
+            (Ok(swing), Some(Ok(coarse))) => {
+                (pair.on(&coarse.sector, &coarse.ring.root, &coarse.y))
+                    .and_then(|pair| coarse.bent(pair))
+                    .and_then(|coarse| swing.with_error(coarse))
+            }
             (Ok(_), None) => unreachable!("a pair with an estimate has the smaller ring"),
         };
-        candidates.push(Candidate {
-            pair,
-            eigenvalue,
-            shift,
-        });
+        candidates.push(Candidate { pair, shift });
     }
     Ok(candidates)
 }
@@ -2551,31 +2773,32 @@ pub(crate) fn estimated_shifts<P: Pes>(
 fn at_saddle<P: Pes>(
     ring: &mut Ring<'_, P>,
     system: &ColdSystem<'_>,
-) -> Result<(Vec<f64>, Vec<(f64, Vec<f64>)>), SiError> {
+) -> Result<(Vec<f64>, Vec<Pair>), SiError> {
     let start: Vec<f64> = (system.x_ts.iter().zip(&ring.root))
         .map(|(x, r)| x * r)
         .collect();
     let y = ring.relax(start)?;
     let rigid = orthonormal(&ring.generators(&y), RIGID)?;
     let blocks = ring.blocks(&y)?;
-    let pairs = bends_of(&ring.sector(&blocks, -1.0, &rigid, RIGID), &ring.root)?;
+    let sector = ring.sector(&blocks, -1.0, &rigid, RIGID);
+    let pairs = bends_of(&sector, &ring.root, &y)?;
     Ok((y, pairs))
 }
 
-/// The ring `y` with the curvature of the action along a pair of modes, which rises
-/// as `curvature r²/2`.
+/// The ring `y` with the curvature of the action along `pair`, which rises as
+/// `curvature r²/2`.
 fn rest_frame<P: Pes>(
     ring: &mut Ring<'_, P>,
     y: Vec<f64>,
-    (eigenvalue, plane): (f64, Vec<f64>),
+    pair: &Pair,
 ) -> Result<(Frame, f64), SiError> {
-    let curvature = 2.0 * ring.step * eigenvalue;
+    let curvature = 2.0 * ring.step * pair.value;
     if !(curvature > 0.0) {
         return Err(SiError::runtime(
             "the saddle is unstable against the bend, so it is no saddle of index 1",
         ));
     }
-    Ok((ring.frame(y, plane)?, curvature))
+    Ok((ring.frame(y, pair.plane.clone())?, curvature))
 }
 
 /// [`shift_at_rest`] over the pair that moves the rate most.
@@ -2602,25 +2825,16 @@ pub(crate) fn shift_at_rest<P: Pes>(
     let mut ring = Ring::new(pes, system, beta, 1);
     let (y, pairs) = at_saddle(&mut ring, system)?;
     let mut candidates = Vec::with_capacity(pairs.len());
-    for (i, bend) in pairs.into_iter().enumerate() {
-        let pair = Pair {
-            beads: 1,
-            plane: bend.1.clone(),
-        };
-        let eigenvalue = bend.0;
-        let shift = pair_at_rest(&mut ring, y.clone(), bend);
+    for (i, pair) in pairs.into_iter().enumerate() {
+        let shift = pair_at_rest(&mut ring, y.clone(), &pair);
         if i == 0 {
             shift.clone()?;
         }
-        candidates.push(Candidate {
-            pair,
-            eigenvalue,
-            shift,
-        });
+        candidates.push(Candidate { pair, shift });
     }
     let chosen = softest_candidate(&candidates);
     let others = OtherPairs::beside(&candidates, chosen);
-    let Candidate { pair, shift, .. } = candidates.swap_remove(chosen);
+    let Candidate { pair, shift } = candidates.swap_remove(chosen);
     let (shift, error) = shift?;
     Ok(ShiftAtRest {
         shift,
@@ -2634,14 +2848,15 @@ pub(crate) fn shift_at_rest<P: Pes>(
 fn pair_at_rest<P: Pes>(
     ring: &mut Ring<'_, P>,
     y: Vec<f64>,
-    bend: (f64, Vec<f64>),
+    pair: &Pair,
 ) -> Result<(f64, f64), SiError> {
     ring.noise = 0.0;
-    let (frame, curvature) = rest_frame(ring, y, bend)?;
-    let [mut coarse, mut sum, mut beyond] = [0.0; 3];
-    for direction in REST_RAYS {
+    let (frame, curvature) = rest_frame(ring, y, pair)?;
+    let rays = pair.rays_at_rest();
+    let [mut coarse, mut sum, mut beyond, mut along_modes] = [0.0; 4];
+    for (i, &direction) in rays.iter().enumerate() {
         let mut ray = Ray {
-            ring,
+            ring: &mut *ring,
             frame: &frame,
             direction,
         };
@@ -2650,10 +2865,16 @@ fn pair_at_rest<P: Pes>(
         coarse += first.exp();
         sum += second.exp();
         beyond += end.beyond.exp();
+        if i % 2 == 0 {
+            along_modes += 2.0 * second.exp();
+        }
     }
     // A harmonic bend gives `1/curvature` on every ray.
-    let shift = (curvature * sum / REST_RAYS.len() as f64).ln();
-    let error = (coarse / sum).ln().abs() + beyond / sum + 2.0 * ring.noise;
+    let shift = (curvature * sum / rays.len() as f64).ln();
+    let mut error = (coarse / sum).ln().abs() + beyond / sum + 2.0 * ring.noise;
+    if !pair.equal() {
+        error += (along_modes / sum).ln().abs();
+    }
     if !(shift + error).is_finite() {
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),
@@ -2679,17 +2900,19 @@ pub(crate) fn first_order_at_rest<P: Pes>(
     let mut ring = Ring::new(pes, system, beta, 1);
     let (y, mut pairs) = at_saddle(&mut ring, system)?;
     let mut chosen = 0;
-    for (i, (_, plane)) in pairs.iter().enumerate() {
+    for (i, found) in pairs.iter().enumerate() {
         if pair.map_or(Ok(false), |pair| {
-            pair.share(plane, 2 * ring.d).map(|v| v > 0.5)
+            pair.share(&found.plane, 2 * ring.d).map(|v| v > 0.5)
         })? {
             chosen = i;
         }
     }
-    let (frame, curvature) = rest_frame(&mut ring, y, pairs.swap_remove(chosen))?;
+    let pair = pairs.swap_remove(chosen);
+    let rays = pair.rays_at_rest();
+    let (frame, curvature) = rest_frame(&mut ring, y, &pair)?;
     // The action and the logarithm of the prefactor at both steps of a ray.
-    let mut rises = Vec::with_capacity(REST_RAYS.len());
-    for direction in REST_RAYS {
+    let mut rises = Vec::with_capacity(rays.len());
+    for &direction in &rays {
         let mut ray = Ray {
             ring: &mut ring,
             frame: &frame,
@@ -2708,7 +2931,7 @@ pub(crate) fn first_order_at_rest<P: Pes>(
         }
         rises.push(rise);
     }
-    let half = REST_RAYS.len() / 2;
+    let half = rays.len() / 2;
     let [near, far] = [0, 1].map(|which: usize| {
         let u = FIRST_ORDER_STEPS[which].powi(2);
         // The ray `half` places on points the other way.
@@ -2738,8 +2961,11 @@ pub(crate) fn first_order_at_rest<P: Pes>(
 /// Rate at `temperature` integrated over the soft bend of the straight orbit,
 /// with the Gaussian rate of the orbit of Morse index 1 beside it.
 ///
-/// Refuses a system that is not a free molecule, an orbit whose softest mode
-/// is not a degenerate pair, and an integral that the relaxed rings cannot be
+/// The bend is the lowest pair of equal modes. Without one it is the two softest
+/// stable modes across the path.
+///
+/// Refuses a system that is not a free molecule, an orbit with further negative
+/// modes that are no pair, and an integral that the relaxed rings cannot be
 /// followed through with one negative mode among the others.
 pub fn bend_integrated_rate<P: Pes>(
     pes: &mut P,
@@ -2835,7 +3061,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         low,
         gaussian: coarse_gaussian,
         seed,
-        frame,
+        pair,
         ..
     } = sums;
     let soft_eigenvalue = fine.soft_eigenvalue;
@@ -2900,10 +3126,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         beads: [2 * n, 4 * n],
         forces,
         hvps,
-        pair: Pair {
-            beads: n,
-            plane: frame.plane,
-        },
+        pair,
         others,
         own,
     })
@@ -2988,13 +3211,16 @@ fn doubling(sums: &CoarseSums, fine: &FineSums) -> f64 {
 /// Integrals over the bend on the coarse ring of [`bend_integrated_rate`], as
 /// logarithms over the integrand at the straight ring.
 struct CoarseSums {
+    /// The modes of the bend, and the frame along them.
+    pair: Pair,
     frame: Frame,
     end: End,
-    /// Direction between two bent orbits.
-    middle: [f64; 2],
+    /// The directions of `low`, and where the integral ends on each. For equal bends
+    /// it is the one between two bent orbits.
+    middle: Vec<([f64; 2], f64)>,
     /// Over all directions, with the larger radial rule.
     coarse: f64,
-    /// Along `middle`, with both radial rules.
+    /// Over `middle`, with both radial rules.
     low: f64,
     high: f64,
     /// Largest change under other bend coordinates.
@@ -3013,8 +3239,11 @@ fn coarse_sums<P: Pes>(
     reach: f64,
     pair: Option<&Pair>,
 ) -> Result<CoarseSums, Stop> {
-    let (y, eigenvalue, plane) = straight_ring(ring, &straight.orbit, pair)?;
-    let frame = ring.frame(y, plane)?;
+    let (y, pair) = straight_ring(ring, &straight.orbit, pair)?;
+    if !pair.equal() {
+        return unequal_sums(ring, y, pair, settings, reach);
+    }
+    let frame = ring.frame(y, pair.plane.clone())?;
     let mut end = Ray {
         ring,
         frame: &frame,
@@ -3068,14 +3297,15 @@ fn coarse_sums<P: Pes>(
         None
     } else {
         let along = direction(PI, offset);
-        Some(bent_ring(ring, &frame, along, radius, eigenvalue).map_err(Stop::begun)?)
+        Some(bent_ring(ring, &frame, along, radius, pair.value).map_err(Stop::begun)?)
     };
     let gaussian = ring.gaussian_integral(&frame, bent.as_deref().unwrap_or(&frame.y))?;
     let seed = bent.as_ref().map(|y| cosines_of(ring, y));
     Ok(CoarseSums {
+        pair: pair.within(&frame),
         frame,
         end,
-        middle,
+        middle: vec![(middle, radius)],
         coarse,
         low,
         high,
@@ -3083,6 +3313,72 @@ fn coarse_sums<P: Pes>(
         bent,
         seed,
         gaussian,
+    })
+}
+
+/// [`coarse_sums`] over two unequal bends of the straight ring `y`.
+///
+/// Without a threefold axis no direction stands for the others, so each of
+/// [`UNEQUAL_RAYS`] rays goes to its own end. Every second one lies along a mode,
+/// and these four are the `middle` of the sums.
+fn unequal_sums<P: Pes>(
+    ring: &mut Ring<'_, P>,
+    y: Vec<f64>,
+    pair: Pair,
+    settings: &BendSettings,
+    reach: f64,
+) -> Result<CoarseSums, Stop> {
+    let rays = pair.rays(UNEQUAL_RAYS);
+    let frame = ring.frame(y, pair.plane.clone())?;
+    let mut ends = Vec::with_capacity(rays.len());
+    let (mut all, mut low, mut high, mut middle) = (vec![], vec![], vec![], vec![]);
+    let mut coordinate = 0.0_f64;
+    for (i, direction) in rays.into_iter().enumerate() {
+        let mut ray = Ray {
+            ring,
+            frame: &frame,
+            direction,
+        };
+        let end = ray.end(settings.fall, reach)?;
+        ends.push(end);
+        if i % 2 == 1 {
+            let [value] = ray.integrate(end.radius, [settings.radial[1]])?;
+            all.push(value);
+            continue;
+        }
+        let ([low_at, high_at], stop) = ray.sums_at_nodes(end.radius, settings.radial)?;
+        if let Some(stop) = stop {
+            return Err(stop);
+        }
+        low.push(low_at[low_at.len() - 1]);
+        high.push(high_at[high_at.len() - 1]);
+        all.push(high_at[high_at.len() - 1]);
+        middle.push((direction, end.radius));
+        if i < UNEQUAL_RAYS / 2 {
+            coordinate = coordinate.max(other_coordinates(
+                ring, &frame, direction, end.radius, &low_at,
+            )?);
+        }
+    }
+    let coarse = log_mean(&all);
+    let end = End {
+        radius: ends.iter().fold(0.0, |most, end| end.radius.max(most)),
+        beyond: log_mean(&ends.iter().map(|end| end.beyond).collect::<Vec<_>>()),
+    };
+    end.require_small(coarse)?;
+    let gaussian = ring.gaussian_integral(&frame, &frame.y)?;
+    Ok(CoarseSums {
+        pair: pair.within(&frame),
+        gaussian,
+        frame,
+        end,
+        middle,
+        coarse,
+        low: log_mean(&low),
+        high: log_mean(&high),
+        coordinate,
+        bent: None,
+        seed: None,
     })
 }
 
@@ -3152,11 +3448,9 @@ fn fine_sums<P: Pes>(
     sums: &CoarseSums,
 ) -> Result<FineSums, Stop> {
     let (n, frame) = (fine.n / 2, &sums.frame);
-    let pair = Pair {
-        beads: n,
-        plane: frame.plane.clone(),
-    };
-    let (y, soft_eigenvalue, plane) = straight_ring(fine, &straight.orbit, Some(&pair))?;
+    let (y, pair) = straight_ring(fine, &straight.orbit, Some(&sums.pair))?;
+    let equal = pair.equal();
+    let (soft_eigenvalue, plane) = (pair.value, pair.plane);
     if (soft_eigenvalue > 0.0) != (straight.index() == 1) {
         return Err(SiError::runtime(format!(
             "{NEAR_SPLIT} the split to tell the index of the straight orbit"
@@ -3165,17 +3459,30 @@ fn fine_sums<P: Pes>(
     }
     // Turn the pair of the fine ring onto that of the coarse one.
     let onto = refine(&frame.plane, n, 2 * fine.d);
-    let plane = combine(&plane, 2, &polar(&gram(&plane, 2, &onto, 2)), 2);
+    let overlap = gram(&plane, 2, &onto, 2);
+    // The columns of `onto` have the length `2^(1/2)`.
+    let shared = 0.5 * (overlap[0] * overlap[3] - overlap[1] * overlap[2]).abs();
+    if !(equal && sums.middle.len() == 1) && shared < SAME_PLANE {
+        return Err(SiError::runtime(format!(
+            "{UNFINISHED}: the two softest modes are not the same ones on twice the beads"
+        ))
+        .into());
+    }
+    let plane = combine(&plane, 2, &polar(&overlap), 2);
     let fine_frame = fine.frame(y, plane)?;
     // The same bend has a norm that is larger by this on twice the beads.
     let longer = 2.0_f64.sqrt();
-    let [low] = Ray {
-        ring: fine,
-        frame: &fine_frame,
-        direction: sums.middle,
+    let mut low = Vec::with_capacity(sums.middle.len());
+    for &(direction, radius) in &sums.middle {
+        let [value] = Ray {
+            ring: fine,
+            frame: &fine_frame,
+            direction,
+        }
+        .integrate(radius * longer, [settings.radial[0]])
+        .map_err(|stop| stop.scaled(1.0 / longer))?;
+        low.push(value);
     }
-    .integrate(sums.end.radius * longer, [settings.radial[0]])
-    .map_err(|stop| stop.scaled(1.0 / longer))?;
     let stationary = match &sums.bent {
         None => fine_frame.y.clone(),
         Some(y) => {
@@ -3191,7 +3498,7 @@ fn fine_sums<P: Pes>(
         }
     };
     Ok(FineSums {
-        low,
+        low: log_mean(&low),
         gaussian: fine.gaussian_integral(&fine_frame, &stationary)?,
         soft_eigenvalue,
         noise: 0.0,
@@ -3215,23 +3522,41 @@ pub(crate) fn straight_orbit_over_bend<P: Pes>(
     require_molecule(system)?;
     let straight = Straight::solve(pes, system, beta)?;
     let mut ring = Ring::new(pes, system, beta, straight.beads(beta, settings));
-    let (y, eigenvalue, plane) = straight_ring(&mut ring, &straight.orbit, pair)?;
-    let frame = ring.frame(y, plane)?;
+    let (y, pair) = straight_ring(&mut ring, &straight.orbit, pair)?;
+    let equal = pair.equal();
+    let rays = pair.rays(UNEQUAL_RAYS / 2);
+    let frame = ring.frame(y, pair.plane)?;
     let (offset, radius, integral, left) = within_reach(|reach| {
-        let end = Ray {
-            ring: &mut ring,
-            frame: &frame,
-            direction: [1.0, 0.0],
-        }
-        .end(settings.fall, reach)?;
-        let offset = threefold_offset(&mut ring, &frame, end.radius).map_err(Stop::begun)?;
-        let mut middle = Ray {
-            ring: &mut ring,
-            frame: &frame,
-            direction: direction(0.5 * PI, offset),
+        let mut end = End {
+            radius: 0.0,
+            beyond: f64::NEG_INFINITY,
         };
-        let end = end.slower(middle.end(settings.fall, reach)?);
-        let [integral] = middle.integrate(end.radius, [settings.radial[0]])?;
+        let mut offset = 0.0;
+        let mut directions = rays.clone();
+        if equal {
+            end = Ray {
+                ring: &mut ring,
+                frame: &frame,
+                direction: [1.0, 0.0],
+            }
+            .end(settings.fall, reach)?;
+            offset = threefold_offset(&mut ring, &frame, end.radius).map_err(Stop::begun)?;
+            directions = vec![direction(0.5 * PI, offset)];
+        }
+        let mut integrals = Vec::with_capacity(directions.len());
+        for direction in directions {
+            let mut middle = Ray {
+                ring: &mut ring,
+                frame: &frame,
+                direction,
+            };
+            let own = middle.end(settings.fall, reach)?;
+            end = end.slower(own);
+            let radius = if equal { end.radius } else { own.radius };
+            let [integral] = middle.integrate(radius, [settings.radial[0]])?;
+            integrals.push(integral);
+        }
+        let integral = log_mean(&integrals);
         end.require_small(integral)?;
         // An integral that ends as it should has no bar here for what it leaves.
         let left = if end.radius == reach {
@@ -3246,9 +3571,14 @@ pub(crate) fn straight_orbit_over_bend<P: Pes>(
             let about = ring.gaussian_integral(&frame, &frame.y)?;
             (rate.log_kappa - about, rate.bar)
         }
+        Err(_) if !equal => {
+            return Err(SiError::runtime(format!(
+                "{NEAR_SPLIT} the split of one of the two bends"
+            )))
+        }
         Err(_) => {
             let along = direction(PI, offset);
-            let bent = bent_ring(&mut ring, &frame, along, radius, eigenvalue)?;
+            let bent = bent_ring(&mut ring, &frame, along, radius, pair.value)?;
             let about = ring.gaussian_integral(&frame, &bent)?;
             let (coeff, k) = cosines_of(&ring, &bent);
             let options = ColdOptions::default();
@@ -3970,7 +4300,8 @@ mod tests {
     /// Row numbers that hold the plane, and its eigenvalue.
     fn bend_rows(values: &[f64]) -> Result<(f64, Vec<usize>), SiError> {
         // Without masses there is no translation.
-        let (value, plane) = bend_of(&uncoupled(values), &[0.0])?;
+        let none = vec![0.0; values.len()];
+        let Pair { value, plane, .. } = bend_of(&uncoupled(values), &none, &none)?;
         let rows = plane
             .chunks_exact(2)
             .enumerate()
@@ -4009,12 +4340,12 @@ mod tests {
                 border: Vec::new(),
                 k: 0,
             };
-            bend_of(&sector, &root)
+            bend_of(&sector, &root, &[0.0; 15])
         };
-        let (value, _) = bend([5.0, 5.0]).expect("the bend above them");
-        assert!((value - 5.0).abs() < 1.0e-6, "{value}");
-        let refusal = bend([5.0, 5.4]).expect_err("no pair").to_string();
-        assert!(refusal.contains("no doubly degenerate"), "{refusal}");
+        let pair = bend([5.0, 5.0]).expect("the bend above them");
+        assert!((pair.value - 5.0).abs() < 1.0e-6 && pair.equal());
+        let pair = bend([5.0, 5.4]).expect("two unequal bends above them");
+        assert!((pair.value - 27.0_f64.sqrt()).abs() < 1.0e-6 && !pair.equal());
     }
 
     #[test]
@@ -4045,10 +4376,10 @@ mod tests {
             .chain((0..20).map(|i| 40.0 + f64::from(i * i)))
             .collect();
         let found = |sector: &Sector| -> Vec<f64> {
-            let pairs = bends_of(sector, &[0.0]).expect("pairs");
-            pairs
-                .iter()
-                .map(|(value, _)| (10.0 * value).round() / 10.0)
+            let none = vec![0.0; sector.m * sector.d];
+            let pairs = bends_of(sector, &none, &none).expect("pairs");
+            (pairs.iter())
+                .map(|pair| (10.0 * pair.value).round() / 10.0)
                 .collect()
         };
         assert_eq!(found(&uncoupled(&values)), [9.2, 14.0, 14.6, 22.9]);
@@ -4070,6 +4401,17 @@ mod tests {
         // A pair past its split is the bend.
         let split = [-7.0, -2.2, -2.2, 1.7, 1.7, 5.0, 9.0, 11.0, 14.0];
         assert_eq!(found(&uncoupled(&split)), [-2.2]);
+        // Two unequal modes far below every pair are the only ones, softer than 2.7.
+        // The stiff modes make room for the wider blocks, where the pairs converge.
+        let with_pair = |pair: f64| -> Vec<f64> {
+            [-7.0, 1.2, 2.7, pair, pair, 9.6, 9.6, 14.0, 19.0]
+                .into_iter()
+                .chain((0..20).map(|i| 40.0 + f64::from(i * i)))
+                .collect()
+        };
+        assert_eq!(found(&uncoupled(&with_pair(8.4))), [1.8]);
+        // With a pair within the limit they are none.
+        assert_eq!(found(&uncoupled(&with_pair(7.8))), [7.8, 9.6]);
     }
 
     #[test]
@@ -4085,12 +4427,32 @@ mod tests {
             Pair {
                 beads,
                 plane: orthonormal(&plane, 2).expect("plane"),
+                ..Pair::default()
             }
         };
         assert!(pair(16, 0).is(&pair(64, 0)));
         assert!(pair(64, 0).is(&pair(16, 0)));
         assert!(!pair(16, 0).is(&pair(64, 1)));
         assert!(!Pair::default().is(&pair(16, 0)));
+    }
+
+    /// Two unequal modes are the bend of the other ring too, or they are lost.
+    #[test]
+    fn two_unequal_modes_are_found_again_only_as_the_bend() {
+        let none = vec![0.0; 9];
+        let ring = |bends: [f64; 2], pair: f64| {
+            let [one, other] = bends;
+            uncoupled(&[-7.0, one, other, pair, pair, 15.0, 19.0, 21.0, 24.0])
+        };
+        let found = bends_of(&ring([1.2, 1.5], 4.6), &none, &none).expect("a pair");
+        assert_eq!(found.len(), 1);
+        let again = found[0].on(&ring([1.6, 1.1], 5.0), &none, &none);
+        let again = again.expect("the same modes");
+        assert!(!again.equal() && again.is(&found[0]));
+        assert!((again.value - 1.76_f64.sqrt()).abs() < 1.0e-9);
+        // The equal pair is the bend there.
+        let lost = found[0].on(&ring([1.2, 1.5], 4.4), &none, &none);
+        assert!(lost.is_err());
     }
 
     /// The largest integral counts, a refused one has no size, and the pairs beside it
@@ -4103,9 +4465,10 @@ mod tests {
                 .map(|(i, shift)| Candidate {
                     pair: Pair {
                         beads: i,
+                        value: 1.0e-5,
                         plane: Vec::new(),
+                        ..Pair::default()
                     },
-                    eigenvalue: 1.0e-5,
                     shift: shift.map(|shift| (shift, 0.0)).ok_or_else(unstable),
                 })
                 .collect();
@@ -4140,9 +4503,10 @@ mod tests {
             let candidates = candidates.map(|(beads, shift)| Candidate {
                 pair: Pair {
                     beads,
+                    value: 1.0e-5,
                     plane: Vec::new(),
+                    ..Pair::default()
                 },
-                eigenvalue: 1.0e-5,
                 shift: Ok(shift),
             });
             let mut made = Vec::new();
@@ -4170,9 +4534,10 @@ mod tests {
             let candidates = candidates.map(|(beads, shift)| Candidate {
                 pair: Pair {
                     beads,
+                    value: 1.0e-5,
                     plane: Vec::new(),
+                    ..Pair::default()
                 },
-                eigenvalue: 1.0e-5,
                 shift,
             });
             let mut made = Vec::new();
@@ -4187,9 +4552,10 @@ mod tests {
         let alone = Candidate {
             pair: Pair {
                 beads: 7,
+                value: 1.0e-5,
                 plane: Vec::new(),
+                ..Pair::default()
             },
-            eigenvalue: 1.0e-5,
             shift: Ok((0.3, 0.1)),
         };
         let (beads, others) =
@@ -4219,6 +4585,63 @@ mod tests {
         let values = [-7.0, -3.0, -2.0, 1.7, 1.7, 5.0, 9.0, 11.0, 14.0];
         let error = bend_rows(&values).expect_err("no bend");
         assert!(error.to_string().contains("doubly degenerate"), "{error}");
+    }
+
+    #[test]
+    fn two_unequal_modes_are_the_bend_where_the_only_pair_is_too_stiff() {
+        let rows = |pair: f64| {
+            let values = [-7.0, 1.2, 1.5, pair, pair, 15.0, 19.0, 21.0, 24.0];
+            bend_rows(&values).expect("bend")
+        };
+        assert_eq!(rows(4.4).1, [3, 4]);
+        let (value, softest) = rows(4.6);
+        assert_eq!(softest, [1, 2]);
+        assert!((value - 1.8_f64.sqrt()).abs() < 1e-9, "{value}");
+    }
+
+    #[test]
+    fn a_mode_that_turns_round_along_the_path_is_no_second_bend() {
+        // Two beads: the softer bend, the same one with a node, and the other one.
+        let block = |off: f64| vec![1.0 + off, 0.0, 0.0, 9.0];
+        let sector = Sector {
+            m: 2,
+            d: 2,
+            diag: vec![block(1.0), block(1.0)],
+            off: vec![-1.0],
+            border: Vec::new(),
+            k: 0,
+        };
+        let factor = sector.factor().expect("factor");
+        assert_eq!(factor.negative, 0);
+        let (values, vectors) = nearest_zero(&sector, &factor, 4).expect("modes");
+        let along: Vec<bool> = (0..4)
+            .map(|i| {
+                let mode: Vec<f64> = vectors.iter().skip(i).step_by(4).copied().collect();
+                keeps_direction(&mode, 2)
+            })
+            .collect();
+        // The coupling takes the mode without a node down and the other one up.
+        assert_eq!(along.iter().filter(|&&kept| kept).count(), 2, "{values:?}");
+        assert!(along[0] && !along[1], "{values:?} {along:?}");
+    }
+
+    #[test]
+    fn the_amplitude_of_an_orbit_at_the_crossover_is_no_bend() {
+        // The unstable motion of two beads, the same one with a node, and three others.
+        let mut block = vec![0.0; 16];
+        for (i, value) in [-1.5, 9.0, 12.0, 15.0].into_iter().enumerate() {
+            block[5 * i] = value;
+        }
+        let sector = Sector {
+            m: 2,
+            d: 4,
+            diag: vec![block; 2],
+            off: vec![-1.0],
+            border: Vec::new(),
+            k: 0,
+        };
+        let error = bend_of(&sector, &[1.0; 4], &[0.0; 8]).expect_err("no bend");
+        assert!(error.to_string().starts_with(AT_CROSSOVER), "{error}");
     }
 
     fn saddle_of_cbe() -> Vec<f64> {
@@ -4256,7 +4679,8 @@ mod tests {
         let straight = Straight::solve(&mut pes, &system, beta).expect("straight orbit");
         assert_eq!(straight.index(), 3);
         let mut ring = Ring::new(&mut pes, &system, beta, 128);
-        let (y, bend, plane) = straight_ring(&mut ring, &straight.orbit, None).expect("ring");
+        let (y, pair) = straight_ring(&mut ring, &straight.orbit, None).expect("ring");
+        let (bend, plane) = (pair.value, pair.plane);
         assert!((bend + 3.45e-7).abs() < 0.05e-7, "{bend}");
         // Refused when a negative mode is left outside the plane and the orbit.
         ring.frame(y, plane).expect("frame");
@@ -4283,7 +4707,8 @@ mod tests {
         let beta = 1.0 / (KB_DEFAULT * 300.0);
         let straight = Straight::solve(&mut pes, &system, beta).expect("straight orbit");
         let mut ring = Ring::new(&mut pes, &system, beta, 64);
-        let (y, _, plane) = straight_ring(&mut ring, &straight.orbit, None).expect("ring");
+        let (y, pair) = straight_ring(&mut ring, &straight.orbit, None).expect("ring");
+        let plane = pair.plane;
         let frame = ring.frame(y, plane).expect("frame");
         let mut ray = Ray {
             ring: &mut ring,

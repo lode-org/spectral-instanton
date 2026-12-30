@@ -18,7 +18,9 @@ use rgpot_core::engine::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::bend::{softest_candidate, Candidate, OtherPairs, Pair, NEAR_SPLIT};
+use crate::bend::{
+    softest_candidate, Candidate, OtherPairs, Pair, ShiftAtRest, AT_CROSSOVER, NEAR_SPLIT, NO_BEND,
+};
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::line;
 use crate::pes::unit_directions;
@@ -162,8 +164,8 @@ pub struct WorkflowConfig {
     /// solve every orbit a second time.
     #[serde(default)]
     pub uniform: Option<bool>,
-    /// Integrate the rate over a soft, doubly degenerate bend of the orbit: at
-    /// every temperature or at none. Default: with `kind = "cbe"` on the chirped
+    /// Integrate the rate over the soft bend of the orbit, or over the two softest
+    /// ones: at every temperature or at none. Default: with `kind = "cbe"` on the chirped
     /// route where the recommended rate needs it, and nowhere otherwise.
     #[serde(default)]
     pub bend_integral: Option<bool>,
@@ -855,6 +857,24 @@ impl BendEstimate {
             refusal: shift.and_then(|shift| Some(shift.as_ref().err()?.to_string())),
             other_pairs: OtherPairs::beside(candidates, chosen),
             pair: best.map(|best| best.pair.clone()),
+        }
+    }
+
+    fn at_rest(shift: Result<ShiftAtRest, SiError>, evaluations: UniformCalls) -> Self {
+        match shift {
+            Ok(rest) => Self {
+                shift: Some(rest.shift),
+                bar: Some(rest.error),
+                evaluations,
+                refusal: None,
+                other_pairs: rest.others,
+                pair: Some(rest.pair),
+            },
+            Err(error) => Self {
+                evaluations,
+                refusal: Some(error.to_string()),
+                ..Self::default()
+            },
         }
     }
 }
@@ -3144,8 +3164,13 @@ fn run_rows<P: Pes>(
         if record.refusal.is_none() {
             record.evaluations.forces += std::mem::take(&mut saddle_calls);
         }
-        let undecided =
-            integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
+        // The estimate says what a rate goes without where the integral was refused.
+        let undecided = integrates_bend(config)
+            && (record.bend.as_ref()).is_none_or(|bend| {
+                (bend.refusal.as_ref()).is_some_and(|reason| !reason.contains(NO_BEND))
+            })
+            && record.refusal.is_none()
+            && !failed;
         straight.push(orbit.clone().filter(|_| undecided));
         let asks = own_rotor && !failed && record.refusal.is_none();
         if let Some(Orbit {
@@ -3253,8 +3278,18 @@ fn run_rows<P: Pes>(
                 let saddle = &mut saddle_hessian;
                 crate::bend::estimated_shifts(pes, &system, beta, &orbit, saddle, true)
             });
-            row.bend_estimate = Some(BendEstimate::new(&candidates, evaluations));
-            if crossover::needs_bend(row) {
+            let at_crossover = (candidates.as_ref().err())
+                .is_some_and(|error| error.to_string().contains(AT_CROSSOVER));
+            row.bend_estimate = Some(if at_crossover {
+                // The path all but rests at the saddle there.
+                let (shift, more) = crossover::counted(pes, &mut monitor, |pes| {
+                    crate::bend::shift_at_rest(pes, &system, beta)
+                });
+                BendEstimate::at_rest(shift, evaluations.with(more))
+            } else {
+                BendEstimate::new(&candidates, evaluations)
+            });
+            if row.bend.is_none() && crossover::needs_bend(row) {
                 let before = monitor(pes);
                 integrate_bend(
                     pes,
@@ -3278,21 +3313,7 @@ fn run_rows<P: Pes>(
             let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
                 crate::bend::shift_at_rest(pes, &system, beta)
             });
-            row.bend_estimate = Some(match shift {
-                Ok(rest) => BendEstimate {
-                    shift: Some(rest.shift),
-                    bar: Some(rest.error),
-                    evaluations,
-                    refusal: None,
-                    other_pairs: rest.others,
-                    pair: Some(rest.pair),
-                },
-                Err(error) => BendEstimate {
-                    evaluations,
-                    refusal: Some(error.to_string()),
-                    ..BendEstimate::default()
-                },
-            });
+            row.bend_estimate = Some(BendEstimate::at_rest(shift, evaluations));
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
         crossover::settle(config, row);

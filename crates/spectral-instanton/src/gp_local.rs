@@ -522,6 +522,10 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
         self.inner.noise_is_open()
     }
 
+    fn products_are_smooth(&self) -> bool {
+        self.inner.products_are_smooth()
+    }
+
     fn product_noise(&self) -> Option<f64> {
         self.inner.product_noise()
     }

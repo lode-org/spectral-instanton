@@ -292,6 +292,31 @@ fn an_integrated_bend_moves_a_rate_of_slow_reactants() {
     close(moved_by(-0.3, Formula::BendIntegrated, 1.0, 0.4).0, 0.0);
 }
 
+/// The row keeps a small shift of an integral that did not move its rate.
+#[test]
+fn a_straightened_rate_gets_nothing_for_another_integral() {
+    let mut row = crossover::tests::row(80.3, 80.2);
+    row.straightening = Some(crate::workflow::StraighteningSummary {
+        shift: Some(-0.5),
+        ..Default::default()
+    });
+    row.recommended = Some(Recommendation {
+        formula: Formula::BendIntegrated,
+        ln_kappa: 79.8,
+        bar: Some(0.7),
+        reason: "the orbit straightens".to_string(),
+        zero_point_push: 0.0,
+        numerical: 0.0,
+    });
+    let mut open = energies(-0.5, 0.1, true);
+    open.wave = 1.0;
+    let mut summary = LevelSummary::default();
+    apply(&mut row, &mut summary, open, 0.0, true);
+    assert_eq!(summary.bend_shift, Some(0.0));
+    let best = row.recommended.expect("rate");
+    assert!((best.ln_kappa - 79.3).abs() < 1.0e-12, "{best:?}");
+}
+
 fn end(level_hartree: f64, free_rotations: f64) -> PathEnd {
     PathEnd {
         level_hartree,

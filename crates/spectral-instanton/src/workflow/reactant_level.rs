@@ -622,7 +622,9 @@ fn missed_of_bend(row: &RateRecord, energies: &Energies) -> f64 {
             Formula::BendIntegrated | Formula::UniformBendIntegrated
         )
     });
-    if !bent || energies.soft > 0.0 {
+    // The integral beside a saddle of another shape is not the one that was tested.
+    let straightened = (row.straightening.as_ref()).is_some_and(|bend| bend.shift.is_some());
+    if !bent || straightened || energies.soft > 0.0 {
         return 0.0;
     }
     let moved = crossover::soft_shift(row).unwrap_or(0.0);

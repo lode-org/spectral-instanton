@@ -3054,6 +3054,9 @@ impl Molecule {
             }
             _ => total.error.map(|error| error.max(total.least_error)),
         });
+        let ln_rate_error = error
+            .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved) && !may_be_far)
+            .filter(|_| !has_unknown_error(&solved) && !has_unknown_width(&solved));
         let single = self.single(&solved);
         let rate = found.map(|total| exp_certified(total.log));
         let classical_rate = classical.as_ref().ok().copied();
@@ -3094,9 +3097,7 @@ impl Molecule {
             exact_rate_per_s: None,
             classical_rate_per_s: classical_rate,
             ln_rate: found.map(|total| total.log),
-            ln_rate_error: error
-                .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved) && !may_be_far)
-                .filter(|_| !has_unknown_error(&solved) && !has_unknown_width(&solved)),
+            ln_rate_error,
             noise_bar: found.and_then(|total| total.noise),
             action: single.and_then(Solved::action),
             product_time_fraction: single.and_then(Solved::product_share),
@@ -3114,7 +3115,8 @@ impl Molecule {
                                 unsure.reason
                             )
                         });
-                        joined(missing.into_iter().chain(self.warning(&solved, total)))
+                        let own = self.warning(&solved, total, ln_rate_error.is_some());
+                        joined(missing.into_iter().chain(own))
                     })
                     .into_iter())
                 .chain(opening)
@@ -3689,7 +3691,7 @@ impl Molecule {
                             });
                         let interference = passages().filter_map(|one| one.warning(zero_point));
                         joined(
-                            self.warning(&solved, total)
+                            self.warning(&solved, total, ln_error.is_some())
                                 .into_iter()
                                 .chain(flux)
                                 .chain(states)
@@ -4183,11 +4185,13 @@ impl Molecule {
         lines.all(|line| line.is_good(self.modes()))
     }
 
-    /// What makes the rate of a row less certain than its status says.
+    /// What makes the rate of a row less certain than its status says. The row `has_error` or has
+    /// none.
     fn warning(
         &self,
         solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
         total: &Total,
+        has_error: bool,
     ) -> Option<String> {
         let checks = || {
             solved
@@ -4367,12 +4371,12 @@ impl Molecule {
             );
         }
         if has_flat_seam(solved) {
-            warnings.push(flat_seam::WARNING.to_string());
+            warnings.push(flat_seam::warning(has_error));
         }
         let largest = without_integral(solved)
             .filter(|_| !has_unknown_error(solved))
             .max_by(|a, b| a.ln_error().total_cmp(&b.ln_error()));
-        warnings.extend(largest.map(WithoutIntegral::warning));
+        warnings.extend(largest.map(|open| open.warning(has_error)));
         warnings.extend(self.rigid_warning());
         let unchecked = |check: &&Check| check.held.is_none();
         let error = |check: &Check| check.quadratic.as_ref().err().map(ToString::to_string);
@@ -8162,7 +8166,7 @@ mod tests {
         let row = molecule.thermal_row(3_000.0, 1e-4);
         assert_eq!(row.status, "approximate", "{:?}", row.refusal);
         assert!(row.ln_rate_error.is_some());
-        assert_eq!(row.warning.as_deref(), Some(flat_seam::WARNING));
+        assert_eq!(row.warning, Some(flat_seam::warning(true)));
     }
 
     /// The first elements are too long for a path at this temperature, so the two paths of the
@@ -10922,7 +10926,8 @@ mod tests {
             let warning = row.warning.unwrap();
             assert!(warning.contains("can come back"), "{warning}");
             // The files do not say how wide the seam is, and the molecule swings far along it.
-            let warning = warning.replace(&format!("; {}", flat_seam::WARNING), "");
+            let flat = flat_seam::warning(row.ln_rate_error.is_some());
+            let warning = warning.replace(&format!("; {flat}"), "");
             assert!(
                 warning.split_once("; ").is_none_or(only_of_first_pass),
                 "{warning}"
@@ -11470,6 +11475,10 @@ mod tests {
             let warning = row.warning.unwrap();
             assert!(warning.contains("only above 548"), "{warning}");
             assert!(warning.contains("not a strict bound"), "{warning}");
+            assert!(
+                warning.contains("error has the whole difference"),
+                "{warning}"
+            );
         }
         // The rows before it do not change a row.
         let after = molecule.thermal_row(276.0, 1e-4);
@@ -11685,6 +11694,7 @@ mod tests {
         }
     }
 
+    /// The warnings of a row follow whether it has an error.
     #[test]
     fn a_crossing_with_an_unknown_width_has_no_error_of_its_own() {
         let molecule = pyramid([LIGHT; 3], false);
@@ -11700,6 +11710,25 @@ mod tests {
         });
         assert!(errors[0].is_some(), "{errors:?}");
         assert_eq!(errors[1], None);
+
+        let row = two_crossings().thermal_row(100.0, 1e-4);
+        assert!(row.rate_per_s.is_some(), "{:?}", row.refusal);
+        assert_eq!(row.ln_rate_error, None);
+        let warning = row.warning.unwrap();
+        assert!(warning.contains("and the row has no error"), "{warning}");
+        assert!(!warning.contains("its error"), "{warning}");
+        let ended = WithoutIntegral::Ended {
+            raised: 2.0,
+            quantum: 1.0,
+            coldest: beta,
+            share: 0.1,
+        };
+        for open in [ended, WithoutIntegral::Instanton(1.0)] {
+            let [with, without] = [true, false].map(|has_error| open.warning(has_error));
+            assert!(with.contains("The error has the whole"), "{with}");
+            assert!(without.contains("The row has no error"), "{without}");
+            assert!(!without.contains("whole difference"), "{without}");
+        }
     }
 
     /// The deuterium crosses at one place and the light hydrogens at two, all with the same rate.
@@ -11858,7 +11887,7 @@ mod tests {
         quadratic.integral = Integral::OfPath(None);
         let solved = Ok(solved);
         let total = molecule.total(&solved).unwrap();
-        let warning = molecule.warning(&solved, &total).unwrap();
+        let warning = molecule.warning(&solved, &total, true).unwrap();
         assert!(warning.contains("comes back"), "{warning}");
         assert!(warning.contains("not known in full"), "{warning}");
     }

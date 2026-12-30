@@ -37,11 +37,19 @@ const AWAY: f64 = 50.0;
 /// that are off by more than their error from the others.
 const LARGEST_SWING: f64 = 0.475;
 
-/// Warning of a row whose seam is flat.
-pub(super) const WARNING: &str =
-    "the molecule swings far along the seam of the two states at the crossing point. How wide the \
-     seam is there depends on third and higher derivatives, which the files do not have, and the \
-     rate can be off by more than its error";
+/// Warning of a row whose seam is flat and that `has_error` or has none.
+pub(super) fn warning(has_error: bool) -> String {
+    let open = if has_error {
+        "the rate can be off by more than its error"
+    } else {
+        "the row has no error"
+    };
+    format!(
+        "the molecule swings far along the seam of the two states at the crossing point. How wide \
+         the seam is there depends on third and higher derivatives, which the files do not have, \
+         and {open}"
+    )
+}
 
 /// What a rate leaves out because the files stop at the second order.
 #[derive(Clone, Copy, Debug)]

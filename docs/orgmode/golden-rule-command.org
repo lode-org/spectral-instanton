@@ -1065,7 +1065,7 @@ does not rise on cooling, and in the cold it hardly falls either. The rate of th
 
 This is an estimate and not a strict bound, because $k(T')$ is an instanton with an error of its own. For 19 molecules of three atoms, with 8 times their masses, 112 rows below the end were compared with the exact rate of their two surfaces without rotation. The estimate was off by 0.82 in the logarithm (root mean square) and the classical rate by 2.65. In 12 rows the exact rate was above the estimate, by at most 0.72. Close to the end, and where tunnelling adds little, the classical rate can be the closer one.
 
-The error has the difference between the estimate and the classical rate, and the one that the instanton has at $T'$. It held the exact rate in all 112 rows. These molecules were also used to choose the estimate. The row is =approximate=, and =action= and =product_time_fraction= are null. Where nothing is known about a second crossing, the row has the estimate without an error.
+The error has the difference between the estimate and the classical rate, and the one that the instanton has at $T'$. It held the exact rate in all 112 rows. These molecules were also used to choose the estimate. The row is =approximate=, and =action= and =product_time_fraction= are null. Where nothing is known about a second crossing, or about the width of a flat seam, the row has the estimate without an error.
 
 * Diabatic states from a file
 Any two states that are polynomials in a few coordinates, with a coupling that can change with the geometry. The configuration =crates/spectral-instanton/examples/config/golden-rule-two-states.toml= is an atom that leaves an anharmonic well for a repulsive line:

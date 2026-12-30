@@ -20,7 +20,7 @@ use crate::error::SiError;
 use crate::linalg;
 use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
-use crate::soft_saddle::{Averages, SoftPath, Surroundings};
+use crate::soft_saddle::{is_misfit, Averages, SoftPath, Surroundings};
 use crate::spectral::{principal_inertia, ExternalMotion, PI};
 use crate::uniform_rate::{CrossoverBar, CrossoverRate};
 
@@ -1410,7 +1410,10 @@ impl<'a> BarrierTop<'a> {
             }
             _ => None,
         };
-        let top = self.first_order(pes, beta, opening)?;
+        let top = match (self.first_order(pes, beta, opening), &integral) {
+            (Err(_), Err(misfit)) if is_misfit(misfit) => return Err(misfit.clone()),
+            (top, _) => top?,
+        };
         let shift = integral.and_then(|integral| {
             integral
                 .map(|integral| self.shift(beta, &integral))
@@ -1484,7 +1487,9 @@ impl<'a> BarrierTop<'a> {
         }
         loop {
             let tried = self.integral_now(pes, beta);
-            let more = tried.is_err() && self.soft.as_mut().is_some_and(Soft::go_on);
+            // A path that does not show the wrong energies says nothing about them.
+            let more = tried.as_ref().is_err_and(|error| !is_misfit(error))
+                && self.soft.as_mut().is_some_and(Soft::go_on);
             if !more {
                 return tried;
             }
@@ -2080,6 +2085,50 @@ pub(crate) mod tests {
             "{} more",
             surface.products - known
         );
+    }
+
+    /// A step of the energy at some bend leaves the forces as they are. A small one is in
+    /// the error of the integral, and a larger one refuses it.
+    #[test]
+    fn a_step_of_the_energy_at_some_bend_is_in_the_error_or_refuses_the_integral() {
+        let (masses, saddle) = (CARBON.masses(), CARBON.saddle());
+        let e_ts = bent(&CARBON, &saddle).0;
+        // Both bonds together over the distance of the ends. Zero for a straight molecule.
+        let bend = |x: &[f64]| {
+            let r = [[0, 1], [1, 2], [0, 2]].map(|[i, j]: [usize; 2]| {
+                (0..3)
+                    .map(|c| (x[3 * i + c] - x[3 * j + c]).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+            });
+            r[0] + r[1] - r[2]
+        };
+        let shift = |jump: f64, further: f64| {
+            let place = bend(&saddle) + further;
+            let mut surface = Surface::new(|x: &[f64]| {
+                let (energy, gradient, hessian) = bent(&CARBON, x);
+                let beyond = (bend(x) > place) == (further > 0.0);
+                (energy + if beyond { jump } else { 0.0 }, gradient, hessian)
+            });
+            let system = system(&masses, &saddle, e_ts, true);
+            let (mut top, beta_c) = top_of(&mut surface, &system);
+            let (_, shift) = top.rate(&mut surface, 0.5 * beta_c).expect("a rate");
+            shift.map(|shift| shift.expect("a soft bend"))
+        };
+        let smooth = shift(0.0, 0.05).expect("the bend can be followed");
+        for (jump, further) in [(-9e-5, 0.05), (9e-5, 0.05), (-9e-5, -0.05), (9e-5, -0.05)] {
+            let jumped = shift(jump, further).expect("a small step");
+            let moved = (jumped.of_top - smooth.of_top).abs();
+            let more = jumped.error - smooth.error;
+            assert!(
+                moved > 1e-3 && more > 0.5 * moved,
+                "{jump} {further}: {moved} {more}"
+            );
+        }
+        for (jump, further) in [(-3e-3, 0.05), (-3e-3, -0.05), (3e-3, 0.05), (-1e-3, 0.05)] {
+            let error = shift(jump, further).expect_err("no integral");
+            assert!(is_misfit(&error), "{error}");
+        }
     }
 
     /// Modes that are integrated, and what is left to try instead.

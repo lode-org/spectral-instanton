@@ -142,6 +142,9 @@ pub mod tensor_prefix;
 pub mod log_jet;
 pub mod feshbach;
 pub mod soft_mode;
+// The rings held at a bend or an angle use the rest.
+#[allow(dead_code)]
+mod held_action;
 mod soft_saddle;
 pub mod certified_orbit;
 pub mod symbol_tail;

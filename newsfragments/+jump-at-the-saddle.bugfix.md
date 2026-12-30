@@ -1,0 +1,1 @@
+At and above the crossover temperature the integral over a soft mode of the saddle checks its energies against its forces. A small jump of the energy at some bend is now in the error of the rate. A larger one refuses the integral, and the row is `bend-unfinished`. Before, the rate had the jump and a bar that did not say so.

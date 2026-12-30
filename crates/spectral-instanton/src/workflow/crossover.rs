@@ -20,6 +20,7 @@ use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
 use crate::loose_modes::LooseModes;
 use crate::rotation::angle_slope;
+use crate::soft_saddle::MISFIT;
 use crate::uniform_rate::{crossover_beta_of, known_saddle, SolvedOrbit};
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
@@ -736,7 +737,7 @@ pub(super) fn add_uniform<P: Pes>(
                     1.0 / ratio
                 )),
             };
-            let without = !matches!(top.rate, Some(Ok(_)));
+            let without = !matches!(top.rate, Some(Ok(_))) && !top.needs_no_orbits();
             // Next to the crossover the orbits of a family go before the one of the
             // row: they meet it where it takes over, and nowhere before.
             let is_far = ratio >= CrossoverFamily::OWN_ORBIT_FROM;
@@ -989,7 +990,11 @@ impl<'a> Tops<'a> {
         });
         let (rate, soft) = match both {
             Ok((rate, shift)) => (Ok(rate), shift.map_err(text).transpose()),
-            Err(error) => (Err(text(error)), None),
+            Err(error) => {
+                let reason = text(error);
+                let soft = reason.contains(MISFIT).then(|| Err(reason.clone()));
+                (Err(reason), soft)
+            }
         };
         AtTop {
             rate: Some(rate),
@@ -1005,8 +1010,17 @@ impl AtTop {
         rate.map_or(f64::INFINITY, |rate| rate.bar.along())
     }
 
-    /// Whether orbits could not make the bar much smaller.
+    /// Whether the energies of the surface refuse the integral over the soft modes.
+    fn misfit(&self) -> bool {
+        matches!(&self.soft, Some(Err(reason)) if reason.contains(MISFIT))
+    }
+
+    /// Whether orbits could not make the bar much smaller. Where the energies of the
+    /// surface refuse the soft modes, nothing else has what those do.
     fn needs_no_orbits(&self) -> bool {
+        if self.rate.is_some() && self.misfit() {
+            return true;
+        }
         let Some(Ok(rate)) = &self.rate else {
             return false;
         };
@@ -1029,8 +1043,10 @@ impl AtTop {
             .and_then(|soft| soft.as_ref().ok())
             .map_or(0.0, Shift::apart);
         let along = self.along();
+        let misfit = self.misfit();
         let of_orbits = (UniformSource::Orbits, false);
         match (self.rate, orbits) {
+            (Some(Err(reason)), Err(_)) if misfit => (Err(reason), of_orbits),
             (Some(Err(reason)), Err(orbits)) => (
                 Err(format!("{orbits}. The barrier top gives no rate: {reason}")),
                 of_orbits,
@@ -1221,7 +1237,13 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
 
 /// Why the integral over the soft mode of the row was begun and has no end.
 fn unfinished<'a>(config: &WorkflowConfig, row: &'a RateRecord) -> Option<&'a str> {
-    soft_refusal(config, row).filter(|why| why.contains(UNFINISHED) || why.contains(NEAR_SPLIT))
+    let at_saddle = || {
+        let estimate = row.bend_estimate.as_ref().filter(|_| row.bend.is_none())?;
+        (estimate.refusal.as_deref()).filter(|why| why.contains(MISFIT))
+    };
+    soft_refusal(config, row)
+        .filter(|why| why.contains(UNFINISHED) || why.contains(NEAR_SPLIT))
+        .or_else(at_saddle)
 }
 
 /// Why the integral over the soft mode of the row was refused.
@@ -2356,6 +2378,20 @@ pub(super) mod tests {
         assert!(!needless(0.15, false, Some(1.4)));
         assert!(needless(0.15, false, Some(1.6)));
         assert!(!at_top(Err("why".into()), None).needs_no_orbits());
+        let misfit = || format!("the energies {MISFIT}");
+        let soft = |reason: String, rate| AtTop {
+            soft: Some(Err(reason)),
+            ..at_top(rate, None)
+        };
+        assert!(soft(misfit(), Ok(from_top(0.15, false))).needs_no_orbits());
+        assert!(soft(misfit(), Err(misfit())).needs_no_orbits());
+        assert!(!soft("why".into(), Ok(from_top(0.15, false))).needs_no_orbits());
+        // Below the crossover the orbits give the rate.
+        let below = AtTop {
+            rate: None,
+            ..soft(misfit(), Err("why".into()))
+        };
+        assert!(!below.needs_no_orbits());
         assert!(!AtTop::default().needs_no_orbits());
     }
 
@@ -3272,6 +3308,22 @@ pub(super) mod tests {
         for (reason, status) in [(&unfinished[..], BEND_UNFINISHED), ("no path", "ok")] {
             let mut row = with(Some(BendSummary::refused(reason.to_string())), None);
             row.recommended = Some(best(Formula::Plain, 78.0));
+            settle(&config(""), &mut row);
+            assert_eq!(row.status, status);
+            assert!(row.warning.expect("a warning").contains(reason));
+        }
+
+        // The same for the integral at the saddle.
+        for (reason, status) in [
+            (&format!("the energies {MISFIT}")[..], BEND_UNFINISHED),
+            ("no path", "ok"),
+        ] {
+            let mut row = with(None, None);
+            row.bend_estimate = Some(BendEstimate {
+                refusal: Some(reason.to_string()),
+                ..BendEstimate::default()
+            });
+            row.recommended = Some(best(Formula::Uniform, 78.0));
             settle(&config(""), &mut row);
             assert_eq!(row.status, status);
             assert!(row.warning.expect("a warning").contains(reason));

@@ -660,7 +660,7 @@ mod tests {
             energies.sort_by(|a, b| b.total_cmp(a));
             energies
         };
-        let (a, b, c) = (3.14, 3.1, 3.12);
+        let (a, b, c) = (3.15, 3.1, 3.12);
         let first = energies([a, b, c]);
         assert!(first[4] > 1e-6 && first[5] < 1e-12, "{first:?}");
         for sides in [[a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]] {

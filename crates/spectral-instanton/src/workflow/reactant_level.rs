@@ -200,7 +200,7 @@ pub struct LevelBar {
     pub stiff_modes: Option<f64>,
 }
 
-pub(super) const CSV_COLUMNS: [&str; 11] = [
+pub(super) const CSV_COLUMNS: [&str; 10] = [
     "reactant_level_hartree",
     "reactant_level_bar_hartree",
     "reactant_level_mean_energy_hartree",
@@ -210,7 +210,6 @@ pub(super) const CSV_COLUMNS: [&str; 11] = [
     "reactant_level_bar_orbits",
     "reactant_level_bar_level",
     "reactant_level_bar_first_order",
-    "reactant_level_bar_stiff_modes",
     "reactant_level_refusal",
 ];
 
@@ -227,7 +226,6 @@ pub(super) fn cells(row: &RateRecord) -> [String; CSV_COLUMNS.len()] {
         of(|level| level.bar.orbits),
         of(|level| level.bar.level),
         of(|level| level.bar.first_order),
-        of(|level| level.bar.stiff_modes),
         level
             .and_then(|level| level.refusal.clone())
             .unwrap_or_default(),

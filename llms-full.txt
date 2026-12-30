@@ -4307,10 +4307,9 @@ reactant_level_hartree, reactant_level_bar_hartree,
 reactant_level_mean_energy_hartree, reactant_level_spread_hartree,
 reactant_level_shift, reactant_level_bar_threshold,
 reactant_level_bar_orbits, reactant_level_bar_level,
-reactant_level_bar_first_order, reactant_level_bar_stiff_modes,
-reactant_level_refusal, charge,
+reactant_level_bar_first_order, reactant_level_refusal, charge,
 charge_note, bar_energies, force_noise, force_noise_allowed,
-uniform_bar_soft_modes
+uniform_bar_soft_modes, reactant_level_bar_stiff_modes
 #+end_src
 
 With =[rate_constant]= these follow:

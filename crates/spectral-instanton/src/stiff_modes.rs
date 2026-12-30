@@ -1055,7 +1055,7 @@ impl<P: Pes> Problem<'_, '_, P> {
             let shrinks = last.is_none_or(|last| size <= 0.7 * last);
             // Noise of the surface can end the search before the last digits.
             let small = size < 1e-4;
-            if !(size <= LARGEST_STEP) || !(shrinks || small) {
+            if size.is_nan() || size > LARGEST_STEP || !(shrinks || small) {
                 return Ok(None);
             }
             if size < STILL || (small && !shrinks) {

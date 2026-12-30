@@ -511,14 +511,21 @@ impl Pass {
 /// soft mode is not. The closest to `x` is taken, no farther from it than the first saddle is.
 /// With `beyond` it can also lie farther on in the direction of `x`: on a level floor a search
 /// stops anywhere on the way.
+///
+/// Ten equal atoms have too many names to look at all of them. Close to `x` few of them fit,
+/// so the look begins there. An error says that names were left at the distance where it got
+/// to: whether the symmetry number counts the second saddle is then not known.
 pub(crate) fn image(
     system: &ColdSystem<'_>,
     hessian: &[f64],
     x: &[f64],
     beyond: bool,
 ) -> Result<Option<Pass>, SiError> {
-    /// Most ways to name the atoms that are looked at.
+    /// Most steps through the names of the atoms at one distance from `x`.
     const NAMES: usize = 200_000;
+    /// The first of these distances in bohr, and from one to the next.
+    const CLOSE: f64 = 0.05;
+    const WIDER: f64 = 4.0;
     /// Least move of an atom to another place, in bohr.
     const MOVED: f64 = 1.0e-2;
     if !system.molecule {
@@ -544,56 +551,73 @@ pub(crate) fn image(
         dot(&apart(system.x_ts, i, j), &apart(&step, i, j)) / distance(system.x_ts, i, j)
     };
     let atoms = x.len() / 3;
-    let mut taken = Vec::with_capacity(atoms);
-    let mut next = 0;
     let mut best: Option<(f64, Vec<f64>)> = None;
-    // Every way to name the atoms of the second saddle, one after the other.
-    for _ in 0..NAMES {
-        let i = taken.len();
-        if i == atoms {
-            let forward: f64 = (0..atoms)
-                .flat_map(|i| (0..i).map(move |j| (i, j)))
-                .map(|(i, j)| change(i, j) * change(taken[i], taken[j]))
-                .sum();
-            for side in [1.0, -1.0].into_iter().filter(|_| forward > 0.0) {
-                let mut other = vec![0.0; x.len()];
-                for (i, &name) in taken.iter().enumerate() {
-                    other[3 * name] = side * system.x_ts[3 * i];
-                    other[3 * name + 1..3 * name + 3]
-                        .copy_from_slice(&system.x_ts[3 * i + 1..3 * i + 3]);
-                }
-                let place = Placement::new(&other, system.x_ts, system.masses, motion)?;
-                let other = place.placed(&other);
-                let off = farthest(&other, x);
-                let known = best.as_ref().map_or(reach, |(off, _)| *off);
-                // A symmetry that the saddle has leaves it in its place.
-                let moved = farthest(&other, system.x_ts);
-                if off < known && moved > MOVED && (off <= way || off + 0.5 * way <= moved) {
-                    best = Some((off, other));
+    let mut within = CLOSE.min(reach);
+    loop {
+        let mut taken = Vec::with_capacity(atoms);
+        let mut next = 0;
+        let mut all = false;
+        // Every way to name the atoms of the second saddle, one after the other.
+        for _ in 0..NAMES {
+            let i = taken.len();
+            if i == atoms {
+                let forward: f64 = (0..atoms)
+                    .flat_map(|i| (0..i).map(move |j| (i, j)))
+                    .map(|(i, j)| change(i, j) * change(taken[i], taken[j]))
+                    .sum();
+                for side in [1.0, -1.0].into_iter().filter(|_| forward > 0.0) {
+                    let mut other = vec![0.0; x.len()];
+                    for (i, &name) in taken.iter().enumerate() {
+                        other[3 * name] = side * system.x_ts[3 * i];
+                        other[3 * name + 1..3 * name + 3]
+                            .copy_from_slice(&system.x_ts[3 * i + 1..3 * i + 3]);
+                    }
+                    let place = Placement::new(&other, system.x_ts, system.masses, motion)?;
+                    let other = place.placed(&other);
+                    let off = farthest(&other, x);
+                    let known = best.as_ref().map_or(within, |(off, _)| *off);
+                    // A symmetry that the saddle has leaves it in its place.
+                    let moved = farthest(&other, system.x_ts);
+                    if off < known && moved > MOVED && (off <= way || off + 0.5 * way <= moved) {
+                        best = Some((off, other));
+                    }
                 }
             }
-        }
-        let fits = |other: &usize| {
-            system.masses[3 * i] == system.masses[3 * other]
-                && !taken.contains(other)
-                && (0..i).all(|j| {
-                    let there = distance(x, *other, taken[j]);
-                    (distance(system.x_ts, i, j) - there).abs() < 2.0 * 3.0_f64.sqrt() * reach
-                })
-        };
-        let found = if i < atoms {
-            (next..atoms).find(fits)
-        } else {
-            None
-        };
-        match (found, taken.is_empty()) {
-            (Some(other), _) => {
-                taken.push(other);
-                next = 0;
+            let fits = |other: &usize| {
+                system.masses[3 * i] == system.masses[3 * other]
+                    && !taken.contains(other)
+                    && (0..i).all(|j| {
+                        let there = distance(x, *other, taken[j]);
+                        (distance(system.x_ts, i, j) - there).abs() < 2.0 * 3.0_f64.sqrt() * within
+                    })
+            };
+            let found = if i < atoms {
+                (next..atoms).find(fits)
+            } else {
+                None
+            };
+            match (found, taken.is_empty()) {
+                (Some(other), _) => {
+                    taken.push(other);
+                    next = 0;
+                }
+                (None, true) => {
+                    all = true;
+                    break;
+                }
+                (None, false) => next = taken.pop().map_or(atoms, |last| last + 1),
             }
-            (None, true) => break,
-            (None, false) => next = taken.pop().map_or(atoms, |last| last + 1),
         }
+        if !all {
+            return Err(SiError::runtime(
+                "the molecule has too many equal atoms to tell whether that place is the saddle \
+                 again, which its symmetry number would count",
+            ));
+        }
+        if best.is_some() || within >= reach {
+            break;
+        }
+        within = (WIDER * within).min(reach);
     }
     best.map(|(_, x)| {
         Ok(Pass {

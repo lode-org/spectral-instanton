@@ -913,7 +913,8 @@ fn h_ch4_cbe_example_runs_end_to_end() {
     // resonance of the bend takes 3,700 of them.
     assert!(row["bend"].is_null() && row["warning"].is_null());
     let total = &row["total_evaluations"]["gradient_equivalents"];
-    assert!(total.as_u64().expect("total") < 34_000, "{total}");
+    let calls = total.as_u64().expect("total");
+    assert!(calls < 34_000, "{calls}");
     let recommended = row["recommended"].clone();
     let estimate = |key: &str| row["bend_estimate"][key].as_f64().expect("estimate");
     let known = estimate("shift").abs() + estimate("bar");
@@ -934,7 +935,8 @@ fn h_ch4_cbe_example_runs_end_to_end() {
         [best, &recommended].map(|rate| rate["bar"].as_f64().expect("recommended bar"));
     assert!((with - without).abs() < 0.04, "{without} {with}");
     let total = &row["total_evaluations"]["gradient_equivalents"];
-    assert!(total.as_u64().expect("total") > 400_000, "{total}");
+    let integral = total.as_u64().expect("total") - calls;
+    assert!((5_000..60_000).contains(&integral), "{integral}");
     assert_eq!(row["bend"]["gaussian"]["ln_kappa"], row["ln_kappa"]);
     assert_eq!(row["bend"]["straight_orbit_morse_index"], 1);
     let integrated = row["bend"]["integrated"]["ln_kappa"]
@@ -1017,7 +1019,13 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     assert_eq!(bend["gaussian"]["morse_index"], 1);
     assert_eq!(bend["integrated"]["ln_kappa"], row["ln_kappa"]);
     let ln_kappa = row["ln_kappa"].as_f64().expect("integrated rate");
-    let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
+    // The part of the Gaussian rate has what the jump in the forces of this
+    // surface does, which is more than an error of the integral.
+    let bars = bend["integrated"]["bar"].as_object().expect("bars");
+    let bar: f64 = ["beads", "radial", "angular", "cut", "coordinate"]
+        .map(|part| bars[part].as_f64().expect(part))
+        .iter()
+        .sum();
     let referee = CBE_50K_STRAIGHT + CBE_50K_SHIFT;
     assert!(
         (ln_kappa - referee).abs() <= bar && bar < 0.05,
@@ -1025,8 +1033,14 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     );
     let gaussian = bend["gaussian"]["ln_kappa"].as_f64().expect("bent orbit");
     assert!((gaussian - ln_kappa - 4.54).abs() < 0.05, "{gaussian}");
-    assert_eq!(row["recommended"]["formula"], "bend-integrated");
-    assert_eq!(row["recommended"]["ln_kappa"], row["ln_kappa"]);
+    // Energies below the lowest level of the reactants count for little here.
+    let recommended = &row["recommended"];
+    assert_eq!(
+        recommended["formula"],
+        "bend-integrated-from-reactant-level"
+    );
+    let without = recommended["ln_kappa"].as_f64().expect("rate") - ln_kappa;
+    assert!((-0.02..0.0).contains(&without), "{without}");
     let reach = row["recommended"]["bar"].as_f64().expect("a wide bar");
     assert!(reach >= ln_kappa, "{reach}");
 

@@ -125,7 +125,7 @@ pub(super) fn record<P: Pes>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pes::CallTally;
     use crate::{CoupledWell, PesDeriv};
@@ -401,7 +401,7 @@ mod tests {
     /// the other. Its bend is doubly degenerate and softens away from the
     /// saddle, and the straight orbit has index 3 at 120 K. Three light atoms
     /// on one side make the bent orbits distinct.
-    struct SoftBend;
+    pub(crate) struct SoftBend;
 
     impl SoftBend {
         /// Springs at rest at the saddle: two atoms and the stiffness.
@@ -421,7 +421,7 @@ mod tests {
             (1, 5, 0.0005),
         ];
 
-        fn geometry() -> Geometry {
+        pub(crate) fn geometry() -> Geometry {
             let half = 0.75_f64.sqrt() * 1.8;
             let coordinates_bohr = vec![
                 0.0, 0.0, 0.0, 0.0, 0.0, 2.5, 0.0, 0.0, 5.0, 1.8, 0.0, -0.7, -0.9, half, -0.7,
@@ -650,8 +650,10 @@ mod tests {
             let (found, moved) = run(&file, settings);
             assert!(moved, "three decimals miss the saddle");
             for (found, expected) in found.iter().zip(expected) {
+                // The rings of the integral stop within 5e-4 bohr of the best
+                // ones, which leaves the fifth digit to their start.
                 assert!(
-                    (found - expected).abs() < 1.0e-6,
+                    (found - expected).abs() < 1.0e-4,
                     "{settings}: {found} {expected}"
                 );
             }
@@ -738,7 +740,7 @@ mod tests {
         assert_eq!([forces + 2, hvps + 24], received);
     }
 
-    fn system_of<'a>(geometry: &'a Geometry, x_ts: &'a [f64]) -> ColdSystem<'a> {
+    pub(crate) fn system_of<'a>(geometry: &'a Geometry, x_ts: &'a [f64]) -> ColdSystem<'a> {
         ColdSystem {
             masses: &geometry.masses_au,
             x_ts,
@@ -748,7 +750,7 @@ mod tests {
         }
     }
 
-    fn orbit_of_soft_bend(system: &ColdSystem<'_>, beta: f64) -> Orbit {
+    pub(crate) fn orbit_of_soft_bend(system: &ColdSystem<'_>, beta: f64) -> Orbit {
         let mut found = None;
         crate::cold::cold_ln_kappa_with_orbit(
             &mut SoftBend,
@@ -788,7 +790,7 @@ mod tests {
         saddle: &mut Option<Vec<f64>>,
     ) -> Result<(f64, f64), SiError> {
         let found =
-            crate::bend::estimated_shifts(&mut SoftBend, system, beta, orbit, saddle, true)?;
+            crate::bend::estimated_shifts(&mut SoftBend, system, beta, orbit, saddle, true, None)?;
         let chosen = crate::bend::softest_candidate(&found);
         found.into_iter().nth(chosen).expect("a pair").shift
     }
@@ -807,6 +809,22 @@ mod tests {
         assert!((estimate(beta).expect("an estimate").0 - measured).abs() < 1.0e-8);
         // The ring of a colder orbit is unstable or lost.
         assert!(estimate(beta * 220.0 / 120.0).is_err());
+        // Two pairs can be the bend here. Both are compared by the whole estimate,
+        // however soft the first is.
+        let with = |enough| {
+            let mut soft = SoftBend;
+            let mut pes = CallTally::new(&mut soft);
+            let saddle = &mut None;
+            let found = crate::bend::estimated_shifts(
+                &mut pes, &system, beta, &orbit, saddle, true, enough,
+            )
+            .expect("the pairs");
+            let shifts = found.into_iter().map(|pair| pair.shift.expect("a shift"));
+            (shifts.collect::<Vec<_>>(), pes.products)
+        };
+        let whole = with(None);
+        assert!(whole.0.len() > 1, "{whole:?}");
+        assert_eq!(with(Some(0.1)), whole);
     }
 
     /// The axes of the bend plane do not turn with the molecule, so each of these
@@ -880,6 +898,54 @@ mod tests {
             .map(|(a, b)| a * b)
             .sum();
         assert!((overlap.abs() - 1.0).abs() < 1.0e-9, "{overlap}");
+    }
+
+    #[test]
+    fn the_integral_takes_the_orbit_of_the_row() {
+        let geometry = SoftBend::geometry();
+        let system = ColdSystem {
+            masses: &geometry.masses_au,
+            x_ts: &geometry.coordinates_bohr,
+            e_ts: SoftBend::at(&geometry.coordinates_bohr).0,
+            molecule: true,
+            periodic: false,
+        };
+        let mut orbit = None;
+        let rate = crate::cold::cold_ln_kappa_with_orbit(
+            &mut SoftBend,
+            &system,
+            1.0 / (KB_DEFAULT * 200.0),
+            ColdOptions::default(),
+            |coeff, k_count, map| {
+                orbit = Some(Orbit::new(coeff, k_count, map));
+                Ok(())
+            },
+        )
+        .expect("a rate");
+        let orbit = orbit.expect("an orbit");
+        let [given, fresh] = [true, false].map(|given| {
+            let solved = given.then_some(crate::bend::Solved {
+                orbit: &orbit,
+                rate: Ok(&rate),
+            });
+            let mut surface = SoftBend;
+            let mut pes = CallTally::new(&mut surface);
+            let bend = crate::bend::integrated_rate_watched(
+                &mut pes,
+                &system,
+                200.0,
+                solved,
+                ColdOptions::default,
+                &crate::BendSettings::default(),
+                None,
+                |_| {},
+            )
+            .expect("an integral");
+            assert_eq!([bend.forces, bend.hvps], [pes.geometries, pes.products]);
+            bend
+        });
+        assert_eq!(given.log_kappa, fresh.log_kappa);
+        assert!(given.forces < fresh.forces && given.hvps < fresh.hvps);
     }
 
     #[test]

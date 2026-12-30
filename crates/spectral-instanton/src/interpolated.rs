@@ -180,7 +180,7 @@ pub(crate) fn interpolated_with_orbit<P: Pes>(
     let mut run = |pes: &mut CountedPes<'_>, options: &mut ColdOptions<'_>, start: Option<&_>| {
         orbit.forget();
         let keep = |coeff: &[f64], k_count, map| orbit.keep(coeff, k_count, map);
-        converged(pes, system, beta, options, start, most, keep)
+        converged(pes, system, beta, options, (start, missed), most, keep)
     };
     let found = if most.is_some() {
         run(&mut CountedPes::new(pes), &mut options, None).map(|found| (found, None))
@@ -201,7 +201,7 @@ fn converged<P: Pes>(
     system: &ColdSystem<'_>,
     beta: f64,
     options: &mut ColdOptions<'_>,
-    start: Option<&NearOrbit>,
+    (start, missed): (Option<&NearOrbit>, Missed),
     most: Option<usize>,
     mut observe: impl FnMut(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<InterpolatedRate, SiError> {
@@ -209,7 +209,9 @@ fn converged<P: Pes>(
     let mut surface: &mut dyn Pes = pes;
     let session = RefCell::new(Session::new(&mut surface, system.masses));
     let refused = match on_points(&session, system, beta, options, start, most, &mut observe) {
-        Err(error) if most.is_none() && session.borrow().has_orbit() => error,
+        Err(error) if most.is_none() && session.borrow().has_orbit() && !missed.takes(&error) => {
+            error
+        }
         found => return found,
     };
     // Products with different steps scatter in the Hessians, and would in the
@@ -2279,7 +2281,7 @@ mod tests {
                 &system,
                 beta,
                 &mut options,
-                None,
+                (None, Missed::Refused),
                 None,
                 |_, _, _| {
                     pass += 1;

@@ -39,7 +39,7 @@ const NEIGHBOUR_TOLERANCE: f64 = 0.1;
 const ESTIMATE_MARGIN: f64 = 1.5;
 /// Largest estimate that a rate goes without the integral for, whatever its bar
 /// is. A softer bend is close to the temperature where the orbit splits.
-const ESTIMATE_LIMIT: f64 = 0.3;
+pub(super) const ESTIMATE_LIMIT: f64 = 0.3;
 
 /// Where the plain rate ends, and the orbits that carry the uniform one there.
 #[derive(Clone, Debug, Default, Serialize)]

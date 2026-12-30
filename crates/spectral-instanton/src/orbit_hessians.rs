@@ -311,7 +311,7 @@ pub(crate) fn or_on_the_surface<P: Pes, R>(
             Ok(rate) => return Ok((rate, abandoned)),
             Err(error) => error,
         };
-        if matches!(error, SiError::ForceNoise { .. }) {
+        if matches!(error, SiError::ForceNoise { .. }) || missed.takes(&error) {
             return Err(error);
         }
         if let Some((_, before)) = start {
@@ -349,8 +349,18 @@ pub(crate) enum Missed {
     /// The refusal, with the orbit it is about. An integral over the mode that
     /// makes this orbit unstable starts from it.
     Refused,
+    /// The same where the caller asks for this orbit whatever its index is. The
+    /// index then stands without another run.
+    AnyIndex,
     /// A search for that orbit.
     Searched,
+}
+
+impl Missed {
+    /// Whether `error` is an answer that no other route has to confirm.
+    pub(crate) fn takes(self, error: &SiError) -> bool {
+        self == Missed::AnyIndex && matches!(error, SiError::Index { .. })
+    }
 }
 
 #[cfg(test)]

@@ -10,10 +10,10 @@ use super::anharmonic;
 use super::crossover::{self, counted, PathSummary};
 use super::rate_constant::HARTREE_TO_WAVENUMBER;
 use super::{
-    cold_options, integrates_bend, Formula, RateFormula, RateRecord, SurfaceSnapshot,
-    WorkflowConfig, WorkflowReport,
+    cold_options, integrates_bend, production_options, Formula, RateFormula, RateRecord,
+    SurfaceSnapshot, WorkflowConfig, WorkflowReport,
 };
-use crate::bend::{straight_orbit_over_bend, BendSettings, Pair};
+use crate::bend::{straight_orbit_over_bend, Pair};
 use crate::bend_channels::PathEnd;
 use crate::cbe::saddle_modes;
 use crate::cold::system_motion;
@@ -471,7 +471,8 @@ fn orbit_at<P: Pes>(
 ) -> Result<OwnOrbit, SiError> {
     let beta = beta_c * ratio;
     if reach == Reach::SoftMode {
-        return straight_orbit_over_bend(pes, system, beta, &BendSettings::default(), pair);
+        let options = || production_options(config);
+        return straight_orbit_over_bend(pes, system, beta, options, pair);
     }
     let rate = cold_ln_kappa_with_options(pes, system, beta, cold_options(config))?;
     OwnOrbit::new(pes, system, beta, beta_c, &rate)

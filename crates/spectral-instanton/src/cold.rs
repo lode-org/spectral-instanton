@@ -5768,6 +5768,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         self.linear.corrector = self.linear.correctors;
         self.linear.correctors += 1;
         let mut previous_forcing: Option<(f64, f64)> = None;
+        let mut shortened_before = false;
         let mut point = start;
         let mut local = self.local(&point)?;
         let mut built: Option<Precond> = None;
@@ -5899,6 +5900,8 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 .tolerance(g, previous_forcing, target, derived)?;
             let rel = if self.interpolation.is_some() && local.curvature.is_some() {
                 rel.min(orbit_hessians::FORCING)
+            } else if shortened_before {
+                rel.min(FORCING_BESIDE_A_SOFT_MODE)
             } else {
                 rel
             };
@@ -6038,6 +6041,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         s1 = short_s;
                         actual = short_actual;
                         g1 = inf_norm(&trial_local.rq)?;
+                        shortened_before = true;
                         break;
                     }
                 }
@@ -6671,6 +6675,11 @@ const RELAXATIONS: usize = 4;
 /// Largest relative residual of the linear solve for the last correction of
 /// an orbit, by which the orbit's error is measured.
 const LAST_CORRECTION_FORCING: f64 = 0.1;
+
+/// The same for the steps of a corrector that had to shorten one. The residual
+/// can meet its target there while the orbit is still far off along its softest
+/// direction, which holds almost nothing of the residual.
+const FORCING_BESIDE_A_SOFT_MODE: f64 = 1e-6;
 
 /// Lowest crossover temperature in kelvin at which the plain limit of the
 /// residual keeps the error of an orbit well inside its bar.
@@ -8674,6 +8683,7 @@ fn with_own_rotor<P: Pes>(
         accuracy,
         SEEDED_RETRIES,
         ColdRotors::Any,
+        false,
     )?;
     let total = |a: u64, b: u64| {
         a.checked_add(b)
@@ -9087,8 +9097,8 @@ impl ColdOrbit {
         system: &ColdSystem<'_>,
         principal_axes: bool,
         last: &LastCorrection,
-        spent: u64,
-    ) -> Result<Option<Self>, SiError> {
+        (gradients, products): (u64, u64),
+    ) -> Result<Result<Self, u64>, SiError> {
         let mut point = self.point.clone();
         for (slot, step) in point.coeff.iter_mut().zip(&last.step) {
             *slot += step;
@@ -9097,7 +9107,7 @@ impl ColdOrbit {
         let rotor = self.rotor.as_ref();
         let mut local = local_at(pes, &mut counter, system, rotor, principal_axes, &point)?;
         if !(inf_norm(&local.rq)? < inf_norm(&self.local.rq)?) {
-            return Ok(None);
+            return Ok(Err(counter.gradient));
         }
         let left = last.left - 1.0;
         local.from_half = self.local.from_half;
@@ -9113,15 +9123,15 @@ impl ColdOrbit {
             a.checked_add(b)
                 .ok_or_else(|| SiError::runtime("the surface call count overflowed"))
         };
-        Ok(Some(Self {
+        Ok(Ok(Self {
             saddle: self.saddle.clone(),
             rotor: self.rotor.clone(),
             residual_norm: inf_norm(&mass_scaled(&local.eval.residual, system.masses))?,
             contraction_diagnostic: left * last.size,
             point,
             local,
-            forces: total(self.forces, counter.gradient)?,
-            hvps: total(self.hvps, spent)?,
+            forces: total(total(self.forces, counter.gradient)?, gradients)?,
+            hvps: total(self.hvps, products)?,
             newton: self.newton.clone(),
             rung_lams: self.rung_lams.clone(),
             ..*self
@@ -9159,6 +9169,7 @@ fn cold_ln_kappa_seeded<P: Pes>(
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
         options.determinant,
+        false,
         |_, _, _| Ok(()),
     )
 }
@@ -9192,6 +9203,7 @@ pub fn cold_ln_kappa_from_orbit<P: Pes>(
         false,
         false,
         ColdDeterminant::UniformStormer,
+        false,
         |_, _, _| Ok(()),
     )
 }
@@ -9219,6 +9231,45 @@ pub fn cold_ln_kappa_from_uniform_on_map<P: Pes>(
     uniform: &[f64],
     seed_k: usize,
     prescribed: Option<ChirpMap>,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
+    let seed = (uniform, seed_k);
+    rate_from_uniform(pes, system, beta, options, seed, prescribed, false, observe)
+}
+
+/// [`cold_ln_kappa_from_uniform`] for a caller with nothing to fall back on. A
+/// step that overshoots is halved: an orbit about to split has directions so
+/// soft that the first step from a good seed is a long one.
+pub(crate) fn cold_ln_kappa_from_ring<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: ColdOptions<'_>,
+    uniform: &[f64],
+    seed_k: usize,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
+    rate_from_uniform(
+        pes,
+        system,
+        beta,
+        options,
+        (uniform, seed_k),
+        None,
+        true,
+        observe,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rate_from_uniform<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: ColdOptions<'_>,
+    (uniform, seed_k): (&[f64], usize),
+    prescribed: Option<ChirpMap>,
+    halve: bool,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
     if options.fluctuation == ColdFluctuation::DtnPanels {
@@ -9272,6 +9323,7 @@ pub fn cold_ln_kappa_from_uniform_on_map<P: Pes>(
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
         options.determinant,
+        halve,
         observe,
     )
 }
@@ -9354,6 +9406,7 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
         options.estimate.fairgrieve_jepson,
         options.certify.jacobi_flow,
         options.determinant,
+        false,
         observe,
     )
 }
@@ -9493,6 +9546,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
         options.accuracy()?,
         SEEDED_RETRIES,
         options.rotors,
+        false,
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     Ok(ChirpedOrbit {
@@ -9516,9 +9570,10 @@ fn correct_seeded_rate<P: Pes>(
     fairgrieve_jepson: bool,
     flow_gate: bool,
     determinant: ColdDeterminant,
+    halve: bool,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    // One attempt: the callers of the seeded rate fall back on its refusal.
+    // One attempt: the other callers of the seeded rate fall back on its refusal.
     let orbit = correct_seeded_orbit(
         pes,
         system,
@@ -9530,6 +9585,7 @@ fn correct_seeded_rate<P: Pes>(
         accuracy,
         1,
         ColdRotors::Same,
+        halve,
     )?;
     let accuracy = accuracy.beside(orbit.force_noise);
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
@@ -9569,6 +9625,7 @@ fn correct_seeded_orbit<P: Pes>(
     accuracy: Accuracy,
     attempts: usize,
     rotors: ColdRotors,
+    halve: bool,
 ) -> Result<ColdOrbit, SiError> {
     let d = system.masses.len();
     if system.x_ts.len() != d || d == 0 {
@@ -9628,7 +9685,7 @@ fn correct_seeded_orbit<P: Pes>(
         reference: None,
         stale: false,
         interpolation: None,
-        shorten_overshoot: false,
+        shorten_overshoot: halve,
         trace: None,
     };
     let mut point = Point {
@@ -14021,13 +14078,6 @@ fn finish_with_hill<P: Pes>(
         .and_then(|sum| sum.checked_add(saddle_again))
         .and_then(|sum| sum.checked_add(index_hvps))
         .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
-    // A product that was read from a known Hessian is not a call.
-    let det_hvps = if reads_nodes {
-        index_hvps + pes.products
-    } else {
-        det_hvps
-    };
-    let node_gradients = pes.gradients;
     let measured = local
         .correction
         .as_ref()
@@ -14105,6 +14155,13 @@ fn finish_with_hill<P: Pes>(
     let det_hvps = det_hvps
         .checked_add(error_products)
         .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
+    // A product that was read from a known Hessian is not a call.
+    let det_hvps = if reads_nodes {
+        index_hvps + pes.products
+    } else {
+        det_hvps
+    };
+    let mut node_gradients = pes.gradients;
     // Products from noisy forces have an error of their own, and the measured
     // error of the orbit holds it as well. Below it the two cannot be told
     // apart, and moving the orbit would only draw the noise again.
@@ -14123,18 +14180,21 @@ fn finish_with_hill<P: Pes>(
             && correction.left >= 1.0
             && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
     }) {
-        let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
-        if let Some(orbit) = moved {
-            // The wrapper above is rebuilt on the surface underneath, so a
-            // corrected orbit does not nest another NodeHessians.
-            return finish_with_hill(
-                &mut pes.surface,
-                FinishParams {
-                    orbit: &orbit,
-                    ..params
-                },
-                hill,
-            );
+        let spent = (node_gradients + link_forces, det_hvps);
+        match orbit.corrected(pes, system, principal_axes, correction, spent)? {
+            Err(more) => node_gradients += more,
+            Ok(orbit) => {
+                // The wrapper above is rebuilt on the surface underneath, so a
+                // corrected orbit does not nest another NodeHessians.
+                return finish_with_hill(
+                    &mut pes.surface,
+                    FinishParams {
+                        orbit: &orbit,
+                        ..params
+                    },
+                    hill,
+                );
+            }
         }
     }
     let log_kappa = det_raw + phase + log_rot.value + log_2sinh - action;

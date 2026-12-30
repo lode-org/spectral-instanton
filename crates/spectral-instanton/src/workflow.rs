@@ -18,7 +18,7 @@ use rgpot_core::engine::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::bend::{softest_candidate, Candidate, OtherPairs, Pair, NEAR_SPLIT};
+use crate::bend::{softest_candidate, Candidate, OtherPairs, Pair, Solved, NEAR_SPLIT};
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::line;
 use crate::pes::unit_directions;
@@ -58,7 +58,7 @@ pub(crate) mod saddle;
 mod symmetry;
 mod text;
 mod torsion;
-mod uniform;
+pub(crate) mod uniform;
 
 pub use anharmonic::{
     AnharmonicBar, AnharmonicCalls, AnharmonicConfig, AnharmonicSummary, ReactantTerm,
@@ -380,7 +380,7 @@ fn default_format() -> OutputFormat {
 pub(crate) struct Geometry {
     pub symbols: Vec<String>,
     pub coordinates_bohr: Vec<f64>,
-    masses_au: Vec<f64>,
+    pub masses_au: Vec<f64>,
     cell_angstrom: [f64; 9],
     /// Axes along which the cell repeats: those with a length that the `pbc`
     /// metadata does not leave open. An XYZ file has none.
@@ -2829,6 +2829,10 @@ fn run_rows<P: Pes>(
         current.failure = current.failure.or(stopped);
         let mut products = ProductError::Estimate(None);
         let mut jump = Jump::default();
+        let negative = match &result {
+            Err(SiError::Index { found, .. }) => Some(*found),
+            _ => None,
+        };
         let result = match (result, &orbit) {
             (Ok(mut row), Some(orbit)) if current.failure.is_none() => {
                 let calls = calls_between(&previous, &current);
@@ -3002,6 +3006,8 @@ fn run_rows<P: Pes>(
                 pes,
                 &system,
                 effective,
+                known_orbit(orbit.as_ref(), solved.as_ref(), negative),
+                || production_options(config),
                 &mut record,
                 &previous,
                 None,
@@ -3146,7 +3152,12 @@ fn run_rows<P: Pes>(
         }
         let undecided =
             integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
-        straight.push(orbit.clone().filter(|_| undecided));
+        straight.push(
+            orbit
+                .clone()
+                .filter(|_| undecided)
+                .map(|orbit| (orbit, solved.clone())),
+        );
         let asks = own_rotor && !failed && record.refusal.is_none();
         if let Some(Orbit {
             coeff,
@@ -3245,13 +3256,14 @@ fn run_rows<P: Pes>(
         .zip(&limited)
         .zip(&orbit_limit)
     {
-        if let Some(orbit) = orbit {
+        if let Some((orbit, solved)) = orbit {
             let started = Instant::now();
             let kelvin = effective_temperature(config, row.temperature_k);
             let beta = 1.0 / (KB_DEFAULT * kelvin);
             let (candidates, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                let enough = Some(crossover::ESTIMATE_LIMIT);
                 let saddle = &mut saddle_hessian;
-                crate::bend::estimated_shifts(pes, &system, beta, &orbit, saddle, true)
+                crate::bend::estimated_shifts(pes, &system, beta, &orbit, saddle, true, enough)
             });
             row.bend_estimate = Some(BendEstimate::new(&candidates, evaluations));
             if crossover::needs_bend(row) {
@@ -3260,6 +3272,8 @@ fn run_rows<P: Pes>(
                     pes,
                     &system,
                     kelvin,
+                    known_orbit(Some(&orbit), solved.as_ref(), None),
+                    || production_options(config),
                     row,
                     &before,
                     candidates.ok(),
@@ -3329,15 +3343,31 @@ fn run_rows<P: Pes>(
     );
 }
 
+/// The straight orbit of a row for the integral over its bend, with the rate or
+/// the count of negative modes. `None` on a route that returns neither.
+fn known_orbit<'o>(
+    orbit: Option<&'o Orbit>,
+    rate: Option<&'o ColdRate>,
+    negative: Option<usize>,
+) -> Option<Solved<'o>> {
+    let rate = rate.map(Ok).or(negative.map(Err))?;
+    orbit.map(|orbit| Solved { orbit, rate })
+}
+
 /// Integrate the rate of `record` over the soft bend, and return the calls of the
 /// surface after it. `before` has those before it. `candidates` are the pairs that
 /// were estimated. `keep` takes the bent orbit that replaces a straight one of
 /// index 3.
+///
+/// `options` never ask for the strict certificate: the determinant of a bent orbit
+/// far below the split cannot give it, and the row is no better than `uncertain`.
 #[allow(clippy::too_many_arguments)]
 fn integrate_bend<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     kelvin: f64,
+    solved: Option<Solved<'_>>,
+    options: impl Fn() -> ColdOptions<'static>,
     record: &mut RateRecord,
     before: &SurfaceSnapshot,
     candidates: Option<Vec<Candidate>>,
@@ -3358,6 +3388,8 @@ fn integrate_bend<P: Pes>(
         pes,
         system,
         kelvin,
+        solved,
+        options,
         &BendSettings::default(),
         candidates,
         |pes| before_bent = Some(monitor(pes)),
@@ -3545,8 +3577,8 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
                 )));
                 return;
             }
-            // The bend solves the straight orbit again. Its integral over its
-            // own Gaussian rate multiplies the rate that the row returns.
+            // The orbit may have been solved again for the integral. Its integral
+            // over its own Gaussian rate multiplies the rate that the row returns.
             let parts = crate::BendBar {
                 gaussian: bar,
                 ..rate.bar

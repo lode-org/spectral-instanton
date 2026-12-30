@@ -88,6 +88,8 @@ impl Families {
     ) -> Option<Size> {
         let plain = (row.recommended.as_ref()).is_some_and(|best| best.formula == Formula::Plain);
         let ln_kappa = row.ln_kappa.filter(|_| plain)?;
+        // The rings behind the size are those of the bend.
+        crate::bend::require_molecule(system).ok()?;
         let beta = 1.0 / (KB_DEFAULT * kelvin);
         let (size, evaluations) = counted(pes, monitor, |pes| {
             let family = self.of(pes, system, beta)?;

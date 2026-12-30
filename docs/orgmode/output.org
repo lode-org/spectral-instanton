@@ -193,7 +193,7 @@ The bend is integrated where the shift with its bar, or 1.5 times the shift, exc
 At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
 ** =energy_integral=
-The plain rate and the integral over the bend take the energies at which the reaction tunnels as a normal distribution about the energy of the orbit. Where that energy nearly jumps with the temperature, as on a barrier with a shoulder, it is none. The row has this object where the bend is integrated or estimated below the crossover and the plain rate was the choice before the bend was looked at.
+The plain rate and the integral over the bend take the energies at which the reaction tunnels as a normal distribution about the energy of the orbit. Where that energy nearly jumps with the temperature, as on a barrier with a shoulder, it is none. A free molecule that is not linear has this object where the bend is integrated or estimated below the crossover and the plain rate was the choice before the bend was looked at.
 
 | Field            | Meaning                                                                                                                  |
 |------------------+--------------------------------------------------------------------------------------------------------------------------|

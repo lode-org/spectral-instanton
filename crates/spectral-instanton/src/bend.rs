@@ -2051,7 +2051,7 @@ fn bent_ring<P: Pes>(
     Err(SiError::runtime("the straight orbit has index 3 but no bent orbit was found").into())
 }
 
-fn require_molecule(system: &ColdSystem<'_>) -> Result<(), SiError> {
+pub(crate) fn require_molecule(system: &ColdSystem<'_>) -> Result<(), SiError> {
     match system_motion(system)? {
         spectral::ExternalMotion::Molecule { linear: false } => Ok(()),
         _ => Err(SiError::value(

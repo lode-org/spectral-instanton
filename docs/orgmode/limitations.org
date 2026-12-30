@@ -111,7 +111,7 @@ With =orbit = "interpolated"= the search reads interpolated Hessians. The orbit 
 - When both searches are refused, the refusal takes about twice as long as with ="direct"=.
 
 * The uniform route is checked by an estimate
-With =route = "uniform"= the bar holds the change of =ln κ= between nested grids, the interpolation of the Hessians and the effect of the orbit's residual. This is an estimate and not a bound.
+With =route = "uniform"= the bar holds the change of =ln κ= between nested grids, the interpolation of the Hessians and the effect of the orbit's residual. This is an estimate and not a bound. It is the numerical error only, so a row is =uncertain= unless =uniform = true= adds the error of the formula.
 
 - It was compared with the chirped route on H + CH4 from 300 K to 60 K, on the =proton= model from 300 K to 45 K, and on a one-atom rgpot surface at 200 K, 150 K and 100 K. The values of =ln κ= differed by less than either bar, at most by =4e-5=. No bent orbit was compared.
 - On H + H2 (BKMP2) at 300 K, 250 K and 200 K the two routes differed by at most =5e-6= in the determinant. The curvature along this orbit has a corner. There the route measures the orbit on a finer grid, takes twice the modes, and adds what each of the two changes to the bar. On a model barrier with a much stronger corner the bar still held the error, but it could exceed =1e-4=, which refuses the rate.

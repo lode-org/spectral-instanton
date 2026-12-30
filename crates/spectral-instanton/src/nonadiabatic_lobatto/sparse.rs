@@ -109,7 +109,8 @@ impl<'a, 'p, R: Pes, P: Pes> ModelAction<'a, 'p, R, P> {
         let (mesh, masses) = (self.action.mesh, &self.action.pair.masses);
         let d = masses.len();
         let panel = |alpha: usize| -> Result<Vec<NodeModel>, SiError> {
-            let length = PanelLength::new(mesh, z, masses, alpha)?;
+            let free = self.action.free_cartesian;
+            let length = PanelLength::new(mesh, z, masses, free, alpha)?;
             let rows = samples[alpha].x.chunks_exact(d);
             let slopes = samples[alpha].gradient.chunks_exact(d);
             let mut models = Vec::new();
@@ -412,6 +413,7 @@ impl Sparse<'_> {
             &self.mesh,
             z,
             samples,
+            self.options.free_cartesian,
             SEARCH_ORDER,
             None,
             &mut |pair, points| {

@@ -552,15 +552,26 @@ const NOISE_STEPS: usize = 3;
 /// to no more than one, and they do not shrink. The steps of a ring that still
 /// moves add up, also where they shrink slowly or not at all for a while. Steps
 /// of an old factor can have changing signs, but shrink fast.
+///
+/// An old factor can be far too stiff along a soft mode, and its steps are then too
+/// short. The next step of a new factor is longer without any noise. So only steps
+/// of new factors end a search, and the first time that others look like noise the
+/// search takes new ones from there on.
 #[derive(Default)]
 pub(crate) struct Steps {
     taken: Vec<Vec<f64>>,
+    /// Steps of a new factor since the last one of an old factor.
+    new: usize,
+    /// Whether every further step has to have a new factor.
+    pub(crate) renew: bool,
 }
 
 impl Steps {
     /// Whether noise ends the search with `step`, of which `largest` is the
-    /// largest component in bohr.
-    pub(crate) fn end_in_noise(&mut self, step: Vec<f64>, largest: f64) -> bool {
+    /// largest component in bohr. `fresh` tells whether its factor is that of the
+    /// ring that it moved.
+    pub(crate) fn end_in_noise(&mut self, step: Vec<f64>, largest: f64, fresh: bool) -> bool {
+        self.new = if fresh { self.new + 1 } else { 0 };
         if !(largest < NOISE) {
             self.taken.clear();
             return false;
@@ -576,7 +587,10 @@ impl Steps {
             longest = longest.max(dot(step, step));
             sum.iter_mut().zip(step).for_each(|(s, v)| *s += v);
         }
-        self.taken.len() == NOISE_STEPS && dot(&sum, &sum) <= longest && 4.0 * length > longest
+        let stalled =
+            self.taken.len() == NOISE_STEPS && dot(&sum, &sum) <= longest && 4.0 * length > longest;
+        self.renew |= stalled;
+        stalled && self.new >= NOISE_STEPS
     }
 
     /// `ring`, where the search ended, as it was before its last step. That step
@@ -978,6 +992,7 @@ impl<'p, P: Pes> Ring<'p, P> {
                 let (step, _) = sector.solve(&factor, &rhs, &[0.0; RIGID]);
                 (self.largest(&step) < SHRINKS * before).then_some((sector, factor, step))
             });
+            let fresh = again.is_none();
             let (sector, factor, step) = match again {
                 Some(again) => again,
                 None => {
@@ -997,11 +1012,11 @@ impl<'p, P: Pes> Ring<'p, P> {
             if largest < settled {
                 return Ok(y);
             }
-            if steps.end_in_noise(step, largest) {
+            if steps.end_in_noise(step, largest, fresh) {
                 self.at_rest.push(steps.unsettled(&y, 0.0));
                 return Ok(y);
             }
-            if self.thrift.is_some() && scale == 1.0 {
+            if self.thrift.is_some() && scale == 1.0 && !steps.renew {
                 factored = Some((sector, factor));
             }
             before = largest;
@@ -1206,7 +1221,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             if largest < STATIONARY {
                 return Ok(y);
             }
-            if steps.end_in_noise(step, largest) {
+            if steps.end_in_noise(step, largest, true) {
                 self.at_rest.push(steps.unsettled(&y, 0.0));
                 return Ok(y);
             }
@@ -1269,7 +1284,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             for (v, s) in y.iter_mut().zip(&step) {
                 *v += s;
             }
-            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest);
+            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest, fresh);
             if largest < 1e-7 || noisy {
                 if noisy {
                     self.unsettled = Some(steps.unsettled(&y, 0.0));
@@ -1281,7 +1296,7 @@ impl<'p, P: Pes> Ring<'p, P> {
                     [slope * multiplier[RIGID], slope * multiplier[RIGID + 1]],
                 ));
             }
-            if largest < 0.2 {
+            if largest < 0.2 && !steps.renew {
                 factored = Some((sector, factor));
             }
             fresh = false;
@@ -1335,6 +1350,18 @@ pub(crate) struct Pair {
 }
 
 impl Pair {
+    /// The pair of modes `first` and `second` at a point, in mass-weighted coordinates.
+    pub(crate) fn at_point(first: &[f64], second: &[f64]) -> Self {
+        Self {
+            beads: 1,
+            plane: first
+                .iter()
+                .zip(second)
+                .flat_map(|(a, b)| [*a, *b])
+                .collect(),
+        }
+    }
+
     /// The vectors on `beads` beads, by linear interpolation.
     fn spread(&self, beads: usize) -> Result<Vec<f64>, SiError> {
         let width = self.plane.len() / self.beads;
@@ -1350,18 +1377,6 @@ impl Pair {
             }));
         }
         orthonormal(&out, 2)
-    /// The pair of modes `first` and `second` at a point, in mass-weighted coordinates.
-    pub(crate) fn at_point(first: &[f64], second: &[f64]) -> Self {
-        Self {
-            beads: 1,
-            plane: first
-                .iter()
-                .zip(second)
-                .flat_map(|(a, b)| [*a, *b])
-                .collect(),
-        }
-    }
-
     }
 
     /// The share of `plane` in this pair, from 0 to 1.
@@ -3454,6 +3469,9 @@ mod tests {
         in_ring: f64,
         from_middle: f64,
         from_end: f64,
+        /// Largest error of a force.
+        noise: f64,
+        calls: u64,
     }
 
     /// Two atoms and the sign of their distance in `u`.
@@ -3489,6 +3507,8 @@ mod tests {
                 in_ring: 0.014_671_754_440_961_178,
                 from_middle: 0.004_311_239_256_160_928,
                 from_end: 0.000_133_431_850_206_083_6,
+                noise: 0.0,
+                calls: 0,
             }
         }
 
@@ -3501,6 +3521,8 @@ mod tests {
                 in_ring: 0.058_737_366_921_863_89 / by,
                 from_middle: 0.013_809_317_061_910_392 / by,
                 from_end: 0.000_291_389_422_755_007_2 / by,
+                noise: 0.0,
+                calls: 0,
             }
         }
 
@@ -3559,6 +3581,10 @@ mod tests {
                     e += part;
                     g.iter_mut().zip(du).for_each(|(g, du)| *g += first * du);
                 });
+                for v in &mut g {
+                    self.calls += 1;
+                    *v += self.noise * (2.3 * (self.calls as f64).powi(2)).sin();
+                }
                 energy.push(e);
                 gradient.extend(g);
             }
@@ -3585,34 +3611,54 @@ mod tests {
         }
     }
 
+    /// The integral on the surface whose ring ends on another bend coordinate, with
+    /// the masses times `by`.
+    fn ending_rate(by: f64, noise: f64) -> Result<BendRate, SiError> {
+        let masses: Vec<f64> = [
+            24.899_474, 3.682_443, 6.244_021, 4.846_192, 4.846_192, 4.846_192,
+        ]
+        .iter()
+        .flat_map(|mass| [by * mass * 1_822.888_486; 3])
+        .collect();
+        let x_ts = Umbrella::saddle();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let mut surface = Umbrella {
+            noise,
+            ..Umbrella::ending()
+        };
+        bend_integrated_rate(&mut surface, &system, 65.178_273, &BendSettings::default())
+    }
+
     /// The ring goes on along the bend itself, and ends on one of the two other
     /// coordinates, or on both at the smallest mass. Rounding decides which of them
     /// comes first. The integral changes smoothly with the masses.
     #[test]
     fn a_ring_that_ends_on_another_bend_coordinate_keeps_the_integral() {
         for (by, expected) in [(0.85, 0.1664), (0.9, 0.1559), (1.0, 0.1368), (1.1, 0.1314)] {
-            let masses: Vec<f64> = [
-                24.899_474, 3.682_443, 6.244_021, 4.846_192, 4.846_192, 4.846_192,
-            ]
-            .iter()
-            .flat_map(|mass| [by * mass * 1_822.888_486; 3])
-            .collect();
-            let x_ts = Umbrella::saddle();
-            let system = ColdSystem {
-                masses: &masses,
-                x_ts: &x_ts,
-                e_ts: 0.0,
-                molecule: true,
-                periodic: false,
-            };
-            let settings = BendSettings::default();
-            let rate =
-                bend_integrated_rate(&mut Umbrella::ending(), &system, 65.178_273, &settings);
-            let rate = rate.unwrap_or_else(|error| panic!("{by}: {error}"));
+            let rate = ending_rate(by, 0.0).unwrap_or_else(|error| panic!("{by}: {error}"));
             let place = format!("{by}: {} {:?}", rate.log_kappa, rate.bar);
             assert!((rate.log_kappa - expected).abs() < 1e-3, "{place}");
             assert!(rate.bar.total() < 0.012, "{place}");
             assert!(rate.bar.cut < 1e-3, "{place}");
+        }
+    }
+
+    #[test]
+    fn noisy_forces_end_the_integral_over_the_bend_within_its_bar() {
+        let quiet = ending_rate(1.0, 0.0).expect("a rate");
+        for noise in [1e-7, 1e-6] {
+            let noisy = ending_rate(1.0, noise).unwrap_or_else(|error| panic!("{noise}: {error}"));
+            let place = format!("{noise}: {} {:?}", noisy.log_kappa, noisy.bar);
+            let off = (noisy.log_kappa - quiet.log_kappa).abs();
+            assert!(off < noisy.bar.beads, "{place}");
+            assert!(noisy.bar.beads > 2.0 * quiet.bar.beads, "{place}");
+            assert!(noisy.bar.total() < 0.05, "{place}");
         }
     }
 
@@ -3715,9 +3761,33 @@ mod tests {
             let mut steps = Steps::default();
             for k in 0..12 {
                 let step = 5e-6 * ratio.powi(k);
-                assert!(!steps.end_in_noise(vec![step], step.abs()), "{ratio} {k}");
+                assert!(
+                    !steps.end_in_noise(vec![step], step.abs(), true),
+                    "{ratio} {k}"
+                );
             }
         }
+    }
+
+    /// The factor of another ring is too stiff along the second coordinate, so that
+    /// only the third step moves it.
+    #[test]
+    fn a_step_of_an_old_factor_is_not_noise() {
+        let taken = [[1e-4, 0.0], [-2e-5, 1e-6], [0.0, 5.5e-5]];
+        let ends = |fresh: [bool; 3]| {
+            let mut steps = Steps::default();
+            let ends = (taken.iter().zip(fresh))
+                .map(|(step, fresh)| steps.end_in_noise(step.to_vec(), 1e-4, fresh))
+                .collect::<Vec<_>>();
+            (ends, steps)
+        };
+        assert_eq!(ends([true; 3]).0, [false, false, true]);
+        let (found, mut steps) = ends([true, false, true]);
+        assert_eq!(found, [false; 3]);
+        assert!(steps.renew);
+        // Noise still ends the search, after two more steps of new factors.
+        assert!(!steps.end_in_noise(vec![0.0, -6e-5], 6e-5, true));
+        assert!(steps.end_in_noise(vec![0.0, 5e-5], 5e-5, true));
     }
 
     #[test]

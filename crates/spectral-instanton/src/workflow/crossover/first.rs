@@ -40,11 +40,11 @@ impl Shared {
         self.left_out.get_mut(at)?.take()
     }
 
-    /// Forgets a family that was refused, for another try with looser options.
-    pub(in crate::workflow) fn forget_refused(&mut self) {
-        if matches!(self.family, Some(Err(_))) {
-            (self.family, self.closer) = (None, None);
-        }
+    /// Forgets the orbits where the options or the step of the products changed behind
+    /// them, so that they are solved again with the new ones. Their calls still count.
+    pub(in crate::workflow) fn forget(&mut self) {
+        (self.family, self.closer) = (None, None);
+        self.left_out.clear();
     }
 
     pub(super) fn add_to(&self, summary: &mut CrossoverSummary) {
@@ -149,6 +149,10 @@ pub(in crate::workflow) fn search<P: Pes>(
         known_saddle(pes, system, saddle)
     });
     shared.calls.push(calls);
+    if modes.is_err() {
+        // A failed engine call answers with zeros.
+        *saddle = None;
+    }
     let beta_of = |kelvin: f64| 1.0 / (KB_DEFAULT * effective_temperature(config, kelvin));
     let found = modes.and_then(|modes| Ok((crossover_beta_of(&modes)?, modes)));
     if let Ok((beta_c, modes)) = found {

@@ -582,8 +582,8 @@ pub(super) fn add_uniform<P: Pes>(
             ratio < CrossoverFamily::OWN_ORBIT_FROM
                 || (row.ln_kappa.is_none() && ratio <= CrossoverFamily::COLDEST)
         });
-    let family = shared.family.or_else(|| {
-        wanted.then(|| {
+    let family = wanted.then(|| {
+        shared.family.unwrap_or_else(|| {
             let (family, calls) = counted(pes, monitor, |pes| {
                 CrossoverFamily::of_saddle(pes, system, &modes, &options, None)
             });
@@ -600,12 +600,8 @@ pub(super) fn add_uniform<P: Pes>(
         Some(Err(reason)) => summary.refusal = Some(reason.clone()),
         None => {}
     }
-    let mut closer = shared.closer;
-    if let Some(Some(closer)) = &closer {
-        summary.list(closer);
-        neighbours.add(closer);
-        summary.refusal = None;
-    }
+    let mut early = shared.closer;
+    let mut closer: Option<Option<CrossoverFamily>> = None;
     for (at, (row, orbit)) in report.results.iter_mut().zip(orbits).enumerate() {
         let beta = beta_of(row);
         let ratio = beta / beta_c;
@@ -679,15 +675,17 @@ pub(super) fn add_uniform<P: Pes>(
             }
             if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio) {
                 let closer = closer.get_or_insert_with(|| {
-                    let known = match &family {
-                        Some(Ok(family)) => &family.orbits[..],
-                        _ => &[],
-                    };
-                    let (closer, calls) = counted(pes, monitor, |pes| {
-                        CrossoverFamily::of_saddle(pes, system, &modes, &options, Some(known))
+                    let closer = early.take().unwrap_or_else(|| {
+                        let known = match &family {
+                            Some(Ok(family)) => &family.orbits[..],
+                            _ => &[],
+                        };
+                        let (closer, calls) = counted(pes, monitor, |pes| {
+                            CrossoverFamily::of_saddle(pes, system, &modes, &options, Some(known))
+                        });
+                        summary.count(calls);
+                        closer.ok()
                     });
-                    summary.count(calls);
-                    let closer = closer.ok();
                     if let Some(closer) = &closer {
                         summary.list(closer);
                         neighbours.add(closer);

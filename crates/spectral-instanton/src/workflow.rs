@@ -2597,6 +2597,7 @@ fn run_rows<P: Pes>(
             .is_some_and(|noise| (noise.above(beta, crate::hill::action_tolerance())).is_some())
     };
     let loose = temperatures.iter().any(needs_loose);
+    let first_step = previous.shorter_step;
     let mut shared = crossover::first::search(
         config,
         command,
@@ -2630,6 +2631,15 @@ fn run_rows<P: Pes>(
         },
     );
     previous = monitor(pes);
+    if previous.shorter_step != first_step {
+        // Each row looks for its step from the first one, with a Hessian of that step.
+        shared.forget();
+        saddle_hessian = None;
+        if let Err(error) = step_error(&system, 0.0, Differenced::Again, 0, free) {
+            eprintln!("the first step of the products was not taken again: {error}");
+        }
+        previous = monitor(pes);
+    }
     // The noise that shows in the products also leaves the saddle uncertain.
     let mut step_error =
         |system: &ColdSystem<'_>, beta: f64, products: Differenced<'_>, calls: u64, free| {
@@ -3271,8 +3281,8 @@ fn run_rows<P: Pes>(
         .max_by(|a, b| a.ln_kappa_error.total_cmp(&b.ln_kappa_error))
         .cloned();
     let config = if any_limited { &loosened } else { config };
-    if any_limited && !loose {
-        shared.forget_refused();
+    if (any_limited && !loose) || previous.shorter_step != first_step {
+        shared.forget();
     }
     crossover::add_uniform(
         config,
@@ -7272,6 +7282,29 @@ mod tests {
         }
     }
 
+    /// On this narrow barrier the products need a shorter step, for the shared orbits too.
+    #[test]
+    fn the_shared_orbits_leave_the_step_of_the_rows_alone() {
+        for wider in [1.5, 1.9] {
+            quartic::WIDER.set(wider);
+            let mut config = narrow_config(&[1500.0], Strictness::Production);
+            let hot = &narrow_rows(&config, true, 0).0[0];
+            let ratio = hot.uniform.as_ref().expect("a rate").temperature_ratio;
+            config.temperatures = vec![0.995 * 1500.0 / ratio];
+            let [short, long] = [None, Some(true)].map(|bend| {
+                config.bend_integral = bend;
+                narrow_rows(&config, true, 0).0.remove(0)
+            });
+            quartic::WIDER.set(1.0);
+            assert!(short.evaluations.hvp_step_bohr.is_some());
+            let rate = |row: &RateRecord| {
+                let best = row.recommended.as_ref().expect("a rate");
+                (best.ln_kappa, best.bar, row.ln_kappa)
+            };
+            assert_eq!(rate(&short), rate(&long), "{wider}");
+        }
+    }
+
     #[test]
     fn the_error_of_the_products_is_that_of_the_nearest_shared_orbit() {
         let charged = |row: &RateRecord| row.uniform.as_ref().expect("a rate").charged;
@@ -7517,9 +7550,9 @@ mod tests {
     fn a_certified_row_starts_again_with_a_shorter_step() {
         quartic::WIDER.set(1.9);
         let certified = narrow_config(&[700.0], Strictness::Certified);
-        // A failure that is found where a certified row is refused for noise. Three
+        // A failure that is found where a certified row is refused for noise. Six
         // questions come before the rows.
-        let row = narrow_rows(&certified, false, 4).0.pop().expect("a row");
+        let row = narrow_rows(&certified, false, 7).0.pop().expect("a row");
         let reason = row.refusal.expect("a refusal").reason;
         assert!(reason.contains("the engine stopped"), "{reason}");
         let row = narrow_rows(&certified, true, 0).0.pop().expect("a row");

@@ -1216,30 +1216,12 @@ fn inverse_spd(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
 }
 
 /// `V diag(scales) Vᵀ`, with the eigenvectors in the columns of the row-major
-/// `V`.
-///
-/// Every entry adds its terms in the order of the eigenvalues. The rows of
-/// `Vᵀ` are read in memory order, because the plain triple loop over the
-/// columns of `V` misses the cache on every read once `n` is a few hundred.
+/// `V`. The result is symmetric to the last bit.
 fn spectral_sum(vectors: &[f64], scales: &[f64], n: usize) -> Vec<f64> {
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut columns = vec![0.0; n * n];
-    for (r, row) in vectors.chunks_exact(n).enumerate() {
-        for (j, value) in row.iter().enumerate() {
-            columns[j * n + r] = *value;
-        }
-    }
+    let columns = linalg::to_col(vectors, n, n);
     let mut out = vec![0.0; n * n];
-    for (r, row) in out.chunks_exact_mut(n).enumerate() {
-        for (column, scale) in columns.chunks_exact(n).zip(scales) {
-            let weight = column[r] * scale;
-            for (entry, value) in row.iter_mut().zip(column) {
-                *entry += weight * value;
-            }
-        }
-    }
+    linalg::add_weighted_rows(&mut out, &columns, scales, n);
+    linalg::mirror_lower(&mut out, n);
     out
 }
 
@@ -2998,6 +2980,8 @@ struct Linear<'s> {
     /// from its point: the way from there to the orbit.
     resumed: Option<LastCorrection>,
     noise: noise::Known,
+    /// Whether the fixed-β search in progress repeats one whose step was rejected.
+    retaken: bool,
     /// The latest orbit, for a corrector that starts from it again. Its path
     /// then costs no second evaluation.
     known: Option<Local>,
@@ -5573,6 +5557,51 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         outcome
     }
 
+    /// `corrected`, a point of the march, with `λ = ln β` known to
+    /// [`LAMBDA_SHARE`] of `way`, the whole way of the march in λ.
+    ///
+    /// The residual limit of the march has a unit. The residual of the same
+    /// problem with heavier masses is smaller, and a point meets the limit there
+    /// while λ is still off by a good part of the way. The next steps start
+    /// beside the branch, and none of them is short enough. The residual over
+    /// its derivative by λ has no unit and says how far λ is off.
+    ///
+    /// The point stays as it is where Newton does not come closer.
+    fn settle_lambda(
+        &mut self,
+        corrected: Corrected,
+        constraint: Constraint<'_>,
+        way: f64,
+        step_length: f64,
+        mut radius: RtrRadius,
+        strict: bool,
+    ) -> Result<Corrected, SiError> {
+        let slope = inf_norm(&corrected.local.rq_lam)?;
+        let target = self.above_noise(LAMBDA_SHARE * way * slope, None);
+        let residual = inf_norm(&corrected.local.rq)?;
+        if !(target.is_finite() && target > 0.0) || residual <= target {
+            return Ok(corrected);
+        }
+        let closer = self.correct_jump(
+            corrected.point.clone(),
+            CorrectParams {
+                constraint,
+                target,
+                radius: &mut radius,
+                step_length,
+                quadratic: corrected.quadratic,
+                carried_diagnostic: None,
+                resume: true,
+                strict,
+            },
+            f64::INFINITY,
+        );
+        Ok(match closer {
+            Ok(Outcome::Accepted(closer)) => closer,
+            _ => corrected,
+        })
+    }
+
     /// A strict fixed-β corrector that was refused, or whose orbit rounding held
     /// above the target, run again on the paths that a reflection of the surface
     /// maps onto themselves.
@@ -5974,11 +6003,13 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     continue;
                 }
             }
+            let retaken = fixed && self.linear.retaken && !carried && !strict;
             // A reprojected asymptotic stage can overshoot a descent
             // direction. Halve that step while the model decrease stays
-            // positive. Solves that did not ask for it keep the rejection.
+            // positive, and so in a repeated search, which would only fail at
+            // the same step again. Other solves keep the rejection.
             if matches!(constraint, Constraint::Fixed)
-                && self.shorten_overshoot
+                && (self.shorten_overshoot || retaken)
                 && certified > 0.0
                 && !(actual > 0.0)
                 && actual.is_finite()
@@ -6010,6 +6041,21 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         break;
                     }
                 }
+            }
+            // The norm that a step has to lower weighs the softest direction most.
+            // With noise in the forces it can rise where the residual falls to
+            // all that the noise leaves.
+            if retaken
+                && actual <= 0.0
+                && actual.is_finite()
+                && g1 < g
+                && self.notice_noise(&trial, &trial_local, g1)?
+            {
+                target = self.above_noise(target, limited);
+                (point, local) = (trial, trial_local);
+                (quadratic, previous_forcing, last) = (None, None, None);
+                iteration += 1;
+                continue;
             }
             // A non-positive or non-finite model decrease is not a descent
             // direction. Shrinking the trust radius cannot repair it, and a
@@ -6629,6 +6675,10 @@ const LAST_CORRECTION_FORCING: f64 = 0.1;
 /// Lowest crossover temperature in kelvin at which the plain limit of the
 /// residual keeps the error of an orbit well inside its bar.
 const REFERENCE_CROSSOVER: f64 = 3.0;
+
+/// Part of the way in `ln β` from the crossover to the target by which a point
+/// of the march may miss its own β.
+const LAMBDA_SHARE: f64 = 0.01;
 
 /// Part of the tolerance of `ln κ` that the cosines left out of an orbit may
 /// move it by.
@@ -8179,6 +8229,10 @@ impl Pes for CountedPes<'_> {
         self.inner.noise_is_open()
     }
 
+    fn products_are_smooth(&self) -> bool {
+        self.inner.products_are_smooth()
+    }
+
     fn product_noise(&self) -> Option<f64> {
         self.inner.product_noise()
     }
@@ -8470,6 +8524,7 @@ fn observed_rate<P: Pes>(
                 answered: None,
                 mirror: None,
                 noise: noise::Known::default(),
+                retaken: false,
                 #[cfg(test)]
                 shadows: Vec::new(),
             },
@@ -8499,6 +8554,7 @@ fn observed_rate<P: Pes>(
                         answered: None,
                         mirror: None,
                         noise: noise::Known::default(),
+                        retaken: false,
                         #[cfg(test)]
                         shadows: Vec::new(),
                     },
@@ -9311,10 +9367,11 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
 /// seeded rate keeps one attempt, since its callers fall back on a refusal.
 const SEEDED_RETRIES: usize = 8;
 
-/// Fixed-beta correction of a seeded orbit. A rejected step has already
-/// shrunk the radius. The cold continuation retakes such a step in shorter
-/// rungs; a seeded orbit has none, so the correction restarts from the seed
-/// with the smaller radius.
+/// Fixed-beta correction of a seeded orbit. The cold continuation retakes a
+/// rejected step in shorter rungs; a seeded orbit has none, so the correction
+/// restarts from the seed. The radius does not limit a step at a fixed `β`:
+/// the search that is repeated shortens the step itself, and asks for noise
+/// where it leads.
 #[allow(clippy::too_many_arguments)]
 fn seeded_correct<P: Pes>(
     machine: &mut Machine<'_, '_, '_, P>,
@@ -9326,8 +9383,9 @@ fn seeded_correct<P: Pes>(
     what: &str,
     attempts: usize,
 ) -> Result<Corrected, SiError> {
-    for _ in 0..attempts {
-        if let Outcome::Accepted(corrected) = machine.correct(
+    for attempt in 0..attempts {
+        machine.linear.retaken = attempt > 0;
+        let outcome = machine.correct(
             point.clone(),
             CorrectParams {
                 constraint: Constraint::Fixed,
@@ -9339,7 +9397,9 @@ fn seeded_correct<P: Pes>(
                 resume: false,
                 strict,
             },
-        )? {
+        );
+        machine.linear.retaken = false;
+        if let Outcome::Accepted(corrected) = outcome? {
             return Ok(corrected);
         }
     }
@@ -9680,6 +9740,7 @@ fn correct_seeded_orbit<P: Pes>(
         SiError::runtime("the seeded cold orbit ended without a contraction diagnostic")
     })?;
     if !strict {
+        corrected = machine.refined(corrected)?;
         let tol = accuracy.share();
         if let Some(refined) =
             machine.with_more_force_points(&corrected.point, &corrected.local, tol)?
@@ -11932,6 +11993,39 @@ fn overshot_jump(tangent: &Tangent, h: f64, chord: &[f64], chord_lam: f64, dlam:
         .collect()
 }
 
+/// Amplitude of an orbit at rest, as a part of the largest on its branch.
+const AT_REST: f64 = 0.01;
+
+/// Most steps of one continuation. On 200 random molecules those that did not
+/// come to rest again took up to 60, and mostly fewer than 25.
+const MOST_STEPS: usize = 1000;
+
+/// The way back of a branch to a path at rest.
+///
+/// A branch starts from the saddle, where its orbit is at rest. When it comes to
+/// rest a second time, at another stationary point of the surface, the orbits
+/// behind that point are those before it, half a period later. The branch is then
+/// a closed curve, and following it further meets no orbit that it has not met.
+#[derive(Default)]
+struct Returning {
+    /// First cosine of the latest orbit, mass weighted.
+    swing: Vec<f64>,
+    widest: f64,
+}
+
+impl Returning {
+    /// Whether the branch has gone through rest on its step to an orbit with
+    /// the first cosine `swing`, or has come to it.
+    fn at_rest(&mut self, swing: &[f64]) -> bool {
+        let through = dot(&self.swing, swing) < 0.0;
+        let width = norm(swing);
+        let rests = through || width < AT_REST * self.widest;
+        self.widest = self.widest.max(width);
+        self.swing = swing.to_vec();
+        rests
+    }
+}
+
 fn march_to<P: Pes>(
     machine: &mut Machine<'_, '_, '_, P>,
     mut point: Point,
@@ -11989,6 +12083,7 @@ fn march_to<P: Pes>(
     let mut overshot = false;
     let mut rung_lams: Vec<f64> = Vec::new();
     let mut last_energy = stop;
+    let mut returning = Returning::default();
     let (solved_coeff, solved_count, final_local, residual_norm, contraction_diagnostic) = loop {
         // The largest useful step lands on the target along the tangent;
         // on a tangent that does not advance in λ the bound stays.
@@ -12111,6 +12206,17 @@ fn march_to<P: Pes>(
                         break None;
                     }
                     Outcome::Accepted(c) => c,
+                };
+                let c = if terminal || by_energy {
+                    c
+                } else {
+                    let constraint = Constraint::Arclength {
+                        from: &point,
+                        tangent: &tangent,
+                        h: step,
+                    };
+                    let way = (lam_target - lam_c).abs();
+                    machine.settle_lambda(c, constraint, way, step, radius, strict)?
                 };
                 // Below a barrier that is steeper than a parabola β first
                 // falls along the branch and rises again after a turn. A step
@@ -12278,6 +12384,21 @@ fn march_to<P: Pes>(
         };
         rungs += 1;
         rung_lams.push(corrected.point.lam);
+        if !terminal {
+            let orbit = &corrected.point;
+            let failure =
+                if returning.at_rest(&machine.weighted(&orbit.coeff, orbit.k_count)[d..2 * d]) {
+                    Some(ContinuationFailure::AtRestAgain { beta: orbit.beta() })
+                } else {
+                    (rungs + rejected > MOST_STEPS).then(|| ContinuationFailure::TooManySteps {
+                        steps: MOST_STEPS,
+                        beta: orbit.beta(),
+                    })
+                };
+            if let Some(failure) = failure {
+                return Err(SiError::cold_continuation(failure));
+            }
+        }
         quadratic = corrected.quadratic;
         branch_target = target;
         let mut next = corrected.point;
@@ -17844,6 +17965,15 @@ fn write_error(out: &mut Put, err: &SiError) -> Result<(), SiError> {
             out.f64(*beta);
             put_usize(out, *cosines)?;
         }
+        SiError::ColdContinuation(ContinuationFailure::AtRestAgain { beta }) => {
+            out.u8(82);
+            out.f64(*beta);
+        }
+        SiError::ColdContinuation(ContinuationFailure::TooManySteps { steps, beta }) => {
+            out.u8(83);
+            put_usize(out, *steps)?;
+            out.f64(*beta);
+        }
         SiError::SpectralExclusion(text) => {
             out.u8(28);
             put_text(out, text)?;
@@ -19031,6 +19161,15 @@ fn read_error(inp: &mut Get<'_>, full_index: bool) -> Result<SiError, SiError> {
                 },
             ))
         }
+        82 => Ok(SiError::cold_continuation(
+            ContinuationFailure::AtRestAgain { beta: inp.f64()? },
+        )),
+        83 => Ok(SiError::cold_continuation(
+            ContinuationFailure::TooManySteps {
+                steps: get_usize(inp)?,
+                beta: inp.f64()?,
+            },
+        )),
         28 => Ok(SiError::SpectralExclusion(get_text(inp)?)),
         29 => Ok(SiError::UntrainedCurvature {
             source: get_label(inp)?,
@@ -20255,6 +20394,11 @@ pub(crate) mod tests {
                 step: 1.25e-19,
                 beta: 701.5,
                 cosines: 12,
+            }),
+            SiError::cold_continuation(ContinuationFailure::AtRestAgain { beta: 701.5 }),
+            SiError::cold_continuation(ContinuationFailure::TooManySteps {
+                steps: 1000,
+                beta: 701.5,
             }),
             SiError::OutsidePredictionSupport(vec![1.0, -0.0, f64::NAN, f64::INFINITY]),
             SiError::resumed("resumed"),
@@ -25131,33 +25275,38 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_preconditioner_root_keeps_every_bit_of_the_sum_over_eigenvalues() -> Result<(), SiError> {
-        let n = 24usize;
-        let mut a = vec![0.0; n * n];
-        for r in 0..n {
-            for c in 0..n {
-                a[r * n + c] = 1.0 / (1.0 + (r + c) as f64);
-            }
-            a[r * n + r] += 1.0 + r as f64;
-        }
-        let (values, vectors) = linalg::eigh(&a, n)?;
-        let root = inverse_root(&a, n)?;
-        let inverse = inverse_spd(&a, n)?;
-        for r in 0..n {
-            for c in 0..n {
-                let (mut half, mut whole) = (0.0_f64, 0.0_f64);
-                for (j, value) in values.iter().enumerate() {
-                    let (left, right) = (vectors[r * n + j], vectors[c * n + j]);
-                    half += left * value.sqrt().recip() * right;
-                    whole += left * value.recip() * right;
+    fn a_preconditioner_root_is_the_symmetric_sum_over_eigenvalues() -> Result<(), SiError> {
+        for n in [1usize, 24, 96] {
+            let mut a = vec![0.0; n * n];
+            for r in 0..n {
+                for c in 0..n {
+                    a[r * n + c] = 1.0 / (1.0 + (r + c) as f64);
                 }
-                assert_eq!(root[r * n + c].to_bits(), half.to_bits(), "{r} {c}");
-                assert_eq!(inverse[r * n + c].to_bits(), whole.to_bits(), "{r} {c}");
+                a[r * n + r] += 1.0 + r as f64;
             }
+            let (values, vectors) = linalg::eigh(&a, n)?;
+            let root = inverse_root(&a, n)?;
+            let inverse = inverse_spd(&a, n)?;
+            for r in 0..n {
+                for c in 0..n {
+                    let (mut half, mut whole) = (0.0_f64, 0.0_f64);
+                    for (j, value) in values.iter().enumerate() {
+                        let (left, right) = (vectors[r * n + j], vectors[c * n + j]);
+                        half += left * value.sqrt().recip() * right;
+                        whole += left * value.recip() * right;
+                    }
+                    // No eigenvalue is below 1, so no sum of moduli is above 1.
+                    let allowed = 2.0 * rounding_gamma(n + 3)?;
+                    assert!((root[r * n + c] - half).abs() <= allowed, "{n} {r} {c}");
+                    assert!((inverse[r * n + c] - whole).abs() <= allowed, "{n} {r} {c}");
+                    assert_eq!(root[r * n + c].to_bits(), root[c * n + r].to_bits());
+                    assert_eq!(inverse[r * n + c].to_bits(), inverse[c * n + r].to_bits());
+                }
+            }
+            a[0] = -1.0e3;
+            assert!(inverse_root(&a, n).is_err());
+            assert!(inverse_spd(&a, n).is_err());
         }
-        a[0] = -1.0e3;
-        assert!(inverse_root(&a, n).is_err());
-        assert!(inverse_spd(&a, n).is_err());
         Ok(())
     }
 
@@ -31200,28 +31349,28 @@ pub(crate) mod tests {
         let coefficients = orbit.point.coeff.len();
         let tol = Accuracy::PRODUCTION.share();
         let bar = tol / (coefficients as f64).sqrt();
-        // Loose continuation rungs record `tol`, so every tighter tolerance
-        // belongs to the terminal rung. All of them must equal the bar at the
-        // final count: a terminal doubling would record a second bar and
-        // fail here. This orbit takes no terminal doubling, so the target
-        // `march_to` resets after one is not pinned by this test.
-        let mut tighter = Vec::new();
-        for event in &events {
-            if let SolverEvent::NonlinearResidual { tolerance, .. } = *event {
-                if tolerance.to_bits() != tol.to_bits() {
-                    tighter.push(tolerance);
-                }
-            }
-        }
-        assert!(
-            !tighter.is_empty(),
-            "the terminal bar is tighter than the rung allowance"
-        );
-        for recorded in &tighter {
+        // Loose continuation rungs record `tol`, or a limit of their own where
+        // `settle_lambda` corrects one further. The terminal rung comes last, and
+        // from its first record on all of them must equal the bar at the final
+        // count. This orbit takes no terminal doubling, so the target `march_to`
+        // resets after one is not pinned by this test.
+        let recorded: Vec<f64> = events
+            .iter()
+            .filter_map(|event| match event {
+                SolverEvent::NonlinearResidual { tolerance, .. } => Some(*tolerance),
+                _ => None,
+            })
+            .collect();
+        let terminal = recorded
+            .iter()
+            .position(|tolerance| tolerance.to_bits() == bar.to_bits())
+            .expect("the terminal rung records the bar of the final count");
+        assert!(bar < tol && recorded[0].to_bits() == tol.to_bits());
+        for tolerance in &recorded[terminal..] {
             assert_eq!(
-                recorded.to_bits(),
+                tolerance.to_bits(),
                 bar.to_bits(),
-                "n {coefficients} recorded {recorded:.6e} bar {bar:.6e}"
+                "n {coefficients} recorded {tolerance:.6e} bar {bar:.6e}"
             );
         }
         let by_count = tol / (coefficients as f64);
@@ -37527,8 +37676,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The beta-tangent fallback keeps the non-strict march. From the
-    /// crossover of the coupled well to 150 K it takes exactly the iterates
+    /// The beta-tangent fallback keeps the non-strict march. From the orbit of
+    /// the coupled well at 300 K to 150 K it takes exactly the iterates
     /// of an explicit non-strict march, and not those of a strict one, which
     /// corrects the terminal jump to the tighter `action_tolerance`.
     #[test]
@@ -37551,8 +37700,10 @@ pub(crate) mod tests {
             lam_c,
         } = crossover(&mut well, &system)?;
         well.set_phase(Phase::Orbit);
-        let lam_target = (1.0 / (spectral::KB_DEFAULT * 150.0)).ln();
+        let lam_at = |kelvin: f64| (1.0 / (spectral::KB_DEFAULT * kelvin)).ln();
+        let lam_target = lam_at(150.0);
         let k0 = native_cosines(ColdOptions::default().minimum_cosines, masses.len())?;
+        let d = masses.len();
         let mut run = |strict: Option<bool>| -> Result<(u64, usize, u64), SiError> {
             let mut machine = Machine {
                 preconditioner: ColdPreconditioner::Saddle,
@@ -37578,40 +37729,49 @@ pub(crate) mod tests {
                 shorten_overshoot: false,
                 trace: None,
             };
-            let (point, null) = crossover_start(
+            let plan = |lam_target: f64, strict: bool| {
+                MarchPlan::fixed(FixedBeta {
+                    lam_target,
+                    grid_map: ColdGridMap::KineticMoments,
+                    slope_rung: false,
+                    accuracy: Accuracy {
+                        strict,
+                        ..Accuracy::PRODUCTION
+                    },
+                })
+            };
+            let (saddle_point, null) = crossover_start(
                 &machine,
                 &saddle.vectors[at],
                 lam_c,
                 k0,
                 opening_map(&ColdOptions::default())?,
             )?;
-            let half = std::f64::consts::FRAC_1_SQRT_2;
+            let warm = lam_at(300.0);
+            let radius = RtrRadius::new(warm - lam_c);
+            let seed = march(
+                &mut machine,
+                saddle_point,
+                null,
+                radius,
+                None,
+                plan(warm, false),
+            )?;
+            let swing = |point: &Point| point.coeff[d].abs();
+            let (point, wide) = (seed.point.clone(), swing(&seed.point));
             let tangent = Tangent {
-                q: null.q.iter().map(|v| v * half).collect(),
-                lam: half,
+                q: vec![0.0; point.coeff.len()],
+                lam: 1.0,
             };
             let marched = match strict {
                 None => tangent_fallback_march(&mut machine, point, tangent, lam_target)?,
                 Some(strict) => {
-                    let full = (lam_target - point.lam) / tangent.lam;
-                    march(
-                        &mut machine,
-                        point,
-                        tangent,
-                        RtrRadius::new(full),
-                        None,
-                        MarchPlan::fixed(FixedBeta {
-                            lam_target,
-                            grid_map: ColdGridMap::KineticMoments,
-                            slope_rung: false,
-                            accuracy: Accuracy {
-                                strict,
-                                ..Accuracy::PRODUCTION
-                            },
-                        }),
-                    )?
+                    let radius = RtrRadius::new(lam_target - point.lam);
+                    let plan = plan(lam_target, strict);
+                    march(&mut machine, point, tangent, radius, None, plan)?
                 }
             };
+            assert!(swing(&marched.point) > wide, "not an orbit");
             Ok((
                 marched.residual_norm.to_bits(),
                 marched.newton_steps,

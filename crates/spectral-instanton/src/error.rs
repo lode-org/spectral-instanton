@@ -614,6 +614,11 @@ pub enum ContinuationFailure {
         beta: f64,
         cosines: usize,
     },
+    /// The branch came to rest a second time, at the inverse temperature
+    /// `beta`. From there on it is its own mirror image.
+    AtRestAgain { beta: f64 },
+    /// The branch had not reached its target after `steps` steps.
+    TooManySteps { steps: usize, beta: f64 },
 }
 
 /// Why a finite-difference jet surface declines a Hessian, a product or a
@@ -1687,7 +1692,7 @@ impl SiError {
     pub(crate) fn can_be_noise(&self) -> bool {
         matches!(
             self,
-            Self::ColdContinuation(_)
+            Self::ColdContinuation(ContinuationFailure::StepBelowBranchResolution { .. })
                 | Self::Continuation(_)
                 | Self::ForceNoise { .. }
                 | Self::OrbitFloor { .. }
@@ -2084,6 +2089,14 @@ impl fmt::Display for ContinuationFailure {
                 "continuation_failure:step_below_branch_resolution:step={step:.8e}:beta={beta:.8e}:cosines={cosines}: \
                  the search for the orbit stopped short of this temperature, because its steps became \
                  shorter than the accuracy of the orbits that it goes through"
+            ),
+            ContinuationFailure::AtRestAgain { beta } => write!(
+                f,
+                "continuation_failure:at_rest_again:beta={beta:.8e}: the orbits that start at the saddle shrink to a point again before they reach this temperature, so none of them belongs to it"
+            ),
+            ContinuationFailure::TooManySteps { steps, beta } => write!(
+                f,
+                "continuation_failure:too_many_steps:steps={steps}:beta={beta:.8e}: the orbits that start at the saddle did not reach this temperature"
             ),
         }
     }
@@ -3262,17 +3275,25 @@ mod tests {
                 beta: 1.0e3,
                 cosines: 96,
             },
+            ContinuationFailure::AtRestAgain { beta: 701.5 },
+            ContinuationFailure::TooManySteps {
+                steps: 1000,
+                beta: 701.5,
+            },
         ];
         let fields = [
             ["step=1.25000000e-19", "beta=7.01500000e2", "cosines=12"],
             ["step=3.50000000e-21", "beta=1.00000000e3", "cosines=96"],
+            [
+                "at_rest_again",
+                "beta=7.01500000e2",
+                "shrink to a point again",
+            ],
+            ["too_many_steps", "steps=1000", "beta=7.01500000e2"],
         ];
         for (failure, fields) in failures.into_iter().zip(fields) {
             let text = failure.to_string();
-            assert!(
-                text.starts_with("continuation_failure:step_below_branch_resolution:"),
-                "{text}"
-            );
+            assert!(text.starts_with("continuation_failure:"), "{text}");
             for field in fields {
                 assert!(text.contains(field), "`{field}` is missing from `{text}`");
             }

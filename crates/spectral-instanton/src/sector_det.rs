@@ -9185,13 +9185,16 @@ where
                         // it better. Elsewhere the draws cost products: the gap
                         // after a dip is large by chance and the next one falls
                         // again, while noise grows with every level. A strict table
-                        // is refused for noise, so it goes on.
+                        // is refused for noise, so it goes on. So does one on smooth
+                        // products, whose gaps rise for another reason.
                         let rises = |gaps: usize| {
                             let pairs = levels[1..].windows(2).rev().take(gaps);
                             pairs.filter(|pair| pair[1].gap > pair[0].gap).count() == gaps
                         };
-                        let stored = prop.pes.redraw_noise(1);
+                        let smooth = prop.pes.products_are_smooth();
+                        let stored = !smooth && prop.pes.redraw_noise(1);
                         let asks = fallback.is_none()
+                            && !smooth
                             && foreseen.is_empty()
                             && if stored {
                                 !problem.precise && !jump_shows && rises(1)
@@ -9221,8 +9224,14 @@ where
                                 expanded: options.fairgrieve_jepson,
                                 last: false,
                             };
-                            if let Some(det) = prop.noisy_ratio(&table, &mut product_noise, tol)? {
-                                return Ok(det);
+                            match prop.noisy_ratio(&table, &mut product_noise, tol) {
+                                Ok(Some(det)) => return Ok(det),
+                                Ok(None) => {}
+                                // At a first rise the noise may be a jump that only
+                                // finer levels show.
+                                Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))
+                                    if stored => {}
+                                Err(error) => return Err(error),
                             }
                         }
                         // The products of a surface have more rounding than the

@@ -815,6 +815,9 @@ pub struct ForceKick {
     /// For a kick that is left out it also holds how much the error of the orbit
     /// changes that.
     pub change: f64,
+    /// Why the determinant with the kick, or without one that it takes, gave no
+    /// value. `change` is then an estimate, which can be too small.
+    pub refused: Option<String>,
     /// How far the orbit goes past the crease, in widths of the fluctuations
     /// there, on the side where that is less. Zero where no width is known.
     pub reach: f64,
@@ -2807,6 +2810,10 @@ struct Local {
     symmetry: Option<crate::rigid::RigidSymmetry>,
     /// The correction by which the fixed-β corrector accepted this point.
     correction: Option<LastCorrection>,
+    /// The correction for the cosines beyond the basis, taken or not, where the
+    /// search does not measure the error of its orbit with it. A kick that the
+    /// determinant leaves out can depend on it far more than the rest of `ln κ`.
+    tail: Option<LastCorrection>,
     /// The search accepted half of these cosines, and the other half came with
     /// [`Machine::take_tail`].
     from_half: bool,
@@ -3712,6 +3719,7 @@ fn local_at<P: Pes>(
         whole: OnceCell::new(),
         symmetry,
         correction: None,
+        tail: None,
         from_half: false,
     })
 }
@@ -5344,7 +5352,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// holds what the nodes miss of the jumps.
     fn take_tail(
         &mut self,
-        corrected: Corrected,
+        mut corrected: Corrected,
         lifted: Point,
         mut fine: Local,
         shift: f64,
@@ -5373,6 +5381,12 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let step = self.scaled(&tail, k_count);
         let point = self.moved(&lifted, &tail);
         let measures = self.interpolation.is_none() || beyond > 0.0;
+        if !measures {
+            corrected.local.tail = Some(LastCorrection {
+                beyond: TAIL_BEHIND_A_JUMP,
+                ..LastCorrection::untaken(step.clone(), size, 0.0, rel)
+            });
+        }
         if !measures && self.noise_hides(&fine, &point)? {
             return Ok(corrected);
         }
@@ -5392,6 +5406,12 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             (lifted, fine, LastCorrection::untaken(step, size, 0.0, rel))
         };
         last.beyond = beyond;
+        if !measures {
+            local.tail = Some(LastCorrection {
+                beyond: TAIL_BEHIND_A_JUMP,
+                ..last.clone()
+            });
+        }
         let residual_norm = inf_norm(&self.scaled(&local.eval.residual, k_count))?;
         let contraction_diagnostic = Some(last.left * last.size);
         local.correction = measures.then_some(last);
@@ -9334,7 +9354,7 @@ impl ColdOrbit {
             size: last.size,
             left,
             beyond: last.beyond,
-            taken: left < 1.0,
+            taken: true,
             measure: last.measure,
             noise: last.noise,
             ahead: None,
@@ -13336,8 +13356,10 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 let beyond = (marched.local.correction.as_ref())
                     .filter(|last| last.beyond > 0.0)
                     .map(|last| last.settled(&marched.point.coeff, &converged.point.coeff));
+                let tail = marched.local.tail.take();
                 marched.point = converged.point;
                 marched.local = converged.local;
+                marched.local.tail = tail;
                 if beyond.is_some() {
                     marched.local.correction = beyond;
                 }
@@ -14541,7 +14563,8 @@ fn finish_once<P: Pes>(
                         removed?
                     };
                     let mut change = |but: &[usize]| {
-                        let other = kicks_on(coeff, but).and_then(|kicks| {
+                        let kicks = kicks_on(coeff, but)?;
+                        let mut ratio = |tol| {
                             sector_det::sector_ratio_with_kicks(
                                 &problem,
                                 &mut *pes,
@@ -14549,8 +14572,14 @@ fn finish_once<P: Pes>(
                                 sector_options,
                                 &kicks,
                             )
-                        });
-                        other.ok().map(|other| (other.raw - det.raw).abs())
+                        };
+                        // The estimate in place of the change can be too small by
+                        // half, and no kick has to be known to a small target.
+                        let other = match ratio(tol) {
+                            Err(_) if tol < cold_budget_half() => ratio(cold_budget_half()),
+                            found => found,
+                        };
+                        Ok::<_, SiError>((other?.raw - det.raw).abs())
                     };
                     if kicks_here.is_empty() || with_kicks.get() == Some(false) {
                         // Nothing measured says what they do, and the estimate of
@@ -14562,7 +14591,7 @@ fn finish_once<P: Pes>(
                         // the other one larger.
                         let left_out = kicks.left_out();
                         if left_out.len() > 1 {
-                            left_out_together = change(&left_out);
+                            left_out_together = Some(change(&left_out));
                         }
                     }
                     det.products = pes.products - asked;
@@ -14743,7 +14772,7 @@ fn finish_once<P: Pes>(
         coeff.iter().zip(steps).map(|(c, s)| c + sign * s).collect()
     };
     let (orbit_error, moved_back, error_products) = match measured {
-        None => (0.0, 0.0, 0),
+        None => (0.0, None, 0),
         Some(correction) => {
             let back = beside(&correction.step, -1.0);
             let (moved_back, mut products) = change_to(pes, &mut pushes, &back, &[])?;
@@ -14756,7 +14785,7 @@ fn finish_once<P: Pes>(
                 products += more;
             }
             let error = orbit_error(change, correction.distance())?;
-            (error, moved_back, products)
+            (error, Some(moved_back), products)
         }
     };
     let det_hvps = det_hvps
@@ -14777,6 +14806,7 @@ fn finish_once<P: Pes>(
     // falls with the correction while the asymmetry does not.
     if let Some(correction) = measured.filter(|correction| {
         correction.ahead.is_none()
+            && !correction.taken
             && correction.left >= 1.0
             && orbit_error > products_error.max(ORBIT_ERROR_SHARE * tol)
     }) {
@@ -14801,19 +14831,20 @@ fn finish_once<P: Pes>(
     // crease, and the place of the turn is only as good as the orbit.
     let left_out = kicks.left_out();
     let mut kick_products = 0;
-    if let Some(correction) =
-        measured.filter(|_| takes_kicks && !left_out.is_empty() && !kicks_here.is_empty())
+    if let Some(correction) = (measured.or(local.tail.as_ref()))
+        .filter(|_| takes_kicks && !left_out.is_empty() && !kicks_here.is_empty())
     {
         let mut change = |sign: f64| -> Result<f64, SiError> {
             let other = beside(&correction.step, sign);
             let (with, products) = change_to(pes, &mut pushes, &other, &left_out)?;
             kick_products += products;
-            let without = if sign < 0.0 {
-                moved_back
-            } else {
-                let (without, products) = change_to(pes, &mut pushes, &other, &[])?;
-                kick_products += products;
-                without
+            let without = match moved_back.filter(|_| sign < 0.0) {
+                Some(without) => without,
+                None => {
+                    let (without, products) = change_to(pes, &mut pushes, &other, &[])?;
+                    kick_products += products;
+                    without
+                }
             };
             Ok(correction.distance() * (with - without).abs())
         };
@@ -27938,6 +27969,62 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A correction that the orbit holds, or half of the last one, of which more
+    /// than one length is left. The orbit took it once more, although its record
+    /// says that it has it. What is left belongs into the bar.
+    #[test]
+    fn an_orbit_takes_no_correction_twice() -> Result<(), SiError> {
+        let exact = 7.064_836_795;
+        let rate = |part: f64, left: Option<f64>| {
+            let (mut pes, beta) = steep_barrier_at(59.6, 2.0);
+            let system = pes.system();
+            let mut orbit = cold_orbit(
+                &mut pes,
+                &system,
+                beta,
+                ColdOptions::default(),
+                ColdPreconditioner::Saddle,
+            )?;
+            let correction = (orbit.local.correction.as_mut()).expect("a last correction");
+            correction.step.iter_mut().for_each(|step| *step *= part);
+            correction.size *= part;
+            correction.left /= part;
+            if let Some(left) = left {
+                (correction.left, correction.taken) = (left, true);
+            }
+            finish(
+                &mut pes,
+                FinishParams {
+                    system: &system,
+                    orbit: &orbit,
+                    beta,
+                    tol: 0.5 * cold_budget_half(),
+                    strict: false,
+                    limit: 1.0e-3,
+                    principal_axes: false,
+                    sector_options: sector_det::SectorOptions::default(),
+                    symmetry: QuarterSymmetry::HalfPeriod,
+                    determinant: ColdDeterminant::UniformStormer,
+                    fluctuation: ColdFluctuation::Shooting,
+                    curvature: ColdCurvature::Surface,
+                    flow_gate: false,
+                },
+            )
+        };
+        let moved = |rate: &ColdRate| rate.log_kappa - exact;
+        let (whole, half) = (rate(1.0, None)?, rate(0.5, None)?);
+        let (held, longer) = (rate(1.0, Some(0.9))?, rate(1.0, Some(1.05))?);
+        let all = [&whole, &half, &held, &longer].map(|rate| (moved(rate), rate.bar, rate.forces));
+        assert_eq!(held.log_kappa, longer.log_kappa, "{all:?}");
+        let way = |rate: &ColdRate| moved(rate) / moved(&held);
+        assert!(way(&whole).abs() < 0.1, "{all:?}");
+        assert!((0.4..0.6).contains(&way(&half)), "{all:?}");
+        for rate in [&whole, &half, &held, &longer] {
+            assert!(moved(rate).abs() <= rate.bar, "{all:?}");
+        }
+        Ok(())
+    }
+
     /// Six cosines passed the test of the basis on these orbits. The residual
     /// that the other modes left was inside the tolerance and moved `ln κ` by
     /// up to 5.8e-5 with the surface Jacobian and by 5.6e-5 with the
@@ -28004,6 +28091,56 @@ pub(crate) mod tests {
             v: &[f64],
         ) -> Result<crate::pes::DirectionalProduct, SiError> {
             self.barrier.directional(x, v)
+        }
+    }
+
+    /// A Gaussian barrier with `c (u - a)` in its exponent beyond `u = x / width = a`.
+    struct SlopeJump {
+        barrier: SteepGaussian,
+        a: f64,
+        c: f64,
+    }
+
+    impl SlopeJump {
+        /// `V` and its first four derivatives.
+        fn jet(&self, x: f64) -> [f64; 5] {
+            let (u, width) = (x / self.barrier.width, self.barrier.width);
+            let c = if u > self.a { self.c } else { 0.0 };
+            let value = self.barrier.height * (-u * u - c * (u - self.a)).exp();
+            let one = -2.0 * u - c;
+            [
+                value,
+                value * one / width,
+                value * (one.powi(2) - 2.0) / width.powi(2),
+                value * (one.powi(3) - 6.0 * one) / width.powi(3),
+                value * (one.powi(4) - 12.0 * one.powi(2) + 12.0) / width.powi(4),
+            ]
+        }
+    }
+
+    impl Pes for SlopeJump {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
+            let part = |order: usize| xs.iter().map(|x| self.jet(*x)[order]).collect();
+            PesDeriv {
+                energy: part(0),
+                gradient: (deriv >= 1).then(|| part(1)),
+                hessian: None,
+            }
+        }
+
+        fn directional(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let (jet, v) = (self.jet(x[0]), v[0]);
+            Ok(crate::pes::DirectionalProduct {
+                value: vec![jet[2] * v],
+                cubic: vec![jet[3] * v * v],
+                quartic: vec![jet[4] * v * v * v],
+                ops: 40,
+                scale: jet[2..].iter().fold(0.0, |most, term| term.abs().max(most)),
+            })
         }
     }
 
@@ -28146,6 +28283,61 @@ pub(crate) mod tests {
         );
         let error = (rate.log_kappa - 1.593_306).abs();
         assert!(error <= rate.bar, "{error:e} against {:e}", rate.bar);
+        Ok(())
+    }
+
+    /// The kick that the determinant leaves out grows as the orbit turns round
+    /// closer to the jump. The place of the turn is wrong by a third of its
+    /// distance to the jump in the first row, and in the second one no
+    /// correction of the orbit was left that shows it. The determinant with the
+    /// kick was refused in the third row at a small target, and the estimate in
+    /// its place is half the change. The exact values are quadratures of the
+    /// periodic orbit.
+    #[test]
+    fn a_kick_left_out_holds_what_the_error_of_the_orbit_does_to_it() -> Result<(), SiError> {
+        for (height, opacity, a, c, ratio, target, exact) in [
+            (
+                7.166591169984076e-3,
+                6.741759933898063,
+                1.1755183794341868,
+                0.025052708820129974,
+                1.6697238950299482,
+                1.0e-4,
+                4.437_480,
+            ),
+            (
+                0.006290199638561793,
+                6.392166775916264,
+                1.3213741292342729,
+                -0.0396506478022477,
+                1.9102001506298867,
+                1.0e-4,
+                4.995_719,
+            ),
+            (
+                0.021373286125932943,
+                16.88335780141246,
+                0.6811020427441253,
+                -0.02631205254269275,
+                1.189648154386216,
+                1.0e-5,
+                3.126_794,
+            ),
+        ] {
+            let barrier = SteepGaussian::new(height, 0.0, opacity);
+            let mut surface = SlopeJump { barrier, a, c };
+            let system = surface.barrier.system();
+            let options = ColdOptions {
+                curvature: ColdCurvature::Interpolated,
+                ln_kappa_target: target,
+                ..ColdOptions::default()
+            };
+            let beta = ratio * opacity / height;
+            let rate = cold_ln_kappa_with_options(&mut surface, &system, beta, options)?;
+            let error = (rate.log_kappa - exact).abs();
+            assert!(error <= rate.bar, "{a}: {error:e} against {:e}", rate.bar);
+            assert_eq!(rate.kicks_refusal(), None);
+        }
         Ok(())
     }
 
@@ -34101,6 +34293,7 @@ pub(crate) mod tests {
             whole: OnceCell::new(),
             symmetry: None,
             correction: None,
+            tail: None,
             from_half: false,
         };
         let pre = Precond::Nodal(AbsoluteRoot {
@@ -35437,6 +35630,7 @@ pub(crate) mod tests {
                 whole: OnceCell::new(),
                 symmetry: None,
                 correction: None,
+                tail: None,
                 from_half: true,
             };
             index_on_half(
@@ -35691,6 +35885,7 @@ pub(crate) mod tests {
             whole: OnceCell::new(),
             symmetry: None,
             correction: None,
+            tail: None,
             from_half: false,
         };
         match projected_morse_index(
@@ -39279,6 +39474,7 @@ pub(crate) mod tests {
             whole: OnceCell::new(),
             symmetry: None,
             correction: None,
+            tail: None,
             from_half: false,
         };
         let pre = Precond::Nodal(AbsoluteRoot {
@@ -40274,6 +40470,7 @@ pub(crate) mod tests {
                 curvature: None,
                 symmetry: None,
                 correction: None,
+                tail: None,
                 from_half: false,
             },
             residual_norm: 0.0,
@@ -42118,6 +42315,7 @@ pub(crate) mod tests {
                 curvature: None,
                 symmetry: None,
                 correction: None,
+                tail: None,
                 from_half: false,
             },
             residual_norm: 0.0,

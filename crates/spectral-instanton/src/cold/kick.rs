@@ -231,6 +231,14 @@ impl super::ColdRate {
         };
         Some(taken().map(|kick| share(kick) * kick.change).sum())
     }
+
+    /// Why the change by a kick that `log_det` leaves out is only estimated,
+    /// where the determinant with it was refused.
+    pub fn kicks_refusal(&self) -> Option<String> {
+        (self.kicks.iter().flatten())
+            .filter(|kick| !kick.taken)
+            .find_map(|kick| kick.refused.clone())
+    }
 }
 
 impl Kicks {
@@ -377,12 +385,12 @@ impl Kicks {
     }
 
     /// Every crossing with the change of `ln κ` by its kick, where `changes` has
-    /// it, and an upper estimate otherwise. Those that are left out share the
-    /// change `together` by all of them where that is larger than their sum.
+    /// it, and an estimate otherwise. Those that are left out share the change
+    /// `together` by all of them where that is larger than their sum.
     pub fn measured(
         &self,
-        changes: &[Option<f64>],
-        together: Option<f64>,
+        changes: &[Result<f64, SiError>],
+        together: Option<Result<f64, SiError>>,
         masses: &[f64],
         beta: f64,
     ) -> Vec<ForceKick> {
@@ -391,8 +399,13 @@ impl Kicks {
                 phi: found.crossing.phi,
                 jump: found.crossing.jump.clone(),
                 taken: found.taken.get(),
-                change: (changes.get(at).copied().flatten())
-                    .unwrap_or_else(|| most(&found.crossing, masses, beta)),
+                change: match changes.get(at) {
+                    Some(Ok(change)) => *change,
+                    _ => most(&found.crossing, masses, beta),
+                },
+                refused: (changes.get(at))
+                    .and_then(|change| change.as_ref().err())
+                    .map(SiError::to_string),
                 reach: found.reach,
                 widths: found.widths,
             })
@@ -400,7 +413,15 @@ impl Kicks {
         let sum: f64 = (kicks.iter().filter(|kick| !kick.taken))
             .map(|kick| kick.change)
             .sum();
-        raise(&mut kicks, together.map_or(0.0, |together| together - sum));
+        match together {
+            Some(Ok(together)) => raise(&mut kicks, together - sum),
+            Some(Err(error)) => {
+                for kick in kicks.iter_mut().filter(|kick| !kick.taken) {
+                    kick.refused.get_or_insert_with(|| error.to_string());
+                }
+            }
+            None => {}
+        }
         kicks
     }
 
@@ -560,9 +581,17 @@ mod tests {
             ..Kicks::default()
         };
         assert_eq!(kicks.left_out(), [0, 2]);
-        let changes = [Some(0.4), Some(0.3), Some(0.2)];
-        for (together, sum) in [(Some(0.9), 0.9), (Some(0.5), 0.6), (None, 0.6)] {
+        let changes = [Ok(0.4), Ok(0.3), Ok(0.2)];
+        for (together, sum) in [
+            (Some(Ok(0.9)), 0.9),
+            (Some(Ok(0.5)), 0.6),
+            (Some(Err(SiError::runtime("no value"))), 0.6),
+            (None, 0.6),
+        ] {
+            let refused = matches!(together, Some(Err(_)));
             let kicks = kicks.measured(&changes, together, &[1.0], 1.0);
+            let named = [0, 1, 2].map(|at| kicks[at].refused.is_some());
+            assert_eq!(named, [refused, false, refused]);
             assert_eq!(kicks[1].change, 0.3);
             let left_out = kicks[0].change + kicks[2].change;
             assert!((left_out - sum).abs() < 1.0e-15, "{left_out}");

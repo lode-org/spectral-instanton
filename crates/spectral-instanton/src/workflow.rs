@@ -545,6 +545,7 @@ impl RateRecord {
         let Some(total) = bar.total.filter(|_| self.ln_kappa.is_some()) else {
             return;
         };
+        let refused = bar.kicks_refusal.clone();
         let beside = bar.jump_fluctuations.unwrap_or(0.0);
         let next = bar.jump_next_order.unwrap_or(0.0);
         let recommended = self.recommended.as_ref().and_then(|best| best.bar);
@@ -572,6 +573,13 @@ impl RateRecord {
                  order of the other fluctuations. The next order in hbar of the jump is expected \
                  to be about {next:.1e}, more than the bar {total:.1e} of ln_kappa. The rate \
                  itself can be off by that much against an exact one. {holder}"
+            ));
+        }
+        if let Some(reason) = refused {
+            self.warn(&format!(
+                "the bar of this rate can be too small: the orbit turns round next to a place where \
+                 the force of the surface jumps, and what that does to ln_kappa is only estimated, \
+                 because the determinant with the jump gave no value: {reason}"
             ));
         }
     }
@@ -1170,6 +1178,10 @@ pub struct StoppingBar {
     /// the determinant with them is refused. `force_jump` is at least as large.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kicks_left_out: Option<f64>,
+    /// Why the determinant with one of these jumps gave no value.
+    /// `kicks_left_out` is then an estimate, which can be too small.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kicks_refusal: Option<String>,
     /// Expected size of what the jumps in the determinant do to `ln κ` at the
     /// next order in `ħ`, which it leaves out. It is no part of `total`:
     /// no bar of a plain rate has that order. `recommended.bar` has it.
@@ -3681,6 +3693,7 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
             record.ln_kappa = Some(rate.log_kappa);
             record.stopping_bar.total = Some(rate.bar.total());
             record.stopping_bar.kicks_left_out = gaussian.kicks_left_out;
+            record.stopping_bar.kicks_refusal = gaussian.kicks_refusal();
             record.stopping_bar.jump_next_order = gaussian.jump_next_order();
             record.stopping_bar.force_noise = gaussian.measured_noise.map(|noise| noise.size);
             record.stopping_bar.force_noise_allowed =
@@ -3738,6 +3751,7 @@ fn apply_rotation(record: &mut RateRecord, rate: Result<RotationRate, SiError>) 
             stopping_bar: StoppingBar {
                 total: Some(rate.bar.total()),
                 kicks_left_out: turned.stopping_bar.kicks_left_out,
+                kicks_refusal: turned.stopping_bar.kicks_refusal.clone(),
                 jump_next_order: turned.stopping_bar.jump_next_order,
                 force_noise: turned.stopping_bar.force_noise,
                 force_noise_allowed: turned.stopping_bar.force_noise_allowed,
@@ -3890,6 +3904,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             symmetry: Some(rate.symmetry_bar),
             force_jump: rate.kicks_left_out,
             kicks_left_out: rate.kicks_left_out,
+            kicks_refusal: rate.kicks_refusal(),
             jump_next_order: rate.jump_next_order(),
             energies: rate.energy_bar,
             force_noise: rate.measured_noise.map(|noise| noise.size),
@@ -9332,6 +9347,7 @@ mod tests {
                 products_failure: None,
                 force_jump: None,
                 kicks_left_out: None,
+                kicks_refusal: None,
                 jump_next_order: None,
                 jump_fluctuations: None,
                 jump_lowering: 0.0,

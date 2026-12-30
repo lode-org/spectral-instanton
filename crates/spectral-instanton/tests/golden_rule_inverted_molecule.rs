@@ -356,7 +356,7 @@ fn with_a_coupling(name: &str, curves: &Curves, coupling: &[f64], temperatures: 
 }
 
 /// The coupling at the minimum is 245 times that at the hop, and the second path has more of it than
-/// the instanton. A line with one coupling would give 0.13 times the exact rate.
+/// the instanton. The levels with one coupling would give 0.13 times the exact rate.
 #[test]
 fn a_bond_with_a_coupling_that_changes_along_it_gets_its_exact_rate() {
     const GROWTH: f64 = -8.0;
@@ -369,13 +369,12 @@ fn a_bond_with_a_coupling_that_changes_along_it_gets_its_exact_rate() {
     let found = with_a_coupling("changing", &SHOULDER, &coupling, &[221.0]);
     let exact = one_coordinate("changing", &SHOULDER, &coupling, 221.0);
     let row = &found["results"][0];
-    assert_eq!(row["status"], "approximate", "{row:#}");
-    let on_line = number(&row["channels"][0], "instanton_over_exact_on_line");
-    assert!((on_line - 0.0139).abs() < 5e-4, "{row:#}");
+    assert_eq!(row["status"], "ok", "{row:#}");
+    // The one coordinate has the rotation in first order only.
     assert!(away(row, &exact).abs() < 0.05, "{exact:#}: {row:#}");
-    let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("the rate is the exact one"), "{warning}");
-    assert!(warning.contains("on the line to the hop only"), "{warning}");
+    let instanton = number(&row["level_mean"], "ln_instanton_rate");
+    let ratio = (instanton - number(row, "ln_rate")).exp();
+    assert!((ratio - 0.0139).abs() < 1e-3, "{ratio}: {row:#}");
 }
 
 /// The instanton is 1.33 times the exact rate at 100 K, and in the cold this hardly changes.

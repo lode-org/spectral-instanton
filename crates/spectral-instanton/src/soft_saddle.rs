@@ -8,9 +8,20 @@
 
 use crate::barrier_top::{Frame, Rotor};
 use crate::error::SiError;
+use crate::forcegate::{LARGEST_ENERGY_JUMP, WRONG_STATE};
+use crate::held_action::{self, Place, Slopes};
 use crate::linalg;
 use crate::pes::Pes;
 use crate::spectral::PI;
+
+/// In the reason of an integral whose energies do not belong to its forces. The rate
+/// that is left does not hold what the soft modes do.
+pub(crate) const MISFIT: &str =
+    "between the saddle and the same saddle moved along a soft mode do not fit its gradients";
+
+pub(crate) fn is_misfit(error: &SiError) -> bool {
+    error.to_string().contains(MISFIT)
+}
 
 /// Exponent at which the integral ends.
 const FALL: f64 = 14.0;
@@ -53,6 +64,8 @@ struct Held {
     /// Unit vector across the plane in which the other modes relaxed.
     normal: Vec<f64>,
     energy: f64,
+    /// Slope of the energy along `normal`. The others are zero.
+    slope: f64,
     /// Volume of the rotations and the smallest moment, over those at the saddle.
     volume: f64,
     smallest: f64,
@@ -210,6 +223,12 @@ impl SoftPath {
                 for (at, step) in at.iter_mut().zip(&step.step) {
                     *at += step;
                 }
+                let along: f64 = (normal.iter().zip(&slope).zip(inside.chunks_exact(n)))
+                    .map(|((normal, slope), row)| {
+                        let change: f64 = row.iter().zip(&step.step).map(|(h, s)| h * s).sum();
+                        normal * (slope + change)
+                    })
+                    .sum();
                 let values = frame.without_translations(&current, around.masses)?;
                 let [volume, smallest] = around.rotor.shape(&at)?;
                 let unstable = step.values.iter().filter(|value| **value < 0.0).count();
@@ -220,6 +239,7 @@ impl SoftPath {
                     at,
                     normal,
                     energy: energy + 0.5 * step.gain,
+                    slope: along,
                     volume,
                     smallest,
                     log_det: step.values.iter().map(|value| value.abs().ln()).sum(),
@@ -396,6 +416,13 @@ impl SoftPath {
                  temperature needs",
             ));
         }
+        let energies = self.change_by_energies(around, beta)?;
+        if energies > beta * LARGEST_ENERGY_JUMP {
+            return Err(SiError::runtime(format!(
+                "the energies of the surface {MISFIT}: that moves the integral by as much as {:.1e} hartree. {WRONG_STATE}",
+                energies / beta
+            )));
+        }
         let rough: f64 = coarse.nodes.iter().map(|node| node[0]).sum();
         let harmonic = match self.twin {
             Some(_) => 1.0 / (beta * around.frame.values[self.mode]),
@@ -404,12 +431,55 @@ impl SoftPath {
         Ok(Averages {
             ln_weight: (whole / harmonic).ln(),
             // The error of the interpolation falls with the cube of the step.
-            error: (whole / rough).ln().abs() / 7.0 + tail,
+            error: (whole / rough).ln().abs() / 7.0 + tail + energies,
             nodes: (fine.nodes.iter())
                 .map(|[weight, frequency]| [weight / whole, *frequency])
                 .collect(),
             inverse_moment: whole / fine.moment,
         })
+    }
+
+    /// How much the integral changes when the energies come from the slopes along the
+    /// path. The changes of the two sides do not cancel.
+    fn change_by_energies(&self, around: &Surroundings<'_, '_>, beta: f64) -> Result<f64, SiError> {
+        let thermal = 1.0 / (beta * around.frame.values[self.mode]).sqrt();
+        let saddle = &self.sides[0].points[0];
+        let mut logs = Vec::new();
+        let mut misfits = Vec::new();
+        for side in self.sides.iter().filter(|side| side.points.len() > 1) {
+            let places: Vec<Place> = (side.points.iter().enumerate())
+                .map(|(i, point)| Place {
+                    at: side.distance[i],
+                    action: beta * point.energy,
+                    slope: beta * point.slope * dot(&side.tangent(i), &point.normal),
+                })
+                .collect();
+            let slopes = Slopes::new(places.clone(), &[])?;
+            let last = places.len() - 1;
+            let mut of_side = vec![0.0; misfits.len()];
+            for (i, (point, place)) in side.points.iter().zip(&places).enumerate() {
+                let mut width =
+                    0.5 * (side.distance[(i + 1).min(last)] - side.distance[i.max(1) - 1]);
+                if i == last && side.end != End::Straight {
+                    // What lies beyond the end belongs to the integral that the slopes
+                    // give, where a jump up ended the path.
+                    width += (1.0 / place.slope.abs()).min(thermal.max(2.0 * width));
+                }
+                let radius = self.twin.map_or(1.0, |_| point.at[self.mode].abs());
+                let volume = point.shape(self.opening)[0].max(0.0) * radius * side.cosine(i);
+                logs.push(
+                    point.log_weight(saddle, beta)? + (width * volume).max(f64::MIN_POSITIVE).ln(),
+                );
+                of_side.push(place.action - slopes.work(place.at));
+            }
+            misfits.push(of_side);
+        }
+        Ok((misfits.into_iter())
+            .map(|mut of_side| {
+                of_side.resize(logs.len(), 0.0);
+                held_action::change(&logs, &of_side).abs()
+            })
+            .sum())
     }
 
     /// Take every `stride`-th point of the path.
@@ -544,12 +614,17 @@ impl Side {
 
     /// Cosine between the path and the direction across the plane at a point.
     fn cosine(&self, i: usize) -> f64 {
-        let (a, b) = (i.saturating_sub(1), (i + 1).min(self.points.len() - 1));
-        if a == b {
+        if self.points.len() == 1 {
             return 1.0;
         }
+        let tangent = self.tangent(i);
+        dot(&tangent, &self.points[i].normal).abs() / norm(&tangent)
+    }
+
+    /// The tangent at a point, of the parabola through it and its two neighbours.
+    fn tangent(&self, i: usize) -> Vec<f64> {
+        let (a, b) = (i.saturating_sub(1), (i + 1).min(self.points.len() - 1));
         let point = &self.points[i];
-        // The tangent of the parabola through three points.
         let mut tangent = vec![0.0; point.at.len()];
         let mut add = |from: usize, to: usize, share: f64| {
             let length = self.distance[to] - self.distance[from];
@@ -570,8 +645,7 @@ impl Side {
         } else {
             add(a, b, 1.0);
         }
-        let along: f64 = tangent.iter().zip(&point.normal).map(|(t, n)| t * n).sum();
-        along.abs() / norm(&tangent)
+        tangent
     }
 }
 
@@ -663,6 +737,10 @@ fn fluctuations(values: &[f64], beta: f64) -> Result<f64, SiError> {
     Ok(sum)
 }
 
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
 fn norm(v: &[f64]) -> f64 {
     v.iter().map(|v| v * v).sum::<f64>().sqrt()
 }
@@ -720,6 +798,7 @@ mod tests {
                 at: vec![0.0],
                 normal: vec![1.0],
                 energy,
+                slope: 0.0,
                 volume: 1.0,
                 smallest: 1.0,
                 log_det,

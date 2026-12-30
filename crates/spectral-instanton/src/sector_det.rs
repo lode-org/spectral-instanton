@@ -6493,8 +6493,14 @@ fn add_turned(sum: &mut [f64], s: &[f64], reflection: &[f64], dim: usize) -> Res
 }
 
 /// Factor on the node sums in [`curvature_defect`]. The finest sum stands for
-/// the integral and has an error of its own.
-const CURVATURE_DEFECT_MARGIN: f64 = 2.0;
+/// the integral and has an error of its own. Close to an instability the
+/// determinant responds more than at the mean curvature, and [`soft_modes`] are
+/// not found on every path. In scans over jumps and cusps at all positions the
+/// error was at most 2.7 times the unscaled estimate at the mean curvature.
+const CURVATURE_DEFECT_MARGIN: f64 = 4.0;
+/// The same factor on a divided grid. Its sum of the distances with their signs is
+/// at least the error of one jump in first order.
+const DIVIDED_DEFECT_MARGIN: f64 = 2.0;
 /// The same factor on [`misfit_at_the_ends`]. The node sums do not show that error,
 /// so nothing else holds a part of it.
 const END_DEFECT_MARGIN: f64 = 4.0;
@@ -6518,10 +6524,9 @@ const JUMP_MARGIN: f64 = 4.0;
 /// ½ Σ_j |ℓ_j(0)| ‖Ω̄^{−1/4} (S_j − S_k) Ω̄^{−1/4}‖₁
 /// ```
 ///
-/// with the finest sum `S_k` for the integral, times
-/// [`CURVATURE_DEFECT_MARGIN`]. The gaps do not show this error before they
-/// have reached it. One rounding of `S_k` is taken off each distance:
-/// [`extrapolation_roundoff_floor`] has it already.
+/// with the finest sum `S_k` for the integral, times [`defect_margin`]. The gaps do
+/// not show this error before they have reached it. One rounding of `S_k` is taken
+/// off each distance: [`extrapolation_roundoff_floor`] has it already.
 ///
 /// On a grid that is `divided` the sums also keep a series in `h²`: the part
 /// of the end terms that the derivatives at the ends do not describe. The
@@ -6571,7 +6576,16 @@ fn defect_with(
     if divided {
         total += error(&signed)?;
     }
-    Ok(CURVATURE_DEFECT_MARGIN * total)
+    Ok(defect_margin(divided) * total)
+}
+
+/// Factor on the node sums of a grid that is `divided` or not.
+fn defect_margin(divided: bool) -> f64 {
+    if divided {
+        DIVIDED_DEFECT_MARGIN
+    } else {
+        CURVATURE_DEFECT_MARGIN
+    }
 }
 
 /// The most that `jumps` move the extrapolant through the levels with the squared
@@ -6668,6 +6682,9 @@ fn difference(left: &[f64], right: &[f64]) -> Vec<f64> {
 const MOST_SOFT_WAVES: usize = 12;
 /// Largest number of waves times directions, unless four waves need more.
 const MOST_SOFT_UNKNOWNS: usize = 600;
+/// Largest part of its eigenvalue that the waves may leave out of a soft mode. The
+/// response is then at most a factor two off, which the margins hold.
+const SOFT_MODE_ERROR: f64 = 0.5;
 
 /// How the logarithm of the ratio responds to a change of the curvature's
 /// integral over the half period, in first order: `½ ‖Fᵀ δS F‖₁`, where `F Fᵀ`
@@ -6791,8 +6808,10 @@ impl Response {
 /// They are smooth, so a few cosines hold those of the Neumann sector and a few
 /// sines those of the Dirichlet sector. The zero modes, which the primed
 /// determinants leave out, are taken out before.
-/// A path that needs more than [`MOST_SOFT_WAVES`], as a cold kink does, can have
-/// soft modes that are not found here.
+///
+/// A cold kink needs more than [`MOST_SOFT_WAVES`]. What the waves leave out can
+/// then be more than `λ`, and `1/|λ|` says nothing. Such a mode is left to the
+/// mean curvature ([`SectorWaves::left_out`]).
 fn soft_modes<X>(
     integral: &[f64],
     finest: Option<&CurvatureRecord>,
@@ -6822,7 +6841,7 @@ where
         integral,
         stretches,
         quarter_reflection,
-        2 * waves,
+        4 * waves,
         half,
         dim,
     )?;
@@ -6834,26 +6853,19 @@ where
         .zip(known)
     {
         let size = waves * dim;
+        let operator = SectorWaves {
+            sector,
+            moments: &moments,
+            half,
+            dim,
+        };
         let mut matrix = vec![0.0; size * size];
-        for (j, k) in (0..waves).flat_map(|j| (0..waves).map(move |k| (j, k))) {
-            let (first, second) = (sector.wave(j), sector.wave(k));
-            let sign = match sector {
-                Boundary::Neumann => 1.0,
-                Boundary::Dirichlet => -1.0,
-            };
-            let scale = 0.5 * half * sector.height(j) * sector.height(k);
-            let kinetic = (std::f64::consts::PI * first as f64).powi(2);
-            for (a, b) in (0..dim).flat_map(|a| (0..dim).map(move |b| (a, b))) {
-                let at = a * dim + b;
-                let product =
-                    moments[first.abs_diff(second)][at] + sign * moments[first + second][at];
-                matrix[(j * dim + a) * size + k * dim + b] =
-                    scale * product + if j == k && a == b { kinetic } else { 0.0 };
-            }
+        for (row, column) in (0..size).flat_map(|row| (0..size).map(move |k| (row, k))) {
+            matrix[row * size + column] = operator.element(row, column);
         }
         let (mut values, mut vectors) = linalg::eigh(&matrix, size)?;
-        let operator = (&values[..], &vectors[..]);
-        let zero_modes = zero_mode_waves(sector, known, operator, waves, dim, (place, half))?;
+        let solved = (&values[..], &vectors[..]);
+        let zero_modes = zero_mode_waves(sector, known, solved, waves, dim, (place, half))?;
         if !zero_modes.is_empty() {
             (values, vectors) = linalg::eigh(&without(matrix, &zero_modes), size)?;
         }
@@ -6862,18 +6874,23 @@ where
             .enumerate()
             .filter(|(_, value)| value.abs() < 1.0)
         {
+            let mode = vectors.iter().skip(column).step_by(size);
+            let mode: Vec<f64> = mode.copied().collect();
+            if operator.left_out(&mode) > SOFT_MODE_ERROR * value.abs() {
+                continue;
+            }
             let weight = (value.abs().max(f64::EPSILON).recip() - 1.0).sqrt();
             let largest = (0..=4 * waves)
                 .map(|at| {
                     let time = at as f64 / (4 * waves) as f64;
-                    let mut mode = vec![0.0; dim];
+                    let mut there = vec![0.0; dim];
                     for k in 0..waves {
                         let height = weight * sector.at(k, time);
-                        for (a, slot) in mode.iter_mut().enumerate() {
-                            *slot += height * vectors[(k * dim + a) * size + column];
+                        for (a, slot) in there.iter_mut().enumerate() {
+                            *slot += height * mode[k * dim + a];
                         }
                     }
-                    mode
+                    there
                 })
                 .max_by(|a, b| norm(a).total_cmp(&norm(b)));
             soft.extend(largest);
@@ -6881,6 +6898,82 @@ where
     }
     Ok(soft)
 }
+
+/// `T² (−∂² + Ω)` of one sector between its waves. A row or column is a wave times
+/// the directions, plus the direction.
+struct SectorWaves<'a> {
+    sector: Boundary,
+    /// [`curvature_moments`].
+    moments: &'a [Vec<f64>],
+    half: f64,
+    dim: usize,
+}
+
+impl SectorWaves<'_> {
+    fn element(&self, row: usize, column: usize) -> f64 {
+        let (j, a) = (row / self.dim, row % self.dim);
+        let (k, b) = (column / self.dim, column % self.dim);
+        let (first, second) = (self.sector.wave(j), self.sector.wave(k));
+        let sign = match self.sector {
+            Boundary::Neumann => 1.0,
+            Boundary::Dirichlet => -1.0,
+        };
+        let at = a * self.dim + b;
+        let product =
+            self.moments[first.abs_diff(second)][at] + sign * self.moments[first + second][at];
+        let scale = 0.5 * self.half * self.sector.height(j) * self.sector.height(k);
+        let kinetic = (std::f64::consts::PI * first as f64).powi(2);
+        scale * product + if row == column { kinetic } else { 0.0 }
+    }
+
+    /// How much lower the eigenvalue of a `mode` would be with twice its waves, in
+    /// second order.
+    fn left_out(&self, mode: &[f64]) -> f64 {
+        (mode.len()..2 * mode.len())
+            .map(|row| {
+                let pull: f64 = (mode.iter().enumerate())
+                    .map(|(column, part)| self.element(row, column) * part)
+                    .sum();
+                let kinetic =
+                    (std::f64::consts::PI * self.sector.wave(row / self.dim) as f64).powi(2);
+                pull * pull / self.element(row, row).max(kinetic)
+            })
+            .sum()
+    }
+}
+
+/// Whether the defect of a table still falls with its levels.
+///
+/// The part from the ends of the stretches is the least of several predictions.
+/// One of them can hit the value at an end by chance, and the part then rises at the
+/// next level although it falls in the long run.
+#[derive(Default)]
+struct SteadyFall {
+    /// Least defect without the ends of the stretches.
+    inside: Option<f64>,
+    /// Least part of the ends, and its level.
+    ends: Option<(usize, f64)>,
+}
+
+impl SteadyFall {
+    /// Adds the `defect` of a `level`, of which `ends` is the part of the ends. What
+    /// is `enough` need not fall further.
+    fn falls(&mut self, level: usize, defect: f64, ends: f64, enough: f64) -> bool {
+        let inside = defect - ends;
+        let before = self.inside.unwrap_or(f64::INFINITY);
+        self.inside = Some(inside.min(before));
+        if ends == 0.0 {
+            return inside < before;
+        }
+        let (at, least) = self.ends.unwrap_or((level, f64::INFINITY));
+        let last = if ends < least { level } else { at };
+        self.ends = Some((last, ends.min(least)));
+        (inside < before || inside <= enough) && level - last <= LEVELS_BESIDE_A_DIP
+    }
+}
+
+/// Levels that may follow the least part of the ends without a lower one.
+const LEVELS_BESIDE_A_DIP: usize = 3;
 
 /// Boundary conditions at the turning points, and the waves that satisfy them.
 #[derive(Clone, Copy)]
@@ -8332,6 +8425,8 @@ struct NodeSumErrors {
     shown: Vec<f64>,
     /// Error from the places of the jumps that the grid is divided at.
     placed: f64,
+    /// [`defect_margin`] of the grid.
+    margin: f64,
 }
 
 /// The level of a table to return where noise in the products ended its
@@ -8364,7 +8459,7 @@ fn noisy_level(
     tol: f64,
 ) -> Option<(usize, f64, f64)> {
     let explained = |level: &TableLevel, defect: f64| {
-        let one = CURVATURE_DEFECT_MARGIN * level.lebesgue * product.shift;
+        let one = sums.margin * level.lebesgue * product.shift;
         defect <= SCATTER_ROOM * one
     };
     let [.., before, newest] = levels else {
@@ -8656,6 +8751,7 @@ where
         sums: &[Vec<f64>],
         periodic: &[Vec<f64>],
         finest: Option<&CurvatureRecord>,
+        divided: bool,
         measured: Option<ProductNoise>,
     ) -> Result<f64, SiError> {
         let noise = if self.pes.noise_is_open() {
@@ -8674,7 +8770,7 @@ where
         } else {
             SCATTER_ROOM
         };
-        let most = room * CURVATURE_DEFECT_MARGIN * newest.lebesgue * noise.shift;
+        let most = room * defect_margin(divided) * newest.lebesgue * noise.shift;
         eprintln!(
             "sector determinant: noise of the products may leave {most:.3e} between the nodes"
         );
@@ -8758,6 +8854,7 @@ where
             jumps,
             shown,
             placed: table.jumps.iter().map(|jump| jump.error).sum(),
+            margin: defect_margin(table.divided),
         };
         let room = if self.options.noisy_forces {
             NOISY_SCATTER_ROOM
@@ -9314,6 +9411,7 @@ where
         let mut gaps = DiagonalGaps::periodic(options.fairgrieve_jepson);
         let mut sums: Vec<Vec<f64>> = Vec::new();
         let mut defect_before: Option<f64> = None;
+        let mut steady = SteadyFall::default();
         let mut with_half_the_step = f64::INFINITY;
         let mut newest: Option<CurvatureRecord> = None;
         let mut more: Vec<Jump> = Vec::new();
@@ -9564,7 +9662,8 @@ where
                     // converges faster than any power of the step.
                     let least = defect_before.map_or(defect, |before| defect.min(before));
                     let mut goes_on = more.is_empty() && level < LAST_LEVEL;
-                    let falls = defect < defect_before.unwrap_or(f64::INFINITY);
+                    let ends = (response.as_ref()).map_or(0.0, |found| found.ends.error(&nodes));
+                    let falls = steady.falls(level, defect, ends, tol.max(bar));
                     if goes_on && !falls {
                         // Noise that is open may alone be too much. The points
                         // of further levels tell it from the course of the
@@ -9576,6 +9675,7 @@ where
                                 &sums,
                                 &periodic,
                                 newest.as_ref(),
+                                divided,
                                 None,
                             )? > tol;
                     }
@@ -9798,7 +9898,8 @@ where
             let periodic =
                 periodic_sums(&sums, newest.as_ref(), divided, quarter_reflection, problem)?;
             let noise = product_noise.flatten();
-            let left = prop.defect_of_noise(&levels, &sums, &periodic, newest.as_ref(), noise)?;
+            let finest = newest.as_ref();
+            let left = prop.defect_of_noise(&levels, &sums, &periodic, finest, divided, noise)?;
             let shown = if unresolved {
                 let integral = periodic.last().map_or(&[][..], Vec::as_slice);
                 let at_the_mean = Response::new(integral, half, &[])?;
@@ -10398,6 +10499,71 @@ mod tests {
         Ok(())
     }
 
+    /// A cold path binds its lowest mode in a place too narrow for the waves. What
+    /// they give for its eigenvalue crosses zero elsewhere than the eigenvalue.
+    #[test]
+    fn a_mode_that_the_waves_miss_does_not_carry_the_response() -> Result<(), SiError> {
+        let problem = SectorProblem {
+            dim: 1,
+            ..pair_problem(false)
+        };
+        let half = 0.5 * problem.beta;
+        let mut left_out = 0;
+        for depth in [3.0e3, 6.0e3, 1.2e4] {
+            let wave = depth / (half * half);
+            let (mut low, mut high) = (0.0, wave);
+            for _ in 0..60 {
+                let middle = 0.5 * (low + high);
+                if shot(middle, wave, half, [1.0, 0.0])[1] > 0.0 {
+                    high = middle;
+                } else {
+                    low = middle;
+                }
+            }
+            for step in -400..=400 {
+                let lowest = 0.0201 * f64::from(step) + 0.01;
+                let mean = high + lowest / (half * half);
+                let record = waved_record(mean, wave, half);
+                let sums = [record.sum.clone()];
+                let response =
+                    Response::to(&sums, Some(&record), false, None, &problem)?.expect("sums");
+                let mean_alone = response.at_the_mean().of(&[1.0])?;
+                // The lowest mode is all within a tenth of the half period.
+                let most = mean_alone + 20.0 * 0.5 * half / lowest.abs();
+                let all = response.of(&[1.0])?;
+                assert!(all <= most, "{depth} {lowest}: {all} {most}");
+                left_out += u32::from(lowest.abs() < 0.5 && all == mean_alone);
+            }
+        }
+        assert!(left_out > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dip_at_the_ends_does_not_end_a_table_that_falls() {
+        let run = |rows: &[[f64; 2]]| {
+            let mut steady = SteadyFall::default();
+            let falls = rows.iter().enumerate();
+            let falls = falls
+                .map(|(level, &[inside, ends])| steady.falls(level, inside + ends, ends, 5.0e-5));
+            falls.collect::<Vec<bool>>()
+        };
+        // From a barrier with one corner: the second level hits the value by chance.
+        let dip = run(&[
+            [1.0e-3, 5.8e-3],
+            [1.0e-5, 8.2e-4],
+            [2.0e-5, 1.5e-3],
+            [1.0e-5, 4.0e-4],
+        ]);
+        assert_eq!(dip, [true; 4]);
+        // A part that stays is no dip.
+        let stays = run(&[[1.0e-5, 1.0e-3]; 5]);
+        assert_eq!(stays, [true, true, true, true, false]);
+        // The nodes inside have no predictions to choose from.
+        assert_eq!(run(&[[1.0e-3, 0.0], [2.0e-3, 0.0]]), [true, false]);
+        assert_eq!(run(&[[1.0e-3, 1.0e-3], [2.0e-3, 1.0e-4]]), [true, false]);
+    }
+
     #[test]
     fn a_jump_beside_the_end_of_a_stretch_is_seen_there() -> Result<(), SiError> {
         let response = Response {
@@ -10489,7 +10655,7 @@ mod tests {
                     .map(|(weight, sum)| weight * sum[0])
                     .sum();
                 let defect = curvature_defect(&nodes, &sums, true, &response)?;
-                let error = CURVATURE_DEFECT_MARGIN * response.of(&[extrapolated])?;
+                let error = DIVIDED_DEFECT_MARGIN * response.of(&[extrapolated])?;
                 assert!(defect >= error, "{levels} {at}: {defect} {error}");
                 let jump = Jump {
                     at,
@@ -10497,8 +10663,7 @@ mod tests {
                     after: at,
                     clear: 0.0,
                     error: 0.0,
-                    most: 0.5 * CURVATURE_DEFECT_MARGIN / f64::from(levels)
-                        * response.of(&[1.0])?,
+                    most: 0.5 * DIVIDED_DEFECT_MARGIN / f64::from(levels) * response.of(&[1.0])?,
                 };
                 let finest = f64::from(levels).powi(-2);
                 let most = error_of_jumps_inside(&nodes, finest, &[jump]);
@@ -16425,6 +16590,7 @@ mod tests {
             jumps: rows.iter().map(|row| times * row.3).collect(),
             shown: rows.iter().map(|row| times * row.3).collect(),
             placed: 0.0,
+            margin: 2.0,
         };
         let (at, bar, _) =
             noisy_level(&levels, &sums(1.0), noise, SCATTER_ROOM, 5.0e-5).expect("a rate");
@@ -16561,6 +16727,7 @@ mod tests {
             jumps: vec![0.0; 6],
             shown: vec![0.0; 6],
             placed: 0.0,
+            margin: CURVATURE_DEFECT_MARGIN,
         };
         let noisy = table(&[1.0e-1, 1.0e-3, 5.0e-5, 1.0e-4, 3.0e-4]);
         assert!(noisy_level(&noisy, &quiet, noise, SCATTER_ROOM, 5.0e-5).is_some());

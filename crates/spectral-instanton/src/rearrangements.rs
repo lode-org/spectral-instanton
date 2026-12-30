@@ -3,7 +3,7 @@
 //! Atoms of one element trade places, and the structure may be reflected as well. The masses
 //! do not count, so the isotopes of an element are equal here.
 
-use rgsafemath_core::exact_dot_f64;
+use rgsafemath_core::{blue_norm2, exact_dot_f64};
 
 use crate::error::SiError;
 
@@ -21,6 +21,19 @@ const SAME_WELL: f64 = 1.6e-3;
 /// The same energy from which the minimum can already be one without the symmetry: 0.1 kcal/mol.
 /// Structures that meet the default criteria of common programs stay below it.
 const DOUBTFUL_WELL: f64 = 1.6e-4;
+/// Largest change of the force of a state by a swap that leaves the state as it is, over this
+/// force. Noise of 1e-4 hartree/bohr changes a force of 0.05 by 0.01.
+const SAME_FORCE: f64 = 0.03;
+/// The same change from which on the swap counts as making another state. The smallest one in 132
+/// molecules whose states do not have the symmetry was 0.11.
+const OTHER_FORCE: f64 = 0.1;
+/// The same change from which on it is another state without a doubt. Noise of 1e-3 hartree/bohr
+/// can change the force of a symmetric state by this much.
+const CERTAINLY_OTHER_FORCE: f64 = 0.3;
+/// What a symmetric state can add to this change where the swap moves the structure, in
+/// hartree/bohr for the cube of the way in bohr. The Hessians on both ends leave this order. In
+/// random symmetric molecules it was at most 22 for 99 % at a way of up to 0.05 bohr.
+const STEEPEST: f64 = 20.0;
 
 /// Atoms on the places of others, in the mirror image or not.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +52,13 @@ impl Rearrangement {
     /// The rearranged geometries, turned and moved onto the old ones as one body.
     /// `geometries` has them one after the other, and `masses` weighs the atoms of one.
     pub fn apply(&self, geometries: &[f64], masses: Option<&[f64]>) -> Vec<f64> {
+        let count = geometries.len() / (3 * self.places.len());
+        let weights = masses.map(|masses| masses.repeat(count));
+        self.apply_weighted(geometries, weights.as_deref())
+    }
+
+    /// The same with a weight for each atom of each geometry.
+    fn apply_weighted(&self, geometries: &[f64], weights: Option<&[f64]>) -> Vec<f64> {
         let side = if self.reflected { -1.0 } else { 1.0 };
         let mut moved = Vec::with_capacity(geometries.len());
         for x in geometries.chunks_exact(3 * self.places.len()) {
@@ -47,10 +67,20 @@ impl Rearrangement {
                 moved.extend([side * atom[0], atom[1], atom[2]]);
             }
         }
-        let count = geometries.len() / (3 * self.places.len());
-        let weights = masses.map(|masses| masses.repeat(count));
-        rgmin::align_rigid(&mut moved, geometries, weights.as_deref(), [false; 3]);
+        rgmin::align_rigid(&mut moved, geometries, weights, [false; 3]);
         moved
+    }
+
+    /// This rearrangement after the reverse of `first`.
+    fn after_reverse_of(&self, first: &Self) -> Self {
+        let mut places = vec![0; self.places.len()];
+        for (own, before) in self.places.iter().zip(&first.places) {
+            places[*before] = *own;
+        }
+        Self {
+            places,
+            reflected: self.reflected != first.reflected,
+        }
     }
 }
 
@@ -165,6 +195,164 @@ pub struct Crossings {
     /// energy of an image that adds a crossing, on the harmonic surface of the minimum, in
     /// hartree. Infinite when only the structure beside the minimum has the symmetry.
     pub undecided_minimum: Option<f64>,
+    /// Minima of the same shape that share one of these crossing points, with the one of the
+    /// reactant.
+    pub wells: usize,
+    /// The same when only the certain rearrangements of the minimum are left.
+    certain_wells: usize,
+    /// The image of the crossing point that adds one of these wells.
+    pub shared: Option<SharedImage>,
+    /// Distance and way of the crossing point from the nearest image that adds a well, where the
+    /// crossing point is so far from it that the two may be different ones.
+    pub undecided_sharing: Option<(f64, Vec<f64>)>,
+    /// The smallest change of a force, over this force, by a rearrangement that would add a well
+    /// and counts as making another state, where an error of the forces can be the reason.
+    pub undecided_force: Option<f64>,
+}
+
+/// How far a crossing point that several wells share is from having their symmetry.
+#[derive(Clone, Debug, Default)]
+pub struct SharedImage {
+    /// Largest distance of an atom from its place in the farthest image, and the way to it.
+    pub away: f64,
+    pub step: Vec<f64>,
+    /// The largest change of the force of a state over this force, where it is so large that the
+    /// wells may be different ones.
+    pub other_force: Option<f64>,
+}
+
+impl Crossings {
+    /// Crossing points of a kind for each well that shares them. The Gaussian around a crossing
+    /// point holds what all its wells send there, and only one of them is the reactant.
+    pub fn ways(&self, kind: &EquivalentCrossings) -> f64 {
+        kind.count as f64 / self.wells as f64
+    }
+
+    /// The same for the certain rearrangements of the minimum.
+    pub fn certain_ways(&self, kind: &EquivalentCrossings) -> f64 {
+        kind.certain as f64 / self.certain_wells as f64
+    }
+}
+
+/// Minima that the operations of a crossing point make of one, when it is `kept` by some of them.
+fn wells<'a>(own: &[Rearrangement], kept: impl Iterator<Item = &'a Rearrangement>) -> usize {
+    let kept: Vec<_> = kept.collect();
+    let mut found: Vec<&Rearrangement> = Vec::new();
+    for operation in own {
+        let is_known = |other: &&Rearrangement| {
+            let between = operation.after_reverse_of(other);
+            kept.iter().any(|same| **same == between)
+        };
+        if !found.iter().any(is_known) {
+            found.push(operation);
+        }
+    }
+    found.len()
+}
+
+/// The slopes and the row-major Hessians of the reactant and the product at a crossing point.
+#[derive(Clone, Copy, Debug)]
+pub struct CrossingStates<'a> {
+    pub gradients: [&'a [f64]; 2],
+    pub hessians: [&'a [f64]; 2],
+}
+
+/// What a rearrangement of a structure does to vectors there.
+struct Turned<'a> {
+    operation: &'a Rearrangement,
+    /// The way of each atom to the image of the structure.
+    step: Vec<f64>,
+    /// The images of the three axes.
+    axes: [[f64; 3]; 3],
+}
+
+impl<'a> Turned<'a> {
+    fn new(operation: &'a Rearrangement, x: &[f64]) -> Self {
+        // Copies of the structure one bohr along each axis show how it turns. They have no weight.
+        let atoms = operation.places.len();
+        let shifted = (0..3).flat_map(|axis| {
+            let along = move |(k, value): (usize, &f64)| value + f64::from(k % 3 == axis);
+            x.iter().enumerate().map(along)
+        });
+        let all: Vec<f64> = x.iter().copied().chain(shifted).collect();
+        let weights = [vec![1.0; atoms], vec![0.0; 3 * atoms]].concat();
+        let image = operation.apply_weighted(&all, Some(&weights));
+        let axes = [1, 2, 3].map(|copy| {
+            let from = 3 * atoms * copy;
+            [0, 1, 2].map(|k| image[from + k] - image[k])
+        });
+        let step = image.iter().zip(x).map(|(a, b)| a - b).collect();
+        Self {
+            operation,
+            step,
+            axes,
+        }
+    }
+
+    /// A vector of the structure at its image.
+    fn there(&self, vector: &[f64]) -> Vec<f64> {
+        let turn = |place: &usize| {
+            let own = &vector[3 * place..3 * place + 3];
+            [0, 1, 2].map(|k| {
+                (0..3)
+                    .map(|axis| own[axis] * self.axes[axis][k])
+                    .sum::<f64>()
+            })
+        };
+        self.operation.places.iter().flat_map(turn).collect()
+    }
+
+    /// The vector that [`Self::there`] makes this one of.
+    fn back(&self, vector: &[f64]) -> Vec<f64> {
+        let mut own = vec![0.0; vector.len()];
+        for (atom, place) in vector.chunks_exact(3).zip(&self.operation.places) {
+            for (axis, image) in self.axes.iter().enumerate() {
+                own[3 * place + axis] = image.iter().zip(atom).map(|(a, b)| a * b).sum();
+            }
+        }
+        own
+    }
+
+    /// How far the rearranged slope of the state `from` is from the slope of the state `to` at the
+    /// image. The mean of the Hessians at both ends takes the slope of `to` there.
+    fn change_of_slope(&self, states: &CrossingStates<'_>, from: usize, to: usize) -> f64 {
+        let along = |hessian: &[f64], step: &[f64]| -> Vec<f64> {
+            let rows = hessian.chunks_exact(step.len());
+            rows.map(|row| exact_dot_f64(row, step)).collect()
+        };
+        let here = along(states.hessians[to], &self.step);
+        let image = self.there(&along(states.hessians[from], &self.back(&self.step)));
+        let slope = self.there(states.gradients[from]);
+        let left: Vec<f64> = (slope.iter().zip(states.gradients[to]))
+            .zip(here.iter().zip(&image))
+            .map(|((turned, own), (one, other))| turned - own - 0.5 * (one + other))
+            .collect();
+        blue_norm2(&left)
+    }
+
+    /// Whether the rearrangement counts as one that keeps both states, and the largest change of
+    /// the force of a state over this force. `None` when it makes other states without a doubt. It
+    /// can also exchange the reactant with the product, as in a transfer between two equal halves.
+    fn change_of_states(&self, states: &CrossingStates<'_>) -> Option<(bool, f64)> {
+        let kept = [0, 1].map(|state| self.change_of_slope(states, state, state));
+        if kept[0] > self.change_of_slope(states, 0, 1) {
+            return None;
+        }
+        let far = self.step.chunks_exact(3).map(blue_norm2);
+        let steepest = STEEPEST * far.fold(0.0, f64::max).powi(3);
+        let (mut is_same, mut largest) = (true, 0.0_f64);
+        for (change, gradient) in kept.into_iter().zip(states.gradients) {
+            let force = blue_norm2(gradient);
+            if change > CERTAINLY_OTHER_FORCE * force + steepest {
+                return None;
+            }
+            is_same &= change <= OTHER_FORCE * force + steepest;
+            if change > 0.0 {
+                largest = largest.max(change / force);
+            }
+        }
+        Some((is_same, largest))
+    }
 }
 
 /// The crossing points around one minimum that are rearrangements of the one at `crossing`.
@@ -174,12 +362,14 @@ pub struct Crossings {
 /// on different places of it, and those crossing points are listed apart. `hessian` is that of
 /// the reactant, row-major, at `structure`, and `minimum` is the minimum of its harmonic surface.
 /// That can be far away along a soft turn, where the surface is not harmonic. So a rearrangement
-/// that keeps only `structure` counts too, but it is not certain.
+/// that keeps only `structure` counts too, but it is not certain. `states` are those at the
+/// crossing point.
 pub fn equivalent_crossings(
     elements: &[String],
     masses: &[f64],
     (structure, minimum, hessian): (&[f64], &[f64], &[f64]),
     crossing: &[f64],
+    states: CrossingStates<'_>,
 ) -> Result<Crossings, SiError> {
     let own = rearrangements(elements, None, crossing);
     let mut images: Vec<(Vec<f64>, f64, usize)> = Vec::new();
@@ -193,7 +383,7 @@ pub fn equivalent_crossings(
             }
         }
     }
-    for (operation, energy) in kept {
+    for (operation, energy) in &kept {
         let image = operation.apply(crossing, None);
         let away = distance(&image, crossing);
         if (SAME_PLACE..2.0 * SAME_PLACE).contains(&away) {
@@ -205,7 +395,7 @@ pub fn equivalent_crossings(
             distance(&turned, other) < 2.0 * SAME_PLACE
         });
         if let Some((_, least, _)) = known {
-            *least = least.min(energy);
+            *least = least.min(*energy);
             continue;
         }
         let mut there = vec![0.0; masses.len()];
@@ -227,7 +417,7 @@ pub fn equivalent_crossings(
             });
         }
         found[kind].count += 1;
-        images.push((image, energy, kind));
+        images.push((image, *energy, kind));
     }
     if found.is_empty() {
         return Err(SiError::value("the structures have no atoms"));
@@ -238,12 +428,50 @@ pub fn equivalent_crossings(
     {
         found[*kind].certain += 1;
     }
+    let is_kept = |operation: &Rearrangement| kept.iter().any(|(own, _)| own == operation);
+    let mut same: Vec<Rearrangement> = Vec::new();
+    let mut shared: Option<SharedImage> = None;
+    let mut sharing: Option<(f64, Vec<f64>)> = None;
+    let mut unlike: Option<f64> = None;
+    for (operation, image) in rearrangements_within(2.0 * SAME_PLACE, elements, None, crossing) {
+        let turned = Turned::new(&operation, crossing);
+        let Some((is_same, change)) = turned.change_of_states(&states) else {
+            continue;
+        };
+        let (away, step) = (distance(&image, crossing), turned.step);
+        let adds_a_well = !is_kept(&operation);
+        if !is_same {
+            if adds_a_well {
+                unlike = Some(unlike.map_or(change, |least| least.min(change)));
+            }
+        } else if away < SAME_PLACE {
+            if adds_a_well {
+                let known = shared.get_or_insert_with(SharedImage::default);
+                if change > SAME_FORCE {
+                    let most = known.other_force.map_or(change, |most| most.max(change));
+                    known.other_force = Some(most);
+                }
+                if away >= known.away {
+                    (known.away, known.step) = (away, step);
+                }
+            }
+            same.push(operation);
+        } else if adds_a_well && sharing.as_ref().is_none_or(|(nearest, _)| away < *nearest) {
+            sharing = Some((away, step));
+        }
+    }
+    let certain = kept.iter().filter(|(_, energy)| *energy < DOUBTFUL_WELL);
     let energy = images.iter().map(|(_, energy, _)| *energy);
     let energy = energy.fold(0.0, f64::max);
     Ok(Crossings {
         kinds: found,
         undecided_image,
         undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(energy),
+        wells: wells(&same, kept.iter().map(|(operation, _)| operation)),
+        certain_wells: wells(&same, certain.map(|(operation, _)| operation)),
+        shared,
+        undecided_sharing: sharing,
+        undecided_force: unlike,
     })
 }
 
@@ -274,7 +502,14 @@ mod tests {
         let hessian: Vec<f64> = (0..n * n)
             .map(|k| if k % (n + 1) == 0 { spring } else { 0.0 })
             .collect();
-        equivalent_crossings(&elements(), masses, (minimum, minimum, &hessian), crossing).unwrap()
+        let none = vec![0.0; n];
+        let flat = vec![0.0; n * n];
+        let states = CrossingStates {
+            gradients: [&none; 2],
+            hessians: [&flat; 2],
+        };
+        let well = (minimum, minimum, &hessian[..]);
+        equivalent_crossings(&elements(), masses, well, crossing, states).unwrap()
     }
 
     fn all_around(hydrogen: [f64; 3], crossing: &[f64]) -> Crossings {
@@ -363,7 +598,13 @@ mod tests {
             .collect();
         let masses = vec![LIGHT; names.len()];
         let well = (&minimum[..], &minimum[..], &hessian[..]);
-        let found = equivalent_crossings(&elements, &masses, well, &bent).unwrap();
+        let none = vec![0.0; n];
+        let flat = vec![0.0; n * n];
+        let states = CrossingStates {
+            gradients: [&none; 2],
+            hessians: [&flat; 2],
+        };
+        let found = equivalent_crossings(&elements, &masses, well, &bent, states).unwrap();
         assert_eq!(found.kinds.len(), 1);
         found.kinds[0].count
     }
@@ -393,5 +634,226 @@ mod tests {
             )
         };
         assert_eq!([0.0, 180.0, 90.0].map(acetylene), [1, 1, 2]);
+    }
+
+    /// Crossing points around a well, wells at a crossing point and the distance of an image.
+    fn shared(
+        names: &[&str],
+        minimum: &[f64],
+        crossing: &[f64],
+        gradients: [&[f64]; 2],
+    ) -> (usize, usize, Option<f64>) {
+        let elements: Vec<String> = names.iter().map(ToString::to_string).collect();
+        let n = minimum.len();
+        let hessian: Vec<f64> = (0..n * n)
+            .map(|k| if k % (n + 1) == 0 { 0.3 } else { 0.0 })
+            .collect();
+        let masses = vec![LIGHT; names.len()];
+        let well = (minimum, minimum, &hessian[..]);
+        let flat = vec![0.0; n * n];
+        let states = CrossingStates {
+            gradients,
+            hessians: [&flat; 2],
+        };
+        let found = equivalent_crossings(&elements, &masses, well, crossing, states).unwrap();
+        assert_eq!(found.kinds.len(), 1);
+        let kind = &found.kinds[0];
+        let ways = kind.count as f64 / found.wells as f64;
+        assert_eq!((found.ways(kind), found.certain_ways(kind)), (ways, ways));
+        let away = found.undecided_sharing.map(|(away, _)| away);
+        (kind.count, found.wells, away)
+    }
+
+    /// A-B-A with these two bonds and an angle of 100 degrees.
+    fn two_bonds(first: f64, second: f64) -> Vec<f64> {
+        let (sin, cos) = 100_f64.to_radians().sin_cos();
+        vec![
+            first,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            second * cos,
+            second * sin,
+            0.0,
+        ]
+    }
+
+    #[test]
+    fn two_unequal_bonds_share_the_crossing_where_they_are_equal() {
+        let names = ["O", "S", "O"];
+        let (well, middle) = (two_bonds(2.4, 3.1), two_bonds(2.8, 2.8));
+        let none = [&[0.0; 9][..]; 2];
+        assert_eq!(shared(&names, &well, &middle, none), (1, 2, None));
+        assert_eq!(shared(&names, &middle, &middle, none), (1, 1, None));
+        assert_eq!(shared(&names, &middle, &well, none), (2, 1, None));
+        assert_eq!(shared(&names, &well, &well, none), (1, 1, None));
+
+        let (_, wells, away) = shared(&names, &well, &two_bonds(2.7, 2.9), none);
+        assert_eq!(wells, 1);
+        assert!((0.1..0.2).contains(&away.unwrap()), "{away:?}");
+    }
+
+    /// The other well of such a transfer is that of the product.
+    #[test]
+    fn an_exchange_of_the_two_states_makes_no_second_well() {
+        let middle = two_bonds(2.8, 2.8);
+        let slope = |first: f64, second: f64| {
+            let along = |k: usize, size: f64| (0..3).map(move |axis| (k, axis, size));
+            let mut gradient = [0.0; 9];
+            for (atom, axis, size) in along(0, first).chain(along(2, second)) {
+                gradient[3 * atom + axis] = size * middle[3 * atom + axis] / 2.8;
+                gradient[3 + axis] -= gradient[3 * atom + axis];
+            }
+            gradient
+        };
+        let well = two_bonds(2.4, 3.1);
+        let wells = |reactant: [f64; 9], product: [f64; 9]| {
+            shared(&["O", "S", "O"], &well, &middle, [&reactant, &product]).1
+        };
+        assert_eq!(wells(slope(0.1, -0.1), slope(-0.1, 0.1)), 1);
+        assert_eq!(wells(slope(0.1, 0.1), slope(-0.1, -0.1)), 2);
+    }
+
+    /// Slope and Hessian of a triangle whose three distances each have a spring and a length.
+    fn springs(x: &[f64], springs: [(f64, f64); 3]) -> (Vec<f64>, Vec<f64>) {
+        let slope = |x: &[f64]| {
+            let mut slope = vec![0.0; 9];
+            for ((i, j), (spring, length)) in [(0, 1), (0, 2), (1, 2)].into_iter().zip(springs) {
+                let between = distance(&x[3 * i..3 * i + 3], &x[3 * j..3 * j + 3]);
+                for axis in 0..3 {
+                    let part =
+                        spring * (between - length) / between * (x[3 * i + axis] - x[3 * j + axis]);
+                    slope[3 * i + axis] += part;
+                    slope[3 * j + axis] -= part;
+                }
+            }
+            slope
+        };
+        let row = |k: usize| {
+            let sides = [1e-4, -1e-4].map(|step| {
+                let mut moved = x.to_vec();
+                moved[k] += step;
+                slope(&moved)
+            });
+            let [up, down] = sides;
+            up.into_iter().zip(down).map(|(a, b)| (a - b) / 2e-4)
+        };
+        (slope(x), (0..9).flat_map(row).collect())
+    }
+
+    /// The wells at a crossing point between two such states and what is said about its forces.
+    /// The minimum has one short and one long side.
+    fn wells_of_triangle(
+        crossing: [f64; 2],
+        states: [[(f64, f64); 3]; 2],
+    ) -> (usize, Option<f64>, Option<f64>) {
+        let triangle = |[first, second]: [f64; 2]| {
+            let (sin, cos) = 60_f64.to_radians().sin_cos();
+            vec![
+                0.0,
+                0.0,
+                0.0,
+                first,
+                0.0,
+                0.0,
+                second * cos,
+                second * sin,
+                0.0,
+            ]
+        };
+        let (minimum, crossing) = (triangle([2.9, 3.4]), triangle(crossing));
+        let known = states.map(|own| springs(&crossing, own));
+        let mut hessian = vec![0.0; 81];
+        hessian.iter_mut().step_by(10).for_each(|own| *own = 0.3);
+        let elements = ["O"; 3].map(String::from);
+        let well = (&minimum[..], &minimum[..], &hessian[..]);
+        let states = CrossingStates {
+            gradients: known.each_ref().map(|(slope, _)| &slope[..]),
+            hessians: known.each_ref().map(|(_, hessian)| &hessian[..]),
+        };
+        let found = equivalent_crossings(&elements, &[LIGHT; 3], well, &crossing, states).unwrap();
+        assert_eq!(found.shared.is_some(), found.wells > 1);
+        let change = found.shared.and_then(|image| image.other_force);
+        (found.wells, change, found.undecided_force)
+    }
+
+    /// Two sides that differ by 0.005 or 0.06 bohr, with a force that knows one from the other. The
+    /// image of the crossing point is as close as that of a loose optimization.
+    #[test]
+    fn a_swap_that_changes_the_forces_makes_no_second_well() {
+        let third = (0.3, 3.2);
+        let product = [(0.3, 3.4), (0.3, 3.4), third];
+        for crossing in [[3.2, 3.1953], [3.2, 3.139]] {
+            let with = |other: f64| {
+                let reactant = [(0.3, 2.97), (0.3, other), third];
+                wells_of_triangle(crossing, [reactant, product])
+            };
+            assert_eq!(with(3.15), (1, None, None), "{crossing:?}");
+            // An error of the forces can be the reason, and the row says so.
+            let (wells, _, change) = with(3.01);
+            assert_eq!(wells, 1, "{crossing:?}");
+            let change = change.expect("a doubt");
+            assert!(
+                (OTHER_FORCE..CERTAINLY_OTHER_FORCE).contains(&change),
+                "{change}"
+            );
+            // One of the two states is enough.
+            let equal = [(0.3, 2.97), (0.3, 2.97), third];
+            let unequal = [(0.3, 3.4), (0.3, 3.45), third];
+            assert_eq!(wells_of_triangle(crossing, [equal, unequal]).0, 1);
+        }
+    }
+
+    /// The same crossing points between states that are equal in the two sides. The force changes
+    /// by up to a third there, and the Hessian says so.
+    #[test]
+    fn a_loose_crossing_of_symmetric_states_is_shared() {
+        let third = (0.3, 3.2);
+        let (reactant, product) = ([(0.3, 2.97), (0.3, 2.97)], [(0.3, 3.4), (0.3, 3.4)]);
+        let states = [reactant, product].map(|[one, other]| [one, other, third]);
+        for crossing in [[3.2, 3.2], [3.2, 3.1953], [3.2, 3.139], [3.2, 3.09]] {
+            let found = wells_of_triangle(crossing, states);
+            assert_eq!(found, (2, None, None), "{crossing:?}");
+        }
+        // A difference that noise can make.
+        let noisy = [(0.3, 2.97), (0.3, 2.98), third];
+        let (wells, change, _) = wells_of_triangle([3.2, 3.2], [noisy, states[1]]);
+        let change = change.expect("a doubt");
+        assert_eq!(wells, 2);
+        assert!((SAME_FORCE..OTHER_FORCE).contains(&change), "{change}");
+    }
+
+    #[test]
+    fn both_hands_share_a_planar_crossing() {
+        let chain = |degrees: f64| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            vec![
+                0.4,
+                2.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                2.8,
+                0.0,
+                0.0,
+                3.2,
+                2.0 * cos,
+                2.0 * sin,
+            ]
+        };
+        let names = ["F", "O", "S", "Cl"];
+        let none = [&[0.0; 12][..]; 2];
+        for planar in [0.0, 180.0] {
+            let both = [chain(110.0), chain(planar)];
+            assert_eq!(shared(&names, &both[0], &both[1], none), (1, 2, None));
+            assert_eq!(shared(&names, &both[1], &both[0], none), (2, 1, None));
+        }
+        assert_eq!(
+            shared(&names, &chain(110.0), &chain(70.0), none),
+            (1, 1, None)
+        );
     }
 }

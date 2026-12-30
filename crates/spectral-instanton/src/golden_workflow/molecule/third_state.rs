@@ -153,8 +153,9 @@ impl BridgedMolecule {
             let channels = channels.iter().flatten();
             channels.map(|channel| (channel, None)).collect()
         };
-        let count: usize = (self.molecule.crossings.kinds.iter())
-            .map(|kind| kind.count)
+        let crossings = &self.molecule.crossings;
+        let ways: f64 = (crossings.kinds.iter())
+            .map(|kind| crossings.ways(kind))
             .sum();
         let partition = log_partition(&self.molecule.frequencies, beta);
         let bends = channels
@@ -164,7 +165,7 @@ impl BridgedMolecule {
             .map_or(0.0, |channel| channel.log_bends_over_reactant(beta));
         // What `ln(k Z)` of a step at a coupling of 1 lacks to be the logarithm of its rate.
         let of_step = |which: usize| {
-            2.0 * ln_certified(self.couplings[which]) + ln_certified(count as f64) + bends
+            2.0 * ln_certified(self.couplings[which]) + ln_certified(ways) + bends
                 - partition
                 - per_second
         };

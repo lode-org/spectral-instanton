@@ -49,9 +49,20 @@ pub(crate) struct Ends {
     pub tip: Vec<f64>,
 }
 
-/// Whether the orbit ends in a dip that may be too shallow for a level. `action` is
-/// that of the orbit less that of a rest at the saddle. This asks for nothing on the
-/// surface.
+/// How far the energy at the ends of an orbit lies below the saddle. `action` is that of the
+/// orbit less that of a rest at the saddle.
+pub(crate) fn below_from(
+    orbit: &Orbit,
+    masses: &[f64],
+    beta: f64,
+    action: f64,
+) -> Result<f64, SiError> {
+    Ok((orbit.reduced_action(masses, beta)? - action) / beta)
+}
+
+/// Whether the orbit ends in a dip that may be too shallow for a level. `below` gives how
+/// far the energy at an end lies below the saddle, and is asked only where the orbit looks
+/// like one that ends in a dip. This asks for nothing else on the surface.
 ///
 /// Near the bottom of a dip the orbit leaves its end as `cosh ωτ - 1`. The size and the
 /// growth of the displacement at one time give `ω`, and with it the bottom.
@@ -59,9 +70,8 @@ pub(crate) fn ends_in_a_dip(
     orbit: &Orbit,
     masses: &[f64],
     beta: f64,
-    action: f64,
+    mut below: impl FnMut(&[f64]) -> Result<f64, SiError>,
 ) -> Result<Option<Ends>, SiError> {
-    let below = (orbit.reduced_action(masses, beta)? - action) / beta;
     let time = |phi: f64| orbit.map.inverse(phi).map(|point| point.theta);
     let at = |theta: f64| -> Result<Vec<f64>, SiError> {
         let (mut low, mut high) = (0.0, PI);
@@ -120,7 +130,7 @@ pub(crate) fn ends_in_a_dip(
         }
         let quantum = 2.0 * low * 2.0 * PI / (high * beta);
         let above_bottom = quantum * near / ((2.0 * low).cosh() - 1.0);
-        let depth = below + 0.5 * above_bottom * above_bottom;
+        let depth = below(end)? + 0.5 * above_bottom * above_bottom;
         if depth < 0.5 * HOLDS_A_LEVEL * quantum {
             return Ok(Some(Ends { tip: end.clone() }));
         }
@@ -242,7 +252,7 @@ impl Hills {
         options.determinant = ColdDeterminant::ChirpLogDomain;
         options.ln_kappa_target = options.ln_kappa_target.max(TARGET);
         let mut from = |count: usize| {
-            let guess = self.course.cosines(energy, beta, count);
+            let guess = self.course.cosines(energy, beta, count)?;
             let options = options.reborrow(false);
             cold_ln_kappa_from_uniform(pes, system, beta, options, &guess, count, &mut observe)
         };
@@ -456,10 +466,13 @@ impl Course {
     }
 
     /// The orbit at `energy` as cosines of the time.
-    fn cosines(&self, energy: f64, beta: f64, count: usize) -> Vec<f64> {
+    fn cosines(&self, energy: f64, beta: f64, count: usize) -> Result<Vec<f64>, SiError> {
         let samples = 4 * count;
-        let times = self.times(energy, 4000).unwrap_or_default();
-        let whole = times.last().map_or(0.0, |last| last[0]);
+        let times =
+            (self.times(energy, 4000).filter(|times| times.len() > 1)).ok_or_else(|| {
+                SiError::runtime("the orbit on the line over both hills cannot be drawn")
+            })?;
+        let whole = times[times.len() - 1][0];
         debug_assert!((2.0 * whole / beta - 1.0).abs() < 0.1);
         let d = self.nodes[0][0].len();
         let mut out = vec![0.0; count * d];
@@ -480,7 +493,7 @@ impl Course {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// `ln` of the thermal transmission of a wave on this line over the one that the

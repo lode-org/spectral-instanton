@@ -207,13 +207,13 @@ Right behind a saddle the path can rise again, to a hill that is higher than the
 | =dip_depth=           | Depth of the dip below the saddle, in hartree.                                                                                      |
 | =dip_level=           | Lowest level of the dip above the saddle in hartree, with the harmonic zero-point energies of all modes at both.                     |
 | =height=              | Top of the next hill above the saddle, in hartree. Null where it was not looked for.                                                |
-| =ln_kappa_to_the_dip= | =ln κ= of the small orbit.                                                                                                          |
+| =ln_kappa_to_the_dip= | =ln κ= of the small orbit. Null where that has none and only the integral over a soft mode is there.                               |
 | =wave=                | What an exact wave on the path over both hills adds to =ln κ= against the actions on that path. The rate does not have it.          |
 | =bar=                 | 0.3 and the size of =wave=. It is in =recommended.bar=.                                                                             |
 | =evaluations=         | Gradients, products and whole Hessians of the path. The row counts those of both orbits in =evaluations=.                           |
 | =refusal=             | Why there is no orbit through both hills.                                                                                           |
 
-The depth of the dip is compared with its lowest level above the bottom. Up to half of that the orbit goes through both hills. From one and a half times that on the dip is a well, nothing changes and the row has no such object. Between the two the level lies close to the top of the saddle, no orbit describes the rate, and the row is =uncertain=. The orbit through both hills is used only where it has the lower action and a bar of at most 1. There is no uniform rate beside it, and =anharmonic= is refused. [[file:limitations.org][Limitations]] has the test.
+The depth of the dip is compared with its lowest level above the bottom. Up to half of that the orbit goes through both hills. From one and a half times that on the dip is a well, nothing changes and the row has no such object. Between the two the level lies close to the top of the saddle, no orbit describes the rate, and the row is =uncertain=. The orbit through both hills is used only where it has the lower action and a bar of at most 1. There is no uniform rate beside it, and =anharmonic= is refused. The same holds with =route = "uniform"=. The integral over a bend or an internal rotation starts from the small orbit, so such a row is =uncertain= and not crossed. [[file:limitations.org][Limitations]] has the test.
 
 ** =resonance=
 A bend that is stiff on both sides of a soft place of the barrier can hold a level between two barriers. The rate then passes at the energy of that level. No orbit shows it, and =ln_kappa= can be too low by several units.

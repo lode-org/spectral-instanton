@@ -2818,15 +2818,16 @@ fn run_rows<P: Pes>(
         };
         let mut orbit = orbit.into_inner();
         let (mut result, mut behind) = (result, None);
-        if let (Ok(row), Some(small), Some(rate), None) =
-            (&result, &orbit, &solved, config.internal_rotation.as_ref())
-        {
+        let solved_rate = |row: &RateRecord| row.components.action.zip(row.ln_kappa);
+        if let (Ok(Some(rate)), Some(small)) = (result.as_ref().map(solved_rate), &orbit) {
+            let turns = config.internal_rotation.is_some();
             let looked = next_hill::look(
                 loosened.as_ref().unwrap_or(config),
                 pes,
                 &system,
                 beta,
-                (small, rate),
+                (small, Some(rate)),
+                turns.then_some(next_hill::NO_INTEGRAL),
                 &mut hills,
                 &mut monitor,
             );
@@ -2835,13 +2836,15 @@ fn run_rows<P: Pes>(
                     match sample_orbit(pes, &mut rate) {
                         Ok(file) => {
                             report.orbit_file = file;
-                            let before = (row.evaluations.forces, row.evaluations.hvps);
+                            let small = result.as_ref().map(|row| &row.evaluations);
+                            let before = small.map_or((0, 0), |calls| (calls.forces, calls.hvps));
                             let mut row = record_from_cold(temperature, rate.clone(), started);
                             row.evaluations.forces += before.0;
                             row.evaluations.hvps += before.1;
                             row.evaluations.orbit_hvps += before.1;
                             result = Ok(row);
                             (solved, orbit, interpolation) = (Some(rate), Some(over), None);
+                            gradients = None;
                         }
                         Err(error) => result = Err(error),
                     }
@@ -2936,7 +2939,7 @@ fn run_rows<P: Pes>(
             record.stopping_bar.interpolation = direct.is_none().then_some(change);
             record.evaluations.determinant_fallback = direct;
         }
-        record.next_hill = behind;
+        record.next_hill = behind.clone();
         apply_surface_delta(&mut record, &previous, &current);
         if let (Some(requests), Some(asked)) =
             (&mut record.evaluations.solver_force_requests, gradients)
@@ -3154,6 +3157,28 @@ fn run_rows<P: Pes>(
             apply_integral_delta(&mut record, &previous, before_turned.as_ref(), &current);
             previous = current;
             record.wall_seconds = started.elapsed().as_secs_f64();
+        }
+        // An integral over a soft mode makes a new row, and can have started from an orbit
+        // that has no rate of its own.
+        if crossover::integrated_formula(&record).is_some() {
+            if behind.is_none() && !failed {
+                behind = (orbit.as_ref()).and_then(|small| {
+                    let looked = next_hill::look(
+                        config,
+                        pes,
+                        &system,
+                        beta,
+                        (small, None),
+                        Some(next_hill::NO_INTEGRAL),
+                        &mut hills,
+                        &mut monitor,
+                    );
+                    looked.map(|(summary, _)| summary)
+                });
+                previous = monitor(pes);
+                record.wall_seconds = started.elapsed().as_secs_f64();
+            }
+            record.next_hill = behind;
         }
         // The products before and after a change of the step do not belong to one rate.
         let stepped = previous.shorter_step != shorter_step;
@@ -3660,9 +3685,13 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
     if row_is_refused(record.status, record.refusal.is_some()) {
         return;
     }
+    // The look at the next hill has a count of its own.
+    let hill = (record.next_hill.as_ref())
+        .map(|hill| hill.evaluations)
+        .unwrap_or_default();
     if let (Some(before), Some(after)) = (before.force_calls, after.force_calls) {
         record.evaluations.solver_force_requests = Some(record.evaluations.forces);
-        record.evaluations.forces = after - before;
+        record.evaluations.forces = (after - before).saturating_sub(hill.forces);
     }
     if let (Some(before), Some(after)) = (before.engine_calls, after.engine_calls) {
         record.evaluations.engine_calls = Some(after - before);
@@ -3671,7 +3700,8 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
         record.evaluations.exact_hvps = Some(after - before);
     }
     if let (Some(before), Some(after)) = (before.hessians, after.hessians) {
-        record.evaluations.hessians = Some(after - before);
+        let hill = hill.hessians.unwrap_or(0);
+        record.evaluations.hessians = Some((after - before).saturating_sub(hill));
     }
     if let (Some(before), Some(after)) = (before.gp, after.gp) {
         record.evaluations.gpridge = Some(GpridgeStats {
@@ -8048,6 +8078,19 @@ mod tests {
             rate_constant: None,
             reactant_level: None,
         };
+        let mut beside_a_hill = ok.clone();
+        beside_a_hill.next_hill = Some(NextHillSummary {
+            evaluations: UniformCalls {
+                forces: 3,
+                hvps: 0,
+                hessians: Some(1),
+            },
+            ..NextHillSummary::default()
+        });
+        apply_surface_delta(&mut beside_a_hill, &before, &after);
+        let total = TotalEvaluations::of_row(&beside_a_hill, 2, &after).expect("a rate");
+        assert_eq!((total.forces, total.hessians), (8, Some(2)));
+
         apply_surface_delta(&mut ok, &before, &after);
         assert_eq!(ok.evaluations.forces, 8);
         assert_eq!(ok.evaluations.solver_force_requests, Some(4));
@@ -9975,7 +10018,7 @@ mod tests {
     #[test]
     fn a_higher_hill_behind_a_shallow_dip_is_crossed_with_the_first() {
         use crate::next_hill::tests::{Second, TwoHills, MASSES};
-        let run = |second: Second, temperatures: &[f64]| {
+        let run_on = |route: &str, second: Second, temperatures: &[f64]| {
             let mut pes = TwoHills::straight(second);
             let saddle = pes.saddle();
             let geometry = Geometry {
@@ -9986,7 +10029,7 @@ mod tests {
                 periodic_axes: [false; 3],
                 fixed: vec![false; 2],
             };
-            let mut config = proton("");
+            let mut config = proton(route);
             config.uniform = Some(true);
             config.temperatures = temperatures.to_vec();
             let mut report = report_of(measurement_row("ok", None));
@@ -9996,6 +10039,7 @@ mod tests {
             run_generic(&config, command, &geometry, energy, &mut pes, &mut report);
             report.results
         };
+        let run = |second, temperatures: &[f64]| run_on("", second, temperatures);
         let rows = run(Second::From(0.1), &[116.0823, 96.7353]);
         for (row, exact) in rows.iter().zip([11.369, 16.827]) {
             assert_eq!(row.status, "ok");
@@ -10013,6 +10057,23 @@ mod tests {
             change.is_some_and(|change| change.abs() < 1.0e-9),
             "{change:?}"
         );
+
+        // The other route has the same orbit in the dip.
+        let other = run_on("route = \"uniform\"", Second::From(0.1), &[96.7353]);
+        assert_eq!(other[0].status, "ok", "{:?}", other[0].warning);
+        assert!(other[0].next_hill.as_ref().is_some_and(|hill| hill.crossed));
+        let change = other[0].ln_kappa.zip(rows[1].ln_kappa).map(|(a, b)| a - b);
+        assert!(
+            change.is_some_and(|change| change.abs() < 0.01),
+            "{change:?}"
+        );
+
+        // An integral over a soft mode starts from the orbit in the dip.
+        let turn = "internal_rotation = { axis = [0, 1], rotor = [2], frame = [3] }";
+        let turned = run_on(turn, Second::From(0.1), &[96.7353]);
+        assert_eq!(turned[0].status, "uncertain");
+        let hill = turned[0].next_hill.as_ref().expect("a second hill");
+        assert!(!hill.crossed && hill.refusal.as_deref() == Some(next_hill::NO_INTEGRAL));
 
         // A well with a level of its own.
         let rows = run(Second::At(3.0), &[96.7353]);

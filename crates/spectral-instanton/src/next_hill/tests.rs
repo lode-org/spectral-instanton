@@ -116,7 +116,13 @@ impl TwoHills {
             },
         )
         .expect("the orbit from the saddle");
-        let ends = ends_in_a_dip(&orbit.expect("orbit"), &MASSES, beta, small.action);
+        let orbit = orbit.expect("orbit");
+        let below = below_from(&orbit, &MASSES, beta, small.action).expect("an energy");
+        let on_the_surface = system.e_ts - self.energy([orbit.at_mapped(0.0)[0], 0.0]);
+        if self.bend == 0.0 {
+            assert!((below - on_the_surface).abs() < 1.0e-6 * HEIGHT);
+        }
+        let ends = ends_in_a_dip(&orbit, &MASSES, beta, |_| Ok(below));
         let ends = ends.expect("an end")?;
         Some(look(self, &system, &ends).expect("a path"))
     }
@@ -240,6 +246,16 @@ fn a_dip_with_a_level_is_a_well_and_one_between_is_neither() {
     };
     assert!((depth / energy - 0.327).abs() < 0.002);
     assert!(level.abs() < 0.5 * depth);
+}
+
+#[test]
+fn an_orbit_that_cannot_be_drawn_is_an_error() {
+    let mut pes = TwoHills::straight(Second::From(0.1));
+    let Some(Behind::Hills(hills)) = pes.behind(96.7353) else {
+        panic!("no second hill")
+    };
+    let above_both = 2.0 * HEIGHT;
+    assert!(hills.course.cosines(above_both, 3000.0, 64).is_err());
 }
 
 /// An Eckart barrier `V sech²(s / a)` has this transmission.

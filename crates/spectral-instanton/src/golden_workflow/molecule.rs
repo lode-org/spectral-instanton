@@ -5329,6 +5329,18 @@ impl<'a> Channel<'a> {
         }
     }
 
+    /// The coupling as [`Self::along_bond`] has the states. `None` when it is one number.
+    fn coupling_along_bond(&self) -> Option<impl Fn(f64) -> Option<[f64; 2]> + '_> {
+        let reader = self.molecule.engines.as_ref()?.coupling.as_ref()?;
+        let along = self.displacement(&[1.0]);
+        Some(move |distance| {
+            let geometry = self.geometry(&[distance]);
+            let found = reader.energy_and_gradient(Part::Coupling, &geometry);
+            let (value, slope) = found.ok()?;
+            Some([value, exact_dot_f64(&slope, &along)])
+        })
+    }
+
     fn bond_states(
         &self,
         states: &mut dyn FnMut(f64) -> Option<[[f64; 2]; 2]>,

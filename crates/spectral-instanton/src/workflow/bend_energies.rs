@@ -4,7 +4,7 @@
 use serde::Serialize;
 
 use super::crossover::{counted, Formula, UniformCalls, ESTIMATE_LIMIT, SAME_RATE_WITHIN};
-use super::{RateRecord, SurfaceSnapshot, UNCERTAIN};
+use super::{BendBarSummary, RateRecord, SurfaceSnapshot, UNCERTAIN};
 use crate::bend::{Family, Size, Spectrum};
 use crate::step_error::Orbit;
 use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
@@ -32,24 +32,28 @@ pub struct EnergyIntegral {
     pub(crate) spectrum: Option<Spectrum>,
 }
 
-pub(super) const CSV_COLUMNS: [&str; 5] = [
+pub(super) const CSV_COLUMNS: [&str; 6] = [
     "energy_integral_size",
     "energy_integral_shift",
     "energy_integral_bar",
     "energy_integral_refusal",
     "bend_bar_energy_integral",
+    "bend_bar_fold",
 ];
 
 pub(super) fn cells(row: &RateRecord) -> [String; CSV_COLUMNS.len()] {
     let found = row.energy_integral.as_ref();
     let of = |read: fn(&EnergyIntegral) -> Option<f64>| super::optional(found.and_then(read));
-    let part = (row.bend.as_ref()).and_then(|bend| bend.integrated.bar.energy_integral);
+    let part = |read: fn(&BendBarSummary) -> Option<f64>| {
+        super::optional((row.bend.as_ref()).and_then(|bend| read(&bend.integrated.bar)))
+    };
     [
         of(|found| found.size),
         of(|found| found.shift),
         of(|found| found.bar),
         (found.and_then(|found| found.refusal.clone())).unwrap_or_default(),
-        super::optional(part),
+        part(|bar| bar.energy_integral),
+        part(|bar| bar.fold),
     ]
 }
 
@@ -167,6 +171,7 @@ fn plain_rate(row: &RateRecord) -> Option<(bool, f64)> {
 /// not show it is not `ok`.
 pub(super) fn charge(rows: &mut [RateRecord]) {
     for row in rows {
+        charge_fold(row);
         let Some(found) = &row.energy_integral else {
             continue;
         };
@@ -223,10 +228,39 @@ pub(super) fn charge(rows: &mut [RateRecord]) {
     }
 }
 
+/// Before a fold two rings have the same bend, and the integral has one of them. Their
+/// orbits are the ones whose energies are compared, so a bar with a part for the energies
+/// holds this already. Any other one gets how far the second ring would move the rate.
+fn charge_fold(row: &mut RateRecord) {
+    let level = (row.reactant_level.as_ref())
+        .and_then(|level| level.shift)
+        .is_some_and(|shift| shift != 0.0);
+    let held = (row.energy_integral.as_ref())
+        .is_some_and(|found| found.shift.is_some() || (found.size.is_some() && !level));
+    let Some(bend) = row.bend.as_mut().filter(|bend| bend.fold > 0.0 && !held) else {
+        return;
+    };
+    let fold = bend.fold;
+    bend.integrated.bar.fold = Some(fold);
+    if let Some(total) = &mut bend.integrated.bar.total {
+        *total += fold;
+    }
+    if let Some(best) = &mut row.recommended {
+        if let Some(bar) = &mut best.bar {
+            *bar += fold;
+            best.reason.push_str(&format!(
+                ". Two orbits have the same bend in a part of the integral over the bend. The bar \
+                 contains how far the other one would move ln kappa, {fold:.2}"
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::crossover::tests::row;
-    use super::super::Recommendation;
+    use super::super::reactant_level::LevelSummary;
+    use super::super::{BendSummary, Recommendation};
     use super::*;
 
     fn charged(formula: Formula, found: EnergyIntegral) -> RateRecord {
@@ -294,6 +328,45 @@ mod tests {
             .warning
             .expect("a warning")
             .contains("only for the plain rate"));
+    }
+
+    #[test]
+    fn the_other_ring_before_a_fold_is_in_a_bar_without_the_energies() {
+        let of = |size, shift| {
+            Some(EnergyIntegral {
+                size,
+                shift,
+                ..EnergyIntegral::default()
+            })
+        };
+        // The energies, the shift of the lowest level, and the bar beside 0.4.
+        for (found, level, bar) in [
+            (None, None, 0.6),
+            (of(None, None), None, 0.6),
+            (of(Some(0.1), None), None, 0.5),
+            (of(Some(0.1), None), Some(0.0), 0.5),
+            (of(Some(0.1), None), Some(-0.3), 0.6),
+            (of(Some(0.5), Some(0.4)), Some(-0.3), 0.4),
+        ] {
+            let mut row = charged(Formula::BendIntegrated, EnergyIntegral::default());
+            row.recommended.as_mut().expect("a rate").bar = Some(0.4);
+            row.energy_integral = found;
+            row.reactant_level = level.map(|shift| LevelSummary {
+                shift: Some(shift),
+                ..LevelSummary::default()
+            });
+            let mut bend = BendSummary::default();
+            (bend.fold, bend.integrated.bar.total) = (0.2, Some(0.1));
+            row.bend = Some(bend);
+            charge(std::slice::from_mut(&mut row));
+            let best = row.recommended.expect("a rate");
+            assert!((best.bar.expect("a bar") - bar).abs() < 1e-12, "{best:?}");
+            let part = row.bend.expect("a bend").integrated.bar;
+            let own = bar > 0.55;
+            assert_eq!(part.fold, own.then_some(0.2));
+            assert_eq!(part.total, Some(if own { 0.1 + 0.2 } else { 0.1 }));
+            assert_eq!(best.reason.contains("the other one"), own);
+        }
     }
 
     #[test]

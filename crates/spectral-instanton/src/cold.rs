@@ -29655,7 +29655,7 @@ pub(crate) mod tests {
                 assert_finite(value, field);
             }
             assert_eq!(*product_change, None);
-            assert_eq!(*kicks, Some(Vec::new()));
+            assert_eq!(*kicks, None);
             assert_eq!(*kicks_left_out, None);
             assert_eq!(*energy_bar, None);
             assert_eq!(*force_noise, None);

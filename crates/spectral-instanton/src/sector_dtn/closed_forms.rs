@@ -573,7 +573,15 @@ impl Problem {
             count: which.len(),
         };
         let free = self.directions.len() - posed.kept.len();
-        let orbit_at = |tau: f64| Ok(posed.at(tau));
+        // An orbit in `rate` has no point before or behind its half period. Some tests
+        // shift one by a little.
+        let shift = 1.0e-3;
+        let orbit_at = |tau: f64| {
+            if tau < -shift || tau > 0.5 * self.beta + shift {
+                return Err(SiError::runtime(format!("no orbit at {tau}")));
+            }
+            Ok(posed.at(tau))
+        };
         let problem = SectorProblem {
             beta: self.beta,
             masses: &posed.masses,
@@ -1684,6 +1692,28 @@ fn two_corners_closer_than_every_step_are_not_one() -> Result<(), SiError> {
                 let problem = Problem::new(beta, 3.0, vec![direction, harmonic(1.1, beta)]);
                 let det = plain_or_at_corner(&problem, 5e-5)?;
                 problem.covered_by(&format!("{slopes:?} at {at}, {apart} apart"), &det);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Close to a turning point some readings beside a jump lie beyond it, where the
+/// orbit has no point of its own.
+#[test]
+fn a_jump_close_to_a_turning_point_has_the_right_value() -> Result<(), SiError> {
+    let beta = 16.0;
+    for from_the_end in [0.02, 0.05, 0.1, 0.2] {
+        for at in [from_the_end, 0.5 * beta - from_the_end] {
+            for (jump, slope) in [(0.4, 0.3), (-0.7, 0.0)] {
+                let w = move |tau: f64| {
+                    let step = if tau > at { jump } else { 0.0 };
+                    2.0 + slope * (tau - at).abs() + step
+                };
+                let direction = integrated(Box::new(w), &[(at, 0.0)], beta);
+                let problem = Problem::new(beta, 2.0, vec![direction, harmonic(1.1, beta)]);
+                let det = plain_or_at_corner(&problem, 5e-5)?;
+                problem.covered_by(&format!("a jump of {jump} at {at}"), &det);
             }
         }
     }

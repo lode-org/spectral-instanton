@@ -1222,6 +1222,17 @@ fn continued(from: f64, back: f64, beyond: f64) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// The time within the half period at which the orbit is where it is at `tau`, also
+/// for a reading beyond a turning point, from which the orbit runs back as it came.
+fn mirrored(tau: f64, half: f64) -> f64 {
+    let tau = tau.abs();
+    if tau > half {
+        2.0 * half - tau
+    } else {
+        tau
+    }
+}
+
 impl Stretch {
     fn new(start: f64, h: f64, steps: usize) -> Self {
         Self {
@@ -1234,14 +1245,17 @@ impl Stretch {
         }
     }
 
-    /// Times and weights of the readings that give the curvature at node `n`.
-    fn readings(&self, n: usize) -> Vec<(f64, f64)> {
+    /// Times and weights of the readings that give the curvature at node `n` of an orbit
+    /// that takes `half` from one turning point to the other.
+    fn readings(&self, n: usize, half: f64) -> Vec<(f64, f64)> {
         let time = self.start + self.h * n as f64;
         for (end, way) in [-self.h.signum(), self.h.signum()].into_iter().enumerate() {
             let clear = self.clear[end];
             let beyond = (time - self.ends[end]) * way;
             if clear > 0.0 && beyond >= 0.0 {
-                return continued(self.ends[end], -way * clear, beyond / clear);
+                let readings = continued(self.ends[end], -way * clear, beyond / clear);
+                let on_the_orbit = |(tau, weight)| (mirrored(tau, half), weight);
+                return readings.into_iter().map(on_the_orbit).collect();
             }
         }
         vec![(self.node(n), 1.0)]
@@ -2989,7 +3003,7 @@ where
             None => &legs.backward[..],
         };
         let times = (legs.forward.iter().chain(backward))
-            .flat_map(|stretch| (0..=stretch.steps).flat_map(|n| stretch.readings(n)))
+            .flat_map(|stretch| (0..=stretch.steps).flat_map(|n| stretch.readings(n, half)))
             .map(|(tau, _)| tau);
         let mut points = times.map(|tau| (tau, (self.problem.orbit_at)(tau)));
         self.pes.expect_hessians(&mut points, half)
@@ -3153,6 +3167,7 @@ where
     ) -> Result<StretchFrame, SiError> {
         let Stretch { h, steps, .. } = stretch;
         self.step_h = h;
+        let half = 0.5 * self.problem.beta;
         let dim = self.problem.dim;
         let f0 = if zero {
             vec![vec![0.0; dim]; y0.len()]
@@ -3162,7 +3177,7 @@ where
                 .map(|column| column.iter().copied().map(precise).collect())
                 .collect();
             let mut f0: Vec<Vec<f64>> = Vec::new();
-            for (tau, weight) in stretch.readings(0) {
+            for (tau, weight) in stretch.readings(0, half) {
                 let x = (self.problem.orbit_at)(tau)?;
                 let images = if dim == 1 {
                     self.curvature(&x, &y0)?
@@ -3212,7 +3227,7 @@ where
         let mut next = Vec::new();
         for n in 1..=steps {
             let mut curvature: Vec<Vec<TwoFloat>> = Vec::new();
-            for (tau, weight) in stretch.readings(n) {
+            for (tau, weight) in stretch.readings(n, half) {
                 let x = (self.problem.orbit_at)(tau)?;
                 let images = self.frame_images(&x, &block.cur)?;
                 if curvature.is_empty() && weight == 1.0 {
@@ -8055,10 +8070,7 @@ where
     /// The curvature at `tau`, also beyond a turning point, where the orbit runs
     /// back as it came.
     fn curvature_at(&mut self, tau: f64) -> Result<Vec<f64>, SiError> {
-        let half = 0.5 * self.problem.beta;
-        let tau = tau.abs();
-        let tau = if tau > half { 2.0 * half - tau } else { tau };
-        let x = (self.problem.orbit_at)(tau)?;
+        let x = (self.problem.orbit_at)(mirrored(tau, 0.5 * self.problem.beta))?;
         Ok(self.curvature_matrix(&x)?.matrix)
     }
 
@@ -8461,7 +8473,7 @@ where
             for n in 0..=stretch.steps {
                 let end = n == 0 || n == stretch.steps;
                 let tau = stretch.node(n);
-                let readings = stretch.readings(n);
+                let readings = stretch.readings(n, half);
                 let omega = if divided && end || readings.len() > 1 {
                     // Both sides of a jump may be one time to `known`.
                     self.curvature_from(&readings)?
@@ -8823,7 +8835,7 @@ fn known_curvature(record: Option<&CurvatureRecord>, half: f64) -> HashMap<i64, 
     .flat_map(|nodes| {
         let at =
             |(n, value): (usize, &Vec<f64>)| (key_of(nodes.stretch.node(n), half), value.clone());
-        let as_read = |(n, _): &(usize, &Vec<f64>)| nodes.stretch.readings(*n).len() == 1;
+        let as_read = |(n, _): &(usize, &Vec<f64>)| nodes.stretch.readings(*n, half).len() == 1;
         nodes.values.iter().enumerate().filter(as_read).map(at)
     })
     .collect()

@@ -258,7 +258,7 @@ The bar has the first correction along the path twice already, as =uniform.bar.n
 The text output names each row that has =whole= and what it took. No key turns =whole= off alone. Where each call is expensive there are two ways around it. The =scan= command gives the same rates without =path_coupling=. Its bar then lacks this part, and the row is =ok= with a warning that the curvature was not looked at. =uniform = false= leaves it out as well, but such a run recommends no rate and has no bar.
 
 ** =along_path=
-The plain rate follows the potential $V$ along the path and counts the zero-point energy $W$ of the vibrations across it as a factor. Where $W$ changes much along the path, the motion follows $V + W$ instead, and the plain rate is wrong by a few tenths of =ln κ= at 200 K and by 2 or more at 100 K. This object compares the two in the one coordinate of the path:
+The plain rate follows the potential $V$ along the path and counts the zero-point energy $W$ of the vibrations across it as a factor. Where $W$ changes much along the path, the motion follows $V + W$ instead, and the plain rate can be wrong by a few tenths of =ln κ= at 200 K and by 2 at 100 K. This object compares the two in the one coordinate of the path:
 
 \[
 \Delta = \ln k_\mathrm{exact}[V + W] - \Bigl(\ln k_\mathrm{plain}[V] - \oint (W - W_\mathrm{end})\,d\tau\Bigr) .

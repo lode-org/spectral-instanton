@@ -23,6 +23,12 @@ const SMALLEST_CHANGE: f64 = 0.1;
 /// How close two atoms may come on the line, by the smaller of their distances at its ends.
 const CLOSEST: f64 = 0.75;
 
+/// Points of the line at which the distances of the atoms are looked at.
+const LOOKS: usize = 16;
+
+/// Steps that take the middle of a bowed line to its distances.
+const BOW_STEPS: usize = 200;
+
 /// Smallest share of a bar that is worth a part of its own.
 pub(crate) const SMALLEST_SHARE: f64 = 0.01;
 
@@ -79,8 +85,11 @@ pub(crate) fn along(energy: &[f64], gradient: &[f64], velocity: &[f64]) -> Resul
 ///
 /// A surface that needs no calls is a model made from the points of an orbit. It has
 /// an error of its own off that orbit, so there a misfit below the limit means nothing.
-/// Nor does it where the line takes atoms through each other, as it does to an orbit that
-/// an internal rotation has turned to the other side of the axis.
+///
+/// Where a straight line takes atoms through each other, as it does to an orbit that an
+/// internal rotation has turned to the other side of the axis, the line is bowed around
+/// ([`bow`]). If no bow keeps the atoms apart, an integral that is not known after the last
+/// bisection says nothing.
 pub(crate) fn from_saddle<P: Pes>(
     pes: &mut P,
     (x_ts, e_ts): (&[f64], f64),
@@ -103,36 +112,39 @@ pub(crate) fn from_saddle<P: Pes>(
     else {
         return Ok((0.0, 0));
     };
-    let only_refused = pes.values_without_surface_calls()
-        || atoms_meet(&path[nearest * d..(nearest + 1) * d], x_ts);
-    let enough = if only_refused {
-        LARGEST_ENERGY_JUMP
-    } else {
-        enough
-    };
+    let model = pes.values_without_surface_calls();
+    let (bow, apart) = bow(x_ts, &line);
+    let enough = if model { LARGEST_ENERGY_JUMP } else { enough };
     let rise = energy[nearest] - e_ts;
-    let mut trapezoid = 0.5 * dot(&gradient[nearest * d..(nearest + 1) * d], &line);
+    // The line is `x_ts + s line + 4 s (1 - s) bow`.
+    let along = |s: f64| -> Vec<f64> {
+        (line.iter().zip(&bow))
+            .map(|(a, b)| a + 4.0 * (1.0 - 2.0 * s) * b)
+            .collect()
+    };
+    let mut trapezoid = 0.5 * dot(&gradient[nearest * d..(nearest + 1) * d], &along(1.0));
     let mut row = vec![trapezoid];
     let mut taken = 0_usize;
     let mut misfit = (rise - trapezoid).abs();
+    let mut known = true;
     for level in 1..=LINE_LEVELS {
         if misfit <= enough {
             break;
         }
         let points = 1_usize << (level - 1);
         let width = 1.0 / points as f64;
+        let at = |i: usize| (i as f64 + 0.5) * width;
         let xs: Vec<f64> = (0..points)
-            .flat_map(|i| {
-                let s = (i as f64 + 0.5) * width;
-                x_ts.iter().zip(&line).map(move |(ts, a)| ts + s * a)
-            })
+            .flat_map(|i| on_line(x_ts, &line, &bow, at(i)))
             .collect();
         let middle = pes
             .evaluate(&xs, points, d, 1)
             .gradient
             .ok_or_else(no_gradient)?;
         taken += points;
-        let sum: f64 = middle.chunks_exact(d).map(|g| dot(g, &line)).sum();
+        let sum: f64 = (middle.chunks_exact(d).enumerate())
+            .map(|(i, g)| dot(g, &along(at(i))))
+            .sum();
         trapezoid = 0.5 * (trapezoid + width * sum);
         // Romberg's extrapolation.
         let mut next = vec![trapezoid];
@@ -150,6 +162,7 @@ pub(crate) fn from_saddle<P: Pes>(
         }
         row = next;
         misfit = miss + change;
+        known = misfit <= enough || change <= SMALLEST_CHANGE * miss;
         if miss > LARGEST_ENERGY_JUMP {
             if change <= 0.1 * LARGEST_ENERGY_JUMP {
                 return Err(SiError::runtime(format!(
@@ -160,30 +173,115 @@ pub(crate) fn from_saddle<P: Pes>(
             break;
         }
     }
-    let fits = only_refused || misfit <= enough;
+    let fits = model || misfit <= enough || !(apart || known);
     Ok((if fits { 0.0 } else { misfit }, taken as u64))
 }
 
-/// Whether two atoms come closer than [`CLOSEST`] on the straight way from `from` to `to`.
-fn atoms_meet(from: &[f64], to: &[f64]) -> bool {
-    let between = |x: &[f64], i: usize, j: usize| -> Vec<f64> {
-        (0..3).map(|k| x[3 * j + k] - x[3 * i + k]).collect()
-    };
-    let atoms = from.len() / 3;
+/// The point `x_ts + s line + 4 s (1 - s) bow`.
+fn on_line(x_ts: &[f64], line: &[f64], bow: &[f64], s: f64) -> Vec<f64> {
+    (x_ts.iter().zip(line).zip(bow))
+        .map(|((ts, a), b)| ts + s * a + 4.0 * s * (1.0 - s) * b)
+        .collect()
+}
+
+/// How far the middle of the line from `x_ts` to `x_ts + line` has to go aside to keep the
+/// atoms apart, and whether it does. Zero where the straight line keeps them apart.
+///
+/// The middle of a turn by half a period lies a quarter of it away from the straight line,
+/// across the axis. From there the atoms move until each pair has the mean of its distances
+/// at the two ends, as well as they can (Guttman's transform). The axis is not known, so
+/// each Cartesian one is tried in both directions.
+fn bow(x_ts: &[f64], line: &[f64]) -> (Vec<f64>, bool) {
+    let d = x_ts.len();
+    let straight = vec![0.0; d];
+    if !atoms_meet(x_ts, line, &straight) {
+        return (straight, true);
+    }
+    let end = on_line(x_ts, line, &straight, 1.0);
+    let middle = on_line(x_ts, line, &straight, 0.5);
+    let mut best: Option<(f64, Vec<f64>)> = None;
+    for turn in 0..6 {
+        let (one, other) = ((turn + 1) % 3, (turn + 2) % 3);
+        let side = if turn < 3 { 0.5 } else { -0.5 };
+        let mut x = middle.clone();
+        for (x, a) in x.chunks_exact_mut(3).zip(line.chunks_exact(3)) {
+            x[one] -= side * a[other];
+            x[other] += side * a[one];
+        }
+        let mut strain = f64::INFINITY;
+        for _ in 0..BOW_STEPS {
+            (x, strain) = to_mean_distances(&x, x_ts, &end);
+        }
+        let bow: Vec<f64> = x.iter().zip(&middle).map(|(x, m)| x - m).collect();
+        if best.as_ref().map_or(true, |(least, _)| strain < *least) && !atoms_meet(x_ts, line, &bow)
+        {
+            best = Some((strain, bow));
+        }
+    }
+    best.map_or((straight, false), |(_, bow)| (bow, true))
+}
+
+/// One step of `x` to the means of the distances in `from` and `to`, and the sum of the
+/// squares by which `x` misses them.
+fn to_mean_distances(x: &[f64], from: &[f64], to: &[f64]) -> (Vec<f64>, f64) {
+    let atoms = x.len() / 3;
+    let mut next = x.to_vec();
+    let mut strain = 0.0;
+    for (k, next) in next.iter_mut().enumerate().take(3 * atoms) {
+        *next = (0..atoms).map(|i| x[3 * i + k % 3]).sum::<f64>() / atoms as f64;
+    }
+    for i in 0..atoms {
+        for j in 0..i {
+            let between = pair(x, i, j);
+            let distance = norm(&between);
+            let mean = 0.5 * (norm(&pair(from, i, j)) + norm(&pair(to, i, j)));
+            strain += (distance - mean) * (distance - mean);
+            if !(distance > 0.0) {
+                continue;
+            }
+            for (k, between) in between.iter().enumerate() {
+                let push = mean * between / (distance * atoms as f64);
+                next[3 * i + k] -= push;
+                next[3 * j + k] += push;
+            }
+        }
+    }
+    (next, strain)
+}
+
+/// Whether two atoms come closer than [`CLOSEST`] on the line.
+fn atoms_meet(x_ts: &[f64], line: &[f64], bow: &[f64]) -> bool {
+    let atoms = x_ts.len() / 3;
+    let straight = bow.iter().all(|b| *b == 0.0);
+    let end = on_line(x_ts, line, bow, 1.0);
+    let looks: Vec<Vec<f64>> = (1..LOOKS)
+        .map(|i| on_line(x_ts, line, bow, i as f64 / LOOKS as f64))
+        .collect();
     (0..atoms).any(|i| {
         (i + 1..atoms).any(|j| {
-            let (start, end) = (between(from, i, j), between(to, i, j));
-            let way: Vec<f64> = end.iter().zip(&start).map(|(b, a)| b - a).collect();
+            let (start, way) = (pair(x_ts, i, j), pair(line, i, j));
+            let limit = CLOSEST * norm(&start).min(norm(&pair(&end, i, j)));
+            if !straight {
+                return looks.iter().any(|x| norm(&pair(x, i, j)) < limit);
+            }
             let length = dot(&way, &way);
             if !(length > 0.0) {
                 return false;
             }
             let s = (-dot(&start, &way) / length).clamp(0.0, 1.0);
             let near: Vec<f64> = start.iter().zip(&way).map(|(a, w)| a + s * w).collect();
-            let at_the_ends = dot(&start, &start).min(dot(&end, &end));
-            dot(&near, &near) < CLOSEST * CLOSEST * at_the_ends
+            norm(&near) < limit
         })
     })
+}
+
+/// From atom `i` to atom `j`.
+fn pair(x: &[f64], i: usize, j: usize) -> [f64; 3] {
+    std::array::from_fn(|k| x[3 * j + k] - x[3 * i + k])
+}
+
+fn norm(v: &[f64]) -> f64 {
+    dot(v, v).sqrt()
 }
 
 pub(crate) fn no_gradient() -> SiError {
@@ -368,14 +466,37 @@ mod tests {
     }
 
     #[test]
-    fn a_line_through_the_axis_of_a_turn_takes_atoms_through_each_other() {
-        let turned = |angle: f64| {
-            let (sine, cosine) = angle.to_radians().sin_cos();
-            [0.0, 0.0, 0.0, 0.0, 0.0, 2.8, 2.0 * cosine, 2.0 * sine, 3.3]
+    fn a_line_through_the_axis_of_a_turn_is_bowed_around_it() {
+        // A methyl group with one more atom beside its axis.
+        let turned = |angle: f64| -> Vec<f64> {
+            let mut x = vec![0.0, 0.0, 0.0, 0.0, 0.0, 2.8, 1.9, 0.0, -0.6];
+            for third in 0..3 {
+                let (sine, cosine) = (angle + 120.0 * f64::from(third)).to_radians().sin_cos();
+                x.extend([2.0 * cosine, 2.0 * sine, 3.3]);
+            }
+            x
         };
+        let start = turned(0.0);
         for (angle, meets) in [(0.0, false), (60.0, false), (120.0, true), (180.0, true)] {
-            assert_eq!(atoms_meet(&turned(0.0), &turned(angle)), meets, "{angle}");
+            let line: Vec<f64> = turned(angle)
+                .iter()
+                .zip(&start)
+                .map(|(b, a)| b - a)
+                .collect();
+            assert_eq!(atoms_meet(&start, &line, &[0.0; 18]), meets, "{angle}");
+            let (bow, apart) = bow(&start, &line);
+            assert!(apart && !atoms_meet(&start, &line, &bow), "{angle}");
+            assert_eq!(bow.iter().any(|b| *b != 0.0), meets, "{angle}");
         }
+    }
+
+    #[test]
+    fn atoms_that_change_places_on_a_line_have_no_way_around() {
+        let (_, apart) = bow(
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 2.0],
+            &[0.0, 0.0, 2.0, 0.0, 0.0, -2.0],
+        );
+        assert!(!apart);
     }
 
     #[test]

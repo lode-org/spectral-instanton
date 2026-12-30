@@ -280,6 +280,18 @@ fn turn_on(
     temperatures: &str,
     options: &str,
 ) -> Vec<serde_json::Value> {
+    let rotation = "[internal_rotation]\naxis = [1, 2]\nrotor = [3]\nframe = [0]";
+    molecule_with_a_turn(surface, command, name, temperatures, options, rotation)
+}
+
+fn molecule_with_a_turn(
+    surface: &str,
+    command: &str,
+    name: &str,
+    temperatures: &str,
+    options: &str,
+    rotation: &str,
+) -> Vec<serde_json::Value> {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("potlibc-{name}"));
     std::fs::create_dir_all(&directory).expect("create the directory of the case");
     let bohr = 0.529177210903;
@@ -308,10 +320,7 @@ fn turn_on(
                 geometry = "saddle.xyz"
                 masses_amu = [1.0, 12.0, 16.0, 1.0]
                 molecule = true
-                [internal_rotation]
-                axis = [1, 2]
-                rotor = [3]
-                frame = [0]
+                {rotation}
                 [pes]
                 kind = "potlibc"
                 surface = "{surface}"
@@ -377,6 +386,52 @@ fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
         + gap.abs();
     let bar = number(&row["recommended"]["bar"]);
     assert!((bar - once).abs() < 1e-6, "{bar} and {once}");
+}
+
+/// The straight line from the saddle to an orbit turned by half a period takes the turning
+/// atom through the axis. The energy is compared on a line around it.
+#[test]
+fn a_step_of_the_energy_on_the_way_to_a_turned_orbit_is_in_the_bar() {
+    let number = |value: &serde_json::Value| value.as_f64().expect("number");
+    let [smooth, stepped] = ["turn", "stepped-turn"].map(|surface| {
+        turn_on(
+            surface,
+            "scan",
+            &format!("step-{surface}"),
+            "90.0, 60.0",
+            "",
+        )
+    });
+    for (smooth, stepped) in smooth.iter().zip(&stepped) {
+        for row in [smooth, stepped] {
+            let gaussian = &row["internal_rotation"]["gaussian"];
+            assert_eq!(gaussian["orbit"], "half-period", "{row}");
+        }
+        let moved = (number(&stepped["ln_kappa"]) - number(&smooth["ln_kappa"])).abs();
+        let bar = |row: &serde_json::Value| number(&row["stopping_bar"]["total"]);
+        assert!(moved > 0.2 && bar(smooth) < 0.02, "{moved} {smooth}");
+        assert!(moved <= bar(stepped), "{moved} {stepped}");
+    }
+}
+
+/// The same without a word about the rotation, where the plain rate counts as `ok`.
+#[test]
+fn a_step_of_the_energy_is_in_the_bar_of_a_turned_orbit_without_a_declared_rotation() {
+    let number = |value: &serde_json::Value| value.as_f64().expect("number");
+    let [smooth, stepped] = ["turn", "stepped-turn"].map(|surface| {
+        let name = format!("undeclared-{surface}");
+        molecule_with_a_turn(surface, "rate", &name, "60.0", "", "")[0].clone()
+    });
+    for (row, limit) in [(&smooth, 0.2), (&stepped, 0.8)] {
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["formula"], "gaussian", "{row}");
+        assert!(number(&row["recommended"]["bar"]) < limit, "{row}");
+    }
+    let moved = (number(&stepped["ln_kappa"]) - number(&smooth["ln_kappa"])).abs();
+    assert!(moved > 0.4 && moved <= number(&stepped["stopping_bar"]["total"]));
+    let recommended = |row: &serde_json::Value| number(&row["recommended"]["ln_kappa"]);
+    let moved = (recommended(&stepped) - recommended(&smooth)).abs();
+    assert!(moved <= number(&stepped["recommended"]["bar"]), "{moved}");
 }
 
 /// The integral starts from the orbit of each route, on the chirped one also

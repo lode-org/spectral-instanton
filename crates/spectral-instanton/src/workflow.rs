@@ -3348,10 +3348,14 @@ fn run_rows<P: Pes>(
             let started = Instant::now();
             let kelvin = effective_temperature(config, row.temperature_k);
             let beta = 1.0 / (KB_DEFAULT * kelvin);
-            let (found, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
-                let saddle = &mut saddle_hessian;
-                crate::bend::single::along_softest(pes, &system, beta, &orbit, saddle, measures)
+            let withheld = measures && soft_direction::is_settled_without(config, row);
+            let (mut found, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                let (saddle, places) = (&mut saddle_hessian, measures && !withheld);
+                crate::bend::single::along_softest(pes, &system, beta, &orbit, saddle, places)
             });
+            if let (true, Ok(Some(found))) = (withheld, &mut found) {
+                soft_direction::withhold(found);
+            }
             row.soft_direction = SoftDirection::new(found, evaluations, measures);
             row.wall_seconds += started.elapsed().as_secs_f64();
         }

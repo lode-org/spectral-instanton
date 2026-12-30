@@ -4291,7 +4291,9 @@ Without the integral the rate stays, and one and a half times the sizes of both 
 
 A direction can also turn along the path, as where it bends one bond at one end of the orbit and another bond at the other end. No single coordinate holds it then, and there is no integral. The places still say how far the motion is from harmonic, so its size goes into the bar.
 
-*A bent orbit has no such integral.* There the soft direction leads over a ridge to the mirror image of the orbit, and an integral from one orbit would count a part of the other. The command recognizes it by the action, which rises along the direction and then falls again by more than 0.05. The rate is left alone, and =refusal= says so.
+*A bent orbit has no such integral.* There the soft direction leads over a ridge to the mirror image of the orbit, and an integral from one orbit would count a part of the other. The command recognizes it by the action, which rises along the direction and then falls again by more than 0.05. The rate is left alone, and =refusal= says so. The size in the bar goes to the top of the ridge and does not have what lies behind it, so such a row is always =uncertain=.
+
+*A row that is =uncertain= or =bend-unfinished= for another reason gets no places.* The integral would not remove that reason, and it can cost far more than the rest of the row. =refusal= says that it was left out.
 
 [[file:method.org][The method page]] has the formula and [[file:limitations.org][the limitations]] its error against exact rates.
 

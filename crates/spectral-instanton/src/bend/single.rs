@@ -84,6 +84,8 @@ pub(crate) struct Along {
     pub integrated: bool,
     /// Why there is no integral although the direction needs one.
     pub refusal: Option<String>,
+    /// Another orbit lies behind a ridge beside this one. The change does not have it.
+    pub ridge: bool,
 }
 
 /// What the direction changes in `ln κ`.
@@ -665,6 +667,7 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
     /// The change from the places so far, up to the ridge where there is one. Every
     /// other place is left out with `few`.
     fn change(&self, whole: bool, few: bool) -> Result<Option<Change>, SiError> {
+        let ridge = self.has_ridge();
         let orbit = Place {
             r: 0.0,
             z: 0.0,
@@ -687,21 +690,27 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
         }
         places.sort_by(|a, b| a.z.total_cmp(&b.z));
         match &self.shape {
-            Some(shape) => shape.change(&places, whole),
+            // Past the top of a ridge the potential does not rise, so nothing would hold
+            // the particle there.
+            Some(shape) if !ridge => shape.change(&places, whole),
             // Without the shape of the direction there is no integral.
-            None if whole => Ok(None),
-            None => of_places(&places, self.bent.curvature),
+            _ if whole => Ok(None),
+            _ => of_places(&places, self.bent.curvature),
         }
     }
 
+    fn has_ridge(&self) -> bool {
+        (self.ways.iter()).any(|way| matches!(way.end, Some(Halt::Ridge)))
+    }
+
     fn refusal(&self) -> Option<String> {
+        if self.has_ridge() {
+            let reason = "the action goes over a ridge beside the orbit and falls again, so \
+                          another orbit lies there";
+            return Some(reason.to_string());
+        }
         let short = |way: &Way| way.last().1 < LEAST_END;
         self.ways.iter().find_map(|way| match &way.end {
-            Some(Halt::Ridge) => Some(
-                "the action goes over a ridge beside the orbit and falls again, so another orbit \
-                 lies there"
-                    .to_string(),
-            ),
             Some(Halt::Lost(reason)) if short(way) => Some(format!(
                 "the ring ends before the integrand has fallen far enough: {reason}"
             )),
@@ -783,6 +792,7 @@ pub(crate) fn along_softest<P: Pes>(
         error: None,
         integrated: false,
         refusal: None,
+        ridge: false,
     };
     let Some((value, _)) = softest_across(&mut ring, &start)? else {
         return Ok(None);
@@ -886,6 +896,7 @@ fn measure<P: Pes>(
         }
     }
     found.refusal = valley.refusal();
+    found.ridge = valley.has_ridge();
     if found.refusal.is_none() {
         if let Some(shift) = valley.change(true, false)? {
             let few = valley.change(false, true)?;
@@ -912,8 +923,10 @@ fn measure<P: Pes>(
         };
         found.refusal = Some(reason.to_string());
     }
-    if let Some(shift) = valley.change(false, false)? {
-        found.shift = Some(shift);
+    let size = valley.change(false, false)?;
+    // What the look has said of a ridge goes past its top.
+    if size.is_some() || found.ridge {
+        found.shift = size;
     }
     Ok(())
 }

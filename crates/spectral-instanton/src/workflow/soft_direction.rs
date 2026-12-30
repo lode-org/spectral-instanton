@@ -76,6 +76,22 @@ pub(super) fn validate(config: &WorkflowConfig) -> Result<(), SiError> {
     Err(SiError::value(reason))
 }
 
+/// A row that is not `ok` for another reason keeps that status with the integral, and
+/// the places cost more than the rest of the row.
+pub(super) fn is_settled_without(config: &WorkflowConfig, row: &RateRecord) -> bool {
+    let mut other = row.clone();
+    crossover::settle(config, &mut other);
+    other.status != "ok"
+}
+
+/// Say of a direction that is soft why no place along it was taken.
+pub(super) fn withhold(found: &mut Along) {
+    if found.ratio < SOFT {
+        let reason = "the row is uncertain for another reason that the integral does not remove";
+        found.refusal = Some(reason.to_string());
+    }
+}
+
 impl SoftDirection {
     /// `None` where nothing was asked of the surface.
     pub(super) fn new(
@@ -250,7 +266,7 @@ fn leave_out(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
     let part = own.bar.map_or(String::new(), |bar| {
         format!(". The bar has {bar:.2} for what it does to ln kappa")
     });
-    let uncertain = size.is_none_or(|size| size > allowed);
+    let uncertain = found.ridge || size.is_none_or(|size| size > allowed);
     let text = match (uncertain, why.is_empty()) {
         (true, _) => format!("this rate is uncertain: {what}, and {why}{part}"),
         (false, false) => format!("{what}, and {why}{part}"),
@@ -302,6 +318,7 @@ mod tests {
             error: integrated.then_some(0.03),
             integrated,
             refusal: None,
+            ridge: false,
         }
     }
 
@@ -379,6 +396,53 @@ mod tests {
                 (None, None) => assert!(near(row.stopping_bar.total, OWN + part)),
                 other => panic!("{other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_row_that_is_uncertain_anyway_gets_no_places() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [200.0]
+                [system]
+                name = "one direction"
+                [pes]
+                kind = "potlibc"
+                surface = "any-size"
+                library = "none.so"
+            "#,
+        )
+        .expect("config");
+        let mut row = row(PLAIN, 0.0);
+        row.bend = None;
+        assert!(!is_settled_without(&config, &row));
+        row.stopping_bar.products_failure = Some("no products".to_string());
+        assert!(is_settled_without(&config, &row));
+        for (ratio, says) in [(0.29, true), (0.31, false)] {
+            let mut found = Along {
+                ratio,
+                ..found(false, 0.0, 0.0)
+            };
+            withhold(&mut found);
+            assert_eq!(found.refusal.is_some(), says);
+        }
+    }
+
+    #[test]
+    fn a_ridge_beside_the_orbit_makes_every_rate_uncertain() {
+        let small = found(false, -0.05, -0.1);
+        for (ridge, status) in [(false, "ok"), (true, UNCERTAIN)] {
+            let refusal = Some("the action goes over a ridge".to_string());
+            let row = with(
+                Along {
+                    ridge,
+                    refusal,
+                    ..small.clone()
+                },
+                Some(0.4),
+            );
+            assert_eq!(row.status, status);
+            assert!(near(row.recommended.and_then(|best| best.bar), 0.4 + 0.225));
         }
     }
 

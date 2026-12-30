@@ -57,6 +57,7 @@ mod reactant_level;
 pub(crate) mod remedy;
 mod resonance;
 pub(crate) mod saddle;
+mod soft_mode;
 mod symmetry;
 mod text;
 mod torsion;
@@ -468,6 +469,9 @@ pub struct RateRecord {
     pub bend_left_out: Option<f64>,
     /// What can make the rate wrong by more than its bar.
     pub warning: Option<String>,
+    /// Why noise of the forces hides the sign of a mode at the saddle.
+    #[serde(skip)]
+    pub hidden_mode: Option<String>,
     /// The plain rate of the single orbit at this temperature.
     /// Formula behind `ln_kappa`. `None` on a refused row.
     pub formula: Option<RateFormula>,
@@ -1516,6 +1520,7 @@ pub fn execute(
         row.stopping_bar.compare(target, row.formula, row.status);
     }
     crossover::mark_wide_bars(&mut report.results);
+    soft_mode::mark(&mut report.results);
     crossover::mark_without_recommendation(config, command, &mut report.results);
     Remedies::of(config, report.hvp).add_to_report(&mut report);
     Ok(report)
@@ -1547,6 +1552,7 @@ fn run_surface(
                         unsettled: None,
                         bend_left_out: None,
                         warning: None,
+                        hidden_mode: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
                         stopping_bar: StoppingBar {
@@ -3340,6 +3346,14 @@ fn run_rows<P: Pes>(
             }
         }
     }
+    soft_mode::check(
+        config,
+        pes,
+        &system,
+        &mut saddle_hessian,
+        report,
+        &mut monitor,
+    );
     resonance::check(config, pes, &system, report, &mut monitor);
     coupling::measure(config, pes, &system, &coupled, report, &mut monitor);
     let coordinates = geometry.coordinates_bohr.len();
@@ -3786,6 +3800,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         unsettled: None,
         bend_left_out: None,
         warning: None,
+        hidden_mode: None,
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
@@ -3852,6 +3867,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         unsettled: None,
         bend_left_out: None,
         warning: None,
+        hidden_mode: None,
         formula: None,
         ln_kappa: None,
         stopping_bar: StoppingBar::default(),
@@ -6819,6 +6835,9 @@ mod tests {
             pub static STIFFER: Cell<f64> = const { Cell::new(0.0) };
             /// Size of the noise of the slope in eV/Angstrom.
             pub static NOISE: Cell<f64> = const { Cell::new(0.0) };
+            /// Curvature along z in eV/Angstrom^2, and by how much the slope grows with the
+            /// fifth power of z in eV/Angstrom^6.
+            pub static ALONG_Z: Cell<[f64; 2]> = const { Cell::new([40.0, 0.0]) };
         }
 
         /// A barrier along x that is narrower than the displacements of a four-call product,
@@ -6845,9 +6864,11 @@ mod tests {
                 let past = (x - corner).max(0.0);
                 let growth = STIFFER.get();
                 let stiff = 20.0 * (1.0 + growth * x.abs());
+                let [soft, wall] = ALONG_Z.get();
                 *energy = top
                     + 0.5 * stiff * y * y
-                    + 20.0 * z * z
+                    + 0.5 * soft * z * z
+                    + wall / 6.0 * z.powi(6)
                     + 0.5 * bend * past * past
                     + if beyond {
                         slope_jump * (x - place) + energy_jump
@@ -6861,7 +6882,8 @@ mod tests {
                 let noise = (bits >> 32) as f64 / f64::from(u32::MAX) - 0.5;
                 let step = step + bend * past + NOISE.get() * noise;
                 let across = 10.0 * growth * x.signum() * y * y;
-                *forces.cast::<[f64; 3]>() = [-slope - step - across, -stiff * y, -40.0 * z];
+                let along_z = soft * z + wall * z.powi(5);
+                *forces.cast::<[f64; 3]>() = [-slope - step - across, -stiff * y, -along_z];
             }
             0
         }
@@ -8077,6 +8099,51 @@ mod tests {
         quartic::NOISE.set(0.0);
     }
 
+    /// The light atom of a wide barrier whose third mode is softer than the products of the
+    /// row can show. The longer steps of a second look meet its walls and leave its sign open.
+    #[test]
+    fn a_row_with_a_mode_whose_sign_noise_hides_is_uncertain() {
+        let row = |walls: f64, noise: f64| {
+            let atomic = EV_TO_HARTREE.recip() * ANGSTROM_TO_BOHR.powi(2);
+            quartic::WIDER.set(40.0);
+            quartic::MASS.set(1.0);
+            quartic::NOISE.set(noise);
+            quartic::ALONG_Z.set([3.0e-5 * atomic, walls * atomic * ANGSTROM_TO_BOHR.powi(4)]);
+            let config: WorkflowConfig = toml::from_str(
+                "temperatures = [250.0]\n[system]\nname = \"light\"\n[pes]\nkind = \"rgpot\"\n\
+                 engine = \"none\"\nconfig = \"none\"\n",
+            )
+            .expect("config");
+            let mut row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+            quartic::WIDER.set(1.0);
+            quartic::MASS.set(200.0);
+            quartic::NOISE.set(0.0);
+            quartic::ALONG_Z.set([40.0, 0.0]);
+            soft_mode::mark(std::slice::from_mut(&mut row));
+            row
+        };
+        // From one end to the other in eV/Angstrom, so 2e-7 hartree/bohr to each side.
+        let noise = 2.0e-5;
+        let hidden = row(5.0, noise);
+        assert!(hidden.stopping_bar.force_noise.is_some());
+        assert_eq!(hidden.status, UNCERTAIN, "{hidden:?}");
+        let warning = hidden.warning.expect("a warning");
+        assert!(
+            warning.contains("hides whether a mode across the path"),
+            "{warning}"
+        );
+        assert!(hidden.ln_kappa.is_some());
+        for (walls, noise) in [(0.0, noise), (5.0, 0.0)] {
+            let row = row(walls, noise);
+            assert!(row.ln_kappa.is_some(), "{walls} {noise}: {row:?}");
+            let warning = row.warning.unwrap_or_default();
+            assert!(
+                !warning.contains("hides whether a mode across the path"),
+                "{walls} {noise}: {warning}"
+            );
+        }
+    }
+
     /// Differences of forces smear a jump of the curvature over their step. This can pass for
     /// noise, and a shorter step that is sought for it does not help.
     #[test]
@@ -8577,6 +8644,7 @@ mod tests {
             unsettled: None,
             bend_left_out: None,
             warning: None,
+            hidden_mode: None,
             uniform: None,
             plain_refusal: None,
             wall_seconds: 0.0,
@@ -9370,6 +9438,7 @@ mod tests {
             unsettled: None,
             bend_left_out: None,
             warning: None,
+            hidden_mode: None,
             uniform: None,
             plain_refusal: None,
             wall_seconds: 0.0,

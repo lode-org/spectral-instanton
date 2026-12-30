@@ -6968,8 +6968,12 @@ mod tests {
             assert_eq!(refusal.kind, "below-lowest-level", "{temperature}");
             assert!(refusal.reason.contains("Take a rate at a fixed energy"));
         }
+        // The molecule swings far along the seam at this temperature, and the files do not have its
+        // width there.
         let row = molecule.thermal_row(3_000.0, 1e-4);
-        assert_eq!(row.status, "ok", "{:?}", row.refusal);
+        assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+        assert!(row.ln_rate_error.is_some());
+        assert_eq!(row.warning.as_deref(), Some(flat_seam::WARNING));
     }
 
     /// The first elements are too long for a path at this temperature, so the two paths of the
@@ -9247,7 +9251,7 @@ mod tests {
 
     /// The product bends down where the second and the third bond change in opposite directions,
     /// and has no force along this. A wall holds the molecule in it or not. Every row has one
-    /// warning at most.
+    /// warning of the return at most.
     #[test]
     fn a_bend_without_a_force_brings_back_a_product_that_holds_together() {
         let bent = |wall: f64| bent_product(|step| pulled(step, 0.3, -0.12), 0.0, wall);
@@ -9267,6 +9271,8 @@ mod tests {
             assert!(row.correlation_return.unwrap() > 0.5);
             let warning = row.warning.unwrap();
             assert!(warning.contains("comes back"), "{warning}");
+            // The files do not say how wide the seam is, and the molecule swings far along it.
+            let warning = warning.replace(&format!("; {}", flat_seam::WARNING), "");
             assert!(
                 warning.split_once("; ").is_none_or(only_of_first_pass),
                 "{warning}"

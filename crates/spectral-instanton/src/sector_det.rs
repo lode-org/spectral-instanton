@@ -6691,9 +6691,9 @@ fn difference(left: &[f64], right: &[f64]) -> Vec<f64> {
     left.iter().zip(right).map(|(a, b)| a - b).collect()
 }
 
-/// Most waves along the half period that a soft mode is made of.
-const MOST_SOFT_WAVES: usize = 12;
-/// Largest number of waves times directions, unless four waves need more.
+/// Fewest waves along the half period that a soft mode is made of.
+const LEAST_SOFT_WAVES: usize = 4;
+/// Largest number of waves times directions, unless [`LEAST_SOFT_WAVES`] need more.
 const MOST_SOFT_UNKNOWNS: usize = 600;
 /// Largest part of its eigenvalue that the waves may leave out of a soft mode. The
 /// response is then at most a factor two off, which the margins hold.
@@ -6719,18 +6719,14 @@ struct Response {
 
 impl Response {
     fn new(integral: &[f64], half: f64, soft: &[Vec<f64>]) -> Result<Self, SiError> {
-        let dim = integral.len().isqrt();
-        let mean: Vec<f64> = symmetric(integral, dim).iter().map(|s| s / half).collect();
-        let (values, vectors) = linalg::eigh(&mean, dim)?;
-        // A direction without curvature responds over the half period.
+        let mean = mean_frame(integral, half)?;
+        let dim = mean.nrows();
         let frame = Array2::from_shape_fn((dim, dim + soft.len()), |(row, column)| {
-            match column.checked_sub(dim) {
-                Some(mode) => half.sqrt() * soft[mode][row],
-                None => {
-                    let curvature = values[column].abs().max(half.powi(-2));
-                    vectors[row * dim + column] * curvature.powf(-0.25)
-                }
-            }
+            let part = match column.checked_sub(dim) {
+                Some(mode) => soft[mode][row],
+                None => mean[[row, column]],
+            };
+            half.sqrt() * part
         });
         Ok(Self {
             frame,
@@ -6818,17 +6814,30 @@ impl Response {
     }
 }
 
-/// The modes of both sectors whose eigenvalue `λ`, in units of the half period
-/// `T⁻²`, lies within one of zero: `φ (1/|λ| − 1)^{1/2}` at the time where `φ`
-/// is largest.
+/// `V (T² |Λ|)^{−1/4}` of the mean curvature `V Λ Vᵀ` over the half period `T`.
+/// A direction without curvature responds over the half period.
+fn mean_frame(integral: &[f64], half: f64) -> Result<Array2<f64>, SiError> {
+    let dim = integral.len().isqrt();
+    let scaled: Vec<f64> = symmetric(integral, dim).iter().map(|s| s * half).collect();
+    let (values, vectors) = linalg::eigh(&scaled, dim)?;
+    Ok(Array2::from_shape_fn((dim, dim), |(row, column)| {
+        vectors[row * dim + column] * values[column].abs().max(1.0).powf(-0.25)
+    }))
+}
+
+/// The modes of both sectors that respond more than the mean curvature does in
+/// their direction: `φ |λ|^{−1/2}` at the time where `φ` is largest, with the
+/// eigenvalue `λ` in units of the half period `T⁻²`.
 ///
-/// They are smooth, so a few cosines hold those of the Neumann sector and a few
-/// sines those of the Dirichlet sector. The zero modes, which the primed
-/// determinants leave out, are taken out before.
+/// They are sums of cosines in the Neumann sector and of sines in the Dirichlet
+/// sector. The zero modes, which the primed determinants leave out, are taken out
+/// before.
 ///
-/// A cold kink needs more than [`MOST_SOFT_WAVES`]. What the waves leave out can
-/// then be more than `λ`, and `1/|λ|` says nothing. Such a mode is left to the
-/// mean curvature ([`SectorWaves::left_out`]).
+/// A cold path binds its soft modes at the crossing, in a small part of the half
+/// period, and they need many waves. Their number is doubled until it resolves
+/// every such mode ([`SectorWaves::left_out`]), up to [`MOST_SOFT_UNKNOWNS`]. A mode
+/// that is still open there is left to the mean curvature, because `1/|λ|` then says
+/// nothing.
 fn soft_modes<X>(
     integral: &[f64],
     finest: Option<&CurvatureRecord>,
@@ -6849,71 +6858,40 @@ where
             apart.map(|value| value * value).sum::<f64>()
         })
         .fold(0.0, f64::max);
+    let mean = mean_frame(integral, half)?;
+    let most = (MOST_SOFT_UNKNOWNS / dim.max(1)).max(LEAST_SOFT_WAVES);
     // Waves up to the shortest one that the curvature can bind.
-    let waves = 4.0 + half * varies.powf(0.25) / std::f64::consts::PI;
-    let waves = (waves.min(MOST_SOFT_WAVES as f64) as usize)
-        .min(MOST_SOFT_UNKNOWNS / dim.max(1))
-        .max(4);
-    let moments = curvature_moments(
-        integral,
-        stretches,
-        quarter_reflection,
-        4 * waves,
-        half,
-        dim,
-    )?;
-    let known = [&problem.neumann, &problem.dirichlet];
+    let shortest = half * varies.powf(0.25) / std::f64::consts::PI;
+    let mut waves = LEAST_SOFT_WAVES.saturating_add(shortest as usize).min(most);
     let place = problem.tau_star / half;
-    let mut soft = Vec::new();
-    for (sector, known) in [Boundary::Neumann, Boundary::Dirichlet]
-        .into_iter()
-        .zip(known)
-    {
-        let size = waves * dim;
-        let operator = SectorWaves {
-            sector,
-            moments: &moments,
+    loop {
+        let moments = curvature_moments(
+            integral,
+            stretches,
+            quarter_reflection,
+            4 * waves,
             half,
             dim,
-        };
-        let mut matrix = vec![0.0; size * size];
-        for (row, column) in (0..size).flat_map(|row| (0..size).map(move |k| (row, k))) {
-            matrix[row * size + column] = operator.element(row, column);
+        )?;
+        let mut soft = Vec::new();
+        let mut resolved = true;
+        for (sector, known) in [
+            (Boundary::Neumann, &problem.neumann),
+            (Boundary::Dirichlet, &problem.dirichlet),
+        ] {
+            let operator = SectorWaves {
+                sector,
+                moments: &moments,
+                half,
+                dim,
+            };
+            resolved &= operator.soft_modes(waves, &mean, known, place, &mut soft)?;
         }
-        let (mut values, mut vectors) = linalg::eigh(&matrix, size)?;
-        let solved = (&values[..], &vectors[..]);
-        let zero_modes = zero_mode_waves(sector, known, solved, waves, dim, (place, half))?;
-        if !zero_modes.is_empty() {
-            (values, vectors) = linalg::eigh(&without(matrix, &zero_modes), size)?;
+        if resolved || waves == most {
+            return Ok(soft);
         }
-        for (column, value) in values
-            .iter()
-            .enumerate()
-            .filter(|(_, value)| value.abs() < 1.0)
-        {
-            let mode = vectors.iter().skip(column).step_by(size);
-            let mode: Vec<f64> = mode.copied().collect();
-            if operator.left_out(&mode) > SOFT_MODE_ERROR * value.abs() {
-                continue;
-            }
-            let weight = (value.abs().max(f64::EPSILON).recip() - 1.0).sqrt();
-            let largest = (0..=4 * waves)
-                .map(|at| {
-                    let time = at as f64 / (4 * waves) as f64;
-                    let mut there = vec![0.0; dim];
-                    for k in 0..waves {
-                        let height = weight * sector.at(k, time);
-                        for (a, slot) in there.iter_mut().enumerate() {
-                            *slot += height * mode[k * dim + a];
-                        }
-                    }
-                    there
-                })
-                .max_by(|a, b| norm(a).total_cmp(&norm(b)));
-            soft.extend(largest);
-        }
+        waves = (2 * waves).min(most);
     }
-    Ok(soft)
 }
 
 /// `T² (−∂² + Ω)` of one sector between its waves. A row or column is a wave times
@@ -6943,19 +6921,93 @@ impl SectorWaves<'_> {
         scale * product + if row == column { kinetic } else { 0.0 }
     }
 
-    /// How much lower the eigenvalue of a `mode` would be with twice its waves, in
-    /// second order.
-    fn left_out(&self, mode: &[f64]) -> f64 {
-        (mode.len()..2 * mode.len())
-            .map(|row| {
-                let pull: f64 = (mode.iter().enumerate())
-                    .map(|(column, part)| self.element(row, column) * part)
-                    .sum();
-                let kinetic =
-                    (std::f64::consts::PI * self.sector.wave(row / self.dim) as f64).powi(2);
-                pull * pull / self.element(row, row).max(kinetic)
+    /// Adds the soft modes among the first `waves` to `soft`, and tells whether the
+    /// waves resolve all of them. `mean` is the [`mean_frame`], and `known` holds the
+    /// zero modes at the `place` of the match.
+    fn soft_modes(
+        &self,
+        waves: usize,
+        mean: &Array2<f64>,
+        known: &SectorModes,
+        place: f64,
+        soft: &mut Vec<Vec<f64>>,
+    ) -> Result<bool, SiError> {
+        let size = waves * self.dim;
+        let mut matrix = vec![0.0; size * size];
+        for (row, line) in matrix.chunks_exact_mut(size).enumerate() {
+            for (column, value) in line.iter_mut().enumerate() {
+                *value = self.element(row, column);
+            }
+        }
+        let (mut values, mut vectors) = linalg::eigh(&matrix, size)?;
+        let solved = (&values[..], &vectors[..]);
+        let half = self.half;
+        let zero_modes =
+            zero_mode_waves(self.sector, known, solved, waves, self.dim, (place, half))?;
+        if !zero_modes.is_empty() {
+            (values, vectors) = linalg::eigh(&without(matrix, &zero_modes), size)?;
+        }
+        let left_out = self.left_out(&vectors, size)?;
+        let mut resolved = true;
+        for (column, (value, left_out)) in values.iter().zip(left_out).enumerate() {
+            let mode: Vec<f64> = vectors.iter().skip(column).step_by(size).copied().collect();
+            let zero: f64 = zero_modes.iter().map(|z| dot(z, &mode).powi(2)).sum();
+            if zero > 0.5 {
+                continue;
+            }
+            let peak = self.peak(&mode, waves);
+            let square = dot(&peak, &peak);
+            let along: f64 = (mean.t().dot(&ndarray::aview1(&peak)).iter())
+                .map(|part| part * part)
+                .sum();
+            let counts = |value: f64| square * square > along * value;
+            let value = value.abs();
+            if left_out > SOFT_MODE_ERROR * value {
+                resolved &= !counts(value - left_out);
+            } else if counts(value) {
+                let weight = value.max(f64::EPSILON).sqrt().recip();
+                soft.push(peak.iter().map(|part| weight * part).collect());
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// A `mode` at the time where it is largest.
+    fn peak(&self, mode: &[f64], waves: usize) -> Vec<f64> {
+        (0..=4 * waves)
+            .map(|at| {
+                let time = at as f64 / (4 * waves) as f64;
+                let mut there = vec![0.0; self.dim];
+                for (k, parts) in mode.chunks_exact(self.dim).enumerate() {
+                    let height = self.sector.at(k, time);
+                    for (slot, part) in there.iter_mut().zip(parts) {
+                        *slot += height * part;
+                    }
+                }
+                there
             })
-            .sum()
+            .max_by(|a, b| norm(a).total_cmp(&norm(b)))
+            .unwrap_or_default()
+    }
+
+    /// How much lower the eigenvalue of each of the `modes`, the columns of a matrix
+    /// of this `size`, would be with twice the waves, in second order.
+    fn left_out(&self, modes: &[f64], size: usize) -> Result<Vec<f64>, SiError> {
+        let modes = ArrayView2::from_shape((size, size), modes)
+            .map_err(|_| SiError::runtime("the soft modes do not fit their waves"))?;
+        let further = Array2::from_shape_fn((size, size), |(row, column)| {
+            self.element(size + row, column)
+        });
+        let pulls = further.dot(&modes);
+        let mut lower = vec![0.0; size];
+        for (row, pulls) in (size..).zip(pulls.rows()) {
+            let kinetic = (std::f64::consts::PI * self.sector.wave(row / self.dim) as f64).powi(2);
+            let own = self.element(row, row).max(kinetic);
+            for (sum, pull) in lower.iter_mut().zip(pulls) {
+                *sum += pull * pull / own;
+            }
+        }
+        Ok(lower)
     }
 }
 

@@ -13525,10 +13525,13 @@ fn cold_orbit_with_linear<'s, P: Pes>(
 /// one-sided curvature gaps and the eigenvalue-resolution term, each positive
 /// piece widened and each inexact addition rounded upward, then the orbit
 /// allowance and the same floating-point roundoff the default path reports.
-/// A sum above `1e-4` is refused. The nodal model measurement is
-/// [`accept_nodal_model_bar`], which returns
-/// [`SiError::UncertifiedNodalModel`] when its own upward sum is above that
-/// limit. The Hill rate keeps its own bar.
+/// A sum above the target of `ln κ` is refused. Noise in the forces lifts
+/// that target and the orbit allowance, as on the default path. It also
+/// moves the removed Hill modes, and the larger resolution term that
+/// follows still counts against the target. The nodal
+/// model measurement is [`accept_nodal_model_bar`], which returns
+/// [`SiError::UncertifiedNodalModel`] when its own upward sum is above
+/// `1e-4`. The Hill rate keeps its own bar.
 pub fn cold_ln_kappa_with_curvature<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -13569,14 +13572,17 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
         Some(update),
     )?;
     let (applied, skipped) = secant.map_or((0, 0), |secant| (secant.applied, secant.skipped));
-    let tol = options.accuracy()?.share();
+    // The march already stored the noise that lifted its residual. The Hill
+    // certificate has to use that target, or a noisy orbit is judged against
+    // the share the search was allowed to miss.
+    let accuracy = options.accuracy()?.beside(orbit.force_noise);
     let mut rate = finish_hill(
         pes,
         system,
         &orbit,
         beta,
-        tol,
-        options.ln_kappa_target,
+        accuracy.share(),
+        accuracy.target,
         options.certify,
     )?;
     rate.secant_applied = applied;
@@ -14335,6 +14341,7 @@ fn finish_hill_rate(
         priced: local.eval.action_width,
         det_bar,
         orbit_bar: tol,
+        // `tol` and `limit` already hold the lift of noisy forces.
         noise_bar: 0.0,
         symmetry_bar: 0.0,
         spectrum_bar: 0.0,

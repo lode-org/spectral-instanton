@@ -693,6 +693,80 @@ pub(crate) mod tests {
         }
     }
 
+    fn secant_rate<P: Pes>(pes: &mut P, kelvin: f64) -> Result<ColdRate, SiError> {
+        let x_ts = [0.0, 0.0];
+        let system = ColdSystem {
+            masses: &coupled_masses(),
+            x_ts: &x_ts,
+            e_ts: CoupledWell::new(1.0).evaluate(&x_ts, 1, 2, 0).energy[0],
+            molecule: false,
+            periodic: false,
+        };
+        Ok(crate::cold_ln_kappa_with_curvature(
+            pes,
+            &system,
+            1.0 / (KB_DEFAULT * kelvin),
+            ColdOptions::default(),
+            ColdCurvature::Secant(crate::NodalUpdate::Powell),
+        )?
+        .rate)
+    }
+
+    /// The secant schedule uses the same force-noise search as the surface
+    /// route. A rate it publishes has to cover the clean rate, and the orbit
+    /// share has to be the target the noise lifted, not the one that was asked.
+    /// Noise also moves the removed Hill modes, so some draws are refused.
+    #[test]
+    fn a_secant_search_on_noisy_forces_charges_the_lifted_orbit_share() {
+        let kelvin = 150.0;
+        let clean = secant_rate(&mut CoupledWell::new(1.0), kelvin).expect("clean secant rate");
+        assert_eq!(clean.force_noise, None);
+        let mut certified = 0;
+        let mut refusals = Vec::new();
+        for seed in 1..=24 {
+            let mut noisy = NoisyForces::new(1.0e-6, seed);
+            let found = match secant_rate(&mut noisy, kelvin) {
+                Ok(found) => found,
+                Err(error) => {
+                    let text = error.to_string();
+                    assert!(
+                        text.contains("exceeds certification bar")
+                            || text.contains("continuation_failure:"),
+                        "seed {seed}: unexpected refusal of a noisy secant search: {text}"
+                    );
+                    refusals.push(text);
+                    continue;
+                }
+            };
+            let noise = found
+                .force_noise
+                .unwrap_or_else(|| panic!("seed {seed}: the secant rate has no force noise"));
+            assert!(
+                found.measured_noise.is_some(),
+                "seed {seed}: the secant rate dropped the measured force noise"
+            );
+            let error = (found.log_kappa - clean.log_kappa).abs();
+            assert!(
+                error <= found.bar,
+                "seed {seed}: secant ln kappa moved by {error:.6e}, outside the bar {:.6e}",
+                found.bar
+            );
+            let lifted = 0.5 * noise.target;
+            assert!(
+                found.orbit_bar >= lifted,
+                "seed {seed}: secant orbit bar {:.6e} is below the lifted share {lifted:.6e}",
+                found.orbit_bar
+            );
+            certified += 1;
+        }
+        // 18 of these 24 draws certify. Against the asked target 3 do, and
+        // their orbit share is below the lifted one.
+        assert!(
+            certified >= 12,
+            "only {certified} of 24 noisy secant searches certified: {refusals:?}"
+        );
+    }
+
     #[test]
     fn a_search_on_noisy_forces_ends_with_a_rate_inside_its_bar() {
         for curvature in [ColdCurvature::Interpolated, ColdCurvature::Surface] {

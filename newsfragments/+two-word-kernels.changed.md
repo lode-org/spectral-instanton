@@ -1,0 +1,1 @@
+The determinant of a cold orbit works on whole columns of its two-word numbers with the vector kernels of rgsafemath. On H + CH4 at 300 K it takes 1.32 s of processor time in place of 2.42 s, the medians of seven runs each. The time of the whole run stays about the same, and no digit of the rate changes.

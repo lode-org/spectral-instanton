@@ -258,6 +258,14 @@ with $\delta$ the change by the last channel. The recommended rate has none of t
 
 *A strongly curved path.* Without a resonance the distance $D = \ln\kappa - \ln\kappa_\mathrm{channels}$ is mostly what the orbit gains by cutting the corners of the path. Steepest descent takes too little of a large gain, so the bar gets $\min(0.02 D^2, 0.12 D)$ for a positive $D$. Both numbers come from models with an exact rate. The rate itself stays. The channels have the quartic term of the bend and the orbit has not, so $D$ also has what the integral over the bend would change. Where the bar has the estimate of that already, the part of it in $D$, or in the distance above, is not added again.
 
+*The states of the bend.* The integral over the bend has one amplitude $r$ of the ring exactly, and every other motion is harmonic about it. That is not the partition function of a bend with a quartic term, whose lowest level lies higher. The command calculates both for the bend $w^2(\tau) r^2/2 + c(\tau) r^4$ in two dimensions, with $w^2$ and $c$ of the path at the places of the orbit of period $\beta$ in the potential along the path:
+
+\[
+\Delta = \ln \int_0^\infty r\, e^{-S(r)} \left[\det{}' A_\parallel(r)\, \det{}' A_\perp(r)\right]^{-1/2} dr \;-\; \ln \operatorname{Tr} \prod_j e^{-H_j \beta/n} .
+\]
+
+$S(r)$ is the action of the ring of $n$ slices whose softest motion has the amplitude $r$, with all else at rest. $A_\parallel$ and $A_\perp$ are its second derivatives along and across the bend without that softest motion, and the trace is over the states of the bend in the slices $j$. For a harmonic bend $\Delta$ is zero. It grows on cooling, because the missing energy counts once per $k_B T$. The other errors of such a rate mostly have the other sign, so the bar is the larger one of $\Delta$ and what it had before, and not their sum.
+
 *The higher side of the barrier.* The path has two ends, and nothing reacts at an energy below the lowest level $E_0$ of the higher one. The orbits do not know this: a cold orbit can lie below $E_0$, and the rate over it is then too high. The recommended rate is therefore the integral over the energies from $E_0$ up. A rotation counts with the part $1 - I_\mathrm{saddle}/I_\mathrm{end}$ of its $k_B T / 2$, because its angular momentum stays and the rest of its energy never leaves the rotation.
 
 At $E_0$ the wave does what no orbit shows. It is reflected by the potential beside the barrier or held by a well there, and the states of the bend exchange energy. The channels above have all of this. The same channels as separate barriers with the transmission $1/(1 + e^{2S(E)})$, each from the higher of its own ends up, have none of it. The size of

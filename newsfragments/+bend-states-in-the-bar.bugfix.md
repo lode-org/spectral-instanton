@@ -1,0 +1,1 @@
+The integral over a soft bend leaves out a part of the energy of its quantum states, so a cold rate with it could be up to 0.54 too high in `ln κ` beside a bar of 0.2 and the status `ok`. The `rate` command now calculates that part as `resonance.bend_states`, and `recommended.bar` is at least that wide. Where the part is not known, the row is `uncertain`. No rate changes.

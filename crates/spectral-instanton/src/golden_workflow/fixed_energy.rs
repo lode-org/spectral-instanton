@@ -1097,7 +1097,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     .with_a_number()
 }
 
-pub(super) const CSV_COLUMNS: [&str; 34] = [
+pub(super) const CSV_COLUMNS: [&str; 36] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -1132,6 +1132,8 @@ pub(super) const CSV_COLUMNS: [&str; 34] = [
     "ln_error_without_lowest_levels",
     "average_widths_kcal_mol",
     "average_ratios_to_exact",
+    "lowest_level_energy_errors_kcal_mol",
+    "lowest_level_ln_weight_errors",
 ];
 
 pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
@@ -1183,6 +1185,8 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         optional(smooth.and_then(|part| part.ln_error)),
         averages(|average| average.widths_kcal_mol.iter().copied().map(Some).collect()),
         averages(|average| average.ratios_to_exact.clone()),
+        levels(&|level| level.energy_error_kcal_mol),
+        levels(&|level| level.ln_weight_error),
     ];
     cells.into()
 }

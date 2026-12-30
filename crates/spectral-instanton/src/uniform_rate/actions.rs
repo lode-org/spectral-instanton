@@ -295,7 +295,8 @@ fn above_the_top(ratio: f64, opens: f64, rule: &QuadratureRule) -> f64 {
 
 impl CrossoverFamily {
     /// The rate from the action as a function of the energy. It holds on a barrier
-    /// that is narrower than its parabola at the top too.
+    /// that is narrower than its parabola at the top too. The bar can be wide:
+    /// [`CrossoverRate::beside`] and [`CrossoverRate::is_narrow`] decide on that.
     pub(crate) fn over_energies(&self, beta: f64) -> Result<CrossoverRate, SiError> {
         let ratio = self.ratio(beta)?;
         let (actions, curvatures) = Actions::through(&self.orbits)?;
@@ -335,11 +336,10 @@ impl CrossoverFamily {
             zero_point_push: push * ((ratio - 1.0) / FAMILY[0]).clamp(0.0, 1.0),
             numerical: self.largest_bar().max(tolerance + squares.sqrt()),
         };
-        if !(ln_kappa.is_finite() && bar.total() <= LARGEST_BAR) {
-            return Err(SiError::runtime(format!(
-                "the orbits below the crossover leave ln κ open by {:.1}",
-                bar.total()
-            )));
+        if !(ln_kappa.is_finite() && bar.total().is_finite()) {
+            return Err(SiError::runtime(
+                "the orbits below the crossover leave ln κ open",
+            ));
         }
         Ok(CrossoverRate {
             ln_kappa,
@@ -351,22 +351,39 @@ impl CrossoverFamily {
 }
 
 impl CrossoverRate {
+    /// Whether the bar lets the rate stand where no other one is beside it.
+    pub(crate) fn is_narrow(&self) -> bool {
+        self.bar.total() <= LARGEST_BAR
+    }
+
     /// This rate, from a fit or an orbit, beside `other`, which is
     /// [`CrossoverFamily::over_energies`]. The one with the smaller bar holds, after
     /// this one got the distance between the two into its own.
-    pub(crate) fn beside(mut self, other: Self) -> (Self, bool) {
-        self.bar.continuation += DISTANCE_MARGIN * (self.ln_kappa - other.ln_kappa).abs();
-        if self.bar.total() <= other.bar.total() {
+    ///
+    /// Both estimate what the zero-point energy across the path does in the second
+    /// order. Where a mode softens, `is_lowered`, the barrier under `other` has that
+    /// already, and only the distance between the two estimates is left open. Such a
+    /// rate stays with a wide bar too, where the one of this rate is wider still.
+    pub(crate) fn beside(self, mut other: Self, is_lowered: bool) -> (Self, bool) {
+        let [push, own] = [other, self].map(|rate| rate.bar.zero_point_push);
+        if is_lowered {
+            other.bar.zero_point_push = (push - own).abs();
+        }
+        let is_narrow = other.is_narrow();
+        if !is_narrow && !is_lowered {
             return (self, false);
         }
-        let mut taken = Self {
-            neighbours_plain: self.neighbours_plain,
-            ..other
-        };
-        // Both rates leave out the same effect here, and the larger estimate holds.
-        let push = &mut taken.bar.zero_point_push;
-        *push = push.max(self.bar.zero_point_push);
-        (taken, true)
+        let mut apart = self;
+        apart.bar.continuation += DISTANCE_MARGIN * (self.ln_kappa - other.ln_kappa).abs();
+        if apart.bar.total() <= other.bar.total() {
+            return (if is_narrow { apart } else { self }, false);
+        }
+        if !is_lowered {
+            // Both leave out the same effect here, and the larger estimate holds.
+            other.bar.zero_point_push = push.max(own);
+        }
+        other.neighbours_plain = self.neighbours_plain;
+        (other, true)
     }
 }
 

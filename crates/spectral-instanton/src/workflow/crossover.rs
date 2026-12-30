@@ -826,11 +826,15 @@ pub(super) fn add_uniform<P: Pes>(
             let of_energies = (family.as_ref())
                 .filter(|_| !is_far || shared)
                 .and_then(|family| family.as_ref().ok())
-                .and_then(|family| of_family(family, CrossoverFamily::over_energies).ok());
-            if let Some((other, products, noise)) = of_energies {
+                .and_then(|family| {
+                    let read = of_family(family, CrossoverFamily::over_energies).ok()?;
+                    let is_lowered = family.softens().ok()?;
+                    (rate.is_ok() || read.0.is_narrow()).then_some((read, is_lowered))
+                });
+            if let Some(((other, products, noise), is_lowered)) = of_energies {
                 let (held, taken) = match rate {
                     Ok((found, own_products, own_noise)) => {
-                        let (held, taken) = found.beside(other);
+                        let (held, taken) = found.beside(other, is_lowered);
                         let rest = if taken {
                             (products, noise)
                         } else {
@@ -1249,9 +1253,14 @@ impl Step {
         }
         let own = own?;
         let colder = own.uniform().ok()?;
-        let of_energies = family.and_then(|f| f.over_energies(HOTTER * f.beta_c).ok());
+        let of_energies = family.and_then(|family| {
+            let rate = family.over_energies(HOTTER * family.beta_c).ok()?;
+            Some((rate, family.softens().ok()?))
+        });
         let hotter = hotter.unwrap_or(colder);
-        let hotter = of_energies.map_or(hotter, |other| hotter.beside(other).0);
+        let hotter = of_energies.map_or(hotter, |(other, is_lowered)| {
+            hotter.beside(other, is_lowered).0
+        });
         let best = beside_plain(own.ln_kappa, &hotter);
         let is_plain = best.formula == Formula::Plain;
         let apart = (best.ln_kappa - hotter.ln_kappa).abs();

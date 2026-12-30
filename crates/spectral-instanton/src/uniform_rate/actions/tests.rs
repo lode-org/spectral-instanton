@@ -220,7 +220,7 @@ fn a_barrier_that_narrows_with_a_jump_keeps_its_rate() {
                 assert!(is_missed, "{place}: {fit:?}");
             }
             let Ok(fit) = fit else { continue };
-            let (both, _) = fit.beside(energies);
+            let (both, _) = fit.beside(energies, false);
             assert!(held(&both), "{place}: {both:?}, exact {exact}");
         }
     }
@@ -340,7 +340,7 @@ fn the_smaller_bar_holds_with_the_larger_push() {
         zero_point_push: 0.0,
         neighbours_plain: Some(ln_kappa),
     };
-    let (fit, taken) = rate(1.0, 0.1, 0.1).beside(rate(1.2, 0.7, 0.0));
+    let (fit, taken) = rate(1.0, 0.1, 0.1).beside(rate(1.2, 0.7, 0.0), false);
     assert!(!taken && fit.ln_kappa == 1.0);
     close(
         fit.bar.total(),
@@ -348,10 +348,49 @@ fn the_smaller_bar_holds_with_the_larger_push() {
         1e-12,
         "the fit and twice the distance",
     );
-    let (energies, taken) = rate(1.0, 0.1, 0.1).beside(rate(1.2, 0.3, 0.02));
+    let (energies, taken) = rate(1.0, 0.1, 0.1).beside(rate(1.2, 0.3, 0.02), false);
     assert!(taken && energies.ln_kappa == 1.2);
     assert_eq!(energies.neighbours_plain, Some(1.0));
     close(energies.bar.total(), 0.4, 1e-12, "the larger push");
+    let (fit, taken) = rate(1.0, 4.0, 0.1).beside(rate(4.0, 3.1, 0.0), false);
+    assert!(!taken && fit == rate(1.0, 4.0, 0.1));
+}
+
+/// The integral over a lowered barrier has the push already, and only the distance
+/// between its two estimates is left. It holds with a wide bar beside a wider one.
+#[test]
+fn a_lowered_barrier_has_the_push_in_its_rate() {
+    let rate = |ln_kappa, continuation, zero_point_push| CrossoverRate {
+        ln_kappa,
+        bar: CrossoverBar {
+            continuation,
+            zero_point_push,
+            ..CrossoverBar::default()
+        },
+        zero_point_push: 0.0,
+        neighbours_plain: Some(ln_kappa),
+    };
+    for (own, other, total) in [
+        (rate(5.9, 0.5, 3.5), rate(9.5, 1.0, 3.6), 1.1),
+        (rate(5.9, 0.5, 3.6), rate(9.5, 1.0, 3.5), 1.1),
+        (rate(5.9, 0.5, 3.5), rate(9.5, 4.0, 3.5), 4.0),
+    ] {
+        let (held, taken) = own.beside(other, true);
+        assert!(taken && held.ln_kappa == 9.5, "{held:?}");
+        assert_eq!(held.neighbours_plain, Some(5.9));
+        close(held.bar.total(), total, 1e-12, "the integral");
+    }
+    let fit = rate(5.9, 0.5, 0.1);
+    let (held, taken) = fit.beside(rate(6.0, 4.0, 0.1), true);
+    assert!(!taken && held == fit, "{held:?}");
+    let (held, taken) = fit.beside(rate(6.0, 2.0, 0.1), true);
+    assert!(!taken);
+    close(
+        held.bar.total(),
+        0.8,
+        1e-12,
+        "the fit and twice the distance",
+    );
 }
 
 fn family_of(orbits: Vec<OwnOrbit>) -> CrossoverFamily {

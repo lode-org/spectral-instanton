@@ -25,6 +25,9 @@ const MOST_STEPS: usize = 60;
 const TOO_HIGH: f64 = 4.0;
 /// Part of a quantum that a place has to lie below the ridge.
 const BEHIND: f64 = 0.02;
+/// The energy in quanta below which that place can be a pass that takes part. Behind the hill
+/// of a stretched bond the line falls a little too, and there is none.
+const PASS_BELOW: f64 = 2.0;
 /// The energy in quanta up to which the levels on the line see the surface, and the steps to
 /// either side.
 const LEVELS_TO: f64 = 8.0;
@@ -135,7 +138,7 @@ fn behind<P: Pes>(
             _ => lowest = Some((energy, place)),
         }
     }
-    Ok(lowest)
+    Ok(lowest.filter(|(energy, _)| *energy < PASS_BELOW * quantum))
 }
 
 impl RidgeLine {
@@ -213,6 +216,31 @@ mod tests {
         fn look(&mut self) -> Option<RidgeLine> {
             let hessian = [-1.0e-5, 0.0, 0.0, self.curvature() / MASS];
             look(self, &system(), &hessian).expect("a look")
+        }
+    }
+
+    /// A hill of 3.5 quanta along `y`, and behind it a floor at `bottom` quanta.
+    struct Fall {
+        bottom: f64,
+    }
+
+    impl Fall {
+        const QUANTUM: f64 = 0.01;
+    }
+
+    impl Pes for Fall {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            let energy = |q: &[f64]| {
+                let widths = (q[1] - APART).abs() * (Self::QUANTUM * MASS).sqrt();
+                let hill = 3.5 * (1.0 - (-widths * widths / 10.0).exp());
+                let floor = (3.5 - self.bottom) / (1.0 + (-8.0 * (widths - 6.0)).exp());
+                Self::QUANTUM * (hill - floor)
+            };
+            PesDeriv {
+                energy: xs.chunks_exact(2).map(energy).collect(),
+                gradient: None,
+                hessian: None,
+            }
         }
     }
 
@@ -301,6 +329,18 @@ mod tests {
             }
             0.5 * (low + high) / KCAL
         })
+    }
+
+    #[test]
+    fn a_high_place_behind_a_ridge_is_no_pass() {
+        let found = |bottom| {
+            let mut fall = Fall { bottom };
+            let hessian = [-1.0e-5, 0.0, 0.0, Fall::QUANTUM.powi(2)];
+            look(&mut fall, &system(), &hessian)
+                .expect("a look")
+                .is_some()
+        };
+        assert!(found(1.0) && !found(3.0));
     }
 
     #[test]

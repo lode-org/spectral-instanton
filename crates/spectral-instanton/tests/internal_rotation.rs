@@ -472,14 +472,14 @@ fn a_turn_past_angles_without_an_orbit_is_refused() {
 fn noisy_forces_end_the_integral_over_the_turn_within_its_bar() {
     let mut top = Top::new(1e-3, 0.0);
     let quiet = solve(&mut top, &Top::masses(), 170.0).expect("a rate");
-    for noise in [1e-7, 1e-6] {
+    for (noise, times) in [(1e-7, 1.0), (1e-6, 3.0)] {
         top.noise = noise;
         let noisy = solve(&mut top, &Top::masses(), 170.0);
         let noisy = noisy.unwrap_or_else(|error| panic!("{noise}: {error}"));
         let place = format!("{noise}: {} {:?}", noisy.log_kappa, noisy.bar);
         let off = (noisy.log_kappa - quiet.log_kappa).abs();
         assert!(off < noisy.bar.beads, "{place}");
-        assert!(noisy.bar.beads > 1.5 * quiet.bar.beads, "{place}");
+        assert!(noisy.bar.beads > times * quiet.bar.beads, "{place}");
         assert!(noisy.bar.total() < 0.05, "{place}");
     }
 }

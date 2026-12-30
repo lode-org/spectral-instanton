@@ -918,8 +918,35 @@ impl<'a> Tops<'a> {
         }
     }
 
+    /// What the barrier top gives at `beta`. A surface that fails returns finite
+    /// numbers, and the monitor reports the failure only once, so the next row takes
+    /// every point again.
     #[allow(clippy::too_many_arguments)]
     fn look<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'a>,
+        modes: &SaddleModes,
+        beta: f64,
+        rests: bool,
+        left: &Left,
+        monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+    ) -> AtTop {
+        let mut failed = false;
+        let mut watch = |pes: &mut P| {
+            let snapshot = monitor(pes);
+            failed |= snapshot.failure.is_some();
+            snapshot
+        };
+        let found = self.look_on(pes, system, modes, beta, rests, left, &mut watch);
+        if failed {
+            self.top = None;
+        }
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn look_on<P: Pes>(
         &mut self,
         pes: &mut P,
         system: &ColdSystem<'a>,
@@ -935,7 +962,7 @@ impl<'a> Tops<'a> {
                 BarrierTop::new(pes, system, modes, integrate)
             });
             self.top = Some(top.map_err(|error| error.to_string()));
-            self.calls = calls;
+            self.calls.add(calls);
         }
         let Some(Ok(top)) = &mut self.top else {
             let reason = (self.top.as_ref()).and_then(|top| top.as_ref().err().cloned());
@@ -2116,8 +2143,9 @@ pub(super) mod tests {
         NOISE_LIMITED,
     };
     use super::*;
+    use crate::barrier_top::tests::{bent, OXYGEN};
     use crate::barrier_top::TopBar;
-    use crate::CrossoverBar;
+    use crate::{CrossoverBar, PesDeriv};
 
     pub(in crate::workflow) fn row(plain: f64, integrated: f64) -> RateRecord {
         let mut row = refused(60.0, SiError::runtime("none"), Instant::now());
@@ -3622,5 +3650,115 @@ pub(super) mod tests {
         row.recommended = Some(best(Formula::Plain, 80.0));
         let read = super::best(&row).expect("a rate");
         assert_eq!((read.ln_kappa, read.numerical), (80.0, Some(1.0e-5)));
+    }
+
+    /// O + HO with one request that the surface does not answer. Like an engine behind
+    /// rgpot it returns finite numbers there and reports the failure once.
+    struct Interrupted {
+        fails_at: usize,
+        requests: usize,
+        failed: bool,
+    }
+
+    impl Pes for Interrupted {
+        fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, _: u8) -> PesDeriv {
+            self.requests += 1;
+            let fails = self.requests == self.fails_at;
+            self.failed |= fails;
+            let (mut energy, mut gradient) = (Vec::new(), Vec::new());
+            for x in xs.chunks_exact(n_dof) {
+                let (value, slope, _) = bent(&OXYGEN, x);
+                energy.push(if fails { 0.0 } else { value });
+                gradient.extend(slope.iter().map(|g| if fails { 0.0 } else { *g }));
+            }
+            PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let (_, _, hessian) = bent(&OXYGEN, x);
+            Ok((hessian.chunks_exact(x.len()))
+                .map(|row| row.iter().zip(v).map(|(h, v)| h * v).sum())
+                .collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The points at the saddle and along its soft modes serve every row, and the
+    /// coldest row asks for most of them. Those that the surface did not answer must
+    /// not reach a hotter one.
+    #[test]
+    fn a_failure_of_the_surface_stays_in_its_row() {
+        let config: WorkflowConfig = toml::from_str(
+            "temperatures = [400.0]\n[system]\nname = \"O + HO\"\nmolecule = true\n\
+             [pes]\nkind = \"cbe\"\nlibrary = \"not opened\"\n",
+        )
+        .expect("config");
+        let (masses, saddle) = (OXYGEN.masses(), OXYGEN.saddle());
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &saddle,
+            e_ts: bent(&OXYGEN, &saddle).0,
+            molecule: true,
+            periodic: false,
+        };
+        let look = |ratios: &[f64], fails_at: usize| {
+            let mut pes = Interrupted {
+                fails_at,
+                requests: 0,
+                failed: false,
+            };
+            let modes = known_saddle(&mut pes, &system, &mut None).expect("modes");
+            let beta_c = crossover_beta_of(&modes).expect("a crossover");
+            let mut monitor = |pes: &mut Interrupted| SurfaceSnapshot {
+                failure: std::mem::take(&mut pes.failed).then(|| "no answer".to_string()),
+                ..SurfaceSnapshot::default()
+            };
+            let mut tops = Tops::new(&config, &pes);
+            let mut requests = Vec::new();
+            let mut rows = Vec::new();
+            for ratio in ratios {
+                let (beta, rests) = (ratio * beta_c, *ratio <= 1.0);
+                let left = Left::default();
+                let at = tops.look(&mut pes, &system, &modes, beta, rests, &left, &mut monitor);
+                let rate = at
+                    .rate
+                    .map(|rate| rate.map(|rate| (rate.ln_kappa, rate.bar.total())));
+                let soft = at
+                    .soft
+                    .map(|soft| soft.map(|soft| (soft.ln_kappa, soft.error)));
+                rows.push((rate, soft));
+                requests.push(pes.requests);
+            }
+            (rows, requests)
+        };
+        for colder in [0.7, 1.05] {
+            let ratios = [colder, 0.4];
+            let (_, requests) = look(&ratios, usize::MAX);
+            let (alone, _) = look(&ratios[1..], usize::MAX);
+            assert!(alone[0].0.as_ref().expect("a rate").is_ok(), "{alone:?}");
+            assert!(
+                alone[0].1.as_ref().expect("a soft mode").is_ok(),
+                "{alone:?}"
+            );
+            // The first requests are for the derivatives and the others follow a mode.
+            assert!(requests[0] > 20, "{requests:?}");
+            for fails_at in (1..=6)
+                .chain((7..=requests[0]).step_by(9))
+                .chain([requests[0]])
+            {
+                let (rows, _) = look(&ratios, fails_at);
+                let (rate, soft) = &rows[0];
+                let is_given = |of: &Option<Result<(f64, f64), String>>| matches!(of, Some(Ok(_)));
+                assert!(!is_given(rate) && !is_given(soft), "{fails_at}: {rows:?}");
+                assert_eq!(rows[1], alone[0], "{fails_at} of {requests:?}");
+            }
+        }
     }
 }

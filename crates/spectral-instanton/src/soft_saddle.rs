@@ -107,7 +107,7 @@ pub(crate) struct Averages {
     pub error: f64,
     /// Weights and barrier frequencies over that of the saddle.
     pub nodes: Vec<[f64; 2]>,
-    /// Mean of the smallest moment at the saddle over that along the path.
+    /// The smallest moment at the saddle over its mean along the path.
     pub inverse_moment: f64,
 }
 

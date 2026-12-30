@@ -105,6 +105,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         local: &Local,
         tol: f64,
     ) -> Result<Option<Refined>, SiError> {
+        self.linear.noise.finest = None;
         let k_count = point.k_count;
         // The target of a search that has found noise in the forces holds it.
         if self.carry || local.grid.m % 2 != 0 || self.linear.noise.found() {
@@ -278,6 +279,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
                 break;
             }
         }
+        self.linear.noise.finest = Some(gradient);
         let doubled = changes.get(1).cloned().unwrap_or_default();
         let rest = if noise {
             // Noise leaves about as much as the last change.

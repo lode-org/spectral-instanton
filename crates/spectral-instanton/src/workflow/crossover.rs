@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+use super::resonance::UnknownBend;
 use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
@@ -1338,7 +1339,7 @@ fn forget_bar(row: &mut RateRecord) {
     });
 }
 
-fn straightening_shift(row: &RateRecord) -> Option<f64> {
+pub(super) fn straightening_shift(row: &RateRecord) -> Option<f64> {
     row.straightening.as_ref()?.shift
 }
 
@@ -1620,6 +1621,11 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
     } else {
         ("bend of the orbit", integrates_bend(config))
     };
+    // `resonance::hold_bend_states` names the bend and the key that integrates over it.
+    let unknown = row.unknown_bend;
+    if unknown == Some(UnknownBend::NotFollowed) && config.internal_rotation.is_none() {
+        return None;
+    }
     let refusal = soft_refusal(config, row);
     if let Some(reason) = refusal.filter(|reason| reason.contains(NEAR_SPLIT)) {
         let colder = if config.internal_rotation.is_some() && config.route == RateRoute::Uniform {
@@ -1635,6 +1641,9 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
     }
     let missing = match refusal {
         Some(reason) => format!("was refused: {reason}"),
+        None if unknown == Some(UnknownBend::Linear) => {
+            "is not available for a linear molecule".to_string()
+        }
         None if wanted => "needs the plain orbit, which was refused".to_string(),
         None if surface_takes_bend(&config.pes) => {
             "is not computed (bend_integral = true gives it for a free nonlinear molecule whose \

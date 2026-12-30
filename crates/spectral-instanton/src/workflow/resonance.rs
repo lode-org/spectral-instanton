@@ -7,10 +7,16 @@ use serde::Serialize;
 
 use super::crossover::{self, counted, UniformCalls};
 use super::{
-    effective_temperature, integrates_bend, row_is_refused, RateRecord, SurfaceSnapshot,
-    WorkflowConfig, WorkflowReport,
+    effective_temperature, integrates_bend, row_is_refused, surface_takes_bend, Formula,
+    RateRecord, RateRoute, SurfaceSnapshot, WorkflowCommand, WorkflowConfig, WorkflowReport,
+    UNCERTAIN,
 };
-use crate::bend_channels::{bend_path, channel_rates, ChannelRate, PathEnd, WINDOW};
+use crate::bend_channels::{
+    bend_path, channel_rates, softest_pair, ChannelRate, NoPath, PathEnd, StatesLeftOut, WINDOW,
+};
+use crate::cold::system_motion;
+use crate::spectral::ExternalMotion;
+use crate::uniform_rate::{crossover_beta_of, known_saddle};
 use crate::{ColdSystem, Pes, KB_DEFAULT};
 
 /// Part of the rate in [`WINDOW`] above which the row is approximate.
@@ -51,9 +57,93 @@ pub struct ResonanceSummary {
     /// What the curvature of the path adds to the bar. `None` where `ln_kappa` is not
     /// known, where `bar` holds it, and on a refused row.
     pub curvature: Option<f64>,
+    /// How much higher `ln κ` is with the integral over the amplitude of the bend than
+    /// with its exact states, along the orbit on the path. The bar of a rate with that
+    /// integral is at least this wide. `None` where the states are not known.
+    pub bend_states: Option<f64>,
+    /// What the change of all other modes along the bend adds to `bend_states`. It is
+    /// negative where they become softer. `None` where it is not known.
+    pub bend_coupling: Option<f64>,
     /// The path is the same for all rows, and the first one with a rate counts it.
     pub evaluations: UniformCalls,
     pub refusal: Option<String>,
+}
+
+impl ResonanceSummary {
+    fn leaves_out(&mut self, part: Option<StatesLeftOut>) {
+        self.bend_states = part.map(|part| part.own);
+        self.bend_coupling = part.and_then(|part| part.beside);
+    }
+}
+
+/// Why the effect of the states of two equal bends at the saddle is not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnknownBend {
+    /// The run does not follow the path from a bent saddle.
+    NotFollowed,
+    /// The integral over the bend is not defined for a linear molecule.
+    Linear,
+}
+
+fn is_linear(system: &ColdSystem<'_>) -> bool {
+    matches!(
+        system_motion(system),
+        Ok(ExternalMotion::Molecule { linear: true })
+    )
+}
+
+fn follows_path(config: &WorkflowConfig) -> bool {
+    config.internal_rotation.is_none() && integrates_bend(config)
+}
+
+/// Mark the rows below the crossover temperature of a molecule with two equal bends at
+/// the saddle, where [`check`] does not follow the path or the molecule is linear. This
+/// takes no call where `saddle` is known.
+pub(super) fn look_for_bend<P: Pes>(
+    config: &WorkflowConfig,
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    saddle: &mut Option<Vec<f64>>,
+    report: &mut WorkflowReport,
+    monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+) {
+    let has_rate = |row: &RateRecord| !row_is_refused(row.status, row.refusal.is_some());
+    // The command "orbit" recommends no rate.
+    let asks = report.command == WorkflowCommand::Rate && report.results.iter().any(has_rate);
+    let reason = if is_linear(system) {
+        UnknownBend::Linear
+    } else {
+        UnknownBend::NotFollowed
+    };
+    let known = reason == UnknownBend::NotFollowed && follows_path(config);
+    if !system.molecule || known || !asks {
+        return;
+    }
+    let started = Instant::now();
+    let (modes, calls) = counted(pes, monitor, |pes| known_saddle(pes, system, saddle));
+    if let Some(row) = report.results.iter_mut().find(|row| has_rate(row)) {
+        row.evaluations.forces += calls.forces;
+        row.evaluations.hvps += calls.hvps;
+        if let Some(hessians) = calls.hessians.filter(|count| *count > 0) {
+            *row.evaluations.hessians.get_or_insert(0) += hessians;
+        }
+        row.wall_seconds += started.elapsed().as_secs_f64();
+    }
+    let Ok(modes) = modes else {
+        return;
+    };
+    let Ok(crossover) = crossover_beta_of(&modes) else {
+        return;
+    };
+    let mut values = modes.values;
+    values.sort_by(f64::total_cmp);
+    if softest_pair(&values).is_none() {
+        return;
+    }
+    for row in report.results.iter_mut().filter(|row| has_rate(row)) {
+        let kelvin = effective_temperature(config, row.temperature_k);
+        row.unknown_bend = (1.0 / (KB_DEFAULT * kelvin) > crossover).then_some(reason);
+    }
 }
 
 /// Check the rows below the crossover temperature of a molecule whose bend is
@@ -65,7 +155,7 @@ pub(super) fn check<P: Pes>(
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
 ) {
-    if !system.molecule || config.internal_rotation.is_some() || !integrates_bend(config) {
+    if !system.molecule || !follows_path(config) {
         return;
     }
     if report.results.is_empty() || monitor(pes).failure.is_some() {
@@ -75,7 +165,15 @@ pub(super) fn check<P: Pes>(
     let beta =
         |row: &RateRecord| 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
     let coldest = report.results.iter().map(beta).fold(0.0, f64::max);
-    let (path, evaluations) = counted(pes, monitor, |pes| bend_path(pes, system, coldest));
+    let mut saddle = None;
+    let (path, evaluations) = counted(pes, monitor, |pes| {
+        bend_path(pes, system, coldest).map_err(|lost: NoPath| {
+            saddle = lost.saddle;
+            lost.error
+        })
+    });
+    // Both parts are errors of the integral over the bend, which a linear molecule lacks.
+    let linear = is_linear(system);
     let mut summaries: Vec<(usize, ResonanceSummary)> = Vec::new();
     match path {
         Ok(None) => {}
@@ -89,7 +187,10 @@ pub(super) fn check<P: Pes>(
                 Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
             }
             let reactant_end = reactant_end(config, path.shapes());
-            for (_, summary) in &mut summaries {
+            for (i, summary) in &mut summaries {
+                if !linear {
+                    summary.leaves_out(path.states_left_out(beta(&report.results[*i])));
+                }
                 summary.ends = Some(path.ends());
                 summary.reactant_end = reactant_end;
             }
@@ -97,6 +198,11 @@ pub(super) fn check<P: Pes>(
         Err(error) => {
             let below = (0..report.results.len()).filter(|&i| !is_above(&report.results[i]));
             summaries.extend(below.map(|i| (i, refused(&error))));
+            for (i, summary) in &mut summaries {
+                let beta = beta(&report.results[*i]);
+                let known = (saddle.as_ref()).filter(|saddle| !linear && beta > saddle.crossover);
+                summary.leaves_out(known.and_then(|saddle| saddle.states_left_out(beta)));
+            }
         }
     }
     let seconds = started.elapsed().as_secs_f64();
@@ -186,6 +292,148 @@ pub(super) fn charge(report: &mut WorkflowReport) {
         mark(row);
     }
 }
+
+/// The integral over the amplitude of a bend misses a part of the energy of its lowest
+/// state, so a cold rate with that integral is too high. The other errors of such a rate
+/// mostly go the other way, so the bar has the larger one of the two and not their sum.
+/// Where the other modes become softer along the bend, the integral misses energy that
+/// they lose, and the rate is too low like the other errors make it. That is added.
+/// The two are never set against each other, because their errors do not cancel.
+///
+/// A rate with the harmonic bend has the shift of the integral in its bar, or the estimate
+/// of it, and lacks what the integral lacks too. This needs the final bars.
+///
+/// Where the path is not followed, none of this is known, and on 270 models with an exact
+/// rate 195 bars did not hold it. The orbit alone does not show which. These models have a
+/// bent saddle. A linear one has no integral over the bend, and its rows only get a warning:
+/// all ten that were compared with an exact rate, of H + H2, were inside their bars.
+pub(super) fn hold_bend_states(config: &WorkflowConfig, rows: &mut [RateRecord]) {
+    for row in rows {
+        if row_is_refused(row.status, row.refusal.is_some()) || is_above(row) {
+            continue;
+        }
+        if row.unknown_bend == Some(UnknownBend::Linear) {
+            row.warn(
+                "the saddle is linear and has two equal bends. How far their quantum states move \
+                 the rate is not in the bar, and no setting calculates it for a linear molecule",
+            );
+            continue;
+        }
+        let shift = beside_states(row);
+        let not_followed = row.unknown_bend.is_some();
+        let followed = row.resonance.is_some();
+        // A refused integral or estimate has its own warning and status.
+        let tried = row.bend.is_some() || row.bend_estimate.is_some();
+        let open = row.recommended.is_none() || !tried;
+        if not_followed || (followed && shift.is_none() && open) {
+            if row.status == "ok" {
+                row.status = UNCERTAIN;
+            }
+            let text = bend_left_open(config);
+            row.warning = Some(match row.warning.take() {
+                Some(other) => format!("{text}. {other}"),
+                None => text,
+            });
+        }
+        if not_followed || (shift.is_none() && !followed) {
+            continue;
+        }
+        let shift = shift.unwrap_or(0.0);
+        let check = row.resonance.as_ref();
+        let known = check.and_then(|check| check.bend_states.zip(check.bend_coupling));
+        let Some((own, beside)) = known else {
+            if row.status == "ok" {
+                row.status = UNCERTAIN;
+            }
+            row.warn(
+                "the integral over the bend misses a part of the energy of its states, and how \
+                 much that is could not be calculated, so the bar does not contain it",
+            );
+            continue;
+        };
+        let Some(best) = row.recommended.as_mut() else {
+            continue;
+        };
+        let (high, low) = (own + beside.max(0.0), (-beside).max(0.0));
+        best.bar = best.bar.map(|bar| (bar + low).max(high + shift));
+        if high >= NAMED {
+            best.reason.push_str(&format!(
+                ". The integral over the bend leaves out a part of the energy of its states. \
+                 This rate can be too high by up to {:.2} in ln kappa for that, and the bar \
+                 is at least that wide",
+                high + shift
+            ));
+        }
+        if low >= NAMED {
+            best.reason.push_str(&format!(
+                ". The other modes become softer along the bend, and the integral over it leaves \
+                 out a part of that too. This rate can be too low by {low:.2} for it, which the \
+                 bar contains"
+            ));
+        }
+    }
+}
+
+/// What the bar of a cold rate with two equal bends at the saddle lacks, and the keys that
+/// calculate it. The route "uniform" does not do that with `bend_integral = true` alone: a
+/// row can have no recommended rate, or no plain orbit to integrate from.
+fn bend_left_open(config: &WorkflowConfig) -> String {
+    let mut keys = Vec::new();
+    let follows = integrates_bend(config);
+    if !follows {
+        keys.push("bend_integral = true");
+    }
+    if config.route == RateRoute::Uniform {
+        keys.push("route = \"chirped\"");
+    }
+    if config.uniform == Some(false) {
+        keys.push("uniform = true");
+    }
+    let place = match &config.internal_rotation {
+        Some(_) => " in place of [internal_rotation]",
+        None => "",
+    };
+    let cost = if follows {
+        ""
+    } else {
+        ", for roughly 1 to 3 million forces at each temperature"
+    };
+    let way_out = if !surface_takes_bend(&config.pes) {
+        "; no setting calculates it on this surface".to_string()
+    } else if keys.is_empty() {
+        String::new()
+    } else {
+        let keys = keys.join(" and ");
+        format!("; the command calculates it with {keys}{place}{cost}")
+    };
+    format!(
+        "this rate is uncertain: the saddle has two equal bends, and how far their quantum \
+         states move the rate is not known and not in the bar{way_out}"
+    )
+}
+
+/// How far the integral over the bend is from the recommended rate, or can be where it is
+/// only estimated. `None` where that is not known.
+fn beside_states(row: &RateRecord) -> Option<f64> {
+    // The rate is moved already.
+    if crossover::straightening_shift(row).is_some() {
+        return Some(0.0);
+    }
+    match row.recommended.as_ref()?.formula {
+        Formula::BendIntegrated
+        | Formula::BendIntegratedFromReactantLevel
+        | Formula::UniformBendIntegrated => Some(0.0),
+        Formula::Plain | Formula::Uniform | Formula::FromReactantLevel => match &row.bend {
+            Some(_) => crossover::soft_shift(row).map(f64::abs),
+            None => (row.bend_estimate.as_ref())
+                .and_then(|bend| Some(bend.shift?.abs() + bend.bar.unwrap_or(0.0))),
+        },
+        Formula::RotationIntegrated | Formula::UniformRotationIntegrated => None,
+    }
+}
+
+/// Least part of the states of the bend that the reason of a row has.
+const NAMED: f64 = 0.01;
 
 /// Part of the bar from which on a row has a warning about its curved path.
 const STRONG: f64 = 0.25;
@@ -288,8 +536,24 @@ mod tests {
     use super::super::anharmonic::AnharmonicSummary;
     use super::super::crossover::tests::row;
     use super::super::reactant_level::LevelSummary;
-    use super::super::{Formula, Recommendation};
+    use super::super::{BendEstimate, Recommendation};
     use super::*;
+
+    fn config(settings: &str, kind: &str) -> WorkflowConfig {
+        let surface = match kind {
+            "rgpot" => "engine = \"e.so\"\nconfig = \"c\"",
+            "gpridge" => {
+                "capi = \"g.so\"\nsaddle_hessian = \"h.bin\"\n[pes.oracle]\nkind = \"cbe\"\n\
+                 library = \"libcbe.so\""
+            }
+            _ => "library = \"libcbe.so\"",
+        };
+        toml::from_str(&format!(
+            "temperatures = [150.0]\n{settings}\n[system]\nname = \"bend\"\nmolecule = true\n\
+             [pes]\nkind = \"{kind}\"\n{surface}\n"
+        ))
+        .expect("config")
+    }
 
     fn recommended(ln_kappa: f64) -> RateRecord {
         let mut row = row(ln_kappa, ln_kappa);
@@ -445,6 +709,219 @@ mod tests {
         mark(&mut row);
         assert_eq!(row.recommended.expect("a rate").bar, None);
         assert!(row.warning.expect("a warning").contains("has no bar"));
+    }
+
+    #[test]
+    fn the_bar_is_at_least_what_the_states_of_the_bend_change() {
+        let held = |formula, part: Option<f64>, bar: Option<f64>| {
+            let mut row = recommended(10.0);
+            row.bend = None;
+            let best = row.recommended.as_mut().expect("a rate");
+            (best.formula, best.bar) = (formula, bar);
+            row.resonance = Some(ResonanceSummary {
+                bend_states: part,
+                bend_coupling: part.map(|_| 0.0),
+                ..rate(0.02)
+            });
+            hold_bend_states(&config("", "cbe"), std::slice::from_mut(&mut row));
+            assert_eq!(row.recommended.as_ref().expect("a rate").ln_kappa, 10.0);
+            row
+        };
+        let bar = |row: &RateRecord| row.recommended.as_ref().and_then(|best| best.bar);
+        for formula in [
+            Formula::BendIntegrated,
+            Formula::BendIntegratedFromReactantLevel,
+            Formula::UniformBendIntegrated,
+        ] {
+            let wide = held(formula, Some(0.6), Some(0.4));
+            assert_eq!((bar(&wide), wide.status), (Some(0.6), "ok"));
+            assert!(wide.recommended.expect("a rate").reason.contains("0.60"));
+            assert_eq!(bar(&held(formula, Some(0.3), Some(0.4))), Some(0.4));
+            assert_eq!(bar(&held(formula, Some(0.3), None)), None);
+            let unknown = held(formula, None, Some(0.4));
+            assert_eq!((bar(&unknown), unknown.status), (Some(0.4), UNCERTAIN));
+            assert!(unknown.warning.is_some());
+        }
+        for formula in [Formula::Plain, Formula::Uniform, Formula::FromReactantLevel] {
+            // Nothing shows how far the integral over the bend moves this rate.
+            let wide = held(formula, Some(0.6), Some(0.4));
+            assert_eq!((bar(&wide), wide.status), (Some(0.6), UNCERTAIN));
+            assert!(wide.warning.expect("a warning").contains("two equal bends"));
+        }
+        // Without a pair at the saddle there is no summary.
+        let mut alone = recommended(10.0);
+        alone.bend = None;
+        hold_bend_states(&config("", "cbe"), std::slice::from_mut(&mut alone));
+        assert_eq!(
+            (bar(&alone), alone.status, alone.warning),
+            (Some(0.4), "ok", None)
+        );
+    }
+
+    /// The states of the bend, what the other modes add, and the bar.
+    fn beside_a_bond(formula: Formula, own: f64, beside: Option<f64>, shift: f64) -> RateRecord {
+        let mut row = recommended(10.0);
+        row.bend = None;
+        let best = row.recommended.as_mut().expect("a rate");
+        (best.formula, best.bar) = (formula, Some(0.4));
+        row.bend_estimate = Some(BendEstimate {
+            shift: Some(shift),
+            bar: Some(0.05),
+            ..Default::default()
+        });
+        row.resonance = Some(ResonanceSummary {
+            bend_states: Some(own),
+            bend_coupling: beside,
+            ..rate(0.02)
+        });
+        hold_bend_states(&config("", "cbe"), std::slice::from_mut(&mut row));
+        row
+    }
+
+    #[test]
+    fn the_bar_has_what_the_other_modes_do_along_the_bend() {
+        let bar = |own, beside, formula, shift| {
+            let row = beside_a_bond(formula, own, Some(beside), shift);
+            assert_eq!(row.status, "ok");
+            row.recommended.and_then(|best| best.bar).expect("a bar")
+        };
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} for {b}");
+        let integral = Formula::BendIntegratedFromReactantLevel;
+        near(bar(0.1, 0.9, integral, -0.4), 1.0);
+        near(bar(0.1, 0.2, integral, -0.4), 0.4);
+        // A mode that softens is never set against the states.
+        near(bar(0.6, -0.3, integral, -0.4), 0.7);
+        near(bar(0.9, -0.3, integral, -0.4), 0.9);
+        for harmonic in [Formula::Plain, Formula::Uniform, Formula::FromReactantLevel] {
+            near(bar(0.1, 0.9, harmonic, -0.1), 1.15);
+            near(bar(0.6, -0.3, harmonic, 0.1), 0.75);
+            near(bar(0.1, -0.3, harmonic, 0.1), 0.7);
+        }
+    }
+
+    #[test]
+    fn a_soft_pair_without_its_states_is_not_left_with_its_bar() {
+        for formula in [Formula::Plain, Formula::BendIntegrated] {
+            let row = beside_a_bond(formula, 0.1, None, 0.1);
+            assert_eq!(row.status, UNCERTAIN);
+            assert!(row.warning.expect("a warning").contains("its states"));
+        }
+        let mut row = recommended(10.0);
+        row.bend = None;
+        row.recommended.as_mut().expect("a rate").formula = Formula::Plain;
+        row.bend_estimate = Some(BendEstimate {
+            shift: Some(0.1),
+            ..Default::default()
+        });
+        hold_bend_states(&config("", "cbe"), std::slice::from_mut(&mut row));
+        assert_eq!(row.status, UNCERTAIN);
+    }
+
+    #[test]
+    fn a_bend_whose_path_is_not_followed_leaves_no_rate_ok() {
+        let marked = |config: &WorkflowConfig, change: &dyn Fn(&mut RateRecord)| {
+            let mut row = recommended(10.0);
+            row.bend = None;
+            row.unknown_bend = Some(UnknownBend::NotFollowed);
+            change(&mut row);
+            hold_bend_states(config, std::slice::from_mut(&mut row));
+            row
+        };
+        let text = |config: &WorkflowConfig| marked(config, &|_| ()).warning.expect("a warning");
+        let rgpot = config("", "rgpot");
+        let row = marked(&rgpot, &|_| ());
+        assert_eq!(row.status, UNCERTAIN);
+        let bar = row.recommended.as_ref().and_then(|best| best.bar);
+        assert_eq!(bar, Some(0.4));
+        let warning = text(&rgpot);
+        assert!(
+            warning.contains("with bend_integral = true, for roughly"),
+            "{warning}"
+        );
+        // The route "uniform" recommends no rate without `uniform = true`.
+        let uniform = config("route = \"uniform\"", "rgpot");
+        let alone = marked(&uniform, &|row| row.recommended = None);
+        assert_eq!(alone.status, UNCERTAIN);
+        let warning = alone.warning.expect("a warning");
+        assert!(
+            warning.contains("bend_integral = true and route = \"chirped\", for"),
+            "{warning}"
+        );
+        let noisy = marked(&rgpot, &|row| row.status = "noise-limited");
+        assert_eq!(noisy.status, "noise-limited");
+        assert!(noisy.warning.is_some());
+        let lost = marked(&rgpot, &|row| row.status = "refused");
+        assert_eq!((lost.status, lost.warning), ("refused", None));
+        let learned = text(&config("", "gpridge"));
+        assert!(!learned.contains("bend_integral"), "{learned}");
+        let turn =
+            "bend_integral = false\n[internal_rotation]\naxis = [0, 1]\nrotor = [2]\nframe = [3]";
+        let turned = marked(&config(turn, "rgpot"), &|row| {
+            row.recommended.as_mut().expect("a rate").formula = Formula::RotationIntegrated;
+        });
+        assert_eq!(turned.status, UNCERTAIN);
+        let warning = turned.warning.expect("a warning");
+        assert!(
+            warning.contains("in place of [internal_rotation]"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_linear_saddle_keeps_its_status_and_its_bar() {
+        for followed in [false, true] {
+            for status in ["ok", UNCERTAIN] {
+                let mut row = recommended(10.0);
+                row.bend = None;
+                row.status = status;
+                row.unknown_bend = Some(UnknownBend::Linear);
+                row.resonance = followed.then(|| rate(0.02));
+                hold_bend_states(&config("", "cbe"), std::slice::from_mut(&mut row));
+                assert_eq!(row.status, status);
+                assert_eq!(row.recommended.and_then(|best| best.bar), Some(0.4));
+                let warning = row.warning.expect("a warning");
+                assert!(warning.contains("not in the bar"), "{warning}");
+                assert!(!warning.contains("bend_integral"), "{warning}");
+            }
+        }
+    }
+
+    /// The path is followed, and the row still has no rate with a bar for the bend.
+    #[test]
+    fn a_followed_path_beside_no_recommended_rate_leaves_no_rate_ok() {
+        for settings in [
+            "route = \"uniform\"\nbend_integral = true",
+            "uniform = false",
+        ] {
+            let mut row = recommended(10.0);
+            row.recommended = None;
+            row.resonance = Some(rate(0.02));
+            hold_bend_states(&config(settings, "cbe"), std::slice::from_mut(&mut row));
+            assert_eq!(row.status, UNCERTAIN);
+            let warning = row.warning.expect("a warning");
+            let key = if settings.contains("route") {
+                "with route = \"chirped\""
+            } else {
+                "with uniform = true"
+            };
+            assert!(
+                warning.contains(key) && !warning.contains("forces"),
+                "{warning}"
+            );
+        }
+    }
+
+    #[test]
+    fn above_the_crossover_the_states_of_the_bend_are_not_asked_for() {
+        let mut row = row(1.0, 1.0);
+        row.recommended = recommended(1.0).recommended;
+        row.recommended.as_mut().expect("a rate").formula = Formula::UniformBendIntegrated;
+        row.uniform = Some(crossover::UniformSummary {
+            temperature_ratio: 1.1,
+            ..Default::default()
+        });
+        hold_bend_states(&config("", "cbe"), std::slice::from_mut(&mut row));
+        assert_eq!((row.status, row.warning), ("ok", None));
     }
 
     /// A refused row has no sum of its calls.

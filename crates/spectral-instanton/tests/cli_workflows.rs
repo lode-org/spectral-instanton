@@ -909,11 +909,11 @@ fn h_ch4_cbe_example_runs_end_to_end() {
     );
     assert_eq!(row["formula"], "gaussian");
     // The uniform rate is recommended, so nothing needs the bend. The strictness
-    // of this file takes more than the default, which needs 15,000. The check for a
-    // resonance of the bend takes 3,700 of them.
+    // of this file takes more than the default. The path along the bend, for a resonance
+    // and the states of the bend, takes 10,700 of them.
     assert!(row["bend"].is_null() && row["warning"].is_null());
     let total = &row["total_evaluations"]["gradient_equivalents"];
-    assert!(total.as_u64().expect("total") < 34_000, "{total}");
+    assert!(total.as_u64().expect("total") < 38_000, "{total}");
     let recommended = row["recommended"].clone();
     let estimate = |key: &str| row["bend_estimate"][key].as_f64().expect("estimate");
     let known = estimate("shift").abs() + estimate("bar");
@@ -967,13 +967,16 @@ fn h_ch4_has_the_first_order_correction_of_a_second_program() {
     let settings = "temperatures = [150.0]\nbend_integral = false\n";
     std::fs::write(&config, format!("{settings}{text}{reactants}")).expect("write config");
     let output = run("rate", &config, "json");
-    assert!(
-        output.status.success(),
+    // The saddle has two equal bends, and this run does not follow the path along them.
+    assert_eq!(
+        output.status.code(),
+        Some(3),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
     let row = &report["results"][0];
+    assert_eq!(row["status"], "uncertain");
     let own = &row["anharmonic"];
     let correction = own["correction"].as_f64().expect("a correction");
     assert!((correction - CBE_150K_FIRST_ORDER).abs() < 0.004, "{own}");
@@ -1039,6 +1042,7 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     assert!(row["bend"].is_null() && row["ln_kappa"].is_null());
     let near = &report["results"][1];
     assert_eq!(near["recommended"]["formula"], "plain");
+    assert_eq!(near["status"], "uncertain");
     let warning = near["warning"].as_str().expect("warning");
     assert!(warning.contains("bend_integral = true"), "{warning}");
     std::fs::remove_dir_all(directory).expect("remove temporary directory");

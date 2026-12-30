@@ -30,7 +30,10 @@ const WAVENUMBER: f64 = 1.0 / 219_474.631_363_2;
 /// Length of a step along the path, in `bohr √mₑ`.
 const STATION: f64 = 8.0;
 const FIRST_STATION: f64 = 2.0;
+/// Of one side with steps of [`STATION`].
 const MOST_STATIONS: usize = 160;
+/// Largest error of the length of a step, as a part of it.
+const WALKED: f64 = 0.02;
 /// The path has the direction of steepest descent this far ahead, where the stiff
 /// modes are at rest. On a level stretch the force that an error of the path leaves
 /// in them is larger than the force along the path.
@@ -129,6 +132,9 @@ struct Station {
     s: f64,
     energy: f64,
     slope: f64,
+    /// Second derivative of the energy. The gradient lies along the path, so how the
+    /// path turns is not in it.
+    curvature: f64,
     /// Half the sum of the frequencies of all modes but the bend.
     others: f64,
     /// Squared frequency of the bend.
@@ -220,39 +226,12 @@ pub(crate) fn bend_path<P: Pes>(
     }
     let pair = [vector(first), vector(first + 1)];
     let bend = values[first].sqrt();
-    let mut walker = Walker {
-        pes,
-        masses: system.masses,
-        roots: system.masses.iter().map(|m| m.sqrt()).collect(),
-        motion,
-        e_ts: system.e_ts,
-        reach: 2.0 / bend.sqrt(),
-    };
-    let start: Vec<f64> = (system.x_ts.iter().zip(&walker.roots))
-        .map(|(x, root)| x * root)
-        .collect();
-    let mode = vector(0);
-    let hessian = walker.hessian(&start)?;
-    let mut held = Some(pair.clone());
-    let middle = walker.across(&start, &hessian, &mode, &mut held, bend)?;
-    let others = middle.others;
-    let mut stations = vec![Station {
-        s: 0.0,
-        energy: 0.0,
-        slope: 0.0,
-        ..middle
-    }];
-    let mut shapes = [Vec::new(), Vec::new()];
-    for (sign, shape) in [-1.0, 1.0].into_iter().zip(&mut shapes) {
-        let side;
-        (side, *shape) = walker.descend(&start, &mode, sign, pair.clone(), bend)?;
-        stations.extend(side.into_iter().map(|station| Station {
-            s: sign * station.s,
-            slope: -sign * station.slope,
-            ..station
-        }));
-    }
-    stations.sort_by(|a, b| a.s.total_cmp(&b.s));
+    let mut walker = Walker::new(pes, system, motion, STATION);
+    walker.reach = 2.0 / bend.sqrt();
+    let (stations, shapes) = walker.both_sides(system.x_ts, &vector(0), Some(pair), bend)?;
+    let middle = (stations.iter().find(|station| station.s == 0.0))
+        .copied()
+        .ok_or_else(|| SiError::runtime("the path has no saddle"))?;
     let end = |station: &Station| path_end(station, system.e_ts, &middle.turns);
     let ends = [end(&stations[0])?, end(&stations[stations.len() - 1])?];
     Ok(Some(BendPath {
@@ -261,8 +240,127 @@ pub(crate) fn bend_path<P: Pes>(
         shapes,
         crossover,
         bend,
-        others,
+        others: middle.others,
     }))
+}
+
+/// The potential on the path of steepest descent, and half the frequencies of all modes
+/// across it. Energies are relative to the saddle, which is at `s = 0`.
+#[derive(Clone, Debug)]
+pub(crate) struct LevelPath {
+    stations: Vec<Station>,
+}
+
+/// The path of [`bend_path`] for any saddle, with every mode across it taken as harmonic.
+/// `finer` is how many times closer its points lie.
+pub(crate) fn level_path<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    finer: f64,
+) -> Result<LevelPath, SiError> {
+    let motion = system_motion(system)?;
+    let saddle = cbe::saddle_modes(pes, system.x_ts, system.masses, motion)?;
+    let lowest = (0..saddle.values.len())
+        .min_by(|&a, &b| saddle.values[a].total_cmp(&saddle.values[b]))
+        .filter(|&i| saddle.values[i] < 0.0)
+        .ok_or_else(|| SiError::runtime("the saddle has no unstable mode"))?;
+    let mut walker = Walker::new(pes, system, motion, STATION / finer);
+    let (mut stations, _) = walker.both_sides(system.x_ts, &saddle.vectors[lowest], None, 0.0)?;
+    space_by_energy(&mut stations);
+    Ok(LevelPath { stations })
+}
+
+/// Take the distances between the stations from their energies, slopes and curvatures.
+///
+/// The step of the walk knows its length to a few parts in a thousand. A potential through
+/// these energies and slopes then waves between the stations, and the first order in `ħ`
+/// has its fourth derivative.
+fn space_by_energy(stations: &mut [Station]) {
+    let old: Vec<f64> = stations.iter().map(|station| station.s).collect();
+    let lengths: Vec<f64> = (stations.windows(2).zip(old.windows(2)))
+        .map(|(pair, s)| {
+            let walked = s[1] - s[0];
+            let rise = pair[1].energy - pair[0].energy;
+            let slope = 0.5 * (pair[0].slope + pair[1].slope);
+            let bend = (pair[0].curvature - pair[1].curvature) / 12.0;
+            let mut length = walked;
+            for _ in 0..20 {
+                length -= (length * (slope + length * bend) - rise) / (slope + 2.0 * length * bend);
+            }
+            let near = (length / walked - 1.0).abs() < WALKED;
+            if near {
+                length
+            } else {
+                walked
+            }
+        })
+        .collect();
+    let saddle = old.iter().position(|s| *s == 0.0).unwrap_or(0);
+    for i in saddle + 1..old.len() {
+        stations[i].s = stations[i - 1].s + lengths[i - 1];
+    }
+    for i in (0..saddle).rev() {
+        stations[i].s = stations[i + 1].s - lengths[i];
+    }
+}
+
+impl LevelPath {
+    /// Distances from the saddle, the first one below zero.
+    pub(crate) fn places(&self) -> Vec<f64> {
+        self.stations.iter().map(|station| station.s).collect()
+    }
+
+    pub(crate) fn levels(&self) -> Vec<f64> {
+        self.stations.iter().map(level).collect()
+    }
+
+    /// The potential between the stations `piece` and `piece + 1`. The first order in `ħ`
+    /// has its fourth derivative, so the curvatures at the stations are in it.
+    pub(crate) fn potential(&self, piece: usize, s: f64) -> f64 {
+        let (a, b) = (&self.stations[piece], &self.stations[piece + 1]);
+        let h = b.s - a.s;
+        let t = ((s - a.s) / h).clamp(0.0, 1.0);
+        let u = 1.0 - t;
+        // What the cubic lacks in the curvature at both ends.
+        let rise = (b.energy - a.energy) / h;
+        let start = a.curvature - (6.0 * rise - 4.0 * a.slope - 2.0 * b.slope) / h;
+        let end = b.curvature - (2.0 * a.slope + 4.0 * b.slope - 6.0 * rise) / h;
+        hermite(a, b, s) + 0.5 * (h * t * u).powi(2) * (start * u + end * t)
+    }
+
+    /// The path from every second station, with the saddle and both ends.
+    pub(crate) fn every_second(&self) -> Self {
+        let last = self.stations.len() - 1;
+        let saddle = (self.stations.iter()).position(|station| station.s == 0.0);
+        let odd = saddle.unwrap_or(0) % 2;
+        let kept = |i: &usize| i % 2 == odd || *i == 0 || *i == last;
+        Self {
+            stations: (0..=last).filter(kept).map(|i| self.stations[i]).collect(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of(points: &[[f64; 5]]) -> Self {
+        let turns = Turns {
+            moments: [0.0; 3],
+            axes: [[0.0; 3]; 3],
+        };
+        let station = |&[s, energy, slope, curvature, others]: &[f64; 5]| Station {
+            s,
+            energy,
+            slope,
+            curvature,
+            others,
+            bend: 0.0,
+            quartic: 0.0,
+            softest: 0.0,
+            lowest: 0.0,
+            turns,
+        };
+        Self {
+            stations: points.iter().map(station).collect(),
+        }
+    }
 }
 
 fn path_end(end: &Station, e_ts: f64, of_saddle: &Turns) -> Result<PathEnd, SiError> {
@@ -288,11 +386,61 @@ struct Walker<'a, P: Pes> {
     e_ts: f64,
     /// Displacement along the bend for its quartic.
     reach: f64,
+    /// Length of a step.
+    station: f64,
 }
 
 type Pair = [Vec<f64>; 2];
 
-impl<P: Pes> Walker<'_, P> {
+impl<'a, P: Pes> Walker<'a, P> {
+    fn new(pes: &'a mut P, system: &ColdSystem<'a>, motion: ExternalMotion, station: f64) -> Self {
+        Self {
+            pes,
+            masses: system.masses,
+            roots: system.masses.iter().map(|m| m.sqrt()).collect(),
+            motion,
+            e_ts: system.e_ts,
+            reach: 0.0,
+            station,
+        }
+    }
+
+    /// The path from the saddle along `mode` and against it, and the geometry of its two
+    /// ends.
+    #[allow(clippy::type_complexity)]
+    fn both_sides(
+        &mut self,
+        x_ts: &[f64],
+        mode: &[f64],
+        pair: Option<Pair>,
+        bend: f64,
+    ) -> Result<(Vec<Station>, [Vec<f64>; 2]), SiError> {
+        let start: Vec<f64> = (x_ts.iter().zip(&self.roots))
+            .map(|(x, root)| x * root)
+            .collect();
+        let hessian = self.hessian(&start)?;
+        let mut held = pair.clone();
+        let middle = self.across(&start, &hessian, mode, &mut held, bend)?;
+        let mut stations = vec![Station {
+            s: 0.0,
+            energy: 0.0,
+            slope: 0.0,
+            ..middle
+        }];
+        let mut shapes = [Vec::new(), Vec::new()];
+        for (sign, shape) in [-1.0, 1.0].into_iter().zip(&mut shapes) {
+            let side;
+            (side, *shape) = self.descend(&start, mode, sign, pair.clone(), bend)?;
+            stations.extend(side.into_iter().map(|station| Station {
+                s: sign * station.s,
+                slope: -sign * station.slope,
+                ..station
+            }));
+        }
+        stations.sort_by(|a, b| a.s.total_cmp(&b.s));
+        Ok((stations, shapes))
+    }
+
     fn plain(&self, y: &[f64]) -> Vec<f64> {
         y.iter()
             .zip(&self.roots)
@@ -399,6 +547,9 @@ impl<P: Pes> Walker<'_, P> {
             s: 0.0,
             energy: 0.0,
             slope: 0.0,
+            curvature: (hessian.chunks_exact(d).zip(tangent))
+                .map(|(row, t)| dot(row, tangent) * t)
+                .sum(),
             others: 0.0,
             bend: 0.0,
             quartic: 0.0,
@@ -456,15 +607,16 @@ impl<P: Pes> Walker<'_, P> {
         saddle: &[f64],
         mode: &[f64],
         sign: f64,
-        pair: Pair,
+        mut pair: Option<Pair>,
         bend: f64,
     ) -> Result<(Vec<Station>, Vec<f64>), SiError> {
+        let first = FIRST_STATION / STATION * self.station;
+        let most = (MOST_STATIONS as f64 * STATION / self.station) as usize;
         let mut y: Vec<f64> = (saddle.iter().zip(mode))
-            .map(|(y, v)| y + sign * FIRST_STATION * v)
+            .map(|(y, v)| y + sign * first * v)
             .collect();
-        let mut s = FIRST_STATION;
-        let mut next = STATION - FIRST_STATION;
-        let mut pair = Some(pair);
+        let mut s = first;
+        let mut next = self.station - first;
         let mut former = bend;
         let mut side: Vec<Station> = Vec::new();
         let mut shape = Vec::new();
@@ -541,13 +693,13 @@ impl<P: Pes> Walker<'_, P> {
             if ended || (flat && settled) {
                 break;
             }
-            if side.len() == MOST_STATIONS {
+            if side.len() == most {
                 return Err(SiError::runtime(
                     "the steepest-descent path does not end within the longest one",
                 ));
             }
             if flat {
-                next = 2.0 * STATION;
+                next = 2.0 * self.station;
                 let moved = straight_on(&y, &gradient, &hessian, &mut held, &tangent, next)?;
                 tangent = y.iter().zip(&moved).map(|(y, m)| (y - m) / next).collect();
                 let length = dot(&tangent, &tangent).sqrt();
@@ -562,9 +714,9 @@ impl<P: Pes> Walker<'_, P> {
             s += step.length;
             stopped = step.length < next;
             next = if force * STATION < FLAT_STEP {
-                2.0 * STATION
+                2.0 * self.station
             } else {
-                STATION
+                self.station
             };
         }
         Ok((side, shape))
@@ -1442,6 +1594,69 @@ mod tests {
         }
     }
 
+    /// Stations of the polynomial of the fifth degree with these coefficients.
+    fn polynomial(places: &[f64], c: [f64; 6]) -> LevelPath {
+        let points: Vec<[f64; 5]> = (places.iter())
+            .map(|&s| {
+                let sum = |f: &dyn Fn(usize) -> f64| (0..6).map(|k| c[k] * f(k)).sum::<f64>();
+                let power = |k: usize, less: usize| match k.checked_sub(less) {
+                    Some(left) => s.powi(left as i32),
+                    None => 0.0,
+                };
+                [
+                    s,
+                    sum(&|k| power(k, 0)),
+                    sum(&|k| k as f64 * power(k, 1)),
+                    sum(&|k| (k * k.saturating_sub(1)) as f64 * power(k, 2)),
+                    0.0,
+                ]
+            })
+            .collect();
+        LevelPath::of(&points)
+    }
+
+    const COEFFICIENTS: [f64; 6] = [0.0, 2e-4, -3e-5, 4e-7, 5e-8, -6e-10];
+
+    #[test]
+    fn the_pieces_of_a_level_path_have_the_curvatures_of_its_stations() {
+        let path = polynomial(&[-9.0, -2.0, 0.0, 3.0, 11.0], COEFFICIENTS);
+        for (piece, s) in [(0, -5.5_f64), (0, -2.3), (1, -1.0), (2, 0.4), (3, 9.0)] {
+            let exact: f64 = (0..6).map(|k| COEFFICIENTS[k] * s.powi(k as i32)).sum();
+            assert!((path.potential(piece, s) - exact).abs() < 1e-14, "{s}");
+        }
+    }
+
+    #[test]
+    fn half_the_stations_keep_the_saddle_and_the_ends() {
+        let path = polynomial(&[-9.0, -5.0, -2.0, 0.0, 3.0, 7.0, 11.0, 15.0], COEFFICIENTS);
+        assert_eq!(path.every_second().places(), [-9.0, -5.0, 0.0, 7.0, 15.0]);
+    }
+
+    #[test]
+    fn the_distances_of_the_stations_fit_their_energies() {
+        let places = [-24.0, -16.0, -8.0, -2.0, 0.0, 2.0, 8.0, 16.0, 24.0];
+        // An error of one step moves all stations beyond it.
+        let mut walked = places;
+        for (i, s) in walked.iter_mut().enumerate() {
+            *s += 0.03 * (i as f64 - 4.0);
+        }
+        let hill = [0.0, 0.0, -2e-5, 0.0, 8e-9, 0.0];
+        let mut path = polynomial(&places, hill);
+        for (station, s) in path.stations.iter_mut().zip(walked) {
+            station.s = s;
+        }
+        space_by_energy(&mut path.stations);
+        for (found, s) in path.places().iter().zip(places) {
+            assert!((found - s).abs() < 2e-3, "{found} {s}");
+        }
+        // Without a slope the energies say nothing, and the walked distance stays.
+        let mut level = polynomial(&walked, [0.0; 6]);
+        space_by_energy(&mut level.stations);
+        for (found, s) in level.places().iter().zip(walked) {
+            assert!((found - s).abs() < 1e-12, "{found} {s}");
+        }
+    }
+
     /// A path of 240 on both sides from its potential, the squared frequency of its
     /// bend and the quartic term.
     fn path(energy: impl Fn(f64) -> f64, bend: impl Fn(f64) -> (f64, f64)) -> BendPath {
@@ -1453,6 +1668,7 @@ mod tests {
                     s,
                     energy: energy(s) - energy(0.0),
                     slope: (energy(s + 1e-3) - energy(s - 1e-3)) / 2e-3,
+                    curvature: 0.0,
                     others: 0.0,
                     bend: w2,
                     quartic,
@@ -1536,6 +1752,7 @@ mod tests {
                 s: 0.0,
                 energy: -0.02,
                 slope: 0.0,
+                curvature: 0.0,
                 others: 0.004,
                 bend: 1.0e-6,
                 quartic: 0.0,

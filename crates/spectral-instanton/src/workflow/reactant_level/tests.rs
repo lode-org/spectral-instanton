@@ -490,6 +490,11 @@ fn a_row_says_that_the_other_side_was_not_looked_at() {
     );
     assert_eq!(text("bend_integral = true", false, coupled(half)), None);
 
+    // The rate along the path starts at its higher end.
+    let mut along = plain.clone();
+    along.recommended.as_mut().expect("a rate").formula = Formula::AlongPath;
+    assert_eq!(text("", false, along), None);
+
     let known = checked(Some([end(0.0, 0.0), end(0.0, 0.0)]), None);
     assert_eq!(text("bend_integral = true", false, known), None);
     plain.uniform.as_mut().expect("a ratio").temperature_ratio = 1.1;

@@ -586,19 +586,28 @@ formula above.
 
 **The shape at a bend.** \(A(z)\) and \(h_0(z)\) come from orbits with the mean of the
 bend held at \(z\). Here \(\rho\) counts from the crossover of the bent molecule
-itself: its orbit at \(\rho=1.22\) and 1.36 has the imaginary time
+itself: its orbits at \(\rho=1.22\), 1.36, 1.6 and 2 have the imaginary time
 \(\rho\beta_c\,\omega(0)/\omega(z)\), which is shorter where the bend makes the barrier
 thinner. Their action \(S(z)\) gives \(\Delta S(z)=\beta V(z)-S(z)\) and with it
 \(A(z)\). Their prefactor over that of the bent molecule at rest gives \(h_0(z)\). Both
 enter as the change against the straight orbit on the same ring, so that most of the
 error of the ring drops out. The change is taken at five bends, as a polynomial in
-\(z^2\), and is carried on in a line in \(\rho\) from there, on top of the shape of the
-straight orbits at the same \(\rho\). A strongly bent molecule can so be below its own
+\(z^2\), and goes in a line in \(\rho\) from each orbit to the next, on top of the shape of
+the straight orbits at the same \(\rho\). The line through the first two is carried on
+to the crossover and above it. Past the last orbit the change stays as it is there. A strongly bent molecule can so be below its own
 crossover, with the shape of its orbits, where the straight one is above its own.
 
 With orbits of the straight molecule's imaginary time in place of these, the shape at a
 strong bend belongs to another distance from the crossover. On a barrier that a bend
 makes thinner \(\ln\kappa\) then comes out up to 2.7 too high just above the crossover.
+
+The colder two orbits matter for strong bends, which are far below their own crossover.
+The change of \(\ln A\) with the bend levels off there, while a line through the first two
+orbits rises on. On a model it gave the coldest orbit twice the \(A\) that it has, and so
+twice the action that a strong bend saves. A few strongly bent molecules then took over
+the integral from just below the crossover on, and \(\ln\kappa\) came out about 10 too
+high at 0.8 times the crossover temperature. Where the bend cannot be held on a colder
+orbit, the change stays from the last one that holds it.
 
 **Stiffer motions above the crossover.** Where \(h_0(z)<0\), the factor
 \(e^{\delta h_0}\) outside the integral over the energies grows without a limit with the
@@ -610,7 +619,7 @@ the two, and what the two forms differ by for the straight molecule stays in it.
 
 **Its error.** The bar of the shift is a sum of what \(\ln\kappa\) changes by, each
 time integrated anew: with a radial rule of lower order, with one of the straight orbits
-left out, with \(A\) constant above the crossover, with the nearer of the two held orbits
+left out, with \(A\) constant above the crossover, with the nearest of the held orbits
 alone, with the finer ring in place of the limit of many beads, and with one of the
 five bends left out. The last one shows a rough surface. The estimate
 `uniform.bar.soft_modes` leaves out both directions of this bend, because it stands for
@@ -675,16 +684,16 @@ all orders, sampled, 1.91.
 **Test.** Six models of an atom and a rigid rotor with a threefold axis, whose barrier
 frequency rises or falls with the bend, have exact rates from close coupling at six
 temperatures from 0.91 to 2 times that of the crossover. None of these bends is soft
-on the orbit, so `rate` takes the usual formula for them. With this one forced on, 14 of
-the 36 rows have a value of it, off by 0.15 at most and all inside their bars. It
-refuses the other 22, all of them where the frequency changes strongly with the bend:
+on the orbit, so `rate` takes the usual formula for them. With this one forced on, 18 of
+the 36 rows have a value of it, off by 0.25 at most and all inside their bars. It
+refuses the other 18, all of them where the frequency changes strongly with the bend:
 the orbits of the bent molecules then give a shape for which the integral over the
 energies is not positive. The formula with \(h\) and the integral over \(V\) alone is
 off by up to 0.44, with 12 values outside. Where \(\omega\) hardly changes with the bend, the usual
 formula is the better one: 0.04 against 0.08 in the root mean square.
 
 On 400 models with a barrier of 15 to 40 kJ/mol, a bend that makes it thinner or thicker
-and a crossover between 130 and 178 K, drawn at random, 174 rows at 200 K have this
+and a crossover between 130 and 178 K, drawn at random, 175 rows at 200 K have this
 formula and a bar. The root mean square error is 0.15 and the largest 0.38, and two exact
 rates lie outside the bar, by 0.03 and 0.01. Nearly all of them are above the rate, by 0.12
 in the middle. The second order of the barrier itself, which no crossover formula here has,

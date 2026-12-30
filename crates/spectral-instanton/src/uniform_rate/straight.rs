@@ -45,15 +45,15 @@ const SAME: f64 = 1.0e-9;
 /// describes a soft one.
 const FARTHEST_SOFT: f64 = FAMILY[1];
 
-type HeldPair = [(f64, HeldBends); 2];
+/// How `A` and `h` change with the bend, with the distance `β/β_c - 1` of each bent
+/// molecule from its own crossover, the nearest one first. There are at least two.
+type HeldOrbits = Vec<(f64, HeldBends)>;
 
 /// The straight path through the crossover, and its bend at the saddle.
 #[derive(Clone, Debug)]
 pub(crate) struct StraightFamily {
     family: CrossoverFamily,
-    /// How `A` and `h` change with the bend, at two distances `β/β_c - 1` of each bent
-    /// molecule from its own crossover, and these distances.
-    held: HeldPair,
+    held: HeldOrbits,
     /// Curvature of the bend at the saddle, in atomic units of a squared frequency.
     curvature: f64,
 }
@@ -238,13 +238,15 @@ impl StraightFamily {
         paths.sort_by(|(a, _), (b, _)| a.ratio.total_cmp(&b.ratio));
         let near = paths.partition_point(|(orbit, _)| orbit.ratio <= 1.0 + FARTHEST_SOFT);
         let mut held = vec![];
-        for (orbit, path) in &paths[near.saturating_sub(2)..][..2] {
+        for (orbit, path) in &paths[near.saturating_sub(2)..] {
             let at = (orbit.ratio * beta_c, orbit.ratio);
-            let bends = bend.held(pes, system, at, stiffest, &path.orbit)?;
-            held.push((orbit.ratio - 1.0, bends));
+            match bend.held(pes, system, at, stiffest, &path.orbit) {
+                Ok(bends) => held.push((orbit.ratio - 1.0, bends)),
+                // The colder ones say how the change goes on, and it can do without.
+                Err(_) if held.len() >= 2 => break,
+                Err(error) => return Err(error),
+            }
         }
-        let held = <[_; 2]>::try_from(held)
-            .map_err(|_| SiError::runtime("no two orbits hold the bend"))?;
         let (orbits, paths) = paths.into_iter().unzip();
         Ok(Self {
             family: CrossoverFamily::of(beta_c, orbits, refused, paths)?,
@@ -270,7 +272,10 @@ impl StraightFamily {
 
     /// The shape for a molecule with the `bend` whose barrier has `faster` times the
     /// frequency, and `β/β_c` of that barrier where the straight one has `ratio`. The
-    /// change with the bend is carried on in a line through the two orbits of `held`.
+    /// change with the bend goes in a line from each orbit of `held` to the next. The
+    /// first of these lines is carried on to the crossover and above it. Past the last
+    /// orbit the change stays as it is there: a line would let it grow without a limit,
+    /// and a small part of the bends could then take over the integral.
     ///
     /// Everything counts from the crossover of the bent molecule. The strong bends of a
     /// barrier that they make thinner are below theirs where the straight molecule is
@@ -278,16 +283,20 @@ impl StraightFamily {
     /// straight orbits end, the shape stays as it is there.
     fn bent(
         shape: &Shape,
-        (held, end): (&HeldPair, f64),
+        (held, end): (&HeldOrbits, f64),
         ratio: f64,
         (bend, faster): (f64, f64),
     ) -> (Shape, f64) {
         let own = ratio * faster;
-        let [(near, first), (far, second)] = held;
-        let (first, second) = (first.at(bend), second.at(bend));
+        let colder = held.partition_point(|(at, _)| *at < own - 1.0).max(1);
+        let (near, first) = &held[colder - 1];
+        let first = first.at(bend);
+        let next = held
+            .get(colder)
+            .map(|(far, second)| (far - near, second.at(bend)));
         let mut shape = shape.clone();
         for (which, fit) in [&mut shape.ln_a, &mut shape.h].into_iter().enumerate() {
-            let slope = (second[which] - first[which]) / (far - near);
+            let slope = next.map_or(0.0, |(step, second)| (second[which] - first[which]) / step);
             fit.resize(fit.len().max(2), 0.0);
             fit[0] += first[which] - near * slope;
             fit[1] += slope;
@@ -300,12 +309,14 @@ impl StraightFamily {
         (shape, own)
     }
 
-    fn held_by(&self, change: impl Fn(&HeldBends) -> HeldBends) -> HeldPair {
-        self.held.each_ref().map(|(at, held)| (*at, change(held)))
+    fn held_by(&self, change: impl Fn(&HeldBends) -> HeldBends) -> HeldOrbits {
+        (self.held.iter())
+            .map(|(at, held)| (*at, change(held)))
+            .collect()
     }
 
-    /// The bend changes both orbits as it changes the nearest one.
-    fn held_at_nearest(&self) -> HeldPair {
+    /// The bend changes every orbit as it changes the nearest one.
+    fn held_at_nearest(&self) -> HeldOrbits {
         self.held_by(|_| self.held[0].1.clone())
     }
 
@@ -348,14 +359,14 @@ impl StraightFamily {
             held: fit.share_held(ratio),
         };
         let end = self.coldest() - 1.0;
-        let uniform = |shape: &Shape, held: &HeldPair| {
+        let uniform = |shape: &Shape, held: &HeldOrbits| {
             let (shape, held) = (shape.clone(), held.clone());
             move |bend: f64, faster: f64| {
                 let (bent, own) = Self::bent(&shape, (&held, end), ratio, (bend, faster));
                 bent.blended_beside(&shape, own, form)
             }
         };
-        let plain = |shape: &Shape, held: &HeldPair| {
+        let plain = |shape: &Shape, held: &HeldOrbits| {
             let (shape, held) = (shape.clone(), held.clone());
             move |bend: f64, faster: f64| -> Result<f64, SiError> {
                 let (shape, own) = Self::bent(&shape, (&held, end), ratio, (bend, faster));
@@ -366,19 +377,19 @@ impl StraightFamily {
             }
         };
         let rest = RestIntegral::new(pes, system, beta, uniform(fit, &self.held))?;
-        let shift = |shape: &Shape, held: &HeldPair| -> Result<(f64, f64), SiError> {
+        let shift = |shape: &Shape, held: &HeldOrbits| -> Result<(f64, f64), SiError> {
             let factor = uniform(shape, held);
             let (mean, error) = rest.ln_mean(&factor)?;
             Ok((mean - factor(0.0, 1.0)?, error))
         };
-        let beyond = |shape: &Shape, held: &HeldPair| -> Result<(f64, f64), SiError> {
+        let beyond = |shape: &Shape, held: &HeldOrbits| -> Result<(f64, f64), SiError> {
             let (mean, error) = rest.ln_mean(uniform(shape, held))?;
             let (orbit, _) = rest.ln_mean(plain(shape, held))?;
             Ok((mean - orbit, error))
         };
-        let with_error = |value: &dyn Fn(&Shape, &HeldPair) -> Result<(f64, f64), SiError>| {
+        let with_error = |value: &dyn Fn(&Shape, &HeldOrbits) -> Result<(f64, f64), SiError>| {
             let (middle, quadrature) = value(fit, &self.held)?;
-            let change = |shape: &Shape, held: &HeldPair| -> Result<f64, SiError> {
+            let change = |shape: &Shape, held: &HeldOrbits| -> Result<f64, SiError> {
                 Ok((value(shape, held)?.0 - middle).abs())
             };
             let mut orbits = 0.0_f64;
@@ -540,17 +551,17 @@ mod tests {
 
     /// A straight shape, and a change with the bend that is linear in the distance from
     /// the crossover: `[a, b, c, d]` for `a + bδ` in `ln A` and `c + dδ` in `h`.
-    fn bent_shape([a, b, c, d]: [f64; 4]) -> (Shape, HeldPair) {
+    fn bent_shape([a, b, c, d]: [f64; 4]) -> (Shape, HeldOrbits) {
         let straight = Shape {
             ln_a: vec![2.0, -0.7, 0.4],
             h: vec![-0.5, 3.0],
             flat: false,
         };
-        let held = [0.22, 0.36].map(|at| {
+        let held = [0.22, 0.36, 0.6, 1.0].map(|at| {
             let change = move |r: f64| [(a + b * at) * r * r, (c + d * at) * r * r];
             (at, held_bends(1.0, change))
         });
-        (straight, held)
+        (straight, held.to_vec())
     }
 
     /// `A` keeps its slope, so the action of the bent orbits is that of one family.
@@ -584,6 +595,43 @@ mod tests {
         close(ln_a, last.at(1.0).0[0]);
         close(h, last.at(1.0).1);
         assert_eq!(slope, 0.0);
+    }
+
+    /// The change with the bend is what the orbits say it is at each of them, and past
+    /// the last one it stays. Carried on in the line of the first two, `ln A` would grow
+    /// here by 1.4 for each step in `β/β_c`, where the colder orbits see it level off.
+    #[test]
+    fn the_change_with_the_bend_goes_no_further_than_the_orbits_that_hold_it() {
+        let (straight, _) = bent_shape([0.0; 4]);
+        let measured = [
+            (0.22, [-0.5, 0.8]),
+            (0.36, [-0.3, 0.2]),
+            (0.6, [-0.1, -1.0]),
+            (1.0, [0.0, -3.0]),
+        ];
+        let held = measured.map(|(at, [a, h])| (at, held_bends(1.0, |r| [a * r * r, h * r * r])));
+        let change = |orbits: usize, delta: f64| {
+            let held = held[..orbits].to_vec();
+            let (shape, own) =
+                StraightFamily::bent(&straight, (&held, 1.0), 1.0 + delta, (1.0, 1.0));
+            let (bent, straight) = (shape.at(own - 1.0), straight.at(own - 1.0));
+            [bent.0[0] - straight.0[0], bent.1 - straight.1]
+        };
+        let close = |found: [f64; 2], wanted: [f64; 2]| {
+            let apart = (found.iter().zip(&wanted)).map(|(x, y)| (x - y).abs());
+            assert!(apart.fold(0.0, f64::max) < 1.0e-9, "{found:?} {wanted:?}");
+        };
+        for (orbit, (at, wanted)) in measured.into_iter().enumerate() {
+            for orbits in 2..=held.len() {
+                let last = measured[orbits - 1];
+                let wanted = if orbit < orbits { wanted } else { last.1 };
+                close(change(orbits, at), wanted);
+                close(change(orbits, at + 1.0e-12), wanted);
+            }
+        }
+        close(change(4, 0.48), [-0.2, -0.4]);
+        // Above the crossover the line of the first two goes on.
+        close(change(4, 0.0), change(2, 0.0));
     }
 
     /// The factor outside the integral over the energies grows with the distance above

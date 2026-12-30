@@ -1108,6 +1108,14 @@ pub struct ColdRate {
     pub linear: Option<bool>,
     pub log_2sinh: f64,
     pub b_int: f64,
+    /// How close the orbit is to meeting another one, `2 ΔS |dE/dβ| / D²` with
+    /// the action gap `ΔS` to the path at rest and the depth `D` below the top.
+    /// That is the mean curvature of the action between the two over the one at
+    /// the orbit. Where two orbits meet it grows without limit, and `log_kappa`
+    /// does as half its logarithm. `None` on the carried, the
+    /// Dirichlet-to-Neumann and the secant route, and on a rate read from a
+    /// checkpoint.
+    pub meeting: Option<f64>,
     /// Unprojected mass-weighted residual `‖M^{-1/2} R‖_∞`.
     ///
     /// The Newton iteration removes the molecular rigid generators before it
@@ -4058,7 +4066,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         point: &Point,
         local: &Local,
     ) -> Result<(usize, Result<f64, SiError>), SiError> {
-        let (found, _, resolution, products, _, _) = projected_morse_index(
+        let (found, _, resolution, products, ..) = projected_morse_index(
             self.pes,
             self.system.masses,
             point,
@@ -7440,8 +7448,8 @@ fn spectrum_condition_number(values: &[f64]) -> Result<f64, SiError> {
 }
 
 /// Index, lowest projected eigenvalue, nested Ritz radius, directional
-/// products, Hessian condition number and `σ̂_FJ`.
-type ProjectedMorse = (usize, f64, Result<f64, SiError>, u64, f64, f64);
+/// products, Hessian condition number, `σ̂_FJ` and [`ColdRate::meeting`].
+type ProjectedMorse = (usize, f64, Result<f64, SiError>, u64, f64, f64, Option<f64>);
 
 /// Fairgrieve–Jepson kink Schur on the complement of a declared layout.
 ///
@@ -7681,7 +7689,51 @@ fn index_on_half<P: Pes>(
         return Ok((None, products));
     }
     let cond = spectrum_condition_number(&values)?;
-    Ok((Some((1, values[0], Ok(0.0), products, cond, 0.0)), products))
+    let meeting = meeting_ratio(point, local, &grid, masses, &projected);
+    let index = (1, values[0], Ok(0.0), products, cond, 0.0, meeting);
+    Ok((Some(index), products))
+}
+
+/// [`ColdRate::meeting`] from the second variation `projected` that the index has
+/// on `grid`, or `None` where that is singular.
+///
+/// With `u` the change of the kinetic action with the cosines `c`, a change of
+/// `ln β` leaves the residual `−2u`, so the orbit moves by `2J⁻¹u` and
+/// `dE/dβ = W (1 − 4 uᵀJ⁻¹u / cᵀu) / β²`. It asks nothing of the surface. The shift
+/// along the orbit can have an eigenvalue next to zero, but `u` has no part there.
+fn meeting_ratio(
+    point: &Point,
+    local: &Local,
+    grid: &ChirpGrid,
+    masses: &[f64],
+    projected: &[f64],
+) -> Option<f64> {
+    let d = masses.len();
+    let k_count = projected.len().isqrt() / d;
+    let n = k_count * d;
+    let still = vec![0.0; grid.nodes()];
+    let kinetic = second_variation::assembled(&still, &[1.0], k_count, grid).ok()?;
+    let cosines = &point.coeff[..n];
+    let mut pull = vec![0.0; n];
+    for (row, pull) in kinetic.chunks_exact(k_count).zip(pull.chunks_exact_mut(d)) {
+        for (entry, cosine) in row.iter().zip(cosines.chunks_exact(d)) {
+            for a in 0..d {
+                pull[a] += masses[a] * entry * cosine[a];
+            }
+        }
+    }
+    let twice_kinetic: f64 = cosines.iter().zip(&pull).map(|(c, u)| c * u).sum();
+    for pull in pull.chunks_exact_mut(d) {
+        for (value, mass) in pull.iter_mut().zip(masses) {
+            *value /= mass.sqrt();
+        }
+    }
+    let moved = linalg::solve(projected, n, &pull).ok()?;
+    let answer: f64 = pull.iter().zip(&moved).map(|(u, x)| u * x).sum();
+    let (beta, reduced, gap) = (grid.beta, local.eval.b_int, -local.eval.action);
+    let falls = reduced * (4.0 * answer / twice_kinetic - 1.0) / (beta * beta);
+    let depth = (gap + reduced) / beta;
+    Some(2.0 * gap * falls / (depth * depth)).filter(|ratio| ratio.is_finite())
 }
 
 /// Negative inertia of `P D^{-1} J D^{-1} P`.
@@ -7727,6 +7779,7 @@ fn projected_morse_index<P: Pes>(
     let eigenvalues = |matrix: &[f64]| second_variation::deciding_eigenvalues(matrix, k_count, d);
     let raw_values = eigenvalues(&weighted)?;
     let (projected, scale) = shifted_off_rigid(&weighted, n, &local.rigid)?;
+    let meeting = meeting_ratio(point, local, &local.grid, masses, &projected);
     let projected_values = eigenvalues(&projected)?;
     let weighted_tol = morse_tolerance(&weighted, n)?;
     let projected_tol = morse_tolerance(&projected, n)?;
@@ -7973,6 +8026,7 @@ fn projected_morse_index<P: Pes>(
                 products,
                 trans_cond,
                 sigma_fj,
+                meeting,
             ));
         }
     }
@@ -8026,7 +8080,7 @@ fn projected_morse_index<P: Pes>(
     let index = morse_index(raw_negative, border_negative)?;
     let lowest = projected_values[0];
     if index != 1 || !matches!(resolution, MorseResolution::Nested) {
-        return Ok((index, lowest, Ok(0.0), products, hessian_cond, 0.0));
+        return Ok((index, lowest, Ok(0.0), products, hessian_cond, 0.0, meeting));
     }
 
     // Nested principal spaces give an a-posteriori geometric-tail gate for
@@ -8045,7 +8099,15 @@ fn projected_morse_index<P: Pes>(
         };
     }
     let radius = nested_ritz_radius(values, arithmetic);
-    Ok((index, values[2], radius, products, hessian_cond, 0.0))
+    Ok((
+        index,
+        values[2],
+        radius,
+        products,
+        hessian_cond,
+        0.0,
+        meeting,
+    ))
 }
 
 fn count_strictly_negative(values: &[f64]) -> Result<usize, SiError> {
@@ -9079,7 +9141,7 @@ fn with_known_shape<P: Pes>(
     let straight = on_its_line(pes, system, beta, options, &orbit)?;
     let resolution = MorseResolution::Discrete;
     let (point, local) = (&straight.point, &straight.local);
-    let (index, _, _, products, _, _) =
+    let (index, _, _, products, ..) =
         projected_morse_index(pes, system.masses, point, local, None, resolution)?;
     let hvps = (straight.hvps.checked_add(products))
         .ok_or_else(|| SiError::runtime("the Hessian product count overflowed"))?;
@@ -9321,7 +9383,7 @@ pub(crate) fn cold_path<P: Pes>(
         ColdPreconditioner::Saddle,
     )?;
     pes.set_phase(Phase::Orbit);
-    let (index_one_count, _, _, index_hvps, _, _) = projected_morse_index(
+    let (index_one_count, _, _, index_hvps, ..) = projected_morse_index(
         pes,
         system.masses,
         &orbit.point,
@@ -14380,6 +14442,8 @@ fn finish_hill_rate(
             .map(|rotor| rotor.kind == RotorKind::Linear),
         log_2sinh,
         b_int,
+        // The Hill determinant forms no second variation of the orbit.
+        meeting: None,
         residual_norm: orbit.residual_norm,
         contraction_diagnostic: orbit.contraction_diagnostic,
         index_one_count: ratio.n_negative_kept,
@@ -14691,6 +14755,7 @@ fn finish_with_hill<P: Pes>(
         && NodeHessians::pays(pes);
     let mut turns_freely = NodeHessians::<P>::turns_freely(pes, system.molecule);
     let mut at_nodes: Option<(NodalCurvature, Vec<f64>)> = None;
+    let mut meeting = None;
     let shooting_index = match fluctuation {
         ColdFluctuation::Shooting => {
             let projected = match curvature {
@@ -14836,7 +14901,7 @@ fn finish_with_hill<P: Pes>(
                         ),
                     })?;
                     spectrum_bar = saddle_spectrum_bar(&saddle.values, enclosure, beta)?;
-                    (count, 0.0, Ok(0.0), products, 0.0, 0.0)
+                    (count, 0.0, Ok(0.0), products, 0.0, 0.0, None)
                 }
                 ColdCurvature::Secant(_) => {
                     return Err(SiError::value(
@@ -14844,7 +14909,7 @@ fn finish_with_hill<P: Pes>(
                     ));
                 }
             };
-            let (index_one_count, _, _, index_hvps, morse_hessian_cond, morse_kink_schur) =
+            let (index_one_count, _, _, index_hvps, morse_hessian_cond, morse_kink_schur, near) =
                 projected;
             if flow_gate {
                 let motion = path_motion(system, local.rotor.as_ref())?;
@@ -14874,6 +14939,7 @@ fn finish_with_hill<P: Pes>(
                 flow_index = Some(flow);
                 flow_hvps = Some(products);
             }
+            meeting = near;
             if index_one_count != 1 {
                 return Err(if flow_gate {
                     SiError::Index {
@@ -15759,6 +15825,7 @@ fn finish_with_hill<P: Pes>(
             .map(|rotor| rotor.kind == RotorKind::Linear),
         log_2sinh,
         b_int,
+        meeting,
         residual_norm,
         contraction_diagnostic,
         index_one_count,
@@ -17327,6 +17394,7 @@ fn read_rate(
         linear: None,
         log_2sinh,
         b_int,
+        meeting: None,
         residual_norm,
         contraction_diagnostic,
         index_one_count,
@@ -23632,6 +23700,7 @@ pub(crate) mod tests {
             linear: None,
             log_2sinh: 0.7,
             b_int: 0.8,
+            meeting: None,
             residual_norm: 1e-9,
             contraction_diagnostic: 1e-9,
             index_one_count: 1,
@@ -27155,6 +27224,7 @@ pub(crate) mod tests {
             linear: None,
             log_2sinh: 0.0,
             b_int: 0.0,
+            meeting: None,
             residual_norm: 0.0,
             contraction_diagnostic: 0.0,
             index_one_count: 0,
@@ -30657,6 +30727,7 @@ pub(crate) mod tests {
                 linear: _,
                 log_2sinh,
                 b_int,
+                meeting,
                 residual_norm,
                 contraction_diagnostic,
                 index_one_count: _,
@@ -30771,6 +30842,7 @@ pub(crate) mod tests {
                     &format!("newton[{index}].krylov_final_relative_residual"),
                 );
             }
+            assert_finite_or_absent(*meeting, "meeting");
             assert_finite_or_absent(*sector_dirichlet_cond, "sector_dirichlet_cond");
             assert_finite_or_absent(*sector_neumann_cond, "sector_neumann_cond");
             assert_finite_or_absent(*sector_kink_schur_abs, "sector_kink_schur_abs");
@@ -34647,6 +34719,7 @@ pub(crate) mod tests {
             linear: None,
             log_2sinh: 0.0,
             b_int: 0.0,
+            meeting: None,
             residual_norm: 0.0,
             contraction_diagnostic: 0.0,
             index_one_count: 0,
@@ -36458,7 +36531,7 @@ pub(crate) mod tests {
             ColdOptions::default(),
             ColdPreconditioner::Saddle,
         )?;
-        let (discrete_index, discrete_lowest, discrete_resolution, discrete_products, _, _) =
+        let (discrete_index, discrete_lowest, discrete_resolution, discrete_products, ..) =
             projected_morse_index(
                 &mut well,
                 &masses,
@@ -36471,7 +36544,7 @@ pub(crate) mod tests {
         assert_eq!(discrete_resolution?.to_bits(), 0.0_f64.to_bits());
         assert!(discrete_products > 0);
 
-        let (nested_index, nested_lowest, nested_resolution, nested_products, _, _) =
+        let (nested_index, nested_lowest, nested_resolution, nested_products, ..) =
             projected_morse_index(
                 &mut well,
                 &masses,
@@ -36582,7 +36655,7 @@ pub(crate) mod tests {
             inner: CoupledWell::new(1.0),
             scale: -0.6,
         };
-        let (wrong_index, _, wrong_resolution, wrong_products, _, _) = projected_morse_index(
+        let (wrong_index, _, wrong_resolution, wrong_products, ..) = projected_morse_index(
             &mut scaled,
             &masses,
             &orbit.point,

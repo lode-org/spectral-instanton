@@ -109,7 +109,9 @@ pub struct OwnOrbit {
     slope: f64,
     h: f64,
     /// First correction in `ħ` along the orbit to `-ln κ`, with the mean
-    /// slope of `∮V_ss dτ` between the orbit and the top of the barrier.
+    /// slope of `∮V_ss dτ` between the orbit and the top of the barrier. Where
+    /// the orbit is about to meet another one it is larger in size by
+    /// [`growth_at_a_meeting`].
     pub next_order: f64,
     /// The same with the slope at the energy of the orbit. The two agree for
     /// the symmetric Eckart barrier. On one that narrows fast the correction
@@ -771,6 +773,21 @@ fn quieter_rate<P: Pes>(
     })
 }
 
+/// What `ln κ` of an orbit has too much where it is about to meet another one, from
+/// [`ColdRate::meeting`].
+///
+/// The plain rate has the width of its integral over the energies from the curvature
+/// of the action at the orbit, `-dβ/dE`. That goes to zero where two orbits meet, and
+/// the rate to infinity, while the integral stays finite. With the mean curvature
+/// between the orbit and the top in its place `ln κ` is smaller by half the logarithm
+/// of the ratio. That one is up to about 1 on an ordinary barrier, and changes
+/// nothing there.
+pub(crate) fn growth_at_a_meeting(meeting: Option<f64>) -> f64 {
+    meeting
+        .filter(|ratio| *ratio > 1.0)
+        .map_or(0.0, |ratio| 0.5 * ratio.ln())
+}
+
 fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
     let map = ChirpMap::from_parts(
         rate.map == ColdMap::Plain,
@@ -794,6 +811,9 @@ impl OwnOrbit {
 
     /// Read the orbit behind a returned plain rate. It needs a few products
     /// for the curvature along the path and no new orbit.
+    ///
+    /// What the plain rate grows by where the orbit is about to meet another one
+    /// is not in `ln_kappa` here, and `next_order` has it.
     pub fn new<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
@@ -803,15 +823,18 @@ impl OwnOrbit {
     ) -> Result<Self, SiError> {
         let orbit = path_of(rate)?;
         let path = [-rate.action, (rate.b_int - rate.action) / beta];
+        let growth = growth_at_a_meeting(rate.meeting);
         let own = Self::read(
             pes,
             system,
             [beta, beta_c],
             &orbit,
             path,
-            [rate.log_kappa, rate.bar, rate.orbit_bar],
+            [rate.log_kappa - growth, rate.bar, rate.orbit_bar],
         )?;
         Ok(Self {
+            // A family fits this over its orbits, and parts of opposite sign cancel there.
+            next_order: own.next_order + growth.copysign(own.next_order),
             force_noise: rate.measured_noise,
             ..own
         })

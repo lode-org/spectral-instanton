@@ -18,7 +18,7 @@ use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
 use crate::loose_modes::LooseModes;
 use crate::rotation::angle_slope;
-use crate::uniform_rate::{crossover_beta_of, known_saddle, SolvedOrbit};
+use crate::uniform_rate::{crossover_beta_of, growth_at_a_meeting, known_saddle, SolvedOrbit};
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
     ForceNoise, OwnOrbit, Pes, SiError, KB_DEFAULT,
@@ -659,6 +659,8 @@ pub(super) fn add_uniform<P: Pes>(
                 let products = products.as_ref().map_err(|error| error.to_string());
                 let products = *products.map_err(SiError::runtime)?;
                 rate.bar.numerical += jump;
+                // The orbits of the family do not have what that of the row has.
+                rate.bar.next_order += growth_at_a_meeting(row.orbit.meeting);
                 Ok::<_, SiError>((rate, products, family.force_noise()))
             };
             let mut rate = match &family {

@@ -203,6 +203,7 @@ fn every_row_refused_exits_three_after_writing_the_report() {
             "newton_steps",
             "residual_norm",
             "morse_index",
+            "meeting",
         ] {
             assert!(row["orbit"][key].is_null(), "{key}");
         }

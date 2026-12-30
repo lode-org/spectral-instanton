@@ -1585,6 +1585,45 @@ fn a_normal_rate_far_from_the_exact_one_is_refused() {
     assert!(reason.contains("times the exact one"), "{reason}");
 }
 
+/// A deuterium atom whose product has a well behind the crossing and is open only behind a far barrier.
+/// The exact rate is 1e-88 times that of the path. The second well of the reactant is not listed.
+#[test]
+fn a_vibration_that_takes_no_part_does_not_bring_back_a_refused_rate() {
+    let model = Model {
+        reactant: vec![
+            constant(0.010_833_236_407_175_189),
+            term(-5.761_467_266_436_633e-6, "x", 1),
+            term(-0.032_657_560_506_266_14, "x", 2),
+            term(0.024_622_798_153_279_84, "x", 4),
+        ],
+        product: vec![
+            constant(-0.003_403_896_321_994_719),
+            term(-0.049_662_765_543_574_38, "x", 1),
+            term(-0.032_657_560_506_266_14, "x", 2),
+            term(0.023_336_994_615_213_02, "x", 4),
+            term(-0.004_484_691_738_547_705, "x", 5),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[-0.814_300_395_445_843_8]]),
+        crossings: json!([[-0.286_709_458_091_585_6]]),
+        ..Model::shipped()
+    };
+    let refused = |name: &str, model: &Model, masses: &[f64]| {
+        let config = states(name, &model.file(), masses, &[1000.0]);
+        let output = golden_rule(&config, &[]);
+        assert_eq!(output.status.code(), Some(3));
+        let row = report(&output)["results"][0].clone();
+        assert_eq!(row["status"], "refused", "{row}");
+        assert!(row["rate_per_s"].is_null(), "{row}");
+        row["refusal"]["reason"].as_str().unwrap().to_string()
+    };
+    refused("open-behind-a-far-barrier", &model, &[2.0]);
+    let both = with_a_vibration(model, None);
+    let reason = refused("open-with-a-vibration", &both, &[2.0, 2.0]);
+    let named = reason.contains("times the exact one of the states without y");
+    assert!(named, "{reason}");
+}
+
 fn deep_neighbour() -> Model {
     let mut model = one_barrier_more(
         [

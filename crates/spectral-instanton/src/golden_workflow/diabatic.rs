@@ -469,6 +469,29 @@ impl Diabatic {
         own.map(Self::with_further_wells).transpose()
     }
 
+    /// Why there is no rate when the model without the coordinates that cancel has an exact one far
+    /// from `log_rate`. The limits are those of the row without these coordinates, so a vibration
+    /// that takes no part does not decide whether a row has a rate.
+    fn far_without_spectators(&self, log_rate: f64, beta: f64) -> Option<String> {
+        let moving = self.without_spectators().ok()??;
+        let log_ratio = log_rate - moving.exact(beta).ok()?.log_rate;
+        let largest = match moving.other_minima.is_empty() {
+            true => USELESS_RATE,
+            false => USELESS_WELLS,
+        };
+        (!within(largest, log_ratio)).then(|| {
+            let left_out = self.coordinates.iter();
+            let left_out = left_out.filter(|own| !moving.coordinates.contains(own));
+            let left_out: Vec<&str> = left_out.map(String::as_str).collect();
+            format!(
+                "the rate is {:.1e} times the exact one of the states without {}, which is the same \
+                 in both states and cancels in the rate",
+                exp_certified(log_ratio),
+                left_out.join(" and ")
+            )
+        })
+    }
+
     /// Whether the listed well has a path only in the model with the coordinates that cancel,
     /// `whole`. A well that the file does not list can lie between it and the crossing, and one
     /// coordinate alone has no path past that well. The rate of the path in `whole` must then be
@@ -1814,6 +1837,10 @@ impl Diabatic {
             let far = log_ratio.filter(|log_ratio| !within(USELESS_RATE, *log_ratio));
             let ratio = exp_certified(far?);
             Some(format!("the rate is {ratio:.1e} times the exact one"))
+        });
+        let refuses = refuses.or_else(|| {
+            let total = found.filter(|_| exact.is_err())?;
+            self.far_without_spectators(total.log + correction, beta)
         });
         let close = match log_ratio {
             Some(log_ratio) => within(WRONG, log_ratio),

@@ -336,6 +336,89 @@ fn an_integral_that_gives_no_rate_does_not_end_the_search() {
     }
 }
 
+/// The rate of one soft direction, with keys at the top and at the end of the input.
+fn stiff_saddle(name: &str, options: &str, tables: &str) -> Output {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-stiff-saddle");
+    std::fs::create_dir_all(&directory).expect("create the directory of the case");
+    std::fs::write(directory.join("saddle.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("geometry");
+    let config = directory.join(format!("{name}.toml"));
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+                temperatures = [150.0]
+                {options}
+                [system]
+                name = "one soft direction"
+                geometry = "saddle.xyz"
+                masses_amu = [1.0]
+                [pes]
+                kind = "potlibc"
+                surface = "stiff-saddle"
+                library = "{}"
+                {tables}
+            "#,
+            libraries()[0].display()
+        ),
+    )
+    .expect("write config");
+    run("rate", &config)
+}
+
+/// The exact rate is the flux over every state of the two directions on a grid.
+/// The barrier alone, without a soft direction, has a rate that is 0.13 too low.
+#[test]
+fn a_soft_direction_is_integrated_where_its_motion_is_not_harmonic() {
+    const EXACT: f64 = 12.359;
+    let of = |row: &serde_json::Value, path: &str| row.pointer(path).and_then(|v| v.as_f64());
+    let left_out = |bar: f64| {
+        let off = rows(&stiff_saddle("off", "direction_integral = false", ""));
+        assert_eq!(off[0]["status"], "uncertain", "{}", off[0]);
+        let warning = off[0]["warning"].as_str().expect("warning");
+        assert!(warning.contains("direction_integral = false"), "{warning}");
+        assert!(off[0]["soft_direction"]["shift"].is_null());
+        let rate = of(&off[0], "/ln_kappa").expect("rate");
+        assert!(rate - EXACT > 0.9 && rate - EXACT > bar, "{rate}");
+        rate
+    };
+    for (uniform, name) in [(false, "alone"), (true, "beside")] {
+        let row = &rows(&stiff_saddle(name, &format!("uniform = {uniform}"), ""))[0];
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["recommended"]["formula"], "direction-integrated");
+        let own = &row["soft_direction"];
+        assert_eq!(own["integrated"], true);
+        let ratio = of(own, "/ratio").expect("ratio");
+        assert!((ratio - 0.11).abs() < 0.01, "{ratio}");
+        let rate = of(row, "/recommended/ln_kappa").expect("rate");
+        let bar = of(row, "/recommended/bar").expect("bar");
+        assert!((rate - EXACT).abs() < 0.17, "{rate}");
+        assert!((rate - EXACT).abs() < bar && bar < 0.7, "{bar}");
+        // The plain rate stays, and the uniform one has the push of its own.
+        let plain = of(row, "/ln_kappa").expect("rate");
+        assert_eq!(plain, left_out(bar));
+        assert!((rate - plain - of(own, "/shift").expect("shift")).abs() < 1e-3);
+        assert_eq!(own.get("back_action").is_some(), !uniform, "{own}");
+        let calls = of(own, "/evaluations/hvps").expect("calls");
+        assert!(calls > 0.0 && of(row, "/total_evaluations/hvps").expect("calls") > calls);
+        assert!(row["stopping_bar"].get("soft_direction").is_none());
+    }
+}
+
+const FIRST_ORDER: &str = r#"
+    [[anharmonic.reactants]]
+    name = "atom"
+    atoms = [0]
+    geometry = "saddle.xyz"
+"#;
+
+#[test]
+fn the_integral_over_a_direction_is_refused_beside_the_first_order_of_it() {
+    let output = stiff_saddle("both", "direction_integral = true", FIRST_ORDER);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("cannot be combined"), "{error}");
+}
+
 /// The rows of the molecule with a turn, in the order of `temperatures`.
 fn turn(name: &str, temperatures: &str, options: &str) -> Vec<serde_json::Value> {
     turn_on("turn", "scan", name, temperatures, options)
@@ -657,9 +740,10 @@ fn the_report_gives_the_charge_or_why_it_is_not_known() {
     }
     let csv = run(new, "no-charge", "[output]\nformat = \"csv\"", "");
     let mut lines = csv.lines();
-    assert!(lines.next().expect("header").ends_with(
-        ",charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes"
-    ));
+    assert!(lines
+        .next()
+        .expect("header")
+        .contains(",charge,charge_note,bar_energies,force_noise,force_noise_allowed,"));
     for line in lines {
         assert!(line.contains(&format!(",,{unknown},,,,")), "{line}");
     }

@@ -66,6 +66,7 @@ static const surface surfaces[] = {
     {"two-wells", 3, {6, 8, 16}}, {"flat-reactant", 3, {6, 8, 16}},
     {"soft-reactant", 3, {6, 8, 16}},
     {"softens", 1, {1}},
+    {"stiff-saddle", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
     {"noisy", 1, {1}},
@@ -374,6 +375,25 @@ static double crease(const surface *s, const double *x)
     return is(s, "creased-turn") && sqrt(axis) > 4.6 ? -slope_jump : 0.0;
 }
 
+/* "stiff-saddle": a sech^2 barrier of opacity 18 at its crossover of 300 K. The mode along y is
+ * softest beside the saddle, and a wall of y^4 keeps the path on y = 0. */
+static void stiff_saddle(const double *x, double *energy, double *g1, double *h2)
+{
+    double top = 18.0 * kelvin * 300.0, a = sqrt(2.0 * top / mass) / (2.0 * acos(-1.0) * kelvin * 300.0);
+    double t = tanh(x[0] / a), c = 1.0 - t * t, y = x[1], rigid = 0.012, held = 0.005;
+    double c1 = -2.0 * t * c / a, c2 = (4.0 - 6.0 * c) * c / (a * a);
+    double k = rigid * (1.0 - 0.7 * (1.0 - c) - 2.8 * c * (1.0 - c));
+    double by_c = rigid * (0.7 - 2.8 * (1.0 - 2.0 * c));
+    double k1 = by_c * c1, k2 = by_c * c2 + 5.6 * rigid * c1 * c1;
+    *energy = top * c + 0.5 * (k * y * y + across * x[2] * x[2]) + held * y * y * y * y;
+    g1[0] = top * c1 + 0.5 * k1 * y * y;
+    g1[1] = k * y + 4.0 * held * y * y * y;
+    g1[2] = across * x[2];
+    h2[0] = top * c2 + 0.5 * k2 * y * y;
+    h2[1] = k1 * y;
+    h2[2] = k + 12.0 * held * y * y;
+}
+
 /* A barrier along x whose mode along y softens away from it, so that the path
  * leaves the line y = 0 in the cold. */
 static const double top_of_line = 0.018968, half = 0.91544, stiff = 0.018497;
@@ -417,6 +437,14 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
     (void)count;
     if (turns(s)) {
         *energy = turn(x, crease(s, x), force);
+        return SUCCESS;
+    }
+    if (is(s, "stiff-saddle")) {
+        double g1[3], h2[3];
+        stiff_saddle(x, energy, g1, h2);
+        for (int k = 0; k < 3; ++k) {
+            force[k] = -g1[k];
+        }
         return SUCCESS;
     }
     if (is(s, "softens")) {
@@ -480,6 +508,14 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
         for (int i = 0; i < 12; ++i) {
             product[i] = (behind[i] - ahead[i]) / (2.0 * step);
         }
+        return SUCCESS;
+    }
+    if (is(s, "stiff-saddle")) {
+        double energy, g1[3], h2[3];
+        stiff_saddle(x, &energy, g1, h2);
+        product[0] = h2[0] * v[0] + h2[1] * v[1];
+        product[1] = h2[1] * v[0] + h2[2] * v[1];
+        product[2] = across * v[2];
         return SUCCESS;
     }
     if (is(s, "softens")) {

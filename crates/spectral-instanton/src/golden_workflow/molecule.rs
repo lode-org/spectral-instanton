@@ -4370,16 +4370,20 @@ impl Molecule {
     /// deuterium atom on engines. Of 28 such rates with an error within a factor of 2, 9 had the
     /// exact one outside it.
     fn bent_and_light(&self) -> Option<String> {
-        let is_light = self
-            .masses_amu
-            .iter()
-            .any(|mass| *mass < HEAVIER_THAN_DEUTERIUM);
-        let known = self.engines.is_some() && self.elements.len() == 3 && is_light;
-        (known && !self.is_straight()).then(|| {
-            "the molecule is bent and has three atoms, one of them hydrogen or deuterium. The error \
-             does not have all that such light atoms change, and the exact rate can lie outside it"
-                .to_string()
-        })
+        (self.has_light_atoms() && !self.is_straight()).then(|| light_atoms("bent"))
+    }
+
+    /// The same for the sum over the quantum states of a straight molecule, with a coupling that
+    /// changes. Of 8 such rates with an error of at most 0.3, 3 had the exact one outside it.
+    fn straight_and_light(&self) -> Option<String> {
+        (self.has_light_atoms() && self.is_straight()).then(|| light_atoms("straight"))
+    }
+
+    /// Whether three atoms on engines have a hydrogen or deuterium atom.
+    fn has_light_atoms(&self) -> bool {
+        self.engines.is_some()
+            && self.elements.len() == 3
+            && (self.masses_amu.iter()).any(|mass| *mass < HEAVIER_THAN_DEUTERIUM)
     }
 
     /// The rate takes the rigid motions out of the gradients. Without a word a net force would
@@ -5244,6 +5248,14 @@ fn named(error: SiError) -> SiError {
         )),
         _ => error,
     }
+}
+
+/// Why the error of a rate does not hold for three atoms with hydrogen or deuterium.
+fn light_atoms(shape: &str) -> String {
+    format!(
+        "the molecule is {shape} and has three atoms, one of them hydrogen or deuterium. The error \
+         does not have all that such light atoms change, and the exact rate can lie outside it"
+    )
 }
 
 impl Start {

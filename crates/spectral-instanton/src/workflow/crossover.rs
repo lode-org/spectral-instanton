@@ -214,6 +214,8 @@ pub enum Formula {
     FromReactantLevel,
     /// The same of a rate that is integrated over the bend.
     BendIntegratedFromReactantLevel,
+    /// The same of the rate over two passes.
+    TwoPassesFromReactantLevel,
 }
 
 impl Formula {
@@ -228,7 +230,13 @@ impl Formula {
             Self::TwoPasses => "two-passes",
             Self::FromReactantLevel => "from-reactant-level",
             Self::BendIntegratedFromReactantLevel => "bend-integrated-from-reactant-level",
+            Self::TwoPassesFromReactantLevel => "two-passes-from-reactant-level",
         }
+    }
+
+    /// Whether this is the rate over two passes, also without the energies below a level.
+    pub(super) fn has_both_passes(self) -> bool {
+        matches!(self, Self::TwoPasses | Self::TwoPassesFromReactantLevel)
     }
 }
 
@@ -413,7 +421,7 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         return None;
     }
     let formula = row.recommended.as_ref().map(|best| best.formula);
-    if let (Some(best), Some(Formula::TwoPasses)) = (&row.recommended, formula) {
+    if let Some(best) = (row.recommended.as_ref()).filter(|best| best.formula.has_both_passes()) {
         let known = (row.second_pass.as_ref()).is_some_and(|second| second.bar.numerical.is_some());
         let products = row
             .uniform
@@ -1014,7 +1022,7 @@ fn borrowed(size: &Result<f64, String>) -> Result<f64, &str> {
     size.as_ref().map(|size| *size).map_err(String::as_str)
 }
 
-fn recommends(row: &RateRecord, formula: Formula) -> bool {
+pub(super) fn recommends(row: &RateRecord, formula: Formula) -> bool {
     (row.recommended.as_ref()).is_some_and(|best| best.formula == formula)
 }
 
@@ -1243,6 +1251,17 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     }
 }
 
+/// Why a rate with this bar is not known.
+pub(super) fn too_wide(ln_kappa: f64, bar: f64) -> Option<&'static str> {
+    if bar > ln_kappa.abs().max(1.0) {
+        Some("is larger than ln kappa itself, so it reaches past the rate without tunnelling")
+    } else if bar > WIDEST_BAR {
+        Some("leaves a factor of more than 100 in the rate open")
+    } else {
+        None
+    }
+}
+
 /// A rate whose bar says nothing about it is not `ok`: a bar that reaches past the
 /// rate without tunnelling, or over more than [`WIDEST_BAR`]. With a second hill
 /// close behind the saddle a bar was 1028 and the rate 39 too low. Close to the
@@ -1257,11 +1276,7 @@ pub(super) fn mark_wide_bars(rows: &mut [RateRecord]) {
         let Some(bar) = best.bar else {
             continue;
         };
-        let why = if bar > best.ln_kappa.abs().max(1.0) {
-            "is larger than ln kappa itself, so it reaches past the rate without tunnelling"
-        } else if bar > WIDEST_BAR {
-            "leaves a factor of more than 100 in the rate open"
-        } else {
+        let Some(why) = too_wide(best.ln_kappa, bar) else {
             continue;
         };
         let text = format!("this rate is uncertain: its bar of {bar:.1} {why}");

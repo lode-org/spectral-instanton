@@ -15,6 +15,8 @@
 //! `dE = -σ² db` the integral is `∫ e^{G(b) + (b - β) E(b)} s(b) σ(b) db` up to
 //! the `b` where `E = E₀`.
 
+mod of_rates;
+
 use super::outside::Factors;
 use super::{fit_polynomial, horner, Outside, OwnOrbit};
 use crate::error::SiError;
@@ -165,6 +167,20 @@ pub struct Energies {
 const SOFT_LOSS: f64 = 0.4;
 
 impl Energies {
+    /// Of a rate that keeps all of them.
+    pub fn untouched([mean, spread]: [f64; 2]) -> Self {
+        Self {
+            mean,
+            spread,
+            shift: 0.0,
+            rest: Rest::default(),
+            soft: 0.0,
+            below: false,
+            orbits_at: Vec::new(),
+            refusal: None,
+        }
+    }
+
     fn allow_for_soft_mode(&mut self, outside: Option<&Outside>, weight: f64) {
         if outside.is_some_and(|outside| outside.soft) {
             self.soft = weight * SOFT_LOSS;
@@ -509,14 +525,8 @@ impl Threshold {
         let known = spread > 0.0;
         let z = mean / spread;
         let mut energies = Energies {
-            mean,
-            spread,
-            shift: 0.0,
-            rest: Rest::default(),
-            soft: 0.0,
             below: mean < self.heat(beta),
-            orbits_at: Vec::new(),
-            refusal: None,
+            ..Energies::untouched([mean, spread])
         };
         if known && z >= reach.untouched() {
             return Ok(energies);
@@ -531,6 +541,19 @@ impl Threshold {
                 Err(error) => return Err(error),
             }
         }
+        self.cut_normal(outside, reach, &mut energies)?;
+        Ok(energies)
+    }
+
+    /// Take the energies below the level out as if all were normally distributed.
+    fn cut_normal(
+        &self,
+        outside: Option<&Outside>,
+        reach: Reach,
+        energies: &mut Energies,
+    ) -> Result<(), SiError> {
+        let Energies { mean, spread, .. } = *energies;
+        let z = mean / spread;
         let share = ln_share(z)?;
         let ([factor, open], threshold) = self.gaussian_threshold(outside, mean, spread);
         energies.rest = Rest {
@@ -549,7 +572,7 @@ impl Threshold {
         energies.shift = part * (share + factor);
         energies.rest.threshold += (1.0 - part) * factor.abs();
         energies.allow_for_soft_mode(outside, part);
-        Ok(energies)
+        Ok(())
     }
 
     /// For a Gaussian of energies above the level: `ln` of the factor beside the

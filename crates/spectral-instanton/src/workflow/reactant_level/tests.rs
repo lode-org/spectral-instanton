@@ -161,6 +161,20 @@ fn a_rate_that_keeps_the_energies_below_the_level_says_so() {
 }
 
 #[test]
+fn a_rate_over_two_passes_that_keeps_those_energies_is_uncertain() {
+    let mut row = row(0.2);
+    row.status = "ok";
+    let mut summary = LevelSummary::default();
+    lose(&mut row, &mut summary, Some([-1.0e-4, 1.0e-3]), "no reason");
+    assert_eq!(row.status, UNCERTAIN);
+    assert_eq!(summary.refusal.as_deref(), Some("no reason"));
+    assert_eq!(summary.mean_energy_hartree, Some(-1.0e-4));
+    assert_eq!(row.recommended.as_ref().expect("a rate").ln_kappa, 80.0);
+    let warning = row.warning.expect("a warning");
+    assert!(warning.contains("no reason"), "{warning}");
+}
+
+#[test]
 fn the_bar_of_the_level_goes_into_the_rate() {
     let level = |bar| Level::of_reactants(0.0, bar);
     assert!(known(level(1.0e-4), 60.0).is_ok());

@@ -37,6 +37,8 @@ pub(super) const DRAWS: usize = 32;
 /// Error of `ln k` over the standard deviation of its changes. Three standard errors, since
 /// eight directions leave the standard deviation itself uncertain by a quarter.
 const NOISE_FACTOR: f64 = 3.0;
+/// Share of a normal distribution within [`NOISE_FACTOR`] standard deviations.
+const WITHIN: f64 = 0.997_300_203_936_739_8;
 /// Largest entry of a drawn Hessian over that of the surface. The change of the rate is
 /// taken from smaller noise where the measured one is above this, and is then of first order.
 const FIRST_ORDER: f64 = 1e-4;
@@ -203,6 +205,45 @@ pub(super) fn noise_bar(deviations: &[f64]) -> f64 {
     NOISE_FACTOR * blue_norm2(deviations)
 }
 
+/// The same from standard deviations that each come from this number of samples or from more.
+pub(super) fn bar_from_samples(samples: usize, deviations: &[f64]) -> f64 {
+    factor_from_samples(samples) * blue_norm2(deviations)
+}
+
+/// [`NOISE_FACTOR`] for a standard deviation that itself comes from this number of samples.
+///
+/// A sample is a difference that is zero without noise. The deviation is so taken from zero and
+/// not from the mean of the samples, and each of them is a degree of freedom of Student's t.
+fn factor_from_samples(samples: usize) -> f64 {
+    let (mut low, mut high) = (0.0, 0.5 * PI);
+    for _ in 0..60 {
+        let middle = 0.5 * (low + high);
+        if student_within(middle, samples) < WITHIN {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    (samples as f64).sqrt() * low.tan()
+}
+
+/// Share of Student's t with `n` degrees of freedom within `sqrt(n) tan(angle)`, from the finite
+/// sums 26.7.3 and 26.7.4 of Abramowitz and Stegun.
+fn student_within(angle: f64, n: usize) -> f64 {
+    let (sin, cos) = angle.sin_cos();
+    let odd = n % 2;
+    let (mut term, mut sum) = (if odd == 1 { cos } else { 1.0 }, 0.0);
+    for k in (odd..n.saturating_sub(1)).step_by(2) {
+        sum += term;
+        term *= cos * cos * (k + 1) as f64 / (k + 2) as f64;
+    }
+    if odd == 1 {
+        2.0 / PI * (angle + sin * sum)
+    } else {
+        sin * sum
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +377,16 @@ mod tests {
     fn a_deviation_is_that_of_the_whole_noise() {
         assert!((deviation(&[3e-3, -4e-3], 1e-2) - 12.5_f64.sqrt() * 1e-1).abs() < 1e-12);
         assert!((noise_bar(&[3.0, 4.0]) - 15.0).abs() < 1e-12);
+    }
+
+    /// Table G.2 of the Guide to the Expression of Uncertainty in Measurement, at 99.73 %.
+    #[test]
+    fn few_samples_need_a_larger_factor() {
+        let table = [(1, 235.80), (2, 19.21), (3, 9.22), (7, 4.53), (8, 4.28)];
+        for (samples, factor) in table.into_iter().chain([(20, 3.42), (50, 3.16)]) {
+            let found = factor_from_samples(samples);
+            assert!((found - factor).abs() < 0.0051, "{samples}: {found}");
+        }
+        assert!((factor_from_samples(100_000) - NOISE_FACTOR).abs() < 1e-3);
     }
 }

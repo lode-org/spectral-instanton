@@ -216,7 +216,7 @@ On the Corchado 2009 (CBE) surface of H + CH4 the =rate= command integrates over
 
 On the CBE surface, down to 40 K, the bent orbits lie less than $0.1\,\hbar$ below the straight one, so none of them has a neighbourhood of its own: the Gaussian factor of any one orbit is too large by one or two orders of magnitude, and multiplying it by three makes it worse.
 
-The pair is the lowest one of equal modes of the straight orbit, and not the one nearest zero. On cooling another pair can come nearer to zero than the bend: on the CBE surface below about 46 K for T + CH4, 38 K for D + CH4 and 20 K for H + CH4.
+The pair of equal modes is the one that moves the rate most, of those of the straight orbit up to three times as stiff as the lowest one, and not the one nearest zero. The lowest one can be a vibration inside a reactant. On cooling another pair can come nearer to zero than the bend: on the CBE surface below about 46 K for T + CH4, 38 K for D + CH4 and 20 K for H + CH4.
 
 With $z$ the amplitude of the pair and every other mode relaxed and Gaussian at fixed $z$,
 
@@ -256,7 +256,7 @@ This leaves out how the determinant of the other modes changes along the bend, s
 
 with $\delta$ the change by the last channel. The recommended rate has none of the resonance and the rate over the channels all of it, so the distance holds what the orbit misses. The channels leave out the curvature of the path, which the distance then holds too. So it widens the bar and does not correct the rate.
 
-*A strongly curved path.* Without a resonance the distance $D = \ln\kappa - \ln\kappa_\mathrm{channels}$ is mostly what the orbit gains by cutting the corners of the path. Steepest descent takes too little of a large gain, so the bar gets $\min(0.02 D^2, 0.12 D)$ for a positive $D$. Both numbers come from models with an exact rate. The rate itself stays.
+*A strongly curved path.* Without a resonance the distance $D = \ln\kappa - \ln\kappa_\mathrm{channels}$ is mostly what the orbit gains by cutting the corners of the path. Steepest descent takes too little of a large gain, so the bar gets $\min(0.02 D^2, 0.12 D)$ for a positive $D$. Both numbers come from models with an exact rate. The rate itself stays. The channels have the quartic term of the bend and the orbit has not, so $D$ also has what the integral over the bend would change. Where the bar has the estimate of that already, the part of it in $D$, or in the distance above, is not added again.
 
 *The higher side of the barrier.* The path has two ends, and nothing reacts at an energy below the lowest level $E_0$ of the higher one. The orbits do not know this: a cold orbit can lie below $E_0$, and the rate over it is then too high. The recommended rate is therefore the integral over the energies from $E_0$ up. A rotation counts with the part $1 - I_\mathrm{saddle}/I_\mathrm{end}$ of its $k_B T / 2$, because its angular momentum stays and the rest of its energy never leaves the rotation.
 

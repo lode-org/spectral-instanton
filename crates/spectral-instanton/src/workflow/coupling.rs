@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn a_row_that_the_symmetry_numbers_give_its_ok_back_has_the_first_order_and_its_change() {
         let mut row = plain(None);
-        row.path_coupling = None;
+        (row.path_coupling, row.bend) = (None, None);
         name_unmeasured(&mut row);
         assert!(row.path_coupling.is_none());
         let mut bend = super::super::BendSummary::default();

@@ -542,6 +542,7 @@ impl Molecule {
             reach: None,
             state_sum: None,
             level_average: None,
+            coupled_levels: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
         .with_a_number()

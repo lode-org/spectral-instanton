@@ -19,6 +19,7 @@ use serde::Serialize;
 use super::bound_to_bound::{BoundToBound, LevelAverage};
 use super::bound_to_free::{BoundToFree, ExactRate};
 use super::correlation::Correlation;
+use super::coupled_levels::{coupled_rate, CoupledLevelsRecord, CoupledRate};
 use super::harmonic_orders::{harmonic_orders, HarmonicOrders};
 use super::line_check::Line;
 use super::line_integral::{beside_barrier, integral_over_leading, ln_over_classical};
@@ -1594,7 +1595,7 @@ impl Diabatic {
                         None => NUMERICAL_ALONE.to_string(),
                     }),
                     checked.warning,
-                    closed,
+                    closed.clone(),
                     lower,
                     one_well,
                     flat,
@@ -1619,9 +1620,10 @@ impl Diabatic {
             reach: None,
             state_sum: None,
             level_average: checked.levels.map(|(levels, _)| levels),
+            coupled_levels: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
-        match refuses.filter(|_| found.is_some()) {
+        let record = match refuses.filter(|_| found.is_some()) {
             Some(reason) => {
                 let refusal = refused(&SiError::runtime(reason));
                 let mut record = record.without_rate(refusal.clone());
@@ -1631,7 +1633,41 @@ impl Diabatic {
                 record
             }
             None => record.with_a_number(),
+        };
+        let record = match self.rate_from_levels(beta) {
+            Some(Ok(rate)) => with_levels(record, &rate, closed, classical_rate),
+            Some(Err(error)) => GoldenRecord {
+                coupled_levels: Some(CoupledLevelsRecord::refused(&error)),
+                ..record
+            },
+            None => record,
+        };
+        GoldenRecord {
+            wall_seconds: started.elapsed().as_secs_f64(),
+            ..record
         }
+    }
+
+    /// The rate from the levels of both states, for two or three coordinates with one well and one
+    /// crossing, as nothing shows whether the levels have found another one. `None` for all others, and for quadratic states with one coupling, which have the
+    /// closed form of [`Self::log_ratio_of_quadratic_states`].
+    fn rate_from_levels(&self, beta: f64) -> Option<Result<CoupledRate, SiError>> {
+        let [crossing] = self.crossings.as_slice() else {
+            return None;
+        };
+        let known = (2..=3).contains(&self.masses.len()) && !self.is_harmonic();
+        if !known || !self.other_minima.is_empty() || self.lower_crossing().is_some() {
+            return None;
+        }
+        let [reactant, product] = &self.states;
+        Some(coupled_rate(
+            [reactant, product],
+            &self.coupling,
+            &self.masses,
+            &self.minimum,
+            reactant.energy(crossing) - reactant.energy(&self.minimum),
+            beta,
+        ))
     }
 
     /// `ln` of the rate over the exact one, when both states are quadratic and the coupling does
@@ -2014,6 +2050,42 @@ fn unclear_branch_point(path: &LobattoGoldenRate) -> Option<String> {
         }
         BranchPart::Close(_) => None,
     }
+}
+
+/// The row with the rate from the levels, and with the one that it had in `coupled_levels`. What
+/// `closed` says holds for the levels too, as their integral ends with the first decay.
+fn with_levels(
+    row: GoldenRecord,
+    rate: &CoupledRate,
+    closed: Option<String>,
+    classical: Option<f64>,
+) -> GoldenRecord {
+    let log_rate = rate.log - ln_certified(AU_TIME_S);
+    let own = exp_certified(log_rate);
+    let beside = CoupledLevelsRecord {
+        ln_instanton_rate: row.ln_rate,
+        ln_instanton_rate_error: row.ln_rate_error,
+        instanton_status: Some(row.status),
+        instanton_warning: row.warning,
+        instanton_refusal: row.refusal,
+        ..CoupledLevelsRecord::of(rate)
+    };
+    GoldenRecord {
+        status: match closed {
+            None => "ok",
+            Some(_) => "approximate",
+        },
+        rate_per_s: Some(own),
+        ln_rate: Some(log_rate),
+        ln_rate_error: Some(rate.log_error()),
+        ratio_to_classical: classical.map(|classical| own / classical),
+        target_met: row.target_met.map(|_| true),
+        warning: closed,
+        refusal: None,
+        coupled_levels: Some(beside),
+        ..row
+    }
+    .with_a_number()
 }
 
 /// `ln sum exp`.

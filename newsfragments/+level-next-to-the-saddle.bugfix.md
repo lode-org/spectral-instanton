@@ -1,0 +1,1 @@
+A row of `rate` is now `uncertain` where the known lowest level of free reactants lies above the saddle or less than one quantum of the crossover below it. The energies below the level cannot be left out there, so the rate is too high. It was `ok`, with a warning and a bar that does not hold the error.

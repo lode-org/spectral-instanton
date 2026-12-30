@@ -140,6 +140,7 @@ fn a_rate_that_keeps_the_energies_below_the_level_says_so() {
             &mut row,
             &mut summary,
             plain,
+            None,
             "it is integrated over the bend",
         );
         let best = row.recommended.expect("rate");
@@ -391,7 +392,7 @@ fn a_row_that_needs_an_unknown_level_is_not_ok() {
             ..Level::of_end(&open(0.01))
         };
         let reason = known(&level, 200.0).expect_err("a level that is not known");
-        leave(&mut row, &mut summary, None, &reason);
+        leave(&mut row, &mut summary, None, None, &reason);
         (row.status, row.warning.unwrap_or_default())
     };
     for ratio in [0.3, 1.2] {
@@ -510,6 +511,7 @@ fn a_rate_that_keeps_energies_below_the_higher_side_has_them_in_the_bar() {
         &mut row,
         &mut summary,
         Some([0.0, 1.0e-3]),
+        None,
         "it has no energies",
     );
     let best = row.recommended.expect("rate");
@@ -564,11 +566,61 @@ fn on_a_level(depth: f64, ratios: &[f64]) -> Vec<RateRecord> {
     changed_on_a_level(depth, ratios, |_| {})
 }
 
+/// A level at most 2π below the top leaves no rate that is `ok` below 1.5 times the crossover
+/// temperature. Above that the part of the rate below it decides: 0.45, 0.15 and 0.05 for a
+/// depth of 1.5 at 1.6, 3 and 6 times that temperature, 0.02 for 4.5 at 3 and 0.03 for 6 at 2.
+#[test]
+fn a_level_near_the_top_leaves_no_rate_that_is_ok() {
+    let said = |depth: f64, ratio: f64| {
+        let row = on_a_level(depth, &[ratio]).remove(0);
+        let warning = row.warning.unwrap_or_default();
+        assert_eq!(row.status == UNCERTAIN, warning.contains("is uncertain"));
+        assert_eq!(row.status == UNCERTAIN, warning.contains("one quantum"));
+        row.status
+    };
+    for depth in [-30.0, -1.0, 1.5, 6.0] {
+        for ratio in [0.95, 1.05, 1.3] {
+            assert_eq!(said(depth, ratio), UNCERTAIN, "{depth} {ratio}");
+        }
+    }
+    for (depth, ratio, status) in [
+        (-30.0, 4.0, UNCERTAIN),
+        (1.5, 1.6, UNCERTAIN),
+        (1.5, 3.0, UNCERTAIN),
+        (1.5, 6.0, "ok"),
+        (4.5, 3.0, "ok"),
+        (6.0, 2.0, "ok"),
+    ] {
+        assert_eq!(said(depth, ratio), status, "{depth} {ratio}");
+    }
+}
+
+#[test]
+fn a_bound_reactant_near_the_top_keeps_its_rate() {
+    let level = |bound: bool| Level {
+        bound,
+        ..Level::of_reactants(0.0, 0.0)
+    };
+    for (bound, status) in [(true, "ok"), (false, UNCERTAIN)] {
+        let row = on_that_level(1.5, &[0.95], |_| {}, level(bound)).remove(0);
+        assert_eq!(row.status, status);
+    }
+}
+
 /// The same with a `change` of the rows before their energies are read.
 fn changed_on_a_level(
     depth: f64,
     ratios: &[f64],
     change: impl FnOnce(&mut [RateRecord]),
+) -> Vec<RateRecord> {
+    on_that_level(depth, ratios, change, Level::of_reactants(0.0, 0.0))
+}
+
+fn on_that_level(
+    depth: f64,
+    ratios: &[f64],
+    change: impl FnOnce(&mut [RateRecord]),
+    level: Level,
 ) -> Vec<RateRecord> {
     const CROSSOVER: f64 = 300.0;
     let config: WorkflowConfig = toml::from_str(
@@ -607,7 +659,10 @@ fn changed_on_a_level(
     );
     change(&mut report.results);
     let quantum = super::super::KB_DEFAULT * CROSSOVER;
-    let level = Level::of_reactants(system.e_ts - depth * quantum, 0.0);
+    let level = Level {
+        energy: system.e_ts - depth * quantum,
+        ..level
+    };
     cut(&config, &mut barrier, &system, &level, &mut report, monitor);
     report.results
 }

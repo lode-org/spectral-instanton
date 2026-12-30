@@ -39,6 +39,9 @@ const WHOLE_WAVE: f64 = 0.05;
 /// `T/T_c` from which a rate whose energies are not known gets no warning. At 1.4 the
 /// part below the level was at most 0.05 in barriers of 16 to 60 `kT_c`.
 const WARM: f64 = 1.5;
+/// Part of a rate above [`WARM`] that can lie below a level next to the saddle or above it
+/// before the row is uncertain.
+const LEFT_IN: f64 = 0.1;
 
 /// The lowest level at which anything can react, in hartree on the scale of the
 /// surface, and the most that it is known to.
@@ -377,14 +380,14 @@ pub(super) fn cut<P: Pes>(
             } else {
                 level.unknown()
             };
-            leave(row, &mut summary, None, &reason);
+            leave(row, &mut summary, None, None, &reason);
             row.reactant_level = Some(summary);
         }
         return;
     }
     let started = Instant::now();
     let mut families = (report.crossover.as_mut()).and_then(|crossover| crossover.families.take());
-    let mut saddle: Option<Result<(Threshold, Vec<f64>), String>> = None;
+    let mut saddle: Option<Result<(Threshold, Vec<f64>), Unread>> = None;
     let mut outside: Option<Option<Outside>> = None;
     let mut solved: Vec<((Reach, f64), Option<Pair>, Result<OwnOrbit, String>)> = Vec::new();
     for row in &mut report.results {
@@ -399,16 +402,15 @@ pub(super) fn cut<P: Pes>(
             .filter(|_| at.reach == Ok(Reach::SoftMode))
             .and_then(|bend| bend.pair.clone());
         let beta_c = known(level, kelvin).and_then(|()| at.beta_c(kelvin));
+        let is_read = beta_c.is_ok();
         let energies = match beta_c {
             Err(reason) => Err(reason),
             Ok(beta_c) => {
                 let (close, calls) = counted(pes, &mut monitor, |pes| {
-                    let saddle = saddle.get_or_insert_with(|| {
-                        against(pes, system, level, beta_c).map_err(|error| error.to_string())
-                    });
+                    let saddle = saddle.get_or_insert_with(|| against(pes, system, level, beta_c));
                     let (threshold, _) = saddle
                         .as_ref()
-                        .map_err(|reason| SiError::runtime(reason.clone()))?;
+                        .map_err(|unread| SiError::runtime(unread.reason.clone()))?;
                     at.is_close(config, pes, system, threshold, row, families.as_mut())
                 });
                 if let Some(crossover) = &mut report.crossover {
@@ -438,7 +440,7 @@ pub(super) fn cut<P: Pes>(
                         .as_ref()
                         .ok_or_else(|| SiError::runtime("the saddle was not read"))?
                         .as_ref()
-                        .map_err(|reason| SiError::runtime(reason.clone()))?;
+                        .map_err(|unread| SiError::runtime(unread.reason.clone()))?;
                     let along_orbits = |reach: Reach, own: &OwnOrbit, pes: &mut CountedPes<'_>| {
                         threshold.energies(own, reach, beside, |ratio| {
                             let known = solved.iter().find(|(at, over, _)| {
@@ -485,12 +487,16 @@ pub(super) fn cut<P: Pes>(
                 energies.map_err(|error| error.to_string())
             }
         };
+        // A reactant that is bound has no energies to leave out.
+        let depth = (saddle.as_ref())
+            .and_then(|saddle| saddle.as_ref().err()?.depth)
+            .filter(|_| is_read && !level.bound);
         match energies {
             Ok(Found::Cut(energies, moved, path)) => {
                 apply(row, &mut summary, energies, moved, path);
             }
-            Ok(Found::Plain(plain, reason)) => leave(row, &mut summary, plain, &reason),
-            Err(reason) => leave(row, &mut summary, None, &reason),
+            Ok(Found::Plain(plain, reason)) => leave(row, &mut summary, plain, depth, &reason),
+            Err(reason) => leave(row, &mut summary, None, depth, &reason),
         }
         row.reactant_level = Some(summary);
     }
@@ -753,12 +759,29 @@ fn orbit_at<P: Pes>(
     OwnOrbit::new(pes, system, beta, beta_c, &rate)
 }
 
+/// Why no energies are read against a level.
+struct Unread {
+    reason: String,
+    /// How far the level lies below the top of the barrier, over `kT_c`, where that is too
+    /// little.
+    depth: Option<f64>,
+}
+
+impl From<SiError> for Unread {
+    fn from(error: SiError) -> Self {
+        Self {
+            reason: error.to_string(),
+            depth: None,
+        }
+    }
+}
+
 fn against<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     level: &Level,
     beta_c: f64,
-) -> Result<(Threshold, Vec<f64>), SiError> {
+) -> Result<(Threshold, Vec<f64>), Unread> {
     let modes = saddle_modes(pes, system.x_ts, system.masses, system_motion(system)?)?;
     let rotations = if system.molecule && !system.periodic {
         system.x_ts.len().saturating_sub(modes.values.len() + 3)
@@ -774,7 +797,8 @@ fn against<P: Pes>(
             .collect(),
         half_rotations: 0.5 * level.free_rotations.unwrap_or(rotations as f64),
     };
-    if threshold.top() > 2.0 * PI / threshold.beta_c {
+    let depth = threshold.top() * beta_c;
+    if depth > 2.0 * PI {
         let along = modes
             .mode
             .iter()
@@ -782,11 +806,26 @@ fn against<P: Pes>(
             .map(|(v, m)| v * m.sqrt());
         Ok((threshold, along.collect()))
     } else {
-        Err(SiError::runtime(
-            "the saddle does not lie one quantum of the crossover above the lowest level at which \
-             anything can react",
-        ))
+        let cm = |energy: f64| energy / beta_c * HARTREE_TO_WAVENUMBER;
+        Err(Unread {
+            reason: format!(
+                "the saddle does not lie one quantum of the crossover, {:.0} cm^-1, above the \
+                 lowest level at which anything can react. It lies {:.0} cm^-1 {} it",
+                cm(2.0 * PI),
+                cm(depth.abs()),
+                if depth < 0.0 { "below" } else { "above" }
+            ),
+            depth: Some(depth),
+        })
     }
+}
+
+/// The part of the rate over a parabola from energies more than `depth` in `kT_c` below its
+/// top, at `ratio` times the crossover temperature. Below the top the transmission counts as
+/// `e^(E/kT_c)`, so the part is a little too large.
+fn part_below(depth: f64, ratio: f64) -> f64 {
+    let rest = 1.0 - 1.0 / ratio;
+    (-rest * depth).exp() * (PI / ratio).sin() / (PI * rest)
 }
 
 /// The wave beside the barrier, from the path on both sides of the saddle.
@@ -817,8 +856,15 @@ fn beside<P: Pes>(
 
 /// A rate that keeps the energies below the level, for `reason`. `plain` is the
 /// mean energy and the spread of the plain rate. How much too high it is cannot be
-/// said for a level without a bar, and the row is uncertain then.
-fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2]>, reason: &str) {
+/// said for a level without a bar, nor for one that lies at `depth` in `kT_c` below the top
+/// of the barrier where that is too little, and the row is uncertain then.
+fn leave(
+    row: &mut RateRecord,
+    summary: &mut LevelSummary,
+    plain: Option<[f64; 2]>,
+    depth: Option<f64>,
+    reason: &str,
+) {
     summary.refusal = Some(reason.to_string());
     if let Some([mean, spread]) = plain {
         summary.mean_energy_hartree = Some(mean);
@@ -829,7 +875,10 @@ fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2
     let ratio = (row.uniform.as_ref().map(|own| own.temperature_ratio))
         .or_else(|| orbit_of(row).0.map(|own| 1.0 / own.ratio));
     let nothing_known = plain.is_none() && ratio.is_some_and(|ratio| ratio >= WARM);
-    if warm || nothing_known || ratio.is_none() {
+    let near_top = depth.zip(ratio).is_some_and(|(depth, ratio)| {
+        ratio < WARM || depth < 0.0 || part_below(depth, ratio) > LEFT_IN
+    });
+    if !near_top && (warm || nothing_known || ratio.is_none()) {
         return;
     }
     // An estimate for a normal distribution of the energies.
@@ -862,7 +911,7 @@ fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2
          that, and {bar}{of_plain}",
         name(from_path)
     );
-    if summary.level_bar_hartree.is_none() {
+    if summary.level_bar_hartree.is_none() || near_top {
         warning = format!("this rate is uncertain: {warning}");
         if row.status == "ok" {
             row.status = UNCERTAIN;

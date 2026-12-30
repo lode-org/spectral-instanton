@@ -14323,6 +14323,10 @@ fn finish_with_hill<P: Pes>(
         .correction
         .as_ref()
         .filter(|correction| !correction.negligible(tol));
+    // Followed without noise too, the jumps put the bar of a right rate beside a strong
+    // corner above the target: its orbit has too few cosines.
+    let noisy = measured.is_some_and(|correction| !correction.drawn.is_empty());
+    let followed: &[sector_det::Jump] = if noisy { &jumps } else { &[] };
     // What `ln κ` is at another path less what it is at this one.
     let mut change_to = |other: &[f64]| -> Result<(f64, u64), SiError> {
         let path = chirp::grid_series(other, k_count, d, grid, 0)?;
@@ -14370,7 +14374,7 @@ fn finish_with_hill<P: Pes>(
                 .checked_mul(2 * coarse)
                 .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
             let here = matched_at(match_at)?;
-            sector_det::sector_ratio_change(&here, &there, pes, panels, sector_options, &jumps)?
+            sector_det::sector_ratio_change(&here, &there, pes, panels, sector_options, followed)?
         };
         Ok((change + rest, products))
     };

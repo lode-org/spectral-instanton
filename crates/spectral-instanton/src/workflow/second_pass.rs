@@ -172,7 +172,7 @@ pub(super) fn add<P: Pes>(
     };
     let mut found = first.map(|(_, first)| {
         let (found, calls) = counted(pes, monitor, |pes| {
-            search(pes, system, hessian, first, [slowest, hottest])
+            search(pes, system, hessian, first, [slowest, hottest], false)
         });
         summary.evaluations.add(calls);
         found
@@ -193,15 +193,18 @@ pub(super) fn add<P: Pes>(
             .filter(|_| !matches!(found, Some(Ok(Search::Pass(_)))))
         {
             let (there, calls) = counted(pes, monitor, |pes| {
-                search(pes, system, hessian, &line.pointer, [slowest, hottest])
+                search(
+                    pes,
+                    system,
+                    hessian,
+                    &line.pointer,
+                    [slowest, hottest],
+                    true,
+                )
             });
             summary.evaluations.add(calls);
             found = match there {
                 Ok(Search::TurnedOver) => found,
-                Ok(Search::None) => Some(Err(SiError::runtime(
-                    "a line along a vibration of the saddle leads over a low ridge, and no search \
-                     found the pass behind it",
-                ))),
                 there => Some(there),
             };
         }
@@ -409,6 +412,9 @@ impl Beside {
     ) -> Option<f64> {
         let look = || ridge_line::look(pes, system, hessian).ok().flatten();
         let line = self.line.get_or_insert_with(look).as_ref()?;
+        if !line.measures {
+            return None;
+        }
         let levels = self.levels.get_or_insert_with(|| line.levels(pes, system));
         let change = line.change(levels.as_ref().ok()?, beta).abs();
         change.is_finite().then_some(change)
@@ -449,13 +455,15 @@ fn joined_image<P: Pes>(
 }
 
 /// The second pass or the shoulder. An error says that there is one and that no search found
-/// its place.
+/// its place. `behind_ridge` says that the pointer is a low place that the surface showed, and
+/// not one that an orbit points to.
 fn search<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     hessian: &[f64],
     pointer: &Pointer,
     [slowest, hottest]: [f64; 2],
+    behind_ridge: bool,
 ) -> Result<Search, SiError> {
     let unless_turned = |pass: Pass| {
         Ok(if straightens(system, &pass.x)? {
@@ -465,6 +473,8 @@ fn search<P: Pes>(
         })
     };
     let valley = match second_valley(pes, system, hessian, pointer, hottest) {
+        // The ridge before that place can be too high for the floor to be followed over it.
+        Ok(Valley::Rises) if behind_ridge => Valley::Second(pointer.start.clone()),
         Ok(valley) => valley,
         // The floor can turn too much to be followed to a place that the symmetry gives.
         Err(error) => {
@@ -717,15 +727,23 @@ mod tests {
         }
     }
 
-    /// Two mirror images with a ridge of 0.6 quanta or so, and a surface that is the same on
-    /// both sides, so that no orbit leans over.
+    /// Two mirror images with a ridge between them, and a surface that is the same on both
+    /// sides, so that no orbit leans over.
     struct Uncoupled {
+        /// Height of the ridge in kcal/mol, and half the way between the passes in bohr.
+        ridge: f64,
+        apart: f64,
         /// Whether the surface refuses gradients beyond the ridge, so that no search ends.
         closed: bool,
     }
 
     impl Uncoupled {
-        const APART: f64 = 0.45;
+        /// A ridge of 0.21 quanta.
+        const LOW: Self = Self {
+            ridge: 0.6,
+            apart: 0.45,
+            closed: false,
+        };
 
         fn at(&self, q: &[f64]) -> (f64, [f64; 2], [f64; 4]) {
             const KCAL: f64 = 1.0 / HARTREE_TO_KCAL_MOL;
@@ -734,12 +752,12 @@ mod tests {
             let c = 1.0 - tanh * tanh;
             let c1 = -2.0 * c * tanh / WIDTH;
             let c2 = (4.0 * c * tanh * tanh - 2.0 * c * c) / (WIDTH * WIDTH);
-            let (height, ridge) = (8.0 * KCAL, 0.6 * KCAL);
-            let z = q[1] / Self::APART;
+            let (height, ridge) = (8.0 * KCAL, self.ridge * KCAL);
+            let z = q[1] / self.apart;
             let across = [
                 ridge * (z * z - 1.0).powi(2),
-                4.0 * ridge * z * (z * z - 1.0) / Self::APART,
-                ridge * (12.0 * z * z - 4.0) / Self::APART.powi(2),
+                4.0 * ridge * z * (z * z - 1.0) / self.apart,
+                ridge * (12.0 * z * z - 4.0) / self.apart.powi(2),
             ];
             (
                 height * c + across[0],
@@ -749,7 +767,7 @@ mod tests {
         }
 
         fn rates(&self, kelvin: &[f64]) -> WorkflowReport {
-            let x = [0.0, Self::APART];
+            let x = [0.0, self.apart];
             let mut pes = Self { ..*self };
             report_of(&mut pes, &x, self.at(&x).0, kelvin)
         }
@@ -782,7 +800,7 @@ mod tests {
     #[test]
     fn a_low_ridge_that_no_orbit_leans_over_is_found() {
         let kelvin = [260.0, 170.0];
-        let pes = Uncoupled { closed: false };
+        let pes = Uncoupled::LOW;
         let list = pes.rates(&kelvin);
         let found = list.second_pass.as_ref().expect("a second pass");
         assert_eq!((&found.refusal, found.shoulder), (&None, false));
@@ -795,10 +813,27 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_behind_a_ridge_of_two_quanta_is_found() {
+        let pes = Uncoupled {
+            ridge: 16.0,
+            apart: 0.9,
+            closed: false,
+        };
+        let row = &pes.rates(&[260.0]).results[0];
+        let second = row.second_pass.as_ref().expect("a second pass");
+        assert_eq!((&second.refusal, row.status), (&None, "ok"));
+        assert_eq!(rate(row).0, Formula::TwoPasses);
+    }
+
+    #[test]
     fn a_pass_behind_a_low_ridge_that_no_search_finds_makes_the_row_uncertain() {
         let kelvin = [260.0, 170.0];
-        let open = Uncoupled { closed: false }.rates(&kelvin);
-        let lost = Uncoupled { closed: true }.rates(&kelvin);
+        let open = Uncoupled::LOW.rates(&kelvin);
+        let lost = Uncoupled {
+            closed: true,
+            ..Uncoupled::LOW
+        }
+        .rates(&kelvin);
         for (row, open) in lost.results.iter().zip(&open.results) {
             let (formula, ln_kappa, bar) = rate(row);
             assert!(row.status == UNCERTAIN && formula != Formula::TwoPasses);

@@ -13,13 +13,16 @@ use crate::two_passes::{farthest, straightens, Pointer};
 use crate::{linalg, Pes, SiError};
 
 /// Energy at the place where the harmonic one is a quantum, in quanta, below which the line
-/// is followed. Two passes with a ridge of 0.73 quanta between them have this.
-const LOW: f64 = 0.5;
+/// is followed. Two passes with a ridge of 3.5 quanta between them have this.
+const LOW: f64 = 0.75;
+/// The same, below which the levels on the line say how far the second pass moves the rate.
+/// Next to a higher ridge an orbit through both passes gains more than they show.
+const LEVELS_BELOW: f64 = 0.5;
 /// Step along the line in widths of the ground state, the most of them, and the energy in
 /// quanta at which it ends.
 const STEP: f64 = 0.2;
-const MOST_STEPS: usize = 30;
-const TOO_HIGH: f64 = 3.0;
+const MOST_STEPS: usize = 60;
+const TOO_HIGH: f64 = 4.0;
 /// Part of a quantum that a place has to lie below the ridge.
 const BEHIND: f64 = 0.02;
 /// The energy in quanta up to which the levels on the line see the surface, and the steps to
@@ -31,6 +34,8 @@ const LEVEL_STEPS: usize = 60;
 #[derive(Clone, Debug)]
 pub(crate) struct RidgeLine {
     pub pointer: Pointer,
+    /// Whether the levels on the line say how far the rate moves.
+    pub measures: bool,
     quantum: f64,
     /// Cartesian displacement for one width of the ground state.
     width: Vec<f64>,
@@ -97,6 +102,7 @@ pub(crate) fn look<P: Pes>(
                 let distance = farthest(&start, system.x_ts);
                 let line = RidgeLine {
                     pointer: Pointer { start, distance },
+                    measures: *end < LEVELS_BELOW * quantum,
                     quantum: *quantum,
                     width: width.clone(),
                 };

@@ -484,7 +484,10 @@ fn a_step_of_the_energy_on_the_way_to_a_turned_orbit_is_in_the_bar() {
     }
 }
 
-/// The same without a word about the rotation, where the plain rate counts as `ok`.
+/// The same without a word about the rotation, where the plain rate is recommended. Its bar
+/// has what the turn and the other vibrations do to each other as well, which is larger. No
+/// force and no Hessian has the step, so that part is the same in both rows, and what the
+/// second bar has more is the part for the step alone.
 #[test]
 fn a_step_of_the_energy_is_in_the_bar_of_a_turned_orbit_without_a_declared_rotation() {
     let number = |value: &serde_json::Value| value.as_f64().expect("number");
@@ -492,16 +495,26 @@ fn a_step_of_the_energy_is_in_the_bar_of_a_turned_orbit_without_a_declared_rotat
         let name = format!("undeclared-{surface}");
         molecule_with_a_turn(surface, "rate", &name, "60.0", "", "")[0].clone()
     });
-    for (row, limit) in [(&smooth, 0.2), (&stepped, 0.8)] {
-        assert_eq!(row["status"], "ok", "{row}");
+    for row in [&smooth, &stepped] {
         assert_eq!(row["formula"], "gaussian", "{row}");
-        assert!(number(&row["recommended"]["bar"]) < limit, "{row}");
+        assert_eq!(row["recommended"]["formula"], "plain", "{row}");
     }
-    let moved = (number(&stepped["ln_kappa"]) - number(&smooth["ln_kappa"])).abs();
-    assert!(moved > 0.4 && moved <= number(&stepped["stopping_bar"]["total"]));
-    let recommended = |row: &serde_json::Value| number(&row["recommended"]["ln_kappa"]);
-    let moved = (recommended(&stepped) - recommended(&smooth)).abs();
-    assert!(moved <= number(&stepped["recommended"]["bar"]), "{moved}");
+    assert_eq!(smooth["status"], stepped["status"], "{stepped}");
+    let more = |of: &dyn Fn(&serde_json::Value) -> f64| of(&stepped) - of(&smooth);
+    let coupling = more(&|row| number(&row["path_coupling"]["bar"]));
+    assert!(coupling.abs() < 1e-3, "{coupling}");
+
+    let moved = more(&|row| number(&row["ln_kappa"])).abs();
+    let of_energies =
+        |row: &serde_json::Value| row["stopping_bar"]["energies"].as_f64().unwrap_or(0.0);
+    assert!(moved > 0.4 && of_energies(&smooth) < 1e-3, "{smooth}");
+    let recommended = more(&|row| number(&row["recommended"]["ln_kappa"])).abs();
+    for (moved, part) in [
+        (moved, more(&of_energies)),
+        (recommended, more(&|row| number(&row["recommended"]["bar"]))),
+    ] {
+        assert!((moved..1.2 * moved).contains(&part), "{moved} and {part}");
+    }
 }
 
 /// The integral starts from the orbit of each route, on the chirped one also

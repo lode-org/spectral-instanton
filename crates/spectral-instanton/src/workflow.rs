@@ -50,12 +50,12 @@ const LARGEST_STEP_CHANGE: f64 = 0.05;
 
 mod anharmonic;
 mod crossover;
-mod hidden_mode;
 mod rate_constant;
 mod reactant_level;
 pub(crate) mod remedy;
 mod resonance;
 pub(crate) mod saddle;
+mod soft_mode;
 mod symmetry;
 mod text;
 mod torsion;
@@ -1504,7 +1504,7 @@ pub fn execute(
         row.stopping_bar.compare(target, row.formula, row.status);
     }
     crossover::mark_wide_bars(&mut report.results);
-    hidden_mode::mark(&mut report.results);
+    soft_mode::mark(&mut report.results);
     Remedies::of(config, report.hvp).add_to_report(&mut report);
     Ok(report)
 }
@@ -3320,7 +3320,7 @@ fn run_rows<P: Pes>(
             }
         }
     }
-    hidden_mode::check(
+    soft_mode::check(
         config,
         pes,
         &system,
@@ -7722,7 +7722,7 @@ mod tests {
             quartic::MASS.set(200.0);
             quartic::NOISE.set(0.0);
             quartic::SOFT.set(None);
-            hidden_mode::mark(std::slice::from_mut(&mut row));
+            soft_mode::mark(std::slice::from_mut(&mut row));
             row
         };
         // In eV/Angstrom from one end to the other, so 2e-7 hartree/bohr to each side.

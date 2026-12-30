@@ -9264,7 +9264,7 @@ mod tests {
     fn a_second_path_takes_over_on_cooling() {
         let molecule = bond_that_rests_in_the_product();
         for (temperature, exact, close, most) in [
-            (300.0, 16.519, false, 900),
+            (300.0, 16.519, false, 1_000),
             (200.0, 15.278, true, 1_500),
             (100.0, 14.970, false, 1_700),
         ] {

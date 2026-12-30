@@ -142,6 +142,7 @@ impl Remedies {
             .chain((row.straightening.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.internal_rotation.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.anharmonic.iter_mut()).flat_map(|part| &mut part.refusal))
+            .chain((row.path_coupling.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.reactant_level.iter_mut()).flat_map(|part| &mut part.refusal));
         for text in texts {
             *text = self.added_to(std::mem::take(text));

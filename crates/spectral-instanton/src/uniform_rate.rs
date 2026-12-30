@@ -46,6 +46,9 @@ use rgsafemath_core::exact_sum_f64;
 mod actions;
 mod energies;
 mod outside;
+#[cfg(test)]
+pub(crate) use actions::tests::{Across, COLD, HEIGHT};
+pub(crate) use actions::{ColderRate, NoColderRate};
 pub(crate) use energies::{ln_share, Energies, Reach, Threshold, UNTOUCHED};
 pub(crate) use outside::Outside;
 
@@ -775,6 +778,42 @@ fn quieter_rate<P: Pes>(
     })
 }
 
+/// The orbit at `beta` for a rate over the energies of several, and its path. `first`
+/// are the options of the first search.
+fn solved_orbit<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    [beta, beta_c]: [f64; 2],
+    first: ColdOptions<'_>,
+    options: &impl Fn() -> ColdOptions<'static>,
+) -> Result<(OwnOrbit, SolvedOrbit), SiError> {
+    let mut solve = |options: ColdOptions<'_>| {
+        let (rate, target) = quieter_rate(pes, system, beta, options)?;
+        let mut orbit = OwnOrbit::new(pes, system, beta, beta_c, &rate)?;
+        // Noise of the forces can leave the orbit further away.
+        orbit.tolerance = orbit.tolerance.min(0.5 * target);
+        let path = SolvedOrbit::new(orbit.ratio, &rate, rate.hvps)?;
+        Ok((orbit, path))
+    };
+    solve(first).or_else(|error: SiError| {
+        // The basis of a tighter orbit grows without a limit where the surface is
+        // rough.
+        if error.stays_on_a_tighter_orbit() {
+            return Err(error);
+        }
+        solve(ColdOptions {
+            certify: CertifyOptions {
+                strict: true,
+                jacobi_flow: false,
+            },
+            // The interpolated one cannot be certified.
+            curvature: ColdCurvature::Surface,
+            ..options()
+        })
+        .map_err(|_| error)
+    })
+}
+
 fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
     let map = ChirpMap::from_parts(
         rate.map == ColdMap::Plain,
@@ -1157,32 +1196,7 @@ impl CrossoverFamily {
                 paths.push(path);
                 continue;
             }
-            let mut solve = |options: ColdOptions<'_>| {
-                let (rate, target) = quieter_rate(pes, system, beta, options)?;
-                let mut orbit = OwnOrbit::new(pes, system, beta, beta_c, &rate)?;
-                // Noise of the forces can leave the orbit further away.
-                orbit.tolerance = orbit.tolerance.min(0.5 * target);
-                let path = SolvedOrbit::new(orbit.ratio, &rate, rate.hvps)?;
-                Ok((orbit, path))
-            };
-            let orbit = solve(first).or_else(|error: SiError| {
-                // The basis of a tighter orbit grows without a limit where the
-                // surface is rough.
-                if error.stays_on_a_tighter_orbit() {
-                    return Err(error);
-                }
-                solve(ColdOptions {
-                    certify: CertifyOptions {
-                        strict: true,
-                        jacobi_flow: false,
-                    },
-                    // The interpolated one cannot be certified.
-                    curvature: ColdCurvature::Surface,
-                    ..options()
-                })
-                .map_err(|_| error)
-            });
-            match orbit {
+            match solved_orbit(pes, system, [beta, beta_c], first, &options) {
                 Ok((orbit, path)) => {
                     orbits.push(orbit);
                     paths.push(path);

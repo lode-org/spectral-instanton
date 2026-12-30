@@ -58,6 +58,13 @@ impl<'a> Lowered<'a> {
         }
     }
 
+    /// Depth at which the lowered barrier has the turning points that the barrier
+    /// itself has at `depth`.
+    pub(super) fn moved(&self, depth: f64) -> f64 {
+        let (width, area) = self.width(depth);
+        depth + area / width
+    }
+
     /// The action at a depth within the reach.
     pub(super) fn action(&self, depth: f64) -> f64 {
         let below = |slice: &Slice| (depth - slice.depth).max(0.0).sqrt() * slice.width;

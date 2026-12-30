@@ -57,6 +57,7 @@ mod reactant_level;
 pub(crate) mod remedy;
 mod resonance;
 pub(crate) mod saddle;
+mod softening;
 mod symmetry;
 mod text;
 mod torsion;
@@ -66,6 +67,7 @@ pub use anharmonic::{
     AnharmonicBar, AnharmonicCalls, AnharmonicConfig, AnharmonicSummary, ReactantTerm,
 };
 pub use coupling::CouplingSummary;
+pub use softening::{SofteningBar, SofteningSummary};
 pub use crossover::{
     CrossoverSummary, FailedOrbit, Formula, Recommendation, UniformBar, UniformCalls,
     UniformSummary,
@@ -509,6 +511,11 @@ pub struct RateRecord {
     /// the recommended rate is not the plain one, or `resonance` has a rate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_coupling: Option<CouplingSummary>,
+    /// The rate over the energies of a barrier that a mode across the path lowers.
+    /// `None` where no mode does, near the crossover temperature and above it, and
+    /// far below it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub softening: Option<SofteningSummary>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1325,11 +1332,13 @@ impl TotalEvaluations {
         let straightening = (row.straightening.as_ref()).map(|bend| bend.evaluations);
         let resonance = (row.resonance.as_ref()).map(|check| check.evaluations);
         let coupling = (row.path_coupling.as_ref()).map(|coupling| coupling.evaluations);
+        let softening = (row.softening.as_ref()).map(|lowered| lowered.evaluations);
         let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
             .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
             .chain(
                 (uniform.into_iter().chain(estimate))
                     .chain(straightening.into_iter().chain(resonance).chain(coupling))
+                    .chain(softening)
                     .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
             );
         let mut total = Self::default();
@@ -1607,6 +1616,7 @@ fn run_surface(
                         anharmonic: None,
                         resonance: None,
                         path_coupling: None,
+                        softening: None,
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                         rate_constant: None,
@@ -2472,6 +2482,7 @@ fn run_generic_monitored<P: Pes + Send>(
     reactant_level::name_unknown_side(config, known.is_some(), &mut report.results);
     resonance::charge(report);
     coupling::charge(report);
+    softening::mark(&mut report.results);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
             monitor(pes).failure
@@ -3259,18 +3270,19 @@ fn run_rows<P: Pes>(
         .max_by(|a, b| a.ln_kappa_error.total_cmp(&b.ln_kappa_error))
         .cloned();
     let config = if any_limited { &loosened } else { config };
-    crossover::add_uniform(
+    let options = || {
+        if any_limited {
+            production_options(config)
+        } else {
+            cold_options(config)
+        }
+    };
+    let family = crossover::add_uniform(
         config,
         pes,
         &system,
         left,
-        || {
-            if any_limited {
-                production_options(config)
-            } else {
-                cold_options(config)
-            }
-        },
+        options,
         orbits,
         &lost_to_noise,
         &mut saddle_hessian,
@@ -3356,7 +3368,21 @@ fn run_rows<P: Pes>(
         }
     }
     resonance::check(config, pes, &system, report, &mut monitor);
-    coupling::measure(config, pes, &system, &coupled, report, &mut monitor);
+    let rigid = coupling::measure(config, pes, &system, &coupled, report, &mut monitor);
+    softening::measure(
+        config,
+        pes,
+        &system,
+        &coupled,
+        softening::Known {
+            family,
+            rigid,
+            saddle: &mut saddle_hessian,
+        },
+        &options,
+        report,
+        &mut monitor,
+    );
     let coordinates = geometry.coordinates_bohr.len();
     for row in &mut report.results {
         row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
@@ -3852,6 +3878,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         anharmonic: None,
         resonance: None,
         path_coupling: None,
+        softening: None,
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
@@ -3883,6 +3910,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         anharmonic: None,
         resonance: None,
         path_coupling: None,
+        softening: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
             reason: refusal_reason(&error),
@@ -8564,6 +8592,7 @@ mod tests {
             anharmonic: None,
             resonance: None,
             path_coupling: None,
+            softening: None,
             refusal: None,
             recommended: None,
             unsettled: None,
@@ -9364,6 +9393,7 @@ mod tests {
             anharmonic: None,
             resonance: None,
             path_coupling: None,
+            softening: None,
             refusal,
             recommended: None,
             unsettled: None,

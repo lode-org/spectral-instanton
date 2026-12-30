@@ -19,7 +19,7 @@ use serde::Serialize;
 use super::anharmonic::Rigid;
 use super::crossover::{self, counted, Formula, UniformCalls};
 use super::{
-    effective_temperature, row_is_refused, RateRecord, SurfaceSnapshot, WorkflowConfig,
+    effective_temperature, row_is_refused, softening, RateRecord, SurfaceSnapshot, WorkflowConfig,
     WorkflowReport, UNCERTAIN,
 };
 use crate::anharmonic::{noise_bar, PathSum};
@@ -51,7 +51,12 @@ pub struct CouplingSummary {
     pub whole_numerical: Option<f64>,
     /// `"orbit"`, or `"crossover"` next to the crossover.
     pub whole_from: Option<&'static str>,
-    /// What it adds to the bar of `recommended`. `None` on a refused row.
+    /// The whole about the orbit of the row, with its numerical error, where that was
+    /// taken. `whole` can be the other one.
+    #[serde(skip)]
+    pub about_orbit: Option<(f64, f64)>,
+    /// What it adds to the bar of `recommended`. `None` on a refused row, and where
+    /// `recommended` came to hold what the modes across the path do.
     pub bar: Option<f64>,
     pub evaluations: UniformCalls,
     /// Why it is not known. The bar then leaves it out, and the row is not `ok`.
@@ -134,7 +139,7 @@ pub(super) fn measure<P: Pes>(
     orbits: &[Option<Orbit>],
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-) {
+) -> Option<Rigid> {
     let mut rigid: Option<Rigid> = None;
     // The rows next to the crossover share these orbits.
     let mut crossing = None;
@@ -155,7 +160,7 @@ pub(super) fn measure<P: Pes>(
             };
             let along = (along.gamma, along.beads_bar);
             if !is_large(row, size(along)) {
-                return Ok(Some((along, None)));
+                return Ok(Some((along, None, None)));
             }
             // Without the whole the part along the path counts.
             let sum = rigid
@@ -163,6 +168,7 @@ pub(super) fn measure<P: Pes>(
                 .ok()
                 .flatten();
             let mut whole = sum.map(|sum| ((sum.gamma, numerical(&sum)), ORBIT));
+            let about_orbit = whole.map(|(whole, _)| whole);
             let large = whole.is_none_or(|(whole, _)| size(whole) > LARGEST);
             if let Some(plain) = row.ln_kappa.filter(|_| large && size(along) > LARGEST) {
                 let options = || super::cold_options(config);
@@ -171,16 +177,17 @@ pub(super) fn measure<P: Pes>(
                     .map(|whole| (whole, CROSSOVER))
                     .or(whole);
             }
-            Ok(Some((along, whole)))
+            Ok(Some((along, whole, about_orbit)))
         });
         row.path_coupling = match sums {
             Ok(None) => None,
-            Ok(Some((along, whole))) => Some(CouplingSummary {
+            Ok(Some((along, whole, about_orbit))) => Some(CouplingSummary {
                 first_order: Some(along.0),
                 numerical: Some(along.1),
                 whole: whole.map(|(whole, _)| whole.0),
                 whole_numerical: whole.map(|(whole, _)| whole.1),
                 whole_from: whole.map(|(_, from)| from),
+                about_orbit,
                 evaluations,
                 ..CouplingSummary::default()
             }),
@@ -188,6 +195,50 @@ pub(super) fn measure<P: Pes>(
         };
         row.wall_seconds += started.elapsed().as_secs_f64();
     }
+    rigid
+}
+
+/// What the vibrations across the path of the row do by themselves to first order,
+/// which is the whole about its orbit without the part along the path, and its
+/// numerical error.
+pub(super) fn across<P: Pes>(
+    rigid: &mut Option<Rigid>,
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    orbit: &Orbit,
+    known: Option<&CouplingSummary>,
+) -> Result<(f64, f64), SiError> {
+    if let Some(reason) = known.and_then(|known| known.refusal.as_ref()) {
+        return Err(SiError::runtime(reason.clone()));
+    }
+    let along = known.and_then(|known| known.first_order.zip(known.numerical));
+    let whole = known.and_then(|known| known.about_orbit);
+    let rigid = match rigid {
+        Some(rigid) => rigid,
+        none => none.insert(Rigid::of(pes, system)?),
+    };
+    let mut sum = |known: Option<(f64, f64)>, whole: bool| {
+        if let Some(known) = known {
+            return Ok(known);
+        }
+        let sum = (rigid.coupling(pes, system, beta, orbit, whole)?)
+            .ok_or_else(|| SiError::runtime("nothing lies across the path"))?;
+        let error = if whole {
+            numerical(&sum)
+        } else {
+            sum.beads_bar
+        };
+        Ok::<_, SiError>((sum.gamma, error))
+    };
+    let (along, whole) = (sum(along, false)?, sum(whole, true)?);
+    let across = (whole.0 - along.0, whole.1 + along.1);
+    if across.0.is_finite() && across.1.is_finite() {
+        return Ok(across);
+    }
+    Err(SiError::runtime(
+        "the first order of the path is not a number",
+    ))
 }
 
 fn numerical(sum: &PathSum) -> f64 {
@@ -211,7 +262,7 @@ pub(super) fn charge(report: &mut WorkflowReport) {
 }
 
 fn widen(row: &mut RateRecord) {
-    if crossover::best(row).is_none() {
+    if crossover::best(row).is_none() || softening::is_taken(row) {
         return;
     }
     let Some(summary) = &row.path_coupling else {
@@ -235,7 +286,7 @@ fn widen(row: &mut RateRecord) {
 
 /// Say what the rate leaves out where that is unknown or large, and take the `ok`.
 fn mark(row: &mut RateRecord) {
-    let Some(summary) = row.path_coupling.as_ref() else {
+    let Some(summary) = (row.path_coupling.as_ref()).filter(|_| !softening::is_taken(row)) else {
         return;
     };
     let what = "what the motion along the path and the one across it do to each other";

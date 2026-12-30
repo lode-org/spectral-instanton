@@ -461,6 +461,10 @@ fn orbit_of(row: &RateRecord) -> (Option<OwnOrbit>, Result<Reach, &'static str>)
     let whole = match formula {
         Some(Formula::Plain | Formula::Uniform) if gaussian => Ok(Reach::Gaussian),
         Some(Formula::Plain | Formula::Uniform) => Err("the plain rate was refused"),
+        Some(Formula::LoweredBarrier) => Err(
+            "a mode across the path lowers the barrier, and the energies of the plain orbit are \
+             not those of that rate",
+        ),
         _ => Err(
             "the rate is integrated over a mode across the orbit, and the energies of the \
              harmonic mode are not those of that rate",

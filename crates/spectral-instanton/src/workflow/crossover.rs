@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use super::saddle::Left;
 use super::{
-    effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
+    effective_temperature, integrates_bend, optional, reactant_level, row_is_refused, softening,
     surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
     SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
@@ -20,7 +20,8 @@ use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
 use crate::loose_modes::LooseModes;
 use crate::rotation::angle_slope;
-use crate::uniform_rate::{crossover_beta_of, known_saddle, SolvedOrbit};
+pub(super) use crate::uniform_rate::known_saddle;
+use crate::uniform_rate::{crossover_beta_of, SolvedOrbit};
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverBar, CrossoverFamily,
     CrossoverRate, ForceNoise, OwnOrbit, Pes, SiError, KB_DEFAULT,
@@ -106,7 +107,7 @@ impl CrossoverSummary {
     }
 
     /// Lists the orbits of `family` that are not listed yet.
-    fn list(&mut self, family: &CrossoverFamily) {
+    pub(super) fn list(&mut self, family: &CrossoverFamily) {
         let orbits = family.orbits.iter().map(|orbit| orbit.ratio);
         self.orbits_at.extend(orbits);
         self.orbits_at.sort_by(f64::total_cmp);
@@ -254,6 +255,9 @@ pub enum Formula {
     FromReactantLevel,
     /// The same of a rate that is integrated over the bend.
     BendIntegratedFromReactantLevel,
+    /// The integral over the energies below the top of the barrier, which a mode
+    /// across the path lowers farther down.
+    LoweredBarrier,
 }
 
 impl Formula {
@@ -267,6 +271,7 @@ impl Formula {
             Self::UniformRotationIntegrated => "uniform-rotation-integrated",
             Self::FromReactantLevel => "from-reactant-level",
             Self::BendIntegratedFromReactantLevel => "bend-integrated-from-reactant-level",
+            Self::LoweredBarrier => "lowered-barrier",
         }
     }
 }
@@ -472,6 +477,10 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
     let (ln_kappa, numerical) = match (formula, &row.uniform, over_soft_mode(row)) {
         (Some(Formula::Uniform), Some(uniform), _) => (uniform.ln_kappa?, uniform.bar.numerical),
         (Some(Formula::Plain), ..) => (row.recommended.as_ref()?.ln_kappa, row.stopping_bar.total),
+        (Some(Formula::LoweredBarrier), ..) => (
+            row.recommended.as_ref()?.ln_kappa,
+            row.softening.as_ref()?.bar.numerical,
+        ),
         (Some(Formula::FromReactantLevel), Some(uniform), _) => {
             (row.recommended.as_ref()?.ln_kappa, uniform.bar.numerical)
         }
@@ -599,7 +608,8 @@ impl Neighbours {
 /// Put the uniform rate and the recommendation in every row, without the rate
 /// integrated over a soft mode, which [`settle`] adds. The plain rows are
 /// finished before the first call here, so their values do not depend on it,
-/// also on a surface that learns from its calls.
+/// also on a surface that learns from its calls. Returns the four usual orbits below
+/// the crossover where a row needed them.
 ///
 /// `saddle` keeps the mass-weighted Hessian of the saddle.
 ///
@@ -618,9 +628,9 @@ pub(super) fn add_uniform<P: Pes>(
     saddle: &mut Option<Vec<f64>>,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-) {
+) -> Option<Result<CrossoverFamily, String>> {
     if !is_asked(config) || report.command == WorkflowCommand::Orbit {
-        return;
+        return None;
     }
     let started = Instant::now();
     let mut summary = CrossoverSummary::default();
@@ -637,7 +647,7 @@ pub(super) fn add_uniform<P: Pes>(
             summary.refusal = Some(reason);
             summary.wall_seconds = started.elapsed().as_secs_f64();
             report.crossover = Some(summary);
-            return;
+            return None;
         }
     };
     orbits.resize(report.results.len(), None);
@@ -918,6 +928,7 @@ pub(super) fn add_uniform<P: Pes>(
     }
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
+    family
 }
 
 /// Whether the row has a rate, and no uniform one to compare it with.
@@ -1388,6 +1399,9 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
         }
         or_straightened(row, best)
     });
+    if let Some(lowered) = softening::in_place_of(row) {
+        row.recommended = Some(lowered);
+    }
     let warnings = [
         determinant_warning(row),
         soft_mode_warning(config, row, counts),
@@ -1412,6 +1426,18 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
             row.status = UNCERTAIN;
         }
     }
+}
+
+/// Whether the row recommends the plain or the uniform rate, and nothing but its
+/// harmonic modes across the path can be wrong with that.
+pub(super) fn is_harmonic(config: &WorkflowConfig, row: &RateRecord) -> bool {
+    let formula = row.recommended.as_ref().map(|best| best.formula);
+    matches!(formula, Some(Formula::Plain | Formula::Uniform))
+        && row.straightening.is_none()
+        && row.stopping_bar.products_failure.is_none()
+        && unfinished(config, row).is_none()
+        && unknown_pairs(row).is_none()
+        && !matches!(needed_part(row), Some(Err(_)))
 }
 
 /// Why the integral over the soft mode of the row was begun and has no end.
@@ -1524,7 +1550,10 @@ fn unknown_pairs(row: &RateRecord) -> Option<&str> {
 fn charge_harmonic_modes(row: &mut RateRecord, counts: f64) {
     row.bend_left_out = None;
     let formula = row.recommended.as_ref().map(|best| best.formula);
-    let harmonic = matches!(formula, Some(Formula::Plain | Formula::Uniform));
+    let harmonic = matches!(
+        formula,
+        Some(Formula::Plain | Formula::Uniform | Formula::LoweredBarrier)
+    );
     let bend = matches!(
         formula,
         Some(Formula::BendIntegrated | Formula::UniformBendIntegrated)
@@ -1748,7 +1777,9 @@ fn missing_error(row: &RateRecord) -> Option<String> {
         ));
     }
     let alone = row.unsettled.as_ref()?;
-    if alone.formula != Formula::Plain || alone.bar.is_some() {
+    let lowered =
+        (row.recommended.as_ref()).is_some_and(|best| best.formula == Formula::LoweredBarrier);
+    if alone.formula != Formula::Plain || alone.bar.is_some() || lowered {
         return None;
     }
     let uniform = row.uniform.as_ref();

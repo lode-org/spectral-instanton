@@ -35,7 +35,8 @@ pub struct SurfaceFitRecord {
     /// Error of a component of a force that the fit counts with, from its roughness and from its
     /// distance to the slope of the energies of the engine.
     pub force_error_hartree_per_bohr: f64,
-    /// Standard deviation of `ln k` by what the fit leaves open.
+    /// Standard deviation of the leading order of `ln k` by what the fit leaves open, on the contour
+    /// of the best fit. A change of the next order or of the contour is not in it.
     pub ln_deviation: f64,
     /// Distance of the last gradients from what the fit had predicted, over its expected size.
     pub miss: f64,

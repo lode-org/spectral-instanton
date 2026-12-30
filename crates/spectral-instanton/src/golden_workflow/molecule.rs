@@ -132,6 +132,12 @@ const DOUBTFUL_PATHS: f64 = 0.1;
 const UNKNOWN_ERROR: &str = "the noise of the forces of the engine is large enough to remove a \
                              soft vibration, so no error of the rate can be given and the rate is \
                              not confirmed";
+/// Refusal of a path that is not the one of the crossing point.
+const OTHER_CROSSING: &str =
+    "the search for the path of this crossing point went to the second crossing of the harmonic \
+     surfaces";
+/// The shortest step on the way past a second crossing, which starts with [`COOLING`].
+const SMALLEST_COOLING: f64 = 1.01;
 /// Warning of a row whose molecule comes back to the crossing point.
 const COMES_BACK: &str =
     "the molecule vibrates in the product and comes back to the crossing point. The rate has the \
@@ -201,6 +207,10 @@ const MEAN_ENERGY_STEP: f64 = 0.01;
 const SAME_CROSSING: f64 = 0.1;
 /// What the action of such a path can differ from the one that its times allow.
 const ACTION_ERROR: f64 = 0.02;
+/// Calls of each engine for each coordinate that the searches of one row always have after its first
+/// path, where the harmonic surfaces have a second crossing. They have more where the first path
+/// took more.
+const CALLS_OF_ROW: u64 = 20_000;
 const ANOTHER_CROSSING: &str = "the search went to another crossing";
 /// Smallest step to the shift of the product, as a part of it, and to a colder path, as a part of
 /// [`COOLING`].
@@ -451,6 +461,17 @@ impl Quadratic {
 struct EngineSide<'a> {
     engine: &'a RefCell<EngineGate>,
     zero: f64,
+    /// Calls of the engine after which it is not asked any more.
+    most: u64,
+}
+
+/// The calls of both engines for the path of one row.
+#[derive(Clone, Copy)]
+struct RowCalls {
+    beta: f64,
+    before: [u64; 2],
+    /// After which no search goes on. `None` before the row has a path.
+    most: Option<[u64; 2]>,
 }
 
 impl Pes for EngineSide<'_> {
@@ -476,6 +497,9 @@ impl Pes for EngineSide<'_> {
         let mut gradient = Vec::with_capacity(n_geom * n_dof);
         let mut hessian = Vec::new();
         for x in xs.chunks_exact(n_dof) {
+            if engine.calls() >= self.most {
+                return Err(SiError::runtime("the search has no engine calls left"));
+            }
             let (value, slope) = engine.one(x)?;
             energy.push(value - self.zero);
             gradient.extend(slope);
@@ -5145,6 +5169,11 @@ pub(super) struct Channel<'a> {
     rotation: Rotation,
     /// The last path, from which the next one starts.
     last: RefCell<Option<(f64, Start)>>,
+    /// The last search that went to the second crossing of the quadratic surfaces.
+    strayed: RefCell<Option<Strayed>>,
+    /// Whether a search ends when there is no path next to its first start.
+    only_near: Cell<bool>,
+    row: Cell<Option<RowCalls>>,
     /// Hessians of the engines along the last path, and at the crossing point before it.
     nearby: RefCell<NearbyHessians>,
     /// Paths of the engines that have unstable fluctuations.
@@ -5303,6 +5332,20 @@ fn no_path(error: &SiError) -> bool {
                 | GoldenRefusal::NonMaximumCurvature { .. }
         )
     )
+}
+
+fn is_of_other_crossing(error: &SiError) -> bool {
+    matches!(error, SiError::Runtime(reason) if reason == OTHER_CROSSING)
+}
+
+/// A search at `beta` that went to a second crossing.
+#[derive(Clone)]
+struct Strayed {
+    beta: f64,
+    /// The path at a higher temperature from which the way to `beta` starts.
+    warm: (f64, Start),
+    /// Where the way ended on the last mesh.
+    end: Option<f64>,
 }
 
 /// A refusal of the kind of a path with its meaning.
@@ -5482,6 +5525,9 @@ impl<'a> Channel<'a> {
             internal,
             rotation,
             last: RefCell::new(None),
+            strayed: RefCell::new(None),
+            only_near: Cell::new(false),
+            row: Cell::new(None),
             nearby: RefCell::new(molecule.crossed.each_ref().map(|state| {
                 vec![PlacedHessian {
                     fraction: 0.0,
@@ -6654,6 +6700,46 @@ impl<'a> Channel<'a> {
         })
     }
 
+    /// The path at the `beta` of `strayed`, followed from a higher temperature. Each step takes
+    /// only the path next to the one before. The steps get shorter where there is none.
+    fn cooled(
+        &self,
+        strayed: Strayed,
+        solve: &dyn Fn(Start, f64) -> Result<LobattoGoldenRate, SiError>,
+    ) -> Result<LobattoGoldenRate, SiError> {
+        let Strayed { beta, warm, end } = strayed.clone();
+        self.only_near.set(true);
+        *self.last.borrow_mut() = Some(warm.clone());
+        let (mut reached, start) = warm;
+        // The warm path is one of another mesh.
+        let _ = solve(start, reached);
+        let mut step = COOLING;
+        let mut found = None;
+        while found.is_none() && step > SMALLEST_COOLING {
+            let next = beta.min(reached * step);
+            match self.next_start(next).map(|start| solve(start, next)) {
+                Some(Ok(path)) if next == beta => found = Some(path),
+                Some(Ok(_)) => reached = next,
+                _ => step = step.sqrt(),
+            }
+        }
+        self.only_near.set(false);
+        found.ok_or_else(|| {
+            let refusal = SiError::runtime(format!(
+                "{OTHER_CROSSING}. Followed from higher temperatures, the path of this crossing \
+                 point was found down to about {:.1} K and not below",
+                1.0 / (KB_HARTREE * reached)
+            ));
+            let same_end = |end: f64| (end / reached).max(reached / end) < SMALLEST_COOLING;
+            if end.is_some_and(same_end) {
+                self.refused.borrow_mut().keep(beta, &refusal);
+            }
+            let end = Some(reached);
+            *self.strayed.borrow_mut() = Some(Strayed { end, ..strayed });
+            refusal
+        })
+    }
+
     /// Calls `with` with the path of the quadratic surfaces moved to `start`, which the path of a
     /// rate is next to. `None` where the start is of the other regime.
     fn guided<T>(&self, start: &Start, beta: f64, with: impl FnOnce(&Guide<'_>) -> T) -> Option<T> {
@@ -6737,9 +6823,10 @@ impl<'a> Channel<'a> {
             ..options.clone()
         };
         let close_seed = near.clone().seed(beta);
+        let strayed = |path: &LobattoGoldenRate| self.is_at_second_crossing(path, &near, beta);
         let same = |found: Result<LobattoGoldenRate, SiError>| {
             let found = found.ok()?;
-            (is_normal(found.orbit.tau() / beta) == normal).then_some(found)
+            (is_normal(found.orbit.tau() / beta) == normal && !strayed(&found)).then_some(found)
         };
         let inverted = !is_normal(start.share);
         let options = LobattoGoldenOptions {
@@ -6753,9 +6840,11 @@ impl<'a> Channel<'a> {
         let seed = start.seed(beta);
         let masses = self.masses.clone();
         let found = if let Some(engines) = &self.molecule.engines {
+            let most = self.most_calls(beta);
             let [reactant, product] = [(0, 0.0), (1, shift)].map(|(state, raised)| EngineSide {
                 engine: &engines.states[state],
                 zero: engines.zero - raised,
+                most: most.map_or(u64::MAX, |most| most[state]),
             });
             let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
             if let Some(field) = engines.coupling.clone() {
@@ -6783,6 +6872,9 @@ impl<'a> Channel<'a> {
                     return Ok(found);
                 }
             }
+            if self.only_near.get() {
+                return Err(SiError::runtime(OTHER_CROSSING));
+            }
             let found = solve(&seed, None, &from_start);
             match &found {
                 Err(error) if inverted && no_path(error) => solve(&seed, None, &options),
@@ -6803,6 +6895,9 @@ impl<'a> Channel<'a> {
             if let Some(found) = close.and_then(same) {
                 return Ok(found);
             }
+            if self.only_near.get() {
+                return Err(SiError::runtime(OTHER_CROSSING));
+            }
             self.frame.was_lost();
             let mut found = lobatto_golden_rule_rate(&mut pair, &seed, &from_start);
             if inverted && found.as_ref().is_err_and(no_path) {
@@ -6820,7 +6915,66 @@ impl<'a> Channel<'a> {
                 }
             })
         };
+        if found.as_ref().is_ok_and(strayed) {
+            return Err(SiError::runtime(OTHER_CROSSING));
+        }
         found.map_err(named)
+    }
+
+    /// Calls of each engine after which no search for the path of a row goes on, or `None` where
+    /// there is no limit. Only a row that had a path and whose quadratic surfaces have a second
+    /// crossing has one. Where the path ends, a finer mesh loses it and starts a long search that
+    /// goes there. A raised product moves the path away from the one of these surfaces without a
+    /// second crossing, and has a check of its own.
+    fn most_calls(&self, beta: f64) -> Option<[u64; 2]> {
+        let most = self.row.get()?.most?;
+        if self.rise(beta).is_some() {
+            return None;
+        }
+        let second = self.correlation(beta).ok()?.convergent_path().ok()?;
+        let (first, _) = self.harmonic_start(beta).ok()?;
+        let apart = distance(&first.hop, &self.geometry(&second.hop)) >= SAME_CROSSING;
+        apart.then_some(most)
+    }
+
+    /// Counts the calls of a row from here, or gives them their limit when it `has_path`.
+    fn count_calls(&self, beta: f64, has_path: bool) {
+        let Some(engines) = &self.molecule.engines else {
+            return;
+        };
+        let calls = engines
+            .states
+            .each_ref()
+            .map(|state| state.borrow().calls());
+        let known = self.row.get().filter(|row| row.beta == beta);
+        let mut row = known.unwrap_or(RowCalls {
+            beta,
+            before: calls,
+            most: None,
+        });
+        if has_path && row.most.is_none() {
+            let least = CALLS_OF_ROW * self.masses.len() as u64;
+            row.most = Some([0, 1].map(|k| calls[k] + least.max(calls[k] - row.before[k])));
+        }
+        self.row.set(Some(row));
+    }
+
+    /// The refusal of a row whose searches have made all calls that [`Self::most_calls`] allows. No
+    /// finer mesh goes on then.
+    fn out_of_calls(&self, beta: f64) -> Option<SiError> {
+        let engines = self.molecule.engines.as_ref()?;
+        let most = self.most_calls(beta)?;
+        let before = self.row.get()?.before;
+        let of_row = (engines.states.iter().zip(most).zip(before))
+            .filter(|((state, most), _)| state.borrow().calls() >= *most)
+            .map(|((_, most), before)| most - before)
+            .next()?;
+        let refusal = SiError::runtime(format!(
+            "the harmonic surfaces have a second crossing, and a finer mesh lost the path of this \
+             crossing point. The search did not find it again within {of_row} calls of an engine"
+        ));
+        self.refused.borrow_mut().keep(beta, &refusal);
+        Some(refusal)
     }
 
     /// The shift of the product at `beta` that the path of engines has.
@@ -6931,6 +7085,15 @@ impl<'a> Channel<'a> {
             }
         }
         Ok(path)
+    }
+
+    /// Whether the search has left `start` for the second crossing of the quadratic surfaces.
+    fn is_at_second_crossing(&self, path: &LobattoGoldenRate, start: &Start, beta: f64) -> bool {
+        let second = self.correlation(beta).and_then(|own| own.convergent_path());
+        let hop = path.orbit.hop();
+        second.is_ok_and(|second| {
+            distance(hop, &self.geometry(&second.hop)) < 0.5 * distance(hop, &start.hop)
+        })
     }
 
     /// [`Self::search`], whose path is a start for the next one.
@@ -7394,6 +7557,7 @@ impl ThermalPaths for Channel<'_> {
             return Err(refusal);
         }
         self.refused.borrow_mut().begin();
+        self.count_calls(beta, false);
         // A finer mesh does not change which path is the right one.
         if let Some(SecondPath::Missing(error)) = self.second(beta) {
             return Err(error);
@@ -7419,13 +7583,23 @@ impl ThermalPaths for Channel<'_> {
             None => solve(self.first_starts(beta), beta),
         };
         let alone = last.is_none();
-        let mut found = match last {
+        // Few elements lose the path on the way down, and what they have last is no start for more
+        // of them.
+        let strayed = self.strayed.borrow().clone();
+        let strayed = strayed.filter(|strayed| strayed.beta == beta);
+        let follows = strayed.is_some();
+        let next = last.filter(|_| checked || !follows);
+        let from_start = || match strayed {
+            Some(strayed) => self.cooled(strayed, &again),
+            None => first(),
+        };
+        let mut found = match next {
             Some(last) => again(last, beta).or_else(|_| {
                 *self.last.borrow_mut() = None;
                 checked = false;
-                first()
+                from_start()
             }),
-            None => first(),
+            None => from_start(),
         };
         if let Err(refusal) = &found {
             if self.refused.borrow_mut().settle(beta, refusal) {
@@ -7434,6 +7608,7 @@ impl ThermalPaths for Channel<'_> {
         }
         // A first path that is hard to find from the crossing point is close to one at a
         // higher temperature.
+        let went_away = found.as_ref().is_err_and(is_of_other_crossing) && !follows;
         if let (true, Err(refusal), Some(shift)) = (alone, &found, rise) {
             let known = self.shifts.borrow().clone();
             let cooled = self.cooled_path(shift, beta, coupling, options);
@@ -7445,25 +7620,32 @@ impl ThermalPaths for Channel<'_> {
             found = cooled
                 .map(|path| path.with_lower_product(shift))
                 .map_err(|_| refusal.clone());
-        } else if alone && found.is_err() {
+        } else if (alone || went_away) && found.is_err() {
             let hotter = |step: i32| beta / COOLING.powi(step);
             let warm = (1..=COOLING_STEPS)
                 .find(|step| solve(self.first_starts(hotter(*step)), hotter(*step)).is_ok());
-            for step in (0..warm.unwrap_or(0)).rev() {
-                let Some(last) = self.next_start(hotter(step)) else {
-                    break;
-                };
-                found = again(last, hotter(step));
-                if found.is_err() {
-                    break;
+            let path = self.last.borrow().clone();
+            if let Some(warm) = path.filter(|_| went_away && warm.is_some()) {
+                let end = None;
+                found = self.cooled(Strayed { beta, warm, end }, &again);
+            } else {
+                for step in (0..warm.unwrap_or(0)).rev() {
+                    let Some(last) = self.next_start(hotter(step)) else {
+                        break;
+                    };
+                    found = again(last, hotter(step));
+                    if found.is_err() {
+                        break;
+                    }
                 }
             }
         }
-        let mut found = found?;
+        let mut found = found.map_err(|why| self.out_of_calls(beta).unwrap_or(why))?;
         if !checked {
             found = self.lowest_path(found, beta, coupling, options)?;
         }
         self.require_symmetry(&found)?;
+        self.count_calls(beta, true);
         let judged = (beta, found.orbit.action(), self.second(beta));
         self.judged.borrow_mut().push(judged);
         Ok(found)
@@ -11025,6 +11207,98 @@ mod tests {
         assert_eq!(only.ln_error, None);
         let warning = only.warning.unwrap();
         assert!(warning.contains("engines do not have"), "{warning}");
+    }
+
+    /// Five atoms whose harmonic surfaces cross a second time.
+    fn two_crossings() -> Molecule {
+        let height = 7.553_048_607_927_789 * KCAL_MOL;
+        let [minimum, reactant, product] =
+            [("minimum", 0.0), ("reactant", height), ("product", height)].map(|(state, energy)| {
+                let file = format!("testdata/two_crossings_{state}.json");
+                let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+                let mut point = SurfacePoint::read(&file).unwrap();
+                point.energy_hartree = energy;
+                point
+            });
+        let place = |point: &SurfacePoint| (point.elements.clone(), point.coordinates_bohr.clone());
+        let [(atoms, well), (same, crossing)] = [&minimum, &reactant].map(place);
+        Molecule::new(
+            &[12.0, 13.0, 14.0, 16.0, 19.0],
+            (atoms, well, State::of_point(minimum)),
+            (same, crossing, [reactant, product].map(State::of_point)),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Below 12.5 K the search goes from the crossing point to the second crossing. The expected
+    /// path is that of a separate program with up to 2816 beads, followed from 100 K. It ends
+    /// at 12.2 K, where the second derivative of the action by the time vanishes.
+    #[test]
+    fn a_path_is_followed_past_a_second_crossing_until_it_ends() {
+        let molecule = two_crossings();
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let beta = |kelvin: f64| 1.0 / (KB_HARTREE * kelvin);
+        let Ok(found) = instanton(channel, beta(12.4), 2e-5) else {
+            panic!("no path at 12.4 K")
+        };
+        let action = found.orbit.action();
+        assert!((action - 41.6398).abs() < 1e-3, "{action}");
+        // From a warm path the way down is short. Its end is that of the path on a second mesh too,
+        // and then no finer one is tried.
+        let (cold, warm) = (beta(11.8), channel.last.borrow().clone().unwrap());
+        let end = None;
+        *channel.strayed.borrow_mut() = Some(Strayed {
+            beta: cold,
+            warm,
+            end,
+        });
+        for settled in [false, true] {
+            let refusal = channel.path(cold, 2e-5, &channel.options(cold));
+            let reason = refusal.map(|path| path.orbit.action()).unwrap_err();
+            let reason = reason.to_string();
+            assert!(reason.contains("went to the second crossing"), "{reason}");
+            assert_eq!(channel.is_settled(cold), settled);
+        }
+
+        // Engines follow it to the same path as files.
+        let molecule = turning_engines(two_crossings());
+        let engines = &molecule.channels(Rotation::Without).unwrap()[0];
+        let (cold, warm) = (beta(13.5), beta(15.0));
+        let found = instanton(channel, warm, 2e-5).ok().unwrap();
+        let warm = (warm, Start::of_path(&found, warm));
+        let follow = |channel: &Channel| {
+            *channel.last.borrow_mut() = Some(warm.clone());
+            let (beta, warm, end) = (cold, warm.clone(), None);
+            *channel.strayed.borrow_mut() = Some(Strayed { beta, warm, end });
+            let path = channel.path(cold, 2e-5, &channel.options(cold));
+            path.map(|path| path.orbit.action())
+        };
+        let [files, own] = [channel, engines].map(|channel| follow(channel).unwrap());
+        assert!((files - own).abs() < 1e-3, "{files} {own}");
+        // The row had a path. Without calls left there is no finer mesh.
+        let row = engines.row.get().unwrap();
+        assert!(row.most.unwrap()[0] >= row.before[0] + 300_000);
+        let most = Some(row.before);
+        engines.row.set(Some(RowCalls { most, ..row }));
+        let reason = follow(engines).unwrap_err().to_string();
+        assert!(reason.contains("did not find it again"), "{reason}");
+        assert!(engines.is_settled(cold));
+
+        // They do not take the path at the second crossing. The files give it as a start, because a
+        // search that has to stay next to the second crossing does.
+        let cold = beta(12.3);
+        let correlation = channel.correlation(cold).unwrap();
+        let second = correlation.convergent_path().unwrap();
+        let second = channel.placed(Start::of_harmonic(&correlation, &second));
+        let near = channel.harmonic_start(cold).unwrap().0;
+        let options = channel.options(cold);
+        let other = channel.search([second, near.clone()], cold, 2e-5, &options, true);
+        let other = Start::of_path(&other.unwrap(), cold);
+        engines.row.set(None);
+        let refusal = engines.search([near, other], cold, 2e-5, &engines.options(cold), true);
+        let reason = refusal.map(|path| path.orbit.action()).unwrap_err();
+        assert!(is_of_other_crossing(&reason), "{reason}");
     }
 
     /// The transform has its stationary temperature where the harmonic surfaces have none.

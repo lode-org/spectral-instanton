@@ -9,8 +9,8 @@ warning says where it is the larger one. The CSV columns `bar_jump_fluctuations`
 and `bar_jump_next_order` have the two numbers beside the bar.
 On a model with a bent path and a jump of
 8 % of the largest gradient, it was up to 0.46 in `ln_kappa`, with a bar of 0.04.
-On a smooth surface rates and bars stay as they were, and the search takes 1 to 3 %
-of the calls of a row.
+On a smooth surface rates and bars stay as they were, and the search takes at
+most a few hundred calls of the forces for each orbit.
 
 Every route of the orbit search now accepts an orbit whose residual falls slowly
 because the force jumps, once more cosines hardly move the orbit. Before, only

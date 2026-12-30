@@ -1129,7 +1129,8 @@ pub struct StoppingBar {
     pub force_jump: Option<f64>,
     /// Change of `ln κ` by the jumps on the orbit that the determinant leaves
     /// out, because the orbit turns round closer to them than its fluctuations
-    /// are wide. `force_jump` is at least as large.
+    /// are wide, or because noise of the products hides what they do.
+    /// `force_jump` is at least as large.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kicks_left_out: Option<f64>,
     /// Expected size of what the jumps in the determinant do to `ln κ` at the
@@ -7436,6 +7437,25 @@ mod tests {
                 assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
             }
         }
+    }
+
+    /// With the kick of a small jump the determinant settles only at the noise that the
+    /// smeared jump puts into the products, at 7e-3.
+    #[test]
+    fn a_kick_that_noise_hides_is_left_out() {
+        quartic::JUMP.set([0.008508, 1.57e-3, 0.0]);
+        quartic::WIDER.set(0.014562 / quartic::NARROW[1]);
+        let mut config = narrow_config(&[437.64], Strictness::Production);
+        config.determinant = crate::DeterminantRoute::Interpolated;
+        let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+        quartic::JUMP.set([0.0; 3]);
+        quartic::WIDER.set(1.0);
+        let (value, bar) = (row.ln_kappa.expect("a rate"), row.stopping_bar);
+        let total = bar.total.expect("a bar");
+        // An integral over the barrier, without a determinant.
+        assert!((value - 13.462_814).abs() <= total, "{value} {total:e}");
+        assert!(total < 1.0e-3, "{total:e}");
+        assert!(bar.kicks_left_out.is_some_and(|kick| kick > 0.0));
     }
 
     /// The row starts again with a shorter step, and its points split where the curvature

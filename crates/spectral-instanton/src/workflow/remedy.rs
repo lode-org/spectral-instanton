@@ -135,6 +135,7 @@ impl Remedies {
             .chain(row.bend.iter_mut().flat_map(|part| &mut part.refusal))
             .chain((row.bend_estimate.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.straightening.iter_mut()).flat_map(|part| &mut part.refusal))
+            .chain((row.next_hill.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.internal_rotation.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.anharmonic.iter_mut()).flat_map(|part| &mut part.refusal))
             .chain((row.reactant_level.iter_mut()).flat_map(|part| &mut part.refusal));

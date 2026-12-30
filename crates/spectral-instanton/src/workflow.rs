@@ -50,6 +50,7 @@ const LARGEST_STEP_CHANGE: f64 = 0.05;
 
 mod anharmonic;
 mod crossover;
+mod next_hill;
 mod rate_constant;
 mod reactant_level;
 pub(crate) mod remedy;
@@ -490,6 +491,10 @@ pub struct RateRecord {
     /// saddle, or straight beside a bent one. `None` where both have one shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub straightening: Option<StraighteningSummary>,
+    /// The higher hill behind the dip that the orbit from the saddle ends in. `None`
+    /// where no orbit ends in a dip too shallow for a level of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_hill: Option<NextHillSummary>,
     /// The rate integrated over an internal rotation and the Gaussian rate,
     /// side by side. `None` when the configuration names no rotation.
     pub internal_rotation: Option<RotationSummary>,
@@ -866,6 +871,31 @@ pub struct StraighteningSummary {
     pub shift: Option<f64>,
     pub evaluations: UniformCalls,
     /// Why there is no shift.
+    pub refusal: Option<String>,
+}
+
+/// See [`crate::next_hill`]. Energies are in hartree.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct NextHillSummary {
+    /// Whether the row has the orbit over both hills. Otherwise it has the one that
+    /// ends in the dip, and is uncertain.
+    pub crossed: bool,
+    /// Depth of the dip below the saddle.
+    pub dip_depth: Option<f64>,
+    /// Lowest level of the dip above the saddle, with the zero-point energies of all
+    /// modes at both.
+    pub dip_level: Option<f64>,
+    /// Top of the next hill above the saddle.
+    pub height: Option<f64>,
+    /// `ln κ` of the orbit that ends in the dip.
+    pub ln_kappa_to_the_dip: Option<f64>,
+    /// What a wave on the line over both hills changes in `ln κ` against the actions
+    /// on that line.
+    pub wave: Option<f64>,
+    /// The part of the bar for what the orbit leaves out.
+    pub bar: Option<f64>,
+    pub evaluations: UniformCalls,
+    /// Why the row has no orbit over both hills.
     pub refusal: Option<String>,
 }
 
@@ -1294,11 +1324,12 @@ impl TotalEvaluations {
         let estimate = (row.bend_estimate.as_ref()).map(|estimate| estimate.evaluations);
         let straightening = (row.straightening.as_ref()).map(|bend| bend.evaluations);
         let resonance = (row.resonance.as_ref()).map(|check| check.evaluations);
+        let hill = row.next_hill.as_ref().map(|hill| hill.evaluations);
         let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
             .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
             .chain(
                 (uniform.into_iter().chain(estimate))
-                    .chain(straightening.into_iter().chain(resonance))
+                    .chain(straightening.into_iter().chain(resonance).chain(hill))
                     .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
             );
         let mut total = Self::default();
@@ -1571,6 +1602,7 @@ fn run_surface(
                         bend: None,
                         bend_estimate: None,
                         straightening: None,
+                        next_hill: None,
                         total_evaluations: None,
                         internal_rotation: None,
                         anharmonic: None,
@@ -2616,6 +2648,7 @@ fn run_rows<P: Pes>(
     let mut first_rate: Option<FirstRate> = None;
     // Whether the row looks for another orbit than the one that no integral took.
     let mut searches = false;
+    let mut hills = next_hill::Seen::default();
     while let Some(&temperature) = temperatures.get(report.results.len()) {
         let (started, first) = again
             .take()
@@ -2821,6 +2854,41 @@ fn run_rows<P: Pes>(
             loosened = Some(announce(noisy.insert(found)));
         };
         let mut orbit = orbit.into_inner();
+        let (mut result, mut behind) = (result, None);
+        let solved_rate = |row: &RateRecord| row.components.action.zip(row.ln_kappa);
+        if let (Ok(Some(rate)), Some(small)) = (result.as_ref().map(solved_rate), &orbit) {
+            let turns = config.internal_rotation.is_some();
+            let looked = next_hill::look(
+                loosened.as_ref().unwrap_or(config),
+                pes,
+                &system,
+                beta,
+                (small, Some(rate)),
+                turns.then_some(next_hill::NO_INTEGRAL),
+                &mut hills,
+                &mut monitor,
+            );
+            if let Some((summary, crossed)) = looked {
+                if let Some((mut rate, over)) = crossed {
+                    match sample_orbit(pes, &mut rate) {
+                        Ok(file) => {
+                            report.orbit_file = file;
+                            let small = result.as_ref().map(|row| &row.evaluations);
+                            let before = small.map_or((0, 0), |calls| (calls.forces, calls.hvps));
+                            let mut row = record_from_cold(temperature, rate.clone(), started);
+                            row.evaluations.forces += before.0;
+                            row.evaluations.hvps += before.1;
+                            row.evaluations.orbit_hvps += before.1;
+                            result = Ok(row);
+                            (solved, orbit, interpolation) = (Some(rate), Some(over), None);
+                            gradients = None;
+                        }
+                        Err(error) => result = Err(error),
+                    }
+                }
+                behind = Some(summary);
+            }
+        }
         let config = loosened.as_ref().unwrap_or(config);
         let lost = noisy.is_some() && result.as_ref().is_err_and(SiError::can_be_noise);
         lost_to_noise.push(lost);
@@ -2908,6 +2976,7 @@ fn run_rows<P: Pes>(
             record.stopping_bar.interpolation = direct.is_none().then_some(change);
             record.evaluations.determinant_fallback = direct;
         }
+        record.next_hill = behind.clone();
         apply_surface_delta(&mut record, &previous, &current);
         if let (Some(requests), Some(asked)) =
             (&mut record.evaluations.solver_force_requests, gradients)
@@ -3127,6 +3196,28 @@ fn run_rows<P: Pes>(
             previous = current;
             record.wall_seconds = started.elapsed().as_secs_f64();
         }
+        // An integral over a soft mode makes a new row, and can have started from an orbit
+        // that has no rate of its own.
+        if crossover::integrated_formula(&record).is_some() {
+            if behind.is_none() && !failed {
+                behind = (orbit.as_ref()).and_then(|small| {
+                    let looked = next_hill::look(
+                        config,
+                        pes,
+                        &system,
+                        beta,
+                        (small, None),
+                        Some(next_hill::NO_INTEGRAL),
+                        &mut hills,
+                        &mut monitor,
+                    );
+                    looked.map(|(summary, _)| summary)
+                });
+                previous = monitor(pes);
+                record.wall_seconds = started.elapsed().as_secs_f64();
+            }
+            record.next_hill = behind;
+        }
         // The products before and after a change of the step do not belong to one rate.
         let stepped = previous.shorter_step != shorter_step;
         // An integral over a soft mode comes first, also after a change of the step.
@@ -3183,7 +3274,13 @@ fn run_rows<P: Pes>(
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }
         }
-        if config.anharmonic.is_some() && record.straightening.is_some() {
+        if config.anharmonic.is_some() && record.next_hill.is_some() {
+            record.anharmonic = Some(AnharmonicSummary::refused(
+                "the orbit from the saddle ends in a dip beside it, and the correction starts from \
+                 the orbits there"
+                    .to_string(),
+            ));
+        } else if config.anharmonic.is_some() && record.straightening.is_some() {
             record.anharmonic = Some(AnharmonicSummary::refused(
                 "the orbit is bent and the saddle straight, or the other way round, and the \
                  correction takes one count of rotations for both"
@@ -3635,9 +3732,13 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
     if row_is_refused(record.status, record.refusal.is_some()) {
         return;
     }
+    // The look at the next hill has a count of its own.
+    let hill = (record.next_hill.as_ref())
+        .map(|hill| hill.evaluations)
+        .unwrap_or_default();
     if let (Some(before), Some(after)) = (before.force_calls, after.force_calls) {
         record.evaluations.solver_force_requests = Some(record.evaluations.forces);
-        record.evaluations.forces = after - before;
+        record.evaluations.forces = (after - before).saturating_sub(hill.forces);
     }
     if let (Some(before), Some(after)) = (before.engine_calls, after.engine_calls) {
         record.evaluations.engine_calls = Some(after - before);
@@ -3646,7 +3747,8 @@ fn apply_surface_delta(record: &mut RateRecord, before: &SurfaceSnapshot, after:
         record.evaluations.exact_hvps = Some(after - before);
     }
     if let (Some(before), Some(after)) = (before.hessians, after.hessians) {
-        record.evaluations.hessians = Some(after - before);
+        let hill = hill.hessians.unwrap_or(0);
+        record.evaluations.hessians = Some((after - before).saturating_sub(hill));
     }
     if let (Some(before), Some(after)) = (before.gp, after.gp) {
         record.evaluations.gpridge = Some(GpridgeStats {
@@ -3805,6 +3907,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         bend: None,
         bend_estimate: None,
         straightening: None,
+        next_hill: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -3835,6 +3938,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         bend: None,
         bend_estimate: None,
         straightening: None,
+        next_hill: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -8171,6 +8275,7 @@ mod tests {
             bend: None,
             bend_estimate: None,
             straightening: None,
+            next_hill: None,
             total_evaluations: None,
             internal_rotation: None,
             anharmonic: None,
@@ -8186,6 +8291,19 @@ mod tests {
             rate_constant: None,
             reactant_level: None,
         };
+        let mut beside_a_hill = ok.clone();
+        beside_a_hill.next_hill = Some(NextHillSummary {
+            evaluations: UniformCalls {
+                forces: 3,
+                hvps: 0,
+                hessians: Some(1),
+            },
+            ..NextHillSummary::default()
+        });
+        apply_surface_delta(&mut beside_a_hill, &before, &after);
+        let total = TotalEvaluations::of_row(&beside_a_hill, 2, &after).expect("a rate");
+        assert_eq!((total.forces, total.hessians), (8, Some(2)));
+
         apply_surface_delta(&mut ok, &before, &after);
         assert_eq!(ok.evaluations.forces, 8);
         assert_eq!(ok.evaluations.solver_force_requests, Some(4));
@@ -8921,6 +9039,7 @@ mod tests {
             },
             bend_estimate: None,
             straightening: None,
+            next_hill: None,
             total_evaluations: None,
             evaluations: Evaluations {
                 hvp_step_bohr: None,
@@ -10190,6 +10309,73 @@ mod tests {
             &mut report,
         );
         report
+    }
+
+    /// The exact rates are those of a wave on the same barrier.
+    #[test]
+    fn a_higher_hill_behind_a_shallow_dip_is_crossed_with_the_first() {
+        use crate::next_hill::tests::{Second, TwoHills, MASSES};
+        let run_on = |route: &str, second: Second, temperatures: &[f64]| {
+            let mut pes = TwoHills::straight(second);
+            let saddle = pes.saddle();
+            let geometry = Geometry {
+                symbols: vec!["H".to_string()],
+                coordinates_bohr: saddle.to_vec(),
+                masses_au: MASSES.to_vec(),
+                cell_angstrom: [0.0; 9],
+                periodic_axes: [false; 3],
+                fixed: vec![false; 2],
+            };
+            let mut config = proton(route);
+            config.uniform = Some(true);
+            config.temperatures = temperatures.to_vec();
+            let mut report = report_of(measurement_row("ok", None));
+            report.results.clear();
+            let energy = pes.energy(saddle);
+            let command = WorkflowCommand::Rate;
+            run_generic(&config, command, &geometry, energy, &mut pes, &mut report);
+            report.results
+        };
+        let run = |second, temperatures: &[f64]| run_on("", second, temperatures);
+        let rows = run(Second::From(0.1), &[116.0823, 96.7353]);
+        for (row, exact) in rows.iter().zip([11.369, 16.827]) {
+            assert_eq!(row.status, "ok");
+            let hill = row.next_hill.as_ref().expect("a second hill");
+            assert!(hill.crossed && hill.ln_kappa_to_the_dip.is_some_and(|small| small < -10.0));
+            let rate = row.recommended.as_ref().expect("a rate");
+            let bar = rate.bar.expect("a bar");
+            assert!((rate.ln_kappa - exact).abs() < bar && bar < 1.0, "{bar}");
+            let total = row.total_evaluations.as_ref().expect("calls").hvps;
+            assert!(total >= row.evaluations.hvps + hill.evaluations.hvps);
+        }
+        let alone = run(Second::From(0.1), &[96.7353]);
+        let change = alone[0].ln_kappa.zip(rows[1].ln_kappa).map(|(a, b)| a - b);
+        assert!(
+            change.is_some_and(|change| change.abs() < 1.0e-9),
+            "{change:?}"
+        );
+
+        // The other route has the same orbit in the dip.
+        let other = run_on("route = \"uniform\"", Second::From(0.1), &[96.7353]);
+        assert_eq!(other[0].status, "ok", "{:?}", other[0].warning);
+        assert!(other[0].next_hill.as_ref().is_some_and(|hill| hill.crossed));
+        let change = other[0].ln_kappa.zip(rows[1].ln_kappa).map(|(a, b)| a - b);
+        assert!(
+            change.is_some_and(|change| change.abs() < 0.01),
+            "{change:?}"
+        );
+
+        // An integral over a soft mode starts from the orbit in the dip.
+        let turn = "internal_rotation = { axis = [0, 1], rotor = [2], frame = [3] }";
+        let turned = run_on(turn, Second::From(0.1), &[96.7353]);
+        assert_eq!(turned[0].status, "uncertain");
+        let hill = turned[0].next_hill.as_ref().expect("a second hill");
+        assert!(!hill.crossed && hill.refusal.as_deref() == Some(next_hill::NO_INTEGRAL));
+
+        // A well with a level of its own.
+        let rows = run(Second::At(3.0), &[96.7353]);
+        assert_eq!(rows[0].status, "ok");
+        assert!(rows[0].next_hill.is_none());
     }
 
     /// The proton model with a step of the energy that its forces do not have.

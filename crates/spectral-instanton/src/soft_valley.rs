@@ -27,7 +27,7 @@ use crate::spectral::{projection_basis, ExternalMotion};
 use crate::step_error::Orbit;
 
 /// A motion is one of its own where the next vibration is this many times as fast.
-const APART: f64 = 3.0;
+const APART: f64 = 2.0;
 /// Action of a step along the valley, and the longest step in mass-weighted units.
 const STEP: f64 = 0.35;
 const LONGEST: f64 = 12.0;
@@ -856,8 +856,8 @@ mod tests {
     #[test]
     fn only_a_motion_far_from_the_next_one_is_soft() {
         let of = |values: &[f64]| Soft::of(values).map(|soft| soft.at);
-        assert_eq!(of(&[-25.0, 1.0, 9.1, 100.0]), Some(1));
-        assert_eq!(of(&[-25.0, 1.0, 8.9, 100.0]), None);
+        assert_eq!(of(&[-25.0, 1.0, 4.1, 100.0]), Some(1));
+        assert_eq!(of(&[-25.0, 1.0, 3.9, 100.0]), None);
         assert_eq!(of(&[-25.0, 1.0, 1.0, 100.0]), None);
         assert_eq!(of(&[-0.9, 1.0, 20.0]), None);
         assert_eq!(of(&[-2.0, 1.0]), Some(1));

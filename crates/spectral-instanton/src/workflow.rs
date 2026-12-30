@@ -2431,8 +2431,9 @@ fn run_generic_monitored<P: Pes + Send>(
     let given = |energy| reactant_level::Level::of_reactants(energy, 0.0);
     let known = (config.reactant_level_hartree.map(given))
         .or_else(|| found.map(|reaction| reaction.lowest_level(saddle_energy)));
+    let is_known = known.is_some();
     let level = reactant_level::highest(known, sides);
-    if let Some(level) = level {
+    if let Some(level) = &level {
         let system = cold_system(config, geometry, free.as_ref(), saddle_energy);
         match &free {
             None => reactant_level::cut(config, pes, &system, level, report, &mut monitor),
@@ -2446,7 +2447,7 @@ fn run_generic_monitored<P: Pes + Send>(
             ),
         }
     }
-    reactant_level::name_unknown_side(config, known.is_some(), &mut report.results);
+    reactant_level::name_unknown_side(config, is_known, &mut report.results);
     resonance::charge(report);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
@@ -2550,7 +2551,7 @@ fn settle<P: Pes>(
 /// The rows of a surface in the coordinates that the solver moves. `sample`
 /// makes the orbit file at a temperature in kelvin and counts its gradients.
 #[allow(clippy::too_many_arguments)]
-fn run_rows<P: Pes>(
+fn run_rows<P: Pes + Send>(
     config: &WorkflowConfig,
     command: WorkflowCommand,
     geometry: &Geometry,
@@ -3336,14 +3337,7 @@ fn run_rows<P: Pes>(
             }
         }
     }
-    let sides = resonance::check(
-        config,
-        pes,
-        &system,
-        &geometry.symbols,
-        report,
-        &mut monitor,
-    );
+    let sides = resonance::check(config, pes, &system, geometry, report, &mut monitor);
     let coordinates = geometry.coordinates_bohr.len();
     for row in &mut report.results {
         row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
@@ -4100,7 +4094,8 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 "force_noise",
                 "force_noise_allowed",
                 "uniform_bar_soft_modes",
-            ]),
+            ])
+            .chain(reactant_level::choice::CSV_COLUMNS),
         )
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
     let charge = report.charge.as_ref();
@@ -4284,7 +4279,8 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                     of_any_rate(row.stopping_bar.force_noise),
                     of_any_rate(row.stopping_bar.force_noise_allowed),
                     of_any_rate(crossover::soft_modes(row)),
-                ]),
+                ])
+                .chain(reactant_level::choice::cells(row.reactant_level.as_ref())),
             )
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
     }
@@ -8694,7 +8690,7 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,reactant_level_taken,reactant_level_separate_hartree,reactant_level_complex_hartree"
         );
         assert_eq!(
             lines.next().expect("ok row"),

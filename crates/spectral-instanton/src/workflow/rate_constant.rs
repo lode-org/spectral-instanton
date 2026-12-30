@@ -37,6 +37,8 @@ use crate::units::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM};
 use crate::cold::CountedPes;
 use crate::{ColdSystem, DirectionalProduct, Pes, PesDeriv, Phase, SiError, AMU, KB_DEFAULT};
 
+pub(super) mod apart;
+
 /// CODATA 2018.
 const ATOMIC_UNIT_OF_TIME_S: f64 = 2.418_884_326_585_7e-17;
 /// CODATA 2018.
@@ -703,6 +705,8 @@ impl Reaction {
                 bar: 0.0,
                 moved: [0.0; 2],
                 extrapolated: false,
+                change: 0.0,
+                slope: 0.0,
             }
         };
         let energy = apart.energy;
@@ -991,6 +995,9 @@ struct Apart {
     /// See [`Reaction::moved`].
     moved: [f64; 2],
     extrapolated: bool,
+    /// What twice the distance changes, and the slope there. See [`CHARGED`].
+    change: f64,
+    slope: f64,
 }
 
 impl Pair<'_> {
@@ -1053,6 +1060,8 @@ impl Pair<'_> {
             bar: bound,
             moved: [0.0; 2],
             extrapolated: false,
+            change,
+            slope,
         };
         if !charged || bound <= accuracy || !self.farther {
             return Ok(left);
@@ -1075,6 +1084,7 @@ impl Pair<'_> {
                     body.displacement(&take(&gradient, atoms))
                 }),
                 extrapolated: true,
+                ..left
             }
         } else {
             left

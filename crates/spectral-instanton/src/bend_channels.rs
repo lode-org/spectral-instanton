@@ -219,6 +219,10 @@ pub(crate) struct BendPath {
     others: f64,
     ends: [PathEnd; 2],
     shapes: [Vec<f64>; 2],
+    /// Number of rotations of the saddle.
+    rotations: f64,
+    /// Energy from the saddle below which nothing comes in.
+    floor: f64,
 }
 
 /// `None` where the saddle has no degenerate bend.
@@ -287,6 +291,8 @@ pub(crate) fn bend_path<P: Pes>(
         crossover,
         bend,
         others,
+        rotations: middle.turns.count(),
+        floor: f64::NEG_INFINITY,
     }))
 }
 
@@ -758,6 +764,21 @@ impl BendPath {
         self.ends
     }
 
+    /// Half the frequencies of the saddle across the path.
+    pub(crate) fn zero_point(&self) -> f64 {
+        self.others + self.bend
+    }
+
+    pub(crate) fn rotations(&self) -> f64 {
+        self.rotations
+    }
+
+    /// Leave out what comes in with less than `energy` above the saddle, where the free
+    /// molecules lie higher than the complex at the end of the path.
+    pub(crate) fn open_from(&mut self, energy: f64) {
+        self.floor = self.floor.max(energy);
+    }
+
     /// The geometry at both ends in bohr.
     pub(crate) fn shapes(&self) -> &[Vec<f64>; 2] {
         &self.shapes
@@ -877,12 +898,12 @@ struct Momentum {
     levels: Vec<[f64; MOST_CHANNELS]>,
     /// Overlaps of the states at a point with those at the point before.
     overlaps: Vec<[f64; MOST_CHANNELS * MOST_CHANNELS]>,
-    /// Lowest energy that is open at both ends.
+    /// Lowest energy that is open at both ends and from which anything comes in.
     threshold: f64,
 }
 
 impl Momentum {
-    fn new(profile: &Profile, l: usize, scale: f64) -> Result<Self, SiError> {
+    fn new(profile: &Profile, l: usize, scale: f64, floor: f64) -> Result<Self, SiError> {
         let n = RADIAL;
         let radial = Radial::new(l, scale);
         let states = (0..profile.potential.len())
@@ -916,7 +937,7 @@ impl Momentum {
         let last = levels.len() - 1;
         Ok(Self {
             weight: if l == 0 { 1.0 } else { 2.0 },
-            threshold: levels[0][0].max(levels[last][0]),
+            threshold: levels[0][0].max(levels[last][0]).max(floor),
             levels,
             overlaps,
         })
@@ -1006,7 +1027,9 @@ impl Momentum {
     fn ln_semiclassical(&self, n: usize, betas: &[f64], top: f64) -> Vec<f64> {
         let last = self.levels.len() - 1;
         let of_channel = |a: usize| -> Vec<f64> {
-            let start = self.levels[0][a].max(self.levels[last][a]);
+            let start = self.levels[0][a]
+                .max(self.levels[last][a])
+                .max(self.threshold);
             let step = (self.threshold + top * WAVENUMBER - start) / COUNTED as f64;
             if step.is_nan() || step <= 0.0 {
                 return vec![f64::NEG_INFINITY; betas.len()];
@@ -1405,7 +1428,7 @@ pub(crate) fn channel_rates(path: &BendPath, betas: &[f64]) -> Result<Vec<Channe
         let mut found: Vec<Spectrum> = Vec::new();
         for l in 0..MOST_MOMENTA {
             if momenta.len() == l {
-                momenta.push(Momentum::new(&profile, l, 0.55 * path.bend)?);
+                momenta.push(Momentum::new(&profile, l, 0.55 * path.bend, path.floor)?);
             }
             let momentum = &momenta[l];
             let top = top_above(momentum, highest);
@@ -1511,6 +1534,8 @@ mod tests {
             }),
             shapes: Default::default(),
             stations,
+            rotations: 2.0,
+            floor: f64::NEG_INFINITY,
         }
     }
 

@@ -4,6 +4,7 @@
 use std::fmt::Write;
 
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
+use super::reactant_level::choice::UNDECIDED;
 use super::remedy::Remedies;
 use super::{
     above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, BEND_UNFINISHED,
@@ -99,7 +100,12 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         let unchecked = (row.resonance.as_ref())
             .and_then(|check| check.refusal.as_ref())
             .map(|reason| format!("not checked for a resonance of the bend: {reason}"));
-        for text in warning.into_iter().chain(unchecked) {
+        // An undecided one is in the warning.
+        let choice = (row.reactant_level.as_ref())
+            .and_then(|level| level.choice.as_ref())
+            .filter(|choice| choice.taken != UNDECIDED)
+            .map(|choice| format!("taken as {}: {}", choice.taken, choice.text));
+        for text in choice.into_iter().chain(warning).chain(unchecked) {
             match warnings.iter_mut().find(|(_, same)| *same == text) {
                 Some((kelvin, _)) => *kelvin += &format!(", {}", row.temperature_k),
                 None => warnings.push((row.temperature_k.to_string(), text)),

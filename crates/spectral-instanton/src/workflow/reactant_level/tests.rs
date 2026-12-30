@@ -165,8 +165,8 @@ fn a_rate_that_keeps_the_energies_below_the_level_says_so() {
 #[test]
 fn the_bar_of_the_level_goes_into_the_rate() {
     let level = |bar| Level::of_reactants(0.0, bar);
-    assert!(known(level(1.0e-4), 60.0).is_ok());
-    let reason = known(level(0.08), 60.0).expect_err("17558 cm^-1");
+    assert!(known(&level(1.0e-4), 60.0).is_ok());
+    let reason = known(&level(0.08), 60.0).expect_err("17558 cm^-1");
     assert!(
         reason.contains("17558 cm^-1") && reason.contains("separation_angstrom"),
         "{reason}"
@@ -253,6 +253,7 @@ fn end(level_hartree: f64, free_rotations: f64) -> PathEnd {
 }
 
 fn sides(ends: [PathEnd; 2], reactant_end: Option<usize>) -> Option<Sides> {
+    let ends = ends.each_ref().map(Level::of_end);
     Some(Sides { ends, reactant_end })
 }
 
@@ -281,20 +282,20 @@ fn molecule(top: &str) -> WorkflowConfig {
 #[test]
 fn the_higher_side_is_the_level_unless_the_reactants_are_as_high() {
     let ends = sides([end(0.010, 0.0), end(0.012, 1.5)], None);
-    let found = |known: Option<f64>, ends| {
+    let found = |known: Option<f64>, ends: &Option<Sides>| {
         let known = known.map(|energy| Level::of_reactants(energy, 2.0e-4));
-        let level = highest(known, ends)?;
+        let level = highest(known, ends.clone())?;
         Some((level.energy, level.bar?, level.free_rotations))
     };
     let of_path = Some((0.012, 1.0e-4, Some(1.5)));
-    assert_eq!(found(None, ends), of_path);
-    assert_eq!(found(Some(0.010), ends), of_path);
+    assert_eq!(found(None, &ends), of_path);
+    assert_eq!(found(Some(0.010), &ends), of_path);
     // Within what both are known to, and above.
     for known in [0.0118, 0.013] {
-        assert_eq!(found(Some(known), ends), Some((known, 2.0e-4, None)));
+        assert_eq!(found(Some(known), &ends), Some((known, 2.0e-4, None)));
     }
-    assert_eq!(found(Some(0.010), None), Some((0.010, 2.0e-4, None)));
-    assert_eq!(found(None, None), None);
+    assert_eq!(found(Some(0.010), &None), Some((0.010, 2.0e-4, None)));
+    assert_eq!(found(None, &None), None);
 }
 
 #[test]
@@ -309,7 +310,7 @@ fn a_bound_reactant_keeps_its_rate_and_a_higher_product_does_not() {
             bound,
             ..Level::of_reactants(energy, 0.0)
         });
-        highest(known, ends).map(|level| (level.energy, level.bound))
+        highest(known, ends.clone()).map(|level| (level.energy, level.bound))
     };
     assert_eq!(found(None), Some((0.012, true)));
     assert_eq!(found(Some((0.010, true))), Some((0.012, false)));
@@ -321,19 +322,21 @@ fn a_bound_reactant_keeps_its_rate_and_a_higher_product_does_not() {
 #[test]
 fn the_end_of_the_reactants_does_not_count_against_their_known_level() {
     let known = Level::of_reactants(0.010, 1.0e-5);
-    let found = |ends: [f64; 2], side: Option<usize>, known: Option<Level>| {
+    let found = |ends: [f64; 2], side: Option<usize>, known: Option<&Level>| {
         let ends = ends.map(|level| end(level, 0.5));
-        highest(known, sides(ends, side)).expect("a level").energy
+        highest(known.cloned(), sides(ends, side))
+            .expect("a level")
+            .energy
     };
     // The path stops above the separate reactants, and the products are lower.
-    assert_eq!(found([0.0102, 0.002], Some(0), Some(known)), 0.010);
-    assert_eq!(found([0.002, 0.0102], Some(1), Some(known)), 0.010);
+    assert_eq!(found([0.0102, 0.002], Some(0), Some(&known)), 0.010);
+    assert_eq!(found([0.002, 0.0102], Some(1), Some(&known)), 0.010);
     // The products are higher, whichever end is nearer to the known level.
-    assert_eq!(found([0.0102, 0.0115], Some(0), Some(known)), 0.0115);
-    assert_eq!(found([0.007, 0.0105], Some(0), Some(known)), 0.0105);
-    assert_eq!(found([0.0120, 0.0105], Some(0), Some(known)), 0.0105);
+    assert_eq!(found([0.0102, 0.0115], Some(0), Some(&known)), 0.0115);
+    assert_eq!(found([0.007, 0.0105], Some(0), Some(&known)), 0.0105);
+    assert_eq!(found([0.0120, 0.0105], Some(0), Some(&known)), 0.0105);
     // Nobody knows which end it is, or how high the separate reactants are.
-    assert_eq!(found([0.0102, 0.002], None, Some(known)), 0.0102);
+    assert_eq!(found([0.0102, 0.002], None, Some(&known)), 0.0102);
     assert_eq!(found([0.0102, 0.002], Some(0), None), 0.0102);
 }
 
@@ -387,7 +390,7 @@ fn a_row_that_needs_an_unknown_level_is_not_ok() {
             bar,
             ..Level::of_end(&open(0.01))
         };
-        let reason = known(level, 200.0).expect_err("a level that is not known");
+        let reason = known(&level, 200.0).expect_err("a level that is not known");
         leave(&mut row, &mut summary, None, &reason);
         (row.status, row.warning.unwrap_or_default())
     };
@@ -605,7 +608,7 @@ fn changed_on_a_level(
     change(&mut report.results);
     let quantum = super::super::KB_DEFAULT * CROSSOVER;
     let level = Level::of_reactants(system.e_ts - depth * quantum, 0.0);
-    cut(&config, &mut barrier, &system, level, &mut report, monitor);
+    cut(&config, &mut barrier, &system, &level, &mut report, monitor);
     report.results
 }
 

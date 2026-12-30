@@ -1609,10 +1609,12 @@ fn a_deep_well_gives_no_levels_to_the_others() {
     assert!(ratio.ln().abs() < 0.3, "{report}");
 }
 
-/// The third minimum has no level of its own. The rate is 1.35 times that of the exact levels.
+/// The third minimum has no level of its own. The rate is 1.35 times the exact one, which shows it.
+/// A product that turns up again far away has no exact rate, and the row says what is missing. The
+/// average over its levels is thousands of times too high there and does not refuse the row.
 #[test]
 fn a_minimum_without_a_level_next_to_the_crossing_has_a_warning() {
-    let model = one_barrier_more(
+    let mut model = one_barrier_more(
         [
             0.0,
             0.021_198_361_466_401_895,
@@ -1628,6 +1630,15 @@ fn a_minimum_without_a_level_next_to_the_crossing_has_a_warning() {
     );
     let report = model.run("flat-minimum", &[2.014], &[226.2]);
     let row = &report["results"][0];
+    let ratio = number(row, "rate_per_s") / number(row, "exact_rate_per_s");
+    assert!((ratio - 1.35).abs() < 0.01, "{row}");
+    let error = number(row, "ln_rate_error");
+    assert!(error >= ratio.ln(), "{row}");
+
+    model.product.push(term(1e-4, "x", 2));
+    let report = model.run("flat-minimum-bound", &[2.014], &[226.2]);
+    let row = &report["results"][0];
+    assert!(number(row, "rate_per_s") > 0.0, "{row}");
     assert_eq!(row["status"], "approximate", "{row}");
     let warning = row["warning"].as_str().unwrap();
     assert!(

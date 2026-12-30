@@ -23,7 +23,7 @@ use super::bound_to_free::{BoundToFree, ExactRate};
 use super::correlation::Correlation;
 use super::coupled_levels::{coupled_rate, CoupledLevelsRecord, CoupledRate};
 use super::harmonic_orders::{harmonic_orders, HarmonicOrders};
-use super::known_rate::{KnownRate, ONE_COORDINATE};
+use super::known_rate::KnownRate;
 use super::line_check::Line;
 use super::line_integral::{beside_barrier, integral_over_leading, ln_over_classical};
 use super::line_paths::{CrossingLines, LinePath, OnLine};
@@ -2056,22 +2056,23 @@ impl Diabatic {
             }
             None => record.with_a_number(),
         };
-        // A rate that is known does not bring back a refused row.
-        let has_rate = record.rate_per_s.is_some() && exact.is_err() && with_known;
+        // Only an exact rate brings back a refused row.
+        let may_be_known = exact.is_err() && with_known;
+        let has_rate = record.rate_per_s.is_some() && may_be_known;
         let in_row = |known: KnownRate| KnownRate {
             ln_rate: known.ln_rate - per_second,
             ..known
         };
-        // The exact rate has what comes back from a barrier of the product, the others do not.
-        let comes_back = |known: &KnownRate| match known.source {
-            ONE_COORDINATE => None,
-            _ => closed.clone(),
-        };
-        let known = has_rate.then(|| self.known_exactly(beta)).flatten();
+        let known = may_be_known.then(|| self.exact_in_one_coordinate(beta));
+        let known = known.flatten().or_else(|| {
+            let quadratic = has_rate.then(|| self.of_quadratic_states(beta));
+            quadratic.flatten()
+        });
         let is_known = known.is_some();
         let record = match known {
             Some(known) => {
-                let closed = comes_back(&known);
+                // The exact rate has what comes back from a barrier of the product.
+                let closed = closed.clone().filter(|_| !known.is_exact);
                 record.with_known_rate(in_row(known), closed, further.clone())
             }
             None => record,

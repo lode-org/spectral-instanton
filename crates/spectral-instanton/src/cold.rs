@@ -1047,6 +1047,24 @@ pub struct CarriedFallback {
     pub hvps: u64,
 }
 
+/// The Hessians at the nodes of the orbit of a rate, for the integral over its
+/// bend. They are no part of the rate: it has none after a checkpoint, and two
+/// rates are equal without them.
+#[derive(Clone, Default)]
+pub(crate) struct AtNodes(pub(crate) Option<std::sync::Arc<NodalCurvature>>);
+
+impl PartialEq for AtNodes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for AtNodes {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_tuple("AtNodes").field(&self.0.is_some()).finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColdRate {
     pub log_kappa: f64,
@@ -1230,6 +1248,7 @@ pub struct ColdRate {
     ///
     /// `None` on the chirp log-domain determinant.
     pub sector_kink_schur_abs: Option<f64>,
+    pub(crate) at_nodes: AtNodes,
     /// Time map the rate was solved on.
     pub map: ColdMap,
     /// Amplitude mode the rate was solved on.
@@ -14419,6 +14438,7 @@ fn finish_hill_rate(
         },
         amplitude_mode: map.amplitude_mode(),
         amplitude: map.amplitude_coefficient(),
+        at_nodes: AtNodes::default(),
     };
     Ok(ColdSecantRate {
         rate,
@@ -15798,6 +15818,7 @@ fn finish_with_hill<P: Pes>(
         },
         amplitude_mode: map.amplitude_mode(),
         amplitude: map.amplitude_coefficient(),
+        at_nodes: AtNodes(at_nodes.map(|(nodes, _)| std::sync::Arc::new(nodes))),
     };
     let certificate = match hill {
         HillHessian::SectorProducts => None,
@@ -17362,6 +17383,7 @@ fn read_rate(
         map,
         amplitude_mode,
         amplitude,
+        at_nodes: AtNodes::default(),
     };
     require_stored_rate(&rate)?;
     Ok(rate)
@@ -23667,6 +23689,7 @@ pub(crate) mod tests {
             map: ColdMap::Chirp,
             amplitude_mode: AmplitudeMode::None,
             amplitude: 0.0,
+            at_nodes: AtNodes::default(),
         }
     }
 
@@ -27190,6 +27213,7 @@ pub(crate) mod tests {
             map: ColdMap::Chirp,
             amplitude_mode: AmplitudeMode::None,
             amplitude: 0.0,
+            at_nodes: AtNodes::default(),
         }
     }
 
@@ -30692,6 +30716,7 @@ pub(crate) mod tests {
                 map: _,
                 amplitude_mode: _,
                 amplitude,
+                at_nodes: _,
             } = rate;
             for (field, value) in [
                 ("log_kappa", *log_kappa),
@@ -34682,6 +34707,7 @@ pub(crate) mod tests {
             map: ColdMap::Chirp,
             amplitude_mode: AmplitudeMode::None,
             amplitude: 0.0,
+            at_nodes: AtNodes::default(),
         }
     }
 

@@ -96,7 +96,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =plain_refusal= | object or null | Why a row with a uniform rate has no plain one. |
 | =bend=          | object or null | The integrated and the Gaussian rate, compared. |
 | =bend_estimate= | object or null | How far the bend would move the plain rate.     |
-| =straightening= | object         | Only where one of the orbit and the saddle is straight and the other bent: how far the bend moves the plain rate. |
+| =straightening= | object         | Only where the orbit is so near a line that its bend can matter: how far the bend moves the plain rate. |
 | =internal_rotation= | object or null | The same for a hindered internal rotation.  |
 | =resonance=     | object or null | Whether a resonance of the bend carries the rate. |
 | =path_coupling= | object         | Only where the plain rate is recommended: what the bend of the path adds to its bar. |
@@ -194,15 +194,20 @@ The bend is integrated where the shift with its bar, or 1.5 times the shift, exc
 At and above the crossover the path rests at the saddle. The shift is then the integral over the potential of the bend there, with every other mode relaxed and its frequency taken at each point, over the same integral for a harmonic bend. Beyond the bar it is added to the uniform rate, see =recommended=.
 
 ** =straightening=
-A saddle can be straight while its orbit is bent, or bent while its orbit is straight. An orbit that only noise of the forces bends is straight. The plain rate then has the rotations of each. It is infinite at the temperature where the orbit straightens, because the bend has no curvature there. The row has this object only in such a case.
+A saddle can be straight while its orbit is bent, or bent while its orbit is straight. An orbit that only noise of the forces bends is straight. The plain rate then has the rotations of each. It is infinite at the temperature where the orbit straightens, because the bend has no curvature there. So is the plain rate of an orbit that has the shape of its saddle. The row has this object where the shapes differ, and where they are the same and the orbit has a soft bend near a line.
 
 | Field         | Meaning                                                                                                                     |
 |---------------+-----------------------------------------------------------------------------------------------------------------------------|
 | =shift=       | What the integral over the bend adds to =ln κ=, from the action along the bend. Null when it was refused.                    |
-| =evaluations= | Gradients, products and whole Hessians that it took.                                                                        |
-| =refusal=     | Why there is no shift. The row is then =uncertain=, and =warning= says why.                                                  |
+| =same_shape=  | Whether the orbit and the saddle are both straight or both bent.                                                            |
+| =evaluations= | Gradients, products and whole Hessians that it took. They are in =total_evaluations=.                                       |
+| =refusal=     | Why there is no shift. The row is then =uncertain=, and =warning= says why. A uniform rate of an orbit with the shape of its saddle stays. |
 
-=recommended= has the shift and adds its size to the bar. [[file:method.org][The method page]] has the formula and its error. Such a pair has a rate with =route = "chirped"= only, and only where neither =bend_integral= nor =[internal_rotation]= is on. =anharmonic= is refused there.
+=recommended= has the shift and adds its size to the bar. [[file:method.org][The method page]] has the formula and its error. For an orbit with the shape of its saddle the shift goes into a recommended plain rate alone, and only where it is larger than half of that part of the bar that decides between the rates. Below that it is not worked out further: it can then be a rough value, in one of 819 rows of random molecules by as much as 1.1 beside a bar of 4.7.
+
+A pair of different shapes has a rate with =route = "chirped"= only, and only where neither =bend_integral= nor =[internal_rotation]= is on. =anharmonic= is refused there.
+
+An orbit with the shape of its saddle has the shift with =bend_integral= and =[anharmonic]= too. It has none with =[internal_rotation]=, and none where =bend= has a rate: that integral over the whole bend takes its place.
 
 ** =resonance=
 A bend that is stiff on both sides of a soft place of the barrier can hold a level between two barriers. The rate then passes at the energy of that level. No orbit shows it, and =ln_kappa= can be too low by several units.
@@ -270,7 +275,9 @@ The text output names each row that has =whole= and what it took. No key turns =
 | =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. In an =uncertain= row it is no estimate but reaches to the rate without tunnelling or past it, is above 5, or can miss orders after a large first one, see below. |
 | =reason=   | Why this formula. Where the plain rate is recommended without the integral over the bend, also by how much that would change it.                                                      |
 
-Where the orbit and the saddle are not both straight or both bent, the rate that is chosen below is moved by the =shift= of =straightening=. It is then =bend-integrated= or =uniform-bend-integrated=, and its =bar= is wider by the size of the shift.
+Where the orbit and the saddle are not both straight or both bent, the rate that is chosen below is moved by the =shift= of =straightening=. It is then =bend-integrated= or =uniform-bend-integrated=, and its =bar= is wider by the size of the shift. A uniform rate that comes from orbits farther below the crossover has only a part of the excess that the shift takes away, and moves by that part. =reason= gives both sizes.
+
+Where they have the same shape, a plain rate that would be recommended moves by the shift if that is larger than half of the part of its bar that is compared below.
 
 The uniform rate is recommended at and above the crossover, where the plain one was refused or does not follow the orbits farther below the crossover, and wherever the two differ by more than a tenth of the bar or by more than 0.05. The part =uniform.bar.zero_point_push= is left out of the bar in this comparison and in those below, so it changes no choice. Those below leave out =uniform.bar.numerical= too, because the integral over a mode starts from the same orbit and has the same errors. A jump of the force, for example, makes both rates uncertain and does not tell which of them is better. It stays in the bar of the recommended rate. Colder than that they are the same rate, and the plain one is recommended. Its =bar= is then the bar of the uniform rate plus the difference.
 
@@ -305,7 +312,7 @@ The integral follows the relaxed orbit to larger and larger bends. At some bend 
 
 The integral over another pair of modes can be refused while the one over the bend is not. The rate is then the integrated one, and its =status= is =bend-unfinished= too, because nothing measures what that pair does to it.
 
-Where the orbit and the saddle are not both straight or both bent and =straightening= has no =shift=, the warning gives the reason. The rate is then too high close to the temperature where the orbit straightens, and nothing measures by how much.
+Where =straightening= has no =shift=, the warning gives the reason. The rate is then too high close to the temperature where the orbit straightens, and nothing measures by how much.
 
 Just above the temperature where the orbit splits, two counts of its negative modes can disagree. The integral is then refused with both routes, and the rate that is left diverges; the warning says so. Below that temperature only =route = "chirped"= integrates over an internal rotation.
 
@@ -378,7 +385,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =integrates=, =integrated_mode= | The mode that is integrated (=bend= or =internal-rotation=) and what its integral changes. Zero where =formula= is that integral. At and above the crossover it is the =shift= of =bend_estimate= from the saddle. |
 | =stiff_vibrations= | What the vibrations in which the path never moves add beyond first order, see below. Null below 0.01, next to the crossover, above it and with an internal rotation. |
 | =stiff_first_order= | Their part of =correction=, as far as it acts on the path. |
-| =ln_kappa= | =formula_ln_kappa + integrated_mode + correction + stiff_vibrations=. Null where a size is above its limit, and where =reactant_level.shift= changes the recommended rate. |
+| =ln_kappa= | =formula_ln_kappa + integrated_mode + correction + stiff_vibrations=. Null where a size is above its limit, where =reactant_level.shift= changes the recommended rate, and where =straightening.shift= does. |
 | =ln_kappa_bar= | The numerical bar of =ln_kappa=: the error of the calculation only. The error to expect is this and =bar.next_order= together, which is usually many times larger. |
 | =ln_kappa_bar_leaves_out= | Says that =ln_kappa_bar= has no part for the higher orders. Null without that bar. |
 | =warning= | Which size is above its limit, or that the row is below 0.6 of the crossover temperature, see below. Null does not mean that the first order is enough. |
@@ -403,7 +410,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 
 *Stiff vibrations across the path.* In a symmetric reaction some vibrations stay at rest along the whole path. Their zero-point energy still changes along it, and that is a force on the path. The first order has this force once. Where the vibrations are stiff and change much, the force moves the path, and =stiff_vibrations= is what that adds to the first order: the plain rate over the path with that force, less the one without it and less =stiff_first_order=. Where no path with that force is found, there is no =ln_kappa=, and =warning= has the reason. The term belongs to =ln_kappa= of this object only, and no recommended rate has it. It is expensive: on model barriers it takes about ten times the Hessian-vector products of the first order. Where the search for the path fails it can be about fifty times, as in H + CH4 at 150 K with 0.5 million products. The search ends when two rings lose the path at the same strength of the force.
 
-=warning= is set and =ln_kappa= left out where the correction, the part of one soft mode, the push or =stiff_vibrations= is above 0.5, or the numerical error above 0.1. This limits the size and is no test of the first order. Below 0.6 of the crossover temperature =warning= says that the correction is not reliable, and =ln_kappa= stays, because nothing in the row shows whether it is wrong. Where =reactant_level.shift= is not zero, =ln_kappa= is left out as well: the recommended rate has only energies from the lowest level of the reactants up, and the first order belongs to a rate with the energies below it. =warning= says so, and =reactant_level.bar.first_order= has the size of the correction. No part of the bar is a bound. On H + CH4 the bar of the corrected rate leaves out the published exact rate at 500, 300 and 250 K, see [[file:limitations.org][the limitations]].
+=warning= is set and =ln_kappa= left out where the correction, the part of one soft mode, the push or =stiff_vibrations= is above 0.5, or the numerical error above 0.1. This limits the size and is no test of the first order. Below 0.6 of the crossover temperature =warning= says that the correction is not reliable, and =ln_kappa= stays, because nothing in the row shows whether it is wrong. Where =reactant_level.shift= is not zero, =ln_kappa= is left out as well: the recommended rate has only energies from the lowest level of the reactants up, and the first order belongs to a rate with the energies below it. =warning= says so, and =reactant_level.bar.first_order= has the size of the correction. The same holds where =straightening.shift= moves the recommended rate: the correction has that bend to first order only. No part of the bar is a bound. On H + CH4 the bar of the corrected rate leaves out the published exact rate at 500, 300 and 250 K, see [[file:limitations.org][the limitations]].
 
 ** =stopping_bar=
 All in units of =ln κ=. Each is null where the plain rate was refused. These are errors of the calculation. The error of the approximation is usually far larger, and only =recommended.bar= and =uniform.bar= estimate it.

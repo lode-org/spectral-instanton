@@ -1364,6 +1364,45 @@ fn saddle_length(
     Ok(square.sqrt())
 }
 
+/// What [`SaddleBlocks::apply`] makes of `v` when it is applied twice, with one
+/// Cholesky factor for each block like [`saddle_length`]. `grid` may have many more
+/// points than `k_count`.
+fn saddle_solve(
+    saddle: &SaddleModes,
+    grid: &ChirpGrid,
+    k_count: usize,
+    rigid: bool,
+    v: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = v.len() / k_count;
+    let (kin, pot) = chirp::gram_matrices_on_many_nodes(k_count, grid)?;
+    let mut rest = v.to_vec();
+    let mut out = vec![0.0; v.len()];
+    for (mode, value) in saddle.vectors.iter().zip(&saddle.values) {
+        let along: Vec<f64> = v.chunks_exact(d).map(|row| dot(row, mode)).collect();
+        for (row, along) in rest.chunks_exact_mut(d).zip(&along) {
+            (row.iter_mut().zip(mode)).for_each(|(x, u)| *x -= along * u);
+        }
+        let factor = linalg::factor_positive_definite(&saddle_block(&kin, &pot, *value), k_count)?;
+        let along = linalg::solve_spd(&factor, &along).map_err(SiError::Spd)?;
+        for (row, along) in out.chunks_exact_mut(d).zip(&along) {
+            (row.iter_mut().zip(mode)).for_each(|(x, u)| *x += along * u);
+        }
+    }
+    if rigid {
+        let n = k_count - 1;
+        let factor = linalg::factor_positive_definite(&rigid_block(&kin, k_count), n)?;
+        for i in 0..d {
+            let column: Vec<f64> = rest[d..].iter().skip(i).step_by(d).copied().collect();
+            let column = linalg::solve_spd(&factor, &column).map_err(SiError::Spd)?;
+            for (row, x) in out[d..].chunks_exact_mut(d).zip(column) {
+                row[i] += x;
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RotorKind {
     Linear,
@@ -3910,14 +3949,9 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     }
 
     fn saddle_precond(&self, local: &Local, k_count: usize) -> Result<Precond, SiError> {
-        self.saddle_precond_on(&local.grid, k_count)
-    }
-
-    /// [`Machine::saddle_precond`] with the integrals on `grid`.
-    fn saddle_precond_on(&self, grid: &ChirpGrid, k_count: usize) -> Result<Precond, SiError> {
         let mut blocks = SaddleBlocks::new(
             self.saddle,
-            grid,
+            &local.grid,
             k_count,
             self.d(),
             system_motion_for(self.pes, self.system)?,
@@ -3925,7 +3959,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         if declared_symmetry(self.pes, self.system)?
             .is_some_and(|symmetry| symmetry.translations > 0)
         {
-            blocks.enable_translation_root(grid)?;
+            blocks.enable_translation_root(&local.grid)?;
         }
         Ok(Precond::Saddle(blocks))
     }
@@ -35598,8 +35632,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The Cholesky factors give the length that the roots of the preconditioner
-    /// give, with and without rigid motion.
+    /// The Cholesky factors give the length and the step that the roots of the
+    /// preconditioner give, with and without rigid motion.
     #[test]
     fn a_length_needs_no_root_of_the_preconditioner() -> Result<(), SiError> {
         let (k_count, d) = (24, 3);
@@ -35623,10 +35657,16 @@ pub(crate) mod tests {
             if rigid {
                 blocks.enable_translation_root(&grid)?;
             }
-            let root = norm(&blocks.apply(&v));
+            let applied = blocks.apply(&v);
+            let root = norm(&applied);
             let length = saddle_length(&saddle, &grid, k_count, rigid, &v)?;
             assert!((length - root).abs() < 1e-11 * root, "{length:e} {root:e}");
             lengths.push(length);
+            let twice = blocks.apply(&applied);
+            let step = saddle_solve(&saddle, &grid, k_count, rigid, &v)?;
+            let apart: Vec<f64> = step.iter().zip(&twice).map(|(a, b)| a - b).collect();
+            let apart = norm(&apart);
+            assert!(apart < 1e-11 * norm(&twice), "{apart:e}");
         }
         assert!(lengths[0] > 1.01 * lengths[1]);
         saddle.values[1] = f64::NAN;

@@ -16,8 +16,8 @@
 //! sees. Its finest forces give them, and the orbit is corrected for them last.
 
 use super::{
-    every_second_node, inf_norm, keep_mirrored, lift, mass_scaled, norm, project, LastCorrection,
-    Local, Machine, Point, Precond, HALVING, ORBIT_ERROR_SHARE,
+    every_second_node, inf_norm, keep_mirrored, lift, mass_scaled, norm, project, saddle_solve,
+    LastCorrection, Local, Machine, Point, Precond, HALVING, ORBIT_ERROR_SHARE,
 };
 use crate::chirp::{self, ChirpGrid};
 use crate::error::SiError;
@@ -320,6 +320,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         finest: &[f64],
     ) -> Result<Option<Beyond>, SiError> {
         let d = self.d();
+        let rigid = self.saddle_has_rigid_root()?;
         let grid = ChirpGrid::new(local.grid.map, local.grid.beta, finest.len() / d - 1)?;
         // The correction in the upper half of `k_count` cosines.
         let upper = |k_count: usize| -> Result<Vec<f64>, SiError> {
@@ -335,8 +336,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
                 .take(k_count / 2 * d)
                 .for_each(|v| *v = 0.0);
             keep_mirrored(&mut residual, self.linear.mirror.as_deref());
-            let pre = self.saddle_precond_on(&grid, k_count)?;
-            Ok(pre.apply(&pre.apply(&residual)))
+            saddle_solve(self.saddle, &grid, k_count, rigid, &residual)
         };
         let k_count = 2 * point.k_count;
         if grid.m < 2 * k_count {

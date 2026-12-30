@@ -45,6 +45,7 @@ mod energies;
 mod outside;
 mod source;
 pub(crate) mod straight;
+pub(crate) mod strong;
 pub(crate) use energies::{ln_share, Energies, Reach, Threshold, UNTOUCHED};
 pub(crate) use outside::Outside;
 pub(crate) use source::{RestBends, Source};

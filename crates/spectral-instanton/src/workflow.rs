@@ -65,8 +65,8 @@ pub use anharmonic::{
     AnharmonicBar, AnharmonicCalls, AnharmonicConfig, AnharmonicSummary, ReactantTerm,
 };
 pub use crossover::{
-    CrossoverSummary, FailedOrbit, Formula, Recommendation, UniformBar, UniformCalls,
-    UniformSummary,
+    CrossoverSummary, FailedOrbit, Formula, Recommendation, StrongBendSummary, UniformBar,
+    UniformCalls, UniformSummary,
 };
 pub use rate_constant::{
     RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
@@ -491,6 +491,11 @@ pub struct RateRecord {
     /// saddle, or straight beside a bent one. `None` where both have one shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub straightening: Option<StraighteningSummary>,
+    /// What strong bends do to a rate near the crossover temperature beside a harmonic
+    /// bend. `None` for a colder row, for one that is not `ok` without it, and where the
+    /// saddle has no degenerate bend.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strong_bends: Option<StrongBendSummary>,
     /// The rate integrated over an internal rotation and the Gaussian rate,
     /// side by side. `None` when the configuration names no rotation.
     pub internal_rotation: Option<RotationSummary>,
@@ -1580,6 +1585,7 @@ fn run_surface(
                         bend: None,
                         bend_estimate: None,
                         straightening: None,
+                        strong_bends: None,
                         total_evaluations: None,
                         internal_rotation: None,
                         anharmonic: None,
@@ -3232,109 +3238,135 @@ fn run_rows<P: Pes>(
         .max_by(|a, b| a.ln_kappa_error.total_cmp(&b.ln_kappa_error))
         .cloned();
     let config = if any_limited { &loosened } else { config };
-    crossover::add_uniform(
-        config,
-        pes,
-        &system,
-        left,
-        || {
-            if any_limited {
-                production_options(config)
-            } else {
-                cold_options(config)
-            }
-        },
-        orbits,
-        &lost_to_noise,
-        &mut saddle_hessian,
-        report,
-        &mut monitor,
-    );
-    for (((row, orbit), noisy), orbit_noise) in report
-        .results
-        .iter_mut()
-        .zip(straight)
-        .zip(&limited)
-        .zip(&orbit_limit)
-    {
-        if let Some(orbit) = orbit {
-            let started = Instant::now();
-            let kelvin = effective_temperature(config, row.temperature_k);
-            let beta = 1.0 / (KB_DEFAULT * kelvin);
-            let is_soft = crossover::over_bend(row).is_some();
-            let mut known = None;
-            if !is_soft {
-                let (candidates, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
-                    let saddle = &mut saddle_hessian;
-                    crate::bend::estimated_shifts(pes, &system, beta, &orbit, saddle, true)
+    let row_options = || {
+        if any_limited {
+            production_options(config)
+        } else {
+            cold_options(config)
+        }
+    };
+    let before = (report.results.clone(), orbits.clone(), straight.clone());
+    let mut first: Option<(_, _, Vec<usize>)> = None;
+    loop {
+        crossover::add_uniform_held(
+            config,
+            pes,
+            &system,
+            left,
+            row_options,
+            orbits,
+            &lost_to_noise,
+            &mut saddle_hessian,
+            report,
+            &mut monitor,
+            first.is_some(),
+        );
+        for (((row, orbit), noisy), orbit_noise) in report
+            .results
+            .iter_mut()
+            .zip(straight)
+            .zip(&limited)
+            .zip(&orbit_limit)
+        {
+            if let Some(orbit) = orbit {
+                let started = Instant::now();
+                let kelvin = effective_temperature(config, row.temperature_k);
+                let beta = 1.0 / (KB_DEFAULT * kelvin);
+                let is_soft = crossover::over_bend(row).is_some();
+                let mut known = None;
+                if !is_soft {
+                    let (candidates, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                        let saddle = &mut saddle_hessian;
+                        crate::bend::estimated_shifts(pes, &system, beta, &orbit, saddle, true)
+                    });
+                    row.bend_estimate = Some(BendEstimate::new(&candidates, evaluations));
+                    known = candidates.ok();
+                }
+                let needed = if is_soft {
+                    crossover::needs_bend_along_orbit(row)
+                } else {
+                    crossover::needs_bend(row)
+                };
+                if needed {
+                    let before = monitor(pes);
+                    integrate_bend(
+                        pes,
+                        &system,
+                        kelvin,
+                        row,
+                        &before,
+                        known,
+                        &mut saddle_hessian,
+                        &mut monitor,
+                        |bent, calls| step_error(&system, beta, bent, calls, free),
+                        |_, _| Ok(()),
+                        turning,
+                    );
+                }
+                row.wall_seconds += started.elapsed().as_secs_f64();
+            } else if crossover::needs_bend_at_rest(config, row) {
+                let started = Instant::now();
+                let kelvin = effective_temperature(config, row.temperature_k);
+                let beta = 1.0 / (KB_DEFAULT * kelvin);
+                let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                    crate::bend::shift_at_rest(pes, &system, beta)
                 });
-                row.bend_estimate = Some(BendEstimate::new(&candidates, evaluations));
-                known = candidates.ok();
+                row.bend_estimate = Some(match shift {
+                    Ok(rest) => BendEstimate {
+                        shift: Some(rest.shift),
+                        bar: Some(rest.error),
+                        evaluations,
+                        refusal: None,
+                        other_pairs: rest.others,
+                        pair: Some(rest.pair),
+                    },
+                    Err(error) => BendEstimate {
+                        evaluations,
+                        refusal: Some(error.to_string()),
+                        ..BendEstimate::default()
+                    },
+                });
+                row.wall_seconds += started.elapsed().as_secs_f64();
             }
-            let needed = if is_soft {
-                crossover::needs_bend_along_orbit(row)
-            } else {
-                crossover::needs_bend(row)
-            };
-            if needed {
-                let before = monitor(pes);
-                integrate_bend(
-                    pes,
-                    &system,
-                    kelvin,
-                    row,
-                    &before,
-                    known,
-                    &mut saddle_hessian,
-                    &mut monitor,
-                    |bent, calls| step_error(&system, beta, bent, calls, free),
-                    |_, _| Ok(()),
-                    turning,
-                );
+            crossover::settle(config, row);
+            match (noisy, &worst) {
+                (Some(noisy), _) => noisy.mark(asked, row),
+                (None, Some(worst)) if crossover::shares_orbits(row) => worst.mark_shared(row),
+                _ => {}
             }
-            row.wall_seconds += started.elapsed().as_secs_f64();
-        } else if crossover::needs_bend_at_rest(config, row) {
-            let started = Instant::now();
-            let kelvin = effective_temperature(config, row.temperature_k);
-            let beta = 1.0 / (KB_DEFAULT * kelvin);
-            let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
-                crate::bend::shift_at_rest(pes, &system, beta)
-            });
-            row.bend_estimate = Some(match shift {
-                Ok(rest) => BendEstimate {
-                    shift: Some(rest.shift),
-                    bar: Some(rest.error),
-                    evaluations,
-                    refusal: None,
-                    other_pairs: rest.others,
-                    pair: Some(rest.pair),
-                },
-                Err(error) => BendEstimate {
-                    evaluations,
-                    refusal: Some(error.to_string()),
-                    ..BendEstimate::default()
-                },
-            });
-            row.wall_seconds += started.elapsed().as_secs_f64();
-        }
-        crossover::settle(config, row);
-        match (noisy, &worst) {
-            (Some(noisy), _) => noisy.mark(asked, row),
-            (None, Some(worst)) if crossover::shares_orbits(row) => worst.mark_shared(row),
-            _ => {}
-        }
-        if let Some(noise) = orbit_noise.filter(|_| row.refusal.is_none()) {
-            row.status = NOISE_LIMITED;
-            row.stopping_bar.force_noise = Some(noise.size);
-            row.stopping_bar.force_noise_allowed = Some(noise.allowed);
-            // Without a plain rate there is no bar to compare with the target.
-            if let (None, Some(shown)) = (row.stopping_bar.total, numerical_of_uniform(row)) {
-                let (formula, status) = (row.formula, row.status);
-                let bar = &mut row.stopping_bar;
-                bar.target_met = Some(false);
-                bar.above_target = above_target(target(config), shown, formula, bar, status);
+            if let Some(noise) = orbit_noise.filter(|_| row.refusal.is_none()) {
+                row.status = NOISE_LIMITED;
+                row.stopping_bar.force_noise = Some(noise.size);
+                row.stopping_bar.force_noise_allowed = Some(noise.allowed);
+                // Without a plain rate there is no bar to compare with the target.
+                if let (None, Some(shown)) = (row.stopping_bar.total, numerical_of_uniform(row)) {
+                    let (formula, status) = (row.formula, row.status);
+                    let bar = &mut row.stopping_bar;
+                    bar.target_met = Some(false);
+                    bar.above_target = above_target(target(config), shown, formula, bar, status);
+                }
             }
         }
+        if let Some((rows, summary, again)) = first {
+            crossover::take_held(report, (rows, summary), &again);
+            break;
+        }
+        // Next to the crossover strong bends can do more than the harmonic one of the rate.
+        let again =
+            crossover::check_strong_bends(config, pes, &system, &row_options, report, &mut monitor);
+        if again.is_empty() {
+            break;
+        }
+        let (rows, all_orbits, all_straight) = &before;
+        let pick = |all: &[bool]| again.iter().map(|&at| all[at]).collect();
+        lost_to_noise = pick(&lost_to_noise);
+        orbits = again.iter().map(|&at| all_orbits[at].clone()).collect();
+        straight = again.iter().map(|&at| all_straight[at].clone()).collect();
+        limited = again.iter().map(|&at| limited[at].clone()).collect();
+        orbit_limit = again.iter().map(|&at| orbit_limit[at].clone()).collect();
+        let held = again.iter().map(|&at| rows[at].clone()).collect();
+        let rows = std::mem::replace(&mut report.results, held);
+        first = Some((rows, report.crossover.take(), again));
     }
     let sides = resonance::check(config, pes, &system, report, &mut monitor);
     let coordinates = geometry.coordinates_bohr.len();
@@ -3828,6 +3860,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         bend: None,
         bend_estimate: None,
         straightening: None,
+        strong_bends: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -3858,6 +3891,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         bend: None,
         bend_estimate: None,
         straightening: None,
+        strong_bends: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -8538,6 +8572,7 @@ mod tests {
             bend: None,
             bend_estimate: None,
             straightening: None,
+            strong_bends: None,
             total_evaluations: None,
             internal_rotation: None,
             anharmonic: None,
@@ -9288,6 +9323,7 @@ mod tests {
             },
             bend_estimate: None,
             straightening: None,
+            strong_bends: None,
             total_evaluations: None,
             evaluations: Evaluations {
                 hvp_step_bohr: None,

@@ -631,6 +631,34 @@ The straight path does not know this shape. On NH\(_3^+\) + H\(_2\) \(h_0\) fall
 bend left. With \(h_0\) and the growth of \(A\) taken from the straight orbits,
 \(\ln\kappa\) is 0.3 too high at 200 K and 2 at 140 K.
 
+**Bends that the orbits don't show.** \(\lambda_\mathrm{eff}\) belongs to small bends. A
+barrier that changes with the fourth power of the bend leaves it as it is, and still
+the bent molecules carry the rate. Take the path of the straight molecule with the length
+\(s\) along it, bend the molecule by \(z\) at every point and let the modes that are stiffer
+than twice the bend follow. This gives the barrier \(V(s;z)\) with
+the top \(V(z)\). In one coordinate it has
+
+\[
+\kappa(z)=\beta\int\mathrm{d}E\;\frac{e^{-\beta(E-V(z))}}{1+e^{W(E;z)}},\qquad
+W(E;z)=2\int\mathrm{d}s\,\sqrt{2\,(V(s;z)-E)} .
+\]
+
+The harmonic bend knows of \(\kappa(z)\) only its change with small bends. With
+\(n(z)=e^{-\beta(V(z)-V(0))}\) the estimate of what it leaves out is
+
+\[
+M=\ln\frac{\int\mathrm{d}^2z\;n(z)\,\kappa(z)/\kappa(0)}
+{\int\mathrm{d}^2z\;n(z)\,e^{cz^2}} ,\qquad
+c=\left.\frac{\mathrm{d}\ln\kappa}{\mathrm{d}z^2}\right|_{0} .
+\]
+
+The path is the orbit at \(\rho=1.36\). It cuts the corner of the true one, so its lengths are
+stretched until the top has the frequency of the saddle. Above the top \(W\) goes on as that
+of a parabola. Below the ends of the path it goes on in a line that is at least as steep as
+that of the straight molecule. \(M\) up to a quarter of the bar changes nothing, up to half
+of it it goes into the bar, and beyond that the bend is held as above. \(M\) decides and
+widens the bar, but never moves the rate, because it has no error of its own.
+
 **No part counts twice.** The formula with the full \(h\) already holds the change of
 \(\omega\) with the bend. On an orbit held at the bend \(z\) the action is
 \(\beta V(z)-\Delta S(z)\), so that its curvature is

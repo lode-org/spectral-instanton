@@ -46,6 +46,7 @@ fn a_straight_action_gives_the_exact_rate_of_a_parabola() {
     let actions = Actions {
         knots: vec![line(0.0), line(3.0), line(8.0)],
         tip: None,
+        softens: false,
     };
     for ratio in [0.1, 0.5, 0.9, 0.98] {
         let exact = (PI * ratio / (PI * ratio).sin()).ln();
@@ -84,10 +85,61 @@ fn the_modes_across_the_path_fade_with_the_tunnelling() {
         let [warm, hot] = [0.2, 0.02].map(|ratio| actions.ln_kappa(ratio, &rule()).expect("rate"));
         assert!(warm.abs() < 0.1 && hot.abs() < 2e-3, "{warm} {hot}");
     }
-    let mut steep = Actions::through(&eckart(20.0, 0.0)).expect("actions").0;
+    // A slope from an orbit that was moved by its error alone.
+    let mut steep = Actions::through(&eckart(20.0, -0.1)).expect("actions").0;
     steep.knots[1].across = 1.1 * steep.knots[1].depth;
     let refusal = steep.ln_kappa(0.9, &rule()).expect_err("no rate");
     assert!(refusal.to_string().contains("faster"), "{refusal}");
+}
+
+/// A `t` that grows evenly makes the parabola wider and leaves it one.
+#[test]
+fn an_even_softening_gives_the_exact_rate_of_a_wider_parabola() {
+    for growth in [0.05, 0.4, 3.0] {
+        let line = |depth: f64| Knot {
+            depth,
+            action: depth,
+            ratio: 1.0,
+            across: growth * depth,
+        };
+        let actions = Actions {
+            knots: vec![line(0.0), line(3.0), line(8.0)],
+            tip: None,
+            softens: true,
+        };
+        let opens = (1.0 + 2.0 * growth).sqrt().recip();
+        for part in [0.1, 0.5, 0.8] {
+            let ratio = part * opens;
+            let exact = (PI * part / (PI * part).sin()).ln();
+            let found = actions.ln_kappa(ratio, &rule()).expect("rate");
+            close(found, exact, 3e-4, &format!("{growth}, β/βc {ratio}"));
+        }
+    }
+}
+
+#[test]
+fn the_width_of_the_barrier_gives_its_action_back() {
+    let (cubic, _) = Actions::through(&eckart(20.0, -0.1)).expect("actions");
+    for actions in [cubic.with_a_kink(), cubic] {
+        let mut lowered = Lowered::new(&actions);
+        lowered.reach(40.0).expect("a width");
+        for part in 1..=80 {
+            let depth = 0.5 * f64::from(part);
+            let next = actions.knots.partition_point(|knot| knot.depth < depth);
+            // No orbit has a positive `t` here.
+            let action = actions.at(depth, next) + actions.stiffened(depth, next);
+            let place = format!("depth {depth}, tip {:?}", actions.tip);
+            close(lowered.action(depth), action, 1e-4 * (1.0 + action), &place);
+        }
+    }
+}
+
+#[test]
+fn a_barrier_without_width_has_no_rate() {
+    let (mut actions, _) = Actions::through(&eckart(20.0, 0.1)).expect("actions");
+    actions.tip = Some([-3.0, 0.0]);
+    let refusal = actions.ln_kappa(0.9, &rule()).expect_err("no rate");
+    assert!(refusal.to_string().contains("no width"), "{refusal}");
 }
 
 #[test]
@@ -167,6 +219,108 @@ fn a_barrier_that_narrows_with_a_jump_keeps_its_rate() {
             let Ok(fit) = fit else { continue };
             let (both, _) = fit.beside(energies);
             assert!(held(&both), "{place}: {both:?}, exact {exact}");
+        }
+    }
+}
+
+/// `V₀ sech²(x/a)` in hartree and electron masses, with two harmonic modes across the
+/// path. Each has its wavenumber at the saddle, that far away, and the length over which
+/// its force constant changes as `sech²`, over `a`.
+struct Across {
+    length: f64,
+    modes: [[f64; 3]; 2],
+}
+
+const HEIGHT: f64 = 0.02;
+/// `β` at the crossover, 250 K.
+const COLD: f64 = 1.0 / (3.166_811_563e-6 * 250.0);
+
+/// `sech²(x/a)` with its first two derivatives.
+fn bell(x: f64, a: f64) -> [f64; 3] {
+    let (s, t) = ((x / a).cosh().powi(-2), (x / a).tanh());
+    [s, -2.0 * s * t / a, (4.0 - 6.0 * s) * s / (a * a)]
+}
+
+impl Across {
+    fn new(modes: [[f64; 3]; 2]) -> Self {
+        let length = (2.0 * HEIGHT).sqrt() * COLD / (2.0 * PI);
+        Self { length, modes }
+    }
+
+    fn at(&self, x: &[f64]) -> (f64, [f64; 3], [f64; 9]) {
+        let [mut energy, mut slope, mut bend] = bell(x[0], self.length).map(|v| HEIGHT * v);
+        let (mut gradient, mut hessian) = ([0.0; 3], [0.0; 9]);
+        for (i, [saddle, far, length]) in self.modes.into_iter().enumerate() {
+            let [saddle, far] = [saddle, far].map(|w: f64| (w / 219_474.63).powi(2));
+            let [stiff, first, second] =
+                bell(x[0], length * self.length).map(|v| (saddle - far) * v);
+            let (j, y) = (i + 1, x[i + 1]);
+            energy += 0.5 * (far + stiff) * y * y;
+            slope += 0.5 * first * y * y;
+            bend += 0.5 * second * y * y;
+            gradient[j] = (far + stiff) * y;
+            hessian[4 * j] = far + stiff;
+            hessian[j] = first * y;
+            hessian[3 * j] = first * y;
+        }
+        (gradient[0], hessian[0]) = (slope, bend);
+        (energy, gradient, hessian)
+    }
+}
+
+impl Pes for Across {
+    fn evaluate(&mut self, points: &[f64], _: usize, _: usize, order: u8) -> PesDeriv {
+        let all: Vec<_> = points.chunks_exact(3).map(|x| self.at(x)).collect();
+        PesDeriv {
+            energy: all.iter().map(|at| at.0).collect(),
+            gradient: (order >= 1).then(|| all.iter().flat_map(|at| at.1).collect()),
+            hessian: (order >= 2).then(|| all.iter().flat_map(|at| at.2).collect()),
+        }
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let rows = self.at(x).2;
+        let row = |row: &[f64]| row.iter().zip(v).map(|(h, v)| h * v).sum();
+        Ok(rows.chunks_exact(3).map(row).collect())
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+}
+
+/// Modes of [`Across`] and the exact `ln κ` at 1.25, 1 and 0.87 times the crossover
+/// temperature, from three-dimensional scattering. The first has two modes that soften,
+/// the second one that softens and one that stiffens.
+const SOFTENING: [([[f64; 3]; 2], [f64; 3]); 2] = [
+    (
+        [[2900.0, 1100.0, 0.8], [3000.0, 1300.0, 0.7]],
+        [2.0897, 4.0029, 6.2233],
+    ),
+    (
+        [[3000.0, 800.0, 0.8], [1500.0, 2200.0, 1.2]],
+        [1.5224, 2.7433, 4.1485],
+    ),
+];
+
+#[test]
+fn modes_that_soften_away_from_the_saddle_keep_the_rate_inside_its_bar() {
+    for (modes, rates) in SOFTENING {
+        let system = ColdSystem {
+            masses: &[1.0; 3],
+            x_ts: &[0.0; 3],
+            e_ts: HEIGHT,
+            molecule: false,
+            periodic: false,
+        };
+        let family =
+            CrossoverFamily::new(&mut Across::new(modes), &system, COLD, ColdOptions::default)
+                .expect("orbits");
+        for (warmth, exact) in [1.25, 1.0, 0.87].into_iter().zip(rates) {
+            let rate = family.over_energies(COLD / warmth).expect("rate");
+            let miss = (rate.ln_kappa - exact).abs();
+            let place = format!("{modes:?}, T/Tc {warmth}: {rate:?}, exact {exact}");
+            assert!(miss <= rate.bar.total() && miss < 0.12, "{place}");
         }
     }
 }

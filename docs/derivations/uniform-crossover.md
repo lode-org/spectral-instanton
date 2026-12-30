@@ -348,6 +348,45 @@ and it has no rate at an opacity of 12. The action gives \(3.78\pm0.59\), and
 not covered: \(V''\) has a corner there, the determinants do not converge, and too few
 orbits are found.
 
+**A mode that is softer along the orbit, under the integral.** Its zero-point energy
+falls away from the saddle, so \(t>0\). In \(W-t\) it is of the first order. Where
+\(t\) grows by 0.14 to 0.45 per unit of \(\varepsilon\), that made \(\ln\kappa\) up to
+3.4 too high: \(W-t\) grows more slowly than any action of a barrier with that
+zero-point energy on it. The width of the barrier at each depth \(D\) gives the action,
+
+\[
+W(\varepsilon)=\frac2\pi\int_0^\varepsilon\sqrt{\varepsilon-D}\;\omega(D)\,\mathrm{d}D ,
+\qquad
+\omega(D)=\frac{W'(0)}{\sqrt D}+\int_0^D\frac{W''(\varepsilon)}{\sqrt{D-\varepsilon}}\,\mathrm{d}\varepsilon ,
+\]
+
+with \(\omega\,\mathrm{d}D\) as the mass-weighted length of the path between two depths and
+\(\omega=1/\sqrt D\) for a parabola. The second equation is the Abel inversion of the
+first. A barrier that is lower by \(\delta(D)\) at the depth \(D\) has an action that is
+smaller by \(\pi^{-1}\int_0^\varepsilon\delta\,\omega\,(\varepsilon-D)^{-1/2}\,\mathrm{d}D\)
+in the first order. This is \(t\), and the same inversion gives
+
+\[
+\delta(D)\,\omega(D)=\int_0^D\frac{t'(\varepsilon)}{\sqrt{D-\varepsilon}}\,\mathrm{d}\varepsilon ,
+\qquad
+W_s(\varepsilon)=\frac2\pi\int\sqrt{\varepsilon-D-\delta(D)}\;\omega(D)\,\mathrm{d}D
+\]
+
+over all depths where the root is real. \(W_s\) stands in place of \(W-t\). For
+\(t=g\varepsilon\) on a parabola \(\delta=2gD\), so \(W_s=\varepsilon/\sqrt{1+2g}\), the
+action of a wider parabola, where \(W-t=(1-g)\varepsilon\). Above the top \(W_s\) goes on
+as a straight line with this slope. Below the last orbit \(t\) goes on with its last
+slope, or stays where that is negative.
+
+Where \(t<0\) at an orbit, that part stays in the exponent as it is, and with no
+\(t>0\) nothing changes. That is a choice from numbers and has no derivation. With the
+same shift for modes that stiffen, the root mean square error over exact rates rises from
+0.083 to 0.149 where \(t\) falls by more than 0.1 per unit of \(\varepsilon\).
+
+On 45 models with such modes, 15 of them with two, all drawn after the rule was fixed, the
+root mean square error in \(\ln\kappa\) between \(\rho=0.8\) and 1.15 falls from 0.40 to
+0.06. No rate lies outside its bar, where it was 5 of 135.
+
 **A mode that is stiffer along the orbit.** Its frequency is higher away from the
 saddle, so \(h<0\), and the factor \(e^{n\delta_n h}\) of the \(n\)-fold orbit,
 \(\delta_n=\rho/n-1\), grows above the crossover. It grows most in the term with

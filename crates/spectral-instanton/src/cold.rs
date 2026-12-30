@@ -2999,6 +2999,8 @@ struct Linear<'s> {
     /// from its point: the way from there to the orbit.
     resumed: Option<LastCorrection>,
     noise: noise::Known,
+    /// Whether the fixed-β search in progress repeats one whose step was rejected.
+    retaken: bool,
     /// The latest orbit, for a corrector that starts from it again. Its path
     /// then costs no second evaluation.
     known: Option<Local>,
@@ -6026,11 +6028,13 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                     continue;
                 }
             }
+            let retaken = fixed && self.linear.retaken && !carried && !strict;
             // A reprojected asymptotic stage can overshoot a descent
             // direction. Halve that step while the model decrease stays
-            // positive. Solves that did not ask for it keep the rejection.
+            // positive, and so in a repeated search, which would only fail at
+            // the same step again. Other solves keep the rejection.
             if matches!(constraint, Constraint::Fixed)
-                && self.shorten_overshoot
+                && (self.shorten_overshoot || retaken)
                 && certified > 0.0
                 && !(actual > 0.0)
                 && actual.is_finite()
@@ -6062,6 +6066,21 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         break;
                     }
                 }
+            }
+            // The norm that a step has to lower weighs the softest direction most.
+            // With noise in the forces it can rise where the residual falls to
+            // all that the noise leaves.
+            if retaken
+                && actual <= 0.0
+                && actual.is_finite()
+                && g1 < g
+                && self.notice_noise(&trial, &trial_local, g1)?
+            {
+                target = self.above_noise(target, limited);
+                (point, local) = (trial, trial_local);
+                (quadratic, previous_forcing, last) = (None, None, None);
+                iteration += 1;
+                continue;
             }
             // A non-positive or non-finite model decrease is not a descent
             // direction. Shrinking the trust radius cannot repair it, and a
@@ -8530,6 +8549,7 @@ fn observed_rate<P: Pes>(
                 answered: None,
                 mirror: None,
                 noise: noise::Known::default(),
+                retaken: false,
                 #[cfg(test)]
                 shadows: Vec::new(),
             },
@@ -8559,6 +8579,7 @@ fn observed_rate<P: Pes>(
                         answered: None,
                         mirror: None,
                         noise: noise::Known::default(),
+                        retaken: false,
                         #[cfg(test)]
                         shadows: Vec::new(),
                     },
@@ -9517,10 +9538,11 @@ pub fn cold_ln_kappa_from_uniform_with_seed_beta<P: Pes>(
 /// seeded rate keeps one attempt, since its callers fall back on a refusal.
 const SEEDED_RETRIES: usize = 8;
 
-/// Fixed-beta correction of a seeded orbit. A rejected step has already
-/// shrunk the radius. The cold continuation retakes such a step in shorter
-/// rungs; a seeded orbit has none, so the correction restarts from the seed
-/// with the smaller radius.
+/// Fixed-beta correction of a seeded orbit. The cold continuation retakes a
+/// rejected step in shorter rungs; a seeded orbit has none, so the correction
+/// restarts from the seed. The radius does not limit a step at a fixed `β`:
+/// the search that is repeated shortens the step itself, and asks for noise
+/// where it leads.
 #[allow(clippy::too_many_arguments)]
 fn seeded_correct<P: Pes>(
     machine: &mut Machine<'_, '_, '_, P>,
@@ -9532,8 +9554,9 @@ fn seeded_correct<P: Pes>(
     what: &str,
     attempts: usize,
 ) -> Result<Corrected, SiError> {
-    for _ in 0..attempts {
-        if let Outcome::Accepted(corrected) = machine.correct(
+    for attempt in 0..attempts {
+        machine.linear.retaken = attempt > 0;
+        let outcome = machine.correct(
             point.clone(),
             CorrectParams {
                 constraint: Constraint::Fixed,
@@ -9545,7 +9568,9 @@ fn seeded_correct<P: Pes>(
                 resume: false,
                 strict,
             },
-        )? {
+        );
+        machine.linear.retaken = false;
+        if let Outcome::Accepted(corrected) = outcome? {
             return Ok(corrected);
         }
     }
@@ -9892,6 +9917,7 @@ fn correct_seeded_orbit<P: Pes>(
         SiError::runtime("the seeded cold orbit ended without a contraction diagnostic")
     })?;
     if !strict {
+        corrected = machine.refined(corrected)?;
         let tol = accuracy.share();
         if let Some(refined) =
             machine.with_more_force_points(&corrected.point, &corrected.local, tol)?

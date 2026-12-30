@@ -38,7 +38,7 @@
 use rgsafemath_core::Neumaier;
 
 use crate::bead_times::BeadTimes;
-use crate::bend::{bend_of, beside, combine, dot, gram, is_pair, orthonormal, softest, Ring};
+use crate::bend::{beside, combine, dot, gram, is_pair, orthonormal, softest, Pair, Ring};
 use crate::cbe_ring::{Factor, Sector};
 use crate::error::SiError;
 use crate::path_derivatives::{blend, PathDerivatives, REDRAWN};
@@ -237,8 +237,8 @@ impl Default for PathSettings {
 #[derive(Clone, Copy)]
 pub(crate) enum Held<'a> {
     Nothing,
-    /// The softest degenerate pair, the plane of [`crate::bend`].
-    Bend,
+    /// The pair of modes that [`crate::bend`] integrated over.
+    Bend(&'a Pair),
     /// The angle of [`crate::rotation`], averaged over the beads. It is not
     /// linear in the coordinates, and its second and third derivatives enter
     /// `Γ` as vertices with the multiplier that fixes it.
@@ -543,13 +543,14 @@ impl<'m> Placed<'m> {
         let mut turn = None;
         match held {
             Held::Nothing => {}
-            Held::Bend => {
-                let bend = bend_of(&ring.sector(&blocks, -1.0, &border, k), &ring.root, &y)?;
-                if !bend.equal() {
+            Held::Bend(pair) => {
+                if !pair.equal() {
                     return Err(SiError::runtime(
                         "the straight orbit has no doubly degenerate soft bend",
                     ));
                 }
+                let sector = ring.sector(&blocks, -1.0, &border, k);
+                let bend = pair.on(&sector, &ring.root, &y)?;
                 border = orthonormal(&joined(&border, k, &bend.plane, 2), k + 2)?;
                 k += 2;
             }

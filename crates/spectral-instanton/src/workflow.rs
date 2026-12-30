@@ -18,7 +18,9 @@ use rgpot_core::engine::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::bend::{AT_CROSSOVER, NEAR_SPLIT, NO_BEND};
+use crate::bend::{
+    softest_candidate, Candidate, OtherPairs, Pair, ShiftAtRest, AT_CROSSOVER, NEAR_SPLIT, NO_BEND,
+};
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::line;
 use crate::pes::unit_directions;
@@ -446,10 +448,11 @@ pub struct RateRecord {
     /// `ok` when the row has a rate, plain or uniform, and `noise-limited` when
     /// noise of the forces keeps that rate from the `certified` that was asked
     /// for. [`StoppingBar::above_target`] then has the reason. `bend-unfinished`
-    /// when the integral over the bend was begun and could not be finished, so the
-    /// bar of the rate does not hold what the bend does. `uncertain` when the run
-    /// could not measure the error of the approximation for another reason, or when
-    /// the bar is so wide that it says nothing about the rate, see
+    /// when the integral over the bend, or over another pair of modes that can be the
+    /// bend, was begun and could not be finished, so the bar of the rate does not hold
+    /// what that mode does. `uncertain` when the run could not measure the error of the
+    /// approximation for another reason, or when the bar is so wide that it says
+    /// nothing about the rate, see
     /// [`RateRecord::warning`].
     pub status: &'static str,
     /// The value to use, and why.
@@ -803,9 +806,13 @@ pub struct BendSummary {
     pub evaluations: IntegralEvaluations,
     /// Why there is no integrated rate next to a Gaussian one.
     pub refusal: Option<String>,
+    /// The pairs of modes beside the integrated one that can be the bend too.
+    pub other_pairs: Option<OtherPairs>,
     /// The straight orbit with the integrated rate on it.
     #[serde(skip)]
     pub(crate) own: Option<crate::OwnOrbit>,
+    #[serde(skip)]
+    pub(crate) pair: Option<Pair>,
 }
 
 /// How far the bend would move the rate: the plain one, from a small part of the
@@ -822,6 +829,54 @@ pub struct BendEstimate {
     pub evaluations: UniformCalls,
     /// Why there is no estimate. The bend then counts as soft.
     pub refusal: Option<String>,
+    /// The pairs of modes that can be the bend too and move the rate less.
+    pub other_pairs: Option<OtherPairs>,
+    #[serde(skip)]
+    pub(crate) pair: Option<Pair>,
+}
+
+impl BendEstimate {
+    fn new(candidates: &Result<Vec<Candidate>, SiError>, evaluations: UniformCalls) -> Self {
+        let candidates = match candidates {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                return Self {
+                    evaluations,
+                    refusal: Some(error.to_string()),
+                    ..Self::default()
+                }
+            }
+        };
+        let chosen = softest_candidate(candidates);
+        let best = candidates.get(chosen);
+        let shift = best.map(|best| &best.shift);
+        Self {
+            shift: shift.and_then(|shift| Some(shift.as_ref().ok()?.0)),
+            bar: shift.and_then(|shift| Some(shift.as_ref().ok()?.1)),
+            evaluations,
+            refusal: shift.and_then(|shift| Some(shift.as_ref().err()?.to_string())),
+            other_pairs: OtherPairs::beside(candidates, chosen),
+            pair: best.map(|best| best.pair.clone()),
+        }
+    }
+
+    fn at_rest(shift: Result<ShiftAtRest, SiError>, evaluations: UniformCalls) -> Self {
+        match shift {
+            Ok(rest) => Self {
+                shift: Some(rest.shift),
+                bar: Some(rest.error),
+                evaluations,
+                refusal: None,
+                other_pairs: rest.others,
+                pair: Some(rest.pair),
+            },
+            Err(error) => Self {
+                evaluations,
+                refusal: Some(error.to_string()),
+                ..Self::default()
+            },
+        }
+    }
 }
 
 /// See [`crate::cold::leave::straightening_shift`].
@@ -920,7 +975,9 @@ impl BendSummary {
                 hessians: None,
             },
             refusal: None,
+            other_pairs: rate.others.clone(),
             own: rate.own.clone().ok(),
+            pair: Some(rate.pair.clone()),
         }
     }
 }
@@ -2967,6 +3024,7 @@ fn run_rows<P: Pes>(
                 effective,
                 &mut record,
                 &previous,
+                None,
                 &mut saddle_hessian,
                 &mut monitor,
                 |bent, calls| step_error(&system, beta, bent, calls, free),
@@ -3216,19 +3274,20 @@ fn run_rows<P: Pes>(
             let started = Instant::now();
             let kelvin = effective_temperature(config, row.temperature_k);
             let beta = 1.0 / (KB_DEFAULT * kelvin);
-            let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
-                crate::bend::estimated_shift(pes, &system, beta, &orbit, &mut saddle_hessian)
-                    .or_else(|error| match error.to_string().contains(AT_CROSSOVER) {
-                        // The path all but rests at the saddle there.
-                        true => crate::bend::shift_at_rest(pes, &system, beta),
-                        false => Err(error),
-                    })
+            let (candidates, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                let saddle = &mut saddle_hessian;
+                crate::bend::estimated_shifts(pes, &system, beta, &orbit, saddle, true)
             });
-            row.bend_estimate = Some(BendEstimate {
-                shift: shift.as_ref().ok().map(|(shift, _)| *shift),
-                bar: shift.as_ref().ok().map(|(_, error)| *error),
-                evaluations,
-                refusal: shift.err().map(|error| error.to_string()),
+            let at_crossover = (candidates.as_ref().err())
+                .is_some_and(|error| error.to_string().contains(AT_CROSSOVER));
+            row.bend_estimate = Some(if at_crossover {
+                // The path all but rests at the saddle there.
+                let (shift, more) = crossover::counted(pes, &mut monitor, |pes| {
+                    crate::bend::shift_at_rest(pes, &system, beta)
+                });
+                BendEstimate::at_rest(shift, evaluations.with(more))
+            } else {
+                BendEstimate::new(&candidates, evaluations)
             });
             if row.bend.is_none() && crossover::needs_bend(row) {
                 let before = monitor(pes);
@@ -3238,6 +3297,7 @@ fn run_rows<P: Pes>(
                     kelvin,
                     row,
                     &before,
+                    candidates.ok(),
                     &mut saddle_hessian,
                     &mut monitor,
                     |bent, calls| step_error(&system, beta, bent, calls, free),
@@ -3253,12 +3313,7 @@ fn run_rows<P: Pes>(
             let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
                 crate::bend::shift_at_rest(pes, &system, beta)
             });
-            row.bend_estimate = Some(BendEstimate {
-                shift: shift.as_ref().ok().map(|(shift, _)| *shift),
-                bar: shift.as_ref().ok().map(|(_, error)| *error),
-                evaluations,
-                refusal: shift.err().map(|error| error.to_string()),
-            });
+            row.bend_estimate = Some(BendEstimate::at_rest(shift, evaluations));
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
         crossover::settle(config, row);
@@ -3296,8 +3351,9 @@ fn run_rows<P: Pes>(
 }
 
 /// Integrate the rate of `record` over the soft bend, and return the calls of the
-/// surface after it. `before` has those before it. `keep` takes the bent orbit
-/// that replaces a straight one of index 3.
+/// surface after it. `before` has those before it. `candidates` are the pairs that
+/// were estimated. `keep` takes the bent orbit that replaces a straight one of
+/// index 3.
 #[allow(clippy::too_many_arguments)]
 fn integrate_bend<P: Pes>(
     pes: &mut P,
@@ -3305,6 +3361,7 @@ fn integrate_bend<P: Pes>(
     kelvin: f64,
     record: &mut RateRecord,
     before: &SurfaceSnapshot,
+    candidates: Option<Vec<Candidate>>,
     saddle_hessian: &mut Option<Vec<f64>>,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
     mut step_error: impl FnMut(Differenced<'_>, u64) -> Result<ProductError, SiError>,
@@ -3323,6 +3380,7 @@ fn integrate_bend<P: Pes>(
         system,
         kelvin,
         &BendSettings::default(),
+        candidates,
         |pes| before_bent = Some(monitor(pes)),
     );
     let mut bend_failure = None;
@@ -6146,6 +6204,8 @@ mod tests {
             beads: [256, 512],
             forces: 1000,
             hvps: 5000,
+            pair: Pair::default(),
+            others: None,
             own: Err(SiError::runtime("no orbit")),
         }
     }

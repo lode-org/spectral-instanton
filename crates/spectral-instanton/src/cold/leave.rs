@@ -41,10 +41,10 @@ use std::f64::consts::PI;
 use super::{
     action_jacobian_with_curvatures, correct_seeded_orbit, crossover, dealias_m, dense_order, dot,
     native_cosines, noise, norm, finish, null_direction, opening_map, project_symmetric,
-    sector_det, symmetry_of, system_motion, system_rotor_for, BorderedSolver, ColdCurvature,
-    ColdGridMap, ColdOptions, ColdPreconditioner, ColdRate, FinishParams, KrylovTrace, Linear,
-    Local, Machine, Point, QuarterSymmetry, RotorModel, SaddleModes, DEPENDENT_GENERATORS,
-    SEEDED_RETRIES,
+    sector_det, symmetry_of, system_motion, system_rotor_for, with_known_shape, BorderedSolver,
+    ColdCurvature, ColdGridMap, ColdOptions, ColdPreconditioner, ColdRate, FinishParams,
+    KrylovTrace, Linear, Local, Machine, Point, QuarterSymmetry, RotorModel, SaddleModes,
+    DEPENDENT_GENERATORS, SEEDED_RETRIES,
 };
 use crate::bend::is_pair;
 use crate::carried::{NodalCurvature, NOISE_MARGIN};
@@ -1231,7 +1231,9 @@ fn rate_beside<P: Pes>(
         accuracy,
         SEEDED_RETRIES,
         options.rotors,
+        None,
     )?;
+    let orbit = with_known_shape(pes, system, beta, options, orbit)?;
     let accuracy = accuracy.beside(orbit.force_noise);
     options.noisy_forces |= orbit.force_noise.is_some();
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;

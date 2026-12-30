@@ -28681,6 +28681,7 @@ pub(crate) mod tests {
             assert_eq!(*product_change, None);
             assert_eq!(*energy_bar, None);
             assert_eq!(*force_noise, None);
+            assert_eq!(*measured_noise, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
             assert!(continuum > 0.0 && continuum <= *det_bar);
             if let Some((gap, radius)) = index_margin {

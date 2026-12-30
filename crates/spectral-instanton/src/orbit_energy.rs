@@ -45,7 +45,7 @@ const DEGREES: [usize; 3] = [5, 4, 3];
 const INTERVALS: usize = 2000;
 
 /// One orbit: `β/β_c`, its energy below the barrier times `β_c`, its `ln κ` and
-/// `Γ`.
+/// `Γ`, less that of the reactants at the same temperature.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sample {
     pub ratio: f64,
@@ -115,7 +115,7 @@ fn flux(ratio: f64) -> f64 {
     angle / angle.sin()
 }
 
-/// The rate at one temperature before `Γ` of the reactants is known.
+/// The rate at one temperature.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Terms {
     /// The integral without `g`, with `e^g`, and with `g` as a factor.
@@ -128,18 +128,16 @@ pub(crate) struct Terms {
 }
 
 impl Terms {
-    /// `ln κ` with `e^g`, with `g` to first order only, and without it, less
-    /// `Γ` of the reactants in the first two.
-    pub fn ln_kappa(&self, reactants: f64) -> Result<[f64; 3], SiError> {
+    /// `ln κ` with `e^g`, with `g` to first order only, and without it.
+    pub fn ln_kappa(&self) -> Result<[f64; 3], SiError> {
         let none = self.orbits + self.top;
-        let top = self.top_first - reactants * self.top;
-        let whole = (-reactants).exp() * self.orbits_whole + self.top + top;
+        let whole = self.orbits_whole + self.top + self.top_first;
         if !(none > 0.0 && whole > 0.0 && whole.is_finite()) {
             return Err(SiError::runtime(
                 "the rate through the crossover is not positive",
             ));
         }
-        let first = self.orbits_first - reactants * self.orbits + top;
+        let first = self.orbits_first + self.top_first;
         Ok([whole.ln(), none.ln() + first / none, none.ln()])
     }
 }

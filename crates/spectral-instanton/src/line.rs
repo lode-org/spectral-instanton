@@ -125,6 +125,15 @@ impl MolecularLine {
         }
     }
 
+    /// Takes the part that points away from the line from a vector with three components
+    /// for each atom.
+    pub fn align(&self, vector: &mut [f64]) {
+        let across = self.across(vector);
+        for (part, across) in vector.iter_mut().zip(across) {
+            *part -= across;
+        }
+    }
+
     /// The point of the line next to an atom.
     fn foot(&self, atom: &[f64]) -> [f64; 3] {
         let along: f64 = (0..3)

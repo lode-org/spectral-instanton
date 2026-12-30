@@ -246,7 +246,8 @@ fn an_atom_and_a_diatomic_give_the_reference_rate_constant() {
     let level = energy - summary.barrier_hartree + zero_point;
     let found = reaction.lowest_level(energy);
     assert!((found.energy - level).abs() < 1.0e-9, "{found:?} {level}");
-    assert!(found.bar >= reaction.interaction && found.bar < 1.0e-5);
+    let bar = found.bar.expect("a bar");
+    assert!(bar >= reaction.interaction && bar < 1.0e-5);
 }
 
 /// The two reactants with a tail between them, in a cubic box of this width.

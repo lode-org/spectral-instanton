@@ -429,7 +429,7 @@ mod tests {
             ];
             let masses = [12.0, 1.0, 12.0, 1.0, 1.0, 1.0];
             Geometry {
-                symbols: ["C", "H", "C", "H", "H", "H"].map(String::from).to_vec(),
+                symbols: ["Si", "H", "Si", "H", "H", "H"].map(String::from).to_vec(),
                 coordinates_bohr,
                 masses_au: masses.iter().flat_map(|m| [m * 1822.89; 3]).collect(),
                 cell_angstrom: [0.0; 9],

@@ -3336,7 +3336,14 @@ fn run_rows<P: Pes>(
             }
         }
     }
-    let sides = resonance::check(config, pes, &system, report, &mut monitor);
+    let sides = resonance::check(
+        config,
+        pes,
+        &system,
+        &geometry.symbols,
+        report,
+        &mut monitor,
+    );
     let coordinates = geometry.coordinates_bohr.len();
     for row in &mut report.results {
         row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));

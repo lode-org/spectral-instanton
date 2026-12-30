@@ -34,7 +34,7 @@ mod reach;
 mod real_time;
 mod three_atoms;
 mod turning;
-mod valence;
+pub(crate) mod valence;
 mod wide_bend;
 
 use std::fs;

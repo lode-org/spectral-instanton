@@ -47,11 +47,11 @@ const RISE: f64 = WAVENUMBER;
 const AT_MINIMUM: f64 = 0.05;
 /// A bend below this frequency at an end of the path has become free motion.
 const FREE_BEND: f64 = 50.0 * WAVENUMBER;
-/// How well an end of the path is known to be the lowest level of its side. With a
-/// mode below [`FREE_BEND`] the parts are separate, and there the path of H + CH4 ends
+/// How well an end of the path is known to be the lowest level of its side, without and
+/// with a mode below [`FREE_BEND`]. Between separate parts the path of H + CH4 ends
 /// 28 cm⁻¹ above the two relaxed species.
 const END_BAR: f64 = WAVENUMBER;
-const SEPARATE_END_BAR: f64 = 30.0 * WAVENUMBER;
+const SOFT_END_BAR: f64 = 30.0 * WAVENUMBER;
 /// Modes below this do not relax along the bend.
 const SLOW_MODE: f64 = 150.0 * WAVENUMBER;
 /// Difference between the two sides of a path that is taken as symmetric.
@@ -112,7 +112,9 @@ pub struct PathEnd {
     /// Energy of the end with half the frequencies of all modes, on the scale of the
     /// surface.
     pub level_hartree: f64,
-    pub level_bar_hartree: f64,
+    /// `None` where the end is neither two separate parts nor the minimum of a single
+    /// molecule. Free reactants then lie higher by an unknown amount.
+    pub level_bar_hartree: Option<f64>,
     /// Number of rotations of the saddle whose energy is there for the reaction. A
     /// rotation keeps its angular momentum. Its energy at the end of the path is lower
     /// by the ratio of the moments of inertia about its axis, and zero where the parts
@@ -121,6 +123,21 @@ pub struct PathEnd {
     /// Whether the end is the bottom of a well. The vibration along the path is not in
     /// the level then.
     pub well: bool,
+    /// Whether the parts are separate there: the force has vanished, the frequencies no
+    /// longer change, and one of them has become free motion.
+    pub separate: bool,
+}
+
+impl PathEnd {
+    /// An end that is not `separate` has the bar of a single molecule. With `parts`
+    /// groups of atoms it is a complex, and then its level is not that of the free parts.
+    pub(crate) fn of_parts(self, parts: usize) -> Self {
+        let known = self.separate || parts == 1;
+        Self {
+            level_bar_hartree: self.level_bar_hartree.filter(|_| known),
+            ..self
+        }
+    }
 }
 
 /// One point of the path. Energies are relative to the saddle.
@@ -139,6 +156,15 @@ struct Station {
     /// Lowest squared frequency of all modes, that along the path included.
     lowest: f64,
     turns: Turns,
+}
+
+/// One side of the path.
+struct Side {
+    stations: Vec<Station>,
+    /// Geometry at the last station.
+    shape: Vec<f64>,
+    /// Whether it ends where nothing holds the parts together.
+    free: bool,
 }
 
 /// Principal moments of inertia, the smallest first, and their axes.
@@ -238,18 +264,22 @@ pub(crate) fn bend_path<P: Pes>(
         ..middle
     }];
     let mut shapes = [Vec::new(), Vec::new()];
-    for (sign, shape) in [-1.0, 1.0].into_iter().zip(&mut shapes) {
-        let side;
-        (side, *shape) = walker.descend(&start, &mode, sign, pair.clone(), bend)?;
-        stations.extend(side.into_iter().map(|station| Station {
+    let mut free = [false; 2];
+    for (k, sign) in [-1.0, 1.0].into_iter().enumerate() {
+        let side = walker.descend(&start, &mode, sign, pair.clone(), bend)?;
+        (shapes[k], free[k]) = (side.shape, side.free);
+        stations.extend(side.stations.into_iter().map(|station| Station {
             s: sign * station.s,
             slope: -sign * station.slope,
             ..station
         }));
     }
     stations.sort_by(|a, b| a.s.total_cmp(&b.s));
-    let end = |station: &Station| path_end(station, system.e_ts, &middle.turns);
-    let ends = [end(&stations[0])?, end(&stations[stations.len() - 1])?];
+    let end = |station: &Station, free| path_end(station, system.e_ts, &middle.turns, free);
+    let ends = [
+        end(&stations[0], free[0])?,
+        end(&stations[stations.len() - 1], free[1])?,
+    ];
     Ok(Some(BendPath {
         stations,
         ends,
@@ -260,17 +290,22 @@ pub(crate) fn bend_path<P: Pes>(
     }))
 }
 
-fn path_end(end: &Station, e_ts: f64, of_saddle: &Turns) -> Result<PathEnd, SiError> {
-    let separate = end.softest < FREE_BEND.powi(2);
+/// `free` is whether nothing holds the parts together there.
+fn path_end(end: &Station, e_ts: f64, of_saddle: &Turns, free: bool) -> Result<PathEnd, SiError> {
+    let soft = end.softest < FREE_BEND.powi(2);
+    // The path stays on a ridge where the bend is unstable, above the lowest level.
+    let ridge = end.softest < -FREE_BEND.powi(2);
+    let separate = free && soft && !ridge;
     Ok(PathEnd {
         level_hartree: e_ts + end.energy + level(end).max(end.others),
-        level_bar_hartree: if separate { SEPARATE_END_BAR } else { END_BAR },
+        level_bar_hartree: (!ridge).then_some(if soft { SOFT_END_BAR } else { END_BAR }),
         free_rotations: if separate {
             of_saddle.count()
         } else {
             of_saddle.released(&end.turns)?
         },
-        well: end.lowest > FREE_BEND.powi(2),
+        well: !free || end.lowest > FREE_BEND.powi(2),
+        separate,
     })
 }
 
@@ -453,7 +488,7 @@ impl<P: Pes> Walker<'_, P> {
         sign: f64,
         pair: Pair,
         bend: f64,
-    ) -> Result<(Vec<Station>, Vec<f64>), SiError> {
+    ) -> Result<Side, SiError> {
         let mut y: Vec<f64> = (saddle.iter().zip(mode))
             .map(|(y, v)| y + sign * FIRST_STATION * v)
             .collect();
@@ -465,7 +500,7 @@ impl<P: Pes> Walker<'_, P> {
         let mut shape = Vec::new();
         let mut tangent: Vec<f64> = mode.iter().map(|v| -sign * v).collect();
         let (mut stopped, mut flat) = (false, false);
-        loop {
+        let free = loop {
             let (mut energy, mut gradient) = self.force(&y)?;
             let mut hessian = None;
             if flat {
@@ -483,7 +518,7 @@ impl<P: Pes> Walker<'_, P> {
                 .last()
                 .is_some_and(|former| energy > former.energy + RISE)
             {
-                break;
+                break false;
             }
             let hessian = match hessian {
                 Some(hessian) => hessian,
@@ -533,8 +568,13 @@ impl<P: Pes> Walker<'_, P> {
                 slope: if ended { 0.0 } else { dot(&gradient, &tangent) },
                 ..across
             });
-            if ended || (flat && settled) {
-                break;
+            if ended {
+                break false;
+            }
+            if flat && settled {
+                // A step can also end at the bottom of a well, where no force is left.
+                let curved: Vec<f64> = hessian.chunks(y.len()).map(|h| dot(h, &tangent)).collect();
+                break dot(&curved, &tangent) < FREE_BEND.powi(2);
             }
             if side.len() == MOST_STATIONS {
                 return Err(SiError::runtime(
@@ -561,8 +601,12 @@ impl<P: Pes> Walker<'_, P> {
             } else {
                 STATION
             };
-        }
-        Ok((side, shape))
+        };
+        Ok(Side {
+            stations: side,
+            shape,
+            free,
+        })
     }
 }
 
@@ -1461,8 +1505,10 @@ mod tests {
             crossover: 0.0,
             bend: bend(0.0).0.sqrt(),
             others: 0.0,
-            ends: [&stations[0], &stations[stations.len() - 1]]
-                .map(|end| path_end(end, energy(0.0), &about([1.0; 3], [0, 1, 2])).unwrap()),
+            ends: [&stations[0], &stations[stations.len() - 1]].map(|end| {
+                let turns = about([1.0; 3], [0, 1, 2]);
+                path_end(end, energy(0.0), &turns, true).unwrap()
+            }),
             shapes: Default::default(),
             stations,
         }
@@ -1526,7 +1572,7 @@ mod tests {
 
     #[test]
     fn a_rotation_gives_its_energy_as_far_as_the_moment_grows() -> Result<(), SiError> {
-        let end = |softest: f64, turns: Turns| {
+        let end = |softest: f64, turns: Turns, free: bool| {
             let station = Station {
                 s: 0.0,
                 energy: -0.02,
@@ -1538,27 +1584,58 @@ mod tests {
                 lowest: softest,
                 turns,
             };
-            path_end(&station, 0.1, &about([1.0, 2.0, 4.0], [0, 1, 2]))
+            path_end(&station, 0.1, &about([1.0, 2.0, 4.0], [0, 1, 2]), free)
         };
-        let bound = end(1.0e-6, about([2.0, 2.0, 3.0], [0, 1, 2]))?;
+        let bound = end(1.0e-6, about([2.0, 2.0, 3.0], [0, 1, 2]), false)?;
         assert!((bound.level_hartree - 0.085).abs() < 1e-15, "{bound:?}");
         assert!((bound.free_rotations - 0.5).abs() < 1e-14, "{bound:?}");
         assert!(bound.well);
-        assert_eq!(bound.level_bar_hartree, WAVENUMBER);
-        let separate = end(1.0e-9, about([2.0, 1.0e4, 1.0e4], [0, 1, 2]))?;
+        assert_eq!(bound.level_bar_hartree, Some(WAVENUMBER));
+        let separate = end(1.0e-9, about([2.0, 1.0e4, 1.0e4], [0, 1, 2]), true)?;
         assert_eq!(separate.free_rotations, 3.0);
         assert!(!separate.well);
-        assert_eq!(separate.level_bar_hartree, 30.0 * WAVENUMBER);
+        assert_eq!(separate.level_bar_hartree, Some(30.0 * WAVENUMBER));
         // A linear saddle has two rotations.
         let station = path(|_| 0.0, |_| (1.0e-6, 0.0)).stations[0];
-        let linear = path_end(&station, 0.0, &about([0.0, 1.0, 1.0], [0, 1, 2]))?;
+        let linear = path_end(&station, 0.0, &about([0.0, 1.0, 1.0], [0, 1, 2]), false)?;
         assert!(linear.free_rotations < 1e-14, "{linear:?}");
         // The moment about the first axis grows past the second, which stays.
-        let crossed = end(1.0e-6, about([2.0, 4.0, 5.0], [1, 0, 2]))?;
+        let crossed = end(1.0e-6, about([2.0, 4.0, 5.0], [1, 0, 2]), false)?;
         assert!((crossed.free_rotations - 0.95).abs() < 1e-14, "{crossed:?}");
         // No energy can turn a linear end about its own axis.
-        let straight = end(1.0e-6, about([0.0, 4.0, 8.0], [0, 1, 2]))?;
+        let straight = end(1.0e-6, about([0.0, 4.0, 8.0], [0, 1, 2]), false)?;
         assert!((straight.free_rotations - 1.0).abs() < 1e-9, "{straight:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn only_an_end_without_a_force_and_a_ridge_is_two_separate_parts() -> Result<(), SiError> {
+        let end = |softest: f64, free: bool| {
+            let mut station = path(|_| 0.0, |_| (softest, 0.0)).stations[0];
+            station.lowest = softest.min(1.0e-6);
+            path_end(&station, 0.0, &about([1.0; 3], [0, 1, 2]), free)
+        };
+        let (stiff, soft) = (1.0e-6, 1.0e-9);
+        // The bar in cm⁻¹, whether the parts are separate and whether it is a well.
+        for (softest, free, bar, separate, well) in [
+            (soft, true, Some(30.0), true, false),
+            (-soft, true, Some(30.0), true, false),
+            (stiff, true, Some(1.0), false, true),
+            (-stiff, true, None, false, false),
+            // At the bottom of a well a soft mode turns a part of a single molecule.
+            (soft, false, Some(30.0), false, true),
+            (-soft, false, Some(30.0), false, true),
+            (stiff, false, Some(1.0), false, true),
+            (-stiff, false, None, false, true),
+        ] {
+            let found = end(softest, free)?;
+            let bar = bar.map(|bar: f64| bar * WAVENUMBER);
+            assert_eq!(found.level_bar_hartree, bar, "{softest} {free}");
+            assert_eq!((found.separate, found.well), (separate, well));
+            assert_eq!(found.of_parts(1), found);
+            let complex = found.of_parts(2).level_bar_hartree;
+            assert_eq!(complex, bar.filter(|_| separate));
+        }
         Ok(())
     }
 

@@ -333,18 +333,44 @@ impl Coordinate {
     }
 }
 
+/// Covalent radius in bohr.
+fn radius(element: &str) -> f64 {
+    let number = symbol_to_atomic_number(element) as usize;
+    let known = RADII.get(number.wrapping_sub(1));
+    known.copied().unwrap_or(OTHER_RADIUS) / BOHR_TO_ANGSTROM
+}
+
+/// Distance of two atoms over the sum of their covalent radii.
+fn apart(elements: &[String], x: &[f64], i: usize, j: usize) -> f64 {
+    blue_norm2(&sub(atom(x, i), atom(x, j))) / (radius(&elements[i]) + radius(&elements[j]))
+}
+
+/// The groups of atoms that no bond joins, each with its atoms in order.
+pub(crate) fn pieces(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
+    let mut left: Vec<usize> = (0..elements.len()).collect();
+    let mut pieces = Vec::new();
+    while !left.is_empty() {
+        let mut piece = vec![left.remove(0)];
+        let mut next = 0;
+        while next < piece.len() {
+            let i = piece[next];
+            let (bound, rest) = (left.into_iter()).partition(|j| apart(elements, x, i, *j) < BOUND);
+            let bound: Vec<usize> = bound;
+            piece.extend(bound);
+            left = rest;
+            next += 1;
+        }
+        piece.sort_unstable();
+        pieces.push(piece);
+    }
+    pieces
+}
+
 /// The bonds of a molecule, as the neighbours of every atom. Pieces are joined between their
 /// closest atoms.
 fn neighbours(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
-    let radius = |element: &String| {
-        let number = symbol_to_atomic_number(element) as usize;
-        let known = RADII.get(number.wrapping_sub(1));
-        known.copied().unwrap_or(OTHER_RADIUS) / BOHR_TO_ANGSTROM
-    };
     let n = elements.len();
-    let apart = |i: usize, j: usize| {
-        blue_norm2(&sub(atom(x, i), atom(x, j))) / (radius(&elements[i]) + radius(&elements[j]))
-    };
+    let apart = |i: usize, j: usize| apart(elements, x, i, j);
     let mut bound = vec![Vec::new(); n];
     let mut piece: Vec<usize> = (0..n).collect();
     let mut join = |i: usize, j: usize, piece: &mut Vec<usize>| {
@@ -1069,6 +1095,21 @@ mod tests {
     fn coordinate_masses(masses_amu: &[f64]) -> Vec<f64> {
         let three = |mass: &f64| [mass * AMU_TO_AU; 3];
         masses_amu.iter().flat_map(three).collect()
+    }
+
+    #[test]
+    fn atoms_farther_apart_than_a_stretched_bond_are_pieces() {
+        let found = |symbols: &str, z: &[f64]| {
+            let x = (z.iter()).flat_map(|z| [0.0, 0.0, z / BOHR_TO_ANGSTROM]);
+            pieces(&elements(symbols), &x.collect::<Vec<_>>())
+        };
+        // A hydrogen bond, and an ion with the proton in the middle.
+        assert_eq!(found("OHO", &[0.0, 0.97, 2.8]), [vec![0, 1], vec![2]]);
+        assert_eq!(found("FHF", &[0.0, 1.14, 2.28]), [[0, 1, 2]]);
+        assert_eq!(found("HCNH", &[9.0, 0.0, 1.2, 9.7]), [[0, 3], [1, 2]]);
+        assert_eq!(found("HHHH", &[0.0, 3.0, 6.0, 9.0]).len(), 4);
+        // The atoms of one piece can come in any order along it.
+        assert_eq!(found("CCCC", &[4.5, 0.0, 1.5, 3.0]), [[0, 1, 2, 3]]);
     }
 
     /// Hydrogen peroxide, H O O H, from its bonds, its angles and its torsion.

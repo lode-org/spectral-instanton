@@ -245,9 +245,10 @@ fn a_soft_mode_names_no_part_of_a_bar_that_is_missing() {
 fn end(level_hartree: f64, free_rotations: f64) -> PathEnd {
     PathEnd {
         level_hartree,
-        level_bar_hartree: 1.0e-4,
+        level_bar_hartree: Some(1.0e-4),
         free_rotations,
         well: false,
+        separate: true,
     }
 }
 
@@ -283,7 +284,7 @@ fn the_higher_side_is_the_level_unless_the_reactants_are_as_high() {
     let found = |known: Option<f64>, ends| {
         let known = known.map(|energy| Level::of_reactants(energy, 2.0e-4));
         let level = highest(known, ends)?;
-        Some((level.energy, level.bar, level.free_rotations))
+        Some((level.energy, level.bar?, level.free_rotations))
     };
     let of_path = Some((0.012, 1.0e-4, Some(1.5)));
     assert_eq!(found(None, ends), of_path);
@@ -336,6 +337,74 @@ fn the_end_of_the_reactants_does_not_count_against_their_known_level() {
     assert_eq!(found([0.0102, 0.002], Some(0), None), 0.0102);
 }
 
+/// An end that is neither two separate parts nor the minimum of a single molecule.
+fn open(level_hartree: f64) -> PathEnd {
+    PathEnd {
+        level_bar_hartree: None,
+        separate: false,
+        well: true,
+        ..end(level_hartree, 0.0)
+    }
+}
+
+#[test]
+fn an_end_of_an_unknown_level_leaves_the_level_unknown() {
+    let found = |known: Option<f64>, ends: [PathEnd; 2]| {
+        let known = known.map(|energy| Level::of_reactants(energy, 1.0e-5));
+        let level = highest(known, sides(ends, None)).expect("a level");
+        (level.energy, level.bar, level.of_products)
+    };
+    let (low, high) = (0.010, 0.012);
+    // Free reactants of the lower end can lie higher than the other end.
+    for ends in [
+        [open(low), end(high, 1.5)],
+        [end(low, 1.5), open(high)],
+        [open(low), open(high)],
+    ] {
+        assert_eq!(found(None, ends), (high, None, false));
+    }
+    // Known reactants need no end of the path, unless the products lie higher.
+    let known = |energy| (energy, Some(1.0e-5), false);
+    assert_eq!(found(Some(0.013), [open(low), open(high)]), known(0.013));
+    let ends = [open(low), end(high, 1.5)];
+    assert_eq!(found(Some(0.011), ends), (high, Some(1.0e-4), true));
+    let ends = [end(low, 1.5), open(high)];
+    assert_eq!(found(Some(0.011), ends), (high, None, true));
+}
+
+#[test]
+fn a_row_that_needs_an_unknown_level_is_not_ok() {
+    let left = |bar: Option<f64>, ratio: f64, status: &'static str| {
+        let mut row = checked(None, None);
+        row.status = status;
+        row.uniform.as_mut().expect("uniform").temperature_ratio = ratio;
+        let mut summary = LevelSummary {
+            level_bar_hartree: bar,
+            from_path: true,
+            ..Default::default()
+        };
+        let level = Level {
+            bar,
+            ..Level::of_end(&open(0.01))
+        };
+        let reason = known(level, 200.0).expect_err("a level that is not known");
+        leave(&mut row, &mut summary, None, &reason);
+        (row.status, row.warning.unwrap_or_default())
+    };
+    for ratio in [0.3, 1.2] {
+        let (status, warning) = left(None, ratio, "ok");
+        assert_eq!(status, UNCERTAIN);
+        for part in ["uncertain", "[rate_constant]", "reactant_level_hartree"] {
+            assert!(warning.contains(part), "{part}: {warning}");
+        }
+        assert_eq!(left(None, ratio, "refused").0, "refused");
+        // More than kT, as before.
+        assert_eq!(left(Some(0.01), ratio, "ok").0, "ok");
+    }
+    // The part below the level is small there.
+    assert_eq!(left(None, 1.6, "ok"), ("ok", String::new()));
+}
+
 #[test]
 fn the_reactants_are_on_the_side_where_they_are_apart() {
     let mut config = molecule("");
@@ -361,7 +430,7 @@ fn the_reactants_are_on_the_side_where_they_are_apart() {
 fn two_ends_within_their_bars_share_one_level() {
     let found = |apart: f64, [lower, upper]: [bool; 2]| {
         let lower = PathEnd {
-            level_bar_hartree: 3.0e-4,
+            level_bar_hartree: Some(3.0e-4),
             well: lower,
             ..end(0.010, 0.5)
         };
@@ -371,7 +440,7 @@ fn two_ends_within_their_bars_share_one_level() {
         };
         let level = highest(None, sides([lower, upper], None)).expect("two ends");
         assert_eq!(level.energy, upper.level_hartree);
-        (level.bar, level.free_rotations, level.bound)
+        (level.bar.expect("a bar"), level.free_rotations, level.bound)
     };
     // A well refuses the cut only where the other end cannot be the higher one.
     for (wells, bound) in [

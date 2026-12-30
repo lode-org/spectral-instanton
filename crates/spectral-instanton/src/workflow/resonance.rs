@@ -11,6 +11,7 @@ use super::{
     WorkflowConfig, WorkflowReport,
 };
 use crate::bend_channels::{bend_path, channel_rates, ChannelRate, PathEnd, WINDOW};
+use crate::golden_workflow::valence::pieces;
 use crate::{ColdSystem, Pes, KB_DEFAULT};
 
 /// Part of the rate in [`WINDOW`] above which the row is approximate.
@@ -70,6 +71,7 @@ pub(super) fn check<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
     system: &ColdSystem<'_>,
+    symbols: &[String],
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
 ) -> Option<Sides> {
@@ -100,7 +102,10 @@ pub(super) fn check<P: Pes>(
                 }
             }
             let reactant_end = reactant_end(config, path.shapes());
-            let ends = path.ends();
+            let ends = std::array::from_fn(|side| {
+                let parts = pieces(symbols, &path.shapes()[side]).len();
+                path.ends()[side].of_parts(parts)
+            });
             for (_, summary) in &mut summaries {
                 summary.ends = Some(ends);
                 summary.reactant_end = reactant_end;

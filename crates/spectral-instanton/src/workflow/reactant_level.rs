@@ -12,7 +12,7 @@ use super::rate_constant::HARTREE_TO_WAVENUMBER;
 use super::resonance::Sides;
 use super::{
     cold_options, integrates_bend, Formula, RateFormula, RateRecord, SurfaceSnapshot,
-    WorkflowConfig, WorkflowReport,
+    WorkflowConfig, WorkflowReport, UNCERTAIN,
 };
 use crate::bend::{straight_orbit_over_bend, BendSettings, Pair};
 use crate::bend_channels::PathEnd;
@@ -41,13 +41,16 @@ const WARM: f64 = 1.5;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Level {
     pub energy: f64,
-    pub bar: f64,
+    /// `None` where free reactants or products lie higher by an unknown amount.
+    pub bar: Option<f64>,
     /// The rotations of the saddle whose energy counts, where the level is that of an
     /// end of the path. Between separate reactants all of it does.
     pub free_rotations: Option<f64>,
     /// Whether it may be the level of a bound reactant. That one reacts from single
     /// levels and not from every energy above the lowest one.
     pub bound: bool,
+    /// Whether it is the level of the products, above that of known reactants.
+    pub of_products: bool,
 }
 
 impl Level {
@@ -55,9 +58,23 @@ impl Level {
     pub fn of_reactants(energy: f64, bar: f64) -> Self {
         Self {
             energy,
-            bar,
+            bar: Some(bar),
             free_rotations: None,
             bound: false,
+            of_products: false,
+        }
+    }
+
+    /// Why a level has no bar.
+    fn unknown(&self) -> &'static str {
+        if self.of_products {
+            "the path ends on the side of the products neither at two separate molecules nor at \
+             the minimum of a single one. Free products lie higher than that by an amount that is \
+             not known"
+        } else {
+            "the path over the barrier ends neither at two separate molecules nor at the minimum \
+             of a single one. Free reactants lie higher than that by an amount that is not known. \
+             Give the reactants in [rate_constant] or their level as reactant_level_hartree"
         }
     }
 
@@ -67,6 +84,7 @@ impl Level {
             bar: end.level_bar_hartree,
             free_rotations: Some(end.free_rotations),
             bound: end.well,
+            of_products: false,
         }
     }
 }
@@ -74,8 +92,9 @@ impl Level {
 /// The highest of the known level of the reactants and of both ends of the path. An
 /// end counts against a known level only from what the two are known to. Between two
 /// ends that are closer than that, the level is that of both: a rotation then gives only
-/// what it loses at either end, and only two wells make it the level of a well. `None`
-/// where a reactant that is known to be bound is the highest. The path can stop above the
+/// what it loses at either end, and only two wells make it the level of a well. Without a
+/// known level, an end of an unknown one leaves that of both sides unknown. `None` where a
+/// reactant that is known to be bound is the highest. The path can stop above the
 /// level of the separate reactants, so an end that is known to be on their side does not
 /// count against that level.
 pub(super) fn highest(known: Option<Level>, sides: Option<Sides>) -> Option<Level> {
@@ -92,19 +111,25 @@ pub(super) fn highest(known: Option<Level>, sides: Option<Sides>) -> Option<Leve
         (other, one)
     };
     let mut end = Level::of_end(&upper);
-    let open = upper.level_bar_hartree + lower.level_bar_hartree;
-    if upper.level_hartree - lower.level_hartree <= open {
-        end.bar = end.bar.max(lower.level_bar_hartree);
-        end.free_rotations = Some(upper.free_rotations.min(lower.free_rotations));
-        end.bound = upper.well && lower.well;
+    match (upper.level_bar_hartree, lower.level_bar_hartree) {
+        (Some(one), Some(other)) if upper.level_hartree - lower.level_hartree <= one + other => {
+            end.bar = Some(one.max(other));
+            end.free_rotations = Some(upper.free_rotations.min(lower.free_rotations));
+            end.bound = upper.well && lower.well;
+        }
+        (_, None) if known.is_none() => end.bar = None,
+        _ => {}
     }
     match known {
-        Some(known) if end.energy <= known.energy + known.bar + end.bar => {
+        Some(known)
+            if end.energy <= known.energy + known.bar.unwrap_or(0.0) + end.bar.unwrap_or(0.0) =>
+        {
             (!known.bound).then_some(known)
         }
         // This is the end of the products.
         Some(_) => Some(Level {
             bound: false,
+            of_products: true,
             ..end
         }),
         None => Some(end),
@@ -167,8 +192,9 @@ pub struct LevelSummary {
     /// The lowest level at which anything can react, on the scale of the surface.
     pub level_hartree: f64,
     /// What two reactants still have between them where the surface was asked, or what
-    /// the end of the path is known to.
-    pub level_bar_hartree: f64,
+    /// the end of the path is known to. `None` where free reactants lie higher by an
+    /// unknown amount, and then no row that needs the level is `ok`.
+    pub level_bar_hartree: Option<f64>,
     /// Whether the level is that of the higher end of the path, see
     /// `resonance.ends`. Otherwise it is that of the separate reactants.
     pub from_path: bool,
@@ -219,7 +245,7 @@ pub(super) fn cells(row: &RateRecord) -> [String; CSV_COLUMNS.len()] {
     let of = |read: fn(&LevelSummary) -> Option<f64>| super::optional(level.and_then(read));
     [
         of(|level| Some(level.level_hartree)),
-        of(|level| Some(level.level_bar_hartree)),
+        of(|level| level.level_bar_hartree),
         of(|level| level.mean_energy_hartree),
         of(|level| level.spread_hartree),
         of(|level| level.shift),
@@ -277,7 +303,12 @@ pub(super) fn cut<P: Pes>(
                 from_path: level.free_rotations.is_some(),
                 ..LevelSummary::default()
             };
-            leave(row, &mut summary, None, "it needs uniform = true");
+            let reason = if level.bar.is_some() {
+                "it needs uniform = true"
+            } else {
+                level.unknown()
+            };
+            leave(row, &mut summary, None, reason);
             row.reactant_level = Some(summary);
         }
         return;
@@ -381,7 +412,7 @@ pub(super) fn cut<P: Pes>(
                         Ok(energies) => energies,
                         Err((plain, reason)) => return Ok(Found::Plain(plain, reason)),
                     };
-                    let moved = energies.if_level_moves(level.bar)?;
+                    let moved = energies.if_level_moves(level.bar.unwrap_or(0.0))?;
                     Ok(Found::Cut(energies, moved, beside.is_some()))
                 });
                 if let Some(crossover) = &mut report.crossover {
@@ -601,21 +632,22 @@ enum Found {
 /// An uncertainty of `kT` in the level is one of a factor e in every rate from
 /// the reactants, and the energies near the level mean nothing then.
 fn known(level: Level, kelvin: f64) -> Result<(), String> {
-    if level.bar < super::KB_DEFAULT * kelvin {
+    let bar = level.bar.ok_or_else(|| level.unknown().to_string())?;
+    if bar < super::KB_DEFAULT * kelvin {
         return Ok(());
     }
     if level.free_rotations.is_some() {
         return Err(format!(
             "that level is only known to {:.0} cm^-1 where the parts are separate, which is more \
              than kT",
-            level.bar * HARTREE_TO_WAVENUMBER
+            bar * HARTREE_TO_WAVENUMBER
         ));
     }
     Err(format!(
         "the lowest level of the reactants is only known to {:.0} cm^-1, because the energy of \
          the surface still changes that much when the reactants move farther apart. A surface may \
          not hold as far out as rate_constant.separation_angstrom puts them",
-        level.bar * HARTREE_TO_WAVENUMBER
+        bar * HARTREE_TO_WAVENUMBER
     ))
 }
 
@@ -720,7 +752,8 @@ fn beside<P: Pes>(
 }
 
 /// A rate that keeps the energies below the level, for `reason`. `plain` is the
-/// mean energy and the spread of the plain rate.
+/// mean energy and the spread of the plain rate. How much too high it is cannot be
+/// said for a level without a bar, and the row is uncertain then.
 fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2]>, reason: &str) {
     summary.refusal = Some(reason.to_string());
     if let Some([mean, spread]) = plain {
@@ -760,14 +793,18 @@ fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2
             if mean < 0.0 { "below" } else { "above" }
         )
     });
-    warn(
-        row,
-        format!(
-            "energies below {} were not taken out of this rate: {reason}. It can be too high for \
-             that, and {bar}{of_plain}",
-            name(from_path)
-        ),
+    let mut warning = format!(
+        "energies below {} were not taken out of this rate: {reason}. It can be too high for \
+         that, and {bar}{of_plain}",
+        name(from_path)
     );
+    if summary.level_bar_hartree.is_none() {
+        warning = format!("this rate is uncertain: {warning}");
+        if row.status == "ok" {
+            row.status = UNCERTAIN;
+        }
+    }
+    warn(row, warning);
 }
 
 fn name(from_path: bool) -> &'static str {

@@ -127,6 +127,7 @@ pub(super) fn record<P: Pes>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workflow::crossover::UniformCalls;
     use crate::pes::CallTally;
     use crate::{CoupledWell, PesDeriv};
 
@@ -180,10 +181,26 @@ mod tests {
         );
         let calls = [pes.geometries, pes.gradients, pes.products];
         for row in &report.results {
-            assert_eq!(row.status, "ok", "{:?}", row.refusal);
+            assert_eq!(row.status, status(row.temperature_k), "{:?}", row.refusal);
             assert_eq!(row.formula, Some(RateFormula::Gaussian));
         }
         (report.results, calls)
+    }
+
+    /// In the cold the first order across the path is 0.4 or does not settle, so the rate
+    /// has no known error.
+    fn status(kelvin: f64) -> &'static str {
+        if kelvin > 120.0 {
+            "ok"
+        } else {
+            "uncertain"
+        }
+    }
+
+    /// The calls that `path_coupling` counts beside those of the rate.
+    fn of_coupling(rows: &[RateRecord], count: fn(&UniformCalls) -> u64) -> u64 {
+        let coupling = rows.iter().filter_map(|row| row.path_coupling.as_ref());
+        coupling.map(|own| count(&own.evaluations)).sum()
     }
 
     /// At 50 K the determinant asks for a smaller residual, so the orbit is
@@ -362,8 +379,11 @@ mod tests {
             assert!(calls.solver_force_requests.is_none());
         }
         // No row counts the gradient that shows the geometry to be stationary.
-        assert_eq!(sum(&rows, |calls| calls.forces), geometries - 1);
-        assert_eq!(sum(&rows, |calls| calls.hvps), products);
+        let forces = of_coupling(&rows, |calls| calls.forces);
+        assert_eq!(sum(&rows, |calls| calls.forces) + forces, geometries - 1);
+        let hvps = of_coupling(&rows, |calls| calls.hvps);
+        assert!(hvps > 0);
+        assert_eq!(sum(&rows, |calls| calls.hvps) + hvps, products);
     }
 
     /// The search stopped after 200 steps at 60 K. At 50 K and 45 K an almost
@@ -378,15 +398,9 @@ mod tests {
         };
         for (uniform, chirped) in rates("uniform").iter().zip(&rates("chirped")) {
             let kelvin = uniform.temperature_k;
-            assert_eq!(uniform.status, "ok", "{kelvin} K: {:?}", uniform.refusal);
-            // This run recommends its rate. In the cold the first order across the path is
-            // 0.4 or does not settle, so that rate has no known error.
-            let expected = if kelvin > 120.0 { "ok" } else { "uncertain" };
-            assert_eq!(
-                chirped.status, expected,
-                "{kelvin} K: {:?}",
-                chirped.refusal
-            );
+            for row in [uniform, chirped] {
+                assert_eq!(row.status, status(kelvin), "{kelvin} K: {:?}", row.refusal);
+            }
             let gap = (uniform.ln_kappa.unwrap() - chirped.ln_kappa.unwrap()).abs();
             let bars = uniform.stopping_bar.total.unwrap() + chirped.stopping_bar.total.unwrap();
             assert!(gap <= bars, "{kelvin} K: {gap:e} against {bars:e}");
@@ -397,7 +411,8 @@ mod tests {
     fn a_monitored_surface_separates_the_gradients_that_the_solver_asked_for() {
         let (rows, [geometries, gradients, _]) = rows(true);
         assert!(gradients < geometries);
-        assert_eq!(sum(&rows, |calls| calls.forces), geometries - 1);
+        let forces = of_coupling(&rows, |calls| calls.forces);
+        assert_eq!(sum(&rows, |calls| calls.forces) + forces, geometries - 1);
         let requests = sum(&rows, |calls| {
             calls.solver_force_requests.expect("requests")
         });

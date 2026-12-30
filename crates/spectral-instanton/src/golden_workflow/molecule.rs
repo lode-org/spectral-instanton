@@ -969,6 +969,22 @@ struct Check {
     second: Option<SecondPath>,
 }
 
+impl Check {
+    /// Whether the farthest image of the path can be a path of its own.
+    fn has_open_image(&self) -> bool {
+        self.image > DOUBTFUL_PATHS
+    }
+
+    /// Error of the logarithm of the rate from this image, which the rate does not have.
+    fn image_error(&self) -> f64 {
+        if self.has_open_image() {
+            std::f64::consts::LN_2
+        } else {
+            0.0
+        }
+    }
+}
+
 /// A product that holds the molecule, so that it comes back to the crossing point.
 struct Held {
     /// Return of the correlation function without the vibrations that bend down there. It is above
@@ -2658,10 +2674,11 @@ impl Molecule {
             .map(|(_, beta)| beta)
     }
 
-    /// Whether [`Self::count_is_open`] at the temperature of a rate in the row.
+    /// Whether [`Self::count_is_open`] at the temperature of a rate in the row, or its path has an
+    /// image that can be another one.
     fn any_count_is_open(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
         let mut solved = solved.iter().flatten().flatten();
-        solved.any(|own| self.count_is_open(own.beta))
+        solved.any(|own| self.count_is_open(own.beta) || own.check.has_open_image())
     }
 
     /// What a row says about such an error.
@@ -3019,7 +3036,7 @@ impl Molecule {
             solved.fourth_orders =
                 FourthOrders::new(&self.fourth_orders, &solved.near_line, beta, bend.is_some());
             let error = error + solved.near_line.ln_error() + solved.fourth_orders.ln_error;
-            let error = error + self.wells_error(beta);
+            let error = error + self.wells_error(beta) + solved.check.image_error();
             solved.error = (solved.error.map(|known| known + error)).filter(|sum| sum.is_finite());
             // The error of a rate whose molecule comes back stays unknown.
             if let Some(reach) = reach.as_ref().filter(|_| !solved.comes_back()) {
@@ -3430,6 +3447,7 @@ impl Molecule {
                     + fourth_orders.ln_error
                     + self.wells_error(flux.at.beta);
                 let check = channel.check(&flux.path, flux.at.beta, &mut cost);
+                let rest = rest + check.image_error();
                 let mut solved = Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
                     error: (flux.error())
@@ -4408,7 +4426,7 @@ impl Molecule {
         if path > DOUBTFUL_PATHS {
             warnings.push(format!(
                 "an image of the path is {path:.2} bohr away and counts as the same one: if it is \
-                 another one, the rate is up to twice as large"
+                 another one, the rate is up to twice as large, and the error has this factor"
             ));
         }
         let nearest = self.crossings.undecided_sharing.as_ref();
@@ -11117,6 +11135,20 @@ mod tests {
             path,
             line: None,
             opposite: None,
+        }
+    }
+
+    #[test]
+    fn an_image_of_the_path_that_can_be_another_one_is_in_the_error() {
+        let molecule = pyramid([LIGHT; 3], false);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        for (image, error) in [(0.05, 0.0), (0.15, 2.0_f64.ln())] {
+            let mut one = solved_with_rate_one(&channels[0], beta);
+            one.check.image = image;
+            assert_eq!(one.check.image_error(), error);
+            let solved = Ok(vec![Ok(one)]);
+            assert_eq!(molecule.any_count_is_open(&solved), error > 0.0);
         }
     }
 

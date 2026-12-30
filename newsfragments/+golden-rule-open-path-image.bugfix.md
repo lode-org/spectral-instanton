@@ -1,0 +1,1 @@
+A `golden-rule` row whose path has an image from 0.1 to 0.2 bohr away is `approximate`, and `ln_rate_error` has a factor of 2 for it. The warning already said that the rate is up to twice as large if the image is a path of its own.

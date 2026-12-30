@@ -360,7 +360,7 @@ fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
         Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => {
             Some(RateFormula::RotationIntegrated)
         }
-        Some(Formula::Plain) | None => row.formula,
+        Some(Formula::Plain | Formula::SoftMotionIntegrated) | None => row.formula,
     };
     above_target(target, bar, formula, &row.stopping_bar, row.status)
 }

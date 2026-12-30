@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use super::saddle::Left;
 use super::{
-    effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
+    effective_temperature, integrates_bend, optional, reactant_level, row_is_refused, soft_motion,
     surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
     SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
@@ -70,12 +70,18 @@ pub struct PathSummary {
     pub refusal: Option<String>,
 }
 
+impl UniformCalls {
+    pub(super) fn add(&mut self, calls: Self) {
+        self.forces += calls.forces;
+        self.hvps += calls.hvps;
+        let hessians = self.hessians.zip(calls.hessians);
+        self.hessians = hessians.map(|(before, more)| before + more);
+    }
+}
+
 impl CrossoverSummary {
     pub(super) fn count(&mut self, calls: UniformCalls) {
-        self.evaluations.forces += calls.forces;
-        self.evaluations.hvps += calls.hvps;
-        let hessians = self.evaluations.hessians.zip(calls.hessians);
-        self.evaluations.hessians = hessians.map(|(before, more)| before + more);
+        self.evaluations.add(calls);
     }
 
     /// Counts and lists the four usual orbits.
@@ -205,6 +211,8 @@ pub enum Formula {
     FromReactantLevel,
     /// The same of a rate that is integrated over the bend.
     BendIntegratedFromReactantLevel,
+    /// The plain rate with the shift of [`super::soft_motion`].
+    SoftMotionIntegrated,
 }
 
 impl Formula {
@@ -218,6 +226,7 @@ impl Formula {
             Self::UniformRotationIntegrated => "uniform-rotation-integrated",
             Self::FromReactantLevel => "from-reactant-level",
             Self::BendIntegratedFromReactantLevel => "bend-integrated-from-reactant-level",
+            Self::SoftMotionIntegrated => "soft-motion-integrated",
         }
     }
 }
@@ -403,7 +412,8 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         return None;
     }
     let formula = row.recommended.as_ref().map(|best| best.formula);
-    if let (Some(best), Some(_)) = (&row.recommended, straightening_shift(row)) {
+    let moved = straightening_shift(row).is_some() || soft_motion::moved(row);
+    if let (Some(best), true) = (&row.recommended, moved) {
         let numerical = match (best.formula, &row.uniform) {
             (Formula::Uniform | Formula::UniformBendIntegrated, Some(uniform)) => {
                 uniform.bar.numerical

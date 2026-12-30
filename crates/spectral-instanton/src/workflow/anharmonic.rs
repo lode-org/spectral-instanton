@@ -347,7 +347,7 @@ fn line_axis(geometry: &Geometry) -> Result<usize, SiError> {
         })
 }
 
-fn reactant_settings(config: &WorkflowConfig) -> Option<RateConstantConfig> {
+pub(super) fn reactant_settings(config: &WorkflowConfig) -> Option<RateConstantConfig> {
     let settings = config.anharmonic.as_ref()?;
     match (&settings.reactants, &config.rate_constant) {
         (Some(reactants), _) => Some(RateConstantConfig {
@@ -447,6 +447,8 @@ pub(super) struct Rigid {
     motions: Vec<Generator>,
     stiffest: f64,
     beta_c: f64,
+    /// Mass-weighted curvatures of the saddle.
+    pub(super) curvatures: Vec<f64>,
 }
 
 impl Rigid {
@@ -460,6 +462,7 @@ impl Rigid {
                 .fold(0.0_f64, |most, value| most.max(value.abs()))
                 .sqrt(),
             beta_c: 2.0 * std::f64::consts::PI / (-lowest).max(0.0).sqrt(),
+            curvatures: modes,
         })
     }
 

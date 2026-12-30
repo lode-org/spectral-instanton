@@ -24,8 +24,8 @@ use super::reactant_level::Level;
 use super::saddle::{newton_step, shape, strain, Left, Target, NOISE_FACTOR};
 use super::symmetry::Path as Places;
 use super::{
-    effective_temperature, read_con, read_xyz, resolve_path, torsion, Formula, Geometry,
-    RateRecord, WorkflowCommand, WorkflowConfig, WorkflowReport,
+    effective_temperature, read_con, read_xyz, resolve_path, soft_motion, torsion, Formula,
+    Geometry, RateRecord, WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
 use crate::cartesian::canonical_minimum;
 use crate::cbe::{saddle_log_2sinh, saddle_modes};
@@ -854,7 +854,10 @@ impl Reaction {
         soft_mirror_mode: Option<f64>,
     ) -> Counted {
         let (own, turned) = self.own_counts(config, geometry, row);
-        let excess = soft_mirror_mode.map_or(0.0, f64::abs);
+        // The integral over the soft motion holds that much of the same mode.
+        let held = (row.soft_motion.as_ref()).filter(|_| soft_motion::moved(row));
+        let held = held.and_then(|soft| soft.change).map_or(0.0, f64::abs);
+        let excess = (soft_mirror_mode.map_or(0.0, f64::abs) - held).max(0.0);
         let formula = (row.recommended.as_ref())
             .map(|best| best.formula)
             .or_else(|| crossover::integrated_formula(row));
@@ -868,7 +871,13 @@ impl Reaction {
             ) => (one, 0.0),
             Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => (turned, 0.0),
             _ if crossover::plain(row).is_some() => (own, excess),
-            Some(Formula::Plain | Formula::Uniform | Formula::FromReactantLevel) | None => {
+            Some(
+                Formula::Plain
+                | Formula::Uniform
+                | Formula::FromReactantLevel
+                | Formula::SoftMotionIntegrated,
+            )
+            | None => {
                 let colder = (rows.iter())
                     .filter(|other| other.temperature_k < row.temperature_k)
                     .filter(|other| crossover::plain(other).is_some())

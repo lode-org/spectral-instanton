@@ -136,7 +136,8 @@ pub(super) fn is_open(row: &RateRecord) -> bool {
             .is_some_and(|best| best.formula == Formula::Plain && best.bar.is_some())
 }
 
-/// Take the coupling of the open rows from their orbits.
+/// Take the coupling of the open rows from their orbits. Returns the curvatures of the
+/// saddle where a row needed them.
 pub(super) fn measure<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
@@ -144,7 +145,7 @@ pub(super) fn measure<P: Pes>(
     orbits: &[Option<Orbit>],
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-) {
+) -> Option<Vec<f64>> {
     let mut rigid: Option<Rigid> = None;
     // The rows next to the crossover share these orbits.
     let mut crossing = None;
@@ -204,6 +205,7 @@ pub(super) fn measure<P: Pes>(
         };
         row.wall_seconds += started.elapsed().as_secs_f64();
     }
+    rigid.map(|rigid| rigid.curvatures)
 }
 
 fn numerical(sum: &PathSum) -> f64 {

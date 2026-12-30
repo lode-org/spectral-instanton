@@ -1677,6 +1677,35 @@ fn the_check_on_the_line_has_the_path_of_a_listed_well_without_a_level() {
     assert!(ratios.iter().all(|ratio| ratio.ln().abs() < 0.3), "{row}");
 }
 
+/// The lowest point of the product at 0.7 bohr is above the reactant, and the cold path runs down to
+/// it. The exact rate on the line has a product that falls on, and its rate is 3e5 times larger.
+#[test]
+fn a_path_that_rests_in_the_product_has_no_ratio_on_the_line() {
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![term(0.1, "x", 2), term(0.05, "y", 2)],
+        product: vec![
+            constant(0.25),
+            term(-0.7, "x", 1),
+            term(0.5, "x", 2),
+            term(0.05, "y", 2),
+            json!({"coefficient": 0.01, "powers": {"x": 1, "y": 2}}),
+        ],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[0.5, 0.0]]),
+        coupling: vec![constant(1e-6)],
+    };
+    let report = model.run("rests-in-the-product", &[1.007_192_7; 2], &[200.0, 1500.0]);
+    let [cold, warm] = [0, 1].map(|row| &report["results"][row]);
+    assert_eq!(cold["status"], "approximate", "{cold}");
+    assert!(cold["rate_per_s"].is_f64(), "{cold}");
+    assert!(on_the_line(cold).is_empty(), "{cold}");
+    let warning = cold["warning"].as_str().unwrap();
+    assert!(warning.contains("the product turns up again"), "{warning}");
+    assert_eq!(warm["status"], "ok", "{warm}");
+    assert!((on_the_line(warm)[0] - 0.94).abs() < 0.01, "{warm}");
+}
+
 /// The third minimum has no level of its own. The rate is 1.35 times the exact one, which shows it.
 /// A product that turns up again far away has no exact rate, and the row says what is missing. The
 /// average over its levels is thousands of times too high there and does not refuse the row.

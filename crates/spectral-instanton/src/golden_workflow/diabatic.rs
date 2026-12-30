@@ -1232,14 +1232,21 @@ impl Diabatic {
             && exact_dot_f64(&slopes.collect::<Vec<_>>(), &along) < 0.0
     }
 
-    /// `ln k` through the first crossing, without the integral over the energy.
+    /// `ln k` through the first crossing, without the integral over the energy, and where its paths
+    /// turn in the product.
     ///
     /// The line check compares this instanton with the exact rate on that line. Inverted crossings
     /// stay in the sum: this is not the row, which can replace them by the integral over real time.
-    pub(super) fn log_rate_of_paths(&self, beta: f64) -> Result<f64, SiError> {
+    pub(super) fn paths_on_line(&self, beta: f64) -> Result<(f64, Vec<f64>), SiError> {
         let paths = self.paths_through(0, &self.lines(0), beta);
         let direct = [false];
-        Ok(Total::of(&paths, &direct, None, self.log_partitions(beta)?[1])?.log)
+        let total = Total::of(&paths, &direct, None, self.log_partitions(beta)?[1])?;
+        let own = paths.iter().filter(|path| !path.repeats);
+        let own = own.filter_map(Found::solved);
+        let own = own
+            .filter(|path| exp_certified(path.log_rate_times_zr - total.log_times_z) > SMALL_SHARE);
+        let turns = own.map(|path| path.orbit.turning_product()[0]).collect();
+        Ok((total.log, turns))
     }
 
     /// The note on the wells that the file does not list, with what the `rate` does with them.
@@ -1667,7 +1674,7 @@ impl Diabatic {
         });
         let close = match log_ratio {
             Some(log_ratio) => within(WRONG, log_ratio),
-            None => checked.good && lower.is_none() && closed.is_none(),
+            None => checked.good && !checked.past_product && lower.is_none() && closed.is_none(),
         };
         let below = found.and_then(|_| self.barely_below_minimum(&paths, counts, beta));
         let shown = partitions.as_ref().ok().map(|[_, all]| *all);
@@ -1979,15 +1986,20 @@ impl Diabatic {
             let line = Line::new(self, self.minimum(path.well), hop);
             let quanta = line.as_ref().map_or(0.0, Line::quanta_to_hop);
             match line.and_then(|line| line.log_ratio(beta)) {
-                Ok(log_ratio) => {
+                Ok(Some(log_ratio)) => {
                     parts.push(share * exp_certified(-log_ratio));
                     highest.push(share * log_ratio.abs().exp_m1());
                     check.on_line[place] = Some(exp_certified(log_ratio));
                 }
                 Err(_) if normal && quanta >= HIGH_CROSSING => parts.push(share),
-                Err(_) if unchecked + share <= SMALL_SHARE => {
+                Ok(None) | Err(_) if unchecked + share <= SMALL_SHARE => {
                     unchecked += share;
                     parts.push(share);
+                }
+                Ok(None) => {
+                    check.past_product = true;
+                    parts.push(share);
+                    highest.push(share * (APPROXIMATE - 1.0));
                 }
                 Err(error) => {
                     let whose = match normal {
@@ -2011,7 +2023,7 @@ impl Diabatic {
         let log_ratio = -ln_certified(exact_sum_f64(&parts));
         check.error = exact_sum_f64(&highest).ln_1p();
         check.good = within(WRONG_ON_LINE, log_ratio);
-        check.warning = (!within(FAR_FROM_EXACT, log_ratio)).then(|| {
+        let far = (!within(FAR_FROM_EXACT, log_ratio)).then(|| {
             let ratio = exp_certified(log_ratio);
             let start = match all_normal {
                 true => "",
@@ -2022,6 +2034,12 @@ impl Diabatic {
                  instanton rate is {ratio:.2} times the exact one"
             )
         });
+        let past = check.past_product.then(|| {
+            "on the straight line from the minimum of the reactant to the hop the product turns up \
+             again next to the path, so there is no exact rate to compare the instanton with"
+                .to_string()
+        });
+        check.warning = joined(far.into_iter().chain(past));
         check
     }
 
@@ -2114,6 +2132,9 @@ struct PathCheck {
     /// the distance to the exact rate, and in the error bar of every rate.
     error: f64,
     good: bool,
+    /// Whether a path has no ratio on its line because it runs to where the product turns up, see
+    /// [`Line::log_ratio`].
+    past_product: bool,
     warning: Option<String>,
     /// Rate over exact rate when the states are quadratic.
     harmonic: Option<f64>,
@@ -2128,6 +2149,7 @@ impl Default for PathCheck {
         Self {
             error: 0.0,
             good: true,
+            past_product: false,
             warning: None,
             harmonic: None,
             on_line: Vec::new(),

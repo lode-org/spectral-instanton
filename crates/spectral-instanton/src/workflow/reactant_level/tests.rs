@@ -25,6 +25,7 @@ fn energies(shift: f64, threshold: f64, below: bool) -> Energies {
         rest: Default::default(),
         soft: 0.0,
         below,
+        without_colder: false,
         orbits_at: vec![],
         refusal: None,
     };
@@ -59,6 +60,25 @@ fn the_shift_and_its_bar_go_into_the_recommended_rate() {
     let untouched = applied(0.2, energies(0.0, 0.1, false));
     let best = untouched.recommended.expect("rate");
     assert_eq!((best.formula, best.ln_kappa), (Formula::Plain, 80.0));
+}
+
+#[test]
+fn a_rate_without_the_colder_orbits_says_so() {
+    let mut less = energies(-0.5, 0.1, false);
+    less.without_colder = true;
+    less.rest.orbits = 0.25;
+    let mut row = row(40.0);
+    let mut summary = LevelSummary::default();
+    apply(&mut row, &mut summary, less, 0.0, false);
+    assert!(summary.without_colder);
+    assert_eq!(summary.bar.orbits, Some(0.25));
+    let bar = row.recommended.as_ref().and_then(|best| best.bar);
+    assert!((bar.expect("bar") - 40.35).abs() < 1.0e-12);
+    let warning = row.warning.expect("warning");
+    assert!(
+        warning.contains("no orbit at a lower temperature") && warning.contains("leaves 0.25"),
+        "{warning}"
+    );
 }
 
 #[test]

@@ -13,13 +13,13 @@ use super::{
     cold_options, integrates_bend, production_options, Formula, RateFormula, RateRecord,
     SurfaceSnapshot, WorkflowConfig, WorkflowReport,
 };
-use crate::bend::{straight_orbit_over_bend, Pair};
+use crate::bend::{is_unfinished, straight_orbit_over_bend, Pair};
 use crate::bend_channels::PathEnd;
 use crate::cbe::saddle_modes;
 use crate::cold::system_motion;
 use crate::outer_path::{walk, Scale};
 use crate::spectral::PI;
-use crate::uniform_rate::{ln_share, Energies, Outside, Reach, Threshold, UNTOUCHED};
+use crate::uniform_rate::{ln_share, Effort, Energies, Enough, Outside, Reach, Threshold, UNTOUCHED};
 use crate::{cold_ln_kappa_with_options, ColdSystem, OwnOrbit, Pes, SiError};
 
 /// Smallest change of `ln κ` that is worth a sentence.
@@ -30,6 +30,11 @@ const VISIBLE: f64 = 0.005;
 const LEAST_WAVE: f64 = 0.45;
 /// Change of `ln κ` by the level from which on all of that is in the bar.
 const WHOLE_WAVE: f64 = 0.05;
+/// Part of the bar of an uncertain rate that may stay open without an orbit colder
+/// than its own.
+const WITHOUT_COLDER: f64 = 0.1;
+/// Part of the bar of any rate that may stay open with one of them in place of two.
+const ONE_COLDER: f64 = 0.02;
 
 /// The lowest level at which anything can react, in hartree on the scale of the
 /// surface, and the most that it is known to.
@@ -181,6 +186,9 @@ pub struct LevelSummary {
     pub bar: LevelBar,
     /// `β/β_c` of the orbits behind `shift`, without the one of the row.
     pub orbits_at: Vec<f64>,
+    /// Whether no orbit colder than that of the row was solved, because its rate is
+    /// uncertain with them too. What they leave open is in `bar.orbits`.
+    pub without_colder: bool,
     pub refusal: Option<String>,
 }
 
@@ -281,7 +289,7 @@ pub(super) fn cut<P: Pes>(
     let started = Instant::now();
     let mut saddle: Option<Result<(Threshold, Vec<f64>), String>> = None;
     let mut outside: Option<Option<Outside>> = None;
-    let mut solved: Vec<((Reach, f64), Option<Pair>, Result<OwnOrbit, String>)> = Vec::new();
+    let mut solved: Vec<Solved> = Vec::new();
     for row in &mut report.results {
         if row.recommended.is_none() {
             continue;
@@ -349,6 +357,14 @@ pub(super) fn cut<P: Pes>(
                     }
                 }
                 let beside = outside.as_ref().and_then(Option::as_ref);
+                // The curvature of the path goes into the bar after this.
+                let bar = row.recommended.as_ref().and_then(|best| best.bar);
+                let bar = bar.map(|bar| bar + super::resonance::ahead(row));
+                let uncertain = bar.filter(|_| row.status == super::UNCERTAIN);
+                let enough = Enough {
+                    none: uncertain.map(|bar| WITHOUT_COLDER * bar),
+                    one: bar.map(|bar| ONE_COLDER * bar),
+                };
                 let (energies, calls) = counted(pes, &mut monitor, |pes| {
                     let (threshold, _) = saddle
                         .as_ref()
@@ -362,28 +378,37 @@ pub(super) fn cut<P: Pes>(
                             return Ok(Found::Plain(plain, reason));
                         }
                     };
-                    let energies = threshold.energies(&own, reach, beside, |ratio| {
-                        let known = solved.iter().find(|(at, over, _)| {
-                            let same = match (over, &pair) {
-                                (Some(over), Some(pair)) => over.is(pair),
-                                (over, pair) => over.is_none() && pair.is_none(),
+                    let energies =
+                        threshold.energies(&own, reach, beside, enough, |ratio, effort| {
+                            let known = solved.iter().find(|one| {
+                                let same = match (&one.over, &pair) {
+                                    (Some(over), Some(pair)) => over.is(pair),
+                                    (over, pair) => over.is_none() && pair.is_none(),
+                                };
+                                one.at == (reach, ratio)
+                                    && same
+                                    && (effort == Effort::Light || !one.can_go_on)
+                            });
+                            let orbit = match known {
+                                Some(one) => one.orbit.clone(),
+                                None => {
+                                    let at = [threshold.beta_c, ratio];
+                                    let over = pair.as_ref();
+                                    let orbit =
+                                        orbit_at(config, pes, system, reach, over, at, effort);
+                                    let lost = orbit.as_ref().is_err_and(is_unfinished);
+                                    let orbit = orbit.map_err(|error| error.to_string());
+                                    solved.push(Solved {
+                                        at: (reach, ratio),
+                                        over: pair.clone(),
+                                        orbit: orbit.clone(),
+                                        can_go_on: effort == Effort::Light && lost,
+                                    });
+                                    orbit
+                                }
                             };
-                            *at == (reach, ratio) && same
-                        });
-                        let orbit = match known {
-                            Some((.., orbit)) => orbit.clone(),
-                            None => {
-                                let beta_c = threshold.beta_c;
-                                let over = pair.as_ref();
-                                let at = [beta_c, ratio];
-                                let orbit = orbit_at(config, pes, system, reach, over, at)
-                                    .map_err(|error| error.to_string());
-                                solved.push(((reach, ratio), pair.clone(), orbit.clone()));
-                                orbit
-                            }
-                        };
-                        orbit.map_err(SiError::runtime)
-                    })?;
+                            orbit.map_err(SiError::runtime)
+                        })?;
                     let moved = energies.if_level_moves(level.bar)?;
                     Ok(Found::Cut(energies, moved, beside.is_some()))
                 });
@@ -461,6 +486,16 @@ fn orbit_of(row: &RateRecord) -> (Option<OwnOrbit>, Result<Reach, &'static str>)
     (own, whole)
 }
 
+/// An orbit at a `β/β_c` that the rows share.
+struct Solved {
+    at: (Reach, f64),
+    /// The pair of modes that its rate is integrated over.
+    over: Option<Pair>,
+    orbit: Result<OwnOrbit, String>,
+    /// It was lost with [`Effort::Light`], and [`Effort::Full`] can still find it.
+    can_go_on: bool,
+}
+
 fn orbit_at<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
@@ -468,11 +503,12 @@ fn orbit_at<P: Pes>(
     reach: Reach,
     pair: Option<&Pair>,
     [beta_c, ratio]: [f64; 2],
+    effort: Effort,
 ) -> Result<OwnOrbit, SiError> {
     let beta = beta_c * ratio;
     if reach == Reach::SoftMode {
         let options = || production_options(config);
-        return straight_orbit_over_bend(pes, system, beta, options, pair);
+        return straight_orbit_over_bend(pes, system, beta, options, pair, effort);
     }
     let rate = cold_ln_kappa_with_options(pes, system, beta, cold_options(config))?;
     OwnOrbit::new(pes, system, beta, beta_c, &rate)
@@ -636,6 +672,19 @@ fn apply(
             .and_then(anharmonic::AnharmonicSummary::leave_out);
     }
     summary.orbits_at = energies.orbits_at;
+    summary.without_colder = energies.without_colder;
+    if energies.without_colder {
+        warn(
+            row,
+            format!(
+                "no orbit at a lower temperature was solved for the energies near {}, because \
+                 this rate is uncertain with them too. That leaves {:.2} in ln kappa open, which \
+                 the bar contains",
+                name(summary.from_path),
+                energies.rest.orbits
+            ),
+        );
+    }
     summary.refusal = energies.refusal;
     let Some(best) = &mut row.recommended else {
         return;

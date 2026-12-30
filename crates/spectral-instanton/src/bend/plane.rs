@@ -84,7 +84,7 @@ const ROUGH: f64 = 0.25;
 const APART: f64 = 0.1;
 /// The full integral takes this many times as many rings there. The integrand is
 /// interpolated between them, and most calls go into the rings of the other rays.
-const CLOSER: f64 = 4.0;
+pub(crate) const CLOSER: f64 = 4.0;
 /// The most that the logarithm of the prefactor may rise from one ring of the
 /// first ray to the next where the integrand counts, and the shortest step that
 /// this leads to, over the one that moves an atom by [`APART`]. The prefactor
@@ -1800,13 +1800,15 @@ fn coarse<P: Pes>(
 
 /// [`BendShift::coarse`] to about 0.01, what the end of the rays leaves out and the
 /// bent orbit, for `orbit` and its Morse index. Without the bar, the larger ring
-/// and the third direction this takes about a third of the calls.
+/// and the third direction this takes about a third of the calls. The first
+/// direction has `closer` times as many rings, see [`CLOSER`].
 pub(crate) fn coarse_shift<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     orbit: (&Orbit, usize),
     stiffest: f64,
+    closer: f64,
     pair: Option<&Pair>,
 ) -> Result<(f64, f64, Option<Cosines>), SiError> {
     let settings = BendSettings {
@@ -1816,7 +1818,7 @@ pub(crate) fn coarse_shift<P: Pes>(
     };
     let mut ring = Ring::new(pes, system, beta, beads(beta, stiffest, &settings));
     ring.tight = ROUGH;
-    let found = coarse(&mut ring, orbit, &settings, 1.0, pair)?;
+    let found = coarse(&mut ring, orbit, &settings, closer, pair)?;
     let bent = (found.bent.as_ref()).map(|(bent, _)| super::cosines_of(&ring, &bent.y));
     let shift = found.swept.log_integral - found.gaussian;
     Ok((shift, found.swept.cut, bent))

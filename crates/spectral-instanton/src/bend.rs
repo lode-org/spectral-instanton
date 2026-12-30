@@ -67,7 +67,7 @@ use crate::pes::{
 use crate::quad::gauss_jacobi_rule;
 use crate::rigid::RigidSymmetry;
 use crate::step_error::Orbit;
-use crate::uniform_rate::{known_saddle, OwnOrbit};
+use crate::uniform_rate::{known_saddle, Effort, OwnOrbit};
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 
 mod nodes;
@@ -100,7 +100,7 @@ fn unfinished(error: SiError) -> SiError {
     SiError::runtime(format!("{UNFINISHED}: {error}"))
 }
 
-fn is_unfinished(error: &SiError) -> bool {
+pub(crate) fn is_unfinished(error: &SiError) -> bool {
     error.to_string().contains(UNFINISHED)
 }
 
@@ -3420,12 +3420,16 @@ fn fine_sums<P: Pes>(
 /// along the orbit. What this leaves out changes slowly with the
 /// temperature, so orbits from here belong together with [`BendRate::own`] and
 /// not with [`BendRate::log_kappa`]. `pair` is the one of that rate.
+///
+/// With [`Effort::Light`] an integral that the coarse ring loses stays unfinished,
+/// see [`is_unfinished`].
 pub(crate) fn straight_orbit_over_bend<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     options: impl Fn() -> ColdOptions<'static>,
     pair: Option<&Pair>,
+    effort: Effort,
 ) -> Result<OwnOrbit, SiError> {
     require_molecule(system)?;
     let certify = options().certify;
@@ -3436,9 +3440,18 @@ pub(crate) fn straight_orbit_over_bend<P: Pes>(
     };
     let straight = Straight::new(pes, system, beta, None, options(), how)?;
     let orbit = (&straight.orbit, straight.index());
-    let found = plane::coarse_shift(pes, system, beta, orbit, straight.stiffest, pair);
+    let mut light =
+        |closer| plane::coarse_shift(pes, system, beta, orbit, straight.stiffest, closer, pair);
+    let mut found = light(1.0);
+    // Closer rings follow a bend that is lost between these, for far fewer calls
+    // than every direction on its own.
+    if found.as_ref().is_err_and(is_unfinished) {
+        found = light(plane::CLOSER);
+    }
     let (shift, cut, bent) = match found {
-        Err(error) if is_unfinished(&error) => middle_shift(pes, system, beta, &straight, pair),
+        Err(error) if effort == Effort::Full && is_unfinished(&error) => {
+            middle_shift(pes, system, beta, &straight, pair)
+        }
         found => found,
     }?;
     let rate = match (straight.rate, bent) {
@@ -3530,6 +3543,88 @@ mod tests {
         let (whole, all) = swing(Some(10.0));
         assert!(whole.expect("a shift") < -0.3);
         assert!(0 < few && few < all, "{few} {all}");
+    }
+
+    /// A surface without forces for the calls in `lost`.
+    struct Lapse {
+        calls: u64,
+        lost: Vec<std::ops::Range<u64>>,
+    }
+
+    impl Pes for Lapse {
+        fn evaluate(&mut self, xs: &[f64], n: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            use crate::workflow::uniform::tests::SoftBend;
+            let mut out = SoftBend.evaluate(xs, n, n_dof, deriv);
+            if self.lost.iter().any(|lost| lost.contains(&self.calls)) {
+                out.energy.fill(f64::NAN);
+            }
+            self.calls += n as u64;
+            out
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            use crate::workflow::uniform::tests::SoftBend;
+            self.calls += 2;
+            SoftBend.product(x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_light_integral_that_is_lost_is_repeated_with_closer_rings() {
+        use crate::workflow::uniform::tests::{system_of, SoftBend};
+        let geometry = SoftBend::geometry();
+        let system = system_of(&geometry, &geometry.coordinates_bohr);
+        let beta = 1.0 / (KB_DEFAULT * 220.0);
+        let mut surface = Lapse {
+            calls: 0,
+            lost: vec![],
+        };
+        let options = ColdOptions::default;
+        let how = DeterminantRoute::Interpolated;
+        let straight = Straight::new(&mut surface, &system, beta, None, options(), how);
+        let straight = straight.expect("straight orbit");
+        let orbit = (&straight.orbit, straight.index());
+        let start = surface.calls;
+        let light = |surface: &mut Lapse, closer| {
+            let stiffest = straight.stiffest;
+            plane::coarse_shift(surface, &system, beta, orbit, stiffest, closer, None)
+        };
+        light(&mut surface, 1.0).expect("light integral");
+        let once = surface.calls - start;
+
+        // Lost from the middle on until it gives up.
+        surface.calls = start;
+        surface.lost = vec![start + once / 2..u64::MAX];
+        let lost = light(&mut surface, 1.0).map(|found| found.0);
+        assert!(lost.as_ref().is_err_and(is_unfinished), "{lost:?}");
+        let window = start + once / 2..surface.calls;
+
+        let mut whole = |lost, effort| {
+            surface.calls = 0;
+            surface.lost = lost;
+            let found =
+                straight_orbit_over_bend(&mut surface, &system, beta, options, None, effort);
+            (found, surface.calls)
+        };
+        let clean = whole(vec![], Effort::Full).0.expect("orbit");
+        for effort in [Effort::Light, Effort::Full] {
+            let (found, calls) = whole(vec![window.clone()], effort);
+            let miss = found.expect("closer rings").ln_kappa - clean.ln_kappa;
+            assert!(miss.abs() < 0.02, "{miss}");
+            assert!(calls < window.end + 3 * once, "{calls} {once}");
+        }
+
+        // The closer rings are lost on their way as well. Only the full effort goes on to
+        // every direction on its own.
+        let twice = vec![window.clone(), window.end + once / 2..u64::MAX];
+        let (light, few) = whole(twice.clone(), Effort::Light);
+        assert!(light.is_err_and(|error| is_unfinished(&error)));
+        let (full, more) = whole(twice, Effort::Full);
+        assert!(full.is_err() && few < more, "{few} {more}");
     }
 
     /// Three atoms with a spring between every two. The first is the one of
@@ -4596,8 +4691,15 @@ mod tests {
             periodic: false,
         };
         let beta = 1.0 / (KB_DEFAULT * 150.0);
-        let light = straight_orbit_over_bend(&mut pes, &system, beta, ColdOptions::default, None)
-            .expect("light integral");
+        let light = straight_orbit_over_bend(
+            &mut pes,
+            &system,
+            beta,
+            ColdOptions::default,
+            None,
+            Effort::Full,
+        )
+        .expect("light integral");
         assert_eq!(light.ratio, own.ratio);
         assert!((light.action_gap / own.action_gap - 1.0).abs() < 1.0e-9);
         let miss = light.ln_kappa - own.ln_kappa;

@@ -202,34 +202,40 @@ fn missed(gain: f64) -> f64 {
     (0.02 * gain * gain).min(0.12 * gain)
 }
 
+/// The gain of a row over the channels along its path, what the rate may miss of it, and
+/// how much of that is not in the bar yet as the estimate of the bend. The channels have
+/// the bend with its own potential and the rate has it harmonic.
+fn curved(row: &RateRecord) -> Option<[f64; 3]> {
+    let check = row.resonance.as_ref().filter(|check| !check.approximate)?;
+    let gain = crossover::best(row)?.ln_kappa - check.ln_kappa?;
+    let part = missed(gain);
+    let twice = (part - missed(gain + row.bend_left_out.unwrap_or(0.0))).max(0.0);
+    Some([gain, part, part - twice])
+}
+
+/// What the curvature of the path will add to the bar of a row that has it not yet.
+pub(super) fn ahead(row: &RateRecord) -> f64 {
+    curved(row).map_or(0.0, |[_, _, new]| new.max(0.0))
+}
+
 /// The bar of a row that a resonance carries holds the whole distance already. The first
 /// order of the vibrations contains what the curvature does, so of the two only the
 /// larger one is in the bar.
 fn widen(row: &mut RateRecord) {
-    let Some(best) = crossover::best(row) else {
+    let Some([gain, part, new]) = curved(row) else {
         return;
     };
-    let Some(summary) = row.resonance.as_mut().filter(|check| !check.approximate) else {
-        return;
-    };
-    let Some(channels) = summary.ln_kappa else {
-        return;
-    };
-    let gain = best.ln_kappa - channels;
-    let part = missed(gain);
-    summary.curvature = Some(part);
+    if let Some(summary) = &mut row.resonance {
+        summary.curvature = Some(part);
+    }
     if let Some(own) = &mut row.anharmonic {
         own.bar.next_order = own.bar.next_order.map(|bar| bar + part);
     }
     let held = (row.reactant_level.as_ref()).and_then(|level| level.bar.first_order);
-    // The channels have the bend with its own potential and the rate has it harmonic.
-    // What that changes in `gain` is in the bar as the estimate of the bend.
-    let bend = row.bend_left_out.unwrap_or(0.0);
-    let twice = (part - missed(gain + bend)).max(0.0);
     let whole = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut());
     let end = match whole {
         Some(whole) => {
-            *whole += (part - twice - held.unwrap_or(0.0)).max(0.0);
+            *whole += (new - held.unwrap_or(0.0)).max(0.0);
             format!("The bar holds {part:.2} for it")
         }
         None => format!("This rate has no bar, and may miss about {part:.1} in ln kappa"),
@@ -398,7 +404,10 @@ mod tests {
             let mut row = recommended(18.5);
             row.resonance = Some(rate(share));
             row.bend_left_out = shift;
+            let ahead = ahead(&row);
             widen(&mut row);
+            let bar = row.recommended.as_ref().and_then(|best| best.bar);
+            assert!((bar.expect("a bar") - 0.4 - ahead).abs() < 1.0e-12);
             mark(&mut row);
             row.recommended.and_then(|best| best.bar).expect("a bar")
         };

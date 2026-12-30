@@ -1,5 +1,5 @@
 use super::super::{ChirpMap, ColdMap, Orbit};
-use super::{Band, Energies, Outside, OwnOrbit, Reach, Threshold};
+use super::{Band, Effort, Energies, Enough, Outside, OwnOrbit, Reach, Threshold};
 use crate::outer_path::{walk, Scale};
 use crate::spectral::{ExternalMotion, PI};
 use crate::{cold_ln_kappa, ColdSystem, Pes, PesDeriv, SiError, KB_DEFAULT};
@@ -60,6 +60,21 @@ impl Wells {
     }
 
     fn rate_for(&mut self, reach: Reach, kelvin: f64) -> Result<(OwnOrbit, Energies), SiError> {
+        let solved = |_| true;
+        let (own, energies, _) = self.rate_with(reach, kelvin, Enough::default(), solved)?;
+        Ok((own, energies))
+    }
+
+    /// With the orbits that were asked for. Those at a `β/β_c` that is not `solved`
+    /// are lost.
+    #[allow(clippy::type_complexity)]
+    fn rate_with(
+        &mut self,
+        reach: Reach,
+        kelvin: f64,
+        enough: Enough,
+        solved: impl Fn(f64) -> bool,
+    ) -> Result<(OwnOrbit, Energies, Vec<(f64, Effort)>), SiError> {
         let [top, _, curvature] = self.at(0.0);
         let beta_c = 2.0 * PI / (-curvature).sqrt();
         let system = ColdSystem {
@@ -96,8 +111,16 @@ impl Wells {
             OwnOrbit::new(self, &system, beta, beta_c, &rate)
         };
         let own = solve(1.0 / (KB_DEFAULT * kelvin * beta_c))?;
-        let energies = threshold.energies(&own, reach, outside.as_ref(), solve)?;
-        Ok((own, energies))
+        let mut asked = Vec::new();
+        let outside = outside.as_ref();
+        let energies = threshold.energies(&own, reach, outside, enough, |ratio, effort| {
+            asked.push((ratio, effort));
+            if !solved(ratio) {
+                return Err(SiError::runtime("no such orbit"));
+            }
+            solve(ratio)
+        })?;
+        Ok((own, energies, asked))
     }
 }
 
@@ -234,12 +257,18 @@ fn an_integral_without_a_warmer_orbit_says_so() {
     };
     let own = wells.rate(60.0).expect("rate").0;
     let found = threshold
-        .energies(&own, Reach::Gaussian, None, |ratio| {
-            if ratio < own.ratio {
-                return Err(SiError::runtime("no such orbit"));
-            }
-            Ok(OwnOrbit { ratio, ..own })
-        })
+        .energies(
+            &own,
+            Reach::Gaussian,
+            None,
+            Enough::default(),
+            |ratio, _| {
+                if ratio < own.ratio {
+                    return Err(SiError::runtime("no such orbit"));
+                }
+                Ok(OwnOrbit { ratio, ..own })
+            },
+        )
         .expect("a normal distribution");
     assert_eq!(found.refusal.as_deref(), Some("no such orbit"));
     assert!(found.shift.is_finite());
@@ -286,6 +315,100 @@ fn an_integral_over_a_soft_mode_is_cut_from_farther_above_the_level() {
     assert!(energies.orbits_at.is_empty());
     let (_, energies) = wells.rate_for(Reach::SoftMode, kelvin).expect("rate");
     assert!(!energies.orbits_at.is_empty(), "{energies:?}");
+}
+
+/// The two colder orbits of a rate at 60 K without wells, by `β/β_c`.
+fn two_colder() -> (Energies, [f64; 2]) {
+    let (own, both, asked) = Wells::new(0.0)
+        .rate_with(Reach::SoftMode, 60.0, Enough::default(), |_| true)
+        .expect("rate");
+    let colder: Vec<_> = asked.iter().filter(|(at, _)| *at > own.ratio).collect();
+    let [(nearer, Effort::Full), (further, Effort::Full)] = colder[..] else {
+        panic!("{asked:?}");
+    };
+    assert!(nearer < further);
+    (both, [*nearer, *further])
+}
+
+fn colder(
+    reach: Reach,
+    enough: Enough,
+    solved: impl Fn(f64) -> bool,
+) -> (Energies, Vec<(f64, Effort)>) {
+    let found = Wells::new(0.0).rate_with(reach, 60.0, enough, solved);
+    let (own, energies, mut asked) = found.expect("rate");
+    asked.retain(|(at, _)| *at > own.ratio);
+    (energies, asked)
+}
+
+#[test]
+fn one_colder_orbit_is_used_where_it_leaves_little_open() {
+    let (both, [nearer, further]) = two_colder();
+    let enough = |one| Enough {
+        none: None,
+        one: Some(one),
+    };
+    let (one, asked) = colder(Reach::SoftMode, enough(1.0), |_| true);
+    assert_eq!(asked, [(further, Effort::Light)]);
+    assert!(!one.without_colder && !one.orbits_at.contains(&nearer));
+    let change = (one.shift - both.shift).abs();
+    assert!(0.0 < change && change < one.rest.orbits, "{both:?} {one:?}");
+
+    // Just below what it leaves open the nearer one is needed too, and everything is
+    // as with both.
+    let (two, asked) = colder(Reach::SoftMode, enough(0.999 * one.rest.orbits), |_| true);
+    let order = [
+        (further, Effort::Light),
+        (nearer, Effort::Full),
+        (further, Effort::Full),
+    ];
+    assert_eq!(asked, order);
+    assert_eq!(two.shift.to_bits(), both.shift.to_bits());
+    assert_eq!(two.rest.orbits.to_bits(), both.rest.orbits.to_bits());
+    assert_eq!(two.orbits_at, both.orbits_at);
+
+    let (_, asked) = colder(Reach::Gaussian, enough(1.0), |_| true);
+    assert_eq!(asked, [(nearer, Effort::Full), (further, Effort::Full)]);
+}
+
+#[test]
+fn the_nearer_orbit_stands_in_for_a_further_one_that_is_lost() {
+    let (_, [nearer, further]) = two_colder();
+    let enough = Enough {
+        none: None,
+        one: Some(1.0),
+    };
+    let (energies, asked) = colder(Reach::SoftMode, enough, |ratio| ratio != further);
+    let order = [
+        (further, Effort::Light),
+        (nearer, Effort::Full),
+        (further, Effort::Full),
+    ];
+    assert_eq!(asked, order);
+    assert_eq!(energies.orbits_at.last(), Some(&nearer));
+
+    // Without the nearer one nothing more is spent on the further one.
+    let (energies, asked) = colder(Reach::SoftMode, enough, |ratio| ratio < nearer);
+    assert_eq!(asked, order[..2]);
+    assert!(!energies.without_colder);
+}
+
+#[test]
+fn no_colder_orbit_is_solved_where_the_rate_can_spare_it() {
+    let (both, _) = two_colder();
+    let enough = |none| Enough {
+        none: Some(none),
+        one: None,
+    };
+    let (none, asked) = colder(Reach::SoftMode, enough(10.0), |_| true);
+    assert_eq!(asked, []);
+    assert!(none.without_colder);
+    let change = (none.shift - both.shift).abs();
+    assert!(change < none.rest.orbits, "{both:?} {none:?}");
+
+    let (two, asked) = colder(Reach::SoftMode, enough(0.999 * none.rest.orbits), |_| true);
+    assert_eq!((asked.len(), two.without_colder), (2, false));
+    assert_eq!(two.shift.to_bits(), both.shift.to_bits());
 }
 
 /// The gap and the depth from the path alone, on both kinds of angle.

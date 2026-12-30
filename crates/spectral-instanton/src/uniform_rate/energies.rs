@@ -21,6 +21,25 @@ use crate::error::SiError;
 use crate::soft_mode::ln_erfcx;
 use crate::spectral::{log_two_sinh, PI};
 
+/// What a rate over a soft mode may leave open in `ln κ` with fewer colder orbits
+/// than [`MOST_COLDER`]. Without a number they are solved.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Enough {
+    /// With none.
+    pub none: Option<f64>,
+    /// With the coldest one alone.
+    pub one: Option<f64>,
+}
+
+/// How much an orbit may cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    /// Without the integral over every direction of the bend on its own, which
+    /// takes most calls.
+    Light,
+    Full,
+}
+
 /// Distance from the reactant level, in spreads of the energy, from which on
 /// the rate stays as it is.
 pub const UNTOUCHED: f64 = 3.0;
@@ -151,6 +170,8 @@ pub struct Energies {
     /// An orbit of the integral lies below the level, so there is a well on
     /// both sides.
     pub below: bool,
+    /// Whether the orbits colder than that of the rate were left out.
+    pub without_colder: bool,
     /// `β/β_c` of the further orbits.
     pub orbits_at: Vec<f64>,
     /// Why they were not where they should have been.
@@ -494,13 +515,15 @@ impl Threshold {
     }
 
     /// The energies of `orbit`, the one of the row. `solve` returns the orbit
-    /// at a `β/β_c`.
+    /// at a `β/β_c`, and can be asked for the same one twice. With a soft mode, as
+    /// few colder orbits are used as `enough` allows.
     pub fn energies(
         &self,
         orbit: &OwnOrbit,
         reach: Reach,
         outside: Option<&Outside>,
-        solve: impl FnMut(f64) -> Result<OwnOrbit, SiError>,
+        enough: Enough,
+        solve: impl FnMut(f64, Effort) -> Result<OwnOrbit, SiError>,
     ) -> Result<Energies, SiError> {
         let [mean, spread] = self.of_one_orbit(orbit)?;
         let beta = orbit.ratio * self.beta_c;
@@ -515,6 +538,7 @@ impl Threshold {
             rest: Rest::default(),
             soft: 0.0,
             below: mean < self.heat(beta),
+            without_colder: false,
             orbits_at: Vec::new(),
             refusal: None,
         };
@@ -522,7 +546,8 @@ impl Threshold {
             return Ok(energies);
         }
         if !known || z < reach.integrated() {
-            match self.integrate(orbit, outside, solve, &mut energies) {
+            let few = (reach == Reach::SoftMode).then_some(enough);
+            match self.integrate(orbit, outside, few, solve, &mut energies) {
                 Ok(()) => {
                     energies.allow_for_soft_mode(outside, 1.0);
                     return Ok(energies);
@@ -586,7 +611,8 @@ impl Threshold {
         &self,
         orbit: &OwnOrbit,
         outside: Option<&Outside>,
-        mut solve: impl FnMut(f64) -> Result<OwnOrbit, SiError>,
+        few: Option<Enough>,
+        mut solve: impl FnMut(f64, Effort) -> Result<OwnOrbit, SiError>,
         energies: &mut Energies,
     ) -> Result<(), SiError> {
         let beta = orbit.ratio * self.beta_c;
@@ -604,7 +630,7 @@ impl Threshold {
             highest = ln_density(orbit, own);
         }
         while step >= 0.0 {
-            let next = match solve(FIRST * STEP.powf(step)) {
+            let next = match solve(FIRST * STEP.powf(step), Effort::Full) {
                 Ok(next) => next,
                 Err(error) => {
                     failed = Some(error);
@@ -625,13 +651,46 @@ impl Threshold {
         }
 
         let mut step = step_of(orbit.ratio * APART).ceil();
-        for _ in 0..MOST_COLDER {
+        let mut colder = MOST_COLDER;
+        let goes_on = |mean: f64, ln: f64| mean > 0.0 && ln >= highest - COLDER_FALL;
+        let here = ln_density(orbit, own);
+        if let Some(enough) = few.filter(|_| goes_on(own.mean, here)) {
+            // Only with one orbit more than the integral needs does dropping one
+            // show what they leave open.
+            let leaves = |orbits: &[OwnOrbit], most: f64| {
+                let found = self.with_change(orbits, orbit, outside);
+                orbits.len() > LEAST_ORBITS
+                    && found.is_ok_and(|(whole, change)| change + whole.open <= most)
+            };
+            let further = FIRST * STEP.powf(step) * self.beta_c - beta;
+            let ln = here - 0.5 * own.variance * further * further;
+            if enough.none.is_some_and(|most| leaves(&orbits, most)) {
+                energies.without_colder = true;
+                colder = 0;
+            } else if let Some(most) = enough
+                .one
+                .filter(|_| goes_on(own.mean - own.variance * further, ln))
+            {
+                // The nearer orbit will not end the range, so the further one is
+                // needed in any case. It comes first, because it can be enough. The
+                // nearer one can still fail, and then no work here was of use.
+                if let Ok(coldest) = solve(FIRST * STEP.powf(step + 1.0), Effort::Light) {
+                    orbits.push(coldest);
+                    if self.rough(&coldest)?.mean > 0.0 && leaves(&orbits, most) {
+                        colder = 0;
+                    } else {
+                        orbits.pop();
+                    }
+                }
+            }
+        }
+        for _ in 0..colder {
             let coldest = &orbits[orbits.len() - 1];
             let rough = self.rough(coldest)?;
             if rough.mean <= 0.0 || ln_density(coldest, rough) < highest - COLDER_FALL {
                 break;
             }
-            match solve(FIRST * STEP.powf(step)) {
+            match solve(FIRST * STEP.powf(step), Effort::Full) {
                 Ok(next) => orbits.push(next),
                 Err(error) => {
                     failed = Some(error);
@@ -671,7 +730,9 @@ impl Threshold {
                 if between < APART * above.ratio {
                     break;
                 }
-                let Ok(next) = solve(between) else { break };
+                let Ok(next) = solve(between, Effort::Full) else {
+                    break;
+                };
                 orbits.insert(first_below, next);
                 further.push(next.ratio);
                 if self.rough(&next)?.mean < 0.0 {

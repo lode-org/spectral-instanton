@@ -764,6 +764,7 @@ impl Rigid {
                 certify: CertifyOptions {
                     strict: true,
                     jacobi_flow: false,
+                    feast_hill: false,
                 },
                 ..options()
             })

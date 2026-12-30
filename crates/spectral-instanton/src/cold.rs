@@ -34726,7 +34726,8 @@ pub(crate) mod tests {
         assert_referee(&rate, 2.273_406_797_500_543, 1);
         assert_eq!(rate.k_count, 24);
         assert_eq!(rate.newton_steps, 17);
-        assert_eq!(rate.forces, 1_162);
+        // 1,162 for the orbit, the rest to look for jumps of the force on it.
+        assert_eq!(rate.forces, 1_323);
         // A Newton step ends its Krylov solve at a relative residual, and the
         // last digits decide whether one more iteration of `2k + 1` products
         // runs.

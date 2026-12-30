@@ -1342,6 +1342,9 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 }
 
+/// Why there is no integral over the bend of an orbit whose two bends differ.
+pub(crate) const NO_PAIR: &str = "the straight orbit has no doubly degenerate soft bend";
+
 /// Lowest pair of equal eigenvalues of `sector` outside its border, and its
 /// vectors.
 ///
@@ -1370,9 +1373,7 @@ pub(crate) fn bend_of(sector: &Sector, root: &[f64]) -> Result<(f64, Vec<f64>), 
             return Ok((0.5 * (values[pair] + values[pair + 1]), plane(pair)));
         }
     }
-    Err(SiError::runtime(
-        "the straight orbit has no doubly degenerate soft bend",
-    ))
+    Err(SiError::runtime(NO_PAIR))
 }
 
 /// Two modes across a path, by which they are found again on another ring.

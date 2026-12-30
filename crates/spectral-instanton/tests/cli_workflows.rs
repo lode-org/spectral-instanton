@@ -945,6 +945,46 @@ fn h_ch4_cbe_example_runs_end_to_end() {
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
+/// One D in the methyl group sets the two bends apart by a tenth. The integral has no pair
+/// then, and the orbits of other temperatures would cost a hundred times the row.
+#[test]
+#[cfg_attr(
+    not(feature = "cbe-surface"),
+    ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+)]
+fn bends_that_the_masses_set_apart_are_refused_before_other_orbits_are_looked_for() {
+    let directory = temporary_directory("spectral-instanton-split-bends");
+    let config = directory.join("cbe.toml");
+    let text: String = h_ch4_cbe_example()
+        .lines()
+        .filter(|line| !line.starts_with("strictness") && !line.starts_with("masses_amu"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    let masses = "masses_amu = [1.00794, 12.0107, 1.00794, 1.00794, 2.01410177812, 1.00794]";
+    let text = text
+        .replace("[300.0]", "[185.0]")
+        .replace("[system]", &format!("[system]\n{masses}"));
+    std::fs::write(&config, format!("bend_integral = true\n{text}")).expect("write config");
+    let output = run("rate", &config, "json");
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "uncertain");
+    assert_eq!(row["recommended"]["formula"], "plain");
+    let refusal = row["bend"]["refusal"].as_str().expect("refusal");
+    assert!(refusal.contains("no doubly degenerate"), "{refusal}");
+    let energies = &row["energy_integral"];
+    assert!(energies["size"].is_null() && energies["evaluations"]["forces"] == 0);
+    let warning = row["warning"].as_str().expect("warning");
+    assert!(warning.contains("not looked for"), "{warning}");
+    std::fs::remove_dir_all(directory).expect("remove temporary directory");
+}
+
 /// First order of every mode of the path less that of the reactants at 150 K,
 /// from a second program with other coordinates and 256 beads.
 const CBE_150K_FIRST_ORDER: f64 = 0.445;

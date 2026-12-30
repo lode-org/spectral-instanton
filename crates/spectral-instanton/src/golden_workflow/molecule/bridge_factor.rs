@@ -476,10 +476,19 @@ impl Place<'_, '_> {
                 let step = self.from_quadratic([states[1], states[2]], closed.steps[1]?);
                 Some((step, false))
             });
+        let second_unknown = match &second {
+            None => Some(SECOND_WITHOUT_PATH),
+            Some((step, product_is_known)) => {
+                let time = step.hop.as_ref().map_or(0.0, |hop| hop.time);
+                let states = [(states[1], self.beta - time), (states[2], time)];
+                let quadratic = if *product_is_known { 1 } else { 2 };
+                self.second_unknown(step, &states[..quadratic])
+            }
+        };
         let rough = [first.as_ref(), second.as_ref().map(|(step, _)| step)];
         let (known, starts) = (outer.as_ref(), along.as_ref().map(|own| &own.steps));
         let [first_on_engines, second_on_engines] = self
-            .steps_on_engines(states, known, starts, rough)
+            .steps_on_engines(states, known, starts, rough, second_unknown.is_none())
             .map_or([None, None], |steps| steps.map(Some));
 
         // The levels of the bridge bound the first step, and without a path that bound is all.
@@ -511,15 +520,6 @@ impl Place<'_, '_> {
             Err(why) => (None, Some(why)),
         };
 
-        let second_unknown = match &second {
-            None => Some(SECOND_WITHOUT_PATH),
-            Some((step, product_is_known)) => {
-                let time = step.hop.as_ref().map_or(0.0, |hop| hop.time);
-                let states = [(states[1], self.beta - time), (states[2], time)];
-                let quadratic = if *product_is_known { 1 } else { 2 };
-                self.second_unknown(step, &states[..quadratic])
-            }
-        };
         let rough = || {
             let paths = [&along, &still].into_iter();
             paths

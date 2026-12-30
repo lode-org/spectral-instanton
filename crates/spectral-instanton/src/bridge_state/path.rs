@@ -2,7 +2,7 @@
 
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 
-use super::orders::{covariance, over_points, over_time, spread_at};
+use super::orders::{covariance, inverted_spread, over_points, over_time, spread_at};
 use super::quadratic::{log_step_from_levels, Hop};
 use super::ring::{
     log_weight, ClosedPath, Grid, Ring, Smooth, Surface, BRIDGE, DIRECT, REACTANT, THROUGH_BRIDGE,
@@ -10,6 +10,7 @@ use super::ring::{
 use super::{over_bridge_times, BridgeTimes, End, Integral};
 use crate::error::SiError;
 use crate::linalg;
+use crate::lower_adiabatic::Local;
 use crate::spin_boson::log_vibrational_partition;
 
 /// `beta w` of the fastest vibration above which a path is cooled down in steps from a warmer one.
@@ -29,6 +30,10 @@ const DIFFERENCE: f64 = 0.01;
 const LONGEST_TIME_STEP: f64 = 0.3;
 const SAME_TIME: f64 = 1e-3;
 const SMALLEST_ROOM: f64 = 1e-3;
+/// Largest negative time in that search, over `beta`.
+const LONGEST_PAST: f64 = 2.0;
+/// Steps from the second order of the surfaces around a hop to their own shape.
+const GRADUAL: usize = 5;
 /// Largest fall of `ln` of the weight on the way to an end of the times that still leaves the path.
 const LEVEL: f64 = 0.5;
 /// Growth of the time on the product with that of all of the path.
@@ -398,10 +403,16 @@ fn least_weight<S: Surface>(
             .ok()
     };
     let mut now = path.clone();
-    let [mut low, mut high] = [0.0, beta];
+    let [mut low, mut high] = if now.times[1] < 0.0 {
+        [-LONGEST_PAST * beta, 0.0]
+    } else if now.times[1] > beta {
+        [beta, (1.0 + LONGEST_PAST) * beta]
+    } else {
+        [0.0, beta]
+    };
     for _ in 0..TIME_STEPS {
         let time = now.times[1];
-        let room = time.min(beta - time);
+        let room = time.min(beta - time).abs();
         if room < SMALLEST_ROOM * beta {
             return None;
         }
@@ -470,6 +481,192 @@ fn cooled<S: Surface>(
         product = path.times[1] * (next / now).powf(PRODUCT_TIME_GROWTH);
         now = next;
     }
+}
+
+/// The largest frequency of a surface at some places.
+fn fastest_at<S: Surface>(state: &S, places: &[&Vec<f64>]) -> Option<f64> {
+    let mut most = 0.0_f64;
+    for place in places {
+        let curvatures = linalg::eigvalsh_values(&state.local(place).hessian, place.len()).ok()?;
+        most = curvatures.iter().copied().fold(most, f64::max);
+    }
+    Some(most.sqrt())
+}
+
+impl StepPath {
+    /// Whether the time on one of the two states is negative.
+    pub fn is_inverted(&self, beta: f64) -> bool {
+        self.time < 0.0 || self.time > beta
+    }
+
+    fn on<S: Surface>(ring: &Ring<'_, S>, path: &ClosedPath) -> Self {
+        let (d, points) = (ring.dimension, ring.count(&DIRECT));
+        let hop = ring.end_of(&DIRECT, 0);
+        let point = |k: usize| path.x[k * d..(k + 1) * d].to_vec();
+        Self {
+            halves: [
+                (hop / 2..=hop).rev().map(point).collect(),
+                (hop..=(hop + points) / 2).map(point).collect(),
+            ],
+            points: path.x.clone(),
+            shares: ring.shares_of_time(&DIRECT, &path.times),
+            time: path.times[1],
+        }
+    }
+
+    /// This path with its hop and the middle on each state halfway from those of another one.
+    pub fn halfway_from(self, other: &Self) -> Self {
+        let ends = |half: &[Vec<f64>]| [half[0].clone(), half[half.len() - 1].clone()];
+        let halves = [0, 1].map(|which| {
+            let [own, other] = [&self, other].map(|path| ends(&path.halves[which]));
+            (own.iter().zip(&other))
+                .map(|(own, other)| own.iter().zip(other).map(|(a, b)| 0.5 * (a + b)).collect())
+                .collect()
+        });
+        Self { halves, ..self }
+    }
+
+    /// The path on the points of this ring, from its hop and the middle on each state.
+    fn on_ring<S: Surface>(
+        &self,
+        ring: &Ring<'_, S>,
+        times: [f64; 2],
+        fastest: [f64; 2],
+    ) -> Vec<f64> {
+        let d = ring.dimension;
+        let mut x = self.halves[0][0].repeat(ring.count(&DIRECT));
+        let mut before = [0.0; 2];
+        for element in ring.elements(&DIRECT) {
+            let which = element.piece;
+            let half = &self.halves[which];
+            let (hop, middle) = (&half[0], &half[half.len() - 1]);
+            let phase = (0.5 * fastest[which] * times[which].abs()).clamp(1e-2, 50.0);
+            for (point, node) in element.points.iter().zip(&ring.nodes) {
+                let part = before[which] + 0.5 * element.share * (1.0 + node);
+                let away = (phase * (1.0 - 2.0 * part)).cosh() - 1.0;
+                let left = away / (phase.cosh() - 1.0);
+                for (k, own) in x[point * d..(point + 1) * d].iter_mut().enumerate() {
+                    *own = middle[k] + left * (hop[k] - middle[k]);
+                }
+            }
+            before[which] += element.share;
+        }
+        x
+    }
+}
+
+/// A surface on the way from its second order around a place to its own shape.
+struct Between<'a, S> {
+    around: (&'a [f64], &'a Local),
+    own: &'a S,
+    part: f64,
+}
+
+impl<S: Surface> Surface for Between<'_, S> {
+    fn local(&self, x: &[f64]) -> Local {
+        let (place, there) = self.around;
+        let step: Vec<f64> = x.iter().zip(place).map(|(a, b)| a - b).collect();
+        let bent: Vec<f64> = (there.hessian.chunks_exact(x.len()))
+            .map(|row| exact_dot_f64(row, &step))
+            .collect();
+        let energy = exact_sum_f64(&[
+            there.energy,
+            exact_dot_f64(&there.gradient, &step),
+            0.5 * exact_dot_f64(&bent, &step),
+        ]);
+        let mut own = self.own.local(x);
+        let mix = |own: &mut f64, other: f64| *own = other + self.part * (*own - other);
+        mix(&mut own.energy, energy);
+        for (own, (slope, bent)) in own
+            .gradient
+            .iter_mut()
+            .zip(there.gradient.iter().zip(&bent))
+        {
+            mix(own, slope + bent);
+        }
+        for (own, other) in own.hessian.iter_mut().zip(&there.hessian) {
+            mix(own, *other);
+        }
+        own
+    }
+}
+
+/// An inverted step between two surfaces, on the path with the least weight next to this one. The
+/// two states slope the same way where they cross, and the time on one of them is negative.
+pub(crate) fn inverted_step<S: Surface>(
+    states: [&S; 2],
+    beta: f64,
+    near: &StepPath,
+    reach: f64,
+) -> Option<Step> {
+    let time = near.time;
+    let past = (-time).max(time - beta);
+    if !(past > 0.0) {
+        return None;
+    }
+    let ends = |k: usize| {
+        [
+            &near.halves[k][0],
+            &near.halves[k][near.halves[k].len() - 1],
+        ]
+    };
+    let fastest = [
+        fastest_at(states[0], &ends(0))?,
+        fastest_at(states[1], &ends(1))?,
+    ];
+    let d = near.halves[0][0].len();
+    let surfaces = [states[0], states[1], states[1]];
+    let mut ring = Ring::new(surfaces, d, COARSE, fastest, beta + past, reach).ok()?;
+    ring.inverted = true;
+    let times = [beta - time, time];
+    let points = ring.count(&DIRECT);
+    let x = if near.points.len() == points * d {
+        near.points.clone()
+    } else {
+        near.on_ring(&ring, times, fastest)
+    };
+    let gradually = || {
+        let hop = &near.halves[0][0];
+        let around = states.map(|state| state.local(hop));
+        let mut x = near.on_ring(&ring, times, fastest);
+        let mut found = None;
+        for k in 0..=GRADUAL {
+            let own = [0, 1].map(|which| Between {
+                around: (hop, &around[which]),
+                own: states[which],
+                part: k as f64 / GRADUAL as f64,
+            });
+            let mut ring = Ring::new(
+                [&own[0], &own[1], &own[1]],
+                d,
+                COARSE,
+                fastest,
+                beta + past,
+                reach,
+            )
+            .ok()?;
+            ring.inverted = true;
+            let path = ring.solve(&DIRECT, None, &x, &times).ok()?;
+            x.clone_from(&path.x);
+            found = Some(path);
+        }
+        found
+    };
+    let start = (ring.solve(&DIRECT, None, &x, &times).ok()).or_else(gradually)?;
+    let path = least_weight(&ring, &start, beta, log_at_time)?;
+    let spread = inverted_spread(&ring, &path)?;
+    let log = log_weight(&path).filter(|log| log.is_finite())?;
+    let found = StepPath::on(&ring, &path);
+    Some(Step {
+        log,
+        from: StepFrom::Path,
+        hop: Some(Hop {
+            mean: found.halves[0][0].clone(),
+            spread,
+            time: path.times[1],
+        }),
+        path: Some(found),
+    })
 }
 
 /// What a step without a path of the action starts from, with the number of its points.
@@ -586,19 +783,7 @@ impl<S: Surface> ThreeStates<'_, S> {
                 })
             })
             .flatten();
-        let parts = |path: &ClosedPath| {
-            let hop = ring.end_of(&DIRECT, 0);
-            let point = |k: usize| path.x[k * place.len()..(k + 1) * place.len()].to_vec();
-            StepPath {
-                halves: [
-                    (hop / 2..=hop).rev().map(point).collect(),
-                    (hop..=(hop + points) / 2).map(point).collect(),
-                ],
-                points: path.x.clone(),
-                shares: ring.shares_of_time(&DIRECT, &path.times),
-                time: path.times[1],
-            }
-        };
+        let parts = |path: &ClosedPath| StepPath::on(&ring, path);
         let other = by_action.as_ref().map(parts);
         let found = near
             .or_else(|| of_least_weight(&ring, by_action?, beta))
@@ -781,7 +966,7 @@ impl<S: Smooth> ThreeStates<'_, S> {
 mod tests {
     use super::*;
     use crate::bridge_state::expanded::Expanded;
-    use crate::bridge_state::quadratic::{at_crossing, hop_between};
+    use crate::bridge_state::quadratic::{at_crossing, halfway, hop_between, inverted_between};
     use crate::lower_adiabatic::Local;
 
     const BETA: f64 = 1000.0;
@@ -835,6 +1020,73 @@ mod tests {
         let (log, from) = first_step(&bridge, 12.0);
         assert_eq!(from, StepFrom::Path);
         assert!((log - exact).abs() < 0.02, "{log} {exact}");
+    }
+
+    /// The inverted step between two states from the path on their second order around a place.
+    fn inverted(states: [&Expanded; 2], place: f64, beta: f64) -> (Step, f64) {
+        let own = states.map(|state| state.local(&[place]));
+        let own = [&own[0], &own[1]];
+        let around = inverted_between(own, beta).unwrap();
+        let hop = hop_between(own, beta, around.time).unwrap();
+        let there = |x: &Hop| vec![place + x.mean[0]];
+        let half = |k: usize| {
+            let time = [beta - around.time, around.time][k];
+            vec![there(&hop), there(&halfway(own[k], &hop, time).unwrap())]
+        };
+        let near = StepPath {
+            halves: [half(0), half(1)],
+            points: there(&hop),
+            shares: vec![1.0],
+            time: around.time,
+        };
+        assert!(near.is_inverted(beta));
+        let step = inverted_step(states, beta, &near, 0.3 * place.abs()).unwrap();
+        (step, around.log)
+    }
+
+    #[test]
+    fn an_inverted_step_between_quadratic_states_has_the_closed_form() {
+        // Both states slope down to the left where they cross at 12, with their bottoms at 0 and 4.
+        let first = parabola(0.0, 0.0, 1e-4);
+        for (stiff, energy) in [(1e-4, 4e-3), (1.5e-4, 2.4e-3)] {
+            let second = parabola(energy, 4.0, stiff);
+            let place = 12.0;
+            assert!((first.local(&[place]).energy - second.local(&[place]).energy).abs() < 1e-12);
+            let (step, exact) = inverted([&first, &second], place, BETA);
+            assert!((step.log - exact).abs() < 0.01, "{} {exact}", step.log);
+            let hop = step.hop.unwrap();
+            let own = [&first, &second].map(|state| state.local(&[place]));
+            let there = hop_between([&own[0], &own[1]], BETA, hop.time).unwrap();
+            assert!(
+                (hop.mean[0] - place - there.mean[0]).abs() < 1e-2,
+                "{hop:?}"
+            );
+            let spread = hop.spread[0] / there.spread[0];
+            assert!((spread - 1.0).abs() < 1e-2, "{spread}");
+        }
+    }
+
+    #[test]
+    fn an_inverted_step_does_not_depend_on_the_places_of_a_quadratic_state() {
+        let state = |energy: f64, bottom: f64, curvature: f64, places: &[f64]| {
+            let own = parabola(energy, bottom, curvature);
+            Expanded::new(
+                (places.iter())
+                    .map(|x| (vec![*x], own.local(&[*x])))
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let one = [
+            state(0.0, 0.0, 1e-4, &[12.0]),
+            state(2.4e-3, 4.0, 1.5e-4, &[12.0]),
+        ];
+        let two = [
+            state(0.0, 0.0, 1e-4, &[12.0, 9.0]),
+            state(2.4e-3, 4.0, 1.5e-4, &[12.0, 14.0]),
+        ];
+        let [one, two] = [one, two].map(|own| inverted([&own[0], &own[1]], 12.0, BETA).0.log);
+        assert!((one - two).abs() < 1e-3, "{one} {two}");
     }
 
     #[test]

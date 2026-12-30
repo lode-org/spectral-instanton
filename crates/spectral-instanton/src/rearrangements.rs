@@ -3,7 +3,7 @@
 //! Atoms of one element trade places, and the structure may be reflected as well. The masses
 //! do not count, so the isotopes of an element are equal here.
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64};
+use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, ln_certified};
 
 use crate::error::SiError;
 
@@ -195,6 +195,9 @@ pub struct Crossings {
     /// energy of an image that adds a crossing, on the harmonic surface of the minimum, in
     /// hartree. Infinite when only the structure beside the minimum has the symmetry.
     pub undecided_minimum: Option<f64>,
+    /// Energy of the minimum behind each of these crossings on the harmonic surface of the
+    /// reactant's own, in hartree. Zero for the first one.
+    energies: Vec<f64>,
     /// Minima of the same shape that share one of these crossing points, with the one of the
     /// reactant.
     pub wells: usize,
@@ -228,10 +231,35 @@ impl Crossings {
         kind.count as f64 / self.wells as f64
     }
 
-    /// The same for the certain rearrangements of the minimum.
+    /// Logarithm of the most by which the wells of all the crossings together have a larger
+    /// partition function than the one of the reactant, see [`ln_of_wells`].
+    pub fn ln_of_wells(&self, beta: f64) -> f64 {
+        ln_of_wells(&self.energies, beta)
+    }
+
+    /// The largest energy of an image that counts as the same minimum.
+    pub fn largest_energy(&self) -> f64 {
+        self.energies.iter().copied().fold(0.0, f64::max)
+    }
+
+    /// The same as [`Self::ways`] for the certain rearrangements of the minimum.
     pub fn certain_ways(&self, kind: &EquivalentCrossings) -> f64 {
         kind.certain as f64 / self.certain_wells as f64
     }
+}
+
+/// Logarithm of the most by which a well and its images have a larger partition function than the
+/// well alone, for the `energies` of the images on its harmonic surface.
+///
+/// The surface of a molecule does not change when equal atoms swap. A minimum that is not
+/// symmetric then has images, and the crossings of all of them count here as those of one well.
+/// The border to an image of the energy `e` is where the harmonic surface has a quarter of `e`.
+/// So the image adds at most `erf(sqrt(beta e) / 2)` of a well, which is exact for two wells with
+/// the same vibrations.
+fn ln_of_wells(energies: &[f64], beta: f64) -> f64 {
+    let own = |energy: &f64| libm::erf(0.5 * (beta * energy.max(0.0)).sqrt());
+    let more: Vec<f64> = energies.iter().map(own).collect();
+    ln_certified(1.0 + exact_sum_f64(&more))
 }
 
 /// Minima that the operations of a crossing point make of one, when it is `kept` by some of them.
@@ -461,12 +489,13 @@ pub fn equivalent_crossings(
         }
     }
     let certain = kept.iter().filter(|(_, energy)| *energy < DOUBTFUL_WELL);
-    let energy = images.iter().map(|(_, energy, _)| *energy);
-    let energy = energy.fold(0.0, f64::max);
+    let energies: Vec<f64> = images.iter().map(|(_, energy, _)| *energy).collect();
+    let energy = energies.iter().copied().fold(0.0, f64::max);
     Ok(Crossings {
         kinds: found,
         undecided_image,
         undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(energy),
+        energies,
         wells: wells(&same, kept.iter().map(|(operation, _)| operation)),
         certain_wells: wells(&same, certain.map(|(operation, _)| operation)),
         shared,
@@ -524,6 +553,40 @@ mod tests {
         (found.kinds.into_iter())
             .map(|found| (found.masses[2..].to_vec(), found.count))
             .collect()
+    }
+
+    /// Wells of the spring constant one on a circle in a plane, against the integral over the lowest
+    /// of them.
+    #[test]
+    fn wells_on_a_circle_hold_no_more_than_the_sum_of_their_parts() {
+        for (count, slack) in [(2, 1e-3), (3, 0.08), (6, 0.4)] {
+            for radius in [0.02, 0.2, 0.5, 1.0, 2.0, 4.0] {
+                let wells: Vec<[f64; 2]> = (0..count)
+                    .map(|k| 2.0 * std::f64::consts::PI * f64::from(k) / f64::from(count))
+                    .map(|angle| [radius * angle.cos(), radius * angle.sin()])
+                    .collect();
+                let energy =
+                    |[a, b]: [f64; 2], [x, y]: [f64; 2]| 0.5 * ((a - x).powi(2) + (b - y).powi(2));
+                let energies: Vec<f64> = wells.iter().map(|well| energy(*well, wells[0])).collect();
+                let (reach, points) = (radius + 6.0, 1200);
+                let place = |k: i32| reach * (2.0 * (f64::from(k) + 0.5) / f64::from(points) - 1.0);
+                let lowest = |at| {
+                    let all = wells.iter().map(|well| energy(*well, at));
+                    all.fold(f64::INFINITY, f64::min)
+                };
+                let sum: f64 = (0..points)
+                    .flat_map(|j| (0..points).map(move |k| (j, k)))
+                    .map(|(j, k)| (-lowest([place(j), place(k)])).exp())
+                    .sum();
+                let part = (2.0 * reach / f64::from(points)).powi(2) / (2.0 * std::f64::consts::PI);
+                let known = (sum * part).ln();
+                let found = ln_of_wells(&energies, 1.0);
+                let all = format!("{count} wells at {radius}: {found} {known}");
+                assert!(found > known - 1e-3 && found < known + slack, "{all}");
+                assert!(found <= f64::from(count).ln() + 1e-12, "{all}");
+            }
+        }
+        assert_eq!(ln_of_wells(&[0.0, f64::INFINITY], 1.0), 2.0_f64.ln());
     }
 
     #[test]

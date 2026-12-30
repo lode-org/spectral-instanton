@@ -238,6 +238,9 @@ const REST_REACH: f64 = 10.0;
 /// the rate. Paths that give it lost less than 0.25 in the molecules that were tried, and those
 /// next to a second path that does lost at least 0.4.
 const LOST_ACTION: f64 = 0.3;
+/// Largest error of the logarithm of a rate from images of the minimum that may be wells of their
+/// own, for a row that is `ok`.
+const WELLS_THAT_MEET: f64 = 0.3;
 /// Differences of the action and of the relative time on the reactant below which two paths are the
 /// same one. The closest actions of two paths that were seen were 0.49 apart.
 const SAME_ACTION: f64 = 0.01;
@@ -2516,19 +2519,64 @@ impl Molecule {
     }
 
     /// Error of the logarithm of a rate from the wells that share a crossing point.
-    fn wells_error(&self, beta: f64) -> f64 {
+    fn sharing_error(&self, beta: f64) -> f64 {
         let doubts = self.doubtful_wells(beta).into_iter();
         self.between_wells(beta) + doubts.map(|(error, _)| error).fold(0.0, f64::max)
+    }
+
+    /// The same from all other wells of equal atoms: those that share a crossing point, and those
+    /// that count as one minimum.
+    fn wells_error(&self, beta: f64) -> f64 {
+        self.sharing_error(beta) + self.crossings.ln_of_wells(beta)
+    }
+
+    /// Whether the images of the minimum can change the rate too much for a row that is `ok`.
+    fn wells_may_meet(&self, beta: f64) -> bool {
+        self.crossings.ln_of_wells(beta) > WELLS_THAT_MEET
+    }
+
+    /// What a row says about images of the minimum that count as the minimum itself.
+    fn meeting_warning(&self, beta: f64) -> Option<String> {
+        let error = self.crossings.ln_of_wells(beta);
+        if error <= ln_certified(DOUBTFUL_FACTOR) {
+            return None;
+        }
+        let energy = self.crossings.largest_energy();
+        let place = if energy.is_finite() {
+            format!(
+                "up to {:.2} kcal/mol higher on its harmonic surface",
+                energy / KCAL_MOL
+            )
+        } else {
+            "different from the minimum of its harmonic surface".to_string()
+        };
+        let source = match self.engines {
+            Some(_) => "the Hessian does",
+            None => "the files do",
+        };
+        Some(format!(
+            "a swap of equal atoms makes a minimum that is {place}, and it counts as the same one. \
+             If it is a well of its own, the partition function lacks a part of it and the rate is \
+             up to {:.2} times too large. The error has {error:.2} in ln k for this, also for a \
+             symmetric molecule, because {source} not tell the two apart",
+            exp_certified(error)
+        ))
     }
 
     /// The inverse temperature with the largest of these errors in a row, where it needs a warning.
     fn open_wells(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Option<f64> {
         let solved = solved.iter().flatten().flatten();
-        let errors = solved.map(|own| (self.wells_error(own.beta), own.beta));
+        let errors = solved.map(|own| (self.sharing_error(own.beta), own.beta));
         let largest = errors.max_by(|(a, _), (b, _)| a.total_cmp(b));
         largest
             .filter(|(error, _)| *error > ln_certified(DOUBTFUL_FACTOR))
             .map(|(_, beta)| beta)
+    }
+
+    /// Whether [`Self::wells_may_meet`] at the temperature of a rate in the row.
+    fn any_wells_may_meet(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+        let mut solved = solved.iter().flatten().flatten();
+        solved.any(|own| self.wells_may_meet(own.beta))
     }
 
     /// What a row says about such an error.
@@ -2947,6 +2995,7 @@ impl Molecule {
                 Some(_) if is_unconfirmed(&solved) => "approximate",
                 Some(_) if open_bends(&solved).is_some() || may_be_far => "approximate",
                 Some(_) if self.open_wells(&solved).is_some() => "approximate",
+                Some(_) if self.any_wells_may_meet(&solved) => "approximate",
                 Some(_) if has_unknown_error(&solved) => "approximate",
                 Some(_) if misses(&solved, error) || self.is_far_from_integral(&solved) => {
                     "approximate"
@@ -3467,6 +3516,7 @@ impl Molecule {
                         && open_bends(&solved).is_none()
                         && !large_bends(&solved)
                         && self.open_wells(&solved).is_none()
+                        && !self.any_wells_may_meet(&solved)
                         && !rests_above(&solved)
                         && !is_unconfirmed(&solved)
                         && (total.measured.as_ref()).is_none_or(|sum| is_confirmed(&sum.rate))
@@ -4319,6 +4369,7 @@ impl Molecule {
             };
             warnings.push(format!("{doubt}: if the minimum is not symmetric, {error}"));
         }
+        warnings.extend(self.meeting_warning(coldest));
         joined(warnings)
     }
 

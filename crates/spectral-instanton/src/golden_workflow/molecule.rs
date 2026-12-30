@@ -7049,10 +7049,7 @@ impl<'a> Channel<'a> {
         if self.rise(beta).is_some() {
             return None;
         }
-        let second = self.correlation(beta).ok()?.convergent_path().ok()?;
-        let (first, _) = self.harmonic_start(beta).ok()?;
-        let apart = distance(&first.hop, &self.geometry(&second.hop)) >= SAME_CROSSING;
-        apart.then_some(most)
+        self.second_crossing(beta).map(|_| most)
     }
 
     /// Counts the calls of a row from here, or gives them their limit when it `has_path`.
@@ -7211,13 +7208,21 @@ impl<'a> Channel<'a> {
         strayed.as_ref().filter(|own| own.beta == beta)?.end
     }
 
+    /// The hop of the quadratic surfaces at a second crossing. `None` where the integral over the
+    /// time has the path of the crossing point.
+    fn second_crossing(&self, beta: f64) -> Option<Vec<f64>> {
+        let second = self.correlation(beta).ok()?.convergent_path().ok()?;
+        let hop = self.geometry(&second.hop);
+        let is_same = |(own, _): (Start, bool)| distance(&own.hop, &hop) < SAME_CROSSING;
+        let is_other = !self.harmonic_start(beta).is_ok_and(is_same);
+        is_other.then_some(hop)
+    }
+
     /// Whether the search has left `start` for the second crossing of the quadratic surfaces.
     fn is_at_second_crossing(&self, path: &LobattoGoldenRate, start: &Start, beta: f64) -> bool {
-        let second = self.correlation(beta).and_then(|own| own.convergent_path());
         let hop = path.orbit.hop();
-        second.is_ok_and(|second| {
-            distance(hop, &self.geometry(&second.hop)) < 0.5 * distance(hop, &start.hop)
-        })
+        self.second_crossing(beta)
+            .is_some_and(|second| distance(hop, &second) < 0.5 * distance(hop, &start.hop))
     }
 
     /// [`Self::search`], whose path is a start for the next one.
@@ -11354,6 +11359,20 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// Surfaces with one crossing have no second one, wherever a search for its path starts.
+    #[test]
+    fn a_search_from_far_away_that_finds_the_path_has_not_left_it() {
+        let molecule = soft_product();
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let beta = 1.0 / (KB_HARTREE * 1_000.0);
+        let Ok(path) = instanton(channel, beta, 2e-5) else {
+            panic!("no path")
+        };
+        let [mut start, _] = channel.first_starts(beta);
+        start.hop[0] += 1.0;
+        assert!(!channel.is_at_second_crossing(&path, &start, beta));
     }
 
     /// Below 12.5 K the search goes from the crossing point to the second crossing. The expected

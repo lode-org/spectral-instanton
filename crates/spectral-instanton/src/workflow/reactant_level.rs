@@ -137,6 +137,10 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
         if row.recommended.is_none() || ratio.is_some_and(|ratio| ratio >= 1.0) {
             continue;
         }
+        // That rate has only the energies from the higher end of the path on.
+        if (row.recommended.as_ref()).is_some_and(|best| best.formula == Formula::AlongPath) {
+            continue;
+        }
         let check = row.resonance.as_ref();
         let refusal = check.and_then(|check| check.refusal.clone());
         // Where it was refused the row says so itself.

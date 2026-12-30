@@ -25,6 +25,7 @@
 
 mod acc1x;
 mod action;
+mod along_path;
 mod anharmonic;
 mod bead_times;
 mod bend;

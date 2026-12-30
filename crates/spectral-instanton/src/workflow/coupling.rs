@@ -211,7 +211,8 @@ pub(super) fn charge(report: &mut WorkflowReport) {
 }
 
 fn widen(row: &mut RateRecord) {
-    if crossover::best(row).is_none() {
+    // The rate of `along_path` holds the coupling already.
+    if crossover::best(row).is_none() || row.along_path.as_ref().is_some_and(|own| own.in_rate) {
         return;
     }
     let Some(summary) = &row.path_coupling else {
@@ -241,6 +242,11 @@ fn mark(row: &mut RateRecord) {
     let what = "what the motion along the path and the one across it do to each other";
     let text = match summary.smaller() {
         Some(change) if size(change) <= LARGEST => return,
+        // The rate of `along_path` holds what the straight part of the path does.
+        Some((change, _)) if row.along_path.as_ref().is_some_and(|own| own.in_rate) => format!(
+            "this rate is uncertain: {what} changes ln kappa by {change:+.2} to first order. The \
+             rate contains that along the path only, and above {LARGEST} nothing measures the rest"
+        ),
         Some((change, _)) => format!(
             "this rate is uncertain: it leaves out {what}. To first order that changes ln kappa by \
              {change:+.2}, and above {LARGEST} the first order is no measure of the rest"
@@ -267,6 +273,7 @@ mod tests {
     use super::super::crossover::tests::row;
     use super::super::crossover::Recommendation;
     use super::super::reactant_level::LevelSummary;
+    use super::super::AlongPathSummary;
     use super::super::ResonanceSummary;
     use super::*;
     use crate::anharmonic::tests::{orbit_of, BentTube};
@@ -344,6 +351,15 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_corrected_along_the_path_has_its_own_part_for_the_bend() {
+        let mut row = plain(Some(0.055));
+        let mut along = AlongPathSummary::default();
+        along.in_rate = true;
+        row.along_path = Some(along);
+        assert_eq!(widened(row).0, Some(0.04));
+    }
+
+    #[test]
     fn the_part_of_the_reactant_level_counts_once() {
         let mut row = plain(Some(0.055));
         let mut level = LevelSummary::default();
@@ -389,6 +405,16 @@ mod tests {
         let (status, warning) = marked(plain(Some(-3.87)));
         assert_eq!(status, UNCERTAIN);
         assert!(warning.expect("a warning").contains("by -3.87"));
+
+        let mut along = AlongPathSummary::default();
+        along.in_rate = true;
+        let mut held = plain(Some(-3.87));
+        held.along_path = Some(along);
+        let (status, warning) = marked(held);
+        assert_eq!(status, UNCERTAIN);
+        assert!(warning
+            .expect("a warning")
+            .contains("contains that along the path only"));
 
         let mut unknown = plain(None);
         unknown.path_coupling.as_mut().expect("a coupling").refusal = Some("no ring".to_string());

@@ -48,6 +48,7 @@ const OTHER_PRODUCT_STEPS: [f64; 3] = [0.9, 1.1, 0.5];
 /// so far. AM1 of hydroxymethylene stays below 0.004, and a wrong state gives about 1.
 const LARGEST_STEP_CHANGE: f64 = 0.05;
 
+mod along_path;
 mod anharmonic;
 mod coupling;
 mod crossover;
@@ -64,6 +65,7 @@ mod uniform;
 pub use anharmonic::{
     AnharmonicBar, AnharmonicCalls, AnharmonicConfig, AnharmonicSummary, ReactantTerm,
 };
+pub use along_path::AlongPathSummary;
 pub use coupling::CouplingSummary;
 pub use crossover::{
     CrossoverSummary, FailedOrbit, Formula, Recommendation, UniformBar, UniformCalls,
@@ -507,6 +509,9 @@ pub struct RateRecord {
     /// the recommended rate is not the plain one, or `resonance` has a rate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_coupling: Option<CouplingSummary>,
+    /// What the plain rate misses along the path. `None` without `path_coupling`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub along_path: Option<AlongPathSummary>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1264,11 +1269,18 @@ impl TotalEvaluations {
         let straightening = (row.straightening.as_ref()).map(|bend| bend.evaluations);
         let resonance = (row.resonance.as_ref()).map(|check| check.evaluations);
         let coupling = (row.path_coupling.as_ref()).map(|coupling| coupling.evaluations);
+        let along = (row.along_path.as_ref()).map(|along| along.evaluations);
         let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
             .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
             .chain(
                 (uniform.into_iter().chain(estimate))
-                    .chain(straightening.into_iter().chain(resonance).chain(coupling))
+                    .chain(
+                        straightening
+                            .into_iter()
+                            .chain(resonance)
+                            .chain(coupling)
+                            .chain(along),
+                    )
                     .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
             );
         let mut total = Self::default();
@@ -1546,6 +1558,7 @@ fn run_surface(
                         anharmonic: None,
                         resonance: None,
                         path_coupling: None,
+                        along_path: None,
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                         rate_constant: None,
@@ -2408,6 +2421,7 @@ fn run_generic_monitored<P: Pes + Send>(
             ),
         }
     }
+    along_path::correct(report);
     reactant_level::name_unknown_side(config, known.is_some(), &mut report.results);
     resonance::charge(report);
     coupling::charge(report);
@@ -3284,6 +3298,7 @@ fn run_rows<P: Pes>(
     }
     resonance::check(config, pes, &system, report, &mut monitor);
     coupling::measure(config, pes, &system, &coupled, report, &mut monitor);
+    along_path::measure(config, pes, &system, report, &mut monitor);
     let coordinates = geometry.coordinates_bohr.len();
     for row in &mut report.results {
         row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
@@ -3776,6 +3791,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         anharmonic: None,
         resonance: None,
         path_coupling: None,
+        along_path: None,
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
@@ -3807,6 +3823,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         anharmonic: None,
         resonance: None,
         path_coupling: None,
+        along_path: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
             reason: refusal_reason(&error),
@@ -7978,6 +7995,7 @@ mod tests {
             anharmonic: None,
             resonance: None,
             path_coupling: None,
+            along_path: None,
             refusal: None,
             recommended: None,
             unsettled: None,
@@ -8493,11 +8511,25 @@ mod tests {
                 assert!((uniform.total.expect("a bar") - sum).abs() < 1.0e-12);
 
                 let best = row.recommended.as_ref().expect("a rate");
-                let uniform = row.uniform.as_ref().and_then(|uniform| uniform.ln_kappa);
-                let gap = (best.ln_kappa - uniform.expect("a rate")).abs();
                 let bar = best.bar.expect("a bar");
-                let bent = (row.path_coupling.as_ref()).and_then(|coupling| coupling.bar);
-                let sum = sum + gap + bent.unwrap_or(0.0);
+                let coupling = row.path_coupling.as_ref();
+                let bent = coupling.and_then(|coupling| coupling.bar);
+                // The rate along the path has the first correction along it in place of
+                // half of the next order, and three errors of its own.
+                let along = row.along_path.as_ref().filter(|along| along.in_rate);
+                let (moved, along) = along.map_or((0.0, 0.0), |along| {
+                    let next = uniform.next_order.expect("a part");
+                    let own = [along.bend_of_path.map(f64::abs), along.change_bar];
+                    let errors = [
+                        along.first_order_bar,
+                        coupling.and_then(|sum| sum.numerical),
+                    ];
+                    let own: f64 = own.into_iter().chain(errors).flatten().sum();
+                    (along.change.expect("a change"), own - 0.5 * next)
+                });
+                let uniform = row.uniform.as_ref().and_then(|uniform| uniform.ln_kappa);
+                let gap = (best.ln_kappa - moved - uniform.expect("a rate")).abs();
+                let sum = sum + gap + bent.unwrap_or(0.0) + along;
                 assert!((bar - sum).abs() < 1.0e-12, "{bar} {sum}");
             }
             assert_eq!(report.results.len(), 2);
@@ -8687,6 +8719,7 @@ mod tests {
             anharmonic: None,
             resonance: None,
             path_coupling: None,
+            along_path: None,
             refusal,
             recommended: None,
             unsettled: None,

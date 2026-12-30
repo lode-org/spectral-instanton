@@ -1162,8 +1162,19 @@ fn a_molecule_with_fixed_atoms_has_a_rate_when_nothing_can_turn() {
     };
     // Two fixed atoms leave a turn about their line, which moves no atom on it.
     for (further, molecule) in [("", false), ("", true), ("10.8 18.0 10.0 7 3\n", false)] {
-        let report = rates(&rate([7, 7], further, molecule));
+        // The zero-point energy across the path moves this rate by 0.30, too much for an `ok`.
+        let output = rate([7, 7], further, molecule);
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let report: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("parse JSON report");
         let row = &report["results"][0];
+        assert_eq!(row["status"], "uncertain");
+        assert_eq!(row["recommended"]["formula"], "along-path");
+        let along = &row["along_path"];
+        let moved = row["recommended"]["ln_kappa"].as_f64().expect("rate")
+            - row["ln_kappa"].as_f64().expect("rate");
+        assert!((moved - along["change"].as_f64().expect("change")).abs() < 1e-12);
+        assert!(moved > 0.25 && along["in_rate"] == true, "{along}");
         let ln_kappa = row["ln_kappa"].as_f64().expect("rate");
         let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
         assert!((ln_kappa - REFERENCE).abs() < bar, "{ln_kappa}");

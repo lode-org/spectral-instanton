@@ -8166,9 +8166,11 @@ where
         };
         let doublings: Vec<usize> = (0..WIDER_WINDOWS).filter(fits).collect();
         let mut errors = vec![f64::INFINITY; doublings.len()];
-        // Every second one is enough to see that no such place is there.
-        let (first, second): (Vec<usize>, Vec<usize>) =
-            doublings.iter().partition(|doubling| *doubling % 2 == 0);
+        // Every second one is enough to see that no such place is there. The widest may
+        // be the only one outside of it, and the narrowest the only one inside.
+        let (first, second): (Vec<usize>, Vec<usize>) = doublings
+            .iter()
+            .partition(|doubling| *doubling % 2 != doublings.len() % 2 || **doubling == 0);
         for more in [first, second] {
             for doubling in more {
                 let wide = 1 << doubling;
@@ -8204,7 +8206,10 @@ where
                 }
             }
             let Some(mut best) = shown else {
-                break;
+                if errors.iter().any(|error| *error <= allowed) {
+                    break;
+                }
+                continue;
             };
             if errors.iter().any(|error| error.is_infinite()) {
                 continue;
@@ -8218,10 +8223,16 @@ where
             let wide = 1 << best;
             return Ok((unit * f64::from(wide), errors[best], samples(&known, wide)));
         }
-        let mut best = match errors.first() {
-            Some(error) => (unit, *error, samples(&known, 1)),
+        let good_enough = errors.iter().position(|error| *error <= allowed);
+        let least_off = || (0..errors.len()).min_by(|a, b| errors[*a].total_cmp(&errors[*b]));
+        let mut best = match good_enough.or_else(least_off) {
+            Some(at) => {
+                let wide = 1 << at;
+                (unit * f64::from(wide), errors[at], samples(&known, wide))
+            }
             None => (unit, f64::INFINITY, Default::default()),
         };
+        let mut before = errors.first().copied().unwrap_or(f64::INFINITY);
         for _ in 0..NARROWER_WINDOWS {
             if best.1 <= allowed {
                 break;
@@ -8231,6 +8242,11 @@ where
                 known.insert(point, self.curvature_at(at + unit * f64::from(point))?);
             }
             let error = error_of_window(&known, 1, unit, response)?;
+            // The points come into an average, in which the curvature is straight again.
+            if error > before {
+                break;
+            }
+            before = error;
             if error < best.1 {
                 best = (unit, error, samples(&known, 1));
             }

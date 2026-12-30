@@ -654,8 +654,9 @@ fn apply(
         best.ln_kappa += energies.shift;
         if energies.shift.abs() >= VISIBLE {
             best.reason = format!(
-                "only energies from {} up count here, which moves the {} rate by {:.2}. That one \
-                 was the choice because {}",
+                "only energies from {} up count here, each with the factor that its wave has \
+                 beside the barrier. Together this moves the {} rate by {:.2}. That one was the \
+                 choice because {}",
                 name(summary.from_path),
                 best.formula.name(),
                 energies.shift,

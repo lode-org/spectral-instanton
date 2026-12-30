@@ -10,7 +10,7 @@ use super::{
     effective_temperature, asks_for_bend, row_is_refused, RateRecord, SurfaceSnapshot,
     WorkflowConfig, WorkflowReport,
 };
-use crate::bend_channels::{bend_path, channel_rates, ChannelRate, PathEnd, WINDOW};
+use crate::bend_channels::{rates_along_path, ChannelRate, PathEnd, WINDOW};
 use crate::{ColdSystem, Pes, KB_DEFAULT};
 
 /// Part of the rate in [`WINDOW`] above which the row is approximate.
@@ -74,17 +74,16 @@ pub(super) fn check<P: Pes>(
     let started = Instant::now();
     let beta =
         |row: &RateRecord| 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
-    let coldest = report.results.iter().map(beta).fold(0.0, f64::max);
-    let (path, evaluations) = counted(pes, monitor, |pes| bend_path(pes, system, coldest));
+    let betas: Vec<f64> = report.results.iter().map(beta).collect();
+    let (path, evaluations) = counted(pes, monitor, |pes| rates_along_path(pes, system, &betas));
     let mut summaries: Vec<(usize, ResonanceSummary)> = Vec::new();
     match path {
         Ok(None) => {}
-        Ok(Some(path)) => {
-            let below: Vec<usize> = (0..report.results.len())
-                .filter(|&i| beta(&report.results[i]) > path.crossover())
+        Ok(Some((path, rates))) => {
+            let below: Vec<usize> = (0..betas.len())
+                .filter(|&i| betas[i] > path.crossover())
                 .collect();
-            let betas: Vec<f64> = below.iter().map(|&i| beta(&report.results[i])).collect();
-            match channel_rates(&path, &betas) {
+            match rates {
                 Ok(rates) => summaries.extend(below.into_iter().zip(rates.iter().map(of_rate))),
                 Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
             }

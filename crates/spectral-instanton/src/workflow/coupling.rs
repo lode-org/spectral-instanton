@@ -28,8 +28,8 @@ use super::anharmonic::Rigid;
 use super::crossover::{self, counted, Formula, UniformCalls};
 use super::turn;
 use super::{
-    effective_temperature, row_is_refused, RateFormula, RateRecord, SurfaceSnapshot,
-    WorkflowCommand, WorkflowConfig, WorkflowReport, UNCERTAIN,
+    effective_temperature, row_is_refused, RateRecord, SurfaceSnapshot, WorkflowCommand,
+    WorkflowConfig, WorkflowReport, UNCERTAIN,
 };
 use crate::anharmonic::{noise_bar, Held, PathSum};
 use crate::rotation::Turn;
@@ -57,6 +57,8 @@ pub struct CouplingSummary {
     /// `d first_order / d ln T`. Only on a row that would be `ok` by its first order, and
     /// not next to the crossover.
     pub change_with_temperature: Option<f64>,
+    /// Error of `change_with_temperature` by the noise of the forces and by too few times.
+    pub change_numerical: Option<f64>,
     /// Change of `ln κ` by the whole first order of the path, with what the vibrations
     /// across it do by themselves. Only where `first_order` is large. Next to the
     /// crossover it is what the rate through it has more to first order. The reactants
@@ -72,8 +74,7 @@ pub struct CouplingSummary {
     /// First order of the reactants, taken off `whole` for such a turn. Only with
     /// `[anharmonic]`.
     pub reactants: Option<f64>,
-    /// What it adds to the bar of `recommended`. `None` on a refused row and without
-    /// a recommended rate.
+    /// What it adds to the bar of `recommended`. `None` on a refused row.
     pub bar: Option<f64>,
     pub evaluations: UniformCalls,
     /// Why `first_order` or `change_with_temperature` is not known. The row is then not
@@ -150,21 +151,18 @@ fn is_large(row: &RateRecord, size: f64) -> bool {
     size > LARGEST || bar.is_some_and(|bar| new_part(row, size) > ADDED * bar)
 }
 
-/// Whether the rate of the row is the plain one or the one integrated over a turn, which
-/// have nothing in their bar for the coupling. A run without the uniform rate recommends
-/// none and prints the plain one. A rate over the channels of the bend already puts the
-/// curvature of the path into the bar.
+/// Whether the row recommends the plain rate or the one integrated over a turn, which have
+/// nothing in their bar for the coupling. The bar of the uniform rate has held on every model
+/// with an exact rate. A rate over the channels of the bend already puts the curvature of the
+/// path into the bar.
 pub(super) fn is_open(row: &RateRecord) -> bool {
     let checked = (row.resonance.as_ref()).is_some_and(|check| check.ln_kappa.is_some());
     !checked
         && !row_is_refused(row.status, row.refusal.is_some())
-        && match &row.recommended {
-            Some(best) => {
-                matches!(best.formula, Formula::Plain | Formula::RotationIntegrated)
-                    && best.bar.is_some()
-            }
-            None => row.formula == Some(RateFormula::Gaussian) && row.ln_kappa.is_some(),
-        }
+        && (row.recommended.as_ref()).is_some_and(|best| {
+            matches!(best.formula, Formula::Plain | Formula::RotationIntegrated)
+                && best.bar.is_some()
+        })
 }
 
 fn has_bar(row: &RateRecord) -> bool {
@@ -175,20 +173,12 @@ fn has_bar(row: &RateRecord) -> bool {
 /// The turn that the recommended rate has as a harmonic vibration, and why.
 fn harmonic_turn(config: &WorkflowConfig, row: &RateRecord) -> Option<String> {
     let turn = config.any_turn()?;
-    let formula = row.recommended.as_ref().map(|best| best.formula);
-    if !matches!(
-        formula,
-        None | Some(Formula::Plain | Formula::BendIntegrated)
-    ) {
+    let formula = row.recommended.as_ref()?.formula;
+    if !matches!(formula, Formula::Plain | Formula::BendIntegrated) {
         return None;
     }
-    let integrated = (row.internal_rotation.as_ref()).is_some_and(|own| own.refusal.is_none());
     let why = if config.turn().is_none() {
         "the configuration turns the integral over it off".to_string()
-    } else if formula.is_none() && integrated {
-        "a run without the uniform rate recommends none, and the integral over it stands beside \
-         this one"
-            .to_string()
     } else {
         let refusal = row
             .internal_rotation
@@ -259,7 +249,6 @@ pub(super) fn measure<P: Pes>(
                 ..CouplingSummary::default()
             };
             let part = size((sum.gamma, sum.beads_bar));
-            // Only a turn needs the whole where there is no bar that it could widen.
             if out.harmonic_turn.is_some() {
                 match rigid.whole(pes, system, beta, orbit, held) {
                     Ok(sum) => {
@@ -269,7 +258,8 @@ pub(super) fn measure<P: Pes>(
                     }
                     Err(error) => out.refusal = Some(error.to_string()),
                 }
-            } else if row.recommended.is_some() && is_large(row, part) {
+            // The whole needs at least as many times, and has the same noise.
+            } else if !sum.limited && is_large(row, part) {
                 // Without the whole the part along the path counts.
                 let sum = rigid.whole(pes, system, beta, orbit, held).ok();
                 let mut whole = sum.map(|sum| ((sum.gamma, numerical(&sum)), ORBIT));
@@ -292,7 +282,10 @@ pub(super) fn measure<P: Pes>(
             if can_be_ok(config, row) && small && out.whole_from != Some(CROSSOVER) {
                 let known = (&sum, &mut along);
                 match rigid.coupling_with_temperature(pes, system, beta, orbit, held, known) {
-                    Ok(change) => out.change_with_temperature = Some(change),
+                    Ok((change, error)) => {
+                        out.change_with_temperature = Some(change);
+                        out.change_numerical = Some(error);
+                    }
                     Err(error) => out.refusal = Some(error.to_string()),
                 }
             }
@@ -314,8 +307,14 @@ fn numerical(sum: &PathSum) -> f64 {
 }
 
 fn refused(error: &SiError, evaluations: UniformCalls) -> CouplingSummary {
+    let refusal = match error {
+        SiError::Coarse(_) | SiError::Index { .. } => {
+            format!("to first order its sum does not settle ({error})")
+        }
+        _ => error.to_string(),
+    };
     CouplingSummary {
-        refusal: Some(error.to_string()),
+        refusal: Some(refusal),
         evaluations,
         ..CouplingSummary::default()
     }
@@ -354,7 +353,7 @@ fn take_off_the_reactants(row: &mut RateRecord) {
 }
 
 fn widen(row: &mut RateRecord) {
-    if crossover::best(row).is_none() || row.recommended.is_none() {
+    if crossover::best(row).is_none() {
         return;
     }
     let Some(summary) = &row.path_coupling else {
@@ -395,6 +394,17 @@ fn mark(row: &mut RateRecord) {
     let why = summary.refusal.as_deref();
     let text = match summary.first() {
         Some(change) if size(change) <= LARGEST => match (summary.change_with_temperature, why) {
+            (Some(change), _)
+                if change.abs() <= FASTEST
+                    && change.abs() + summary.change_numerical.unwrap_or(0.0) > FASTEST =>
+            {
+                format!(
+                    "this rate is uncertain: it leaves out {what}, and the noise of the forces \
+                     hides how fast that changes with temperature ({change:+.2} ± {:.2} for one \
+                     unit of ln T)",
+                    summary.change_numerical.unwrap_or(0.0)
+                )
+            }
             (Some(change), _) if change.abs() > FASTEST => format!(
                 "this rate is uncertain: it leaves out {what}. That changes fast with \
                      temperature, to first order by {:+.2} in ln kappa for 10 % in temperature \
@@ -412,19 +422,20 @@ fn mark(row: &mut RateRecord) {
             ),
             _ => return,
         },
+        Some((change, error)) if change.abs() <= LARGEST => format!(
+            "this rate is uncertain: it leaves out {what}. To first order that changes ln kappa by \
+             {change:+.2} ± {error:.2}, so it can be above {LARGEST}, where the first order is no \
+             measure of the rest"
+        ),
         Some((change, _)) => format!(
             "this rate is uncertain: it leaves out {what}. To first order that changes ln kappa by \
              {change:+.2}, and above {LARGEST} the first order is no measure of the rest"
         ),
         None => {
             let why = why.unwrap_or("it was not calculated");
-            let bar = match &row.recommended {
-                Some(_) => ", so the bar does not contain it",
-                None => "",
-            };
             format!(
-                "this rate is uncertain: it leaves out {what}, and the size of that is \
-                 unknown{bar}: {why}"
+                "this rate is uncertain: it leaves out {what}, and the size of that is unknown, \
+                 so the bar does not contain it: {why}"
             )
         }
     };
@@ -439,9 +450,11 @@ mod tests {
     use super::super::crossover::tests::row;
     use super::super::crossover::Recommendation;
     use super::super::reactant_level::LevelSummary;
-    use super::super::ResonanceSummary;
+    use super::super::{ResonanceSummary, FOUR_CALL_STEP_BOHR};
     use super::*;
     use crate::anharmonic::tests::{orbit_of, BentTube};
+    use crate::node_hessians::random_sign;
+    use crate::{DirectionalProduct, PesDeriv};
 
     /// The first order is nearly all that the rate lacks. The exact rates come from
     /// coupled channels in the coordinates of the tube.
@@ -474,6 +487,346 @@ mod tests {
             assert!(miss > 0.03);
             assert!((0.8 * miss..1.1 * miss).contains(&sum.gamma));
         }
+    }
+
+    /// A tube whose spring along the axis `z` grows by `kink` for each bohr away from the top, so
+    /// the third derivatives jump there. The products come from four gradients with an error of
+    /// the size `noise` in each component.
+    struct Rough {
+        tube: BentTube,
+        kink: f64,
+        /// The distance from the top is `√(y² + round²)`, without a jump where it is not zero.
+        round: f64,
+        /// `None` for exact products, which the search for the orbit needs.
+        noise: Option<f64>,
+    }
+
+    impl Rough {
+        fn gradient(&self, x: &[f64], noise: f64) -> (f64, Vec<f64>) {
+            let mut tube = BentTube { ..self.tube };
+            let found = tube.evaluate(x, 1, 3, 1);
+            let mut gradient = found.gradient.expect("a gradient");
+            let [_, y, z] = x else { unreachable!() };
+            let away = self.away(*y);
+            gradient[1] += 0.5 * self.kink * y / away * z * z;
+            gradient[2] += self.kink * away * z;
+            let mut state = (x.iter()).fold(7, |state: u64, x| {
+                state.rotate_left(17).wrapping_mul(0x9e37_79b9) ^ x.to_bits()
+            });
+            for value in &mut gradient {
+                *value += random_sign(&mut state, noise);
+            }
+            (found.energy[0] + 0.5 * self.kink * away * z * z, gradient)
+        }
+
+        fn away(&self, y: f64) -> f64 {
+            y.hypot(self.round).max(1e-90)
+        }
+    }
+
+    impl Pes for Rough {
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, _: u8) -> PesDeriv {
+            let (energy, gradient): (Vec<f64>, Vec<Vec<f64>>) =
+                xs.chunks_exact(d).map(|x| self.gradient(x, 0.0)).unzip();
+            PesDeriv {
+                energy,
+                gradient: Some(gradient.concat()),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            const STEP: f64 = FOUR_CALL_STEP_BOHR;
+            let Some(noise) = self.noise else {
+                let away = self.away(x[1]);
+                let (first, second) = (x[1] / away, self.round.powi(2) / away.powi(3));
+                let mut product = self.tube.directional(x, v)?;
+                product.value[1] += self.kink * x[2] * (first * v[2] + 0.5 * x[2] * second * v[1]);
+                product.value[2] += self.kink * (first * x[2] * v[1] + away * v[2]);
+                return Ok(product);
+            };
+            let size = v.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let [near, back, far, behind] = [1.0, -1.0, 2.0, -2.0].map(|share: f64| {
+                let moved = x.iter().zip(v).map(|(x, v)| x + share * STEP * v / size);
+                self.gradient(&moved.collect::<Vec<_>>(), noise).1
+            });
+            Ok(DirectionalProduct {
+                value: (0..x.len())
+                    .map(|i| {
+                        let four = 8.0 * (near[i] - back[i]) - (far[i] - behind[i]);
+                        size * four / (12.0 * STEP)
+                    })
+                    .collect(),
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 64,
+                scale: 1.0,
+            })
+        }
+
+        fn product_step(&self) -> Option<f64> {
+            Some(FOUR_CALL_STEP_BOHR)
+        }
+    }
+
+    /// The first order and its change with temperature on a [`Rough`] tube. The orbit is the one
+    /// without noise.
+    fn of_rough(kelvin: f64, kink: f64, round: f64, noise: f64) -> (PathSum, (f64, f64)) {
+        let mut surface = Rough {
+            tube: BentTube {
+                barrier: 0.02,
+                width: 0.9,
+                radius: 1.7,
+                spring: 0.05,
+                swell: 0.0,
+            },
+            kink,
+            round,
+            noise: None,
+        };
+        let masses = [20.0 * 1_822.888_486_209; 3];
+        let x_ts = surface.tube.top();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.02,
+            molecule: false,
+            periodic: false,
+        };
+        let rigid = Rigid::of(&mut surface, &system).expect("the modes of the saddle");
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        let orbit = orbit_of(&mut surface, &system, beta).1;
+        surface.noise = Some(noise);
+        let sum = rigid.coupling(&mut surface, &system, beta, &orbit, Held::Nothing);
+        let (sum, mut along) = sum.expect("a sum").expect("modes across the path");
+        let known = (&sum, &mut along);
+        let change = rigid
+            .coupling_with_temperature(&mut surface, &system, beta, &orbit, Held::Nothing, known)
+            .expect("a change");
+        (sum, change)
+    }
+
+    #[test]
+    fn noise_of_the_forces_is_an_error_of_the_first_order_and_no_refusal() {
+        let (quiet, (slope, _)) = of_rough(32.5, 0.0, 0.0, 0.0);
+        assert!(!quiet.limited);
+        for noise in [2e-9, 6e-9, 2e-8, 6e-8, 2e-7, 2e-6] {
+            let (sum, (change, error)) = of_rough(32.5, 0.0, 0.0, noise);
+            assert!(sum.limited);
+            assert!((sum.gamma - quiet.gamma).abs() <= sum.beads_bar + quiet.beads_bar);
+            // An estimate and no bound, and the slope without noise has an error too.
+            assert!((change - slope).abs() <= 1.5 * error + 0.015);
+        }
+    }
+
+    /// With all cosines of the Hessians the sum settles at 0.110, 0.189 and 0.87.
+    #[test]
+    fn a_jump_of_the_third_derivatives_does_not_settle_at_a_wrong_first_order() {
+        for (kelvin, kink, round) in [(32.5, 0.1, 0.025), (24.0, 0.1, 0.025), (24.0, 1.0, 0.05)] {
+            let (sharp, (change, error)) = of_rough(kelvin, kink, 0.0, 0.0);
+            let (smooth, (slope, _)) = of_rough(kelvin, kink, round, 0.0);
+            assert!((sharp.gamma - smooth.gamma).abs() <= sharp.beads_bar + smooth.beads_bar);
+            assert!((change - slope).abs() <= error + 0.03);
+            // The last one has too few times. That is an error and no refusal.
+            assert_eq!(sharp.limited, kink == 1.0);
+            assert!(sharp.beads_bar < 0.03);
+        }
+    }
+
+    /// Barrier of Eckart along a straight line that is turned out of every coordinate, and
+    /// harmonic vibrations across it. The whole first order is that of the line alone.
+    struct Turned {
+        /// `[v1, v2, l]`: the heights from both sides and the length, in mass-weighted
+        /// coordinates.
+        barrier: [f64; 3],
+        /// Squares of the frequencies across.
+        squares: Vec<f64>,
+        root: Vec<f64>,
+        /// Unit vectors along the line and across it.
+        axes: Vec<Vec<f64>>,
+        /// The displacement of a product from four gradients. `None` for an exact one.
+        displacement: Option<f64>,
+    }
+
+    impl Turned {
+        fn new(barrier: [f64; 3], line: &[f64], squares: &[f64], masses: &[f64]) -> Self {
+            let d = line.len();
+            let size = line.iter().map(|v| v * v).sum::<f64>().sqrt();
+            // The mirror that takes the first axis to the line, up to its sign.
+            let mut normal: Vec<f64> = line.iter().map(|v| v / size).collect();
+            normal[0] += normal[0].signum();
+            let square: f64 = normal.iter().map(|v| v * v).sum();
+            let axes = (0..d)
+                .map(|k| {
+                    (0..d)
+                        .map(|i| f64::from(u8::from(i == k)) - 2.0 * normal[i] * normal[k] / square)
+                        .collect()
+                })
+                .collect();
+            Self {
+                barrier,
+                squares: squares.to_vec(),
+                root: masses.iter().map(|m| m.sqrt()).collect(),
+                axes,
+                displacement: None,
+            }
+        }
+
+        /// Along the axis `k`, `v` as a mass-weighted vector.
+        fn part(&self, k: usize, v: &[f64]) -> f64 {
+            let weighted = v.iter().zip(&self.root).map(|(v, r)| v * r);
+            weighted.zip(&self.axes[k]).map(|(v, a)| v * a).sum()
+        }
+
+        /// Energy, slope and curvature along the line from its top.
+        fn along(&self, s: f64) -> [f64; 3] {
+            let [v1, v2, l] = self.barrier;
+            let (a, b) = (v1 - v2, (v1.sqrt() + v2.sqrt()).powi(2));
+            let u = s / l + ((b + a) / (b - a)).ln();
+            let (w, v) = (1.0 / (1.0 + (-u).exp()), 1.0 / (1.0 + u.exp()));
+            let first = w * v / l;
+            let second = first * (v - w) / l;
+            [
+                a * w + b * w * v,
+                (a + b * (v - w)) * first,
+                (a + b * (v - w)) * second - 2.0 * b * first * first,
+            ]
+        }
+
+        /// Sum of the axes with `weights` as a gradient.
+        fn joined(&self, weights: &[f64]) -> Vec<f64> {
+            let along =
+                |i: usize| -> f64 { weights.iter().zip(&self.axes).map(|(w, a)| w * a[i]).sum() };
+            (0..self.root.len())
+                .map(|i| self.root[i] * along(i))
+                .collect()
+        }
+
+        fn energy_and_gradient(&self, x: &[f64]) -> (f64, Vec<f64>) {
+            let [mut energy, slope, _] = self.along(self.part(0, x));
+            let mut weights = vec![slope];
+            for (k, square) in self.squares.iter().enumerate() {
+                let q = self.part(k + 1, x);
+                energy += 0.5 * square * q * q;
+                weights.push(square * q);
+            }
+            (energy, self.joined(&weights))
+        }
+    }
+
+    impl Pes for Turned {
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, _: u8) -> PesDeriv {
+            let (energy, gradient): (Vec<f64>, Vec<Vec<f64>>) = xs
+                .chunks_exact(d)
+                .map(|x| self.energy_and_gradient(x))
+                .unzip();
+            PesDeriv {
+                energy,
+                gradient: Some(gradient.concat()),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let value = if let Some(step) = self.displacement {
+                let size = v.iter().map(|v| v * v).sum::<f64>().sqrt();
+                let at = |share: f64| -> Vec<f64> {
+                    let moved = x.iter().zip(v).map(|(x, v)| x + share * step * v / size);
+                    self.energy_and_gradient(&moved.collect::<Vec<_>>()).1
+                };
+                let [near, back, far, behind] = [1.0, -1.0, 2.0, -2.0].map(at);
+                (0..x.len())
+                    .map(|i| {
+                        let four = 8.0 * (near[i] - back[i]) - (far[i] - behind[i]);
+                        size * four / (12.0 * step)
+                    })
+                    .collect()
+            } else {
+                let mut weights = vec![self.along(self.part(0, x))[2] * self.part(0, v)];
+                let across = self.squares.iter().enumerate();
+                weights.extend(across.map(|(k, square)| square * self.part(k + 1, v)));
+                self.joined(&weights)
+            };
+            Ok(DirectionalProduct {
+                value,
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 64,
+                scale: 1.0,
+            })
+        }
+
+        fn product_step(&self) -> Option<f64> {
+            self.displacement
+        }
+    }
+
+    /// `first_order` and `whole` of [`Turned`], each with its numerical error. The orbit has
+    /// exact products, and the sums have those with `displacement`.
+    fn both_orders(
+        surface: &mut Turned,
+        masses: &[f64],
+        kelvin: f64,
+        displacement: Option<f64>,
+    ) -> [(f64, f64); 2] {
+        let x_ts = vec![0.0; masses.len()];
+        let system = ColdSystem {
+            masses,
+            x_ts: &x_ts,
+            e_ts: surface.along(0.0)[0],
+            molecule: false,
+            periodic: false,
+        };
+        let rigid = Rigid::of(surface, &system).expect("the modes of the saddle");
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        let orbit = orbit_of(surface, &system, beta).1;
+        surface.displacement = displacement;
+        let part = rigid.coupling(surface, &system, beta, &orbit, Held::Nothing);
+        let part = part.expect("a sum").expect("modes across the path").0;
+        let whole = rigid
+            .whole(surface, &system, beta, &orbit, Held::Nothing)
+            .expect("a sum");
+        [part, whole].map(|sum| (sum.gamma, numerical(&sum)))
+    }
+
+    /// The barrier is 0.010 bohr wide. A step of 0.02 bohr goes over it, and gives -0.36.
+    #[test]
+    fn the_whole_first_order_takes_a_step_inside_a_thin_barrier() {
+        let masses = [355_609.0; 3];
+        let mut surface = Turned::new(
+            [0.018_277, 0.026_938, 6.0141],
+            &[-0.5598, -0.7790, -0.2826],
+            &[5.0092e-6, 3.3842e-5],
+            &masses,
+        );
+        let [first, whole] = both_orders(&mut surface, &masses, 328.4, None);
+        println!("{first:?} {whole:?}");
+        assert!((first.0 - 0.277).abs() < 0.002, "{first:?}");
+        assert!((whole.0 - first.0).abs() <= whole.1 + first.1, "{whole:?}");
+        assert!(whole.1 < 0.01, "{whole:?}");
+    }
+
+    /// Products from gradients at 0.005 bohr cannot take a much shorter step, so the step
+    /// stays too long here and the error has to say so.
+    #[test]
+    fn the_whole_first_order_knows_that_its_step_is_too_long() {
+        let heavy = [5_262_965.0, 54_337.4, 431_518.4].map(|m| [m; 3]).concat();
+        let masses = [heavy, vec![323_742.0]].concat();
+        let mut surface = Turned::new(
+            [0.013_195_7, 0.010_222_2, 6.7595],
+            &[
+                -0.0041, 0.2356, -0.3781, 0.2719, -0.1803, 0.4103, -0.1333, 0.7099, 0.0677, 0.0232,
+            ],
+            &[
+                4.5416e-5, 2.6308e-5, 1.4650e-5, 1.7513e-4, 6.5862e-5, 1.4696e-4, 6.1673e-7,
+                7.0530e-7, 7.5068e-5,
+            ],
+            &masses,
+        );
+        let [first, whole] = both_orders(&mut surface, &masses, 282.05, Some(FOUR_CALL_STEP_BOHR));
+        println!("{first:?} {whole:?}");
+        assert!((first.0 - 0.347).abs() < 0.003, "{first:?}");
+        assert!((whole.0 - first.0).abs() <= whole.1 + first.1, "{whole:?}");
     }
 
     fn plain(change: Option<f64>) -> RateRecord {
@@ -690,7 +1043,7 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_is_harmonic_in_a_plain_rate_that_is_the_only_one() {
+    fn a_turn_is_harmonic_in_a_recommended_plain_rate() {
         let config: WorkflowConfig = toml::from_str(
             "temperatures = [100.0]\n[system]\nname = \"turn\"\nmolecule = true\n[pes]\nkind = \
              \"cbe\"\nlibrary = \"libcbe.so\"\n[internal_rotation]\naxis = [0, 1]\nrotor = \
@@ -701,17 +1054,15 @@ mod tests {
         assert!(harmonic_turn(&config, &row).is_some());
         row.recommended.as_mut().expect("a rate").formula = Formula::RotationIntegrated;
         assert_eq!(harmonic_turn(&config, &row), None);
+        row.recommended.as_mut().expect("a rate").formula = Formula::Plain;
+        row.internal_rotation = Some(super::super::RotationSummary {
+            refusal: Some("no ring".to_string()),
+            ..super::super::RotationSummary::default()
+        });
+        let turn = harmonic_turn(&config, &row).expect("a turn");
+        assert!(turn.contains("no ring"), "{turn}");
         row.recommended = None;
-        let mut integral = super::super::RotationSummary::default();
-        for (refusal, says) in [
-            (None, "stands beside this one"),
-            (Some("no ring"), "no ring"),
-        ] {
-            integral.refusal = refusal.map(str::to_string);
-            row.internal_rotation = Some(integral.clone());
-            let turn = harmonic_turn(&config, &row).expect("a turn");
-            assert!(turn.contains(says), "{turn}");
-        }
+        assert_eq!(harmonic_turn(&config, &row), None);
     }
 
     #[test]
@@ -759,42 +1110,6 @@ mod tests {
         let mut open = plain(None);
         open.recommended.as_mut().expect("a rate").bar = None;
         assert!(!is_open(&open));
-    }
-
-    /// A run with `uniform = false` recommends no rate.
-    #[test]
-    fn a_plain_rate_without_a_recommended_one_loses_its_ok_and_gets_no_bar() {
-        let alone = |change: Option<f64>| {
-            let mut row = plain(change);
-            (row.recommended, row.uniform) = (None, None);
-            row.formula = Some(RateFormula::Gaussian);
-            row
-        };
-        assert!(is_open(&alone(None)));
-        let mut integrated = alone(None);
-        integrated.formula = Some(RateFormula::BendIntegrated);
-        assert!(!is_open(&integrated));
-        let mut empty = alone(None);
-        empty.ln_kappa = None;
-        assert!(!is_open(&empty));
-
-        for (change, says) in [
-            (Some(0.4), "by +0.40"),
-            (None, "the size of that is unknown:"),
-        ] {
-            let mut row = alone(change);
-            widen(&mut row);
-            mark(&mut row);
-            assert_eq!(row.path_coupling.as_ref().expect("a coupling").bar, None);
-            assert_eq!((row.status, row.ln_kappa), (UNCERTAIN, Some(5.0)));
-            let warning = row.warning.expect("a warning");
-            assert!(warning.contains(says), "{warning}");
-        }
-        let mut small = alone(Some(0.1));
-        let summary = small.path_coupling.as_mut().expect("a coupling");
-        summary.change_with_temperature = Some(0.0);
-        mark(&mut small);
-        assert_eq!((small.status, small.warning), ("ok", None));
     }
 
     #[test]

@@ -51,7 +51,7 @@ use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
 use crate::fdjet::HessianStepPair;
 use crate::galerkin::{self, dealias_m, KrylovTrace, MinresOutcome, HALVING};
 use crate::linalg;
-use crate::line::{shape_behind_noise, Shape};
+use crate::line::{shape_behind_noise, MolecularLine, Shape};
 use crate::newton::{
     ColdNewtonTelemetry, GmresSample, KrylovSolver, LinearResidual, NewtonIterate, StepMetric,
 };
@@ -82,6 +82,9 @@ pub use checkpoint::{read_cold_ladder_checkpoint, write_cold_ladder_checkpoint, 
 pub use noise::ForceNoise;
 pub use jacobi::{cold_ln_kappa_jacobi, jacobi_orbit, JacobiOrbit, JacobiRate, PeriodTransfer};
 use onset::Onset;
+
+/// Noise of the forces that hides the shape of a bent orbit.
+pub(crate) const BEND_LEFT_OPEN: &str = "noise of the forces leaves open how far";
 
 /// Refusal of a path that is so nearly straight that rounding decides on its
 /// rotations.
@@ -849,6 +852,9 @@ pub struct ColdRate {
     pub log_det: f64,
     pub phase: f64,
     pub log_rot: f64,
+    /// Whether the orbit of a molecule counts as straight, and `None` where this is
+    /// not known.
+    pub linear: Option<bool>,
     pub log_2sinh: f64,
     pub b_int: f64,
     /// Unprojected mass-weighted residual `‖M^{-1/2} R‖_∞`.
@@ -1381,6 +1387,18 @@ struct RotorModel {
     vibrations: Vec<f64>,
     /// The smallest moment of inertia of a bent molecule, and zero for a straight one.
     least: f64,
+    /// The shape of the orbit where the distance of its atoms from a line does not tell.
+    shape: Option<KnownShape>,
+}
+
+/// The shape of an orbit by the curvature of its bend.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum KnownShape {
+    Straight,
+    /// With the error of `ln κ` by what noise does to the bend.
+    Bent {
+        error: f64,
+    },
 }
 
 impl RotorModel {
@@ -1543,6 +1561,7 @@ fn rotor_model_from_inertia(
             RotorKind::Linear => 0.0,
             RotorKind::Nonlinear => values[0],
         },
+        shape: None,
     })
 }
 
@@ -2788,7 +2807,7 @@ struct LastCorrection {
     /// distance, so that it is measured however short the step is.
     measure: bool,
     /// Whether noise of the forces is what keeps the point from the orbit. The
-    /// limit of [`sector_det::PRODUCT_NOISE_LIMIT`] then holds for its error.
+    /// limit on the noise of the products then holds for its error.
     noise: bool,
     /// A step as long as this one to the other side, where noise makes the orbit
     /// as likely to be there.
@@ -3620,6 +3639,12 @@ fn local_at<P: Pes>(
     };
     let mut rq = mass_scaled(&eval.residual, system.masses);
     let mut rq_lam = mass_scaled(&eval.residual_log_beta, system.masses);
+    if rotor.is_some_and(|rotor| rotor.shape == Some(KnownShape::Straight)) {
+        // No force acts across the line of a straight path, so this is noise.
+        let line = MolecularLine::through(&eval.path)?;
+        line.align(&mut rq);
+        line.align(&mut rq_lam);
+    }
     project(&mut rq, &rigid);
     project(&mut rq_lam, &rigid);
     Ok(Local {
@@ -5645,6 +5670,16 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         project(rq, rigid);
         project(rq_lam, rigid);
         Ok((corrected.residual_norm <= target).then_some(corrected))
+    }
+
+    /// Whether an orbit at `local`, found in the class of [`Linear::mirror`],
+    /// misses `target` with its whole residual.
+    fn leaves_mirror(&self, local: &Local, target: f64) -> Result<bool, SiError> {
+        if self.linear.mirror.is_none() {
+            return Ok(false);
+        }
+        let whole = mass_scaled(&local.eval.residual, self.system.masses);
+        Ok(inf_norm(&whole)? > target)
     }
 
     /// The reflection of coordinates about the saddle that maps `point` onto
@@ -8268,8 +8303,16 @@ impl Pes for CountedPes<'_> {
         self.inner.check_orbit(at)
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.inner.lengthen_steps(x, v)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.inner.shorten_a_mixed_step()
+    }
+
+    fn product_step(&self) -> Option<f64> {
+        self.inner.product_step()
     }
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
@@ -8589,9 +8632,11 @@ fn observed_rate<P: Pes>(
             }
         }
     };
-    observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
+    let orbit = with_known_shape(pes, system, beta, options, orbit)?;
     let accuracy = options.accuracy()?.beside(orbit.force_noise);
-    let mut orbit = with_own_rotor(pes, system, beta, options, accuracy, orbit)?;
+    let orbit = with_own_rotor(pes, system, beta, options, accuracy, orbit)?;
+    let mut orbit = with_known_shape(pes, system, beta, options, orbit)?;
+    observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     let accuracy = accuracy.beside(orbit.force_noise);
     let tol = accuracy.share();
     let mut sector_options = sector_options;
@@ -8612,6 +8657,8 @@ fn observed_rate<P: Pes>(
         sector_options.fairgrieve_jepson = true;
     }
     sector_options.noisy_forces |= options.noisy_forces;
+    sector_options.noise_in_bar = !options.certify.strict;
+    sector_options.last_try = !options.certify.strict && !orbit_hessians::can_retry(options);
     finish_with_hill(
         pes,
         FinishParams {
@@ -8649,6 +8696,7 @@ fn with_own_rotor<P: Pes>(
     let other = match &orbit.rotor {
         Some(rotor)
             if options.rotors == ColdRotors::Any
+                && rotor.shape.is_none()
                 && !options.principal_axes
                 && options.curvature != ColdCurvature::Interpolated =>
         {
@@ -8674,17 +8722,142 @@ fn with_own_rotor<P: Pes>(
         accuracy,
         SEEDED_RETRIES,
         ColdRotors::Any,
+        None,
     )?;
-    let total = |a: u64, b: u64| {
-        a.checked_add(b)
-            .ok_or_else(|| SiError::runtime("the surface call count overflowed"))
+    own.after(&orbit)
+}
+
+/// `orbit` with the shape that the curvature of its bend gives it, where noise can bend
+/// a straight orbit as far as it is.
+///
+/// The path of an orbit that is about to bend says little about its shape: noise moves
+/// it by a cube root. On its line no force acts on the bend. The index of the straight
+/// path is one where the straight orbit is the one of the rate, and
+/// larger where the bend lowers the action. The path keeps its bend then.
+fn with_known_shape<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &ColdOptions<'_>,
+    orbit: ColdOrbit,
+) -> Result<ColdOrbit, SiError> {
+    let Some(error) = error_of_a_noisy_bend(system, options, &orbit)? else {
+        return Ok(orbit);
     };
+    let straight = on_its_line(pes, system, beta, options, &orbit)?;
+    let resolution = MorseResolution::Discrete;
+    let (point, local) = (&straight.point, &straight.local);
+    let (index, _, _, products, _, _) =
+        projected_morse_index(pes, system.masses, point, local, None, resolution)?;
+    let hvps = (straight.hvps.checked_add(products))
+        .ok_or_else(|| SiError::runtime("the Hessian product count overflowed"))?;
+    if index <= 1 {
+        return Ok(ColdOrbit { hvps, ..straight });
+    }
+    if error > noise::LARGEST_BEND_ERROR {
+        return Err(SiError::runtime(format!(
+            "the orbit is bent, but {BEND_LEFT_OPEN}. Take a temperature further from the one at \
+             which the orbit straightens"
+        )));
+    }
+    let bent = ColdOrbit {
+        hvps,
+        forces: straight.forces,
+        ..orbit
+    };
+    with_shape(pes, system, options, bent, KnownShape::Bent { error })
+}
+
+/// The error of `ln κ` by what noise does to the bend of `orbit`, where a straight one
+/// could look the same. `None` where the orbit is straight without a doubt, where its bend
+/// is beyond any noise, or where its shape is known.
+fn error_of_a_noisy_bend(
+    system: &ColdSystem<'_>,
+    options: &ColdOptions<'_>,
+    orbit: &ColdOrbit,
+) -> Result<Option<f64>, SiError> {
+    let unknown = |rotor: &&RotorModel| rotor.shape.is_none() && !options.principal_axes;
+    let Some(rotor) = orbit.rotor.as_ref().filter(unknown) else {
+        return Ok(None);
+    };
+    let masses = system.masses;
+    let Local { eval, grid, .. } = &orbit.local;
+    let (mut average, _) = averaged_inertia(&eval.path, grid, masses, 0.5 * grid.beta)?;
+    let (moments, _) = linalg::eigh(&average, 3)?;
+    let aside = noise::Aside::of_noise(&eval.gradient, masses, &orbit.saddle.values)?;
+    let found = moments[0];
+    let open = match kind_behind_noise(&eval.path, masses, rotor, &mut average, aside)? {
+        RotorKind::Nonlinear => aside.can_make(found, rotor.least, masses),
+        // Beside a bent saddle a bend within the noise can still be one.
+        RotorKind::Linear => {
+            rotor.least > 0.0
+                && found > STRAIGHT * rotor.least
+                && orbit_kind(&eval.path, masses)? == RotorKind::Nonlinear
+        }
+    };
+    Ok(open.then(|| aside.error_of_a_bend(found, rotor.least, masses)))
+}
+
+/// The straight orbit next to `orbit`. The bonds of a bent path are longer than what
+/// is left of them on its line, so the last steps are taken again along the line.
+fn on_its_line<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &ColdOptions<'_>,
+    orbit: &ColdOrbit,
+) -> Result<ColdOrbit, SiError> {
+    let line = MolecularLine::through(&orbit.local.eval.path)?;
+    let mut coeff = orbit.point.coeff.clone();
+    let (place, swing) = coeff.split_at_mut(system.masses.len());
+    line.collect(place);
+    line.align(swing);
+    let straight = correct_seeded_orbit(
+        pes,
+        system,
+        beta,
+        &coeff,
+        orbit.point.k_count,
+        orbit.point.map,
+        beta,
+        options.accuracy()?.beside(orbit.force_noise),
+        SEEDED_RETRIES,
+        options.rotors,
+        Some(KnownShape::Straight),
+    )?;
+    straight.after(orbit)
+}
+
+/// `orbit` evaluated again with the rotations of its known `shape`.
+fn with_shape<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    options: &ColdOptions<'_>,
+    orbit: ColdOrbit,
+    shape: KnownShape,
+) -> Result<ColdOrbit, SiError> {
+    let rotor = orbit.rotor.map(|rotor| RotorModel {
+        shape: Some(shape),
+        ..rotor.allowing(options.rotors, &orbit.saddle)
+    });
+    let mut counter = CallCounter::default();
+    let mut local = local_at(
+        pes,
+        &mut counter,
+        system,
+        rotor.as_ref(),
+        false,
+        &orbit.point,
+    )?;
+    local.from_half = orbit.local.from_half;
+    local.correction = orbit.local.correction;
     Ok(ColdOrbit {
-        forces: total(orbit.forces, own.forces)?,
-        hvps: total(orbit.hvps, own.hvps)?,
-        force_noise: ForceNoise::of_both(own.force_noise, orbit.force_noise),
-        measured_noise: ForceNoise::of_both(own.measured_noise, orbit.measured_noise),
-        ..own
+        residual_norm: inf_norm(&mass_scaled(&local.eval.residual, system.masses))?,
+        forces: (orbit.forces.checked_add(counter.gradient))
+            .ok_or_else(|| SiError::runtime("the surface call count overflowed"))?,
+        rotor,
+        local,
+        ..orbit
     })
 }
 
@@ -9079,6 +9252,22 @@ pub(crate) struct ColdOrbit {
 }
 
 impl ColdOrbit {
+    /// This orbit with the surface calls and the noise of the one that its search
+    /// started from.
+    fn after(self, start: &Self) -> Result<Self, SiError> {
+        let total = |a: u64, b: u64| {
+            a.checked_add(b)
+                .ok_or_else(|| SiError::runtime("the surface call count overflowed"))
+        };
+        Ok(Self {
+            forces: total(start.forces, self.forces)?,
+            hvps: total(start.hvps, self.hvps)?,
+            force_noise: ForceNoise::of_both(self.force_noise, start.force_noise),
+            measured_noise: ForceNoise::of_both(self.measured_noise, start.measured_noise),
+            ..self
+        })
+    }
+
     /// The orbit moved by its last correction, or `None` where that does not lower
     /// the residual. `spent` are the Hessian products that showed it is needed.
     fn corrected<P: Pes>(
@@ -9493,6 +9682,7 @@ pub fn cold_orbit_from_uniform<P: Pes>(
         options.accuracy()?,
         SEEDED_RETRIES,
         options.rotors,
+        None,
     )?;
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
     Ok(ChirpedOrbit {
@@ -9530,6 +9720,7 @@ fn correct_seeded_rate<P: Pes>(
         accuracy,
         1,
         ColdRotors::Same,
+        None,
     )?;
     let accuracy = accuracy.beside(orbit.force_noise);
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
@@ -9569,6 +9760,7 @@ fn correct_seeded_orbit<P: Pes>(
     accuracy: Accuracy,
     attempts: usize,
     rotors: ColdRotors,
+    shape: Option<KnownShape>,
 ) -> Result<ColdOrbit, SiError> {
     let d = system.masses.len();
     if system.x_ts.len() != d || d == 0 {
@@ -9587,7 +9779,10 @@ fn correct_seeded_orbit<P: Pes>(
     let tol = accuracy.share();
     pes.set_phase(Phase::Saddle);
     let saddle = saddle_for_system(pes, system)?;
-    let rotor = rotor.map(|rotor| rotor.allowing(rotors, &saddle));
+    let rotor = rotor.map(|rotor| RotorModel {
+        shape,
+        ..rotor.allowing(rotors, &saddle)
+    });
     let mut at = 0usize;
     for (j, value) in saddle.values.iter().enumerate() {
         if *value < saddle.values[at] {
@@ -12167,6 +12362,7 @@ fn march_to<P: Pes>(
         let mut carried_diagnostic: Option<f64> = None;
         let mut stalled = false;
         let mut shift_before = f64::INFINITY;
+        let trusted = radius;
         let corrected =
             loop {
                 let constraint = if terminal {
@@ -12203,6 +12399,14 @@ fn march_to<P: Pes>(
                     }
                     Outcome::Accepted(c) => c,
                 };
+                // The surface has the reflection where the first orbit runs. A
+                // larger one can reach a part that has not. The orbits are then
+                // off the symmetric paths, and no jump from those ends on one.
+                if !terminal && machine.leaves_mirror(&c.local, target)? {
+                    machine.linear.mirror = None;
+                    radius = trusted;
+                    break None;
+                }
                 let c = if terminal || by_energy {
                     c
                 } else {
@@ -13862,6 +14066,21 @@ fn finish_with_hill<P: Pes>(
                         starts_again.set(asks && pes.shorten_a_mixed_step()?);
                         Ok::<_, SiError>(starts_again.get())
                     };
+                    // The bar has room for the scatter of different steps, too, and one step
+                    // leaves less.
+                    let quiet = sector_det::SectorOptions {
+                        noise_in_bar: false,
+                        last_try: false,
+                        ..sector_options
+                    }
+                    .noise_limit();
+                    let of_one_step =
+                        |pes: &mut NodeHessians<'_, dyn Pes>, det: &sector_det::SectorDet| {
+                            match sector_det::within_noise_limit(det.levels, det.noise, quiet) {
+                                Err(error) if shortens(pes, &error)? => Err(error),
+                                _ => Ok(()),
+                            }
+                        };
                     let mut reflected = reflection.as_deref();
                     // The certificate of the Lobatto route and the reflection
                     // are those of the uniform mesh.
@@ -13875,7 +14094,10 @@ fn finish_with_hill<P: Pes>(
                             );
                             let allowed = reflection::ERROR_SHARE * tol;
                             match &found {
-                                Ok(det) if det.reflection_error <= allowed => return found,
+                                Ok(det) if det.reflection_error <= allowed => {
+                                    of_one_step(&mut *pes, det)?;
+                                    return found;
+                                }
                                 Ok(det) => eprintln!(
                                     "sector determinant: the reflection moves ln kappa by {:.1e}, taking both halves",
                                     det.reflection_error
@@ -13899,9 +14121,12 @@ fn finish_with_hill<P: Pes>(
                         // A corner of the curvature between two nodes leaves a
                         // table without a series in h².
                         let without_series = found.as_ref().is_err_and(SiError::has_no_series);
-                        if let Err(error) = &found {
-                            if shortens(&mut *pes, error)? {
-                                return found;
+                        match &found {
+                            Ok(det) => of_one_step(&mut *pes, det)?,
+                            Err(error) => {
+                                if shortens(&mut *pes, error)? {
+                                    return found;
+                                }
                             }
                         }
                         if !(without_series && matches!(hill, HillHessian::SectorProducts)) {
@@ -13988,6 +14213,11 @@ fn finish_with_hill<P: Pes>(
         }
         None => (det_bar, noise_bar),
     };
+    let of_the_bend = match rotor.as_ref().and_then(|rotor| rotor.shape) {
+        Some(KnownShape::Bent { error }) => error,
+        _ => 0.0,
+    };
+    let (det_bar, noise_bar) = (det_bar + of_the_bend, noise_bar + of_the_bend);
     pes.charge_noise(noise_bar);
     let mut saddle_again = 0;
     let product_change = match product_change {
@@ -14161,11 +14391,16 @@ fn finish_with_hill<P: Pes>(
     // The share also covers what the finite basis leaves, which no correction
     // shows, so a smaller measured error does not lower the bar.
     let orbit_bar = tol.max(orbit_error);
-    // Noise can be all of it then, and refuses no rate here.
-    let from_forces = measured.is_some_and(|correction| correction.noise)
-        && orbit_error <= sector_det::PRODUCT_NOISE_LIMIT;
+    // Noise can be all of it then, and refuses no rate here. Noise of the forces can move the
+    // orbit by more than the error of the products, and no further step gets below it. It also
+    // keeps the integrals of the forces on fewer and on more points apart.
     let of_forces = measured.is_some_and(|correction| correction.ahead.is_some());
-    let noise_bar = if of_forces || from_forces || orbit_error <= products_error {
+    let moved_by_noise =
+        orbit.force_noise.is_some() || measured.is_some_and(|correction| correction.noise);
+    let by_noise = of_forces
+        || orbit_error <= products_error
+        || moved_by_noise && orbit_error <= sector_options.noise_limit();
+    let noise_bar = if by_noise {
         noise_bar + (orbit_bar - tol)
     } else {
         noise_bar
@@ -14271,6 +14506,8 @@ fn finish_with_hill<P: Pes>(
         log_det: det_raw,
         phase,
         log_rot: log_rot.value,
+        linear: (local.rotor.as_ref().or(rotor.as_ref()))
+            .map(|rotor| rotor.kind == RotorKind::Linear),
         log_2sinh,
         b_int,
         residual_norm,
@@ -14499,14 +14736,24 @@ fn kind_behind_noise(
     average: &mut [f64; 9],
     aside: noise::Aside,
 ) -> Result<RotorKind, SiError> {
+    if let Some(KnownShape::Bent { .. }) = saddle.shape {
+        return Ok(RotorKind::Nonlinear);
+    }
+    let known = saddle.shape.is_some();
     let kind = orbit_kind(path, masses)?;
     let (moments, axes) = linalg::eigh(average, 3)?;
-    if !nearly_straight(moments[0], moments[2]) {
+    if !known && !nearly_straight(moments[0], moments[2]) {
         return Ok(kind);
     }
     let by_noise = kind == RotorKind::Nonlinear;
-    let within = moments[0] <= aside.moment.max(STRAIGHT * saddle.least);
+    let by_a_soft_bend = aside.moment_of_a_soft_bend(saddle.least, masses);
+    let by_noise_or_search = aside
+        .moment
+        .max(by_a_soft_bend)
+        .max(STRAIGHT * saddle.least);
+    let within = moments[0] <= by_noise_or_search;
     if by_noise
+        && !known
         && !within
         && shape_behind_noise(path, aside.distance, &[aside.bend])? != Shape::Straight
     {
@@ -14962,6 +15209,15 @@ impl Put {
             }
         }
     }
+    fn opt_flag(&mut self, value: Option<bool>) {
+        match value {
+            None => self.u8(0),
+            Some(value) => {
+                self.u8(1);
+                self.flag(value);
+            }
+        }
+    }
     fn bytes(&mut self, value: &[u8]) -> Result<(), SiError> {
         let n = u64::try_from(value.len())
             .map_err(|_| SiError::runtime("a checkpoint byte string does not fit"))?;
@@ -15025,6 +15281,13 @@ impl<'a> Get<'a> {
             _ => Err(SiError::runtime("cold checkpoint optional was not 0 or 1")),
         }
     }
+    fn opt_flag(&mut self) -> Result<Option<bool>, SiError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.flag()?)),
+            _ => Err(SiError::runtime("cold checkpoint optional was not 0 or 1")),
+        }
+    }
     fn vec(&mut self) -> Result<Vec<f64>, SiError> {
         let n = usize::try_from(self.u64()?)
             .map_err(|_| SiError::runtime("cold checkpoint vector length does not fit"))?;
@@ -15080,13 +15343,21 @@ fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
 
 /// Ladder files whose rates carry [`ColdRate::continuum_estimate`].
 const LADDER_VERSION_CONTINUUM: u32 = 14;
+/// Ladder files whose rates carry [`ColdRate::linear`] too.
+const LADDER_VERSION_LINEAR: u32 = 16;
 
 /// Version 10 adds the time map and the amplitude, and version 12 the bounds and
 /// residuals of a Dirichlet-to-Neumann record. A ladder that needs neither keeps
 /// version 9. Version 14 stores what version 12 stores and, after each rate,
-/// its continuum estimate. Versions 11 and 13 are the prefix checkpoint of the
-/// `checkpoint` module.
+/// its continuum estimate, and version 16 also whether its orbit is straight.
+/// Versions 11, 13 and 15 are the prefix checkpoint of the `checkpoint` module.
 fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
+    if rows
+        .iter()
+        .any(|row| matches!(row, Ok(rate) if rate.linear.is_some()))
+    {
+        return LADDER_VERSION_LINEAR;
+    }
     if rows
         .iter()
         .any(|row| matches!(row, Ok(rate) if rate.continuum_estimate.is_some()))
@@ -15627,6 +15898,7 @@ fn read_rate(
         log_det,
         phase,
         log_rot,
+        linear: None,
         log_2sinh,
         b_int,
         residual_norm,
@@ -19482,6 +19754,9 @@ fn encode_ladder(
                 if version >= LADDER_VERSION_CONTINUUM {
                     out.opt_f64(rate.continuum_estimate);
                 }
+                if version >= LADDER_VERSION_LINEAR {
+                    out.opt_flag(rate.linear);
+                }
             }
             Err(err) => {
                 out.u8(1);
@@ -19633,6 +19908,9 @@ fn decode_ladder(
                     if let Some(value) = rate.continuum_estimate {
                         require_finite_stored(value)?;
                     }
+                }
+                if version >= LADDER_VERSION_LINEAR {
+                    rate.linear = inp.opt_flag()?;
                 }
                 rows.push(Ok(rate));
             }
@@ -21609,6 +21887,7 @@ pub(crate) mod tests {
             log_det: 0.4,
             phase: 0.5,
             log_rot: 0.6,
+            linear: None,
             log_2sinh: 0.7,
             b_int: 0.8,
             residual_norm: 1e-9,
@@ -22070,6 +22349,22 @@ pub(crate) mod tests {
                 assert_eq!(rate.dtn, Some(panel_record()));
             }
             other => panic!("{other:?}"),
+        }
+        // Version 16 says whether the orbit is straight, and keeps the fields
+        // before it.
+        for (linear, estimate) in [(true, None), (false, Some(7.0e-9))] {
+            let mut turning = blank_rate();
+            turning.linear = Some(linear);
+            turning.continuum_estimate = estimate;
+            let bytes = sealed(turning)?;
+            assert_eq!(open_sealed(&bytes)?.0, 16);
+            match decode(&bytes)?.as_slice() {
+                [Ok(rate)] => {
+                    assert_eq!(rate.linear, Some(linear));
+                    assert_eq!(rate.continuum_estimate, estimate);
+                }
+                other => panic!("{other:?}"),
+            }
         }
         // A zero in the stored spectrum has no logarithm.
         assert!(matches!(
@@ -25114,6 +25409,7 @@ pub(crate) mod tests {
             log_det: 0.0,
             phase: 0.0,
             log_rot: 0.0,
+            linear: None,
             log_2sinh: 0.0,
             b_int: 0.0,
             residual_norm: 0.0,
@@ -27723,6 +28019,7 @@ pub(crate) mod tests {
             allowed: ColdRotors::Same,
             vibrations: Vec::new(),
             least: 0.0,
+            shape: None,
         };
         let molecule = spectral::ExternalMotion::Molecule { linear: false };
         for line in 0..3 {
@@ -28609,6 +28906,7 @@ pub(crate) mod tests {
                 log_det,
                 phase,
                 log_rot,
+                linear: _,
                 log_2sinh,
                 b_int,
                 residual_norm,
@@ -28675,6 +28973,7 @@ pub(crate) mod tests {
             assert_eq!(*product_change, None);
             assert_eq!(*energy_bar, None);
             assert_eq!(*force_noise, None);
+            assert_eq!(*measured_noise, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
             assert!(continuum > 0.0 && continuum <= *det_bar);
             if let Some((gap, radius)) = index_margin {
@@ -32574,6 +32873,7 @@ pub(crate) mod tests {
             log_det: 0.0,
             phase: 0.0,
             log_rot: 0.0,
+            linear: None,
             log_2sinh: 0.0,
             b_int: 0.0,
             residual_norm: 0.0,
@@ -37199,8 +37499,10 @@ pub(crate) mod tests {
             molecular_log_rot(path, &grid, 0.5 * beta, &masses, &x_ts, &transition, aside)
         };
         let exact = piece(&straight, 0.0)?.value;
-        assert!((piece(&slightly, 1.0e-7)?.value - exact).abs() < 1.0e-7);
-        assert!(piece(&slightly, 1.0e-10).is_err());
+        for moment in [1.0e-7, 1.0e-10] {
+            assert!((piece(&slightly, moment)?.value - exact).abs() < 1.0e-7);
+        }
+        assert!(piece(&slightly, 1.0e-14).is_err());
         assert!(piece(&bent(1.0e-2), 1.0).is_err());
         Ok(())
     }
@@ -37232,8 +37534,9 @@ pub(crate) mod tests {
         };
         assert!(piece(&orbit(2.0e-4), 1.0e-10)?.value < -6.0);
         // The first is hidden by noise. The second has less than a millionth of
-        // the saddle's moment, as a search leaves it beside a straight orbit.
-        for (by, moment) in [(2.0e-4, 1.0e-7), (6.0e-5, 1.0e-10)] {
+        // the saddle's moment, as a search leaves it beside a straight orbit. The
+        // third is as far off as noise moves an orbit that is about to bend.
+        for (by, moment) in [(2.0e-4, 1.0e-7), (6.0e-5, 1.0e-10), (2.0e-4, 1.0e-8)] {
             let refusal = piece(&orbit(by), moment).expect_err("the orbit is straight");
             assert!(refusal.to_string().contains("rotor rank"), "{refusal}");
         }
@@ -41376,7 +41679,9 @@ pub(crate) mod tests {
         };
         for saddle in [0, 1] {
             assert_eq!(counted(saddle, 1e-3, 0.0)?, (RotorKind::Nonlinear, false));
-            assert_eq!(counted(saddle, 1e-3, 1e-5)?, (RotorKind::Nonlinear, false));
+            assert_eq!(counted(saddle, 1e-3, 1e-11)?, (RotorKind::Nonlinear, false));
+            // Noise moves an orbit that is about to bend as far as that.
+            assert_eq!(counted(saddle, 1e-3, 1e-5)?, (RotorKind::Linear, true));
             assert_eq!(counted(saddle, 1e-3, 5e-4)?, (RotorKind::Linear, true));
             assert_eq!(counted(saddle, 0.1, 0.1)?, (RotorKind::Nonlinear, false));
         }

@@ -16,23 +16,42 @@
 
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 
+use crate::diffusion::GapCurve;
 use crate::cold::{cold_ln_kappa_with_options, ColdOptions, ColdSystem};
 use crate::error::SiError;
 use crate::linalg;
 use crate::nonadiabatic_lobatto::LobattoGoldenOptions;
 use crate::pes::{Pes, PesDeriv};
+use crate::quad::gauss_legendre_rule;
 use crate::soft_mode::ln_erfcx;
 use crate::spectral::{log_two_sinh, PI};
 use crate::uniform_rate::{CrossoverBar, CrossoverFamily, OwnOrbit};
 
-/// Smallest barrier in units of `k_B T`. The reactant is no state of its own below it.
+/// Smallest barrier in units of `k_B T` for the orbits and the harmonic well. The rate over a
+/// lower one is that of [`LowerSurface::over_a_low_barrier`].
 const LEAST_BARRIER: f64 = 2.0;
+/// Error of the logarithm of the rate over a low barrier that is always there, and the parts of
+/// the corrections to the harmonic rate and to the classical one that are in it.
+const LOW_BARRIER_ERROR: f64 = 0.2;
+const CORRECTION_ERROR: f64 = 0.5;
+/// Error of the logarithm of the same rate when the states are not harmonic enough to have a
+/// barrier along the gap.
+const NO_CURVE_ERROR: f64 = 0.7;
+/// Gauss nodes for the transmission of a low barrier on each part of the energies, and the
+/// largest energy above the top in units of `k_B T`.
+const ENERGIES: usize = 24;
+const HIGHEST_ENERGY: f64 = 40.0;
 /// Largest `beta / beta_c` for which the parabolic barrier answers without any orbit. Tunnelling
 /// adds at most 17 % there, and the orbits at `beta_c` are cold and slow to find.
 const PARABOLIC: f64 = 0.3;
 /// Coupling over `k_B T` below which no orbit is sought. The rate hardly differs from its limit
 /// there, and the barrier is so narrow that the search takes minutes.
 const WEAK: f64 = 0.5;
+/// What the limit leaves open in `ln k`, for particles that tunnel far below the crossing, below
+/// which the lower surface needs no orbit of its own. The cusp is then so sharp that the orbit
+/// takes thousands of cosines, and the noise of its determinant is larger than all that it could
+/// tell. In a double well with three times this value both rates were 0.001 apart.
+const SETTLED: f64 = 0.01;
 /// The largest anharmonic correction of the barrier that enters the error. A larger one says
 /// that the expansion does not converge, and not how large the error is.
 const LARGEST_ANHARMONIC: f64 = 1.0;
@@ -192,6 +211,15 @@ struct Rest {
     anharmonic: f64,
 }
 
+/// Classical rates on the lower surface, see [`LowerSurface::classical`].
+struct Classical<const N: usize> {
+    ln_rates: [f64; N],
+    /// Mean square of the gap of the states.
+    variance: f64,
+    /// Slope of the mean of the states along the gap.
+    tilt: f64,
+}
+
 /// What the rate on the lower surface is made of.
 #[derive(Clone, Debug)]
 pub(crate) struct LowerRate {
@@ -228,6 +256,8 @@ pub(crate) enum Method {
     /// The limit at a vanishing coupling and the change from it, to first order for the orbit
     /// and that of the classical rate.
     Limit,
+    /// The rate over a barrier below [`LEAST_BARRIER`] times `k_B T`.
+    LowBarrier,
 }
 
 impl Method {
@@ -237,6 +267,7 @@ impl Method {
             Self::Orbit => "instanton",
             Self::SoftMode => "barrier-top",
             Self::Limit => "from-limit",
+            Self::LowBarrier => "low-barrier",
         }
     }
 }
@@ -246,6 +277,57 @@ impl LowerRate {
     /// by heat.
     pub fn thermal_growth(&self) -> f64 {
         self.thermal_rise.min(self.ln_rate - self.limit).max(0.0)
+    }
+}
+
+impl LowerRate {
+    /// The rate over a low barrier from this one, whose `ln_rate` is that of a classical particle
+    /// with a harmonic well and top.
+    ///
+    /// A particle tunnels through a parabola, but not with less energy than the well has. The
+    /// harmonic well and top are then replaced by the whole curve along the gap, see
+    /// [`crate::diffusion`]. The rate at a vanishing coupling is that of the same curve with a
+    /// cusp, or that of the golden-rule orbit where this is larger.
+    fn over_a_low_barrier(self, curve: Option<GapCurve>, anharmonic: f64) -> Result<Self, SiError> {
+        let ln_kappa = low_ln_kappa(self.crossover_ratio, self.barrier)?;
+        let ln = |curve: &GapCurve| {
+            let harmonic = curve.harmonic_rate()?;
+            let rate = curve.rate();
+            let without = GapCurve {
+                coupling: 0.0,
+                ..*curve
+            };
+            Some((
+                ln_certified(rate / harmonic),
+                ln_certified(rate / without.rate()),
+            ))
+        };
+        let (ln_curve, rise, missing) = match curve.as_ref().and_then(ln) {
+            Some((whole, rise)) => (whole, rise, 0.0),
+            None => (0.0, self.thermal_rise, NO_CURVE_ERROR),
+        };
+        let ln_rate = self.ln_rate + ln_kappa + ln_curve;
+        let parts = [
+            self.error,
+            CORRECTION_ERROR * ln_kappa,
+            CORRECTION_ERROR * ln_curve,
+            missing,
+            CORRECTION_ERROR * anharmonic,
+        ];
+        let found = Self {
+            ln_rate,
+            error: blue_norm2(&parts),
+            limit: self.limit.max(ln_rate - rise),
+            thermal_rise: rise.max(0.0),
+            ..self
+        };
+        if found.ln_rate.is_finite() && found.limit.is_finite() && found.error.is_finite() {
+            Ok(found)
+        } else {
+            Err(SiError::runtime(
+                "the rate over the low barrier is not finite",
+            ))
+        }
     }
 }
 
@@ -474,7 +556,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         frequencies: &[f64],
         beta: f64,
         values: [f64; N],
-    ) -> Result<Option<[f64; N]>, SiError> {
+    ) -> Result<Option<Classical<N>>, SiError> {
         let masses = self.states.masses();
         let d = masses.len();
         let states = [0, 1].map(|which| self.states.state(which, crossing));
@@ -537,7 +619,12 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                 *best = best.min(constant + flux + average);
             }
         }
-        Ok(best.iter().all(|value| value.is_finite()).then_some(best))
+        let found = best.iter().all(|value| value.is_finite());
+        Ok(found.then_some(Classical {
+            ln_rates: best,
+            variance: free,
+            tilt,
+        }))
     }
 
     /// The minimum on the side of the reactant, and `ln` of its partition function over that
@@ -579,13 +666,11 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         let (reactant, deeper) = self.reactant(minimum, frequencies, beta)?;
         let saddle = self.rest(crossing, 1, beta)?;
         let barrier = beta * (saddle.energy - reactant.energy);
-        if !(barrier >= LEAST_BARRIER) {
-            return Err(SiError::value(format!(
-                "the barrier on the lower adiabatic surface is {barrier:.2} k_B T, and the \
-                 reactant is a state of its own from {LEAST_BARRIER} on. A lower temperature or a \
-                 smaller coupling gives a higher barrier in k_B T. At this one the population has \
-                 to be followed in time, and the golden rule of the row is no substitute"
-            )));
+        if !(barrier > 0.0) {
+            return Err(SiError::value(
+                "the lower adiabatic surface has no barrier between the reactant and the product, \
+                 so there is no rate constant. A smaller coupling has one",
+            ));
         }
         let crossover = 2.0 * PI / (-saddle.curvatures[0]).sqrt();
         let ratio = beta / crossover;
@@ -596,8 +681,11 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         let height = self.states.state(0, crossing).energy;
         let weight = exp_certified(-2.0 * (beta * height - cusp.action).max(0.0));
         let classical = self.classical(crossing, frequencies, beta, [0.0, coupling])?;
-        let (limit, limit_error, rise) = match classical {
-            Some([without, with]) => {
+        let (limit, limit_error, rise) = match &classical {
+            Some(Classical {
+                ln_rates: [without, with],
+                ..
+            }) => {
                 let excess = weight * (cusp.ln_rate - without).max(0.0);
                 let rise = (with - without).min(beta * coupling);
                 (cusp.ln_rate - excess, ORBIT_ERROR.hypot(0.5 * excess), rise)
@@ -608,6 +696,27 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                 beta * coupling,
             ),
         };
+        if barrier < LEAST_BARRIER {
+            let curve = classical.map(|found| GapCurve {
+                reorganization: 0.5 * beta * beta * found.variance,
+                driving: beta * beta * found.variance * found.tilt,
+                coupling: beta * coupling,
+            });
+            let anharmonic = saddle.anharmonic.abs().min(LARGEST_ANHARMONIC);
+            let found = LowerRate {
+                ln_rate: transition,
+                error: LOW_BARRIER_ERROR,
+                reactant: reactant.anharmonic.abs().min(LARGEST_ANHARMONIC),
+                method: Method::LowBarrier,
+                limit,
+                limit_error,
+                follows_limit: false,
+                thermal_rise: rise,
+                crossover_ratio: ratio,
+                barrier,
+            };
+            return found.over_a_low_barrier(curve, anharmonic);
+        }
         let highest = limit + rise - deeper;
         let lowest = (limit - deeper.max(0.0)).min(highest);
         let width = highest - lowest;
@@ -636,7 +745,8 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             crossover_ratio: ratio,
             barrier,
         };
-        let transmission = if beta * coupling < WEAK {
+        let settled = weight < 0.5 && spread < SETTLED;
+        let transmission = if beta * coupling < WEAK || settled {
             None
         } else {
             self.transmission(&system, beta, crossover)
@@ -722,6 +832,37 @@ impl<S: TwoStates> LowerSurface<'_, S> {
 /// the path, and the distance to the other formula stands for it here.
 fn open_in(bar: &CrossoverBar) -> f64 {
     bar.continuation.hypot(bar.zero_point_push)
+}
+
+/// `ln` of the transmission of a parabolic barrier for particles whose energy is at least that of
+/// the well, `barrier` times `k_B T` below the top. It has a value at every `beta / beta_c`.
+fn low_ln_kappa(ratio: f64, barrier: f64) -> Result<f64, SiError> {
+    let rule = gauss_legendre_rule(ENERGIES)?;
+    // Energies in `k_B T`. The probability goes from zero to one over about `ratio`.
+    let mut ends = vec![0.0];
+    let mut end = 0.5 * ratio;
+    while end < HIGHEST_ENERGY {
+        ends.push(end);
+        end = (2.0 * end).min(end + 2.0);
+    }
+    ends.push(HIGHEST_ENERGY);
+    let mut terms = Vec::new();
+    for pair in ends.windows(2) {
+        let (centre, half) = (0.5 * (pair[0] + pair[1]), 0.5 * (pair[1] - pair[0]));
+        for (x, w) in rule.nodes.iter().zip(&rule.weights) {
+            let energy = centre + half * x;
+            let probability = 1.0 / (1.0 + exp_certified(-energy / ratio));
+            terms.push(half * w * exp_certified(-energy) * probability);
+        }
+        let (near, far) = (pair[0].min(barrier), pair[1].min(barrier));
+        let (centre, half) = (0.5 * (near + far), 0.5 * (far - near));
+        for (x, w) in rule.nodes.iter().zip(&rule.weights) {
+            let depth = centre + half * x;
+            let probability = 1.0 / (1.0 + exp_certified(depth / ratio));
+            terms.push(half * w * exp_certified(depth) * probability);
+        }
+    }
+    Ok(ln_certified(exact_sum_f64(&terms)))
 }
 
 /// `ln` of the transmission of a parabolic barrier.
@@ -841,5 +982,18 @@ mod tests {
         let rest = surface.rest(&[0.3], 0, beta).unwrap();
         let expected = -3.0 * 0.02 / beta;
         assert!((rest.anharmonic / expected - 1.0).abs() < 1e-3);
+    }
+
+    /// Well above the crossover and for a high barrier it is the factor of a parabola. A thin and
+    /// low barrier lets half of all particles pass, from the energy of the well on.
+    #[test]
+    fn the_transmission_over_a_low_barrier_has_its_limits() {
+        for ratio in [0.1, 0.5] {
+            let expected = (PI * ratio / (PI * ratio).sin()).ln();
+            let found = low_ln_kappa(ratio, 60.0).unwrap();
+            assert!((found - expected).abs() < 1e-6, "{ratio}: {found}");
+        }
+        let found = low_ln_kappa(1e4, 1.0).unwrap();
+        assert!((found - (1.0 - 2.0_f64.ln())).abs() < 1e-3, "{found}");
     }
 }

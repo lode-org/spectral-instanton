@@ -41,12 +41,13 @@ use crate::bead_times::BeadTimes;
 use crate::bend::{beside, combine, dot, gram, is_pair, orthonormal, softest, Pair, Ring};
 use crate::cbe_ring::{Factor, Sector};
 use crate::error::SiError;
-use crate::path_derivatives::{blend, cosine_weights, PathDerivatives, REDRAWN};
+use crate::path_derivatives::{blend, cosine_weights, PathDerivatives, FROM_HESSIANS, REDRAWN};
 use crate::pes::Pes;
 use crate::rotation::Turn;
 use crate::spectral::{self, ExternalMotion};
 use crate::step_error::Orbit;
 use crate::{linalg, ColdSystem};
+use std::f64::consts::SQRT_2;
 
 /// The largest error of the difference step, in units of [`PathSettings::settled`],
 /// that ends the search for enough times. A larger one can itself come from too few.
@@ -59,6 +60,17 @@ const ROUNDS: usize = 12;
 /// hundred times their sum. The orbit is moved along a straight line, and with a step of
 /// 0.03 what that leaves out is larger than the change that is asked for.
 const HOTTER: f64 = 1e-3;
+/// The change of `ln T` to both sides where the noise of the forces would be more than
+/// [`MOST_OF_NOISE`] of the change with [`HOTTER`].
+const FAR_HOTTER: f64 = 0.03;
+const MOST_OF_NOISE: f64 = 0.1;
+/// Times of the path that a coupling takes at least where noise limits it. More of them
+/// average the noise.
+const TIMES_IN_NOISE: usize = 64;
+/// Orders at which the cosines of the Hessians can have faded out in noise.
+const KEPT: [usize; 13] = [4, 6, 8, 11, 16, 23, 32, 45, 64, 91, 128, 181, 256];
+const TOO_FEW_TIMES: &str =
+    "the derivatives along the path need more times than the anharmonic correction takes";
 /// Displacement in bohr for the third derivative of a held angle.
 const ANGLE_STEP: f64 = 1e-3;
 /// Draws of the noise of the products, and how many times their typical effect the
@@ -197,12 +209,21 @@ pub(crate) struct PathSum {
     /// the sum at the last doubling of the times at which the surface is
     /// differentiated.
     pub beads_bar: f64,
-    /// Change of `gamma` when the shorter difference step is taken alone. Zero for a
+    /// Change of `gamma` when the shorter difference step is taken alone, or when the
+    /// change of the Hessians gives the third derivatives along the path, whichever is
+    /// larger. Both steps can be too long for the surface and still agree. Zero for a
     /// surface that gives its third and fourth derivatives itself.
     pub step: f64,
+    /// See [`PathDerivatives::width`].
+    pub width: Option<f64>,
     /// Change of `gamma` by each draw of the noise of the products, through the
     /// third and fourth derivatives. Zero for a surface that gives those itself.
     pub noise: [f64; NOISE_DRAWS],
+    /// Error of a coupling by the noise of the Hessians. It is in `beads_bar`.
+    pub of_noise: f64,
+    /// Whether a coupling has its error from noise or from too few times, so that more
+    /// calls do not help.
+    pub limited: bool,
     pub beads: usize,
     pub diagrams: Diagrams,
     /// The part of `Γ` with the largest size that comes from the propagators
@@ -327,7 +348,8 @@ pub(crate) fn coupling_sum<'m, P: Pes>(
 
 /// `dΓ/d ln T` of [`coupling_sum`], from a temperature that is higher by [`HOTTER`]. Both
 /// values are taken on its last ring with the same number of times, so most of their
-/// errors cancel.
+/// errors cancel. The second value is the error by noise, and where that or too few times
+/// limit the sum, by the cosines that it leaves out.
 ///
 /// At a fixed `2πτ/β` the orbit obeys `(2π/β)² y'' = ∇V`, so `H ∂y/∂ln β = −2 ÿ`. The
 /// orbit at the other temperature needs no solve of its own, only its Hessians.
@@ -341,32 +363,72 @@ pub(crate) fn coupling_with_temperature<P: Pes>(
     held: Held<'_>,
     sum: &PathSum,
     along: &mut PathDerivatives<'_>,
-) -> Result<f64, SiError> {
+) -> Result<(f64, f64), SiError> {
     let n = sum.beads / 2;
     let path = Path::Orbit { orbit, held };
-    let mut ring = Loop::new(&mut *pes, system, beta, n, motions, &path, along)?;
-    let (here, ..) = ring.sum(along)?;
-    let moved = ring.when_hotter(orbit, HOTTER)?;
-
-    let root = system.masses.iter().map(|m| m.sqrt()).collect();
-    let mut along = PathDerivatives::along(&moved, root, motions)
-        .coupling_only()
-        .with_the_steps_of(along);
-    let path = Path::Orbit {
-        orbit: &moved,
-        held,
+    let ring = Loop::new(&mut *pes, system, beta, n, motions, &path, along)?;
+    let (own, times) = (along.kept(), along.times());
+    let near = SQRT_2 * sum.of_noise / HOTTER;
+    let (shifts, error) = if near <= MOST_OF_NOISE {
+        ([HOTTER, 0.0], near)
+    } else {
+        (
+            [FAR_HOTTER, -FAR_HOTTER],
+            sum.of_noise / (SQRT_2 * FAR_HOTTER),
+        )
     };
-    let mut ring = Loop::new(
-        pes,
-        system,
-        beta * (-HOTTER).exp(),
-        n,
-        motions,
-        &path,
-        &mut along,
-    )?;
-    let (there, ..) = ring.sum(&mut along)?;
-    Ok((there.total() - here.total()) / HOTTER)
+    let moved = [
+        ring.when_hotter(orbit, shifts[0])?,
+        ring.when_hotter(orbit, shifts[1])?,
+    ];
+    let mut others = Vec::new();
+    for (orbit, shift) in moved.iter().zip(shifts) {
+        if shift != 0.0 {
+            let root = system.masses.iter().map(|m| m.sqrt()).collect();
+            let along_it = PathDerivatives::along(orbit, root, motions)
+                .coupling_only()
+                .with_the_steps_of(along);
+            others.push((orbit, shift, along_it));
+        }
+    }
+    let mut change = |order: Option<usize>| {
+        let mut value = |orbit: &Orbit, shift: f64, along: &mut PathDerivatives<'_>| {
+            if let Some(order) = order {
+                along.keep(order);
+            }
+            let path = Path::Orbit { orbit, held };
+            let beta = beta * (-shift).exp();
+            let mut ring = Loop::new(&mut *pes, system, beta, n, motions, &path, along)?;
+            Ok::<f64, SiError>(ring.sum(along)?.0.total())
+        };
+        let mut difference = 0.0;
+        if others.len() == 1 {
+            difference -= value(orbit, 0.0, along)?;
+        }
+        for (orbit, shift, along) in &mut others {
+            difference += shift.signum() * value(orbit, *shift, along)?;
+        }
+        Ok::<f64, SiError>(difference / (shifts[0] - shifts[1]))
+    };
+    let found = change(None)?;
+    if !sum.limited {
+        return Ok((found, error));
+    }
+    // What the kept cosines leave out changes with temperature too. As for the sum itself,
+    // the closer of the neighbouring orders measures it.
+    let below = KEPT.into_iter().rev().find(|order| *order < own);
+    let above = KEPT
+        .into_iter()
+        .find(|order| *order > own && *order <= times);
+    let mut left_out = f64::INFINITY;
+    for order in [below, above].into_iter().flatten() {
+        match change(Some(order)) {
+            Ok(other) => left_out = left_out.min((other - found).abs()),
+            Err(SiError::Index { .. }) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((found, error + left_out))
 }
 
 /// [`path_sum`] with the derivatives in `along`, which takes those that are
@@ -391,13 +453,21 @@ pub(crate) fn path_sum_with<P: Pes>(
     let mut previous: Option<f64> = None;
     // `out.beads_bar` where two extrapolated values are there to compare.
     let mut compared: Option<f64> = None;
-    let mut of_times = 0.0;
+    let (mut of_times, mut of_beads) = (0.0, 0.0);
     let mut out = PathSum::default();
     let mut step_of_flux = 0.0;
+    // Change of the sum with the derivatives along the path from the Hessians.
+    let mut along_the_path = 0.0_f64;
     let extrapolated = |a: f64, b: f64| b + (b - a) / 3.0;
     let saddle = matches!(path, Path::Saddle(..));
     loop {
         if n * d > settings.largest {
+            if out.limited && out.of_noise <= settings.settled && compared.is_some() {
+                let of_times =
+                    error_of_times(pes, system, beta, n / 4, motions, path, along, out.of_noise)?;
+                out.beads_bar = of_beads + of_times;
+                compared = Some(out.beads_bar);
+            }
             let rough = settings.at_finest.zip(compared);
             if rough.is_some_and(|(most, change)| change <= most) {
                 return Ok(out);
@@ -410,7 +480,21 @@ pub(crate) fn path_sum_with<P: Pes>(
                 ),
             }));
         }
-        let (mut ring, (now, coarse, tensors)) = if last.is_none() {
+        let (mut ring, (now, coarse, tensors)) = if last.is_none() && along.has_coupling_only() {
+            let errors = (&mut of_times, &mut out.of_noise, &mut out.limited);
+            resolved_coupling(
+                pes,
+                system,
+                beta,
+                &mut n,
+                motions,
+                path,
+                along,
+                settings,
+                &mut out.hvps,
+                errors,
+            )?
+        } else if last.is_none() {
             resolved(
                 pes,
                 system,
@@ -444,6 +528,9 @@ pub(crate) fn path_sum_with<P: Pes>(
                 // Every ring takes the same derivatives, so their noise is not in
                 // the change with the beads.
                 out.noise = ring.noise(along, now.total(), |_| Ok(0.0))?;
+                if along.has_shorter() {
+                    along_the_path = ring.with_hessians_along(along)? - now.total();
+                }
                 out.largest_mode = ring.largest_mode(along, &tensors, now.total())?;
                 (out.push, out.push_at_energy) = ring.push(&tensors)?.unzip();
             }
@@ -451,6 +538,7 @@ pub(crate) fn path_sum_with<P: Pes>(
         out.hvps += ring.ring.hvps;
         out.forces += ring.ring.forces;
         out.beads = 2 * n;
+        out.width = along.width();
         // Rings with beads at equal times and at others have no common limit law.
         previous = previous.filter(|_| last.is_some_and(|(.., at_rest)| at_rest == ring.at_rest));
         if let Some((before, whole, _)) = last.filter(|(.., at_rest)| *at_rest == ring.at_rest) {
@@ -461,13 +549,30 @@ pub(crate) fn path_sum_with<P: Pes>(
                 jacobian: extrapolated(before.jacobian, now.jacobian),
             };
             out.step = coarse.map_or(0.0, |coarse| coarse - now.total() + step_of_flux);
+            if along_the_path.abs() > out.step.abs() {
+                out.step = along_the_path;
+            }
             let value = extrapolated(whole, now.total());
             out.gamma = value + out.flux;
             if let Some(previous) = previous {
                 let change = (value - previous).abs();
+                of_beads = change;
                 out.beads_bar = change + of_times;
                 compared = Some(out.beads_bar);
                 if change <= settings.settled {
+                    if out.limited && out.of_noise <= settings.settled {
+                        let of_times = error_of_times(
+                            pes,
+                            system,
+                            beta,
+                            n / 2,
+                            motions,
+                            path,
+                            along,
+                            out.of_noise,
+                        )?;
+                        out.beads_bar = change + of_times;
+                    }
                     return Ok(out);
                 }
             }
@@ -486,10 +591,6 @@ type Sums = (Diagrams, Option<f64>, Vec<Tensors>);
 /// It is more than what is left where the surface is smooth, and shows the noise
 /// where it is not. More times do not help where the difference step leaves more
 /// than that, up to [`MOST_OF_STEP`]. The times hold for the finer rings too.
-///
-/// On the coarsest grids `Γ` can change little by chance while its parts still change
-/// a lot. A coupling needs no calls but Hessians, so all of its parts have to settle.
-/// Where they do not up to the finest grid, their change is its error.
 #[allow(clippy::too_many_arguments)]
 fn resolved<'m, 'p, P: Pes>(
     pes: &'p mut P,
@@ -522,10 +623,8 @@ fn resolved<'m, 'p, P: Pes>(
                 let before = last.replace(*now);
                 let of_step = shorter.map_or(0.0, |shorter| (now.total() - shorter).abs());
                 let enough = of_step.min(MOST_OF_STEP * settings.settled);
-                let every_part = along.has_coupling_only().then(|| !along.can_refine());
                 let settled;
-                (settled, *of_times) =
-                    unchanged(before, now, settings.settled.max(enough), every_part);
+                (settled, *of_times) = unchanged(before, now, settings.settled.max(enough), None);
                 settled
             }
             // Too few times can give the path a wrong number of negative modes.
@@ -535,15 +634,252 @@ fn resolved<'m, 'p, P: Pes>(
         if settled || !along.refine() {
             let sums = sums?;
             if !settled && matches!(path, Path::Orbit { .. }) {
-                return Err(SiError::coarse(
-                    "the derivatives along the path need more times than the anharmonic \
-                     correction takes",
-                ));
+                return Err(SiError::coarse(TOO_FEW_TIMES));
             }
             let ring = Loop::new(pes, system, beta, n, motions, path, along)?;
             return Ok((ring, sums));
         }
     }
+}
+
+/// [`resolved`] for a coupling. Noise of the Hessians grows by about the fourth power of the
+/// number of times. Where it is larger than the change with them, more times only average it,
+/// and the order at which the cosines fade out is that with the smallest error.
+///
+/// On the coarsest grids the sum can change little by chance while its parts still change a
+/// lot, so all of them have to settle.
+///
+/// Where the third derivatives of the surface jump, twice the times can change the sum by
+/// little while it is wrong, see [`PathDerivatives::keep`]. So it has to be the same with
+/// cosines that fade out, and those count where it is not. On the finest grid the change is
+/// the error. `errors` are all of it and the part of the noise.
+#[allow(clippy::too_many_arguments)]
+fn resolved_coupling<'m, 'p, P: Pes>(
+    pes: &'p mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    beads: &mut usize,
+    motions: &'m [Generator],
+    path: &'m Path<'_>,
+    along: &mut PathDerivatives<'_>,
+    settings: &PathSettings,
+    hvps: &mut u64,
+    errors: (&mut f64, &mut f64, &mut bool),
+) -> Result<(Loop<'m, 'p, P>, Sums), SiError> {
+    let (of_times, of_noise, no_better) = errors;
+    let mut last: Option<Diagrams> = None;
+    loop {
+        let n = *beads;
+        let mut ring = Loop::new(&mut *pes, system, beta, n, motions, path, along)?;
+        let sums = ring.sum(along);
+        *hvps += ring.ring.hvps;
+        // An error needs three rings, this one and the next two.
+        let room = 8 * n * system.masses.len() <= settings.largest;
+        if settings.at_finest.is_some() && room && matches!(sums, Err(SiError::Index { .. })) {
+            *beads *= 2;
+            last = None;
+            continue;
+        }
+        let finest = !along.can_refine();
+        let now = match sums {
+            Ok((now, ..)) => Some(now),
+            // Too few times can give the path a wrong number of negative modes.
+            Err(SiError::Index { .. }) if !finest => None,
+            Err(error) => return Err(error),
+        };
+        let compared = now.zip(last);
+        last = now;
+        if let Some((now, earlier)) = compared {
+            let (settled, change) = unchanged(Some(earlier), &now, settings.settled, Some(finest));
+            let noise = of_draws(pes, system, beta, n, motions, path, along, settings)?;
+            // With few times the step of the products can pass as noise, so only the last
+            // grid says it.
+            let noisy = noise > settings.settled && (settled || finest || noise > change);
+            let mut found = None;
+            if noisy && along.times() >= TIMES_IN_NOISE {
+                *no_better = true;
+                found = Some(keep_the_best(
+                    pes, system, beta, n, motions, path, along, settings,
+                )?);
+            } else if !noisy && (settled || finest) {
+                let times = along.times();
+                let coarser = faded_sum(pes, system, beta, n, motions, path, along, times / 2)?;
+                let faded = faded_sum(pes, system, beta, n, motions, path, along, times)?;
+                let jump = faded.map_or(f64::INFINITY, |faded| faded.moved_from(&now));
+                if settled && jump <= settings.settled {
+                    along.keep_all();
+                    found = Some((change.max(jump) + noise, noise));
+                } else if let Some(faded) = faded {
+                    let (settled, change) =
+                        unchanged(coarser, &faded, settings.settled, Some(finest));
+                    if coarser.is_some() && settled || finest {
+                        *no_better = !settled;
+                        found = Some((change + noise, noise));
+                    }
+                }
+            }
+            if let Some(found) = found {
+                (*of_times, *of_noise) = found;
+                let mut ring = Loop::new(pes, system, beta, n, motions, path, along)?;
+                let sums = ring.sum(along)?;
+                return Ok((ring, sums));
+            }
+            along.keep_all();
+        }
+        if !along.refine() {
+            return Err(SiError::coarse(TOO_FEW_TIMES));
+        }
+    }
+}
+
+/// A coupling with cosines that have faded out at `order`. `None` where the path then has
+/// another number of negative modes.
+#[allow(clippy::too_many_arguments)]
+fn faded_sum<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    n: usize,
+    motions: &[Generator],
+    path: &Path<'_>,
+    along: &mut PathDerivatives<'_>,
+    order: usize,
+) -> Result<Option<Diagrams>, SiError> {
+    along.keep(order);
+    let sum =
+        Loop::new(pes, system, beta, n, motions, path, along).and_then(|mut ring| ring.sum(along));
+    match sum {
+        Ok((sum, ..)) => Ok(Some(sum)),
+        Err(SiError::Index { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Error by the times of a coupling that has too few of them, on a ring of `n` beads:
+/// what fewer cosines change it by, and `of_noise` on top. The first ring can be too coarse for
+/// that. Two orders are compared, as one change can be small by chance.
+#[allow(clippy::too_many_arguments)]
+fn error_of_times<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    n: usize,
+    motions: &[Generator],
+    path: &Path<'_>,
+    along: &mut PathDerivatives<'_>,
+    of_noise: f64,
+) -> Result<f64, SiError> {
+    let kept = along.kept();
+    let mut values = [None; 3];
+    // The last one leaves the cosines as they were.
+    for (value, order) in values.iter_mut().zip([kept / 2, 3 * kept / 4, kept]) {
+        let sum = faded_sum(pes, system, beta, n, motions, path, along, order)?;
+        *value = sum.map(|sum| sum.total());
+    }
+    let [half, most, all] = values;
+    let change = |fewer: Option<f64>| Some((fewer? - all?).abs());
+    match change(half)
+        .into_iter()
+        .chain(change(most))
+        .reduce(f64::max)
+    {
+        Some(error) if error.is_finite() => Ok(error + of_noise),
+        _ => Err(SiError::coarse(TOO_FEW_TIMES)),
+    }
+}
+
+/// What the noise of the Hessians changes a coupling by. Two draws are enough where that is
+/// little. Without a limit where one of them gives the path another number of negative modes.
+#[allow(clippy::too_many_arguments)]
+fn of_draws<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    n: usize,
+    motions: &[Generator],
+    path: &Path<'_>,
+    along: &mut PathDerivatives<'_>,
+    settings: &PathSettings,
+) -> Result<f64, SiError> {
+    if along.error_of_hessians() == 0.0 {
+        return Ok(0.0);
+    }
+    let mut sum = |along: &mut PathDerivatives<'_>| {
+        let found = Loop::new(&mut *pes, system, beta, n, motions, path, along)
+            .and_then(|mut ring| ring.sum(along));
+        match found {
+            Ok((sum, ..)) => Ok(sum.total()),
+            Err(SiError::Index { .. }) => Ok(f64::INFINITY),
+            Err(error) => Err(error),
+        }
+    };
+    let own = sum(along)?;
+    let (mut squares, mut draws) = (0.0, 0);
+    while draws < NOISE_DRAWS {
+        along.redraw_hessians(draws as u64);
+        squares += (sum(along)? - own).powi(2);
+        draws += 1;
+        let little = NOISE_ROOM * (squares / draws as f64).sqrt() < 0.1 * settings.settled;
+        if draws == 2 && little || squares == f64::INFINITY {
+            break;
+        }
+    }
+    along.as_measured();
+    let noise = NOISE_ROOM * (squares / draws as f64).sqrt();
+    Ok(if noise.is_nan() { f64::INFINITY } else { noise })
+}
+
+/// Let the cosines of the Hessians fade out at the order with which the noise and the change from
+/// the order before are smallest together. Returns that and the noise.
+#[allow(clippy::too_many_arguments)]
+fn keep_the_best<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    n: usize,
+    motions: &[Generator],
+    path: &Path<'_>,
+    along: &mut PathDerivatives<'_>,
+    settings: &PathSettings,
+) -> Result<(f64, f64), SiError> {
+    let mut last: Option<Diagrams> = None;
+    // Order, change from the order before and noise.
+    let mut found: Vec<(usize, f64, f64)> = Vec::new();
+    let mut best = (0, f64::INFINITY, 0.0);
+    let times = along.times();
+    for order in KEPT.into_iter().filter(|order| *order <= times) {
+        let sum = faded_sum(pes, system, beta, n, motions, path, along, order)?;
+        let Some(now) = sum else {
+            last = None;
+            continue;
+        };
+        let change = last
+            .replace(now)
+            .map_or(f64::INFINITY, |last| now.moved_from(&last));
+        let noise = of_draws(pes, system, beta, n, motions, path, along, settings)?;
+        // The change to the next order is a measure of what an order leaves out as well.
+        if let Some((before, of_before, noise)) = found.last() {
+            let error = noise + change.min(*of_before);
+            if error < best.1 {
+                best = (*before, error, *noise);
+            }
+        }
+        if noise + change < best.1 {
+            best = (order, noise + change, noise);
+        }
+        if noise > best.1 {
+            break;
+        }
+        found.push((order, change, noise));
+    }
+    let (order, error, noise) = best;
+    if !error.is_finite() {
+        return Err(SiError::coarse(
+            "the noise of the forces hides the derivatives along the path",
+        ));
+    }
+    along.keep(order);
+    Ok((error, noise))
 }
 
 /// Whether twice the times change the sum by no more than `accepted`, and by how much.
@@ -914,6 +1250,13 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
     ) -> Result<f64, SiError> {
         let tensors = self.tensors(along, which, own, green)?;
         Ok(self.evaluate(&tensors, green)?.total())
+    }
+
+    /// The sum with the third derivatives along the path from the Hessians on it.
+    fn with_hessians_along(&self, along: &PathDerivatives<'_>) -> Result<f64, SiError> {
+        let green = self.green(&self.placed.even.factor()?, &self.placed.odd.factor()?);
+        let own = self.own_at_times(along, &green)?;
+        self.total(along, FROM_HESSIANS, &own, &green)
     }
 
     /// What each draw of the noise changes the sum by. `more` is added to it, and
@@ -1750,7 +2093,7 @@ pub(crate) mod tests {
                     .ok()
                 });
             }
-            let (change, orbits) = (change.expect("a change"), (gamma[2] - gamma[1]) / 0.02);
+            let (change, orbits) = (change.expect("a change").0, (gamma[2] - gamma[1]) / 0.02);
             assert!(orbits.abs() > 0.01);
             assert!((change - orbits).abs() < 0.05 * orbits.abs());
         }

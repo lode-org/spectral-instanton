@@ -159,3 +159,77 @@ fn an_orbit_without_a_corner_takes_no_more_points() {
         assert!(!surface.calls.contains(&(4 * rate.k_count)));
     }
 }
+
+/// The barrier `exp(−u² − |u|³)` with `u = x / WIDTH`. Its curvature has a corner at
+/// the top, and its products are differences of four gradients. A vibration across
+/// the path stays as it is.
+struct Pointed;
+
+impl Pointed {
+    const HEIGHT: f64 = 0.011_400_521_626_8;
+    const WIDTH: f64 = 0.590_175_794_243_924_6;
+    const ACROSS: f64 = 0.05;
+
+    fn height(x: f64) -> f64 {
+        let u = (x / Self::WIDTH).abs();
+        Self::HEIGHT * (-u * u - u.powi(3)).exp()
+    }
+
+    fn slope(x: f64) -> f64 {
+        let u = x / Self::WIDTH;
+        -(2.0 * u + 3.0 * u * u.abs()) * Self::height(x) / Self::WIDTH
+    }
+
+    fn differences(x: f64, step: f64) -> f64 {
+        let central = |h: f64| (Self::slope(x + h) - Self::slope(x - h)) / (2.0 * h);
+        (4.0 * central(step) - central(2.0 * step)) / 3.0
+    }
+}
+
+impl Pes for Pointed {
+    fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
+        let (mut energy, mut gradient, mut hessian) = (vec![], vec![], vec![]);
+        for x in points.chunks_exact(width).take(count) {
+            energy.push(Self::height(x[0]) + 0.5 * Self::ACROSS * x[1] * x[1]);
+            gradient.extend([Self::slope(x[0]), Self::ACROSS * x[1]]);
+            hessian.extend([Self::differences(x[0], 5e-3), 0.0, 0.0, Self::ACROSS]);
+        }
+        PesDeriv {
+            energy,
+            gradient: (order > 0).then_some(gradient),
+            hessian: (order > 1).then_some(hessian),
+        }
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let size = v[0].hypot(v[1]);
+        let along = Self::differences(x[0], 5e-3 * v[0].abs() / size);
+        let along = if v[0] == 0.0 { 0.0 } else { along * v[0] };
+        Ok(vec![along, Self::ACROSS * v[1]])
+    }
+}
+
+/// `ln κ` is an integral over the barrier, without a determinant.
+#[test]
+fn a_corner_that_differences_of_forces_smear_out_has_a_rate() {
+    let system = ColdSystem {
+        masses: &[1.007_825_03 * 1_822.888_486_209; 2],
+        x_ts: &[0.0; 2],
+        e_ts: Pointed::HEIGHT,
+        molecule: false,
+        periodic: false,
+    };
+    let beta = 1.0 / (KB_DEFAULT * 214.2857);
+    let rate = cold_ln_kappa_with_options(&mut Pointed, &system, beta, ColdOptions::default())
+        .expect("a rate");
+    let miss = (rate.log_kappa - 6.202_310_093).abs();
+    assert!(
+        miss < rate.bar && rate.bar < 1.0e-4,
+        "{miss:e} {:e}",
+        rate.bar
+    );
+}

@@ -9712,6 +9712,7 @@ mod tests {
     /// product falls apart: a molecule that comes back has no error, with noise or without it.
     #[test]
     fn noise_along_the_paths_widens_the_temperatures_of_an_energy() {
+        let _serial = crate::cbe::cbe_test_guard();
         let mut molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), true);
         let mut row = |size: f64| {
             set_noise(&mut molecule, 0.0, size);
@@ -10099,9 +10100,11 @@ mod tests {
         let of_files = channel.zero_point_shift();
         let beta = |kelvin: f64| 1.0 / (KB_HARTREE * kelvin);
         let cold = beta(20.0);
+        // A path at half of this temperature takes twenty times as long, for the same shift.
+        let cool = beta(40.0);
         let shift_and_rate = |channel: &Channel<'_>| {
-            let path = instanton(channel, cold, 1e-4).unwrap();
-            (channel.product_shift(cold), path.log_rate_times_zr)
+            let path = instanton(channel, cool, 1e-4).unwrap();
+            (channel.product_shift(cool), path.log_rate_times_zr)
         };
         let mut engines = turning_engines(soft_product());
         engines.frequencies = own.clone();

@@ -92,11 +92,13 @@ mod level_mean;
 mod lower_well;
 mod narrow;
 mod nearest_image;
+mod real_well;
 mod uphill;
 
 use engine_line::{KnownLine, LineRatio};
 use inverted::FittedMolecule;
 use lower_well::LowerWell;
+use real_well::{RealWell, Shell};
 pub use inverted::SurfaceFitRecord;
 pub use level_mean::LevelMeanRecord;
 
@@ -1259,6 +1261,8 @@ struct Engines {
     fit: RefCell<Option<FittedMolecule>>,
     /// The straight lines from the minimum to the hops of the rows.
     lines: RefCell<Vec<KnownLine>>,
+    /// Rays from the minimum of the reactant, once a row at an energy needed them.
+    real_well: RefCell<Option<RealWell>>,
 }
 
 impl Engines {
@@ -1282,6 +1286,7 @@ impl Engines {
             narrow: OnceCell::new(),
             fit: RefCell::new(None),
             lines: RefCell::new(Vec::new()),
+            real_well: RefCell::new(None),
         }
     }
 
@@ -3073,6 +3078,9 @@ impl Molecule {
         let zero_point = 0.5 * exact_sum_f64(&self.frequencies);
         // What noise of the energies does to the density of states along the only bond.
         let mut along_bond = 0.0;
+        // Why the states of the reactant are not those of one well.
+        let mut unbound = None;
+        let highest = apart.highest;
         let of_bond = self.row_of_bond(apart, energy, rotation, &mut cost);
         let still = self.channels(Rotation::Without);
         // What the thermal paths do not have for a bend close to a line.
@@ -3186,6 +3194,30 @@ impl Molecule {
                     }
                     None => states.error = f64::INFINITY,
                 }
+            }
+            let shell = Shell {
+                energy: energy + zero_point,
+                is_whole: matches!(rotation, Rotation::Whole),
+                levels: match rotation {
+                    Rotation::Momentum(momentum) => rotor.levels(momentum)?,
+                    Rotation::Without | Rotation::Whole => vec![0.0],
+                },
+            };
+            // Without a channel the row has no rate and needs no density.
+            let share = (open.iter().any(Result::is_ok))
+                .then(|| self.real_share(&shell, highest, &mut cost))
+                .flatten();
+            match share {
+                Some(Ok(share)) => {
+                    // The real surface has the bends of a straight reactant already.
+                    states.log = harmonic.log + share.log;
+                    states.error += share.error;
+                }
+                Some(Err(reason)) => {
+                    states.error = f64::INFINITY;
+                    unbound = Some(reason);
+                }
+                None => {}
             }
             // The density of the rate without the bends, as the exact rate of the harmonic surfaces.
             let own = known.map_or(harmonic.log, |(log, _)| log);
@@ -3366,6 +3398,9 @@ impl Molecule {
         let narrow = (found.filter(|_| self.modes() > 1))
             .and_then(|_| self.narrow_feature(1.0 / width, &mut cost));
         let unknown_levels = (density.as_ref().filter(|one| one.error.is_infinite())).map(|_| {
+            if let Some(unbound) = unbound {
+                return unbound.warning();
+            }
             "the bond is not held on both sides at this energy, or the engine fails on its way, so \
              the density of states is that of the harmonic vibration"
                 .to_string()
@@ -8237,10 +8272,13 @@ mod tests {
             row.ln_cumulative_probability.unwrap()
         });
         assert!((a - b).abs() < 0.1, "{a} and {b}");
+        // The engine's molecule can go through the plane of the three light atoms at this energy.
         assert_eq!(
             quadratic.reactant_states_per_kcal_mol,
             engine.reactant_states_per_kcal_mol
         );
+        assert_eq!((engine.status, engine.ln_error), ("approximate", None));
+        assert!(engine.warning.unwrap().contains("another well"));
     }
 
     #[test]
@@ -9528,7 +9566,7 @@ mod tests {
             let logs = [&row, &at_energy].map(|row| row.ln_cumulative_probability.unwrap());
             let (moved, bar) = ((logs[0] - logs[1]).abs(), row.noise_bar.unwrap());
             assert!(moved < bar && bar < 0.5, "{moved} {bar}");
-            assert!(bar < row.ln_error.unwrap());
+            assert!(bar < error_of_path(&row).unwrap());
         }
     }
 
@@ -9664,6 +9702,12 @@ mod tests {
         }
     }
 
+    /// The error without the density of states. That of the pyramid between engines is not known,
+    /// because it can become flat.
+    fn error_of_path(row: &EnergyRecord) -> Option<f64> {
+        row.channels.as_ref()?[0].ln_error
+    }
+
     /// More noise widens the range of the temperatures, and then takes less of the rate. The
     /// product falls apart: a molecule that comes back has no error, with noise or without it.
     #[test]
@@ -9678,7 +9722,8 @@ mod tests {
         assert_eq!(little.thermal_paths, exact.thermal_paths);
         assert_eq!(much.thermal_paths, exact.thermal_paths + 2);
         let distance = (much.rate_per_s.unwrap() / exact.rate_per_s.unwrap()).ln();
-        assert!(distance.abs() < much.ln_error.unwrap(), "{distance}");
+        let error = error_of_path(&much).unwrap();
+        assert!(distance.abs() < error, "{distance} {error}");
         let bars = [&little, &much].map(|row| row.noise_bar.unwrap());
         // The surfaces have no noise, so the whole distance comes from the wider range.
         assert!(distance.abs() < bars[1], "{distance} {bars:?}");
@@ -9701,7 +9746,7 @@ mod tests {
         });
         let row = hidden.find(row_says_why).unwrap();
         assert_eq!(row.status, "approximate");
-        assert!(row.ln_error > expected.ln_error);
+        assert!(error_of_path(&row) > error_of_path(&expected));
         assert!(fixed_energy::csv_cells(&row)
             .iter()
             .any(|cell| says_why(cell)));

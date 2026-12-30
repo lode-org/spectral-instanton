@@ -111,55 +111,6 @@ impl Pes for Ridge {
     }
 }
 
-/// `ln κ` comes from the orbit integrated in time from the turning point to the
-/// corner and on, with the growth of the vibration across it. Without the forces
-/// between the points of the search it was off by 4e-4 with bars of 9e-5.
-#[test]
-fn an_orbit_beside_a_corner_keeps_its_bar() {
-    for (kelvin, ridge, expected) in [
-        (
-            200.0,
-            [
-                0.012749904988298377,
-                0.34403052428297975,
-                -0.16522655663952035,
-            ],
-            8.90283454858689,
-        ),
-        (
-            130.0,
-            [
-                0.023188236747160394,
-                0.3618931719517632,
-                -0.07660007466845187,
-            ],
-            15.95302819762661,
-        ),
-    ] {
-        for curvature in [ColdCurvature::Surface, ColdCurvature::Interpolated] {
-            let [stiffness, corner, bend] = ridge;
-            let mut surface = Ridge::new(stiffness, corner, bend);
-            let rate = surface.rate(kelvin, curvature);
-            let miss = rate.log_kappa - expected;
-            assert!(rate.bar < 1.1e-4, "{kelvin}: bar {:e}", rate.bar);
-            assert!(miss.abs() < 3e-5, "{kelvin}: off by {miss:e}");
-            assert!(surface.calls.contains(&(4 * rate.k_count)));
-        }
-    }
-}
-
-/// The points between those of the search cost nothing where the path has no
-/// corner.
-#[test]
-fn an_orbit_without_a_corner_takes_no_more_points() {
-    for curvature in [ColdCurvature::Surface, ColdCurvature::Interpolated] {
-        let mut surface = Ridge::new(9.406242811482892e-5, 0.0, 0.0);
-        let rate = surface.rate(130.0, curvature);
-        assert!((rate.log_kappa - 10.98214908092742).abs() < 5e-6);
-        assert!(!surface.calls.contains(&(4 * rate.k_count)));
-    }
-}
-
 /// `V = h exp(−u² − c p² / (1 + r p²))` with `u = x/l` and `p = max(u − a, 0)`,
 /// whose curvature jumps at `u = a`, and an even vibration across the path. With
 /// `noise` each force is off by up to that much, by an amount that depends on the
@@ -371,5 +322,54 @@ fn noise_beside_a_corner_is_in_the_bar() {
             "{noise:e}: off by {miss:e}, bar {:e}",
             rate.bar
         );
+    }
+}
+
+/// `ln κ` comes from the orbit integrated in time from the turning point to the
+/// corner and on, with the growth of the vibration across it. Without the forces
+/// between the points of the search it was off by 4e-4 with bars of 9e-5.
+#[test]
+fn an_orbit_beside_a_corner_keeps_its_bar() {
+    for (kelvin, ridge, expected) in [
+        (
+            200.0,
+            [
+                0.012749904988298377,
+                0.34403052428297975,
+                -0.16522655663952035,
+            ],
+            8.90283454858689,
+        ),
+        (
+            130.0,
+            [
+                0.023188236747160394,
+                0.3618931719517632,
+                -0.07660007466845187,
+            ],
+            15.95302819762661,
+        ),
+    ] {
+        for curvature in [ColdCurvature::Surface, ColdCurvature::Interpolated] {
+            let [stiffness, corner, bend] = ridge;
+            let mut surface = Ridge::new(stiffness, corner, bend);
+            let rate = surface.rate(kelvin, curvature);
+            let miss = rate.log_kappa - expected;
+            assert!(rate.bar < 1.1e-4, "{kelvin}: bar {:e}", rate.bar);
+            assert!(miss.abs() < 3e-5, "{kelvin}: off by {miss:e}");
+            assert!(surface.calls.contains(&(4 * rate.k_count)));
+        }
+    }
+}
+
+/// The points between those of the search cost nothing where the path has no
+/// corner.
+#[test]
+fn an_orbit_without_a_corner_takes_no_more_points() {
+    for curvature in [ColdCurvature::Surface, ColdCurvature::Interpolated] {
+        let mut surface = Ridge::new(9.406242811482892e-5, 0.0, 0.0);
+        let rate = surface.rate(130.0, curvature);
+        assert!((rate.log_kappa - 10.98214908092742).abs() < 5e-6);
+        assert!(!surface.calls.contains(&(4 * rate.k_count)));
     }
 }

@@ -217,8 +217,9 @@ that of the correction in the warning.
 No term of this order measures the next one. The report gives the size of the
 largest part as `next_order`, an estimate. The correction stands in fields of its
 own, and the recommended rate does not contain it. The bar of the recommended rate is
-at least as large as the correction and as \(\Gamma\) of the reactants. The report
-leaves the corrected \(\ln\kappa\) out where the numerical error is above 0.1, or where one of
+at least as large as the correction and as \(\Gamma\) of the reactants. Where the
+orbits give no correction, \(\Gamma\) of the orbit nearest in temperature takes its
+place. The report leaves the corrected \(\ln\kappa\) out where the numerical error is above 0.1, or where one of
 these sizes is above 0.5:
 
 - the part of one soft mode, also where the sum is small. Near a temperature at

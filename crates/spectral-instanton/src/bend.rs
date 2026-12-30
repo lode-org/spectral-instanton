@@ -611,6 +611,9 @@ pub(crate) struct Ring<'p, P: Pes> {
     kept: Option<(Sector, Factor)>,
     pub(crate) forces: u64,
     pub(crate) hvps: u64,
+    /// Half the asymmetry of each of the last Hessians, which only errors of the products
+    /// have. The error of the symmetric part has the same size.
+    pub(crate) asymmetry: Vec<Vec<f64>>,
     /// No Hessian is taken once `hvps` has reached this.
     most_hvps: u64,
     /// Set for a ring that saves calls where its result needs no more digits.
@@ -737,6 +740,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             forces: 0,
             hvps: 0,
             most_hvps: u64::MAX,
+            asymmetry: Vec::new(),
             thrift: None,
             at_rest: Vec::new(),
             unsettled: None,
@@ -847,6 +851,7 @@ impl<'p, P: Pes> Ring<'p, P> {
 
     /// Mass-weighted Hessians at `n` Cartesian points.
     pub(crate) fn hessians(&mut self, x: &[f64], n: usize) -> Result<Vec<Vec<f64>>, SiError> {
+        self.asymmetry = vec![Vec::new(); n];
         if let Some(thrift) = &self.thrift {
             if same_ring(&thrift.bend.0, x) {
                 return Ok(thrift.bend.1.clone());
@@ -884,6 +889,12 @@ impl<'p, P: Pes> Ring<'p, P> {
         }
         let columns = self.pes.products(x, &directions, n, d, d)?;
         self.hvps += (n * d) as u64;
+        for (j, half) in self.asymmetry.iter_mut().enumerate() {
+            let column = |a: usize, b: usize| columns[(a * n + j) * d + b];
+            for a in 0..d {
+                half.extend((0..a).map(|b| 0.5 * (column(a, b) - column(b, a))));
+            }
+        }
         let hessians: Vec<Vec<f64>> = (0..n)
             .map(|j| {
                 let mut block = vec![0.0; d * d];

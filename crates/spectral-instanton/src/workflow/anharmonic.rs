@@ -486,7 +486,7 @@ impl Rigid {
         beta: f64,
         orbit: &Orbit,
         (sum, along): (&PathSum, &mut PathDerivatives<'_>),
-    ) -> Result<f64, SiError> {
+    ) -> Result<(f64, f64), SiError> {
         coupling_with_temperature(pes, system, beta, &self.motions, orbit, sum, along)
     }
 
@@ -1740,7 +1740,7 @@ mod tests {
             assert!(step > 1e-5, "{steps:?}");
             assert!((value - exact).abs() < step, "{value} {exact} {bar:?}");
         }
-        assert!(steps[0] < 0.7 * steps[3], "{steps:?}");
+        assert!(steps[2] < 0.7 * steps[0], "{steps:?}");
     }
 
     /// The shape of this orbit changes with temperature, so that a rate that

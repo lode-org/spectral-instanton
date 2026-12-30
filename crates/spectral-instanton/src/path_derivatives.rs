@@ -32,7 +32,7 @@
 //! along it, and their change the fourth ones. [`PathDerivatives::coupling_only`]
 //! takes no others, so it asks the surface for the Hessians alone.
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, SQRT_2};
 
 use crate::anharmonic::Generator;
 use crate::bead_times::BeadTimes;
@@ -129,6 +129,8 @@ struct Time {
     at: usize,
     y: Vec<f64>,
     hessian: Vec<f64>,
+    /// See [`Ring::asymmetry`].
+    asymmetry: Vec<f64>,
     higher: Option<Higher>,
 }
 
@@ -222,6 +224,25 @@ pub(crate) struct PathDerivatives<'m> {
     coupling_only: bool,
     /// See [`Self::width`].
     width: Option<f64>,
+    /// The Hessians as measured, where [`Self::keep`] or [`Self::redraw_hessians`] has put
+    /// others in their place.
+    measured: Vec<Vec<f64>>,
+    /// Order at which the cosines of `φ` in the Hessians have faded out, where they do.
+    cosines: Option<usize>,
+}
+
+/// Weight of the cosine of order `k` where those below `most` are kept. Where the third
+/// derivatives of the surface jump, a series with an edge gives wrong second derivatives at the
+/// turning points, by nearly as much with twice the times. One that fades out does not.
+fn faded(k: usize, most: usize) -> f64 {
+    let place = 2.0 * k as f64 / most as f64 - 1.0;
+    if place <= 0.0 {
+        1.0
+    } else if place >= 1.0 {
+        0.0
+    } else {
+        1.0 / (1.0 + (1.0 / (1.0 - place) - 1.0 / place).exp())
+    }
 }
 
 impl<'m> PathDerivatives<'m> {
@@ -237,10 +258,13 @@ impl<'m> PathDerivatives<'m> {
                 at: 0,
                 y,
                 hessian: Vec::new(),
+                asymmetry: Vec::new(),
                 higher: None,
             }],
             coupling_only: false,
             width: None,
+            measured: Vec::new(),
+            cosines: None,
         }
     }
 
@@ -264,6 +288,8 @@ impl<'m> PathDerivatives<'m> {
             times: Vec::new(),
             coupling_only: false,
             width: None,
+            measured: Vec::new(),
+            cosines: None,
         };
         out.fill();
         out
@@ -284,8 +310,130 @@ impl<'m> PathDerivatives<'m> {
     /// Take as many times as `other` has.
     pub(crate) fn with_the_steps_of(mut self, other: &Self) -> Self {
         self.steps = other.steps;
+        self.cosines = other.cosines;
         self.fill();
         self
+    }
+
+    pub(crate) fn times(&self) -> usize {
+        self.steps
+    }
+
+    /// Order at which the cosines of the Hessians end.
+    pub(crate) fn kept(&self) -> usize {
+        self.cosines.unwrap_or(self.steps)
+    }
+
+    /// Noise of one component of a Hessian in Cartesian coordinates. The displacement of the
+    /// products makes the Hessians asymmetric too, but smoothly in time, and that is no noise.
+    /// The eighth differences between neighbouring times leave most of it out. What is left
+    /// falls with the distance of the times, and noise does not.
+    pub(crate) fn error_of_hessians(&self) -> f64 {
+        /// The square of a smooth part grows by more than this with twice the distance.
+        const FALLS: f64 = 16.0;
+        let near = self.eighth_differences(1);
+        let square = match self.eighth_differences(2) {
+            Some(far) => near.map(|near| (FALLS * near - far) / (FALLS - 1.0)),
+            None => near,
+        };
+        square.unwrap_or(0.0).max(0.0).sqrt()
+    }
+
+    /// Mean square of the eighth differences of the asymmetry between every `stride`-th time,
+    /// for noise that of one component. `None` where the times are too few.
+    fn eighth_differences(&self, stride: usize) -> Option<f64> {
+        const WEIGHTS: [f64; 9] = [1.0, -8.0, 28.0, -56.0, 70.0, -56.0, 28.0, -8.0, 1.0];
+        const SQUARES: f64 = 12_870.0;
+        let (mut squares, mut count) = (0.0, 0_usize);
+        for times in self.times.windows((WEIGHTS.len() - 1) * stride + 1) {
+            for i in 0..times[0].asymmetry.len() {
+                let difference: f64 = (times.iter().step_by(stride).zip(WEIGHTS))
+                    .map(|(time, weight)| weight * time.asymmetry[i])
+                    .sum();
+                squares += difference.powi(2) / SQUARES;
+                count += 1;
+            }
+        }
+        (count > 0).then(|| squares / count as f64)
+    }
+
+    /// Let the cosines of `φ` in the Hessians fade out between half the order `cosines` and
+    /// that. Noise is in all of them, and a second derivative along the path takes the high
+    /// ones by the fourth power of the order.
+    pub(crate) fn keep(&mut self, cosines: usize) {
+        self.cosines = Some(cosines);
+        self.put_hessians(None);
+    }
+
+    /// Keep all cosines again.
+    pub(crate) fn keep_all(&mut self) {
+        self.cosines = None;
+        self.put_hessians(None);
+    }
+
+    /// The Hessians with another error of the measured size on top, one for each `draw`.
+    pub(crate) fn redraw_hessians(&mut self, draw: u64) {
+        self.put_hessians(Some(draw));
+    }
+
+    /// Take the noise of [`Self::redraw_hessians`] away.
+    pub(crate) fn as_measured(&mut self) {
+        self.put_hessians(None);
+    }
+
+    fn put_hessians(&mut self, draw: Option<u64>) {
+        let (d, last) = (self.root.len(), self.steps);
+        if self.measured.is_empty() {
+            self.measured = self.times.iter().map(|time| time.hessian.clone()).collect();
+        }
+        let mut values = self.measured.clone();
+        if let Some(draw) = draw {
+            let size = self.error_of_hessians();
+            for (value, time) in values.iter_mut().zip(&self.times) {
+                let mut state = size.to_bits() ^ (draw << 32) ^ time.at as u64;
+                for a in 0..d {
+                    for b in 0..=a {
+                        // One product alone gives a diagonal value, and two the others.
+                        let own = if a == b { SQRT_2 * size } else { size };
+                        let error = random_sign(&mut state, own) / (self.root[a] * self.root[b]);
+                        value[a * d + b] += error;
+                        if a != b {
+                            value[b * d + a] += error;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(most) = self.cosines {
+            let end = |m: usize| if m == 0 || m == last { 0.5 } else { 1.0 };
+            let cosines: Vec<f64> = (0..2 * last)
+                .map(|m| (PI * m as f64 / last as f64).cos())
+                .collect();
+            let views: Vec<&[f64]> = values.iter().map(|value| &value[..]).collect();
+            values = (0..=last)
+                .map(|i| {
+                    let weights: Vec<f64> = (0..=last)
+                        .map(|j| {
+                            let sum: f64 = (0..=most)
+                                .map(|k| {
+                                    let at = |m: usize| cosines[k * m % (2 * last)];
+                                    (if k == 0 || k == last { 0.5 } else { 1.0 })
+                                        * faded(k, most)
+                                        * at(i)
+                                        * at(j)
+                                })
+                                .sum();
+                            2.0 * end(j) * sum / last as f64
+                        })
+                        .collect();
+                    weighted(&weights, &views)
+                })
+                .collect();
+        }
+        for (time, value) in self.times.iter_mut().zip(values) {
+            time.hessian = value;
+            time.higher = None;
+        }
     }
 
     /// Mass-weighted positions of the distinct beads of a ring on the path.
@@ -354,6 +502,7 @@ impl<'m> PathDerivatives<'m> {
                 at,
                 y,
                 hessian: Vec::new(),
+                asymmetry: Vec::new(),
                 higher: None,
             });
         }
@@ -375,6 +524,7 @@ impl<'m> PathDerivatives<'m> {
             return false;
         }
         self.steps *= 2;
+        self.measured.clear();
         self.fill();
         true
     }
@@ -450,8 +600,13 @@ impl<'m> PathDerivatives<'m> {
                 .flat_map(|&i| self.times[i].y.clone())
                 .collect();
             let found = ring.hessians(&ring.cartesian(&y), missing.len())?;
-            for (i, hessian) in missing.into_iter().zip(found) {
+            let asymmetry = std::mem::take(&mut ring.asymmetry);
+            for ((i, hessian), asymmetry) in missing.into_iter().zip(found).zip(asymmetry) {
                 self.times[i].hessian = hessian;
+                self.times[i].asymmetry = asymmetry;
+            }
+            if self.cosines.is_some() {
+                self.put_hessians(None);
             }
         }
         Ok(self.times.iter().map(|time| &time.hessian[..]).collect())

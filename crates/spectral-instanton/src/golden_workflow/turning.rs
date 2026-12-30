@@ -281,6 +281,15 @@ impl Frame {
     }
 }
 
+/// A surface as a function of the displacements that a [`Frame`] leaves of the atoms.
+pub(super) trait InFrame {
+    fn frame(&self) -> &Frame;
+
+    /// Energy, gradient and, if `second`, the row-major Hessian in Cartesian coordinates. An empty
+    /// one stands for no Hessian.
+    fn local(&self, moved: &[f64], second: bool) -> (f64, Vec<f64>, Vec<f64>);
+}
+
 /// One state to second order at the crossing point, on a molecule in space.
 pub(super) struct Turning<'a> {
     pub frame: &'a Frame,
@@ -291,30 +300,42 @@ pub(super) struct Turning<'a> {
     pub hessian: &'a [f64],
 }
 
-impl Turning<'_> {
+impl InFrame for Turning<'_> {
+    fn frame(&self) -> &Frame {
+        self.frame
+    }
+
+    fn local(&self, moved: &[f64], second: bool) -> (f64, Vec<f64>, Vec<f64>) {
+        let rows = self.hessian.chunks_exact(moved.len());
+        let pull: Vec<f64> = rows.map(|row| exact_dot_f64(row, moved)).collect();
+        let energy = exact_sum_f64(&[
+            self.energy,
+            exact_dot_f64(self.gradient, moved),
+            0.5 * exact_dot_f64(&pull, moved),
+        ]);
+        let gradient = pull.iter().zip(self.gradient).map(|(h, g)| h + g).collect();
+        let hessian = second.then(|| self.hessian.to_vec());
+        (energy, gradient, hessian.unwrap_or_default())
+    }
+}
+
+/// A surface in the frame, on a molecule in space.
+pub(super) struct InSpace<S>(pub S);
+
+impl<S: InFrame> InSpace<S> {
     /// Energy, gradient and Hessian at one geometry.
     fn at(&self, x: &[f64], second: bool) -> Option<(f64, Vec<f64>, Vec<f64>)> {
-        let frame = self.frame;
+        let frame = self.0.frame();
         let turned = frame.turned(x)?;
-        let d = x.len();
         let moved: Vec<f64> = turned
             .atoms
             .iter()
             .zip(&frame.reference)
             .flat_map(|(u, r)| [0, 1, 2].map(|k| u[k] - r[k]))
             .collect();
-        let rows = self.hessian.chunks_exact(d);
-        let pull: Vec<f64> = rows.map(|row| exact_dot_f64(row, &moved)).collect();
-        let energy = exact_sum_f64(&[
-            self.energy,
-            exact_dot_f64(self.gradient, &moved),
-            0.5 * exact_dot_f64(&pull, &moved),
-        ]);
+        let (energy, slope, bends) = self.0.local(&moved, second);
         // The derivative in the frame without the turn of the atoms, and then with it.
-        let straight: Vec<Vector> = atoms(&pull)
-            .zip(atoms(self.gradient))
-            .map(|(h, g)| [0, 1, 2].map(|k| h[k] + g[k]))
-            .collect();
+        let straight: Vec<Vector> = atoms(&slope).collect();
         let mut torque = [0.0; 3];
         for (u, force) in turned.atoms.iter().zip(&straight) {
             let part = cross(*u, *force);
@@ -336,22 +357,23 @@ impl Turning<'_> {
             .flat_map(|force| back(&turned.rotation, *force))
             .collect();
         let hessian = if second {
-            self.second(&turned, &force)
+            frame.second(bends, &turned, &force)
         } else {
             Vec::new()
         };
         Some((energy, gradient, hessian))
     }
+}
 
+impl Frame {
     /// The Hessian in space.
     ///
     /// A displacement `e` in the frame moves the atoms there by `P e` with `P = 1 + B Z^T`: the
     /// centre of mass stays, and the frame turns by `W e`. With the gradient `G` in the frame the
     /// Hessian is `P^T H P + W^T J + J^T W + W^T M W`, `J e = sum_a e_a x G_a` and
     /// `M = sum_a [u_a G_a^T - (u_a G_a) 1]`.
-    fn second(&self, turned: &Turned, force: &[Vector]) -> Vec<f64> {
+    fn second(&self, hessian: Vec<f64>, turned: &Turned, force: &[Vector]) -> Vec<f64> {
         const RIGID: usize = 6;
-        let frame = self.frame;
         let d = 3 * force.len();
         let mut shift = vec![[0.0; RIGID]; d];
         let mut load = vec![[0.0; RIGID]; d];
@@ -360,14 +382,14 @@ impl Turning<'_> {
         for (a, ((u, r), mass)) in turned
             .atoms
             .iter()
-            .zip(&frame.reference)
-            .zip(&frame.masses)
+            .zip(&self.reference)
+            .zip(&self.masses)
             .enumerate()
         {
             for k in 0..3 {
                 let row = 3 * a + k;
                 shift[row][k] = 1.0;
-                load[row][k] = -mass / frame.total;
+                load[row][k] = -mass / self.total;
                 let turn = times(&turned.softness, cross(*r, unit(k)));
                 let arm = cross(*u, unit(k));
                 for i in 0..3 {
@@ -385,7 +407,7 @@ impl Turning<'_> {
             }
         }
         // H P
-        let mut result = self.hessian.to_vec();
+        let mut result = hessian;
         for row in result.chunks_exact_mut(d) {
             let mut sums = [0.0; RIGID];
             for (value, shift) in row.iter().zip(&shift) {
@@ -445,7 +467,17 @@ fn in_space(matrix: &[f64], rotation: &Matrix) -> Vec<f64> {
     result
 }
 
-impl Pes for Turning<'_> {
+impl InFrame for Box<dyn InFrame + '_> {
+    fn frame(&self) -> &Frame {
+        (**self).frame()
+    }
+
+    fn local(&self, moved: &[f64], second: bool) -> (f64, Vec<f64>, Vec<f64>) {
+        (**self).local(moved, second)
+    }
+}
+
+impl<S: InFrame> Pes for InSpace<S> {
     /// Not a number where the atoms are too close to a line, which no path passes.
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         let mut energies = Vec::with_capacity(n_geom);
@@ -461,7 +493,7 @@ impl Pes for Turning<'_> {
                 gradients.extend(gradient);
                 hessians.extend(hessian);
             } else {
-                self.frame.lost.set(true);
+                self.0.frame().lost.set(true);
                 energies.push(f64::NAN);
                 gradients.resize(gradients.len() + n_dof, f64::NAN);
                 if deriv >= 2 {
@@ -503,7 +535,7 @@ mod tests {
             .collect()
     }
 
-    fn differences(surface: &Turning<'_>, x: &[f64]) {
+    fn differences(surface: &InSpace<Turning<'_>>, x: &[f64]) {
         let d = x.len();
         let (_, gradient, hessian) = surface.at(x, true).unwrap();
         let step = 1e-4;
@@ -541,12 +573,12 @@ mod tests {
         let masses = masses(&[14.0, 1.0, 2.0, 1.0]);
         let frame = Frame::new(&BENT, &masses, 6).unwrap();
         let (gradient, hessian) = form(12);
-        let surface = Turning {
+        let surface = InSpace(Turning {
             frame: &frame,
             energy: 0.2,
             gradient: &gradient,
             hessian: &hessian,
-        };
+        });
         for size in [0.0, 0.05, 0.3] {
             differences(&surface, &moved(&BENT, size));
         }
@@ -557,12 +589,12 @@ mod tests {
         let masses = masses(&[14.0, 1.0, 2.0, 1.0]);
         let frame = Frame::new(&BENT, &masses, 6).unwrap();
         let (gradient, hessian) = form(12);
-        let surface = Turning {
+        let surface = InSpace(Turning {
             frame: &frame,
             energy: 0.2,
             gradient: &gradient,
             hessian: &hessian,
-        };
+        });
         let x = moved(&BENT, 0.2);
         let (energy, slope, _) = surface.at(&x, false).unwrap();
         // Half a turn and more, in two directions one after the other.
@@ -593,12 +625,12 @@ mod tests {
         let frame = Frame::new(&BENT, &masses, 6).unwrap();
         let split = crate::nonadiabatic_lobatto::RigidSplit::new(&BENT, &masses, true).unwrap();
         let (gradient, hessian) = form(12);
-        let surface = Turning {
+        let surface = InSpace(Turning {
             frame: &frame,
             energy: 0.2,
             gradient: &gradient,
             hessian: &hessian,
-        };
+        });
         let step: Vec<f64> = split
             .internal
             .rows()
@@ -641,12 +673,12 @@ mod tests {
         let (x, gradient, hessian) = around_the_line(axis);
         let masses = masses(&[16.0, 12.0, 1.0]);
         let frame = Frame::new(&x, &masses, 5).unwrap();
-        let surface = Turning {
+        let surface = InSpace(Turning {
             frame: &frame,
             energy: 0.0,
             gradient: &gradient,
             hessian: &hessian,
-        };
+        });
         for size in [0.0, 0.2] {
             differences(&surface, &moved(&x, size));
         }
@@ -658,12 +690,12 @@ mod tests {
         let masses = masses(&[16.0, 12.0, 1.0]);
         let frame = Frame::new(&bent(0.2), &masses, 6).unwrap();
         let (gradient, hessian) = form(9);
-        let mut surface = Turning {
+        let mut surface = InSpace(Turning {
             frame: &frame,
             energy: 0.0,
             gradient: &gradient,
             hessian: &hessian,
-        };
+        });
         assert!(surface.evaluate(&bent(0.1), 1, 9, 2).energy[0].is_finite());
         assert!(!frame.was_lost());
         assert!(surface.evaluate(&bent(0.01), 1, 9, 2).energy[0].is_nan());

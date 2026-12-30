@@ -1392,7 +1392,8 @@ mod tests {
         }
     }
 
-    /// The rate of a molecule in files with these structures of the minimum and of the crossing.
+    /// The rate on the quadratic surfaces of a molecule in files with these structures of the minimum
+    /// and of the crossing.
     fn rate(name: &str, minimum: &[f64], crossing: &[f64]) -> GoldenRecord {
         let place =
             std::env::temp_dir().join(format!("spectral-valence-{}-{name}", std::process::id()));
@@ -1423,7 +1424,7 @@ mod tests {
             crossing_height_kcal_mol: None,
         };
         let molecule = Molecule::read(&[1.008, 15.999, 15.999, 1.008], &surfaces).unwrap();
-        let row = molecule.thermal_row(600.0, 1e-5);
+        let row = molecule.quadratic_row(600.0, 1e-5);
         std::fs::remove_dir_all(&place).unwrap();
         row
     }

@@ -14,6 +14,7 @@ pub mod any_coupling;
 mod bond;
 mod bound_to_bound;
 mod bound_to_free;
+mod both_ends;
 mod bridge;
 mod correlation;
 mod crossing_point;

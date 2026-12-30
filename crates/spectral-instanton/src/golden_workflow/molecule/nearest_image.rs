@@ -136,6 +136,43 @@ impl Equal {
     }
 }
 
+/// Which atom of a structure takes the place of each one of its image, and whether that is one in
+/// the mirror.
+pub(super) struct Order {
+    atoms: Vec<usize>,
+    /// Of the first coordinate.
+    side: f64,
+}
+
+impl Order {
+    fn sign(&self, axis: usize) -> f64 {
+        if axis == 0 {
+            self.side
+        } else {
+            1.0
+        }
+    }
+
+    /// Coordinates or a gradient of the image, before it is laid on another structure.
+    pub fn of_vector(&self, x: &[f64]) -> Vec<f64> {
+        let atoms = self.atoms.iter();
+        atoms
+            .flat_map(|atom| [0, 1, 2].map(|k| self.sign(k) * x[3 * atom + k]))
+            .collect()
+    }
+
+    /// The same of a row-major Hessian.
+    pub fn of_hessian(&self, hessian: &[f64]) -> Vec<f64> {
+        let d = 3 * self.atoms.len();
+        let from = |k: usize| 3 * self.atoms[k / 3] + k % 3;
+        let entry = |cell: usize| {
+            let (i, j) = (cell / d, cell % d);
+            self.sign(i % 3) * self.sign(j % 3) * hessian[from(i) * d + from(j)]
+        };
+        (0..d * d).map(entry).collect()
+    }
+}
+
 /// The image of the structure `x` with the atomic masses `own` that lies nearest to `hop` with the
 /// atomic masses `masses`, by the mass-weighted distance after both are laid on each other. Its
 /// atoms have the order of the hop. `None` when no image is nearer than `x` itself.
@@ -144,6 +181,23 @@ pub(super) fn nearest_image(
     [x, own]: [&[f64]; 2],
     [hop, masses]: [&[f64]; 2],
 ) -> Option<Vec<f64>> {
+    nearest(elements, [x, own], [hop, masses]).map(|(image, _)| image)
+}
+
+/// The order of the atoms of [`nearest_image`].
+pub(super) fn nearest_order(
+    elements: &[String],
+    [x, own]: [&[f64]; 2],
+    [hop, masses]: [&[f64]; 2],
+) -> Option<Order> {
+    nearest(elements, [x, own], [hop, masses]).map(|(_, order)| order)
+}
+
+fn nearest(
+    elements: &[String],
+    [x, own]: [&[f64]; 2],
+    [hop, masses]: [&[f64]; 2],
+) -> Option<(Vec<f64>, Order)> {
     let atoms = elements.len();
     // Two atoms that trade places are a turned molecule.
     if atoms < 3 {
@@ -187,7 +241,8 @@ pub(super) fn nearest_image(
                     let apart = laid(&mut image);
                     if apart < nearest {
                         nearest = apart;
-                        found = Some(image.clone());
+                        let atoms = order.clone();
+                        found = Some((image.clone(), Order { atoms, side }));
                     }
                     for (place, atom) in order.iter().enumerate() {
                         let laid = point(&image, place);

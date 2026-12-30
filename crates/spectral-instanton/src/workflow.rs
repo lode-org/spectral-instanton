@@ -10962,7 +10962,7 @@ mod tests {
         };
         let h = atom("H", &[0.0, 0.0], &crate::coupled_masses());
         let (report, _) = rows_that_step(&config, &h, &mut pes, |pes, _, rates| {
-            pes.noise = if rates > 1 { 1.0e-3 } else { 0.0 };
+            pes.noise = if rates > 1 { 5.0e-2 } else { 0.0 };
         });
         let [first, second] = &report.results[..] else {
             panic!("two rows");
@@ -10974,6 +10974,10 @@ mod tests {
         assert!(reason.contains("noise of the forces"), "{reason}");
         let summary = report.crossover.expect("a summary");
         assert!(summary.orbits_at.is_empty() && summary.failed_orbits.is_empty());
+        assert_eq!(
+            (summary.evaluations.forces, summary.evaluations.hvps),
+            (0, 0)
+        );
     }
 
     /// The noise of the forces already keeps this bar above the target.

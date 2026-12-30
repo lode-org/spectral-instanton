@@ -2434,9 +2434,9 @@ mod tests {
     #[test]
     fn the_points_split_at_a_corner_of_the_curvature() {
         let (found, asked, _, direct) = rates_across(|x| {
-            let from_the_corner = x - 0.15;
+            let from_the_corner = x - 0.154;
             let side = from_the_corner.signum();
-            [40.0 + 60.0 * from_the_corner.abs(), 60.0 * side]
+            [40.0 + 50.0 * from_the_corner.abs(), 76.0 * side]
         });
         assert_eq!(found.direct, None);
         assert!(found.change <= 1.0e-3, "{:.3e}", found.change);

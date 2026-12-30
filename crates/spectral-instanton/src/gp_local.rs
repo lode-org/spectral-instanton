@@ -463,6 +463,10 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
         self.inner.check_orbit(at)
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.inner.lengthen_steps(x, v)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.inner.shorten_a_mixed_step()
     }
@@ -520,6 +524,10 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
 
     fn noise_is_open(&self) -> bool {
         self.inner.noise_is_open()
+    }
+
+    fn products_are_smooth(&self) -> bool {
+        self.inner.products_are_smooth()
     }
 
     fn product_noise(&self) -> Option<f64> {

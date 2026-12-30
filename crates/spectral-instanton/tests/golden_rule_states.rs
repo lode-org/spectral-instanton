@@ -628,6 +628,75 @@ fn a_second_coordinate_that_does_not_change_leaves_the_rate() {
     }
 }
 
+/// The time on a product well that lies higher than the reactant grows without a limit towards its
+/// bottom. The energy of a cold path is so close to it that no step of the search is there.
+#[test]
+fn a_cold_path_just_above_a_higher_product_has_a_rate() {
+    let (crossing, distance) = (2.4, 4.0);
+    let well = |shift: f64, energy: f64| {
+        vec![
+            constant(energy + 0.5 * shift * shift),
+            term(-shift, "x", 1),
+            term(0.5, "x", 2),
+        ]
+    };
+    let energy = 0.5 * f64::powi(crossing, 2) - 0.5 * f64::powi(crossing - distance, 2);
+    let model = Model {
+        coordinates: json!(["x"]),
+        reactant: well(0.0, 0.0),
+        product: well(distance, energy),
+        coupling: vec![constant(1e-4)],
+        minima: json!([[0.0]]),
+        crossings: json!([[crossing]]),
+    };
+    let betas = [7.0, 9.0, 11.0];
+    let report = model.run(
+        "cold-product",
+        &[1.0 / 1_822.888_486_209],
+        &betas.map(temperature),
+    );
+    // Two equal parabolas have the path in closed form.
+    let shift = 0.5 * distance * distance;
+    for (row, beta) in report["results"].as_array().unwrap().iter().zip(betas) {
+        let half = 0.5 * beta;
+        let past_half = (energy / shift * half.sinh()).asinh();
+        let time = half + past_half;
+        let action = energy * time + shift * (half.cosh() - past_half.cosh()) / half.sinh();
+        let share = number(row, "product_time_fraction") - time / beta;
+        assert!(share.abs() < 1e-5, "{row}");
+        assert!((number(row, "action") / action - 1.0).abs() < 1e-5, "{row}");
+    }
+}
+
+/// The reactant falls below its minimum behind the barrier, and the crossing is there.
+#[test]
+fn a_path_below_the_minimum_of_the_reactant_is_refused() {
+    let (crossing, slope) = (0.99, 0.03);
+    let height = 0.1 * f64::powi(crossing, 2) - 0.1 * f64::powi(crossing, 3);
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![term(0.1, "x", 2), term(-0.1, "x", 3), term(0.1, "y", 2)],
+        product: vec![
+            constant(height - slope * crossing),
+            term(slope, "x", 1),
+            term(0.1, "y", 2),
+        ],
+        coupling: vec![constant(2e-4)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[crossing, 0.0]]),
+    };
+    let betas = [280.0, 350.0].map(temperature);
+    let report = model.run("below-minimum", &[BARRIER_MASS, 2.0], &betas);
+    let [barely, below] = [0, 1].map(|row| &report["results"][row]);
+    assert!(number(barely, "rate_per_s") > 0.0, "{barely}");
+    let warning = barely["warning"].as_str().unwrap();
+    assert!(warning.contains("below the minimum"), "{warning}");
+    assert_eq!(below["status"], "refused", "{below}");
+    assert!(below["rate_per_s"].is_null() && below["action"].is_null());
+    assert_eq!(below["refusal"]["kind"], "below-minimum", "{below}");
+    assert_eq!(below["paths"][0]["refusal"]["kind"], "below-minimum");
+}
+
 #[test]
 fn the_rate_is_the_sum_over_the_crossings() {
     let mut model = Model::shipped();
@@ -1511,10 +1580,7 @@ fn a_normal_rate_far_from_the_exact_one_is_refused() {
     assert!(reason.contains("times the exact one"), "{reason}");
 }
 
-/// The first well is 17 kcal/mol deeper than the others. The tails of its levels counted as levels
-/// of the others and made the rate 21 times the exact one.
-#[test]
-fn a_deep_well_gives_no_levels_to_the_others() {
+fn deep_neighbour() -> Model {
     let mut model = one_barrier_more(
         [
             0.0,
@@ -1534,16 +1600,84 @@ fn a_deep_well_gives_no_levels_to_the_others() {
         .as_array_mut()
         .unwrap()
         .push(json!([0.544_489_819_005_569_3]));
+    model
+}
+
+/// The first well is 17 kcal/mol deeper than the others. The tails of its levels counted as levels
+/// of the others and made the rate 21 times the exact one.
+#[test]
+fn a_deep_well_gives_no_levels_to_the_others() {
+    let model = deep_neighbour();
     let report = model.run("deep-neighbour", &[1.007_192_7], &[157.3]);
     // The program has no exact rate here. This one is from steps with 45 digits.
     let ratio = number(&report["results"][0], "rate_per_s") / 2.9553e-09;
     assert!(ratio.ln().abs() < 0.3, "{report}");
 }
 
-/// The third minimum has no level of its own. The rate is 1.35 times that of the exact levels.
+const DEEP_WELL_FAR_AWAY: [f64; 7] = [
+    0.0,
+    0.013_542_030_854_431_857,
+    -0.018_789_324_641_797_892,
+    -0.014_637_909_707_765_418,
+    0.009_702_018_686_975_379,
+    0.008_501_793_150_314_298,
+    0.001_458_479_166_172_498_2,
+];
+
+/// The rates of the paths over the exact ones on the line, from the paths that have both.
+fn on_the_line(row: &Value) -> Vec<f64> {
+    let paths = row["paths"].as_array().unwrap().iter();
+    paths
+        .filter(|path| path["rate_per_s"].is_f64())
+        .filter_map(|path| path["instanton_over_exact_on_line"].as_f64())
+        .collect()
+}
+
+/// The first well is eleven times as far from the third one as the crossing is, and it has nearly
+/// all of the population. Without it the instanton was 8e6 times the exact rate on the line.
+#[test]
+fn the_check_on_the_line_finds_a_deep_well_far_behind_the_crossing() {
+    let model = one_barrier_more(
+        DEEP_WELL_FAR_AWAY,
+        [0.049_254_428_431_691_97, -0.095_108_855_921_864_55],
+        json!([
+            [-3.0],
+            [-1.054_094_544_366_912_7],
+            [0.852_221_698_709_019_2]
+        ]),
+        0.506_482_447_146_310_5,
+    );
+    let one = model.run("far-deep-well", &[12.0], &[300.0]);
+    let exact = number(&one["results"][0], "exact_rate_per_s");
+    let two = with_a_vibration(model, None).run("far-deep-well-two", &[12.0; 2], &[300.0]);
+    let row = &two["results"][0];
+    assert!(row["exact_rate_per_s"].is_null(), "{row}");
+    let rate = number(row, "rate_per_s");
+    assert!((rate / exact).ln().abs() < 0.3, "{row}");
+    let ratios = on_the_line(row);
+    assert!(!ratios.is_empty(), "{row}");
+    assert!(ratios.iter().all(|ratio| ratio.ln().abs() < 0.3), "{row}");
+}
+
+/// The path from the second well has most of the rate, and this well has no level below the barrier
+/// around it. Without it the instanton was 0.09 times the exact rate on the lines from the others.
+#[test]
+fn the_check_on_the_line_has_the_path_of_a_listed_well_without_a_level() {
+    let model = with_a_vibration(deep_neighbour(), None);
+    let report = model.run("deep-neighbour-two", &[1.007_192_7; 2], &[196.6]);
+    let row = &report["results"][0];
+    assert!(row["exact_rate_per_s"].is_null(), "{row}");
+    let ratios = on_the_line(row);
+    assert_eq!(ratios.len(), 3, "{row}");
+    assert!(ratios.iter().all(|ratio| ratio.ln().abs() < 0.3), "{row}");
+}
+
+/// The third minimum has no level of its own. The rate is 1.35 times the exact one, which shows it.
+/// A product that turns up again far away has no exact rate, and the row says what is missing. The
+/// average over its levels is thousands of times too high there and does not refuse the row.
 #[test]
 fn a_minimum_without_a_level_next_to_the_crossing_has_a_warning() {
-    let model = one_barrier_more(
+    let mut model = one_barrier_more(
         [
             0.0,
             0.021_198_361_466_401_895,
@@ -1559,6 +1693,15 @@ fn a_minimum_without_a_level_next_to_the_crossing_has_a_warning() {
     );
     let report = model.run("flat-minimum", &[2.014], &[226.2]);
     let row = &report["results"][0];
+    let ratio = number(row, "rate_per_s") / number(row, "exact_rate_per_s");
+    assert!((ratio - 1.35).abs() < 0.01, "{row}");
+    let error = number(row, "ln_rate_error");
+    assert!(error >= ratio.ln(), "{row}");
+
+    model.product.push(term(1e-4, "x", 2));
+    let report = model.run("flat-minimum-bound", &[2.014], &[226.2]);
+    let row = &report["results"][0];
+    assert!(number(row, "rate_per_s") > 0.0, "{row}");
     assert_eq!(row["status"], "approximate", "{row}");
     let warning = row["warning"].as_str().unwrap();
     assert!(
@@ -2117,7 +2260,7 @@ fn a_crossing_low_in_a_well_of_two_coordinates_is_approximate() {
     assert!(warning.contains("9.06 times the exact"), "{warning}");
 
     // The product has half the slope of the reactant at the crossing, downwards.
-    let place = (6.0_f64 * 0.0136690 / stretch).sqrt() * 0.707_106_781;
+    let place = (6.0_f64 * 0.0136690 / stretch).sqrt() * std::f64::consts::FRAC_1_SQRT_2;
     let slope = -stretch * place;
     let high = model(
         stretch,
@@ -2167,16 +2310,45 @@ fn a_rate_into_a_bound_product_is_compared_with_its_levels() {
     assert_eq!(row["status"], "approximate", "{row}");
     assert!(row["exact_rate_per_s"].is_null(), "{row}");
     let ratios = row["level_average"]["ratios"].as_array().unwrap();
-    for (ratio, own) in ratios.iter().zip([1.88, 1.89, 1.96]) {
+    for (ratio, own) in ratios.iter().zip([2.03, 2.04, 2.11]) {
         assert!((ratio.as_f64().unwrap() - own).abs() < 0.02, "{row}");
     }
     let warning = row["warning"].as_str().unwrap();
     assert!(
-        warning.contains("1.96 times the golden-rule sum"),
+        warning.contains("2.11 times the golden-rule sum"),
         "{warning}"
     );
     assert!(
-        (number(row, "ln_rate_error") - 1.96_f64.ln()).abs() < 0.01,
+        (number(row, "ln_rate_error") - 2.11_f64.ln()).abs() < 0.01,
         "{row}"
     );
+}
+
+/// The second well needs 0.12 K. For the first well and the crossing 0.08 K is enough.
+#[test]
+fn a_temperature_too_low_for_another_well_is_an_error_that_names_it() {
+    let model = Model {
+        coordinates: json!(["x"]),
+        reactant: vec![
+            constant(0.0683),
+            term(0.024, "x", 1),
+            term(-0.0352, "x", 2),
+            term(-0.038 / 3.0, "x", 3),
+            term(0.0044, "x", 4),
+            term(0.0016, "x", 5),
+        ],
+        product: vec![constant(0.116), term(-0.08, "x", 1)],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[-2.0], [2.0]]),
+        crossings: json!([[0.6]]),
+    };
+    let output = golden_rule(
+        &states("stiff-well", &model.file(), &[BARRIER_MASS], &[0.1]),
+        &[],
+    );
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{errors}");
+    assert!(errors.contains("temperatures has 1e-1 K"), "{errors}");
+    let warm = model.run("stiff-well-warm", &[BARRIER_MASS], &[0.13]);
+    assert_ne!(warm["results"][0]["status"], "refused", "{warm}");
 }

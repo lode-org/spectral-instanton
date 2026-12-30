@@ -75,7 +75,7 @@ impl Engines {
             return Some(self.opening.get());
         }
         let linear = molecule_is_linear(crossing, masses).ok()?;
-        let well = self.product_well(crossing, linear, cost)?;
+        let well = self.product_well(crossing, masses, linear, cost)?;
         if well.energy <= lowest {
             return None;
         }

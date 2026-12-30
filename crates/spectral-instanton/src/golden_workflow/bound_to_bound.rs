@@ -24,6 +24,9 @@ use crate::error::SiError;
 const WIDTHS: [f64; 3] = [0.5, 0.75, 1.0];
 /// Factor between the averages of any two widths up to which they are one number.
 const SETTLED: f64 = 1.1;
+/// The same for an average whose distance is an error bar. In deep tunnelling the tail of a wide
+/// level reaches levels that react much faster, and the average can then be far above a right rate.
+const MEASURES: f64 = 2.0;
 /// Distances between the levels of the product that the one at an energy is the mean of.
 const NEIGHBOURS: usize = 3;
 /// Energies above the crossing and the lowest level that count, in `k_B T`.
@@ -77,11 +80,20 @@ impl LevelAverage {
 
     /// Whether the average hardly depends on the width, so that it is one number.
     pub(super) fn is_settled(&self) -> bool {
+        self.agree_within(SETTLED)
+    }
+
+    /// Whether the average changes so little with the width that the distance to it is an error.
+    pub(super) fn measures(&self) -> bool {
+        self.agree_within(MEASURES)
+    }
+
+    fn agree_within(&self, factor: f64) -> bool {
         let [least, most] = [f64::min, f64::max].map(|of| {
             let [first, middle, last] = self.ratios;
             of(of(first, middle), last)
         });
-        most / least < SETTLED
+        least > 0.0 && most / least < factor
     }
 
     /// How far a rate is from the average.
@@ -90,10 +102,14 @@ impl LevelAverage {
             true => "",
             false => ", which depends on the width of the levels,",
         };
+        let ratio = exp_certified(log_ratio);
+        let ratio = match (0.01..100.0).contains(&ratio) {
+            true => format!("{ratio:.2}"),
+            false => format!("{ratio:.1e}"),
+        };
         format!(
-            "the rate is {:.2} times the golden-rule sum over the levels of both states{width} and \
-             there is no exact rate",
-            exp_certified(log_ratio)
+            "the rate is {ratio} times the golden-rule sum over the levels of both states{width} \
+             and there is no exact rate"
         )
     }
 }
@@ -327,5 +343,8 @@ mod tests {
         assert!(!open.is_settled());
         assert_eq!(open.closest(), ln_certified(1.1));
         assert_eq!(open.farthest(), ln_certified(0.7));
+        assert!(open.measures());
+        assert!(!of([3.3e-4, 5.3e-5, 4.2e-8]).measures());
+        assert!(!of([1e-3, 0.0, 0.0]).measures());
     }
 }

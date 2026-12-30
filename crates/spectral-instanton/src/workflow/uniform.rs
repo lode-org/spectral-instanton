@@ -600,11 +600,12 @@ mod tests {
                 molecule: true,
                 periodic: false,
             };
-            let (shift, _) = crate::bend::shift_at_rest(&mut pes, &system, beta).expect("shift");
+            let rest = crate::bend::shift_at_rest(&mut pes, &system, beta).expect("shift");
             let (first, bar, _) =
-                crate::bend::first_order_at_rest(&mut pes, &system, beta).expect("first order");
+                crate::bend::first_order_at_rest(&mut pes, &system, beta, Some(&rest.pair))
+                    .expect("first order");
             assert!(bar < 0.02 * first.abs(), "{first} {bar}");
-            [shift, first].map(|value| value / scale.powi(2))
+            [rest.shift, first].map(|value| value / scale.powi(2))
         }
         for temperature in [300.0, 400.0] {
             let beta = 1.0 / (KB_DEFAULT * temperature);
@@ -668,7 +669,12 @@ mod tests {
             (best.formula, best.ln_kappa, best.bar)
         };
         for (row, full) in used.results.iter().zip(&full.results) {
-            assert_eq!(value(row), value(full), "{} K", row.temperature_k);
+            let (found, whole) = (value(row), value(full));
+            let same = (found.0, found.1) == (whole.0, whole.1);
+            assert!(same, "{} K: {found:?} {whole:?}", row.temperature_k);
+            // The other pairs are estimated on two solutions for the orbit.
+            let [found, whole] = [found.2, whole.2].map(|bar| bar.expect("a bar"));
+            assert!((found - whole).abs() < 1.0e-5, "{} K", row.temperature_k);
             // An orbit that is integrated in any case needs no estimate.
             assert_eq!(full.bend_estimate.is_some(), row.temperature_k > 250.0);
         }
@@ -775,6 +781,18 @@ mod tests {
             .collect()
     }
 
+    fn estimate_of(
+        system: &ColdSystem<'_>,
+        beta: f64,
+        orbit: &Orbit,
+        saddle: &mut Option<Vec<f64>>,
+    ) -> Result<(f64, f64), SiError> {
+        let found =
+            crate::bend::estimated_shifts(&mut SoftBend, system, beta, orbit, saddle, true)?;
+        let chosen = crate::bend::softest_candidate(&found);
+        found.into_iter().nth(chosen).expect("a pair").shift
+    }
+
     #[test]
     fn the_estimate_gives_up_on_a_bend_about_to_split() {
         let geometry = SoftBend::geometry();
@@ -782,8 +800,7 @@ mod tests {
         let beta = 1.0 / (KB_DEFAULT * 220.0);
         let orbit = orbit_of_soft_bend(&system, beta);
         let mut saddle = None;
-        let mut estimate =
-            |beta| crate::bend::estimated_shift(&mut SoftBend, &system, beta, &orbit, &mut saddle);
+        let mut estimate = |beta| estimate_of(&system, beta, &orbit, &mut saddle);
         let (measured, _) = estimate(beta).expect("an estimate");
         assert!(measured < -0.3);
         // The second one takes the saddle of the first.
@@ -809,8 +826,7 @@ mod tests {
                 orbit.map.clone(),
             );
             let system = system_of(&geometry, &x_ts);
-            crate::bend::estimated_shift(&mut SoftBend, &system, beta, &orbit, &mut None)
-                .expect("an estimate")
+            estimate_of(&system, beta, &orbit, &mut None).expect("an estimate")
         });
         let (first, _) = estimates[0];
         let rate = crate::bend_integrated_rate(

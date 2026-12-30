@@ -336,6 +336,7 @@ impl Pes for Polynomial {
 }
 
 /// Two states and their coupling as a file has them.
+#[derive(Clone)]
 pub(crate) struct DiabaticStates {
     pub coordinates: Vec<String>,
     pub masses_amu: Vec<f64>,

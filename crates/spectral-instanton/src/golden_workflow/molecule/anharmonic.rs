@@ -31,9 +31,8 @@ pub(super) const LARGEST_SHARE: f64 = 0.3;
 /// Step of the gradients in standard deviations of the lowest level of a vibration. Two steps on
 /// each side are taken.
 const STEP: f64 = 0.125;
-/// Nodes for the half period of a product of three propagators. With 48 instead `ln Z` of a
-/// molecule with a vibration of `beta hbar omega = 100` changes by less than 1e-9.
-const TIMES: usize = 64;
+/// Nodes in each part of [`half_period`].
+const TIMES: usize = 16;
 
 /// Two directions or three give the same derivative from different gradients.
 #[derive(Clone, Copy, Debug)]
@@ -137,6 +136,25 @@ struct Expansion {
     /// How the turn `a` changes along the vibration `k` while the molecule turns about `b`:
     /// `x[(a * turns + b) * vibrations + k]`.
     turning: Vec<f64>,
+}
+
+/// Times from 0 to half of `beta` with their weights. The parts double in length from one period
+/// of the `fastest` vibration on, because its propagator falls within that time at any
+/// temperature.
+fn half_period(beta: f64, fastest: f64) -> Result<Vec<[f64; 2]>, SiError> {
+    let rule = gauss_legendre_rule(TIMES)?;
+    let mut end = 0.5 * beta;
+    let mut times = Vec::new();
+    loop {
+        let start = if end * fastest > 1.0 { 0.5 * end } else { 0.0 };
+        let half = 0.5 * (end - start);
+        let nodes = rule.nodes.iter().zip(&rule.weights);
+        times.extend(nodes.map(|(x, weight)| [start + half * (x + 1.0), half * weight]));
+        if start == 0.0 {
+            return Ok(times);
+        }
+        end = start;
+    }
 }
 
 /// The turns about the principal axes of a molecule, each with its length.
@@ -331,9 +349,8 @@ impl Expansion {
             None => beta / 12.0,
         };
         let widths: Vec<f64> = (0..size).map(width).collect();
-        let rule = gauss_legendre_rule(TIMES)?;
-        // From the hop to half the period, and the other half is the same.
-        let times: Vec<f64> = rule.nodes.iter().map(|x| 0.25 * beta * (x + 1.0)).collect();
+        let fastest = self.frequencies.iter().copied().fold(0.0, f64::max);
+        let times = half_period(beta, fastest)?;
         let propagator = |k: usize, time: f64| match self.frequencies.get(k) {
             Some(w) => {
                 let ends = (-w * time).exp() + (-w * (beta - time)).exp();
@@ -342,7 +359,7 @@ impl Expansion {
             None => beta / 12.0 - 0.5 * time + 0.5 * time * time / beta,
         };
         let over_time: Vec<Vec<f64>> = (0..size)
-            .map(|k| times.iter().map(|time| propagator(k, *time)).collect())
+            .map(|k| times.iter().map(|[time, _]| propagator(k, *time)).collect())
             .collect();
         let (third, fourth) = (&self.third[way as usize], &self.fourth[way as usize]);
         let along: Vec<f64> = (0..size)
@@ -362,14 +379,14 @@ impl Expansion {
         let tadpoles = 0.125 * beta * exact_dot_f64(&squares, &soft);
         // All of these are positive.
         let mut sunset = 0.0;
-        for (at, weight) in rule.weights.iter().enumerate() {
+        for (at, [_, weight]) in times.iter().enumerate() {
             let g: Vec<f64> = over_time.iter().map(|own| own[at]).collect();
             let mut sum = 0.0;
             for (pair, row) in third.chunks_exact(size).enumerate() {
                 let row: f64 = row.iter().zip(&g).map(|(t, g)| t * t * g).sum();
                 sum += g[pair / size] * g[pair % size] * row;
             }
-            sunset += beta / 12.0 * 0.5 * beta * weight * sum;
+            sunset += beta / 6.0 * weight * sum;
         }
         let turned = |a: usize, b: usize, k: usize| self.turning[(a * self.turns + b) * n + k];
         let mut turn = Vec::new();
@@ -567,6 +584,20 @@ mod tests {
                         (own - known).abs() < 0.01 * known.abs(),
                         "{own} {known} {way:?}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_times_resolve_a_stiff_vibration_in_the_cold() {
+        for fastest in [1e-3, 0.02, 1.0] {
+            for beta in [10.0, 1e3, 1e5] {
+                let times = half_period(beta, fastest).unwrap();
+                for rate in [0.1 * fastest, fastest, 3.0 * fastest] {
+                    let sum: f64 = times.iter().map(|[t, w]| w * (-rate * t).exp()).sum();
+                    let exact = -(-0.5 * beta * rate).exp_m1() / rate;
+                    assert!((sum / exact - 1.0).abs() < 1e-12, "{fastest} {beta} {rate}");
                 }
             }
         }

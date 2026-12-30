@@ -13,16 +13,20 @@ use crate::two_passes::{farthest, straightens, Pointer};
 use crate::{linalg, Pes, SiError};
 
 /// Energy at the place where the harmonic one is a quantum, in quanta, below which the line
-/// is followed. Two passes with a ridge of 3.5 quanta between them have this.
-const LOW: f64 = 0.75;
+/// is followed. Two passes with a ridge of 9 quanta between them have this.
+const LOW: f64 = 0.84;
+/// The same with a ridge of 3.5 quanta. Behind a higher one the pass lies farther away and is
+/// wider than a step of [`FAR_STEP`].
+const FAR: f64 = 0.75;
 /// The same, below which the levels on the line say how far the second pass moves the rate.
 /// Next to a higher ridge an orbit through both passes gains more than they show.
 const LEVELS_BELOW: f64 = 0.5;
 /// Step along the line in widths of the ground state, the most of them, and the energy in
 /// quanta at which it ends.
 const STEP: f64 = 0.2;
+const FAR_STEP: f64 = 0.5;
 const MOST_STEPS: usize = 60;
-const TOO_HIGH: f64 = 4.0;
+const TOO_HIGH: f64 = 9.0;
 /// Part of a quantum that a place has to lie below the ridge.
 const BEHIND: f64 = 0.02;
 /// The energy in quanta below which that place can be a pass that takes part. Behind the hill
@@ -97,7 +101,8 @@ pub(crate) fn look<P: Pes>(
             if !end.is_finite() || *end >= LOW * quantum {
                 continue;
             }
-            let Some((energy, start)) = behind(pes, system, *quantum, width, *side)? else {
+            let step = if *end < FAR * quantum { STEP } else { FAR_STEP };
+            let Some((energy, start)) = behind(pes, system, *quantum, width, side * step)? else {
                 continue;
             };
             let lower = best.as_ref().is_none_or(|(least, _)| energy < *least);
@@ -116,18 +121,18 @@ pub(crate) fn look<P: Pes>(
     Ok(best.map(|(_, line)| line))
 }
 
-/// Where the energy stops to fall behind the first ridge on one side.
+/// Where the energy stops to fall behind the first ridge, in steps of so many widths.
 fn behind<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     quantum: f64,
     width: &[f64],
-    side: f64,
+    step: f64,
 ) -> Result<Option<(f64, Vec<f64>)>, SiError> {
     let mut ridge = 0.0_f64;
     let mut lowest: Option<(f64, Vec<f64>)> = None;
     for i in 1..=MOST_STEPS {
-        let place = moved(system, width, side * STEP * i as f64);
+        let place = moved(system, width, step * i as f64);
         let energy = energies(pes, system, std::slice::from_ref(&place))?[0];
         if !energy.is_finite() || energy > TOO_HIGH * quantum {
             break;
@@ -294,6 +299,20 @@ mod tests {
         let beta = 1.0 / (crate::KB_DEFAULT * 161.4);
         let change = line.change(&levels, beta);
         assert!((4.0..7.0).contains(&change), "{change}");
+    }
+
+    #[test]
+    fn a_ridge_of_five_to_eight_quanta_leads_to_the_place_behind_it() {
+        for quanta in [5.0_f64, 6.5, 8.0] {
+            let mut pes = Ridge {
+                ridge: Some(8.0 * (quanta / APART).powi(2) / MASS),
+                calls: 0,
+            };
+            let line = pes.look().expect("a second pass");
+            let width = (pes.curvature() * MASS).powf(-0.25);
+            assert!((line.pointer.start[1] + APART).abs() < 0.5 * FAR_STEP * width);
+            assert!(!line.measures && pes.calls < 40, "{}", pes.calls);
+        }
     }
 
     /// By differences on 1200 points, in kcal/mol.

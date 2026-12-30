@@ -239,7 +239,7 @@ A saddle can have a second pass next to it, or a shoulder: a flat place beside i
 
 The orbits of the row point to such a place, without a call of the surface. At and above the crossover the orbits closest to it point. The search for the place takes about 50 gradients and one or two Hessians for the whole report.
 
-An orbit does not lean towards a second pass that nothing couples to the reaction, such as a mirror image. So where a row has no pointer, the run takes two energies along each vibration of the saddle, one to each side, at the place where the harmonic energy is one quantum. If one of them is below three quarters of a quantum, it follows that line, with 10 to 60 energies more, and a low place behind a ridge is the pointer. Where neither shows a place, both objects are null, and the calls are in the =evaluations= of =crossover=.
+An orbit does not lean towards a second pass that nothing couples to the reaction, such as a mirror image. So where a row has no pointer, the run takes two energies along each vibration of the saddle, one to each side, at the place where the harmonic energy is one quantum. If one of them is below 0.84 quanta, it follows that line, with 10 to 60 energies more, and a low place behind a ridge is the pointer. Where neither shows a place, both objects are null, and the calls are in the =evaluations= of =crossover=.
 
 The object of the report has the place:
 

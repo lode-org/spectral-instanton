@@ -61,11 +61,18 @@ const FOLLOWED: f64 = 3.0;
 /// its part.
 const FOUND: f64 = 0.05;
 const NEAR: f64 = 1.0;
-/// Times and places of the small strip that brings the path near its place.
-const SMALL: [usize; 2] = [5, 4];
-/// Rounds with the surface, and Newton steps between two of them.
+/// Times and places of the small strip that brings the path near its place. With fewer of
+/// them the path is not found on some barriers with a ridge of 4 quanta or more.
+const SMALL: [usize; 2] = [8, 6];
+/// Rounds with the surface, and Newton steps between two of them. The steps also end after
+/// so many in a row that are no shorter than [`SHORTER`] of the shortest before.
 const ROUNDS: usize = 14;
 const NEWTON: usize = 60;
+const STALLED: usize = 12;
+const SHORTER: f64 = 0.9;
+/// While each step is shorter than this part of the one before, Newton's method keeps the
+/// second variation, which takes most of the time.
+const KEEPS: f64 = 0.3;
 /// Largest weight of the ends of the range of `y`. What lies beyond has about this part
 /// in the rate.
 const END_WEIGHT: f64 = 1.0e-4;
@@ -1844,6 +1851,11 @@ impl Table {
     }
 
     fn vary(&self, z: ArrayView2<'_, f64>) -> Variation {
+        self.varied(z, true)
+    }
+
+    /// Without `all` the second variation stays empty.
+    fn varied(&self, z: ArrayView2<'_, f64>, all: bool) -> Variation {
         let (steps, half, k, n) = (self.steps, self.steps / 2, z.ncols(), self.y.len());
         let step = self.step();
         let (v, g): (Vec<_>, Vec<_>) = (0..=half).map(|i| self.at(i, z)).unzip();
@@ -1883,8 +1895,9 @@ impl Table {
             let row = bend / step + &force[folded(i, steps)] * step;
             gradient.row_mut(i).assign(&row);
         }
-        let mut second = vec![vec![Array2::zeros((k, k)); steps]; half + 1];
-        for i in 0..=half {
+        let rows = if all { half + 1 } else { 0 };
+        let mut second = vec![vec![Array2::zeros((k, k)); steps]; rows];
+        for i in 0..rows {
             let mut own = &curvature[i] * step;
             for a in 0..n {
                 let g = g[i].row(a);
@@ -1901,9 +1914,10 @@ impl Table {
                 }
             }
             second[i][0] = own;
-            // From this step on, through the end of the period.
+            // The path is the same forth and back, so the steps `i` and `j` have the block of
+            // `steps - j` and `steps - i`.
             let mut between = Scaled::one(n);
-            for j in i + 1..steps {
+            for j in i + 1..=(steps - i).min(steps - 1) {
                 between = Scaled::new(between.matrix.dot(&factors[j - 1]), between.log);
                 let scale = (between.log + after[j].log + before[i].log - log_trace).exp();
                 let back = after[j].matrix.dot(&before[i].matrix);
@@ -1923,6 +1937,9 @@ impl Table {
                 }
                 if j <= half {
                     second[j][steps - (j - i)] = found.t().to_owned();
+                }
+                if j >= half {
+                    second[steps - j][j - i] = found.t().to_owned();
                 }
                 second[i][j - i] = found;
             }
@@ -2030,13 +2047,29 @@ fn hold(a: &mut [f64], fixed: &[Vec<f64>], shift: f64) {
 /// The path in half the period on the table alone, by Newton's method.
 fn newton(table: &Table, start: &Array2<f64>, rigid: usize) -> Result<Array2<f64>, SiError> {
     let mut z = start.clone();
+    let mut known = None;
+    let [mut before, mut shortest] = [f64::INFINITY; 2];
+    let mut stalled = 0;
     for _ in 0..NEWTON {
-        let largest = newton_step(table, &mut z, rigid, LONGEST, false)?;
+        let largest = newton_step(table, &mut z, rigid, LONGEST, false, &mut known)?;
         if !largest.is_finite() {
             break;
         }
         if largest < 1.0e-6 {
             return Ok(z);
+        }
+        if largest > LONGEST || largest > KEEPS * before {
+            known = None;
+        }
+        before = largest;
+        if largest < SHORTER * shortest {
+            shortest = largest;
+            stalled = 0;
+        } else {
+            stalled += 1;
+            if stalled == STALLED {
+                break;
+            }
         }
     }
     Err(SiError::runtime(
@@ -2047,12 +2080,15 @@ fn newton(table: &Table, start: &Array2<f64>, rigid: usize) -> Result<Array2<f64
 /// Moves the path `z` by one step of Newton's method, by no more than `longest` in any
 /// component, and returns what the whole step has there. With `follow` it goes up along
 /// the softest direction and down along all others, whatever their curvatures are here.
+/// `known` is the second variation for [`linalg::solve`] from a step before, or gets that of
+/// this one.
 fn newton_step(
     table: &Table,
     z: &mut Array2<f64>,
     rigid: usize,
     longest: f64,
     follow: bool,
+    known: &mut Option<Vec<f64>>,
 ) -> Result<f64, SiError> {
     let (steps, k) = (table.steps, z.ncols());
     let fixed = fixed_means(rigid, k, steps);
@@ -2060,11 +2096,10 @@ fn newton_step(
         let mean: f64 = (0..steps).map(|i| z[[folded(i, steps), axis]]).sum::<f64>() / steps as f64;
         z.column_mut(axis).iter_mut().for_each(|v| *v -= mean);
     }
-    let here = table.vary(z.view());
-    let (mut second, places) = here.sector(true);
-    let size = places.len() * k;
-    let mut force: Vec<f64> = (places.iter())
-        .flat_map(|&i| {
+    let here = table.varied(z.view(), known.is_none());
+    let size = (steps / 2 + 1) * k;
+    let mut force: Vec<f64> = (0..=steps / 2)
+        .flat_map(|i| {
             let weight = even_weight(i, steps);
             here.gradient
                 .row(i)
@@ -2073,8 +2108,12 @@ fn newton_step(
                 .map(move |g| -weight * g)
         })
         .collect();
-    let scale = (0..size).map(|i| second[i * size + i]).sum::<f64>() / size as f64;
-    hold(&mut second, &fixed, scale);
+    let second = &*known.get_or_insert_with(|| {
+        let (mut second, _) = here.sector(true);
+        let scale = (0..size).map(|i| second[i * size + i]).sum::<f64>() / size as f64;
+        hold(&mut second, &fixed, scale);
+        second
+    });
     for v in &fixed {
         let c = dot(v, &force);
         force.iter_mut().zip(v).for_each(|(f, v)| *f -= c * v);
@@ -2084,7 +2123,7 @@ fn newton_step(
         return Ok(f64::INFINITY);
     }
     let mut step = if follow {
-        let (values, vectors) = linalg::eigh(&second, size)?;
+        let (values, vectors) = linalg::eigh(second, size)?;
         let mut step = vec![0.0; size];
         for (mode, value) in values.iter().enumerate() {
             let along: f64 = (0..size).map(|a| vectors[a * size + mode] * force[a]).sum();
@@ -2094,7 +2133,7 @@ fn newton_step(
         }
         step
     } else {
-        linalg::solve(&second, size, &force)?
+        linalg::solve(second, size, &force)?
     };
     for (i, row) in step.chunks_exact_mut(k).enumerate() {
         let weight = even_weight(i, steps);
@@ -2257,7 +2296,7 @@ impl<'a> Solver<'a> {
                     // strip does not reach it. One step still leads towards it.
                     let mut z = table.z.clone();
                     let rigid = self.frame.rigid;
-                    let largest = newton_step(&table, &mut z, rigid, FOLLOWED, true)?;
+                    let largest = newton_step(&table, &mut z, rigid, FOLLOWED, true, &mut None)?;
                     if largest.is_finite() {
                         Ok(z)
                     } else {
@@ -2694,7 +2733,9 @@ pub(crate) fn shared_rate<P: Pes>(
     } else {
         None
     };
-    if let Some(anchor) = close {
+    // That path is known at its ratio to [`ANCHOR_CLOSE`] only. A row between the two takes
+    // its own.
+    if let Some(anchor) = close.filter(|anchor| ratio <= anchor.family.coldest()) {
         let [ln_kappa, numerical, model] = anchor.rate(ratio)?;
         return Ok(Shared {
             ln_kappa: still.level + ln_kappa + still.bent - passes.ln(),
@@ -2705,15 +2746,18 @@ pub(crate) fn shared_rate<P: Pes>(
             ridge: still.ridge,
         });
     }
-    let orbit = orbit.ok_or_else(|| SiError::runtime("no orbit leads to the path"))?;
-    let found = solver
-        .shared(pes, &still, asked, solver.path_of(orbit)?)
+    let found = match orbit {
         // The orbit about one pass can be far from the path that cuts the corner between both.
-        .or_else(|error| {
-            solver
-                .shared_from_waves(pes, &still, asked)
-                .map_err(|_| error)
-        })?;
+        Some(orbit) => {
+            (solver.shared(pes, &still, asked, solver.path_of(orbit)?)).or_else(|error| {
+                solver
+                    .shared_from_waves(pes, &still, asked)
+                    .map_err(|_| error)
+            })?
+        }
+        None if ratio < ANCHOR => solver.shared_from_waves(pes, &still, asked)?,
+        None => return Err(SiError::runtime("no orbit leads to the path")),
+    };
     let uniform = found.own.uniform_with_share(share)?;
     Ok(Shared {
         ln_kappa: still.level + uniform.ln_kappa + still.bent - passes.ln(),
@@ -3065,6 +3109,53 @@ mod tests {
         };
         let far = place[1] * AMU.sqrt() / HALF;
         assert!((far - 2.0).abs() < 0.2, "{far}");
+    }
+
+    /// Against differences of the first one, for a path that is the same forth and back.
+    #[test]
+    fn the_second_variation_is_the_slope_of_the_first() {
+        const H: f64 = 1.0e-5;
+        let (steps, half, k) = (8, 4, 2);
+        let y: Vec<f64> = (0..9).map(|n| 0.5 * f64::from(n) - 2.0).collect();
+        let wave =
+            |i: usize, n: usize, c: usize| (0.7 * i as f64 + 0.3 * n as f64 + c as f64).sin();
+        let of = |width: usize, value: &dyn Fn(usize, usize, usize) -> f64| -> Vec<Array2<f64>> {
+            (0..=half)
+                .map(|i| Array2::from_shape_fn((y.len(), width), |(n, c)| value(i, n, c)))
+                .collect()
+        };
+        let table = Table {
+            beta: 4.0,
+            steps,
+            v: Array2::from_shape_fn((half + 1, y.len()), |(i, n)| y[n] * y[n] + wave(i, n, 0)),
+            g: of(k, &|i, n, c| wave(i, n, c)),
+            // The mixed curvature is the same both ways.
+            h: of(k * k, &|i, n, c| wave(i, n, c.count_ones() as usize)),
+            kinetic: kinetic(&y, 0.5),
+            z: Array2::zeros((half + 1, k)),
+            y: y.clone(),
+        };
+        let z = Array2::from_shape_fn((half + 1, k), |(i, c)| 0.3 * wave(i, 1, c));
+        let second = table.vary(z.view()).second;
+        for j in 0..=half {
+            for c in 0..k {
+                let [up, down] = [H, -H].map(|h| {
+                    let mut z = z.clone();
+                    z[[j, c]] += h;
+                    table.varied(z.view(), false).gradient
+                });
+                for i in 0..=half {
+                    for b in 0..k {
+                        let slope = (up[[i, b]] - down[[i, b]]) / (2.0 * H);
+                        let mut found = second[i][(j + steps - i) % steps][[b, c]];
+                        if j % half != 0 {
+                            found += second[i][steps - j - i][[b, c]];
+                        }
+                        assert!((slope - found).abs() < 1.0e-6, "{i} {j}: {slope} {found}");
+                    }
+                }
+            }
+        }
     }
 
     /// Three atoms with a barrier in the difference of their two distances. The potential of

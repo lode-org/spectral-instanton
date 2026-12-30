@@ -840,6 +840,47 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_behind_a_ridge_of_five_quanta_is_found() {
+        // Quanta are `apart·(m·ridge/8)^½`.
+        let ridge = 8.0 * (5.0_f64 / 0.9).powi(2) / AMU * HARTREE_TO_KCAL_MOL;
+        let pes = Uncoupled {
+            ridge,
+            apart: 0.9,
+            closed: false,
+        };
+        let row = &pes.rates(&[260.0]).results[0];
+        let second = row.second_pass.as_ref().expect("a second pass");
+        assert_eq!((&second.refusal, row.status), (&None, "ok"));
+        assert_eq!(rate(row).0, Formula::TwoPasses);
+    }
+
+    #[test]
+    fn a_row_just_before_the_anchor_has_a_rate_in_line_with_its_neighbours() {
+        // The path of the anchor ends at 1.3480 times the crossover here, not at 1.35, and the
+        // rows at 151.7 and 151.6 K lie between the two.
+        let pes = TwoPasses {
+            depth: 0.6,
+            two: true,
+        };
+        let report = pes.rates(&[151.8, 151.7, 151.6, 151.5]);
+        let ln_kappa: Vec<f64> = report
+            .results
+            .iter()
+            .map(|row| {
+                let second = row.second_pass.as_ref().expect("a second pass");
+                assert_eq!((&second.refusal, row.status), (&None, "ok"));
+                let (formula, ln_kappa, _) = rate(row);
+                assert_eq!(formula, Formula::TwoPasses);
+                ln_kappa
+            })
+            .collect();
+        for pair in ln_kappa.windows(2) {
+            let step = pair[1] - pair[0];
+            assert!((step - 0.007).abs() < 0.002, "{ln_kappa:?}");
+        }
+    }
+
+    #[test]
     fn a_pass_behind_a_low_ridge_that_no_search_finds_makes_the_row_uncertain() {
         let kelvin = [260.0, 170.0];
         let open = Uncoupled::LOW.rates(&kelvin);

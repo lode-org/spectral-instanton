@@ -3943,7 +3943,7 @@ impl Molecule {
                     .filter(|rate| rate.is_finite()),
                 ln_error: found
                     .filter(|solved| !solved.comes_back() && !solved.is_unconfirmed())
-                    .filter(|solved| !solved.has_unknown_error())
+                    .filter(|solved| !solved.has_unknown_error() && !solved.has_unknown_width())
                     .and_then(|solved| solved.whole_error(self.engines.is_none())),
                 action: found.map(|solved| solved.path.orbit.action()),
                 product_time_fraction: found.map(Solved::product_share),
@@ -4011,8 +4011,7 @@ fn has_flat_seam(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bo
 
 /// Whether nothing is known about the error of this width.
 fn has_unknown_width(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
-    let mut seams = solved.iter().flatten().flatten().filter_map(|own| own.seam);
-    seams.any(|seam| seam.ln_error.is_none())
+    (solved.iter().flatten().flatten()).any(Solved::has_unknown_width)
 }
 
 /// Whether so much comes back in one of the channels that the first pass is no rate.
@@ -4121,6 +4120,11 @@ impl Solved {
     fn has_unknown_error(&self) -> bool {
         self.passages.needs_harmonic_check()
             && (self.check.quadratic.as_ref()).is_ok_and(QuadraticCheck::is_beyond_singularity)
+    }
+
+    /// Whether nothing is known about the error of the width of the seam.
+    fn has_unknown_width(&self) -> bool {
+        self.seam.is_some_and(|seam| seam.ln_error.is_none())
     }
 
     /// The logarithm of [`Miss`], and 0 where it is not known.
@@ -9788,6 +9792,23 @@ mod tests {
             path,
             line: None,
         }
+    }
+
+    #[test]
+    fn a_crossing_with_an_unknown_width_has_no_error_of_its_own() {
+        let molecule = pyramid([LIGHT; 3], false);
+        let beta = 1.0 / (KB_HARTREE * 8_000.0);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let errors = [None, Some(SeamWidth::unknown())].map(|seam| {
+            let solved = Solved {
+                error: Some(0.1),
+                seam,
+                ..solved_with_rate_one(channel, beta)
+            };
+            molecule.records(&Ok(vec![Ok(solved)]), |own| own.log)[0].ln_error
+        });
+        assert!(errors[0].is_some(), "{errors:?}");
+        assert_eq!(errors[1], None);
     }
 
     /// The deuterium crosses at one place and the light hydrogens at two, all with the same rate.

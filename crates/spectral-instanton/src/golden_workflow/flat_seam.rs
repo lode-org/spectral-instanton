@@ -60,6 +60,15 @@ pub(super) struct SeamWidth {
 }
 
 impl SeamWidth {
+    #[cfg(test)]
+    pub fn unknown() -> Self {
+        Self {
+            ln_error: None,
+            swing: 0.0,
+            others: None,
+        }
+    }
+
     /// Whether the second derivatives do not say how wide the seam is.
     pub fn is_flat(self) -> bool {
         let exceeds = |error: f64| self.others.is_some_and(|others| error >= others);

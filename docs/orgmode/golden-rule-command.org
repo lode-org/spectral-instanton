@@ -833,7 +833,7 @@ Isotopes make some of them different. =channels= in a row has one entry for each
 | =masses_amu=               | Masses at the crossing point, in the order of the atoms in its file.       |
 | =equivalent_crossings=     | Number of crossings of this kind.                                          |
 | =rate_per_s=               | Rate through all of them.                                                  |
-| =ln_error=                 | As =ln_rate_error=, or as =ln_error= without the part of $\rho$, with its noise. Null when the molecule comes back to this crossing point, or when [[*Warnings of a molecule][a singularity]] leaves the error unknown. |
+| =ln_error=                 | As =ln_rate_error=, or as =ln_error= without the part of $\rho$, with its noise. Null when the molecule comes back to this crossing point, or when [[*Warnings of a molecule][a singularity]] leaves the error unknown, and when nothing is known about the width of a [[*A flat seam of the two states][flat seam]]. |
 | =action=, =product_time_fraction=, =stationary_temperature_k= | Those of its path. The last one is for a fixed energy. |
 | =harmonic_ratio_to_exact=  | As for the row, on the harmonic surfaces of this kind.                     |
 | =instanton_over_exact_on_line= | Only with engines: the ratio of a [[*Check of an instanton between engines][check on a line]]. |

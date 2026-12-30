@@ -523,17 +523,13 @@ fn resolved<'m, 'p, P: Pes>(
         let settled = match sums {
             Ok((ref now, shorter, _)) => {
                 let before = last.replace(*now);
-                *of_times = before.map_or(0.0, |before| (now.total() - before.total()).abs());
                 let of_step = shorter.map_or(0.0, |shorter| (now.total() - shorter).abs());
                 let enough = of_step.min(MOST_OF_STEP * settings.settled);
-                let same = before.is_some() && *of_times <= settings.settled.max(enough);
-                let of_parts = before.map_or(0.0, |before| now.moved_from(&before));
-                if same && along.has_coupling_only() && of_parts > settings.settled {
-                    *of_times = of_parts;
-                    !along.can_refine()
-                } else {
-                    same
-                }
+                let every_part = along.has_coupling_only().then(|| !along.can_refine());
+                let settled;
+                (settled, *of_times) =
+                    unchanged(before, now, settings.settled.max(enough), every_part);
+                settled
             }
             // Too few times can give the path a wrong number of negative modes.
             Err(SiError::Index { .. }) => false,
@@ -550,6 +546,26 @@ fn resolved<'m, 'p, P: Pes>(
             let ring = Loop::new(pes, system, beta, n, motions, path, along)?;
             return Ok((ring, sums));
         }
+    }
+}
+
+/// Whether twice the times change the sum by no more than `accepted`, and by how much.
+/// `every_part` asks the same of each of its parts, and has whether this is the finest
+/// grid.
+fn unchanged(
+    before: Option<Diagrams>,
+    now: &Diagrams,
+    accepted: f64,
+    every_part: Option<bool>,
+) -> (bool, f64) {
+    let Some(before) = before else {
+        return (false, 0.0);
+    };
+    let change = (now.total() - before.total()).abs();
+    let of_parts = now.moved_from(&before);
+    match every_part {
+        Some(finest) if change <= accepted && of_parts > accepted => (finest, of_parts),
+        _ => (change <= accepted, change),
     }
 }
 
@@ -1646,6 +1662,92 @@ pub(crate) mod tests {
                 *o += random_sign(&mut self.random, self.noise);
             }
             Ok(out)
+        }
+    }
+
+    /// The sums of a cold atom with two stiff vibrations across its path, on 8, 16 and 32
+    /// steps. The first two agree by chance, and the third shows that both are wrong.
+    #[test]
+    fn a_sum_whose_parts_still_move_is_not_settled() {
+        let of = |quartic, tadpoles, sunset, jacobian| Diagrams {
+            quartic,
+            tadpoles,
+            sunset,
+            jacobian,
+        };
+        let steps = [
+            of(-0.08885, -0.00803, 0.11190, -0.01233),
+            of(-0.09454, -0.00425, 0.11736, -0.01183),
+            of(-0.03796, -0.00426, 0.11722, -0.01174),
+        ];
+        let accepted = 5e-3;
+        let [first, second, third] = steps;
+        assert!((second.total() - first.total()).abs() < accepted);
+        assert!((third.total() - second.total()).abs() > 0.05);
+        assert!(unchanged(Some(first), &second, accepted, None).0);
+        assert!(!unchanged(Some(first), &second, accepted, Some(false)).0);
+        // On the finest grid it is taken, with the change of the parts as its error.
+        let (settled, error) = unchanged(Some(first), &second, accepted, Some(true));
+        assert!(settled && error > 2.0 * accepted, "{error}");
+        assert!(!unchanged(Some(second), &third, accepted, Some(true)).0);
+        assert!(!unchanged(None, &third, accepted, Some(true)).0);
+        assert_eq!(
+            unchanged(Some(third), &third, accepted, Some(false)),
+            (true, 0.0)
+        );
+    }
+
+    /// The orbit moved to the other temperature gives what a second orbit gives.
+    #[test]
+    fn the_change_with_temperature_is_that_between_two_orbits() {
+        let mut tube = BentTube {
+            barrier: 0.02,
+            width: 0.9,
+            radius: 1.7,
+            spring: 0.05,
+            swell: 0.6,
+        };
+        let masses = [20.0 * 1_822.888_486_209; 3];
+        let x_ts = tube.top();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: tube.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let stiffest = (tube.spring * 1.6 / masses[0]).sqrt();
+        let settings = PathSettings {
+            settled: 1e-4,
+            ..PathSettings::default()
+        };
+        for kelvin in [42.0, 30.0] {
+            let mut gamma = Vec::new();
+            let mut change = None;
+            for shift in [0.0, -0.01, 0.01_f64] {
+                let beta = 1.0 / (crate::KB_DEFAULT * kelvin * shift.exp());
+                let orbit = orbit_of(&mut tube, &system, beta).1;
+                let (sum, mut along) =
+                    coupling_sum(&mut tube, &system, beta, stiffest, &[], &orbit, &settings)
+                        .expect("a sum");
+                gamma.push(sum.gamma);
+                change = change.or_else(|| {
+                    coupling_with_temperature(
+                        &mut tube,
+                        &system,
+                        beta,
+                        &[],
+                        &orbit,
+                        &sum,
+                        &mut along,
+                    )
+                    .ok()
+                });
+            }
+            let (change, orbits) = (change.expect("a change"), (gamma[2] - gamma[1]) / 0.02);
+            println!("{kelvin} {} {change} {orbits}", gamma[0]);
+            assert!(orbits.abs() > 0.05);
+            assert!((change - orbits).abs() < 0.05 * orbits.abs());
         }
     }
 

@@ -407,6 +407,32 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_whose_first_order_changes_fast_with_temperature_is_not_ok() {
+        let marked = |change: Option<f64>, refusal: Option<&str>| {
+            let mut row = plain(Some(0.01));
+            let summary = row.path_coupling.as_mut().expect("a coupling");
+            summary.change_with_temperature = change;
+            summary.refusal = refusal.map(str::to_string);
+            mark(&mut row);
+            (row.status, row.warning)
+        };
+        assert_eq!(marked(Some(-0.74), None), ("ok", None));
+        // Where it was not asked for, as next to the crossover.
+        assert_eq!(marked(None, None), ("ok", None));
+        let (status, warning) = marked(Some(1.25), None);
+        assert_eq!(status, UNCERTAIN);
+        let warning = warning.expect("a warning");
+        assert!(
+            warning.contains("by +0.12 in ln kappa for 10 %"),
+            "{warning}"
+        );
+        assert!(warning.contains("+1.25"), "{warning}");
+        let (status, warning) = marked(None, Some("no ring"));
+        assert_eq!(status, UNCERTAIN);
+        assert!(warning.expect("a warning").contains("no ring"));
+    }
+
+    #[test]
     fn a_rate_with_a_large_or_unknown_first_order_is_not_ok() {
         let marked = |mut row: RateRecord| {
             mark(&mut row);

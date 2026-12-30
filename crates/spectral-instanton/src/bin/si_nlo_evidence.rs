@@ -56,14 +56,14 @@ impl ActionChart for Model {
     }
 }
 
-fn nlo_ladder() -> serde_json::Value {
+fn nlo_ladder() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let amplitude = Amplitude {
         value: 1.0,
         gradient: vec![A1, 0.0],
         hessian: vec![vec![A2, 0.0], vec![0.0, 0.0]],
     };
     let z = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
-    let r = projected_nlo(&mut Model, &z, &amplitude, NloOptions::default()).unwrap();
+    let r = projected_nlo(&mut Model, &z, &amplitude, NloOptions::default())?;
     let gamma = r.terms.total();
     let gauss_norm = |hbar: f64| 2.0 * std::f64::consts::PI * hbar / (H[0] * H[1]).sqrt();
     let mut rows = Vec::new();
@@ -87,15 +87,15 @@ fn nlo_ladder() -> serde_json::Value {
             "residual": log_ratio - hbar * gamma,
         }));
     }
-    json!({
+    Ok(json!({
         "terms": r.terms.array(),
         "gamma": gamma,
         "directional_calls": r.diagnostics.directional_calls,
         "ladder": rows,
-    })
+    }))
 }
 
-fn measure_record() -> serde_json::Value {
+fn measure_record() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let (g1, g2, length) = (3.0, 7.0, 16.0);
     let (count, kmax) = (5344usize, 8.0);
     let dk = kmax / count as f64;
@@ -109,22 +109,22 @@ fn measure_record() -> serde_json::Value {
             (k * k, 2.0 * k * t * dk)
         })
         .collect();
-    let jacobi = lanczos(&x, &w, 64).unwrap();
+    let jacobi = lanczos(&x, &w, 64)?;
     let betas = [0.2, 0.5, 1.0, 2.0];
     let ranks: Vec<_> = betas
         .iter()
         .map(|&b| {
-            json!({
+            Ok::<_, SiError>(json!({
                 "beta": b,
-                "rank": compression_rank(&jacobi, 0.0, &[b], 1e-3).unwrap(),
-            })
+                "rank": compression_rank(&jacobi, 0.0, &[b], 1e-3)?,
+            }))
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
     let mut brackets = Vec::new();
     for m in [4, 8, 16, 32] {
         for &beta in &betas {
             let exact = log_laplace(&x, &w, beta);
-            let (lo, hi) = thermal_bracket(&jacobi, m, 0.0, beta).unwrap();
+            let (lo, hi) = thermal_bracket(&jacobi, m, 0.0, beta)?;
             brackets.push(json!({
                 "rank": m, "beta": beta,
                 "lower": (lo - exact).exp_m1(), "upper": (hi - exact).exp_m1(),
@@ -132,7 +132,7 @@ fn measure_record() -> serde_json::Value {
             }));
         }
     }
-    json!({"masses": count, "lanczos": jacobi.rank(), "ranks": ranks, "brackets": brackets})
+    Ok(json!({"masses": count, "lanczos": jacobi.rank(), "ranks": ranks, "brackets": brackets}))
 }
 
 fn composition_record() -> serde_json::Value {
@@ -169,7 +169,7 @@ fn eig2(m: [f64; 4]) -> [f64; 2] {
 /// Energy and the `A`, `B`, `D` matrices of a 2×2 block, row-major.
 type Block2 = (f64, [f64; 4], [f64; 4], [f64; 4]);
 
-fn resonant_record() -> serde_json::Value {
+fn resonant_record() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let lambda = 1.1;
     // Two noncommuting 2×2 blocks and one singlet.
     let blocks: [Block2; 2] = [
@@ -247,11 +247,11 @@ fn resonant_record() -> serde_json::Value {
     let thermal: Vec<_> = [0.5, 2.0, 4.0]
         .iter()
         .map(|&tau| {
-            let (k0, k1) = thermal_coefficients(&traces, lambda, tau).unwrap();
-            json!({"tau": tau, "k0": k0, "k1": k1})
+            let (k0, k1) = thermal_coefficients(&traces, lambda, tau)?;
+            Ok::<_, SiError>(json!({"tau": tau, "k0": k0, "k1": k1}))
         })
-        .collect();
-    json!({"lambda": lambda, "ladder": rows, "thermal": thermal})
+        .collect::<Result<_, _>>()?;
+    Ok(json!({"lambda": lambda, "ladder": rows, "thermal": thermal}))
 }
 
 fn loops_record() -> serde_json::Value {
@@ -391,10 +391,9 @@ fn eckart(e_abs: f64, v0: f64, a: f64, hbar: f64) -> f64 {
     1.0 / (1.0 + ratio)
 }
 
-fn normal_form_record() -> serde_json::Value {
+fn normal_form_record() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let lambda = 2.0_f64.sqrt();
     let hbars = [0.24, 0.12, 0.06, 0.03];
-    // Two-dimensional benchmark: exp(−x²) + ω²y²/2 + (g x + k x²) exp(−x²) y².
     let (omega, g, k) = (0.9, 0.12, 0.08);
     let mut t3 = vec![0.0; 8];
     symmetric(2, 3, &[0, 1, 1], 2.0 * g, &mut t3);
@@ -402,7 +401,7 @@ fn normal_form_record() -> serde_json::Value {
     t4[0] = 12.0;
     symmetric(2, 4, &[0, 0, 1, 1], 4.0 * k, &mut t4);
     let start = Instant::now();
-    let nf2 = saddle_normal_form(lambda, &[omega], &t3, &t4).unwrap();
+    let nf2 = saddle_normal_form(lambda, &[omega], &t3, &t4)?;
     let build2 = start.elapsed().as_secs_f64();
     let mut rows2 = Vec::new();
     for hbar in hbars {
@@ -411,14 +410,13 @@ fn normal_form_record() -> serde_json::Value {
             rows2.push(json!({"hbar": hbar, "e": e, "lo": lo, "nlo": nlo}));
         }
     }
-    // Three-dimensional 1:1 block: exp(−x²) + ω²(y² + w²)/2 + exp(−x²)(k x² y w + q y⁴).
     let (k3, q3) = (0.08, 0.04);
     let c3 = vec![0.0; 27];
     let mut q4 = vec![0.0; 81];
     q4[0] = 12.0;
     symmetric(3, 4, &[1, 1, 1, 1], 24.0 * q3, &mut q4);
     symmetric(3, 4, &[0, 0, 1, 2], 2.0 * k3, &mut q4);
-    let nf3 = saddle_normal_form(lambda, &[omega, omega], &c3, &q4).unwrap();
+    let nf3 = saddle_normal_form(lambda, &[omega, omega], &c3, &q4)?;
     let mut rows3 = Vec::new();
     for hbar in hbars {
         for e in [0.0, 0.75, 1.5] {
@@ -426,8 +424,7 @@ fn normal_form_record() -> serde_json::Value {
             rows3.push(json!({"hbar": hbar, "e": e, "lo": lo, "nlo": nlo}));
         }
     }
-    // One-dimensional Eckart barrier V₀ sech²(x/a), V₀ = a = 1.
-    let nf1 = saddle_normal_form(lambda, &[], &[0.0], &[16.0]).unwrap();
+    let nf1 = saddle_normal_form(lambda, &[], &[0.0], &[16.0])?;
     let single = nf1.channel(&[]);
     let mut rows1 = Vec::new();
     for hbar in [0.16, 0.08, 0.04, 0.02, 0.01] {
@@ -440,14 +437,14 @@ fn normal_form_record() -> serde_json::Value {
         }
         rows1.push(json!({"hbar": hbar, "lo": lo_err, "nlo": nlo_err}));
     }
-    json!({
+    Ok(json!({
         "benchmark": {
             "a": nf2.a, "b": nf2.b[0], "c": nf2.c[0], "d_weyl": nf2.d_weyl, "d": nf2.d,
             "build_seconds": build2, "rows": rows2,
         },
         "resonant": {"block_coupling": nf3.block_coupling, "a": nf3.a, "d": nf3.d, "rows": rows3},
         "eckart": rows1,
-    })
+    }))
 }
 
 /// Exact thermal transform `(τ/ħ)∫ e^{τ(V₀−E)/ħ} T(E) dE` of `V₀ sech² x`
@@ -476,7 +473,7 @@ fn eckart_thermal(tau: f64, hbar: f64) -> Result<f64, SiError> {
 fn matched_record() -> Result<serde_json::Value, SiError> {
     let lambda = 2.0_f64.sqrt();
     let c = 2.0 * std::f64::consts::PI / lambda;
-    let nf = saddle_normal_form(lambda, &[], &[0.0], &[16.0]).unwrap();
+    let nf = saddle_normal_form(lambda, &[], &[0.0], &[16.0])?;
     let blocks = vec![nf.channel(&[])];
     let action =
         |d: f64| 2.0 * std::f64::consts::PI * 2.0_f64.sqrt() * (1.0 - (1.0 - d).max(0.0).sqrt());
@@ -495,7 +492,7 @@ fn matched_record() -> Result<serde_json::Value, SiError> {
         for r in ratios {
             let tau = r * c;
             let exact = eckart_thermal(tau, hbar)?;
-            let k = matched_thermal(&blocks, lambda, tau, hbar, &prim, 8000).unwrap();
+            let k = matched_thermal(&blocks, lambda, tau, hbar, &prim, 8000)?;
             let qnf = thermal_coefficients(&blocks, lambda, tau)
                 .ok()
                 .map(|(k0, k1)| (k0 + hbar * k1) / exact - 1.0);
@@ -510,16 +507,16 @@ fn matched_record() -> Result<serde_json::Value, SiError> {
     Ok(json!({"lambda": lambda, "rows": rows}))
 }
 
-fn main() -> Result<(), SiError> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let record = json!({
-        "projected_nlo": nlo_ladder(),
-        "reaction_measure": measure_record(),
+        "projected_nlo": nlo_ladder()?,
+        "reaction_measure": measure_record()?,
         "composition": composition_record(),
-        "resonant_blocks": resonant_record(),
+        "resonant_blocks": resonant_record()?,
         "ordered_loops": loops_record(),
-        "normal_form": normal_form_record(),
+        "normal_form": normal_form_record()?,
         "matched_thermal": matched_record()?,
     });
-    println!("{}", serde_json::to_string_pretty(&record).unwrap());
+    println!("{}", serde_json::to_string_pretty(&record)?);
     Ok(())
 }

@@ -233,10 +233,16 @@ impl Jacobi {
             let [far, near] = jacobi.moments(jacobi.lengths(x));
             near / far
         };
-        (0..3)
+        let first = Self::new(masses, 0);
+        (1..3)
             .map(|apart| Self::new(masses, apart))
-            .min_by(|a, b| part(a).total_cmp(&part(b)))
-            .expect("three arrangements")
+            .fold(first, |best, cand| {
+                if part(&cand).total_cmp(&part(&best)).is_lt() {
+                    cand
+                } else {
+                    best
+                }
+            })
     }
 }
 

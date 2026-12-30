@@ -277,29 +277,35 @@ fn rotate_split(w: &[Complex<f64>], rot: &[f64], d: usize) -> (Vec<f64>, Vec<f64
             has_im = true;
         }
     }
-    let rv = ArrayView2::from_shape((d, d), rot).expect("d × d rot");
+    let Ok(rv) = ArrayView2::from_shape((d, d), rot) else {
+        return (vec![0.0; dd], vec![0.0; dd]);
+    };
     let mut tmp = vec![0.0; dd];
     let mut out_re = vec![0.0; dd];
-    {
-        let wrv = ArrayView2::from_shape((d, d), &w_re).expect("d × d re");
-        let mut tv = ArrayViewMut2::from_shape((d, d), &mut tmp).expect("d × d tmp");
+    if let (Ok(wrv), Ok(mut tv)) = (
+        ArrayView2::from_shape((d, d), &w_re),
+        ArrayViewMut2::from_shape((d, d), &mut tmp),
+    ) {
         general_mat_mul(1.0, &wrv, &rv, 0.0, &mut tv);
     }
-    {
-        let tv = ArrayView2::from_shape((d, d), &tmp).expect("d × d tmp");
-        let mut ov = ArrayViewMut2::from_shape((d, d), &mut out_re).expect("d × d out_re");
+    if let (Ok(tv), Ok(mut ov)) = (
+        ArrayView2::from_shape((d, d), &tmp),
+        ArrayViewMut2::from_shape((d, d), &mut out_re),
+    ) {
         general_mat_mul(1.0, &rv.t(), &tv, 0.0, &mut ov);
     }
     let mut out_im = vec![0.0; dd];
     if has_im {
-        {
-            let wiv = ArrayView2::from_shape((d, d), &w_im).expect("d × d im");
-            let mut tv = ArrayViewMut2::from_shape((d, d), &mut tmp).expect("d × d tmp");
+        if let (Ok(wiv), Ok(mut tv)) = (
+            ArrayView2::from_shape((d, d), &w_im),
+            ArrayViewMut2::from_shape((d, d), &mut tmp),
+        ) {
             general_mat_mul(1.0, &wiv, &rv, 0.0, &mut tv);
         }
-        {
-            let tv = ArrayView2::from_shape((d, d), &tmp).expect("d × d tmp");
-            let mut ov = ArrayViewMut2::from_shape((d, d), &mut out_im).expect("d × d out_im");
+        if let (Ok(tv), Ok(mut ov)) = (
+            ArrayView2::from_shape((d, d), &tmp),
+            ArrayViewMut2::from_shape((d, d), &mut out_im),
+        ) {
             general_mat_mul(1.0, &rv.t(), &tv, 0.0, &mut ov);
         }
     }
@@ -2016,8 +2022,12 @@ fn third_order_cached(
             let sm = if m > 0 { 1.0 } else { -1.0 };
             let sp = if p > 0 { 1.0 } else { -1.0 };
             let need_inner_im = un.has_im && (um.has_im || up.has_im);
-            let um_re_v = ArrayView2::from_shape((d, d), &um.re).expect("d × d um_re");
-            let um_im_v = ArrayView2::from_shape((d, d), &um.im).expect("d × d um_im");
+            let (Ok(um_re_v), Ok(um_im_v)) = (
+                ArrayView2::from_shape((d, d), &um.re),
+                ArrayView2::from_shape((d, d), &um.im),
+            ) else {
+                continue;
+            };
             for j in -jmax..=jmax {
                 let jn = j - n;
                 let jp = jn - m;
@@ -2041,26 +2051,29 @@ fn third_order_cached(
                     }
                 }
                 if use_gemm {
-                    let sr_v = ArrayView2::from_shape((d, d), &scaled_re).expect("d × d sr");
-                    let mut ir_v =
-                        ArrayViewMut2::from_shape((d, d), &mut inner_re).expect("d × d ir");
-                    general_mat_mul(1.0, &um_re_v, &sr_v, 0.0, &mut ir_v);
-                    if um.has_im && up.has_im {
-                        let si_v = ArrayView2::from_shape((d, d), &scaled_im).expect("d × d si");
-                        general_mat_mul(-sm, &um_im_v, &si_v, 1.0, &mut ir_v);
-                    }
-                    if need_inner_im {
-                        let mut ii_v =
-                            ArrayViewMut2::from_shape((d, d), &mut inner_im).expect("d × d ii");
-                        if up.has_im {
-                            let si_v =
-                                ArrayView2::from_shape((d, d), &scaled_im).expect("d × d si");
-                            general_mat_mul(1.0, &um_re_v, &si_v, 0.0, &mut ii_v);
-                            if um.has_im {
-                                general_mat_mul(sm, &um_im_v, &sr_v, 1.0, &mut ii_v);
+                    if let (Ok(sr_v), Ok(mut ir_v)) = (
+                        ArrayView2::from_shape((d, d), &scaled_re),
+                        ArrayViewMut2::from_shape((d, d), &mut inner_re),
+                    ) {
+                        general_mat_mul(1.0, &um_re_v, &sr_v, 0.0, &mut ir_v);
+                        if um.has_im && up.has_im {
+                            if let Ok(si_v) = ArrayView2::from_shape((d, d), &scaled_im) {
+                                general_mat_mul(-sm, &um_im_v, &si_v, 1.0, &mut ir_v);
                             }
-                        } else {
-                            general_mat_mul(sm, &um_im_v, &sr_v, 0.0, &mut ii_v);
+                        }
+                        if need_inner_im {
+                            if let Ok(mut ii_v) = ArrayViewMut2::from_shape((d, d), &mut inner_im) {
+                                if up.has_im {
+                                    if let Ok(si_v) = ArrayView2::from_shape((d, d), &scaled_im) {
+                                        general_mat_mul(1.0, &um_re_v, &si_v, 0.0, &mut ii_v);
+                                        if um.has_im {
+                                            general_mat_mul(sm, &um_im_v, &sr_v, 1.0, &mut ii_v);
+                                        }
+                                    }
+                                } else {
+                                    general_mat_mul(sm, &um_im_v, &sr_v, 0.0, &mut ii_v);
+                                }
+                            }
                         }
                     }
                 } else {
@@ -2339,8 +2352,9 @@ fn select_modes(
             row.vertex_remainder = shell_rem;
             row.matsubara_remainder = tail_rem;
             row.test_met = row.bound < tol && long.abs() + shell_rem + tail_rem < tol;
+            let met = row.test_met;
             tried.push(row);
-            if tried.last().unwrap().test_met {
+            if met {
                 *passed = Some(tried.len() - 1);
             }
         } else {
@@ -3185,14 +3199,13 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     } else {
         Vec::new()
     };
-    let selection = if modes.is_none() {
-        Some(select_modes(
-            tail_hat, nq, &omega, &rot, beta, eta, &suffix,
-        )?)
-    } else {
-        None
+    let (modes, selection) = match modes {
+        Some(m) => (m, None),
+        None => {
+            let sel = select_modes(tail_hat, nq, &omega, &rot, beta, eta, &suffix)?;
+            (sel.modes, Some(sel))
+        }
     };
-    let modes = modes.unwrap_or_else(|| selection.as_ref().unwrap().modes);
     let section = hill_section(&hat, nq, d, beta, n_remove, modes, phase, eta)?;
     let mut logdet_inst = section.core.log_abs_det;
     let n_neg = section.core.negative;

@@ -67,7 +67,14 @@ struct ActionObjective<P> {
 
 impl<P: Pes + Send> ActionObjective<P> {
     fn checked_residual_and_action(&self, x: ArrayView1<f64>) -> Result<(f64, Vec<f64>), SiError> {
-        let coeff = x.as_slice().expect("coefficients are contiguous");
+        let owned;
+        let coeff = match x.as_slice() {
+            Some(slice) => slice,
+            None => {
+                owned = x.to_vec();
+                &owned
+            }
+        };
         let m = dealias_m(self.k_count);
         let mut pes = self.pes.lock().map_err(|_| {
             SiError::runtime("poisoned mutex while evaluating the action objective")

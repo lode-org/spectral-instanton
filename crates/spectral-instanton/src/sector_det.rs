@@ -2256,7 +2256,11 @@ where
     P: Pes,
 {
     /// Announce the next products along `directions`.
-    fn expect<'v>(&mut self, x: &[f64], directions: impl Iterator<Item = &'v Vec<f64>>) {
+    fn announce_directions<'v>(
+        &mut self,
+        x: &[f64],
+        directions: impl Iterator<Item = &'v Vec<f64>>,
+    ) {
         let mut pairs = directions.map(|v| (x.to_vec(), v.clone()));
         if self.independent {
             self.pes.expect_independent_products(&mut pairs);
@@ -2313,7 +2317,7 @@ where
         let e = self.problem.basis;
         let mut out = Vec::with_capacity(ys.len());
         let directions = self.directions(ys);
-        self.expect(x, directions.iter());
+        self.announce_directions(x, directions.iter());
         for v in &directions {
             let hv = self.product(x, v)?;
             let mut w = vec![0.0; dim];
@@ -2491,7 +2495,7 @@ where
             [high, low]
         };
         let words: Vec<[Vec<f64>; 2]> = ys.iter().map(split).collect();
-        self.expect(x, words.iter().flatten());
+        self.announce_directions(x, words.iter().flatten());
         let mut out = Vec::with_capacity(ys.len());
         for [high, low] in &words {
             let hv_high = self.product(x, high)?;
@@ -9533,7 +9537,9 @@ pub fn segment_monodromy<P: Pes>(
                 } => Some((
                     bar,
                     certified,
-                    held_flat.take().expect("the held monodromy"),
+                    held_flat
+                        .take()
+                        .ok_or_else(|| SiError::runtime("missing held monodromy"))?,
                 )),
                 DiagonalStep::Hold => {
                     held_flat = Some(table[0].clone());

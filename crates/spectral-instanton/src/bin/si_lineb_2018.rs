@@ -119,7 +119,10 @@ impl GatedSurface {
         let physical = ledger.clone();
         let counted: GateCallback = Box::new(move |x| {
             let value = raw(x)?;
-            match *active_phase.lock().expect("evaluation phase") {
+            let phase = *active_phase
+                .lock()
+                .map_err(|_| SiError::runtime("evaluation phase lock poisoned"))?;
+            match phase {
                 EvaluationPhase::Seed => physical.gradient_row(spectral_instanton::Phase::Saddle),
                 EvaluationPhase::Optimization => {
                     physical.gradient_row(spectral_instanton::Phase::Orbit)
@@ -139,7 +142,9 @@ impl GatedSurface {
     }
 
     fn phase(&self, phase: EvaluationPhase) {
-        *self.phase.lock().expect("evaluation phase") = phase;
+        if let Ok(mut guard) = self.phase.lock() {
+            *guard = phase;
+        }
     }
 
     /// An energy probe used only to locate a turning point.  It still passes
@@ -337,7 +342,11 @@ fn load_f64(path: &Path) -> Result<Vec<f64>, String> {
     }
     Ok(bytes
         .chunks_exact(8)
-        .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk")))
+        .map(|chunk| {
+            f64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ])
+        })
         .collect())
 }
 
@@ -864,7 +873,10 @@ fn half_trajectory(splines: &PathSplines) -> Result<Vec<TrajectoryPoint>, String
         velocity: 0.0,
     }];
     loop {
-        let current = *trajectory.last().expect("initial trajectory point");
+        let current = trajectory
+            .last()
+            .copied()
+            .ok_or_else(|| "empty trajectory".to_string())?;
         let a0 = acceleration(splines, current.s, current.velocity)?;
         let proposed_s = current.s
             + DYNAMICS_TIME_STEP * current.velocity
@@ -1340,11 +1352,10 @@ fn run_target(
     let built = if system == "coupled" {
         Ok(make_coupled(limit))
     } else {
-        make_cbe(
-            cbe.expect("validated CBE library"),
-            saddle_file.expect("validated CBE saddle"),
-            limit,
-        )
+        match (cbe, saddle_file) {
+            (Some(lib), Some(saddle)) => make_cbe(lib, saddle, limit),
+            _ => Err("CBE system requires both library and saddle paths".to_string()),
+        }
     };
     let (surface, masses, saddle) = match built {
         Ok(value) => value,
@@ -1430,12 +1441,11 @@ fn run_target(
             Err(error) => break Err(error),
         };
         proposal_points.push((got.energy, got.temperature));
-        completed.push(got);
-        let latest = completed.last().expect("just pushed a converged path");
         let temperature_roundoff = f64::EPSILON * target.temperature.abs();
-        if (latest.temperature - target.temperature).abs() <= temperature_roundoff {
-            break Ok(latest.clone());
+        if (got.temperature - target.temperature).abs() <= temperature_roundoff {
+            break Ok(got);
         }
+        completed.push(got);
         if let Some((low, high)) = target_bracket(&completed, target.temperature) {
             let error = inversion_error(low, high, target.temperature);
             // The canonical action is the exponential part of ln(kappa);

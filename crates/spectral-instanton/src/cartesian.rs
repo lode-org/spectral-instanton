@@ -50,7 +50,7 @@ impl<P: Pes + Send> Objective<f64> for PesObjective<P> {
     }
 
     fn eval(&self, x: ArrayView1<f64>) -> f64 {
-        let xs = x.as_slice().expect("cartesian x is contiguous").to_vec();
+        let xs = x.to_vec();
         let mut pes = self.pes.lock().unwrap_or_else(|e| e.into_inner());
         pes.evaluate(&xs, 1, self.n_dof, 0).energy[0]
     }
@@ -58,7 +58,7 @@ impl<P: Pes + Send> Objective<f64> for PesObjective<P> {
 
 impl<P: Pes + Send> Gradient<f64> for PesObjective<P> {
     fn grad(&self, x: ArrayView1<f64>) -> Array1<f64> {
-        let xs = x.as_slice().expect("cartesian x is contiguous").to_vec();
+        let xs = x.to_vec();
         let mut pes = self.pes.lock().unwrap_or_else(|e| e.into_inner());
         // A zero gradient would read as converged; the step refuses instead.
         match pes.evaluate(&xs, 1, self.n_dof, 1).gradient {
@@ -109,25 +109,30 @@ impl<P: Pes + Send> Objective<f64> for BorrowedPesObjective<'_, P> {
 
     fn eval(&self, x: ArrayView1<f64>) -> f64 {
         let mut pes = self.pes.lock().unwrap_or_else(|err| err.into_inner());
-        pes.evaluate(
-            x.as_slice().expect("Cartesian coordinates are contiguous"),
-            1,
-            self.n_dof,
-            0,
-        )
-        .energy[0]
+        let owned;
+        let xs = match x.as_slice() {
+            Some(slice) => slice,
+            None => {
+                owned = x.to_vec();
+                &owned
+            }
+        };
+        pes.evaluate(xs, 1, self.n_dof, 0).energy[0]
     }
 }
 
 impl<P: Pes + Send> Gradient<f64> for BorrowedPesObjective<'_, P> {
     fn grad(&self, x: ArrayView1<f64>) -> Array1<f64> {
         let mut pes = self.pes.lock().unwrap_or_else(|err| err.into_inner());
-        let state = pes.evaluate(
-            x.as_slice().expect("Cartesian coordinates are contiguous"),
-            1,
-            self.n_dof,
-            1,
-        );
+        let owned;
+        let xs = match x.as_slice() {
+            Some(slice) => slice,
+            None => {
+                owned = x.to_vec();
+                &owned
+            }
+        };
+        let state = pes.evaluate(xs, 1, self.n_dof, 1);
         match state.gradient {
             Some(gradient) if gradient.len() == self.n_dof => Array1::from_vec(gradient),
             _ => std::panic::panic_any(MissingReactantGradient),

@@ -708,9 +708,14 @@ impl<P: Pes + Send> ChirpedActionObjective<P> {
     }
 
     fn eval_and_grad_unfallible(&self, x: ArrayView1<f64>) -> (f64, Vec<f64>) {
-        let slice = x
-            .as_slice()
-            .expect("ChirpedActionObjective input must be contiguous");
+        let owned;
+        let slice = match x.as_slice() {
+            Some(s) => s,
+            None => {
+                owned = x.to_vec();
+                &owned
+            }
+        };
         match self.checked_action_and_grad(slice) {
             Ok(pair) => pair,
             Err(err) => {

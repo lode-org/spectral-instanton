@@ -83,6 +83,14 @@ impl EnvelopeMatrix {
         })
     }
 
+    pub(crate) fn empty() -> Self {
+        Self {
+            first: Vec::new(),
+            start: vec![0],
+            vals: Vec::new(),
+        }
+    }
+
     /// Dimension.
     pub fn dim(&self) -> usize {
         self.first.len()
@@ -527,10 +535,10 @@ pub fn optical_wing(
         y = Some(r.thin_R().to_owned());
         sigma = Some(s_next);
     }
-    Ok(OpticalWing {
-        sigma: sigma.expect("non-empty wing"),
-        y: y.expect("non-empty wing"),
-    })
+    let (Some(sigma), Some(y)) = (sigma, y) else {
+        return Err(SiError::value("empty optical wing"));
+    };
+    Ok(OpticalWing { sigma, y })
 }
 
 /// Real factor `F^{1/2}` of the real optical matrix `F = Re(Y* Y)`: the left

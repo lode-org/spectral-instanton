@@ -317,7 +317,10 @@ impl GroupedSlab {
         let couplings = groups.windows(2).map(|w| calc(&w[0], &w[1])).collect();
         let center_g = [-1isize, 0, 1];
         let center = calc(&center_g, &center_g);
-        let c_center = calc(groups.last().expect("nx ≥ 2"), &center_g);
+        let c_center = groups.last().map_or_else(
+            || Mat::zeros(0, center.ncols()),
+            |group| calc(group, &center_g),
+        );
         let n1 = dim(1);
         let n0 = dim(0);
         let perm = (n1 + n0..2 * n1 + n0)
@@ -364,7 +367,10 @@ impl GroupedSlab {
                 .solve_in_place_with_conj(Conj::No, z.as_mut());
             prev = Some(z);
         }
-        self.c_center.transpose() * prev.expect("non-empty")
+        match prev {
+            Some(p) => self.c_center.transpose() * p,
+            None => Mat::zeros(self.c_center.ncols(), self.c_center.ncols()),
+        }
     }
 
     /// Transmission `P(E)`.
@@ -665,7 +671,10 @@ impl LocalClosed {
                 .solve_in_place_with_conj(Conj::No, z.as_mut());
             prev = Some(z);
         }
-        let r = off[last - 1].transpose() * prev.expect("at least one lead group");
+        let r = match prev {
+            Some(p) => off[last - 1].transpose() * p,
+            None => Mat::zeros(b[last].nrows(), b[last].ncols()),
+        };
         let n = r.nrows();
         let l = Mat::<c64>::from_fn(n, n, |i, j| r[(self.perm[i], self.perm[j])]);
         let mut z = b[last].clone();
@@ -753,7 +762,9 @@ impl FullSparse {
         }
         let base = SparseColMat::try_new_from_triplets(n, n, &trip)
             .map_err(|e| SiError::runtime(format!("full grid assembly: {e:?}")))?;
-        let diag = (0..n).map(|j| value_index(&base, j, j)).collect();
+        let diag: Vec<usize> = (0..n)
+            .map(|j| value_index(&base, j, j))
+            .collect::<Result<_, _>>()?;
         let symbolic = SymbolicLu::try_new(base.symbolic())
             .map_err(|e| SiError::runtime(format!("full grid symbolic: {e:?}")))?;
         Ok(Self {
@@ -820,14 +831,14 @@ impl FullSparse {
 }
 
 /// Index into the value array of the stored entry `(i, j)` of a CSC matrix.
-fn value_index<T>(a: &SparseColMat<usize, T>, i: usize, j: usize) -> usize {
+fn value_index<T>(a: &SparseColMat<usize, T>, i: usize, j: usize) -> Result<usize, SiError> {
     let sym = a.symbolic();
     let at = sym
         .row_idx_of_col_raw(j)
         .iter()
         .position(|&r| r == i)
-        .expect("entry is in the stored pattern");
-    sym.col_ptr()[j] + at
+        .ok_or_else(|| SiError::runtime("missing stored matrix entry"))?;
+    Ok(sym.col_ptr()[j] + at)
 }
 
 /// Response-enriched slice basis.
@@ -1016,7 +1027,9 @@ fn assemble_j(
             first[r] = f;
         }
     }
-    let mut j = EnvelopeMatrix::zeros(first).expect("envelope rows are lower");
+    let Ok(mut j) = EnvelopeMatrix::zeros(first) else {
+        return EnvelopeMatrix::empty();
+    };
     // rows (s, block row index) → global; Re block at base, Im block at base + dim.
     let mut put = |s: usize, t: usize, row_im: bool, col_im: bool, m: &Mat<f64>, sign: f64| {
         let ro = base[s] + if row_im { dims[s] } else { 0 };
@@ -1518,10 +1531,10 @@ impl Hybrid {
                 let at = rows
                     .iter()
                     .position(|&i| i == j)
-                    .expect("explicit diagonal");
-                d.symbolic().col_ptr()[j] + at
+                    .ok_or_else(|| SiError::runtime("missing explicit diagonal entry"))?;
+                Ok(d.symbolic().col_ptr()[j] + at)
             })
-            .collect();
+            .collect::<Result<Vec<_>, SiError>>()?;
         hy.d_symbolic = Some(
             SymbolicLlt::try_new(d.symbolic(), Side::Lower)
                 .map_err(|e| SiError::runtime(format!("D symbolic: {e:?}")))?,
@@ -1913,11 +1926,18 @@ fn block_mul(y: &mut Mat<c64>, row: usize, m: faer::MatRef<'_, c64>, x: &Mat<c64
 pub fn wing_direct(h: &Hybrid, e: f64) -> Result<(Mat<c64>, Mat<f64>), SiError> {
     let sizes: Vec<usize> = h.wing_h.iter().map(Mat::nrows).collect();
     let n: usize = sizes.iter().sum();
-    let mut off = vec![0];
-    for s in &sizes {
-        off.push(off.last().unwrap() + s);
+    let mut off = Vec::with_capacity(sizes.len() + 1);
+    let mut acc = 0usize;
+    off.push(acc);
+    for &s in &sizes {
+        acc += s;
+        off.push(acc);
     }
-    let m = h.wing_c.last().unwrap().ncols();
+    let m = h
+        .wing_c
+        .last()
+        .ok_or_else(|| SiError::value("empty wing coupling list"))?
+        .ncols();
     let mut a = Mat::<c64>::zeros(n, n);
     let mut w = vec![0.0; n];
     for (k, blk) in h.wing_h.iter().enumerate() {

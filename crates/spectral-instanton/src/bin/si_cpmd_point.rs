@@ -35,22 +35,17 @@ fn mpi_rank() -> usize {
     .unwrap_or(0)
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     spectral_instanton::flags::check_or_exit(spectral_instanton::flags::Accepted {
         valued: &["--engine", "--frame", "--out", "--params"],
         switches: &[],
         positional: false,
     });
-    let engine = PathBuf::from(arg("--engine").expect("--engine"));
-    let params = PathBuf::from(arg("--params").expect("--params"));
-    let frame_arg = arg("--frame").expect("--frame");
-    // A `.list` frame names one "<geometry.con> <result.txt>" pair per line:
-    // the points are evaluated in order on one engine, so each SCF starts from
-    // the orbitals of the point before it. A point whose result already
-    // exists is skipped, so a resubmitted task picks up where it stopped.
+    let engine = PathBuf::from(arg("--engine").ok_or("--engine is required")?);
+    let params = PathBuf::from(arg("--params").ok_or("--params is required")?);
+    let frame_arg = arg("--frame").ok_or("--frame is required")?;
     let jobs: Vec<(PathBuf, PathBuf)> = if frame_arg.ends_with(".list") {
-        std::fs::read_to_string(&frame_arg)
-            .unwrap_or_else(|e| panic!("{frame_arg}: {e}"))
+        std::fs::read_to_string(&frame_arg)?
             .lines()
             .filter_map(|l| {
                 let mut w = l.split_whitespace();
@@ -60,13 +55,12 @@ fn main() {
     } else {
         vec![(
             PathBuf::from(&frame_arg),
-            PathBuf::from(arg("--out").expect("--out")),
+            PathBuf::from(arg("--out").ok_or("--out is required")?),
         )]
     };
     let rank0 = mpi_rank() == 0;
     let mut eng = cpmd::CpmdEngine::open(&engine, &params);
     for (geom, out) in jobs {
-        // Every rank sees the same files, so every rank skips the same points.
         if jobs_done(&out) {
             continue;
         }
@@ -83,6 +77,7 @@ fn main() {
             );
         }
     }
+    Ok(())
 }
 
 fn con_or_exit<T>(result: Result<T, cpmd::ConError>) -> T {

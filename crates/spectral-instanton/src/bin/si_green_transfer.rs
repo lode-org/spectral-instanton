@@ -89,9 +89,12 @@ fn inverse(mut a: Vec<f64>, n: usize) -> Vec<f64> {
         inv[i * n + i] = 1.0;
     }
     for col in 0..n {
-        let pivot = (col..n)
-            .max_by(|&x, &y| a[x * n + col].abs().total_cmp(&a[y * n + col].abs()))
-            .unwrap();
+        let mut pivot = col;
+        for row in (col + 1)..n {
+            if a[row * n + col].abs() > a[pivot * n + col].abs() {
+                pivot = row;
+            }
+        }
         for k in 0..n {
             a.swap(col * n + k, pivot * n + k);
             inv.swap(col * n + k, pivot * n + k);
@@ -210,7 +213,7 @@ fn border(rng: &mut Lcg, d: usize, n: usize) -> SignedBorder {
     }
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     let d: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(12);
     let top: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(32768);
@@ -219,8 +222,8 @@ fn main() {
     for (dd, n) in [(2, 64), (4, 32), (6, 24)] {
         let nodes = chain(&mut rng, dd, n, 0.2);
         let bd = border(&mut rng, dd, n);
-        let gt = GreenTransfer::new(dd, &nodes, true, Some(&bd)).unwrap();
-        let fast = gt.contract(&nodes).unwrap();
+        let gt = GreenTransfer::new(dd, &nodes, true, Some(&bd))?;
+        let fast = gt.contract(&nodes)?;
         let (q, u, t) = dense(dd, &nodes, &bd);
         println!(
             "check d={dd} n={n} quartic_gap={:.3e} tadpole_gap={:.3e} sunset_gap={:.3e} norm_sq={:.17} anchor={:.3e}",
@@ -236,10 +239,10 @@ fn main() {
     while n <= top {
         let nodes = chain(&mut rng, d, n, 8.0 / n as f64);
         let start = Instant::now();
-        let gt = GreenTransfer::new(d, &nodes, true, None).unwrap();
+        let gt = GreenTransfer::new(d, &nodes, true, None)?;
         let factor = start.elapsed().as_secs_f64();
         let start = Instant::now();
-        let one = gt.contract(&nodes).unwrap();
+        let one = gt.contract(&nodes)?;
         let contract = start.elapsed().as_secs_f64();
         println!(
             "serial d={d} r={} n={n} factor_s={factor:.6} contract_s={contract:.6} gamma={:.12e} sunset={:.12e} norm_sq={:.17} dense_gib={:.3}",
@@ -253,38 +256,37 @@ fn main() {
     }
 
     let nodes = chain(&mut rng, d, top, 8.0 / top as f64);
-    let gt = GreenTransfer::new(d, &nodes, true, None).unwrap();
-    let reference = gt.contract(&nodes).unwrap();
+    let gt = GreenTransfer::new(d, &nodes, true, None)?;
+    let reference = gt.contract(&nodes)?;
     let max = std::thread::available_parallelism()
         .map(|x| x.get())
         .unwrap_or(1);
-    // Powers of two, then the whole node when it is not one.
     let mut counts: Vec<usize> = std::iter::successors(Some(1usize), |t| Some(t * 2))
         .take_while(|&t| t <= max)
         .collect();
-    if *counts.last().expect("one thread") != max {
+    if counts.last().copied() != Some(max) {
         counts.push(max);
     }
-    // The best of three runs, so a stray interrupt does not set the row.
-    let best_of = |threads: usize, gt: &GreenTransfer, nodes: &[ChainNode]| {
+    let best_of = |threads: usize,
+                   gt: &GreenTransfer,
+                   nodes: &[ChainNode]|
+     -> Result<(f64, spectral_instanton::ChainNlo), Box<dyn std::error::Error>> {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
-            .build()
-            .unwrap();
+            .build()?;
         let mut best = f64::INFINITY;
         let mut out = None;
         for _ in 0..3 {
             let start = Instant::now();
-            let many = pool
-                .install(|| gt.contract_chunked(nodes, threads))
-                .unwrap();
+            let many = pool.install(|| gt.contract_chunked(nodes, threads))?;
             best = best.min(start.elapsed().as_secs_f64());
             out = Some(many);
         }
-        (best, out.expect("three runs"))
+        let many = out.ok_or("no benchmark runs completed")?;
+        Ok((best, many))
     };
     for &threads in &counts {
-        let (wall, many) = best_of(threads, &gt, &nodes);
+        let (wall, many) = best_of(threads, &gt, &nodes)?;
         println!(
             "strong d={d} n={top} threads={threads} wall_s={wall:.6} sunset_gap={:.3e} gamma_gap={:.3e}",
             ((many.sunset - reference.sunset) / reference.sunset).abs(),
@@ -293,16 +295,16 @@ fn main() {
     }
     drop((nodes, gt));
 
-    // Weak scaling: a fixed number of nodes per thread.
     let per: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(1024);
     for &threads in &counts {
         let n = per * threads;
         let nodes = chain(&mut rng, d, n, 8.0 / n as f64);
-        let gt = GreenTransfer::new(d, &nodes, true, None).unwrap();
-        let (wall, many) = best_of(threads, &gt, &nodes);
+        let gt = GreenTransfer::new(d, &nodes, true, None)?;
+        let (wall, many) = best_of(threads, &gt, &nodes)?;
         println!(
             "weak d={d} n={n} per={per} threads={threads} wall_s={wall:.6} gamma={:.12e}",
             many.gamma
         );
     }
+    Ok(())
 }

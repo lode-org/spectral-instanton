@@ -318,14 +318,16 @@ fn exit_reason(pid: libc::pid_t) -> String {
 fn doubles(bytes: &[u8]) -> Vec<f64> {
     bytes
         .chunks_exact(8)
-        .map(|chunk| f64::from_ne_bytes(chunk.try_into().expect("eight bytes")))
+        .map(|c| f64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
         .collect()
 }
 
 fn read_message(pipe: &mut UnixStream) -> io::Result<(u8, Vec<u8>)> {
     let mut head = [0; 9];
     pipe.read_exact(&mut head)?;
-    let length = u64::from_ne_bytes(head[1..].try_into().expect("eight bytes"));
+    let length = u64::from_ne_bytes([
+        head[1], head[2], head[3], head[4], head[5], head[6], head[7], head[8],
+    ]);
     let mut payload = vec![0; length as usize];
     pipe.read_exact(&mut payload)?;
     Ok((head[0], payload))

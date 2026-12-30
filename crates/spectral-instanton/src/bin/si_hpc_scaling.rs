@@ -201,7 +201,7 @@ fn load_f64_file(path: &Path) -> Result<Vec<f64>, SiError> {
         std::fs::read(path).map_err(|e| SiError::runtime(format!("read {:?}: {e}", path)))?;
     Ok(bytes
         .chunks_exact(8)
-        .map(|w| f64::from_le_bytes(w.try_into().expect("f64")))
+        .map(|w| f64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]))
         .collect())
 }
 
@@ -317,8 +317,13 @@ fn fit_gp_surrogate(
     let orbit_dlpack = ChirpedOrbitDlpack::sample(cfg, c_modes, &masses_unit, &mut dl_pes, 1)?;
     let deriv_back = orbit_dlpack.pes.to_pes_deriv()?;
     let path_view = dlpack_as_array_view(&orbit_dlpack.path_q)?;
-    let path_slice = path_view.as_slice().unwrap();
-    let grad_slice = deriv_back.gradient.as_ref().unwrap();
+    let path_slice = path_view
+        .as_slice()
+        .ok_or_else(|| SiError::runtime("non-contiguous orbit path view"))?;
+    let grad_slice = deriv_back
+        .gradient
+        .as_ref()
+        .ok_or_else(|| SiError::runtime("missing orbit gradient"))?;
 
     let mut gp_kernel = ChirpedPhaseSpaceKernel::new(d, ell, amp)?;
     gp_kernel.set_gpu(gpu);
@@ -844,7 +849,8 @@ fn time_single_orbit(
         last = Some(r);
     }
     times.sort_by(|a, b| a.total_cmp(b));
-    Ok((last.unwrap(), times[times.len() / 2]))
+    let result = last.ok_or_else(|| SiError::runtime("no benchmark samples collected"))?;
+    Ok((result, times[times.len() / 2]))
 }
 
 fn main() -> Result<(), SiError> {

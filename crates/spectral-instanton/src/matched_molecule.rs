@@ -473,10 +473,13 @@ impl LeadingPrimitive {
             ln_a.push(value);
         }
         let log_amplitude = ClampedSpline::new(&d, &ln_a)?;
+        let Some(&depth) = d.last() else {
+            return Err(SiError::value("empty matched orbit depth grid"));
+        };
         Ok(Self {
             period,
             log_amplitude,
-            depth: *d.last().unwrap(),
+            depth,
             node_log_amplitude,
             action_gaps,
         })

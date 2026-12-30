@@ -103,9 +103,11 @@ pub(crate) fn check_atoms(symbols: &[String], x: &[f64]) -> Result<(), SiError> 
             .sum::<f64>()
             .sqrt()
     };
-    let farthest = (0..ATOM_SYMBOLS.len())
-        .max_by(|&a, &b| from_carbon(a).total_cmp(&from_carbon(b)))
-        .expect("the surface has atoms");
+    let Some(farthest) =
+        (0..ATOM_SYMBOLS.len()).max_by(|&a, &b| from_carbon(a).total_cmp(&from_carbon(b)))
+    else {
+        return refusal("the surface has no atoms".to_string());
+    };
     if from_carbon(farthest) > from_carbon(INCOMING) + INCOMING_MARGIN_BOHR {
         return refusal(format!(
             "in the geometry atom {} is the hydrogen farthest from the carbon",

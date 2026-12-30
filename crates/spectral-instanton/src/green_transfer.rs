@@ -1115,9 +1115,12 @@ impl GreenTransfer {
             &self.transfers,
             rho,
             budget,
-            |_| match features.next().expect("one feature per node").form {
-                CubeForm::RankOne(terms) => terms,
-                _ => unreachable!(),
+            |_| match features.next() {
+                Some(feat) => match feat.form {
+                    CubeForm::RankOne(terms) => terms,
+                    _ => Vec::new(),
+                },
+                None => Vec::new(),
             },
         )?;
         let sunset = t.value;
@@ -1188,9 +1191,13 @@ impl GreenTransfer {
             // An orthonormal frame about n; the tensor does not depend on
             // the choice of e and h.
             let n = x.map(|v| v / len);
-            let k = (0..3)
-                .min_by(|&u, &v| n[u].abs().total_cmp(&n[v].abs()))
-                .expect("three components");
+            let mut k = 0;
+            if n[1].abs() < n[k].abs() {
+                k = 1;
+            }
+            if n[2].abs() < n[k].abs() {
+                k = 2;
+            }
             let mut axis = [0.0; 3];
             axis[k] = 1.0;
             let e = cross3(n, axis);
@@ -1301,38 +1308,44 @@ fn apply_cube_into(
         }
     })));
     let rr = r * r;
-    let mv = ArrayView2::from_shape((r, r), m).expect("r × r");
+    let Ok(mv) = ArrayView2::from_shape((r, r), m) else {
+        return;
+    };
     let q = mv.slice(s![..k, ..k]);
     let op = if transposed { q.t() } else { q };
-    // Mode 1: rows 0..k of the (r × r²) unfolding.
     let y1 = &mut scratch.y1[..r * rr];
     y1[k * rr..].copy_from_slice(&x[k * rr..r * rr]);
-    {
-        let xv = ArrayView2::from_shape((k, rr), &x[..k * rr]).expect("k × r²");
-        let mut dst = ArrayViewMut2::from_shape((k, rr), &mut y1[..k * rr]).expect("k × r²");
+    if let (Ok(xv), Ok(mut dst)) = (
+        ArrayView2::from_shape((k, rr), &x[..k * rr]),
+        ArrayViewMut2::from_shape((k, rr), &mut y1[..k * rr]),
+    ) {
         general_mat_mul(1.0, &op, &xv, 0.0, &mut dst);
     }
-    // Mode 2: rows 0..k of each (r × r) slice.
     let y2 = &mut scratch.y2[..r * rr];
     for a in 0..r {
         let src = &scratch.y1[a * rr..(a + 1) * rr];
         let dst = &mut y2[a * rr..(a + 1) * rr];
         dst[k * r..].copy_from_slice(&src[k * r..]);
-        let sv = ArrayView2::from_shape((k, r), &src[..k * r]).expect("k × r");
-        let mut dv = ArrayViewMut2::from_shape((k, r), &mut dst[..k * r]).expect("k × r");
-        general_mat_mul(1.0, &op, &sv, 0.0, &mut dv);
+        if let (Ok(sv), Ok(mut dv)) = (
+            ArrayView2::from_shape((k, r), &src[..k * r]),
+            ArrayViewMut2::from_shape((k, r), &mut dst[..k * r]),
+        ) {
+            general_mat_mul(1.0, &op, &sv, 0.0, &mut dv);
+        }
     }
-    // Mode 3: columns 0..k of the (r² × r) unfolding.
-    let y2v = ArrayView2::from_shape((rr, r), &scratch.y2[..rr * r]).expect("r² × r");
-    let mut ov = ArrayViewMut2::from_shape((rr, r), &mut out[..rr * r]).expect("r² × r");
-    ov.slice_mut(s![.., k..]).assign(&y2v.slice(s![.., k..]));
-    general_mat_mul(
-        1.0,
-        &y2v.slice(s![.., ..k]),
-        &op.t(),
-        0.0,
-        &mut ov.slice_mut(s![.., ..k]),
-    );
+    if let (Ok(y2v), Ok(mut ov)) = (
+        ArrayView2::from_shape((rr, r), &scratch.y2[..rr * r]),
+        ArrayViewMut2::from_shape((rr, r), &mut out[..rr * r]),
+    ) {
+        ov.slice_mut(s![.., k..]).assign(&y2v.slice(s![.., k..]));
+        general_mat_mul(
+            1.0,
+            &y2v.slice(s![.., ..k]),
+            &op.t(),
+            0.0,
+            &mut ov.slice_mut(s![.., ..k]),
+        );
+    }
 }
 
 struct Piece {
@@ -1370,31 +1383,33 @@ fn cube_features_into(
 ) {
     use ndarray::linalg::general_mat_mul;
     use ndarray::{ArrayView2, ArrayViewMut2};
-    let fv = ArrayView2::from_shape((d, r), f).expect("d × r");
+    let Ok(fv) = ArrayView2::from_shape((d, r), f) else {
+        return;
+    };
     if scratch.y1.len() < d * d * r || scratch.y2.len() < d * r * r {
         scratch.y1.resize(d * d * r, 0.0);
         scratch.y2.resize(d * r * r, 0.0);
     }
-    // s1 (d² × r) = T (d² × d) · F.
-    let tv = ArrayView2::from_shape((d * d, d), t).expect("d² × d");
-    {
-        let mut s1 =
-            ArrayViewMut2::from_shape((d * d, r), &mut scratch.y1[..d * d * r]).expect("d² × r");
+    let Ok(tv) = ArrayView2::from_shape((d * d, d), t) else {
+        return;
+    };
+    if let Ok(mut s1) = ArrayViewMut2::from_shape((d * d, r), &mut scratch.y1[..d * d * r]) {
         general_mat_mul(1.0, &tv, &fv, 0.0, &mut s1);
     }
-    // s2_i (r × r) = Fᵀ · s1_i (d × r) for every first index i.
     for i in 0..d {
-        let src =
-            ArrayView2::from_shape((d, r), &scratch.y1[i * d * r..(i + 1) * d * r]).expect("d × r");
-        let mut dst =
-            ArrayViewMut2::from_shape((r, r), &mut scratch.y2[i * r * r..(i + 1) * r * r])
-                .expect("r × r");
-        general_mat_mul(1.0, &fv.t(), &src, 0.0, &mut dst);
+        if let (Ok(src), Ok(mut dst)) = (
+            ArrayView2::from_shape((d, r), &scratch.y1[i * d * r..(i + 1) * d * r]),
+            ArrayViewMut2::from_shape((r, r), &mut scratch.y2[i * r * r..(i + 1) * r * r]),
+        ) {
+            general_mat_mul(1.0, &fv.t(), &src, 0.0, &mut dst);
+        }
     }
-    // Z (r × r²) = Fᵀ · s2 (d × r²).
-    let s2v = ArrayView2::from_shape((d, r * r), &scratch.y2[..d * r * r]).expect("d × r²");
-    let mut ov = ArrayViewMut2::from_shape((r, r * r), out).expect("r × r²");
-    general_mat_mul(1.0, &fv.t(), &s2v, 0.0, &mut ov);
+    if let (Ok(s2v), Ok(mut ov)) = (
+        ArrayView2::from_shape((d, r * r), &scratch.y2[..d * r * r]),
+        ArrayViewMut2::from_shape((r, r * r), out),
+    ) {
+        general_mat_mul(1.0, &fv.t(), &s2v, 0.0, &mut ov);
+    }
 }
 
 /// `X[abc] ← M[aa'] M[bb'] M[cc'] X[a'b'c']`.

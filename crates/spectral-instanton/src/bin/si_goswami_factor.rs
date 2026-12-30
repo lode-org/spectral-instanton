@@ -1058,7 +1058,7 @@ fn cbe(#[cfg(feature = "capnp-wire")] rows: &mut Vec<GoswamiFactorRowData>) -> R
         .map_err(|e| SiError::runtime(format!("cbe saddle: {e}")))?;
     let x_ts: Vec<f64> = bytes
         .chunks_exact(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
         .collect();
     let masses = cbe_masses();
     let e_ts = pes.evaluate(&x_ts, 1, x_ts.len(), 0).energy[0];

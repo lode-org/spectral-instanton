@@ -282,7 +282,9 @@ impl Side {
         curved: bool,
     ) -> Result<Self, SiError> {
         let t_of_x = Spline::new(x.to_vec(), t.to_vec())?;
-        let x_end = *x.last().unwrap();
+        let Some(&x_end) = x.last() else {
+            return Err(SiError::value("empty branch coordinate slice"));
+        };
         let (te, t1, t2) = t_of_x.eval(x_end);
         let v_end = v_top - te * te;
         let slope = -2.0 * te * t1;
@@ -365,7 +367,10 @@ impl Side {
         if v.iter().any(|x| !x.is_finite()) {
             return Err(SiError::runtime("the supplied profile is not finite"));
         }
-        self.v_inf = *v.last().unwrap();
+        let Some(&v_inf) = v.last() else {
+            return Err(SiError::runtime("empty supplied profile"));
+        };
+        self.v_inf = v_inf;
         self.profile = Some((Spline::new(d, v)?, length));
         Ok(())
     }
@@ -438,7 +443,9 @@ impl InvertedBarrier {
         if nodes.len() < 5 {
             return Err(SiError::value("the inversion needs five or more orbits"));
         }
-        let top = *nodes.last().unwrap();
+        let Some(&top) = nodes.last() else {
+            return Err(SiError::value("the inversion needs five or more orbits"));
+        };
         if top.0.abs() > 1.0e-12 || !(top.1 > 0.0) {
             return Err(SiError::value(
                 "the inversion needs the collapsed orbit at the barrier top",
@@ -591,7 +598,9 @@ impl InvertedBarrier {
         if nodes.len() < 5 {
             return Err(SiError::value("the inversion needs five or more orbits"));
         }
-        let top = *nodes.last().unwrap();
+        let Some(&top) = nodes.last() else {
+            return Err(SiError::value("the inversion needs five or more orbits"));
+        };
         if top.0.abs() > 1.0e-12 || !(top.1 > 0.0) {
             return Err(SiError::value(
                 "the inversion needs the collapsed orbit at the barrier top",

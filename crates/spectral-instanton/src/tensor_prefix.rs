@@ -101,7 +101,9 @@ impl Train {
         use ndarray::linalg::general_mat_mul;
         use ndarray::{s, ArrayView2, ArrayViewMut2};
         let n = self.0[0].n;
-        let p_view = ArrayView2::from_shape((n, n), p).expect("n × n transfer");
+        let Ok(p_view) = ArrayView2::from_shape((n, n), p) else {
+            return;
+        };
         let p_lead = p_view.slice(s![..d, ..d]);
         let qt = p_lead.t();
         let max_r = self.0.iter().map(|c| c.r).max().unwrap_or(0);
@@ -112,10 +114,10 @@ impl Train {
             let lead = d * r;
             for i in 0..c.l {
                 let slice = &mut c.a[i * stride..i * stride + lead];
-                {
-                    let src = ArrayView2::from_shape((d, r), slice).expect("d × r core");
-                    let mut dst =
-                        ArrayViewMut2::from_shape((d, r), &mut buf[..lead]).expect("d × r buf");
+                if let (Ok(src), Ok(mut dst)) = (
+                    ArrayView2::from_shape((d, r), slice),
+                    ArrayViewMut2::from_shape((d, r), &mut buf[..lead]),
+                ) {
                     general_mat_mul(1.0, &qt, &src, 0.0, &mut dst);
                 }
                 slice.copy_from_slice(&buf[..lead]);
@@ -135,9 +137,12 @@ impl Train {
                 let next = &self.0[i + 1];
                 let next_cols = next.n * next.r;
                 let mut b = vec![0.0; q * next_cols];
-                let rv = ArrayView2::from_shape((q, r), &r_mat).expect("q × r");
-                let nv = ArrayView2::from_shape((r, next_cols), &next.a).expect("r × nr");
-                let mut bv = ArrayViewMut2::from_shape((q, next_cols), &mut b).expect("q × nr");
+                let rv = ArrayView2::from_shape((q, r), &r_mat)
+                    .map_err(|e| SiError::runtime(format!("tensor shape: {e}")))?;
+                let nv = ArrayView2::from_shape((r, next_cols), &next.a)
+                    .map_err(|e| SiError::runtime(format!("tensor shape: {e}")))?;
+                let mut bv = ArrayViewMut2::from_shape((q, next_cols), &mut b)
+                    .map_err(|e| SiError::runtime(format!("tensor shape: {e}")))?;
                 general_mat_mul(1.0, &rv, &nv, 0.0, &mut bv);
                 (next.n, next.r, b)
             };
@@ -177,9 +182,12 @@ impl Train {
                 let prev = &self.0[i - 1];
                 let prev_rows = prev.l * prev.n;
                 let mut b = vec![0.0; prev_rows * q];
-                let pv = ArrayView2::from_shape((prev_rows, l), &prev.a).expect("ln × l");
-                let usv = ArrayView2::from_shape((l, q), &us).expect("l × q");
-                let mut bv = ArrayViewMut2::from_shape((prev_rows, q), &mut b).expect("ln × q");
+                let pv = ArrayView2::from_shape((prev_rows, l), &prev.a)
+                    .map_err(|e| SiError::runtime(format!("tensor shape: {e}")))?;
+                let usv = ArrayView2::from_shape((l, q), &us)
+                    .map_err(|e| SiError::runtime(format!("tensor shape: {e}")))?;
+                let mut bv = ArrayViewMut2::from_shape((prev_rows, q), &mut b)
+                    .map_err(|e| SiError::runtime(format!("tensor shape: {e}")))?;
                 general_mat_mul(1.0, &pv, &usv, 0.0, &mut bv);
                 (prev.l, prev.n, b)
             };

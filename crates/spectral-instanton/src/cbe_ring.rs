@@ -400,12 +400,16 @@ pub fn ring_rung(
         }
     };
 
-    // Gradient of U_N in the even coordinates u_j = w_j y_j, and energies.
-    let gradient = |pes: &mut CbePes, x: &[Vec<f64>], count: &mut u64| -> (Vec<f64>, Vec<f64>) {
+    let gradient = |pes: &mut CbePes,
+                    x: &[Vec<f64>],
+                    count: &mut u64|
+     -> Result<(Vec<f64>, Vec<f64>), SiError> {
         let flat: Vec<f64> = x.concat();
         let out = pes.evaluate(&flat, m, d, 1);
         *count += m as u64;
-        let g = out.gradient.expect("CBE gradient");
+        let Some(g) = out.gradient else {
+            return Err(SiError::runtime("CBE surface returned no gradient"));
+        };
         let y: Vec<Vec<f64>> = x
             .iter()
             .map(|b| b.iter().zip(&root).map(|(a, r)| a * r).collect())
@@ -420,7 +424,7 @@ pub fn ring_rung(
                 gu[j * d + a] = weight(j) * gy;
             }
         }
-        (gu, out.energy)
+        Ok((gu, out.energy))
     };
 
     let eckart_even = |x: &[Vec<f64>]| -> Result<(Vec<f64>, f64), SiError> {
@@ -464,7 +468,7 @@ pub fn ring_rung(
     };
 
     let max_abs = |v: &[f64]| v.iter().fold(0.0_f64, |acc, x| acc.max(x.abs()));
-    let (mut gu, mut energies) = gradient(pes, &x, &mut gradients);
+    let (mut gu, mut energies) = gradient(pes, &x, &mut gradients)?;
     let mut gnorm = max_abs(&gu);
     // Newton stops at the target, or at the roundoff floor of the spring
     // terms, which grows with N: a full step that no longer lowers the
@@ -487,7 +491,7 @@ pub fn ring_rung(
                         .collect()
                 })
                 .collect();
-            let (gt, et) = gradient(pes, &trial, &mut gradients);
+            let (gt, et) = gradient(pes, &trial, &mut gradients)?;
             let gt_norm = max_abs(&gt);
             if gt_norm < gnorm {
                 x = trial;

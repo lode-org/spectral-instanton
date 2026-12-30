@@ -237,8 +237,8 @@ pub fn write_con(path: &Path, con: &Con, header: &str) -> Result<(), ConError> {
 pub fn load_f64(path: &Path) -> Vec<f64> {
     let bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     bytes
-        .chunks(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
         .collect()
 }
 
@@ -319,15 +319,15 @@ impl CpmdEngine {
             .unwrap_or_else(|e| panic!("engine {}: {e}", engine.display()));
         let create: EngineCreate = unsafe {
             *lib.get::<EngineCreate>(b"rgpot_engine_create\0")
-                .expect("rgpot_engine_create")
+                .unwrap_or_else(|e| panic!("rgpot_engine_create: {e}"))
         };
         let destroy: EngineDestroy = unsafe {
             *lib.get::<EngineDestroy>(b"rgpot_engine_destroy\0")
-                .expect("rgpot_engine_destroy")
+                .unwrap_or_else(|e| panic!("rgpot_engine_destroy: {e}"))
         };
         let force: EngineForce = unsafe {
             *lib.get::<EngineForce>(b"rgpot_engine_force\0")
-                .expect("rgpot_engine_force")
+                .unwrap_or_else(|e| panic!("rgpot_engine_force: {e}"))
         };
         let blob = fs::read(params).unwrap_or_else(|e| panic!("params {}: {e}", params.display()));
         let mut err = vec![0 as c_char; 1024];
@@ -498,7 +498,8 @@ impl SlurmBatch {
         let n = frames.len();
         self.batches += 1;
         let dir = self.root.join(format!("batch-{:05}", self.batches));
-        fs::create_dir_all(&dir).expect("batch dir");
+        fs::create_dir_all(&dir)
+            .map_err(|e| OracleError::Frame(format!("create batch dir {}: {e}", dir.display())))?;
         for (i, f) in frames.iter().enumerate() {
             if let Err(error) = write_con(
                 &dir.join(format!("geom-{i}.con")),
@@ -534,7 +535,7 @@ impl SlurmBatch {
                         })
                         .collect();
                     fs::write(dir.join(format!("list-a{attempt}-c{c}-t{t}.list")), lines)
-                        .expect("write task list");
+                        .map_err(|e| OracleError::Frame(format!("write task list: {e}")))?;
                 }
                 let frame_ph = format!(
                     "{}/list-a{attempt}-c{c}-t${{SLURM_ARRAY_TASK_ID}}.list",
@@ -553,9 +554,8 @@ impl SlurmBatch {
                     body
                 );
                 let script_path = dir.join(format!("tasks-a{attempt}-c{c}.sbatch"));
-                fs::write(&script_path, &chunk_script).expect("write sbatch");
-                // A refused submission (the account's submit limit, shared
-                // with other hosts) is retried every minute, for up to a day.
+                fs::write(&script_path, &chunk_script)
+                    .map_err(|e| OracleError::Frame(format!("write sbatch: {e}")))?;
                 let mut out;
                 let mut waited = 0u64;
                 loop {
@@ -564,7 +564,7 @@ impl SlurmBatch {
                         .arg("--parsable")
                         .arg(&script_path)
                         .output()
-                        .expect("sbatch");
+                        .map_err(|e| OracleError::Frame(format!("sbatch: {e}")))?;
                     let job = String::from_utf8_lossy(&out.stdout).trim().to_string();
                     if !job.is_empty() || waited >= 86_400 {
                         break;

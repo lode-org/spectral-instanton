@@ -436,7 +436,11 @@ impl Surface {
                  and the product have to be two of them, not {reactant} and {product}"
             )));
         }
-        let atoms = atoms.expect("a caller of the states gives the atoms");
+        let Some(atoms) = atoms else {
+            return Err(SiError::value(
+                "a caller of the states must supply the atoms",
+            ));
+        };
         check_nuclei(name, atoms.symbols, &surface.atoms(&metadata)?).map_err(SiError::Value)?;
         let charge = super::system_charge(name, config.charge, surface.published_charge()?)
             .map_err(SiError::Value)?;

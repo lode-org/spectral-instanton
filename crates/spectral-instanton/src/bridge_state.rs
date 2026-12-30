@@ -103,7 +103,9 @@ pub(crate) fn over_bridge_times<P: BridgeTimes>(
     let mut largest = f64::NEG_INFINITY;
     let mut highest = log_start;
     let end = loop {
-        let (s, before, from) = table.last().expect("the start is there");
+        let Some((s, before, from)) = table.last() else {
+            break End::NoPath;
+        };
         let next = s + step;
         let found = (next < beta)
             .then(|| paths.log_weight(next, 0.0, from))
@@ -128,7 +130,11 @@ pub(crate) fn over_bridge_times<P: BridgeTimes>(
         }
         step *= (1.2 / change.abs().max(0.3)).clamp(0.5, 1.6);
     };
-    let (longest, last, _) = table.last().expect("the start is there");
+    let Some((longest, last, _)) = table.last() else {
+        return Err(SiError::runtime(
+            "there is no path with a time on the bridge",
+        ));
+    };
     let (longest, last) = (*longest, *last);
     if longest == 0.0 {
         return Err(SiError::runtime(
@@ -139,7 +145,10 @@ pub(crate) fn over_bridge_times<P: BridgeTimes>(
         let closer = |a: &&(f64, f64, P::Start), b: &&(f64, f64, P::Start)| {
             (a.0 - s).abs().total_cmp(&(b.0 - s).abs())
         };
-        &table.iter().min_by(closer).expect("the start is there").2
+        table
+            .iter()
+            .min_by(closer)
+            .map_or(&table[0].2, |entry| &entry.2)
     };
 
     // dt' dt'' = s / 2 ds dr, and s is the weight of the Jacobi rule.

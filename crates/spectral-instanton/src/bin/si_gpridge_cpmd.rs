@@ -1591,7 +1591,11 @@ fn gamma2_ladder(run_proton: bool, run_cbe: bool, run_proton_10k: bool) -> Resul
         }
         let reactant: Vec<f64> = reactant_bytes
             .chunks_exact(8)
-            .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("exact f64 chunk")))
+            .map(|chunk| {
+                f64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ])
+            })
             .collect();
         let system = ColdSystem {
             masses: &masses,
@@ -2624,7 +2628,7 @@ fn main() -> Result<(), SiError> {
         return Ok(());
     }
     if let Some(cbe) = arg("--cbe") {
-        let saddle = arg("--saddle").expect("--saddle is required");
+        let saddle = arg("--saddle").ok_or_else(|| SiError::value("--saddle is required"))?;
         match exit_on_index(shared_cbe_climb(
             Path::new(&cbe),
             Path::new(&saddle),
@@ -2643,23 +2647,35 @@ fn main() -> Result<(), SiError> {
     }
     let engine = PathBuf::from(arg("--engine").unwrap_or_default());
     let params = PathBuf::from(arg("--params").unwrap_or_default());
-    let capi = PathBuf::from(arg("--capi").expect("--capi libgpr_optim.so"));
-    let saddle_path = PathBuf::from(arg("--saddle").expect("--saddle saddle.con"));
+    let capi = PathBuf::from(
+        arg("--capi").ok_or_else(|| SiError::value("--capi libgpr_optim.so is required"))?,
+    );
+    let saddle_path = PathBuf::from(
+        arg("--saddle").ok_or_else(|| SiError::value("--saddle saddle.con is required"))?,
+    );
     let out = PathBuf::from(arg("--out").unwrap_or_else(|| "si-out".to_string()));
-    fs::create_dir_all(&out).expect("out dir");
-    let temperature: f64 = arg("--temperature")
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(5.0);
+    fs::create_dir_all(&out).map_err(|e| SiError::runtime(format!("create out dir: {e}")))?;
+    let temperature: f64 = match arg("--temperature") {
+        Some(s) => s
+            .parse()
+            .map_err(|_| SiError::value("invalid --temperature"))?,
+        None => 5.0,
+    };
     let policy = match arg("--hill").as_deref().unwrap_or("gp") {
         "true" => HillPolicy::True,
         "gp" => HillPolicy::Gp,
-        other => panic!("--hill {other}"),
+        other => return Err(SiError::value(format!("--hill {other}"))),
     };
     let fd_step_a = parse_fd_step(arg("--fd-step"))?;
-    let refine_tol: Option<f64> = arg("--refine").map(|s| s.parse().unwrap());
-    let max_iter: i32 = arg("--gp-max-iter")
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(400);
+    let refine_tol: Option<f64> = arg("--refine")
+        .map(|s| s.parse().map_err(|_| SiError::value("invalid --refine")))
+        .transpose()?;
+    let max_iter: i32 = match arg("--gp-max-iter") {
+        Some(s) => s
+            .parse()
+            .map_err(|_| SiError::value("invalid --gp-max-iter"))?,
+        None => 400,
+    };
     // Gradient noise of the electronic structure, Hartree/Bohr. The Newton
     // residual cannot be resolved below rho = beta delta / sqrt(min m), the
     // change a gradient error of delta can make in the mass-weighted
@@ -2692,10 +2708,10 @@ fn main() -> Result<(), SiError> {
             .split(',')
             .map(|t| {
                 t.trim()
-                    .parse()
-                    .expect("--amplitude-bracket lo,slope_lo,hi,slope_hi")
+                    .parse::<f64>()
+                    .map_err(|_| SiError::value("--amplitude-bracket lo,slope_lo,hi,slope_hi"))
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         assert_eq!(
             v.len(),
             4,
@@ -2709,31 +2725,50 @@ fn main() -> Result<(), SiError> {
     let oracle = match arg("--oracle").as_deref().unwrap_or("inprocess") {
         "inprocess" => Oracle::InProcess(CpmdEngine::open(&engine, &params)),
         "slurm" => {
-            let header = fs::read_to_string(arg("--slurm-header").expect("--slurm-header FILE"))
-                .expect("slurm header");
-            let template =
-                fs::read_to_string(arg("--slurm-template").expect("--slurm-template FILE"))
-                    .expect("slurm template");
-            let throttle: usize = arg("--slurm-throttle")
-                .map(|s| s.parse().unwrap())
-                .unwrap_or(16);
+            let header_path = arg("--slurm-header")
+                .ok_or_else(|| SiError::value("--slurm-header FILE is required"))?;
+            let header = fs::read_to_string(&header_path)
+                .map_err(|e| SiError::runtime(format!("read slurm header {header_path}: {e}")))?;
+            let template_path = arg("--slurm-template")
+                .ok_or_else(|| SiError::value("--slurm-template FILE is required"))?;
+            let template = fs::read_to_string(&template_path).map_err(|e| {
+                SiError::runtime(format!("read slurm template {template_path}: {e}"))
+            })?;
+            let throttle: usize = match arg("--slurm-throttle") {
+                Some(s) => s
+                    .parse()
+                    .map_err(|_| SiError::value("invalid --slurm-throttle"))?,
+                None => 16,
+            };
+            let max_array: usize = match arg("--slurm-max-array") {
+                Some(s) => s
+                    .parse()
+                    .map_err(|_| SiError::value("invalid --slurm-max-array"))?,
+                None => 80,
+            };
+            let points_per_task: usize = match arg("--slurm-points-per-task") {
+                Some(s) => s
+                    .parse()
+                    .map_err(|_| SiError::value("invalid --slurm-points-per-task"))?,
+                None => 1,
+            };
             Oracle::Slurm(SlurmBatch {
                 header,
                 template,
                 root: out.join("oracle"),
                 throttle,
-                max_array: arg("--slurm-max-array")
-                    .map(|s| s.parse().unwrap())
-                    .unwrap_or(80),
-                points_per_task: arg("--slurm-points-per-task")
-                    .map(|s| s.parse().unwrap())
-                    .unwrap_or(1),
+                max_array,
+                points_per_task,
                 batches: 0,
                 tasks: 0,
                 log: fs::File::create(out.join("oracle-batches.jsonl")).ok(),
             })
         }
-        other => panic!("--oracle {other}: inprocess or slurm"),
+        other => {
+            return Err(SiError::value(format!(
+                "--oracle {other}: inprocess or slurm"
+            )))
+        }
     };
     let mobile = con_or_exit(frame.mobile_atoms());
     let mut truth = MobilePes {
@@ -2870,7 +2905,9 @@ fn main() -> Result<(), SiError> {
     let m_min = masses.iter().cloned().fold(f64::INFINITY, f64::min);
     let noise_floor = beta * gradient_noise / m_min.sqrt();
     let tol = match arg("--tol") {
-        Some(t) => t.parse::<f64>().unwrap(),
+        Some(t) => t
+            .parse::<f64>()
+            .map_err(|_| SiError::value("invalid --tol"))?,
         None => action_tolerance() + noise_floor,
     };
     eprintln!("Newton stop {tol:.3e} (analytic {:.1e}, noise floor {noise_floor:.3e} from delta {gradient_noise:.1e} Ha/Bohr)", action_tolerance());
@@ -2897,24 +2934,26 @@ fn main() -> Result<(), SiError> {
         fs::write(out.join("summary.json"), &summary).ok();
         panic!("the saddle Hessian has {n_neg} negative modes; refine the saddle first");
     }
-    let (mode, _) = imaginary_mode(&h_ts, &masses).expect("unstable mode");
+    let (mode, _) = imaginary_mode(&h_ts, &masses)?;
 
-    // The process's noise variance is the squared gradient noise of the
-    // oracle, and the diagonal jitter is numerical only; the library defaults
-    // (1e-8 and 1e-5) smooth a surface whose signal is a few 1e-2 Ha/Bohr.
-    let gp_sigma2: f64 = arg("--gp-sigma2")
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(gradient_noise * gradient_noise);
-    let gp_jitter: f64 = arg("--gp-jitter")
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(1.0e-10);
+    let gp_sigma2: f64 = match arg("--gp-sigma2") {
+        Some(s) => s
+            .parse()
+            .map_err(|_| SiError::value("invalid --gp-sigma2"))?,
+        None => gradient_noise * gradient_noise,
+    };
+    let gp_jitter: f64 = match arg("--gp-jitter") {
+        Some(s) => s
+            .parse()
+            .map_err(|_| SiError::value("invalid --gp-jitter"))?,
+        None => 1.0e-10,
+    };
     eprintln!("surrogate: noise variance {gp_sigma2:.2e}, jitter {gp_jitter:.1e}");
     let mut pes = GpCurvaturePes::new(truth, &capi, &x_ts, e_ts, &h_ts, policy, |cfg| {
         cfg.max_iter = max_iter;
         cfg.sigma2 = gp_sigma2;
         cfg.jitter_sigma2 = gp_jitter;
-    })
-    .expect("gpridge curvature");
+    })?;
     // The ladder returns from this process. The frame below is what it
     // projects, and the flag turns that projection on.
     orbit_options.rigid_generators = std::env::args().any(|a| a == "--rigid-generators");
@@ -2973,14 +3012,19 @@ fn main() -> Result<(), SiError> {
     let seed: Option<(Vec<f64>, usize)> = match (arg("--seed-coeff"), arg("--seed-k")) {
         (Some(f), Some(k)) => {
             let c = load_f64(Path::new(&f));
-            let k: usize = k.parse().unwrap();
+            let k: usize = k.parse().map_err(|_| SiError::value("invalid --seed-k"))?;
             eprintln!("seed orbit from {f}: {k} cosines");
             Some((c, k))
         }
         _ => None,
     };
-    let seed_beta: Option<f64> =
-        arg("--seed-temperature").map(|t| 1.0 / (KB_DEFAULT * t.parse::<f64>().unwrap()));
+    let seed_beta: Option<f64> = arg("--seed-temperature")
+        .map(|t| {
+            t.parse::<f64>()
+                .map(|v| 1.0 / (KB_DEFAULT * v))
+                .map_err(|_| SiError::value("invalid --seed-temperature"))
+        })
+        .transpose()?;
     let orbit_seed = match (&seed, seed_beta) {
         // A seed at this temperature is a plain orbit seed, not a continuation.
         (Some((c, k)), Some(beta_from)) if (beta_from / beta - 1.0).abs() < 1e-9 => {
@@ -3009,12 +3053,17 @@ fn main() -> Result<(), SiError> {
             }
         }
     };
-    let passes: usize = arg("--surrogate-passes")
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(8);
+    let passes: usize = match arg("--surrogate-passes") {
+        Some(s) => s
+            .parse()
+            .map_err(|_| SiError::value("invalid --surrogate-passes"))?,
+        None => 8,
+    };
     let direct = std::env::args().any(|a| a == "--direct");
     if let Some(r) = arg("--surrogate-stall-ratio") {
-        orbit_options.stall_ratio = r.parse().expect("--surrogate-stall-ratio X");
+        orbit_options.stall_ratio = r
+            .parse()
+            .map_err(|_| SiError::value("--surrogate-stall-ratio X"))?;
     }
     let seed_final = std::env::args().any(|a| a == "--seed-final");
     let found: Result<Instanton, SiError> = if seed_final {

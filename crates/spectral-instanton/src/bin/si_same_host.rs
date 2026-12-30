@@ -41,25 +41,35 @@ fn arg(name: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
-fn main() -> Result<(), std::io::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     spectral_instanton::flags::check_or_exit(spectral_instanton::flags::Accepted {
         valued: &["--cbe", "--method", "--out", "--saddle", "--samples"],
         switches: &[],
         positional: false,
     });
-    let cbe_path = PathBuf::from(arg("--cbe").expect("--cbe"));
-    let saddle_path = PathBuf::from(arg("--saddle").expect("--saddle"));
-    let out_path = PathBuf::from(arg("--out").expect("--out"));
-    let samples: usize = arg("--samples").map(|s| s.parse().unwrap()).unwrap_or(6);
+    let cbe_path = PathBuf::from(arg("--cbe").ok_or("--cbe is required")?);
+    let saddle_path = PathBuf::from(arg("--saddle").ok_or("--saddle is required")?);
+    let out_path = PathBuf::from(arg("--out").ok_or("--out is required")?);
+    let samples: usize = match arg("--samples") {
+        Some(s) => s.parse()?,
+        None => 6,
+    };
     let method = match arg("--method").as_deref() {
         None | Some("newton") => OrbitMethod::Newton,
         Some("krylov") => OrbitMethod::Krylov,
-        Some(other) => panic!("--method {other}"),
+        Some(other) => return Err(format!("--method {other}").into()),
     };
-    let bytes = fs::read(&saddle_path).unwrap_or_else(|err| panic!("read saddle: {err}"));
+    let bytes = fs::read(&saddle_path)?;
+    if bytes.len() % 8 != 0 {
+        return Err("saddle file length is not a multiple of 8 bytes".into());
+    }
     let x_ts: Vec<f64> = bytes
-        .chunks(8)
-        .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
+        .chunks_exact(8)
+        .map(|chunk| {
+            f64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ])
+        })
         .collect();
     let masses = cbe_masses();
     let mut body = String::from("{\n  \"samples\": [\n");

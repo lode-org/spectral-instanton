@@ -26,8 +26,8 @@ const KAPPA_300K_PYTHON: f64 = 9.712425801958842;
 fn load_f64(path: &std::path::Path) -> Vec<f64> {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     bytes
-        .chunks(8)
-        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
         .collect()
 }
 
@@ -38,7 +38,7 @@ fn arg(name: &str) -> Option<String> {
         .and_then(|i| args.get(i + 1).cloned())
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     spectral_instanton::flags::check_or_exit(spectral_instanton::flags::Accepted {
         valued: &[
             "--capi",
@@ -62,12 +62,13 @@ fn main() {
         switches: &["--secant"],
         positional: false,
     });
-    let capi = PathBuf::from(arg("--capi").expect("--capi libgpr_optim.so"));
-    let cbe = PathBuf::from(arg("--cbe").expect("--cbe libcbe.so"));
-    let saddle = PathBuf::from(arg("--saddle").expect("--saddle cbe_saddle_x.f64"));
-    let temperature: f64 = arg("--temperature")
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(300.0);
+    let capi = PathBuf::from(arg("--capi").ok_or("--capi libgpr_optim.so is required")?);
+    let cbe = PathBuf::from(arg("--cbe").ok_or("--cbe libcbe.so is required")?);
+    let saddle = PathBuf::from(arg("--saddle").ok_or("--saddle cbe_saddle_x.f64 is required")?);
+    let temperature: f64 = match arg("--temperature") {
+        Some(s) => s.parse()?,
+        None => 300.0,
+    };
     let mut orbit_options = spectral_instanton::OrbitOptions::default();
     if std::env::args().any(|a| a == "--secant") {
         orbit_options.amplitude_root = spectral_instanton::AmplitudeRoot::Secant;
@@ -75,7 +76,7 @@ fn main() {
     let policy = match arg("--hill").as_deref().unwrap_or("true") {
         "true" => HillPolicy::True,
         "gp" => HillPolicy::Gp,
-        other => panic!("--hill {other}: expected true or gp"),
+        other => return Err(format!("--hill {other}: expected true or gp").into()),
     };
     let refit = match (arg("--refit").as_deref(), arg("--judge-sigmas")) {
         (None | Some("cold"), None) => RefitPolicy::Cold,
@@ -99,14 +100,15 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let max_iter: i32 = arg("--gp-max-iter")
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(400);
-    let nq_start: Option<usize> = arg("--nq").map(|s| s.parse().unwrap());
+    let max_iter: i32 = match arg("--gp-max-iter") {
+        Some(s) => s.parse()?,
+        None => 400,
+    };
+    let nq_start: Option<usize> = arg("--nq").map(|s| s.parse()).transpose()?;
 
     let x_ts = load_f64(&saddle);
     assert_eq!(x_ts.len(), 18, "CBE saddle has 18 coordinates");
-    let mut truth = CbePes::open(&cbe).expect("libcbe");
+    let mut truth = CbePes::open(&cbe)?;
     let spot = truth.evaluate(&x_ts, 1, 18, 2);
     let e_ts = spot.energy[0];
     let h_ts = match dense_hessian(&mut truth, &x_ts) {
@@ -118,8 +120,8 @@ fn main() {
     };
 
     let t0 = Instant::now();
-    let gp_sigma2: Option<f64> = arg("--gp-sigma2").map(|s| s.parse().unwrap());
-    let gp_jitter: Option<f64> = arg("--gp-jitter").map(|s| s.parse().unwrap());
+    let gp_sigma2: Option<f64> = arg("--gp-sigma2").map(|s| s.parse()).transpose()?;
+    let gp_jitter: Option<f64> = arg("--gp-jitter").map(|s| s.parse()).transpose()?;
     let pes = GpCurvaturePes::new(truth, &capi, &x_ts, e_ts, &h_ts, policy, |cfg| {
         cfg.max_iter = max_iter;
         if let Some(v) = gp_sigma2 {
@@ -128,8 +130,7 @@ fn main() {
         if let Some(v) = gp_jitter {
             cfg.jitter_sigma2 = v;
         }
-    })
-    .expect("gpridge curvature");
+    })?;
     let mut pes = match pes.with_refit_policy(refit) {
         Ok(p) => p,
         Err(e) => {
@@ -140,18 +141,15 @@ fn main() {
     pes.set_phase(Phase::Saddle);
     let seed_coeff = arg("--seed-coeff").map(|f| load_f64(std::path::Path::new(&f)));
     let seed = match (&seed_coeff, arg("--seed-k"), arg("--seed-temperature")) {
-        (Some(c), Some(k), Some(t)) => Some((
-            c.as_slice(),
-            k.parse::<usize>().unwrap(),
-            t.parse::<f64>().unwrap(),
-        )),
+        (Some(c), Some(k), Some(t)) => Some((c.as_slice(), k.parse::<usize>()?, t.parse::<f64>()?)),
         (None, None, None) => None,
-        _ => panic!("--seed-coeff, --seed-k and --seed-temperature go together"),
+        _ => return Err("--seed-coeff, --seed-k and --seed-temperature go together".into()),
     };
-    let surrogate_passes: usize = arg("--surrogate-passes")
-        .map(|s| s.parse().unwrap())
-        .unwrap_or(0);
-    let tolerance: Option<f64> = arg("--tol").map(|s| s.parse().unwrap());
+    let surrogate_passes: usize = match arg("--surrogate-passes") {
+        Some(s) => s.parse()?,
+        None => 0,
+    };
+    let tolerance: Option<f64> = arg("--tol").map(|s| s.parse()).transpose()?;
     let got = spectral_kappa_seeded(
         &mut pes,
         &x_ts,
@@ -185,7 +183,7 @@ fn main() {
                     .iter()
                     .flat_map(|v| v.to_le_bytes())
                     .collect();
-                std::fs::write(&path, bytes).expect("--save-orbit");
+                std::fs::write(&path, bytes)?;
                 println!("orbit saved to {path}: {} cosines", f.instanton.k_count);
             }
             match rel {
@@ -224,4 +222,5 @@ fn main() {
     if failed {
         std::process::exit(1);
     }
+    Ok(())
 }

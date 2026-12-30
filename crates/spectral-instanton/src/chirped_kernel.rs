@@ -1334,7 +1334,9 @@ impl<O: Pes> Pes for ChirpedGpPes<O> {
             return Err(SiError::value("ChirpedGpPes::directional: length mismatch"));
         }
         let got = self.try_evaluate(x, 1, d, 2)?;
-        let h = got.hessian.expect("deriv 2 produces hessian");
+        let Some(h) = got.hessian else {
+            return Err(SiError::runtime("deriv 2 returned no hessian"));
+        };
         let mut hv = vec![0.0; d];
         for i in 0..d {
             hv[i] = (0..d).map(|j| h[i * d + j] * v[j]).sum();

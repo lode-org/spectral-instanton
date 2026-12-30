@@ -31,29 +31,34 @@ fn read_saddle(path: &Path) -> Vec<f64> {
     );
     bytes
         .chunks_exact(8)
-        .map(|word| f64::from_le_bytes(word.try_into().expect("f64 word")))
+        .map(|word| {
+            f64::from_le_bytes([
+                word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+            ])
+        })
         .collect()
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let temperature: f64 = argument("--temperature")
-        .expect("--temperature")
-        .parse()
-        .expect("temperature");
+        .ok_or("--temperature is required")?
+        .parse()?;
     let beads: Vec<usize> = argument("--beads")
-        .expect("--beads")
+        .ok_or("--beads is required")?
         .split(',')
-        .map(|t| t.trim().parse().expect("bead count"))
-        .collect();
-    let x_ts = read_saddle(Path::new(&argument("--saddle").expect("--saddle")));
-    let target: f64 = argument("--target")
-        .map(|t| t.parse().expect("target"))
-        .unwrap_or(1e-10);
-    // `--beta` pins the inverse temperature of a record made with another
-    // Boltzmann constant; the spectral seed still runs at `--temperature`.
-    let beta = argument("--beta")
-        .map(|t| t.parse().expect("beta"))
-        .unwrap_or(1.0 / (KB_DEFAULT * temperature));
+        .map(|t| t.trim().parse::<usize>())
+        .collect::<Result<_, _>>()?;
+    let x_ts = read_saddle(Path::new(
+        &argument("--saddle").ok_or("--saddle is required")?,
+    ));
+    let target: f64 = match argument("--target") {
+        Some(t) => t.parse()?,
+        None => 1e-10,
+    };
+    let beta: f64 = match argument("--beta") {
+        Some(t) => t.parse()?,
+        None => 1.0 / (KB_DEFAULT * temperature),
+    };
 
     let mut pes = CbePes::open_located().unwrap_or_else(|error| panic!("libcbe: {error}"));
     let d = pes.dimension();
@@ -135,4 +140,5 @@ fn main() {
             ),
         }
     }
+    Ok(())
 }

@@ -41,7 +41,7 @@ impl SurfaceLedger {
     }
 
     fn add(&self, phase: usize, operation: usize, rows: usize) {
-        self.0.lock().expect("surface ledger")[phase][operation] += rows as u64;
+        self.0.lock().unwrap_or_else(|e| e.into_inner())[phase][operation] += rows as u64;
     }
 
     pub fn gradient_row(&self, phase: crate::Phase) {
@@ -55,7 +55,7 @@ impl SurfaceLedger {
     /// Energy, force and dense Hessian requests are disjoint. Directional jets
     /// are reported separately because they do not invoke a gradient backend.
     pub fn json(&self) -> String {
-        let rows = self.0.lock().expect("surface ledger");
+        let rows = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let phases = [
             "seed",
             "optimization",

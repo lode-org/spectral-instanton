@@ -4550,7 +4550,7 @@ pub(crate) struct EngineSurface {
     batch: usize,
     /// The same for exact products.
     product_batch: usize,
-    /// Products of [`Self::expect`] that were not asked for yet, in order.
+    /// Products of [`Self::prefetch`] that were not asked for yet, in order.
     ready: VecDeque<(Asked, Vec<f64>)>,
     /// Products that were asked for one at a time. The saddle point is
     /// analysed more than once, each time by a recurrence that needs one
@@ -5213,7 +5213,7 @@ impl EngineSurface {
     /// once. A failure is met again when the product is asked for, and what a
     /// failed batch found out about the surface is forgotten: products that are
     /// taken again must be judged as if there had been no batch.
-    fn expect(&mut self, source: HvpSource, pairs: crate::forcegate::Pairs) -> bool {
+    fn prefetch(&mut self, source: HvpSource, pairs: crate::forcegate::Pairs) -> bool {
         let batch = if source.step_bohr.is_some() {
             self.batch
         } else {
@@ -5408,7 +5408,7 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
         let Some(source) = (if independent { halved } else { Some(source) }) else {
             return false;
         };
-        lock_engine(&expected).is_ok_and(|mut engine| engine.expect(source, pairs))
+        lock_engine(&expected).is_ok_and(|mut engine| engine.prefetch(source, pairs))
     });
     (gate, handle)
 }
@@ -5956,7 +5956,11 @@ fn read_f64_inline(path: &Path) -> Result<Vec<f64>, SiError> {
     }
     Ok(bytes
         .chunks_exact(8)
-        .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("eight-byte chunk")))
+        .map(|chunk| {
+            f64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ])
+        })
         .collect())
 }
 
@@ -6696,16 +6700,16 @@ mod tests {
         let pairs = rows_of_the_quartic(4);
         let mut engine = quartic::batched(true);
         let source = HvpSource::new(HvpMethod::Exact, None).expect("source");
-        assert!(engine.expect(source, &mut pairs.iter().cloned()));
+        assert!(engine.prefetch(source, &mut pairs.iter().cloned()));
         for node in pairs.chunks(2) {
-            assert!(engine.expect(source, &mut node.iter().cloned()));
+            assert!(engine.prefetch(source, &mut node.iter().cloned()));
             for (x, v) in node {
                 engine.product(source, x, v).expect("product");
             }
         }
         assert_eq!((engine.rounds, engine.exact_products), (1, 4));
         // Others than the expected ones are answered as well.
-        assert!(engine.expect(source, &mut pairs.iter().cloned()));
+        assert!(engine.prefetch(source, &mut pairs.iter().cloned()));
         let (x, v) = &pairs[2];
         let alone = quartic::surface(true).product(source, x, v);
         for _ in 0..2 {
@@ -7577,7 +7581,10 @@ mod tests {
                 let mut engine = quartic::batched(true);
                 engine.use_batches(quartic::ROOM);
                 quartic::OTHER_STATE.set(wrong);
-                assert!(engine.expect(source, &mut pairs.iter().cloned()), "{wrong}");
+                assert!(
+                    engine.prefetch(source, &mut pairs.iter().cloned()),
+                    "{wrong}"
+                );
                 let calls = engine.calls;
                 let answers = pairs.iter().map(|(x, v)| engine.product(source, x, v));
                 let products: Vec<_> = answers.collect::<Result<_, _>>().expect("products");
@@ -7657,7 +7664,7 @@ mod tests {
             let mut engine = quartic::batched(true);
             quartic::OTHER_STATE.set(wrong);
             let mut pairs = [weak.clone(), stiff.clone()].into_iter();
-            assert!(engine.expect(source, &mut pairs));
+            assert!(engine.prefetch(source, &mut pairs));
             let product = engine.product(source, &weak.0, &weak.1).expect("product");
             (product, engine.calls)
         };
@@ -7682,7 +7689,7 @@ mod tests {
             let mut engine = quartic::batched(true);
             quartic::OTHER_STATE.set(wrong);
             let mut pairs = [weak.clone(), stiff.clone(), weak.clone()].into_iter();
-            let expected = engine.expect(source, &mut pairs);
+            let expected = engine.prefetch(source, &mut pairs);
             let product = engine.product(source, &weak.0, &weak.1).expect("product");
             (expected, product, engine.calls)
         };

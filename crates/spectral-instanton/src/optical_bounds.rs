@@ -498,7 +498,10 @@ where
     }
     jets.push(z0);
     for _ in 1..=order {
-        let next = solve_anchor(jets.last().expect("non-empty"))?;
+        let Some(prev) = jets.last() else {
+            return Err(SiError::runtime("energy_jet_coefficients: empty jet stack"));
+        };
+        let next = solve_anchor(prev)?;
         if next.len() != n {
             return Err(SiError::value(
                 "energy_jet_coefficients: solver output length mismatch",
@@ -568,9 +571,9 @@ pub fn nearest_pole_cells(poles: &[c64], a: f64, b: f64) -> Result<Vec<PoleCell>
             }
         }
         let mut s = f64::NEG_INFINITY;
-        while let Some(&(xj, yj)) = hull.last() {
+        while let (Some(&(xj, yj)), Some(&prev_start)) = (hull.last(), starts.last()) {
             s = 0.5 * (xi + xj) + (yi * yi - yj * yj) / (2.0 * (xi - xj));
-            if s > *starts.last().expect("hull non-empty") {
+            if s > prev_start {
                 break;
             }
             hull.pop();
@@ -641,7 +644,7 @@ pub fn pole_metric_mesh(
     for c in &cells {
         cum.push(cum.last().copied().unwrap_or(0.0) + (c.u_hi - c.u_lo));
     }
-    let total = *cum.last().expect("non-empty");
+    let total = cum.last().copied().unwrap_or(0.0);
     let mut edges = Vec::with_capacity(n_panels + 1);
     edges.push(a);
     let mut cell_idx = 0usize;

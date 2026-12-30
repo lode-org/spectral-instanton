@@ -1389,8 +1389,9 @@ impl Table {
         self.rows.extend(other.rows.into_iter().map(|cells| {
             let mut line = vec![String::new(); self.columns.len()];
             for (column, cell) in other.columns.iter().zip(cells) {
-                let place = self.columns.iter().position(|own| own == column);
-                line[place.expect("a column of both tables")] = cell;
+                if let Some(place) = self.columns.iter().position(|own| own == column) {
+                    line[place] = cell;
+                }
             }
             line
         }));

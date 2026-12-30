@@ -27,7 +27,11 @@ fn load_f64(path: &Path) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
     }
     Ok(bytes
         .chunks_exact(std::mem::size_of::<f64>())
-        .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("f64 chunk")))
+        .map(|chunk| {
+            f64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ])
+        })
         .collect())
 }
 

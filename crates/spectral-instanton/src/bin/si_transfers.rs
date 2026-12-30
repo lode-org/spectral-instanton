@@ -149,7 +149,7 @@ fn build_ring_problem(seed: u64, m: usize, d: usize) -> ChainNloProblem {
     }
 }
 
-fn run_feshbach_record() -> Value {
+fn run_feshbach_record() -> Result<Value, SiError> {
     let nq = 64usize;
     let d = 2usize;
     let beta = 9.0_f64;
@@ -168,16 +168,12 @@ fn run_feshbach_record() -> Value {
     }
     let j_low = 4;
     let j_high = 12;
-    // Reference at high order p = 24 where eta^25 < 1e-30 (exact to machine precision).
-    let ref_hf = eliminate_hill_samples(&w_samples, nq, d, beta, j_low, j_high, 24, None)
-        .expect("reference Feshbach");
+    let ref_hf = eliminate_hill_samples(&w_samples, nq, d, beta, j_low, j_high, 24, None)?;
     let r = ref_hf.n_low;
 
     let mut rows = Vec::new();
     for p in [1usize, 2, 4, 8] {
-        let hf = eliminate_hill_samples(&w_samples, nq, d, beta, j_low, j_high, p, None)
-            .expect("Feshbach run");
-        // Spectral norm of S_ref - S_p via Frobenius upper-check or max abs? Use exact Frobenius/max diff:
+        let hf = eliminate_hill_samples(&w_samples, nq, d, beta, j_low, j_high, p, None)?;
         let diff_fro = hf
             .feshbach
             .schur
@@ -207,7 +203,7 @@ fn run_feshbach_record() -> Value {
             "schur_coupling_log_det_shift": hf.schur_coupling_log_det_shift,
         }));
     }
-    json!({
+    Ok(json!({
         "d": d,
         "nq": nq,
         "beta": beta,
@@ -218,10 +214,10 @@ fn run_feshbach_record() -> Value {
         "eta": ref_hf.feshbach.eta,
         "schur_coupling_log_det_shift": ref_hf.schur_coupling_log_det_shift,
         "rows": rows,
-    })
+    }))
 }
 
-fn run_wiener_chaos_record() -> Value {
+fn run_wiener_chaos_record() -> Result<Value, SiError> {
     let mut rows = Vec::new();
     for (seed, m, d) in [
         (41u64, 4usize, 2usize),
@@ -230,12 +226,12 @@ fn run_wiener_chaos_record() -> Value {
         (44, 32, 2),
     ] {
         let prob = build_ring_problem(seed, m, d);
-        let seq = eliminate_chain_sequential(&prob).expect("sequential elimination");
-        let tree = eliminate_chain_tree(&prob).expect("tree elimination");
-        let naive = naive_block_diagonal_nlo(&prob).expect("naive block diagonal");
+        let seq = eliminate_chain_sequential(&prob)?;
+        let tree = eliminate_chain_tree(&prob)?;
+        let naive = naive_block_diagonal_nlo(&prob)?;
         let dense_diff = if m * d <= 8 {
-            let (h, jet) = prob.to_dense().expect("dense assembly");
-            let d_nlo = jet.nlo(&h).expect("dense nlo");
+            let (h, jet) = prob.to_dense()?;
+            let d_nlo = jet.nlo(&h)?;
             Some((tree.nlo - d_nlo).abs())
         } else {
             None
@@ -259,12 +255,12 @@ fn run_wiener_chaos_record() -> Value {
             "partial_avg_rel_error": partial_avg_rel_err,
         }));
     }
-    json!({
+    Ok(json!({
         "rows": rows,
-    })
+    }))
 }
 
-fn run_soft_mode_record() -> Value {
+fn run_soft_mode_record() -> Result<Value, SiError> {
     let gamma = 12.0_f64;
     let beta_c = gamma;
     let ratios = [0.6, 0.8, 0.9, 1.0, 1.1, 1.2, 1.4];
@@ -281,9 +277,9 @@ fn run_soft_mode_record() -> Value {
         let mut max_rel_relaxed_nlo = 0.0_f64;
         for &ratio in &ratios {
             let beta = ratio * beta_c;
-            let model = EckartSoftModeModel::new(asym, gamma, beta, 4).expect("Eckart model");
-            let rates = model.crossover_rates(64).expect("crossover rates");
-            let exact = model.exact_quantum_kappa().expect("exact quantum kappa");
+            let model = EckartSoftModeModel::new(asym, gamma, beta, 4)?;
+            let rates = model.crossover_rates(64)?;
+            let exact = model.exact_quantum_kappa()?;
             let rel_bare = (rates.kappa_erfcx_bare - exact).abs() / exact;
             let rel_ls = (rates.kappa_erfcx_ls - exact).abs() / exact;
             let rel_lo = (rates.kappa_relaxed_lo - exact).abs() / exact;
@@ -323,26 +319,22 @@ fn run_soft_mode_record() -> Value {
         }));
     }
 
-    // Coupled multidimensional saddle at T_c (verifying perpendicular shift + LogJet identity).
-    let eck = EckartSoftModeModel::new(0.25, gamma, beta_c, 3).expect("eckart");
+    let eck = EckartSoftModeModel::new(0.25, gamma, beta_c, 3)?;
     let uncoupled = CoupledSaddleSoftMode {
         eckart: eck.clone(),
         omega_perp: vec![1.8, 3.2],
         c3_perp: vec![0.0, 0.0],
         c4_perp: vec![0.0, 0.0],
     }
-    .lyapunov_schmidt()
-    .expect("uncoupled LS");
+    .lyapunov_schmidt()?;
     let coupled = CoupledSaddleSoftMode {
         eckart: eck,
         omega_perp: vec![1.8, 3.2],
         c3_perp: vec![0.12, -0.08],
         c4_perp: vec![0.05, 0.02],
     }
-    .lyapunov_schmidt()
-    .expect("coupled LS");
+    .lyapunov_schmidt()?;
 
-    // Verify LS == LogJet elimination identity explicitly on a 4D coupled model.
     let n = 4usize;
     let hess = vec![
         0.15, 0.0, 0.0, 0.0, //
@@ -358,7 +350,7 @@ fn run_soft_mode_record() -> Value {
     ];
     let c_uu = vec![0.0, 0.7, -0.45, 1.1];
     let q_uuuu = 3.6;
-    let ls_check = lyapunov_schmidt_quartic(&hess, n, &u, &hard_cols, &c_uu, q_uuuu).unwrap();
+    let ls_check = lyapunov_schmidt_quartic(&hess, n, &u, &hard_cols, &c_uu, q_uuuu)?;
     let mut cubic = vec![0.0; n * n * n];
     for h in 1..n {
         cubic[h] = c_uu[h];
@@ -367,9 +359,9 @@ fn run_soft_mode_record() -> Value {
     }
     let mut quartic = vec![0.0; n * n * n * n];
     quartic[0] = q_uuuu;
-    let jet_q_eff = lyapunov_schmidt_via_log_jet(&hess, n, &cubic, &quartic).unwrap();
+    let jet_q_eff = lyapunov_schmidt_via_log_jet(&hess, n, &cubic, &quartic)?;
 
-    json!({
+    Ok(json!({
         "barriers": barrier_records,
         "coupled_saddle": {
             "q_eff_uncoupled": uncoupled.effective_quartic,
@@ -379,15 +371,15 @@ fn run_soft_mode_record() -> Value {
             "total_cubic_shift": coupled.cubic_shift,
         },
         "ls_log_jet_identity_abs_diff": (ls_check.effective_quartic - jet_q_eff).abs(),
-    })
+    }))
 }
 
-fn run_telescoping_compression_record() -> Value {
+fn run_telescoping_compression_record() -> Result<Value, SiError> {
     let mut rng = Lcg(77);
     let n = 4usize;
     let h0 = random_precision(&mut rng, n);
     let exact0 = random_jet(&mut rng, n);
-    let gamma_exact = exact0.nlo(&h0).expect("exact nlo");
+    let gamma_exact = exact0.nlo(&h0)?;
 
     let mut ledger = TelescopingLedger::new();
     let mut comp0 = exact0.clone();
@@ -396,11 +388,9 @@ fn run_telescoping_compression_record() -> Value {
             *x = 0.0;
         }
     }
-    let cb1 = ledger
-        .record("stage1_4var", &exact0, &comp0, &h0)
-        .expect("stage1");
-    let e1_exact = exact0.eliminate(&h0, &[0, 1, 2]).expect("e1 exact");
-    let e1_comp = comp0.eliminate(&h0, &[0, 1, 2]).expect("e1 comp");
+    let cb1 = ledger.record("stage1_4var", &exact0, &comp0, &h0)?;
+    let e1_exact = exact0.eliminate(&h0, &[0, 1, 2])?;
+    let e1_comp = comp0.eliminate(&h0, &[0, 1, 2])?;
 
     let q_diff: Vec<Vec<f64>> = e1_exact
         .jet
@@ -409,9 +399,7 @@ fn run_telescoping_compression_record() -> Value {
         .zip(&e1_comp.jet.q)
         .map(|(a, b)| a.iter().zip(b).map(|(x, y)| x - y).collect())
         .collect();
-    let actual_q_l2 = chaos_norm_sq(&q_diff, 3, &e1_exact.schur)
-        .expect("q diff norm")
-        .sqrt();
+    let actual_q_l2 = chaos_norm_sq(&q_diff, 3, &e1_exact.schur)?.sqrt();
     let nelson_bound = nelson_intermediate_q_bound(&cb1);
 
     let mut comp1 = e1_comp.jet.clone();
@@ -420,12 +408,10 @@ fn run_telescoping_compression_record() -> Value {
             *x = 0.0;
         }
     }
-    let cb2 = ledger
-        .record("stage2_3var", &e1_comp.jet, &comp1, &e1_comp.schur)
-        .expect("stage2");
-    let gamma_comp = comp1.nlo(&e1_comp.schur).expect("comp nlo");
+    let cb2 = ledger.record("stage2_3var", &e1_comp.jet, &comp1, &e1_comp.schur)?;
+    let gamma_comp = comp1.nlo(&e1_comp.schur)?;
 
-    json!({
+    Ok(json!({
         "gamma_exact": gamma_exact,
         "gamma_compressed": gamma_comp,
         "actual_gamma_error": (gamma_exact - gamma_comp).abs(),
@@ -434,21 +420,19 @@ fn run_telescoping_compression_record() -> Value {
         "stage2_bound": cb2.bound,
         "stage1_actual_q_l2": actual_q_l2,
         "stage1_nelson_q_bound": nelson_bound,
-    })
+    }))
 }
 
-fn run_signed_factor_and_dwr_record() -> Value {
-    // 1. Eigenvector-free signed-factor coupling on an indefinite near-degenerate Schur block.
+fn run_signed_factor_and_dwr_record() -> Result<Value, SiError> {
     let r = 3usize;
     let s_tilde = vec![-0.8, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 + 1e-6];
     let delta_s = vec![
         0.004, -0.007, 0.003, -0.007, 0.005, 0.009, 0.003, 0.009, -0.006,
     ];
-    let delta_evals = eigvalsh_values(&delta_s, r).expect("delta evals");
+    let delta_evals = eigvalsh_values(&delta_s, r)?;
     let delta_norm = delta_evals.iter().fold(0.0_f64, |acc, x| acc.max(x.abs()));
-    let cpl = signed_factor_coupling(&s_tilde, r, delta_norm).expect("signed factor");
+    let cpl = signed_factor_coupling(&s_tilde, r, delta_norm)?;
 
-    // 2. Radii-polynomial validated orbit + DWR output-specific correction on a 2D saddle.
     let action_2d = |x: [f64; 2]| -> (f64, [f64; 2], [f64; 4], f64, [f64; 2]) {
         let (x0, x1) = (x[0], x[1]);
         let s = -0.6 * x0 * x0 + 1.4 * x1 * x1 + 0.15 * x0.powi(3) + 0.25 * x0 * x1 * x1
@@ -472,7 +456,7 @@ fn run_signed_factor_and_dwr_record() -> Value {
     let mut x_star = [0.0, 0.0];
     for _ in 0..30 {
         let (_, g, h, _, _) = action_2d(x_star);
-        let step = dense_solve(&h, 2, &g).expect("newton");
+        let step = dense_solve(&h, 2, &g)?;
         x_star[0] -= step[0];
         x_star[1] -= step[1];
     }
@@ -480,16 +464,15 @@ fn run_signed_factor_and_dwr_record() -> Value {
     let x = [x_star[0] + 0.008, x_star[1] - 0.006];
     let true_dist = ((x[0] - x_star[0]).powi(2) + (x[1] - x_star[1]).powi(2)).sqrt();
     let (s0, res, h, a0, grad_a) = action_2d(x);
-    let h_inv_r = dense_solve(&h, 2, &res).expect("h_inv_r");
+    let h_inv_r = dense_solve(&h, 2, &res)?;
     let y_bound = (h_inv_r[0] * h_inv_r[0] + h_inv_r[1] * h_inv_r[1]).sqrt();
     let hess_lip_m = 1.1;
-    let evals = eigvalsh_values(&h, 2).expect("h evals");
+    let evals = eigvalsh_values(&h, 2)?;
     let inv_h_norm = 1.0 / evals.iter().fold(f64::INFINITY, |acc, v| acc.min(v.abs()));
-    let cert = certify_radii_polynomial(y_bound, 0.0, inv_h_norm * hess_lip_m).expect("radii cert");
-    let dwr = dwr_output_correction(s0, a0, &res, &h, &grad_a, hess_lip_m, 1.0, cert.rho_min)
-        .expect("dwr");
+    let cert = certify_radii_polynomial(y_bound, 0.0, inv_h_norm * hess_lip_m)?;
+    let dwr = dwr_output_correction(s0, a0, &res, &h, &grad_a, hess_lip_m, 1.0, cert.rho_min)?;
 
-    json!({
+    Ok(json!({
         "signed_factor": {
             "delta_norm": delta_norm,
             "f_norm_bound": cpl.f_norm_bound,
@@ -509,10 +492,10 @@ fn run_signed_factor_and_dwr_record() -> Value {
             "dwr_logamp_error": (a_star - dwr.a_corr).abs(),
             "dwr_logamp_bound": dwr.a_error_bound,
         }
-    })
+    }))
 }
 
-fn run_temporal_inversion_record() -> Value {
+fn run_temporal_inversion_record() -> Result<Value, SiError> {
     let mut rng = Lcg(131);
     let n = 4usize;
     let mut h = random_precision(&mut rng, n);
@@ -522,9 +505,9 @@ fn run_temporal_inversion_record() -> Value {
     jet.p[2].fill(0.0);
     jet.q[1].fill(0.0);
     jet.q[3].fill(0.0);
-    let joint_gamma = jet.nlo(&h).expect("joint nlo");
-    let two_solve = on_shell_temporal_nlo(&jet, &h).expect("two-solve temporal");
-    json!({
+    let joint_gamma = jet.nlo(&h)?;
+    let two_solve = on_shell_temporal_nlo(&jet, &h)?;
+    Ok(json!({
         "spatial_dim": n - 1,
         "f2": two_solve.f2,
         "f3": two_solve.f3,
@@ -534,12 +517,10 @@ fn run_temporal_inversion_record() -> Value {
         "gamma_two_solve": two_solve.gamma_total,
         "gamma_joint": joint_gamma,
         "abs_diff": (two_solve.gamma_total - joint_gamma).abs(),
-    })
+    }))
 }
 
-fn run_moment_tomography_record() -> Value {
-    // Asymmetric barrier x_±(t) = ±t + c t², c = 0.3, V‡ = 2.0.
-    // Computed via 64-node midpoint-sin quadrature (identical to family_inversion tests).
+fn run_moment_tomography_record() -> Result<Value, SiError> {
     let c = 0.3_f64;
     let barrier = 2.0_f64;
     let xp = |t: f64| (t + c * t * t, 1.0 + 2.0 * c * t, 2.0 * c);
@@ -563,8 +544,7 @@ fn run_moment_tomography_record() -> Value {
         let r2 = std::f64::consts::SQRT_2;
         orbits.push((-big_t * big_t, r2 * tau, r2 * h, r2 * j1));
     }
-    let inv = InvertedBarrier::from_orbit_moments(&orbits, Some((barrier, 0.0)))
-        .expect("moment inversion");
+    let inv = InvertedBarrier::from_orbit_moments(&orbits, Some((barrier, 0.0)))?;
     let truth = |x: f64| {
         let t = if x >= 0.0 {
             (-1.0 + (1.0 + 4.0 * c * x).sqrt()) / (2.0 * c)
@@ -578,32 +558,28 @@ fn run_moment_tomography_record() -> Value {
         .iter()
         .map(|&x| (inv.potential(x) - truth(x)).abs())
         .fold(0.0_f64, f64::max);
-    json!({
+    Ok(json!({
         "orbits": orbits.len(),
         "asymmetry": inv.asymmetry,
         "curvature_residual": inv.curvature_residual,
         "max_potential_error": max_potential_err,
-    })
+    }))
 }
 
-fn run_ohtst_response_record() -> Value {
+fn run_ohtst_response_record() -> Result<Value, SiError> {
     let pes = SkewedDoubleWell::default();
-    let r2 = optimize_ohtst_plane_2d(&pes, 2.0, 0.15, 0.4, 8.0, 256).expect("ohtst beta=2");
+    let r2 = optimize_ohtst_plane_2d(&pes, 2.0, 0.15, 0.4, 8.0, 256)?;
     let h = 1e-4;
-    let p2 =
-        optimize_ohtst_plane_2d(&pes, 2.0 + h, r2.stats.s, r2.stats.phi, 8.0, 256).expect("p2");
-    let m2 =
-        optimize_ohtst_plane_2d(&pes, 2.0 - h, r2.stats.s, r2.stats.phi, 8.0, 256).expect("m2");
+    let p2 = optimize_ohtst_plane_2d(&pes, 2.0 + h, r2.stats.s, r2.stats.phi, 8.0, 256)?;
+    let m2 = optimize_ohtst_plane_2d(&pes, 2.0 - h, r2.stats.s, r2.stats.phi, 8.0, 256)?;
     let fd_curv_2 = (p2.stats.log_z - 2.0 * r2.stats.log_z + m2.stats.log_z) / (h * h);
 
-    let r10 = optimize_ohtst_plane_2d(&pes, 10.0, 0.05, 0.5, 6.0, 256).expect("ohtst beta=10");
-    let p10 =
-        optimize_ohtst_plane_2d(&pes, 10.0 + h, r10.stats.s, r10.stats.phi, 6.0, 256).expect("p10");
-    let m10 =
-        optimize_ohtst_plane_2d(&pes, 10.0 - h, r10.stats.s, r10.stats.phi, 6.0, 256).expect("m10");
+    let r10 = optimize_ohtst_plane_2d(&pes, 10.0, 0.05, 0.5, 6.0, 256)?;
+    let p10 = optimize_ohtst_plane_2d(&pes, 10.0 + h, r10.stats.s, r10.stats.phi, 6.0, 256)?;
+    let m10 = optimize_ohtst_plane_2d(&pes, 10.0 - h, r10.stats.s, r10.stats.phi, 6.0, 256)?;
     let fd_curv_10 = (p10.stats.log_z - 2.0 * r10.stats.log_z + m10.stats.log_z) / (h * h);
 
-    json!({
+    Ok(json!({
         "beta2": {
             "s_opt": r2.stats.s,
             "phi_opt": r2.stats.phi,
@@ -624,7 +600,7 @@ fn run_ohtst_response_record() -> Value {
             "fd_reoptimized_curvature": fd_curv_10,
             "abs_diff": (r10.optimized_curvature - fd_curv_10).abs(),
         }
-    })
+    }))
 }
 
 fn run_kubo_mori_and_compression_record() -> Result<Value, SiError> {
@@ -641,7 +617,7 @@ fn run_kubo_mori_and_compression_record() -> Result<Value, SiError> {
     let betas = [0.5, 1.0, 2.0, 4.0, 8.0];
     let mut comp_rows = Vec::new();
     for n_panels in [16usize, 64, 256] {
-        let panels = compress_positive_spectrum(spec, 0.0, 12.0, n_panels).expect("compress");
+        let panels = compress_positive_spectrum(spec, 0.0, 12.0, n_panels)?;
         let mut worst_rel_width = 0.0_f64;
         for &beta in &betas {
             let (mut lo_s, mut hi_s) = (0.0, 0.0);
@@ -672,8 +648,7 @@ fn run_kubo_mori_and_compression_record() -> Result<Value, SiError> {
     }))
 }
 
-fn run_variational_schur_and_dissipative_record() -> Value {
-    // 1. Block-Krylov variational Schur complement across shifts + Hutch++ split + unitarity cutoff.
+fn run_variational_schur_and_dissipative_record() -> Result<Value, SiError> {
     let m = 64usize;
     let h_apply = |v: &[f64]| -> Vec<f64> {
         let mut out = vec![0.0; m];
@@ -698,9 +673,9 @@ fn run_variational_schur_and_dissipative_record() -> Value {
                 .collect()
         })
         .collect();
-    let basis = build_variational_schur_basis(m, h_apply, &b_cols, 6).expect("schur basis");
-    let br_08 = basis.evaluate_shift(0.8, 1.0).expect("shift 0.8");
-    let br_095 = basis.evaluate_shift(0.95, 1.0).expect("shift 0.95");
+    let basis = build_variational_schur_basis(m, h_apply, &b_cols, 6)?;
+    let br_08 = basis.evaluate_shift(0.8, 1.0)?;
+    let br_095 = basis.evaluate_shift(0.95, 1.0)?;
 
     let x_mat: Vec<f64> = (0..20).map(|i| ((i as f64) * 0.7 - 1.2).sin()).collect();
     let x_tot: f64 = x_mat.iter().map(|v| v * v).sum();
@@ -709,12 +684,11 @@ fn run_variational_schur_and_dissipative_record() -> Value {
     for v in &mut y0 {
         *v /= n0;
     }
-    let (h_det, h_rem) = hutchpp_positive_trace_split(&x_mat, 4, 5, &[y0]).expect("hutchpp");
-    let unitarity_tail = open_channel_unitarity_bound(4.0, &[3.5, 4.2, 5.0]).expect("unitarity");
+    let (h_det, h_rem) = hutchpp_positive_trace_split(&x_mat, 4, 5, &[y0])?;
+    let unitarity_tail = open_channel_unitarity_bound(4.0, &[3.5, 4.2, 5.0])?;
 
-    // 2. Positive rational Ohmic bath approximant + continuum dissipative Hill determinant.
-    let ohmic_8 = OhmicRationalApproximant::build(1.0, 1e6, 1e-8).expect("ohmic 1e-8");
-    let ohmic_12 = OhmicRationalApproximant::build(1.0, 1e6, 1e-12).expect("ohmic 1e-12");
+    let ohmic_8 = OhmicRationalApproximant::build(1.0, 1e6, 1e-8)?;
+    let ohmic_12 = OhmicRationalApproximant::build(1.0, 1e6, 1e-12)?;
     let mut ohmic_max_rel_12 = 0.0_f64;
     for k in 0..=200 {
         let s = (1e6_f64).powf(k as f64 / 200.0);
@@ -723,29 +697,24 @@ fn run_variational_schur_and_dissipative_record() -> Value {
     }
     let u_cos = [-3.0_f64, 0.9, 0.2, 0.04];
     let u_sup = u_cos[0].abs() + 2.0 * u_cos[1..].iter().map(|x| x.abs()).sum::<f64>();
-    let det48 =
-        continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 48, 2048, u_sup).expect("det48");
-    let det96 =
-        continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 96, 4096, u_sup).expect("det96");
+    let det48 = continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 48, 2048, u_sup)?;
+    let det96 = continuum_dissipative_fredholm_det(&u_cos, 6.0, 0.3, 8.0, 96, 4096, u_sup)?;
 
-    // 3. Monotone forbidden-core enclosure + Boonserm-Visser + amplitude tilt + two-pass scalar terminal.
     let x_turn = (5.0_f64).ln().sqrt();
     let enc2048 =
-        forbidden_core_enclosure(|x| (-x * x).exp(), 2.0, -x_turn, x_turn, 0.2, 0.2, 2048)
-            .expect("forbidden enc");
-    let (bv_lo, bv_hi) = boonserm_visser_bound(0.4, 0.05).expect("bv");
+        forbidden_core_enclosure(|x| (-x * x).exp(), 2.0, -x_turn, x_turn, 0.2, 0.2, 2048)?;
+    let (bv_lo, bv_hi) = boonserm_visser_bound(0.4, 0.05)?;
     let depths: Vec<f64> = (-20..=20).map(|i| 0.025 * i as f64).collect();
     let raw_w: Vec<f64> = depths.iter().map(|&d| (-4.0 * d * d).exp()).collect();
     let sum_w: f64 = raw_w.iter().sum();
     let w: Vec<f64> = raw_w.iter().map(|x| x / sum_w).collect();
-    let (amp_lo, amp_hi) =
-        amplitude_tilt_sandwich(&depths, &w, 0.0, 0.2, -0.36, -0.24).expect("amp");
+    let (amp_lo, amp_hi) = amplitude_tilt_sandwich(&depths, &w, 0.0, 0.2, -0.36, -0.24)?;
 
     let ring32 = build_ring_problem(44, 32, 2);
-    let tree32 = eliminate_chain_tree(&ring32).expect("tree32");
-    let st32 = eliminate_chain_scalar_terminal(&ring32).expect("scalar_terminal32");
+    let tree32 = eliminate_chain_tree(&ring32)?;
+    let st32 = eliminate_chain_scalar_terminal(&ring32)?;
 
-    json!({
+    Ok(json!({
         "variational_schur": {
             "subspace_rank": basis.rank,
             "rel_width_e0p8": br_08.rel_trace_width,
@@ -773,25 +742,20 @@ fn run_variational_schur_and_dissipative_record() -> Value {
             "amplitude_tilt_hi": amp_hi,
             "scalar_terminal_32site_abs_diff": (st32.nlo - tree32.nlo).abs(),
         }
-    })
+    }))
 }
 
-fn run_isotope_channel_goal_record() -> Value {
-    // 1. Positive spectral isotope transport (3-coord quadrature + 16D harmonic-whitened ray).
-    let iso3 = three_coord_fourier_benchmark().expect("3-coord isotope");
-    let iso16 = high_dim_fourier_transport_benchmark(8, 4000, 17).expect("16D isotope");
+fn run_isotope_channel_goal_record() -> Result<Value, SiError> {
+    let iso3 = three_coord_fourier_benchmark()?;
+    let iso16 = high_dim_fourier_transport_benchmark(8, 4000, 17)?;
 
-    // 2. Positive coherent channel operator + PSD compression + uniform isotope scaling.
-    let chan = verify_channel_operator_schur(15, 5, 1.85, 2).expect("channel operator");
+    let chan = verify_channel_operator_schur(15, 5, 1.85, 2)?;
     let s_h = 23.04663255516;
     let k0_h = 0.00794508;
     let g1_h = (0.01219945_f64 / k0_h).ln();
-    let (_, k0_d, _, k1c_d) =
-        uniform_isotope_scale_collinear(1.998467, s_h, k0_h, g1_h).expect("D scale");
-    let (_, k0_t, _, k1c_t) =
-        uniform_isotope_scale_collinear(2.993718, s_h, k0_h, g1_h).expect("T scale");
+    let (_, k0_d, _, k1c_d) = uniform_isotope_scale_collinear(1.998467, s_h, k0_h, g1_h)?;
+    let (_, k0_t, _, k1c_t) = uniform_isotope_scale_collinear(2.993718, s_h, k0_h, g1_h)?;
 
-    // 3. Observable-directed GP acquisition, signed logdet remainder, & transverse identifiability.
     let h_signed = vec![
         -1.4, 0.2, -0.1, 0.05, //
         0.2, 2.3, 0.3, -0.2, //
@@ -804,7 +768,7 @@ fn run_isotope_channel_goal_record() -> Value {
         0.03, -0.04, -0.15, 0.05, //
         -0.02, 0.06, 0.05, 0.20, //
     ];
-    let rem = signed_logdet_remainder_certificate(&h_signed, &delta, 4).expect("signed rem");
+    let rem = signed_logdet_remainder_certificate(&h_signed, &delta, 4)?;
     let goal_a = vec![0.2, 0.1, 0.0, 1.0, 0.1, 0.0];
     let obs = vec![
         vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -815,11 +779,11 @@ fn run_isotope_channel_goal_record() -> Value {
         vec![0.0, 0.0, 0.0, 0.0, 0.0, 2.0],
         vec![0.0, 0.0, 0.0, 1.0, 0.1, 0.0],
     ];
-    let acq = select_goal_directed_observation(&goal_a, &obs, &cands, 1e-12, 1e-12).expect("acq");
+    let acq = select_goal_directed_observation(&goal_a, &obs, &cands, 1e-12, 1e-12)?;
     let f_rows = vec![vec![0.0, 0.8, -0.4, 0.2], vec![0.0, 0.1, 0.6, 0.7]];
-    let wit = transverse_curvature_identifiability_witness(&h_signed, 4, &f_rows).expect("wit");
+    let wit = transverse_curvature_identifiability_witness(&h_signed, 4, &f_rows)?;
 
-    json!({
+    Ok(json!({
         "isotope_transport": {
             "z_ratio_3d": iso3.z_ratio,
             "cv2_direct_3d": iso3.cv2_direct,
@@ -858,27 +822,24 @@ fn run_isotope_channel_goal_record() -> Value {
             "identifiability_abs_diff": wit.abs_diff,
             "identifiability_neg_modes": wit.negative_modes_after,
         }
-    })
+    }))
 }
 
-fn main() -> Result<(), SiError> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let record = json!({
         "schema": "spectral-instanton.disciplinary-transfers.v4",
-        "feshbach_schur": run_feshbach_record(),
-        "wiener_chaos_elimination": run_wiener_chaos_record(),
-        "soft_mode_crossover": run_soft_mode_record(),
-        "telescoping_compression": run_telescoping_compression_record(),
-        "signed_factor_and_dwr": run_signed_factor_and_dwr_record(),
-        "temporal_inversion_nlo": run_temporal_inversion_record(),
-        "moment_abel_tomography": run_moment_tomography_record(),
-        "ohtst_response": run_ohtst_response_record(),
+        "feshbach_schur": run_feshbach_record()?,
+        "wiener_chaos_elimination": run_wiener_chaos_record()?,
+        "soft_mode_crossover": run_soft_mode_record()?,
+        "telescoping_compression": run_telescoping_compression_record()?,
+        "signed_factor_and_dwr": run_signed_factor_and_dwr_record()?,
+        "temporal_inversion_nlo": run_temporal_inversion_record()?,
+        "moment_abel_tomography": run_moment_tomography_record()?,
+        "ohtst_response": run_ohtst_response_record()?,
         "kubo_mori_composition": run_kubo_mori_and_compression_record()?,
-        "hpc_dissipative_enclosures": run_variational_schur_and_dissipative_record(),
-        "isotope_channel_goal": run_isotope_channel_goal_record(),
+        "hpc_dissipative_enclosures": run_variational_schur_and_dissipative_record()?,
+        "isotope_channel_goal": run_isotope_channel_goal_record()?,
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&record).expect("serialize json")
-    );
+    println!("{}", serde_json::to_string_pretty(&record)?);
     Ok(())
 }

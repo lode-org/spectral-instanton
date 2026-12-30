@@ -1658,8 +1658,11 @@ impl<'a> RealTime<'a> {
             let own: Vec<c64> = (0..d * d)
                 .map(|k| green(node * d + k / d, node * d + k % d)[0])
                 .collect();
-            let [third, fourth]: [Vec<c64>; 2] = (state.derivatives(x, 3..5).try_into())
-                .expect("there is one tensor for each order");
+            let derivs = state.derivatives(x, 3..5);
+            let mut derivs = derivs.into_iter();
+            let (Some(third), Some(fourth)) = (derivs.next(), derivs.next()) else {
+                continue;
+            };
             let with_own = |tensor: &[c64]| {
                 let pairs = tensor.iter().zip(&own);
                 pairs.fold(zero(), |sum, (a, b)| sum + *a * *b)

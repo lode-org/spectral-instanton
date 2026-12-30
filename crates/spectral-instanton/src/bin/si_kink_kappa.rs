@@ -17,21 +17,17 @@ use spectral_instanton::{
     cbe_ln_kappa, coupled_ln_kappa_with_orbit, CbeLnKappa, CbePes, CoupledLnKappa, Pes, KB_DEFAULT,
 };
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     spectral_instanton::flags::check_or_exit(spectral_instanton::flags::Accepted {
         valued: &[],
         switches: &[],
         positional: true,
     });
     let mut args = std::env::args().skip(1);
-    let surface = args.next().expect("surface: coupled or cbe");
-    let temperature: f64 = args
-        .next()
-        .expect("temperature in kelvin")
-        .parse()
-        .expect("temperature");
+    let surface = args.next().ok_or("surface: coupled or cbe")?;
+    let temperature: f64 = args.next().ok_or("temperature in kelvin")?.parse()?;
     if !(temperature > 0.0) {
-        panic!("temperature must be positive");
+        return Err("temperature must be positive".into());
     }
     let started = std::time::Instant::now();
     match surface.as_str() {
@@ -54,8 +50,8 @@ fn main() {
             );
         }
         "cbe" => {
-            let library = args.next().expect("libcbe.so");
-            let saddle = args.next().expect("saddle file");
+            let library = args.next().ok_or("libcbe.so is required")?;
+            let saddle = args.next().ok_or("saddle file is required")?;
             let row = cbe_row(Path::new(&library), Path::new(&saddle), temperature);
             emit(
                 "cbe",
@@ -65,8 +61,9 @@ fn main() {
                 started.elapsed().as_secs_f64(),
             );
         }
-        other => panic!("unknown surface {other}"),
+        other => return Err(format!("unknown surface {other}").into()),
     }
+    Ok(())
 }
 
 struct Row {

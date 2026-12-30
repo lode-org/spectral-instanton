@@ -13,24 +13,20 @@ use spectral_instanton::{
     cbe_ln_kappa, cold_ln_kappa, coupled_masses, CbePes, ColdSystem, CoupledWell, Pes, KB_DEFAULT,
 };
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     spectral_instanton::flags::check_or_exit(spectral_instanton::flags::Accepted {
         valued: &[],
         switches: &[],
         positional: true,
     });
     let mut args = std::env::args().skip(1);
-    let route = args.next().expect("route: cbe or coupled-cold");
-    let temperature: f64 = args
-        .next()
-        .expect("temperature in kelvin")
-        .parse()
-        .expect("temperature");
+    let route = args.next().ok_or("route: cbe or coupled-cold")?;
+    let temperature: f64 = args.next().ok_or("temperature in kelvin")?.parse()?;
     let started = Instant::now();
     match route.as_str() {
         "cbe" => {
-            let library = args.next().expect("libcbe.so");
-            let saddle = args.next().expect("saddle file");
+            let library = args.next().ok_or("libcbe.so is required")?;
+            let saddle = args.next().ok_or("saddle file is required")?;
             let x_ts = read_saddle(Path::new(&saddle));
             let mut pes =
                 CbePes::open(Path::new(&library)).unwrap_or_else(|error| panic!("libcbe: {error}"));
@@ -65,9 +61,8 @@ fn main() {
             let result = cold_ln_kappa(&mut pes, &system, beta);
             eprintln!("surface_ledger={}", ledger.json());
             let row = result.unwrap_or_else(|error| panic!("cold_ln_kappa: {error}"));
-            let map = spectral_instanton::ChirpMap::new(row.theta_star, row.sigma)
-                .expect("orbit coordinate map");
-            proton_path::write(&row.coeff, row.k_count, Some(map)).expect("write proton orbit");
+            let map = spectral_instanton::ChirpMap::new(row.theta_star, row.sigma)?;
+            proton_path::write(&row.coeff, row.k_count, Some(map))?;
             emit(
                 "cold_ln_kappa",
                 temperature,
@@ -79,8 +74,9 @@ fn main() {
                 started.elapsed().as_secs_f64(),
             );
         }
-        other => panic!("unknown route {other}"),
+        other => return Err(format!("unknown route {other}").into()),
     }
+    Ok(())
 }
 
 fn read_saddle(path: &Path) -> Vec<f64> {
@@ -90,7 +86,11 @@ fn read_saddle(path: &Path) -> Vec<f64> {
     }
     bytes
         .chunks_exact(std::mem::size_of::<f64>())
-        .map(|word| f64::from_le_bytes(word.try_into().expect("f64 word")))
+        .map(|word| {
+            f64::from_le_bytes([
+                word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+            ])
+        })
         .collect()
 }
 

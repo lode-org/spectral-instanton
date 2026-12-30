@@ -93,7 +93,9 @@ impl Ring {
         let (n, d) = (self.n, self.d);
         let out = self.pes.evaluate(&self.cartesian(q), n, d, 1);
         self.gradients += n as u64;
-        let g = out.gradient.expect("CBE gradient");
+        let g = out
+            .gradient
+            .unwrap_or_else(|| panic!("CBE gradient is missing"));
         let kq = self.spring(q);
         let kinetic: f64 = q.iter().zip(&kq).map(|(a, b)| a * b).sum();
         let action = self.dt * (out.energy.iter().sum::<f64>() + 0.5 * kinetic);
@@ -187,9 +189,12 @@ fn slogdet(a: &[f64], n: usize) -> (f64, f64) {
     let mut sign = 1.0;
     let mut log = 0.0;
     for c in 0..n {
-        let pivot = (c..n)
-            .max_by(|&i, &j| m[i * n + c].abs().total_cmp(&m[j * n + c].abs()))
-            .expect("pivot row");
+        let mut pivot = c;
+        for row in (c + 1)..n {
+            if m[row * n + c].abs() > m[pivot * n + c].abs() {
+                pivot = row;
+            }
+        }
         if pivot != c {
             for k in 0..n {
                 m.swap(c * n + k, pivot * n + k);
@@ -239,7 +244,7 @@ fn inf_norm(a: &[f64]) -> f64 {
     a.iter().fold(0.0, |m, v| m.max(v.abs()))
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let temperature: f64 = parsed("--temperature", 150.0);
     let beads: usize = parsed("--beads", 64);
     let kb: f64 = parsed("--kb", KB_DEFAULT);
@@ -250,15 +255,19 @@ fn main() {
         n_radial % 8 == 1 && n_angular % 4 == 1,
         "--radial is 8k+1 and --angular is 4k+1, so the two coarser Simpson grids nest"
     );
-    let saddle_path = argument("--saddle").expect("--saddle");
-    let bytes = std::fs::read(&saddle_path).unwrap_or_else(|error| panic!("read saddle: {error}"));
+    let saddle_path = argument("--saddle").ok_or("--saddle is required")?;
+    let bytes = std::fs::read(&saddle_path)?;
     assert!(
         bytes.len() == 18 * 8,
         "the saddle file is not 18 f64 values"
     );
     let x_ts: Vec<f64> = bytes
         .chunks_exact(8)
-        .map(|word| f64::from_le_bytes(word.try_into().expect("f64 word")))
+        .map(|word| {
+            f64::from_le_bytes([
+                word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+            ])
+        })
         .collect();
     let beta = 1.0 / (kb * temperature);
 
@@ -317,8 +326,8 @@ fn main() {
             h[row * nd + next * d + a] -= dt * spring;
         }
     }
-    let ua = Array2::from_shape_vec((nd, GAUGE), u.clone()).expect("gauge shape");
-    let mut hp = Array2::from_shape_vec((nd, nd), h).expect("Hessian shape");
+    let ua = Array2::from_shape_vec((nd, GAUGE), u.clone())?;
+    let mut hp = Array2::from_shape_vec((nd, nd), h)?;
     let hu = hp.dot(&ua);
     let uhu = ua.t().dot(&hu);
     hp = hp - hu.dot(&ua.t()) - ua.dot(&hu.t()) + ua.dot(&uhu).dot(&ua.t());
@@ -532,16 +541,17 @@ fn main() {
     let cubic = third_axis / 6.0;
     let quartic = (4.0 * fine - coarse) / 3.0 / 24.0;
     let d4_bare_mean = {
-        let rows = jet_levels.last().expect("jet level");
+        let rows = jet_levels.last().ok_or("missing jet level")?;
         rows.iter()
-            .map(|r| r["D4_bare"].as_f64().expect("number"))
+            .map(|r| r["D4_bare"].as_f64().ok_or("D4_bare is not a number"))
+            .collect::<Result<Vec<f64>, _>>()?
+            .into_iter()
             .sum::<f64>()
             / 12.0
     };
     let jet = C3vDoubletJet::new(lam_soft, cubic, quartic);
     let carrier = jet.as_ref().ok().and_then(|j| j.carrier(1.0, 1e-12).ok());
 
-    // Hard-stationary continuation over the disk.
     let kt = {
         let mut kf = Array2::<f64>::zeros((nd, nh));
         for i in 0..n {
@@ -560,7 +570,8 @@ fn main() {
         let blocks = ring.bead_blocks(t);
         let mut wf = Array2::<f64>::zeros((nd, nh));
         for (i, bead) in blocks.iter().enumerate().take(n) {
-            let block = Array2::from_shape_vec((d, d), bead.clone()).expect("block");
+            let block = Array2::from_shape_vec((d, d), bead.clone())
+                .unwrap_or_else(|e| panic!("block shape: {e}"));
             let rows = f.slice(ndarray::s![i * d..(i + 1) * d, ..]);
             wf.slice_mut(ndarray::s![i * d..(i + 1) * d, ..])
                 .assign(&block.dot(&rows));
@@ -579,7 +590,8 @@ fn main() {
         (s, f.t().dot(&Array1::from(g)).to_vec())
     };
     let gauge = |ring: &Ring, t: &[f64]| -> (f64, f64) {
-        let g = Array2::from_shape_vec((nd, GAUGE), ring.generators(t)).expect("generators");
+        let g = Array2::from_shape_vec((nd, GAUGE), ring.generators(t))
+            .unwrap_or_else(|e| panic!("generators shape: {e}"));
         let small = ua.t().dot(&g);
         slogdet(&small.iter().copied().collect::<Vec<f64>>(), GAUGE)
     };
@@ -670,25 +682,26 @@ fn main() {
             let ti: Vec<usize> = (0..n_angular).step_by(ts).collect();
             let hs = radii[ri[1]] - radii[ri[0]];
             let ht = angles[ti[1]] - angles[ti[0]];
-            let integral = |weight: &dyn Fn(&[f64; 3]) -> f64| -> f64 {
-                let inner: Vec<f64> = ti
-                    .iter()
-                    .map(|&ia| {
-                        let fs: Vec<f64> = ri
-                            .iter()
-                            .map(|&ir| radii[ir] * weight(&table[ia][ir]).exp())
-                            .collect();
-                        simpson_uniform(&fs, hs).expect("radial Simpson")
-                    })
-                    .collect();
-                simpson_uniform(&inner, ht).expect("angular Simpson") / (PI / 3.0)
-            };
+            let integral =
+                |weight: &dyn Fn(&[f64; 3]) -> f64| -> Result<f64, Box<dyn std::error::Error>> {
+                    let inner: Vec<f64> = ti
+                        .iter()
+                        .map(|&ia| {
+                            let fs: Vec<f64> = ri
+                                .iter()
+                                .map(|&ir| radii[ir] * weight(&table[ia][ir]).exp())
+                                .collect();
+                            simpson_uniform(&fs, hs)
+                        })
+                        .collect::<Result<_, _>>()?;
+                    Ok(simpson_uniform(&inner, ht)? / (PI / 3.0))
+                };
             disk_integrals.insert(
                 format!("{}x{}", ri.len(), ti.len()),
                 json!({
-                    "action": integral(&|r| -r[0]),
-                    "hard": integral(&|r| -r[0] + r[1]),
-                    "hard_and_gauge": integral(&|r| -r[0] + r[1] + r[2]),
+                    "action": integral(&|r| -r[0])?,
+                    "hard": integral(&|r| -r[0] + r[1])?,
+                    "hard_and_gauge": integral(&|r| -r[0] + r[1] + r[2])?,
                 }),
             );
         }
@@ -769,4 +782,5 @@ fn main() {
             "chart": chart,
         })
     );
+    Ok(())
 }

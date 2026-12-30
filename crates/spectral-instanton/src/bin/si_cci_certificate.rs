@@ -413,8 +413,10 @@ impl spectral_instanton::Pes for CollinearCci {
         n_dof: usize,
         deriv: u8,
     ) -> spectral_instanton::PesDeriv {
-        self.try_evaluate(xs, n_geom, n_dof, deriv)
-            .expect("potlibc collinear CCI evaluation")
+        match self.try_evaluate(xs, n_geom, n_dof, deriv) {
+            Ok(out) => out,
+            Err(err) => panic!("potlibc collinear CCI evaluation: {err}"),
+        }
     }
 
     fn try_evaluate(
@@ -1027,11 +1029,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         nf += fd[(a, b)].powi(2);
                     }
                 }
-                rows.push(
-                    json!({"energy": e, "direct_seconds": direct, "qr_seconds": qr,
-                    "selfenergy_rel": (ds / ns).sqrt(), "flux_rel": (df / nf).sqrt(), "ports": n}),
-                );
-                eprintln!("{}", rows.last().unwrap());
+                let row = json!({"energy": e, "direct_seconds": direct, "qr_seconds": qr,
+                    "selfenergy_rel": (ds / ns).sqrt(), "flux_rel": (df / nf).sqrt(), "ports": n});
+                eprintln!("{row}");
+                rows.push(row);
             }
             write(&cli.out, "optical-wing.json", &json!(rows))?;
         }

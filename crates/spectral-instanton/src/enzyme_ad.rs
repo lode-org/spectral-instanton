@@ -688,11 +688,9 @@ impl<F: DifferentiableTaylorField> Pes for EnzymeTaylorPes<F> {
                         g_out[m * d + i] = g_jet[i].c[0];
                     }
                 }
-            } else {
-                // Forward-over-reverse: D directional sweeps of TaylorJet<2> over grad
+            } else if let Some(h_out) = hessian.as_mut() {
                 let mut e_val = 0.0;
                 let mut g_val = vec![0.0; d];
-                let h_out = hessian.as_mut().unwrap();
                 for col in 0..d {
                     let x_jet: Vec<TaylorJet<2>> = (0..d)
                         .map(|i| TaylorJet::<2>::var(q[i], if i == col { 1.0 } else { 0.0 }))
@@ -877,12 +875,11 @@ impl Pes for EnzymeCAbiSurface {
             if deriv == 0 {
                 energy[m] = unsafe { (self.eval_energy)(x_ptr, d as c_int) };
             } else if deriv == 1 {
-                let g_out = gradient.as_mut().unwrap();
-                let g_ptr = unsafe { g_out.as_mut_ptr().add(m * d) };
-                energy[m] = unsafe { (self.eval_grad)(x_ptr, d as c_int, g_ptr) };
-            } else {
-                let g_out = gradient.as_mut().unwrap();
-                let h_out = hessian.as_mut().unwrap();
+                if let Some(g_out) = gradient.as_mut() {
+                    let g_ptr = unsafe { g_out.as_mut_ptr().add(m * d) };
+                    energy[m] = unsafe { (self.eval_grad)(x_ptr, d as c_int, g_ptr) };
+                }
+            } else if let (Some(g_out), Some(h_out)) = (gradient.as_mut(), hessian.as_mut()) {
                 let mut unit = vec![0.0; d];
                 let mut col_hvp = vec![0.0; d];
                 let mut g_tmp = vec![0.0; d];

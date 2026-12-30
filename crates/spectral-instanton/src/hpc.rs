@@ -1746,20 +1746,29 @@ pub(crate) fn symmetric_eigenvalues_only_par(
                     for j in 0..=l {
                         e[j] -= hh * u_ref[j];
                     }
-                    let e_slice = &e.as_slice().expect("contiguous e")[0..=l];
-                    let z_slice = z.as_slice_mut().expect("contiguous row-major z");
-                    pool.install(|| {
-                        z_slice[0..(l + 1) * n]
-                            .par_chunks_mut(n)
-                            .enumerate()
-                            .for_each(|(j, row_j)| {
-                                let f_j = u_ref[j];
-                                let g_j = e_slice[j];
-                                for k in 0..=j {
-                                    row_j[k] -= f_j * e_slice[k] + g_j * u_ref[k];
-                                }
-                            });
-                    });
+                    if let (Some(e_all), Some(z_slice)) = (e.as_slice(), z.as_slice_mut()) {
+                        let e_slice = &e_all[0..=l];
+                        pool.install(|| {
+                            z_slice[0..(l + 1) * n]
+                                .par_chunks_mut(n)
+                                .enumerate()
+                                .for_each(|(j, row_j)| {
+                                    let f_j = u_ref[j];
+                                    let g_j = e_slice[j];
+                                    for k in 0..=j {
+                                        row_j[k] -= f_j * e_slice[k] + g_j * u_ref[k];
+                                    }
+                                });
+                        });
+                    } else {
+                        for j in 0..=l {
+                            let f_j = u_ref[j];
+                            let g_j = e[j];
+                            for k in 0..=j {
+                                z[(j, k)] -= f_j * e[k] + g_j * u_ref[k];
+                            }
+                        }
+                    }
                 } else {
                     let mut f_acc = 0.0;
                     for j in 0..=l {

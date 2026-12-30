@@ -34,7 +34,7 @@ use super::fixed_energy::{
 use super::lowest_levels::{
     CountedPart, LowestLevels, Misfit, SharpLevel, SmoothPart, ThermalNode, ThermalNodes,
 };
-use super::miss::{Miss, USELESS};
+use super::miss::{Miss, REST, USELESS};
 use super::noise::{bar_from_samples, deviation_of, noise_bar, HessianNoise, Signs, DIRECTIONS, DRAWS};
 use super::near_line::{
     log_turn, moment_about_axis, needed, AlmostStraight, BendPlane, BendSlopes, NearLine, States,
@@ -3419,7 +3419,10 @@ impl Molecule {
                 });
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
                 let loose = [at_minimum, left, noise.unwrap_or(0.0)];
+                // The ratio to the harmonic surfaces is in the error of the flux or in `measured`.
+                let of_miss = if channel.can_miss() { REST } else { 0.0 };
                 let rest = exact_sum_f64(&loose)
+                    + of_miss
                     + near_line.ln_error()
                     + fourth_orders.ln_error
                     + self.wells_error(flux.at.beta);
@@ -7578,15 +7581,20 @@ impl<'a> Channel<'a> {
         Some(distance(path.orbit.hop(), &self.molecule.crossing))
     }
 
-    /// What the harmonic surfaces of the crossing point say about the rate. `None` for two atoms,
-    /// and when only one of the two structures is linear, because the harmonic surface of the
-    /// other one then has another number of bends.
+    /// What the harmonic surfaces of the crossing point say about the rate.
     fn miss(&self, check: &Check) -> Option<Miss> {
-        let [reactant, crossing] = self.moments.map(|moment| moment.is_some());
-        if self.molecule.elements.len() < 3 || reactant != crossing {
+        if !self.can_miss() {
             return None;
         }
         check.quadratic.as_ref().ok().map(QuadraticCheck::miss)
+    }
+
+    /// Whether [`super::miss`] knows what the instanton leaves out. Not for two atoms, and not
+    /// when only one of the two structures is linear, because the harmonic surface of the other
+    /// one then has another number of bends.
+    fn can_miss(&self) -> bool {
+        let [reactant, crossing] = self.moments.map(|moment| moment.is_some());
+        self.molecule.elements.len() >= 3 && reactant == crossing
     }
 
     /// Compares the instanton with the integral over the real time on the quadratic surfaces.

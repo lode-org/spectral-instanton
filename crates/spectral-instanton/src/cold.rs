@@ -45823,14 +45823,14 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// H + CH4 at 300 K lies inside its own bar around the code-owned pin,
-    /// the i-PI literature value.
+    /// H + CH4 at 300 K lies inside its own bar around the shooting referee
+    /// of `cbe_300k_agrees_with_the_shooting_referee_inside_its_bar`.
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
-    fn secant_schedule_meets_the_ipi_literature_value() -> Result<(), SiError> {
+    fn secant_schedule_meets_the_h_ch4_300k_referee() -> Result<(), SiError> {
         let _serial = crate::cbe::CBE_TEST_LOCK.lock().expect("CBE test lock");
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let mut pes = crate::cbe::CbePes::open_located()?;
@@ -45853,7 +45853,7 @@ pub(crate) mod tests {
                 ColdCurvature::Secant(update),
             )?;
             assert!(
-                within_pin(&secant.rate, 2.273_406_079_128_106_8),
+                within_pin(&secant.rate, 2.273_405_435_0),
                 "{update:?} {:?}",
                 secant.rate
             );

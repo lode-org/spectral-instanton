@@ -7,7 +7,9 @@ The default Hill spectrum is the dense eigensolver.
 The 150 K and 100 K proton secant rows and the nodal model rows were measured on one thread of reference BLAS 3.12.0 and reference LAPACK 3.12.0 (`libblas3` and `liblapack3` 3.12.0-3build1.1).
 Those proton rows use the opt-in FEAST Hill window.
 The 150 K and 100 K products rows were measured with the same libraries on develop commit `5a6ccd46`, with the default route.
-The 50 K bar, the 30 K outcome and the secant H + CH4 rows were recorded with that FEAST window on OpenBLAS.
+The H + CH4 rows were measured with the same libraries on this series over develop commit `be75a873`.
+The H + CH4 products row uses the default route and the two secant rows use the FEAST window.
+The 50 K bar and the 30 K outcome were recorded with that FEAST window on OpenBLAS.
 The other rows, and the gradient and HVP counts at 50 K and 30 K, were recorded on base commit `31fc7631` with the dense Hill spectrum.
 The malonaldehyde rows are the status lines `si-malonaldehyde-rgpot` prints.
 Proton and H + CH4 temperatures are `pre_codata_kelvin(T)`.
@@ -50,13 +52,16 @@ One complex factor at order 65538 takes 69 GB, and the 20 K run was stopped befo
 
 ## H + CH4 (CbePes), 300 K
 
-| schedule | ln kappa | bar | literature distance | gradients | HVP count |
+| schedule | ln kappa | bar | referee distance | gradients | HVP count |
 |:---|---:|---:|---:|---:|---:|
-| products | `2.2734049449` | `5.25e-5` | `1.13e-6` | 827 | 6272 |
-| Powell | `2.2734059501` | `5.41e-5` | `1.29e-7` | 915 | 2334 |
-| Bofill | `2.2734053520` | `8.81e-5` | `7.27e-7` | 806 | 2334 |
+| products | `2.2734054462` | `6.13e-5` | `1.12e-8` | 994 | 4427 |
+| Powell | `2.2734053085` | `5.31e-5` | `1.27e-7` | 929 | 2334 |
+| Bofill | `2.2734047075` | `8.86e-5` | `7.27e-7` | 820 | 2334 |
 
-The comparison is the code-owned pin `2.27340607912810677`, the i-PI literature value.
+The comparison is `2.2734054350`, the shooting referee of `cbe_300k_agrees_with_the_shooting_referee_inside_its_bar`.
+That referee was `2.27340607912810677` on the surface with the rounded unit of its forces, and the exact unit moves it by `-6.441e-7`.
+The FEAST window holds 45 values here.
+Some of them lie closer together than twice the Weyl radius, so the matching radius is Kahan's bound.
 
 ## Malonaldehyde (rgpot libxtb engine, Richardson HVP)
 

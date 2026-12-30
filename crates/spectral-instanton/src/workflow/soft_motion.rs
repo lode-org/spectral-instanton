@@ -277,10 +277,11 @@ fn apply(row: &mut RateRecord) {
                     if best.formula == Formula::Plain {
                         best.formula = Formula::SoftMotionIntegrated;
                     }
+                    let plain = Formula::Plain.name();
                     best.reason = format!(
-                        "the integral over {name}, moves the {} rate by {change:+.2}. The other \
-                     vibrations change along it. That rate was the choice because {}",
-                        Formula::Plain.name(),
+                        "the integral over {name}, moves the {plain} rate by {change:+.2}, \
+                         because the other vibrations change along it. The {plain} rate was the \
+                         choice because {}",
                         best.reason
                     );
                 }

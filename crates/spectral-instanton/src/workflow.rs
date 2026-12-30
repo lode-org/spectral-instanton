@@ -3301,7 +3301,15 @@ fn run_rows<P: Pes>(
                 row.bend_estimate = Some(BendEstimate::new(&found, evaluations));
                 candidates = found.ok();
             }
-            let energies = families.look(pes, &system, &orbit, kelvin, row, &mut monitor);
+            // Whoever asked for the integral and has no pair of bends gets the refusal at once.
+            // The orbits of other temperatures cost a hundred times the row and serve no
+            // integral then.
+            let energies = if has_no_pair(row) {
+                bend_energies::leave_out(row);
+                None
+            } else {
+                families.look(pes, &system, &orbit, kelvin, row, &mut monitor)
+            };
             if undecided && (energies.is_some() || crossover::needs_bend(row)) {
                 let before = monitor(pes);
                 integrate_bend(
@@ -3554,6 +3562,12 @@ fn bend_may_apply(config: &WorkflowConfig, system: &ColdSystem<'_>, error: &SiEr
             crate::cold::system_motion(system),
             Ok(crate::spectral::ExternalMotion::Molecule { linear: false })
         )
+}
+
+/// Whether the integral over the bend of `row` was refused for want of two equal bends.
+fn has_no_pair(row: &RateRecord) -> bool {
+    let refusal = (row.bend.as_ref()).and_then(|bend| bend.refusal.as_deref());
+    refusal == Some(crate::bend::NO_PAIR)
 }
 
 /// A soft mode is integrated next to a rate, and in place of one when the

@@ -156,6 +156,19 @@ impl Families {
     }
 }
 
+/// Say in `row` that its energies were not looked at, where [`Families::look`] would have.
+pub(super) fn leave_out(row: &mut RateRecord) {
+    if plain_rate(row).is_some() {
+        row.energy_integral = Some(EnergyIntegral {
+            refusal: Some(format!(
+                "{}, so the orbits of other temperatures were not looked for",
+                crate::bend::NO_PAIR
+            )),
+            ..EnergyIntegral::default()
+        });
+    }
+}
+
 /// The plain `ln κ` of `row` where the recommended rate rests on it, or is the uniform
 /// one and as good as the same. The first says which.
 fn plain_rate(row: &RateRecord) -> Option<(bool, f64)> {

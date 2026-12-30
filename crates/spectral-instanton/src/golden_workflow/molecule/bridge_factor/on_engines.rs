@@ -16,6 +16,10 @@ const TO_MINIMUM: usize = 4;
 /// ends them.
 const REFINED: usize = 10;
 const SETTLED: f64 = 0.3;
+/// Largest ratio of two changes with one sign whose series has a sum that can be trusted.
+const SHRINKING: f64 = 0.9;
+/// Changes of `ln k` below this can have any sign. They are the noise of the places.
+const NOISE: f64 = 0.03;
 /// Two places are one below this part of the way from the minimum to the crossing point.
 const SAME_PLACE: f64 = 0.02;
 /// Places on each state along an inverted path.
@@ -241,6 +245,7 @@ impl Place<'_, '_> {
             .ok_or(Unknown::NoPath)?;
         let same = SAME_PLACE * blue_norm2(&minimum);
         let mut before: Option<Step> = None;
+        let mut changes = Vec::new();
         let mut given = start.filter(|step| step.path.is_some());
         for _ in 0..REFINED {
             let step = match given.take() {
@@ -255,28 +260,50 @@ impl Place<'_, '_> {
             };
             let path = step.path.as_ref().ok_or(Unknown::NoPath)?;
             let has_rate = step.from == StepFrom::Path;
-            let settled = |before: &Step| {
-                before.from == StepFrom::Path && (step.log - before.log).abs() < SETTLED
-            };
-            if has_rate && before.as_ref().is_some_and(settled) {
+            match &before {
+                Some(before) if has_rate && before.from == StepFrom::Path => {
+                    changes.push(step.log - before.log);
+                }
+                _ => changes.clear(),
+            }
+            // The next changes of a second step do as much harm as good to its rate.
+            let last = changes.len().saturating_sub(1);
+            if has_settled(if second { &changes[last..] } else { &changes }) {
                 return self.near_enough(step);
             }
-            let mut changed = false;
-            for (which, half) in path.halves.iter().enumerate() {
-                let (places, apart) = spaced(half, PLACES[which], same);
-                changed |= (self.ask(engines[which], &mut known[which], places, apart))
-                    .map_err(no_path)?;
-            }
-            if !changed {
-                return if has_rate {
-                    self.near_enough(step)
-                } else {
-                    Err(Unknown::NoPath)
-                };
+            if !self.ask_along(&path.halves, known, engines, same, true)? {
+                if !has_rate {
+                    return Err(Unknown::NoPath);
+                }
+                if second {
+                    return self.near_enough(step);
+                }
+                // The path still moves, by less than the distance of two places.
+                self.ask_along(&path.halves, known, engines, same, false)?;
             }
             before = Some(step);
         }
         Err(Unknown::NotSettled)
+    }
+
+    /// Asks the engines at some places along both parts of a path. With `keep` a place that is near
+    /// a known one is that one. `false` where all of them were known.
+    fn ask_along(
+        &self,
+        halves: &[Vec<Vec<f64>>; 2],
+        known: &mut [Known; 2],
+        engines: [&RefCell<EngineGate>; 2],
+        same: f64,
+        keep: bool,
+    ) -> Result<bool, Unknown> {
+        let mut changed = false;
+        for (which, half) in halves.iter().enumerate() {
+            let (places, apart) = spaced(half, PLACES[which], same);
+            let apart = if keep { apart } else { 0.0 };
+            changed |= (self.ask(engines[which], &mut known[which], places, apart))
+                .map_err(|_| Unknown::NoPath)?;
+        }
+        Ok(changed)
     }
 
     fn near_enough(&self, step: Step) -> Result<Step, Unknown> {
@@ -350,6 +377,23 @@ impl Place<'_, '_> {
     }
 }
 
+/// Whether `ln k` stays after these changes, one from each path to the next. A small change is not
+/// enough where the ones before it say that more will follow: the rest of their series is as small
+/// too. Changes that do not shrink, or that change their sign, have no such series.
+fn has_settled(changes: &[f64]) -> bool {
+    match changes {
+        [] => false,
+        [last] => last.abs() < SETTLED,
+        [.., before, last] => {
+            let ratio = last / before;
+            let rest = last * ratio / (1.0 - ratio);
+            let series = (0.0..SHRINKING).contains(&ratio) && rest.abs() < SETTLED;
+            let noise = last * before <= 0.0 && last.abs().max(before.abs()) < NOISE;
+            last.abs() < SETTLED && (series || noise)
+        }
+    }
+}
+
 pub(super) fn away(place: &[f64], other: &[f64]) -> f64 {
     let step: Vec<f64> = place.iter().zip(other).map(|(a, b)| a - b).collect();
     blue_norm2(&step)
@@ -379,4 +423,28 @@ pub(super) fn spaced(line: &[Vec<f64>], count: usize, same: f64) -> (Vec<Vec<f64
     found.dedup();
     let places = found.into_iter().map(|k| line[k].clone()).collect();
     (places, SAME_PART * whole / (count - 1) as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_settles_only_where_its_changes_have_a_small_rest() {
+        assert!(!has_settled(&[]));
+        assert!(has_settled(&[-0.2]));
+        assert!(!has_settled(&[0.4]));
+        assert!(has_settled(&[-2.0, -0.2]));
+        // The last change is small enough, and 1.4 is still to come.
+        assert!(!has_settled(&[
+            -0.97, -0.78, -0.63, -0.52, -0.43, -0.35, -0.29
+        ]));
+        assert!(!has_settled(&[0.1, 0.1]));
+        assert!(!has_settled(&[0.1, 0.2]));
+        assert!(!has_settled(&[2.0, -0.1]));
+        assert!(has_settled(&[0.02, -0.01]));
+        assert!(has_settled(&[2.0, 0.0]));
+        assert!(has_settled(&[0.0, 0.0]));
+        assert!(!has_settled(&[0.02, 0.0199]));
+    }
 }

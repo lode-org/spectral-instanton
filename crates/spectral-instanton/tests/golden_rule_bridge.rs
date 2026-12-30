@@ -374,12 +374,44 @@ fn both_steps_of_a_molecule_have_a_path_on_the_surfaces_of_their_engines() {
     }
 }
 
+/// A carbon between a hydrogen and an oxygen with these masses, on engines of springs. The
+/// minimum and the crossing have the places of the hydrogen and of the oxygen in Angstrom.
+fn three_atoms(
+    name: &str,
+    [temperature, first_coupling, second_coupling]: [f64; 3],
+    masses: [f64; 3],
+    states: [(&str, &str); 3],
+    places: [(&str, &str, f64); 2],
+) -> Value {
+    let folder = folder(name);
+    build_engine(&folder, "springs.so", "rgpot_springs.c", None);
+    for (state, terms) in states {
+        std::fs::write(folder.join(format!("{state}.txt")), terms).unwrap();
+    }
+    for (file, hydrogen, oxygen) in places {
+        let text = format!("3\n\nH {hydrogen}\nC 0 0 0\nO 0 0 {oxygen}\n");
+        std::fs::write(folder.join(format!("{file}.xyz")), text).unwrap();
+    }
+    let config = folder.join("config.toml");
+    let text = format!(
+        "schema_version = 1\ntemperatures = [{temperature:?}]\n[system]\nname = \"three\"\n\
+         [model]\nkind = \"bridge\"\nmasses_amu = {masses:?}\n\
+         reactant_bridge_coupling_cm1 = {first_coupling}\n\
+         bridge_product_coupling_cm1 = {second_coupling}\n\
+         [model.surfaces]\nkind = \"rgpot\"\n\
+         minimum = \"minimum.xyz\"\ncrossing = \"crossing.xyz\"\n\
+         reactant = {{ engine = \"springs.so\", config = \"reactant.txt\" }}\n\
+         product = {{ engine = \"springs.so\", config = \"product.txt\" }}\n\
+         [model.bridge]\nengine = \"springs.so\"\nconfig = \"bridge.txt\"\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    report(&golden_rule(&config, &[]))["results"][0].clone()
+}
+
 /// The reactant is bent and the crossing point is straight. The second derivatives leave the bend
 /// of the crossing of the reactant and the bridge open, and that of the bridge is stiff.
 #[test]
 fn the_levels_of_a_straight_bridge_have_its_own_bend_in_their_upper_limit() {
-    let folder = folder("limit-from-levels");
-    build_engine(&folder, "springs.so", "rgpot_springs.c", None);
     let states = [
         (
             "reactant",
@@ -402,37 +434,75 @@ fn the_levels_of_a_straight_bridge_have_its_own_bend_in_their_upper_limit() {
              cosine 0 1 2 0.05982840077100468 0.036757069870018 -1\n",
         ),
     ];
-    for (state, terms) in states {
-        std::fs::write(folder.join(format!("{state}.txt")), terms).unwrap();
-    }
-    for (file, hydrogen, oxygen) in [
+    let places = [
         (
             "minimum",
             "0.7995587126191 0 -0.77177175424618",
             1.2171075850769,
         ),
         ("crossing", "0 0 -1.19559478217113", 1.24337329831238),
-    ] {
-        let text = format!("3\n\nH {hydrogen}\nC 0 0 0\nO 0 0 {oxygen}\n");
-        std::fs::write(folder.join(format!("{file}.xyz")), text).unwrap();
-    }
-    let config = folder.join("config.toml");
-    let text = "schema_version = 1\ntemperatures = [2000.0]\n[system]\nname = \"straight\"\n\
-                [model]\nkind = \"bridge\"\nmasses_amu = [4000.0, 3000.0, 6400.0]\n\
-                reactant_bridge_coupling_cm1 = 7.717728404734452\n\
-                bridge_product_coupling_cm1 = 21.577686281983585\n\
-                [model.surfaces]\nkind = \"rgpot\"\n\
-                minimum = \"minimum.xyz\"\ncrossing = \"crossing.xyz\"\n\
-                reactant = { engine = \"springs.so\", config = \"reactant.txt\" }\n\
-                product = { engine = \"springs.so\", config = \"product.txt\" }\n\
-                [model.bridge]\nengine = \"springs.so\"\nconfig = \"bridge.txt\"\n";
-    std::fs::write(&config, text).unwrap();
-    let row = report(&golden_rule(&config, &[]))["results"][0].clone();
+    ];
+    let row = three_atoms(
+        "limit-from-levels",
+        [2000.0, 7.717728404734452, 21.577686281983585],
+        [4000.0, 3000.0, 6400.0],
+        states,
+        places,
+    );
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("is an upper limit of it"), "{warning}");
     // The classical rate over the two surfaces, which is exact for masses this large.
     let over = number(&row, "first_step_rate_per_s") / 8.37e7;
     assert!((1.0..100.0).contains(&over), "{over} {row:#}");
+}
+
+/// The straight reactant and the bridge meet only in a bent molecule. The path between them stays
+/// straight, and its hop goes out a little more with each Hessian: the changes of `ln k` fall below
+/// the bar while as much is still to come. The rate was 20 times above the classical one.
+#[test]
+fn a_first_step_whose_path_drifts_on_has_no_rate() {
+    let states = [
+        (
+            "reactant",
+            "morse 0 1 0.1914722588382301 1.1936561363037443 2.1\n\
+             morse 1 2 0.15425933749085433 1.1391871075265985 2.3\n\
+             cosine 0 1 2 0.07821220104878268 0.02522784152959137 -1\n",
+        ),
+        (
+            "bridge",
+            "energy 0.09516044157187695\n\
+             pull 0 1 -0.031869477709052074 2.8702645361361485\n\
+             spring 0 1 0.52918688553925 2.8702645361361485\n\
+             pull 1 2 -0.008821358546678818 2.381660285596168\n\
+             spring 1 2 0.4411595984149391 2.381660285596168\n\
+             cosine 0 1 2 0.04047899018068203 0.049552052861680594 -1\n",
+        ),
+        (
+            "product",
+            "energy 0.07043571098669545\n\
+             pull 0 1 -0.06253642149779073 2.8702645361361485\n\
+             spring 0 1 0.4811808307158493 2.8702645361361485\n\
+             pull 1 2 -0.016233100748960835 2.381660285596168\n\
+             spring 1 2 0.347517936122415 2.381660285596168\n\
+             cosine 0 1 2 0.07806087138826878 0.07025284437427082 -1\n",
+        ),
+    ];
+    let row = three_atoms(
+        "drifting-path",
+        [500.0, 12.594438217212298, 34.63406984952587],
+        [400.0, 4800.0, 6400.0],
+        states,
+        [
+            ("minimum", "0 0 -1.1112721428963", 1.2171075850769),
+            ("crossing", "0 0 -1.51887858178632", 1.26032034725022),
+        ],
+    );
+    assert!(row["first_step_rate_per_s"].is_null(), "{row:#}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("its rate still changes with each Hessian"),
+        "{warning}"
+    );
 }
 
 /// The bridge and the product slope the same way where they cross, and the quadratic surfaces there

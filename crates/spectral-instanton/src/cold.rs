@@ -4051,9 +4051,16 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     }
 
     /// Whether the softest vibration of the saddle is a motion such as the turn of
-    /// a methyl group, along which noise moves an orbit far.
-    fn has_a_soft_motion(&self) -> bool {
-        noise::softest_vibration(&self.saddle.values) <= SOFT * self.omega_b.powi(2)
+    /// a methyl group, along which the noise at `local` moves the orbit far. Beside
+    /// a narrow barrier every vibration is soft, and noise hardly moves the orbit.
+    fn noise_moves_it_far(&self, local: &Local) -> Result<bool, SiError> {
+        let vibrations = &self.saddle.values;
+        if noise::softest_vibration(vibrations) > SOFT * self.omega_b.powi(2) {
+            return Ok(false);
+        }
+        let masses = self.system.masses;
+        let moved = noise::Aside::of_noise(&local.eval.gradient, masses, vibrations)?;
+        Ok(moved.distance > FAR)
     }
 
     /// The evaluation of the surface at `point`, whose Jacobian calls the surface.
@@ -4094,7 +4101,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// the residual in second order, and carried Hessians are wrong by more than
     /// its stiffness. The search takes all of that for noise and ends too early.
     fn refined(&mut self, mut found: Corrected) -> Result<Corrected, SiError> {
-        if !self.linear.noise.found() || !self.has_a_soft_motion() {
+        if !self.linear.noise.found() || !self.noise_moves_it_far(&found.local)? {
             return Ok(found);
         }
         let between = |from: &Point, to: &Point| -> Vec<f64> {
@@ -6682,6 +6689,11 @@ fn contraction_diagnostic(step: f64, simplified: f64) -> Result<Option<f64>, SiE
 
 /// Largest curvature of a soft vibration, in units of that of the barrier.
 const SOFT: f64 = 0.01;
+
+/// Distance in bohr that noise has to move an atom along that vibration before the
+/// search follows it. Noise that moves the turn of a methyl group by 1e-2 moves the
+/// bonds beside a narrow barrier by 1e-5 or less.
+const FAR: f64 = 1.0e-4;
 
 /// How many times more cosines the residual of [`Machine::finer_residual`] has.
 const FINER: usize = 4;

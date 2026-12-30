@@ -229,11 +229,12 @@ pub(super) fn softest_vibration(curvatures: &[f64]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// How far noise in the forces on the path of an orbit moves its atoms away from
-/// the line of a linear molecule. Without noise that is rounding.
+/// How far noise in the forces on the path of an orbit moves its atoms along the
+/// softest vibration, such as away from the line of a linear molecule. Without
+/// noise that is rounding.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Aside {
-    /// Distance of an atom from the line, in bohr.
+    /// Distance of an atom from its place without noise, in bohr.
     pub distance: f64,
     /// The mass-weighted curvature that holds the atoms on it.
     pub bend: f64,
@@ -904,6 +905,100 @@ pub(crate) mod tests {
                 10 * outside <= draws,
                 "{noise:e}: {outside} outside their bar"
             );
+        }
+    }
+
+    /// A heavy atom on a barrier that is narrower than 0.02 Å, with two bonds of
+    /// ordinary stiffness beside it. They are soft only next to the barrier.
+    struct NarrowBarrier {
+        noise: f64,
+        seed: u32,
+        gradients: usize,
+    }
+
+    impl NarrowBarrier {
+        const HEIGHT: f64 = 0.0514;
+        const WIDTH: f64 = 0.031;
+        const BONDS: [f64; 2] = [0.206, 0.412];
+
+        fn curvature(x: f64) -> f64 {
+            let (s, t) = ((x / Self::WIDTH).cosh().recip(), (x / Self::WIDTH).tanh());
+            Self::HEIGHT * s * s * (4.0 * t * t - 2.0 * s * s) / Self::WIDTH.powi(2)
+        }
+    }
+
+    impl Pes for NarrowBarrier {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let [a, b] = Self::BONDS;
+            let mut made = PesDeriv {
+                energy: Vec::with_capacity(n),
+                gradient: (deriv > 0).then(Vec::new),
+                hessian: (deriv > 1).then(Vec::new),
+            };
+            for x in xs.chunks_exact(d) {
+                let along = x[0] / Self::WIDTH;
+                let top = Self::HEIGHT / along.cosh().powi(2);
+                made.energy
+                    .push(top + 0.5 * (a * x[1] * x[1] + b * x[2] * x[2]));
+                if let Some(all) = &mut made.gradient {
+                    self.gradients += 1;
+                    let slope = -2.0 * top * along.tanh() / Self::WIDTH;
+                    let mut gradient = [slope, a * x[1], b * x[2]];
+                    add_noise(x, &mut gradient, self.noise, self.seed);
+                    all.extend(gradient);
+                }
+                if let Some(all) = &mut made.hessian {
+                    all.extend([Self::curvature(x[0]), 0.0, 0.0, 0.0, a, 0.0, 0.0, 0.0, b]);
+                }
+            }
+            made
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let [a, b] = Self::BONDS;
+            Ok(DirectionalProduct {
+                value: vec![Self::curvature(x[0]) * v[0], a * v[1], b * v[2]],
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 1,
+                scale: 0.0,
+            })
+        }
+    }
+
+    #[test]
+    fn noise_is_not_followed_along_the_bonds_beside_a_narrow_barrier() {
+        let x_ts = [0.0; 3];
+        let system = ColdSystem {
+            masses: &[3.65e5; 3],
+            x_ts: &x_ts,
+            e_ts: NarrowBarrier::HEIGHT,
+            molecule: false,
+            periodic: false,
+        };
+        let rate = |noise: f64, seed: u32| {
+            let mut barrier = NarrowBarrier {
+                noise,
+                seed,
+                gradients: 0,
+            };
+            let beta = 1.0 / (KB_DEFAULT * 440.0);
+            let found =
+                cold_ln_kappa_with_options(&mut barrier, &system, beta, ColdOptions::default())
+                    .unwrap_or_else(|error| panic!("{noise:e}, draw {seed}: {error}"));
+            (found, barrier.gradients)
+        };
+        let (clean, _) = rate(0.0, 0);
+        for seed in 0..10 {
+            let (found, gradients) = rate(2.0e-6, seed);
+            let error = (found.log_kappa - clean.log_kappa).abs();
+            assert!(found.measured_noise.is_some(), "draw {seed}");
+            assert!(
+                error <= found.bar,
+                "draw {seed}: {error:e}, bar {:e}",
+                found.bar
+            );
+            assert!(gradients < 3000, "draw {seed}: {gradients}");
         }
     }
 

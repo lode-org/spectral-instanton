@@ -8,6 +8,7 @@
 //! not decay. The share of each well in the reactant has the anharmonic part of its partition
 //! function.
 
+mod closed;
 mod unchecked;
 
 use std::ops::{Deref, RangeInclusive};
@@ -1885,6 +1886,8 @@ impl Diabatic {
         });
         let known = log_ratio.is_some_and(|log_ratio| within(WRONG, log_ratio));
         let closed = (is_inverted || from_time) && !known;
+        let on_surface = (2..=3).contains(&self.masses.len());
+        let closed = closed && !on_surface;
         let closed = closed.then(|| self.closed_product(beta)).flatten();
         // With more coordinates the way out can lead around the barrier.
         let (refuses, closed) = match exact_lines {
@@ -1892,16 +1895,29 @@ impl Diabatic {
             false => (None, closed),
         };
         // The check of an instanton on its line lets the product go on falling.
+        let share = |path: &LobattoGoldenRate, total: &Total| {
+            exp_certified(path.log_rate_times_zr - total.log_partition - total.log)
+        };
         let closed_to_path = found
-            .filter(|_| exact.is_err() && !(is_inverted || from_time))
+            .filter(|_| exact.is_err() && !on_surface && !(is_inverted || from_time))
             .and_then(|total| {
                 let own = paths.iter().filter(|path| counts(path) && !path.repeats);
                 let own = own.filter_map(|path| Some((path.well, path.solved()?)));
-                self.closed_to_paths(own.filter(|(_, path)| {
-                    let share = path.log_rate_times_zr - total.log_partition - total.log;
-                    exp_certified(share) > SMALL_SHARE
-                }))
+                self.closed_to_paths(own.filter(|(_, path)| share(path, total) > SMALL_SHARE))
             });
+        // The levels end with the first pass as well, and they need no path.
+        let behind_pass = on_surface.then(|| {
+            let own = paths.iter().filter(|path| !path.repeats);
+            let own = own.filter(|path| counts(path) || is_inverted || from_time);
+            let own = own.filter_map(|path| Some((path.well, path.solved()?)));
+            let own = found.map(|total| {
+                own.filter(|(_, path)| share(path, total) > SMALL_SHARE)
+                    .collect::<Vec<_>>()
+            });
+            self.closed_by_a_pass(&own.unwrap_or_default())
+        });
+        let behind_pass = behind_pass.flatten();
+        let closed_to_path = closed_to_path.or(behind_pass);
         let is_open = closed_to_path.is_none();
         let closed = closed.or(closed_to_path);
         let refuses = refuses.or_else(|| {
@@ -1999,7 +2015,7 @@ impl Diabatic {
                     }),
                     checked.warning,
                     rests.then(|| RESTS_IN_PRODUCT.to_string()),
-                    closed.clone(),
+                    closed.clone().filter(|_| found.is_some()),
                     lower,
                     one_well,
                     flat,

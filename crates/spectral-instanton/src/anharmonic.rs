@@ -35,12 +35,13 @@
 //! this sum, and [`crate::orbit_energy`] integrates over the energy of the orbit
 //! with it.
 
-use rgsafemath_core::Neumaier;
+use rgsafemath_core::{tan_certified, tanh_certified, Neumaier};
 
 use crate::bead_times::BeadTimes;
-use crate::bend::{bend_of, beside, combine, dot, gram, is_pair, orthonormal, softest, Ring};
+use crate::bend::{bend_of, beside, combine, gram, is_pair, orthonormal, softest, Ring};
 use crate::cbe_ring::{Factor, Sector};
 use crate::error::SiError;
+use crate::linalg::dot;
 use crate::path_derivatives::{blend, PathDerivatives, REDRAWN};
 use crate::pes::Pes;
 use crate::rotation::Turn;
@@ -1296,10 +1297,10 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
                     beta / 12.0
                 } else if lambda[a] > 0.0 {
                     let w = lambda[a].sqrt();
-                    own * 0.5 / (w * (0.5 * beta * w).tanh())
+                    own * 0.5 / (w * tanh_certified(0.5 * beta * w))
                 } else {
                     let w = (-lambda[a]).sqrt();
-                    -own * 0.5 / (w * (0.5 * beta * w).tan())
+                    -own * 0.5 / (w * tan_certified(0.5 * beta * w))
                 }
             })
             .collect();

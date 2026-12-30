@@ -39,7 +39,7 @@ use crate::step_error::Orbit;
 use crate::spectral::PI;
 use crate::uniform_crossover::{erfcx_gap, regular_csc, UniformRefusal};
 use crate::CertifyOptions;
-use rgsafemath_core::exact_sum_f64;
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, repro_sum, sinpi_certified};
 
 mod energies;
 mod outside;
@@ -142,7 +142,7 @@ pub struct CrossoverBar {
 
 impl CrossoverBar {
     pub fn total(&self) -> f64 {
-        exact_sum_f64(&[
+        repro_sum(&[
             self.next_order,
             self.continuation,
             self.orbits,
@@ -350,14 +350,16 @@ impl Shape {
                 "the action of the orbits near the crossover is not convex in β",
             ));
         }
-        Ok(delta * h - 0.5 * opening.ln())
+        Ok(delta * h - 0.5 * ln_certified(opening))
     }
 
     /// `ln κ` of the single orbit at `ρ`.
     fn plain(&self, ratio: f64) -> f64 {
         let delta = ratio - 1.0;
         let ([ln_a, ..], h) = self.at(delta);
-        ln_a.exp() * delta * delta / ratio + 0.5 * ((4.0 * PI / ratio).ln() + ln_a) + delta * h
+        exp_certified(ln_a) * delta * delta / ratio
+            + 0.5 * (ln_certified(4.0 * PI / ratio) + ln_a)
+            + delta * h
     }
 
     /// Lawrence Eq. (51), with [`Shape::repeated`] for the orbits that run three
@@ -369,7 +371,7 @@ impl Shape {
                 "the uniform rate is not positive with these orbits",
             ));
         }
-        Ok(lead + sum.ln())
+        Ok(lead + ln_certified(sum))
     }
 
     /// That sum over `e^lead`, and `lead`.
@@ -400,10 +402,11 @@ impl Shape {
             } else {
                 (turns - 1.0) * self.ln_transverse(delta)?
             };
-            let phi = delta.abs() * (0.5 * ln_a).exp() * (turns / own).sqrt();
-            let ln_bare = 0.5 * ((4.0 * PI * turns / own).ln() + ln_a) + delta * h + transverse;
+            let phi = delta.abs() * exp_certified(0.5 * ln_a) * (turns / own).sqrt();
+            let ln_bare =
+                0.5 * (ln_certified(4.0 * PI * turns / own) + ln_a) + delta * h + transverse;
             if turns == nearest {
-                let turned = ln_erfcx(if delta > 0.0 { -phi } else { phi })? - 2f64.ln();
+                let turned = ln_erfcx(if delta > 0.0 { -phi } else { phi })? - ln_certified(2.0);
                 positive.push((sign, ln_bare + turned));
                 // The boundary term and the parabolic barrier, poles removed.
                 let exponent = delta * h + transverse;
@@ -414,14 +417,14 @@ impl Shape {
                         (turns - 1.0) * self.ln_transverse(1e-6)? / 1e-6
                     }
                 } else {
-                    exponent.exp_m1() / delta
+                    expm1_certified(exponent) / delta
                 };
                 let csc = regular_csc(ratio - turns)?.value;
                 linear.push(sign * boundary);
                 linear.push(-sign);
                 linear.push(-sign * ratio * csc);
             } else {
-                let gap = 0.5 * ln_bare.exp() * erfcx_gap(phi)?;
+                let gap = 0.5 * exp_certified(ln_bare) * erfcx_gap(phi)?;
                 if delta > 0.0 {
                     positive.push((sign, ln_bare + phi * phi));
                     linear.push(-sign * gap);
@@ -435,10 +438,10 @@ impl Shape {
             .fold(0.0_f64, |largest, (_, ln)| largest.max(*ln));
         let terms: Vec<f64> = positive
             .iter()
-            .map(|(sign, ln)| sign * (ln - lead).exp())
-            .chain(linear.iter().map(|value| value * (-lead).exp()))
+            .map(|(sign, ln)| sign * exp_certified(ln - lead))
+            .chain(linear.iter().map(|value| value * exp_certified(-lead)))
             .collect();
-        Ok((lead, exact_sum_f64(&terms)))
+        Ok((lead, repro_sum(&terms)))
     }
 
     /// Second order of the zero-point energy across the path at the orbit. The
@@ -447,7 +450,7 @@ impl Shape {
     /// temperature.
     fn push(&self, ratio: f64) -> f64 {
         let across = self.across(ratio);
-        0.25 * across * across * (-self.at(ratio - 1.0).0[0]).exp()
+        0.25 * across * across * exp_certified(-self.at(ratio - 1.0).0[0])
     }
 
     /// Least part of the bar for the push where a mode stiffens along the orbit.
@@ -480,9 +483,9 @@ impl Shape {
         second: Option<f64>,
     ) -> Result<[f64; 2], SiError> {
         let ([ln_a, slope, _], own) = self.at(delta);
-        let root = (turns / (1.0 + delta)).sqrt() * (0.5 * ln_a).exp();
+        let root = (turns / (1.0 + delta)).sqrt() * exp_certified(0.5 * ln_a);
         let integral = |factor: f64| -> Result<f64, SiError> {
-            Ok(ln_erfcx(-(root * delta + 0.5 * factor / root))? + (PI.sqrt() * root).ln())
+            Ok(ln_erfcx(-(root * delta + 0.5 * factor / root))? + ln_certified(PI.sqrt() * root))
         };
         let factor = turns * h - (turns - 1.0) * slope;
         let exponent = if turns == 1.0 {
@@ -493,12 +496,12 @@ impl Shape {
         let boundary = if delta.abs() < 1e-8 {
             factor
         } else {
-            exponent.exp_m1() / delta
+            expm1_certified(exponent) / delta
         };
         let second = second.map_or(0.0, |second| second - (0.5 * factor / root).powi(2));
         Ok([
             integral(factor)? + second,
-            (integral(0.0)? + exponent).exp() + boundary,
+            exp_certified(integral(0.0)? + exponent) + boundary,
         ])
     }
 
@@ -514,7 +517,7 @@ impl Shape {
         }
         let [whole, _] = self.turned(turns, delta, h, None)?;
         let [alone, multiplied] = self.turned(turns, delta, slope, None)?;
-        Ok(Some((whole, alone.exp() - multiplied)))
+        Ok(Some((whole, exp_certified(alone) - multiplied)))
     }
 
     /// `ln κ` below the crossover with [`Shape::push`], and how much of it that
@@ -526,21 +529,22 @@ impl Shape {
         let term = |turns: f64, second: Option<f64>| -> Result<[f64; 2], SiError> {
             let delta = ratio / turns - 1.0;
             let [whole, multiplied] = self.turned(turns, delta, self.at(delta).1, second)?;
-            Ok([whole.exp() - multiplied, whole.exp()])
+            let whole = exp_certified(whole);
+            Ok([whole - multiplied, whole])
         };
         let ([once, orbit], [twice, _]) = (term(1.0, Some(push))?, term(2.0, None)?);
         let (lead, sum) = self.scaled_sum(ratio)?;
-        let scale = (-lead).exp();
-        let sum = exact_sum_f64(&[sum, once * scale, -twice * scale]);
-        let without = sum + orbit * scale * (-push).exp_m1();
+        let scale = exp_certified(-lead);
+        let sum = repro_sum(&[sum, once * scale, -twice * scale]);
+        let without = sum + orbit * scale * expm1_certified(-push);
         if !(sum > 0.0 && sum.is_finite()) {
             return Err(SiError::runtime(
                 "the integral over the energies is not positive with this orbit",
             ));
         }
-        let ln_kappa = lead + sum.ln();
+        let ln_kappa = lead + ln_certified(sum);
         let share = if without > 0.0 {
-            sum.ln() - without.ln()
+            ln_certified(sum) - ln_certified(without)
         } else {
             push
         };
@@ -559,14 +563,14 @@ impl Shape {
             let own = ratio / turns;
             let delta = own - 1.0;
             let ([ln_a, slope, _], h) = self.at(delta);
-            let root = (turns / own).sqrt() * (0.5 * ln_a).exp();
+            let root = (turns / own).sqrt() * exp_certified(0.5 * ln_a);
             // `ln R` of the further turns starts as `(h - d ln A/dρ)δ`.
             let factor = turns * weight * h - (turns - 1.0) * slope;
             let argument = root * delta + 0.5 * factor / root;
-            Ok(PI.sqrt() * root * ln_erfcx(-argument)?.exp())
+            Ok(PI.sqrt() * root * exp_certified(ln_erfcx(-argument)?))
         };
         let twice = 1.0 - 0.5 * ratio;
-        let sum = exact_sum_f64(&[
+        let sum = repro_sum(&[
             term(1.0)?,
             -1.0,
             -ratio * regular_csc(ratio - 1.0)?.value,
@@ -578,14 +582,14 @@ impl Shape {
                 "the integral over the energies is not positive with these orbits",
             ));
         }
-        Ok(sum.ln())
+        Ok(ln_certified(sum))
     }
 
     /// Share of the barrier that the modes across the path take away at the
     /// saddle, with all of them classical above the crossover.
     fn taken(&self, ratio: f64) -> f64 {
         let ([ln_a, ..], h) = self.at(0.0);
-        -h * (-ln_a).exp() / ratio.min(1.0)
+        -h * exp_certified(-ln_a) / ratio.min(1.0)
     }
 }
 
@@ -767,7 +771,7 @@ impl OwnOrbit {
                 "the orbit does not lie below the barrier on the cold side of the crossover",
             ));
         }
-        let ln_a = action_gap.ln() + ratio.ln() - 2.0 * delta.ln();
+        let ln_a = ln_certified(action_gap) + ln_certified(ratio) - 2.0 * ln_certified(delta);
         pes.check_orbit(&|angle| orbit.at_mapped(angle))?;
         let mut products = 0;
         pes.set_phase(Phase::Orbit);
@@ -802,7 +806,7 @@ impl OwnOrbit {
             action_gap,
             ln_a,
             slope: beta_c * depth / action_gap - (1.0 + ratio) / (ratio * delta),
-            h: (ln_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
+            h: (ln_kappa - action_gap - 0.5 * (ln_certified(4.0 * PI / ratio) + ln_a)) / delta,
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
             force_noise: None,
@@ -1093,14 +1097,14 @@ impl CrossoverFamily {
         let delta = if delta.abs() < 1e-7 { -1e-7 } else { delta };
         let ratio = 1.0 + delta;
         let ([ln_a, ..], _) = self.fit.at(delta);
-        let phi = -delta * (0.5 * ln_a).exp() / ratio.sqrt();
-        let pair = PI * ratio / (PI * ratio).sin() * PI.sqrt() * phi;
+        let phi = -delta * exp_certified(0.5 * ln_a) / ratio.sqrt();
+        let pair = PI * ratio / sinpi_certified(ratio) * PI.sqrt() * phi;
         if !(pair > 0.0 && pair.is_finite()) {
             return Err(SiError::runtime(
                 "the unstable mode of the barrier has no thermal integral at this temperature",
             ));
         }
-        Ok(pair.ln() + ln_erfcx(phi)?)
+        Ok(ln_certified(pair) + ln_erfcx(phi)?)
     }
 
     /// The uniform rate at any temperature, from the fit alone.

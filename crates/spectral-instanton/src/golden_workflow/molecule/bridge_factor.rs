@@ -6,7 +6,7 @@
 //! therefore taken again, with the reactant and the product known to second order at some places
 //! along the path between them.
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, ln_certified};
+use rgsafemath_core::{blue_norm2, ln_certified, repro_dot};
 
 use super::{mass_weighted, per_root_mass, row_major, Channel, LobattoGoldenRate, State};
 use crate::bridge_state::expanded::Expanded;
@@ -121,7 +121,7 @@ impl Place<'_, '_> {
     fn along(&self, vector: &[f64]) -> Vec<f64> {
         let columns = self.channel.split.internal.columns().into_iter();
         columns
-            .map(|column| exact_dot_f64(&column.to_vec(), vector))
+            .map(|column| repro_dot(&column.to_vec(), vector))
             .collect()
     }
 
@@ -152,10 +152,10 @@ impl Place<'_, '_> {
             for (a, b) in (0..3).map(|k| (3 * i + k, 3 * j + k)) {
                 let along: Vec<f64> = moved.iter().map(|moved| moved[a] - moved[b]).collect();
                 let spread: Vec<f64> = (hop.spread.chunks_exact(d))
-                    .map(|row| exact_dot_f64(row, &along))
+                    .map(|row| repro_dot(row, &along))
                     .collect();
-                squares[0] += exact_dot_f64(&along, &hop.mean).powi(2);
-                squares[0] += exact_dot_f64(&along, &spread);
+                squares[0] += repro_dot(&along, &hop.mean).powi(2);
+                squares[0] += repro_dot(&along, &spread);
                 squares[1] += (crossing[a] - crossing[b]).powi(2);
             }
             (squares[0] / squares[1]).sqrt()
@@ -171,9 +171,9 @@ impl Place<'_, '_> {
         let halfway = halfway(state, hop, time)?;
         let x = &halfway.mean;
         let bent: Vec<f64> = (state.hessian.chunks_exact(x.len()))
-            .map(|row| exact_dot_f64(row, x))
+            .map(|row| repro_dot(row, x))
             .collect();
-        let change = exact_dot_f64(&state.gradient, x).abs() + 0.5 * exact_dot_f64(&bent, x).abs();
+        let change = repro_dot(&state.gradient, x).abs() + 0.5 * repro_dot(&bent, x).abs();
         Some(time.abs() * change * self.distance(&halfway))
     }
 

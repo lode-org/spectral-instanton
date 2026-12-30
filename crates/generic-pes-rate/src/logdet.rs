@@ -10,6 +10,7 @@ use rgsaddle::eigensolve::{
 use rgsaddle::SaddleError;
 
 use crate::GenericPesError;
+use rgsafemath_core::ln_certified;
 
 thread_local! {
     static DENSE_RING_ALLOCS: Cell<u64> = const { Cell::new(0) };
@@ -105,33 +106,37 @@ pub fn jacobi_sym(matrix: &[f64], n: usize) -> Result<Spectrum, GenericPesError>
     })?;
     note_eigenproblem();
     let (evals, vecs) = faer_eigh(&arr)?;
-    let mut scale = 0.0_f64;
-    for &lam in &evals {
-        if lam.abs() > scale {
-            scale = lam.abs();
-        }
-    }
+    let (log_abs_det, n_negative, n_zero) = tally(evals.iter().copied(), n);
+    Ok(Spectrum {
+        log_abs_det,
+        n_negative,
+        n_zero,
+        eigenvalues: evals.to_vec(),
+        vectors: vecs.iter().copied().collect(),
+    })
+}
+
+/// `ln|det|` over the nonzero ones of `n` eigenvalues, with how many are negative
+/// and how many are zero beside the largest.
+pub(crate) fn tally(values: impl Iterator<Item = f64> + Clone, n: usize) -> (f64, usize, usize) {
+    let scale = values
+        .clone()
+        .fold(0.0_f64, |most, lam| most.max(lam.abs()));
     let zero_tol = relative_zero_tolerance(scale, n);
     let mut log_abs = 0.0;
     let mut n_neg = 0usize;
     let mut n_zero = 0usize;
-    for &lam in &evals {
+    for lam in values {
         if lam.abs() <= zero_tol {
             n_zero += 1;
         } else {
-            log_abs += lam.abs().ln();
+            log_abs += ln_certified(lam.abs());
             if lam < -zero_tol {
                 n_neg += 1;
             }
         }
     }
-    Ok(Spectrum {
-        log_abs_det: log_abs,
-        n_negative: n_neg,
-        n_zero,
-        eigenvalues: evals.to_vec(),
-        vectors: vecs.iter().copied().collect(),
-    })
+    (log_abs, n_neg, n_zero)
 }
 
 /// Log-absolute-determinant of a dense `n × n` matrix via

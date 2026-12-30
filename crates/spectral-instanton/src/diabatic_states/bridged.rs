@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64};
+use rgsafemath_core::{blue_norm2, repro_dot};
 use serde::Deserialize;
 
 use super::{
@@ -295,7 +295,7 @@ pub(crate) fn closest_approach<S: Fn(&[f64]) -> Local>(
                 continue;
             }
             let column: Vec<f64> = vectors.iter().skip(k).step_by(n).copied().collect();
-            let along = exact_dot_f64(&column, &force) / value;
+            let along = repro_dot(&column, &force) / value;
             for (slot, part) in step.iter_mut().zip(&column) {
                 *slot -= along * part;
             }

@@ -1,7 +1,7 @@
 //! The next order in `hbar` of the integrals over the real time and over the points of a closed
 //! path, both as a change of `ln k`.
 
-use rgsafemath_core::exact_sum_f64;
+use rgsafemath_core::repro_sum;
 
 use super::ring::{ClosedPath, Ring, Smooth, Surface};
 use crate::error::SiError;
@@ -21,8 +21,8 @@ impl Order {
     fn of(terms: &[f64]) -> Self {
         let sizes: Vec<f64> = terms.iter().map(|term| term.abs()).collect();
         Self {
-            value: exact_sum_f64(terms),
-            size: exact_sum_f64(&sizes),
+            value: repro_sum(terms),
+            size: repro_sum(&sizes),
         }
     }
 }
@@ -55,7 +55,7 @@ pub(crate) fn over_time<S: Surface>(
     }
     let difference = |values: &[f64; 7], weights: [f64; 7], over: f64| {
         let parts: Vec<f64> = values.iter().zip(weights).map(|(v, w)| v * w).collect();
-        exact_sum_f64(&parts) / over
+        repro_sum(&parts) / over
     };
     let third = difference(
         &action,
@@ -214,5 +214,5 @@ pub(crate) fn over_points<S: Smooth>(
             terms.push(parts.sum::<f64>() / 12.0);
         }
     }
-    Ok(exact_sum_f64(&terms))
+    Ok(repro_sum(&terms))
 }

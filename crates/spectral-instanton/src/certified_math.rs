@@ -4,11 +4,16 @@ use maryada::{EnclosureOps, Interval, IntervalOps};
 #[cfg(test)]
 use crate::error::SiError;
 
-/// Relative-error steps charged for one pinned-libm elementary evaluation.
+/// Relative-error steps charged for one elementary evaluation, each a unit
+/// roundoff.
 ///
-/// The pinned libm sources document worst cases up to two ULP for the
-/// elementary functions used by the certified routes. One ULP is at most two
-/// binary64 epsilons on a normal binade; doubling that bound gives eight steps.
+/// The certified routes take the elementary functions of an `f64` from
+/// `rgsafemath-core`, the logarithm of a two-word number from `twofloat` and
+/// the functions of an interval from `maryada`. The steps are for the first
+/// kind. The measured error of a certified kernel stays below
+/// [`rgsafemath_core::elem::ELEM_CERTIFIED_MAX_ULP`]. `acos` and `atan2` also
+/// round the argument of an arctangent, and stay below six steps. Eight steps
+/// cover them all.
 pub(crate) const ELEMENTARY_STEPS: usize = 8;
 
 pub(crate) fn charged_steps(steps: usize) -> Option<usize> {

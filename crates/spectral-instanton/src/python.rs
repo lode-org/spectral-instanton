@@ -4,7 +4,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::workflow::{execute, render, OutputFormat, WorkflowCommand, WorkflowConfig};
-use crate::write_orbit_file;
+use crate::{write_orbit_corpus, write_orbit_file};
 
 fn parse_command(value: &str) -> PyResult<WorkflowCommand> {
     match value {
@@ -37,6 +37,7 @@ fn run(config: &str, command: &str, format: &str) -> PyResult<String> {
         .and_then(|config| {
             let report = execute(&config, command)?;
             write_orbit_file(&config, command, &report)?;
+            write_orbit_corpus(&config, &report)?;
             render(&report, format)
         })
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))

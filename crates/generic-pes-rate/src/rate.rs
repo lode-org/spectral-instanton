@@ -9,6 +9,7 @@ use crate::instanton::require_morse_index;
 use crate::pes::Pes;
 use crate::ring::{fluctuation, global_translations, time_shift_vector, Ring};
 use crate::GenericPesError;
+use rgsafemath_core::{exp_certified, ln_certified};
 
 // DALTON_IN_ELECTRON_MASSES and ATOMIC_UNIT_OF_TIME_S are not exported by rgpot.
 pub const AU_TIME_S: f64 = 2.4188843265857e-17;
@@ -88,9 +89,9 @@ pub fn crossover_temperature(omega_imag: f64) -> f64 {
 
 fn jacobian_log(kind: Jacobian, s0: f64, action: f64) -> f64 {
     match kind {
-        Jacobian::SqrtTwoPiS0 => 0.5 * (2.0 * std::f64::consts::PI * s0).ln(),
-        Jacobian::SqrtS0OverTwoPi => 0.5 * (s0 / (2.0 * std::f64::consts::PI)).ln(),
-        Jacobian::TotalAction => 0.5 * (2.0 * std::f64::consts::PI * action.abs()).ln(),
+        Jacobian::SqrtTwoPiS0 => 0.5 * ln_certified(2.0 * std::f64::consts::PI * s0),
+        Jacobian::SqrtS0OverTwoPi => 0.5 * ln_certified(s0 / (2.0 * std::f64::consts::PI)),
+        Jacobian::TotalAction => 0.5 * ln_certified(2.0 * std::f64::consts::PI * action.abs()),
     }
 }
 
@@ -101,8 +102,8 @@ fn jacobian_log(kind: Jacobian, s0: f64, action: f64) -> f64 {
 fn bead_raw(log_abs_kept: f64, n_removed: usize, beads: usize, dof: usize, beta: f64) -> f64 {
     let beta_n = beta / beads as f64;
     let n_tot = beads * dof;
-    n_removed as f64 * (beads as f64).ln()
-        - (n_tot - n_removed) as f64 * beta_n.ln()
+    n_removed as f64 * ln_certified(beads as f64)
+        - (n_tot - n_removed) as f64 * ln_certified(beta_n)
         - 0.5 * log_abs_kept
 }
 
@@ -112,8 +113,8 @@ fn bead_raw(log_abs_kept: f64, n_removed: usize, beads: usize, dof: usize, beta:
 /// `k Q_r = (1/β_N) sqrt(S0 / 2π) Π' (β_N |η|)^{-1} exp(-S)` at `hbar = 1`.
 /// `Π'` omits the time-shift mode. `|η| = sqrt(|λ|)` of the dynamical matrix.
 fn richardson_prefactor(log_abs_kept: f64, n_kept: usize, beta_n: f64, s0: f64) -> f64 {
-    -beta_n.ln() + 0.5 * (s0 / (2.0 * std::f64::consts::PI)).ln()
-        - (n_kept as f64) * beta_n.ln()
+    -ln_certified(beta_n) + 0.5 * ln_certified(s0 / (2.0 * std::f64::consts::PI))
+        - (n_kept as f64) * ln_certified(beta_n)
         - 0.5 * log_abs_kept
 }
 
@@ -204,7 +205,7 @@ pub fn rate_from_well<P: Pes>(
     let beta_n = instanton.beta_n();
     let log_k_qr = richardson_prefactor(fluct_i.log_abs_kept, kept_i, beta_n, s0) - action_i;
     // The reactant has no time-shift factor. Its Gaussian product is Q_r.
-    let log_q_r = -(kept_r as f64) * beta_n.ln() - 0.5 * fluct_r.log_abs_kept - action_r;
+    let log_q_r = -(kept_r as f64) * ln_certified(beta_n) - 0.5 * fluct_r.log_abs_kept - action_r;
     let log_k_au = log_k_qr - log_q_r;
     let log_kappa = bead_raw(
         fluct_i.log_abs_kept,
@@ -282,7 +283,7 @@ fn finish_rate(
     fluct: &crate::ring::Fluctuation,
     turning: Option<f64>,
 ) -> RateReport {
-    let log_k_per_s = log_k_au - AU_TIME_S.ln();
+    let log_k_per_s = log_k_au - ln_certified(AU_TIME_S);
     RateReport {
         beads: ring.beads,
         beta: ring.beta,
@@ -291,9 +292,9 @@ fn finish_rate(
         log_kappa,
         log_k_qr,
         log_k_au: Some(log_k_au),
-        k_au: Some(log_k_au.exp()),
+        k_au: Some(exp_certified(log_k_au)),
         log_k_per_s: Some(log_k_per_s),
-        k_per_s: Some(log_k_per_s.exp()),
+        k_per_s: Some(exp_certified(log_k_per_s)),
         stationarity,
         n_negative_kept: fluct.n_negative_kept,
         n_removed: fluct.n_removed,

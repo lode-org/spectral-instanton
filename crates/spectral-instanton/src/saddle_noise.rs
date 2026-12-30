@@ -1,6 +1,8 @@
 //! What noise in differenced products does to a determinant, read at the
 //! saddle before an orbit is searched for.
 
+use rgsafemath_core::tanh_certified;
+
 use crate::cbe::saddle_modes;
 use crate::cold::{system_motion, ColdSystem};
 use crate::sector_det::{ProductNoise, NOISE_LEVELS, SCATTER_ROOM};
@@ -85,7 +87,7 @@ impl SaddleNoise {
                 (point.iter().zip(&self.squares))
                     .map(|(change, square)| {
                         let omega = square.sqrt();
-                        change * beta / (2.0 * omega * (0.5 * beta * omega).tanh())
+                        change * beta / (2.0 * omega * tanh_certified(0.5 * beta * omega))
                     })
                     .sum()
             })

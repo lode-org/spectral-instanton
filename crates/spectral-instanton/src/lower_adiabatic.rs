@@ -14,7 +14,10 @@
 //!
 //! The classical rate also says how much a coupling can speed up the reaction.
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{
+    asinh_certified, blue_norm2, exp_certified, hypot_certified, ln_certified, pow_certified,
+    repro_dot, repro_sum, sinpi_certified, tanh_certified,
+};
 
 use crate::cold::{cold_ln_kappa_with_options, ColdOptions, ColdSystem};
 use crate::error::SiError;
@@ -87,7 +90,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         let coupling = self.states.coupling(x);
         let half = 0.5 * (a.energy - b.energy);
         let value = self.factor * coupling.energy;
-        let size = half.hypot(value);
+        let size = hypot_certified(half, value);
         let (sine, cosine) = (half / size, value / size);
         // The lower state minus the shift, which loses no digits far from the crossing.
         let energy = a.energy.min(b.energy) - value * value / (half.abs() + size);
@@ -98,7 +101,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             -cosine * self.factor,
         ];
         let mix = |of: fn(&Local) -> &Vec<f64>, k: usize| {
-            exact_dot_f64(&shares, &[of(&a)[k], of(&b)[k], of(&coupling)[k]])
+            repro_dot(&shares, &[of(&a)[k], of(&b)[k], of(&coupling)[k]])
         };
         let turn: Vec<f64> = (0..d)
             .map(|k| {
@@ -140,7 +143,7 @@ impl<S: TwoStates> Pes for LowerSurface<'_, S> {
         let hessian = self.local(x).hessian;
         Ok(hessian
             .chunks_exact(x.len())
-            .map(|row| exact_dot_f64(row, v))
+            .map(|row| repro_dot(row, v))
             .collect())
     }
 
@@ -167,7 +170,7 @@ impl<S: TwoStates> Pes for LowerSurface<'_, S> {
             .enumerate()
             .flat_map(|(k, v)| {
                 let rows = hessians[k % n_points].chunks_exact(n_dof);
-                rows.map(move |row| exact_dot_f64(row, v))
+                rows.map(move |row| repro_dot(row, v))
             })
             .collect();
         if products.iter().all(|value| value.is_finite()) {
@@ -283,18 +286,18 @@ fn column(matrix: &[f64], d: usize, k: usize) -> Vec<f64> {
 /// The harmonic mean square of a vibration in mass-weighted coordinates.
 fn width_squared(curvature: f64, beta: f64) -> f64 {
     let frequency = curvature.sqrt();
-    0.5 / (frequency * (0.5 * beta * frequency).tanh())
+    0.5 / (frequency * tanh_certified(0.5 * beta * frequency))
 }
 
 fn sum_of_exps(exponents: &[f64], largest: f64) -> f64 {
-    let parts = exponents.iter().map(|value| (value - largest).exp());
-    exact_sum_f64(&parts.collect::<Vec<_>>())
+    let parts = exponents.iter().map(|value| exp_certified(value - largest));
+    repro_sum(&parts.collect::<Vec<_>>())
 }
 
 /// Minus `ln` of the partition function of harmonic vibrations.
 pub(crate) fn log_of_sinhs(frequencies: &[f64], beta: f64) -> Result<f64, SiError> {
     let parts = frequencies.iter().map(|w| log_two_sinh(0.5 * beta * w));
-    Ok(exact_sum_f64(&parts.collect::<Result<Vec<_>, _>>()?))
+    Ok(repro_sum(&parts.collect::<Result<Vec<_>, _>>()?))
 }
 
 impl<S: TwoStates> LowerSurface<'_, S> {
@@ -320,7 +323,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             let mut distance = 0.0;
             for (k, curvature) in curvatures.iter().enumerate() {
                 let mode = column(&modes, d, k);
-                let force = -exact_dot_f64(&mode, &gradient);
+                let force = -repro_dot(&mode, &gradient);
                 let up = if k < unstable { -1.0 } else { 1.0 };
                 let length = up * force / curvature.abs();
                 distance += (force * length).abs();
@@ -400,13 +403,13 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                 .map(|i| {
                     hessian
                         .chunks_exact(d)
-                        .map(|row| exact_dot_f64(row, &columns[i]))
+                        .map(|row| repro_dot(row, &columns[i]))
                         .collect()
                 })
                 .collect();
             kept.clone()
                 .map(|i| {
-                    let row = images.iter().map(|image| exact_dot_f64(image, &columns[i]));
+                    let row = images.iter().map(|image| repro_dot(image, &columns[i]));
                     row.collect()
                 })
                 .collect()
@@ -427,9 +430,9 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                     cubic.push(third * third * own[i] * own[j] * square[k] / 12.0);
                 }
             }
-            cubic.push(square[k] * exact_sum_f64(&trace).powi(2) / 8.0);
+            cubic.push(square[k] * repro_sum(&trace).powi(2) / 8.0);
         }
-        Ok(beta * (exact_sum_f64(&cubic) - exact_sum_f64(&quartic) / 8.0))
+        Ok(beta * (repro_sum(&cubic) - repro_sum(&quartic) / 8.0))
     }
 
     /// By how much the coupling lowers the action of the golden-rule orbit, in units of `hbar`.
@@ -439,7 +442,9 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         // Antiderivative of `sqrt(h^2 + D^2) - h` in the half gap `h`.
         let integral = |half: f64, coupling: f64| {
             let square = coupling * coupling;
-            0.5 * square * (half / (half.hypot(coupling) + half) + (half / coupling).asinh())
+            0.5 * square
+                * (half / (hypot_certified(half, coupling) + half)
+                    + asinh_certified(half / coupling))
         };
         let mut parts = Vec::new();
         for side in &cusp.sides {
@@ -454,14 +459,14 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                     parts.push(if change.abs() > 1e-6 * there {
                         step * (integral(there, coupling) - integral(half, coupling)) / change
                     } else {
-                        step * coupling * coupling / (there.hypot(coupling) + there)
+                        step * coupling * coupling / (hypot_certified(there, coupling) + there)
                     });
                 }
                 (time, half) = (*next, there);
             }
         }
         // Each side runs from the hop to the turning point, and the orbit goes there and back.
-        2.0 * exact_sum_f64(&parts)
+        2.0 * repro_sum(&parts)
     }
 
     /// `ln k` of classical particles on this surface with the coupling `values` at the
@@ -490,9 +495,9 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         let gap: Vec<f64> = b.0.iter().zip(&a.0).map(|(b, a)| b - a).collect();
         let mean = half(&a.0, &b.0);
         // Slope of the mean of the states along the gap.
-        let tilt = exact_dot_f64(&mean, &gap) / exact_dot_f64(&gap, &gap);
+        let tilt = repro_dot(&mean, &gap) / repro_dot(&gap, &gap);
         let slopes: Vec<f64> = (0..d)
-            .map(|k| exact_dot_f64(&column(&modes, d, k), &gap))
+            .map(|k| repro_dot(&column(&modes, d, k), &gap))
             .collect();
         let roots: Vec<f64> = curvatures
             .iter()
@@ -501,19 +506,19 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         let vibrations = log_of_sinhs(frequencies, beta)? - log_of_sinhs(&roots, beta)?;
         let constant =
             vibrations - beta * height - ln_certified(2.0 * PI) - 0.5 * ln_certified(beta);
-        let sum = |of: &dyn Fn(usize) -> f64| exact_sum_f64(&(0..d).map(of).collect::<Vec<_>>());
+        let sum = |of: &dyn Fn(usize) -> f64| repro_sum(&(0..d).map(of).collect::<Vec<_>>());
         let free = sum(&|k| slopes[k] * slopes[k] / (beta * curvatures[k]));
         let mut best = [f64::INFINITY; N];
         let (slowest, fastest) = (roots[0] / 3.0, 3.0 * roots[d - 1]);
         for plane in 0..PLANES {
             let place = plane as f64 / (PLANES - 1) as f64;
-            let square = (slowest * (fastest / slowest).powf(place)).powi(2);
+            let square = (slowest * pow_certified(fastest / slowest, place)).powi(2);
             let normal: Vec<f64> = (0..d)
                 .map(|k| slopes[k] / (curvatures[k] + square))
                 .collect();
             let own = sum(&|k| normal[k] * normal[k] / (beta * curvatures[k]));
             let both = sum(&|k| normal[k] * slopes[k] / (beta * curvatures[k]));
-            let flux = 0.5 * ln_certified(exact_dot_f64(&normal, &normal) / own);
+            let flux = 0.5 * ln_certified(repro_dot(&normal, &normal) / own);
             // Mean square of the gap within the plane.
             let within = (free - both * both / own).max(0.0);
             if within <= 1e-12 * free {
@@ -527,7 +532,8 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             for (best, coupling) in best.iter_mut().zip(values) {
                 let exponent = |k: usize| {
                     let gap = k as f64 * step - reach;
-                    beta * ((0.5 * gap).hypot(coupling) - tilt * gap) - 0.5 * gap * gap / within
+                    beta * (hypot_certified(0.5 * gap, coupling) - tilt * gap)
+                        - 0.5 * gap * gap / within
                 };
                 let exponents: Vec<f64> = (0..GAPS).map(exponent).collect();
                 let largest = exponents.iter().copied().fold(f64::MIN, f64::max);
@@ -600,11 +606,15 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             Some([without, with]) => {
                 let excess = weight * (cusp.ln_rate - without).max(0.0);
                 let rise = (with - without).min(beta * coupling);
-                (cusp.ln_rate - excess, ORBIT_ERROR.hypot(0.5 * excess), rise)
+                (
+                    cusp.ln_rate - excess,
+                    hypot_certified(ORBIT_ERROR, 0.5 * excess),
+                    rise,
+                )
             }
             None => (
                 cusp.ln_rate,
-                ORBIT_ERROR.hypot(CUSP_ERROR * weight),
+                hypot_certified(ORBIT_ERROR, CUSP_ERROR * weight),
                 beta * coupling,
             ),
         };
@@ -622,8 +632,10 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         // far below the crossing only that along their path.
         // The change of the fluctuations about the path is left out.
         let lowered = (limit + self.lowering(cusp) - deeper).clamp(lowest, highest);
-        let spread = ((highest - lowered) * (weight * (1.0 - weight)).sqrt())
-            .hypot(0.5 * (1.0 - weight) * (lowered - lowest));
+        let spread = hypot_certified(
+            (highest - lowered) * (weight * (1.0 - weight)).sqrt(),
+            0.5 * (1.0 - weight) * (lowered - lowest),
+        );
         let mut found = LowerRate {
             ln_rate: lowered + weight * (highest - lowered),
             error: spread,
@@ -649,13 +661,13 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                 let anharmonic = saddle.anharmonic.abs().min(LARGEST_ANHARMONIC);
                 let farthest = (value - lowest).max(highest - value);
                 found.ln_rate = value;
-                found.error = order.hypot(anharmonic).min(farthest);
+                found.error = hypot_certified(order, anharmonic).min(farthest);
                 found.method = method;
             } else {
                 found.ln_rate = highest;
                 found.error = spread
                     .max((1.0 - weight) * width)
-                    .min(order.hypot(value - highest));
+                    .min(hypot_certified(order, value - highest));
             }
         }
         if found.ln_rate.is_finite() && found.error.is_finite() {
@@ -686,12 +698,12 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                 .and_then(|orbit| orbit.uniform());
             if let Ok(uniform) = uniform {
                 let order = 0.5 * (uniform.ln_kappa - rate.log_kappa).abs();
-                let error = order.hypot(open_in(&uniform.bar)).hypot(rate.bar);
+                let error = blue_norm2(&[order, open_in(&uniform.bar), rate.bar]);
                 return Some((uniform.ln_kappa, error, Method::Uniform));
             }
             // erfc(-x) / 2 with x^2 the action.
             let half = ln_erfcx(-gap.sqrt()).ok()? - gap - ln_certified(2.0);
-            let error = (0.5 * half).hypot(rate.bar);
+            let error = hypot_certified(0.5 * half, rate.bar);
             return Some((rate.log_kappa + half, error, Method::Orbit));
         }
         let parabolic = (ratio < 1.0).then(|| parabolic_ln_kappa(ratio));
@@ -706,7 +718,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             Ok(uniform) => {
                 let order = 0.5 * (uniform.ln_kappa - soft).abs();
                 let bar = uniform.bar;
-                let error = order.hypot(open_in(&bar)).hypot(bar.numerical);
+                let error = blue_norm2(&[order, open_in(&bar), bar.numerical]);
                 Some((uniform.ln_kappa, error, Method::Uniform))
             }
             Err(_) => {
@@ -721,12 +733,12 @@ impl<S: TwoStates> LowerSurface<'_, S> {
 /// What the orbits leave open in a uniform rate. The rest of its bar is about the barrier along
 /// the path, and the distance to the other formula stands for it here.
 fn open_in(bar: &CrossoverBar) -> f64 {
-    bar.continuation.hypot(bar.zero_point_push)
+    hypot_certified(bar.continuation, bar.zero_point_push)
 }
 
 /// `ln` of the transmission of a parabolic barrier.
 fn parabolic_ln_kappa(ratio: f64) -> f64 {
-    ln_certified(PI * ratio / (PI * ratio).sin())
+    ln_certified(PI * ratio / sinpi_certified(ratio))
 }
 
 #[cfg(test)]

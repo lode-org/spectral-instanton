@@ -37,6 +37,7 @@ use crate::goswami_factor::DunhamFamily;
 use crate::quad::gauss_legendre_rule;
 use crate::spectral::PI;
 use rgmin::aaa::{aaa, AaaParams, Barycentric};
+use rgsafemath_core::exp_certified;
 
 /// Points of the height grid, uniform in `t = √(V‡ − V)`.
 const HEIGHT_NODES: usize = 480;
@@ -382,7 +383,7 @@ impl Side {
                 self.v_inf
             }
         } else {
-            let p = (-self.k * (x - self.x_end)).exp();
+            let p = exp_certified(-self.k * (x - self.x_end));
             self.v_inf + self.a * p + self.b * p * p
         }
     }

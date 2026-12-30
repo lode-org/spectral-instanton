@@ -5,7 +5,7 @@
 //! of an element are eliminated first. What is left couples the ends of the elements, and its
 //! determinant over those of the elements is the one of `M - 1`.
 
-use rgsafemath_core::{exact_sum_f64, ln_certified};
+use rgsafemath_core::{ln_certified, repro_sum};
 
 use crate::error::SiError;
 use crate::linalg;
@@ -122,7 +122,7 @@ impl<'a, S: Surface> Ring<'a, S> {
             .map(|cell| {
                 let (a, b) = (cell / n, cell % n);
                 let parts = (0..n).map(|k| rule.weights[k] * derivative(k, a) * derivative(k, b));
-                exact_sum_f64(&parts.collect::<Vec<_>>())
+                repro_sum(&parts.collect::<Vec<_>>())
             })
             .collect();
         Ok(Self {
@@ -221,7 +221,7 @@ impl<'a, S: Surface> Ring<'a, S> {
                     let coupled = condensed.by_time.iter();
                     let [still, along] = [still, along].map(|solution| {
                         let parts = coupled.clone().zip(solution).map(|(c, x)| c * x);
-                        exact_sum_f64(&parts.collect::<Vec<_>>())
+                        repro_sum(&parts.collect::<Vec<_>>())
                     });
                     let curvature = own - along;
                     let slope = by_time[to] - by_time[from];
@@ -255,7 +255,7 @@ impl<'a, S: Surface> Ring<'a, S> {
                 return Ok(ClosedPath {
                     x,
                     times,
-                    action: exact_sum_f64(&action),
+                    action: repro_sum(&action),
                     log_determinant: condensed.log_determinant,
                     curvature,
                 });
@@ -342,7 +342,7 @@ fn shares(phase: f64) -> Vec<f64> {
     let half = ((0.5 * phase / PHASE).ceil() as i32).max(1);
     let rising = (0..half).map(|k| GROWTH.powi(k));
     let sizes: Vec<f64> = rising.clone().chain(rising.rev()).collect();
-    let total = exact_sum_f64(&sizes);
+    let total = repro_sum(&sizes);
     sizes.iter().map(|size| size / total).collect()
 }
 
@@ -442,7 +442,7 @@ impl Condensed {
         Ok(Self {
             solutions,
             by_time,
-            log_determinant: all - exact_sum_f64(&own_determinants),
+            log_determinant: all - repro_sum(&own_determinants),
         })
     }
 }

@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use rgsafemath_core::{exact_dot_f64, exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, repro_dot};
 use serde::{Deserialize, Serialize};
 
 use super::molecule::third_state::BridgedMolecule;
@@ -213,7 +213,7 @@ pub struct BridgeErrors {
 impl BridgeErrors {
     /// `None` where a part is not known.
     pub(super) fn through_bridge(&self) -> Option<f64> {
-        let sum = exact_dot_f64(
+        let sum = repro_dot(
             &[
                 self.numerical?,
                 self.next_order,
@@ -507,7 +507,7 @@ impl BridgeModel {
             let gradient = states.couplings[which].gradient(&x);
             let gradient = reactant.unweighted(&gradient);
             (
-                value.abs().ln(),
+                ln_certified(value.abs()),
                 gradient.iter().map(|slope| slope / value).collect(),
             )
         };

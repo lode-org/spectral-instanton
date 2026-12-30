@@ -9,7 +9,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | Key              | Type                             | Default        | Meaning                                                                     |
 |------------------+----------------------------------+----------------+-----------------------------------------------------------------------------|
 | =schema_version= | integer                          | =1=            | Must be =1=.                                                                |
-| =temperatures=   | array of numbers                 | required       | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
+| =temperatures=   | array of numbers                 | see =[host]=   | Temperatures in kelvin, each positive and finite. Required, unless the job file of =[host]= sets one. |
 | =route=          | ="chirped"= or ="uniform"=       | ="chirped"=    | How the orbit is laid out in imaginary time. See below.                     |
 | =orbit=          | ="direct"= or ="interpolated"=   | see below      | Where the Hessians that steer the search of the orbit come from. See below. |
 | =determinant=    | ="direct"= or ="interpolated"=   | ="direct"=     | Where the Hessians of the fluctuation determinant come from. See below.     |
@@ -153,14 +153,15 @@ The table shows what this saves for H + CH4 on the =cbe= surface in gradients of
 | 150 K       | 26 097                 | 10 960                      |
 | 100 K       | 45 930                 | 22 516                      |
 
-="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until neither the last change of =ln κ= nor the estimate of the next one is above a tenth of =target=. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
+="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are nested Chebyshev--Lobatto points. Their number is doubled until the bar meets =target=, to at least 17 and at most 257. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
 
-- *The accuracy check is an estimate, not a bound.* The larger one of the last change and the estimate of the next one is added to the bar and reported as =stopping_bar.interpolation=. The change alone can be small by chance, because errors of the Hessian along the path cancel in it. The estimate takes the largest change of =ln κ= so far for each unit by which the interpolation missed the Hessians at the new points, and expects the next miss to be smaller by the same factor as the last one. It asks for no Hessians of its own. Where the noise of the Hessians matters and is not known, it is measured first, because more points do not lower what is below the noise. Where noise is all that is left between the points, only the change counts. A feature of the curvature that is narrower than the spacing of the points can escape it.
-- *A corner of the curvature splits the orbit.* Some surfaces have a third derivative that jumps, such as BKMP2, whose damping has an odd power of a distance. Points across such a corner settle slowly or not at all. Where they do not settle, the corner is looked for in the measured Hessians, from 48 points on, which in practice is at 65. Each side of it then gets points of its own, 17 at first, and the test starts again. On H + H_2 at 200 to 300 K that took 131 Hessians.
+- *The accuracy check is an estimate, not a bound.* The change of =ln κ= at the last doubling is added to the bar and reported as =stopping_bar.interpolation=. Two sets of points can agree by chance. The program therefore also estimates what the points still miss, from the fall of the Chebyshev coefficients of the Hessian, and takes the larger of the two. Noise in the Hessians is no part of that estimate. Where the noise matters and is not known, it is measured first, because more points do not lower what is below it. A feature of the curvature that is narrower than the spacing of the points can escape both.
+- *A corner of the curvature splits the orbit.* Some surfaces have a third derivative that jumps, such as BKMP2, whose damping has an odd power of a distance. Points across such a corner settle slowly or not at all. Where they do not settle, the corner is looked for in the measured Hessians, from 48 points on, which in practice is at 65. Each side of it then gets points of its own, 5 at first, and the test starts again. On H + H_2 at 200 to 300 K that took 99 Hessians.
 - *The direct determinant follows where the interpolation gives no rate.* This is so when the points do not settle, when the determinant of the interpolated Hessians is refused, and when more points would cost more than the direct determinant. The orbit stays the same. The rate and its bar are then those of =determinant = "direct"=, =evaluations.determinant_fallback= says why, and the row has a =warning=, because the points on the orbit came on top of the cost. A refusal of such a row is that of the direct determinant.
 - *Noise in the Hessians is in the bar.* Every set of points contains the one before, so most of the noise does not show in that change. It is measured from how smoothly the Hessian changes along the orbit, or, while there are too few points for that, from two more Hessians beside one or a few of them. Noise that a course of less than 48 points shows is also checked with such Hessians, because a corner looks like noise there. What it can do to =ln κ=, at the points and at the saddle, replaces a smaller change in =stopping_bar.determinant=. The target does not limit it, but it may take at most 0.01 of =ln κ=; with more the direct determinant takes over, which has the same limit and refuses the temperature with =product_noise=. In 600 runs of the =proton= model at 220 to 80 K with noise between 10^{-6} and 3 × 10^{-5} hartree/bohr² in each Hessian the bar held every rate. The error was typically 0.15 of the bar and at most 0.55.
+- *A free molecule takes fewer products.* With =molecule = true= the gradient at a point also gives the Hessian along the three translations and the three rotations, so a point takes one gradient and six products fewer than it has coordinates. On a line or next to one it is five. One more product at the first point, along these motions together, is compared with the gradient there. If they differ by more than the noise of the products, as in an outer field, every point is asked for every coordinate.
 - *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls, with =orbit = "direct"=.
-- *It can be slower when the surface is cheap.* The determinant is formed again for each set of points, and the search for the orbit is repeated from its stored answers. In the runs of the table this took no more time at 300 K, 1.5 s more at 150 K and 12 s more at 100 K, on a surface that answers in about ten microseconds. A surface whose force call takes a millisecond gains at each of these temperatures.
+- *It can be slower when the surface is cheap.* The determinant is formed again for each set of points. On one core, with the H + CH4 surface called directly, ="interpolated"= took 0.34 s and ="direct"= 0.30 s at 300 K, 1.35 s and 1.29 s at 150 K, and 2.91 s and 2.86 s at 100 K. A surface whose force call takes a millisecond gains at each of these temperatures.
 
 | Temperature | Force calls, ="direct"= | Force calls, ="interpolated"= | Points |
 |-------------+-------------------------+-------------------------------+--------|
@@ -281,7 +282,7 @@ More noise than that is refused with =product_noise=, and the message names the 
 - ="four-call"=: the differences with the short and with the long step may differ by 5 % of the largest curvature met so far. Smooth surfaces stay far below that, unless a barrier is hardly wider than the displacements.
 - ="two-call"=: the change of the energy between the two points may differ by 10^{-4} hartree from the integral of the two gradients.
 - The energy of the saddle has to fit that of a second geometry close by in the same way, and so has every point of the search for [[file:output.org][the saddle]].
-- Neighbours on the path are compared like that too, with a limit of 0.01 hartree or, when that is more, 20 % of the range of the energies on the path, because they are further apart.
+- Neighbours on the path are compared like that too, with a limit of 0.01 hartree or, when that is more, 20 % of the range of the energies on the path, because they are further apart. So are neighbouring points where a determinant reads a Hessian from the gradient.
 - The energies along the finished orbit have to follow from the integral of the gradients along it. The two may move apart by 10^{-4} hartree. This is the only check that sees a state whose forces are those of the right one and whose energy is not, and it holds on every surface and not only with an engine. The energy of the saddle has to fit the nearest point of the orbit in the same way.
 
 A product that fails is taken again with 0.9, 1.1 and 0.5 times the step, and an energy that fails with the atoms moved by some 10^{-9} bohr, which changes the rounding only. On a path the energy and the gradient of a geometry both have to repeat. When the state keeps changing, the row is refused and the reason says so. A path with few points can exceed the limit too. Its energies then stay the same, and it is not refused. The check costs one more force call for the saddle and for each point of the search, and those that are taken again. The finished orbit is checked with the energies that came with its gradients. Only where the orbit passes far from the saddle are up to 15 more gradients taken, on the line between the two.
@@ -370,14 +371,49 @@ The third and fourth derivatives are differences of Hessian-vector products or o
 
 [[file:output.org][The report]] has every term, and =docs/derivations/anharmonic-rate.md= the formulas.
 
+* =[host]=
+With this table the run reads the job file of a host program through [[https://github.com/OmniPotentRPC/rgconf][rgconf]], which knows the names and the defaults of that program. It needs a build with the =conf= feature. Without it the program refuses the table before the run.
+
+| Key       | Type   | Default   | Meaning                                                                                              |
+|-----------+--------+-----------+------------------------------------------------------------------------------------------------------|
+| =path=    | path   | required  | The job file: an eOn =config.ini=, or a TOML file with the canonical names of rgconf.                |
+| =profile= | string | see below | The rgconf profile that reads the file, such as =eonLegacyIni= or =rgconfCanonical=.                 |
+
+Without =profile=, a file whose name ends in =.ini= is an eOn client file and any other file has the canonical names. An eOn client file is read by sections, and a file of any other profile as TOML. A relative =path= is resolved from the directory of the configuration.
+
+A configuration without =temperatures= takes the temperature that the file sets:
+
+| In an eOn client file      | Canonical name           |
+|----------------------------+--------------------------|
+| =[Instanton] temperature=  | =instanton.temperatureK= |
+| =[Main] temperature=       | =runtime.temperatureK=   |
+
+The first row wins where the file sets both. A temperature that the file leaves at its default does not count, so a run never takes a default of the host for a temperature. =temperatures= of the configuration wins over the file. The report says what the file sets and whether the run took it, see [[file:output.org][the output reference]].
+
+#+begin_src toml
+[system]
+name = "symmetric Eckart toy"
+
+[pes]
+kind = "eckart"
+opacity = 12.0
+crossover_temperature = 300.0
+
+[host]
+path = "config.ini"
+#+end_src
+
+With =temperature = 150= under =[Main]= in =config.ini=, this run gives the rate at 150 K.
+
 * =[output]=
 | Key          | Type                | Default  | Meaning                                                                                                                                                |
 |--------------+---------------------+----------+--------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =format=     | ="json"=, ="csv"= or ="text"= | ="json"= | Report format. ="text"= is a short table for reading.                                                                                                     |
 | =path=       | path                | none     | Where to write the report. ="-"= or absent means standard output.                                                                                      |
 | =orbit_file= | path                | none     | Where =orbit= writes the path of the atoms, as a =.con= trajectory. =rate= and =scan= ignore it. See [[file:output.org][the output reference]]. |
+| =orbit_corpus= | path              | none     | A readcon-db directory that takes the orbit of every rated temperature of =orbit=, =rate= and =scan=, one trajectory each. Needs a build with the =orbit-corpus= feature. See [[file:output.org][the output reference]]. |
 
-=--format=, =--output= and, for =orbit=, =--orbit-file= on the command line override this table. A path on the command line is resolved from the working directory.
+=--format=, =--output=, =--orbit-corpus= and, for =orbit=, =--orbit-file= on the command line override this table. A path on the command line is resolved from the working directory.
 
 * Examples
 H + CH4 with its rate constants is in =examples/config/h-ch4-cbe-rate-constant.toml=.

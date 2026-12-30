@@ -46,7 +46,10 @@ use faer::linalg::solvers::SolveCore;
 use faer::{c64, Mat};
 
 use crate::coherent_certificate::TraceEnclosure;
+use crate::complex_special::{self, modulus};
 use crate::error::SiError;
+use crate::log_domain::log2;
+use rgsafemath_core::{asinh_certified, cosh_certified, exp_certified, sinh_certified};
 
 // ---------------------------------------------------------------------------
 // 1. Positive optical trace tail, Combes–Thomas FD4 locality, Chebyshev inverse
@@ -193,12 +196,12 @@ pub fn combes_thomas_fd4_slope(
         (2.0 * rhs) / (b + (b * b + 4.0 * a * rhs).sqrt())
     };
     // cosh α = 1 + u, without the sum that drops a small u.
-    Ok(2.0 * (0.5 * u).sqrt().asinh())
+    Ok(2.0 * asinh_certified((0.5 * u).sqrt()))
 }
 
 /// `cosh x - 1`, without the cancellation of the two terms for small `x`.
 fn cosh_minus_one(x: f64) -> f64 {
-    let half = (0.5 * x).sinh();
+    let half = sinh_certified(0.5 * x);
     2.0 * half * half
 }
 
@@ -302,11 +305,11 @@ impl ChebMinimaxInverse {
         // `d/c = 1 + 2a/(b − a)`, and the inverse target is `1 + 2/(κ − 1)`. The
         // half angle keeps a small excess over one.
         let excess = a / c;
-        let acosh_s = 2.0 * (0.5 * excess).sqrt().asinh();
-        let degree = (2.0 * (1.0 / (kappa - 1.0)).sqrt().asinh() / acosh_s)
+        let acosh_s = 2.0 * asinh_certified((0.5 * excess).sqrt());
+        let degree = (2.0 * asinh_certified((1.0 / (kappa - 1.0)).sqrt()) / acosh_s)
             .ceil()
             .max(1.0) as usize;
-        let residual_bound = 1.0 / ((degree as f64) * acosh_s).cosh();
+        let residual_bound = 1.0 / cosh_certified((degree as f64) * acosh_s);
         let mut ab = Vec::with_capacity(degree.saturating_sub(1));
         // `T_k(d/c) − 1` and its steps, all positive. The recurrence of `T_k`
         // itself has lost the interval once `d/c` rounds to one.
@@ -599,8 +602,8 @@ pub fn nearest_pole_cells(poles: &[c64], a: f64, b: f64) -> Result<Vec<PoleCell>
                     "nearest_pole_cells: real-axis pole requires log-distance branch",
                 ));
             }
-            let u_lo = ((lo - xi) / yi).asinh();
-            let u_hi = ((hi - xi) / yi).asinh();
+            let u_lo = asinh_certified((lo - xi) / yi);
+            let u_hi = asinh_certified((hi - xi) / yi);
             cells.push(PoleCell {
                 lo,
                 hi,
@@ -651,7 +654,7 @@ pub fn pole_metric_mesh(
             cell_idx += 1;
         }
         let c = &cells[cell_idx];
-        let e = c.re + c.abs_im * (c.u_lo + (u - cum[cell_idx])).sinh();
+        let e = c.re + c.abs_im * sinh_certified(c.u_lo + (u - cum[cell_idx]));
         edges.push(e);
     }
     edges.push(b);
@@ -918,7 +921,7 @@ pub fn validated_window_contour(
     while let Some((x, y)) = stack.pop() {
         let c = (x + y) * 0.5;
         let diff = y - x;
-        let seg_len = diff.norm();
+        let seg_len = modulus(diff);
         let delta = 0.5 * seg_len;
         let r_disk = 2.0 * delta;
         let gi = invert_shifted(a_mat, c)?;
@@ -956,9 +959,10 @@ pub fn validated_window_contour(
             stack.push((x, c));
             continue;
         }
-        let m_bound = (g_norm / (1.0 - r_disk * g_norm)) * (-beta * (c.re - a - r_disk)).exp();
+        let m_bound =
+            (g_norm / (1.0 - r_disk * g_norm)) * exp_certified(-beta * (c.re - a - r_disk));
         let ratio = (4.0 * m_bound * length / tol).max(1.0);
-        let order = (0.5 * ratio.log2()).ceil().max(1.0) as usize;
+        let order = (0.5 * log2(ratio)).ceil().max(1.0) as usize;
         let (phi_nodes, w01) = if let Some(pair) = quad_cache.get(&order) {
             pair.clone()
         } else {
@@ -975,7 +979,7 @@ pub fn validated_window_contour(
             let z = x + diff * t01;
             let gz = invert_shifted(a_mat, z)?;
             let exp_arg = -(z - za) * beta;
-            let weight_z = diff * w * exp_arg.exp();
+            let weight_z = diff * w * complex_special::exp(exp_arg);
             for i in 0..n {
                 for j in 0..n {
                     result[(i, j)] += gz[(i, j)] * weight_z;

@@ -13,6 +13,7 @@
 use std::fmt;
 
 use gauss_jacobi_quad::SpectralError;
+use rgsafemath_core::{ln_certified, sinpi_certified};
 
 #[path = "rate.rs"]
 mod bead_rate;
@@ -161,15 +162,10 @@ pub fn harmonic_bead_log_q(omega: f64, beta: f64, beads: usize) -> f64 {
     let spring = 1.0 / beta_n.powi(2);
     let mut log_det = 0.0;
     for j in 0..beads {
-        let lam = omega * omega
-            + 4.0
-                * spring
-                * (std::f64::consts::PI * j as f64 / beads as f64)
-                    .sin()
-                    .powi(2);
-        log_det += lam.ln();
+        let lam = omega * omega + 4.0 * spring * sinpi_certified(j as f64 / beads as f64).powi(2);
+        log_det += ln_certified(lam);
     }
-    -(beads as f64) * beta_n.ln() - 0.5 * log_det
+    -(beads as f64) * ln_certified(beta_n) - 0.5 * log_det
 }
 
 #[cfg(test)]

@@ -4,7 +4,10 @@ use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::time::Instant;
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{
+    atan2_certified, atan_certified, cos_certified, exp_certified, expm1_certified,
+    hypot_certified, ln_certified, pow_certified, repro_sum, sin_certified, sincos_certified,
+};
 use serde::Serialize;
 
 use super::lowest_levels::{SharpLevel, SmoothPart};
@@ -332,8 +335,9 @@ fn partition_decay(
         let filled = exp_certified(-beta * omega);
         let empty = -expm1_certified(-beta * omega);
         let turn = omega * time;
-        size *= empty / empty.hypot(2.0 * filled.sqrt() * (0.5 * turn).sin());
-        phase -= (filled * turn.sin()).atan2(1.0 - filled * turn.cos());
+        let (sine, cosine) = sincos_certified(turn);
+        size *= empty / hypot_certified(empty, 2.0 * filled.sqrt() * sin_certified(0.5 * turn));
+        phase -= atan2_certified(filled * sine, 1.0 - filled * cosine);
     }
     (size, phase)
 }
@@ -368,11 +372,11 @@ pub(super) fn counted_density(
         let share = if k == 0 { 0.5 } else { 1.0 };
         let half_square = 0.5 * (time / beta).powi(2);
         let window = (1.0 + half_square) * exp_certified(-half_square);
-        let classical = (beta / beta.hypot(time)).powf(power);
-        let angle = phase - power * (time / beta).atan() + time * energy;
-        share * size * classical * window * angle.cos()
+        let classical = pow_certified(beta / hypot_certified(beta, time), power);
+        let angle = phase - power * atan_certified(time / beta) + time * energy;
+        share * size * classical * window * cos_certified(angle)
     });
-    let sum = exact_sum_f64(&terms.collect::<Vec<_>>()) * step / PI;
+    let sum = repro_sum(&terms.collect::<Vec<_>>()) * step / PI;
     (sum > 0.0).then(|| ln_certified(sum) + log_partition + beta * energy)
 }
 
@@ -421,15 +425,16 @@ pub(super) fn level_scatter(
             let ((size, phase), time) = (values[k], times[k]);
             let share = if k == 0 { 0.5 } else { 1.0 };
             let window = exp_certified(-0.5 * (time * width).powi(2));
-            let classical = (beta / beta.hypot(time)).powf(power);
-            let angle = phase - power * (time / beta).atan();
+            let classical = pow_certified(beta / hypot_certified(beta, time), power);
+            let angle = phase - power * atan_certified(time / beta);
             let angle = angle + time * (energy + beta * width * width);
             share * size * classical * window * turn(angle)
         });
-        exact_sum_f64(&terms.collect::<Vec<_>>())
+        repro_sum(&terms.collect::<Vec<_>>())
     };
-    let smooth = sum(0..end, f64::cos);
-    let levels = sum(end..count + 1, f64::cos).hypot(sum(end..count + 1, f64::sin));
+    let smooth = sum(0..end, cos_certified);
+    let later = [cos_certified, sin_certified].map(|turn| sum(end..count + 1, turn));
+    let levels = hypot_certified(later[0], later[1]);
     (smooth > 0.0).then(|| levels / (2.0_f64.sqrt() * smooth))
 }
 

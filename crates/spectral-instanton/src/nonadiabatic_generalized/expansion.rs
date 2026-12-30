@@ -23,6 +23,7 @@ use super::{Refusal, PI};
 
 #[cfg(doc)]
 use super::anharmonic::Anharmonicity;
+use rgsafemath_core::ln_certified;
 
 /// Distance of the times in the differences of `L`, in units of the whole time.
 const TIME_STEP: f64 = 0.02;
@@ -113,7 +114,7 @@ impl Problem<'_> {
         let after = gaussian(part(|v| v.flux), part(|v| v.response), curvature)?;
         let ln_minimum = middle.total() + 0.5 * slope * shift - ln_start;
         Some(Change {
-            ln_rate: ln_minimum + (after / before).ln(),
+            ln_rate: ln_minimum + ln_certified(after / before),
             ln_minimum,
             sigma: sigma + shift,
             anharmonic,

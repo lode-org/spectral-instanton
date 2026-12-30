@@ -16,6 +16,8 @@
 //! falls too slowly there, and a free rotor has the mean of the potential over
 //! its orientations instead. The lowest level lies below both.
 
+use rgsafemath_core::{cbrt_certified, exp_certified, expm1_certified, ln1p_certified, pow_certified};
+
 use crate::error::SiError;
 use crate::linalg::eigh;
 use crate::pes::Pes;
@@ -554,7 +556,7 @@ impl<P: Pes> Walker<'_, P> {
             let miss = (next.1 - here.energy - model).abs();
             let height = (last.total() - self.scale.level).abs();
             let allowed = STEP_MISS[0] * self.scale.quantum + STEP_MISS[1] * height;
-            let better = (allowed / miss.max(1.0e-3 * allowed)).cbrt();
+            let better = cbrt_certified(allowed / miss.max(1.0e-3 * allowed));
             if miss > 8.0 * allowed && step > 1.0e-3 * self.scale.width {
                 step *= (0.8 * better).clamp(0.1, 0.5);
                 continue;
@@ -729,7 +731,7 @@ fn descend(here: &Local, step: f64) -> Result<Vec<f64>, SiError> {
         parts
             .iter()
             .zip(&values)
-            .map(|(g, value)| (g * (-value * t).exp()).powi(2))
+            .map(|(g, value)| (g * exp_certified(-value * t)).powi(2))
             .sum::<f64>()
             .sqrt()
     };
@@ -748,13 +750,13 @@ fn descend(here: &Local, step: f64) -> Result<Vec<f64>, SiError> {
             let slow = values
                 .iter()
                 .zip(&parts)
-                .map(|(value, g)| (value, (g * (-value * time).exp()).abs()))
+                .map(|(value, g)| (value, (g * exp_certified(-value * time)).abs()))
                 .max_by(|a, b| a.1.total_cmp(&b.1))
                 .map_or(0.0, |(value, _)| *value);
             if slow > 0.0 {
                 let rest = now / slow;
                 let wanted = ((step - length) / rest).min(1.0 - 1.0e-6);
-                time -= (-wanted).ln_1p() / slow;
+                time -= ln1p_certified(-wanted) / slow;
             }
             break;
         }
@@ -765,7 +767,7 @@ fn descend(here: &Local, step: f64) -> Result<Vec<f64>, SiError> {
     let mut q = here.q.clone();
     for k in 0..d {
         let by = if (values[k] * time).abs() > 1.0e-9 {
-            parts[k] * (-values[k] * time).exp_m1() / values[k]
+            parts[k] * expm1_certified(-values[k] * time) / values[k]
         } else {
             -parts[k] * time
         };
@@ -792,7 +794,10 @@ fn hindered(harmonic: f64, mean: f64, spread: f64, constant: f64) -> (f64, f64) 
         if harmonic <= 0.0 {
             0.0
         } else {
-            (harmonic.powf(-power) + mean.powf(-power)).powf(-1.0 / power)
+            pow_certified(
+                pow_certified(harmonic, -power) + pow_certified(mean, -power),
+                -1.0 / power,
+            )
         }
     };
     // For a linear rotor the exponent of 2 gives the lowest level of

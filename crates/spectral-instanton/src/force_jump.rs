@@ -26,9 +26,12 @@
 
 use std::f64::consts::{PI, SQRT_2};
 
+use rgsafemath_core::{erfc_certified, exp_certified, tanh_certified};
+
 use crate::cold::system_motion;
+use crate::counter::CallCounter;
 use crate::error::SiError;
-use crate::pes::{measured_hessian, measured_hessians};
+use crate::node_hessians::measured_at;
 use crate::step_error::{saddle_modes, variances, Orbit};
 use crate::{ColdSystem, Pes};
 
@@ -102,7 +105,7 @@ impl Vibrations {
         let modes = (stable.into_iter())
             .map(|(square, v)| {
                 let omega = square.sqrt();
-                (v, 0.5 / (omega * (0.5 * beta * omega).tanh()))
+                (v, 0.5 / (omega * tanh_certified(0.5 * beta * omega)))
             })
             .collect();
         let unstable = unstable.into_iter().map(|(_, v)| (v, beta / 8.0)).collect();
@@ -220,8 +223,8 @@ fn excess(s: f64, width: f64) -> f64 {
         return 0.0;
     }
     let q = s / width;
-    let density = (-0.5 * q * q).exp() / (2.0 * PI).sqrt();
-    (width * density - 0.5 * s * libm::erfc(q / SQRT_2)).max(0.0)
+    let density = exp_certified(-0.5 * q * q) / (2.0 * PI).sqrt();
+    (width * density - 0.5 * s * erfc_certified(q / SQRT_2)).max(0.0)
 }
 
 /// Width `σ` of the fluctuations of an orbit across each crease of `normals`,
@@ -396,20 +399,26 @@ impl<'a, P: Pes> Surface<'a, P> {
         let places: Vec<Vec<f64>> = (0..points)
             .map(|i| orbit.at_mapped(PI * (i as f64 + 0.5) / points as f64))
             .collect();
-        let (mut hessians, products) = measured_hessians(self.pes, &places)?;
-        self.calls.products += products;
-        for hessian in &mut hessians {
+        self.hessians(&places, masses)
+    }
+
+    /// Mass-weighted Hessians at `places`.
+    fn hessians(&mut self, places: &[Vec<f64>], masses: &[f64]) -> Result<Vec<Vec<f64>>, SiError> {
+        let mut asked = CallCounter::default();
+        let mut measured = measured_at(self.pes, places, false, &mut asked)?;
+        self.calls.products += asked.hessian;
+        for hessian in &mut measured.hessians {
             weigh(hessian, masses);
         }
-        Ok(hessians)
+        Ok(measured.hessians)
     }
 
     /// Mass-weighted Hessian.
     pub(crate) fn hessian(&mut self, x: &[f64], masses: &[f64]) -> Result<Vec<f64>, SiError> {
-        let (mut hessian, products) = measured_hessian(self.pes, x)?;
-        self.calls.products += products;
-        weigh(&mut hessian, masses);
-        Ok(hessian)
+        let mut hessians = self.hessians(&[x.to_vec()], masses)?;
+        hessians
+            .pop()
+            .ok_or_else(|| SiError::runtime("the surface returned no Hessian"))
     }
 
     /// The work of [`crossings`].

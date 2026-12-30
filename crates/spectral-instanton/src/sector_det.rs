@@ -160,10 +160,16 @@ use crate::chirp::ChirpGrid;
 use crate::error::{GoldenRefusal, SectorRefusal, SiError};
 use crate::linalg;
 use crate::pes::Pes;
-use crate::two_word::{logarithm, quotient};
+use crate::two_word::{
+    self, complement, determinant, logarithm, orthonormalise, precise, quotient, FrameStep, Product,
+};
 use ndarray::{Array2, ArrayView2};
 use std::collections::{HashMap, VecDeque};
 use twofloat::TwoFloat;
+use rgsafemath_core::{
+    blue_norm2, cbrt_certified, exp_certified, ln_certified, pow_certified, sincos_certified,
+    tanh_certified,
+};
 
 /// Time-reversible symplectic integrators for the variational Jacobi flow
 /// `Y'' = Ŵ(τ) Y` on each sector leg.
@@ -1047,90 +1053,16 @@ struct PreciseBlock {
     cur: Vec<Vec<TwoFloat>>,
 }
 
-fn precise(value: TwoFloat) -> f64 {
-    value.hi() + value.lo()
-}
-
 /// `ln |det A|` by partial-pivoted elimination without discarding low words.
-pub(crate) fn log_abs_det_precise(mut a: Vec<TwoFloat>, n: usize) -> Result<TwoFloat, SiError> {
+pub(crate) fn log_abs_det_precise(a: Vec<TwoFloat>, n: usize) -> Result<TwoFloat, SiError> {
     if a.len() != n * n {
         return Err(SiError::value(
             "the precise determinant matrix has the wrong shape",
         ));
     }
-    let mut log_abs = TwoFloat::from(0.0);
-    for column in 0..n {
-        let mut pivot = column;
-        let mut pivot_abs = precise(a[column * n + column].abs());
-        for row in (column + 1)..n {
-            let candidate = precise(a[row * n + column].abs());
-            if candidate > pivot_abs {
-                pivot = row;
-                pivot_abs = candidate;
-            }
-        }
-        if pivot_abs.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
-            || !pivot_abs.is_finite()
-        {
-            return Err(SiError::runtime(
-                "the matched Wronskian lost a nonzero direction",
-            ));
-        }
-        if pivot != column {
-            for entry in 0..n {
-                a.swap(column * n + entry, pivot * n + entry);
-            }
-        }
-        let diagonal = a[column * n + column];
-        log_abs += logarithm(diagonal.abs());
-        for row in (column + 1)..n {
-            let factor = quotient(a[row * n + column], diagonal);
-            for entry in (column + 1)..n {
-                a[row * n + entry] = a[row * n + entry] - factor * a[column * n + entry];
-            }
-        }
-    }
-    Ok(log_abs)
-}
-
-fn orthonormalise_precise(
-    top: &mut [Vec<TwoFloat>],
-    bottom: &mut [Vec<TwoFloat>],
-) -> Result<TwoFloat, SiError> {
-    let n = top.len();
-    let mut log_det = TwoFloat::from(0.0);
-    for j in 0..n {
-        for _pass in 0..2 {
-            for i in 0..j {
-                let mut dot = TwoFloat::from(0.0);
-                for a in 0..top[j].len() {
-                    dot = dot + top[i][a] * top[j][a] + bottom[i][a] * bottom[j][a];
-                }
-                for a in 0..top[j].len() {
-                    let (ti, bi) = (top[i][a], bottom[i][a]);
-                    top[j][a] = top[j][a] - dot * ti;
-                    bottom[j][a] = bottom[j][a] - dot * bi;
-                }
-            }
-        }
-        let mut norm2 = TwoFloat::from(0.0);
-        for a in 0..top[j].len() {
-            norm2 = norm2 + top[j][a] * top[j][a] + bottom[j][a] * bottom[j][a];
-        }
-        let norm = norm2.sqrt();
-        let norm_f64 = precise(norm);
-        if !(norm_f64 > 0.0) || !norm_f64.is_finite() {
-            return Err(SiError::runtime(
-                "a propagated fluctuation column collapsed",
-            ));
-        }
-        log_det = log_det + logarithm(norm);
-        for a in 0..top[j].len() {
-            top[j][a] = quotient(top[j][a], norm);
-            bottom[j][a] = quotient(bottom[j][a], norm);
-        }
-    }
-    Ok(log_det)
+    let det = determinant(a, n)
+        .ok_or_else(|| SiError::runtime("the matched Wronskian lost a nonzero direction"))?;
+    Ok(det.ln())
 }
 
 struct Propagator<'p, 'a, X, P> {
@@ -1470,7 +1402,7 @@ type LegFrameWithInverse = (
     Vec<Vec<TwoFloat>>,
     Vec<f64>,
 );
-type StretchFrame = (Vec<Vec<TwoFloat>>, Vec<Vec<TwoFloat>>, TwoFloat);
+type StretchFrame = (Vec<Vec<TwoFloat>>, Vec<Vec<TwoFloat>>, Product);
 type GridLeg = (
     Vec<Vec<TwoFloat>>,
     Vec<Vec<TwoFloat>>,
@@ -1478,57 +1410,34 @@ type GridLeg = (
     Vec<f64>,
 );
 
+/// [`orthonormalise`], with the inverse of the triangular factor in `aux`.
 fn orthonormalise_triple(
     top: &mut [Vec<TwoFloat>],
     bottom: &mut [Vec<TwoFloat>],
     aux: &mut [Vec<TwoFloat>],
     aux_log: &mut [f64],
-) -> Result<TwoFloat, SiError> {
-    let n = top.len();
-    if aux_log.len() != n {
+) -> Result<Product, SiError> {
+    if aux_log.len() != top.len() {
         return Err(SiError::value(
             "the inverse-growth scale does not match the frame",
         ));
     }
-    let mut log_det = TwoFloat::from(0.0);
-    for j in 0..n {
-        for _pass in 0..2 {
-            for i in 0..j {
-                let mut dot = TwoFloat::from(0.0);
-                for a in 0..top[j].len() {
-                    dot = dot + top[i][a] * top[j][a] + bottom[i][a] * bottom[j][a];
-                }
-                for a in 0..top[j].len() {
-                    let (ti, bi) = (top[i][a], bottom[i][a]);
-                    top[j][a] -= dot * ti;
-                    bottom[j][a] -= dot * bi;
-                }
-                absorb_inverse_axpy(aux, aux_log, j, i, dot)?;
-            }
-        }
-        let mut norm2 = TwoFloat::from(0.0);
-        for a in 0..top[j].len() {
-            norm2 = norm2 + top[j][a] * top[j][a] + bottom[j][a] * bottom[j][a];
-        }
-        let norm = norm2.sqrt();
-        let norm_f64 = precise(norm);
-        if norm_f64.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || !norm_f64.is_finite()
-        {
-            return Err(SiError::runtime(
-                "a propagated fluctuation column collapsed",
-            ));
-        }
-        log_det += logarithm(norm);
-        for a in 0..top[j].len() {
-            top[j][a] = quotient(top[j][a], norm);
-            bottom[j][a] = quotient(bottom[j][a], norm);
-        }
-        absorb_inverse_norm(aux, aux_log, j, norm)?;
-    }
-    Ok(log_det)
+    orthonormalise(top, bottom, |step| absorb_inverse(aux, aux_log, step))
 }
 
-/// `aux[j] -= coefficient * aux[i]`, with each column stored as
+/// Do a step of the frame to the inverse-growth columns.
+fn absorb_inverse(
+    aux: &mut [Vec<TwoFloat>],
+    aux_log: &mut [f64],
+    step: FrameStep,
+) -> Result<(), SiError> {
+    match step {
+        FrameStep::Subtract { j, i, factor } => absorb_inverse_axpy(aux, aux_log, j, i, factor),
+        FrameStep::Divide { j, norm } => absorb_inverse_norm(aux, aux_log, j, norm),
+    }
+}
+
+/// `aux[j] -= coefficient * aux[i]` for `i < j`, with each column stored as
 /// `mantissa * exp(log_scale)`. A zero coefficient is a no-op, including when
 /// the source scale would otherwise replace the destination column. A zero
 /// scale keeps the mantissa equal to the true column, so the unscaled update
@@ -1543,9 +1452,10 @@ fn absorb_inverse_axpy(
     if coefficient.hi() == 0.0 && coefficient.lo() == 0.0 {
         return Ok(());
     }
-    let source = aux[i].clone();
+    let (done, rest) = aux.split_at_mut(j);
+    let (source, target) = (&done[i], &mut rest[0]);
     if aux_log[i] == 0.0 && aux_log[j] == 0.0 {
-        for (slot, term) in aux[j].iter_mut().zip(&source) {
+        for (slot, term) in target.iter_mut().zip(source) {
             *slot -= coefficient * *term;
         }
         return Ok(());
@@ -1556,7 +1466,7 @@ fn absorb_inverse_axpy(
     }
     // TwoFloat carries about 106 bits. A scale gap past that leaves one term.
     if delta > 80.0 {
-        for (slot, term) in aux[j].iter_mut().zip(&source) {
+        for (slot, term) in target.iter_mut().zip(source) {
             *slot = -coefficient * *term;
             if !precise(*slot).is_finite() {
                 return Err(SiError::runtime("the inverse-growth column was not finite"));
@@ -1568,11 +1478,11 @@ fn absorb_inverse_axpy(
     if delta < -80.0 {
         return Ok(());
     }
-    let factor = TwoFloat::from(delta.exp());
+    let factor = TwoFloat::from(exp_certified(delta));
     if !precise(factor).is_finite() {
         return Err(SiError::runtime("the inverse-growth scale overflowed"));
     }
-    for (slot, term) in aux[j].iter_mut().zip(&source) {
+    for (slot, term) in target.iter_mut().zip(source) {
         *slot -= coefficient * *term * factor;
         if !precise(*slot).is_finite() {
             return Err(SiError::runtime("the inverse-growth column was not finite"));
@@ -1617,9 +1527,9 @@ fn absorb_inverse_norm(
         return Ok(());
     }
     let shift = if aux_log[j] == 0.0 {
-        max_abs.ln() - norm_f.ln()
+        ln_certified(max_abs) - ln_certified(norm_f)
     } else {
-        -norm_f.ln()
+        -ln_certified(norm_f)
     };
     if !shift.is_finite() {
         return Err(SiError::runtime("the inverse-growth scale overflowed"));
@@ -1680,13 +1590,13 @@ fn inverse_pair(
     }
     // `f64::MAX.ln()` is the overflow boundary of a finite exponential.
     // A fixed 700 cutoff refuses products that an `f64` can still represent.
-    let log_abs = left_log + right_log + left_f.abs().ln() + right_f.abs().ln();
-    if !log_abs.is_finite() || log_abs > f64::MAX.ln() {
+    let log_abs = left_log + right_log + ln_certified(left_f.abs()) + ln_certified(right_f.abs());
+    if !log_abs.is_finite() || log_abs > ln_certified(f64::MAX) {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
         ));
     }
-    let signed = sign * left_f.signum() * right_f.signum() * log_abs.exp();
+    let signed = sign * left_f.signum() * right_f.signum() * exp_certified(log_abs);
     if !signed.is_finite() {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
@@ -1695,57 +1605,24 @@ fn inverse_pair(
     Ok(TwoFloat::from(signed))
 }
 
+/// [`orthonormalise_triple`], with `aux1` as further rows of the frame that do
+/// not count in the inner products.
 fn orthonormalise_quad(
     top: &mut [Vec<TwoFloat>],
     bottom: &mut [Vec<TwoFloat>],
     aux1: &mut [Vec<TwoFloat>],
     aux2: &mut [Vec<TwoFloat>],
     aux2_log: &mut [f64],
-) -> Result<TwoFloat, SiError> {
-    let n = top.len();
-    if aux2_log.len() != n {
+) -> Result<Product, SiError> {
+    if aux2_log.len() != top.len() {
         return Err(SiError::value(
             "the inverse-growth scale does not match the frame",
         ));
     }
-    let mut log_det = TwoFloat::from(0.0);
-    for j in 0..n {
-        for _pass in 0..2 {
-            for i in 0..j {
-                let mut dot = TwoFloat::from(0.0);
-                for a in 0..top[j].len() {
-                    dot += top[i][a] * top[j][a] + bottom[i][a] * bottom[j][a];
-                }
-                for a in 0..top[j].len() {
-                    let (ti, bi, f1) = (top[i][a], bottom[i][a], aux1[i][a]);
-                    top[j][a] -= dot * ti;
-                    bottom[j][a] -= dot * bi;
-                    aux1[j][a] -= dot * f1;
-                }
-                absorb_inverse_axpy(aux2, aux2_log, j, i, dot)?;
-            }
-        }
-        let mut norm2 = TwoFloat::from(0.0);
-        for a in 0..top[j].len() {
-            norm2 += top[j][a] * top[j][a] + bottom[j][a] * bottom[j][a];
-        }
-        let norm = norm2.sqrt();
-        let norm_f64 = precise(norm);
-        if norm_f64.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) || !norm_f64.is_finite()
-        {
-            return Err(SiError::runtime(
-                "a propagated fluctuation column collapsed",
-            ));
-        }
-        log_det += logarithm(norm);
-        for a in 0..top[j].len() {
-            top[j][a] = quotient(top[j][a], norm);
-            bottom[j][a] = quotient(bottom[j][a], norm);
-            aux1[j][a] = quotient(aux1[j][a], norm);
-        }
-        absorb_inverse_norm(aux2, aux2_log, j, norm)?;
-    }
-    Ok(log_det)
+    orthonormalise(top, bottom, |step| {
+        step.apply(aux1);
+        absorb_inverse(aux2, aux2_log, step)
+    })
 }
 
 fn aba_coefficients(kind: SymplecticIntegrator) -> (Vec<f64>, Vec<f64>) {
@@ -1754,7 +1631,7 @@ fn aba_coefficients(kind: SymplecticIntegrator) -> (Vec<f64>, Vec<f64>) {
             (vec![0.5, 0.5], vec![1.0])
         }
         SymplecticIntegrator::Yoshida4 => {
-            let w1 = 1.0 / (2.0 - 2.0_f64.cbrt());
+            let w1 = 1.0 / (2.0 - cbrt_certified(2.0));
             let w0 = 1.0 - 2.0 * w1;
             (
                 vec![0.5 * w1, 0.5 * (w1 + w0), 0.5 * (w0 + w1), 0.5 * w1],
@@ -1762,7 +1639,7 @@ fn aba_coefficients(kind: SymplecticIntegrator) -> (Vec<f64>, Vec<f64>) {
             )
         }
         SymplecticIntegrator::Suzuki4 => {
-            let s1 = 1.0 / (4.0 - 4.0_f64.cbrt());
+            let s1 = 1.0 / (4.0 - cbrt_certified(4.0));
             let s0 = 1.0 - 4.0 * s1;
             (
                 vec![0.5 * s1, s1, 0.5 * (s1 + s0), 0.5 * (s0 + s1), s1, 0.5 * s1],
@@ -1876,10 +1753,12 @@ fn vector_gap(left: &[f64], right: &[f64]) -> Result<f64, SiError> {
     if left.len() != right.len() {
         return Err(SiError::value("directional product length"));
     }
-    let mut gap = 0.0_f64;
-    for (left, right) in left.iter().zip(right) {
-        gap = gap.hypot(*left - *right);
-    }
+    let difference: Vec<f64> = left
+        .iter()
+        .zip(right)
+        .map(|(left, right)| left - right)
+        .collect();
+    let gap = blue_norm2(&difference);
     // A NaN gap is returned to the linearity probe. `partial_cmp` is `None`
     // there, and that arm refuses the columns. An overflowed gap is not a
     // finite defect the probe can price.
@@ -1895,15 +1774,7 @@ fn vector_gap(left: &[f64], right: &[f64]) -> Result<f64, SiError> {
 }
 
 fn vector_norm(values: &[f64]) -> Result<f64, SiError> {
-    let mut norm = 0.0_f64;
-    for value in values {
-        if !value.is_finite() {
-            return Err(SiError::NonFinite {
-                quantity: std::borrow::Cow::Borrowed("projected curvature column"),
-            });
-        }
-        norm = norm.hypot(*value);
-    }
+    let norm = blue_norm2(values);
     if !norm.is_finite() {
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("projected curvature column"),
@@ -1933,16 +1804,14 @@ fn column_allowance(
         .saturating_mul(cartesian)
         .saturating_add(cartesian);
     let product = crate::pes::gamma_n(terms)?;
-    let mut abs_row = 0.0_f64;
-    for i in 0..dim {
-        let mut row = 0.0_f64;
-        for (column, coeff) in columns.iter().zip(y) {
-            row += coeff.abs() * column[i].abs();
+    let mut magnitudes = vec![0.0; dim];
+    for (column, coeff) in columns.iter().zip(y) {
+        for (sum, value) in magnitudes.iter_mut().zip(column) {
+            *sum += coeff.abs() * value.abs();
         }
-        abs_row = abs_row.hypot(row);
     }
     let mixed_norm = vector_norm(mixed)?;
-    let allowance = dot * abs_row + (2.0 * product) * mixed_norm;
+    let allowance = dot * blue_norm2(&magnitudes) + (2.0 * product) * mixed_norm;
     if allowance.is_finite() {
         Ok(allowance)
     } else {
@@ -2291,38 +2160,36 @@ where
 
     /// The displacement `M^{-1/2} E y` of every column of `ys`.
     fn directions(&self, ys: &[Vec<f64>]) -> Vec<Vec<f64>> {
-        let (dim, e) = (self.problem.dim, self.problem.basis);
+        let masses = self.problem.masses;
+        let d = masses.len();
+        let columns = linalg::to_col(self.problem.basis, d, self.problem.dim);
         let along = |y: &Vec<f64>| -> Vec<f64> {
-            let rows = self.problem.masses.iter().enumerate();
-            rows.map(|(a, mass)| {
-                let mut s = 0.0;
-                for i in 0..dim {
-                    s += e[a * dim + i] * y[i];
-                }
-                s / mass.sqrt()
-            })
-            .collect()
+            let mut v = vec![0.0; d];
+            for (column, y) in columns.chunks_exact(d).zip(y) {
+                linalg::add_scaled(&mut v, *y, column);
+            }
+            for (v, mass) in v.iter_mut().zip(masses) {
+                *v /= mass.sqrt();
+            }
+            v
         };
         ys.iter().map(along).collect()
     }
 
     /// `Eᵀ M^{-1/2} H(x) M^{-1/2} E y` for every column of `ys`.
     fn curvature(&mut self, x: &[f64], ys: &[Vec<f64>]) -> Result<Vec<Vec<f64>>, SiError> {
-        let d = self.problem.masses.len();
-        let dim = self.problem.dim;
-        let e = self.problem.basis;
+        let (dim, e) = (self.problem.dim, self.problem.basis);
+        let roots: Vec<f64> = self.problem.masses.iter().map(|mass| mass.sqrt()).collect();
         let mut out = Vec::with_capacity(ys.len());
         let directions = self.directions(ys);
         self.expect(x, directions.iter());
         for v in &directions {
             let hv = self.product(x, v)?;
             let mut w = vec![0.0; dim];
-            for i in 0..dim {
-                let mut s = 0.0;
-                for a in 0..d {
-                    s += e[a * dim + i] * hv[a] / self.problem.masses[a].sqrt();
+            for ((row, value), root) in e.chunks_exact(dim.max(1)).zip(&hv).zip(&roots) {
+                for (slot, e) in w.iter_mut().zip(row) {
+                    *slot += e * value / root;
                 }
-                w[i] = s;
             }
             out.push(w);
         }
@@ -2553,9 +2420,8 @@ where
     ///
     /// A long positive-curvature step is split only for arithmetic
     /// reorthogonalisation. It does not resample the surface. Each internal
-    /// transfer factors out its largest hyperbolic exponent and adds that
-    /// volume to `log_det`, so no `cosh` or `sinh` is formed outside the
-    /// finite range.
+    /// transfer factors out its largest hyperbolic exponent and adds it to
+    /// `volume`, so no `cosh` or `sinh` is formed outside the finite range.
     fn run_analytic(
         &mut self,
         steps: impl Iterator<Item = (AnalyticStep, f64)>,
@@ -2570,17 +2436,19 @@ where
             .into_iter()
             .map(|column| column.into_iter().map(TwoFloat::from).collect())
             .collect();
-        let mut log_det = TwoFloat::from(0.0);
+        let mut volume = TwoFloat::from(0.0);
+        let mut det = Product::one();
         for (step, sign) in steps {
-            analytic_transfer(
+            det *= analytic_transfer(
                 &mut y,
                 &mut p,
                 &step.values,
                 &step.vectors,
                 sign * step.duration,
-                &mut log_det,
+                &mut volume,
             )?;
         }
+        let log_det = volume + det.ln();
         Ok(PropagatedFrame { y, p, log_det })
     }
 
@@ -2629,7 +2497,7 @@ where
             .map(|column| column.into_iter().map(TwoFloat::from).collect())
             .collect();
         let (mut r_inv, mut r_log) = inverse_frame(dim);
-        let mut log_det = TwoFloat::from(0.0);
+        let mut det = Product::one();
         for step in 0..steps {
             let mut tau = start + h * step as f64;
             for (a_coeff, b_coeff) in a_coeffs.iter().zip(b_coeffs) {
@@ -2654,9 +2522,9 @@ where
                     y_col[i] += da_last * p_col[i];
                 }
             }
-            log_det += orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
+            det *= orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
         }
-        Ok((y, p, log_det, r_inv, r_log))
+        Ok((y, p, det.ln(), r_inv, r_log))
     }
 
     fn run_processed_p3s4(
@@ -2698,7 +2566,7 @@ where
                 }
             }
         }
-        let mut log_det = orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
+        let mut det = orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
         for step in 0..steps {
             let mut tau = start + h * step as f64;
             for stage in 0..3 {
@@ -2723,7 +2591,7 @@ where
                     y_col[i] += da_last * p_col[i];
                 }
             }
-            log_det += orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
+            det *= orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
         }
         let end_tau = start + h * steps as f64;
         let wy_end = self.curvature_frame(end_tau, &y)?;
@@ -2736,8 +2604,8 @@ where
                 p_col[i] -= scale * wp_col[i];
             }
         }
-        log_det += orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
-        Ok((y, p, log_det, r_inv, r_log))
+        det *= orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
+        Ok((y, p, det.ln(), r_inv, r_log))
     }
 
     fn run_srkn6b(
@@ -2776,7 +2644,7 @@ where
         } else {
             self.curvature_frame(start, &y)?
         };
-        let mut log_det = TwoFloat::from(0.0);
+        let mut det = Product::one();
         for step in 0..steps {
             let mut tau = start + h * step as f64;
             let db0 = TwoFloat::from(b_coeffs[0] * h);
@@ -2809,9 +2677,9 @@ where
                     p_col[i] += db_last * f_col[i];
                 }
             }
-            log_det += orthonormalise_quad(&mut y, &mut p, &mut f, &mut r_inv, &mut r_log)?;
+            det *= orthonormalise_quad(&mut y, &mut p, &mut f, &mut r_inv, &mut r_log)?;
         }
-        Ok((y, p, log_det, r_inv, r_log))
+        Ok((y, p, det.ln(), r_inv, r_log))
     }
 
     fn run_gauss_legendre4(
@@ -2848,7 +2716,7 @@ where
             .map(|column| column.into_iter().map(TwoFloat::from).collect())
             .collect();
         let (mut r_inv, mut r_log) = inverse_frame(dim);
-        let mut log_det = TwoFloat::from(0.0);
+        let mut det = Product::one();
         for step in 0..steps {
             let tau0 = start + h * step as f64;
             let tau1 = tau0 + c1 * h;
@@ -2932,9 +2800,9 @@ where
                     p_col[i] += half_h * (f1_col[i] + f2_col[i]);
                 }
             }
-            log_det += orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
+            det *= orthonormalise_triple(&mut y, &mut p, &mut r_inv, &mut r_log)?;
         }
-        Ok((y, p, log_det, r_inv, r_log))
+        Ok((y, p, det.ln(), r_inv, r_log))
     }
 
     /// Announces the geometries of both `legs` of [`sector_log_det`], as
@@ -3007,15 +2875,15 @@ where
                 .collect()
         };
         let (mut y, mut p) = (words(y0), words(p0));
-        let mut log_det = TwoFloat::from(0.0);
+        let mut det = Product::one();
         for (index, stretch) in leg.iter().enumerate() {
             let zero = dirichlet && index == 0;
             let grown;
             (y, p, grown) =
                 self.run_stormer(*stretch, y, p, [zero, dirichlet], (&mut r_inv, &mut r_log))?;
-            log_det += grown;
+            det *= grown;
         }
-        Ok((y, p, log_det, r_inv, r_log))
+        Ok((y, p, det.ln(), r_inv, r_log))
     }
 
     /// The images of the propagated columns `cur` under the curvature at `x`.
@@ -3127,7 +2995,7 @@ where
                     block.cur[j][i] + hq * p0[j][i] + TwoFloat::from(0.5 * h * h * f0[j][i]);
             }
         }
-        let mut log_det = orthonormalise_triple(&mut block.prev, &mut block.cur, r_inv, r_log)?;
+        let mut det = orthonormalise_triple(&mut block.prev, &mut block.cur, r_inv, r_log)?;
         let mut next = Vec::new();
         for n in 1..=steps {
             let mut curvature: Vec<Vec<TwoFloat>> = Vec::new();
@@ -3161,7 +3029,7 @@ where
             if n < steps {
                 block.prev = std::mem::take(&mut block.cur);
                 block.cur = std::mem::take(&mut next);
-                log_det += orthonormalise_triple(&mut block.prev, &mut block.cur, r_inv, r_log)?;
+                det *= orthonormalise_triple(&mut block.prev, &mut block.cur, r_inv, r_log)?;
             }
         }
         if steps == 0 {
@@ -3176,19 +3044,22 @@ where
             }
             p.push(col);
         }
-        log_det += orthonormalise_triple(&mut y, &mut p, r_inv, r_log)?;
-        Ok((y, p, log_det))
+        det *= orthonormalise_triple(&mut y, &mut p, r_inv, r_log)?;
+        Ok((y, p, det))
     }
 }
 
+/// Propagate the frame through one step of constant curvature and orthonormalise
+/// it. The growth of the frame is the product of the result and `exp` of what is
+/// added to `volume`.
 fn analytic_transfer(
     y: &mut [Vec<TwoFloat>],
     p: &mut [Vec<TwoFloat>],
     values: &[f64],
     vectors: &[f64],
     duration: f64,
-    log_det: &mut TwoFloat,
-) -> Result<(), SiError> {
+    volume: &mut TwoFloat,
+) -> Result<Product, SiError> {
     let dim = y.len();
     if dim == 0
         || p.len() != dim
@@ -3212,7 +3083,7 @@ fn analytic_transfer(
         .len()
         .checked_add(p.len())
         .ok_or_else(|| SiError::runtime("the analytic sector frame width overflowed"))?;
-    let retained = -(((m * m) as f64 * f64::EPSILON).sqrt()).ln();
+    let retained = -ln_certified(((m * m) as f64 * f64::EPSILON).sqrt());
     if !(retained > 0.0 && retained.is_finite()) {
         return Err(SiError::runtime(
             "the analytic sector orthogonality budget was not positive",
@@ -3228,6 +3099,7 @@ fn analytic_transfer(
         .checked_add(usize::from(required == 0.0))
         .ok_or_else(|| SiError::coarse("the analytic sector chunk count overflowed"))?;
     let h = duration / chunks as f64;
+    let mut det = Product::one();
     for _ in 0..chunks {
         let scale = values
             .iter()
@@ -3235,7 +3107,7 @@ fn analytic_transfer(
             .fold(0.0_f64, |current, value| {
                 current.max(h.abs() * value.sqrt())
             });
-        let decay = (-scale).exp();
+        let decay = exp_certified(-scale);
         let mut next_y = vec![vec![TwoFloat::from(0.0); dim]; dim];
         let mut next_p = vec![vec![TwoFloat::from(0.0); dim]; dim];
         for column in 0..dim {
@@ -3253,19 +3125,16 @@ fn analytic_transfer(
                 let (c, s, lower) = if lambda > 0.0 {
                     let rate = lambda.sqrt();
                     let argument = h * rate;
-                    let positive = (argument - scale).exp();
-                    let negative = (-argument - scale).exp();
+                    let positive = exp_certified(argument - scale);
+                    let negative = exp_certified(-argument - scale);
                     let cosine = 0.5 * (positive + negative);
                     let sine = 0.5 * (positive - negative);
                     (cosine, sine / rate, rate * sine)
                 } else if lambda < 0.0 {
                     let rate = (-lambda).sqrt();
                     let argument = h * rate;
-                    (
-                        decay * argument.cos(),
-                        decay * argument.sin() / rate,
-                        -decay * rate * argument.sin(),
-                    )
+                    let (sine, cosine) = sincos_certified(argument);
+                    (decay * cosine, decay * sine / rate, -decay * rate * sine)
                 } else {
                     (decay, decay * h, 0.0)
                 };
@@ -3280,12 +3149,12 @@ fn analytic_transfer(
                 }
             }
         }
-        *log_det += TwoFloat::from(dim as f64 * scale);
-        *log_det += orthonormalise_precise(&mut next_y, &mut next_p)?;
+        *volume += TwoFloat::from(dim as f64 * scale);
+        det *= orthonormalise(&mut next_y, &mut next_p, |_| Ok(()))?;
         y.clone_from_slice(&next_y);
         p.clone_from_slice(&next_p);
     }
-    Ok(())
+    Ok(det)
 }
 
 fn inverse_frame(dim: usize) -> (Vec<Vec<TwoFloat>>, Vec<f64>) {
@@ -3329,65 +3198,8 @@ fn frame_coordinates_precise(
         })
         .collect();
     let mut zeros = vec![vec![TwoFloat::from(0.0); dim]; r];
-    orthonormalise_precise(&mut cols, &mut zeros)?;
+    orthonormalise(&mut cols, &mut zeros, |_| Ok(()))?;
     Ok(cols)
-}
-
-fn complement_precise(q: &[Vec<TwoFloat>], dim: usize) -> Result<Vec<TwoFloat>, SiError> {
-    let kept = dim
-        .checked_sub(q.len())
-        .ok_or_else(|| SiError::value("more zero modes than propagated directions"))?;
-    let mut basis = q.to_vec();
-    let mut columns = Vec::with_capacity(kept);
-    while columns.len() < kept {
-        let mut best: Option<(f64, TwoFloat, Vec<TwoFloat>)> = None;
-        for axis in 0..dim {
-            let mut candidate = vec![TwoFloat::from(0.0); dim];
-            candidate[axis] = TwoFloat::from(1.0);
-            for _pass in 0..2 {
-                for vector in &basis {
-                    let projection = vector
-                        .iter()
-                        .zip(&candidate)
-                        .fold(TwoFloat::from(0.0), |sum, (a, b)| sum + *a * *b);
-                    for i in 0..dim {
-                        candidate[i] = candidate[i] - projection * vector[i];
-                    }
-                }
-            }
-            let norm2 = candidate
-                .iter()
-                .fold(TwoFloat::from(0.0), |sum, value| sum + *value * *value);
-            let norm2_f64 = precise(norm2);
-            let improves = match &best {
-                Some((old, _, _)) => norm2_f64 > *old,
-                None => true,
-            };
-            if improves {
-                best = Some((norm2_f64, norm2, candidate));
-            }
-        }
-        let (norm2_f64, norm2, mut column) =
-            best.ok_or_else(|| SiError::runtime("the complement has no coordinate candidate"))?;
-        if !(norm2_f64 > 0.0) {
-            return Err(SiError::runtime(
-                "the complement lost its independent direction",
-            ));
-        }
-        let norm = norm2.sqrt();
-        for value in &mut column {
-            *value = quotient(*value, norm);
-        }
-        basis.push(column.clone());
-        columns.push(column);
-    }
-    let mut out = vec![TwoFloat::from(0.0); dim * kept];
-    for (j, column) in columns.iter().enumerate() {
-        for i in 0..dim {
-            out[i * kept + j] = column[i];
-        }
-    }
-    Ok(out)
 }
 
 struct DirichletState {
@@ -3687,8 +3499,8 @@ where
         .ok_or_else(|| SiError::value("more zero modes than propagated directions"))?;
     let qf = frame_coordinates_precise(&yf, &pf, &modes.psi, &modes.psi_dot, r)?;
     let qb = frame_coordinates_precise(&yb, &pb, &modes.psi, &modes.psi_dot, r)?;
-    let uc = complement_precise(&qf, dim)?;
-    let vc = complement_precise(&qb, dim)?;
+    let uc = complement(&qf, dim)?;
+    let vc = complement(&qb, dim)?;
     let mut a = vec![TwoFloat::from(0.0); kept * kept];
     for i in 0..kept {
         for j in 0..kept {
@@ -3826,7 +3638,7 @@ where
                     })
                     .collect();
                 let mut zeros = vec![vec![TwoFloat::from(0.0); kept]; out.len()];
-                orthonormalise_precise(&mut out, &mut zeros)?;
+                orthonormalise(&mut out, &mut zeros, |_| Ok(()))?;
                 Ok(out)
             };
             if use_fj && rk > 0 && kept >= rk {
@@ -3911,8 +3723,8 @@ where
                 let kf_tilde = into(wf_cols, &uc)?;
                 let kb_tilde = into(wb_cols, &vc)?;
                 let n_perp = kept - rk;
-                let u_perp = complement_precise(&kf_tilde, kept)?;
-                let v_perp = complement_precise(&kb_tilde, kept)?;
+                let u_perp = complement(&kf_tilde, kept)?;
+                let v_perp = complement(&kb_tilde, kept)?;
                 let mut q_l = vec![TwoFloat::from(0.0); kept * kept];
                 let mut q_r = vec![TwoFloat::from(0.0); kept * kept];
                 let mut q_l_t = vec![TwoFloat::from(0.0); kept * kept];
@@ -4102,7 +3914,7 @@ where
                     "the matched Wronskian lost a nonzero direction",
                 ));
             }
-            log_product += s.ln();
+            log_product += ln_certified(*s);
         }
         TwoFloat::from(log_product)
     };
@@ -4111,7 +3923,7 @@ where
         value: ln_f
             + ln_b
             + ln_sigma
-            + TwoFloat::from(modes.log_ratio(dim)? + problem.free as f64 * half.ln()),
+            + TwoFloat::from(modes.log_ratio(dim)? + problem.free as f64 * ln_certified(half)),
         state: state_out,
         cond,
         kink_schur_abs,
@@ -4162,8 +3974,8 @@ where
         .ok_or_else(|| SiError::value("more zero modes than propagated directions"))?;
     let qf = frame_coordinates_precise(&yf, &pf, &modes.psi, &modes.psi_dot, r)?;
     let qb = frame_coordinates_precise(&yb, &pb, &modes.psi, &modes.psi_dot, r)?;
-    let uc = complement_precise(&qf, dim)?;
-    let vc = complement_precise(&qb, dim)?;
+    let uc = complement(&qf, dim)?;
+    let vc = complement(&qb, dim)?;
     let mut a = vec![TwoFloat::from(0.0); kept * kept];
     for i in 0..kept {
         for j in 0..kept {
@@ -4214,7 +4026,7 @@ where
                     })
                     .collect();
                 let mut zeros = vec![vec![TwoFloat::from(0.0); kept]; out.len()];
-                orthonormalise_precise(&mut out, &mut zeros)?;
+                orthonormalise(&mut out, &mut zeros, |_| Ok(()))?;
                 Ok(out)
             };
             let kf = into(
@@ -4263,14 +4075,14 @@ where
                     "the matched Wronskian lost a nonzero direction",
                 ));
             }
-            log_product += s.ln();
+            log_product += ln_certified(*s);
         }
         TwoFloat::from(log_product)
     };
     Ok((
         ln_f + ln_b
             + ln_sigma
-            + TwoFloat::from(modes.log_ratio(dim)? + problem.free as f64 * half.ln()),
+            + TwoFloat::from(modes.log_ratio(dim)? + problem.free as f64 * ln_certified(half)),
         lattice,
     ))
 }
@@ -4602,8 +4414,8 @@ where
             precise(value)
         );
         if previous.is_some() && 0.5 * gap <= tol {
-            let raw = -0.5 * (d as f64 * 4.0_f64.ln() + precise(value))
-                + problem.removed as f64 * problem.beta.ln();
+            let raw = -0.5 * (d as f64 * ln_certified(4.0) + precise(value))
+                + problem.removed as f64 * ln_certified(problem.beta);
             return Ok(SectorDet {
                 raw,
                 bar: 0.5 * gap,
@@ -4708,7 +4520,7 @@ fn propagation_abs_estimate(
             let growth = if *scale == 0.0 {
                 1.0
             } else {
-                let growth = scale.exp();
+                let growth = exp_certified(*scale);
                 if !growth.is_finite() {
                     return Ok(f64::INFINITY);
                 }
@@ -5008,13 +4820,13 @@ fn inverse_pair_abs_error(
     if left_f == 0.0 || right_f == 0.0 {
         return Ok(0.0);
     }
-    let log_abs = left_log + right_log + left_f.abs().ln() + right_f.abs().ln();
-    if !log_abs.is_finite() || log_abs > f64::MAX.ln() {
+    let log_abs = left_log + right_log + ln_certified(left_f.abs()) + ln_certified(right_f.abs());
+    if !log_abs.is_finite() || log_abs > ln_certified(f64::MAX) {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
         ));
     }
-    let magnitude = log_abs.exp();
+    let magnitude = exp_certified(log_abs);
     if !magnitude.is_finite() {
         return Err(SiError::runtime(
             "the inverse-growth product overflowed before cancellation",
@@ -5055,9 +4867,11 @@ fn inverse_growth_abs_error(
                 } else if precise(left) == 0.0 || precise(right) == 0.0 {
                     0.0
                 } else {
-                    let log_abs =
-                        log_d[i] + log_n[j] + precise(left).abs().ln() + precise(right).abs().ln();
-                    log_abs.exp()
+                    let log_abs = log_d[i]
+                        + log_n[j]
+                        + ln_certified(precise(left).abs())
+                        + ln_certified(precise(right).abs());
+                    exp_certified(log_abs)
                 };
                 if !magnitude.is_finite() {
                     return Ok(f64::INFINITY);
@@ -5437,8 +5251,8 @@ pub(crate) fn fj_grid_kink_schur(
             s_fj += qf_orig[0][k] * omega_d[k * dim + l] * qb_orig[0][l];
         }
     }
-    let uc_d = complement_precise(&qf_orig, dim)?;
-    let vc_d = complement_precise(&qb_orig, dim)?;
+    let uc_d = complement(&qf_orig, dim)?;
+    let vc_d = complement(&qb_orig, dim)?;
     let kept_d = dim - 1;
     let mut a_d = vec![TwoFloat::from(0.0); kept_d * kept_d];
     for i in 0..kept_d {
@@ -5523,8 +5337,8 @@ pub(crate) fn fj_grid_kink_schur(
             }
             let qf_rot = frame_coordinates_precise(&yf_n, &pf_n, rot_psi, rot_psi_dot, r)?;
             let qb_rot = frame_coordinates_precise(&yb_n, &pb_n, rot_psi, rot_psi_dot, r)?;
-            let uc = complement_precise(&qf_rot, dim)?;
-            let vc = complement_precise(&qb_rot, dim)?;
+            let uc = complement(&qf_rot, dim)?;
+            let vc = complement(&qb_rot, dim)?;
             (uc, vc, dim - r, r)
         }
         _ => {
@@ -5550,7 +5364,7 @@ pub(crate) fn fj_grid_kink_schur(
                 })
                 .collect();
             let mut zeros = vec![vec![TwoFloat::from(0.0); kept]; out.len()];
-            orthonormalise_precise(&mut out, &mut zeros)?;
+            orthonormalise(&mut out, &mut zeros, |_| Ok(()))?;
             Ok(out)
         };
     let mut vc_d_t = vec![TwoFloat::from(0.0); kept_d * dim];
@@ -5595,8 +5409,8 @@ pub(crate) fn fj_grid_kink_schur(
     let kf_tilde = into(wf_cols, &uc_n)?;
     let kb_tilde = into(wb_cols, &vc_n)?;
     let n_perp = kept - 1;
-    let u_perp = complement_precise(&kf_tilde, kept)?;
-    let v_perp = complement_precise(&kb_tilde, kept)?;
+    let u_perp = complement(&kf_tilde, kept)?;
+    let v_perp = complement(&kb_tilde, kept)?;
     let mut q_l = vec![TwoFloat::from(0.0); kept * kept];
     let mut q_r = vec![TwoFloat::from(0.0); kept * kept];
     let mut q_l_t = vec![TwoFloat::from(0.0); kept * kept];
@@ -5753,7 +5567,7 @@ fn inverse_growth_size(
                 largest = largest.max(twofloat_abs_upper(*value)?);
             }
             // An underflow must not make the bound zero.
-            let scale = scale.exp().max(f64::MIN_POSITIVE);
+            let scale = exp_certified(*scale).max(f64::MIN_POSITIVE);
             total = widened_nonnegative_sum(total, outward_mul(largest, scale));
         }
         Ok(outward_mul(total, widen))
@@ -6437,7 +6251,7 @@ fn held_contraction_ratio(previous: &[f64], held: usize, latest: f64) -> Option<
         .chain(std::iter::once(&latest))
         .enumerate()
     {
-        let rate = (gap / held_gap).powf(1.0 / (j + 1) as f64);
+        let rate = pow_certified(gap / held_gap, 1.0 / (j + 1) as f64);
         if rate.partial_cmp(&1.0) != Some(std::cmp::Ordering::Less) {
             return None;
         }
@@ -6667,7 +6481,8 @@ impl Response {
         let (values, vectors) = linalg::eigh(&mean, dim)?;
         // A direction without curvature responds over the half period.
         let frame = Array2::from_shape_fn((dim, dim), |(row, column)| {
-            vectors[row * dim + column] * values[column].abs().max(half.powi(-2)).powf(-0.25)
+            vectors[row * dim + column]
+                * pow_certified(values[column].abs().max(half.powi(-2)), -0.25)
         });
         Ok(Self { frame })
     }
@@ -7033,8 +6848,8 @@ impl Sides<'_> {
         let mut place = 0.5;
         for _ in 0..CROSSING_ROUNDS {
             let slope = slope(place);
-            let along = crate::bend::dot(&self.apart(place), &slope);
-            let step = along / crate::bend::dot(&slope, &slope);
+            let along = linalg::dot(&self.apart(place), &slope);
+            let step = along / linalg::dot(&slope, &slope);
             if !step.is_finite() {
                 break;
             }
@@ -8350,8 +8165,8 @@ where
             None
         };
         Ok(Some(SectorDet {
-            raw: -0.5 * (problem.masses.len() as f64 * 4.0_f64.ln() + level.extrapolant)
-                + problem.removed as f64 * problem.beta.ln(),
+            raw: -0.5 * (problem.masses.len() as f64 * ln_certified(4.0) + level.extrapolant)
+                + problem.removed as f64 * ln_certified(problem.beta),
             bar: summed_sector_bar(bar, level.column_bar)?,
             continuum_estimate: truncation,
             step_estimate: truncation,
@@ -8655,11 +8470,11 @@ where
                 }
             }
         }
-        let jump = crate::bend::dot(&slope, &slope);
+        let jump = linalg::dot(&slope, &slope);
         if !(jump.is_finite() && jump > 0.0) {
             return Ok(None);
         }
-        let shift = -crate::bend::dot(&slope, &value) / jump;
+        let shift = -linalg::dot(&slope, &value) / jump;
         if shift.abs() > width {
             return Ok(None);
         }
@@ -8915,14 +8730,7 @@ where
             }
             let step = half / n_steps as f64;
             h2.push(TwoFloat::from(step) * TwoFloat::from(step));
-            // Neville: table[i] holds the extrapolant through levels i..=level.
-            let previous = table.first().copied();
-            table.push(value);
-            let top = table.len() - 1;
-            for i in (0..top).rev() {
-                let correction = (table[i + 1] - table[i]) * h2[top];
-                table[i] = table[i + 1] + quotient(correction, h2[i] - h2[top]);
-            }
+            let previous = two_word::extrapolate(&mut table, &h2, value);
             let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
             let roundoff = extrapolation_roundoff_floor(
                 &nodes,
@@ -9053,8 +8861,8 @@ where
                         )?);
                     }
                     let mut det = SectorDet {
-                        raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
-                            + problem.removed as f64 * problem.beta.ln(),
+                        raw: -0.5 * (d as f64 * ln_certified(4.0) + precise(table[0]))
+                            + problem.removed as f64 * ln_certified(problem.beta),
                         bar: summed_sector_bar(bar.max(defect), levels[level - 1].column_bar)?,
                         continuum_estimate: truncation.max(defect),
                         step_estimate: steps.max(defect),
@@ -9252,8 +9060,8 @@ where
             if bar <= tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR) && fell(defect) {
                 let [dirichlet, neumann, kink] = taken.conditions;
                 let det = SectorDet {
-                    raw: -0.5 * (d as f64 * 4.0_f64.ln() + taken.extrapolant)
-                        + problem.removed as f64 * problem.beta.ln(),
+                    raw: -0.5 * (d as f64 * ln_certified(4.0) + taken.extrapolant)
+                        + problem.removed as f64 * ln_certified(problem.beta),
                     bar: summed_sector_bar(bar, taken.column_bar)?,
                     continuum_estimate: bar,
                     step_estimate: bar,
@@ -9447,7 +9255,7 @@ pub(crate) fn coarse_panels(omega_max: f64, span: f64, tol: f64) -> Result<usize
     if phase == 0.0 {
         return Err(SiError::golden(GoldenRefusal::MissingPanel));
     }
-    let weight = phase / phase.tanh();
+    let weight = phase / tanh_certified(phase);
     let coefficient = weight / 24.0 + 1.0 / 8.0;
     let from_error = phase * (coefficient / tol).sqrt();
     if !(weight.is_finite() && coefficient.is_finite() && from_error.is_finite()) {
@@ -9721,7 +9529,7 @@ pub fn signed_log_abs_det(a: &[f64], n: usize) -> Result<(f64, f64), SiError> {
             sign = -sign;
         }
         let diag = lu[k * n + k];
-        log_abs += diag.abs().ln();
+        log_abs += ln_certified(diag.abs());
         if diag < 0.0 {
             sign = -sign;
         }
@@ -13614,6 +13422,49 @@ mod tests {
     ) -> Propagator<'p, 'static, fn(f64) -> Result<Vec<f64>, SiError>, P> {
         open_propagator(problem, pes, SectorOptions::default(), None)
             .expect("a two-dimensional column payload fits the default budget")
+    }
+
+    #[test]
+    fn a_projected_product_keeps_every_bit_of_its_sums() {
+        let masses = [1.0, 2.5, 7.0];
+        let basis = [0.3, -0.7, 0.9, 0.2, -0.4, 0.6];
+        let mut surface = MatrixHarmonic {
+            w: vec![1.1, -0.3, 0.7, -0.3, 2.3, 0.1, 0.7, 0.1, -0.9],
+            dim: 3,
+        };
+        let problem = SectorProblem {
+            masses: &masses,
+            basis: &basis,
+            ..pair_problem(false)
+        };
+        let columns = vec![vec![0.6, -1.3], vec![1.7, 0.1], vec![-0.2, 0.8]];
+        let mut expected = Vec::new();
+        for y in &columns {
+            let direction: Vec<f64> = (0..3)
+                .map(|a| {
+                    let terms = (0..2).map(|i| basis[a * 2 + i] * y[i]);
+                    terms.sum::<f64>() / masses[a].sqrt()
+                })
+                .collect();
+            let image = surface.directional(&[0.0; 3], &direction).unwrap().value;
+            let along = |i: usize| -> f64 {
+                (0..3)
+                    .map(|a| basis[a * 2 + i] * image[a] / masses[a].sqrt())
+                    .sum()
+            };
+            expected.push(vec![along(0), along(1)]);
+        }
+        let mut prop = open_propagator(&problem, &mut surface, SectorOptions::default(), None)
+            .expect("three coordinates fit the default budget");
+        let found = prop.curvature(&[0.0; 3], &columns).unwrap();
+        assert_eq!(found.len(), columns.len());
+        for (found, expected) in found.iter().flatten().zip(expected.iter().flatten()) {
+            assert_eq!(
+                found.to_bits(),
+                expected.to_bits(),
+                "{found} for {expected}"
+            );
+        }
     }
 
     fn blank_deriv(n: usize) -> crate::pes::PesDeriv {

@@ -24,6 +24,7 @@
 
 use crate::error::SiError;
 use crate::linalg;
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified};
 
 /// Lanczos coefficients of a positive discrete measure.
 #[derive(Debug, Clone)]
@@ -53,7 +54,7 @@ pub fn log_laplace(nodes: &[f64], weights: &[f64], beta: f64) -> f64 {
         .iter()
         .zip(weights)
         .filter(|(_, &w)| w > 0.0)
-        .map(|(&x, &w)| w.ln() - beta * x)
+        .map(|(&x, &w)| ln_certified(w) - beta * x)
         .fold(f64::NEG_INFINITY, f64::max);
     if !top.is_finite() {
         return top;
@@ -62,9 +63,9 @@ pub fn log_laplace(nodes: &[f64], weights: &[f64], beta: f64) -> f64 {
         .iter()
         .zip(weights)
         .filter(|(_, &w)| w > 0.0)
-        .map(|(&x, &w)| (w.ln() - beta * x - top).exp())
+        .map(|(&x, &w)| exp_certified(ln_certified(w) - beta * x - top))
         .sum();
-    top + sum.ln()
+    top + ln_certified(sum)
 }
 
 /// Lanczos on `diag(x)` from the start vector `√(w/Σw)`, with full
@@ -209,7 +210,7 @@ pub fn compression_rank(
         let mut ok = true;
         for &beta in betas {
             let (lo, hi) = thermal_bracket(jacobi, m, left, beta)?;
-            if (hi - lo).exp_m1() > tol {
+            if expm1_certified(hi - lo) > tol {
                 ok = false;
                 break;
             }

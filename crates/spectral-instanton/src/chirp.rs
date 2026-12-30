@@ -17,11 +17,19 @@
 //! `s±`, so the nodes next to the ends keep full relative precision and no
 //! value has to be clamped back into the domain of `acos` or `sqrt`.
 
+use crate::bound::ActionSum;
 use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
-use crate::pes::{rows, Pes};
+use crate::harmonics::{self, half_turns};
+use crate::linalg;
+use crate::pes::{rows, Pes, PesDeriv};
 use crate::spectral::PI;
+use rgsafemath_core::{
+    acos_certified, asinh_certified, atan2_certified, cos_certified, cospi_certified,
+    exp_certified, hypot_certified, ln1p_certified, ln_certified, sin_certified, sincos_certified,
+    sincospi_certified, sinh_certified,
+};
 
 /// Refusal of a path that does not move.
 pub(crate) const PATH_AT_REST: &str = "the orbit has no kinetic density to place the chirp";
@@ -84,7 +92,7 @@ impl AmplitudeProfile {
     }
 
     fn value(self, phi: f64) -> f64 {
-        1.0 + self.coefficient * (2.0 * phi).cos()
+        1.0 + self.coefficient * cospi_certified(2.0 * half_turns(phi))
     }
 
     fn measure(self, phi: f64) -> f64 {
@@ -93,6 +101,52 @@ impl AmplitudeProfile {
             value * value
         } else {
             1.0
+        }
+    }
+
+    /// `A` and its derivatives at `phi = pi x` where they multiply the cosines,
+    /// and `None` where the basis is the ordinary cosine.
+    fn modulation(self, x: f64) -> Option<Modulation> {
+        if self.mode != AmplitudeMode::Envelope || self.coefficient == 0.0 {
+            return None;
+        }
+        let (sine, cosine) = sincospi_certified(2.0 * x);
+        Some(Modulation {
+            value: 1.0 + self.coefficient * cosine,
+            slope: -2.0 * self.coefficient * sine,
+            curvature: -4.0 * self.coefficient * cosine,
+        })
+    }
+}
+
+/// `A(phi)` and its first two derivatives at one phase.
+#[derive(Debug, Clone, Copy)]
+struct Modulation {
+    value: f64,
+    slope: f64,
+    curvature: f64,
+}
+
+/// Mode `k` of the basis or its `phi` derivative of `order`, from `sin(k phi)`
+/// and `cos(k phi)`.
+fn mode_sample(
+    modulation: Option<Modulation>,
+    k: usize,
+    (sine, cosine): (f64, f64),
+    order: u32,
+) -> f64 {
+    if k == 0 {
+        return if order == 0 { 1.0 } else { 0.0 };
+    }
+    let wave = k as f64;
+    match (modulation, order) {
+        (None, 0) => cosine,
+        (None, 1) => -wave * sine,
+        (None, _) => -wave * wave * cosine,
+        (Some(a), 0) => a.value * cosine,
+        (Some(a), 1) => a.slope * cosine - a.value * wave * sine,
+        (Some(a), _) => {
+            a.curvature * cosine - 2.0 * a.slope * wave * sine - a.value * wave * wave * cosine
         }
     }
 }
@@ -178,33 +232,40 @@ impl ChirpMap {
     /// Basis value or `phi` derivative shared by the action, the Gram, the
     /// Morse block, and the prefactor.
     ///
-    /// Envelope mode uses `A(phi) cos(k phi)` for `k > 0`. Every other mode
-    /// uses the ordinary cosine, so a zero amplitude matches the unmodulated
-    /// basis.
+    /// Mode 0 is the constant 1. For `k > 0`, envelope mode uses the product
+    /// rule on `A(phi) cos(k phi)`. Every other mode uses the ordinary cosine,
+    /// so a zero amplitude matches the unmodulated basis.
     pub fn basis(self, k: usize, phi: f64, order: u32) -> f64 {
-        if k == 0 {
-            return if order == 0 { 1.0 } else { 0.0 };
+        let x = half_turns(phi);
+        let modulation = self.amplitude.modulation(x);
+        mode_sample(modulation, k, sincospi_certified(k as f64 * x), order)
+    }
+
+    /// Calls `visit(k, value)` with [`ChirpMap::basis`] of the modes `k` from 0
+    /// to `modes - 1` at one phase.
+    pub(crate) fn for_each_mode(
+        self,
+        modes: usize,
+        phi: f64,
+        order: u32,
+        mut visit: impl FnMut(usize, f64),
+    ) {
+        let x = half_turns(phi);
+        let modulation = self.amplitude.modulation(x);
+        if modulation.is_none() && order == 0 {
+            harmonics::for_each_cosine(x, modes, visit);
+        } else {
+            harmonics::for_each(x, modes, |k, sine, cosine| {
+                visit(k, mode_sample(modulation, k, (sine, cosine), order));
+            });
         }
-        let wave = k as f64;
-        let angle = wave * phi;
-        let cosine = angle.cos();
-        let sine = angle.sin();
-        if self.amplitude.mode() != AmplitudeMode::Envelope {
-            return match order {
-                0 => cosine,
-                1 => -wave * sine,
-                _ => -wave * wave * cosine,
-            };
-        }
-        let amplitude = self.amplitude.value(phi);
-        let twice = 2.0 * phi;
-        let slope = -2.0 * self.amplitude.coefficient() * twice.sin();
-        let curvature = -4.0 * self.amplitude.coefficient() * twice.cos();
-        match order {
-            0 => amplitude * cosine,
-            1 => slope * cosine - amplitude * wave * sine,
-            _ => curvature * cosine - 2.0 * slope * wave * sine - amplitude * wave * wave * cosine,
-        }
+    }
+
+    /// [`ChirpMap::basis`] of the first `modes` modes at one phase.
+    pub(crate) fn basis_row(self, modes: usize, phi: f64) -> Vec<f64> {
+        let mut row = Vec::with_capacity(modes);
+        self.for_each_mode(modes, phi, 0, |_, value| row.push(value));
+        row
     }
 
     pub fn with_amplitude(
@@ -318,6 +379,16 @@ impl ChirpGrid {
     pub fn nodes(&self) -> usize {
         self.m + 1
     }
+
+    /// Whether every second node is one of `coarse` and has half of its weight.
+    pub(crate) fn refines(&self, coarse: &Self) -> bool {
+        let halves = coarse.weights.iter().map(|weight| 0.5 * weight);
+        self.m == 2 * coarse.m
+            && self.beta == coarse.beta
+            && self.phi.iter().step_by(2).eq(&coarse.phi)
+            && self.rate.iter().step_by(2).eq(&coarse.rate)
+            && self.weights.iter().step_by(2).copied().eq(halves)
+    }
 }
 
 fn identity_grid(map: ChirpMap, beta: f64, m: usize) -> Result<ChirpGrid, SiError> {
@@ -377,10 +448,9 @@ fn reserve_grid(nodes: usize) -> Result<Vec<f64>, SiError> {
     Ok(output)
 }
 
-/// A basis value or a `phi` derivative. This is [`ChirpMap::basis`].
-/// Order 0 of mode 0 is the constant 1. For `k > 0`, envelope mode is the
-/// product rule on `A(phi) cos(k phi)`, and every other mode is the ordinary cosine.
-pub fn basis_value(grid: &ChirpGrid, k: usize, phi: f64, order: u32) -> f64 {
+/// [`ChirpMap::basis`] of the map of `grid`.
+#[cfg(test)]
+fn basis_value(grid: &ChirpGrid, k: usize, phi: f64, order: u32) -> f64 {
     grid.map.basis(k, phi, order)
 }
 
@@ -407,16 +477,48 @@ fn synthesize_direct(
             "amplitude coefficient count differs from the basis dimensions",
         ));
     }
-    let mut out = vec![0.0; grid.nodes().saturating_mul(d)];
-    for t in 0..grid.nodes() {
-        for k in 0..k_count {
-            let basis = basis_value(grid, k, grid.phi[t], order);
-            for a in 0..d {
-                out[t * d + a] += coeff[k * d + a] * basis;
-            }
+    Ok(grid
+        .phi
+        .iter()
+        .flat_map(|&phi| cosine_series(coeff, k_count, d, grid.map, phi, order))
+        .collect())
+}
+
+/// Sum of `coeff_k` times [`ChirpMap::basis`] at `phi`. Orders above 1 read as 2.
+pub(crate) fn cosine_series(
+    coeff: &[f64],
+    k_count: usize,
+    d: usize,
+    map: ChirpMap,
+    phi: f64,
+    order: u32,
+) -> Vec<f64> {
+    let mut sum = vec![0.0; d];
+    map.for_each_mode(k_count, phi, order, |k, value| {
+        linalg::add_scaled(&mut sum, value, harmonics::row(coeff, d, k));
+    });
+    sum
+}
+
+/// [`cosine_series`] of the orders 0, 1 and 2, from one evaluation of the
+/// sines and cosines.
+pub(crate) fn cosine_series_jet(
+    coeff: &[f64],
+    k_count: usize,
+    d: usize,
+    map: ChirpMap,
+    phi: f64,
+) -> [Vec<f64>; 3] {
+    let x = half_turns(phi);
+    let modulation = map.amplitude.modulation(x);
+    let mut jet = [(); 3].map(|()| vec![0.0; d]);
+    harmonics::for_each(x, k_count, |k, sine, cosine| {
+        for (order, sum) in (0..).zip(&mut jet) {
+            let value = mode_sample(modulation, k, (sine, cosine), order);
+            linalg::add_scaled(sum, value, harmonics::row(coeff, d, k));
         }
-    }
-    Ok(out)
+    });
+    jet
 }
 
 fn on_grid(
@@ -473,12 +575,12 @@ pub fn kinetic_gradient(
         let mut out = vec![0.0; k_count * d];
         for t in 0..grid.nodes() {
             let weight = 2.0 * grid.weights[t] * grid.rate[t];
-            for k in 0..k_count {
-                let derivative = basis_value(grid, k, grid.phi[t], 1);
-                for a in 0..d {
-                    out[k * d + a] += weight * masses[a] * derivative * xphi[t * d + a];
-                }
-            }
+            grid.map
+                .for_each_mode(k_count, grid.phi[t], 1, |k, derivative| {
+                    for a in 0..d {
+                        out[k * d + a] += weight * masses[a] * derivative * xphi[t * d + a];
+                    }
+                });
         }
         return Ok(out);
     }
@@ -508,12 +610,11 @@ pub(crate) fn potential_projection(
         let mut out = vec![0.0; k_count * d];
         for t in 0..grid.nodes() {
             let weight = 2.0 * grid.weights[t] / grid.rate[t];
-            for k in 0..k_count {
-                let basis = basis_value(grid, k, grid.phi[t], 0);
+            grid.map.for_each_mode(k_count, grid.phi[t], 0, |k, basis| {
                 for a in 0..d {
                     out[k * d + a] += weight * basis * samples[t * d + a];
                 }
-            }
+            });
         }
         return Ok(out);
     }
@@ -524,6 +625,26 @@ pub(crate) fn potential_projection(
         }
     }
     dct::cc_project(&scaled, grid.m, k_count, d, 2.0 * PI)
+}
+
+/// The residual of a path on twice its cosines, from the `gradient` at the
+/// nodes of `grid`. No call of the surface is needed.
+pub(crate) fn residual_on_doubled_basis(
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    grid: &ChirpGrid,
+    gradient: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = masses.len();
+    let mut lifted = coeff.to_vec();
+    lifted.resize(2 * k_count * d, 0.0);
+    let mut residual = potential_projection(gradient, 2 * k_count, d, grid)?;
+    let kinetic = kinetic_gradient(&lifted, 2 * k_count, masses, grid)?;
+    for (slot, value) in residual.iter_mut().zip(kinetic) {
+        *slot += value;
+    }
+    Ok(residual)
 }
 
 /// One evaluation of the chirped action and its gradient.
@@ -558,11 +679,70 @@ pub fn evaluate<P: Pes>(
     pes: &mut P,
     counter: &mut CallCounter,
 ) -> Result<ChirpEval, SiError> {
-    let d = masses.len();
     let nodes = grid.nodes();
-    let path = on_grid(coeff, k_count, d, grid, 0)?;
-    let got = pes.evaluate(&path, nodes, d, 1);
+    let path = on_grid(coeff, k_count, masses.len(), grid, 0)?;
+    let got = pes.evaluate(&path, nodes, masses.len(), 1);
     counter.add(nodes, 1);
+    evaluated(coeff, k_count, masses, grid, e_ts, path, got)
+}
+
+/// [`evaluate`] of a path whose evaluation on half as many panels is `coarse`.
+///
+/// The grid [refines](ChirpGrid::refines) the one of `coarse`, so the surface
+/// is asked at the new nodes only, `grid.m / 2` of them. A trapezoidal sum on
+/// the finer grid is half of the coarser one and the part of the new nodes.
+pub(crate) fn evaluate_between<P: Pes>(
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    grid: &ChirpGrid,
+    e_ts: f64,
+    coarse: &ChirpEval,
+    pes: &mut P,
+) -> Result<ChirpEval, SiError> {
+    let d = masses.len();
+    let mut path = on_grid(coeff, k_count, d, grid, 0)?;
+    let slope = on_grid(coeff, k_count, d, grid, 1)?;
+    let new_of = |rows: &[f64], width: usize| -> Vec<f64> {
+        let new = rows.chunks_exact(width).skip(1).step_by(2);
+        new.flatten().copied().collect()
+    };
+    let nodes = grid.m / 2;
+    let got = pes.evaluate(&new_of(&path, d), nodes, d, 1);
+    let (energy, between) = batch(got, nodes, d)?;
+    let sum = ActionSum::new(
+        masses,
+        &new_of(&slope, d),
+        &energy,
+        e_ts,
+        &new_of(&grid.weights, 1),
+        &new_of(&grid.rate, 1),
+    )
+    .and(
+        0.5 * coarse.action,
+        0.5 * coarse.b_int,
+        0.5 * coarse.action_width,
+    );
+    let mut energies = Vec::with_capacity(grid.nodes());
+    let mut gradient = Vec::with_capacity(path.len());
+    for (t, x) in path.chunks_exact_mut(d).enumerate() {
+        let of_half = t / 2 * d..(t / 2 + 1) * d;
+        if t % 2 == 0 {
+            // The longer transform rounds this place in another way.
+            x.copy_from_slice(&coarse.path[of_half.clone()]);
+            energies.push(coarse.energy[t / 2]);
+            gradient.extend_from_slice(&coarse.gradient[of_half]);
+        } else {
+            energies.push(energy[t / 2]);
+            gradient.extend_from_slice(&between[of_half]);
+        }
+    }
+    let at_nodes = (path, energies, gradient);
+    assembled(coeff, k_count, masses, grid, sum, at_nodes)
+}
+
+/// The energies and the gradient of a batch of `nodes` geometries.
+fn batch(got: PesDeriv, nodes: usize, d: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
     let gradient = got
         .gradient
         .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
@@ -571,29 +751,43 @@ pub fn evaluate<P: Pes>(
             "the surface batch does not match the chirp grid",
         ));
     }
-    let pot = potential_projection(&gradient, k_count, d, grid)?;
+    Ok((got.energy, gradient))
+}
+
+/// [`evaluate`] of a `path` for which the surface has answered `got`.
+pub(crate) fn evaluated(
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    grid: &ChirpGrid,
+    e_ts: f64,
+    path: Vec<f64>,
+    got: PesDeriv,
+) -> Result<ChirpEval, SiError> {
+    let d = masses.len();
+    let (energy, gradient) = batch(got, grid.nodes(), d)?;
+    let slope = on_grid(coeff, k_count, d, grid, 1)?;
+    let sum = ActionSum::new(masses, &slope, &energy, e_ts, &grid.weights, &grid.rate);
+    let at_nodes = (path, energy, gradient);
+    assembled(coeff, k_count, masses, grid, sum, at_nodes)
+}
+
+/// The residuals of a path beside its action, from the geometries, the energies,
+/// and the gradients at the nodes.
+fn assembled(
+    coeff: &[f64],
+    k_count: usize,
+    masses: &[f64],
+    grid: &ChirpGrid,
+    sum: ActionSum,
+    (path, energy, gradient): (Vec<f64>, Vec<f64>, Vec<f64>),
+) -> Result<ChirpEval, SiError> {
+    let pot = potential_projection(&gradient, k_count, masses.len(), grid)?;
     let kin = kinetic_gradient(coeff, k_count, masses, grid)?;
-    let xphi = on_grid(coeff, k_count, d, grid, 1)?;
-    let mut action = 0.0;
-    let mut b_int = 0.0;
-    let mut priced = crate::bound::ActionBound::new();
-    for t in 0..nodes {
-        let mut density = 0.0;
-        let mut wide_density = crate::bound::Density::zero();
-        for a in 0..d {
-            let sample = xphi[t * d + a];
-            density += masses[a] * sample * sample;
-            let _ = wide_density.include(masses[a], sample);
-        }
-        let w = 2.0 * grid.weights[t];
-        b_int += w * density * grid.rate[t];
-        action += w * (0.5 * density * grid.rate[t] + (got.energy[t] - e_ts) / grid.rate[t]);
-        let _ = priced.include_node(&wide_density, got.energy[t], e_ts, w, grid.rate[t]);
-    }
-    if !action.is_finite() || !b_int.is_finite() {
+    if !sum.action.is_finite() || !sum.b_int.is_finite() {
         return Err(SiError::runtime("the chirped action is not finite"));
     }
-    let action_width = priced.error(action)?;
+    let action_width = sum.width()?;
     let mut residual = pot.clone();
     let mut residual_log_beta = pot;
     for i in 0..residual.len() {
@@ -603,11 +797,11 @@ pub fn evaluate<P: Pes>(
     Ok(ChirpEval {
         residual,
         residual_log_beta,
-        action,
-        b_int,
+        action: sum.action,
+        b_int: sum.b_int,
         path,
         gradient,
-        energy: got.energy,
+        energy,
         action_width,
     })
 }
@@ -675,10 +869,9 @@ where
 
 /// Kinetic and potential Gram matrices of the basis, `K` by `K`, row-major.
 ///
-/// None mode sums `k sin(k phi)` in the kinetic block and `cos(k phi)` in the
-/// potential block. Envelope mode sums
-/// [`basis_value`]. WeightedGram sums those cosine values and multiplies
-/// the integrand by `A^2`.
+/// The kinetic block sums the products of the slopes of [`ChirpMap::basis`], and
+/// the potential block those of its values. WeightedGram multiplies the
+/// integrand by `A^2`.
 ///
 /// `K` tensor `I` plus `M` tensor `W` is the Jacobian for a constant
 /// mass-weighted curvature `W`. The integrals cover the basis alone.
@@ -689,25 +882,21 @@ pub fn gram_matrices(k_count: usize, grid: &ChirpGrid) -> Result<(Vec<f64>, Vec<
         .ok_or_else(|| SiError::value("the Gram dimension overflowed"))?;
     let mut kin = vec![0.0; n];
     let mut pot = vec![0.0; n];
-    let plain = grid.map.amplitude.mode() == AmplitudeMode::None;
+    let amplitude = grid.map.amplitude;
     sum_gram_nodes(
         &mut kin,
         &mut pot,
         k_count,
         grid.nodes(),
         |t, slopes, values| {
-            let p = grid.phi[t];
-            for k in 0..k_count {
-                (slopes[k], values[k]) = if plain {
-                    (k as f64 * (k as f64 * p).sin(), (k as f64 * p).cos())
-                } else {
-                    (-basis_value(grid, k, p, 1), basis_value(grid, k, p, 0))
-                };
-            }
-            let mut weight = 2.0 * grid.weights[t];
-            if !plain {
-                weight *= grid.map.amplitude.measure(p);
-            }
+            let phi = grid.phi[t];
+            let x = half_turns(phi);
+            let modulation = amplitude.modulation(x);
+            harmonics::for_each(x, k_count, |k, sine, cosine| {
+                slopes[k] = -mode_sample(modulation, k, (sine, cosine), 1);
+                values[k] = mode_sample(modulation, k, (sine, cosine), 0);
+            });
+            let weight = 2.0 * grid.weights[t] * amplitude.measure(phi);
             Ok((weight, grid.rate[t]))
         },
     )?;
@@ -823,7 +1012,7 @@ pub fn fitted_map(
     if grid.map.is_plain() {
         return grid.map.with_centre(theta_star);
     }
-    let sigma = theta_star.sin() * (omega * width).sin();
+    let sigma = sin_certified(theta_star) * sin_certified(omega * width);
     let mut fitted = ChirpMap::new(theta_star, sigma)?;
     fitted.amplitude = grid.map.amplitude;
     Ok(fitted)
@@ -921,17 +1110,9 @@ pub fn reproject(
 
 /// Pointwise values of [`ChirpMap::basis`] on `phi`.
 fn series_at(coeff: &[f64], k_count: usize, d: usize, map: ChirpMap, phi: &[f64]) -> Vec<f64> {
-    let n = phi.len();
-    let mut samples = vec![0.0; n.saturating_mul(d)];
-    for t in 0..n {
-        for k in 0..k_count {
-            let value = map.basis(k, phi[t], 0);
-            for coordinate in 0..d {
-                samples[t * d + coordinate] += value * coeff[k * d + coordinate];
-            }
-        }
-    }
-    samples
+    phi.iter()
+        .flat_map(|&phi| cosine_series(coeff, k_count, d, map, phi, 0))
+        .collect()
 }
 
 /// Coefficients of `samples` in the grid's basis.
@@ -1124,13 +1305,13 @@ pub fn chirped_strip(
     for pair in index.windows(2) {
         let left = amplitude[pair[0]];
         let right = amplitude[pair[1]];
-        let local = -(right / left).ln() / (pair[1] - pair[0]) as f64;
+        let local = -ln_certified(right / left) / (pair[1] - pair[0]) as f64;
         if !(local > 0.0 && local.is_finite()) {
             return Ok(hold);
         }
         slope = slope.min(local);
     }
-    let tail_modes = (-allowance.get().ln()) / slope;
+    let tail_modes = (-ln_certified(allowance.get())) / slope;
     if !tail_modes.is_finite() || tail_modes < 1.0 || tail_modes > usize::MAX as f64 {
         return Ok(hold);
     }
@@ -1194,7 +1375,7 @@ pub fn pole_width(
     let moment = fitted_map(coeff, k_count, masses, grid)?;
     let d = masses.len();
     let (nodes, samples, gap) = refined_samples(coeff, k_count, d, &grid.map, allowance)?;
-    let u_star = moment.theta_star.cos();
+    let u_star = cos_certified(moment.theta_star);
     if !u_star.is_finite() {
         return Err(SiError::value(
             "the orbit coordinate has no refinement-checked pole width",
@@ -1341,22 +1522,22 @@ fn refined_samples(
 ///
 /// Half-angle identity from gauss-jacobi-quad (see LICENSE-GaussJacobiQuad).
 fn pole_phase(map: &ChirpMap) -> impl Fn(f64) -> Result<f64, SiError> {
-    let half = 0.5 * map.theta_star;
+    let (sine, cosine) = sincos_certified(0.5 * map.theta_star);
     let sigma = map.sigma;
-    let endpoint = |x: f64| libm::asinh(2.0 * x.powi(2) / sigma).sinh();
-    let plus = endpoint(half.sin());
-    let minus = endpoint(half.cos());
+    let endpoint = |x: f64| sinh_certified(asinh_certified(2.0 * x.powi(2) / sigma));
+    let plus = endpoint(sine);
+    let minus = endpoint(cosine);
     // log((p + hypot(1,p)) / (q + hypot(1,q))) without subtracting
     // nearly equal logarithms. The half angle supplies delta = p - q.
     let gap = |p: f64, q: f64, delta: f64| {
         let scale = (1.0 + p * p).sqrt() + (1.0 + q * q).sqrt();
         let displacement = delta * (1.0 + (p + q) / scale);
-        (displacement * (-libm::asinh(q)).exp()).ln_1p()
+        ln1p_certified(displacement * exp_certified(-asinh_certified(q)))
     };
     move |u| {
-        let half_angle = 0.5 * u.acos();
-        let from_plus = 2.0 * half_angle.sin().powi(2) / sigma;
-        let from_minus = 2.0 * half_angle.cos().powi(2) / sigma;
+        let (sine, cosine) = sincos_certified(0.5 * acos_certified(u));
+        let from_plus = 2.0 * sine.powi(2) / sigma;
+        let from_minus = 2.0 * cosine.powi(2) / sigma;
         let interior = plus - from_plus;
         let top = gap(plus, interior, from_plus);
         let bottom = gap(minus, -interior, from_minus);
@@ -1365,7 +1546,7 @@ fn pole_phase(map: &ChirpMap) -> impl Fn(f64) -> Result<f64, SiError> {
         {
             return Err(SiError::value("invalid pole sample in the chirp map"));
         }
-        Ok(2.0 * top.sqrt().atan2(bottom.sqrt()))
+        Ok(2.0 * atan2_certified(top.sqrt(), bottom.sqrt()))
     }
 }
 
@@ -1377,7 +1558,7 @@ fn sample_on_chebyshev(
     let mut phase = Vec::with_capacity(n);
     let angle = pole_phase(series.map);
     for j in 0..n {
-        let u = ((j as f64 + 0.5) * PI / n as f64).cos();
+        let u = cospi_certified((j as f64 + 0.5) / n as f64);
         let phi = angle(u)?;
         nodes.push(u);
         phase.push(phi);
@@ -1461,7 +1642,7 @@ fn trusted_sigma(poles: &[TrustedPole], u_star: f64, theta_star: f64) -> Option<
         if pole.im == 0.0 && pole.re.abs() <= 1.0 {
             continue;
         }
-        let sigma = (pole.re - u_star).hypot(pole.im);
+        let sigma = hypot_certified(pole.re - u_star, pole.im);
         if ChirpMap::new(theta_star, sigma).is_err() {
             continue;
         }
@@ -1811,6 +1992,96 @@ mod tests {
     }
 
     #[test]
+    fn a_known_part_of_an_action_brings_its_width() -> Result<(), SiError> {
+        let sum = ActionSum::new(&[], &[], &[], 0.0, &[], &[]);
+        let sum = sum.and(1.0, 2.0, 0.25).and(2.0, 1.0, 0.0);
+        assert_eq!((sum.action, sum.b_int), (3.0, 3.0));
+        let width = sum.width()?;
+        assert!((0.25..0.25 + 1e-12).contains(&width), "{width}");
+        Ok(())
+    }
+
+    /// A grid with twice the panels holds every node of the other. From the
+    /// evaluation there and the nodes between them come the residuals and the
+    /// action of all nodes.
+    #[test]
+    fn an_evaluation_between_known_nodes_is_one_of_all_nodes() -> Result<(), SiError> {
+        struct Places(Quadratic, Vec<f64>);
+        impl Pes for Places {
+            fn evaluate(
+                &mut self,
+                xs: &[f64],
+                n_geom: usize,
+                n_dof: usize,
+                deriv: u8,
+            ) -> crate::pes::PesDeriv {
+                self.1.extend_from_slice(xs);
+                self.0.evaluate(xs, n_geom, n_dof, deriv)
+            }
+        }
+        let masses = [3.0, 0.5];
+        let (d, k_count, e_ts) = (2usize, 8usize, 0.1);
+        let coeff: Vec<f64> = (0..k_count * d)
+            .map(|i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.5)
+            .collect();
+        let mut lifted = coeff.clone();
+        lifted.resize(2 * k_count * d, 0.0);
+        let plain = ChirpMap::plain(0.5 * PI)?;
+        let envelope = plain.with_amplitude(AmplitudeMode::Envelope, 0.5)?;
+        for map in maps().into_iter().chain([plain, envelope]) {
+            let half = ChirpGrid::new(map, 7.0, 2 * k_count)?;
+            let grid = ChirpGrid::new(map, 7.0, 4 * k_count)?;
+            assert!(grid.refines(&half), "{map:?}");
+            assert!(!grid.refines(&grid) && !half.refines(&grid), "{map:?}");
+            assert!(!grid.refines(&ChirpGrid::new(map, 7.5, 2 * k_count)?));
+
+            let quadratic = Quadratic {
+                a: vec![-0.4, 0.1, 0.1, 0.9],
+                d,
+            };
+            let mut pes = Places(quadratic, Vec::new());
+            let mut counter = CallCounter::default();
+            let mut on = |coeff: &[f64], k_count: usize, grid: &ChirpGrid| {
+                evaluate(coeff, k_count, &masses, grid, e_ts, &mut pes, &mut counter)
+            };
+            let coarse = on(&coeff, k_count, &half)?;
+            let all = on(&lifted, 2 * k_count, &grid)?;
+            pes.1.clear();
+            let got = evaluate_between(
+                &lifted,
+                2 * k_count,
+                &masses,
+                &grid,
+                e_ts,
+                &coarse,
+                &mut pes,
+            )?;
+
+            let rows = |path: &[f64], from: usize| -> Vec<f64> {
+                let nodes = path.chunks_exact(d).skip(from).step_by(2);
+                nodes.flatten().copied().collect()
+            };
+            assert_eq!(pes.1, rows(&all.path, 1), "{map:?}");
+            assert_eq!(rows(&got.path, 1), pes.1, "{map:?}");
+            assert_eq!(rows(&got.path, 0), coarse.path, "{map:?}");
+            assert_eq!(rows(&got.gradient, 0), coarse.gradient, "{map:?}");
+            let rounding = (grid.nodes() * 2 * k_count) as f64 * f64::EPSILON;
+            for (got, all) in [
+                (&got.residual[..], &all.residual[..]),
+                (&got.residual_log_beta[..], &all.residual_log_beta[..]),
+                (&[got.action, got.b_int][..], &[all.action, all.b_int][..]),
+            ] {
+                let size = all.iter().fold(0.0_f64, |size, x| size.max(x.abs()));
+                for (got, all) in got.iter().zip(all) {
+                    assert!((got - all).abs() <= rounding * size, "{map:?} {got} {all}");
+                }
+            }
+            assert!(got.action_width <= rounding * got.b_int, "{map:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn gram_matrices_keep_every_bit_of_the_sum_over_entries() {
         let k_count = 24usize;
         for mode in [
@@ -1825,7 +2096,8 @@ mod tests {
             let grid = ChirpGrid::new(map, 7.0, 2 * k_count).unwrap();
             let entry = |k: usize, p: f64| {
                 if mode == AmplitudeMode::None {
-                    (k as f64 * (k as f64 * p).sin(), (k as f64 * p).cos())
+                    let (sine, cosine) = sincospi_certified(k as f64 * half_turns(p));
+                    (k as f64 * sine, cosine)
                 } else {
                     (-basis_value(&grid, k, p, 1), basis_value(&grid, k, p, 0))
                 }

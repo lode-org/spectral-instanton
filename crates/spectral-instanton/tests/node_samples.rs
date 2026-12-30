@@ -534,10 +534,10 @@ fn an_imaginary_time_outside_one_period_is_refused() {
         cosine_velocity(&coeff, 2, 1, beta, &[0.0]).expect("image at zero"),
         vec![0.0]
     );
-    assert_ne!(
+    assert_eq!(
         cosine_path(&coeff, 2, 1, beta, &[4e17]),
         vec![1.0],
-        "the raw trigonometric sum at 4e17 is not the periodic image"
+        "4e17 is a whole number of periods"
     );
     let first_excluded = beta.next_up();
     assert!(first_excluded > beta);
@@ -548,10 +548,15 @@ fn an_imaginary_time_outside_one_period_is_refused() {
         ),
         "an imaginary time lies outside one period"
     );
-    assert_eq!(
-        value_message(cosine_velocity(&coeff, 2, 1, beta, &[-1.0]).expect_err("negative time")),
-        "an imaginary time lies outside one period"
-    );
+    for outside in [-1.0, 2.0 * beta, 4e17] {
+        assert_eq!(
+            value_message(
+                cosine_velocity(&coeff, 2, 1, beta, &[outside]).expect_err("outside the period")
+            ),
+            "an imaginary time lies outside one period",
+            "{outside:e}"
+        );
+    }
     assert_eq!(
         value_message(cosine_velocity(&coeff, 2, 1, beta, &[]).expect_err("empty")),
         "an imaginary time is missing"
@@ -561,8 +566,7 @@ fn an_imaginary_time_outside_one_period_is_refused() {
         "an imaginary time is repeated"
     );
     let endpoint = cosine_velocity(&coeff, 2, 1, beta, &[beta]).expect("endpoint");
-    let omega = 2.0 * std::f64::consts::PI / beta;
-    assert_eq!(endpoint, vec![-omega * (omega * beta).sin()]);
+    assert_eq!(endpoint, vec![0.0]);
 
     let mut counter = CallCounter::default();
     let mut surface = Untouched;

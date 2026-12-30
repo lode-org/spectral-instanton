@@ -1,6 +1,6 @@
 //! Paths between three surfaces that have a value everywhere.
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, ln_certified};
+use rgsafemath_core::{ln_certified, pow_certified, repro_dot, repro_sum};
 
 use super::orders::{covariance, over_points, over_time, spread_at};
 use super::quadratic::{log_step_from_levels, Hop};
@@ -59,8 +59,8 @@ impl<S: Surface> Crossing<'_, S> {
     fn share(&self) -> (f64, f64) {
         let [first, second] = self.states.map(|state| state.local(self.place).gradient);
         let difference: Vec<f64> = first.iter().zip(&second).map(|(a, b)| a - b).collect();
-        let square = exact_dot_f64(&difference, &difference);
-        let share = exact_dot_f64(&first, &difference) / square;
+        let square = repro_dot(&difference, &difference);
+        let share = repro_dot(&first, &difference) / square;
         (if share.is_finite() { share } else { 0.5 }, square.sqrt())
     }
 
@@ -75,10 +75,10 @@ impl<S: Surface> Crossing<'_, S> {
             .collect();
         let bent: Vec<f64> = (first.hessian.chunks_exact(d))
             .zip(second.hessian.chunks_exact(d))
-            .map(|(a, b)| exact_dot_f64(a, &slope) - exact_dot_f64(b, &slope))
+            .map(|(a, b)| repro_dot(a, &slope) - repro_dot(b, &slope))
             .collect();
-        let square = exact_dot_f64(&slope, &slope);
-        let curvature = exact_dot_f64(&bent, &slope) / square;
+        let square = repro_dot(&slope, &slope);
+        let curvature = repro_dot(&bent, &slope) / square;
         beta * gap.abs() <= CROSSED && square > 2.0 * gap * curvature
     }
 
@@ -107,9 +107,9 @@ impl<S: Surface> Crossing<'_, S> {
             .map(|(a, b)| (1.0 - share) * a + share * b)
             .collect();
         let along: Vec<f64> = (hessian.chunks_exact(d))
-            .map(|row| exact_dot_f64(row, &normal))
+            .map(|row| repro_dot(row, &normal))
             .collect();
-        let both = exact_dot_f64(&along, &normal);
+        let both = repro_dot(&along, &normal);
         let within: Vec<f64> = (0..d * d)
             .map(|cell| {
                 let (i, j) = (cell / d, cell % d);
@@ -133,7 +133,7 @@ impl<S: Surface> Crossing<'_, S> {
 
 /// `ln Z` of vibrations with their zero-point energy.
 pub(crate) fn log_partition(frequencies: &[f64], beta: f64) -> f64 {
-    log_vibrational_partition(frequencies, beta) - 0.5 * beta * exact_sum_f64(frequencies)
+    log_vibrational_partition(frequencies, beta) - 0.5 * beta * repro_sum(frequencies)
 }
 
 /// Largest difference of two states over the thermal energy where they still cross.
@@ -269,7 +269,7 @@ impl<S: Surface> Paths<'_, S> {
     fn log_coupling(&self, x: &[f64]) -> f64 {
         let logs = [0, 1, 2, 3]
             .map(|piece| (self.log_couplings)(COUPLINGS[piece], self.hop(x, piece).1).0);
-        exact_sum_f64(&logs)
+        repro_sum(&logs)
     }
 }
 
@@ -332,7 +332,7 @@ fn cooled<S: Surface>(
         }
         x = path.x;
         let next = beta.min(COOLING * now);
-        product = path.times[1] * (next / now).powf(PRODUCT_TIME_GROWTH);
+        product = path.times[1] * pow_certified(next / now, PRODUCT_TIME_GROWTH);
         now = next;
     }
 }
@@ -538,7 +538,7 @@ impl<S: Smooth> ThreeStates<'_, S> {
             }
         }
         let moved: Vec<f64> = (green.chunks_exact(size))
-            .map(|row| exact_dot_f64(row, &slope))
+            .map(|row| repro_dot(row, &slope))
             .collect();
         Ok(Through {
             log: found.log + time.value + point_order,
@@ -552,7 +552,7 @@ impl<S: Smooth> ThreeStates<'_, S> {
             point_order,
             beyond: 0.5 * (time.size * time.size + point_order * point_order),
             coupling_order: (squares[0] + squares[1]) * found.mean_time * found.mean_time,
-            coupling_width: 0.5 * exact_dot_f64(&moved, &slope),
+            coupling_width: 0.5 * repro_dot(&moved, &slope),
         })
     }
 }

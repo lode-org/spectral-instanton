@@ -37,6 +37,7 @@
 
 use crate::error::SiError;
 use crate::linalg;
+use rgsafemath_core::{cosh_certified, exp_certified};
 
 /// Minimal complex scalar `(re, im)` for self-contained dense CAP-Green arithmetic.
 #[derive(Debug, Clone, Copy, Default)]
@@ -178,7 +179,7 @@ pub fn verify_channel_operator_schur(
 
     for ix in 0..n_x {
         let x = (ix as f64 - n_half as f64) * dx;
-        let v_bar = 1.0 / x.cosh().powi(2);
+        let v_bar = 1.0 / cosh_certified(x).powi(2);
         let cap_l = if x < -x_cap {
             0.8 * (-x - x_cap).powi(2)
         } else {
@@ -405,9 +406,9 @@ pub fn uniform_isotope_scale_collinear(
     }
     let a = mass_ratio_m_b_over_m_a.sqrt();
     let s_b = a * s_a;
-    let k0_b = (k0_a / a) * (-(a - 1.0) * s_a).exp();
+    let k0_b = (k0_a / a) * exp_certified(-(a - 1.0) * s_a);
     let gamma1_b = gamma1_a / a;
-    let k1c_b = k0_b * gamma1_b.exp();
+    let k1c_b = k0_b * exp_certified(gamma1_b);
     Ok((s_b, k0_b, gamma1_b, k1c_b))
 }
 

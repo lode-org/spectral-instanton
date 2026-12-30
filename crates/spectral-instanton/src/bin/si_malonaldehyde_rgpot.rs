@@ -16,6 +16,7 @@ use spectral_instanton::{
     ColdPreconditioner, ColdSystem, LN_KAPPA_CERTIFICATION_BAR, QuarterSymmetry, RgpotGate,
     SiError, KB_DEFAULT,
 };
+use rgsafemath_core::{blue_norm2, exp_certified};
 
 const ARCHIVE_KAPPA_100K: f64 = 726.298_992_530_546;
 const ARCHIVE_LN_KAPPA_100K: f64 = 6.587_961_766_090_75;
@@ -218,12 +219,7 @@ fn normalized_stencil(
 }
 
 fn direction_norm(direction: &[f64]) -> Result<f64, SiError> {
-    let mut length = 0.0_f64;
-    for component in direction {
-        length = length.hypot(*component);
-        require_finite(length, "malonaldehyde HVP direction norm")?;
-    }
-    Ok(length)
+    require_finite(blue_norm2(direction), "malonaldehyde HVP direction norm")
 }
 
 /// Host Cartesian bohr to the engine frame: `x_eng = R x / a`.
@@ -891,7 +887,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     rate.rejected
                 );
                 if at_archive_temperature(temperature) {
-                    let kappa = rate.log_kappa.exp();
+                    let kappa = exp_certified(rate.log_kappa);
                     println!(
                         "kappa={kappa:.12} archive={ARCHIVE_KAPPA_100K:.12} \
                          absolute_error={:.9e} referee_ln_kappa={ARCHIVE_LN_KAPPA_100K:.15} \

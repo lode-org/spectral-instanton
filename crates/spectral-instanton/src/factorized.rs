@@ -15,6 +15,7 @@ use std::fmt;
 
 use crate::error::SiError;
 use crate::pes::Pes;
+use rgsafemath_core::{ln_certified, sinpi_certified};
 
 /// A trace factorization available to the finite-bead action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -431,10 +432,10 @@ pub fn harmonic_factorized_log_q(
     let spring = 4.0 / (eps * eps);
     let mut log_determinant = 0.0;
     for mode in 0..beads {
-        let angle = std::f64::consts::PI * mode as f64 / beads as f64;
-        log_determinant += (effective + spring * angle.sin().powi(2)).ln();
+        let sine = sinpi_certified(mode as f64 / beads as f64);
+        log_determinant += ln_certified(effective + spring * sine.powi(2));
     }
-    finite_scalar(-(beads as f64) * eps.ln() - 0.5 * log_determinant)
+    finite_scalar(-(beads as f64) * ln_certified(eps) - 0.5 * log_determinant)
 }
 
 #[cfg(test)]

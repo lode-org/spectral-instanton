@@ -71,6 +71,7 @@ standard error. The first command prints this report on standard output
     },
     "failed_orbits": [],
     "orbits_at": [],
+    "path": null,
     "refusal": null,
     "temperature_k": 300.0,
     "wall_seconds": 0.099419895
@@ -89,31 +90,31 @@ standard error. The first command prints this report on standard output
       "bend": null,
       "bend_estimate": null,
       "components": {
-        "action": -5.999999999999997,
-        "log_determinant": -1.731006449290362e-10,
+        "action": -5.999999999999991,
+        "log_determinant": 2.264027187948159e-9,
         "phase": 2.1613918580986726,
         "rotation": null,
         "stable_modes": null
       },
       "evaluations": {
-        "determinant_hvps": 748,
+        "determinant_hvps": 620,
         "engine_calls": null,
         "exact_hvps": null,
-        "forces": 1393,
+        "forces": 1158,
         "gpridge": null,
         "hessians": null,
-        "hvps": 3998,
-        "orbit_hvps": 3249,
+        "hvps": 4435,
+        "orbit_hvps": 3814,
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
       "formula": "gaussian",
       "internal_rotation": null,
-      "ln_kappa": 8.16139185809867,
+      "ln_kappa": 8.161391858098664,
       "orbit": {
         "cosines": 48,
         "morse_index": null,
-        "newton_steps": 15,
+        "newton_steps": 16,
         "rejected_steps": 0,
         "residual_norm": null,
         "rungs": 5,
@@ -121,48 +122,49 @@ standard error. The first command prints this report on standard output
       },
       "plain_refusal": null,
       "recommended": {
-        "bar": 0.41172118828671334,
+        "bar": 0.4117211672172925,
         "formula": "plain",
-        "ln_kappa": 8.16139185809867,
+        "ln_kappa": 8.161391858098664,
         "reason": "far below the crossover temperature the two are the same rate: they differ by 2.2e-3, less than a tenth of the bar"
       },
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
         "above_target": null,
-        "continuum_estimate": 4.88638613626806e-8,
+        "continuum_estimate": 3.0183183105307856e-8,
         "determinant": 6.617444900424222e-24,
         "force_noise": null,
         "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
-        "roundoff": 6.268279838271311e-12,
+        "roundoff": 6.268279838284546e-12,
         "symmetry": 0.0,
         "target_met": true,
-        "total": 9.887012964251888e-8
+        "total": 8.018945138514614e-8
       },
       "temperature_k": 150.0,
       "total_evaluations": {
-        "forces": 2818,
-        "gradient_equivalents": 18872,
+        "forces": 2348,
+        "gradient_equivalents": 20150,
         "hessians": null,
-        "hvps": 8027
+        "hvps": 8901
       },
       "uniform": {
         "bar": {
           "continuation": 0.0,
-          "next_order": 0.40948638268222237,
-          "numerical": 9.887012964251888e-8,
+          "next_order": 0.4094863826822308,
+          "numerical": 8.024207373414356e-8,
           "orbits": 0.0,
-          "total": 0.409486481552352,
-          "zero_point_push": 6.242497295688075e-22
+          "soft_modes": null,
+          "total": 0.4094864629243063,
+          "zero_point_push": 1.7763568394002505e-15
         },
         "evaluations": {
-          "forces": 1425,
+          "forces": 1190,
           "hessians": null,
-          "hvps": 4029
+          "hvps": 4466
         },
-        "ln_kappa": 8.159157151364308,
+        "ln_kappa": 8.159157153805678,
         "refusal": null,
         "temperature_ratio": 0.5,
         "zero_point_push": 0.0
@@ -175,8 +177,8 @@ standard error. The first command prints this report on standard output
       "bend_estimate": null,
       "components": {
         "action": -16.000000000000004,
-        "log_determinant": -0.34657359081362316,
-        "phase": 2.3052328943245635,
+        "log_determinant": -0.3465735908136214,
+        "phase": 2.305232894324563,
         "rotation": null,
         "stable_modes": null
       },
@@ -184,11 +186,11 @@ standard error. The first command prints this report on standard output
         "determinant_hvps": 1114,
         "engine_calls": null,
         "exact_hvps": null,
-        "forces": 2431,
+        "forces": 2027,
         "gpridge": null,
         "hessians": null,
-        "hvps": 7910,
-        "orbit_hvps": 6795,
+        "hvps": 10042,
+        "orbit_hvps": 8927,
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
@@ -198,7 +200,7 @@ standard error. The first command prints this report on standard output
       "orbit": {
         "cosines": 96,
         "morse_index": null,
-        "newton_steps": 19,
+        "newton_steps": 20,
         "rejected_steps": 0,
         "residual_norm": null,
         "rungs": 5,
@@ -206,7 +208,7 @@ standard error. The first command prints this report on standard output
       },
       "plain_refusal": null,
       "recommended": {
-        "bar": 0.41509035003699,
+        "bar": 0.41509031493915705,
         "formula": "plain",
         "ln_kappa": 17.958659304044595,
         "reason": "far below the crossover temperature the two are the same rate: they differ by 1.2e-5, less than a tenth of the bar"
@@ -215,37 +217,38 @@ standard error. The first command prints this report on standard output
       "status": "ok",
       "stopping_bar": {
         "above_target": null,
-        "continuum_estimate": 4.3097936674755306e-8,
-        "determinant": 6.617444900424222e-24,
+        "continuum_estimate": 8.00000004960727e-9,
+        "determinant": 1.6543612251060553e-24,
         "force_noise": null,
         "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
-        "roundoff": 2.8553387210867613e-11,
+        "roundoff": 2.855338721085438e-11,
         "symmetry": 0.0,
         "target_met": true,
-        "total": 9.312649006196618e-8
+        "total": 5.802855343681812e-8
       },
       "temperature_k": 100.0,
       "total_evaluations": {
-        "forces": 4894,
-        "gradient_equivalents": 36596,
+        "forces": 4086,
+        "gradient_equivalents": 44316,
         "hessians": null,
-        "hvps": 15851
+        "hvps": 20115
       },
       "uniform": {
         "bar": {
           "continuation": 0.0,
-          "next_order": 0.41507812404087185,
-          "numerical": 9.312649006196618e-8,
+          "next_order": 0.4150781240409254,
+          "numerical": 5.802860355975099e-8,
           "orbits": 0.0,
-          "total": 0.41507821716736193,
-          "zero_point_push": 1.4832388670386095e-21
+          "soft_modes": null,
+          "total": 0.41507818206952896,
+          "zero_point_push": 1.4832351641031796e-21
         },
         "evaluations": {
-          "forces": 2463,
+          "forces": 2059,
           "hessians": null,
-          "hvps": 7941
+          "hvps": 10073
         },
         "ln_kappa": 17.958647171174967,
         "refusal": null,
@@ -282,7 +285,7 @@ cargo run --release --bin spectral-instanton -- \
 ```
 
 Expected: one row at 150 K with `status` `ok`, `ln_kappa`
-`1114.3970945219687`, `stopping_bar.total` `5.063848518096467e-8`,
+`1114.397094522047`, `stopping_bar.total` `8.540447553349522e-8`,
 `orbit.cosines` 48 and `orbit.morse_index` 1.
 
 ## Exit status

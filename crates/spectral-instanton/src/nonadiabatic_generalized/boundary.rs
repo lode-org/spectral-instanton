@@ -13,6 +13,7 @@
 use super::nested::{pad, window, Nested, Partial, Rules};
 use super::Refusal;
 use crate::linalg;
+use rgsafemath_core::{exp_certified, ln_certified};
 
 /// `Q(u) = g.u + u.A.u/2` on the box `low <= u <= high`.
 #[derive(Debug, Clone)]
@@ -220,7 +221,8 @@ impl BoxedQuadratic {
                 *g += c * t;
             }
             let inside = rest.moments(rules)?;
-            let ln_weight = weight.ln() + inside.ln_value - (slope + 0.5 * curvature * t) * t;
+            let ln_weight =
+                ln_certified(weight) + inside.ln_value - (slope + 0.5 * curvature * t) * t;
             let mut mean = inside.mean;
             mean.insert(v, t);
             slices.push((ln_weight, mean, inside.covariance));
@@ -231,7 +233,7 @@ impl BoxedQuadratic {
         let mut value = 0.0;
         let mut mean = vec![0.0; n];
         for (ln_weight, at, _) in &mut slices {
-            *ln_weight = (*ln_weight - largest).exp();
+            *ln_weight = exp_certified(*ln_weight - largest);
             value += *ln_weight;
             for (m, x) in mean.iter_mut().zip(at) {
                 *m += *ln_weight * *x;
@@ -258,7 +260,7 @@ impl BoxedQuadratic {
             }
         }
         Ok(BoxMoments {
-            ln_value: largest + value.ln(),
+            ln_value: largest + ln_certified(value),
             mean,
             covariance,
         })
@@ -418,8 +420,8 @@ impl BoxedQuadratic {
         }
 
         let factor = linalg::factor_spd(&self.block(&inner, &inner), inner.len())?;
-        let ln_value = moments.value.ln() - moments.offset
-            + 0.5 * (inner.len() as f64 * std::f64::consts::TAU.ln() - factor.log_det());
+        let ln_value = ln_certified(moments.value) - moments.offset
+            + 0.5 * (inner.len() as f64 * ln_certified(std::f64::consts::TAU) - factor.log_det());
         let mut mean = moments.mean[..n].to_vec();
         for (r, &i) in inner.iter().enumerate() {
             mean[i] = -(0..m)

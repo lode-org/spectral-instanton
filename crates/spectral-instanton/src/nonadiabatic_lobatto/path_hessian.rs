@@ -32,7 +32,7 @@
 
 use faer::c64;
 use ndarray::{s, Array2};
-use rgsafemath_core::{blue_norm2, exact_dot_f64};
+use rgsafemath_core::{blue_norm2, repro_dot};
 
 use super::dense::{row_major, symmetrize_in_place};
 use super::element_hessian::ElementHessian;
@@ -349,7 +349,7 @@ impl SeparateHessian {
                 (relaxation[k * d + a], load[k * d + a]) = (value, *coupling);
             }
         }
-        Ok((self.time - exact_dot_f64(&load, &relaxation), relaxation))
+        Ok((self.time - repro_dot(&load, &relaxation), relaxation))
     }
 
     /// Second derivatives by `tau`, and by `tau` and the hop, with the rest of the path
@@ -362,11 +362,11 @@ impl SeparateHessian {
             let load = coupling.slice(s![1..]).to_vec();
             let relaxation = linalg::solve(&row_major(&rest), load.len(), &load)?;
             let row = block.slice(s![0, 1..]).to_vec();
-            hop.push(coupling[0] - exact_dot_f64(&row, &relaxation));
+            hop.push(coupling[0] - repro_dot(&row, &relaxation));
             loads.extend(load);
             relaxations.extend(relaxation);
         }
-        Ok((self.time - exact_dot_f64(&loads, &relaxations), hop))
+        Ok((self.time - repro_dot(&loads, &relaxations), hop))
     }
 }
 
@@ -463,8 +463,7 @@ impl SeparateSpectrum {
         let mut product: Vec<f64> = along
             .map(|((value, coupling), gradient)| value * gradient + coupling * self.time_gradient)
             .collect();
-        product
-            .push(exact_dot_f64(&self.coupling, &self.gradient) + self.time * self.time_gradient);
+        product.push(repro_dot(&self.coupling, &self.gradient) + self.time * self.time_gradient);
         blue_norm2(&product)
     }
 

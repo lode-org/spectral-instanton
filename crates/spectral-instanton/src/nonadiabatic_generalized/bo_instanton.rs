@@ -17,6 +17,7 @@ use super::reference_element::Element;
 use super::{normal, ZarotiadisDoubleHarmonic, PI};
 use crate::error::SiError;
 use crate::linalg;
+use rgsafemath_core::{cospi_certified, hypot_certified, ln_certified};
 
 /// Polynomial degree of the elements.
 const DEGREE: usize = 6;
@@ -79,7 +80,7 @@ pub fn bo_instanton_1d(model: &ZarotiadisDoubleHarmonic, delta: f64) -> Result<f
         let path = surface.quarter_path(&element, &lengths)?;
         let ln_rate = surface.ln_rate(&element, &lengths, &path)?;
         if (ln_rate - before).abs() < RESOLVED_RATE {
-            return normal("the rate", ln_rate - system.time.ln());
+            return normal("the rate", ln_rate - ln_certified(system.time));
         }
         before = ln_rate;
         lengths = lengths.iter().flat_map(|h| [0.5 * h; 2]).collect();
@@ -121,7 +122,7 @@ impl Adiabat<'_> {
         let [[v0, dv0, ddv0], [v1, dv1, ddv1]] = self.system.states(x);
         let (gap, dgap, ddgap) = (0.5 * (v0 - v1), 0.5 * (dv0 - dv1), 0.5 * (ddv0 - ddv1));
         let coupling = self.system.coupling;
-        let r = gap.hypot(coupling);
+        let r = hypot_certified(gap, coupling);
         let bend = dgap * coupling / r;
         [
             0.5 * (v0 + v1) - r,
@@ -143,7 +144,7 @@ impl Adiabat<'_> {
         for h in lengths {
             for x in &element.nodes[..element.degree] {
                 let t = start + 0.5 * h * (x + 1.0);
-                path.push(self.system.wells[0] * (2.0 * PI * t).cos());
+                path.push(self.system.wells[0] * cospi_certified(2.0 * t));
             }
             start += h;
         }
@@ -253,8 +254,8 @@ impl Adiabat<'_> {
         }
         let norm = velocity.iter().map(|v| v * v).sum::<f64>().sqrt();
         Ok(ln_measure - chain.action
-            + 0.5 * ((n - 1) as f64 * (2.0 * PI).ln() - ln_det)
-            + norm.ln())
+            + 0.5 * ((n - 1) as f64 * ln_certified(2.0 * PI) - ln_det)
+            + ln_certified(norm))
     }
 
     /// Action of a chain of elements with its derivatives, closed or open.

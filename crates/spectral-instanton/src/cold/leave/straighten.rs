@@ -18,6 +18,8 @@
 
 use std::f64::consts::PI;
 
+use rgsafemath_core::{erfc_certified, ln1p_certified, pow_certified};
+
 use super::super::{averaged_inertia, nearly_straight, orbit_kind, ColdRotors, RotorKind};
 use super::*;
 
@@ -78,7 +80,7 @@ pub(crate) fn straightening_shift<P: Pes>(
     let point = Point {
         coeff: coeff.to_vec(),
         k_count,
-        lam: beta.ln(),
+        lam: ln_certified(beta),
         map,
         beta_exact: None,
     };
@@ -109,7 +111,7 @@ pub(crate) fn straightening_shift<P: Pes>(
 
 /// `ln[(1 + erf √D) / 2]`.
 fn bent_shift(saved: f64) -> f64 {
-    (-0.5 * libm::erfc(saved.sqrt())).ln_1p()
+    ln1p_certified(-0.5 * erfc_certified(saved.sqrt()))
 }
 
 /// `ln[√(π D) exp(D) erfc √D]` for the action `a r² / 2 + b r⁴`.
@@ -127,7 +129,7 @@ fn straight_shift(a: f64, b: f64) -> Result<f64, SiError> {
         };
     }
     let ratio = a * a / (16.0 * b);
-    Ok(0.5 * (PI * ratio).ln() + crate::soft_mode::ln_erfcx(ratio.sqrt())?)
+    Ok(0.5 * ln_certified(PI * ratio) + crate::soft_mode::ln_erfcx(ratio.sqrt())?)
 }
 
 impl<P: Pes> Search<'_, '_, '_, '_, P> {
@@ -192,12 +194,12 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         let mut amplitude = 0.0;
         let mut step = (2.0 / a)
             .sqrt()
-            .min(FIRST_STEP * self.unit / norm(&tangent));
+            .min(FIRST_STEP * self.unit / norm2(&tangent));
         let mut longest = step;
         for _ in 0..PARTS {
             let before = self.at();
             self.go_to(self.moved(&scaled(&tangent, step)))?;
-            let reach = PASSING + POOR * step.abs() * norm(&tangent) / self.unit;
+            let reach = PASSING + POOR * step.abs() * norm2(&tangent) / self.unit;
             let Ok(there) = self.along_the_way(&held, reach) else {
                 self.back_to(&before)?;
                 step *= 0.5;
@@ -235,7 +237,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         let metric = self.time_metric()?;
         let (root, inverse) = (metric.power(0.5)?, metric.power(-0.5)?);
         let Variation { n, matrix } = self.variation()?;
-        let mut matrix = project_symmetric(&matrix, n, &self.local.rigid);
+        let mut matrix = linalg::compress_symmetric(&matrix, n, &self.local.rigid);
         let rigid: Vec<_> = (self.local.rigid.iter())
             .map(|rigid| metric.times(rigid))
             .collect();
@@ -256,7 +258,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
                 continue;
             }
             let mut held = root.times(&vector);
-            let length = norm(&held);
+            let length = norm2(&held);
             scale_to_one(&mut held);
             for rigid in &self.local.rigid {
                 remove(&mut change, rigid);
@@ -308,7 +310,10 @@ impl TimeMetric {
                 "the cosines of the orbit are linearly dependent on its grid",
             ));
         }
-        let powers: Vec<f64> = values.iter().map(|value| value.powf(exponent)).collect();
+        let powers: Vec<f64> = values
+            .iter()
+            .map(|value| pow_certified(*value, exponent))
+            .collect();
         let gram = (0..k * k)
             .map(|at| {
                 let (a, b) = (&vectors[at / k * k..], &vectors[at % k * k..]);
@@ -427,7 +432,7 @@ mod tests {
             let apart = |x: &[f64], (i, j): (usize, usize)| {
                 [0, 1, 2].map(|axis| x[3 * i + axis] - x[3 * j + axis])
             };
-            let r = PAIRS.map(|pair| norm(&apart(x, pair)));
+            let r = PAIRS.map(|pair| norm2(&apart(x, pair)));
             let (energy, slopes, curvatures) = self.by_distance(r);
             let mut change = [0.0; 3];
             for (at, pair) in PAIRS.into_iter().enumerate() {

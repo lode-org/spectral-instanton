@@ -1,0 +1,1 @@
+`orbit`, `rate` and `scan` take `--orbit-corpus DIRECTORY` and `[output].orbit_corpus`: the orbit of every rated temperature is appended to a readcon-db corpus as one trajectory, with the report of its row as the metadata of the trajectory. The program needs the new `orbit-corpus` feature for it, and refuses the request before the run without it.

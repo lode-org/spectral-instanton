@@ -14,7 +14,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exact_dot_f64, exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, repro_dot};
 
 use super::super::{bisect, DIFFERENCE};
 use super::{in_logarithms, Bound, Probability, Signed, Turned, LEAST};
@@ -344,7 +344,7 @@ impl Turned<'_> {
             slope.push(above / below);
             energies.push(*energy);
         }
-        let change = exact_dot_f64(&slope, &energies);
+        let change = repro_dot(&slope, &energies);
         (change > DIFFERENCE).then(|| 1.0 / change)
     }
 }

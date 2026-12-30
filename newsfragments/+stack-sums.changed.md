@@ -1,0 +1,1 @@
+Sums and dot products that are rounded once come from `repro_sum` and `repro_dot` of rgsafemath, which keep the exact sum on the stack. The golden-rule rates, the lattice generating functions and the determinants took them from `exact_sum_f64` and `exact_dot_f64`, which add big integers on the heap. The results have the same bits.

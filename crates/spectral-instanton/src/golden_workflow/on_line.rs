@@ -4,7 +4,10 @@
 //! whole path. Off the line one of them would be a turn, which knows the curvature of one place
 //! only. So such a structure goes onto its line before anything else is calculated.
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, ln_certified};
+use rgsafemath_core::{
+    cos_certified, cosh_certified, expm1_certified, ln_certified, repro_dot, repro_sum,
+    sin_certified, sinh_certified,
+};
 use serde::Serialize;
 
 use super::molecule::State;
@@ -70,10 +73,9 @@ impl Moved {
         let mut changes = Vec::with_capacity(states.len());
         for state in &mut *states {
             let force: Vec<f64> = (state.hessian.chunks_exact(n))
-                .map(|row| exact_dot_f64(row, &step))
+                .map(|row| repro_dot(row, &step))
                 .collect();
-            changes
-                .push(exact_dot_f64(&state.gradient, &step) + 0.5 * exact_dot_f64(&force, &step));
+            changes.push(repro_dot(&state.gradient, &step) + 0.5 * repro_dot(&force, &step));
             let gradient: Vec<f64> = (state.gradient.iter().zip(&force))
                 .map(|(gradient, change)| gradient + change)
                 .collect();
@@ -81,7 +83,7 @@ impl Moved {
             state.gradient = gradient.iter().zip(across).map(|(g, a)| g - a).collect();
             line.average_about(&mut state.hessian);
         }
-        let energy = exact_dot_f64(weights, &changes);
+        let energy = repro_dot(weights, &changes);
         for state in states {
             state.energy += energy;
         }
@@ -108,7 +110,7 @@ pub(super) fn log_change_of_pair(pair: [f64; 2], beta: f64) -> f64 {
 /// Logarithm of the partition function of a harmonic bend.
 fn log_bend(quantum: f64, beta: f64) -> f64 {
     let x = beta * quantum;
-    -0.5 * x - (-(-x).exp_m1()).ln()
+    -0.5 * x - ln_certified(-expm1_certified(-x))
 }
 
 /// The same for one bend that has the curvatures `states` of the reactant and the product for the
@@ -120,13 +122,13 @@ fn log_bend_along([reactant, product]: [f64; 2], [before, after]: [f64; 2]) -> f
         if w * time < 1e-6 {
             (1.0, time)
         } else if curvature > 0.0 {
-            ((w * time).cosh(), (w * time).sinh() / w)
+            (cosh_certified(w * time), sinh_certified(w * time) / w)
         } else {
-            ((w * time).cos(), (w * time).sin() / w)
+            (cos_certified(w * time), sin_certified(w * time) / w)
         }
     };
     let ((c, s), (d, t)) = (waves(reactant, before), waves(product, after));
-    let square = 2.0 * exact_sum_f64(&[c * d, -1.0, 0.5 * (reactant + product) * s * t]);
+    let square = 2.0 * repro_sum(&[c * d, -1.0, 0.5 * (reactant + product) * s * t]);
     if square > 0.0 {
         -0.5 * ln_certified(square)
     } else {

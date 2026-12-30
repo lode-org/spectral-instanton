@@ -10,13 +10,13 @@ pub(super) mod third_state;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
-use std::f64::consts::PI;
+use std::f64::consts::{LN_2, PI};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exp_certified, ln_certified, pow_certified, repro_dot, repro_sum};
 use serde::{Deserialize, Serialize};
 
 use crate::spin_boson::log_vibrational_partition;
@@ -71,6 +71,7 @@ use crate::rearrangements::{
 };
 use crate::potlibc::states::{Part, PotlibcStates, SecondOrder, StatesReader};
 use crate::potlibc::{PotlibcStatesConfig, SurfaceCharge};
+use crate::soft_mode::ln_erfcx;
 use crate::spectral::{molecule_is_linear, ExternalMotion};
 use crate::state_count::{log_smooth_density, Bond, BondDensity, Rotation, Rotor};
 use crate::units::{BOHR_TO_ANGSTROM, KB_HARTREE};
@@ -327,12 +328,12 @@ impl Pes for Quadratic {
             let force: Vec<f64> = self
                 .hessian
                 .chunks_exact(n_dof)
-                .map(|row| exact_dot_f64(row, x))
+                .map(|row| repro_dot(row, x))
                 .collect();
-            energy.push(exact_sum_f64(&[
+            energy.push(repro_sum(&[
                 self.energy,
-                exact_dot_f64(&self.gradient, x),
-                0.5 * exact_dot_f64(&force, x),
+                repro_dot(&self.gradient, x),
+                0.5 * repro_dot(&force, x),
             ]));
             gradient.extend(force.iter().zip(&self.gradient).map(|(a, b)| a + b));
         }
@@ -349,12 +350,12 @@ impl Quadratic {
         let force: Vec<f64> = self
             .hessian
             .chunks_exact(x.len())
-            .map(|row| exact_dot_f64(row, x))
+            .map(|row| repro_dot(row, x))
             .collect();
-        exact_sum_f64(&[
+        repro_sum(&[
             self.energy,
-            exact_dot_f64(&self.gradient, x),
-            0.5 * exact_dot_f64(&force, x),
+            repro_dot(&self.gradient, x),
+            0.5 * repro_dot(&force, x),
         ])
     }
 
@@ -370,7 +371,7 @@ impl Quadratic {
         let (curvatures, columns) = linalg::eigh(&self.hessian, n)?;
         let slope = |k: usize| {
             let direction: Vec<f64> = columns.iter().skip(k).step_by(n).copied().collect();
-            exact_dot_f64(&direction, &self.gradient)
+            repro_dot(&direction, &self.gradient)
         };
         let modes = curvatures.into_iter().enumerate();
         Ok(modes.map(|(k, curvature)| [curvature, slope(k)]).collect())
@@ -387,7 +388,7 @@ impl Quadratic {
     fn bottom(&self) -> Option<(Vec<f64>, f64)> {
         self.frequencies()?;
         let shift = linalg::solve(&self.hessian, self.gradient.len(), &self.gradient).ok()?;
-        let energy = self.energy - 0.5 * exact_dot_f64(&self.gradient, &shift);
+        let energy = self.energy - 0.5 * repro_dot(&self.gradient, &shift);
         Some((shift.iter().map(|value| -value).collect(), energy))
     }
 }
@@ -1312,7 +1313,7 @@ impl Well {
         let (curvatures, modes) = linalg::eigh(&row_major(&matrix), n)?;
         let mode: Vec<f64> = modes.iter().step_by(n).copied().collect();
         let rows = split.internal.rows().into_iter().zip(masses);
-        let step = rows.map(|(row, mass)| exact_dot_f64(&row.to_vec(), &mode) / mass.sqrt());
+        let step = rows.map(|(row, mass)| repro_dot(&row.to_vec(), &mode) / mass.sqrt());
         let step: Vec<f64> = step.collect();
         let largest = step.chunks(3).map(blue_norm2).fold(0.0, f64::max);
         let push = step.iter().map(|part| PUSH / largest * part);
@@ -1631,7 +1632,7 @@ impl Molecule {
     /// Change of the zero-point energy of the reactant by the noise of its Hessian.
     fn zero_point_noise(&self) -> f64 {
         let pairs = self.raised_frequencies.iter().zip(&self.frequencies);
-        0.5 * exact_sum_f64(&pairs.map(|(raised, w)| raised - w).collect::<Vec<_>>())
+        0.5 * repro_sum(&pairs.map(|(raised, w)| raised - w).collect::<Vec<_>>())
     }
 
     /// Change of `ln Z_R` by the noise of the Hessian of the reactant.
@@ -1782,7 +1783,7 @@ impl Molecule {
         let turning = Rotor::of_atoms(&self.minimum, &masses)?.log_partition(rotation)?;
         let logs = |well: &ReactantWell<'_>| -> Result<[f64; 2], SiError> {
             let (partition, _) = reactant_partition(well, &masses, 1.0, 1.0, true)?;
-            let probability = 0.5 * beta * exact_sum_f64(&partition.frequencies);
+            let probability = 0.5 * beta * repro_sum(&partition.frequencies);
             let density = thermal_density(self.modes(), energy, &|beta| {
                 log_vibrational_partition(&partition.frequencies, beta) + turning(beta)
             })?;
@@ -2217,7 +2218,7 @@ impl Molecule {
             let rates: Vec<f64> = (rates.iter())
                 .map(|[rate, crossing]| rate * whole.unwrap_or(*crossing))
                 .collect();
-            exact_sum_f64(&rates) * exp_certified(-per_second)
+            repro_sum(&rates) * exp_certified(-per_second)
         });
         let found = total.as_ref().ok();
         let best = unknown.as_ref().filter(|_| found.is_none());
@@ -2347,7 +2348,7 @@ impl Molecule {
             .iter()
             .fold(0.0, |most: f64, (energy, _)| most.max(*energy));
         let mut apart = SeparateLevels {
-            highest: highest * KCAL_MOL + 0.5 * exact_sum_f64(&self.frequencies),
+            highest: highest * KCAL_MOL + 0.5 * repro_sum(&self.frequencies),
             fastest: (rows.iter().filter_map(|(_, momentum)| *momentum))
                 .max()
                 .unwrap_or(0),
@@ -2374,7 +2375,7 @@ impl Molecule {
         let calls_before = self.engine_calls();
         let energy = energy_kcal_mol * KCAL_MOL;
         let mut cost = Cost::default();
-        let zero_point = 0.5 * exact_sum_f64(&self.frequencies);
+        let zero_point = 0.5 * repro_sum(&self.frequencies);
         // What noise of the energies does to the density of states along the only bond.
         let mut along_bond = 0.0;
         let of_bond = self.row_of_bond(apart, energy, rotation, &mut cost);
@@ -2758,7 +2759,7 @@ impl Molecule {
     ) -> Option<Result<RowOfABond, NoResult>> {
         let HeldBond { bond, slope_noise } = apart.exact_bond(self, cost)?;
         let energy_noise = self.energy_noise();
-        let zero_point = 0.5 * exact_sum_f64(&self.frequencies);
+        let zero_point = 0.5 * repro_sum(&self.frequencies);
         let at = |bond: &BondStates, energy: f64| match rotation {
             Rotation::Without => bond.at_energy(energy + zero_point, 0.0),
             Rotation::Momentum(momentum) => {
@@ -2795,7 +2796,7 @@ impl Molecule {
         let masses = coordinate_masses(&self.masses_amu);
         let zero_point = self.deviation_by_minimum(|well| {
             let (partition, _) = reactant_partition(well, &masses, 1.0, 1.0, true)?;
-            Ok(0.5 * exact_sum_f64(&partition.frequencies))
+            Ok(0.5 * repro_sum(&partition.frequencies))
         });
         let noise = zero_point.ok()?.map(|deviation| {
             let mut signs = Signs::new(4);
@@ -2820,7 +2821,7 @@ impl Molecule {
 
     /// `ln` of the density of states over all angular momenta of two atoms.
     fn log_density_of_bond(&self, rotation: Rotation, energy: f64, cost: &mut Cost) -> Option<f64> {
-        let zero_point = 0.5 * exact_sum_f64(&self.frequencies);
+        let zero_point = 0.5 * repro_sum(&self.frequencies);
         if let Some(Some(found)) = self.real_bond(rotation, energy + zero_point, cost) {
             return Some(found.log);
         }
@@ -2856,7 +2857,7 @@ impl Molecule {
                 };
             }
         };
-        let zero_point = 0.5 * exact_sum_f64(&self.frequencies);
+        let zero_point = 0.5 * repro_sum(&self.frequencies);
         let count = self.crossings.kinds[0].count as f64;
         let log = row.decay.log + 2.0 * ln_certified(coupling.abs()) + ln_certified(count);
         let rate = exp_certified(log - ln_certified(2.0 * PI * AU_TIME_S));
@@ -2944,7 +2945,7 @@ impl Molecule {
                     x[3 + k] = x[k] + part * stretched / length;
                 }
                 let (height, gradient) = engine.settled(&x)?;
-                let slope = exact_dot_f64(&gradient[3..], &way) / length;
+                let slope = repro_dot(&gradient[3..], &way) / length;
                 Ok((height - engines.zero, slope))
             },
             rotation,
@@ -2991,10 +2992,10 @@ impl Molecule {
             .iter()
             .map(|(log, ..)| exp_certified(log - largest))
             .collect();
-        let sum = exact_sum_f64(&shares);
+        let sum = repro_sum(&shares);
         let mean = |of: &dyn Fn(&Solved) -> Option<f64>| {
             let values: Option<Vec<f64>> = parts.iter().map(|(_, solved)| of(solved)).collect();
-            values.map(|values| exact_dot_f64(&shares, &values) / sum)
+            values.map(|values| repro_dot(&shares, &values) / sum)
         };
         let unknown = |noise: &f64| !noise.is_finite();
         let unknown_error = parts
@@ -3031,7 +3032,7 @@ impl Molecule {
             rates.push(rate);
             exact.push(rate * exp_certified(-solved.log_ratio_to_exact()?));
         }
-        Some(exact_sum_f64(&rates) / exact_sum_f64(&exact))
+        Some(repro_sum(&rates) / repro_sum(&exact))
     }
 
     /// Rate of all crossings over that of those which the minimum has for certain. Isotopes have
@@ -3046,7 +3047,7 @@ impl Molecule {
         let rate = |count: fn(&EquivalentCrossings) -> usize| {
             let rates = open.iter();
             let rates = rates.map(|(log, kind)| count(kind) as f64 * exp_certified(log - largest));
-            exact_sum_f64(&rates.collect::<Vec<_>>())
+            repro_sum(&rates.collect::<Vec<_>>())
         };
         rate(|kind| kind.count) / rate(|kind| kind.certain)
     }
@@ -3630,7 +3631,7 @@ impl<'a> SeparateLevels<'a> {
         coupling: f64,
         cost: &mut Cost,
     ) -> Separate {
-        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let zero_point = 0.5 * repro_sum(&molecule.frequencies);
         if let Some(bond) = self.of_bond(molecule, rotation, coupling, cost) {
             return bond.separate(energy, zero_point);
         }
@@ -3692,7 +3693,7 @@ impl<'a> SeparateLevels<'a> {
             Rotation::Momentum(momentum) => square_of(momentum),
             Rotation::Whole => return None,
         };
-        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let zero_point = 0.5 * repro_sum(&molecule.frequencies);
         let count = molecule.crossings.kinds[0].count as f64;
         let HeldBond { bond, .. } = self.exact_bond(molecule, cost)?;
         let levels = bond.level_rates(square)?;
@@ -3838,7 +3839,7 @@ fn cold_paths<'a>(
         ..Channel::new(molecule, kind, Rotation::Without)?
     };
     channel.shift_paths(Shifted::Always);
-    let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+    let zero_point = 0.5 * repro_sum(&molecule.frequencies);
     let mut searched = Cost::default();
     let [softest, resting] = channel.softest_vibrations(zero_point, &mut searched);
     let cost = Rc::new(Cell::new(searched));
@@ -3978,22 +3979,22 @@ struct LowerRest {
 
 /// Sizes of the net force and of the net torque around the centre of mass.
 fn net_pull(x: &[f64], gradient: &[f64], masses_amu: &[f64]) -> [f64; 2] {
-    let total = exact_sum_f64(masses_amu);
+    let total = repro_sum(masses_amu);
     let along = |values: &[f64], axis: usize| -> Vec<f64> {
         values.iter().skip(axis).step_by(3).copied().collect()
     };
     let arms = [0, 1, 2].map(|axis| {
         let places = along(x, axis);
-        let centre = exact_dot_f64(&places, masses_amu) / total;
+        let centre = repro_dot(&places, masses_amu) / total;
         places
             .iter()
             .map(|place| place - centre)
             .collect::<Vec<_>>()
     });
     let pulls = [0, 1, 2].map(|axis| along(gradient, axis));
-    let force = [0, 1, 2].map(|axis| exact_sum_f64(&pulls[axis]));
+    let force = [0, 1, 2].map(|axis| repro_sum(&pulls[axis]));
     let torque = [(1, 2), (2, 0), (0, 1)]
-        .map(|(a, b)| exact_dot_f64(&arms[a], &pulls[b]) - exact_dot_f64(&arms[b], &pulls[a]));
+        .map(|(a, b)| repro_dot(&arms[a], &pulls[b]) - repro_dot(&arms[b], &pulls[a]));
     [blue_norm2(&force), blue_norm2(&torque)]
 }
 
@@ -4137,7 +4138,7 @@ fn plane_of_crossing(
         .zip(&slopes[1])
         .map(|(r, p)| r - p)
         .collect();
-    let share = -exact_dot_f64(&slopes[1], &normal) / exact_dot_f64(&normal, &normal);
+    let share = -repro_dot(&slopes[1], &normal) / repro_dot(&normal, &normal);
     let hessians = [
         mass_weighted(&crossed[0].hessian, masses)?,
         mass_weighted(&crossed[1].hessian, masses)?,
@@ -4181,7 +4182,7 @@ impl<'a> Channel<'a> {
             Ok(Quadratic {
                 energy: state.energy,
                 gradient: columns
-                    .map(|column| exact_dot_f64(&column.to_vec(), &slope))
+                    .map(|column| repro_dot(&column.to_vec(), &slope))
                     .collect(),
                 hessian: row_major(&split.reduce(&mass_weighted(&state.hessian, &masses)?)),
             })
@@ -4350,7 +4351,7 @@ impl<'a> Channel<'a> {
                 spin_degeneracy: 1.0,
             };
             let (partition, _) = reactant_partition(&shape, &self.masses, 1.0, 1.0, true).ok()?;
-            let zero_point = 0.5 * exact_sum_f64(&partition.frequencies);
+            let zero_point = 0.5 * repro_sum(&partition.frequencies);
             Some((coordinates, energy + zero_point))
         };
         let Some(engines) = &self.molecule.engines else {
@@ -4436,7 +4437,7 @@ impl<'a> Channel<'a> {
     fn along_internal(&self, vector: &[f64]) -> Vec<f64> {
         let columns = self.split.internal.columns().into_iter();
         columns
-            .map(|column| exact_dot_f64(&column.to_vec(), vector))
+            .map(|column| repro_dot(&column.to_vec(), vector))
             .collect()
     }
 
@@ -4471,7 +4472,7 @@ impl<'a> Channel<'a> {
     fn displacement(&self, internal: &[f64]) -> Vec<f64> {
         let rows = self.split.internal.rows().into_iter();
         rows.zip(&self.masses)
-            .map(|(row, mass)| exact_dot_f64(&row.to_vec(), internal) / mass.sqrt())
+            .map(|(row, mass)| repro_dot(&row.to_vec(), internal) / mass.sqrt())
             .collect()
     }
 
@@ -4491,12 +4492,7 @@ impl<'a> Channel<'a> {
                 self.displacement(&unit)
             })
             .collect();
-        let row = |a: &Vec<f64>| {
-            moved
-                .iter()
-                .map(|b| exact_dot_f64(a, b))
-                .collect::<Vec<_>>()
-        };
+        let row = |a: &Vec<f64>| moved.iter().map(|b| repro_dot(a, b)).collect::<Vec<_>>();
         moved.iter().flat_map(row).collect()
     }
 
@@ -4507,7 +4503,7 @@ impl<'a> Channel<'a> {
         let difference: Vec<f64> = pairs.map(|(r, p)| r - p).collect();
         let size = blue_norm2(&difference);
         let normal: Vec<f64> = difference.iter().map(|value| value / size).collect();
-        let slopes = gradients.map(|gradient| exact_dot_f64(&normal, gradient));
+        let slopes = gradients.map(|gradient| repro_dot(&normal, gradient));
         (normal, slopes)
     }
 
@@ -4586,7 +4582,7 @@ impl<'a> Channel<'a> {
         let zero_point = molecule.deviation_by_minimum(|well| {
             let masses = coordinate_masses(&molecule.masses_amu);
             let (partition, _) = reactant_partition(well, &masses, 1.0, 1.0, true)?;
-            Ok(0.5 * exact_sum_f64(&partition.frequencies))
+            Ok(0.5 * repro_sum(&partition.frequencies))
         })?;
         let noise = zero_point.map(|deviation| {
             let of_level = change(noise_bar(&[deviation, molecule.energy_noise()[0]]));
@@ -4633,7 +4629,7 @@ impl<'a> Channel<'a> {
             let geometry = self.geometry(&[distance]);
             let at = |state: usize| -> Option<[f64; 2]> {
                 let (value, slope) = engines.states[state].borrow_mut().one(&geometry).ok()?;
-                Some([value - engines.zero, exact_dot_f64(&slope, &along)])
+                Some([value - engines.zero, repro_dot(&slope, &along)])
             };
             Some([at(0)?, at(1)?])
         }
@@ -4730,9 +4726,9 @@ impl<'a> Channel<'a> {
             .collect();
         let along: Vec<f64> = seam
             .chunks_exact(n)
-            .map(|row| exact_dot_f64(row, &normal))
+            .map(|row| repro_dot(row, &normal))
             .collect();
-        let both = exact_dot_f64(&along, &normal);
+        let both = repro_dot(&along, &normal);
         for (i, row) in seam.chunks_exact_mut(n).enumerate() {
             for (j, value) in row.iter_mut().enumerate() {
                 *value +=
@@ -4754,7 +4750,7 @@ impl<'a> Channel<'a> {
         }
         let changes_order = |product: f64, shift: f64| product * (product + shift) < 0.0;
         let states = self.internal.each_ref().map(|surface| {
-            let zero_point = 0.5 * exact_sum_f64(&surface.frequencies()?);
+            let zero_point = 0.5 * repro_sum(&surface.frequencies()?);
             Some([surface.bottom()?.1, zero_point])
         });
         let [Some(reactant), Some(product)] = states else {
@@ -4772,7 +4768,7 @@ impl<'a> Channel<'a> {
         let (_, level) = self.lowest_levels(&mut searched);
         self.searched.set(searched);
         let well = engines.product.get()?.as_ref()?.energy;
-        let shift = level?.1 - well - 0.5 * exact_sum_f64(&self.molecule.frequencies);
+        let shift = level?.1 - well - 0.5 * repro_sum(&self.molecule.frequencies);
         (changes_order(well, shift) && changes_order(product, shift)).then_some(shift)
     }
 
@@ -4905,7 +4901,7 @@ impl<'a> Channel<'a> {
             known.extend(energy(1, &x).map(|product| (far, product.max(floor + shift))));
         }
         let resting = |[reactant, product]: [f64; 2], tau: f64| {
-            exact_dot_f64(&[tau, beta - tau], &[reactant, product])
+            repro_dot(&[tau, beta - tau], &[reactant, product])
         };
         // The reactant is nowhere below its minimum, so most paths do not need its energy.
         let enough = action - LOST_ACTION;
@@ -5431,7 +5427,7 @@ impl<'a> Channel<'a> {
             }
         }
         let atoms = self.displacement(&hop);
-        let distances = atoms.chunks(3).map(|step| exact_dot_f64(step, step).sqrt());
+        let distances = atoms.chunks(3).map(|step| repro_dot(step, step).sqrt());
         Some(Integral::OfOtherCrossing(OtherCrossing {
             log_integral,
             energy: reactant.value(&hop) - reactant.energy,
@@ -5479,7 +5475,8 @@ impl<'a> Channel<'a> {
             let (downward, upward): (Vec<_>, Vec<_>) = modes
                 .into_iter()
                 .partition(|[curvature, _]| *curvature < 0.0);
-            let is_free = |[curvature, slope]: &[f64; 2]| slope.powi(2) <= (-curvature).powf(1.5);
+            let is_free =
+                |[curvature, slope]: &[f64; 2]| slope.powi(2) <= pow_certified(-curvature, 1.5);
             !downward.is_empty() && !upward.is_empty() && downward.iter().all(is_free)
         });
         let molecule = self.molecule;
@@ -5548,7 +5545,7 @@ impl<'a> Channel<'a> {
             return Self::excess_of_path(path, beta);
         }
         let below = -path.orbit.energy();
-        let lowest = 0.5 * exact_sum_f64(&self.molecule.frequencies);
+        let lowest = 0.5 * repro_sum(&self.molecule.frequencies);
         let (own, _) = self.lowest_levels(&mut Cost::default());
         let depth = own.map_or(f64::INFINITY, |level| (beta * (lowest - level)).max(0.0));
         if depth == 0.0 {
@@ -5590,14 +5587,20 @@ impl<'a> Channel<'a> {
         };
         let slope = (colder - hotter) / (2.0 * MEAN_ENERGY_STEP);
         let middle = internal(path, beta);
-        let curvature = exact_sum_f64(&[colder, hotter, -2.0 * middle]) / MEAN_ENERGY_STEP.powi(2);
+        let curvature = repro_sum(&[colder, hotter, -2.0 * middle]) / MEAN_ENERGY_STEP.powi(2);
         // In units of `k_B T`.
         let above = -slope - beta * lowest;
         if above < 0.0 && depth > ln_certified(LARGEST_EXCESS) {
             return Excess::BelowLevel(-above / beta);
         }
-        let part_above = 0.5 * libm::erfc(-above / (2.0 * curvature.max(0.0)).sqrt());
-        Excess::Small(depth.min(-ln_certified(part_above.max(f64::MIN_POSITIVE))))
+        // Minus the logarithm of `erfc(z) / 2`, the part of the energies above the level.
+        let z = -above / (2.0 * curvature.max(0.0)).sqrt();
+        let excess = match ln_erfcx(z) {
+            Ok(scaled) => LN_2 + z * z - scaled,
+            Err(_) if z < 0.0 => 0.0,
+            Err(_) => f64::INFINITY,
+        };
+        Excess::Small(depth.min(excess))
     }
 
     /// [`Self::excess`] at a fixed energy. This one is above the lowest level, so quadratic
@@ -5815,6 +5818,7 @@ mod tests {
     use super::super::{csv_cells, fixed_energy, input_range::require_warm, instanton, Model};
     use super::*;
     use crate::dft::BOHR_PER_ANGSTROM;
+    use rgsafemath_core::{repro_dot, repro_sum};
     use crate::spin_boson::log_vibrational_partition;
     use crate::workflow::EngineEval;
 
@@ -6218,7 +6222,7 @@ mod tests {
         let mut molecule = pyramid([LIGHT; 3], false);
         let channel = &molecule.channels(Rotation::Without).unwrap()[0];
         let level = channel.lowest_levels(&mut Cost::default()).0.unwrap();
-        let shift = level + depth - 0.5 * exact_sum_f64(&molecule.frequencies);
+        let shift = level + depth - 0.5 * repro_sum(&molecule.frequencies);
         for state in &mut molecule.crossed {
             state.energy -= shift;
         }
@@ -6651,7 +6655,7 @@ mod tests {
     #[test]
     fn an_energy_below_the_lowest_level_of_a_quadratic_surface_needs_no_path() {
         let molecule = pyramid([LIGHT; 3], false);
-        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let zero_point = 0.5 * repro_sum(&molecule.frequencies);
         let channels = molecule.channels(Rotation::Without).unwrap();
         let (reactant, product) = channels[0].lowest_levels(&mut Cost::default());
         let level = (reactant.unwrap() - zero_point) / KCAL_MOL;
@@ -6670,7 +6674,7 @@ mod tests {
     #[test]
     fn an_energy_close_to_the_lowest_level_needs_the_paths_of_that_level_only() {
         let molecule = pyramid([LIGHT; 3], false);
-        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let zero_point = 0.5 * repro_sum(&molecule.frequencies);
         let channels = molecule.channels(Rotation::Without).unwrap();
         let (reactant, _) = channels[0].lowest_levels(&mut Cost::default());
         let level = (reactant.unwrap() - zero_point) / KCAL_MOL;
@@ -7891,7 +7895,7 @@ mod tests {
     #[test]
     fn a_crossing_with_a_closed_product_adds_nothing() {
         let mut molecule = pyramid([HEAVY, LIGHT, LIGHT], false);
-        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let zero_point = 0.5 * repro_sum(&molecule.frequencies);
         let level = {
             let channels = molecule.channels(Rotation::Without).unwrap();
             let levels = |i: usize| channels[i].lowest_levels(&mut Cost::default());
@@ -7966,7 +7970,7 @@ mod tests {
             .internal
             .each_ref()
             .map(|state| {
-                let zero_point = 0.5 * exact_sum_f64(&state.frequencies().unwrap());
+                let zero_point = 0.5 * repro_sum(&state.frequencies().unwrap());
                 [state.bottom().unwrap().1, zero_point]
             });
         let [reactant, product] = states;
@@ -8507,7 +8511,7 @@ mod tests {
             let mut step = vec![0.0; 12];
             step[3] = structure - bottom;
             let rows = minimum.hessian_hartree_bohr2.chunks_exact(12);
-            minimum.gradient_hartree_bohr = rows.map(|row| exact_dot_f64(row, &step)).collect();
+            minimum.gradient_hartree_bohr = rows.map(|row| repro_dot(row, &step)).collect();
             minimum.coordinates_bohr[3] += structure;
             let [reactant, product] = ["reactant", "product"].map(shipped);
             let at_minimum = (
@@ -8735,7 +8739,7 @@ mod tests {
     #[test]
     fn the_cold_paths_start_from_the_state_with_the_higher_level() {
         let mut molecule = pyramid([LIGHT; 3], false);
-        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let zero_point = 0.5 * repro_sum(&molecule.frequencies);
         let of = |frequencies: &[f64]| softest_vibration(frequencies.iter().copied());
         for (product_is_higher, energy) in [(false, -1.0), (true, 1.0)] {
             molecule.crossed[1].energy = molecule.crossed[0].energy + energy;
@@ -8800,7 +8804,7 @@ mod tests {
     #[test]
     fn an_angular_momentum_raises_the_lowest_level_of_a_quadratic_surface() {
         let molecule = pyramid([LIGHT; 3], false);
-        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let zero_point = 0.5 * repro_sum(&molecule.frequencies);
         let channels = molecule.channels(Rotation::Without).unwrap();
         let (reactant, _) = channels[0].lowest_levels(&mut Cost::default());
         let vibrational = reactant.unwrap() - zero_point;
@@ -8825,7 +8829,7 @@ mod tests {
     fn an_angular_momentum_raises_the_lowest_level_of_the_product() {
         for engines in [false, true] {
             let mut molecule = pyramid([LIGHT; 3], engines);
-            let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+            let zero_point = 0.5 * repro_sum(&molecule.frequencies);
             let lift = 0.016;
             if let Some(engines) = &mut molecule.engines {
                 let raised: EngineEval = Box::new(move |x: &[f64]| {
@@ -8872,8 +8876,8 @@ mod tests {
             }
             let side = |k: usize| [0, 1, 2].map(|i| y[3 * k + i] - y[3 + i]);
             let (a, b) = (side(0), side(2));
-            let [la, lb] = [&a, &b].map(|v| exact_dot_f64(v, v).sqrt());
-            energy([la, lb, exact_dot_f64(&a, &b) / (la * lb)])
+            let [la, lb] = [&a, &b].map(|v| repro_dot(v, v).sqrt());
+            energy([la, lb, repro_dot(&a, &b) / (la * lb)])
         };
         let slope = |k: usize, h: f64| (at(&[(k, h)]) - at(&[(k, -h)])) / (2.0 * h);
         let gradient = (0..9).map(|k| (4.0 * slope(k, 1e-4) - slope(k, 2e-4)) / 3.0);

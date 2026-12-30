@@ -126,6 +126,7 @@ pub mod mpfr_error;
 mod factorized;
 mod fold;
 mod galerkin;
+mod harmonics;
 mod gamma2;
 mod hvp_cheb;
 mod lobatto_cert;
@@ -271,7 +272,7 @@ mod odd_wkb;
 mod orbit;
 mod orbit_energy;
 mod orbit_file;
-pub use orbit_file::{write_orbit_file, OrbitFile};
+pub use orbit_file::{write_orbit_corpus, write_orbit_file, CorpusTrajectory, OrbitFile, RowOrbit};
 mod orbit_response;
 mod path_derivatives;
 mod pbc;
@@ -466,12 +467,12 @@ pub use rpipc::{
 };
 pub use sector_dtn::{DtnDet, DtnGauge, DtnInertia};
 pub use spectral::{
-    cartesian_atoms, cell_motion, cosine_path, cosine_velocity, eckart_basis, external_motion,
-    fluctuation_samples, fluctuation_samples_at, frame_atoms, imaginary_mode, initial_coefficients,
-    kinetic_integrals, log_abs_det3, log_two_sinh, molecule_is_linear, moment_floor,
-    pre_codata_kelvin, principal_axes, principal_inertia, projection_basis, rigid_modes,
-    rotation_axes, thermal_phase, ts_terms, ExternalMotion, PrincipalInertia, RigidModes,
-    KB_DEFAULT,
+    cartesian_atoms, cell_motion, cosine_at, cosine_path, cosine_velocity, eckart_basis,
+    external_motion, fluctuation_samples, fluctuation_samples_at, frame_atoms, imaginary_mode,
+    initial_coefficients, kinetic_integrals, log_abs_det3, log_two_sinh, molecule_is_linear,
+    moment_floor, pre_codata_kelvin, principal_axes, principal_inertia, projection_basis,
+    rigid_modes, rotation_axes, thermal_phase, ts_terms, ExternalMotion, PrincipalInertia,
+    RigidModes, KB_DEFAULT,
 };
 pub use surface::{adjacency_from_shifts, hessian_on_pairs, PesBand, PesPoint, RgpotForcePes};
 pub use twoloop::{

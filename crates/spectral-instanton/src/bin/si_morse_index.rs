@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use spectral_instanton::{
-    cbe_masses, certify_instanton, cold_ln_kappa, coupled_masses, fluctuation_nq,
+    cbe_masses, certify_instanton, cold_ln_kappa, cosine_at, coupled_masses, fluctuation_nq,
     malonaldehyde_morse_index, morse_certificate, pre_codata_kelvin, CbePes, ChirpMap, ColdRate,
     ColdSystem, CoupledWell, Pes, KB_DEFAULT,
 };
@@ -187,15 +187,7 @@ fn morse_on_cold_orbit<P: Pes>(
             })
         })
         .collect::<Result<_, _>>()?;
-    let mut path = vec![0.0; nodes * d];
-    for (node, phase) in phases.iter().enumerate() {
-        for mode in 0..row.k_count {
-            let weight = (mode as f64 * phase).cos();
-            for coordinate in 0..d {
-                path[node * d + coordinate] += weight * row.coeff[mode * d + coordinate];
-            }
-        }
-    }
+    let path = cosine_at(&row.coeff, row.k_count, d, &phases);
     let (morse, _) = morse_certificate(
         &row.coeff,
         row.k_count,

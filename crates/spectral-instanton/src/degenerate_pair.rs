@@ -14,6 +14,8 @@
 
 use std::f64::consts::PI;
 
+use rgsafemath_core::{atan2_certified, sincospi_certified};
+
 use crate::cbe::SaddleModes;
 use crate::cold::ColdSystem;
 use crate::error::SiError;
@@ -157,7 +159,7 @@ impl Paired {
                 image = turn.of_mode(&image);
             }
             let (other, across, along) = best;
-            let step = (dot(&vectors[other], &once).abs()).atan2(dot(&vectors[j], &once));
+            let step = atan2_certified(dot(&vectors[other], &once).abs(), dot(&vectors[j], &once));
             (across > ACROSS && along * along + across * across > INSIDE)
                 .then(|| (other, turn.fold(step)))
         };
@@ -286,7 +288,7 @@ fn times(matrix: &[[f64; 3]; 3], v: &[f64]) -> [f64; 3] {
 
 /// Rotation about the unit vector `axis` by one of `positions` parts of a turn.
 fn about(axis: [f64; 3], positions: usize) -> [[f64; 3]; 3] {
-    let (sin, cos) = (2.0 * PI / positions as f64).sin_cos();
+    let (sin, cos) = sincospi_certified(2.0 / positions as f64);
     let [x, y, z] = axis;
     let across = [[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]];
     [0, 1, 2].map(|i| {

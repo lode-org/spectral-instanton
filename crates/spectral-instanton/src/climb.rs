@@ -21,10 +21,13 @@ use rgmin::{
     Accept, Control, HessianObjective, HessianVector, LbfgsStep, ManifoldKind, Method, QnStep,
     Report, Solver, StopNorm,
 };
+use rgsafemath_core::{cbrt_certified, cospi_certified};
 
 use crate::error::SiError;
+use crate::linalg::{dot, norm2, project};
 use crate::forcegate::RgpotGate;
 use crate::galerkin::{self, dealias_m, KrylovTrace, ORBIT_STEPS};
+use crate::harmonics::half_turns;
 use crate::hill::action_tolerance;
 use crate::newton::{KrylovSolver, LinearResidual, NewtonIterate, StepMetric};
 use crate::orbit::COSINE_LIMIT;
@@ -1379,7 +1382,7 @@ where
         loop {
             let gradient = self.weighted_residual(&y, beta)?;
             action_grad = inf_norm(&gradient, "the action infinity residual")?;
-            let residual_norm = finite_norm(l2(&gradient), "the action Euclidean residual")?;
+            let residual_norm = finite_norm(norm2(&gradient), "the action Euclidean residual")?;
             history.push(action_grad);
             if let Some(mut taken) = pending.take() {
                 taken.residual_norm = action_grad;
@@ -1391,7 +1394,7 @@ where
             self.linear.reset();
             let before = gate_calls(&self.gate);
             let (cauchy, cauchy_slope) = self.merit_cauchy(&y, beta, &gradient)?;
-            let radius = finite_norm(l2(&y), "the Newton trust radius")?;
+            let radius = finite_norm(norm2(&y), "the Newton trust radius")?;
             if !(radius > 0.0) {
                 return Err(SiError::runtime(format!(
                     "the trust radius vanished above the action tolerance; history {history:?}"
@@ -1446,7 +1449,7 @@ where
                 .zip(&y)
                 .map(|(next, prev)| next - prev)
                 .collect::<Vec<f64>>();
-            let correction = l2(&delta);
+            let correction = norm2(&delta);
             if first_correction.is_none() {
                 first_correction = Some(correction);
             }
@@ -1579,8 +1582,8 @@ where
                         if !(contracted.abs() < step.abs()) {
                             return Err(err);
                         }
-                        let scale = finite_norm(l2(&y), "the continuation state norm")?
-                            + finite_norm(l2(&velocity), "the continuation velocity norm")?;
+                        let scale = finite_norm(norm2(&y), "the continuation state norm")?
+                            + finite_norm(norm2(&velocity), "the continuation velocity norm")?;
                         if contracted.abs() <= (y.len() as f64) * f64::EPSILON * scale {
                             return Err(err);
                         }
@@ -1636,7 +1639,7 @@ where
             .zip(&kinetic)
             .map(|(component, kinetic)| (kinetic + kinetic - component) / beta)
             .collect();
-        let rhs_norm = finite_norm(l2(&rhs), "the period right-hand-side norm")?;
+        let rhs_norm = finite_norm(norm2(&rhs), "the period right-hand-side norm")?;
         if !(rhs_norm > 0.0) {
             return linear_solution(
                 galerkin::minres_solve(|vector| Ok(vector.to_vec()), &rhs, action_tolerance())?,
@@ -1722,13 +1725,13 @@ where
         finite_norm(eta, "the MINRES forcing term")?;
         let stiff = free_ring_stiffness(beta, self.k, self.masses.len())?;
         let mut rhs_perp = rhs.to_vec();
-        project_out_many(&mut rhs_perp, soft);
+        project(&mut rhs_perp, soft);
         let run = galerkin::minres_preconditioned_open_traced(
             |direction| {
                 let mut projected = direction.to_vec();
-                project_out_many(&mut projected, soft);
+                project(&mut projected, soft);
                 let mut product = self.product_at(y, beta, &projected);
-                project_out_many(&mut product, soft);
+                project(&mut product, soft);
                 Ok(product)
             },
             &rhs_perp,
@@ -1747,7 +1750,7 @@ where
             galerkin::MinresOutcome::Breakdown { x, .. }
             | galerkin::MinresOutcome::Exhausted { x, .. } => {
                 let mut product = self.product_at(y, beta, &x);
-                project_out_many(&mut product, soft);
+                project(&mut product, soft);
                 let mut peak = 0.0_f64;
                 for (got, want) in product.iter().zip(&rhs_perp) {
                     let magnitude =
@@ -1765,7 +1768,7 @@ where
                 }
             }
         };
-        project_out_many(&mut step, soft);
+        project(&mut step, soft);
         for mode in soft {
             let image = self.product_at(y, beta, mode);
             let curvature = dot(mode, &image);
@@ -1868,8 +1871,8 @@ where
             for i in 0..rhs.len() {
                 resid[i] = rhs[i] - product[i];
             }
-            let peak = finite_norm(l2(&resid), "the true MINRES residual")?;
-            let rhs_norm = finite_norm(l2(rhs), "the MINRES right-hand-side norm")?;
+            let peak = finite_norm(norm2(&resid), "the true MINRES residual")?;
+            let rhs_norm = finite_norm(norm2(rhs), "the MINRES right-hand-side norm")?;
             let round_bar = self.product_bar(rhs_norm + peak)?;
             let mut allow = eta * rhs_norm;
             if round_bar > allow {
@@ -1979,15 +1982,15 @@ where
         let mut fraction = 1.0;
         let phi0 = 0.5 * residual_norm * residual_norm;
         let noise = (y.len() as f64) * f64::EPSILON * residual_norm;
-        let direction_norm = finite_norm(l2(direction), "the line-search direction norm")?;
+        let direction_norm = finite_norm(norm2(direction), "the line-search direction norm")?;
         loop {
-            let state_norm = finite_norm(l2(y), "the line-search state norm")?;
+            let state_norm = finite_norm(norm2(y), "the line-search state norm")?;
             if fraction * direction_norm <= f64::EPSILON * (state_norm + direction_norm) {
                 return Ok(None);
             }
             let trial = shift_state(y, direction, fraction);
             let next_norm = finite_norm(
-                l2(&self.weighted_residual(&trial, beta)?),
+                norm2(&self.weighted_residual(&trial, beta)?),
                 "the trial action residual",
             )?;
             if residual_norm - next_norm > noise {
@@ -2028,7 +2031,7 @@ where
             if previous <= action_tolerance() {
                 break;
             }
-            let rnorm = finite_norm(l2(&residual), "the Krylov action residual")?;
+            let rnorm = finite_norm(norm2(&residual), "the Krylov action residual")?;
             // No previous linear model on the first step: ask for the
             // manuscript residual relative to the current one. Later steps
             // use the Eisenstat–Walker ratio of the nonlinear remainder,
@@ -2084,7 +2087,7 @@ where
             let solved = linear_solution(
                 run.outcome,
                 eta,
-                finite_norm(l2(&rhs), "the preconditioned right-hand-side norm")?,
+                finite_norm(norm2(&rhs), "the preconditioned right-hand-side norm")?,
             )?;
             self.split.products += 1;
             self.split.product_forces += spent.get();
@@ -2343,15 +2346,6 @@ fn free_ring_stiffness(beta: f64, k: usize, n_dof: usize) -> Result<Vec<f64>, Si
     Ok(diag)
 }
 
-fn project_out_many(vector: &mut [f64], modes: &[Vec<f64>]) {
-    for mode in modes {
-        let coeff = dot(vector, mode);
-        for (slot, basis) in vector.iter_mut().zip(mode) {
-            *slot -= coeff * basis;
-        }
-    }
-}
-
 fn kinetic_y(beta: f64, mode: usize) -> f64 {
     if mode == 0 {
         return 0.0;
@@ -2486,14 +2480,6 @@ fn inf_norm(gradient: &[f64], quantity: &'static str) -> Result<f64, SiError> {
     Ok(peak)
 }
 
-fn l2(value: &[f64]) -> f64 {
-    value
-        .iter()
-        .map(|component| component * component)
-        .sum::<f64>()
-        .sqrt()
-}
-
 fn distance(left: &[f64], right: &[f64]) -> f64 {
     left.iter()
         .zip(right)
@@ -2540,10 +2526,6 @@ fn kinetic_weighted(y: &[f64], k: usize, beta: f64, n_dof: usize) -> Vec<f64> {
         }
     }
     out
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(left, right)| left * right).sum()
 }
 
 fn shift_state(y: &[f64], velocity: &[f64], step: f64) -> Vec<f64> {
@@ -2781,7 +2763,7 @@ fn cosine_weight(mode: usize, beta: f64, m: usize) -> Result<f64, SiError> {
     let (theta, _, weights) = galerkin::cc_grid(m, beta)?;
     let mut weight = 0.0;
     for (angle, sample) in theta.iter().zip(&weights) {
-        let ordinate = (angle * mode as f64).cos();
+        let ordinate = cospi_certified(half_turns(*angle) * mode as f64);
         weight += sample * ordinate * ordinate;
     }
     Ok(weight)
@@ -2861,13 +2843,13 @@ where
 }
 
 fn difference_step(direction: &[f64]) -> f64 {
-    let height = l2(direction);
+    let height = norm2(direction);
     if height == 0.0 {
         return 0.0;
     }
     // Central-difference balance: truncation O(h²) against rounding, for a
     // unit third derivative of the residual.
-    f64::EPSILON.cbrt() / height
+    cbrt_certified(f64::EPSILON) / height
 }
 
 /// Compress a cosine series from `beta_from` onto the longer period
@@ -2888,13 +2870,14 @@ fn prolong_reduced(
     } else {
         beta_to / beta_from
     };
+    let modes = k_from.min(coeff.len() / n_dof.max(1));
     let mut samples = vec![0.0; (m + 1) * n_dof];
     for (j, &angle) in theta.iter().enumerate() {
         let stretched = angle * ratio;
         let sample = if stretched <= std::f64::consts::PI {
-            cosine_row(coeff, k_from, n_dof, stretched)
+            spectral::cosine_at(coeff, modes, n_dof, &[stretched])
         } else {
-            cosine_row(coeff, k_from, n_dof, std::f64::consts::PI)
+            spectral::cosine_at(coeff, modes, n_dof, &[std::f64::consts::PI])
         };
         samples[j * n_dof..(j + 1) * n_dof].copy_from_slice(&sample);
     }
@@ -2930,18 +2913,6 @@ fn analyze_cosines(samples: &[f64], m: usize, k: usize, d: usize) -> Result<Vec<
         }
         out
     })
-}
-
-fn cosine_row(coeff: &[f64], k: usize, n_dof: usize, theta: f64) -> Vec<f64> {
-    let mut row = vec![0.0; n_dof];
-    let modes = k.min(coeff.len() / n_dof.max(1));
-    for mode in 0..modes {
-        let weight = (theta * mode as f64).cos();
-        for atom in 0..n_dof {
-            row[atom] += weight * coeff[mode * n_dof + atom];
-        }
-    }
-    row
 }
 
 #[cfg(test)]
@@ -3095,7 +3066,12 @@ mod orbit_tests {
                     .zip(&rhs)
                     .map(|(product, rhs)| rhs - product)
                     .collect();
-                assert!(l2(&left) <= eta * l2(&rhs), "{} {}", l2(&left), l2(&rhs));
+                assert!(
+                    norm2(&left) <= eta * norm2(&rhs),
+                    "{} {}",
+                    norm2(&left),
+                    norm2(&rhs)
+                );
             }
         }
         Ok(())
@@ -3640,7 +3616,7 @@ mod orbit_tests {
         for component in &mut rhs {
             *component = -*component;
         }
-        let scale = l2(&rhs);
+        let scale = norm2(&rhs);
         let tol = (rhs.len() as f64) * f64::EPSILON * scale;
         let solved = linear_solution(
             galerkin::minres_solve(
@@ -3653,7 +3629,7 @@ mod orbit_tests {
             )
             .expect("preconditioned Newton step"),
             tol,
-            l2(&rhs),
+            norm2(&rhs),
         )
         .expect("resolved Newton step");
         let delta = precond.inv_sqrt(&solved);

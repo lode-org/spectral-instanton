@@ -32,7 +32,10 @@ pub(super) mod level_rates;
 use std::cell::OnceCell;
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{
+    asinh_certified, cbrt_certified, cos_certified, cosh_certified, exp_certified, ln_certified,
+    repro_dot, repro_sum, sincos_certified, sinh_certified,
+};
 
 use crate::crossed_lines::airy;
 use crate::quad::{gauss_legendre_rule, QuadratureRule};
@@ -421,7 +424,7 @@ impl BondStates {
                 sum.push(end * end / change);
             }
         }
-        let [value, low, high, levels] = sums.map(|sum| exact_sum_f64(&sum));
+        let [value, low, high, levels] = sums.map(|sum| repro_sum(&sum));
         let smooth = self.classical_density(&still, energy, &rules)?;
         let log = ln_certified(value);
         let low = ln_certified(low).max(log - unknown_interference());
@@ -446,7 +449,7 @@ impl BondStates {
                 weight * (middle - end).abs() * momentum * arm * arm
             })
         });
-        Some(2.0 * self.omega / PI * exact_sum_f64(&terms.collect::<Vec<_>>()))
+        Some(2.0 * self.omega / PI * repro_sum(&terms.collect::<Vec<_>>()))
     }
 
     /// Both states with the energy of the rotation.
@@ -489,7 +492,7 @@ impl Rules {
         let terms: Vec<f64> = (self.points.iter())
             .map(|[place, weight]| weight * momentum(*place).sqrt())
             .collect();
-        exact_sum_f64(&terms) * (to - from).abs()
+        repro_sum(&terms) * (to - from).abs()
     }
 }
 
@@ -581,7 +584,7 @@ impl Pair {
             *action = side * rules.action(state, energy, turn, crossing);
         }
         let between = 2.0 * (actions[0] - actions[1]).abs();
-        let z = (0.75 * between).cbrt().powi(2);
+        let z = cbrt_certified(0.75 * between).powi(2);
         let speed = (2.0 * above.abs()).sqrt();
         let mean = (4.0 * PI / (speed * (slopes[0] - slopes[1]).abs())).sqrt();
         let function = airy(-sign * z).ok()?;
@@ -633,7 +636,7 @@ impl Pair {
             let sizes = [value, passage.amplitude, correction].map(f64::abs);
             passage.mean.min(sizes.into_iter().fold(0.0, f64::max))
         };
-        let error = exact_sum_f64(&[
+        let error = repro_sum(&[
             AMPLITUDE_ERROR * unit,
             2.0 * away * line,
             ROUNDING * largest(|at| at.size),
@@ -696,9 +699,9 @@ impl Pair {
             let action = rules.action(&self.reactant, energy, end, *q);
             let y = if *q > left && *q < right {
                 let action = if outer { action } else { half - action };
-                square.sqrt() * allowed_angle(2.0 * action / square).cos()
+                square.sqrt() * cos_certified(allowed_angle(2.0 * action / square))
             } else {
-                let y = square.sqrt() * forbidden_angle(2.0 * action / square).cosh();
+                let y = square.sqrt() * cosh_certified(forbidden_angle(2.0 * action / square));
                 if outer {
                     y
                 } else {
@@ -717,9 +720,7 @@ impl Pair {
         let mut argument = Vec::with_capacity(count);
         let mut stretch = Vec::with_capacity(count);
         for q in &places {
-            let size = (1.5 * rules.action(&self.product, energy, turn, *q))
-                .cbrt()
-                .powi(2);
+            let size = cbrt_certified(1.5 * rules.action(&self.product, energy, turn, *q)).powi(2);
             argument.push(if (q - turn) * open > 0.0 { -size } else { size });
             stretch.push(size.sqrt() / momentum(&self.product, *q));
         }
@@ -736,7 +737,7 @@ impl Pair {
         }
         let sizes: Vec<f64> = parts.iter().map(|part| part.abs()).collect();
         let scale = 2.0 * PI * step;
-        let sums = (scale * exact_sum_f64(&parts), scale * exact_sum_f64(&sizes));
+        let sums = (scale * repro_sum(&parts), scale * repro_sum(&sizes));
         (sums.0.is_finite() && sums.1.is_finite()).then_some(sums)
     }
 }
@@ -817,19 +818,19 @@ fn allowed_angle(area: f64) -> f64 {
         return PI - allowed_angle((PI - area).max(0.0));
     }
     // The first step from this lower bound ends above the root, and all others come from there.
-    newton((1.5 * area).cbrt(), |x| {
-        let (sin, cos) = x.sin_cos();
+    newton(cbrt_certified(1.5 * area), |x| {
+        let (sin, cos) = sincos_certified(x);
         [x - sin * cos - area, 2.0 * sin * sin]
     })
 }
 
 /// `x` with `sinh(x) cosh(x) - x = area`.
 fn forbidden_angle(area: f64) -> f64 {
-    let small = (1.5 * area).cbrt();
-    let large = 0.5 * (2.0 * area).asinh() + 1.0;
+    let small = cbrt_certified(1.5 * area);
+    let large = 0.5 * asinh_certified(2.0 * area) + 1.0;
     let start = if area > 1.0 { small.min(large) } else { small };
     newton(start, |x| {
-        let (sinh, cosh) = (x.sinh(), x.cosh());
+        let (sinh, cosh) = (sinh_certified(x), cosh_certified(x));
         [sinh * cosh - x - area, 2.0 * sinh * sinh]
     })
 }
@@ -857,7 +858,7 @@ fn oscillator_function(n: usize, y: f64) -> f64 {
     for k in 0..n {
         let (k, next) = (k as f64, (k + 1) as f64);
         let factors = [(2.0 / next).sqrt() * y, -(k / next).sqrt()];
-        (function, before) = (exact_dot_f64(&factors, &[function, before]), function);
+        (function, before) = (repro_dot(&factors, &[function, before]), function);
     }
     function
 }

@@ -9,7 +9,7 @@
 use std::ops::{Deref, RangeInclusive};
 use std::time::Instant;
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exp_certified, ln_certified, repro_dot, repro_sum, tanh_certified};
 use serde::Serialize;
 
 use super::bound_to_free::{BoundToFree, ExactRate};
@@ -448,10 +448,10 @@ impl Diabatic {
         let parts = curvatures.iter().enumerate().map(|(k, curvature)| {
             let mode: Vec<f64> = modes.iter().skip(k).step_by(d).copied().collect();
             let frequency = curvature.sqrt();
-            let square = 0.5 / (frequency * (0.5 * beta * frequency).tanh());
-            exact_dot_f64(&mode, &slope).powi(2) * square
+            let square = 0.5 / (frequency * tanh_certified(0.5 * beta * frequency));
+            repro_dot(&mode, &slope).powi(2) * square
         });
-        let change = exact_sum_f64(&parts.collect::<Vec<_>>()).sqrt();
+        let change = repro_sum(&parts.collect::<Vec<_>>()).sqrt();
         let value = self.coupling.energy(hop).abs();
         let change = change.max(least_coupling(&self.coupling, hop));
         if change <= COUPLING_CHANGE * value {
@@ -559,7 +559,7 @@ impl Diabatic {
         }
         let over_time = inverted.contains(&true) || counted.iter().flatten().any(|own| !own);
         let mut ratio = match over_time {
-            true => 1.0 - exact_sum_f64(parts),
+            true => 1.0 - repro_sum(parts),
             false => 0.0,
         };
         for (crossing, part) in parts.iter().enumerate() {
@@ -663,7 +663,7 @@ impl Diabatic {
         let away = |minimum: &[f64]| {
             let parts = point.iter().zip(minimum).zip(&self.masses);
             let squares: Vec<f64> = parts.map(|((x, x0), m)| m * (x - x0) * (x - x0)).collect();
-            exact_sum_f64(&squares)
+            repro_sum(&squares)
         };
         let wells = 0..=self.other_minima.len();
         wells
@@ -700,7 +700,7 @@ impl Diabatic {
         let dot = |from: &[f64], to: &[f64], end: &[f64]| {
             let parts = from.iter().zip(to).zip(end).zip(&self.masses);
             let parts = parts.map(|(((x0, x), x1), m)| m * (x - x0) * (x1 - x0));
-            exact_sum_f64(&parts.collect::<Vec<_>>())
+            repro_sum(&parts.collect::<Vec<_>>())
         };
         let is_between = |point: &[f64], from: &[f64], to: &[f64]| {
             let along = dot(from, point, to) / dot(from, to, to);
@@ -899,7 +899,7 @@ impl Diabatic {
         let slopes = slopes.zip(reactant.gradient(point)).map(|(b, a)| b - a);
         let along: Vec<f64> = point.iter().zip(minimum).map(|(x, x0)| x - x0).collect();
         product.energy(minimum) < reactant.energy(minimum)
-            && exact_dot_f64(&slopes.collect::<Vec<_>>(), &along) < 0.0
+            && repro_dot(&slopes.collect::<Vec<_>>(), &along) < 0.0
     }
 
     /// `ln k` through the first crossing, without the integral over the energy.
@@ -1008,7 +1008,7 @@ impl Diabatic {
         // Those rates are for the first well alone.
         let classical = classical.and_then(|rates| {
             let [first, all] = partitions.clone()?;
-            Ok(exact_sum_f64(&rates) * exp_certified(first - all - per_second))
+            Ok(repro_sum(&rates) * exp_certified(first - all - per_second))
         });
         let exact = self.exact(beta);
 
@@ -1327,7 +1327,7 @@ impl Diabatic {
             }
         }
         parts.push(rest.max(0.0));
-        let log_ratio = -ln_certified(exact_sum_f64(&parts));
+        let log_ratio = -ln_certified(repro_sum(&parts));
         check.good = within(WRONG_ON_LINE, log_ratio);
         check.warning = (!within(FAR_FROM_EXACT, log_ratio)).then(|| {
             format!(
@@ -1510,7 +1510,7 @@ fn unclear_branch_point(path: &LobattoGoldenRate) -> Option<String> {
 pub(super) fn log_sum(logs: &[f64]) -> f64 {
     let largest = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let shares = logs.iter().map(|log| exp_certified(log - largest));
-    largest + ln_certified(exact_sum_f64(&shares.collect::<Vec<_>>()))
+    largest + ln_certified(repro_sum(&shares.collect::<Vec<_>>()))
 }
 
 /// `ln (k Z)` of the paths, when each of them has a rate.
@@ -1572,7 +1572,7 @@ impl Total {
         let errors: Option<Vec<f64>> = parts.iter().map(|(_, error)| *error).collect();
         Ok(Self {
             log: log - log_partition,
-            error: errors.map(|errors| exact_dot_f64(&shares, &errors)),
+            error: errors.map(|errors| repro_dot(&shares, &errors)),
             log_partition,
             parts: of_crossing,
         })
@@ -1803,9 +1803,7 @@ impl<'a> Crossing<'a> {
             .zip(&slopes[1])
             .map(|(r, p)| r - p)
             .collect();
-        let slopes = slopes
-            .each_ref()
-            .map(|slope| exact_dot_f64(slope, &difference));
+        let slopes = slopes.each_ref().map(|slope| repro_dot(slope, &difference));
         Self {
             model,
             point,

@@ -62,7 +62,10 @@
 use std::fmt;
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
-use rgsafemath_core::{log_add_exp_certified, log_sinh_positive};
+use rgsafemath_core::{
+    exp_certified, ln_certified, log_add_exp_certified, log_sinh_positive, pow_certified,
+    sincospi_certified,
+};
 use rustfft::num_complex::Complex;
 
 use crate::error::SiError;
@@ -73,7 +76,7 @@ use crate::resurgence::{gk15, median_borel_pade, MedianSum, Refusal};
 type C = Complex<f64>;
 
 const PI: f64 = std::f64::consts::PI;
-use crate::complex_special::{digamma_one_plus, ln_gamma_one_plus};
+use crate::complex_special::{self, digamma_one_plus, ln_gamma_one_plus, modulus};
 
 /// Why no period, phase or rate is returned.
 #[derive(Debug, Clone)]
@@ -361,7 +364,7 @@ fn root_radius(c: &[f64]) -> f64 {
     let mut radius = f64::INFINITY;
     for (k, value) in c.iter().enumerate().skip(order / 2) {
         if *value != 0.0 {
-            radius = radius.min(value.abs().powf(-1.0 / k as f64));
+            radius = radius.min(pow_certified(value.abs(), -1.0 / k as f64));
         }
     }
     radius
@@ -416,7 +419,7 @@ fn series_div(a: &[C], d: &[C], len: usize) -> Vec<C> {
 
 fn series_sqrt(a: &[C]) -> Vec<C> {
     let mut out = vec![C::new(0.0, 0.0); a.len()];
-    out[0] = a[0].sqrt();
+    out[0] = complex_special::sqrt(a[0]);
     let twice = (out[0] * 2.0).inv();
     for i in 1..a.len() {
         let mut sum = a[i];
@@ -531,8 +534,9 @@ fn contour_nodes(shape: &Shape, level: u32) -> Result<Vec<Node>, OddRefusal> {
                 let h = PI / arc as f64;
                 for p in 0..arc {
                     for (x, w, _) in rule.iter() {
-                        let angle = from + h * (p as f64 + 0.5 * (x + 1.0));
-                        let e = C::new(angle.cos(), angle.sin());
+                        let (sine, cosine) =
+                            sincospi_certified(from + (p as f64 + 0.5 * (x + 1.0)) / arc as f64);
+                        let e = C::new(cosine, sine);
                         nodes.push(Node {
                             z: C::new(centre, 0.0) + e * b,
                             dz: C::new(0.0, 1.0) * e * (b * 0.5 * h * w),
@@ -541,17 +545,17 @@ fn contour_nodes(shape: &Shape, level: u32) -> Result<Vec<Node>, OddRefusal> {
                 }
             };
             segment(&mut nodes, -b);
-            arcs(&mut nodes, s2, -0.5 * PI);
+            arcs(&mut nodes, s2, -0.5);
             segment(&mut nodes, b);
-            arcs(&mut nodes, s1, 0.5 * PI);
+            arcs(&mut nodes, s1, 0.5);
             Ok(nodes)
         }
         Shape::Circle { centre, r, nodes } => {
             let n = scaled_count(nodes, level)?;
             Ok((0..n)
                 .map(|k| {
-                    let angle = 2.0 * PI * k as f64 / n as f64;
-                    let e = C::new(angle.cos(), angle.sin());
+                    let (sine, cosine) = sincospi_certified(2.0 * k as f64 / n as f64);
+                    let e = C::new(cosine, sine);
                     Node {
                         z: C::new(centre, 0.0) + e * r,
                         dz: C::new(0.0, 1.0) * e * (r * 2.0 * PI / n as f64),
@@ -630,25 +634,25 @@ fn complex_turning(c: &[f64], energy: f64) -> Result<C, OddRefusal> {
         for coefficient in c.iter().rev() {
             slope = slope * z + value;
             value = value * z + *coefficient;
-            magnitude = magnitude * z.norm() + coefficient.abs();
+            magnitude = magnitude * modulus(z) + coefficient.abs();
         }
         value -= energy;
-        let noise =
-            f64::EPSILON * (c.len() as f64 * (magnitude + energy.abs()) + slope.norm() * z.norm());
-        if !(value.norm().is_finite() && slope.norm().is_finite()) {
+        let noise = f64::EPSILON
+            * (c.len() as f64 * (magnitude + energy.abs()) + modulus(slope) * modulus(z));
+        if !(modulus(value).is_finite() && modulus(slope).is_finite()) {
             return Err(OddRefusal::NotFinite("the complex turning point"));
         }
-        if value.norm() <= noise {
+        if modulus(value) <= noise {
             break;
         }
-        if slope.norm() == 0.0 {
+        if modulus(slope) == 0.0 {
             return Err(OddRefusal::NotFinite("the top-jet Newton slope"));
         }
         let step = value / slope;
-        if step.norm().is_nan() || step.norm() >= previous {
+        if modulus(step).is_nan() || modulus(step) >= previous {
             return Err(OddRefusal::Iteration("the complex turning point"));
         }
-        previous = step.norm();
+        previous = modulus(step);
         z -= step;
     }
     if !(z.re.is_finite() && z.im.is_finite()) || z.im <= 0.0 {
@@ -744,7 +748,7 @@ pub fn odd_periods<P: Pes>(
     if !radius.is_finite() {
         return Err(OddRefusal::Unbounded { energy });
     }
-    let reach = radius * f64::EPSILON.powf(1.0 / (options.order + 1) as f64);
+    let reach = radius * pow_certified(f64::EPSILON, 1.0 / (options.order + 1) as f64);
     let shape = if below {
         // Each one-root disc certifies its own end; two two-root discs that
         // each hold the other turning point cover the stadium of half-width
@@ -777,7 +781,7 @@ pub fn odd_periods<P: Pes>(
         // like `ρ^n`, `ρ = √(η/R)`, and cuts its Taylor continuation after
         // `ρ^{N+1}`. Past `ρ^{N+1} = tolerance` the contour is refused.
         let inner = turning.1.im;
-        let limit = radius * options.tolerance.powf(2.0 / (options.order + 1) as f64);
+        let limit = radius * pow_certified(options.tolerance, 2.0 / (options.order + 1) as f64);
         if inner > limit {
             return Err(OddRefusal::Reach {
                 energy,
@@ -786,7 +790,7 @@ pub fn odd_periods<P: Pes>(
             });
         }
         let ratio = (inner / radius).sqrt();
-        let count = (f64::EPSILON.ln() / ratio.ln()).ceil();
+        let count = (ln_certified(f64::EPSILON) / ln_certified(ratio)).ceil();
         if !(count >= 1.0 && count < (1u64 << f64::MANTISSA_DIGITS) as f64) {
             return Err(OddRefusal::Resolution("the circle node count"));
         }
@@ -848,7 +852,7 @@ fn adaptive_contour<P: Pes>(
         level += 1;
         let fine = contour_pass(contour, source, level)?;
         let change: Vec<f64> = (0..kept)
-            .map(|k| (fine.sums[k] - coarse.sums[k]).norm())
+            .map(|k| modulus(fine.sums[k] - coarse.sums[k]))
             .collect();
         let floor: Vec<f64> = (0..kept)
             .map(|k| fine.truncation[k] + fine.rounding[k] + coarse.rounding[k])
@@ -961,11 +965,11 @@ fn contour_pass<P: Pes>(
         if odd.len() != terms + 1 || odd_probe.len() != terms + 1 || odd_nudged.len() != terms + 1 {
             return Err(OddRefusal::Shape("the Riccati series is too short"));
         }
-        if q0.norm() == 0.0 {
+        if modulus(q0) == 0.0 {
             return Err(OddRefusal::NotFinite("Q vanished on the contour"));
         }
         let flip = match previous {
-            Some(prev) => (odd[0] - prev).norm() > (odd[0] + prev).norm(),
+            Some(prev) => modulus(odd[0] - prev) > modulus(odd[0] + prev),
             None => false,
         };
         if flip {
@@ -973,7 +977,7 @@ fn contour_pass<P: Pes>(
                 *value = -*value;
             }
         }
-        if (odd_nudged[0] - odd[0]).norm() > (odd_nudged[0] + odd[0]).norm() {
+        if modulus(odd_nudged[0] - odd[0]) > modulus(odd_nudged[0] + odd[0]) {
             for value in odd_nudged.iter_mut() {
                 *value = -*value;
             }
@@ -984,15 +988,15 @@ fn contour_pass<P: Pes>(
         previous = Some(odd[0]);
         for k in 0..=terms {
             pass.sums[k] += odd[k] * node.dz;
-            pass.truncation[k] += ((odd[k] - odd_probe[k]) * node.dz).norm();
-            pass.rounding[k] += ((odd_nudged[k] - odd[k]) * node.dz).norm()
-                + (options.order + 1) as f64 * f64::EPSILON * (odd[k] * node.dz).norm();
+            pass.truncation[k] += modulus((odd[k] - odd_probe[k]) * node.dz);
+            pass.rounding[k] += modulus((odd_nudged[k] - odd[k]) * node.dz)
+                + (options.order + 1) as f64 * f64::EPSILON * modulus(odd[k] * node.dz);
         }
         pass.period += node.dz * line.mass / odd[0];
         winding += node.dz * q1 / q0;
     }
     if let (Some(start), Some(end)) = (first, previous) {
-        if (end - start).norm() > (end + start).norm() {
+        if modulus(end - start) > modulus(end + start) {
             return Err(OddRefusal::Shape("the branch of √Q did not close"));
         }
     }
@@ -1113,9 +1117,9 @@ fn log_transmission(
         Connection::Weber => {
             let log = -softplus(phase);
             let complement = if phase > 0.0 {
-                1.0 / (1.0 + (-phase).exp())
+                1.0 / (1.0 + exp_certified(-phase))
             } else {
-                phase.exp() / (1.0 + phase.exp())
+                exp_certified(phase) / (1.0 + exp_certified(phase))
             };
             Ok((finite(log, "ln P")?, -complement))
         }
@@ -1134,7 +1138,7 @@ fn log_transmission(
             let derivative = if shape == 0.0 {
                 0.0
             } else {
-                -shape.signum() * (log_sinh_positive(shape.abs()) - denominator).exp()
+                -shape.signum() * exp_certified(log_sinh_positive(shape.abs()) - denominator)
             };
             Ok((
                 finite(numerator - denominator, "ln P")?,
@@ -1315,7 +1319,7 @@ where
     let mut spread = 0.0;
     let mut truncation = Some(0.0);
     for (log, wk, wg, s, t) in samples {
-        let value = (log - log_scale).exp();
+        let value = exp_certified(log - log_scale);
         kronrod += wk * value;
         gauss += wg * value;
         spread += wk * value * s;
@@ -1384,7 +1388,7 @@ pub fn odd_ln_kappa<P: Pes>(
             phase.truncation.map(|term| slope.abs() * term),
         ))
     };
-    let mut top = height - options.tolerance.ln() / beta;
+    let mut top = height - ln_certified(options.tolerance) / beta;
     match log_p_at(pes, top, &mut jets, &mut energies, &mut lateral) {
         Ok(_) => {}
         Err(OddRefusal::Reach { .. }) => {
@@ -1415,7 +1419,7 @@ pub fn odd_ln_kappa<P: Pes>(
         let energy = threshold + w * w;
         let (log_p, spread, truncation) =
             log_p_at(pes, energy, &mut jets, &mut energies, &mut lateral)?;
-        let log = (2.0 * w).ln() - beta * (energy - height) + log_p;
+        let log = ln_certified(2.0 * w) - beta * (energy - height) + log_p;
         Ok((finite(log, "the thermal integrand")?, spread, truncation))
     };
     let mut panels: Vec<(f64, f64, PanelSum)> =
@@ -1425,7 +1429,7 @@ pub fn odd_ln_kappa<P: Pes>(
             .iter()
             .map(|panel| panel.2.log_scale)
             .fold(f64::NEG_INFINITY, f64::max);
-        let weight = |panel: &(f64, f64, PanelSum)| (panel.2.log_scale - log_scale).exp();
+        let weight = |panel: &(f64, f64, PanelSum)| exp_certified(panel.2.log_scale - log_scale);
         let mut total = 0.0;
         let mut error = 0.0;
         let mut noise = 0.0;
@@ -1448,10 +1452,10 @@ pub fn odd_ln_kappa<P: Pes>(
                 .map(|panel| panel.2.truncation.map(|t| t * weight(panel)))
                 .sum::<Option<f64>>()
                 .map(|sum| sum / total);
-            let tail = (-beta * (top - height) - beta.ln() - log_scale).exp();
-            let p_cut = log_p_cut.exp();
+            let tail = exp_certified(-beta * (top - height) - ln_certified(beta) - log_scale);
+            let p_cut = exp_certified(log_p_cut);
             let integral = total + p_cut * tail;
-            let log_kappa = beta.ln() + log_scale + integral.ln();
+            let log_kappa = ln_certified(beta) + log_scale + ln_certified(integral);
             return Ok(OddRate {
                 log_kappa: finite(log_kappa, "ln κ")?,
                 phase_spread: phase_spread * total / integral,
@@ -1548,31 +1552,31 @@ pub fn weber_ground_shift(
     {
         return Err(OddRefusal::Shape("Weber condition inputs"));
     }
-    let sigma = C::new((2.0 / coupling_squared).ln(), sign * PI);
+    let sigma = C::new(ln_certified(2.0 / coupling_squared), sign * PI);
     let target = C::new(xi * h0, 0.0);
     let mut x = target;
     let mut previous = f64::INFINITY;
     loop {
         let (log_gamma, log_gamma_magnitude) = ln_gamma_one_plus(-x).map_err(OddRefusal::Shape)?;
-        let base = (-sigma * x - log_gamma).exp();
+        let base = complex_special::exp(-sigma * x - log_gamma);
         let value = x * base - target;
         let noise = f64::EPSILON
-            * (((sigma * x).norm() + log_gamma_magnitude + 2.0) * (x * base).norm()
-                + target.norm());
+            * ((modulus(sigma * x) + log_gamma_magnitude + 2.0) * modulus(x * base)
+                + modulus(target));
         if !(value.re.is_finite() && value.im.is_finite()) {
             return Err(OddRefusal::NotFinite("the Weber root"));
         }
-        if value.norm() <= noise {
+        if modulus(value) <= noise {
             return Ok(x);
         }
         let slope = base
             * (C::new(1.0, 0.0) - sigma * x
                 + x * digamma_one_plus(-x).map_err(OddRefusal::Shape)?);
         let step = value / slope;
-        if step.norm().is_nan() || step.norm() >= previous {
+        if modulus(step).is_nan() || modulus(step) >= previous {
             return Err(OddRefusal::Iteration("the Weber root"));
         }
-        previous = step.norm();
+        previous = modulus(step);
         x -= step;
     }
 }
@@ -1593,7 +1597,7 @@ impl LogisticEckart {
     /// The top `x*`, `σ* = (A + B)/(2B)`.
     pub fn top(&self) -> f64 {
         let sigma = (self.asymptote + self.shape) / (2.0 * self.shape);
-        self.length * (sigma / (1.0 - sigma)).ln()
+        self.length * ln_certified(sigma / (1.0 - sigma))
     }
 
     pub fn height(&self) -> f64 {
@@ -1601,7 +1605,7 @@ impl LogisticEckart {
     }
 
     fn sigma(&self, x: f64) -> f64 {
-        1.0 / (1.0 + (-x / self.length).exp())
+        1.0 / (1.0 + exp_certified(-x / self.length))
     }
 }
 
@@ -1724,7 +1728,7 @@ impl Pes for GaussianBarrier {
         let mut gradient = Vec::with_capacity(n_geom);
         let mut hessian = Vec::with_capacity(n_geom);
         for x in &xs[..n_geom] {
-            let value = self.height * (-x * x).exp();
+            let value = self.height * exp_certified(-x * x);
             energy.push(value);
             gradient.push(-2.0 * x * value);
             hessian.push((4.0 * x * x - 2.0) * value);

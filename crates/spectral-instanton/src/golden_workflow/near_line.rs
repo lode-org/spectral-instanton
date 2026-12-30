@@ -45,7 +45,9 @@
 use std::f64::consts::{LN_2, PI};
 
 use ndarray::Array2;
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{
+    exp_certified, ln1p_certified, ln_certified, repro_dot, repro_sum, tanh_certified,
+};
 use serde::Serialize;
 
 use super::on_line::{log_change_along_path, log_change_of_pair};
@@ -371,7 +373,7 @@ impl Seam {
         softness: f64,
     ) -> Result<Self, SiError> {
         let axis = axis_of(x)?;
-        let place = |atom: usize| exact_dot_f64(&x[3 * atom..3 * atom + 3], &axis);
+        let place = |atom: usize| repro_dot(&x[3 * atom..3 * atom + 3], &axis);
         let mut order: Vec<usize> = (0..x.len() / 3).collect();
         order.sort_by(|&i, &j| place(i).total_cmp(&place(j)));
         // Along the line the atoms follow the bend, so that the bonds keep their lengths.
@@ -390,7 +392,7 @@ impl Seam {
             }
         }
         let [reactant, product] = states.hessians.map(|hessian| along(hessian, bend));
-        let gap = 0.5 * (reactant - product) + exact_dot_f64(states.normal, &follow);
+        let gap = 0.5 * (reactant - product) + repro_dot(states.normal, &follow);
         Ok(Self {
             quartic: gap * gap / (2.0 * softness),
             share: states.share,
@@ -402,19 +404,19 @@ impl Seam {
 fn along(hessian: &Array2<f64>, direction: &[f64]) -> f64 {
     let rows = hessian.rows().into_iter();
     let force: Vec<f64> = rows
-        .map(|row| exact_dot_f64(&row.to_vec(), direction))
+        .map(|row| repro_dot(&row.to_vec(), direction))
         .collect();
-    exact_dot_f64(&force, direction)
+    repro_dot(&force, direction)
 }
 
 /// The distances of the atoms from the long axis and the same turned about it by a right angle,
 /// in mass-weighted coordinates, with the two smallest moments of inertia.
 fn off_axis(x: &[f64], masses: &[f64]) -> Result<([Vec<f64>; 2], [f64; 2]), SiError> {
     let mass: Vec<f64> = masses.iter().step_by(3).copied().collect();
-    let total = exact_sum_f64(&mass);
+    let total = repro_sum(&mass);
     let centre = [0, 1, 2].map(|k| {
         let values: Vec<f64> = x.iter().skip(k).step_by(3).copied().collect();
-        exact_dot_f64(&values, &mass) / total
+        repro_dot(&values, &mass) / total
     });
     let atoms: Vec<[f64; 3]> = (x.chunks_exact(3).zip(&mass))
         .map(|(atom, mass)| [0, 1, 2].map(|k| mass.sqrt() * (atom[k] - centre[k])))
@@ -432,7 +434,7 @@ fn off_axis(x: &[f64], masses: &[f64]) -> Result<([Vec<f64>; 2], [f64; 2]), SiEr
     let axis = [axes[2], axes[5], axes[8]];
     let mut off = [Vec::with_capacity(x.len()), Vec::with_capacity(x.len())];
     for atom in &atoms {
-        let part = exact_dot_f64(atom, &axis);
+        let part = repro_dot(atom, &axis);
         let away = [0, 1, 2].map(|k| atom[k] - part * axis[k]);
         off[0].extend(away);
         off[1].extend([0, 1, 2].map(|k| {
@@ -440,7 +442,7 @@ fn off_axis(x: &[f64], masses: &[f64]) -> Result<([Vec<f64>; 2], [f64; 2]), SiEr
             axis[l] * away[m] - axis[m] * away[l]
         }));
     }
-    let smallest = exact_dot_f64(&off[0], &off[0]);
+    let smallest = repro_dot(&off[0], &off[0]);
     Ok((off, [smallest, spreads[2] + spreads[0]]))
 }
 
@@ -480,7 +482,7 @@ impl BendPlane {
         let inside = |direction: &[f64]| -> Vec<f64> {
             let columns = split.internal.columns().into_iter();
             columns
-                .map(|column| exact_dot_f64(&column.to_vec(), direction))
+                .map(|column| repro_dot(&column.to_vec(), direction))
                 .collect()
         };
         let mut matrix = split.reduce(hessian);
@@ -492,10 +494,10 @@ impl BendPlane {
                 let shares: Vec<f64> = (0..n)
                     .map(|k| {
                         let mode: Vec<f64> = modes.iter().skip(k).step_by(n).copied().collect();
-                        exact_dot_f64(&mode, across).powi(2) / curvatures[k]
+                        repro_dot(&mode, across).powi(2) / curvatures[k]
                     })
                     .collect();
-                exact_sum_f64(&shares)
+                repro_sum(&shares)
             }
             None => f64::NAN,
         };
@@ -506,12 +508,12 @@ impl BendPlane {
         };
         if let Some(across) = &across {
             // Free of the direction across the crossing, which gets the curvature zero.
-            let size = exact_dot_f64(across, across);
+            let size = repro_dot(across, across);
             let rows = matrix.rows().into_iter();
             let side: Vec<f64> = rows
-                .map(|row| exact_dot_f64(&row.to_vec(), across) / size)
+                .map(|row| repro_dot(&row.to_vec(), across) / size)
                 .collect();
-            let both = exact_dot_f64(&side, across) / size;
+            let both = repro_dot(&side, across) / size;
             for ((i, j), value) in matrix.indexed_iter_mut() {
                 *value += both * across[i] * across[j] - across[i] * side[j] - side[i] * across[j];
             }
@@ -520,7 +522,7 @@ impl BendPlane {
         let mode = |k: usize| -> Vec<f64> { modes.iter().skip(k).step_by(n).copied().collect() };
         let is_across = |mode: &[f64]| {
             across.as_ref().is_some_and(|across| {
-                exact_dot_f64(mode, across).powi(2) > 0.5 * exact_dot_f64(across, across)
+                repro_dot(mode, across).powi(2) > 0.5 * repro_dot(across, across)
             })
         };
         let vibrations = (0..n)
@@ -541,11 +543,11 @@ impl BendPlane {
         let away = unit(&away);
         let outward = inside(&away);
         let (held, falling): (Vec<_>, Vec<_>) = vibrations
-            .map(|(curvature, mode)| (curvature, exact_dot_f64(&mode, &outward).powi(2)))
+            .map(|(curvature, mode)| (curvature, repro_dot(&mode, &outward).powi(2)))
             .partition(|(curvature, _)| *curvature > 0.0);
         let softness_of = |vibrations: &[(f64, f64)]| {
             let parts = vibrations.iter().map(|(w, share)| share / w.abs());
-            exact_sum_f64(&parts.collect::<Vec<_>>())
+            repro_sum(&parts.collect::<Vec<_>>())
         };
         let softness = softness_of(&held);
         // A held product falls along a vibration that often has no part in the bend.
@@ -695,7 +697,7 @@ impl BendPlane {
             } => {
                 let quantum = along.sqrt();
                 let harmonic = log_turn(*square, beta)
-                    - (0.5 * beta * quantum + (-(-beta * quantum).exp()).ln_1p());
+                    - (0.5 * beta * quantum + ln1p_certified(-exp_certified(-beta * quantum)));
                 let quartic = self.quartic().unwrap_or(0.0);
                 // Without a quartic term the two curvatures are one, and the smaller one is
                 // that of the forces.
@@ -823,9 +825,9 @@ pub(super) fn axis_of(x: &[f64]) -> Result<[f64; 3], SiError> {
     let farthest = x
         .chunks_exact(3)
         .map(|atom| [0, 1, 2].map(|k| atom[k] - centre[k]))
-        .max_by(|a, b| exact_dot_f64(a, a).total_cmp(&exact_dot_f64(b, b)))
+        .max_by(|a, b| repro_dot(a, a).total_cmp(&repro_dot(b, b)))
         .ok_or_else(|| SiError::value("a molecule has atoms"))?;
-    let length = exact_dot_f64(&farthest, &farthest).sqrt();
+    let length = repro_dot(&farthest, &farthest).sqrt();
     Ok(farthest.map(|part| part / length))
 }
 
@@ -839,12 +841,12 @@ fn pair_of_bends(
     vibrations
         .map(|(curvature, mode)| {
             let rows = split.internal.rows().into_iter();
-            let step = rows.map(|row| exact_dot_f64(&row.to_vec(), &mode));
+            let step = rows.map(|row| repro_dot(&row.to_vec(), &mode));
             (curvature, step.collect::<Vec<f64>>())
         })
         .filter(|(_, step)| {
             let on_line: f64 = (step.chunks_exact(3))
-                .map(|atom| exact_dot_f64(atom, axis).powi(2))
+                .map(|atom| repro_dot(atom, axis).powi(2))
                 .sum();
             on_line < 0.5
         })
@@ -853,7 +855,7 @@ fn pair_of_bends(
 
 /// The inverse temperature of a classical oscillator with the width of the quantum one.
 fn classical_beta(quantum: f64, beta: f64) -> f64 {
-    2.0 / quantum * (0.5 * beta * quantum).tanh()
+    2.0 / quantum * tanh_certified(0.5 * beta * quantum)
 }
 
 /// `ln int exp(-beta (c r^2 / 2 + a r^4)) d^2r`.
@@ -928,7 +930,7 @@ impl Form {
             + colder * self.energy(self.rest)
             - bent;
         let x = 0.5 * beta * quantum;
-        let part = 1.0 / x.tanh() - 1.0 / x;
+        let part = 1.0 / tanh_certified(x) - 1.0 / x;
         Ok(classical + 3.0 * beta / (8.0 * self.rest) * part * part)
     }
 
@@ -994,13 +996,13 @@ impl Form {
                 .map(|level| exp_certified(-beta * (level - levels[0])))
                 .collect();
             let both = if momentum == 0 { 0.0 } else { LN_2 };
-            let log = both + ln_certified(exact_sum_f64(&terms)) - beta * levels[0];
+            let log = both + ln_certified(repro_sum(&terms)) - beta * levels[0];
             let most = logs.iter().copied().fold(log, f64::max);
             let falls = logs.last().is_some_and(|before| log < *before);
             logs.push(log);
-            if falls && log - most < LAST.ln() {
+            if falls && log - most < ln_certified(LAST) {
                 let shares: Vec<f64> = logs.iter().map(|log| exp_certified(log - most)).collect();
-                return Ok(most + ln_certified(exact_sum_f64(&shares)));
+                return Ok(most + ln_certified(repro_sum(&shares)));
             }
         }
         unreachable!("the levels rise with the momentum")
@@ -1313,8 +1315,8 @@ mod tests {
         let energy = |x: &[f64]| {
             let side = |k: usize| [0, 1, 2].map(|i| x[3 * k + i] - x[3 + i]);
             let (a, b) = (side(0), side(2));
-            let [la, lb] = [&a, &b].map(|v| exact_dot_f64(v, v).sqrt());
-            let cos = exact_dot_f64(&a, &b) / (la * lb);
+            let [la, lb] = [&a, &b].map(|v| repro_dot(v, v).sqrt());
+            let cos = repro_dot(&a, &b) / (la * lb);
             0.5 * ((la - 2.0).powi(2) + (lb - 2.2).powi(2)) + 0.05 * (cos + 0.9).powi(2)
         };
         let angle = f64::acos(-0.9);
@@ -1380,8 +1382,8 @@ mod tests {
             let energy = |x: &[f64]| {
                 let side = |k: usize| [0, 1, 2].map(|i| x[3 * k + i] - x[3 + i]);
                 let (a, b) = (side(0), side(2));
-                let [la, lb] = [&a, &b].map(|v| exact_dot_f64(v, v).sqrt());
-                let cos = exact_dot_f64(&a, &b) / (la * lb) + 0.9;
+                let [la, lb] = [&a, &b].map(|v| repro_dot(v, v).sqrt());
+                let cos = repro_dot(&a, &b) / (la * lb) + 0.9;
                 let apart = la - lb;
                 0.5 * (la + lb - 4.0).powi(2)
                     + 0.05 * cos * cos
@@ -1424,8 +1426,8 @@ mod tests {
         let energy = |state: usize, x: &[f64]| {
             let side = |k: usize| [0, 1, 2].map(|i| x[3 * k + i] - x[3 + i]);
             let (a, b) = (side(0), side(2));
-            let [la, lb] = [&a, &b].map(|v| exact_dot_f64(v, v).sqrt());
-            let cos = exact_dot_f64(&a, &b) / (la * lb);
+            let [la, lb] = [&a, &b].map(|v| repro_dot(v, v).sqrt());
+            let cos = repro_dot(&a, &b) / (la * lb);
             let far = [la - lengths[0], lb - lengths[1]];
             let bonds: f64 = (0..2)
                 .map(|k| far[k] * (force[state][k] + 0.5 * spring[k] * far[k]))

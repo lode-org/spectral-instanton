@@ -8,6 +8,7 @@
 //! `ln ∫ J exp(−ΔS) dδ − ½ ln(2π)`.
 
 use gauss_jacobi_quad::SpectralError;
+use rgsafemath_core::{exp_certified, ln_certified};
 
 /// One sample of a separation family.
 #[derive(Clone, Copy, Debug)]
@@ -65,7 +66,7 @@ pub fn integrate_table(samples: &[SepSample]) -> Result<(f64, f64), SpectralErro
                 value: z,
             });
         }
-        Ok(z.ln() - 0.5 * (2.0 * std::f64::consts::PI).ln())
+        Ok(ln_certified(z) - 0.5 * ln_certified(2.0 * std::f64::consts::PI))
     };
     Ok((ln(trap)?, ln(exact)?))
 }
@@ -242,7 +243,7 @@ where
     let chord_j = chord_jacobians(&paths, &deltas, n, dof, beta)?;
     let (chord, _) = weights_of(&deltas, &ds, &chord_j)?;
     let range = delta_hi - delta_lo;
-    let flat = (j0 * range).ln() - 0.5 * (2.0 * std::f64::consts::PI).ln();
+    let flat = ln_certified(j0 * range) - 0.5 * ln_certified(2.0 * std::f64::consts::PI);
     let (ring_trap, _) = weights_of(&deltas, &ds, &vec![j0; deltas.len()])?;
     let samples = deltas
         .iter()
@@ -269,8 +270,8 @@ where
 }
 
 fn panel_gap(h: f64, j0: f64, j1: f64, s0: f64, s1: f64) -> Result<f64, SpectralError> {
-    let e0 = (-s0).exp();
-    let e1 = (-s1).exp();
+    let e0 = exp_certified(-s0);
+    let e1 = exp_certified(-s1);
     let trap = 0.5 * (j0 * e0 + j1 * e1) * h;
     let exact = gauss_jacobi_quad::piecewise_exponential_panel(h, j0, j1, s0, s1)?;
     Ok((trap - exact).abs())

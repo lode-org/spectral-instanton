@@ -11,6 +11,7 @@ use spectral_instanton::{
     kinetic_integrals, log_two_sinh, solve_coupled, thermal_phase, CoupledWell, Pes, SiError,
     KB_DEFAULT,
 };
+use rgsafemath_core::ln_certified;
 
 fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = env::args().collect();
@@ -455,11 +456,11 @@ fn run_rp(temperature: f64, nodes_list: &[usize]) -> Result<(), SiError> {
         }
         let raw = ensure_finite(
             "raw",
-            (n as f64).ln() - (nd - 1) as f64 * beta_n.ln() - 0.5 * logabs,
+            ln_certified(n as f64) - (nd - 1) as f64 * ln_certified(beta_n) - 0.5 * logabs,
         )?;
         let phase = ensure_finite(
             "phase",
-            0.5 * (2.0 * std::f64::consts::PI * bn * n as f64 / beta).ln(),
+            0.5 * ln_certified(2.0 * std::f64::consts::PI * bn * n as f64 / beta),
         )?;
         let action = ensure_finite("action", beta_n * energy_sum + 0.5 * bn / beta_n)?;
         let ln_kappa = ensure_finite("ln_kappa", raw + phase + log_2sinh - action)?;

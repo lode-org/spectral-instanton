@@ -43,15 +43,16 @@
 //! F^2 = 4^-d det(L_D0 - L_N0) det(L_D1 - L_N1) / (det(L_N0 + L_N1) det(L_D0 + L_D1)).
 //! ```
 
-use std::f64::consts::PI;
+use std::f64::consts::{LN_2, PI};
 use std::ops::Range;
 
 use faer::linalg::solvers::Solve;
 use faer::{c64, Mat};
 use rayon::prelude::*;
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, expm1_certified, ln1p_certified, ln_certified};
 use serde::Serialize;
 
+use crate::complex_special::{self, modulus};
 use crate::diabatic_states::Polynomial;
 use super::{refused, SurfaceFitRecord};
 use crate::error::SiError;
@@ -177,7 +178,7 @@ fn solve(a: &Matrix, b: &Matrix) -> (Matrix, c64) {
         return eliminate(a, b);
     }
     let lu = a.partial_piv_lu();
-    let mut log = (0..a.nrows()).fold(zero(), |sum, i| sum + lu.U()[(i, i)].ln());
+    let mut log = (0..a.nrows()).fold(zero(), |sum, i| sum + complex_special::ln(lu.U()[(i, i)]));
     if lu.P().arrays().0.len() == a.nrows() && odd(lu.P().arrays().0) {
         log += c64::new(0.0, PI);
     }
@@ -205,7 +206,7 @@ fn eliminate(a: &Matrix, b: &Matrix) -> (Matrix, c64) {
         }
         let (above, below) = rows.split_at_mut((k + 1) * width);
         let pivot = &above[k * width..];
-        log += pivot[k].ln();
+        log += complex_special::ln(pivot[k]);
         for row in below.chunks_exact_mut(width) {
             let factor = row[k] / pivot[k];
             for (value, own) in row[k + 1..].iter_mut().zip(&pivot[k + 1..]) {
@@ -636,7 +637,7 @@ impl TimeIntegral {
             nodes,
             start: mean(line.start, curve.start),
             hop: hops.map(|(line, curve)| mean(*line, *curve)).collect(),
-            next_order: more.abs().exp_m1().copysign(more),
+            next_order: expm1_certified(more.abs()).copysign(more),
             size: mean(line.size.min(1.0), curve.size),
             cancels: mean(line.cancels, curve.cancels),
             difference,
@@ -685,7 +686,7 @@ impl TimeIntegral {
 
     /// `ln (k Z)` with the next order.
     pub fn log_rate_times_z(&self) -> f64 {
-        self.log + self.next_order.abs().ln_1p().copysign(self.next_order)
+        self.log + ln1p_certified(self.next_order.abs()).copysign(self.next_order)
     }
 
     /// Error of `ln k`, with the distance to the exact rate.
@@ -820,7 +821,7 @@ impl<'a> RealTime<'a> {
     fn counts(&self, z: c64) -> Result<[usize; 2], SiError> {
         let counts = self
             .halves(z)
-            .map(|half| (self.fastest * half.norm() / PHASE).ceil().max(1.0));
+            .map(|half| (self.fastest * modulus(half) / PHASE).ceil().max(1.0));
         if counts.iter().any(|count| *count > MOST_ELEMENTS as f64) {
             return Err(SiError::runtime(
                 "the path over the real time needs too many elements",
@@ -949,7 +950,7 @@ impl<'a> RealTime<'a> {
                 let mut change: Vec<c64> = (0..d).map(|i| -hop[(i, 0)]).collect();
                 for i in 0..d {
                     values[i] += change[i];
-                    largest = largest.max(change[i].norm());
+                    largest = largest.max(modulus(change[i]));
                 }
                 for (e, element) in side.elements.iter().enumerate() {
                     let outer: Vec<c64> = (0..d)
@@ -965,11 +966,11 @@ impl<'a> RealTime<'a> {
                                 - element.inner[(i, j + d)] * outer[j]
                         });
                         values[(e * p + 1) * d + i] += own;
-                        largest = largest.max(own.norm());
+                        largest = largest.max(modulus(own));
                     }
                     for i in 0..d {
                         values[(e + 1) * p * d + i] += outer[i];
-                        largest = largest.max(outer[i].norm());
+                        largest = largest.max(modulus(outer[i]));
                     }
                     change = outer;
                 }
@@ -980,13 +981,13 @@ impl<'a> RealTime<'a> {
             let size = x
                 .iter()
                 .flatten()
-                .fold(1.0_f64, |size, value| size.max(value.norm()));
+                .fold(1.0_f64, |size, value| size.max(modulus(*value)));
             if largest < CONVERGED * size {
                 let (_, log_held) = solve(&held, &Matrix::zeros(d, 1));
                 let log_factor = sides[0].log_gap + sides[1].log_gap
                     - log_free
                     - log_held
-                    - 2.0 * d as f64 * 2.0_f64.ln();
+                    - 2.0 * d as f64 * LN_2;
                 let action = (sides[0].action + sides[1].action) * 2.0;
                 return Some((
                     Path {
@@ -1060,7 +1061,7 @@ impl<'a> RealTime<'a> {
     /// `ln C`.
     fn log(&self, path: &Path) -> c64 {
         let coupling = self.coupling.derivatives(self.hop(path), 0..1)[0][0];
-        path.log_factor * 0.5 - path.action + (coupling * coupling).ln()
+        path.log_factor * 0.5 - path.action + complex_special::ln(coupling * coupling)
     }
 
     /// The mean of the best straight line and the best curve, see [`share_of_curve`]. An error when
@@ -1297,7 +1298,9 @@ impl<'a> RealTime<'a> {
             };
             let sum = |skip: usize| {
                 let values = paths.iter().step_by(skip);
-                let sum: f64 = values.map(|path| (self.log(path) - origin).exp().re).sum();
+                let sum: f64 = values
+                    .map(|path| complex_special::exp(self.log(path) - origin).re)
+                    .sum();
                 skip as f64 * (sum - 0.5)
             };
             if !((sum(2) / sum(1) - 1.0).abs() < SUMMED) {
@@ -1306,7 +1309,7 @@ impl<'a> RealTime<'a> {
                 continue;
             }
             let part = |path: Path| Part {
-                size: (self.log(&path) - origin).exp() * step,
+                size: complex_special::exp(self.log(&path) - origin) * step,
                 path,
             };
             return Ok(Some(Points {
@@ -1341,14 +1344,14 @@ impl<'a> RealTime<'a> {
             let before = k.checked_sub(2).map(|k| &paths[k]);
             let z = c64::new(first.z.re, t);
             let next = self.follow(before, &paths[k - 1], z, HALVINGS)?;
-            let value = (self.log(&next) - origin).exp();
-            if !(value.norm() < BOUND) {
+            let value = complex_special::exp(self.log(&next) - origin);
+            if !(modulus(value) < BOUND) {
                 return Err(Failure::Other(SiError::runtime(
                     "the correlation function grows with the real time",
                 )));
             }
             sum += value.re;
-            small = if value.norm() < DECAYED * sum.abs() {
+            small = if modulus(value) < DECAYED * sum.abs() {
                 small + 1
             } else {
                 0
@@ -1404,7 +1407,7 @@ impl<'a> RealTime<'a> {
         let mut speed = c64::new(0.0, (2.0 / bend).sqrt());
         let mut own = c64::new(origin, 0.0);
         let part = |path: &Path, speed: c64, u: f64| Part {
-            size: speed * c64::new(0.0, -FALL_STEP * (-u * u).exp()),
+            size: speed * c64::new(0.0, -FALL_STEP * exp_certified(-u * u)),
             path: path.clone(),
         };
         let mut parts = vec![part(&path, speed, 0.0)];
@@ -1453,11 +1456,11 @@ impl<'a> RealTime<'a> {
         let mut near = own;
         for _ in 0..8 {
             let [log, slope, _] = self.slopes(&path, near, 0.004 * width)?;
-            if (log - goal).norm() < 1e-7 {
+            if modulus(log - goal) < 1e-7 {
                 return Ok((path, log, slope));
             }
             let step = (goal - log) / slope;
-            if !(step.norm() < 0.5 * width) {
+            if !(modulus(step) < 0.5 * width) {
                 return Err(lost());
             }
             path = self.follow(None, &path, path.z + step, AXIS_HALVINGS)?;
@@ -1471,9 +1474,11 @@ impl<'a> RealTime<'a> {
     fn orders(&self, rest: &Path, points: &Points) -> Result<Vec<c64>, SiError> {
         let reactant = self.next_order(rest, false)?.re;
         let own: Vec<_> = points.taken(points.smooth).collect();
-        let largest = own.iter().fold(0.0_f64, |a, (size, _)| a.max(size.norm()));
+        let largest = own
+            .iter()
+            .fold(0.0_f64, |a, (size, _)| a.max(modulus(*size)));
         own.par_iter()
-            .map(|(size, path)| match size.norm() > COUNTED * largest {
+            .map(|(size, path)| match modulus(*size) > COUNTED * largest {
                 true => Ok(self.next_order(path, true)? - reactant),
                 false => Ok(zero()),
             })
@@ -1500,7 +1505,7 @@ impl<'a> RealTime<'a> {
             let skip = skip * points.smooth;
             for ((part, _), own) in taken(skip).zip(orders.iter().step_by(skip / points.smooth)) {
                 next_order += (part * *own).re / integral;
-                size += (part * *own).norm() / integral;
+                size += modulus(part * *own) / integral;
             }
             if !(next_order.is_finite() && size.is_finite()) {
                 return Err(SiError::runtime(
@@ -1517,12 +1522,12 @@ impl<'a> RealTime<'a> {
             })
             .collect();
         Ok(TimeIntegral {
-            log: points.origin + integral.ln(),
+            log: points.origin + ln_certified(integral),
             start: points.parts[0].path.z.re,
             hop,
             next_order,
             size,
-            cancels: taken(skip).map(|(size, _)| size.norm()).sum::<f64>() / integral,
+            cancels: taken(skip).map(|(size, _)| modulus(size)).sum::<f64>() / integral,
             difference: 0.0,
             share: None,
             large: None,
@@ -1573,7 +1578,7 @@ impl<'a> RealTime<'a> {
 
     fn nodes<'b>(&self, taken: impl Iterator<Item = (c64, &'b Path)>, integral: f64) -> Vec<Node> {
         let mut nodes = Vec::new();
-        for (size, path) in taken.filter(|(size, _)| size.norm() > COUNTED * integral) {
+        for (size, path) in taken.filter(|(size, _)| modulus(*size) > COUNTED * integral) {
             for (state, half) in self.halves(path.z).into_iter().enumerate() {
                 let elements = path.x[state].len() / self.d() / DEGREE;
                 let h = half / elements as f64;

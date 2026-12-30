@@ -21,9 +21,10 @@
 //! The path that goes round twice is in `πρ/sin(πρ)` only, whose next pole is at
 //! `ρ = 2`. See `docs/derivations/anharmonic-rate.md`.
 
-use rgsafemath_core::Neumaier;
+use rgsafemath_core::{Neumaier, exp_certified, ln1p_certified, ln_certified, sinpi_certified};
 
 use crate::error::SiError;
+use crate::spectral::PI;
 use crate::uniform_crossover::regular_csc;
 use crate::uniform_rate::{derivative, fit_polynomial, horner};
 
@@ -111,8 +112,7 @@ impl Top {
 
 /// `πρ/sin(πρ)`.
 fn flux(ratio: f64) -> f64 {
-    let angle = std::f64::consts::PI * ratio;
-    angle / angle.sin()
+    PI * ratio / sinpi_certified(ratio)
 }
 
 /// The rate at one temperature before `Γ` of the reactants is known.
@@ -133,14 +133,18 @@ impl Terms {
     pub fn ln_kappa(&self, reactants: f64) -> Result<[f64; 3], SiError> {
         let none = self.orbits + self.top;
         let top = self.top_first - reactants * self.top;
-        let whole = (-reactants).exp() * self.orbits_whole + self.top + top;
+        let whole = exp_certified(-reactants) * self.orbits_whole + self.top + top;
         if !(none > 0.0 && whole > 0.0 && whole.is_finite()) {
             return Err(SiError::runtime(
                 "the rate through the crossover is not positive",
             ));
         }
         let first = self.orbits_first - reactants * self.orbits + top;
-        Ok([whole.ln(), none.ln() + first / none, none.ln()])
+        Ok([
+            ln_certified(whole),
+            ln_certified(none) + first / none,
+            ln_certified(none),
+        ])
     }
 }
 
@@ -188,8 +192,8 @@ impl Table {
                 ));
             }
             let gap = sample.ratio * horner(&out.depth, z) - action.at(z);
-            let gaussian = 0.5 * (2.0 * std::f64::consts::PI * width).ln();
-            across.push((sample.ln_kappa - sample.ratio.ln() - gap - gaussian) / z);
+            let gaussian = 0.5 * ln_certified(2.0 * PI * width);
+            across.push((sample.ln_kappa - ln_certified(sample.ratio) - gap - gaussian) / z);
         }
         out.h = times_z(fit(DEGREES[1], top.slope * start, across)?);
         let left = (samples.iter())
@@ -249,9 +253,9 @@ impl Table {
             };
             let known = z.min(self.last);
             let exponent = ratio * horner(&self.depth, z) - action.at(z) + horner(&self.h, known);
-            let weight = share * horner(&opening, z) * exponent.exp();
+            let weight = share * horner(&opening, z) * exp_certified(exponent);
             let g = horner(&self.g, known);
-            for (sum, factor) in sums.iter_mut().zip([1.0, g.exp(), g]) {
+            for (sum, factor) in sums.iter_mut().zip([1.0, exp_certified(g), g]) {
                 sum.add(weight * factor);
             }
         }
@@ -288,7 +292,7 @@ impl Action {
     }
 
     fn at(&self, z: f64) -> f64 {
-        horner(&self.whole, z) - self.log * (-z).ln_1p()
+        horner(&self.whole, z) - self.log * ln1p_certified(-z)
     }
 }
 

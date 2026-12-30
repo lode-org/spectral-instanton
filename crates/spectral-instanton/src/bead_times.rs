@@ -12,8 +12,9 @@
 
 use std::f64::consts::PI;
 
-use crate::bend::dot;
-use crate::linalg;
+use rgsafemath_core::{sin_certified, sincos_certified};
+
+use crate::linalg::{self, dot};
 
 /// Sines in the shift of the times. More of them change an extrapolated sum by less
 /// than the rings differ by.
@@ -48,8 +49,9 @@ impl BeadTimes {
         let mut out = (s, 1.0);
         for (j, b) in (1..).zip(&self.sines) {
             let j = f64::from(j);
-            out.0 += b * (j * s).sin();
-            out.1 += b * j * (j * s).cos();
+            let (sine, cosine) = sincos_certified(j * s);
+            out.0 += b * sine;
+            out.1 += b * j * cosine;
         }
         out
     }
@@ -92,7 +94,8 @@ impl BeadTimes {
         let count = SINES.min(self.n / 2);
         let mut normal = vec![0.0; count * count];
         let mut right = vec![0.0; count];
-        let waves = |s: f64| -> Vec<f64> { (1..=count).map(|j| (j as f64 * s).sin()).collect() };
+        let waves =
+            |s: f64| -> Vec<f64> { (1..=count).map(|j| sin_certified(j as f64 * s)).collect() };
         for (k, (v, x)) in (velocity.chunks_exact(d).zip(offset.chunks_exact(d))).enumerate() {
             let waves = waves(self.label(k));
             let (square, along) = (dot(v, v), dot(v, x));

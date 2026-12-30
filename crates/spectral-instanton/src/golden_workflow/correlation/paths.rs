@@ -14,7 +14,10 @@
 //! path in the interval in which the trace converges. The action has no other zero there.
 
 use faer::c64;
-use rgsafemath_core::exact_dot_f64;
+use rgsafemath_core::{
+    cos_certified, cosh_certified, exp_certified, ln_certified, repro_dot, sin_certified,
+    sincos_certified, sinh_certified,
+};
 
 use super::{bisect, Correlation, Propagator, HALVINGS, INNER_TIMES, SLOW};
 use crate::error::SiError;
@@ -158,9 +161,9 @@ impl Correlation {
         let mut slope = (vec![0.0; n], 0.0);
         let mut step = STEPS[0];
         while beta < self.beta {
-            let left = (self.beta / beta).ln();
+            let left = ln_certified(self.beta / beta);
             let (here, next) = if step < left {
-                (step, beta * step.exp())
+                (step, beta * exp_certified(step))
             } else {
                 (left, self.beta)
             };
@@ -212,7 +215,7 @@ impl Correlation {
                 let modes = modes.frequencies.iter().zip(&modes.slopes).zip(places);
                 let falling = modes.filter(|((w, _), _)| w.im != 0.0);
                 falling.map(move |((w, slope), x)| {
-                    let turn = (0.5 * w.im * time).cos();
+                    let turn = cos_certified(0.5 * w.im * time);
                     [turn > 0.0, slope + (*w * *w).re * x < 0.0]
                 })
             });
@@ -254,7 +257,7 @@ impl Correlation {
             let mut right = Vec::with_capacity(n + 1);
             for i in 0..n {
                 let row = i * n..(i + 1) * n;
-                let of = |matrix: &[f64]| exact_dot_f64(&matrix[row.clone()], &hop);
+                let of = |matrix: &[f64]| repro_dot(&matrix[row.clone()], &hop);
                 matrix.extend_from_slice(&balance.sums[row.clone()]);
                 matrix.push(beta * (of(&balance.sums_by_time) - balance.force_by_time[i]));
                 right.push(balance.force[i] - of(&balance.sums));
@@ -327,17 +330,17 @@ impl Correlation {
         let n = point.len();
         let of = |state: usize, places: &[f64]| {
             let modes = &self.states[state];
-            let linear = exact_dot_f64(&modes.slopes, places);
+            let linear = repro_dot(&modes.slopes, places);
             let bends = modes.frequencies.iter().zip(places);
             let bend: Vec<f64> = bends.map(|(w, x)| (*w * *w).re * x).collect();
-            let energy = modes.energy + linear + 0.5 * exact_dot_f64(&bend, places);
+            let energy = modes.energy + linear + 0.5 * repro_dot(&bend, places);
             let slope: Vec<f64> = modes.slopes.iter().zip(&bend).map(|(g, b)| g + b).collect();
             (energy, slope)
         };
         let (reactant, own) = of(0, point);
         let (product, other) = of(1, &self.to_product(point));
         let slope = (0..n)
-            .map(|i| exact_dot_f64(&self.turn[i * n..(i + 1) * n], &other) - own[i])
+            .map(|i| repro_dot(&self.turn[i * n..(i + 1) * n], &other) - own[i])
             .collect();
         (product - reactant, slope)
     }
@@ -364,7 +367,7 @@ impl Correlation {
         let n = vector.len();
         let turned = |rows: &[f64], vector: &[f64]| -> Vec<f64> {
             let rows = rows.chunks_exact(n);
-            rows.map(|row| exact_dot_f64(row, vector)).collect()
+            rows.map(|row| repro_dot(row, vector)).collect()
         };
         match state {
             0 => turned(&self.directions, vector),
@@ -391,9 +394,9 @@ impl Correlation {
 
 fn cosh(w: c64, t: f64) -> f64 {
     if w.im == 0.0 {
-        (w.re * t).cosh()
+        cosh_certified(w.re * t)
     } else {
-        (w.im * t).cos()
+        cos_certified(w.im * t)
     }
 }
 
@@ -414,11 +417,15 @@ fn fall(w: c64, half: f64, t: f64) -> [f64; 4] {
         return [cosh(w, t) / c, square * speed, fallen, speed];
     }
     let (value, slope) = if w.im == 0.0 {
-        let (rise, fall) = ((size * (t - half)).exp(), (-size * (t + half)).exp());
-        let scale = 1.0 + (-2.0 * size * half).exp();
+        let (rise, fall) = (
+            exp_certified(size * (t - half)),
+            exp_certified(-size * (t + half)),
+        );
+        let scale = 1.0 + exp_certified(-2.0 * size * half);
         ((rise + fall) / scale, size * (rise - fall) / scale)
     } else {
-        ((size * t).cos() / c, -size * (size * t).sin() / c)
+        let (sin, cos) = sincos_certified(size * t);
+        (cos / c, -size * sin / c)
     };
     [value, slope, (value - 1.0) / square, slope / square]
 }
@@ -427,14 +434,14 @@ fn fall(w: c64, half: f64, t: f64) -> [f64; 4] {
 fn ratio(w: c64, t: f64) -> f64 {
     let y = (w.re + w.im) * t;
     if w.im == 0.0 {
-        y.sinh() / y
+        sinh_certified(y) / y
     } else {
-        y.sin() / y
+        sin_certified(y) / y
     }
 }
 
 fn size(x: &[f64]) -> f64 {
-    exact_dot_f64(x, x).sqrt()
+    repro_dot(x, x).sqrt()
 }
 
 fn apart(a: &[f64], b: &[f64]) -> f64 {

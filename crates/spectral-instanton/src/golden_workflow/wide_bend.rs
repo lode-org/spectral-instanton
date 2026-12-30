@@ -9,7 +9,7 @@
 //! The angles belong to fixed lengths of the bonds. Then the force along a bond, which the two
 //! states have at a crossing point, gives no curvature for a turn of the whole molecule.
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
+use rgsafemath_core::{repro_dot, repro_sum};
 
 use super::near_line::axis_of;
 use crate::error::SiError;
@@ -48,7 +48,7 @@ impl AngleForces {
             return Ok(None);
         }
         let axis = axis_of(x)?;
-        let along = |v: &[f64], atom: usize| exact_dot_f64(&v[3 * atom..3 * atom + 3], &axis);
+        let along = |v: &[f64], atom: usize| repro_dot(&v[3 * atom..3 * atom + 3], &axis);
         let mut order: Vec<usize> = (0..atoms).collect();
         order.sort_by(|&i, &j| along(x, i).total_cmp(&along(x, j)));
         let place: Vec<f64> = order.iter().map(|&atom| along(x, atom)).collect();
@@ -60,14 +60,13 @@ impl AngleForces {
                 let off = f64::from(u8::from(a == b)) - axis[a] * axis[b];
                 0.5 * off * hessian[(row + a) * x.len() + column + b]
             });
-            exact_sum_f64(&parts.collect::<Vec<_>>())
+            repro_sum(&parts.collect::<Vec<_>>())
         };
         // An angle at an inner atom moves all atoms behind it, and each bond behind it gets
         // shorter along the line.
         let step = |angle: usize, atom: usize| (place[atom] - place[angle + 1]).max(0.0);
         let slopes: Vec<f64> = order.iter().map(|&atom| along(gradient, atom)).collect();
-        let pull =
-            |bond: usize| exact_sum_f64(&slopes[bond + 1..]) * (place[bond + 1] - place[bond]);
+        let pull = |bond: usize| repro_sum(&slopes[bond + 1..]) * (place[bond + 1] - place[bond]);
         let inner = atoms - 2;
         let mut matrix = Vec::with_capacity(inner * inner);
         for k in 0..inner {
@@ -79,7 +78,7 @@ impl AngleForces {
                     })
                     .collect();
                 parts.extend((k.max(l) + 1..atoms - 1).map(|bond| -pull(bond)));
-                matrix.push(exact_sum_f64(&parts));
+                matrix.push(repro_sum(&parts));
             }
         }
         Ok(Some(Self { order, matrix }))
@@ -94,7 +93,7 @@ impl AngleForces {
         let sum: Vec<f64> = (0..n * n)
             .map(|k| {
                 let own: Vec<f64> = surfaces.iter().map(|surface| surface.matrix[k]).collect();
-                exact_dot_f64(&own, times)
+                repro_dot(&own, times)
             })
             .collect();
         let symmetric: Vec<f64> = (0..n * n)
@@ -174,14 +173,14 @@ mod tests {
     /// Bonds with springs and forces, and a bend at each inner atom in closed form.
     fn chain(x: &[f64], bonds: &[[f64; 3]], bends: &[f64]) -> f64 {
         let side = |k: usize| [0, 1, 2].map(|i| x[3 * k + 3 + i] - x[3 * k + i]);
-        let length = |v: &[f64; 3]| exact_dot_f64(v, v).sqrt();
+        let length = |v: &[f64; 3]| repro_dot(v, v).sqrt();
         let stretch = |(k, [at, slope, spring]): (usize, &[f64; 3])| {
             let far = length(&side(k)) - at;
             far * (slope + 0.5 * spring * far)
         };
         let bend = |(k, force): (usize, &f64)| {
             let (a, b) = (side(k), side(k + 1));
-            force * (1.0 - exact_dot_f64(&a, &b) / (length(&a) * length(&b)))
+            force * (1.0 - repro_dot(&a, &b) / (length(&a) * length(&b)))
         };
         bonds.iter().enumerate().map(stretch).sum::<f64>()
             + bends.iter().enumerate().map(bend).sum::<f64>()

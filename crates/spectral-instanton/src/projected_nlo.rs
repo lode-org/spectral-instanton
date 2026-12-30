@@ -36,8 +36,10 @@
 //! `has_directional_second_derivative` does not prove analytic fourth
 //! derivatives, and a finite-difference or HVP-only surface is refused.
 
-use crate::linalg;
+use crate::chirped_hill::HillSector;
+use crate::linalg::{self, dot, norm2};
 use crate::pes::{Pes, Phase};
+use rgsafemath_core::ln1p_certified;
 
 /// Row-major nested matrix. Tangent bases are lists of column vectors.
 pub type Mat = Vec<Vec<f64>>;
@@ -257,20 +259,12 @@ impl ProjectedNlo {
         if !hbar.is_finite() || hbar <= 0.0 || !x.is_finite() || x.abs() >= 1.0 {
             return Err(NloRefusal::ExpansionDisk(x));
         }
-        Ok((x.ln_1p(), x))
+        Ok((ln1p_certified(x), x))
     }
 }
 
 fn zeros(n: usize, m: usize) -> Mat {
     vec![vec![0.0; m]; n]
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
-}
-
-fn norm(a: &[f64]) -> f64 {
-    dot(a, a).sqrt()
 }
 
 fn axpy(dst: &mut [f64], alpha: f64, src: &[f64]) {
@@ -403,7 +397,7 @@ pub fn projected_nlo(
     check_basis(z, n)?;
     let gradient = action.gradient()?;
     check_vec(&gradient, n, "gradient")?;
-    let tangent_gradient = norm(&mv(z, &gradient));
+    let tangent_gradient = norm2(&mv(z, &gradient));
     if !tangent_gradient.is_finite() || tangent_gradient > options.stationary_atol {
         return Err(NloRefusal::Nonstationary(tangent_gradient));
     }
@@ -560,7 +554,7 @@ impl BoundaryChart {
         let mut lower = zeros(m, m);
         for (i, row) in c.iter().enumerate() {
             let mut v = row.clone();
-            let scale = norm(&v);
+            let scale = norm2(&v);
             if scale == 0.0 || !scale.is_finite() {
                 return Err(NloRefusal::BoundaryRank);
             }
@@ -571,7 +565,7 @@ impl BoundaryChart {
                     axpy(&mut v, -t, &rows[j]);
                 }
             }
-            let d = norm(&v);
+            let d = norm2(&v);
             if !d.is_finite() || d <= 1e-12 * scale {
                 return Err(NloRefusal::BoundaryRank);
             }
@@ -589,7 +583,7 @@ impl BoundaryChart {
                     axpy(&mut v, -t, b);
                 }
             }
-            let d = norm(&v);
+            let d = norm2(&v);
             if d > 1e-10 {
                 v.iter_mut().for_each(|x| *x /= d);
                 tangent.push(v);
@@ -770,7 +764,6 @@ impl PinnedBasis {
         let mut weights = Vec::new();
         let mut endpoint_maps: [Mat; 4] = std::array::from_fn(|_| zeros(d, n));
         let mut jacobian_end = [0.0; 4];
-        let root2 = std::f64::consts::SQRT_2;
         for leg in 0..2 {
             let nj = jacobians[leg].len();
             let ns = modes[leg];
@@ -784,7 +777,7 @@ impl PinnedBasis {
                 if jac <= 0.0 {
                     return Err(NloRefusal::Shape("nonpositive chirp Jacobian"));
                 }
-                let u = i as f64 * step;
+                let u = i as f64 / (nj - 1) as f64;
                 let end_node = i == 0 || i + 1 == nj;
                 let w = if end_node { 0.5 * step } else { step };
                 let mut b = zeros(d, n);
@@ -794,17 +787,14 @@ impl PinnedBasis {
                     b[a][(1 - leg) * d + a] = u;
                     db[a][leg * d + a] = -1.0;
                     db[a][(1 - leg) * d + a] = 1.0;
-                    for k in 0..ns {
-                        let freq = (k + 1) as f64 * std::f64::consts::PI;
-                        let col = (first_mode + k) * d + a;
-                        b[a][col] = if end_node {
-                            0.0
-                        } else {
-                            root2 * (freq * u).sin()
-                        };
-                        db[a][col] = root2 * freq * (freq * u).cos();
-                    }
                 }
+                HillSector::OddDirichlet.for_each_mode(u, ns, |k, value, slope| {
+                    for a in 0..d {
+                        let col = (first_mode + k) * d + a;
+                        b[a][col] = value;
+                        db[a][col] = slope;
+                    }
+                });
                 for row in &db {
                     for p in 0..n {
                         if row[p] == 0.0 {

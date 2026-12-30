@@ -12,7 +12,9 @@
 //! is the largest one that agrees with itself. The share `1 - (c / w)^4` of the reorganization
 //! energy of a mode with the frequency `w > c` is fast. A slower mode keeps all of it.
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{
+    exp_certified, hypot_certified, ln_certified, repro_dot, repro_sum, tanh_certified,
+};
 
 use crate::error::SiError;
 use crate::linalg;
@@ -58,7 +60,7 @@ pub(crate) struct Slow<'a, S> {
 /// Thermal mean of the squared momentum of a vibration with unit mass.
 fn squared_momentum(frequency: f64, beta: f64) -> f64 {
     if frequency > 0.0 {
-        0.5 * frequency / (0.5 * beta * frequency).tanh()
+        0.5 * frequency / tanh_certified(0.5 * beta * frequency)
     } else {
         1.0 / beta
     }
@@ -85,7 +87,7 @@ impl Modes {
             .map(|k| columns.iter().skip(k).step_by(d).copied().collect())
             .collect();
         let along = |slope: Vec<f64>| -> Vec<f64> {
-            let parts = vectors.iter().map(|mode| exact_dot_f64(mode, &slope));
+            let parts = vectors.iter().map(|mode| repro_dot(mode, &slope));
             parts.collect()
         };
         Ok(Self {
@@ -102,7 +104,7 @@ impl Modes {
         let parts = modes
             .filter(|(w, _)| **w > 0.0)
             .map(|(w, gap)| 0.5 * (gap / w).powi(2) * of(*w));
-        exact_sum_f64(&parts.collect::<Vec<_>>())
+        repro_sum(&parts.collect::<Vec<_>>())
     }
 
     /// Factor of the coupling by the modes above `line`.
@@ -130,7 +132,7 @@ impl Modes {
         let slope: Vec<f64> = self
             .vectors
             .iter()
-            .map(|mode| exact_dot_f64(mode, &slope))
+            .map(|mode| repro_dot(mode, &slope))
             .collect();
         let width = |w: &f64| {
             // Without a force a closed path has the width of a free particle.
@@ -143,7 +145,7 @@ impl Modes {
         let widths: Vec<f64> = self.frequencies.iter().map(width).collect();
         let mean = |a: &[f64], b: &[f64]| {
             let parts = widths.iter().zip(a.iter().zip(b));
-            exact_sum_f64(
+            repro_sum(
                 &parts
                     .map(|(square, (a, b))| square * a * b)
                     .collect::<Vec<_>>(),
@@ -166,8 +168,8 @@ impl Modes {
             let parts = parts.map(|(w, slope)| {
                 (1.0 - fast_share(*w, line)) * slope * slope * squared_momentum(*w, beta)
             });
-            let speed = exact_sum_f64(&parts.collect::<Vec<_>>()).sqrt();
-            gap.hypot(speed.sqrt())
+            let speed = repro_sum(&parts.collect::<Vec<_>>()).sqrt();
+            hypot_certified(gap, speed.sqrt())
         };
         // The next line grows with the line, so this ends at the largest one.
         let mut line = next(f64::INFINITY);
@@ -217,7 +219,7 @@ impl Modes {
             states,
             origin: crossing.to_vec(),
             tilt,
-            lift: lifts.map(|lift| exact_sum_f64(&lift)),
+            lift: lifts.map(|lift| repro_sum(&lift)),
             dressing: self.dressing(line, beta),
             minimum: minimum.to_vec(),
             frequencies: Vec::new(),
@@ -243,7 +245,7 @@ pub(crate) fn minimum_of<S: TwoStates>(
         let here = states.state(0, &minimum);
         let (gradient, hessian) = weighted(&here, masses);
         let step = linalg::solve(&hessian, d, &gradient)?;
-        if beta * exact_dot_f64(&step, &gradient).abs() <= AT_REST {
+        if beta * repro_dot(&step, &gradient).abs() <= AT_REST {
             let (curvatures, _) = linalg::eigh(&hessian, d)?;
             if curvatures[0] > 0.0 {
                 let frequencies = curvatures.iter().map(|c| c.sqrt()).collect();
@@ -287,7 +289,7 @@ pub(crate) fn lowest_crossing<S: TwoStates>(
         }
         right[d] = -gap;
         let step = linalg::solve(&matrix, n, &right)?;
-        let force = exact_dot_f64(&step[..d], &right[..d]).abs() + (step[d] * gap).abs();
+        let force = repro_dot(&step[..d], &right[..d]).abs() + (step[d] * gap).abs();
         if beta * force <= AT_REST && (beta * gap).abs() <= 1e-9 {
             let share = 0.5 - factor;
             return if share > 0.0 && share < 1.0 {
@@ -324,7 +326,7 @@ impl<S: TwoStates> Slow<'_, S> {
             .frequencies
             .iter()
             .map(|w| log_two_sinh(0.5 * beta * w));
-        Ok(-exact_sum_f64(&parts.collect::<Result<Vec<_>, _>>()?))
+        Ok(-repro_sum(&parts.collect::<Result<Vec<_>, _>>()?))
     }
 
     pub fn surface(&self, which: usize) -> Surface<'_, Self> {
@@ -349,7 +351,7 @@ impl<S: TwoStates> TwoStates for Slow<'_, S> {
         let mut local = self.states.state(which, x);
         let side = if which == 0 { 1.0 } else { -1.0 };
         let shift: Vec<f64> = x.iter().zip(&self.origin).map(|(x, o)| x - o).collect();
-        local.energy += side * exact_dot_f64(&self.tilt, &shift) + self.lift[which];
+        local.energy += side * repro_dot(&self.tilt, &shift) + self.lift[which];
         let slopes = local.gradient.iter_mut().zip(&self.tilt);
         slopes.for_each(|(g, tilt)| *g += side * tilt);
         local
@@ -397,7 +399,7 @@ impl<S: TwoStates> Pes for Surface<'_, S> {
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         let hessian = self.states.state(self.which, x).hessian;
         let rows = hessian.chunks_exact(x.len());
-        Ok(rows.map(|row| exact_dot_f64(row, v)).collect())
+        Ok(rows.map(|row| repro_dot(row, v)).collect())
     }
 }
 

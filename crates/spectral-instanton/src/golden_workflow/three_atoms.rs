@@ -13,7 +13,9 @@
 
 use ndarray::{s, Array2, Axis};
 use rayon::prelude::*;
-use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified, log_sum_exp_certified};
+use rgsafemath_core::{
+    exp_certified, expm1_certified, ln_certified, log_sum_exp_certified, pow_certified, repro_sum,
+};
 use serde::Serialize;
 
 use crate::linalg;
@@ -145,7 +147,7 @@ impl StateSumError {
             rotation,
             projections,
         } = *self;
-        exact_sum_f64(&[windows, grid, cutoff, rotation, projections])
+        repro_sum(&[windows, grid, cutoff, rotation, projections])
     }
 }
 
@@ -269,7 +271,7 @@ impl Grid {
             .flat_map(|values| values[..2].iter().flatten())
             .map(|own| (energy - own).max(0.0))
             .collect();
-        exact_sum_f64(&depths) * cell * mass / (2.0 * std::f64::consts::PI)
+        repro_sum(&depths) * cell * mass / (2.0 * std::f64::consts::PI)
     }
 }
 
@@ -293,7 +295,7 @@ fn legendre(k: usize, cosines: &[f64], weights: &[f64]) -> Array2<f64> {
         / 2.0;
     for (node, (z, w)) in cosines.iter().zip(weights).enumerate() {
         let mut last = 0.0;
-        let mut own = (first * w).sqrt() * (1.0 - z * z).powf(0.5 * k as f64);
+        let mut own = (first * w).sqrt() * pow_certified(1.0 - z * z, 0.5 * k as f64);
         for row in 0..count {
             table[[row, node]] = own;
             let (j, k) = ((row + k + 1) as f64, k as f64);
@@ -634,7 +636,7 @@ impl Pair {
                 [own * kinetic_share(beta * (mark - raised - energy)), own]
             });
             let (parts, all): (Vec<f64>, Vec<f64>) = terms.map(|[part, own]| (part, own)).unzip();
-            exact_sum_f64(&parts) / exact_sum_f64(&all)
+            repro_sum(&parts) / repro_sum(&all)
         };
         let ratio = below[1] / below[0];
         let [mut low, mut high] = [0.0, marks[1] - lowest];
@@ -771,7 +773,7 @@ fn added(
             }
         }
     }
-    let sums = terms.map(|terms| exact_sum_f64(&terms));
+    let sums = terms.map(|terms| repro_sum(&terms));
     if !sums.iter().all(|sum| *sum > 0.0) {
         return None;
     }
@@ -780,7 +782,7 @@ fn added(
     Some(Flux {
         windows: [0, 1, 2].map(|k| log(sums[k])),
         apart: log(sums[3]),
-        below: below.map(|terms| log(exact_sum_f64(&terms).max(f64::MIN_POSITIVE))),
+        below: below.map(|terms| log(repro_sum(&terms).max(f64::MIN_POSITIVE))),
     })
 }
 
@@ -1161,15 +1163,15 @@ fn hops(grid: &Grid, thermal: f64) -> Vec<(f64, f64)> {
 /// `ln` of a flux for windows of the width zero, from the straight line through `count` widths.
 fn narrow(windows: [f64; 3], count: usize) -> f64 {
     let squares: Vec<f64> = WINDOWS[..count].iter().map(|w| w * w).collect();
-    let mean = |values: &[f64]| exact_sum_f64(values) / count as f64;
+    let mean = |values: &[f64]| repro_sum(values) / count as f64;
     let (x, y) = (mean(&squares), mean(&windows[..count]));
-    let slope = exact_sum_f64(
+    let slope = repro_sum(
         &squares
             .iter()
             .zip(&windows)
             .map(|(square, value)| (square - x) * (value - y))
             .collect::<Vec<_>>(),
-    ) / exact_sum_f64(
+    ) / repro_sum(
         &squares
             .iter()
             .map(|square| (square - x).powi(2))
@@ -1361,9 +1363,9 @@ impl ThreeAtoms<'_> {
         };
         let vibrations = self.frequencies.iter().map(|frequency| {
             let half = 0.5 * beta * frequency;
-            -half - ln_certified(-(-2.0 * half).exp_m1())
+            -half - ln_certified(-expm1_certified(-2.0 * half))
         });
-        Ok(rotation + exact_sum_f64(&vibrations.collect::<Vec<_>>()))
+        Ok(rotation + repro_sum(&vibrations.collect::<Vec<_>>()))
     }
 
     /// Highest state of a calculation: above the crossing by the zero-point energy of the
@@ -1374,7 +1376,7 @@ impl ThreeAtoms<'_> {
             .try_into()
             .map_err(|_| refuse("a molecule that has not three atoms".to_string()))?;
         let [reactant, product, _] = self.at(&[x])?[0];
-        let zero_point = 0.5 * exact_sum_f64(self.frequencies);
+        let zero_point = 0.5 * repro_sum(self.frequencies);
         Ok(reactant.max(product).max(0.0) + zero_point + above / beta)
     }
 
@@ -1554,7 +1556,11 @@ impl ThreeAtoms<'_> {
                     // The classical flux with the coupling of the projections over that without it is
                     // the square root of this, and the flux has the square of the matrix element.
                     let factor = (1.0 + ratio) * (1.0 + ratio * grid.cosines[node].powi(2));
-                    let power = if coupled { factor.powf(0.25) } else { 1.0 };
+                    let power = if coupled {
+                        pow_certified(factor, 0.25)
+                    } else {
+                        1.0
+                    };
                     row *= power * values[2][point];
                 }
                 let left = surfaces[0].states.slice(s![.., from.clone()]);

@@ -45,7 +45,7 @@ use rgmin::{Control, FireKind, Method, Report, Solver};
 use rgsaddle::SparsityPattern;
 
 use crate::action::{choose_action_stepper, ActionStepper};
-use crate::chirped_hill::ChirpedHillConfig;
+use crate::chirped_hill::{ChirpedHillConfig, HillSector, LobattoBasis};
 use crate::error::SiError;
 use crate::pbc::{con_cell, displacement, prepare_cell};
 use crate::pes::{Pes, PesDeriv};
@@ -354,43 +354,12 @@ impl ChirpedOrbitDlpack {
                 "ChirpedOrbitDlpack::sample: c_modes length must equal n_modes * d",
             ));
         }
-        let h = 1.0 / (2 * n_modes) as f64;
-        let u_vec: Vec<f64> = (0..m_quad).map(|m| (m as f64) * h).collect();
-        let w_vec: Vec<f64> = (0..m_quad)
-            .map(|m| {
-                if m == 0 || m + 1 == m_quad {
-                    0.5 * h
-                } else {
-                    h
-                }
-            })
-            .collect();
+        let basis = LobattoBasis::new(HillSector::EvenNeumann, n_modes);
+        let q_flat = basis.path(c_modes, d);
+        let dq_flat = basis.velocity(c_modes, d);
+        let (u_vec, w_vec) = (basis.nodes, basis.weights);
         let tau_vec: Vec<f64> = u_vec.iter().map(|&u| config.schedule.tau(u)).collect();
         let a_vec: Vec<f64> = u_vec.iter().map(|&u| config.schedule.jacobian(u)).collect();
-
-        let pi = std::f64::consts::PI;
-        let sqrt2 = std::f64::consts::SQRT_2;
-        let mut q_flat = vec![0.0; m_quad * d];
-        let mut dq_flat = vec![0.0; m_quad * d];
-        for m in 0..m_quad {
-            let u = u_vec[m];
-            for n in 0..n_modes {
-                let (phi, dphi) = if n == 0 {
-                    (1.0, 0.0)
-                } else {
-                    let nf = n as f64;
-                    (
-                        sqrt2 * (nf * pi * u).cos(),
-                        -sqrt2 * nf * pi * (nf * pi * u).sin(),
-                    )
-                };
-                for alpha in 0..d {
-                    let c = c_modes[n * d + alpha];
-                    q_flat[m * d + alpha] += c * phi;
-                    dq_flat[m * d + alpha] += c * dphi;
-                }
-            }
-        }
 
         let pes_deriv = pes.try_evaluate(&q_flat, m_quad, d, deriv)?;
         let pes_dlpack = PesDerivDlpack::from_pes_deriv(pes_deriv, m_quad, d)?;
@@ -624,53 +593,14 @@ impl<P: Pes + Send> ChirpedActionObjective<P> {
                 "ChirpedActionObjective: coefficient length mismatch",
             ));
         }
-        let h = 1.0 / (2 * n_modes) as f64;
-        let u_nodes: Vec<f64> = (0..m_quad).map(|m| (m as f64) * h).collect();
-        let u_weights: Vec<f64> = (0..m_quad)
-            .map(|m| {
-                if m == 0 || m + 1 == m_quad {
-                    0.5 * h
-                } else {
-                    h
-                }
-            })
-            .collect();
-        let a_vals: Vec<f64> = u_nodes
+        let basis = LobattoBasis::new(HillSector::EvenNeumann, n_modes);
+        let a_vals: Vec<f64> = basis
+            .nodes
             .iter()
             .map(|&u| self.config.schedule.jacobian(u))
             .collect();
-
-        let pi = std::f64::consts::PI;
-        let sqrt2 = std::f64::consts::SQRT_2;
-        let mut phi = vec![0.0; n_modes * m_quad];
-        let mut dphi = vec![0.0; n_modes * m_quad];
-        for n in 0..n_modes {
-            for m in 0..m_quad {
-                let u = u_nodes[m];
-                if n == 0 {
-                    phi[n * m_quad + m] = 1.0;
-                    dphi[n * m_quad + m] = 0.0;
-                } else {
-                    let nf = n as f64;
-                    phi[n * m_quad + m] = sqrt2 * (nf * pi * u).cos();
-                    dphi[n * m_quad + m] = -sqrt2 * nf * pi * (nf * pi * u).sin();
-                }
-            }
-        }
-
-        let mut q_nodes = vec![0.0; m_quad * d];
-        let mut dq_nodes = vec![0.0; m_quad * d];
-        for m in 0..m_quad {
-            for n in 0..n_modes {
-                let p = phi[n * m_quad + m];
-                let dp = dphi[n * m_quad + m];
-                for alpha in 0..d {
-                    let c = c_modes[n * d + alpha];
-                    q_nodes[m * d + alpha] += c * p;
-                    dq_nodes[m * d + alpha] += c * dp;
-                }
-            }
-        }
+        let q_nodes = basis.path(c_modes, d);
+        let dq_nodes = basis.velocity(c_modes, d);
 
         let got = {
             let mut pes = self
@@ -686,7 +616,7 @@ impl<P: Pes + Send> ChirpedActionObjective<P> {
         let mut action = 0.0;
         let mut grad_c = vec![0.0; n_modes * d];
         for m in 0..m_quad {
-            let wu = u_weights[m];
+            let wu = basis.weights[m];
             let au = a_vals[m];
             let mut kin_m = 0.0;
             for alpha in 0..d {
@@ -695,8 +625,8 @@ impl<P: Pes + Send> ChirpedActionObjective<P> {
             }
             action += wu * (kin_m + au * (got.energy[m] - self.e_ts));
             for n in 0..n_modes {
-                let p = phi[n * m_quad + m];
-                let dp = dphi[n * m_quad + m];
+                let p = basis.values[(n, m)];
+                let dp = basis.slopes[(n, m)];
                 for alpha in 0..d {
                     let dkin_dc = self.masses[alpha] * (dq_nodes[m * d + alpha] / au) * dp;
                     let dpot_dc = au * grad_v[m * d + alpha] * p;
@@ -806,7 +736,7 @@ pub fn chirped_action_solver_step<P: Pes + Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chirped_hill::{ChirpSchedule, HillSector};
+    use crate::chirped_hill::ChirpSchedule;
 
     struct QuarticWell1D;
     impl Pes for QuarticWell1D {

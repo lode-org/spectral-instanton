@@ -19,7 +19,7 @@
 
 use std::time::Instant;
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, repro_dot, repro_sum};
 use serde::Serialize;
 
 use super::fixed_energy::{
@@ -137,8 +137,8 @@ impl Coordinate {
         };
         let difference: Vec<f64> = reactant.iter().zip(product).map(|(r, p)| r - p).collect();
         let over_mass = weighted(&difference);
-        let square = exact_dot_f64(&difference, &difference);
-        let square_over_mass = exact_dot_f64(&difference, &over_mass);
+        let square = repro_dot(&difference, &difference);
+        let square_over_mass = repro_dot(&difference, &over_mass);
         if square_over_mass == 0.0 {
             return Err(SiError::value(
                 "the gradients of the two states are the same, so there is no crossing",
@@ -146,7 +146,7 @@ impl Coordinate {
         }
         // The slopes along the normal, in the coordinate with the mass `mass`.
         let slopes = [reactant, product]
-            .map(|own| exact_dot_f64(own, &over_mass) / square_over_mass * square.sqrt());
+            .map(|own| repro_dot(own, &over_mass) / square_over_mass * square.sqrt());
         let mean = (slopes[0] * slopes[1]).abs().sqrt();
         Ok((square / square_over_mass, mean, square.sqrt()))
     }
@@ -409,7 +409,7 @@ fn against_the_count(
     });
     let distance = instanton.and_then(|instanton| {
         let ratio = instanton / rate;
-        let found = far_from_exact("the instanton rate", ratio.ln())?;
+        let found = far_from_exact("the instanton rate", ln_certified(ratio))?;
         Some(if cut.is_some() {
             format!("the instanton rate, which has no such end, is {ratio:.2} times the weak-coupling rate")
         } else {
@@ -466,7 +466,7 @@ impl StatisticalCrossing {
         };
         let (reactant, crossing) = (body(0)?, body(1)?);
         let log_quanta = |body: &Body| {
-            exact_sum_f64(
+            repro_sum(
                 &body
                     .omega
                     .iter()
@@ -476,7 +476,7 @@ impl StatisticalCrossing {
         };
         let quantum = exp_certified(log_quanta(&reactant) - log_quanta(&crossing));
         let level = data.height_kcal_mol * KCAL_MOL
-            + 0.5 * (exact_sum_f64(&crossing.omega) - exact_sum_f64(&reactant.omega));
+            + 0.5 * (repro_sum(&crossing.omega) - repro_sum(&reactant.omega));
         Ok(Self {
             reactant,
             crossing,
@@ -570,7 +570,7 @@ impl StatisticalCrossing {
                     terms.push(count * probability);
                 }
             }
-            Ok([exact_sum_f64(&terms), largest])
+            Ok([repro_sum(&terms), largest])
         };
         // The levels of the vibrations and of one angular momentum lie apart. Their density is
         // that of steepest descent, which is smooth.
@@ -621,7 +621,7 @@ impl StatisticalCrossing {
                 terms.push(count * self.probability(Passage::WeakCoupling, left, coupling)?);
             }
         }
-        Ok(exact_sum_f64(&terms))
+        Ok(repro_sum(&terms))
     }
 
     /// Density of states of the reactant by steepest descent, and its `beta`.
@@ -809,7 +809,7 @@ impl StatisticalCrossing {
                     }
                 }
             }
-            Ok([terms, squares].map(|own| exact_sum_f64(&own)))
+            Ok([terms, squares].map(|own| repro_sum(&own)))
         };
         let mut parts = 4;
         let [mut value, _] = integral(parts)?;
@@ -850,7 +850,7 @@ impl StatisticalCrossing {
                     * self.probability(Passage::WeakCoupling, energy, coupling)?)
             })
             .collect();
-        let ratio = exact_sum_f64(&terms?);
+        let ratio = repro_sum(&terms?);
         if ratio <= MOST_LEVELS_OVER_ENERGIES {
             return Ok(());
         }
@@ -1056,6 +1056,7 @@ pub(super) fn thermal_cells(row: &CrossingThermalRecord) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::crossed_lines::airy;
+    use rgsafemath_core::exact_sum_f64;
 
     const REACTANT: [f64; 9] = [
         848.04, 853.84, 1121.78, 1122.13, 1229.91, 1238.5, 2676.06, 2683.03, 2685.26,

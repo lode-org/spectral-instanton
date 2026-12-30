@@ -49,6 +49,7 @@ use faer::{c64, Conj, Mat};
 use maryada::{Interval, IntervalOps};
 
 use crate::error::SiError;
+use rgsafemath_core::exp_certified;
 
 /// Real symmetric matrix stored by rows inside its envelope: row `i` holds
 /// columns `first[i] ..= i`.
@@ -695,8 +696,13 @@ impl ThermalModel {
     pub fn boltzmann(&self, temperature: f64) -> (f64, f64) {
         let beta = 1.0 / (KB_HARTREE * temperature);
         let z = ((2.0 * self.mass / 3.0) / (2.0 * std::f64::consts::PI * beta)).sqrt()
-            * self.levels.iter().map(|&v| (-beta * v).exp()).sum::<f64>();
-        let fac = (-beta * self.energies[0]).exp() / (2.0 * std::f64::consts::PI * z) * RATE_UNIT;
+            * self
+                .levels
+                .iter()
+                .map(|&v| exp_certified(-beta * v))
+                .sum::<f64>();
+        let fac =
+            exp_certified(-beta * self.energies[0]) / (2.0 * std::f64::consts::PI * z) * RATE_UNIT;
         (beta, fac)
     }
 
@@ -714,7 +720,7 @@ impl ThermalModel {
             .map(|&t| {
                 let (beta, fac) = self.boltzmann(t);
                 (0..n)
-                    .map(|i| w[i] * (-beta * (e[i] - e[0])).exp() * fac)
+                    .map(|i| w[i] * exp_certified(-beta * (e[i] - e[0])) * fac)
                     .collect()
             })
             .collect())
@@ -817,7 +823,7 @@ pub fn rule_rates(
             let (beta, fac) = model.boltzmann(t);
             let dot = |v: &[f64]| {
                 fac * (0..n)
-                    .map(|i| weights[i] * (-beta * (energies[i] - e0)).exp() * v[i])
+                    .map(|i| weights[i] * exp_certified(-beta * (energies[i] - e0)) * v[i])
                     .sum::<f64>()
             };
             let (o, lo, hi) = (dot(original), dot(lower).max(0.0), dot(upper));

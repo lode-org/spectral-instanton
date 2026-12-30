@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::{LN_2, PI, SQRT_2};
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{exp_certified, expm1_certified, ln_certified, ln_gamma_certified, repro_sum};
 use serde::Serialize;
 
 use super::KCAL_MOL;
@@ -330,7 +330,7 @@ impl Rest {
                 0.5 * sum * (pair[1].energy - pair[0].energy)
             })
             .collect();
-        largest + ln_certified(exact_sum_f64(&parts))
+        largest + ln_certified(repro_sum(&parts))
     }
 }
 
@@ -547,7 +547,10 @@ impl LowestLevels {
             for one in &self.levels {
                 let above = energy - one.energy;
                 if above > 0.0 {
-                    let density = scale * above.powf(power - 1.0) / libm::tgamma(power);
+                    let density = scale
+                        * exp_certified(
+                            (power - 1.0) * ln_certified(above) - ln_gamma_certified(power),
+                        );
                     let error = one.error + self.change_of_shape;
                     let part = CountedPart::new(one.log, one.log_factor.unwrap_or(0.0), error);
                     sum = sum.plus(density, part);

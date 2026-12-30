@@ -12,7 +12,7 @@
 //! stiff. What is left is the force along the shift as a function of one
 //! variable.
 
-use super::{norm, scaled, Pes, Search, SiError, FIRST_STEP};
+use super::{norm2, scaled, Pes, Search, SiError, FIRST_STEP};
 
 /// Most values of the shift.
 const SHIFTS: usize = 40;
@@ -49,7 +49,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
             let (there, _) = self.amplitude(&along)?;
             // The orbit is a maximum of the action along the shift.
             let change = there.slope / there.curvature.abs();
-            let size = change.abs() * norm(&there.tangent) / self.unit;
+            let size = change.abs() * norm2(&there.tangent) / self.unit;
             if !size.is_finite() {
                 break;
             }

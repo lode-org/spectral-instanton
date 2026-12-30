@@ -14,6 +14,7 @@ use super::mat2::{scale2x2, Mat2};
 use super::propagator::Propagator;
 use super::reference_element::Element;
 use super::Refusal;
+use rgsafemath_core::ln_certified;
 
 /// Discretization of one panel, the same for all four panels.
 #[derive(Debug, Clone)]
@@ -258,7 +259,7 @@ impl HalfRing {
             let rate = time_of(e).rate;
             let next = row_times(row, &part.value);
             let scale = magnitude(next)?;
-            ln_amplitude += part.scale + scale.ln();
+            ln_amplitude += part.scale + ln_certified(scale);
             self.time_scale += (rate * part.scale).abs();
             let inverse = scale.recip();
             let [by_length, by_length_twice] = &part.by_length;
@@ -281,7 +282,7 @@ impl HalfRing {
         }
         let time = row_t[spec.end] / amplitude;
         self.sign = amplitude.signum();
-        self.action -= ln_amplitude + amplitude.abs().ln();
+        self.action -= ln_amplitude + ln_certified(amplitude.abs());
         self.time[0] -= time;
         self.time[1] -= row_tt[spec.end] / amplitude - time * time;
 

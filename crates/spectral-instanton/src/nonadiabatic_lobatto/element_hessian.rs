@@ -24,7 +24,7 @@ use faer::linalg::matmul::matmul;
 use faer::linalg::solvers::{PartialPivLu, Solve};
 use faer::{c64, Accum, Mat, MatMut, MatRef, Par};
 use ndarray::Array2;
-use rgsafemath_core::{blue_norm2, exact_dot_f64};
+use rgsafemath_core::{blue_norm2, hypot_certified, repro_dot};
 
 use super::mesh::PanelLayout;
 use super::path_hessian::{require_memory, Entries, PathHessian, Response, ShapePair};
@@ -271,7 +271,7 @@ impl ElementHessian {
                 "the second derivatives by the path are singular",
             ));
         }
-        let curvature = self.time - exact_dot_f64(&self.coupling, &relaxation);
+        let curvature = self.time - repro_dot(&self.coupling, &relaxation);
         Ok((curvature, relaxation))
     }
 
@@ -766,8 +766,8 @@ impl ElementSpectrum {
                 }
             }
         }
-        let at_time = exact_dot_f64(&hessian.coupling, own) + hessian.time * time;
-        let slope = norm(&image).hypot(at_time);
+        let at_time = repro_dot(&hessian.coupling, own) + hessian.time * time;
+        let slope = hypot_certified(norm(&image), at_time);
         let gradient = Mat::from_fn(solver.size(), 2, |i, j| {
             if i < n && j == 0 {
                 gradient[i]

@@ -36,6 +36,12 @@
 
 use std::f64::consts::PI;
 
+use rgsafemath_core::{
+    atan2_certified, cos_certified, exp_certified, expm1_certified, hypot_certified, ln_certified,
+    pow_certified, sin_certified, sincos_certified, sinh_certified, sinpi_certified, tan_certified,
+    tanh_certified,
+};
+
 use crate::cbe::SaddleModes;
 use crate::cold::{system_motion, ColdSystem};
 use crate::degenerate_pair::Paired;
@@ -118,7 +124,7 @@ struct Volume(Vec<f64>);
 impl Volume {
     /// In the direction at `angle` from this one to `other`.
     fn toward(&self, other: &Self, angle: f64) -> Self {
-        let (sin, cos) = angle.sin_cos();
+        let (sin, cos) = sincos_certified(angle);
         let slopes = self.0.iter().zip(&other.0);
         Self(slopes.map(|(a, b)| cos * a + sin * b).collect())
     }
@@ -338,20 +344,31 @@ impl LooseModes {
             if other < k && loose.contains(&other) {
                 continue;
             }
-            let mut at = |angle: f64| relaxed(&[(k, angle.cos()), (other, angle.sin())]);
+            let mut at =
+                |angle: f64| relaxed(&[(k, cos_certified(angle)), (other, sin_certified(angle))]);
             let [first, quartic] = at(0.0)?;
             let (cubic, quartic, ripple, start) = match partner.fold {
                 3 => {
                     let [second, across] = at(0.5 * PI)?;
                     // `cos 3φ` and `sin 3φ` are 0 and -1 there.
-                    let start = (-second).atan2(first) / 3.0;
-                    (first.hypot(second), 0.5 * (quartic + across), 0.0, start)
+                    let start = atan2_certified(-second, first) / 3.0;
+                    (
+                        hypot_certified(first, second),
+                        0.5 * (quartic + across),
+                        0.0,
+                        start,
+                    )
                 }
                 4 => {
                     let ([_, between], [_, diagonal]) = (at(PI / 8.0)?, at(PI / 4.0)?);
                     let mean = 0.5 * (quartic + diagonal);
                     let (cos, sin) = (quartic - mean, between - mean);
-                    (0.0, mean, cos.hypot(sin), sin.atan2(cos) / 4.0)
+                    (
+                        0.0,
+                        mean,
+                        hypot_certified(cos, sin),
+                        atan2_certified(sin, cos) / 4.0,
+                    )
                 }
                 _ => (0.0, quartic, 0.0, 0.0),
             };
@@ -490,8 +507,8 @@ impl LooseModes {
     fn at_top(&self, ratio: f64, quartic: f64) -> Result<f64, SiError> {
         let a = self.quartic_scale() / quartic;
         let phi = (1.0 - ratio) * (a / ratio).sqrt();
-        let pair = PI * ratio / (PI * ratio).sin() * PI.sqrt() * phi;
-        Ok(pair.ln() + ln_erfcx(phi)?)
+        let pair = PI * ratio / sinpi_certified(ratio) * PI.sqrt() * phi;
+        Ok(ln_certified(pair) + ln_erfcx(phi)?)
     }
 }
 
@@ -555,10 +572,13 @@ fn fluctuations(curvature: f64, quarter: f64) -> [f64; 2] {
     }
     let x = square.abs().sqrt();
     if square > 0.0 {
-        let log = x + (-(-2.0 * x).exp_m1() / (2.0 * x)).ln();
-        [(x / x.tanh() - 1.0) / curvature, log]
+        let log = x + ln_certified(-expm1_certified(-2.0 * x) / (2.0 * x));
+        [(x / tanh_certified(x) - 1.0) / curvature, log]
     } else {
-        [(x / x.tan() - 1.0) / curvature, (x.sin() / x).ln()]
+        [
+            (x / tan_certified(x) - 1.0) / curvature,
+            ln_certified(sin_certified(x) / x),
+        ]
     }
 }
 
@@ -603,7 +623,7 @@ impl Mode {
     /// Share of a size that is not zero-point motion, `x / sinh x`.
     fn classical(&self, beta: f64) -> f64 {
         let x = 0.5 * beta * self.curvature.sqrt();
-        x / x.sinh()
+        x / sinh_certified(x)
     }
 
     /// `ln` of the integral over the mode over that of its parabola.
@@ -644,14 +664,14 @@ impl Mode {
                 .map(|i| {
                     let angle = 2.0 * PI * i as f64 / DIRECTIONS as f64;
                     let volume = self.volume.toward(&plane.volume, plane.start + angle);
-                    let cubic = self.cubic * (3.0 * angle).cos();
-                    let ripple = plane.ripple * (4.0 * angle).cos();
+                    let cubic = self.cubic * cos_certified(3.0 * angle);
+                    let ripple = plane.ripple * cos_certified(4.0 * angle);
                     self.side(beta, [cubic, self.quartic, ripple], &more, |x| {
                         x * volume.at(x / width).max(0.0)
                     })
                 })
                 .sum();
-            return (sum / DIRECTIONS as f64).ln();
+            return ln_certified(sum / DIRECTIONS as f64);
         }
         let both: f64 = [1.0, -1.0]
             .iter()
@@ -661,7 +681,7 @@ impl Mode {
                 })
             })
             .sum();
-        (both / (2.0 * PI).sqrt()).ln()
+        ln_certified(both / (2.0 * PI).sqrt())
     }
 
     /// `∫ weight e^{-βV}` over one side of the mode, in thermal widths. It ends
@@ -675,7 +695,7 @@ impl Mode {
         weight: impl Fn(f64) -> f64,
     ) -> f64 {
         let thermal = beta * self.curvature;
-        let third = beta * cubic / thermal.powf(1.5) / 6.0;
+        let third = beta * cubic / pow_certified(thermal, 1.5) / 6.0;
         let scale = beta / (thermal * thermal) / 24.0;
         let fourth = beta * (quartic + ripple) / (thermal * thermal) / 24.0;
         let energy = |x: f64| {
@@ -689,7 +709,7 @@ impl Mode {
             let highest = |a: &usize, b: &usize| levels[*a].total_cmp(&levels[*b]);
             (0..=POINTS).max_by(highest).unwrap_or(POINTS)
         });
-        let value = |i: usize| weight(at(i)) * (-levels[i]).exp();
+        let value = |i: usize| weight(at(i)) * exp_certified(-levels[i]);
         (0..end)
             .map(|i| 0.5 * (value(i) + value(i + 1)) * (at(i + 1) - at(i)))
             .sum()
@@ -1008,7 +1028,7 @@ mod tests {
     /// `x / sinh x` of the mode at `ratio` times the crossover `β`.
     fn share(ratio: f64) -> f64 {
         let x = PI * ratio * PLANE.lambda.sqrt() / PLANE.omega;
-        x / x.sinh()
+        x / sinh_certified(x)
     }
 
     #[test]
@@ -1307,8 +1327,8 @@ mod tests {
                     let (a, b) = ((f64::from(i) + 0.5) * step, (f64::from(j) + 0.5) * step);
                     let (r, angle) = (a.hypot(b), b.atan2(a) - 0.3);
                     let energy = 0.5 * mode.curvature * r * r
-                        + cubic * r.powi(3) * (3.0 * angle).cos() / 6.0
-                        + (mode.quartic + ripple * (4.0 * angle).cos()) * r.powi(4) / 24.0;
+                        + cubic * r.powi(3) * cos_certified(3.0 * angle) / 6.0
+                        + (mode.quartic + ripple * cos_certified(4.0 * angle)) * r.powi(4) / 24.0;
                     let volume = (1.0 + 0.002 * a - 0.004 * b) * (1.0 + 0.003 * a + 0.001 * b);
                     if energy * beta < TOP {
                         sum += volume.max(0.0) * (-beta * energy).exp() * step * step;

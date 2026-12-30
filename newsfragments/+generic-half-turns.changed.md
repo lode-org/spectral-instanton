@@ -1,0 +1,1 @@
+In `generic-pes-rate`, the cosines and sines of the ring eigenvalues come from the half-turn kernels of rgsafemath, which reduce the angle without rounding. `spring_ring_kept_log` evaluates its closed form in place of a sum over the beads.

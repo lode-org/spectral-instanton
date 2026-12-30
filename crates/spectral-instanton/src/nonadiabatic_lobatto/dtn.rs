@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 
 use ndarray::{Array1, Array2};
-use rgsafemath_core::{exact_sum_f64, gamma, log_sinh_positive};
+use rgsafemath_core::{gamma, ln_certified, log_sinh_positive, repro_sum};
 
 use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};
 use super::mesh::{OrbitSamples, PanelMesh, Shares, SurfaceCalls, TimeCurvature};
@@ -159,7 +159,7 @@ impl Panel {
             Array2::from_diag(&entries)
         };
         let logs =
-            |entry: fn(&Self) -> f64| exact_sum_f64(&panels.iter().map(entry).collect::<Vec<_>>());
+            |entry: fn(&Self) -> f64| repro_sum(&panels.iter().map(entry).collect::<Vec<_>>());
         let size: f64 = panels.iter().map(|p| p.log_det_neg_delta.0.abs()).sum();
         Self {
             dirichlet: diagonal(|panel| &panel.dirichlet),
@@ -706,7 +706,7 @@ pub(super) fn path_fluctuations(
         -plus.log_det,
         -minus.log_det,
     ];
-    let log_prefactor_ratio = 0.5 * exact_sum_f64(&terms);
+    let log_prefactor_ratio = 0.5 * repro_sum(&terms);
     let size: f64 = terms.iter().map(|term| term.abs()).sum();
     let errors = first_error + second_error + plus.rounding + minus.rounding;
     if !log_prefactor_ratio.is_finite() {
@@ -720,9 +720,15 @@ pub(super) fn path_fluctuations(
         let own = row_major(&twisted(&panels, &hop.rigid, beta)?);
         let logs: Vec<f64> = linalg::eigvalsh_values(&own, hop.modes)?
             .iter()
-            .map(|value| if *value > 0.0 { value.ln() } else { f64::NAN })
+            .map(|value| {
+                if *value > 0.0 {
+                    ln_certified(*value)
+                } else {
+                    f64::NAN
+                }
+            })
             .collect();
-        log_det_g_rigid_path += exact_sum_f64(&logs);
+        log_det_g_rigid_path += repro_sum(&logs);
         moments_path = principal_moments(&twisted(&panels, &turns(place, masses)?, beta)?)?;
     }
     let determinant = DtnTwoPanelResult {
@@ -816,7 +822,10 @@ pub fn dtn_scaling_stability_probe(
             let block = condense(&element, half / count as f64, 1, &unit)?;
             let exact = -(LN_2 + log_sinh_positive(0.5 * beta_omega));
             let factor = |log_delta: f64, neumann: f64, dirichlet: f64| {
-                0.5 * (2.0 * log_delta - 4.0 * LN_2 - neumann.ln() - dirichlet.ln())
+                0.5 * (2.0 * log_delta
+                    - 4.0 * LN_2
+                    - ln_certified(neumann)
+                    - ln_certified(dirichlet))
             };
             let error = |value: f64| ((value - exact) / exact.abs().max(1.0)).abs();
 
@@ -838,7 +847,7 @@ pub fn dtn_scaling_stability_probe(
                 dirichlet = inner - square / held;
                 neumann = inner - square / free;
             }
-            let raw = factor(delta.ln(), neumann, dirichlet);
+            let raw = factor(ln_certified(delta), neumann, dirichlet);
             let raw_log_prefactor = raw.is_finite().then_some(raw);
             Ok(DtnStabilityRow {
                 beta_omega,

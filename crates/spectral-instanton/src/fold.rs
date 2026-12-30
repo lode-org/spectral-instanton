@@ -7,6 +7,8 @@
 //! on the CBE or double-well path.
 
 use crate::galerkin::cc_grid;
+use crate::harmonics::half_turns;
+use rgsafemath_core::cospi_certified;
 
 /// Quadrature nodes and weights, built once for a fixed half-period grid.
 #[derive(Clone, Debug)]
@@ -56,6 +58,6 @@ pub fn tabulated_cosine(table: &CcTable, k: usize) -> Vec<f64> {
     table
         .theta
         .iter()
-        .map(|theta| (k as f64 * theta).cos())
+        .map(|theta| cospi_certified(k as f64 * half_turns(*theta)))
         .collect()
 }

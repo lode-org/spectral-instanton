@@ -72,7 +72,7 @@ fn displaced(minimum: &[f64], widths: &[f64], along: &[f64]) -> Vec<f64> {
     minimum
         .iter()
         .zip(rows)
-        .map(|(x, row)| x + exact_dot_f64(row, along))
+        .map(|(x, row)| x + repro_dot(row, along))
         .collect()
 }
 
@@ -220,7 +220,7 @@ impl FittedMolecule {
         let columns = (0..n).map(|mode| {
             let rows = hessian.chunks_exact(masses.len());
             let along = column(mode);
-            let product: Vec<f64> = rows.map(|row| exact_dot_f64(row, &along)).collect();
+            let product: Vec<f64> = rows.map(|row| repro_dot(row, &along)).collect();
             in_widths(&product, &widths)
         });
         let differences = widths

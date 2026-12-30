@@ -24,9 +24,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use rgsafemath_core::{exp_certified, hypot_certified, ln1p_certified, ln_certified};
+
 use faer::c64;
 use rayon::prelude::*;
-use rgsafemath_core::ln_certified;
 
 use super::noise::Signs;
 use super::real_time::{ComplexSurface, Followed, RealTime, TimeIntegral, Unsure, INSTANTON, SUMMED};
@@ -273,7 +274,7 @@ fn complex(x: &[f64]) -> Vec<c64> {
 
 /// `ln(2 sinh(x / 2))`
 fn log_quantum(x: f64) -> f64 {
-    0.5 * x + (-(-x).exp()).ln_1p()
+    0.5 * x + ln1p_certified(-exp_certified(-x))
 }
 
 /// What the noise of a number by the orders above those of the fit depends on.
@@ -401,7 +402,7 @@ fn solve_positive(matrix: &[f64], right: &[f64]) -> Result<(Vec<f64>, f64), SiEr
     let factor = linalg::factor_spd(&scaled, n).map_err(failed)?;
     let solution = linalg::solve_spd(&factor, &right).map_err(failed)?;
     let solution = solution.iter().zip(&sizes).map(|(v, s)| v / s).collect();
-    let half_log: f64 = sizes.iter().map(|s| s.ln()).sum();
+    let half_log: f64 = sizes.iter().map(|&s| ln_certified(s)).sum();
     Ok((solution, 0.5 * factor.log_det() + half_log))
 }
 
@@ -640,7 +641,7 @@ impl FittedSurfaces {
             self.off_energies(&reactant, &around[0]),
             self.off_energies(&product, &around[1]),
         ];
-        self.noise = self.noise.hypot(apart[0].max(apart[1]));
+        self.noise = hypot_certified(self.noise, apart[0].max(apart[1]));
         let mut hessian = vec![0.0; d * d];
         let mut differences = Vec::new();
         for (i, (length, [down, up])) in self.lengths.iter().zip(&around[1]).enumerate() {
@@ -751,7 +752,10 @@ impl FittedSurfaces {
                 let size = curvature.hessian[i * d + i] * curvature.hessian[j * d + j];
                 let left = curvature.share * size.abs().sqrt();
                 let own = DIFFERENCED * self.noise / curvature.step;
-                noise.push((own * self.lengths[i] * self.lengths[j]).hypot(left));
+                noise.push(hypot_certified(
+                    own * self.lengths[i] * self.lengths[j],
+                    left,
+                ));
             }
         } else {
             self.states[state].geometries += 1;
@@ -859,7 +863,8 @@ impl FittedSurfaces {
             }
             let (solved, half_log) = solve_positive(&matrix, &own.values)?;
             let [size, growth] = sizes;
-            let hyper = ((growth / 0.3).ln() / 0.7).powi(2) + ((size / 0.5).ln() / 0.7).powi(2);
+            let hyper = (ln_certified(growth / 0.3) / 0.7).powi(2)
+                + (ln_certified(size / 0.5) / 0.7).powi(2);
             Ok(-0.5 * dot(&own.values, &solved) - half_log - 0.5 * hyper)
         };
         let sizes = likely_sizes(likelihood)?;

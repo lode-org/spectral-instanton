@@ -26,12 +26,15 @@
 
 use std::f64::consts::{PI, SQRT_2};
 
-use crate::chirp::ChirpMap;
+use crate::chirp::{cosine_series, ChirpMap};
+use crate::linalg::dot;
 use crate::cold::system_motion;
 use crate::error::SiError;
+use crate::harmonics::{cosine_table, half_turns};
 use crate::pes::unit_directions;
 use crate::spectral::ExternalMotion;
 use crate::{linalg, ColdSystem};
+use rgsafemath_core::{cospi_certified, hypot_certified, sinpi_certified, tanh_certified};
 
 /// Stretches of the orbit whose errors are added by size.
 const GROUPS: usize = 8;
@@ -72,14 +75,7 @@ impl Orbit {
     /// Derivative of the order `order`, at most two, by the mapped coordinate.
     pub fn derivative_mapped(&self, phi: f64, order: u32) -> Vec<f64> {
         let d = self.coeff.len() / self.k_count;
-        let mut x = vec![0.0; d];
-        for (k, row) in self.coeff.chunks_exact(d).enumerate() {
-            let basis = self.map.basis(k, phi, order);
-            for (x, c) in x.iter_mut().zip(row) {
-                *x += basis * c;
-            }
-        }
-        x
+        cosine_series(&self.coeff, self.k_count, d, self.map, phi, order)
     }
 
     /// `∮ p dq` over the period `beta`. The angle of a mapped orbit is not
@@ -213,7 +209,7 @@ pub(crate) fn product_noise(order: i32) -> f64 {
         return central;
     }
     // `(4 a - b) / 3`, where `b` has twice the step of `a`.
-    (4.0 * central).hypot(0.5 * central) / 3.0
+    hypot_certified(4.0 * central, 0.5 * central) / 3.0
 }
 
 fn finite(error: f64) -> Result<f64, SiError> {
@@ -256,10 +252,6 @@ fn measure(
         Measured { hessian, error }
     };
     Ok(products.chunks(d).map(at_place).collect())
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
 /// Internal modes of the saddle with the mass-weighted Hessian `hessian`:
@@ -509,7 +501,7 @@ fn saddle_response(
             continue;
         }
         let omega = value.sqrt();
-        let slope = beta / (4.0 * omega * (0.5 * beta * omega).tanh());
+        let slope = beta / (4.0 * omega * tanh_certified(0.5 * beta * omega));
         for a in 0..d {
             for b in 0..d {
                 out[a * d + b] += slope * v[a] * v[b];
@@ -557,22 +549,25 @@ impl Field {
         let mut x = Vec::with_capacity(n * d);
         // Hessian at each node of `theta` from the measured ones.
         let mut weights = vec![0.0; n * points];
+        let measured: Vec<f64> = (0..points)
+            .map(|i| PI * (i as f64 + 0.5) / points as f64)
+            .collect();
+        let measured = cosine_table(&measured, points);
         for (theta, row) in theta.iter().zip(weights.chunks_exact_mut(points)) {
             let phi = orbit.map.forward(*theta)?;
             x.extend(orbit.at_mapped(phi));
-            for (i, w) in row.iter_mut().enumerate() {
-                let at = PI * (i as f64 + 0.5) / points as f64;
-                let series: f64 = (1..points)
-                    .map(|k| 2.0 * (k as f64 * at).cos() * (k as f64 * phi).cos())
-                    .sum();
+            let here = cosine_table(&[phi], points);
+            for (w, there) in row.iter_mut().zip(measured.chunks_exact(points)) {
+                let series: f64 = (1..points).map(|k| 2.0 * there[k] * here[k]).sum();
                 *w = (1.0 + series) / points as f64;
             }
         }
         let mut harmonics = vec![0.0; 2 * waves * d * d];
+        let cosines = cosine_table(&theta, 2 * waves);
         for (m, harmonic) in harmonics.chunks_exact_mut(d * d).enumerate() {
             for (i, hessian) in hessians.iter().enumerate() {
                 let c = (0..n)
-                    .map(|j| (m as f64 * theta[j]).cos() * weights[j * points + i])
+                    .map(|j| cosines[j * 2 * waves + m] * weights[j * points + i])
                     .sum::<f64>()
                     / n as f64;
                 for (h, v) in harmonic.iter_mut().zip(*hessian) {
@@ -616,11 +611,11 @@ impl Parity {
     }
 
     fn at(self, k: usize, theta: f64) -> f64 {
-        let angle = self.wave(k) as f64 * theta;
+        let angle = self.wave(k) as f64 * half_turns(theta);
         match self {
             Self::Even if k == 0 => 1.0,
-            Self::Even => SQRT_2 * angle.cos(),
-            Self::Odd => SQRT_2 * angle.sin(),
+            Self::Even => SQRT_2 * cospi_certified(angle),
+            Self::Odd => SQRT_2 * sinpi_certified(angle),
         }
     }
 }
@@ -784,7 +779,7 @@ fn zero_modes(
                 // into the sines of its velocity.
                 Parity::Odd => {
                     let wave = parity.wave(k) as f64;
-                    wave * (wave * theta).cos()
+                    wave * cospi_certified(wave * half_turns(*theta))
                 }
             };
             for (out, field) in rows.iter_mut().zip(field) {

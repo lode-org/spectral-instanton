@@ -27,12 +27,18 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
-use rgsafemath_core::dot2;
+use rgsafemath_core::{acos_certified, cospi_certified, dot2};
 
-use crate::carried::{invariant_hessian, rigid_basis, rigid_columns, NodalCurvature};
+use crate::carried::{
+    expect_invariant_hessians, invariant_hessian, rigid_basis, rigid_columns, NodalCurvature,
+};
+use crate::counter::CallCounter;
 use crate::error::SiError;
+use crate::harmonics::half_turns;
+use crate::linalg;
 use crate::pes::{
-    dense_hessian, whole_hessian, BernsteinOrbit, DirectionalProduct, Pes, PesDeriv, Phase,
+    dense_hessian, unit_directions, whole_hessian, BernsteinOrbit, DirectionalProduct, Pes,
+    PesDeriv, Phase,
 };
 use crate::rigid::RigidSymmetry;
 
@@ -60,6 +66,11 @@ const PAIR: f64 = 0.1;
 /// have beside what the gradient says, in a molecule that turns freely.
 const RIGID_MISFIT: f64 = 1.0e-4;
 
+/// The same for products with noise, by what one of them changes when other
+/// evaluations of the surface give it. With half the step, a differenced product
+/// has twice the noise and at most a quarter of the step error.
+const RIGID_NOISE: f64 = 2.0;
+
 fn rounding_of(x: &[f64]) -> f64 {
     SAME_PLACE * x.iter().fold(0.0_f64, |most, value| most.max(value.abs()))
 }
@@ -69,9 +80,10 @@ fn same_place(a: &[f64], b: &[f64], apart: f64) -> bool {
 }
 
 /// Whether the Hessian at `x` gives a rigid motion what the gradient there says
-/// ([`rigid_columns`]). It takes one product. A surface with an outer field,
-/// or one that is no molecule at all, fails this. `stiffest` is the largest
-/// mass-weighted curvature of the saddle.
+/// ([`rigid_columns`]). It takes one product, and a second one where the first
+/// fails and may do so by its noise. A surface with an outer field, or one that
+/// is no molecule at all, fails this. `stiffest` is the largest mass-weighted
+/// curvature of the saddle or of another Hessian of the system.
 pub(crate) fn rigid_motions_are_free<P: Pes>(
     surface: &mut P,
     masses: &[f64],
@@ -93,12 +105,81 @@ pub(crate) fn rigid_motions_are_free<P: Pes>(
     if product.len() != d {
         return Err(SiError::value("directional product length"));
     }
-    let (mut misfit, mut length) = (0.0, 0.0);
-    for i in 0..d {
-        misfit += (product[i] - image[i]).powi(2) / masses[i];
-        length += motion[i] * motion[i] * masses[i];
+    let apart = |a: &[f64], b: &[f64]| -> f64 {
+        let squares = (0..d).map(|i| (a[i] - b[i]).powi(2) / masses[i]);
+        squares.sum::<f64>().sqrt()
+    };
+    let length: f64 = (0..d).map(|i| motion[i] * motion[i] * masses[i]).sum();
+    let misfit = apart(&product, &image);
+    if misfit <= RIGID_MISFIT * stiffest * length.sqrt() {
+        return Ok(true);
     }
-    Ok(misfit.sqrt() <= RIGID_MISFIT * stiffest * length.sqrt())
+    let Some(other) = surface.independent_product(x, &motion)? else {
+        return Ok(false);
+    };
+    if other.len() != d {
+        return Err(SiError::value("directional product length"));
+    }
+    Ok(misfit <= RIGID_NOISE * apart(&product, &other))
+}
+
+/// The answers of [`measured_at`].
+#[derive(Default)]
+pub(crate) struct Measured {
+    pub(crate) hessians: Vec<Vec<f64>>,
+    /// Whether the surface made some of them itself.
+    pub(crate) whole: bool,
+    /// The gradients behind the Hessians along rigid motions, one after another.
+    pub(crate) gradients: Vec<f64>,
+}
+
+/// The Hessian at each of `points`: the surface's own [`Pes::whole_hessian`], in
+/// a `molecule` that turns freely that of [`invariant_hessian`], and otherwise
+/// one from a product for each coordinate. One call gives all gradients, and all
+/// products are announced together.
+pub(crate) fn measured_at<P: Pes + ?Sized>(
+    surface: &mut P,
+    points: &[Vec<f64>],
+    molecule: bool,
+    asked: &mut CallCounter,
+) -> Result<Measured, SiError> {
+    let mut found = Measured::default();
+    // The first point tells whether the surface has whole Hessians.
+    for x in points {
+        match whole_hessian(surface, x)? {
+            Some(hessian) => found.hessians.push(hessian),
+            None => break,
+        }
+    }
+    found.whole = !found.hessians.is_empty();
+    let left = &points[found.hessians.len()..];
+    let Some(d) = left.first().map(Vec::len) else {
+        return Ok(found);
+    };
+    if !molecule {
+        if !surface.has_directional_second_derivative() {
+            surface.expect_products(&mut left.iter().flat_map(|x| unit_directions(x)));
+        }
+        for x in left {
+            asked.add_products(d);
+            found.hessians.push(dense_hessian(surface, x)?);
+        }
+        return Ok(found);
+    }
+    asked.add(left.len(), 1);
+    found.gradients = surface
+        .try_evaluate(&left.concat(), left.len(), d, 1)?
+        .gradient
+        .filter(|gradients| gradients.len() == left.len() * d)
+        .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
+    let gradients = found.gradients.chunks_exact(d);
+    let nodes = left.iter().map(Vec::as_slice).zip(gradients);
+    expect_invariant_hessians(surface, &mut nodes.clone());
+    for (x, gradient) in nodes {
+        let hessian = invariant_hessian(surface, x, gradient, &mut asked.hessian)?;
+        found.hessians.push(hessian);
+    }
+    Ok(found)
 }
 
 /// A number that sorts in a map as `f64::total_cmp` does.
@@ -514,16 +595,11 @@ fn squared_difference(window: &[(f64, &[f64])]) -> f64 {
         .collect();
     let norm = weights.iter().map(|w| w * w).sum::<f64>().sqrt();
     weights.iter_mut().for_each(|weight| *weight /= norm);
-    (0..window[0].1.len())
-        .map(|ab| {
-            let difference: f64 = window
-                .iter()
-                .zip(&weights)
-                .map(|((_, h), w)| h[ab] * w)
-                .sum();
-            difference * difference
-        })
-        .sum()
+    let mut difference = vec![0.0; window[0].1.len()];
+    for ((_, h), w) in window.iter().zip(&weights) {
+        linalg::add_scaled(&mut difference, *w, h);
+    }
+    difference.iter().map(|entry| entry * entry).sum()
 }
 
 /// The places between two points of `course` where it has corners beside those
@@ -771,7 +847,7 @@ impl<'c> Window<'c> {
     }
 
     fn polynomial(&self, k: usize, time: f64) -> f64 {
-        (k as f64 * self.along(time).acos()).cos()
+        cospi_certified(k as f64 * half_turns(acos_certified(self.along(time))))
     }
 
     /// Mean square that the polynomials and `more` leave for each point that no
@@ -1188,41 +1264,16 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
         }
     }
 
-    /// Measures the Hessian at each of `points`, with one call for all their
-    /// gradients.
+    /// Measures the Hessian at each of `points`.
     fn measure(&mut self, points: Vec<Vec<f64>>) -> Result<(), SiError> {
-        let mut left = points.into_iter().peekable();
-        // The first point tells whether the surface has whole Hessians.
-        while let Some(x) = left.peek() {
-            let Some(hessian) = whole_hessian(&mut *self.surface, x)? else {
-                break;
-            };
-            self.whole = true;
-            self.known.push(x.clone(), hessian);
-            left.next();
-        }
-        let left: Vec<Vec<f64>> = left.collect();
-        let Some(d) = left.first().map(Vec::len) else {
-            return Ok(());
-        };
-        if !self.molecule {
-            for x in left {
-                self.products += d as u64;
-                let hessian = dense_hessian(&mut *self.surface, &x)?;
-                self.known.push(x, hessian);
-            }
-            return Ok(());
-        }
-        self.gradients += left.len() as u64;
-        let gradients = self
-            .surface
-            .try_evaluate(&left.concat(), left.len(), d, 1)?
-            .gradient
-            .filter(|gradients| gradients.len() == left.len() * d)
-            .ok_or_else(|| SiError::runtime("the surface returned no gradient"))?;
-        for (x, gradient) in left.into_iter().zip(gradients.chunks_exact(d)) {
-            let hessian = invariant_hessian(&mut *self.surface, &x, gradient, &mut self.products)?;
-            self.known.push(x, hessian);
+        let mut asked = CallCounter::default();
+        let found = measured_at(&mut *self.surface, &points, self.molecule, &mut asked);
+        self.gradients += asked.gradient;
+        self.products += asked.hessian;
+        let found = found?;
+        self.whole |= found.whole;
+        for (place, hessian) in points.into_iter().zip(found.hessians) {
+            self.known.push(place, hessian);
         }
         Ok(())
     }
@@ -2111,6 +2162,64 @@ mod tests {
         }
         assert!(!nodes.redraw_noise(1));
         assert_eq!(nodes.products, 120);
+    }
+
+    #[test]
+    fn the_noise_keeps_every_bit_of_its_sums() {
+        let d = 3;
+        let mut state = 11;
+        let times: Vec<f64> = (0..=40).map(|i| (f64::from(i) / 40.0).powi(2)).collect();
+        let hessians: Vec<Vec<f64>> = times
+            .iter()
+            .map(|time| {
+                (0..d * d)
+                    .map(|ab| (ab as f64 * time).cos() + random_sign(&mut state, 1e-6))
+                    .collect()
+            })
+            .collect();
+        let course: Vec<(f64, &[f64])> = times
+            .iter()
+            .copied()
+            .zip(hessians.iter().map(Vec::as_slice))
+            .collect();
+        // The course ends at 1. That is half a period of 2 and not of 3, and only
+        // there it goes on as its mirror image.
+        for half in [1.0, 1.5] {
+            let mut points: Vec<(f64, &[f64])> = course[1..=DIFFERENCES]
+                .iter()
+                .map(|(time, h)| (-time, *h))
+                .rev()
+                .collect();
+            points.extend(&course);
+            if half == 1.0 {
+                let after = course[40 - DIFFERENCES..40].iter().rev();
+                points.extend(after.map(|(time, h)| (2.0 * half - time, *h)));
+            }
+            let mut least = f64::INFINITY;
+            for order in 1..=DIFFERENCES {
+                let mut squares = 0.0;
+                for window in points.windows(order + 1) {
+                    let length = window[order].0 - window[0].0;
+                    let mut weights: Vec<f64> = (0..=order)
+                        .map(|i| {
+                            let others = (0..=order).filter(|j| *j != i);
+                            let apart = others.map(|j| 4.0 * (window[i].0 - window[j].0) / length);
+                            1.0 / apart.product::<f64>()
+                        })
+                        .collect();
+                    let norm = weights.iter().map(|w| w * w).sum::<f64>().sqrt();
+                    weights.iter_mut().for_each(|weight| *weight /= norm);
+                    let of_window = (0..d * d).map(|ab| {
+                        let terms = window.iter().zip(&weights).map(|((_, h), w)| h[ab] * w);
+                        terms.sum::<f64>().powi(2)
+                    });
+                    squares += of_window.sum::<f64>();
+                }
+                least = least.min(squares / (points.len() - order) as f64);
+            }
+            let found = Differences::new(&course, half).least(&[]);
+            assert_eq!(found.to_bits(), least.to_bits(), "{found:e} for {least:e}");
+        }
     }
 
     /// One oscillation of a sharp jump, once with points that resolve it and

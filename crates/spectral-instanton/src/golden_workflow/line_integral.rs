@@ -25,7 +25,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln1p_certified, ln_certified, pow_certified};
 
 use super::diabatic::log_sum;
 use super::line_paths::{CrossingLines, LinePath};
@@ -54,15 +54,15 @@ fn ln_uniform(z: f64) -> f64 {
         return 0.0;
     }
     if z < OSCILLATES {
-        return 2.0_f64.ln();
+        return ln_certified(2.0);
     }
-    let decay = 4.0 / 3.0 * z.max(0.0).powf(1.5);
+    let decay = 4.0 / 3.0 * pow_certified(z.max(0.0), 1.5);
     let size = z.abs().max(1e-12);
     ln_certified(4.0 * PI * size.sqrt()) + ln_airy_square(z) + decay
 }
 
 fn uniform_argument(decay: f64) -> f64 {
-    (0.75 * decay.abs()).powf(2.0 / 3.0).copysign(decay)
+    pow_certified(0.75 * decay.abs(), 2.0 / 3.0).copysign(decay)
 }
 
 /// Whether a barrier of the reactant is near enough to the crossing to change its paths.
@@ -159,7 +159,7 @@ impl<'a> Integral<'a> {
                     .sum()
             })
             .sum();
-        transmission.ln_1p()
+        ln1p_certified(transmission)
     }
 
     /// `ln` of the rate of a path by steepest descent.

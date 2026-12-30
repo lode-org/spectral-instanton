@@ -23,7 +23,7 @@ use std::f64::consts::{LN_2, PI};
 
 use ndarray::{Array1, Array2, Axis};
 use readcon_core::helpers::symbol_to_atomic_number;
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64};
+use rgsafemath_core::{atan2_certified, blue_norm2, exp_certified, repro_dot, repro_sum};
 
 use super::molecule::State;
 use super::INVERSE_CM;
@@ -143,7 +143,7 @@ fn atom(x: &[f64], index: usize) -> Vector {
 
 fn angle(ends: [Vector; 2], middle: Vector) -> f64 {
     let [(a, _), (b, _)] = ends.map(|end| unit(sub(end, middle)));
-    blue_norm2(&cross(a, b)).atan2(dot(a, b))
+    atan2_certified(blue_norm2(&cross(a, b)), dot(a, b))
 }
 
 /// What a coordinate measures, with the numbers of its atoms.
@@ -192,7 +192,7 @@ impl Kind {
                 let first = times(sub(times(u, cos), v), 1.0 / (a * sin));
                 let last = times(sub(times(v, cos), u), 1.0 / (b * sin));
                 let middle = times(add(first, last), -1.0);
-                (sin.atan2(cos), vec![first, middle, last])
+                (atan2_certified(sin, cos), vec![first, middle, last])
             }
             Self::Bend(_, along) => {
                 let (u, a) = unit(sub(x[0], x[1]));
@@ -209,7 +209,7 @@ impl Kind {
                 let (a, b) = (cross(f, g), cross(h, g));
                 let length = blue_norm2(&g);
                 let (aa, bb) = (dot(a, a), dot(b, b));
-                let value = (dot(cross(b, a), g) / length).atan2(dot(a, b));
+                let value = atan2_certified(dot(cross(b, a), g) / length, dot(a, b));
                 let first = times(a, -length / aa);
                 let last = times(b, length / bb);
                 let middle = sub(
@@ -268,7 +268,7 @@ impl Coordinate {
         let change = value - self.start;
         match self.kind {
             Kind::Bond(_) => {
-                let slope = (-BOND_EXPONENT * change).exp();
+                let slope = exp_certified(-BOND_EXPONENT * change);
                 gradient.iter_mut().for_each(|g| *g = times(*g, slope));
                 ((1.0 - slope) / BOND_EXPONENT, gradient)
             }
@@ -282,7 +282,7 @@ impl Coordinate {
                     })
                     .collect();
                 let longer: f64 = bonds.iter().map(|(.., longer)| longer).sum();
-                let factor = (-0.5 * ANGLE_DECAY * longer).exp();
+                let factor = exp_certified(-0.5 * ANGLE_DECAY * longer);
                 let scaled = change * factor;
                 gradient.iter_mut().for_each(|g| *g = times(*g, factor));
                 for (i, j, u, _) in bonds {
@@ -502,10 +502,10 @@ impl Straight {
                 .map(|(g, p)| g + p)
                 .collect();
             State {
-                energy: exact_sum_f64(&[
+                energy: repro_sum(&[
                     state.energy,
-                    exact_dot_f64(&state.gradient, &step),
-                    0.5 * exact_dot_f64(&pull, &step),
+                    repro_dot(&state.gradient, &step),
+                    0.5 * repro_dot(&pull, &step),
                 ]),
                 gradient: (0..n).flat_map(|i| on_axis(atom(&force, i))).collect(),
                 hessian: state.hessian.clone(),
@@ -737,7 +737,7 @@ impl<'a> Model<'a> {
             let half = 0.5 * &pull + &state.slope;
             let slope = &state.slope + &pull;
             Local {
-                energy: state.energy + exact_dot_f64(&half.to_vec(), &place.values.to_vec()),
+                energy: state.energy + repro_dot(&half.to_vec(), &place.values.to_vec()),
                 force: place.along.t().dot(&slope),
                 curvature: inner.t().dot(&state.stiffness.dot(&inner)),
                 slope,
@@ -886,7 +886,7 @@ impl Doubted {
         let [lowest, found] =
             [&self.lowest, &self.omegas].map(|omegas| log_vibrational_partition(omegas, beta));
         let levels = self.omegas.iter().zip(&self.lowest).map(|(a, b)| a - b);
-        (lowest - found) + 0.5 * beta * exact_sum_f64(&levels.collect::<Vec<_>>())
+        (lowest - found) + 0.5 * beta * repro_sum(&levels.collect::<Vec<_>>())
     }
 }
 
@@ -1156,7 +1156,7 @@ mod tests {
 
     /// `ln Z` from the energy of the minimum.
     fn log_partition(omegas: &[f64], beta: f64) -> f64 {
-        log_vibrational_partition(omegas, beta) - 0.5 * beta * exact_sum_f64(omegas)
+        log_vibrational_partition(omegas, beta) - 0.5 * beta * repro_sum(omegas)
     }
 
     #[test]

@@ -63,6 +63,7 @@ use crate::hill_band::{HillCore, HillCoreInverse};
 use crate::linalg;
 use crate::pes::Pes;
 use crate::spectral::{self, ExternalMotion};
+use rgsafemath_core::{cospi_certified, ln1p_certified};
 
 /// Square of the highest frequency of the Green's function over the largest
 /// curvature. The modes above take the curvature at their own time and no
@@ -229,7 +230,7 @@ pub(crate) fn orbit_response<P: Pes>(
     let highest = highest.clamp(2, modes.max(2));
     let (kernel, rank) = analytic_kernel_vectors(coeff, k_count, masses, beta, highest, n_remove)?;
     let hat = fft_axis0(w, nq, d)?;
-    let inverse = HillCoreInverse::new(&HillCore {
+    let mut inverse = HillCoreInverse::new(&HillCore {
         hat: &hat,
         d,
         beta,
@@ -237,27 +238,27 @@ pub(crate) fn orbit_response<P: Pes>(
         kernel: &kernel,
         rank,
     })?;
-    let green = |t: usize| -> Result<Vec<f64>, SiError> {
-        let mut g = inverse.at(grid[t])?;
-        let (curvatures, axes) = linalg::eigh(hessian(t), d)?;
-        for (axis, curvature) in curvatures.iter().enumerate() {
-            // A negative curvature keeps its tail. A pole is a refusal.
-            let above = exterior_green_sum(*curvature, beta, highest)?;
-            for (row, line) in g.chunks_exact_mut(d).enumerate() {
-                for (column, value) in line.iter_mut().enumerate() {
-                    *value += above * axes[row * d + axis] * axes[column * d + axis];
+    let mut greens_at = |at: &[usize]| -> Result<Vec<Vec<f64>>, SiError> {
+        let times: Vec<f64> = at.iter().map(|&t| grid[t]).collect();
+        let mut greens = inverse.greens(&times)?;
+        for (g, &t) in greens.iter_mut().zip(at) {
+            let (curvatures, axes) = linalg::eigh(hessian(t), d)?;
+            for (axis, curvature) in curvatures.iter().enumerate() {
+                // A negative curvature keeps its tail. A pole is a refusal.
+                let above = exterior_green_sum(*curvature, beta, highest)?;
+                for (row, line) in g.chunks_exact_mut(d).enumerate() {
+                    for (column, value) in line.iter_mut().enumerate() {
+                        *value += above * axes[row * d + axis] * axes[column * d + axis];
+                    }
                 }
             }
         }
-        Ok(g)
+        Ok(greens)
     };
 
     let mut nodes = coarsest_grid(nq);
     let mut at: Vec<usize> = (0..=nodes / 2).map(|j| j * (nq / nodes)).collect();
-    let mut greens = at
-        .iter()
-        .map(|&t| green(t))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut greens = greens_at(&at)?;
 
     // |tr(g dW)| is at most the nuclear norm of g times the norm of dW, and
     // dW is about the steepest change of W per length on the orbit times the
@@ -362,10 +363,7 @@ pub(crate) fn orbit_response<P: Pes>(
         }
         let stride = nq / nodes;
         at = (0..nodes / 2).map(|j| j * stride + stride / 2).collect();
-        greens = at
-            .iter()
-            .map(|&t| green(t))
-            .collect::<Result<Vec<_>, _>>()?;
+        greens = greens_at(&at)?;
         let between = change_at(&at, &greens)?;
         let last = values[values.len() - 1];
         values = values
@@ -406,7 +404,7 @@ pub(crate) fn orbit_response<P: Pes>(
 /// zero on the way.
 fn beyond_first_order(first: f64, doubt: f64) -> Option<f64> {
     let most = first.abs() + doubt;
-    (most < 0.5).then(|| (-0.5 * (-2.0 * most).ln_1p() - first.abs()).max(doubt))
+    (most < 0.5).then(|| (-0.5 * ln1p_certified(-2.0 * most) - first.abs()).max(doubt))
 }
 
 /// Nodes of the first time average: `nq` halved while the grid and its half
@@ -454,7 +452,7 @@ fn highest_cosines(values: &[f64]) -> f64 {
     let half = values.len() - 1;
     let nodes = 2 * half;
     let turn: Vec<f64> = (0..nodes)
-        .map(|j| (2.0 * PI * j as f64 / nodes as f64).cos())
+        .map(|j| cospi_certified(2.0 * j as f64 / nodes as f64))
         .collect();
     (half / 2 + 1..=half)
         .map(|mode| 2.0 * cosine_mean(values, |j| turn[mode * j % nodes]).abs())

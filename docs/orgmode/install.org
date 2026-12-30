@@ -57,6 +57,7 @@ All features are off by default.
 | =rgpot=       | The =RgpotPes= closure adapter                                                                                     | ---                                           |
 | =pyo3=        | The Python extension module                                                                                        | Python 3.9 or newer; build with maturin       |
 | =gjp-native=  | The quadrature rules of =quad= from the Fortran library =libgjp_cinterp= in place of the same rules in Rust        | That library, at build time and at run time   |
+| =conf=        | The =[host]= table of the configuration, which reads the job file of a host program through rgconf                 | ---                                           |
 
 * The native quadrature library
 =--features gjp-native= links =libgjp_cinterp=, the C interface of the Fortran library [[https://github.com/HaoZeke/GaussJacobiQuad][GaussJacobiQuad]]. In a checkout of its release with the version of the crate =gauss-jacobi-quad= in =Cargo.lock=:

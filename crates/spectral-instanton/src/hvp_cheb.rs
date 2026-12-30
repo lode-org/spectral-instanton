@@ -12,6 +12,8 @@
 use crate::error::{CertifiedQuantity, SiError, Uncertified};
 #[cfg(any(feature = "certify_mpfr", test))]
 use crate::mpfr_error::MAX_CHEBYSHEV_DEGREE;
+#[cfg(any(feature = "certify_mpfr", test))]
+use rgsafemath_core::ln_certified;
 
 #[cfg(test)]
 const PI: f64 = std::f64::consts::PI;
@@ -469,9 +471,9 @@ pub(crate) fn chebyshev_degree(
     // It can land on an integer while the outward remainder is still above the tolerance.
     // It can collapse to zero while a positive degree is still required.
     // The search starts at the estimate or at `minimum`, then walks until that remainder fits.
-    let ln_eta = tolerance.ln() + scale.m_min.ln();
-    let ln_pref = (4.0 * ellipse.max_norm).ln() - (ellipse.rho - 1.0).ln();
-    let need = (ln_pref - ln_eta) / ellipse.rho.ln();
+    let ln_eta = ln_certified(tolerance) + ln_certified(scale.m_min);
+    let ln_pref = ln_certified(4.0 * ellipse.max_norm) - ln_certified(ellipse.rho - 1.0);
+    let need = (ln_pref - ln_eta) / ln_certified(ellipse.rho);
     if !need.is_finite() || need > MAX_CHEBYSHEV_DEGREE as f64 {
         return Err(SiError::uncertified(Uncertified::NoChebyshevDegree {
             tolerance,

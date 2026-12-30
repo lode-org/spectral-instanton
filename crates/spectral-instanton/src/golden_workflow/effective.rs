@@ -12,7 +12,7 @@
 
 use std::cell::RefCell;
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64};
+use rgsafemath_core::{blue_norm2, exp_certified, hypot_certified, repro_dot, repro_sum};
 
 use super::molecule::{Channel, Crossed, Molecule, State};
 use super::{instanton, ThermalPaths};
@@ -86,13 +86,13 @@ fn quadratic(centre: &[f64], own: &Local, q: &[f64]) -> Local {
     let pull: Vec<f64> = own
         .hessian
         .chunks_exact(n)
-        .map(|row| exact_dot_f64(row, &d))
+        .map(|row| repro_dot(row, &d))
         .collect();
     Local {
-        energy: exact_sum_f64(&[
+        energy: repro_sum(&[
             own.energy,
-            exact_dot_f64(&own.gradient, &d),
-            0.5 * exact_dot_f64(&pull, &d),
+            repro_dot(&own.gradient, &d),
+            0.5 * repro_dot(&pull, &d),
         ]),
         gradient: own.gradient.iter().zip(&pull).map(|(g, p)| g + p).collect(),
         hessian: own.hessian.clone(),
@@ -236,7 +236,7 @@ impl Expansions {
         let (mut gradient, mut hessian) = (vec![0.0; n], vec![0.0; n * n]);
         for part in &self.parts {
             let d: Vec<f64> = place.iter().zip(&part.place).map(|(a, b)| a - b).collect();
-            let bump = (-0.5 * d.iter().map(|d| d * d).sum::<f64>()).exp();
+            let bump = exp_certified(-0.5 * d.iter().map(|d| d * d).sum::<f64>());
             let pull: Vec<f64> = part
                 .bend
                 .chunks_exact(n)
@@ -306,7 +306,7 @@ fn fit(places: &[Vec<f64>], rests: &[Local]) -> Result<Vec<f64>, SiError> {
     for (i, at) in places.iter().enumerate() {
         for (j, of) in places.iter().enumerate().take(i + 1) {
             let d: Vec<f64> = at.iter().zip(of).map(|(a, b)| a - b).collect();
-            let bump = (-0.5 * d.iter().map(|d| d * d).sum::<f64>()).exp();
+            let bump = exp_certified(-0.5 * d.iter().map(|d| d * d).sum::<f64>());
             for (row, at) in all.iter().enumerate() {
                 for (column, of) in all.iter().enumerate() {
                     let value = bump * covariance(&d, at, of);
@@ -625,7 +625,7 @@ impl Effective {
         let share = match seen.own {
             Some(own) if own != state => {
                 let half = 0.5 * (seen.states[1].0 - seen.states[0].0).abs();
-                0.5 * (1.0 - half / half.hypot(coupling))
+                0.5 * (1.0 - half / hypot_certified(half, coupling))
             }
             _ => 1.0,
         };
@@ -643,7 +643,7 @@ impl Effective {
         let off = (coupling.at(&seen.q).energy - value).abs();
         let half = 0.5 * (seen.states[1].0 - seen.states[0].0).abs();
         let there = largest * value.abs();
-        let lower = beta * largest * off * there / half.hypot(there);
+        let lower = beta * largest * off * there / hypot_certified(half, there);
         if seen.own.is_none() {
             lower.max(2.0 * off / value.abs())
         } else {

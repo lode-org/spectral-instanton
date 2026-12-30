@@ -9,7 +9,10 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{blue_norm2, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{
+    atan2_certified, blue_norm2, cos_certified, exp_certified, hypot_certified, ln_certified,
+    pow_certified, repro_sum, sin_certified, sincospi_certified,
+};
 
 use crate::error::SiError;
 use crate::linalg;
@@ -138,8 +141,7 @@ impl Rotor {
                 .iter()
                 .map(|level| exp_certified(-beta * (level - lowest)))
                 .collect();
-            log_scale - power * ln_certified(beta) + ln_certified(exact_sum_f64(&terms))
-                - beta * lowest
+            log_scale - power * ln_certified(beta) + ln_certified(repro_sum(&terms)) - beta * lowest
         })
     }
 
@@ -166,15 +168,18 @@ impl Rotor {
         let weights: Vec<f64> = (levels.iter())
             .map(|level| exp_certified(-beta * (level - levels[0])))
             .collect();
-        let sum = exact_sum_f64(&weights);
+        let sum = repro_sum(&weights);
         Ok(move |time: f64| {
             let part = |turn: fn(f64) -> f64| -> f64 {
                 let terms = levels.iter().zip(&weights);
                 let terms: Vec<f64> = terms.map(|(e, weight)| weight * turn(e * time)).collect();
-                exact_sum_f64(&terms)
+                repro_sum(&terms)
             };
-            let (real, imaginary) = (part(f64::cos), -part(f64::sin));
-            (real.hypot(imaginary) / sum, imaginary.atan2(real))
+            let (real, imaginary) = (part(cos_certified), -part(sin_certified));
+            (
+                hypot_certified(real, imaginary) / sum,
+                atan2_certified(imaginary, real),
+            )
         })
     }
 
@@ -188,7 +193,7 @@ impl Rotor {
         if self.linear {
             2.0 * self.moments[2] * energy
         } else {
-            8.0 / 3.0 * (2.0 * self.volume()).sqrt() * energy.powf(1.5)
+            8.0 / 3.0 * (2.0 * self.volume()).sqrt() * pow_certified(energy, 1.5)
         }
     }
 }
@@ -269,7 +274,7 @@ pub(crate) fn log_smooth_density(
 ) -> Result<Option<(f64, f64)>, SiError> {
     /// Largest error of the sum in the logarithm.
     const LARGEST_ERROR: f64 = 1e-6;
-    let bottom = energy + 0.5 * exact_sum_f64(omega);
+    let bottom = energy + 0.5 * repro_sum(omega);
     // The power of the energy in the first term, a whole number or a half more.
     let power = omega.len() as f64 + rotor.classical_power(rotation) - 1.0;
     let mut log_first = match rotation {
@@ -287,7 +292,7 @@ pub(crate) fn log_smooth_density(
         log_first -= 0.5 * ln_certified(PI);
     }
     let logs: Vec<f64> = omega.iter().map(|omega| ln_certified(*omega)).collect();
-    log_first -= exact_sum_f64(&logs);
+    log_first -= repro_sum(&logs);
     let levels = match rotation {
         Rotation::Momentum(momentum) => rotor.levels(momentum)?,
         Rotation::Without | Rotation::Whole => vec![0.0],
@@ -303,9 +308,9 @@ pub(crate) fn log_smooth_density(
             );
         }
     }
-    let sum = exact_sum_f64(&terms);
+    let sum = repro_sum(&terms);
     let sizes: Vec<f64> = terms.iter().map(|term| term.abs()).collect();
-    let error = 8.0 * power.max(1.0) * f64::EPSILON * exact_sum_f64(&sizes) / sum;
+    let error = 8.0 * power.max(1.0) * f64::EPSILON * repro_sum(&sizes) / sum;
     let log = log_first + power * ln_certified(bottom) + ln_certified(sum.max(f64::MIN_POSITIVE));
     Ok((sum > 0.0 && error < LARGEST_ERROR && log.is_finite()).then_some((log, error)))
 }
@@ -327,10 +332,10 @@ fn smooth_terms(omega: &[f64], power: f64, energy: f64) -> Vec<f64> {
             *power *= square;
         }
         let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
-        logs.push(sign * zeta_of_twice(k) * exact_sum_f64(&powers));
+        logs.push(sign * zeta_of_twice(k) * repro_sum(&powers));
         // The exponential of a series, from its derivative.
         let next: Vec<f64> = (1..=k).map(|j| logs[j] * series[k - j]).collect();
-        series.push(exact_sum_f64(&next) / k as f64);
+        series.push(repro_sum(&next) / k as f64);
         let above = power - 2.0 * k as f64;
         falling *= (above + 1.0) * (above + 2.0);
         terms.push(series[k] * falling);
@@ -343,7 +348,7 @@ fn zeta_of_twice(k: usize) -> f64 {
     let known = [6.0, 90.0, 945.0, 9450.0, 93555.0];
     match known.get(k - 1) {
         Some(divisor) => PI.powi(2 * k as i32) / divisor,
-        None => exact_sum_f64(
+        None => repro_sum(
             &(1..=40)
                 .map(|n| f64::from(n).powi(-2 * k as i32))
                 .collect::<Vec<_>>(),
@@ -424,15 +429,15 @@ impl Bond {
         };
         for steps in [8, 24, 72] {
             for step in (0..steps).filter(|step| steps == 8 || step % 3 != 1) {
-                let angle = PI * (f64::from(step) + 0.5) / f64::from(steps);
-                let length = middle + half * angle.cos();
+                let (sine, cosine) = sincospi_certified((f64::from(step) + 0.5) / f64::from(steps));
+                let length = middle + half * cosine;
                 let (left, _) = left(length)?;
                 if !(left > 0.0) {
                     // Next to an end this can be the noise, and the sum before has fewer points.
                     let by_noise = left > -4.0 * noise && found.error.is_finite();
                     return Ok(by_noise.then_some(found));
                 }
-                let width = half * angle.sin();
+                let width = half * sine;
                 let term = if rotation == Rotation::Whole {
                     let inertia = self.reduced_mass * length * length;
                     2.0 * inertia * (2.0 * self.reduced_mass * left).sqrt() * width
@@ -442,9 +447,9 @@ impl Bond {
                 terms.push(term);
                 changes[usize::from(2 * step < steps)].push(0.5 * noise * term / left);
             }
-            let sum = exact_sum_f64(&terms);
+            let sum = repro_sum(&terms);
             // An end that is off by the noise changes all terms of its half together.
-            let ends = changes.each_ref().map(|half| exact_sum_f64(half));
+            let ends = changes.each_ref().map(|half| repro_sum(half));
             let by_noise = blue_norm2(&[&changes[0][..], &changes[1], &ends].concat()) / sum;
             let log = ln_certified(sum / f64::from(steps));
             let apart = (log - found.log).abs();

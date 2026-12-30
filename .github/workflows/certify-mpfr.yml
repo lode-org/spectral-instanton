@@ -11,6 +11,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, closed]
     paths:
+      - "clippy.toml"
       - "crates/spectral-instanton/Cargo.toml"
       - "crates/spectral-instanton/Cargo.lock"
       - "crates/spectral-instanton/build.rs"
@@ -95,6 +96,11 @@ jobs:
           workspaces: crates/spectral-instanton
       - name: cargo clippy
         run: cargo clippy --locked --all-targets --features certify_mpfr
+      # The same step of ci.yml does not compile the certificate.
+      - name: Elementary functions of the run time come from rgsafemath
+        run: >-
+          cargo clippy --locked --lib --bins --features certify_mpfr
+          -- -D clippy::disallowed_methods
       - name: Test the certificate
         run: >-
           cargo test --release --locked --no-fail-fast --features certify_mpfr

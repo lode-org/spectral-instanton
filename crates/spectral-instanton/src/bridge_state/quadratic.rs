@@ -6,7 +6,10 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{
+    cos_certified, cosh_certified, exp_certified, ln_certified, repro_dot, repro_sum,
+    sin_certified, sinh_certified, tan_certified, tanh_certified,
+};
 
 use super::{over_bridge_times, BridgeTimes, Integral};
 use crate::error::SiError;
@@ -62,7 +65,7 @@ impl Principal {
         Ok(Self {
             energy: surface.energy,
             slopes: (0..d)
-                .map(|k| exact_dot_f64(&column(k), &surface.gradient))
+                .map(|k| repro_dot(&column(k), &surface.gradient))
                 .collect(),
             curvatures,
             axes,
@@ -86,9 +89,15 @@ impl Principal {
                 (1.0 - y / 3.0 + 2.0 * y * y / 15.0, 1.0 + 2.0 * y / 3.0)
             } else if y > 0.0 {
                 let long = 2.0 * root.min(LONG);
-                (root.tanh() / root, long.sinh() / (2.0 * root))
+                (
+                    tanh_certified(root) / root,
+                    sinh_certified(long) / (2.0 * root),
+                )
             } else if root < 0.5 * PI {
-                (root.tan() / root, (2.0 * root).sin() / (2.0 * root))
+                (
+                    tan_certified(root) / root,
+                    sin_certified(2.0 * root) / (2.0 * root),
+                )
             } else {
                 return None;
             };
@@ -125,7 +134,7 @@ impl Principal {
             own: turned(&diagonal),
             between: turned(&spring).iter().map(|value| -value).collect(),
             pull: (self.axes.chunks_exact(d))
-                .map(|row| exact_dot_f64(row, &pulls))
+                .map(|row| repro_dot(row, &pulls))
                 .collect(),
             constant,
             log_prefactor,
@@ -159,8 +168,8 @@ fn log_trace(pieces: &[(&Principal, f64)]) -> Option<f64> {
     }
     let factor = linalg::factor_spd(&matrix, size).ok()?;
     let shift = linalg::solve_spd(&factor, &pull).ok()?;
-    logs.extend([-0.5 * factor.log_det(), 0.5 * exact_dot_f64(&pull, &shift)]);
-    Some(exact_sum_f64(&logs))
+    logs.extend([-0.5 * factor.log_det(), 0.5 * repro_dot(&pull, &shift)]);
+    Some(repro_sum(&logs))
 }
 
 /// The same between two surfaces, with the place where the state changes. One of the two times may
@@ -198,14 +207,14 @@ fn between_two(surfaces: [&Principal; 2], times: [f64; 2]) -> Option<(f64, Hop)>
         let [a, b] = [&mean, &distance].map(|factor| linalg::solve_spd(factor, &unit).ok());
         spread.extend(a?.iter().zip(&b?).map(|(a, b)| 0.5 * (a + b)));
     }
-    let log = exact_sum_f64(&[
+    let log = repro_sum(&[
         pieces[0].log_prefactor,
         pieces[1].log_prefactor,
         -pieces[0].constant,
         -pieces[1].constant,
         -0.5 * mean.log_det(),
         -0.5 * distance.log_det(),
-        exact_dot_f64(&pull, &shift),
+        repro_dot(&pull, &shift),
     ]);
     let hop = Hop {
         mean: shift.iter().map(|shift| -shift).collect(),
@@ -405,9 +414,12 @@ pub(crate) fn halfway(surface: &Local, hop: &Hop, time: f64) -> Option<Hop> {
         let (left, tangent) = if y.abs() < FLAT {
             (1.0 - 0.5 * y, 1.0 - y / 3.0)
         } else if y > 0.0 {
-            (1.0 / root.min(LONG).cosh(), root.tanh() / root)
+            (
+                1.0 / cosh_certified(root.min(LONG)),
+                tanh_certified(root) / root,
+            )
         } else if root < 0.5 * PI {
-            (1.0 / root.cos(), root.tan() / root)
+            (1.0 / cos_certified(root), tan_certified(root) / root)
         } else {
             return None;
         };
@@ -434,18 +446,18 @@ pub(crate) fn halfway(surface: &Local, hop: &Hop, time: f64) -> Option<Hop> {
     let mean = (0..d)
         .map(|i| {
             let pulled = (0..d).map(|k| own.axes[i * d + k] * parts[k].1);
-            exact_dot_f64(&row(&left, i), &hop.mean) - pulled.sum::<f64>()
+            repro_dot(&row(&left, i), &hop.mean) - pulled.sum::<f64>()
         })
         .collect();
     let kept: Vec<Vec<f64>> = (0..d)
         .map(|j| {
             (0..d)
-                .map(|i| exact_dot_f64(&row(&hop.spread, i), &row(&left, j)))
+                .map(|i| repro_dot(&row(&hop.spread, i), &row(&left, j)))
                 .collect()
         })
         .collect();
     let spread = (0..d * d)
-        .map(|cell| paths[cell] + exact_dot_f64(&row(&left, cell / d), &kept[cell % d]))
+        .map(|cell| paths[cell] + repro_dot(&row(&left, cell / d), &kept[cell % d]))
         .collect();
     Some(Hop { mean, spread, time })
 }
@@ -464,8 +476,8 @@ pub(crate) fn log_step_from_levels(bridge: &Local, beta: f64) -> Option<f64> {
         .map(|curvature| curvature.sqrt())
         .collect();
     let shift = linalg::solve(&bridge.hessian, d, &bridge.gradient).ok()?;
-    let lowest = bridge.energy - 0.5 * exact_dot_f64(&bridge.gradient, &shift)
-        + 0.5 * exact_sum_f64(&frequencies);
+    let lowest =
+        bridge.energy - 0.5 * repro_dot(&bridge.gradient, &shift) + 0.5 * repro_sum(&frequencies);
     Some(
         ln_certified(2.0 * PI * beta) - beta * lowest
             + log_vibrational_partition(&frequencies, beta),

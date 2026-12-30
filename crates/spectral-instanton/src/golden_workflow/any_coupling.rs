@@ -25,7 +25,9 @@ use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{
+    blue_norm2, exp_certified, expm1_certified, hypot_certified, ln_certified, repro_dot,
+};
 use serde::{Deserialize, Serialize};
 
 use super::diabatic::{Crossing, Diabatic, StatesSummary};
@@ -537,7 +539,7 @@ fn golden_of(
     Ok(match exact {
         Some((log_rate, error)) => Golden {
             log_rate,
-            error: (log_rate - instanton).hypot(error).hypot(numerical),
+            error: blue_norm2(&[log_rate - instanton, error, numerical]),
             method: "exact",
             instanton,
             scale: 0.0,
@@ -549,7 +551,7 @@ fn golden_of(
         },
         None => Golden {
             log_rate: instanton,
-            error: GOLDEN_ERROR.hypot(numerical),
+            error: hypot_certified(GOLDEN_ERROR, numerical),
             method: "instanton",
             instanton,
             scale: 0.0,
@@ -668,7 +670,7 @@ fn ln_limit_over_golden<S: TwoStates>(
     let [a, b] = [0, 1].map(|which| states.state(which, hop).gradient);
     let gap: Vec<f64> = b.iter().zip(&a).map(|(b, a)| b - a).collect();
     let speeds = path.orbit.hop_velocities()?;
-    let speeds = speeds.map(|velocity| exact_dot_f64(&gap, &velocity).abs());
+    let speeds = speeds.map(|velocity| repro_dot(&gap, &velocity).abs());
     let speed = (speeds[0] * speeds[1]).sqrt();
     let tau = path.orbit.tau();
     if !(tau > 0.0 && tau < beta && speed > 0.0 && speed.is_finite()) {
@@ -764,7 +766,11 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         )?;
         lower.ln_rate += ln_golden - ln_slow;
         lower.limit += ln_golden - ln_slow;
-        Ok(join(ln_golden, golden.error.hypot(numerical), lower))
+        Ok(join(
+            ln_golden,
+            hypot_certified(golden.error, numerical),
+            lower,
+        ))
     }
 
     fn row(&self, temperature: f64, factor: f64, keep_fast_modes: bool) -> JoinedRecord {
@@ -884,7 +890,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         }
         // Without a coupling the states change nothing, because the golden rule is not theirs.
         let grown = (lower.ln_rate - lower.limit).abs().min(1.0);
-        errors.effective_states = golden.apart.hypot(golden.misfit) * weight.max(grown);
+        errors.effective_states = hypot_certified(golden.apart, golden.misfit) * weight.max(grown);
         if golden.method != "exact" {
             let coupling = self.states.coupling(&self.crossing);
             let spread = modes.spread(&coupling, self.states.masses(), beta);
@@ -1044,7 +1050,7 @@ fn molecule_rows(
     for row in &mut rows {
         // Of all kinds of crossings, also where the row has no other rate.
         row.log10_golden_rule = golden.map(|golden| {
-            (golden + ln_certified(beta)) / LN_10 + 2.0 * row.coupling_factor.log10()
+            (golden + ln_certified(beta)) / LN_10 + 2.0 * ln_certified(row.coupling_factor) / LN_10
         });
         row.golden_rule_method = golden.map(|_| "instanton");
         row.engine_calls = calls();

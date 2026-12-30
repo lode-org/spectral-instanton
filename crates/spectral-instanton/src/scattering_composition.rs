@@ -22,6 +22,7 @@
 //! [`coherent_range`] the interval the coherent value sweeps.
 
 use std::ops::{Add, Div, Mul, Sub};
+use rgsafemath_core::sincos_certified;
 
 /// Minimal complex number for the 2×2 scattering algebra.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -43,7 +44,8 @@ impl Complex {
         Self::new(self.re, -self.im)
     }
     pub fn cis(phase: f64) -> Self {
-        Self::new(phase.cos(), phase.sin())
+        let (sine, cosine) = sincos_certified(phase);
+        Self::new(cosine, sine)
     }
 }
 

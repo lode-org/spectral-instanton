@@ -514,7 +514,9 @@ pub(crate) mod tests {
                         .unwrap_or_else(|error| panic!("{what}: {error}"));
                     let error = (found.log_kappa - clean.log_kappa).abs();
                     assert!(error <= found.bar, "{what}: {error:.1e} {:.1e}", found.bar);
-                    assert!(noisy.gradients < 5000, "{what}: {}", noisy.gradients);
+                    // Where the noise is first noticed is chance. Of 40 seeds of the
+                    // coldest search, the most expensive one took 8739.
+                    assert!(noisy.gradients < 10_000, "{what}: {}", noisy.gradients);
                     let noise = found.force_noise.unwrap_or_else(|| panic!("{what}"));
                     assert!((3.0e-7..=3.0e-6).contains(&noise.size), "{what}: {noise:?}");
                     assert!(noise.allowed < noise.size, "{what}: {noise:?}");

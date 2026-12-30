@@ -8,7 +8,7 @@ A run writes one report. JSON is the full form; CSV flattens the same fields, wi
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
 | 3      | The report was written and no row has =status= =ok=: each is =refused=, =noise-limited=, =bend-unfinished= or =uncertain=. |
-| 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
+| 2      | The configuration could not be read, or the run could not start. No report. An orbit file or a corpus of orbits that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
 
@@ -27,6 +27,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =saddle=         | object         | Only where the saddle is not the geometry of the file. See below.                             |
 | =charge=         | object or null | The charge of a potlibc surface, see below.                                                   |
 | =provenance=     | object         | See below.                                                                                    |
+| =host=           | object         | Only with =[host]= in the configuration: what the job file of the host sets. See below.       |
 | =crossover=      | object or null | The crossover temperature. See below.                                                         |
 | =results=        | array          | One row per temperature, in the order evaluated.                                              |
 | =bar_leaves_out= | string         | What no bar of =recommended=, =uniform= or a rate constant has a part for: the anharmonicity of the modes across the path, other than how their zero-point energy moves the path, what the ones softer than the barrier do at the saddle, and how far a soft bend moves the recommended rate. Absent when only the path itself can move, and in a run without a rate. |
@@ -64,6 +65,27 @@ Noise in the forces ends the search before it is at the saddle. Six steps that c
 | =gradient_hartree_per_bohr= | Largest component of the gradient at the geometry of the file, with a linear molecule put on its axis. |
 | =coordinates_angstrom=      | The atoms of the saddle, in the order of the file.                  |
 | =forces=, =hvps=            | Surface calls of the search. The rows do not count them.            |
+
+** =host=
+| Field        | Meaning                                                                                       |
+|--------------+-----------------------------------------------------------------------------------------------|
+| =path=       | The resolved path of the job file.                                                            |
+| =profile=    | The rgconf profile that read it.                                                              |
+| =parameters= | The temperatures that the file sets, the more specific one first. Empty where it sets none.   |
+
+Each parameter has these fields:
+
+| Field     | Meaning                                                                                                    |
+|-----------+------------------------------------------------------------------------------------------------------------|
+| =key=     | The canonical name of rgconf, =instanton.temperatureK= or =runtime.temperatureK=.                          |
+| =value=   | The value in =unit=.                                                                                       |
+| =unit=    | The unit that rgconf gives the parameter.                                                                  |
+| =status=  | The status of the value in rgconf, =explicitlySet= for a value that the file sets once.                    |
+| =origin=  | The file and the line that set the value.                                                                  |
+| =via=     | The entry that set it, as =[Main] temperature=.                                                            |
+| =applied= | Whether the run took the value. It did not where the configuration has =temperatures=, nor for the second of two. |
+
+The CSV and the text report leave this record out.
 
 ** =crossover=
 Null for the =orbit= command and with =uniform = false=.
@@ -373,7 +395,7 @@ In a symmetric exchange, such as H + H_2 or OH + H_2O, the orbit is its own mirr
 | =orbit=       | The tolerance allocated to the orbit solve, or the error that the distance from the orbit leaves in =ln κ= where that is larger. With =orbit = "direct"= the error is measured with the last correction of the orbit, unless the orbit is so close that it cannot matter. Where the cosines that the search left out can move =ln κ= by more than a tenth of the tolerance, the orbit takes a correction with twice the cosines, and the error is what that correction leaves. It is an estimate, not a bound. With =orbit = "interpolated"= the field is the tolerance alone, except beside a corner of the curvature: there the forces at more points correct the orbit in both modes, and the error is measured with what these points can still have wrong. Noise of the forces also keeps fewer and more points apart. The orbit then takes no more points, and an error up to 0.01 widens the bar instead of refusing the rate. With =route = "uniform"= it also contains what the remaining residual of the orbit does to the rate. |
 | =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve. Null with =route = "uniform"=, where it is part of =determinant=. |
 | =symmetry=    | What reflecting one half of the propagation in the place of the other does to =ln κ=, as described above. Zero where both halves are propagated. Null with =route = "uniform"=. |
-| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Noise in the Hessians is not in it but in =determinant=. Only present with =determinant = "interpolated"=, and absent where the direct determinant took its place, see [[file:config.org][the configuration]]. |
+| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled, or an estimate of what the points still miss if that is larger. Noise in the Hessians is not in it but in =determinant=. Only present with =determinant = "interpolated"=, and absent where the direct determinant took its place, see [[file:config.org][the configuration]]. |
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
 | =energies= | Estimate: what energies along the orbit that do not quite fit its gradients do to the action, see [[file:config.org][another electronic state]]. Only present where it is more than one hundredth of the other parts. |
 | =products_failure= | Why =products= is not known although the engine has a way to measure it. Only present then, see below. |
@@ -602,6 +624,30 @@ The cell, its orientation, the boundary conditions and the atom ids come from a 
 On a =bend-integrated= row the file holds the bent orbit that the =orbit= fields and =bend.gaussian= describe, one of three equivalent ones. =components.action= is null on that row, so =action_over_hbar= in the file is the only place with its action.
 
 The surface is evaluated at 65 nodes or more for the file. =evaluations.forces= includes them.
+
+* Corpus of orbits
+=orbit=, =rate= and =scan= with =--orbit-corpus DIRECTORY= or =[output].orbit_corpus= append the orbit of every rated temperature to a [[https://github.com/lode-org/readcon-db][readcon-db]] corpus. The program needs the =orbit-corpus= feature for it:
+
+#+begin_src sh
+cargo run --release --features cbe-surface,orbit-corpus --bin spectral-instanton -- \
+  scan examples/config/h-ch4-cbe.toml --orbit-corpus orbits.db
+#+end_src
+
+Each orbit is one trajectory with the frames of the orbit file above. Its number follows the last trajectory of the corpus, so one corpus collects the runs of a campaign: other temperatures, other systems and other surfaces, also from runs that end at the same time. A refused temperature appends nothing, and neither does one whose rate comes from the uniform formula alone, because that rate has no orbit. The program names such a temperature on standard error. The corpus is opened before the surface, and written after the report.
+
+The metadata of a trajectory is the object ={"spectral_rate_report": ...}=. It has a copy of the report with the row of this temperature alone in =results=, so the rate, its error and the counts of the run stay beside the path.
+
+#+begin_src python
+from readcon_db import ConCorpus
+
+corpus = ConCorpus("orbits.db", readonly=True)
+report = corpus.trajectory_metadata(1)["spectral_rate_report"]
+print(report["results"][0]["temperature_k"], report["results"][0]["ln_kappa"])
+#+end_src
+
+=chemparseplot.parse.spectral_instanton.read_orbit= reads one trajectory of the corpus as it reads an orbit file, and =chemparseplot.parse.spectral_rate.read_rate_report= reads the report of its metadata.
+
+The corpus is a directory with a memory-mapped database. readcon-db refuses a directory on a network file system, so name a local disk. A build without the feature refuses the request before the run, with exit status 2.
 
 * Chirp map from a surface-provider calculation
 The =surface_rates= example exports a C interface for applications that supply their own potential. A strict chirped rate can use a map fitted on independent data. Call =spectral_surface_rate_refined_on_map= with mode 2, a physical-time cosine seed, and a two-double array containing the center in radians and the width. A null map selects the configured fit. The ordinary =spectral_surface_rate_refined= entry point also uses that fit.

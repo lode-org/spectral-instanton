@@ -659,6 +659,141 @@ The software is licensed under either of the Apache License, Version 2.0 or the 
 
 ---
 
+## Source: docs/orgmode/cluster-jobs.org
+
+#+TITLE: Checks and timings on a Slurm cluster
+#+OPTIONS: toc:nil num:nil
+
+The crate takes about nine minutes to build on eight cores, and its tests about as long again. =scripts/hpc/= has Slurm jobs that build, test and time one revision on a compute node. The login node stages the sources and submits.
+
+* What the jobs do
+| File | Job |
+|------+-----|
+| =stage.sbatch= | Fetches the sources and the crates that the revisions lock, on a node with network access |
+| =ci.sbatch= | Runs the cargo steps of a CI workflow on one revision |
+| =deny.sbatch= | Checks the dependencies of one revision against its =cargo-deny= policy, on a node with network access |
+| =tests-at.sbatch= | Runs named tests at each revision of a list, and keeps the report of one program run at each |
+| =bench.sbatch= | Times two revisions against each other in alternating pairs |
+
+=lib.sh= has the steps the jobs share. =ci-steps.py= reads the steps from the workflow file. =bench-summary.py= reduces the timings to one table.
+
+=stage.sbatch= and =deny.sbatch= use the network, and every other job runs offline. A job checks the revision out into its scratch directory and builds there. It copies its results to =results/<job id>/= under the work directory and removes the build. Jobs that fetch at the same time wait for one another at the mirror of the repository.
+
+* Set up a run
+Copy the directory to the cluster and give it a settings file and a place for the logs:
+
+#+begin_src sh
+cp -r scripts/hpc ~/jobs/spectral-instanton
+cd ~/jobs/spectral-instanton
+mkdir -p logs
+cp job.env.example job.env
+#+end_src
+
+=job.env= names the revision and reads the site file =snellius.env=. Set =SI_REVISION= to a branch, a tag or a commit. A job reads =job.env= from the directory it is submitted from, or the file named as its first argument.
+
+* Run the steps of the CI workflow
+#+begin_src sh
+stage=$(sbatch --parsable stage.sbatch)
+sbatch --dependency=afterok:${stage} ci.sbatch
+#+end_src
+
+=ci.sbatch= reads the workflow files that =SI_WORKFLOW= names from the revision it tests, so it runs what the CI of that revision runs. Steps that install software are left out, because the module stack provides it. =SI_CI_ARGS= selects among the steps: =--job surface= runs the tests on the H + CH4 surface, and =--skip-job certify= leaves out the job of =certify-mpfr.yml=, which builds two arithmetic libraries from source. A job name selects the job of that name in every workflow that has one.
+
+A step that fails does not stop the later ones. The job exits with an error when any step failed.
+
+| File in =results/<job id>/= | Content |
+|-----------------------------+---------|
+| =steps.tsv= | Number, exit status and seconds of every step, with its workflow, job and name |
+| =NN.log= | What step =NN= printed |
+| =tests.summary= | The result lines, the failed tests and the panics of all steps |
+| =provenance.txt= | Commit, host, modules, compiler and BLAS |
+
+The test build of the library takes 12 GB on eight cores, and other targets compile beside it. Give the job 2.5 GB for each core, or set =SI_BUILD_JOBS= to fewer compilers than it has cores.
+
+* Check the dependency policy
+#+begin_src sh
+sbatch deny.sbatch
+#+end_src
+
+=cargo-deny= reads the advisory database from the network, so this check has a job of its own on the partition of =stage.sbatch=. The job downloads the release of =cargo-deny= that the workflow installs at the revision, compares its checksum, and keeps it in =tools/= under the work directory. It then runs the cargo steps of the job =SI_DENY_JOB= of the workflow =SI_DENY_WORKFLOW=, which are =deny= and =checks.yml= unless the settings say otherwise. Its results have the layout of =ci.sbatch=.
+
+Run it after a change to =Cargo.toml=, =Cargo.lock= or =deny.toml=.
+
+* Run named tests at more than one revision
+A test that fails on one machine and passes on another may depend on the machine and not on the change. =tests-at.sbatch= runs the same tests at each revision on one node.
+
+#+begin_src sh
+SI_PROBE_REVISIONS="v0.16.0 develop"
+SI_PROBE_TESTS="cold::tests::default_proton_rates_are_the_strict_ones_below_50_k"
+SI_PROBE_TARGETS="--lib"
+SI_PROBE_FEATURES=""
+SI_PROBE_RUN="rate examples/config/proton.toml --format json"
+#+end_src
+
+A name selects every test whose path contains it, so a module such as =cold::tests= is a name too. The tests of an integration target need =--test NAME= in =SI_PROBE_TARGETS=. A diagnostic that is in no revision goes into the program =SI_PROBE_PREPARE=, which runs in the crate directory of each revision before its build.
+
+With these lines in =job.env=, stage and submit as above with =tests-at.sbatch= in place of =ci.sbatch=. =stage.sbatch= fetches every revision the settings name. =revisions.tsv= in the results lists the exit status of the tests and of the program at each revision. =N-<commit>.log= has what the tests printed and =N-<commit>.report= the report of the program.
+
+* Time two revisions
+=bench.sbatch= builds =si_h2h_host= at =SI_BASE_REVISION= (arm A) and at =SI_REVISION= (arm B) with the same flags. It pins each run to one core. After one warm-up run of each arm, the arms run in alternating order: =A B= in odd pairs and =B A= in even ones. Equal revisions measure the noise of the node.
+
+#+begin_src sh
+stage=$(sbatch --parsable stage.sbatch)
+sbatch --dependency=afterok:${stage} bench.sbatch
+#+end_src
+
+=summary.txt= has one row for each case:
+
+| Column | Meaning |
+|--------+---------|
+| =pairs= | Pairs of runs |
+| =median A=, =median B= | Median wall time of each arm in seconds |
+| =A_over_B= | Ratio of the medians; above one, arm B is faster |
+| paired ratio | Median over the pairs of the ratio within a pair |
+| =B_wins= | Pairs in which arm B was faster |
+| sign test | Two-sided p-value of that count under a fair coin |
+| =same_work= | =yes= when both arms made the same number of force and Hessian-product calls |
+| =ln_kappa= shift | Largest difference of =ln κ= between the arms |
+
+Read a ratio where =same_work= is =yes=. Elsewhere the arms did different calculations. =runs.jsonl= keeps every run, and =arms.txt= the commits and the checksums of both programs. A value in =SI_PROFILE= adds a =perf= profile of each arm on each case, as =profile-<arm>-<route>-<temperature>.txt=.
+
+=SI_BENCH_CASES= sets the cases. Each line has one route of =si_h2h_host= and one temperature in kelvin. Empty, it runs the four cases of the recorded head-to-head:
+
+- =cbe= at 300 K and at 150 K, on the H + CH4 surface;
+- =coupled-cold= at 150 K and at 100 K.
+
+* Use another cluster
+The =#SBATCH= lines and =snellius.env= suit Snellius. For another site, copy =snellius.env=, change it, and name the copy in =job.env=:
+
+| Variable | Meaning |
+|----------+---------|
+| =SI_WORK_ROOT= | Directory for the mirror of the repository, the cargo home and the results |
+| =SI_REMOTE= | Repository to fetch from |
+| =SI_MODULE_INIT= | Script that sets up the module command, where a login shell has none |
+| =SI_MODULE_STACK= | Module that selects the software stack, loaded alone before the others |
+| =SI_MODULES= | Modules for the toolchain, Rust, CMake and Python |
+| =SI_CA_BUNDLE= | Certificate bundle for cargo and git |
+| =SI_TARGET_CPU= | Value for =-C target-cpu=; empty keeps the baseline |
+| =SI_BUILD_JOBS= | Compilers that run at once; empty takes one for each core of the job |
+
+Give the partition, cores, memory and wall time of the site on the =sbatch= command line. They override the =#SBATCH= lines.
+
+* Check another repository of the stack
+=stage.sbatch= and =ci.sbatch= work on any repository whose workflow runs cargo steps. A settings file names the repository and its manifests after it has read the site file:
+
+#+begin_src sh
+source "$(dirname "${BASH_SOURCE[0]}")/snellius.env"
+SI_REMOTE="https://github.com/lode-org/rginstanton.git"
+SI_MANIFESTS="Cargo.toml"
+SI_REVISION="develop"
+SI_WORKFLOW="ci.yml"
+SI_CI_ARGS=""
+#+end_src
+
+Pass the file to both jobs as their first argument. The mirror of each repository has its own directory under the work directory, and both share the cargo home.
+
+---
+
 ## Source: docs/orgmode/config.org
 
 #+TITLE: Configuration reference
@@ -672,7 +807,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | Key              | Type                             | Default        | Meaning                                                                     |
 |------------------+----------------------------------+----------------+-----------------------------------------------------------------------------|
 | =schema_version= | integer                          | =1=            | Must be =1=.                                                                |
-| =temperatures=   | array of numbers                 | required       | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
+| =temperatures=   | array of numbers                 | see =[host]=   | Temperatures in kelvin, each positive and finite. Required, unless the job file of =[host]= sets one. |
 | =route=          | ="chirped"= or ="uniform"=       | ="chirped"=    | How the orbit is laid out in imaginary time. See below.                     |
 | =orbit=          | ="direct"= or ="interpolated"=   | see below      | Where the Hessians that steer the search of the orbit come from. See below. |
 | =determinant=    | ="direct"= or ="interpolated"=   | ="direct"=     | Where the Hessians of the fluctuation determinant come from. See below.     |
@@ -816,14 +951,15 @@ The table shows what this saves for H + CH4 on the =cbe= surface in gradients of
 | 150 K       | 26 097                 | 10 960                      |
 | 100 K       | 45 930                 | 22 516                      |
 
-="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until neither the last change of =ln κ= nor the estimate of the next one is above a tenth of =target=. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
+="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are nested Chebyshev--Lobatto points. Their number is doubled until the bar meets =target=, to at least 17 and at most 257. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
 
-- *The accuracy check is an estimate, not a bound.* The larger one of the last change and the estimate of the next one is added to the bar and reported as =stopping_bar.interpolation=. The change alone can be small by chance, because errors of the Hessian along the path cancel in it. The estimate takes the largest change of =ln κ= so far for each unit by which the interpolation missed the Hessians at the new points, and expects the next miss to be smaller by the same factor as the last one. It asks for no Hessians of its own. Where the noise of the Hessians matters and is not known, it is measured first, because more points do not lower what is below the noise. Where noise is all that is left between the points, only the change counts. A feature of the curvature that is narrower than the spacing of the points can escape it.
-- *A corner of the curvature splits the orbit.* Some surfaces have a third derivative that jumps, such as BKMP2, whose damping has an odd power of a distance. Points across such a corner settle slowly or not at all. Where they do not settle, the corner is looked for in the measured Hessians, from 48 points on, which in practice is at 65. Each side of it then gets points of its own, 17 at first, and the test starts again. On H + H_2 at 200 to 300 K that took 131 Hessians.
+- *The accuracy check is an estimate, not a bound.* The change of =ln κ= at the last doubling is added to the bar and reported as =stopping_bar.interpolation=. Two sets of points can agree by chance. The program therefore also estimates what the points still miss, from the fall of the Chebyshev coefficients of the Hessian, and takes the larger of the two. Noise in the Hessians is no part of that estimate. Where the noise matters and is not known, it is measured first, because more points do not lower what is below it. A feature of the curvature that is narrower than the spacing of the points can escape both.
+- *A corner of the curvature splits the orbit.* Some surfaces have a third derivative that jumps, such as BKMP2, whose damping has an odd power of a distance. Points across such a corner settle slowly or not at all. Where they do not settle, the corner is looked for in the measured Hessians, from 48 points on, which in practice is at 65. Each side of it then gets points of its own, 5 at first, and the test starts again. On H + H_2 at 200 to 300 K that took 99 Hessians.
 - *The direct determinant follows where the interpolation gives no rate.* This is so when the points do not settle, when the determinant of the interpolated Hessians is refused, and when more points would cost more than the direct determinant. The orbit stays the same. The rate and its bar are then those of =determinant = "direct"=, =evaluations.determinant_fallback= says why, and the row has a =warning=, because the points on the orbit came on top of the cost. A refusal of such a row is that of the direct determinant.
 - *Noise in the Hessians is in the bar.* Every set of points contains the one before, so most of the noise does not show in that change. It is measured from how smoothly the Hessian changes along the orbit, or, while there are too few points for that, from two more Hessians beside one or a few of them. Noise that a course of less than 48 points shows is also checked with such Hessians, because a corner looks like noise there. What it can do to =ln κ=, at the points and at the saddle, replaces a smaller change in =stopping_bar.determinant=. The target does not limit it, but it may take at most 0.01 of =ln κ=; with more the direct determinant takes over, which has the same limit and refuses the temperature with =product_noise=. In 600 runs of the =proton= model at 220 to 80 K with noise between 10^{-6} and 3 × 10^{-5} hartree/bohr² in each Hessian the bar held every rate. The error was typically 0.15 of the bar and at most 0.55.
+- *A free molecule takes fewer products.* With =molecule = true= the gradient at a point also gives the Hessian along the three translations and the three rotations, so a point takes one gradient and six products fewer than it has coordinates. On a line or next to one it is five. One more product at the first point, along these motions together, is compared with the gradient there. If they differ by more than the noise of the products, as in an outer field, every point is asked for every coordinate.
 - *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls, with =orbit = "direct"=.
-- *It can be slower when the surface is cheap.* The determinant is formed again for each set of points, and the search for the orbit is repeated from its stored answers. In the runs of the table this took no more time at 300 K, 1.5 s more at 150 K and 12 s more at 100 K, on a surface that answers in about ten microseconds. A surface whose force call takes a millisecond gains at each of these temperatures.
+- *It can be slower when the surface is cheap.* The determinant is formed again for each set of points. On one core, with the H + CH4 surface called directly, ="interpolated"= took 0.34 s and ="direct"= 0.30 s at 300 K, 1.35 s and 1.29 s at 150 K, and 2.91 s and 2.86 s at 100 K. A surface whose force call takes a millisecond gains at each of these temperatures.
 
 | Temperature | Force calls, ="direct"= | Force calls, ="interpolated"= | Points |
 |-------------+-------------------------+-------------------------------+--------|
@@ -944,7 +1080,7 @@ More noise than that is refused with =product_noise=, and the message names the 
 - ="four-call"=: the differences with the short and with the long step may differ by 5 % of the largest curvature met so far. Smooth surfaces stay far below that, unless a barrier is hardly wider than the displacements.
 - ="two-call"=: the change of the energy between the two points may differ by 10^{-4} hartree from the integral of the two gradients.
 - The energy of the saddle has to fit that of a second geometry close by in the same way, and so has every point of the search for [[file:output.org][the saddle]].
-- Neighbours on the path are compared like that too, with a limit of 0.01 hartree or, when that is more, 20 % of the range of the energies on the path, because they are further apart.
+- Neighbours on the path are compared like that too, with a limit of 0.01 hartree or, when that is more, 20 % of the range of the energies on the path, because they are further apart. So are neighbouring points where a determinant reads a Hessian from the gradient.
 - The energies along the finished orbit have to follow from the integral of the gradients along it. The two may move apart by 10^{-4} hartree. This is the only check that sees a state whose forces are those of the right one and whose energy is not, and it holds on every surface and not only with an engine. The energy of the saddle has to fit the nearest point of the orbit in the same way.
 
 A product that fails is taken again with 0.9, 1.1 and 0.5 times the step, and an energy that fails with the atoms moved by some 10^{-9} bohr, which changes the rounding only. On a path the energy and the gradient of a geometry both have to repeat. When the state keeps changing, the row is refused and the reason says so. A path with few points can exceed the limit too. Its energies then stay the same, and it is not refused. The check costs one more force call for the saddle and for each point of the search, and those that are taken again. The finished orbit is checked with the energies that came with its gradients. Only where the orbit passes far from the saddle are up to 15 more gradients taken, on the line between the two.
@@ -1033,14 +1169,49 @@ The third and fourth derivatives are differences of Hessian-vector products or o
 
 [[file:output.org][The report]] has every term, and =docs/derivations/anharmonic-rate.md= the formulas.
 
+* =[host]=
+With this table the run reads the job file of a host program through [[https://github.com/OmniPotentRPC/rgconf][rgconf]], which knows the names and the defaults of that program. It needs a build with the =conf= feature. Without it the program refuses the table before the run.
+
+| Key       | Type   | Default   | Meaning                                                                                              |
+|-----------+--------+-----------+------------------------------------------------------------------------------------------------------|
+| =path=    | path   | required  | The job file: an eOn =config.ini=, or a TOML file with the canonical names of rgconf.                |
+| =profile= | string | see below | The rgconf profile that reads the file, such as =eonLegacyIni= or =rgconfCanonical=.                 |
+
+Without =profile=, a file whose name ends in =.ini= is an eOn client file and any other file has the canonical names. An eOn client file is read by sections, and a file of any other profile as TOML. A relative =path= is resolved from the directory of the configuration.
+
+A configuration without =temperatures= takes the temperature that the file sets:
+
+| In an eOn client file      | Canonical name           |
+|----------------------------+--------------------------|
+| =[Instanton] temperature=  | =instanton.temperatureK= |
+| =[Main] temperature=       | =runtime.temperatureK=   |
+
+The first row wins where the file sets both. A temperature that the file leaves at its default does not count, so a run never takes a default of the host for a temperature. =temperatures= of the configuration wins over the file. The report says what the file sets and whether the run took it, see [[file:output.org][the output reference]].
+
+#+begin_src toml
+[system]
+name = "symmetric Eckart toy"
+
+[pes]
+kind = "eckart"
+opacity = 12.0
+crossover_temperature = 300.0
+
+[host]
+path = "config.ini"
+#+end_src
+
+With =temperature = 150= under =[Main]= in =config.ini=, this run gives the rate at 150 K.
+
 * =[output]=
 | Key          | Type                | Default  | Meaning                                                                                                                                                |
 |--------------+---------------------+----------+--------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =format=     | ="json"=, ="csv"= or ="text"= | ="json"= | Report format. ="text"= is a short table for reading.                                                                                                     |
 | =path=       | path                | none     | Where to write the report. ="-"= or absent means standard output.                                                                                      |
 | =orbit_file= | path                | none     | Where =orbit= writes the path of the atoms, as a =.con= trajectory. =rate= and =scan= ignore it. See [[file:output.org][the output reference]]. |
+| =orbit_corpus= | path              | none     | A readcon-db directory that takes the orbit of every rated temperature of =orbit=, =rate= and =scan=, one trajectory each. Needs a build with the =orbit-corpus= feature. See [[file:output.org][the output reference]]. |
 
-=--format=, =--output= and, for =orbit=, =--orbit-file= on the command line override this table. A path on the command line is resolved from the working directory.
+=--format=, =--output=, =--orbit-corpus= and, for =orbit=, =--orbit-file= on the command line override this table. A path on the command line is resolved from the working directory.
 
 * Examples
 H + CH4 with its rate constants is in =examples/config/h-ch4-cbe-rate-constant.toml=.
@@ -2666,6 +2837,7 @@ Start with [[file:install.org][installation]], then the
    any-coupling-command
    python
    environment
+   cluster-jobs
 
 .. toctree::
    :maxdepth: 2
@@ -2748,6 +2920,7 @@ All features are off by default.
 | =rgpot=       | The =RgpotPes= closure adapter                                                                                     | ---                                           |
 | =pyo3=        | The Python extension module                                                                                        | Python 3.9 or newer; build with maturin       |
 | =gjp-native=  | The quadrature rules of =quad= from the Fortran library =libgjp_cinterp= in place of the same rules in Rust        | That library, at build time and at run time   |
+| =conf=        | The =[host]= table of the configuration, which reads the job file of a host program through rgconf                 | ---                                           |
 
 * The native quadrature library
 =--features gjp-native= links =libgjp_cinterp=, the C interface of the Fortran library [[https://github.com/HaoZeke/GaussJacobiQuad][GaussJacobiQuad]]. In a checkout of its release with the version of the crate =gauss-jacobi-quad= in =Cargo.lock=:
@@ -2904,11 +3077,11 @@ A fluctuation determinant evaluated once, on one mesh of imaginary-time nodes, h
 Treat such a value as uncertified. A change of a few tenths in =ln κ= between two meshes, or a change of sign of the determinant, means the mesh is not resolved.
 
 * The interpolated determinant is checked by an estimate
-With =determinant = "interpolated"= the Hessians of the determinant are interpolated between points of the orbit. =stopping_bar.interpolation= is the change of =ln κ= when the number of points was last doubled. This is an estimate and not a bound.
+With =determinant = "interpolated"= the Hessians of the determinant are interpolated between points of the orbit. =stopping_bar.interpolation= is the change of =ln κ= when the number of points was last doubled, or an estimate of what the points still miss if that is larger. Neither is a bound.
 
 - Noise in the Hessians is estimated too. The estimate takes it as equally large at every point and at the saddle, and independent between geometries. Noise that changes slowly along the orbit looks like curvature and is not seen.
 - A change of the curvature that is narrower than the spacing of the points is not seen. A surface with a switching function or a seam on the path is an example. =determinant = "direct"= samples every time step.
-- At most two corners of the curvature are found on half an orbit, and none in noise that hides them. The direct determinant then follows, with a warning. It was tested on H + H_2 and three of its isotopologues on BKMP2 from 200 K to 300 K, where both values of =ln κ= differ by less than the bar, at most by =3e-6=.
+- At most two corners of the curvature are found on half an orbit, and none in noise that hides them. The direct determinant then follows, with a warning. It was tested on H + H_2 and three of its isotopologues on BKMP2 from 200 K to 300 K, where both values of =ln κ= differ by less than the bar, at most by =9e-6=.
 - The count of negative directions that gates the rate reads the interpolated Hessians too.
 - It was compared with the direct determinant on H + CH4 from 300 K to 60 K and on the =proton= model from 300 K to 50 K. The two values of =ln κ= differed by less than the bar, at most by =1e-5=. No other molecule and no bent orbit was compared.
 - =strictness = "certified"= refuses it.
@@ -3776,7 +3949,7 @@ A run writes one report. JSON is the full form; CSV flattens the same fields, wi
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
 | 3      | The report was written and no row has =status= =ok=: each is =refused=, =noise-limited=, =bend-unfinished= or =uncertain=. |
-| 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
+| 2      | The configuration could not be read, or the run could not start. No report. An orbit file or a corpus of orbits that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
 
@@ -3795,6 +3968,7 @@ Progress messages go to standard error. The report goes to standard output or to
 | =saddle=         | object         | Only where the saddle is not the geometry of the file. See below.                             |
 | =charge=         | object or null | The charge of a potlibc surface, see below.                                                   |
 | =provenance=     | object         | See below.                                                                                    |
+| =host=           | object         | Only with =[host]= in the configuration: what the job file of the host sets. See below.       |
 | =crossover=      | object or null | The crossover temperature. See below.                                                         |
 | =results=        | array          | One row per temperature, in the order evaluated.                                              |
 | =bar_leaves_out= | string         | What no bar of =recommended=, =uniform= or a rate constant has a part for: the anharmonicity of the modes across the path, other than how their zero-point energy moves the path, what the ones softer than the barrier do at the saddle, and how far a soft bend moves the recommended rate. Absent when only the path itself can move, and in a run without a rate. |
@@ -3832,6 +4006,27 @@ Noise in the forces ends the search before it is at the saddle. Six steps that c
 | =gradient_hartree_per_bohr= | Largest component of the gradient at the geometry of the file, with a linear molecule put on its axis. |
 | =coordinates_angstrom=      | The atoms of the saddle, in the order of the file.                  |
 | =forces=, =hvps=            | Surface calls of the search. The rows do not count them.            |
+
+** =host=
+| Field        | Meaning                                                                                       |
+|--------------+-----------------------------------------------------------------------------------------------|
+| =path=       | The resolved path of the job file.                                                            |
+| =profile=    | The rgconf profile that read it.                                                              |
+| =parameters= | The temperatures that the file sets, the more specific one first. Empty where it sets none.   |
+
+Each parameter has these fields:
+
+| Field     | Meaning                                                                                                    |
+|-----------+------------------------------------------------------------------------------------------------------------|
+| =key=     | The canonical name of rgconf, =instanton.temperatureK= or =runtime.temperatureK=.                          |
+| =value=   | The value in =unit=.                                                                                       |
+| =unit=    | The unit that rgconf gives the parameter.                                                                  |
+| =status=  | The status of the value in rgconf, =explicitlySet= for a value that the file sets once.                    |
+| =origin=  | The file and the line that set the value.                                                                  |
+| =via=     | The entry that set it, as =[Main] temperature=.                                                            |
+| =applied= | Whether the run took the value. It did not where the configuration has =temperatures=, nor for the second of two. |
+
+The CSV and the text report leave this record out.
 
 ** =crossover=
 Null for the =orbit= command and with =uniform = false=.
@@ -4141,7 +4336,7 @@ In a symmetric exchange, such as H + H_2 or OH + H_2O, the orbit is its own mirr
 | =orbit=       | The tolerance allocated to the orbit solve, or the error that the distance from the orbit leaves in =ln κ= where that is larger. With =orbit = "direct"= the error is measured with the last correction of the orbit, unless the orbit is so close that it cannot matter. Where the cosines that the search left out can move =ln κ= by more than a tenth of the tolerance, the orbit takes a correction with twice the cosines, and the error is what that correction leaves. It is an estimate, not a bound. With =orbit = "interpolated"= the field is the tolerance alone, except beside a corner of the curvature: there the forces at more points correct the orbit in both modes, and the error is measured with what these points can still have wrong. Noise of the forces also keeps fewer and more points apart. The orbit then takes no more points, and an error up to 0.01 widens the bar instead of refusing the rate. With =route = "uniform"= it also contains what the remaining residual of the orbit does to the rate. |
 | =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve. Null with =route = "uniform"=, where it is part of =determinant=. |
 | =symmetry=    | What reflecting one half of the propagation in the place of the other does to =ln κ=, as described above. Zero where both halves are propagated. Null with =route = "uniform"=. |
-| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Noise in the Hessians is not in it but in =determinant=. Only present with =determinant = "interpolated"=, and absent where the direct determinant took its place, see [[file:config.org][the configuration]]. |
+| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled, or an estimate of what the points still miss if that is larger. Noise in the Hessians is not in it but in =determinant=. Only present with =determinant = "interpolated"=, and absent where the direct determinant took its place, see [[file:config.org][the configuration]]. |
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
 | =energies= | Estimate: what energies along the orbit that do not quite fit its gradients do to the action, see [[file:config.org][another electronic state]]. Only present where it is more than one hundredth of the other parts. |
 | =products_failure= | Why =products= is not known although the engine has a way to measure it. Only present then, see below. |
@@ -4371,6 +4566,30 @@ On a =bend-integrated= row the file holds the bent orbit that the =orbit= fields
 
 The surface is evaluated at 65 nodes or more for the file. =evaluations.forces= includes them.
 
+* Corpus of orbits
+=orbit=, =rate= and =scan= with =--orbit-corpus DIRECTORY= or =[output].orbit_corpus= append the orbit of every rated temperature to a [[https://github.com/lode-org/readcon-db][readcon-db]] corpus. The program needs the =orbit-corpus= feature for it:
+
+#+begin_src sh
+cargo run --release --features cbe-surface,orbit-corpus --bin spectral-instanton -- \
+  scan examples/config/h-ch4-cbe.toml --orbit-corpus orbits.db
+#+end_src
+
+Each orbit is one trajectory with the frames of the orbit file above. Its number follows the last trajectory of the corpus, so one corpus collects the runs of a campaign: other temperatures, other systems and other surfaces, also from runs that end at the same time. A refused temperature appends nothing, and neither does one whose rate comes from the uniform formula alone, because that rate has no orbit. The program names such a temperature on standard error. The corpus is opened before the surface, and written after the report.
+
+The metadata of a trajectory is the object ={"spectral_rate_report": ...}=. It has a copy of the report with the row of this temperature alone in =results=, so the rate, its error and the counts of the run stay beside the path.
+
+#+begin_src python
+from readcon_db import ConCorpus
+
+corpus = ConCorpus("orbits.db", readonly=True)
+report = corpus.trajectory_metadata(1)["spectral_rate_report"]
+print(report["results"][0]["temperature_k"], report["results"][0]["ln_kappa"])
+#+end_src
+
+=chemparseplot.parse.spectral_instanton.read_orbit= reads one trajectory of the corpus as it reads an orbit file, and =chemparseplot.parse.spectral_rate.read_rate_report= reads the report of its metadata.
+
+The corpus is a directory with a memory-mapped database. readcon-db refuses a directory on a network file system, so name a local disk. A build without the feature refuses the request before the run, with exit status 2.
+
 * Chirp map from a surface-provider calculation
 The =surface_rates= example exports a C interface for applications that supply their own potential. A strict chirped rate can use a map fitted on independent data. Call =spectral_surface_rate_refined_on_map= with mode 2, a physical-time cosine seed, and a two-double array containing the center in radians and the width. A null map selects the configured fit. The ordinary =spectral_surface_rate_refined= entry point also uses that fit.
 
@@ -4508,6 +4727,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
     },
     "failed_orbits": [],
     "orbits_at": [],
+    "path": null,
     "refusal": null,
     "temperature_k": 300.0,
     "wall_seconds": 0.099419895
@@ -4526,31 +4746,31 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "bend": null,
       "bend_estimate": null,
       "components": {
-        "action": -5.999999999999997,
-        "log_determinant": -1.731006449290362e-10,
+        "action": -5.999999999999991,
+        "log_determinant": 2.264027187948159e-9,
         "phase": 2.1613918580986726,
         "rotation": null,
         "stable_modes": null
       },
       "evaluations": {
-        "determinant_hvps": 748,
+        "determinant_hvps": 620,
         "engine_calls": null,
         "exact_hvps": null,
-        "forces": 1393,
+        "forces": 1158,
         "gpridge": null,
         "hessians": null,
-        "hvps": 3998,
-        "orbit_hvps": 3249,
+        "hvps": 4435,
+        "orbit_hvps": 3814,
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
       "formula": "gaussian",
       "internal_rotation": null,
-      "ln_kappa": 8.16139185809867,
+      "ln_kappa": 8.161391858098664,
       "orbit": {
         "cosines": 48,
         "morse_index": null,
-        "newton_steps": 15,
+        "newton_steps": 16,
         "rejected_steps": 0,
         "residual_norm": null,
         "rungs": 5,
@@ -4558,49 +4778,49 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "plain_refusal": null,
       "recommended": {
-        "bar": 0.41172118828671334,
+        "bar": 0.4117211672172925,
         "formula": "plain",
-        "ln_kappa": 8.16139185809867,
+        "ln_kappa": 8.161391858098664,
         "reason": "far below the crossover temperature the two are the same rate: they differ by 2.2e-3, less than a tenth of the bar"
       },
       "refusal": null,
       "status": "ok",
       "stopping_bar": {
         "above_target": null,
-        "continuum_estimate": 4.88638613626806e-8,
+        "continuum_estimate": 3.0183183105307856e-8,
         "determinant": 6.617444900424222e-24,
         "force_noise": null,
         "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
-        "roundoff": 6.268279838271311e-12,
+        "roundoff": 6.268279838284546e-12,
         "symmetry": 0.0,
         "target_met": true,
-        "total": 9.887012964251888e-8
+        "total": 8.018945138514614e-8
       },
       "temperature_k": 150.0,
       "total_evaluations": {
-        "forces": 2818,
-        "gradient_equivalents": 18872,
+        "forces": 2348,
+        "gradient_equivalents": 20150,
         "hessians": null,
-        "hvps": 8027
+        "hvps": 8901
       },
       "uniform": {
         "bar": {
           "continuation": 0.0,
-          "next_order": 0.40948638268222237,
-          "numerical": 9.887012964251888e-8,
+          "next_order": 0.4094863826822308,
+          "numerical": 8.024207373414356e-8,
           "orbits": 0.0,
           "soft_modes": null,
-          "total": 0.409486481552352,
-          "zero_point_push": 6.242497295688075e-22
+          "total": 0.4094864629243063,
+          "zero_point_push": 1.7763568394002505e-15
         },
         "evaluations": {
-          "forces": 1425,
+          "forces": 1190,
           "hessians": null,
-          "hvps": 4029
+          "hvps": 4466
         },
-        "ln_kappa": 8.159157151364308,
+        "ln_kappa": 8.159157153805678,
         "refusal": null,
         "temperature_ratio": 0.5,
         "zero_point_push": 0.0
@@ -4613,8 +4833,8 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "bend_estimate": null,
       "components": {
         "action": -16.000000000000004,
-        "log_determinant": -0.34657359081362316,
-        "phase": 2.3052328943245635,
+        "log_determinant": -0.3465735908136214,
+        "phase": 2.305232894324563,
         "rotation": null,
         "stable_modes": null
       },
@@ -4622,11 +4842,11 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
         "determinant_hvps": 1114,
         "engine_calls": null,
         "exact_hvps": null,
-        "forces": 2431,
+        "forces": 2027,
         "gpridge": null,
         "hessians": null,
-        "hvps": 7910,
-        "orbit_hvps": 6795,
+        "hvps": 10042,
+        "orbit_hvps": 8927,
         "saddle_hvps": 1,
         "solver_force_requests": null
       },
@@ -4636,7 +4856,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "orbit": {
         "cosines": 96,
         "morse_index": null,
-        "newton_steps": 19,
+        "newton_steps": 20,
         "rejected_steps": 0,
         "residual_norm": null,
         "rungs": 5,
@@ -4644,7 +4864,7 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       },
       "plain_refusal": null,
       "recommended": {
-        "bar": 0.41509035003699,
+        "bar": 0.41509031493915705,
         "formula": "plain",
         "ln_kappa": 17.958659304044595,
         "reason": "far below the crossover temperature the two are the same rate: they differ by 1.2e-5, less than a tenth of the bar"
@@ -4653,38 +4873,38 @@ Progress lines such as =sector determinant level 5: 35 panels, ...= go to standa
       "status": "ok",
       "stopping_bar": {
         "above_target": null,
-        "continuum_estimate": 4.3097936674755306e-8,
-        "determinant": 6.617444900424222e-24,
+        "continuum_estimate": 8.00000004960727e-9,
+        "determinant": 1.6543612251060553e-24,
         "force_noise": null,
         "force_noise_allowed": null,
         "orbit": 5e-8,
         "products": 0.0,
-        "roundoff": 2.8553387210867613e-11,
+        "roundoff": 2.855338721085438e-11,
         "symmetry": 0.0,
         "target_met": true,
-        "total": 9.312649006196618e-8
+        "total": 5.802855343681812e-8
       },
       "temperature_k": 100.0,
       "total_evaluations": {
-        "forces": 4894,
-        "gradient_equivalents": 36596,
+        "forces": 4086,
+        "gradient_equivalents": 44316,
         "hessians": null,
-        "hvps": 15851
+        "hvps": 20115
       },
       "uniform": {
         "bar": {
           "continuation": 0.0,
-          "next_order": 0.41507812404087185,
-          "numerical": 9.312649006196618e-8,
+          "next_order": 0.4150781240409254,
+          "numerical": 5.802860355975099e-8,
           "orbits": 0.0,
           "soft_modes": null,
-          "total": 0.41507821716736193,
-          "zero_point_push": 1.4832388670386095e-21
+          "total": 0.41507818206952896,
+          "zero_point_push": 1.4832351641031796e-21
         },
         "evaluations": {
-          "forces": 2463,
+          "forces": 2059,
           "hessians": null,
-          "hvps": 7941
+          "hvps": 10073
         },
         "ln_kappa": 17.958647171174967,
         "refusal": null,
@@ -4712,7 +4932,7 @@ cargo run --release --bin spectral-instanton -- \
   rate examples/config/proton.toml
 #+end_src
 
-Expected: one row at 150 K with =status= =ok=, =ln_kappa= =1114.3970945219687=, =stopping_bar.total= =5.063848518096467e-8=, =orbit.cosines= 48 and =orbit.morse_index= 1.
+Expected: one row at 150 K with =status= =ok=, =ln_kappa= =1114.397094522047=, =stopping_bar.total= =8.540447553349522e-8=, =orbit.cosines= 48 and =orbit.morse_index= 1.
 
 * Exit status
 | Status | Meaning                                                          |

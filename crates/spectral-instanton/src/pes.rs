@@ -554,11 +554,11 @@ pub trait Pes {
     }
 }
 
-/// A borrowed surface is one too, so a caller can pass any surface to a generic
-/// solver without a copy of that solver for its type. Every method goes on: a
-/// default in its place would answer for the surface.
+/// A borrowed surface is a surface. With `&mut dyn Pes` for `P` one compiled copy
+/// of a function serves every surface.
+// A method without a line here would answer with the default of the trait.
 #[deny(clippy::missing_trait_methods)]
-impl Pes for &mut (dyn Pes + '_) {
+impl<P: Pes + ?Sized> Pes for &mut P {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         (**self).evaluate(xs, n_geom, n_dof, deriv)
     }
@@ -1400,39 +1400,6 @@ pub(crate) fn unit_directions(x: &[f64]) -> impl Iterator<Item = (Vec<f64>, Vec<
         unit[column] = 1.0;
         (x.to_vec(), unit)
     })
-}
-
-/// The symmetric Hessian at `x` and the number of products it took: none from a
-/// surface with a [`Pes::whole_hessian`], and one for each coordinate with
-/// [`dense_hessian`].
-pub(crate) fn measured_hessian<P: Pes + ?Sized>(
-    pes: &mut P,
-    x: &[f64],
-) -> Result<(Vec<f64>, u64), SiError> {
-    match whole_hessian(pes, x)? {
-        Some(h) => Ok((h, 0)),
-        None => Ok((dense_hessian(pes, x)?, x.len() as u64)),
-    }
-}
-
-/// [`measured_hessian`] at each of `points`, and the products of all.
-pub(crate) fn measured_hessians<P: Pes + ?Sized>(
-    pes: &mut P,
-    points: &[Vec<f64>],
-) -> Result<(Vec<Vec<f64>>, u64), SiError> {
-    let mut hessians = Vec::with_capacity(points.len());
-    let mut products = 0;
-    for (index, x) in points.iter().enumerate() {
-        // The first point tells whether the surface has whole Hessians.
-        if index == 1 && products > 0 && !pes.has_directional_second_derivative() {
-            let left = points[index..].iter();
-            pes.expect_products(&mut left.flat_map(|x| unit_directions(x)));
-        }
-        let (hessian, asked) = measured_hessian(pes, x)?;
-        products += asked;
-        hessians.push(hessian);
-    }
-    Ok((hessians, products))
 }
 
 /// The checked and symmetrized [`Pes::whole_hessian`].

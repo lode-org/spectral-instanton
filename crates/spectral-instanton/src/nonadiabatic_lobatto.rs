@@ -79,6 +79,7 @@ use partition::{log_unnormalized_rate, reactant_factor, rigid_force, ReactantFac
 use path_curvature::{hessian_sources, orbit_hessians, sample_path_curvature};
 use refine::Tube;
 use start::{search_split, SplitSearch};
+use rgsafemath_core::exp_certified;
 
 pub(crate) use adapt::ElementLengths;
 pub(crate) use branch_point::{counts, fall_of_theta};
@@ -678,8 +679,8 @@ impl LobattoGoldenRate {
         let gain = gain / self.orbit.hbar;
         self.log_rate += gain;
         self.log_rate_times_zr += gain;
-        self.rate = self.log_rate.exp();
-        self.rate_times_zr = self.log_rate_times_zr.exp();
+        self.rate = exp_certified(self.log_rate);
+        self.rate_times_zr = exp_certified(self.log_rate_times_zr);
         self
     }
 }
@@ -1110,9 +1111,9 @@ impl PathFactor {
         };
         Ok(LobattoGoldenRate {
             orbit: orbit.clone(),
-            rate: log_rate.exp(),
+            rate: exp_certified(log_rate),
             log_rate,
-            rate_times_zr: log_rate_times_zr.exp(),
+            rate_times_zr: exp_certified(log_rate_times_zr),
             log_rate_times_zr,
             tau_curvature: self.time.value,
             log_partition: reactant.log_partition,

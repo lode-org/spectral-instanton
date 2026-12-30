@@ -14,7 +14,7 @@
 
 use std::f64::consts::PI;
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64};
+use rgsafemath_core::{blue_norm2, cos_certified, ln_certified, repro_dot, repro_sum};
 
 use crate::error::SiError;
 use crate::pes::Pes;
@@ -60,7 +60,7 @@ impl Signs {
     /// From a normal distribution of width one.
     pub fn normal(&mut self) -> f64 {
         let [radius, angle] = [0; 2].map(|_| self.share());
-        (-2.0 * (1.0 - radius).ln()).sqrt() * (2.0 * PI * angle).cos()
+        (-2.0 * ln_certified(1.0 - radius)).sqrt() * cos_certified(2.0 * PI * angle)
     }
 
     /// Uniform from 0 to below 1.
@@ -99,7 +99,7 @@ fn energy_samples(along: &[[[f64; 3]; 3]]) -> Vec<f64> {
     };
     let sample = |points: &[[f64; 3]; 3], parts: [f64; 3], sign: f64| -> f64 {
         let sides = points.map(|[_, up, down]| (up - reference) + sign * (down - reference));
-        exact_dot_f64(&sides, &parts) / (2.0_f64.sqrt() * blue_norm2(&parts))
+        repro_dot(&sides, &parts) / (2.0_f64.sqrt() * blue_norm2(&parts))
     };
     let used = || along.iter().filter(even_steps);
     let mut samples: Vec<f64> = used().map(|points| sample(points, ODD, -1.0)).collect();
@@ -107,7 +107,7 @@ fn energy_samples(along: &[[[f64; 3]; 3]]) -> Vec<f64> {
     let sums: Vec<f64> = used().map(|points| sample(points, EVEN, 1.0)).collect();
     if sums.len() > 1 {
         let count = sums.len() as f64;
-        let mean = exact_sum_f64(&sums) / count;
+        let mean = repro_sum(&sums) / count;
         let whole = (count / (count - 1.0)).sqrt();
         samples.extend(sums.iter().map(|sum| whole * (sum - mean)));
     }

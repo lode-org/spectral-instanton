@@ -18,12 +18,7 @@ pub fn write(
             Some(map) => map.forward(theta)?,
             None => theta,
         };
-        let mut xy = [0.0, 0.0];
-        for (k, c) in coeff.chunks_exact(2).enumerate() {
-            let weight = (k as f64 * phase).cos();
-            xy[0] += c[0] * weight;
-            xy[1] += c[1] * weight;
-        }
+        let xy = spectral_instanton::cosine_at(coeff, coeff.len() / 2, 2, &[phase]);
         writeln!(out, "{fraction:.17e},{:.17e},{:.17e}", xy[0], xy[1])?;
     }
     out.flush()?;

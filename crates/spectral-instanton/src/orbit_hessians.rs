@@ -707,10 +707,12 @@ mod tests {
             )
         }
 
-        /// The points of the evaluations around the trial of the correction.
+        /// The points of the grids around the trial of the correction. A grid with
+        /// twice the steps of the one before asks only for the points between.
         fn around_the_trial(&self) -> [usize; 3] {
             let tried = self.batches.windows(3).filter(|batch| batch[1] == 5);
-            tried.last().expect("a trial").try_into().expect("three")
+            let batches: [usize; 3] = tried.last().expect("a trial").try_into().expect("three");
+            batches.map(|asked| if asked % 2 == 0 { 2 * asked + 1 } else { asked })
         }
 
         /// The rate at `share` of the crossover, for a barrier of `opacity`.

@@ -1,12 +1,12 @@
 //! Cosine path, mass-weighted mode, and the fluctuation samples of the orbit.
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
-
 use crate::counter::CallCounter;
 use crate::error::SiError;
+use crate::harmonics;
 use crate::linalg::{self, orthonormal_span};
 use crate::line::MolecularLine;
 use crate::pes::{axes_along, Pes};
+use rgsafemath_core::{cospi_certified, ln_certified, repro_dot, repro_sum};
 
 pub const PI: f64 = std::f64::consts::PI;
 
@@ -24,33 +24,33 @@ pub fn pre_codata_kelvin(temperature_2014: f64) -> f64 {
     temperature_2014 * (KB_PRE_CODATA / KB_DEFAULT)
 }
 
+/// `Σ_k c_k cos(kθ)` at every angle `θ`.
 pub fn cosine_at(coeff: &[f64], k_count: usize, d: usize, theta: &[f64]) -> Vec<f64> {
-    let n = theta.len();
-    let mut x = vec![0.0; n * d];
-    for t in 0..n {
-        for k in 0..k_count {
-            let c = (theta[t] * k as f64).cos();
-            for a in 0..d {
-                x[t * d + a] += c * coeff[k * d + a];
-            }
-        }
-    }
-    x
+    let points = theta.iter().map(|angle| harmonics::half_turns(*angle));
+    harmonics::cosine_sums(coeff, k_count, d, points)
 }
 
+/// `Σ_k c_k cos(kωτ)` at every time `τ`, with `ω = 2π/β`.
 pub fn cosine_path(coeff: &[f64], k_count: usize, d: usize, beta: f64, tau: &[f64]) -> Vec<f64> {
+    let points = tau.iter().map(|time| 2.0 * time / beta);
+    harmonics::cosine_sums(coeff, k_count, d, points)
+}
+
+/// `-Σ_k kω c_k sin(kωτ)` at one time `τ`, with `ω = 2π/β`.
+pub(crate) fn cosine_slope(
+    coeff: &[f64],
+    k_count: usize,
+    d: usize,
+    beta: f64,
+    tau: f64,
+) -> Vec<f64> {
     let omega = 2.0 * PI / beta;
-    let n = tau.len();
-    let mut x = vec![0.0; n * d];
-    for t in 0..n {
-        for k in 0..k_count {
-            let c = (omega * tau[t] * k as f64).cos();
-            for a in 0..d {
-                x[t * d + a] += c * coeff[k * d + a];
-            }
-        }
-    }
-    x
+    let mut slope = vec![0.0; d];
+    harmonics::for_each(2.0 * tau / beta, k_count, |k, sine, _| {
+        let weight = -omega * k as f64 * sine;
+        linalg::add_scaled(&mut slope, weight, harmonics::row(coeff, d, k));
+    });
+    slope
 }
 
 fn refuse_non_finite(values: &[f64], quantity: &'static str) -> Result<(), SiError> {
@@ -128,21 +128,10 @@ pub fn cosine_velocity(
             quantity: std::borrow::Cow::Borrowed("the imaginary-time frequency"),
         });
     }
-    let mut velocity = vec![0.0; tau.len() * d];
-    for (t, time) in tau.iter().enumerate() {
-        for k in 1..k_count {
-            let rate = omega * k as f64;
-            let weight = -rate * (rate * time).sin();
-            if !weight.is_finite() {
-                return Err(SiError::NonFinite {
-                    quantity: std::borrow::Cow::Borrowed("a cosine velocity weight"),
-                });
-            }
-            for a in 0..d {
-                velocity[t * d + a] += weight * coeff[k * d + a];
-            }
-        }
-    }
+    let velocity: Vec<f64> = tau
+        .iter()
+        .flat_map(|time| cosine_slope(coeff, k_count, d, beta, *time))
+        .collect();
     refuse_non_finite(&velocity, "a cosine velocity")?;
     Ok(velocity)
 }
@@ -182,7 +171,7 @@ pub fn thermal_phase(b_int: f64) -> Result<f64, SiError> {
     if !(b_int.is_finite() && b_int > 0.0) {
         return Err(SiError::runtime("the orbit has no kinetic weight"));
     }
-    let phase = 0.5 * ((2.0 * PI).ln() + b_int.ln());
+    let phase = 0.5 * (ln_certified(2.0 * PI) + ln_certified(b_int));
     if !phase.is_finite() {
         return Err(SiError::runtime("the thermal phase was not finite"));
     }
@@ -451,10 +440,10 @@ pub(crate) fn present_moments(inertia: &PrincipalInertia, linear: bool) -> Vec<u
 /// The eigenvalues of the tensor have the rounding error of the largest one. That hides the moment
 /// of an almost linear molecule about its line, or makes it negative.
 fn moments_about(r: &[f64], m_atom: &[f64], axes: &[[f64; 3]]) -> Vec<f64> {
-    let total = exact_sum_f64(m_atom);
+    let total = repro_sum(m_atom);
     let centre = [0, 1, 2].map(|k| {
         let along: Vec<f64> = r.iter().skip(k).step_by(3).copied().collect();
-        exact_dot_f64(m_atom, &along) / total
+        repro_dot(m_atom, &along) / total
     });
     let about = |axis: &[f64; 3]| {
         let terms: Vec<f64> = (r.chunks_exact(3).zip(m_atom))
@@ -463,7 +452,7 @@ fn moments_about(r: &[f64], m_atom: &[f64], axes: &[[f64; 3]]) -> Vec<f64> {
                 mass * arm.iter().map(|part| part * part).sum::<f64>()
             })
             .collect();
-        exact_sum_f64(&terms)
+        repro_sum(&terms)
     };
     axes.iter().map(about).collect()
 }
@@ -1001,7 +990,7 @@ pub(crate) fn eckart_rank_basis(
     let mut log_i = 0.0;
     for v in ieval.iter().skip(skip) {
         if *v > 0.0 {
-            log_i += v.abs().ln();
+            log_i += ln_certified(v.abs());
         }
     }
     if !log_i.is_finite() {
@@ -1072,7 +1061,7 @@ pub fn eckart_basis(x: &[f64], masses: &[f64]) -> Result<(Vec<f64>, f64, Vec<f64
     }
     let mut log_i = 0.0;
     for index in &kept {
-        log_i += inertia.moments[*index].abs().ln();
+        log_i += ln_certified(inertia.moments[*index].abs());
     }
     Ok((q, log_i, inertia.moments))
 }
@@ -1274,7 +1263,10 @@ pub(crate) fn log_mean_inertia(
         return log_abs_det3(&mean);
     }
     let (moments, _) = crate::linalg::eigh(&mean, 3)?;
-    let log_i: f64 = moments[1..].iter().map(|moment| moment.ln()).sum();
+    let log_i: f64 = moments[1..]
+        .iter()
+        .map(|moment| ln_certified(*moment))
+        .sum();
     if log_i.is_finite() {
         Ok(log_i)
     } else {
@@ -1514,7 +1506,7 @@ pub fn interpolate_even_samples(coarse: &[f64], n: usize, nq: usize, tail: usize
     for l in 0..modes {
         for j in 0..=half {
             let weight = if j == 0 || j == half { 1.0 } else { 2.0 };
-            let c = weight * (2.0 * PI * (l * j) as f64 / n as f64).cos() / n as f64;
+            let c = weight * cospi_certified(2.0 * (l * j) as f64 / n as f64) / n as f64;
             for f in 0..tail {
                 a[l * tail + f] += c * coarse[j * tail + f];
             }
@@ -1522,15 +1514,11 @@ pub fn interpolate_even_samples(coarse: &[f64], n: usize, nq: usize, tail: usize
     }
     let fine = unique_fold_count(nq);
     let mut out = vec![0.0; fine * tail];
-    for t in 0..fine {
-        let phase = 2.0 * PI * t as f64 / nq as f64;
-        for l in 0..modes {
+    for (t, out) in out.chunks_exact_mut(tail.max(1)).enumerate() {
+        harmonics::for_each_cosine(2.0 * t as f64 / nq as f64, modes, |l, cosine| {
             let weight = if l == 0 || l == half { 1.0 } else { 2.0 };
-            let c = weight * (phase * l as f64).cos();
-            for f in 0..tail {
-                out[t * tail + f] += c * a[l * tail + f];
-            }
-        }
+            linalg::add_scaled(out, weight * cosine, harmonics::row(&a, tail, l));
+        });
     }
     out
 }
@@ -1581,7 +1569,7 @@ pub fn log_abs_det3(a: &[f64; 9]) -> Result<f64, SiError> {
     if det == 0.0 || det.is_subnormal() {
         return Err(SiError::SingularDeterminant { factor: det });
     }
-    let log_det = det.abs().ln();
+    let log_det = ln_certified(det.abs());
     if !log_det.is_finite() {
         return Err(SiError::SingularDeterminant { factor: det });
     }

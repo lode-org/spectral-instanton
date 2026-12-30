@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use spectral_instanton::{CallbackPes, PesDeriv, SurfaceCalls};
+use rgsafemath_core::exp_certified;
 
 /// Energy, gradient and row-major Hessian at one geometry.
 pub type Jet = (f64, Vec<f64>, Vec<f64>);
@@ -55,6 +56,6 @@ pub fn model_surface(
 /// Value, slope and curvature of `2 exp(-0.4 (x - 5))`, the repulsive product of
 /// the models.
 pub fn wall(x: f64) -> [f64; 3] {
-    let value = 2.0 * (-0.4 * (x - 5.0)).exp();
+    let value = 2.0 * exp_certified(-0.4 * (x - 5.0));
     [value, -0.4 * value, 0.16 * value]
 }

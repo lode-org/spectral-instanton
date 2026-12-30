@@ -27,6 +27,7 @@ use serde_json::{json, Value};
 use spectral_instanton::nonadiabatic_generalized::GeneralizedNaModel;
 use spectral_instanton::quad::gauss_legendre_rule;
 use spectral_instanton::{rpi_generalized_na_rate, ZarotiadisDoubleHarmonic};
+use rgsafemath_core::{exp_certified, ln_certified};
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -268,7 +269,7 @@ fn schur(matrix: &Mat<f64>, kept: &[usize], removed: &[usize]) -> Option<(Mat<f6
     };
     let factor = Llt::new(block(removed, removed).as_ref(), Side::Lower).ok()?;
     let ln_det = (0..removed.len())
-        .map(|i| 2.0 * factor.L()[(i, i)].ln())
+        .map(|i| 2.0 * ln_certified(factor.L()[(i, i)]))
         .sum();
     let coupling = block(removed, kept);
     let through = coupling.transpose() * factor.solve(&coupling);
@@ -340,7 +341,7 @@ impl Boxed<'_> {
         for (node, share) in rule {
             let value = low + half * (1.0 + node);
             z[level] = value;
-            let density = (-0.5 * value * value).exp() / (2.0 * PI).sqrt();
+            let density = exp_certified(-0.5 * value * value) / (2.0 * PI).sqrt();
             self.integrate(level + 1, weight * share * half * density, z);
         }
     }
@@ -416,7 +417,7 @@ impl Ring<'_> {
             after[i] = times(&beads[i + 1][0], &after[i + 1]);
         }
         let total = before[BEADS][0][0] + before[BEADS][1][1];
-        action -= total.abs().ln();
+        action -= ln_certified(total.abs());
         let mean = |i: usize, matrix: &Matrix| trace(&times(&before[i], matrix), &after[i]) / total;
         let slopes: Vec<f64> = (0..BEADS).map(|i| mean(i, &beads[i][1])).collect();
         let behind: Vec<Matrix> = (0..BEADS).map(|j| times(&beads[j][1], &after[j])).collect();
@@ -560,7 +561,7 @@ impl Ring<'_> {
         let covariance = factor.inverse();
         let ln_det = ln_det
             + (0..kept.len())
-                .map(|i| 2.0 * factor.L()[(i, i)].ln())
+                .map(|i| 2.0 * ln_certified(factor.L()[(i, i)]))
                 .sum::<f64>();
 
         // `c(0)` without the flux operators. Both bounds are relative to the path.
@@ -579,8 +580,9 @@ impl Ring<'_> {
         let (probability, all) = Boxed::moments(&covariance, &bounds_of(false), &self.rule)?;
         let (_, flux_only) = Boxed::moments(&covariance, &bounds_of(true), &self.rule)?;
         let fixed = (4 - moving.len()) as f64;
-        let measure = BEADS as f64 * self.time.ln() + fixed * (2.0 * PI).ln() + ln_det;
-        let weight = -path.sign * probability * (-path.action - 0.5 * measure).exp();
+        let measure =
+            BEADS as f64 * ln_certified(self.time) + fixed * ln_certified(2.0 * PI) + ln_det;
+        let weight = -path.sign * probability * exp_certified(-path.action - 0.5 * measure);
 
         // Flux operators: the momentum of Eq. (39), with the half steps, and with the
         // mixed derivative of the action by the beads of both operators.

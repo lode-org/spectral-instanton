@@ -22,7 +22,7 @@
 use std::cell::OnceCell;
 use std::f64::consts::PI;
 
-use rgsafemath_core::{exact_sum_f64, ln_certified};
+use rgsafemath_core::{hypot_certified, ln_certified, pow_certified, repro_sum};
 
 use super::super::noise::Signs;
 use super::{BondStates, Curve, Level, Probability, AT_A_LEVEL, FLOOR};
@@ -150,7 +150,7 @@ fn mean_weight(levels: &[TurningLevel]) -> Option<Probability> {
             .map(|own| of(&own.rate) / own.change)
             .collect();
         let shares: Vec<f64> = levels.iter().map(|own| 1.0 / own.change).collect();
-        2.0 * PI * exact_sum_f64(&parts) / exact_sum_f64(&shares)
+        2.0 * PI * repro_sum(&parts) / repro_sum(&shares)
     };
     in_logarithms(mean(&LevelRate::rate), mean(&LevelRate::rate_error))
 }
@@ -986,7 +986,7 @@ impl Turned<'_> {
             function[meet..]
                 .iter_mut()
                 .for_each(|value| *value *= scale);
-            let norm = exact_sum_f64(
+            let norm = repro_sum(
                 &function
                     .iter()
                     .map(|value| value * value)
@@ -1039,7 +1039,7 @@ impl Turned<'_> {
                 }
                 Beyond::Limit { limit, power } => {
                     let first = arm + change * far.places[last];
-                    let left = (far.values[last] - limit) * (first / length).powf(power);
+                    let left = (far.values[last] - limit) * pow_certified(first / length, power);
                     let relative = change / length;
                     [
                         limit + left,
@@ -1077,7 +1077,7 @@ impl Turned<'_> {
     fn change(&self, bound: &Bound) -> f64 {
         let pairs = bound.function.iter().zip(&self.steps.arms);
         let parts: Vec<f64> = pairs.map(|(value, arm)| (value / arm).powi(2)).collect();
-        0.5 * self.steps.step * exact_sum_f64(&parts) / self.steps.omega
+        0.5 * self.steps.step * repro_sum(&parts) / self.steps.omega
     }
 
     /// Overlap of a level with the product and its error from the rounding and from the wall of
@@ -1092,7 +1092,7 @@ impl Turned<'_> {
             let pairs = bound.function.iter().zip(&wave);
             let parts: Vec<f64> = pairs.map(|(level, wave)| level * wave).collect();
             let sizes: Vec<f64> = parts.iter().map(|part| part.abs()).collect();
-            let sums = [parts, sizes].map(|parts| self.steps.step * exact_sum_f64(&parts));
+            let sums = [parts, sizes].map(|parts| self.steps.step * repro_sum(&parts));
             sums.iter().all(|sum| sum.is_finite()).then_some(sums)
         };
         let [overlap, size] = with(WallEnd::Tangent)?;
@@ -1231,7 +1231,10 @@ impl Turned<'_> {
             .sqrt();
         let width = number.sqrt().recip();
         let widening = -0.25 * width * first / (number * number);
-        Some((wave / width).hypot(width * slope - widening * wave))
+        Some(hypot_certified(
+            wave / width,
+            width * slope - widening * wave,
+        ))
     }
 }
 

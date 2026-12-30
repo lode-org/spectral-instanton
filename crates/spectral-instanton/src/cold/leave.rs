@@ -38,12 +38,14 @@ mod shift;
 
 use std::f64::consts::PI;
 
+use rgsafemath_core::{ln_certified, tan_certified};
+
 use super::{
-    action_jacobian_with_curvatures, correct_seeded_orbit, crossover, dealias_m, dense_order, dot,
-    native_cosines, noise, norm, finish, null_direction, opening_map, project_symmetric,
-    sector_det, system_motion, system_rotor_for, BorderedSolver, ColdCurvature, ColdGridMap,
-    ColdOptions, ColdPreconditioner, ColdRate, FinishParams, KrylovTrace, Linear, Local, Machine,
-    Point, QuarterSymmetry, RotorModel, SaddleModes, DEPENDENT_GENERATORS, SEEDED_RETRIES,
+    action_jacobian_with_curvatures, crossover, dealias_m, dense_order, dot, native_cosines, noise,
+    norm2, null_direction, opening_map, sector_det, system_motion, system_rotor_for,
+    BorderedSolver, ColdGridMap, ColdOptions, ColdPreconditioner, ColdRate, FoundOrbit,
+    HillHessian, KrylovTrace, Linear, Local, Machine, Point, RateControls, RotorModel, SaddleModes,
+    DEPENDENT_GENERATORS,
 };
 use crate::bend::is_pair;
 use crate::carried::{NodalCurvature, NOISE_MARGIN};
@@ -199,7 +201,7 @@ impl Variation {
                 weighted[row * n + column] = mean / (roots[row % d] * roots[column % d]);
             }
         }
-        let mut matrix = project_symmetric(&weighted, n, &local.rigid);
+        let mut matrix = linalg::compress_symmetric(&weighted, n, &local.rigid);
         raise(&mut matrix, &local.rigid);
         Ok(Self { n, matrix })
     }
@@ -219,14 +221,14 @@ impl Variation {
     /// The same with no change along `direction`.
     fn held(&self, direction: &[f64]) -> Self {
         let held = [direction.to_vec()];
-        let mut matrix = project_symmetric(&self.matrix, self.n, &held);
+        let mut matrix = linalg::compress_symmetric(&self.matrix, self.n, &held);
         raise(&mut matrix, &held);
         Self { n: self.n, matrix }
     }
 
     fn saddle_along(&self, up: Vec<f64>) -> Result<SaddleStep, SiError> {
         let coupled = self.times(&up);
-        let mut rest = project_symmetric(&self.matrix, self.n, std::slice::from_ref(&up));
+        let mut rest = linalg::compress_symmetric(&self.matrix, self.n, std::slice::from_ref(&up));
         let top = raise(&mut rest, std::slice::from_ref(&up));
         let (values, vectors) = linalg::eigh(&rest, self.n)?;
         let modes = Modes { values, vectors };
@@ -379,16 +381,16 @@ impl SaddleStep {
     /// The step no longer than `longest`, and its shift.
     fn no_longer_than(&self, f: &[f64], longest: f64) -> (Vec<f64>, f64) {
         let step = self.shifted(f, 0.0);
-        if norm(&step) <= longest {
+        if norm2(&step) <= longest {
             return (step, 0.0);
         }
-        let (mut low, mut high) = (0.0, norm(f) / longest);
-        while norm(&self.shifted(f, high)) > longest {
+        let (mut low, mut high) = (0.0, norm2(f) / longest);
+        while norm2(&self.shifted(f, high)) > longest {
             (low, high) = (high, 2.0 * high);
         }
         for _ in 0..30 {
             let middle = 0.5 * (low + high);
-            if norm(&self.shifted(f, middle)) > longest {
+            if norm2(&self.shifted(f, middle)) > longest {
                 low = middle;
             } else {
                 high = middle;
@@ -411,7 +413,7 @@ fn scaled(vector: &[f64], by: f64) -> Vec<f64> {
 }
 
 fn scale_to_one(vector: &mut [f64]) {
-    let length = norm(vector);
+    let length = norm2(vector);
     vector.iter_mut().for_each(|value| *value /= length);
 }
 
@@ -503,7 +505,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
             let variation = self.variation()?;
             let saddle = variation.saddle_along(self.shift()?)?;
             let (step, shift) = saddle.no_longer_than(&self.local.rq, longest * self.unit);
-            let length = norm(&step) / self.unit;
+            let length = norm2(&step) / self.unit;
             if length <= shortest {
                 return Ok(());
             }
@@ -515,7 +517,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
                 .zip(self.local.rq.iter().zip(&local.rq))
                 .map(|(change, (from, to))| to - from - change)
                 .collect();
-            let wrong = norm(&saddle.shifted(&missed, shift)) / norm(&step);
+            let wrong = norm2(&saddle.shifted(&missed, shift)) / norm2(&step);
             if wrong.is_nan() || wrong > WRONG {
                 if measured {
                     longest = 0.25 * length;
@@ -546,7 +548,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
 
     /// Moves by `size` along `swing`, and from there to a stationary path.
     fn start(&mut self, swing: &[f64], size: f64) -> Result<(), SiError> {
-        self.go_to(self.moved(&scaled(swing, size * self.unit / norm(swing))))?;
+        self.go_to(self.moved(&scaled(swing, size * self.unit / norm2(swing))))?;
         self.climb(PASSING)
     }
 
@@ -554,7 +556,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
     fn swing(&self) -> f64 {
         let d = self.machine.system.masses.len();
         let path = self.machine.weighted(&self.point.coeff, self.point.k_count);
-        norm(&path[d..]) / self.unit
+        norm2(&path[d..]) / self.unit
     }
 
     fn variation(&mut self) -> Result<Variation, SiError> {
@@ -569,7 +571,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
             return Ok(false);
         }
         let noise = noise::of_the_residual(&self.local, self.machine.system.masses)?;
-        let give = norm(
+        let give = norm2(
             &modes
                 .values
                 .iter()
@@ -601,14 +603,14 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
             }
             let modes = variation.modes()?;
             let step = modes.answer(&free(&self.local.rq));
-            let length = norm(&step) / self.unit;
+            let length = norm2(&step) / self.unit;
             if length <= shortest {
                 return Ok(modes);
             }
             if length <= REACH {
                 let trial = self.moved(&step);
                 let local = self.path_at(&trial)?;
-                let next = norm(&modes.answer(&free(&local.rq))) / self.unit;
+                let next = norm2(&modes.answer(&free(&local.rq))) / self.unit;
                 if next <= CONTRACTION * length {
                     self.point = trial;
                     self.local = local;
@@ -647,7 +649,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         self.point.coeff = chirp::reproject(&self.point.coeff, k, d, &self.point.map, &grid)?;
         self.point.map = map;
         let tail = &self.machine.weighted(&self.point.coeff, k)[(k - k / 4) * d..];
-        if norm(tail) > TAIL * self.unit && 2 * k <= MOST_COSINES {
+        if norm2(tail) > TAIL * self.unit && 2 * k <= MOST_COSINES {
             self.point.coeff = super::lift(&self.point.coeff, k, d, 2 * k);
             self.point.k_count = 2 * k;
         }
@@ -700,7 +702,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
             .zip(&from)
             .map(|(to, from)| to - from)
             .collect();
-        let away = norm(&self.machine.weighted(&away, self.point.k_count)) / self.unit;
+        let away = norm2(&self.machine.weighted(&away, self.point.k_count)) / self.unit;
         if away > reach || modes.negative().len() != 1 {
             return Err(SiError::runtime("the way led into another valley"));
         }
@@ -746,7 +748,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         for (value, coarse) in pull.iter_mut().zip(&coarse) {
             *value -= coarse;
         }
-        Ok(norm(&pull))
+        Ok(norm2(&pull))
     }
 
     /// How the action changes along `along` with the path stationary in all
@@ -782,7 +784,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         for _ in 0..PARTS {
             let before = self.at();
             self.go_to(self.moved(&scaled(&tangent, change * self.unit)))?;
-            let reach = PASSING + POOR * change.abs() * norm(&tangent);
+            let reach = PASSING + POOR * change.abs() * norm2(&tangent);
             let there = match self.along_the_way(along, reach) {
                 Ok(there) => there,
                 Err(error) if change.abs() < LEAST_DEPARTURE => return Err(error),
@@ -814,7 +816,7 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
                     Err(_) => self.back_to(&near)?,
                 }
             }
-            longest = longest.min(FIRST_STEP / norm(&tangent));
+            longest = longest.min(FIRST_STEP / norm2(&tangent));
             change = to_rest.clamp(-longest, longest);
             longest *= 2.0;
         }
@@ -857,13 +859,13 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
                 if angle < SMALLEST_TURN {
                     break;
                 }
-                let length = norm(&turn);
+                let length = norm2(&turn);
                 if length == 0.0 {
                     break;
                 }
                 let mut trial = mixture.clone();
                 for (slot, value) in trial.iter_mut().zip(&turn) {
-                    *slot -= angle.tan() * value / length;
+                    *slot -= tan_certified(angle) * value / length;
                 }
                 scale_to_one(&mut trial);
                 let (lower, next) = on_sphere(&trial)?;
@@ -1049,7 +1051,7 @@ pub(crate) fn near_orbit<P: Pes>(
     let found = crossover(pes, system)?;
     let (saddle, omega_b) = (&found.saddle, found.omega_b);
     let rotor = rotor.map(|rotor| rotor.allowing(options.rotors, saddle));
-    if !(beta.ln() > found.lam_c) {
+    if !(ln_certified(beta) > found.lam_c) {
         return Err(SiError::value("the target beta is not below the crossover"));
     }
     pes.set_phase(Phase::Orbit);
@@ -1074,11 +1076,11 @@ pub(crate) fn near_orbit<P: Pes>(
         .map(|(value, mass)| value / mass.sqrt())
         .collect();
     let swing = machine.weighted(&null_direction(map, k, &mode)?, k);
-    let unit = norm(&swing) / machine.metric_dot(&swing, &swing, k).sqrt();
+    let unit = norm2(&swing) / machine.metric_dot(&swing, &swing, k).sqrt();
     let point = Point {
         coeff: super::lift(system.x_ts, 1, mode.len(), k),
         k_count: k,
-        lam: beta.ln().min(found.lam_c + COOLING),
+        lam: ln_certified(beta).min(found.lam_c + COOLING),
         map,
         beta_exact: None,
     };
@@ -1108,18 +1110,18 @@ pub(crate) fn near_orbit<P: Pes>(
     }
     let mut modes = search.resolved(options, MOST_COSINES)?;
     let mut cooling = COOLING;
-    while search.point.lam < beta.ln() {
+    while search.point.lam < ln_certified(beta) {
         let before = search.at();
         let tangent = modes.answer(&search.local.rq_lam);
         let soft = modes.softest().map(|mode| modes.vector(mode));
-        cooling = cooling.min(LONGEST_STEP * unit / norm(&tangent));
+        cooling = cooling.min(LONGEST_STEP * unit / norm2(&tangent));
         let mut point = search.moved(&scaled(&tangent, cooling));
         // The last step ends at the temperature itself.
         let lam = before.0.lam;
-        point.lam = if lam + 1.5 * cooling < beta.ln() {
+        point.lam = if lam + 1.5 * cooling < ln_certified(beta) {
             lam + cooling
         } else {
-            beta.ln()
+            ln_certified(beta)
         };
         search.go_to(point)?;
         match search
@@ -1158,45 +1160,17 @@ pub(crate) fn rate_from<P: Pes>(
     sector_options: sector_det::SectorOptions,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    options.curvature = ColdCurvature::Surface;
-    let accuracy = options.accuracy()?;
-    let orbit = correct_seeded_orbit(
-        pes,
-        system,
-        beta,
-        &start.coeff,
-        start.k_count,
-        start.map,
-        beta,
-        accuracy,
-        SEEDED_RETRIES,
-        options.rotors,
-    )?;
-    let accuracy = accuracy.beside(orbit.force_noise);
-    options.noisy_forces |= orbit.force_noise.is_some();
-    observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
-    finish(
-        pes,
-        FinishParams {
-            system,
-            orbit: &orbit,
-            beta,
-            tol: accuracy.share(),
-            strict: options.certify.strict,
-            limit: accuracy.target,
-            principal_axes: options.principal_axes,
-            sector_options: sector_det::SectorOptions {
-                fairgrieve_jepson: options.estimate.fairgrieve_jepson,
-                noisy_forces: sector_options.noisy_forces || options.noisy_forces,
-                ..sector_options
-            },
-            symmetry: QuarterSymmetry::HalfPeriod,
-            determinant: options.determinant,
-            fluctuation: options.fluctuation,
-            curvature: options.curvature,
-            flow_gate: options.certify.jacobi_flow,
-        },
-    )
+    let found = FoundOrbit::next_to(pes, system, beta, options, start)?;
+    let (coeff, k_count, map) = found.path();
+    observe(coeff, k_count, map)?;
+    let controls = RateControls {
+        sector_options,
+        ..RateControls::default()
+    };
+    let hill = HillHessian::SectorProducts;
+    found
+        .rate(pes, system, beta, options, &controls, hill)
+        .map(|(rate, _)| rate)
 }
 
 #[cfg(test)]
@@ -1454,8 +1428,8 @@ mod tests {
             let largest = left_out
                 .iter()
                 .fold(0.0, |most: f64, value| most.max(value.abs()));
-            assert!(norm(&left_out) > 1.1 * largest, "{largest:e}");
-            assert!((pull / norm(&left_out) - 1.0).abs() < 1e-12, "{pull:e}");
+            assert!(norm2(&left_out) > 1.1 * largest, "{largest:e}");
+            assert!((pull / norm2(&left_out) - 1.0).abs() < 1e-12, "{pull:e}");
         });
     }
 

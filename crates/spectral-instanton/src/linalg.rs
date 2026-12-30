@@ -6,8 +6,39 @@ use faer::c64;
 
 use crate::error::{SiError, SpdRefusal};
 use crate::outward::{div_up, neg_ln_one_minus_up};
+use rgsafemath_core::{dot2, ln_certified};
 
 pub const EPS: f64 = f64::EPSILON;
+
+/// Dot product of two vectors. A longer vector is cut to the length of the
+/// shorter one.
+///
+/// The sum is compensated. [`rgsafemath_core::dot2`] splits each product
+/// exactly with a fused multiply-add and collects the rounding errors of the
+/// additions in a second word, so the result is the plain sum evaluated as if
+/// in twice the working precision. The same bits come out on every CPU.
+#[inline]
+pub fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    dot2(&a[..n], &b[..n])
+}
+
+/// Euclidean norm of a vector, the square root of the compensated [`dot`].
+#[inline]
+pub fn norm2(a: &[f64]) -> f64 {
+    dot(a, a).sqrt()
+}
+
+/// Take the part of `v` along each vector of the orthonormal `basis` out of it,
+/// one after another.
+pub fn project(v: &mut [f64], basis: &[Vec<f64>]) {
+    for q in basis {
+        let c = dot(q, v);
+        for (slot, value) in v.iter_mut().zip(q) {
+            *slot -= c * value;
+        }
+    }
+}
 
 pub fn to_col(a: &[f64], nrows: usize, ncols: usize) -> Vec<f64> {
     let mut c = vec![0.0; nrows * ncols];
@@ -17,6 +48,15 @@ pub fn to_col(a: &[f64], nrows: usize, ncols: usize) -> Vec<f64> {
         }
     }
     c
+}
+
+/// `y += a x`. A sum over the columns of a matrix by this function reads memory
+/// in order, and every entry adds its terms in the order of the columns.
+#[inline]
+pub fn add_scaled(y: &mut [f64], a: f64, x: &[f64]) {
+    for (slot, value) in y.iter_mut().zip(x) {
+        *slot += a * value;
+    }
 }
 
 pub fn eye(n: usize) -> Vec<f64> {
@@ -857,9 +897,9 @@ pub fn log_abs_det_qr(a: &[f64], n: usize) -> Result<f64, SiError> {
                 "QR log-det singular or near-zero diagonal {d:.3e} (tol {tol:.3e})"
             )));
         }
-        logs.push(d.ln());
+        logs.push(ln_certified(d));
     }
-    let log_det = rgsafemath_core::exact_sum_f64(&logs);
+    let log_det = rgsafemath_core::repro_sum(&logs);
     if !log_det.is_finite() {
         return Err(SiError::runtime("QR log-det sum is not finite"));
     }
@@ -885,6 +925,44 @@ pub fn orthonormal_span(a: &[f64], m: usize, n: usize) -> Result<(Vec<f64>, usiz
         }
     }
     Ok((q, rank))
+}
+
+/// `P A P` for a symmetric `a` and `P = I − BBᵀ` with the orthonormal columns
+/// `basis` of `B`.
+///
+/// With `Z = AB − ½ B(BᵀAB)` it is `A − BZᵀ − ZBᵀ`, so `r` columns take `4rn²`
+/// operations.
+pub(crate) fn compress_symmetric(a: &[f64], n: usize, basis: &[Vec<f64>]) -> Vec<f64> {
+    let mut out = a.to_vec();
+    if basis.is_empty() || n == 0 {
+        return out;
+    }
+    let images: Vec<Vec<f64>> = basis
+        .iter()
+        .map(|q| a.chunks_exact(n).map(|row| dot(row, q)).collect())
+        .collect();
+    let halves: Vec<Vec<f64>> = images
+        .iter()
+        .map(|image| {
+            let mut half = image.clone();
+            for q in basis {
+                let share = 0.5 * dot(q, image);
+                for (slot, value) in half.iter_mut().zip(q) {
+                    *slot -= share * value;
+                }
+            }
+            half
+        })
+        .collect();
+    for (i, row) in out.chunks_exact_mut(n).enumerate() {
+        for (q, z) in basis.iter().zip(&halves) {
+            let (left, right) = (q[i], z[i]);
+            for ((slot, z), q) in row.iter_mut().zip(z).zip(q) {
+                *slot -= left * z + right * q;
+            }
+        }
+    }
+    out
 }
 
 /// Bunch-Kaufman factor of a symmetric matrix, for repeated solves.
@@ -969,6 +1047,45 @@ pub fn solve_symmetric(factor: &SymFactor, rhs: &[f64]) -> Result<Vec<f64>, SiEr
         return Err(SiError::runtime(format!("dsytrs info {info}")));
     }
     Ok(solved)
+}
+
+/// Solve `A X = B` in place for all columns of `rhs` with a factor from
+/// [`factor_symmetric`].
+///
+/// [`solve_symmetric`] passes over the whole factor for each column. LAPACK
+/// `dsytrs2` solves for blocks of columns in level-3 BLAS. It rearranges the
+/// factor for that and puts it back.
+pub(crate) fn solve_symmetric_columns(
+    factor: &mut SymFactor,
+    rhs: &mut [f64],
+) -> Result<(), SiError> {
+    if factor.n == 0 && rhs.is_empty() {
+        return Ok(());
+    }
+    if factor.n == 0 || rhs.len() % factor.n != 0 {
+        return Err(SiError::value("symmetric solve length"));
+    }
+    let columns = rhs.len() / factor.n;
+    let mut work = vec![0.0; factor.n];
+    let mut info = 0i32;
+    unsafe {
+        lapack::dsytrs2(
+            b'L',
+            factor.n as i32,
+            columns as i32,
+            &mut factor.factor,
+            factor.n as i32,
+            &factor.ipiv,
+            rhs,
+            factor.n as i32,
+            &mut work,
+            &mut info,
+        );
+    }
+    if info != 0 {
+        return Err(SiError::runtime(format!("dsytrs2 info {info}")));
+    }
+    Ok(())
 }
 
 /// `A = Q T Q^T` of a symmetric matrix with the orthogonal `Q` as reflections and the
@@ -1158,9 +1275,9 @@ impl SpdFactor {
     /// zero for an empty matrix.
     pub fn log_det(&self) -> f64 {
         let logs: Vec<f64> = (0..self.n)
-            .map(|i| self.factor[i * (self.n + 1)].ln())
+            .map(|i| ln_certified(self.factor[i * (self.n + 1)]))
             .collect();
-        2.0 * rgsafemath_core::exact_sum_f64(&logs)
+        2.0 * rgsafemath_core::repro_sum(&logs)
     }
 
     /// `‖L‖₁ ‖L‖_∞`, a bound of `‖ |L| |Lᵀ| ‖₂`. The factor, and a solution
@@ -1534,7 +1651,7 @@ fn ldl_logabs_from_lower(acol: &mut [f64], n: usize, zero: f64) -> Result<(f64, 
             let a11 = diag[i + 1];
             let a01 = sub[i + 1];
             let det = a00 * a11 - a01 * a01;
-            acc += det.abs().ln();
+            acc += ln_certified(det.abs());
             let tr = a00 + a11;
             let disc = (tr * tr - 4.0 * det).max(0.0).sqrt();
             let e1 = 0.5 * (tr - disc);
@@ -1548,7 +1665,7 @@ fn ldl_logabs_from_lower(acol: &mut [f64], n: usize, zero: f64) -> Result<(f64, 
             i += 2;
         } else {
             let val = diag[i];
-            acc += val.abs().ln();
+            acc += ln_certified(val.abs());
             if val < -zero {
                 n_neg += 1;
             }
@@ -1632,7 +1749,7 @@ pub fn primed_determinant(
             smallest_abs = smallest_abs.min(magnitude);
             continue;
         }
-        let term = magnitude.ln();
+        let term = ln_certified(magnitude);
         logabs += term;
         // One unit for the logarithm and half a unit for the sum.
         rounding += 0.5 * EPS * (2.0 * term.abs() + logabs.abs())
@@ -1749,14 +1866,14 @@ pub fn cancelled_shift_logdet(
         if shifted == 0.0 {
             return Err(SiError::value("shift landed on an eigenvalue"));
         }
-        acc += shifted.abs().ln();
+        acc += ln_certified(shifted.abs());
     }
     for lambda in removed {
         let shifted = lambda + alpha;
         if shifted == 0.0 {
             return Err(SiError::value("shift landed on a removed eigenvalue"));
         }
-        acc -= shifted.abs().ln();
+        acc -= ln_certified(shifted.abs());
     }
     Ok(acc)
 }
@@ -1818,6 +1935,53 @@ mod tests {
         let exact = 1.017_000_517_144_850_7e-6;
         assert!(bar >= exact, "{bar:e} is below {exact:e}");
         assert!(bar <= exact * (1.0 + 2e-15), "{bar:e}");
+    }
+
+    #[test]
+    fn a_compression_is_the_product_with_the_projection_on_both_sides() {
+        let n = 9;
+        let a: Vec<f64> = (0..n * n)
+            .map(|at| {
+                let (i, j) = (at / n, at % n);
+                1.0 / (1 + i + j) as f64 - ((i * j) % 5) as f64
+            })
+            .collect();
+        // Two orthonormal columns: a plane rotation of two unit vectors, and a
+        // unit vector with more than one entry beside them.
+        let mut first = vec![0.0; n];
+        (first[1], first[4]) = (0.6, 0.8);
+        let mut second = vec![0.0; n];
+        (second[0], second[7]) = (-0.8, 0.6);
+        assert_eq!(compress_symmetric(&a, n, &[]), a);
+        for basis in [vec![first.clone()], vec![first, second]] {
+            let mut projection = vec![0.0; n * n];
+            for i in 0..n {
+                projection[i * (n + 1)] = 1.0;
+                for j in 0..n {
+                    for q in &basis {
+                        projection[i * n + j] -= q[i] * q[j];
+                    }
+                }
+            }
+            let product = |left: &[f64], right: &[f64]| -> Vec<f64> {
+                (0..n * n)
+                    .map(|at| {
+                        (0..n)
+                            .map(|k| left[at / n * n + k] * right[k * n + at % n])
+                            .sum()
+                    })
+                    .collect()
+            };
+            let expected = product(&product(&projection, &a), &projection);
+            let found = compress_symmetric(&a, n, &basis);
+            for (at, (found, expected)) in found.iter().zip(&expected).enumerate() {
+                assert!(
+                    (found - expected).abs() <= 1e-14,
+                    "{at}: {found} {expected}"
+                );
+            }
+        }
+        assert!(compress_symmetric(&[], 0, &[Vec::new()]).is_empty());
     }
 
     #[test]

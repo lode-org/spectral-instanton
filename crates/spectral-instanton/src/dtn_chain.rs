@@ -72,7 +72,10 @@ use std::borrow::Cow;
 use std::f64::consts::PI;
 
 use ndarray::{s, Array2, ArrayView2};
-use rgsafemath_core::{blue_norm2, exact_sum_f64, gamma, unit_roundoff, Neumaier};
+use rgsafemath_core::{
+    Neumaier, blue_norm2, exp_certified, gamma, ln1p_certified, ln_certified, repro_sum,
+    unit_roundoff,
+};
 
 use crate::error::{DtnRefusal, DtnStage, SiError};
 use crate::linalg::{self, SpdFactor};
@@ -264,16 +267,16 @@ pub(crate) fn resolve_above(
             negative += 1;
         }
         gap = gap.min(value.abs());
-        logs.push(value.abs().ln());
+        logs.push(ln_certified(value.abs()));
         inverses.push(value.abs().recip());
     }
     Ok(Resolved {
         negative,
-        log_abs: exact_sum_f64(&logs),
+        log_abs: repro_sum(&logs),
         factor: Factor::Indefinite {
             block: a.clone(),
             gap,
-            inverse_trace: exact_sum_f64(&inverses),
+            inverse_trace: repro_sum(&inverses),
         },
     })
 }
@@ -529,13 +532,13 @@ impl Difference {
         }
         Ok(Self {
             unit: a / norm,
-            log_scale: log_scale + norm.ln(),
+            log_scale: log_scale + ln_certified(norm),
         })
     }
 
     /// The matrix itself, zero once the exponent leaves binary64.
     pub fn value(&self) -> Array2<f64> {
-        &self.unit * self.log_scale.exp()
+        &self.unit * exp_certified(self.log_scale)
     }
 }
 
@@ -648,8 +651,8 @@ fn first_step(first: &Link) -> Result<(Step, f64), SiError> {
     let delta = Difference::new(&symmetrized(&-neumann.schur), 0.0)?;
     let reach = frobenius(&neumann.transfer);
     let outer_error = (neumann.transfer_error * frobenius(&first.oi) + first.roundoff * reach)
-        / delta.log_scale.exp()
-        + gamma(n + 2) * frobenius(&first.oi) * reach / delta.log_scale.exp();
+        / exp_certified(delta.log_scale)
+        + gamma(n + 2) * frobenius(&first.oi) * reach / exp_certified(delta.log_scale);
     let step = Step {
         state: ChainState {
             lambda: symmetrized(&first.ii),
@@ -710,7 +713,7 @@ impl ChainState {
                     dirichlet: self.negative.dirichlet + pivot_d.negative,
                     neumann: self.negative.neumann + pivot_n.negative,
                 },
-                stretch: self.stretch + excess.max(0.0).ln_1p(),
+                stretch: self.stretch + ln1p_certified(excess.max(0.0)),
             },
             pivot_logs: Ends {
                 dirichlet: pivot_d.log_abs,
@@ -739,10 +742,7 @@ fn link_factors(coupling: f64, dirichlet: f64, neumann: f64) -> [f64; 4] {
 /// with that of the links.
 fn log_sum(factors: &[f64], link_errors: &[f64]) -> (f64, f64) {
     let rounding = linalg::EPS * factors.iter().map(|term| term.abs()).sum::<f64>();
-    (
-        exact_sum_f64(factors),
-        exact_sum_f64(link_errors) + rounding,
-    )
+    (repro_sum(factors), repro_sum(link_errors) + rounding)
 }
 
 /// Reduces the links, outer end first, onto the inner vertex of each in turn.
@@ -891,15 +891,15 @@ impl Chain {
             let half = 0.5 * (self.states[at].delta.log_scale - outer.log_scale);
             let (dx, dy) = (dx.logs(), dy.logs());
             for i in 0..modes {
-                total.dirichlet[i] += (from_d[i] - left[i] + half).exp();
-                total.neumann[i] += (from_n[i] - right[i] + half).exp();
+                total.dirichlet[i] += exp_certified(from_d[i] - left[i] + half);
+                total.neumann[i] += exp_certified(from_n[i] - right[i] + half);
                 for j in 0..modes {
-                    error[[i, j]] +=
-                        (from_d[i] - left[i] + dy[j]).exp() + (from_n[j] - right[j] + dx[i]).exp();
+                    error[[i, j]] += exp_certified(from_d[i] - left[i] + dy[j])
+                        + exp_certified(from_n[j] - right[j] + dx[i]);
                 }
             }
         }
-        let stretch = (0.5 * self.states[last].stretch).exp();
+        let stretch = exp_certified(0.5 * self.states[last].stretch);
         for ((i, j), bound) in error.indexed_iter_mut() {
             *bound += total.dirichlet[i] * total.neumann[j] * stretch
                 + unit[[i, j]].abs() * (d.log_errors[i] + n.log_errors[j]);
@@ -947,7 +947,7 @@ impl Shot {
 
     fn new(columns: &Array2<f64>, relative_error: f64) -> Result<Self, SiError> {
         let mut shot = Self::start(columns.clone(), 0.0)?;
-        let start = (relative_error + linalg::EPS).ln();
+        let start = ln_certified(relative_error + linalg::EPS);
         shot.added = shot.logs().iter().map(|log| start + log).collect();
         Ok(shot)
     }
@@ -974,7 +974,11 @@ impl Shot {
     }
 
     fn advance(&mut self, transfer: ArrayView2<'_, f64>, error: f64) -> Result<(), SiError> {
-        self.added = self.logs().iter().map(|log| error.ln() + log).collect();
+        self.added = self
+            .logs()
+            .iter()
+            .map(|log| ln_certified(error) + log)
+            .collect();
         self.columns = transfer.dot(&self.columns);
         self.normalize()
     }
@@ -988,8 +992,8 @@ impl Shot {
                 ));
             }
             column.mapv_inplace(|v| v / norm);
-            self.lengths[j].add(norm.ln());
-            self.log_errors[j] += linalg::EPS * (norm.ln().abs() + 2.0);
+            self.lengths[j].add(ln_certified(norm));
+            self.log_errors[j] += linalg::EPS * (ln_certified(norm).abs() + 2.0);
         }
         Ok(())
     }

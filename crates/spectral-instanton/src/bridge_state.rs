@@ -25,7 +25,7 @@ pub(crate) mod path;
 pub(crate) mod quadratic;
 pub(crate) mod ring;
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{exp_certified, ln_certified, repro_sum};
 
 use crate::error::SiError;
 use crate::quad::{gauss_jacobi_rule, gauss_legendre_rule};
@@ -168,17 +168,17 @@ pub(crate) fn over_bridge_times<P: BridgeTimes>(
             // Both signs of the difference are the same.
             across.push(widest * share * exp_certified(log - log_start));
         }
-        let part = 0.5 * (0.5 * longest).powi(2) * weight * exact_sum_f64(&across);
+        let part = 0.5 * (0.5 * longest).powi(2) * weight * repro_sum(&across);
         parts.push(part);
         moments.push(part * s);
     }
-    let total = exact_sum_f64(&parts);
+    let total = repro_sum(&parts);
     if !(total.is_finite() && total > 0.0) {
         return Err(SiError::runtime(
             "the integral over the time on the bridge has no positive value",
         ));
     }
-    let mean_time = exact_sum_f64(&moments) / total;
+    let mean_time = repro_sum(&moments) / total;
     let (_, near_mean) = paths
         .log_weight(mean_time, 0.0, nearest(mean_time))
         .ok_or_else(|| SiError::runtime("the mean time on the bridge has no path"))?;

@@ -1,10 +1,12 @@
 //! Value of a branch at a stationary path.
 
 use super::branch::Branch;
+use crate::linalg::dot;
 use super::closed_ring::{free_vertices, Ring};
 use super::nested::Rules;
 use super::stationary::{Problem, Stationary};
 use super::{Refusal, PI};
+use rgsafemath_core::ln_certified;
 
 /// Smallest `W h^2` of an element, with its mean curvature `W`, that is accepted.
 ///
@@ -100,15 +102,11 @@ impl Problem<'_> {
         Ok(Fluctuation {
             action: ring.action,
             ln_weight: ln_measure - ring.action
-                + 0.5 * (inner as f64 * (2.0 * PI).ln() - reduction.log_det)
+                + 0.5 * (inner as f64 * ln_certified(2.0 * PI) - reduction.log_det)
                 + moments.ln_value,
             flux: sign * path_average,
             response: sign * response[0] * response[1],
             curvature,
         })
     }
-}
-
-fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }

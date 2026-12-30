@@ -18,6 +18,7 @@ use super::nested::Rules;
 use super::stationary::Problem;
 use super::Refusal;
 use crate::quad::gauss_legendre_rule;
+use rgsafemath_core::exp_certified;
 
 /// Nodes of the average over the fluctuations of one node of the path.
 const AVERAGE_NODES: usize = 24;
@@ -104,7 +105,7 @@ impl Problem<'_> {
             .zip(&rule.weights)
             .map(|(t, w)| {
                 let z = AVERAGE_RANGE * t;
-                [z, w * (-0.5 * z * z).exp()]
+                [z, w * exp_certified(-0.5 * z * z)]
             })
             .collect();
         let total: f64 = points.iter().map(|[_, w]| w).sum();

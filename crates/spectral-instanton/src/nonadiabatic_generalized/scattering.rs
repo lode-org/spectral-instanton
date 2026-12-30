@@ -5,7 +5,10 @@
 //! doi:10.1063/1.451472). Lengths are in units of `sqrt(hbar / (m omega))` and
 //! energies in units of `hbar omega`, so `W = 2 (V - E)`.
 
-use rgsafemath_core::exact_sum_f64;
+use rgsafemath_core::{
+    exp_certified, expm1_certified, hypot_certified, repro_sum, sin_certified, tan_certified,
+    tanh_certified,
+};
 
 use super::mat2::{add2x2, inv2x2, mul2x2, neg2x2, scale2x2, sub2x2, transpose2x2, Mat2};
 use super::{GeneralizedNaModel, ZarotiadisDoubleHarmonic, PI};
@@ -105,13 +108,13 @@ impl<'a> Channels<'a> {
     fn adiabatic(&self, x: f64) -> ([f64; 2], Mat2) {
         let [v0, v1] = self.potentials(x);
         let half_gap = 0.5 * (v0 - v1);
-        let r = half_gap.hypot(self.coupling);
+        let r = hypot_certified(half_gap, self.coupling);
         let (a, b) = if half_gap >= 0.0 {
             (self.coupling, -(half_gap + r))
         } else {
             (r - half_gap, -self.coupling)
         };
-        let norm = a.hypot(b);
+        let norm = hypot_certified(a, b);
         let (c, s) = (a / norm, b / norm);
         let mean = 0.5 * (v0 + v1);
         ([mean - r, mean + r], [[c, -s], [s, c]])
@@ -168,10 +171,13 @@ fn constant_wave(z2: f64) -> (f64, f64) {
         )
     } else if z2 > 0.0 {
         let z = z2.sqrt();
-        (z / z.tanh(), -2.0 * z * (-z).exp() / (-2.0 * z).exp_m1())
+        (
+            z / tanh_certified(z),
+            -2.0 * z * exp_certified(-z) / expm1_certified(-2.0 * z),
+        )
     } else {
         let z = (-z2).sqrt();
-        (z / z.tan(), z / z.sin())
+        (z / tan_certified(z), z / sin_certified(z))
     }
 }
 
@@ -335,14 +341,14 @@ pub fn exact_two_channel_scattering_rate(
         let centre = (2 * panel + 1) as f64 * half;
         for (x, w) in rule.nodes.iter().zip(&rule.weights) {
             let u = centre + half * x;
-            let weight = 2.0 * half * w * u * (-beta * u * u).exp();
+            let weight = 2.0 * half * w * u * exp_certified(-beta * u * u);
             if weight > 0.0 {
                 terms.push(weight * reaction_probability(&channels, u * u, &edges)?);
             }
         }
     }
-    let integral = exact_sum_f64(&terms);
-    let tail = 2.0 * (-beta * opts.u_max * opts.u_max).exp() / beta;
+    let integral = repro_sum(&terms);
+    let tail = 2.0 * exp_certified(-beta * opts.u_max * opts.u_max) / beta;
     if !(tail <= LARGEST_TAIL * integral) {
         return Err(SiError::value(format!(
             "u_max = {} leaves out up to {:.1e} of the thermal integral",

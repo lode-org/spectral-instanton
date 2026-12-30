@@ -11,11 +11,12 @@
 //! stays as it is, to the last bit.
 
 use super::{
-    every_second_node, inf_norm, keep_mirrored, mass_scaled, norm, project, LastCorrection, Local,
+    every_second_node, inf_norm, keep_mirrored, mass_scaled, project, LastCorrection, Local,
     Machine, Point, HALVING, ORBIT_ERROR_SHARE,
 };
 use crate::chirp::{self, ChirpGrid};
 use crate::error::SiError;
+use crate::linalg::norm2;
 use crate::pes::Pes;
 
 /// Factor by which twice the points lower the error beside a corner of the
@@ -84,7 +85,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         apart.truncate(low);
         apart.resize(first.len(), 0.0);
         let pre = self.saddle_precond(local, k_count)?;
-        let length = |v: &[f64]| norm(&pre.apply(v));
+        let length = |v: &[f64]| norm2(&pre.apply(v));
         let shown = length(&apart);
         if !(shown / (CORNER_FALL - 1.0) * SOFTEST_ORBIT_FACTOR > ORBIT_ERROR_SHARE * tol) {
             return Ok(None);

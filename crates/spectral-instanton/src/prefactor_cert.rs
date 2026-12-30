@@ -25,14 +25,19 @@ use twofloat::TwoFloat;
 
 use crate::chirp::ChirpMap;
 use crate::error::{PrefactorRefusal, SiError};
+use crate::harmonics;
 use crate::hill::{
     action_tolerance, hill_harmonic_tail_from_fourier, hill_log_ratio_on_orbit, translation_level,
     hill_log_ratio_harmonic_tail, hill_log_ratio_local_harmonic, logdet_tolerance, HillOrbit,
 };
+use crate::interpolated::chebyshev_lobatto;
 use crate::linalg;
 use crate::pes::Pes;
 use crate::sector_det::SectorProblem;
+use crate::shooting::constant_curvature_step;
 use crate::spectral;
+use crate::two_word::Product;
+use rgsafemath_core::{exp_certified, ln_certified, pow_certified, sinpi_certified};
 
 fn prefactor_invalid(detail: &'static str) -> SiError {
     SiError::prefactor(PrefactorRefusal::InvalidInput { detail })
@@ -246,7 +251,7 @@ pub fn derived_tail_fraction_limit(
         }));
     }
     let exponent = f64::from(tail_order) / f64::from(tail_order + 1);
-    let raw = (tolerance / result_scale).powf(exponent);
+    let raw = pow_certified(tolerance / result_scale, exponent);
     if !raw.is_finite() || raw <= 0.0 {
         return Err(SiError::prefactor(PrefactorRefusal::InvalidInput {
             detail: "derived tail fraction was not finite and positive",
@@ -269,7 +274,7 @@ fn solve_observed_order(
     let r01 = h0 / h1;
     let r12 = h1 / h2;
     if (r01 - r12).abs() <= 1.0e-12 * r01 {
-        let p = (d1_abs / d2_abs).ln() / r12.ln();
+        let p = ln_certified(d1_abs / d2_abs) / ln_certified(r12);
         return if p.is_finite() && p > 0.0 {
             Some(p)
         } else {
@@ -278,8 +283,8 @@ fn solve_observed_order(
     }
     let target = d1_abs / d2_abs;
     let eval = |p: f64| -> f64 {
-        let num = (h0 / h2).powf(p) - r12.powf(p);
-        let den = r12.powf(p) - 1.0;
+        let num = pow_certified(h0 / h2, p) - pow_certified(r12, p);
+        let den = pow_certified(r12, p) - 1.0;
         num / den - target
     };
     let mut lo = 1.0e-6;
@@ -343,12 +348,12 @@ fn observed_order_tolerance(
     if !(q > 1.0 && q.is_finite() && d_coarse_abs > roundoff_floor && d_fine_abs > roundoff_floor) {
         return None;
     }
-    let attenuation = q.powf(theoretical_order) - 1.0;
+    let attenuation = pow_certified(q, theoretical_order) - 1.0;
     if !(attenuation > 0.0 && attenuation.is_finite()) {
         return None;
     }
     let model = ORDER_WINDOW_FACTOR * theoretical_order / attenuation;
-    let numerical = roundoff_floor * (d_coarse_abs.recip() + d_fine_abs.recip()) / q.ln();
+    let numerical = roundoff_floor * (d_coarse_abs.recip() + d_fine_abs.recip()) / ln_certified(q);
     let tolerance = model + numerical;
     if tolerance.is_finite() && tolerance > 0.0 {
         Some(tolerance)
@@ -571,8 +576,8 @@ pub fn certify_prefactor_sequence(
         }
     }
 
-    let ratio_finest = (h1 / h2).powf(policy.theoretical_order);
-    let ratio_previous = (h0 / h1).powf(policy.theoretical_order);
+    let ratio_finest = pow_certified(h1 / h2, policy.theoretical_order);
+    let ratio_previous = pow_certified(h0 / h1, policy.theoretical_order);
     if !(ratio_finest > 1.0
         && ratio_previous > 1.0
         && ratio_finest.is_finite()
@@ -963,24 +968,21 @@ pub fn build_clustered_half_period_edges(
                 raw
             };
             let right_count = panels - left_count;
-            // Canonical `gauss_jacobi_quad::half_period_grid` supplies the exact
-            // Gauss--Jacobi (alpha = beta = -1/2) Chebyshev--Lobatto angles
-            // `theta_j = pi * j / m`, clustering quadratically at both turning
-            // points (`0`, `half`) and at the kink centre (`tau_star`).
-            let (theta_l, _, _) = gauss_jacobi_quad::half_period_grid(left_count, 2.0 * half)?;
-            let mut left = Vec::with_capacity(left_count + 1);
-            for &th in &theta_l {
-                left.push(0.5 * tau_star * (1.0 - th.cos()));
-            }
+            // The Chebyshev--Lobatto points `cos(pi * j / m)` cluster
+            // quadratically at both turning points (`0`, `half`) and at the
+            // kink centre (`tau_star`).
+            let mut left: Vec<f64> = chebyshev_lobatto(left_count + 1)
+                .iter()
+                .map(|x| 0.5 * tau_star * (1.0 - x))
+                .collect();
             left[0] = 0.0;
             left[left_count] = tau_star;
 
-            let (theta_r, _, _) = gauss_jacobi_quad::half_period_grid(right_count, 2.0 * half)?;
             let span_r = half - tau_star;
-            let mut right = Vec::with_capacity(right_count + 1);
-            for &th in &theta_r {
-                right.push(tau_star + 0.5 * span_r * (1.0 - th.cos()));
-            }
+            let mut right: Vec<f64> = chebyshev_lobatto(right_count + 1)
+                .iter()
+                .map(|x| tau_star + 0.5 * span_r * (1.0 - x))
+                .collect();
             right[0] = tau_star;
             right[right_count] = half;
             Ok((left, right))
@@ -1089,7 +1091,6 @@ pub fn gauss_jacobi_fourier_blocks<P: Pes>(
         n_half
     };
     let mut hat = vec![Complex::new(0.0, 0.0); nq * d * d];
-    let omega = 2.0 * PI / beta;
 
     // Exact analytical Fourier coefficients of the piecewise-constant baseline:
     // W_0 on [0, tau*] and W_h on [tau*, beta/2].
@@ -1099,7 +1100,7 @@ pub fn gauss_jacobi_fourier_blocks<P: Pes>(
         hat[i].re = frac_l * w0[i] + frac_r * wh[i];
     }
     for n in 1..=n_limit {
-        let coeff_step = (omega * n as f64 * tau_star).sin() / (PI * n as f64);
+        let coeff_step = sinpi_certified(n as f64 * frac_l) / (PI * n as f64);
         let dst = n * d * d;
         for i in 0..d * d {
             hat[dst + i].re = coeff_step * (w0[i] - wh[i]);
@@ -1126,30 +1127,12 @@ pub fn gauss_jacobi_fourier_blocks<P: Pes>(
             continue;
         }
         let norm_w = 2.0 * weight / beta;
-        let phi = omega * tau;
-        let c1 = phi.cos();
-        let two_c1 = 2.0 * c1;
-        let mut c_prev = 1.0;
-        let mut c_curr = c1;
-        for i in 0..d * d {
-            hat[i].re += norm_w * delta_w[i];
-        }
-        if n_limit >= 1 {
-            let w1 = norm_w * c_curr;
-            for i in 0..d * d {
-                hat[d * d + i].re += w1 * delta_w[i];
+        harmonics::for_each_cosine(2.0 * tau / beta, n_limit + 1, |n, cosine| {
+            let block = &mut hat[n * d * d..(n + 1) * d * d];
+            for (entry, delta) in block.iter_mut().zip(&delta_w) {
+                entry.re += norm_w * cosine * delta;
             }
-        }
-        for n in 2..=n_limit {
-            let c_next = two_c1 * c_curr - c_prev;
-            c_prev = c_curr;
-            c_curr = c_next;
-            let wn = norm_w * c_curr;
-            let dst = n * d * d;
-            for i in 0..d * d {
-                hat[dst + i].re += wn * delta_w[i];
-            }
-        }
+        });
     }
     for n in 1..=n_limit {
         if n < n_half {
@@ -1405,17 +1388,7 @@ fn constant_curvature_transfer(
     let mut transfer = vec![0.0; m * m];
     for mode in 0..dim {
         let lam = values[mode];
-        let (diag, upper, lower) = if lam > 0.0 {
-            let rate = lam.sqrt();
-            let arg = dt * rate;
-            (arg.cosh(), arg.sinh() / rate, rate * arg.sinh())
-        } else if lam < 0.0 {
-            let rate = (-lam).sqrt();
-            let arg = dt * rate;
-            (arg.cos(), arg.sin() / rate, -rate * arg.sin())
-        } else {
-            (1.0, dt, 0.0)
-        };
+        let (diag, upper, lower) = constant_curvature_step(lam, dt);
         for row in 0..dim {
             let vr = vectors[row * dim + mode];
             for col in 0..dim {
@@ -1458,14 +1431,14 @@ fn apply_transfer(t: &[f64], frame: &mut [Vec<f64>], dim: usize) {
 /// Two-pass Modified Gram--Schmidt QR on a `(2*dim x dim)` frame.
 ///
 /// Overwrites `frame` with orthonormal columns `Q` and returns
-/// `(R_upper_triangular_row_major, ln |det R|)` such that `frame_old = Q * R`.
+/// `(R_upper_triangular_row_major, det R)` such that `frame_old = Q * R`.
 fn qr_orthonormalize_with_r(
     frame: &mut [Vec<f64>],
     dim: usize,
-) -> Result<(Vec<f64>, TwoFloat), SiError> {
+) -> Result<(Vec<f64>, Product), SiError> {
     let m = 2 * dim;
     let mut r = vec![0.0; dim * dim];
-    let mut log_det = TwoFloat::from(0.0);
+    let mut det = Product::one();
     for j in 0..dim {
         for _pass in 0..2 {
             for i in 0..j {
@@ -1488,13 +1461,13 @@ fn qr_orthonormalize_with_r(
             return Err(prefactor_numerical("propagated Lagrangian frame collapsed"));
         }
         r[j * dim + j] = norm;
-        log_det += TwoFloat::from(norm).ln();
+        det *= TwoFloat::from(norm);
         let inv = norm.recip();
         for a in 0..m {
             frame[j][a] *= inv;
         }
     }
-    Ok((r, log_det))
+    Ok((r, det))
 }
 
 struct LegPropagation {
@@ -1502,8 +1475,8 @@ struct LegPropagation {
     q_n: Vec<Vec<f64>>,
     r_d: Vec<Vec<f64>>,
     r_n: Vec<Vec<f64>>,
-    ln_d: TwoFloat,
-    ln_n: TwoFloat,
+    det_d: Product,
+    det_n: Product,
     hvps: u64,
 }
 
@@ -1532,8 +1505,8 @@ where
     }
     let mut r_d: Vec<Vec<f64>> = Vec::new();
     let mut r_n: Vec<Vec<f64>> = Vec::new();
-    let mut ln_d = TwoFloat::from(0.0);
-    let mut ln_n = TwoFloat::from(0.0);
+    let mut det_d = Product::one();
+    let mut det_n = Product::one();
     let mut hvps = 0u64;
 
     let root3 = 3.0_f64.sqrt();
@@ -1541,7 +1514,7 @@ where
     let low = (3.0 - 2.0 * root3) / 6.0;
     // Bound transfer growth by `eps^(-1/2)`: `cosh(phase)` then leaves
     // at least a square-root-epsilon relative margin before each QR.
-    let max_micro_phase = -0.5 * f64::EPSILON.ln();
+    let max_micro_phase = -0.5 * ln_certified(f64::EPSILON);
     // QR frames stored for one half-step. A larger count is refused before
     // the loop allocates them.
     const MAX_GY_MICRO_STEPS: usize = 1 << 20;
@@ -1613,14 +1586,14 @@ where
             let transfer = constant_curvature_transfer(&values, &vectors, dim, dt)?;
             for _ in 0..sub_steps {
                 apply_transfer(&transfer, &mut q_d, dim);
-                let (rd, ld) = qr_orthonormalize_with_r(&mut q_d, dim)?;
+                let (rd, det) = qr_orthonormalize_with_r(&mut q_d, dim)?;
                 r_d.push(rd);
-                ln_d += ld;
+                det_d *= det;
 
                 apply_transfer(&transfer, &mut q_n, dim);
-                let (rn, ln) = qr_orthonormalize_with_r(&mut q_n, dim)?;
+                let (rn, det) = qr_orthonormalize_with_r(&mut q_n, dim)?;
                 r_n.push(rn);
-                ln_n += ln;
+                det_n *= det;
             }
         }
     }
@@ -1629,8 +1602,8 @@ where
         q_n,
         r_d,
         r_n,
-        ln_d,
-        ln_n,
+        det_d,
+        det_n,
         hvps,
     })
 }
@@ -1701,7 +1674,7 @@ fn apply_inv_r_chain(
     if init_norm == 0.0 {
         return Ok((vec![0.0; dim], 0.0));
     }
-    let mut log_scale = init_norm.ln();
+    let mut log_scale = ln_certified(init_norm);
     let inv0 = init_norm.recip();
     for entry in &mut w {
         *entry *= inv0;
@@ -1731,7 +1704,7 @@ fn apply_inv_r_chain(
                 "backward Wronskian sweep vector collapsed",
             ));
         }
-        log_scale += norm.ln();
+        log_scale += ln_certified(norm);
         let inv = norm.recip();
         for entry in &mut w {
             *entry *= inv;
@@ -1766,12 +1739,12 @@ impl SignedLog {
         } else if value > 0.0 {
             Self {
                 sign: 1.0,
-                log_abs: log_scale + value.ln(),
+                log_abs: log_scale + ln_certified(value),
             }
         } else {
             Self {
                 sign: -1.0,
-                log_abs: log_scale + (-value).ln(),
+                log_abs: log_scale + ln_certified(-value),
             }
         }
     }
@@ -1799,18 +1772,18 @@ impl SignedLog {
             (other, self)
         };
         let shift = lo.log_abs - hi.log_abs;
-        let combined = hi.sign + lo.sign * shift.exp();
+        let combined = hi.sign + lo.sign * exp_certified(shift);
         if combined == 0.0 {
             Self::zero()
         } else if combined > 0.0 {
             Self {
                 sign: 1.0,
-                log_abs: hi.log_abs + combined.ln(),
+                log_abs: hi.log_abs + ln_certified(combined),
             }
         } else {
             Self {
                 sign: -1.0,
-                log_abs: hi.log_abs + (-combined).ln(),
+                log_abs: hi.log_abs + ln_certified(-combined),
             }
         }
     }
@@ -1851,11 +1824,11 @@ impl SignedLog {
                 stage: "non-finite signed-log value",
             }));
         }
-        let min_subnormal_log = f64::from_bits(1).ln();
+        let min_subnormal_log = ln_certified(f64::from_bits(1));
         if self.log_abs < min_subnormal_log {
             return Ok(0.0);
         }
-        let value = self.sign * self.log_abs.exp();
+        let value = self.sign * exp_certified(self.log_abs);
         if !value.is_finite() {
             return Err(SiError::prefactor(PrefactorRefusal::NumericalFailure {
                 stage: "signed-log conversion overflowed",
@@ -2045,7 +2018,7 @@ fn log_abs_det_dense(a: &[f64], n: usize) -> Result<f64, SiError> {
         if !(mag > 0.0 && mag.is_finite()) {
             return Err(prefactor_numerical("scalar matched Wronskian vanished"));
         }
-        return Ok(mag.ln());
+        return Ok(ln_certified(mag));
     }
     let sv = linalg::svd_values(a, n, n)?;
     let mut acc = 0.0;
@@ -2055,7 +2028,7 @@ fn log_abs_det_dense(a: &[f64], n: usize) -> Result<f64, SiError> {
                 "matched Wronskian lost a nonzero direction",
             ));
         }
-        acc += s.ln();
+        acc += ln_certified(s);
     }
     Ok(acc)
 }
@@ -2207,7 +2180,7 @@ fn neumann_kink_schur_correction(
             if s.sign == 0.0 {
                 0.0
             } else {
-                s.sign * (s.log_abs - max_row_log).exp()
+                s.sign * exp_certified(s.log_abs - max_row_log)
             }
         })
         .collect();
@@ -2217,7 +2190,7 @@ fn neumann_kink_schur_correction(
             if s.sign == 0.0 {
                 0.0
             } else {
-                s.sign * (s.log_abs - max_col_log).exp()
+                s.sign * exp_certified(s.log_abs - max_col_log)
             }
         })
         .collect();
@@ -2295,10 +2268,10 @@ where
     );
     let dirichlet_determinant_sign = dense_det_sign(&a_d, kept_d)?;
     let ln_sigma_d = log_abs_det_dense(&a_d, kept_d)?;
-    let ln_d = f64::from(fwd.ln_d + bwd.ln_d)
+    let ln_d = f64::from(fwd.det_d.ln() + bwd.det_d.ln())
         + ln_sigma_d
         + problem.dirichlet.log_ratio(dim)?
-        + problem.free as f64 * half.ln();
+        + problem.free as f64 * ln_certified(half);
 
     // 2. Neumann sector with exact Wronskian factorization.
     let r_n = problem.neumann.count;
@@ -2552,26 +2525,26 @@ where
                     "Neumann Wronskian lost a nonzero direction",
                 ));
             }
-            ln_det += s.ln();
+            ln_det += ln_certified(s);
             if s < smallest {
                 smallest = s;
             }
         }
         (
             ln_det,
-            smallest.ln(),
+            ln_certified(smallest),
             determinant_sign,
             determinant_sign,
             false,
         )
     };
 
-    let ln_n = f64::from(fwd.ln_n + bwd.ln_n)
+    let ln_n = f64::from(fwd.det_n.ln() + bwd.det_n.ln())
         + ln_sigma_n
         + problem.neumann.log_ratio(dim)?
-        + problem.free as f64 * half.ln();
-    let raw =
-        -0.5 * (d as f64 * 4.0_f64.ln() + ln_d + ln_n) + problem.removed as f64 * problem.beta.ln();
+        + problem.free as f64 * ln_certified(half);
+    let raw = -0.5 * (d as f64 * ln_certified(4.0) + ln_d + ln_n)
+        + problem.removed as f64 * ln_certified(problem.beta);
     if !(raw.is_finite() && ln_d.is_finite() && ln_n.is_finite()) {
         return Err(prefactor_numerical(
             "clustered Gel'fand--Yaglom prefactor was not finite",
@@ -2669,20 +2642,16 @@ fn eval_cosine_order(
     order: u32,
 ) -> Vec<f64> {
     let omega = 2.0 * PI / beta;
-    let theta = omega * tau;
     let mut out = vec![0.0; d];
-    for k in 0..k_count {
-        let kf = k as f64;
-        let w = kf * omega;
+    harmonics::for_each(2.0 * tau / beta, k_count, |k, sine, cosine| {
+        let w = k as f64 * omega;
         let factor = match order {
-            0 => (kf * theta).cos(),
-            1 => -w * (kf * theta).sin(),
-            _ => -w * w * (kf * theta).cos(),
+            0 => cosine,
+            1 => -w * sine,
+            _ => -w * w * cosine,
         };
-        for a in 0..d {
-            out[a] += coeff[k * d + a] * factor;
-        }
-    }
+        linalg::add_scaled(&mut out, factor, harmonics::row(coeff, d, k));
+    });
     out
 }
 

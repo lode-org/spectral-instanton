@@ -23,6 +23,7 @@
 //!   doi:10.1088/1751-8113/42/4/045301.
 
 use crate::error::SiError;
+use rgsafemath_core::{asinh_certified, cosh_certified, exp_certified, sinhcosh_certified};
 
 /// Exact 2×2 real transfer matrix `[[a, b], [c, d]]` (`det = 1` for exact transport).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,8 +78,7 @@ pub fn constant_forbidden_transfer(q: f64, dx: f64, k: f64) -> Transfer2x2 {
     }
     let kappa = q.sqrt();
     let theta = kappa * dx;
-    let ch = theta.cosh();
-    let sh = theta.sinh();
+    let (sh, ch) = sinhcosh_certified(theta);
     Transfer2x2 {
         a: ch,
         b: (k / kappa) * sh,
@@ -225,9 +225,9 @@ pub fn boonserm_visser_bound(t0: f64, l_int: f64) -> Result<(f64, f64), SiError>
         return Err(SiError::value("invalid boonserm_visser_bound inputs"));
     }
     // sinh²χ_0 = (1 − T_0) / T_0 keeps the digits of a transmission near one.
-    let chi0 = ((1.0 - t0) / t0).sqrt().asinh();
-    let t_lo = 1.0 / (chi0 + l_int).cosh().powi(2);
-    let t_hi = 1.0 / (chi0 - l_int).max(0.0).cosh().powi(2);
+    let chi0 = asinh_certified(((1.0 - t0) / t0).sqrt());
+    let t_lo = 1.0 / cosh_certified(chi0 + l_int).powi(2);
+    let t_hi = 1.0 / cosh_certified((chi0 - l_int).max(0.0)).powi(2);
     Ok((t_lo, t_hi))
 }
 
@@ -257,8 +257,8 @@ pub fn amplitude_tilt_sandwich(
     let (mut lo, mut hi) = (0.0, 0.0);
     for (&d, &w) in depths.iter().zip(norm_weights) {
         let delta = d - d_star;
-        lo += w * (slope_c * delta + 0.5 * m_curv * delta * delta).exp();
-        hi += w * (slope_c * delta + 0.5 * cap_m_curv * delta * delta).exp();
+        lo += w * exp_certified(slope_c * delta + 0.5 * m_curv * delta * delta);
+        hi += w * exp_certified(slope_c * delta + 0.5 * cap_m_curv * delta * delta);
     }
     Ok((lo, hi))
 }

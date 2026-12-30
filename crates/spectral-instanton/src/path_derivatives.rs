@@ -30,9 +30,12 @@
 
 use std::f64::consts::PI;
 
+use rgsafemath_core::sin_certified;
+
 use crate::anharmonic::Generator;
 use crate::bead_times::BeadTimes;
-use crate::bend::{combine, dot, gram, Ring};
+use crate::bend::{combine, gram, Ring};
+use crate::linalg::dot;
 use crate::error::SiError;
 use crate::linalg;
 use crate::node_hessians::random_sign;
@@ -817,7 +820,7 @@ fn bead_angle(k: usize, n: usize) -> f64 {
 fn cosine_weights(angle: f64, n: usize) -> Vec<f64> {
     barycentric(
         angle,
-        (0..n).map(|k| (bead_angle(k, n), bead_angle(k, n).sin())),
+        (0..n).map(|k| (bead_angle(k, n), sin_certified(bead_angle(k, n)))),
     )
 }
 
@@ -826,7 +829,8 @@ fn cosine_weights(angle: f64, n: usize) -> Vec<f64> {
 /// doi:10.1137/S0036144502417715).
 fn barycentric(angle: f64, nodes: impl Iterator<Item = (f64, f64)> + Clone) -> Vec<f64> {
     // `cos node − cos angle` without cancellation.
-    let gap = |node: f64| 2.0 * (0.5 * (angle + node)).sin() * (0.5 * (angle - node)).sin();
+    let gap =
+        |node: f64| 2.0 * sin_certified(0.5 * (angle + node)) * sin_certified(0.5 * (angle - node));
     if let Some(hit) = nodes.clone().position(|(node, _)| gap(node) == 0.0) {
         return nodes
             .enumerate()

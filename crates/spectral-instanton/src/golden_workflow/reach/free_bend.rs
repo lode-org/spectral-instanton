@@ -22,7 +22,9 @@
 //! surface and a molecule that is not linear, so it does not serve here. Its rule for the end
 //! does: the integral goes on until the integrand has fallen far enough.
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+use rgsafemath_core::{
+    blue_norm2, exp_certified, ln_certified, log_sinh_positive, repro_dot, repro_sum,
+};
 use serde::Serialize;
 
 use super::{add, inside, Local, Vibrations, STIFFER, VALLEY_STEPS};
@@ -58,8 +60,8 @@ fn vibrations_without(local: &Local, held: &[Vec<f64>]) -> Result<(Vec<f64>, Vec
     let above = 2.0 * blue_norm2(&row_major(&matrix));
     for unit in held {
         let rows = matrix.rows().into_iter();
-        let side: Vec<f64> = rows.map(|row| exact_dot_f64(&row.to_vec(), unit)).collect();
-        let both = above + exact_dot_f64(&side, unit);
+        let side: Vec<f64> = rows.map(|row| repro_dot(&row.to_vec(), unit)).collect();
+        let both = above + repro_dot(&side, unit);
         for ((i, j), value) in matrix.indexed_iter_mut() {
             *value += both * unit[i] * unit[j] - unit[i] * side[j] - side[i] * unit[j];
         }
@@ -78,13 +80,13 @@ fn vibration_along(local: &Local, along: &[f64]) -> Result<Vec<f64>, SiError> {
     let best = (0..curvatures.len() - 1)
         .map(|k| {
             let mode: Vec<f64> = modes.iter().skip(k).step_by(n).copied().collect();
-            (exact_dot_f64(&mode, &along), mode)
+            (repro_dot(&mode, &along), mode)
         })
         .max_by(|(a, _), (b, _)| a.abs().total_cmp(&b.abs()));
     let (share, mode) = best.ok_or_else(|| SiError::value("the crossing has no vibration"))?;
     let rows = local.split.internal.rows().into_iter();
     Ok(rows
-        .map(|row| share.signum() * exact_dot_f64(&row.to_vec(), &mode))
+        .map(|row| share.signum() * repro_dot(&row.to_vec(), &mode))
         .collect())
 }
 
@@ -115,7 +117,7 @@ impl Place {
         {
             let mut unit = direction;
             for other in &held {
-                let share = exact_dot_f64(&unit, other);
+                let share = repro_dot(&unit, other);
                 add(&mut unit, -share, other);
             }
             let size = blue_norm2(&unit);
@@ -140,11 +142,7 @@ impl Place {
 
     /// Logarithm of the integrand, which is the length of the way close to the `first` place.
     fn log_weight(&self, first: &Self, beta: f64) -> f64 {
-        // `ln 2 sinh(x)` without overflow.
-        let sinh = |w: &f64| {
-            let x = 0.5 * beta * w;
-            x + (-(-2.0 * x).exp()).ln_1p()
-        };
+        let sinh = |w: &f64| log_sinh_positive(0.5 * beta * w);
         let mut parts = vec![
             0.5 * (self.log_gram - first.log_gram),
             -beta * (self.energy - first.energy),
@@ -153,7 +151,7 @@ impl Place {
         ];
         parts.extend(first.others.iter().map(sinh));
         parts.extend(self.others.iter().map(|w| -sinh(w)));
-        exact_sum_f64(&parts)
+        repro_sum(&parts)
     }
 }
 
@@ -224,7 +222,7 @@ impl Vibrations<'_> {
                     share
                 })
                 .collect();
-            exact_sum_f64(&shares)
+            repro_sum(&shares)
         };
         let (fine, coarse) = (sum(1), sum(2));
         let best = fine + (fine - coarse) / 3.0;
@@ -235,7 +233,7 @@ impl Vibrations<'_> {
         Ok(Some(FreeBend {
             wavenumber_cm1: frequency / INVERSE_CM,
             ln_factor,
-            ln_error: ((fine - coarse) / (3.0 * best)).abs() + (-FALL).exp(),
+            ln_error: ((fine - coarse) / (3.0 * best)).abs() + exp_certified(-FALL),
         }))
     }
 }
@@ -246,6 +244,7 @@ mod tests {
 
     use super::super::tests::{angle_and_bonds, state};
     use super::*;
+    use rgsafemath_core::exact_sum_f64;
 
     const MASSES: [f64; 9] = [3e5, 3e5, 3e5, 4e5, 4e5, 4e5, 2e5, 2e5, 2e5];
     const ROW: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 5.0];

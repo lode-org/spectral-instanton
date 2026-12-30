@@ -6,6 +6,8 @@
 //! drawn noise on each Hessian. The position of the path has no part in this: it comes from
 //! the forces alone, and `S` does not change with it in first order.
 
+use rgsafemath_core::ln_certified;
+
 use super::dtn::{sweep_path, SurfacePart, SweepMesh};
 use super::path_hessian::only_diagonal;
 use super::mesh::path_time_curvature;
@@ -129,6 +131,6 @@ impl LobattoGoldenRate {
         )?;
         Ok(swept.log_prefactor_ratio
             - self.dtn.log_prefactor_ratio
-            - 0.5 * (time.value / self.tau_curvature).ln())
+            - 0.5 * ln_certified(time.value / self.tau_curvature))
     }
 }

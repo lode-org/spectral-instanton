@@ -33,12 +33,16 @@ use std::sync::{Arc, Mutex};
 use maryada::{EnclosureOps, Interval, IntervalOps};
 use ndarray::ArrayView1;
 use rgsaddle::IndexCheck;
-use rgsafemath_core::{log_add_exp_certified, log_sinh_positive};
+use rgsafemath_core::{
+    acos_certified, acosh_certified, exp_certified, ln1p_certified, ln_certified,
+    log_add_exp_certified, log_sinh_positive, pow_certified, sincos_certified, sinhcosh_certified,
+};
 use rustfft::num_complex::Complex;
 
 use crate::certified_math;
 use crate::climb;
 use crate::cold::ColdRate;
+use crate::complex_special::{self, modulus};
 #[cfg(test)]
 use crate::cold::ColdSystem;
 use crate::error::SiError;
@@ -286,63 +290,6 @@ fn interval_upper(value: Interval, what: &str) -> Result<f64, SiError> {
     require_finite(value.sup(), what)
 }
 
-fn pinned_complex_exp(value: Complex<f64>) -> Complex<f64> {
-    let magnitude = libm::exp(value.re);
-    Complex::new(
-        magnitude * libm::cos(value.im),
-        magnitude * libm::sin(value.im),
-    )
-}
-
-fn pinned_complex_sqrt(value: Complex<f64>) -> Complex<f64> {
-    if value.re == 0.0 && value.im == 0.0 {
-        return Complex::new(0.0, value.im);
-    }
-    let magnitude = libm::hypot(value.re, value.im);
-    if value.re >= 0.0 {
-        let real = ((magnitude + value.re) * 0.5).sqrt();
-        Complex::new(real, value.im / (2.0 * real))
-    } else {
-        let imaginary = libm::copysign(((magnitude - value.re) * 0.5).sqrt(), value.im);
-        Complex::new(value.im / (2.0 * imaginary), imaginary)
-    }
-}
-
-fn pinned_complex_log(value: Complex<f64>) -> Complex<f64> {
-    Complex::new(
-        libm::log(libm::hypot(value.re, value.im)),
-        libm::atan2(value.im, value.re),
-    )
-}
-
-fn pinned_complex_acosh(value: Complex<f64>) -> Complex<f64> {
-    pinned_complex_log(
-        value
-            + pinned_complex_sqrt(value - Complex::new(1.0, 0.0))
-                * pinned_complex_sqrt(value + Complex::new(1.0, 0.0)),
-    )
-}
-
-fn pinned_complex_sinh_cosh(value: Complex<f64>) -> (Complex<f64>, Complex<f64>) {
-    let sine = libm::sin(value.im);
-    let cosine = libm::cos(value.im);
-    (
-        Complex::new(libm::sinh(value.re) * cosine, libm::cosh(value.re) * sine),
-        Complex::new(libm::cosh(value.re) * cosine, libm::sinh(value.re) * sine),
-    )
-}
-
-fn pinned_complex_sin_cos(value: Complex<f64>) -> (Complex<f64>, Complex<f64>) {
-    let sine = libm::sin(value.re);
-    let cosine = libm::cos(value.re);
-    let sinh = libm::sinh(value.im);
-    let cosh = libm::cosh(value.im);
-    (
-        Complex::new(sine * cosh, cosine * sinh),
-        Complex::new(cosine * cosh, -sine * sinh),
-    )
-}
-
 fn summed_bar(parts: &[f64], what: &str) -> Result<f64, SiError> {
     let mut sum = 0.0;
     for part in parts {
@@ -365,10 +312,10 @@ fn coth_positive(gamma: f64) -> Result<f64, SiError> {
         return Err(SiError::value("the comparison wave is not positive"));
     }
     let twice = 2.0 * gamma;
-    if twice >= libm::log(f64::MAX) {
+    if twice >= ln_certified(f64::MAX) {
         return Ok(1.0_f64.next_up());
     }
-    let value = 1.0 + 2.0 / (libm::exp(twice) - 1.0);
+    let value = 1.0 + 2.0 / (exp_certified(twice) - 1.0);
     require_finite(value, "coth of the comparison wave")
 }
 
@@ -482,8 +429,8 @@ fn eckart_phi_gap(opacity: f64, w2_bar: f64) -> Result<f64, SiError> {
 }
 
 fn closer(previous: Complex<f64>, candidate: Complex<f64>) -> Complex<f64> {
-    let agree = (candidate - previous).norm();
-    let flip = (candidate + previous).norm();
+    let agree = modulus(candidate - previous);
+    let flip = modulus(candidate + previous);
     if !gt(agree, flip) {
         candidate
     } else {
@@ -498,13 +445,13 @@ fn closer(previous: Complex<f64>, candidate: Complex<f64>) -> Complex<f64> {
 /// coalescing turning-point pair and is accumulated pointwise with each
 /// contour density rather than hidden in a fixed operation count.
 fn subtraction_condition(value: Complex<f64>, energy: f64) -> Result<f64, SiError> {
-    let gap = (value - Complex::new(energy, 0.0)).norm();
+    let gap = modulus(value - Complex::new(energy, 0.0));
     if !gt(gap, 0.0) {
         return Err(SiError::runtime(
             "the contour subtraction is singular at a sample",
         ));
     }
-    let condition = (value.norm() + energy.abs()) / gap;
+    let condition = (modulus(value) + energy.abs()) / gap;
     if !(condition.is_finite() && ge(condition, 1.0)) {
         return Err(SiError::runtime(
             "the contour subtraction condition is not finite",
@@ -520,7 +467,7 @@ struct Ellipse {
 }
 
 fn ellipse_sample(ellipse: &Ellipse, theta: Complex<f64>) -> (Complex<f64>, Complex<f64>) {
-    let (sine, cosine) = pinned_complex_sin_cos(theta);
+    let (sine, cosine) = complex_special::sincos(theta);
     let q = Complex::new(
         ellipse.center_re + ellipse.a * cosine.re - ellipse.b * sine.im,
         ellipse.a * cosine.im + ellipse.b * sine.re,
@@ -550,14 +497,14 @@ fn ellipse_strip_half_width(ellipse: &Ellipse, limits: &[Complex<f64>]) -> Resul
     let mut nearest = f64::INFINITY;
     for limit in limits {
         let shifted = *limit - Complex::new(ellipse.center_re, 0.0);
-        let radical = pinned_complex_sqrt(shifted * shifted - Complex::new(focus_squared, 0.0));
+        let radical = complex_special::sqrt(shifted * shifted - Complex::new(focus_squared, 0.0));
         for root in [
             (shifted + radical) / denominator,
             (shifted - radical) / denominator,
         ] {
-            let modulus = root.norm();
-            if gt(modulus, 0.0) && modulus.is_finite() {
-                let distance = libm::log(modulus).abs();
+            let size = modulus(root);
+            if gt(size, 0.0) && size.is_finite() {
+                let distance = ln_certified(size).abs();
                 if gt(distance, 0.0) && lt(distance, nearest) {
                     nearest = distance;
                 }
@@ -761,18 +708,18 @@ where
             } else {
                 root
             };
-            if !gt(momentum.norm(), 0.0) {
+            if !gt(modulus(momentum), 0.0) {
                 return Err(SiError::runtime("the contour momentum vanished"));
             }
             if first.is_none() {
                 first = Some(momentum);
             }
-            let flipped = gt((momentum - root).norm(), (momentum + root).norm());
+            let flipped = gt(modulus(momentum - root), modulus(momentum + root));
             let dw0 = momentum * measure;
             let dw2 = if flipped { -second } else { second };
             previous = Some(momentum);
-            abs_w0 += condition * dw0.norm();
-            abs_w2 += condition * dw2.norm();
+            abs_w0 += condition * modulus(dw0);
+            abs_w2 += condition * modulus(dw2);
             let (mut re, mut cre) = (w0.re, w0_corr.re);
             let (mut im, mut cim) = (w0.im, w0_corr.im);
             kahan(&mut re, &mut cre, dw0.re);
@@ -790,8 +737,8 @@ where
     let (Some(start), Some(end)) = (first, previous) else {
         return Err(SiError::runtime("the contour had no samples"));
     };
-    let agree = (end - start).norm();
-    let flip = (end + start).norm();
+    let agree = modulus(end - start);
+    let flip = modulus(end + start);
     if !agree.is_finite() || !flip.is_finite() {
         return Err(SiError::runtime(
             "the square-root branch comparison was not finite",
@@ -833,8 +780,8 @@ struct EckartJet {
 
 fn eckart_analytic(barrier: &Eckart, q: Complex<f64>) -> Result<EckartJet, SiError> {
     let z = q / barrier.width;
-    let (sinh, cosh) = pinned_complex_sinh_cosh(z);
-    if !gt(cosh.norm(), 0.0) {
+    let (sinh, cosh) = complex_special::sinhcosh(z);
+    if !gt(modulus(cosh), 0.0) {
         return Err(SiError::runtime("the Eckart potential is at a pole"));
     }
     let sech2 = (cosh * cosh).inv();
@@ -854,10 +801,10 @@ fn eckart_analytic(barrier: &Eckart, q: Complex<f64>) -> Result<EckartJet, SiErr
 }
 
 fn elliptic_mu(focus: Complex<f64>, limit: Complex<f64>) -> Option<f64> {
-    if !gt(focus.norm(), 0.0) || !limit.re.is_finite() || !limit.im.is_finite() {
+    if !gt(modulus(focus), 0.0) || !limit.re.is_finite() || !limit.im.is_finite() {
         return None;
     }
-    let mu = pinned_complex_acosh(limit / focus).re.abs();
+    let mu = complex_special::acosh(limit / focus).re.abs();
     if mu.is_finite() && gt(mu, 0.0) {
         Some(mu)
     } else {
@@ -886,9 +833,10 @@ fn clearance_ellipse(focus: Complex<f64>, limits: &[Complex<f64>]) -> Result<Ell
         SiError::runtime("the contour has no pole or complex turning point to clear")
     })?;
     let mu = 0.5 * nearest_mu;
-    let semi = focus.norm();
-    let long = semi * libm::cosh(mu);
-    let short = semi * libm::sinh(mu);
+    let semi = modulus(focus);
+    let (sinh, cosh) = sinhcosh_certified(mu);
+    let long = semi * cosh;
+    let short = semi * sinh;
     if !long.is_finite() || !short.is_finite() || !gt(long, semi) || !gt(short, 0.0) {
         return Err(SiError::runtime("the contour semi-axes are not finite"));
     }
@@ -933,10 +881,10 @@ fn eckart_ellipse(barrier: &Eckart, energy: f64) -> Result<(Ellipse, bool, f64),
     let below = !gt(energy, barrier.barrier);
     let turning = if below {
         let ratio = (barrier.barrier / energy).sqrt();
-        barrier.width * libm::acosh(ratio)
+        barrier.width * acosh_certified(ratio)
     } else {
         let ratio = (barrier.barrier / energy).sqrt();
-        barrier.width * libm::acos(ratio)
+        barrier.width * acos_certified(ratio)
     };
     if !(turning.is_finite() && ge(turning, 0.0)) {
         return Err(SiError::runtime("the Eckart turning point is not finite"));
@@ -1042,7 +990,7 @@ fn eckart_local_strip_magnitudes(
             let theta = Complex::new(index as f64 * step, sign * half_width);
             let (q, dq) = ellipse_sample(ellipse, theta);
             let z = q / barrier.width;
-            let (_, cosh) = pinned_complex_sinh_cosh(z);
+            let (_, cosh) = complex_special::sinhcosh(z);
             let cosh_scale = interval_upper(
                 (exact_interval(z.re.abs()) + exact_interval(z_radius)).cosh(),
                 "the local Eckart cosh scale",
@@ -1054,18 +1002,18 @@ fn eckart_local_strip_magnitudes(
                 ],
                 "the local Eckart cosh margin",
             )?;
-            if !gt(cosh.norm(), cosh_margin) {
+            if !gt(modulus(cosh), cosh_margin) {
                 return Err(SiError::continuation(
                     "the fixed boundary mesh did not clear an Eckart pole",
                 ));
             }
             let cosh_lower = lower_formed(
-                cosh.norm() - cosh_margin,
+                modulus(cosh) - cosh_margin,
                 2,
                 "the local Eckart cosh lower bound",
             )?;
-            let (left, _) = pinned_complex_sinh_cosh(z - turn);
-            let (right, _) = pinned_complex_sinh_cosh(z + turn);
+            let (left, _) = complex_special::sinhcosh(z - turn);
+            let (right, _) = complex_special::sinhcosh(z + turn);
             let left_scale = interval_upper(
                 (exact_interval((z - turn).re.abs()) + exact_interval(z_radius)).cosh(),
                 "the local Eckart left-factor scale",
@@ -1096,18 +1044,18 @@ fn eckart_local_strip_magnitudes(
                 ],
                 "the local Eckart right-factor margin",
             )?;
-            if !gt(left.norm(), left_margin) || !gt(right.norm(), right_margin) {
+            if !gt(modulus(left), left_margin) || !gt(modulus(right), right_margin) {
                 return Err(SiError::continuation(
                     "the fixed boundary mesh did not clear an Eckart turning point",
                 ));
             }
             let left_lower = lower_formed(
-                left.norm() - left_margin,
+                modulus(left) - left_margin,
                 2,
                 "the local Eckart left-factor lower bound",
             )?;
             let right_lower = lower_formed(
-                right.norm() - right_margin,
+                modulus(right) - right_margin,
                 2,
                 "the local Eckart right-factor lower bound",
             )?;
@@ -1140,7 +1088,7 @@ fn eckart_local_strip_magnitudes(
                 "the local Eckart level upper bound",
             )?;
             let dq_upper = upper_formed(
-                dq.norm() + radius * angle_radius,
+                modulus(dq) + radius * angle_radius,
                 4,
                 "the local Eckart contour derivative",
             )?;
@@ -1209,7 +1157,7 @@ fn eckart_contour(barrier: &Eckart, energy: f64) -> Result<Contour, SiError> {
         let jet = eckart_analytic(barrier, q)?;
         let condition = subtraction_condition(jet.value, energy)?;
         let under = (jet.value - energy) * (2.0 * mass);
-        let root = pinned_complex_sqrt(under);
+        let root = complex_special::sqrt(under);
         let measure = dq * weight;
         let second = (jet.slope * (2.0 * mass)).powi(2) / root.powi(5) * measure / 32.0;
         Ok((root, measure, second, condition))
@@ -1264,7 +1212,7 @@ fn connection(w_floor: f64, w0: f64, w2: f64) -> Result<(f64, f64, f64, f64), Si
     let log_cosh_phi = log_cosh(phi);
     let log_num = 2.0 * log_sinh;
     let log_den = log_add_exp_certified(log_num, 2.0 * log_cosh_phi);
-    let probability = libm::exp(log_num - log_den);
+    let probability = exp_certified(log_num - log_den);
     if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
         return Err(SiError::runtime(
             "uniform transmission left the probability interval",
@@ -1282,10 +1230,10 @@ fn kemble_probability(w0: f64) -> Result<f64, SiError> {
         return Err(SiError::runtime("Kemble action is not finite"));
     }
     let probability = if !lt(w0, 0.0) {
-        let decay = libm::exp(-w0);
+        let decay = exp_certified(-w0);
         decay / (1.0 + decay)
     } else {
-        1.0 / (1.0 + libm::exp(w0))
+        1.0 / (1.0 + exp_certified(w0))
     };
     if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
         return Err(SiError::runtime(
@@ -1300,9 +1248,9 @@ fn ln_kemble(w0: f64) -> Result<f64, SiError> {
         return Err(SiError::runtime("Kemble action is not finite"));
     }
     let value = if !lt(w0, 0.0) {
-        -w0 - libm::log1p(libm::exp(-w0))
+        -w0 - ln1p_certified(exp_certified(-w0))
     } else {
-        -libm::log1p(libm::exp(w0))
+        -ln1p_certified(exp_certified(w0))
     };
     require_finite(value, "Kemble log transmission")
 }
@@ -1383,12 +1331,12 @@ fn log_weighted_with_roundoff(terms: &[(f64, f64)]) -> Result<(f64, f64), SiErro
     let mut sum = 0.0;
     let mut corr = 0.0;
     for (value, weight) in terms {
-        kahan(&mut sum, &mut corr, weight * libm::exp(value - peak));
+        kahan(&mut sum, &mut corr, weight * exp_certified(value - peak));
     }
     if !gt(sum, 0.0) {
         return Err(SiError::runtime("the Boltzmann sum vanished"));
     }
-    let value = require_finite(peak + libm::log(sum), "the Boltzmann log-sum")?;
+    let value = require_finite(peak + ln_certified(sum), "the Boltzmann log-sum")?;
     // Each term forms one difference, exponential, and product; Kahan
     // accumulation uses four operations. The final logarithm and addition
     // add two. The logarithm has additive error even at zero, hence the
@@ -1498,7 +1446,7 @@ fn weighted_action_bar(terms: &[(f64, f64)], bars: &[f64]) -> Result<f64, SiErro
         if !(bar.is_finite() && ge(*bar, 0.0)) {
             return Err(SiError::runtime("a node action bar is not a magnitude"));
         }
-        let weight = weight * libm::exp(*value - peak);
+        let weight = weight * exp_certified(*value - peak);
         kahan(&mut mass, &mut mass_corr, weight);
         kahan(&mut acc, &mut acc_corr, weight * bar);
     }
@@ -1572,8 +1520,9 @@ fn eckart_log_integral(
     let mut quadratic_bounds = Vec::new();
     let mut action_bars = Vec::new();
     for (angle, weight) in theta.iter().zip(&weights) {
-        let node = 0.5 * upper * (1.0 - libm::cos(*angle));
-        let measure = 0.5 * upper * libm::sin(*angle) * weight;
+        let (sine, cosine) = sincos_certified(*angle);
+        let node = 0.5 * upper * (1.0 - cosine);
+        let measure = 0.5 * upper * sine * weight;
         if !gt(node, 0.0) || !gt(measure, 0.0) {
             continue;
         }
@@ -1649,7 +1598,7 @@ fn eckart_reference_probability(
         ThermalMap::Quadratic => ln_quadratic(floor, w0, w2)?,
         ThermalMap::Kemble => ln_kemble(w0)?,
     };
-    let probability = libm::exp(logarithm);
+    let probability = exp_certified(logarithm);
     if !(probability.is_finite() && (0.0..=1.0).contains(&probability)) {
         return Err(SiError::runtime(
             "an Eckart reference probability left its unit interval",
@@ -1708,8 +1657,8 @@ fn monotone_log_quadrature_bar(
     }
     let lower = require_finite(lower - arithmetic, "the lower thermal enclosure")?;
     let upper_sum = require_finite(upper_sum + arithmetic, "the upper thermal enclosure")?;
-    let log_lower = require_finite(libm::log(lower), "the lower log enclosure")?;
-    let log_upper = require_finite(libm::log(upper_sum), "the upper log enclosure")?;
+    let log_lower = require_finite(ln_certified(lower), "the lower log enclosure")?;
+    let log_upper = require_finite(ln_certified(upper_sum), "the upper log enclosure")?;
     let lower_distance =
         require_finite((got - log_lower).abs(), "the lower log-enclosure distance")?;
     let upper_distance =
@@ -1851,7 +1800,7 @@ fn closed_midpoint_panel_budget(
         return Err(SiError::value("positive Eckart refinement budget inputs"));
     }
     let panels = if uniform {
-        libm::ceil(upper / target.sqrt())
+        (upper / target.sqrt()).ceil()
     } else {
         let cusp = opacity / beta_barrier.sqrt();
         if !cusp.is_finite() || !gt(cusp, 0.0) {
@@ -1860,7 +1809,7 @@ fn closed_midpoint_panel_budget(
             ));
         }
         let exponent = 2.0 / 3.0;
-        libm::ceil(upper * libm::pow(cusp, exponent) / (2.0 * libm::pow(target, exponent)))
+        (upper * pow_certified(cusp, exponent) / (2.0 * pow_certified(target, exponent))).ceil()
     };
     if !panels.is_finite() || gt(panels, usize::MAX as f64) {
         return Err(SiError::runtime(
@@ -1927,23 +1876,23 @@ fn refined_closed_log(
             (fine - coarse).abs(),
             "the Eckart midpoint discretization change",
         )?;
-        let tail = require_finite(libm::exp(-upper), "the Eckart upper-tail bound")?;
+        let tail = require_finite(exp_certified(-upper), "the Eckart upper-tail bound")?;
         let roundoff = roundoff_of(fine_panels, fine)?;
         let relative = require_finite(
             (discretization + tail + roundoff) / fine,
             "the Eckart relative quadrature change",
         )?;
         let log_kappa = require_finite(
-            beta_barrier + libm::log(fine),
+            beta_barrier + ln_certified(fine),
             "the Eckart thermal log-rate",
         )?;
         let formation = roundoff_of(8, 1.0 + log_kappa.abs())?;
         let stop = require_finite(
-            (libm::log1p(relative) + formation).next_up(),
+            (ln1p_certified(relative) + formation).next_up(),
             "the Eckart refinement stop criterion",
         )?;
         let successive = require_finite(
-            (libm::log(fine) - libm::log(coarse)).abs(),
+            (ln_certified(fine) - ln_certified(coarse)).abs(),
             "the midpoint successive difference",
         )?;
         last_stop = stop;
@@ -1990,7 +1939,7 @@ fn closed_midpoint(
         let scaled = (index as f64 + 0.5) * width;
         let log_probability =
             closed_eckart_log_probability(opacity, beta_barrier, scaled, uniform)?;
-        sum += libm::exp(log_probability - scaled);
+        sum += exp_certified(log_probability - scaled);
     }
     let integral = require_finite(sum * width, "the closed Eckart thermal integral")?;
     if !gt(integral, 0.0) {
@@ -2372,7 +2321,7 @@ fn comparison_log(w0: f64, w2: f64) -> Result<f64, ComparisonRefusal> {
 }
 
 fn probability_from_log(log_probability: f64) -> Result<f64, ComparisonRefusal> {
-    let probability = libm::exp(log_probability);
+    let probability = exp_certified(log_probability);
     if !probability.is_finite() || !(0.0..=1.0).contains(&probability) {
         return Err(ComparisonRefusal::NotFinite {
             what: "transmission",
@@ -2491,7 +2440,7 @@ struct GaussianJet {
 }
 
 fn gaussian_analytic(height: f64, q: Complex<f64>) -> Result<GaussianJet, SiError> {
-    let value = height * pinned_complex_exp(-(q * q));
+    let value = height * complex_special::exp(-(q * q));
     let slope = value * (-2.0 * q);
     if !value.re.is_finite()
         || !value.im.is_finite()
@@ -2513,7 +2462,7 @@ fn gaussian_complex_turns(turning: f64, below: bool) -> Vec<Complex<f64>> {
     };
     let mut limits = Vec::with_capacity(4);
     for sign in [1.0_f64, -1.0] {
-        let root = pinned_complex_sqrt(base + Complex::new(0.0, sign * 2.0 * PI));
+        let root = complex_special::sqrt(base + Complex::new(0.0, sign * 2.0 * PI));
         limits.push(root);
         limits.push(-root);
     }
@@ -2526,9 +2475,9 @@ fn gaussian_ellipse(height: f64, energy: f64) -> Result<(Ellipse, bool, f64), Si
     }
     let below = lt(energy, height);
     let turning = if below {
-        libm::log(height / energy).sqrt()
+        ln_certified(height / energy).sqrt()
     } else if gt(energy, height) {
-        libm::log(energy / height).sqrt()
+        ln_certified(energy / height).sqrt()
     } else {
         return Err(SiError::runtime(
             "the contour energy sits on the Gaussian barrier top",
@@ -2607,8 +2556,8 @@ fn gaussian_strip_enclosure(
         8,
         "the Gaussian strip level Lipschitz bound",
     )?;
-    // Complex-angle sin/cos are evaluated by the pinned libm formulas in
-    // `ellipse_sample`; their magnitudes grow like cosh(half_width), already
+    // `ellipse_sample` takes the sine and cosine of a complex angle from
+    // `complex_special`. Their magnitudes grow like cosh(half_width), already
     // carried by `value_upper`. `roundoff_of` charges every operation at the
     // documented elementary-function rate, including the f64 pre-sums.
     let evaluation_bar = roundoff_of(128, value_upper + energy.abs())?;
@@ -2621,7 +2570,7 @@ fn gaussian_strip_enclosure(
                 let theta = Complex::new(index as f64 * step, sign * half_width);
                 let (q, _) = ellipse_sample(ellipse, theta);
                 let value = gaussian_analytic(height, q)?.value;
-                let gap = (value - Complex::new(energy, 0.0)).norm();
+                let gap = modulus(value - Complex::new(energy, 0.0));
                 if lt(gap, minimum) {
                     minimum = gap;
                 }
@@ -2787,7 +2736,7 @@ fn gaussian_contour(height: f64, mass: f64, energy: f64) -> Result<Contour, SiEr
         let jet = gaussian_analytic(height, q)?;
         let condition = subtraction_condition(jet.value, energy)?;
         let under = (jet.value - energy) * (2.0 * mass);
-        let root = pinned_complex_sqrt(under);
+        let root = complex_special::sqrt(under);
         let measure = dq * weight;
         let second = (jet.slope * (2.0 * mass)).powi(2) / root.powi(5) * measure / 32.0;
         Ok((root, measure, second, condition))
@@ -2838,7 +2787,7 @@ fn gaussian_w4_density(
     root: Complex<f64>,
     measure: Complex<f64>,
 ) -> Result<Complex<f64>, SiError> {
-    let value = height * pinned_complex_exp(-(q * q));
+    let value = height * complex_special::exp(-(q * q));
     let q2 = q * q;
     let q3 = q2 * q;
     let q4 = q2 * q2;
@@ -2858,7 +2807,7 @@ fn gaussian_w4_density(
         + level * d1.powi(2) * d2 * 1768.0
         - d1.powi(4) * 1105.0;
     let denominator = root.powi(11) * 2048.0;
-    if !gt(denominator.norm(), 0.0) {
+    if !gt(modulus(denominator), 0.0) {
         return Err(SiError::runtime("the fourth-order density vanished"));
     }
     let density = numerator / denominator * measure;
@@ -2895,7 +2844,7 @@ pub fn gaussian_fourth(height: f64, mass: f64, energy: f64) -> Result<ActionPair
         let jet = gaussian_analytic(height, q)?;
         let condition = subtraction_condition(jet.value, energy)?;
         let under = (jet.value - energy) * (2.0 * mass);
-        let root = pinned_complex_sqrt(under);
+        let root = complex_special::sqrt(under);
         let measure = dq * weight;
         let second = gaussian_w4_density(height, mass, q, energy, root, measure)?;
         Ok((root, measure, second, condition))

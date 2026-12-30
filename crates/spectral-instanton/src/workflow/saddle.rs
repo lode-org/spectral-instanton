@@ -312,7 +312,7 @@ fn step_to(
 /// Distance from the stationary point along a mode with this slope and frequency
 /// in mass-weighted coordinates, in widths `(2ω)^-½` of its ground state.
 fn widths(slope: f64, frequency: f64) -> f64 {
-    slope.abs() * std::f64::consts::SQRT_2 / frequency.powf(1.5)
+    slope.abs() * std::f64::consts::SQRT_2 / (frequency * frequency.sqrt())
 }
 
 /// Whether the harmonic surface has its stationary point here, as far as a rate

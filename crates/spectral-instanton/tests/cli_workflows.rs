@@ -1014,13 +1014,16 @@ fn h_ch4_has_the_first_order_correction_of_a_second_program() {
     let settings = "temperatures = [150.0]\nbend_integral = false\n";
     std::fs::write(&config, format!("{settings}{text}{reactants}")).expect("write config");
     let output = run("rate", &config, "json");
-    assert!(
-        output.status.success(),
+    // The one row is `uncertain`: the first order along the path is above the limit.
+    assert_eq!(
+        output.status.code(),
+        Some(3),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
     let row = &report["results"][0];
+    assert_eq!(row["status"], "uncertain");
     let own = &row["anharmonic"];
     let correction = own["correction"].as_f64().expect("a correction");
     assert!((correction - CBE_150K_FIRST_ORDER).abs() < 0.004, "{own}");

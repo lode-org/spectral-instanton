@@ -5280,6 +5280,14 @@ pub(super) struct Channel<'a> {
     strayed: RefCell<Option<Strayed>>,
     /// Whether a search ends when there is no path next to its first start.
     only_near: Cell<bool>,
+    /// The last temperature, as `beta`, at which a search went to a second crossing.
+    went_away: Cell<Option<f64>>,
+    /// Whether a search has met the path of another crossing.
+    met_another: Cell<bool>,
+    /// Whether every path is the one next to the path before.
+    on_one_path: Cell<bool>,
+    /// The last `beta` that such a path did not reach.
+    beyond: Cell<Option<f64>>,
     row: Cell<Option<RowCalls>>,
     /// Hessians of the engines along the last path, and at the crossing point before it.
     nearby: RefCell<NearbyHessians>,
@@ -5634,6 +5642,10 @@ impl<'a> Channel<'a> {
             last: RefCell::new(None),
             strayed: RefCell::new(None),
             only_near: Cell::new(false),
+            went_away: Cell::new(None),
+            met_another: Cell::new(false),
+            on_one_path: Cell::new(false),
+            beyond: Cell::new(None),
             row: Cell::new(None),
             nearby: RefCell::new(molecule.crossed.each_ref().map(|state| {
                 vec![PlacedHessian {
@@ -6765,7 +6777,11 @@ impl<'a> Channel<'a> {
         // tenths.
         let of_row = flux.at.log - 2.0 * ln_certified(coupling.abs());
         let own = || self.molecule.engines.is_none().then_some(of_row);
-        let instanton = (flux.at.of(logs).map(|found| found.log))
+        // Where their path changes between two of the temperatures, the fit has a next order that is
+        // far too large. Steepest descent has nothing left of the rate when it is below -1.
+        let instanton = (flux.at.of(logs))
+            .filter(|found| found.next_order > -1.0)
+            .map(|found| found.log)
             .or_else(own)
             .ok_or("their instanton has no stationary temperature next to that of the row")?;
         let log_rotation = self.log_rotation(&flux.path, beta);
@@ -6826,31 +6842,47 @@ impl<'a> Channel<'a> {
         })
     }
 
-    /// The path at the `beta` of `strayed`, followed from a higher temperature. Each step takes
-    /// only the path next to the one before. The steps get shorter where there is none.
+    /// The path at `beta`, followed from another temperature, or the last `beta` that it reaches.
+    /// Each step takes only the path next to the one before. The steps get shorter where there is
+    /// none.
+    fn followed(
+        &self,
+        from: f64,
+        beta: f64,
+        solve: &dyn Fn(Start, f64) -> Result<LobattoGoldenRate, SiError>,
+    ) -> Result<LobattoGoldenRate, f64> {
+        self.only_near.set(true);
+        let mut reached = from;
+        let mut step = COOLING;
+        let mut found = Err(reached);
+        while found.is_err() && step > SMALLEST_COOLING {
+            let next = beta.clamp(reached / step, reached * step);
+            match self.next_start(next).map(|start| solve(start, next)) {
+                Some(Ok(path)) if next == beta => found = Ok(path),
+                Some(Ok(_)) => {
+                    reached = next;
+                    found = Err(reached);
+                }
+                _ => step = step.sqrt(),
+            }
+        }
+        self.only_near.set(false);
+        found
+    }
+
+    /// The path at the `beta` of `strayed`, followed from a higher temperature.
     fn cooled(
         &self,
         strayed: Strayed,
         solve: &dyn Fn(Start, f64) -> Result<LobattoGoldenRate, SiError>,
     ) -> Result<LobattoGoldenRate, SiError> {
         let Strayed { beta, warm, end } = strayed.clone();
-        self.only_near.set(true);
         *self.last.borrow_mut() = Some(warm.clone());
-        let (mut reached, start) = warm;
+        let (from, start) = warm;
         // The warm path is one of another mesh.
-        let _ = solve(start, reached);
-        let mut step = COOLING;
-        let mut found = None;
-        while found.is_none() && step > SMALLEST_COOLING {
-            let next = beta.min(reached * step);
-            match self.next_start(next).map(|start| solve(start, next)) {
-                Some(Ok(path)) if next == beta => found = Some(path),
-                Some(Ok(_)) => reached = next,
-                _ => step = step.sqrt(),
-            }
-        }
-        self.only_near.set(false);
-        found.ok_or_else(|| {
+        self.only_near.set(true);
+        let _ = solve(start, from);
+        self.followed(from, beta, solve).map_err(|reached| {
             let refusal = SiError::runtime(format!(
                 "{OTHER_CROSSING}. Followed from higher temperatures, the path of this crossing \
                  point was found down to about {:.1} K and not below",
@@ -6949,7 +6981,11 @@ impl<'a> Channel<'a> {
             ..options.clone()
         };
         let close_seed = near.clone().seed(beta);
-        let strayed = |path: &LobattoGoldenRate| self.is_at_second_crossing(path, &near, beta);
+        let strayed = |path: &LobattoGoldenRate| {
+            let strayed = !self.on_one_path.get() && self.is_at_second_crossing(path, &near, beta);
+            self.met_another.set(self.met_another.get() || strayed);
+            strayed
+        };
         let same = |found: Result<LobattoGoldenRate, SiError>| {
             let found = found.ok()?;
             (is_normal(found.orbit.tau() / beta) == normal && !strayed(&found)).then_some(found)
@@ -7751,7 +7787,16 @@ impl ThermalPaths for Channel<'_> {
             Some(strayed) => self.cooled(strayed, &again),
             None => first(),
         };
+        let one_path = self.on_one_path.get() && next.is_some();
+        checked |= one_path;
         let mut found = match next {
+            Some(_) if one_path => {
+                let from = self.last.borrow().as_ref().map_or(beta, |(from, _)| *from);
+                self.followed(from, beta, &again).map_err(|_| {
+                    self.beyond.set(Some(beta));
+                    SiError::runtime(OTHER_CROSSING)
+                })
+            }
             Some(last) => again(last, beta).or_else(|_| {
                 *self.last.borrow_mut() = None;
                 checked = false;
@@ -7766,7 +7811,10 @@ impl ThermalPaths for Channel<'_> {
         }
         // A first path that is hard to find from the crossing point is close to one at a
         // higher temperature.
-        let went_away = found.as_ref().is_err_and(is_of_other_crossing) && !follows;
+        let went_away = found.as_ref().is_err_and(is_of_other_crossing) && !follows && !one_path;
+        if went_away {
+            self.went_away.set(Some(beta));
+        }
         if let (true, Err(refusal), Some(shift)) = (alone, &found, rise) {
             let known = self.shifts.borrow().clone();
             let cooled = self.cooled_path(shift, beta, coupling, options);
@@ -7811,6 +7859,24 @@ impl ThermalPaths for Channel<'_> {
 
     fn is_settled(&self, beta: f64) -> bool {
         self.refused.borrow().settled(beta).is_some() || self.missing_path(beta).is_some()
+    }
+
+    fn met(&self, beta: f64) -> Option<&'static str> {
+        (self.went_away.get() == Some(beta)).then_some(OTHER_CROSSING)
+    }
+
+    fn keeps_to_one_path(&self, keeps: bool) -> bool {
+        let two = self.met_another.get();
+        if two {
+            self.on_one_path.set(keeps);
+            self.strayed.replace(None);
+            self.last.replace(None);
+        }
+        two
+    }
+
+    fn beyond_the_end(&self) -> Option<f64> {
+        self.beyond.take()
     }
 
     fn gives_up(&self) -> bool {
@@ -11370,10 +11436,15 @@ mod tests {
 
     /// Five atoms whose harmonic surfaces cross a second time.
     fn two_crossings() -> Molecule {
-        let height = 7.553_048_607_927_789 * KCAL_MOL;
+        five_atoms("two_crossings", 7.553_048_607_927_789)
+    }
+
+    /// The molecule of three files whose names start with `name`.
+    fn five_atoms(name: &str, height_kcal_mol: f64) -> Molecule {
+        let height = height_kcal_mol * KCAL_MOL;
         let [minimum, reactant, product] =
             [("minimum", 0.0), ("reactant", height), ("product", height)].map(|(state, energy)| {
-                let file = format!("testdata/two_crossings_{state}.json");
+                let file = format!("testdata/{name}_{state}.json");
                 let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
                 let mut point = SurfacePoint::read(&file).unwrap();
                 point.energy_hartree = energy;
@@ -11417,6 +11488,8 @@ mod tests {
         };
         let action = found.orbit.action();
         assert!((action - 41.6398).abs() < 1e-3, "{action}");
+        let met = [12.4, 12.7].map(|kelvin| channel.met(beta(kelvin)));
+        assert_eq!(met, [Some(OTHER_CROSSING), None]);
         // From a warm path the way down is short. Its end is that of the path on a second mesh too,
         // and then no finer one is tried.
         let (cold, warm) = (beta(11.8), channel.last.borrow().clone().unwrap());
@@ -11472,6 +11545,27 @@ mod tests {
         let refusal = engines.search([near, other], cold, 2e-5, &engines.options(cold), true);
         let reason = refusal.map(|path| path.orbit.action()).unwrap_err();
         assert!(is_of_other_crossing(&reason), "{reason}");
+    }
+
+    /// The path of the crossing point ends at 159.5 K. Below that temperature there is another one,
+    /// which goes to the second crossing when it gets warmer. The search for the temperature of the
+    /// higher energy took some rates from each path and did not end. At the lower one the instanton
+    /// of the comparison did so, which gave an error of 7.9. The expected rates are those of the
+    /// integral over the time in a separate program, averaged over `k_B T`.
+    #[test]
+    fn a_rate_at_an_energy_takes_one_of_two_paths() {
+        let molecule = five_atoms("two_paths", 5.821_726_411_033_124);
+        let energies = [(2.85, None), (3.0, None)];
+        let rows = molecule.energy_rows(energies, 5.0 * crate::golden_workflow::INVERSE_CM);
+        // At the lower energy both paths are close, so only its rate is checked.
+        let kelvin = rows[1].stationary_temperature_k.unwrap();
+        assert!((kelvin - 193.4).abs() < 0.5, "{kelvin}");
+        for (row, exact) in rows.iter().zip([12.166, 12.363]) {
+            assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+            let distance = (exact - ln_certified(row.rate_per_s.unwrap())).abs();
+            let error = row.ln_error.unwrap();
+            assert!(distance < error && error < 1.0, "{distance} {error}");
+        }
     }
 
     /// Three atoms whose harmonic surfaces cross again where the energy is lower, with masses that

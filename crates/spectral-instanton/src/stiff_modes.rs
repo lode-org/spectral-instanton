@@ -60,6 +60,9 @@ const SMALLEST_INCREASE: f64 = 0.004;
 /// Newton steps at one strength of the force, and evaluations of the whole search.
 const NEWTON: usize = 25;
 const MOST_EVALUATIONS: usize = 600;
+/// Two rings on which the search stops this close to the same strength show that the
+/// number of beads is not what stops it. A finer ring would then only cost more.
+const SAME_STRENGTH: f64 = 0.01;
 
 /// The directions of `P` and `X` in mass-weighted coordinates, `d × r` and `d × m`.
 #[derive(Clone, Debug)]
@@ -346,6 +349,7 @@ pub(crate) fn beyond_first_order<P: Pes>(
     let mut found = Found::default();
     let mut before: Option<Vec<f64>> = None;
     let mut moved: [Option<Vec<f64>>; 2] = [None, None];
+    let mut stopped: Option<f64> = None;
     loop {
         // A ring of few beads can stand too far off to start a finer one, so each
         // starts from the orbit, and from the one before it where that fails.
@@ -375,12 +379,22 @@ pub(crate) fn beyond_first_order<P: Pes>(
                 return Err(SiError::runtime("the stiff vibrations lost their force"))
             }
             // Few beads hold a cold path where they stand, and the force then
-            // moves it in jumps.
-            Outcome::Lost(..) | Outcome::Skipped(_) if last.is_none() && !too_large(4 * n) => {
+            // moves it in jumps. A search that stops at the same strength on two
+            // rings has another reason.
+            Outcome::Lost(share, lost) => {
+                let same = (stopped.zip(lost.strength))
+                    .is_some_and(|(before, now)| (before - now).abs() <= SAME_STRENGTH);
+                if last.is_some() || same || too_large(4 * n) {
+                    return Ok((Beyond::Lost(share, lost.reason), calls));
+                }
+                stopped = lost.strength;
                 n *= 2;
                 continue;
             }
-            Outcome::Lost(share, reason) => return Ok((Beyond::Lost(share, reason), calls)),
+            Outcome::Skipped(_) if last.is_none() && !too_large(4 * n) => {
+                n *= 2;
+                continue;
+            }
             Outcome::Skipped(reason) => return Ok((Beyond::Skipped(reason), calls)),
             Outcome::Found(own) => own,
         };
@@ -522,8 +536,24 @@ impl Bend {
 enum Outcome {
     Nothing,
     Found(OnRing),
-    Lost(f64, String),
+    Lost(f64, NoPath),
     Skipped(String),
+}
+
+/// Why there is no path `q*` on a ring.
+struct NoPath {
+    reason: String,
+    /// Strength of the force at which the search for it stopped.
+    strength: Option<f64>,
+}
+
+impl NoPath {
+    fn because(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            strength: None,
+        }
+    }
 }
 
 struct OnRing {
@@ -1229,8 +1259,8 @@ impl<P: Pes> Problem<'_, '_, P> {
         };
         let parts: &[(Counted, f64)] = match (&mut self.bend, state.bend) {
             (Some(_), Some((_, true))) => {
-                let reason = "the bend is unstable on the orbit".to_string();
-                return Ok(Outcome::Lost(share, reason));
+                let lost = NoPath::because("the bend is unstable on the orbit");
+                return Ok(Outcome::Lost(share, lost));
             }
             (Some(bend), Some((ln_size, false))) => {
                 bend.at_rest = ln_size;
@@ -1248,7 +1278,7 @@ impl<P: Pes> Problem<'_, '_, P> {
                     }
                     found.moved[usize::from(sign < 0.0)] = Some(own.c);
                 }
-                Err(reason) => return Ok(Outcome::Lost(share, reason)),
+                Err(lost) => return Ok(Outcome::Lost(share, lost)),
             }
         }
         Ok(Outcome::Found(found))
@@ -1260,7 +1290,7 @@ impl<P: Pes> Problem<'_, '_, P> {
         at_rest: &[f64],
         near: Option<&[f64]>,
         first: bool,
-    ) -> Result<Result<Moved, String>, SiError> {
+    ) -> Result<Result<Moved, NoPath>, SiError> {
         let rest = self.state(at_rest, true, false)?;
         let share: f64 = self.share(&rest)?.iter().sum();
         let (before, negative) = self.rate(&rest, 0.0)?;
@@ -1276,15 +1306,17 @@ impl<P: Pes> Problem<'_, '_, P> {
             None => match self.follow(&rest)? {
                 Ok(state) => state,
                 Err(strength) => {
-                    return Ok(Err(format!(
-                        "the search for it stops at {strength:.2} of their force"
-                    )));
+                    return Ok(Err(NoPath {
+                        reason: format!("the search for it stops at {strength:.2} of their force"),
+                        strength: Some(strength),
+                    }));
                 }
             },
         };
         let (after, negative) = self.rate(&there, 1.0)?;
         if negative != 1 {
-            return Ok(Err(format!("it has {negative} unstable modes and not one")));
+            let reason = format!("it has {negative} unstable modes and not one");
+            return Ok(Err(NoPath::because(reason)));
         }
         let value = after - before - share;
         let mut step = 0.0;
@@ -1343,4 +1375,173 @@ fn propagators(
         }
     }
     (near, far)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pes::{DirectionalProduct, PesDeriv};
+    use crate::KB_DEFAULT;
+
+    const MASS: f64 = 1_837.0;
+
+    /// `B sech²(x/w) + ½ K (1 + s sech²(x/w)) |y|²` with `across` coordinates `y`. In one
+    /// coordinate it is the barrier with the zero-point energy of the `y` on it.
+    struct Channel {
+        barrier: f64,
+        width: f64,
+        spring: f64,
+        swell: f64,
+        across: usize,
+    }
+
+    impl Channel {
+        /// `sech²(x/w)` and its first two derivatives.
+        fn hump(&self, x: f64) -> [f64; 3] {
+            let tanh = (x / self.width).tanh();
+            let hump = 1.0 - tanh * tanh;
+            [
+                hump,
+                -2.0 * hump * tanh / self.width,
+                (4.0 * hump * tanh * tanh - 2.0 * hump * hump) / self.width.powi(2),
+            ]
+        }
+
+        /// Energy, gradient and `H v`.
+        fn at(&self, x: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
+            let [hump, slope, bend] = self.hump(x[0]);
+            let y = &x[1..];
+            let half = 0.5 * self.spring * self.swell * dot(y, y);
+            let (mut energy, mut force) = (self.barrier * hump, self.barrier * slope);
+            let mut curve = self.barrier * bend + half * bend;
+            if y.is_empty() {
+                let of_one = 0.5 * (self.spring / MASS).sqrt() * self.across as f64;
+                let root = (1.0 + self.swell * hump).sqrt();
+                let first = self.swell * slope / (2.0 * root);
+                energy += of_one * root;
+                force += of_one * first;
+                curve += of_one * (self.swell * bend / (2.0 * root) - first * first / root);
+            }
+            let spring = self.spring * (1.0 + self.swell * hump);
+            energy += 0.5 * spring * dot(y, y);
+            let mixed = self.spring * self.swell * slope;
+            let mut gradient = vec![force + half * slope];
+            gradient.extend(y.iter().map(|y| spring * y));
+            let mut product = vec![curve * v[0] + mixed * dot(y, &v[1..])];
+            product.extend(
+                (y.iter().zip(&v[1..])).map(|(y, along)| mixed * y * v[0] + spring * along),
+            );
+            (energy, gradient, product)
+        }
+    }
+
+    impl Pes for Channel {
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, _: u8) -> PesDeriv {
+            let none = vec![0.0; d];
+            let all: Vec<_> = xs.chunks_exact(d).map(|x| self.at(x, &none)).collect();
+            PesDeriv {
+                energy: all.iter().map(|(energy, ..)| *energy).collect(),
+                gradient: Some(all.iter().flat_map(|(_, g, _)| g.clone()).collect()),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            Ok(DirectionalProduct {
+                value: self.at(x, v).2,
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 32,
+                scale: 1.0,
+            })
+        }
+    }
+
+    fn plain(channel: &mut Channel, d: usize, beta: f64) -> (f64, Orbit) {
+        let (masses, x_ts) = (vec![MASS; d], vec![0.0; d]);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: channel.at(&x_ts, &x_ts).0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut orbit = None;
+        let rate = crate::cold::cold_ln_kappa_with_orbit(
+            channel,
+            &system,
+            beta,
+            crate::ColdOptions::default(),
+            |coeff, k_count, map| {
+                orbit = Some(Orbit::new(coeff, k_count, map));
+                Ok(())
+            },
+        )
+        .expect("rate");
+        (rate.log_kappa, orbit.expect("orbit"))
+    }
+
+    fn beyond(channel: &mut Channel, orbit: &Orbit, beta: f64) -> (Beyond, u64) {
+        let d = 1 + channel.across;
+        let (masses, x_ts) = (vec![MASS; d], vec![0.0; d]);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: channel.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let split = Split::of(channel, &system, beta, &[], orbit)
+            .expect("split")
+            .expect("vibrations beside the path");
+        let stiffest = (channel.spring * (1.0 + channel.swell.max(0.0)) / MASS).sqrt();
+        let found = beyond_first_order(channel, &system, beta, stiffest, &[], &split, orbit, None);
+        let (found, [hvps, _]) = found.expect("a result");
+        (found, hvps)
+    }
+
+    /// Stiff vibrations follow the path, so all they do to it is what their zero-point
+    /// energy does to the barrier.
+    #[test]
+    fn stiff_vibrations_act_as_their_zero_point_energy_on_the_barrier() {
+        let mut channel = Channel {
+            barrier: 0.02,
+            width: 0.9,
+            spring: 0.36,
+            swell: 1.5,
+            across: 3,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 150.0);
+        let (bare, orbit) = plain(&mut channel, 4, beta);
+        let whole = plain(&mut channel, 1, beta).0 - bare;
+        let (found, _) = beyond(&mut channel, &orbit, beta);
+        let Beyond::Found(found) = found else {
+            panic!("{found:?}")
+        };
+        assert!(found.value.abs() > 0.3, "{found:?}");
+        let error = found.value + found.share - whole;
+        assert!(error.abs() < 0.1 * found.value.abs(), "{found:?} {whole}");
+    }
+
+    /// The zero-point energy leaves nothing of this barrier, so no path with its force
+    /// exists. The search stops at one strength on every ring, and two are enough.
+    #[test]
+    fn a_search_that_stops_at_one_strength_on_two_rings_ends_there() {
+        let mut channel = Channel {
+            barrier: 0.02,
+            width: 0.9,
+            spring: 0.36,
+            swell: -0.9,
+            across: 8,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 150.0);
+        let orbit = plain(&mut channel, 9, beta).1;
+        let (found, hvps) = beyond(&mut channel, &orbit, beta);
+        let Beyond::Lost(_, reason) = found else {
+            panic!("{found:?}")
+        };
+        assert!(reason.contains("the search for it stops at"), "{reason}");
+        // A third ring takes it above 200 000.
+        assert!(hvps < 150_000, "{hvps}");
+    }
 }

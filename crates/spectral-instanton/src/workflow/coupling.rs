@@ -23,8 +23,8 @@ use serde::Serialize;
 use super::anharmonic::Rigid;
 use super::crossover::{self, counted, Formula, UniformCalls};
 use super::{
-    effective_temperature, row_is_refused, RateRecord, SurfaceSnapshot, WorkflowCommand,
-    WorkflowConfig, WorkflowReport, UNCERTAIN,
+    effective_temperature, row_is_refused, RateFormula, RateRecord, SurfaceSnapshot,
+    WorkflowCommand, WorkflowConfig, WorkflowReport, UNCERTAIN,
 };
 use crate::anharmonic::{noise_bar, PathSum};
 use crate::step_error::Orbit;
@@ -60,7 +60,8 @@ pub struct CouplingSummary {
     pub whole_numerical: Option<f64>,
     /// `"orbit"`, or `"crossover"` next to the crossover.
     pub whole_from: Option<&'static str>,
-    /// What it adds to the bar of `recommended`. `None` on a refused row.
+    /// What it adds to the bar of `recommended`. `None` on a refused row and without
+    /// a recommended rate.
     pub bar: Option<f64>,
     pub evaluations: UniformCalls,
     /// Why `first_order` or `change_with_temperature` is not known. The row is then not
@@ -129,16 +130,18 @@ fn is_large(row: &RateRecord, size: f64) -> bool {
     size > LARGEST || bar.is_some_and(|bar| new_part(row, size) > ADDED * bar)
 }
 
-/// Whether the row recommends the plain rate, which has nothing in its bar for the
-/// coupling. The bar of the uniform rate has held on every model with an exact rate.
+/// Whether the rate of the row is the plain one, which has nothing in its bar for the
+/// coupling. A run without the uniform rate recommends none and prints this one. The bar of the uniform rate has held on every model with an exact rate.
 /// A rate over the channels of the bend already puts the curvature of the path into
 /// the bar.
 pub(super) fn is_open(row: &RateRecord) -> bool {
     let checked = (row.resonance.as_ref()).is_some_and(|check| check.ln_kappa.is_some());
     !checked
         && !row_is_refused(row.status, row.refusal.is_some())
-        && (row.recommended.as_ref())
-            .is_some_and(|best| best.formula == Formula::Plain && best.bar.is_some())
+        && match &row.recommended {
+            Some(best) => best.formula == Formula::Plain && best.bar.is_some(),
+            None => row.formula == Some(RateFormula::Gaussian) && row.ln_kappa.is_some(),
+        }
 }
 
 /// Whether the row can end as `ok`. The symmetry numbers of a rate constant can still
@@ -181,7 +184,8 @@ pub(super) fn measure<P: Pes>(
                 ..CouplingSummary::default()
             };
             let part = size((sum.gamma, sum.beads_bar));
-            if is_large(row, part) {
+            // Without a bar that it could widen, the whole would cost more than it tells.
+            if row.recommended.is_some() && is_large(row, part) {
                 // Without the whole the part along the path counts.
                 let sum = rigid.whole(pes, system, beta, orbit).ok();
                 let mut whole = sum.map(|sum| ((sum.gamma, numerical(&sum)), ORBIT));
@@ -253,7 +257,7 @@ fn name_unmeasured(row: &mut RateRecord) {
 }
 
 fn widen(row: &mut RateRecord) {
-    if crossover::best(row).is_none() {
+    if crossover::best(row).is_none() || row.recommended.is_none() {
         return;
     }
     let Some(summary) = &row.path_coupling else {
@@ -311,9 +315,13 @@ fn mark(row: &mut RateRecord) {
         ),
         None => {
             let why = why.unwrap_or("it was not calculated");
+            let bar = match &row.recommended {
+                Some(_) => ", so the bar does not contain it",
+                None => "",
+            };
             format!(
-                "this rate is uncertain: it leaves out {what}, and the size of that is unknown, \
-                 so the bar does not contain it: {why}"
+                "this rate is uncertain: it leaves out {what}, and the size of that is \
+                 unknown{bar}: {why}"
             )
         }
     };
@@ -578,6 +586,42 @@ mod tests {
         let mut open = plain(None);
         open.recommended.as_mut().expect("a rate").bar = None;
         assert!(!is_open(&open));
+    }
+
+    /// A run with `uniform = false` recommends no rate.
+    #[test]
+    fn a_plain_rate_without_a_recommended_one_loses_its_ok_and_gets_no_bar() {
+        let alone = |change: Option<f64>| {
+            let mut row = plain(change);
+            (row.recommended, row.uniform) = (None, None);
+            row.formula = Some(RateFormula::Gaussian);
+            row
+        };
+        assert!(is_open(&alone(None)));
+        let mut integrated = alone(None);
+        integrated.formula = Some(RateFormula::BendIntegrated);
+        assert!(!is_open(&integrated));
+        let mut empty = alone(None);
+        empty.ln_kappa = None;
+        assert!(!is_open(&empty));
+
+        for (change, says) in [
+            (Some(0.4), "by +0.40"),
+            (None, "the size of that is unknown:"),
+        ] {
+            let mut row = alone(change);
+            widen(&mut row);
+            mark(&mut row);
+            assert_eq!(row.path_coupling.as_ref().expect("a coupling").bar, None);
+            assert_eq!((row.status, row.ln_kappa), (UNCERTAIN, Some(5.0)));
+            let warning = row.warning.expect("a warning");
+            assert!(warning.contains(says), "{warning}");
+        }
+        let mut small = alone(Some(0.1));
+        let summary = small.path_coupling.as_mut().expect("a coupling");
+        summary.change_with_temperature = Some(0.0);
+        mark(&mut small);
+        assert_eq!((small.status, small.warning), ("ok", None));
     }
 
     #[test]

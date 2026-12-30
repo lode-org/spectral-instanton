@@ -83,8 +83,7 @@ pub(crate) struct TopBar {
     pub shape: f64,
     /// Second order in the energy, in the modes and in the rotation.
     pub second_order: f64,
-    /// Anharmonicity that `F` passes on to the modes across it. The rate from
-    /// the orbits leaves this out, and its bar as well.
+    /// [`BarrierTop::across`]. The rate from the orbits leaves this out too.
     pub across: f64,
     pub numerical: f64,
 }
@@ -1608,7 +1607,7 @@ impl<'a> BarrierTop<'a> {
                 + value.push * value.push
                 + MODES_SHARE * value.squares
                 + narrowing,
-            across: ACROSS_SHARE * self.passed_on(beta, &half, &left_out),
+            across: self.across(beta),
             numerical,
         };
         let parabolic = thinness.abs() < PARABOLIC;
@@ -1621,9 +1620,21 @@ impl<'a> BarrierTop<'a> {
         })
     }
 
-    /// Anharmonicity of the modes across `F` that its third derivatives make.
-    fn passed_on(&self, beta: f64, half: &[f64], soft: &[usize]) -> f64 {
+    /// What the zero-point energy of the modes across `F` does to the top where it has
+    /// a slope there. It is in no rate, and an orbit about the top does not see it: what
+    /// it loses on one side it gets back on the other.
+    pub fn across(&self, beta: f64) -> f64 {
+        ACROSS_SHARE * self.passed_on(beta)
+    }
+
+    /// Anharmonicity of the modes across `F` that its third derivatives make, without
+    /// the modes that are integrated.
+    fn passed_on(&self, beta: f64) -> f64 {
         let n = self.frame.len();
+        let half: Vec<f64> = (self.frame.values[1..].iter())
+            .map(|value| 0.5 * beta * value.sqrt())
+            .collect();
+        let soft = (self.soft.as_ref()).map_or(&[][..], |soft| &soft.now.modes);
         let w2 = self.order.terms.omega.powi(2);
         let third = |k: usize, l: usize| self.third[k * n + l];
         let mut sum = 0.0;
@@ -1835,6 +1846,34 @@ pub(crate) mod tests {
             }
             let along = top.moved_by(ratio * beta_c, &[0.2, 0.0]).expect("a change");
             assert!(along.abs() < 1e-6, "{along}");
+        }
+    }
+
+    /// A stiffness with a slope at the top moves it. A bend of the path does not.
+    #[test]
+    fn a_slope_of_the_stiffness_across_the_path_is_in_the_bar() {
+        const STIFFNESS: f64 = 4.5;
+        let (masses, origin) = ([1.0, 1.0], [0.0, 0.0]);
+        let system = system(&masses, &origin, 0.0, false);
+        let across = |slope: f64, bend: f64| {
+            let mut surface = Surface::new(|x: &[f64]| {
+                let barrier = [-0.5 * x[0] * x[0], -x[0], -1.0];
+                let path = [0.5 * bend * x[0] * x[0], bend * x[0], bend];
+                let stiffness = [STIFFNESS * (1.0 + slope * x[0]), STIFFNESS * slope, 0.0];
+                plane([barrier, path, stiffness], x[1])
+            });
+            let (top, beta_c) = top_of(&mut surface, &system);
+            [0.5, 1.0, 1.2].map(|ratio| top.across(ratio * beta_c))
+        };
+        let [none, bent, slight, twice] =
+            [(0.0, 0.0), (0.0, 0.1), (0.05, 0.0), (0.1, 0.0)].map(|(s, b)| across(s, b));
+        assert!(slight[0] > 0.0 && slight[0] < slight[1] && slight[1] < slight[2]);
+        for (i, slight) in slight.into_iter().enumerate() {
+            assert!(
+                none[i].abs() < 1e-6 && bent[i].abs() < 1e-6,
+                "{none:?} {bent:?}"
+            );
+            assert!((twice[i] / slight - 4.0).abs() < 0.01, "{twice:?} {slight}");
         }
     }
 

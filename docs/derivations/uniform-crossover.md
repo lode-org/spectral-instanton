@@ -305,6 +305,49 @@ amplitude and not with its square, so \(\Delta S\) goes like \(\delta^3\), and
 \(\ln A\) runs away for \(\delta\to 0\). The orbits next to the crossover show this.
 The four that are used first lie farther out and do not.
 
+**The rate from the action as a function of the energy.** On such a barrier the period
+first falls below \(\beta_c\) on the way down from the top and comes back to it at a
+finite depth. Next to the crossover the rate comes from that depth, which no series
+around the top knows. The action \(W\) as a function of the depth \(\varepsilon\) below
+the top is well-behaved on any barrier. In units of \(1/\beta_c\), \(W(0)=0\) and
+\(W'(0)=1\), and an orbit gives one value and one slope,
+
+\[
+\varepsilon_i=\Delta S_i\left[\frac{\mathrm{d}\ln A}{\mathrm{d}\rho}+\frac{1+\rho_i}{\rho_i(\rho_i-1)}\right],
+\qquad W(\varepsilon_i)=\rho_i\varepsilon_i-\Delta S_i , \qquad W'(\varepsilon_i)=\rho_i .
+\]
+
+The cubic that has both at each of two neighbours is taken between them. What the modes
+across the path do to the orbit is \(t\), with \(\ln\kappa_1=\Delta S+\ln\rho+
+\tfrac12\ln(2\pi/W'')+t\). It is zero at the top and linear between the orbits. \(W''\)
+is that of the polynomial of the fifth degree through an orbit and its neighbours.
+Then
+
+\[
+\kappa=\rho\int_{-\infty}^{\infty}\frac{e^{\rho\varepsilon}}{1+e^{W(\varepsilon)-t(\varepsilon)}}\,\mathrm{d}\varepsilon ,
+\]
+
+with \(W\) and \(t\) as straight lines above the top. For a parabola,
+\(W=\varepsilon\), this is \(\pi\rho/\sin\pi\rho\). In the exponent \(t\) fades above the
+top, where the transmission goes to one. In front of the transmission it would grow there
+without end.
+
+The bar adds up the same first correction in \(\hbar\) as that of the formula, the
+largest change when an orbit is left out, the numerical errors of the orbits, what
+\(W''\) and \(t'\) leave open for the zero-point energy, \(t'^2/2W''\), and the change
+when the first stretch below the top has the terms \(\varepsilon^{3/2}\) and
+\(\varepsilon^2\) in place of the cubic. A jump of \(V'''\) at the top gives such a \(W\).
+
+The rate of the formula stays where its bar is the smaller one. Before the two are
+compared it gets twice the distance between them. This is done where the four orbits
+give the rate, for \(\rho<1.22\) and above the crossover. For
+\(V=e^{-q^2-|q|^3/2}\) at 1.01 \(T_c\) the formula has
+\(\ln\kappa=3.39\pm0.37\) at an opacity of 60, where the Schrödinger equation has 3.91,
+and it has no rate at an opacity of 12. The action gives \(3.78\pm0.59\), and
+\(2.26\pm0.45\) where the exact value is 2.50. A jump on one side of the top alone is
+not covered: \(V''\) has a corner there, the determinants do not converge, and too few
+orbits are found.
+
 **A mode that is stiffer along the orbit.** Its frequency is higher away from the
 saddle, so \(h<0\), and the factor \(e^{n\delta_n h}\) of the \(n\)-fold orbit,
 \(\delta_n=\rho/n-1\), grows above the crossover. It grows most in the term with
@@ -377,6 +420,14 @@ formula is the value, \(s\) where the second rate is, and a mean in between. For
 \(\tilde h>0\) the formula always stays, because in all models it held the exact
 value. The rate of the four orbits keeps its value too, and its bar gets the same part,
 which falls to zero at the crossover temperature.
+
+That part says nothing about a stiffness that has a slope at the top itself, because an
+orbit about the top loses on one side what it gets on the other. The zero-point energy
+still moves the top there. With the third derivatives at the saddle this is the sum
+that the rate from the barrier top has in its bar with the factor 1.25 (below). The rate
+of the orbits has it too: whole at and above the crossover, falling to zero at
+\(\rho=1.22\). The bar takes the larger of the two parts, not their sum. Where the
+derivatives at the saddle give no result, the rate stays and is `uncertain`.
 
 An anharmonic correction of second order around the orbit contains \(s\).
 `CrossoverRate::zero_point_push` is what the value has of it, and such a correction has

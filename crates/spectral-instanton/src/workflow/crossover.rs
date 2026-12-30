@@ -181,6 +181,9 @@ pub struct UniformSummary {
     /// saddle, and its error. The rate there leaves this integral out.
     #[serde(skip)]
     pub soft_at_saddle: Option<(f64, f64)>,
+    /// Why the bar lacks what the zero-point energy does to the barrier top.
+    #[serde(skip)]
+    pub across_lost: Option<String>,
     /// The plain rate of this row does not follow the orbits farther below the
     /// crossover.
     #[serde(skip)]
@@ -650,7 +653,7 @@ pub(super) fn add_uniform<P: Pes>(
     for i in order {
         let row = &report.results[i];
         let beta = beta_of(row);
-        if integrated_formula(row).is_none() && beta < COVERED * beta_c {
+        if integrated_formula(row).is_none() && beta < CrossoverFamily::OWN_ORBIT_FROM * beta_c {
             let rests = beta <= beta_c;
             from_top[i] = tops.look(pes, system, &modes, beta, rests, left, monitor);
         }
@@ -710,20 +713,17 @@ pub(super) fn add_uniform<P: Pes>(
                 None => row.stopping_bar.products,
             };
             let products = products.map_or_else(|| left.error(beta), Ok);
-            let of_family = |family: &CrossoverFamily, bounded: bool| {
-                let rate = if bounded {
-                    family.bounded(beta)?
-                } else {
-                    family.uniform(beta)?
-                };
-                let mut rate = rate;
+            let of_family = |family: &CrossoverFamily, form: Form| {
+                let mut rate = form(family, beta)?;
                 let products = products.as_ref().map_err(|error| error.to_string());
                 let products = *products.map_err(SiError::runtime)?;
                 rate.bar.numerical += jump;
                 Ok::<_, SiError>((rate, products, family.force_noise()))
             };
             let mut rate = match &family {
-                Some(Ok(family)) => of_family(family, false).map_err(|error| error.to_string()),
+                Some(Ok(family)) => {
+                    of_family(family, CrossoverFamily::uniform).map_err(|error| error.to_string())
+                }
                 Some(Err(reason)) => Err(reason.clone()),
                 None if is_lost(at, ratio) => Err(
                     "noise of the forces ended the search for the orbit at this temperature, and \
@@ -783,19 +783,41 @@ pub(super) fn add_uniform<P: Pes>(
                         }
                         closer
                     });
-                    let tries = [
-                        (closer.as_ref(), false, true),
-                        (closer.as_ref(), true, true),
-                        (family.as_ref().ok(), true, false),
+                    let tries: [(_, Form, _); 3] = [
+                        (closer.as_ref(), CrossoverFamily::uniform, true),
+                        (closer.as_ref(), CrossoverFamily::bounded, true),
+                        (family.as_ref().ok(), CrossoverFamily::bounded, false),
                     ];
-                    let read = tries.into_iter().find_map(|(family, bounded, is_closer)| {
-                        Some((of_family(family?, bounded).ok()?, is_closer))
+                    let read = tries.into_iter().find_map(|(family, form, is_closer)| {
+                        Some((of_family(family?, form).ok()?, is_closer))
                     });
                     if let Some((read, is_closer)) = read {
                         rate = Ok(read);
                         off_closer = is_closer;
                     }
                 }
+            }
+            // From its own orbit on the row has a rate that no fit is behind.
+            let of_energies = (family.as_ref())
+                .filter(|_| !is_far || shared)
+                .and_then(|family| family.as_ref().ok())
+                .and_then(|family| of_family(family, CrossoverFamily::over_energies).ok());
+            if let Some((other, products, noise)) = of_energies {
+                let (held, taken) = match rate {
+                    Ok((found, own_products, own_noise)) => {
+                        let (held, taken) = found.beside(other);
+                        let rest = if taken {
+                            (products, noise)
+                        } else {
+                            (own_products, own_noise)
+                        };
+                        ((held, rest.0, rest.1), taken)
+                    }
+                    Err(_) => ((other, products, noise), true),
+                };
+                rate = Ok(held);
+                shared |= taken;
+                off_closer &= !taken;
             }
             rate
         };
@@ -817,6 +839,7 @@ pub(super) fn add_uniform<P: Pes>(
         calls.add(top.calls);
         let soft = top.soft.clone();
         let rests = ratio <= 1.0 || top.rate.is_some();
+        let across_lost = (top.across.as_ref()).and_then(|across| across.as_ref().err().cloned());
         let (rate, source) = top.or_orbits(rate);
         force_jump = force_jump.filter(|_| source.0 == UniformSource::Orbits);
         apply(row, rate, source.0, ratio, calls);
@@ -830,6 +853,7 @@ pub(super) fn add_uniform<P: Pes>(
             uniform.own = own;
             uniform.shared = shared;
             uniform.force_jump = force_jump;
+            uniform.across_lost = across_lost.filter(|_| source.0 == UniformSource::Orbits);
         }
     }
     // Behind every rate, so that none depends on it on a surface that learns.
@@ -894,6 +918,9 @@ struct Tops<'a> {
 /// of the forces that its orbits measured.
 type Uniform = (CrossoverRate, f64, Option<ForceNoise>);
 
+/// A way to read a rate off the orbits of a family.
+type Form = fn(&CrossoverFamily, f64) -> Result<CrossoverRate, SiError>;
+
 /// What the barrier top gives for one row.
 #[derive(Default)]
 struct AtTop {
@@ -901,6 +928,8 @@ struct AtTop {
     rate: Option<Result<TopRate, String>>,
     /// The integral over the soft modes, where the saddle has any.
     soft: Option<Result<Shift, String>>,
+    /// [`BarrierTop::across`] for a rate from orbits, where modes are across the path.
+    across: Option<Result<f64, String>>,
     calls: UniformCalls,
 }
 
@@ -966,12 +995,27 @@ impl<'a> Tops<'a> {
         }
         let Some(Ok(top)) = &mut self.top else {
             let reason = (self.top.as_ref()).and_then(|top| top.as_ref().err().cloned());
+            let reason = reason.unwrap_or_default();
+            let has_modes = modes.values.iter().any(|&value| value > 0.0);
             return AtTop {
-                rate: rests.then(|| Err(reason.unwrap_or_default())),
+                across: has_modes.then(|| Err(reason.clone())),
+                rate: rests.then(|| Err(reason)),
                 ..AtTop::default()
             };
         };
         let text = |error: SiError| error.to_string();
+        let ratio = beta / top.beta_c();
+        // From its own orbit on, what the energy of the modes does along that orbit
+        // is in the bar.
+        let end = CrossoverFamily::OWN_ORBIT_FROM;
+        let share = ((end - ratio) / (end - 1.0)).clamp(0.0, 1.0);
+        let across = Some(Ok(share * top.across(beta)));
+        if ratio >= COVERED {
+            return AtTop {
+                across,
+                ..AtTop::default()
+            };
+        }
         // Noise of the forces moves the crossover, and the longer steps of the
         // barrier top move it less.
         if !(rests || beta <= top.beta_c()) {
@@ -979,6 +1023,7 @@ impl<'a> Tops<'a> {
             return AtTop {
                 rate: None,
                 soft: shift.map_err(text).transpose(),
+                across,
                 calls,
             };
         }
@@ -994,6 +1039,7 @@ impl<'a> Tops<'a> {
         AtTop {
             rate: Some(rate),
             soft,
+            across,
             calls,
         }
     }
@@ -1029,6 +1075,7 @@ impl AtTop {
             .and_then(|soft| soft.as_ref().ok())
             .map_or(0.0, Shift::apart);
         let along = self.along();
+        let across = self.across.and_then(Result::ok).unwrap_or_default();
         let of_orbits = (UniformSource::Orbits, false);
         match (self.rate, orbits) {
             (Some(Err(reason)), Err(orbits)) => (
@@ -1044,7 +1091,14 @@ impl AtTop {
                 // Its bar has the noise of the forces already.
                 (Ok((top.into(), 0.0, None)), source)
             }
-            (_, orbits) => (orbits, of_orbits),
+            (_, orbits) => {
+                let orbits = orbits.map(|(mut rate, products, noise)| {
+                    let push = &mut rate.bar.zero_point_push;
+                    *push = push.max(across);
+                    (rate, products, noise)
+                });
+                (orbits, of_orbits)
+            }
         }
     }
 }
@@ -1210,6 +1264,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     forget_bar(row);
     charge_harmonic_modes(row, counts);
     name_unknown_pairs(row);
+    name_lost_across(row);
     if row.status == "ok" {
         if unfinished(config, row).is_some() {
             row.status = BEND_UNFINISHED;
@@ -1401,6 +1456,30 @@ fn name_unknown_pairs(row: &mut RateRecord) {
     });
     if row.status == "ok" {
         row.status = BEND_UNFINISHED;
+    }
+}
+
+/// Name why the bar of a rate from orbits lacks what [`BarrierTop::across`] puts there.
+fn name_lost_across(row: &mut RateRecord) {
+    let uniform = row.uniform.as_ref().filter(|own| own.ln_kappa.is_some());
+    let Some(reason) = uniform.and_then(|own| own.across_lost.as_ref()) else {
+        return;
+    };
+    let lost = format!(
+        "the bar does not contain what the zero-point energy of the modes across the path does \
+         to the top of the barrier, because its derivatives gave no result: {reason}"
+    );
+    let Some(best) = &mut row.recommended else {
+        return;
+    };
+    let _ = write!(best.reason, ". But {lost}");
+    let uncertain = format!("this rate is uncertain: {lost}");
+    row.warning = Some(match row.warning.take() {
+        Some(other) => format!("{uncertain}. {other}"),
+        None => uncertain,
+    });
+    if row.status == "ok" {
+        row.status = UNCERTAIN;
     }
 }
 
@@ -2340,6 +2419,7 @@ pub(super) mod tests {
                     error,
                 })
             }),
+            across: None,
             calls: UniformCalls::default(),
         }
     }
@@ -2393,6 +2473,23 @@ pub(super) mod tests {
         // Below the crossover only the orbits count.
         let below = source(AtTop::default(), Err("no orbit".into()));
         assert_eq!(below.0, Err("no orbit".to_string()));
+        // The larger of the two sizes for the zero-point energy is in the bar.
+        for (across, total) in [(0.0, 0.2), (0.03, 0.2), (0.15, 0.3)] {
+            let mut held = orbits().map(|(mut rate, ..): Uniform| {
+                rate.bar.zero_point_push = 0.05;
+                rate.bar.next_order = 0.15;
+                (rate, 0.0, None)
+            });
+            if let Ok((rate, ..)) = &mut held {
+                rate.bar.continuation = 0.0;
+            }
+            let top = AtTop {
+                across: Some(Ok(across)),
+                ..AtTop::default()
+            };
+            let bar = source(top, held).0.expect("a rate");
+            assert!((bar - total).abs() < 1e-12, "{across}: {bar}");
+        }
     }
 
     /// At the crossover the rate moves by the integral over the soft modes. Just
@@ -3541,6 +3638,39 @@ pub(super) mod tests {
             let best = row.recommended.as_ref().expect("a rate");
             assert_eq!((best.formula, row.status), (formula, status));
             assert_eq!(best.bar.is_some(), status == "ok", "{best:?}");
+        }
+    }
+
+    /// Without the derivatives at the saddle the bar lacks a part. The rate stays.
+    #[test]
+    fn a_rate_whose_bar_lacks_the_move_of_the_barrier_top_is_uncertain() {
+        let config: WorkflowConfig = toml::from_str(
+            "temperatures = [300.0]\n[system]\nname = \"lost\"\n[pes]\nkind = \"cbe\"\n\
+             library = \"not opened\"\n",
+        )
+        .expect("config");
+        for lost in [None, Some("no derivatives".to_string())] {
+            let mut row = row(2.0, 2.0);
+            row.bend = None;
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(1.5),
+                temperature_ratio: 1.1,
+                soft_modes: Some(Ok(0.0)),
+                across_lost: lost.clone(),
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(best(Formula::Uniform, 1.5));
+            settle(&config, &mut row);
+            for counts in [0.0, 0.1] {
+                settle_counts(&config, &mut row, counts);
+                let rate = row.recommended.as_ref().expect("a rate");
+                assert!(rate.ln_kappa == 1.5 && rate.bar.is_some());
+                let named = |text: &str| text.matches("no derivatives").count();
+                let warned = row.warning.as_deref().map_or(0, named);
+                let expected = usize::from(lost.is_some());
+                assert_eq!((named(&rate.reason), warned), (expected, expected));
+                assert_eq!(row.status, if lost.is_some() { UNCERTAIN } else { "ok" });
+            }
         }
     }
 

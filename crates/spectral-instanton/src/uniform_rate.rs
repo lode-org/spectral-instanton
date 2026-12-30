@@ -19,6 +19,8 @@
 //! stiffer along the orbit than at the saddle, `h < 0`. The same integral over
 //! the energies with that factor under it stays bounded. It checks the formula
 //! next to and above the crossover, and takes over where the two part.
+//! A barrier that is narrower than its parabola from the top on has no smooth
+//! `A(ρ)`. There the action as a function of the energy gives the rate.
 //! `docs/derivations/uniform-crossover.md` has the derivation.
 //!
 //! Every bar here is an estimate and none is an enclosure.
@@ -41,6 +43,7 @@ use crate::uniform_crossover::{erfcx_gap, regular_csc, UniformRefusal};
 use crate::CertifyOptions;
 use rgsafemath_core::exact_sum_f64;
 
+mod actions;
 mod energies;
 mod outside;
 pub(crate) use energies::{ln_share, Energies, Reach, Threshold, UNTOUCHED};
@@ -136,7 +139,8 @@ pub struct CrossoverBar {
     pub orbits: f64,
     /// What the second order of the zero-point energy across the path leaves
     /// open below the crossover: the distance from the rate that has it, or its
-    /// size `h²/4A` where the value has it.
+    /// size `h²/4A` where the value has it. The rate command also has here what that
+    /// energy does to the top of the barrier, if that is more.
     pub zero_point_push: f64,
     /// What the numerical errors of the orbits make of the rate. The orbits share
     /// the tolerance of their search. The rest counts as independent of each

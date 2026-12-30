@@ -2400,15 +2400,15 @@ fn run_generic_monitored<P: Pes + Send>(
         if report.results.iter().any(corrected) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path, what the ones softer than the barrier do at the \
-                 saddle, and how far a soft bend moves the recommended rate. The first-order \
+                 energy moves the path and the top of the barrier, what the ones softer than the \
+                 barrier do at the saddle, and how far a soft bend moves the recommended rate. The first-order \
                  correction estimates it",
             );
         } else if (report.results.iter()).any(|row| crossover::best(row).is_some()) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path, what the ones softer than the barrier do at the \
-                 saddle, and how far a soft bend moves the recommended rate. For a molecule the \
+                 energy moves the path and the top of the barrier, what the ones softer than the \
+                 barrier do at the saddle, and how far a soft bend moves the recommended rate. For a molecule the \
                  table [anharmonic] estimates it with the rate command",
             );
         }

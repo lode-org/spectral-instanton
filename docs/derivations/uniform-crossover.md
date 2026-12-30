@@ -458,6 +458,21 @@ Between the crossover and there the rate of the four orbits gets
 \((\rho-1)/0.22\) times what the two differ by at 1.22. At the crossover itself nothing
 changes.
 
+**From the four orbits to one.** The rate that is recommended just above \(\rho=1.22\)
+can still differ from the one of the orbit there. It can come from the integral over the
+energies, and then nothing makes the two meet. It can also be the plain rate. Let \(D\)
+be what is recommended just above minus the uniform rate \(u\) of the orbit at 1.22, and
+\(B\) the same for the bar. With \(s=(2-\rho)/0.78\) a row with its own orbit has
+
+\[
+u(\rho)+sD,\qquad\text{and the bar}\quad b(\rho)+sB,\qquad 1.22\le\rho<2 .
+\]
+
+Where the plain rate \(p\) is recommended, the row has \((1-s)\,p+s\,(u+sD)\), and its bar
+gets \((1-s)\,|p-u|\) on top. So \(\ln\kappa\) has no step at 1.22, and from
+\(\rho=2\) on nothing changes. A row whose own orbit was refused has the rate of the four
+orbits up to \(\rho=2\) and no share, and a step can stay beside it.
+
 **A mode that is softer than the barrier.** The formula keeps every mode across
 the path harmonic twice. Its partition function at the saddle is that of a parabola,
 and the path is relaxed in it without a limit. A soft bend has a potential of its own
@@ -622,9 +637,9 @@ anharmonicity of the modes across the path the bar has only \(s\).
 | 270 | 2.280 | 2.102 | 0.41 | 2.589 |
 | 240 | 2.956 | 2.768 | 0.41 | 2.996 |
 
-H + CH4 has its crossover at 340.7 K. At 300 K the uniform rate is 1.658 with a
-bar of 0.46, the plain one is 2.273, and MCTDH on the same surface gives 1.486.
-At 250 K the three are 2.737 with a bar of 0.31, 2.933 and 2.623.
+H + CH4 has its crossover at 340.7 K. At 300 K the uniform rate is 1.830 with a
+bar of 0.51, the plain one is 2.273, and MCTDH on the same surface gives 1.486.
+At 250 K the three are 2.896 with a bar of 0.36, 2.933 and 2.623.
 
 On an Eckart barrier with \(\gamma=12\) and a mode of frequency
 \((17.6-8.6\operatorname{sech}^2x)/\beta_c\) across it, against two-dimensional

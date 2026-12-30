@@ -15,7 +15,7 @@ use super::{
     SurfaceSnapshot, TotalEvaluations, WorkflowConfig, WorkflowReport, UNCERTAIN,
 };
 use crate::cold::system_motion;
-use crate::soft_valley::{Modes, Quartic, Soft, Valley, Weighted};
+use crate::soft_valley::{Change, Modes, Quartic, Softest, Valley, Weighted};
 use crate::spectral::ExternalMotion;
 use crate::step_error::Orbit;
 use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
@@ -44,20 +44,51 @@ pub struct SoftMotionSummary {
     pub bar: Option<f64>,
     /// Places of the orbit over which the change is averaged.
     pub places: Option<usize>,
+    /// The softest vibrations where they are too close to each other for one of them to
+    /// move the rate. The bar then has the sizes of their changes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub close: Vec<CloseMotion>,
     pub evaluations: UniformCalls,
     /// Why there is no change. The recommended rate is then the plain one, and not `ok`.
     pub refusal: Option<String>,
 }
 
+/// One of several soft vibrations, with the others harmonic.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CloseMotion {
+    pub frequency_cm1: f64,
+    /// Change of `ln κ` by it alone. No rate contains it.
+    pub change: Option<f64>,
+    /// Whether the other soft vibrations were held at rest for it, because its way could
+    /// not be followed with them relaxed.
+    pub others_held: bool,
+    /// Why it is not known.
+    pub refusal: Option<String>,
+}
+
 /// What the rows of a run share.
-struct Shared {
-    valley: Valley,
-    others: Quartic,
+enum Shared {
+    Alone { valley: Valley, others: Quartic },
+    Close(Vec<Ways>),
+}
+
+/// The ways of one of several soft vibrations.
+struct Ways {
+    relaxed: Result<Valley, SiError>,
+    /// With the other soft ones at rest, made where a row needs it.
+    held: Option<Result<Valley, SiError>>,
+}
+
+/// What a row gets from it.
+enum Found {
+    Alone(Change, f64),
+    /// Each with whether the other soft ones were held.
+    Close(Vec<(Result<Change, SiError>, bool)>),
 }
 
 /// Whether the recommended rate has the change.
 pub(super) fn moved(row: &RateRecord) -> bool {
-    (row.soft_motion.as_ref()).is_some_and(|soft| soft.bar.is_some())
+    (row.soft_motion.as_ref()).is_some_and(|soft| soft.bar.is_some() && soft.close.is_empty())
 }
 
 fn is_open(row: &RateRecord) -> bool {
@@ -87,14 +118,14 @@ pub(super) fn measure<P: Pes>(
     let Ok(motion @ ExternalMotion::Molecule { linear: false }) = system_motion(system) else {
         return;
     };
-    if curvatures.is_some_and(|values| Soft::of(values).is_none()) {
+    if curvatures.is_some_and(|values| Softest::of(values).is_none()) {
         return;
     }
     let warmest = (report.results.iter().zip(orbits))
         .filter(|(row, orbit)| orbit.is_some() && is_open(row))
         .map(|(row, _)| beta_of(config, row))
         .fold(f64::INFINITY, f64::min);
-    let mut saddle: Option<(Modes, Soft)> = None;
+    let mut saddle: Option<(Modes, Softest)> = None;
     let mut shared: Option<Result<Shared, SiError>> = None;
     for (row, orbit) in report.results.iter_mut().zip(orbits) {
         let Some(orbit) = orbit.as_ref().filter(|_| is_open(row)) else {
@@ -107,7 +138,7 @@ pub(super) fn measure<P: Pes>(
             let rest = surface.place(system.x_ts);
             if saddle.is_none() {
                 let modes = surface.modes(&rest)?;
-                let Some(soft) = Soft::of(&modes.values) else {
+                let Some(soft) = Softest::of(&modes.values) else {
                     return Ok(None);
                 };
                 saddle = Some((modes, soft));
@@ -121,30 +152,93 @@ pub(super) fn measure<P: Pes>(
                         "the surface is a fit that holds next to the path only",
                     ));
                 }
-                Ok(Shared {
-                    valley: Valley::follow(&mut surface, &rest, modes, *soft, warmest)?,
-                    others: Quartic::of(&mut surface, &rest, modes, Some(*soft))?,
+                Ok(match soft {
+                    Softest::Alone(soft) => Shared::Alone {
+                        valley: Valley::follow(&mut surface, &rest, modes, *soft, &[], warmest)?,
+                        others: Quartic::of(&mut surface, &rest, modes, Some(*soft))?,
+                    },
+                    Softest::Close(motions) => Shared::Close(
+                        (motions.iter())
+                            .map(|soft| Ways {
+                                relaxed: Valley::follow(
+                                    &mut surface,
+                                    &rest,
+                                    modes,
+                                    *soft,
+                                    &[],
+                                    warmest,
+                                ),
+                                held: None,
+                            })
+                            .collect(),
+                    ),
                 })
             });
-            let own = own.as_ref().map_err(Clone::clone)?;
-            let change = own.valley.change(&mut surface, beta, orbit)?;
-            Ok(Some((change, own.others.first_order(beta))))
+            let own = own.as_mut().map_err(|error| error.clone())?;
+            Ok(Some(match own {
+                Shared::Alone { valley, others } => Found::Alone(
+                    valley.change(&mut surface, beta, orbit)?,
+                    others.first_order(beta),
+                ),
+                Shared::Close(ways) => Found::Close(
+                    (ways.iter_mut().zip(soft.motions()))
+                        .map(|(ways, own)| {
+                            let relaxed = match &ways.relaxed {
+                                Ok(valley) => valley.change(&mut surface, beta, orbit),
+                                Err(error) => Err(error.clone()),
+                            };
+                            if relaxed.is_ok() {
+                                return (relaxed, false);
+                            }
+                            let held = ways.held.get_or_insert_with(|| {
+                                let all = soft.motions();
+                                Valley::follow(&mut surface, &rest, modes, *own, all, warmest)
+                            });
+                            let held = match held {
+                                Ok(valley) => valley.change(&mut surface, beta, orbit),
+                                Err(error) => Err(error.clone()),
+                            };
+                            (held, true)
+                        })
+                        .collect(),
+                ),
+            }))
         });
         row.wall_seconds += started.elapsed().as_secs_f64();
         let soft = match (&found, &saddle) {
             (Ok(None), _) => return,
-            (_, Some((_, soft))) => *soft,
+            (_, Some((_, soft))) => soft,
             // Without the modes nobody knows whether there is such a motion.
             (_, None) => continue,
         };
+        let first = soft.motions()[0];
+        let motions = match soft {
+            Softest::Alone(_) => &[],
+            Softest::Close(motions) => &motions[..],
+        };
         let mut summary = SoftMotionSummary {
-            frequency_cm1: soft.frequency * HARTREE_TO_WAVENUMBER,
-            next_frequency_cm1: soft.next.map(|next| next * HARTREE_TO_WAVENUMBER),
+            frequency_cm1: first.frequency * HARTREE_TO_WAVENUMBER,
+            next_frequency_cm1: first.next.map(|next| next * HARTREE_TO_WAVENUMBER),
+            close: (motions.iter())
+                .map(|soft| CloseMotion {
+                    frequency_cm1: soft.frequency * HARTREE_TO_WAVENUMBER,
+                    ..CloseMotion::default()
+                })
+                .collect(),
             evaluations,
             ..SoftMotionSummary::default()
         };
         match found {
-            Ok(Some((change, others))) if others.is_finite() => {
+            Ok(Some(Found::Close(changes))) => {
+                for (motion, (change, held)) in summary.close.iter_mut().zip(changes) {
+                    motion.others_held = held;
+                    match change {
+                        Ok(change) => motion.change = Some(change.ln_kappa),
+                        Err(error) => motion.refusal = Some(error.to_string()),
+                    }
+                }
+            }
+            Ok(Some(Found::Alone(change, others))) if others.is_finite() => {
                 summary.change = Some(change.ln_kappa);
                 summary.ends = Some(change.ends);
                 summary.places = Some(change.places);
@@ -252,8 +346,61 @@ fn takes(row: &RateRecord) -> bool {
         .is_some_and(|best| matches!(best.formula, Formula::Plain | Formula::FromReactantLevel))
 }
 
+/// The sizes of the changes of several soft vibrations go to the bar, with the part that
+/// the change of a single one has there. A large sum, or one that is not known, takes the
+/// `ok`.
+fn widen(row: &mut RateRecord) {
+    let Some(summary) = &mut row.soft_motion else {
+        return;
+    };
+    let names: Vec<String> = (summary.close.iter())
+        .map(|motion| format!("{:.0}", motion.frequency_cm1))
+        .collect();
+    let names = names.join(" and ");
+    let sum: f64 = (summary.close.iter())
+        .filter_map(|motion| motion.change)
+        .map(f64::abs)
+        .sum();
+    let part = (1.0 + PART) * sum;
+    summary.bar = Some(part);
+    if let Some(best) = &mut row.recommended {
+        best.bar = best.bar.map(|bar| bar + part);
+        if part >= 0.005 {
+            best.reason.push_str(&format!(
+                ". The bar contains {part:.2} for the soft vibrations at {names} cm^-1, which this \
+                 rate has as harmonic"
+            ));
+        }
+    }
+    let refusal = (summary.refusal.as_ref())
+        .or_else(|| (summary.close.iter()).find_map(|motion| motion.refusal.as_ref()));
+    if refusal.is_none() && sum <= LARGEST {
+        return;
+    }
+    let rest = refusal.map_or_else(
+        || String::from(". Together they can move it further"),
+        |refusal| {
+            format!(". The bar does not contain all of it, because one is not known: {refusal}")
+        },
+    );
+    let why = format!(
+        "this rate is uncertain: it takes the soft vibrations of the saddle at {names} cm^-1 as \
+         harmonic, but the other vibrations change along them. What each does alone moves ln \
+         kappa by {sum:.2} in sum, which the bar contains. No better rate is made of it, because \
+         they are too close to each other or to a pair of equal ones{rest}"
+    );
+    row.warn(&why);
+    if row.status == "ok" {
+        row.status = UNCERTAIN;
+    }
+}
+
 fn apply(row: &mut RateRecord) {
     if !takes(row) {
+        return;
+    }
+    if (row.soft_motion.as_ref()).is_some_and(|soft| !soft.close.is_empty()) {
+        widen(row);
         return;
     }
     let Some(summary) = &mut row.soft_motion else {
@@ -367,6 +514,41 @@ mod tests {
         let rate = row.recommended.expect("a rate");
         assert_eq!((rate.ln_kappa, rate.bar), (5.0, Some(0.2)));
         assert_eq!((row.status, row.warning), ("ok", None));
+    }
+
+    fn close(changes: [Option<f64>; 2]) -> RateRecord {
+        let motion = |change: Option<f64>| CloseMotion {
+            frequency_cm1: 60.0,
+            change,
+            refusal: change.is_none().then(|| "the way breaks off".to_string()),
+            ..CloseMotion::default()
+        };
+        settled(
+            Formula::Plain,
+            SoftMotionSummary {
+                close: changes.map(motion).to_vec(),
+                ..SoftMotionSummary::default()
+            },
+        )
+    }
+
+    #[test]
+    fn two_close_soft_vibrations_widen_the_bar_and_leave_the_rate() {
+        for (changes, part, status) in [
+            ([Some(0.1), Some(-0.1)], 0.22, "ok"),
+            ([Some(-2.0), Some(0.5)], 2.75, UNCERTAIN),
+            ([Some(0.1), None], 0.11, UNCERTAIN),
+        ] {
+            let row = close(changes);
+            assert_eq!(
+                (row.status, row.warning.is_some()),
+                (status, status != "ok")
+            );
+            let rate = row.recommended.as_ref().expect("a rate");
+            assert_eq!((rate.formula, rate.ln_kappa), (Formula::Plain, 5.0));
+            assert!((rate.bar.expect("a bar") - 0.2 - part).abs() < 1e-12);
+            assert!(!moved(&row));
+        }
     }
 
     #[test]

@@ -20,6 +20,7 @@
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
+use crate::bend::is_pair;
 use crate::error::SiError;
 use crate::linalg;
 use crate::pes::Pes;
@@ -28,6 +29,8 @@ use crate::step_error::Orbit;
 
 /// A motion is one of its own where the next vibration is this many times as fast.
 const APART: f64 = 2.0;
+/// Difference of the curvatures of two equal vibrations over their size.
+const EQUAL: f64 = 1e-2;
 /// Action of a step along the valley, and the longest step in mass-weighted units.
 const STEP: f64 = 0.35;
 const LONGEST: f64 = 12.0;
@@ -201,11 +204,12 @@ impl<'a, P: Pes> Weighted<'a, P> {
         Ok(Modes { values, vectors })
     }
 
-    /// Relax `y` across `ahead` and the external motions. `None` where it does not end.
+    /// Relax `y` across the directions `still` and the external motions. `None` where it
+    /// does not end.
     fn relax(
         &mut self,
         mut y: Vec<f64>,
-        ahead: &[f64],
+        still: &[&[f64]],
         step: f64,
         hessian: &mut Vec<f64>,
     ) -> Result<Option<(f64, Vec<f64>)>, SiError> {
@@ -214,7 +218,7 @@ impl<'a, P: Pes> Weighted<'a, P> {
             if round % SAME_HESSIAN == 0 {
                 *hessian = self.hessian(&y)?;
             }
-            let held = with(self.external(&y)?, &[ahead]);
+            let held = with(self.external(&y)?, still);
             let across = complement(&held, y.len());
             let slope: Vec<f64> = across.iter().map(|q| dot(q, &slope)).collect();
             let moves = linalg::solve(&within(hessian, &across), across.len(), &slope)?;
@@ -259,10 +263,53 @@ pub(crate) struct Soft {
     pub next: Option<f64>,
 }
 
+/// The softest motions of a saddle that are slower than the barrier.
+#[derive(Clone, Debug)]
+pub(crate) enum Softest {
+    /// The next vibration is much faster.
+    Alone(Soft),
+    /// The softest first, and what lies less than [`APART`] times above it. A pair of
+    /// equal vibrations is not here, because the integral over a bend takes it.
+    Close(Vec<Soft>),
+}
+
+impl Softest {
+    pub fn of(values: &[f64]) -> Option<Self> {
+        if let Some(soft) = Soft::of(values) {
+            return Some(Self::Alone(soft));
+        }
+        let barrier = values.iter().copied().fold(f64::INFINITY, f64::min);
+        let mut bound: Vec<usize> = (0..values.len()).filter(|&k| values[k] > 0.0).collect();
+        bound.sort_by(|&i, &j| values[i].total_cmp(&values[j]));
+        let sorted: Vec<f64> = bound.iter().map(|&k| values[k]).collect();
+        // Two values alone are a pair to `is_pair` at any distance.
+        let equal = |i: usize| is_pair(&sorted, i) && sorted[i + 1] - sorted[i] < EQUAL * sorted[i];
+        let highest = (APART * APART * sorted.first()?).min(-barrier);
+        let motions: Vec<Soft> = (0..sorted.len())
+            .take_while(|&i| sorted[i] < highest)
+            .filter(|&i| !equal(i) && !(i > 0 && equal(i - 1)))
+            .map(|i| Soft {
+                at: bound[i],
+                frequency: sorted[i].sqrt(),
+                next: sorted.get(i + 1).map(|value| value.sqrt()),
+            })
+            .collect();
+        (!motions.is_empty()).then_some(Self::Close(motions))
+    }
+
+    /// The motions, of which there is at least one.
+    pub fn motions(&self) -> &[Soft] {
+        match self {
+            Self::Alone(soft) => std::slice::from_ref(soft),
+            Self::Close(motions) => motions,
+        }
+    }
+}
+
 impl Soft {
     /// The softest of the vibrations with the curvatures `values`, where it is slower
     /// than the barrier and the next one much faster.
-    pub fn of(values: &[f64]) -> Option<Self> {
+    fn of(values: &[f64]) -> Option<Self> {
         let barrier = values.iter().copied().fold(f64::INFINITY, f64::min);
         let mut bound: Vec<usize> = (0..values.len()).filter(|&k| values[k] > 0.0).collect();
         bound.sort_by(|&i, &j| values[i].total_cmp(&values[j]));
@@ -302,6 +349,8 @@ pub(crate) struct Valley {
     broken: bool,
     mode: Vec<f64>,
     frequency: f64,
+    /// Directions of other soft motions that stay at rest and count nowhere.
+    held: Vec<Vec<f64>>,
 }
 
 /// What the soft motion does to one rate.
@@ -324,14 +373,20 @@ struct Place {
 }
 
 impl Valley {
-    /// Follow `soft` from the saddle `y`. `beta` is that of the warmest rate.
+    /// Follow `soft` from the saddle `y` with the motions `held` at rest. `beta` is that
+    /// of the warmest rate.
     pub fn follow<P: Pes>(
         surface: &mut Weighted<'_, P>,
         y: &[f64],
         modes: &Modes,
         soft: Soft,
+        held: &[Soft],
         beta: f64,
     ) -> Result<Self, SiError> {
+        let held: Vec<Vec<f64>> = (held.iter())
+            .filter(|other| other.at != soft.at)
+            .map(|other| modes.vectors[other.at].clone())
+            .collect();
         let highest = TOP / beta + QUANTA * soft.frequency;
         let step = (STEP / soft.frequency.sqrt()).min(LONGEST);
         let mode = modes.vectors[soft.at].clone();
@@ -348,7 +403,8 @@ impl Valley {
             let ahead: Vec<f64> = mode.iter().map(|v| sign * v).collect();
             let mut side = vec![start.clone()];
             let known = hessian.clone();
-            let end = one_side(surface, &mut side, ahead, step, [bottom, highest], known)?;
+            let ends = [bottom, highest];
+            let end = one_side(surface, &mut side, ahead, step, ends, known, &held)?;
             broken |= end == End::Broken;
             side.iter_mut().for_each(|point| point.s *= sign);
             sides.push(side);
@@ -364,6 +420,7 @@ impl Valley {
             broken,
             mode,
             frequency: soft.frequency,
+            held,
         })
     }
 
@@ -391,7 +448,10 @@ impl Valley {
         let along = plus(next, -1.0, &self.points[at.saturating_sub(1)].y);
         let (energy, slope) = surface.point(&y)?;
         let hessian = surface.hessian(&y)?;
-        let held = with(surface.external(&y)?, &[&along, ahead]);
+        let still: Vec<&[f64]> = ([&along[..], ahead].into_iter())
+            .chain(self.held.iter().map(Vec::as_slice))
+            .collect();
+        let held = with(surface.external(&y)?, &still);
         let across = complement(&held, y.len());
         let slope: Vec<f64> = across.iter().map(|q| dot(q, &slope)).collect();
         let inner = within(&hessian, &across);
@@ -457,6 +517,14 @@ impl Valley {
             lengths.push(self.points[at].s);
             levels.push(level);
         }
+        let lowest = levels.iter().copied().fold(0.0, f64::min);
+        if beta * lowest < -TOP {
+            return Err(SiError::runtime(format!(
+                "the energy along this motion falls {:.0} kT below that of the orbit, which is \
+                 then no measure of it",
+                -beta * lowest
+            )));
+        }
         let mean = places.iter().map(|place| place.curvature).sum::<f64>() / count;
         let frequency = mean.max(SOFTEST * square).sqrt();
         let [free, fixed] = quantum_sums(&lengths, &levels, beta)?;
@@ -491,12 +559,16 @@ fn one_side<P: Pes>(
     step: f64,
     [bottom, highest]: [f64; 2],
     mut hessian: Vec<f64>,
+    held: &[Vec<f64>],
 ) -> Result<End, SiError> {
     while side.len() <= MOST_STEPS {
         let last = side.last().cloned();
         let Some(last) = last else { break };
         let guess = plus(&last.y, step, &ahead);
-        let Some((energy, y)) = surface.relax(guess, &ahead, step, &mut hessian)? else {
+        let still: Vec<&[f64]> = std::iter::once(&ahead[..])
+            .chain(held.iter().map(Vec::as_slice))
+            .collect();
+        let Some((energy, y)) = surface.relax(guess, &still, step, &mut hessian)? else {
             return Ok(End::Broken);
         };
         let moved = without(plus(&y, -1.0, &last.y), &surface.external(&y)?);
@@ -809,12 +881,20 @@ mod tests {
     const BETA: f64 = 2000.0;
 
     fn change(model: Model) -> Change {
+        change_with(model, false)
+    }
+
+    /// With the stiff vibration at rest where `held`.
+    fn change_with(model: Model, held: bool) -> Change {
         let mut pes = model;
         let mut surface = Weighted::new(&mut pes, &[1.0; 3], ExternalMotion::None);
         let modes = surface.modes(&[0.0; 3]).expect("modes");
         let soft = Soft::of(&modes.values).expect("a soft motion");
         assert!((soft.frequency - model.soft).abs() < 1e-9);
-        let valley = Valley::follow(&mut surface, &[0.0; 3], &modes, soft, BETA).expect("a valley");
+        let stiff = [Soft { at: 2, ..soft }];
+        let still = if held { &stiff[..] } else { &[] };
+        let valley =
+            Valley::follow(&mut surface, &[0.0; 3], &modes, soft, still, BETA).expect("a valley");
         assert!(!valley.broken);
         // Along the barrier, which moves nothing else.
         let orbit = Orbit::new(
@@ -862,6 +942,35 @@ mod tests {
         assert_eq!(of(&[-0.9, 1.0, 20.0]), None);
         assert_eq!(of(&[-2.0, 1.0]), Some(1));
         assert_eq!(of(&[-2.0]), None);
+    }
+
+    #[test]
+    fn a_vibration_at_rest_counts_nowhere() {
+        let model = Model {
+            change: 3.0 * MODEL.soft * MODEL.soft / MODEL.stiff,
+            ..MODEL
+        };
+        assert!(change_with(model, false).ln_kappa < -0.3);
+        assert!(change_with(model, true).ln_kappa.abs() < 2e-3);
+    }
+
+    #[test]
+    fn vibrations_within_a_factor_of_two_are_close() {
+        let of = |values: &[f64]| match Softest::of(values) {
+            Some(Softest::Alone(soft)) => (true, vec![soft.at]),
+            Some(Softest::Close(motions)) => (false, motions.iter().map(|m| m.at).collect()),
+            None => (false, Vec::new()),
+        };
+        assert_eq!(of(&[-25.0, 1.0, 4.1, 100.0]), (true, vec![1]));
+        assert_eq!(of(&[-25.0, 3.9, 1.0, 100.0]), (false, vec![2, 1]));
+        assert_eq!(of(&[-25.0, 1.0, 3.9]), (false, vec![1, 2]));
+        assert_eq!(of(&[-25.0, 1.0, 2.0, 3.0, 5.0]), (false, vec![1, 2, 3]));
+        // The integral over a bend has the pair.
+        assert_eq!(of(&[-25.0, 1.0, 1.0, 100.0]), (false, vec![]));
+        assert_eq!(of(&[-25.0, 1.0, 2.0, 2.0, 100.0]), (false, vec![1]));
+        // Faster than the barrier.
+        assert_eq!(of(&[-2.0, 1.0, 3.0]), (false, vec![1]));
+        assert_eq!(of(&[-0.9, 1.0, 3.0]), (false, vec![]));
     }
 
     #[test]

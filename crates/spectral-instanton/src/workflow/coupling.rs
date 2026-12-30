@@ -373,6 +373,9 @@ mod tests {
             let mut row = with(whole);
             row.bend_left_out = Some(-0.03);
             assert!((widened(row).1.expect("a part") - part).abs() < 1e-12);
+            let mut row = with(whole);
+            row.uniform.as_mut().expect("a summary").soft_mode_shift = Some(-0.03);
+            assert!((widened(row).1.expect("a part") - part).abs() < 1e-12);
         }
         let status = |mut row: RateRecord| {
             mark(&mut row);

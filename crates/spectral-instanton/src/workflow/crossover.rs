@@ -3126,6 +3126,93 @@ pub(super) mod tests {
         }
     }
 
+    /// Every rate of the row has the other soft modes harmonic. The shift is in the
+    /// recommended one alone, and the bar has its size once.
+    #[test]
+    fn a_rate_beside_a_rotation_moves_with_the_other_soft_modes() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [300.0]
+                [system]
+                name = "turn"
+                molecule = true
+                [internal_rotation]
+                axis = [0, 1]
+                rotor = [2]
+                frame = [3]
+                [pes]
+                kind = "rgpot"
+                engine = "libengine.so"
+                config = "none"
+            "#,
+        )
+        .expect("config");
+        let settled = |formula, turned: f64, own: Option<Result<[f64; 2], String>>| {
+            let mut row = row(2.0, 2.0);
+            row.bend = None;
+            let mut turn = RotationSummary::default();
+            turn.integrated.ln_kappa = Some(turned);
+            turn.integrated.bar.total = Some(0.01);
+            row.internal_rotation = Some(turn);
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(2.0),
+                temperature_ratio: 0.5,
+                soft_modes: Some(Ok(0.7)),
+                beside_rotation: Some(Ok(1.1)),
+                own_potential: own,
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(best(formula, 2.0));
+            settle(&config, &mut row);
+            row
+        };
+        let bar = |row: &RateRecord| super::best(row).and_then(|best| best.bar).expect("a bar");
+        for (formula, turned, size, more) in [
+            (Formula::Plain, 2.0, 0.9, 0.9),
+            (Formula::RotationIntegrated, 2.0, 0.9, 0.0),
+            // The bar for the modes at the saddle has 0.7 already.
+            (Formula::UniformRotationIntegrated, 2.0, 0.9, 0.2),
+            (Formula::Uniform, 2.0, 0.9, 0.2),
+            (Formula::Uniform, 2.0, 0.5, 0.0),
+            // A turn that moves the plain rate by 0.05 takes what is left of that.
+            (Formula::Plain, 2.05, 0.9, 0.9),
+            (Formula::Uniform, 2.05, 0.68, 0.03),
+            (Formula::Uniform, 2.05, 0.9, 0.25),
+        ] {
+            let without = settled(formula, turned, None);
+            let mut row = settled(formula, turned, Some(Ok([-0.8, size])));
+            for _ in 0..2 {
+                let found = super::best(&row).expect("a rate");
+                assert!((found.ln_kappa - 1.2).abs() < 1e-12, "{found:?}");
+                let gap = bar(&row) - bar(&without);
+                assert!((gap - more).abs() < 1e-12, "{formula:?} {size}: {gap}");
+                assert_eq!((soft_mode_shift(&row), row.status), (Some(-0.8), "ok"));
+                assert_eq!((row.ln_kappa, without.status), (Some(2.0), "ok"));
+                let plain = plain(&row).expect("the plain rate");
+                assert!((plain.bar.expect("a bar") - 0.8 - bar(&row)).abs() < 1e-12);
+                settle_counts(&config, &mut row, 0.0);
+            }
+        }
+
+        // The rate without tunnelling has the shift too.
+        for (shift, status) in [(-1.9, "ok"), (1.9, "ok")] {
+            let mut rows = [settled(Formula::Plain, 2.0, Some(Ok([shift, 1.9])))];
+            rows[0].recommended.as_mut().expect("a rate").bar = Some(1.95);
+            mark_wide_bars(&mut rows);
+            assert_eq!(rows[0].status, status);
+            rows[0].recommended.as_mut().expect("a rate").bar = Some(2.05);
+            mark_wide_bars(&mut rows);
+            assert_eq!(rows[0].status, UNCERTAIN);
+        }
+
+        for formula in [Formula::Plain, Formula::Uniform] {
+            let row = settled(formula, 2.0, Some(Err("no gradient".to_string())));
+            assert_eq!((row.status, soft_mode_shift(&row)), (UNCERTAIN, None));
+            assert_eq!(super::best(&row).expect("a rate").ln_kappa, 2.0);
+            assert!(row.warning.expect("a reason").contains("no gradient"));
+        }
+    }
+
     #[test]
     fn a_lost_bar_is_explained_beside_the_warning_of_an_internal_rotation() {
         let config: WorkflowConfig = toml::from_str(

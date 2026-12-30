@@ -927,6 +927,55 @@ mod tests {
         let left = two.size_beside(beta, &[1.0, 1.0], None).expect("a size");
         let whole = own.modes[0].quantum_shift(beta).abs();
         assert!((left - 0.8 * whole).abs() < 1e-9 * whole, "{left} {whole}");
+        let [shift, size] = two.shift_beside(beta, &[1.0, 1.0]).expect("a shift");
+        assert_eq!((shift, size), (-left, left));
+        assert!(own.shift_beside(beta, &[1.0, 0.0]).is_err());
+        let held = own.shift_beside(beta, &[0.0, 1.0]).expect("a shift");
+        assert!(held[1] < 1e-9 * size);
+    }
+
+    /// A steeper mode takes from the rate and a flatter one adds to it. Shifts of
+    /// opposite sign cancel in the rate and not in the bar. The same holds for the two
+    /// sets of derivatives of a noisy surface, of which the larger one counts.
+    #[test]
+    fn the_shift_has_the_sign_of_the_potential() {
+        let own = modes(&mut Plane { c: 3e-9, ..PLANE });
+        let beta = 0.8 * own.beta_c;
+        let with = |parts: &[f64]| {
+            let mut set = own.clone();
+            set.all.values = vec![-PLANE.omega.powi(2), PLANE.lambda];
+            set.all.values.resize(2 + parts.len(), PLANE.lambda);
+            set.all.vectors = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+            set.all.vectors.resize(2 + parts.len(), vec![0.0, 0.0]);
+            set.pull = vec![0.0; 2 + parts.len()];
+            set.modes = (parts.iter().enumerate())
+                .map(|(i, part)| Mode {
+                    at: [Some(2 + i), None],
+                    quartic: part * own.modes[0].quartic,
+                    ..own.modes[0].clone()
+                })
+                .collect();
+            set
+        };
+        let of = |set: &LooseModes| set.shift_beside(beta, &[0.0, 1.0]).expect("a shift");
+        let ([steep, _], [flat, _]) = (of(&with(&[1.0])), of(&with(&[-0.02])));
+        assert!(steep < -1e-3 && flat > 0.0, "{steep} {flat}");
+        let close = |found: [f64; 2], expected: [f64; 2]| {
+            for (found, expected) in found.iter().zip(expected) {
+                assert!((found - expected).abs() < 1e-12, "{found} {expected}");
+            }
+        };
+        close(of(&with(&[1.0, -0.02])), [steep + flat, flat - steep]);
+
+        for (long, short, expected) in [
+            (1.0, 0.5, [steep, -steep]),
+            (0.5, 1.0, [steep, -steep]),
+            (1.0, -0.02, [steep, flat - steep]),
+        ] {
+            let mut noisy = with(&[long]);
+            noisy.short = Some(Box::new(with(&[short])));
+            close(of(&noisy), expected);
+        }
     }
 
     /// The integral holds the mean of its coordinate. What a mode takes off the quartic

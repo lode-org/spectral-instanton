@@ -51,6 +51,7 @@ const LARGEST_STEP_CHANGE: f64 = 0.05;
 mod anharmonic;
 mod coupling;
 mod crossover;
+mod line_noise;
 mod rate_constant;
 mod reactant_level;
 pub(crate) mod remedy;
@@ -1186,6 +1187,14 @@ impl StoppingBar {
             return;
         };
         self.target_met = Some(total <= target && status != NOISE_LIMITED);
+        // Noise that kept this orbit from the target is in the other parts of the bar too,
+        // which shrink with it at best.
+        let noise = self.force_noise.filter(|_| !self.noise_of_neighbours);
+        if let Some((noise, allowed)) = noise.zip(self.force_noise_allowed.as_mut()) {
+            if noise > *allowed {
+                *allowed = allowed.min(noise * target / total);
+            }
+        }
         // The noise that limits a row has given its reason where it was found.
         if status != NOISE_LIMITED || self.above_target.is_none() {
             self.above_target = above_target(target, total, formula, self, status);
@@ -1782,7 +1791,7 @@ fn run_surface(
                 move |gate| {
                     let latched = gate.take_failure();
                     SurfaceSnapshot {
-                        shorter_step: None,
+                        changed_step: None,
                         other_steps: 0,
                         force_calls: Some(gate.calls()),
                         engine_calls: None,
@@ -2289,8 +2298,8 @@ struct SurfaceSnapshot {
     hessians: Option<u64>,
     failure: Option<String>,
     gp: Option<GpridgeStats>,
-    /// Step in bohr of the differenced products, where the run made it shorter.
-    shorter_step: Option<f64>,
+    /// Step in bohr of the differenced products, where the run took another than the default.
+    changed_step: Option<f64>,
     /// Differenced products that needed another step than the rest.
     other_steps: u64,
 }
@@ -2313,17 +2322,17 @@ fn run_generic_monitored<P: Pes + Send>(
     ) -> Result<ProductError, SiError>,
 ) {
     let before = monitor(pes);
-    let mut step = before.shorter_step;
+    let mut step = before.changed_step;
     let (found, after) = loop {
         let found = match &before.failure {
             Some(reason) => Err(SiError::runtime(reason.clone())),
             None => settle(config, command, geometry, saddle_energy, pes, report),
         };
         let after = monitor(pes);
-        if after.shorter_step == step {
+        if found.is_ok() || after.changed_step == step {
             break (found, after);
         }
-        step = after.shorter_step;
+        step = after.changed_step;
     };
     let (settled, saddle_energy, left) = match found {
         Ok(found) => found,
@@ -2406,7 +2415,7 @@ fn run_generic_monitored<P: Pes + Send>(
             );
         }
     }
-    let mut step = monitor(pes).shorter_step;
+    let mut step = monitor(pes).changed_step;
     let reaction = loop {
         let reaction = rate_constant::solve(
             config,
@@ -2417,11 +2426,11 @@ fn run_generic_monitored<P: Pes + Send>(
             report,
             |pes| monitor(pes).failure,
         );
-        let shorter_step = monitor(pes).shorter_step;
-        if shorter_step == step {
+        let changed_step = monitor(pes).changed_step;
+        if changed_step == step {
             break reaction;
         }
-        step = shorter_step;
+        step = changed_step;
     };
     let found = reaction.as_ref().and_then(|solved| solved.as_ref().ok());
     if let Some(reaction) = found {
@@ -2630,7 +2639,7 @@ fn run_rows<P: Pes>(
         let (started, first) = again
             .take()
             .unwrap_or_else(|| (Instant::now(), previous.clone()));
-        let mut shorter_step = previous.shorter_step;
+        let mut changed_step = previous.changed_step;
         let other_steps = previous.other_steps;
         previous = first.clone();
         let effective = effective_temperature(config, temperature);
@@ -2698,7 +2707,7 @@ fn run_rows<P: Pes>(
                 if let Err(error) = step_error(&system, beta, Differenced::SoughtInVain, 0, free) {
                     eprintln!("the products keep their step: {error}");
                 }
-                shorter_step = monitor(pes).shorter_step;
+                changed_step = monitor(pes).changed_step;
             }
             let config = loosened.as_ref().unwrap_or(config);
             let mut keep_orbit = |pes: &mut P, rate: &mut ColdRate| -> Result<(), SiError> {
@@ -2808,7 +2817,7 @@ fn run_rows<P: Pes>(
                 if let Some(orbit) = orbit.borrow().as_ref() {
                     let limiting = Differenced::Limiting {
                         orbit,
-                        refused: shorter_step,
+                        refused: changed_step,
                     };
                     if let Err(error) = step_error(&system, beta, limiting, 0, free) {
                         eprintln!("no shorter step of the products was looked for: {error}");
@@ -2817,14 +2826,14 @@ fn run_rows<P: Pes>(
             }
             let after = monitor(pes);
             stopped = after.failure;
-            // With a shorter step the row starts again below, and its products
+            // With another step the row starts again below, and its products
             // scatter less.
-            if stopped.is_some() || after.shorter_step != shorter_step {
+            if stopped.is_some() || after.changed_step != changed_step {
                 break result;
             }
             // The step that was sought for `certified` is short, so that the noise of the
             // forces is larger in the products. A `production` row does without it.
-            if shorter_step != first.shorter_step {
+            if changed_step.is_some_and(|step| step < FOUR_CALL_STEP_BOHR) {
                 went_back = true;
                 changes_step = true;
             }
@@ -2924,9 +2933,9 @@ fn run_rows<P: Pes>(
         {
             *requests = asked;
         }
-        let mut row_step = shorter_step;
+        let mut row_step = changed_step;
         if let Some(kept) = first_rate.take() {
-            let stayed = current.shorter_step == shorter_step;
+            let stayed = current.changed_step == changed_step;
             if failed || !stayed || !kept.is_improved_by(&record) {
                 (failed, scattered) = (false, false);
                 row_step = None;
@@ -2944,7 +2953,7 @@ fn run_rows<P: Pes>(
                 eprintln!("the first step of the products was not taken again: {error}");
             }
             current = monitor(pes);
-            shorter_step = current.shorter_step;
+            changed_step = current.changed_step;
             saddle_hessian = None;
         } else if let (Some(orbit), Some(rate)) = (&orbit, &solved) {
             // The target does not limit what the step leaves in the rate. Points on the orbit are
@@ -2954,7 +2963,7 @@ fn run_rows<P: Pes>(
             let points = record.evaluations.interpolation_nodes.is_some()
                 && current.hessians == previous.hessians;
             // A row whose step became shorter on the way starts again below.
-            let stayed = current.shorter_step == shorter_step;
+            let stayed = current.changed_step == changed_step;
             let integral = config.internal_rotation.is_some() || config.bend_integral == Some(true);
             let quiet = noisy.is_none() && rate.force_noise.is_none();
             let error = products.known() - left.error(beta).unwrap_or(f64::INFINITY);
@@ -2971,7 +2980,7 @@ fn run_rows<P: Pes>(
                     eprintln!("no shorter step of the products was tried: {error}");
                 }
                 current = monitor(pes);
-                if current.failure.is_none() && current.shorter_step != shorter_step {
+                if current.failure.is_none() && current.changed_step != changed_step {
                     first_rate = Some(FirstRate {
                         record,
                         solved,
@@ -2990,13 +2999,13 @@ fn run_rows<P: Pes>(
         // Products with different steps on one orbit scatter as noise does. The
         // determinant can have asked for a shorter step already.
         if scattered && !failed {
-            if previous.shorter_step == shorter_step && previous.other_steps > other_steps {
+            if previous.changed_step == changed_step && previous.other_steps > other_steps {
                 if let Err(error) = step_error(&system, beta, Differenced::Scattered, 0, free) {
                     eprintln!("the step of the products was not judged: {error}");
                 }
                 previous = monitor(pes);
             }
-            if previous.shorter_step != shorter_step {
+            if previous.changed_step != changed_step {
                 again = Some((started, first));
                 continue;
             }
@@ -3138,7 +3147,7 @@ fn run_rows<P: Pes>(
             record.wall_seconds = started.elapsed().as_secs_f64();
         }
         // The products before and after a change of the step do not belong to one rate.
-        let stepped = previous.shorter_step != shorter_step;
+        let stepped = previous.changed_step != changed_step;
         // An integral over a soft mode comes first, also after a change of the step.
         // Where it gives no rate either, there may still be an orbit of index one.
         let search = leaves_open && !stepped && !failed && record.refusal.is_some();
@@ -3165,12 +3174,15 @@ fn run_rows<P: Pes>(
         }) = orbit.as_ref().filter(|_| asks)
         {
             // A failure of this test is one of the shift too, which then says why.
-            if crate::cold::leave::may_have_another_shape(pes, &system, beta, coeff, *k_count, *map)
-                .unwrap_or(true)
+            let linear = solved.as_ref().and_then(|rate| rate.linear);
+            if crate::cold::leave::may_have_another_shape(
+                pes, &system, beta, coeff, *k_count, *map, linear,
+            )
+            .unwrap_or(true)
             {
                 let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
                     crate::cold::leave::straightening_shift(
-                        pes, &system, beta, coeff, *k_count, *map,
+                        pes, &system, beta, coeff, *k_count, *map, linear,
                     )
                 });
                 match shift.transpose() {
@@ -4581,8 +4593,47 @@ enum Sought {
 const SHORTER_STEP: f64 = 1.0 / 4.0;
 /// The shortest step in parts of the first one, about the default of the two-call products.
 const SHORTEST_STEP: f64 = 1.0 / 16.0;
+/// What noise in the forces multiplies the first step by.
+const LONGER_STEPS: [f64; 2] = [8.0, 4.0];
 
-/// Intervals that [`EngineSurface::jumps`] cuts the displacements of a product into, one after
+/// Errors of one component of a force, in hartree/bohr, from which on products take the longer
+/// steps in [`LONGER_STEPS`]. With 2e-7 the default step leaves an error of 4e-5 hartree/bohr²
+/// in a product, more than the longer one adds on the surfaces tried.
+const NOISE_FOR_LONGER_STEPS: [f64; 2] = [1.0e-5, 2.0e-7];
+/// Largest such error that is noise, in hartree/bohr. More belongs to different electronic
+/// states.
+const LARGEST_NOISE: f64 = 1.0e-4;
+/// A path is rough all along when its largest fifth difference is at most this many times the
+/// median one. One jump leaves most of them small.
+const EVENLY_ROUGH: f64 = 4.0;
+/// How far the two differences of a product may be apart, by what noise makes typical.
+const NOISE_ROOM: f64 = 4.0;
+/// How much larger than the known noise a new sample is that changes it.
+const MORE_NOISE: f64 = 1.2;
+
+/// Weights of a fifth difference.
+const BINOMIALS: [f64; 6] = [-1.0, 5.0, -10.0, 10.0, -5.0, 1.0];
+
+/// What a surface shows on a path besides its smooth course.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rough {
+    Not,
+    /// The gradient alone jumps somewhere, as at a kink.
+    Kink,
+    /// The energy jumps somewhere, whatever the gradient does.
+    Jump,
+    /// Every part of the path carries an error of this size in the components of the gradient,
+    /// in hartree/bohr.
+    Noise(f64),
+}
+
+impl Rough {
+    fn jumps(self) -> bool {
+        matches!(self, Self::Kink | Self::Jump)
+    }
+}
+
+/// Intervals that [`EngineSurface::roughness`] cuts the displacements of a product into, one after
 /// the other.
 const LINE_INTERVALS: [i32; 4] = [16, 32, 64, 128];
 /// The same for an orbit from one turning point to the other.
@@ -4592,6 +4643,31 @@ const ORBIT_INTERVALS: [i32; 5] = [32, 64, 128, 256, 512];
 const PROCESS_SERIAL: i32 = 2;
 /// An engine slower than this is not asked for a larger cell.
 const SLOW_ENGINE_SECONDS: f64 = 10.0;
+
+/// Absolute fifth differences of the energy and of the gradient in each six neighbours of
+/// `course`, and the error of one component of the gradient that leaves the latter.
+fn fifth_differences(course: &[(f64, Vec<f64>)]) -> (Vec<(f64, f64)>, f64) {
+    let mut squares = 0.0;
+    let mut count = 0;
+    let differences = (course.windows(BINOMIALS.len()))
+        .map(|window| {
+            let mut energy = 0.0;
+            let mut gradient = vec![0.0; window[0].1.len()];
+            for ((value, slopes), weight) in window.iter().zip(BINOMIALS) {
+                energy += weight * value;
+                for (sum, slope) in gradient.iter_mut().zip(slopes) {
+                    *sum += weight * slope;
+                }
+            }
+            let size = length(&gradient);
+            squares += size * size;
+            count += gradient.len();
+            (energy.abs(), size)
+        })
+        .collect();
+    let amplified: f64 = BINOMIALS.iter().map(|weight| weight * weight).sum();
+    (differences, (squares / (amplified * count as f64)).sqrt())
+}
 
 /// A product with the way to it: another step gives another number.
 type Asked = (HvpSource, Row);
@@ -4621,7 +4697,12 @@ pub(crate) struct EngineSurface {
     /// Whether the run chose the step of the four-call products, and may then shorten it.
     own_step: bool,
     /// The step that the run chose, in parts of the first one.
-    shortened: f64,
+    factor: f64,
+    /// Error of one component of a force that changes from one geometry to the next, in
+    /// hartree/bohr, where the products showed it. Otherwise zero.
+    noise: f64,
+    /// Whether [`Self::lengthen_steps`] measured it.
+    measured: bool,
     /// Whether a row that noise kept from `certified` made the run look for a shorter step.
     sought: Sought,
     /// The `beta` of a row that this search did not help, and the steps that it has yet to
@@ -4636,6 +4717,8 @@ pub(crate) struct EngineSurface {
     other_steps: u64,
     /// The line of the last one of them.
     mixed: Option<Line>,
+    /// Whether the orbit was seen to be smooth after that one.
+    smooth_orbit: bool,
     /// Differences disagreed on a smooth surface, and the step cannot be shortened.
     too_long: bool,
     /// What was last said of a jump or of a step that is too long.
@@ -4643,16 +4726,6 @@ pub(crate) struct EngineSurface {
     /// The points of the last differenced product: their distance from the middle, and the
     /// energies on both sides.
     beside: Vec<[f64; 3]>,
-}
-
-/// What jumps on a path.
-#[derive(Clone, Copy, PartialEq)]
-enum Break {
-    Smooth,
-    /// The gradient alone, as at a kink.
-    Slope,
-    /// The energy, whatever the gradient does.
-    Energy,
 }
 
 /// The displacements of a differenced product.
@@ -4710,13 +4783,16 @@ impl EngineSurface {
                 ready: VecDeque::new(),
                 alone: Vec::new(),
                 own_step: false,
-                shortened: 1.0,
+                factor: 1.0,
+                noise: 0.0,
+                measured: false,
                 sought: Sought::No,
                 untried: (0.0, Vec::new()),
                 jumped: false,
                 kept_a_kink: false,
                 other_steps: 0,
                 mixed: None,
+                smooth_orbit: false,
                 too_long: false,
                 misfit: None,
                 beside: Vec::new(),
@@ -4962,7 +5038,8 @@ impl EngineSurface {
     /// whose differences do not `fit` met a gradient of another electronic
     /// state and is taken again with other steps, before the next pair is
     /// judged: `fit` may depend on the pairs before it, and the answer must not
-    /// depend on the size of a batch.
+    /// depend on the size of a batch. `None` where noise in the forces changed
+    /// the step, and the caller asks again with it.
     ///
     /// Where they fit with no step, `keep` gets the differences of the first one and what the
     /// surface does on their line, and says whether they stay.
@@ -4972,8 +5049,8 @@ impl EngineSurface {
         widths: &[f64],
         nominal: f64,
         fit: impl Fn(&mut Self, &[(Vec<f64>, f64)], f64) -> bool,
-        mut keep: impl FnMut(&mut Self, &[(Vec<f64>, f64)], Break) -> Result<bool, SiError>,
-    ) -> Result<Vec<Vec<Vec<f64>>>, SiError> {
+        mut keep: impl FnMut(&mut Self, &[(Vec<f64>, f64)], Rough) -> Result<bool, SiError>,
+    ) -> Result<Option<Vec<Vec<Vec<f64>>>>, SiError> {
         let around = |x: &[f64], unit: &[f64], factor: f64| -> Vec<Vec<f64>> {
             let steps = widths.iter().flat_map(|width| {
                 let step = factor * width;
@@ -5021,9 +5098,13 @@ impl EngineSurface {
                     })
                     .collect();
                 if fit(self, &differences, factor) {
+                    if self.may_be_noisy(&differences, widths) && self.lengthen_steps(x, unit)? {
+                        return Ok(None);
+                    }
                     if factor != 1.0 {
                         self.other_steps += 1;
                         self.mixed = Some(line());
+                        self.smooth_orbit = false;
                     }
                     let points = sides.chunks_exact(2).zip(widths);
                     self.beside = points
@@ -5034,17 +5115,27 @@ impl EngineSurface {
                 }
                 let first = first.get_or_insert(differences);
                 let Some(next) = others.next() else {
-                    let broken = if self.jumped {
-                        Break::Energy
-                    } else {
-                        let line = line();
-                        self.breaks(&LINE_INTERVALS, |share| line.at(share))?
-                    };
-                    if keep(self, first, broken)? {
+                    // The surface bends within the longer step, which would pass for a jump.
+                    if self.own_step && self.factor > 1.0 {
+                        self.change_step(1.0);
+                        return Ok(None);
+                    }
+                    let rough = self.roughness_along(&line())?;
+                    if let Rough::Noise(size) = rough {
+                        if size > MORE_NOISE * self.noise {
+                            if self.take_noise(size) {
+                                return Ok(None);
+                            }
+                            // The differences may be further apart now.
+                            others = OTHER_PRODUCT_STEPS.into_iter();
+                            continue;
+                        }
+                    }
+                    if keep(self, first, rough)? {
                         found.push(first.drain(..).map(|(along, _)| along).collect());
                         break;
                     }
-                    if broken == Break::Smooth {
+                    if !rough.jumps() {
                         return Err(self.shorten_step(nominal));
                     }
                     self.jumped = true;
@@ -5057,11 +5148,67 @@ impl EngineSurface {
                 sides = self.many(&around(x, unit, factor))?;
             }
         }
-        Ok(found)
+        Ok(Some(found))
     }
 
-    /// What jumps on a smooth path, which `at` gives from 0 to 1
-    /// and a little beyond. `levels` are the numbers of intervals to cut it into.
+    /// Keep the noise of the forces. The first time, products take a longer step from here on
+    /// where the run chooses it and the noise is worth it. Whether they do.
+    fn take_noise(&mut self, size: f64) -> bool {
+        let first = self.noise == 0.0;
+        self.noise = size;
+        let longer = (LONGER_STEPS.into_iter().zip(NOISE_FOR_LONGER_STEPS))
+            .find(|(_, from)| size >= *from)
+            .filter(|_| first && self.own_step && self.factor == 1.0 && !self.jumped);
+        let Some((factor, _)) = longer else {
+            return false;
+        };
+        self.change_step(factor);
+        true
+    }
+
+    fn change_step(&mut self, factor: f64) {
+        self.factor = factor;
+        self.mixed = None;
+        self.ready.clear();
+        self.alone.clear();
+    }
+
+    /// Whether the two differences of a product may carry noise that is worth a longer step.
+    ///
+    /// The change of the energy misses the integral of the gradients by the cube of the step on
+    /// a smooth surface. That cancels between a step and twice of it, and what is left is the
+    /// noise of the four gradients along the line.
+    fn may_be_noisy(&self, differences: &[(Vec<f64>, f64)], widths: &[f64]) -> bool {
+        let ([(_, narrow), (_, wide)], [step, _]) = (differences, widths) else {
+            return false;
+        };
+        let typical = (2.0_f64 * (4.0 + 64.0)).sqrt() * step * NOISE_FOR_LONGER_STEPS[1];
+        (wide - 8.0 * narrow).abs() >= typical
+    }
+
+    /// See [`Pes::lengthen_steps`]. The noise is measured on the line of a product, once.
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        const NODES: i32 = 8;
+        let norm = length(v);
+        if !self.own_step || self.measured || self.factor != 1.0 || norm <= f64::EPSILON {
+            return Ok(false);
+        }
+        let line = |node: i32| -> Vec<f64> {
+            let place = 2.0 * FOUR_CALL_STEP_BOHR * f64::from(node) / f64::from(NODES);
+            (x.iter().zip(v))
+                .map(|(x, v)| x + place * v / norm)
+                .collect()
+        };
+        let points: Vec<_> = (-NODES..=NODES).map(line).collect();
+        let size = line_noise::noise_on(&self.many(&points)?)?;
+        // More than noise can be says nothing about the noise elsewhere.
+        self.measured = size <= LARGEST_NOISE;
+        let worth_it = self.measured && size >= NOISE_FOR_LONGER_STEPS[1];
+        Ok(worth_it && self.take_noise(size))
+    }
+
+    /// How rough the energy and the gradient are on a path, which `at` gives from 0 to 1 and a
+    /// little beyond. `levels` are the numbers of intervals to cut it into.
     ///
     /// The fifth differences of values at even distances `h` are `h⁵` times the fifth
     /// derivative where the surface is smooth, and shrink by 32 with half the distance. A jump
@@ -5069,12 +5216,16 @@ impl EngineSurface {
     /// smooth part adds hardly changes from one to the next and cannot hide that, so no jump
     /// above a fifth of the limits is left once all of them are below. The path is longer
     /// by four intervals at both ends, for a jump next to an end to be in five of them too.
-    fn breaks(&mut self, levels: &[i32], at: impl Fn(f64) -> Vec<f64>) -> Result<Break, SiError> {
-        const BINOMIALS: [f64; 6] = [-1.0, 5.0, -10.0, 10.0, -5.0, 1.0];
+    /// Noise is in all of them.
+    fn roughness(
+        &mut self,
+        levels: &[i32],
+        at: impl Fn(f64) -> Vec<f64>,
+    ) -> Result<Rough, SiError> {
         let finest = levels[levels.len() - 1];
         let mut known = std::collections::BTreeMap::new();
         let mut before = f64::INFINITY;
-        let mut found = Break::Energy;
+        let mut rough = Rough::Jump;
         for &intervals in levels {
             let stride = finest / intervals;
             let nodes: Vec<i32> = (-4..=intervals + 4).map(|node| node * stride).collect();
@@ -5084,89 +5235,108 @@ impl EngineSurface {
                     entry.insert(self.one(&point)?);
                 }
             }
-            let (mut largest, mut of_energy) = (0.0_f64, 0.0_f64);
-            for window in nodes.windows(BINOMIALS.len()) {
-                let mut energy = 0.0;
-                let mut gradient = vec![0.0; known[&nodes[0]].1.len()];
-                for (node, weight) in window.iter().zip(BINOMIALS) {
-                    let (value, slopes) = &known[node];
-                    energy += weight * value;
-                    for (sum, slope) in gradient.iter_mut().zip(slopes) {
-                        *sum += weight * slope;
-                    }
-                }
-                let energy = energy.abs() / LARGEST_ENERGY_JUMP;
-                let size = energy.max(length(&gradient) / SMALLEST_GRADIENT_JUMP);
-                if !size.is_finite() {
-                    return Ok(Break::Energy);
-                }
-                (largest, of_energy) = (largest.max(size), of_energy.max(energy));
-            }
-            if largest <= 1.0 {
-                return Ok(Break::Smooth);
-            }
-            found = if of_energy <= 1.0 {
-                Break::Slope
-            } else {
-                Break::Energy
+            let course: Vec<_> = nodes.iter().map(|node| known[node].clone()).collect();
+            let (differences, noise) = fifth_differences(&course);
+            let size = |(energy, gradient): &(f64, f64)| {
+                (energy / LARGEST_ENERGY_JUMP).max(gradient / SMALLEST_GRADIENT_JUMP)
             };
-            // Half the distance leaves a jump as large as it was.
+            let mut sizes: Vec<f64> = differences.iter().map(size).collect();
+            if !sizes.iter().all(|size| size.is_finite()) {
+                return Ok(Rough::Jump);
+            }
+            sizes.sort_by(f64::total_cmp);
+            let (median, largest) = (sizes[sizes.len() / 2], sizes[sizes.len() - 1]);
+            if largest <= 1.0 {
+                return Ok(Rough::Not);
+            }
+            let even = largest <= EVENLY_ROUGH * median && noise <= LARGEST_NOISE;
+            let energies = differences.iter().map(|(energy, _)| energy);
+            rough = match energies.fold(0.0, |most: f64, e| most.max(*e)) <= LARGEST_ENERGY_JUMP {
+                true if even => Rough::Noise(noise),
+                true => Rough::Kink,
+                false => Rough::Jump,
+            };
+            // Half the distance leaves a jump, or noise, as large as it was.
             if largest > 0.5 * before {
-                break;
+                return Ok(rough);
             }
             before = largest;
         }
-        Ok(found)
+        Ok(rough)
     }
 
-    /// Whether the energy or the gradient jumps, see [`Self::breaks`].
-    fn jumps(&mut self, levels: &[i32], at: impl Fn(f64) -> Vec<f64>) -> Result<bool, SiError> {
-        Ok(self.breaks(levels, at)? != Break::Smooth)
+    /// How rough the surface is on `line`. One that jumped before does so everywhere.
+    fn roughness_along(&mut self, line: &Line) -> Result<Rough, SiError> {
+        if self.jumped {
+            return Ok(Rough::Jump);
+        }
+        self.roughness(&LINE_INTERVALS, |share| line.at(share))
     }
 
     /// A step that fits everywhere, in place of one that some products could not take. The
     /// surface has no jump where the last one of them was. A jump there can be beside the
     /// orbit, so it says nothing about other products, and [`Self::check_orbit`] looks for
-    /// one on the orbit.
+    /// one on the orbit. Where it found none, the last line is not asked: it can reach a jump
+    /// past the end of the orbit while the step was too long for the other products.
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
-        let before = self.shortened;
+        let before = self.factor;
         if let Some(line) = self.mixed.take().filter(|_| self.own_step && !self.jumped) {
-            if !self.jumps(&LINE_INTERVALS, |share| line.at(share))? {
-                self.shorten();
+            let rough = if self.smooth_orbit {
+                Rough::Not
+            } else {
+                self.roughness(&LINE_INTERVALS, |share| line.at(share))?
+            };
+            match rough {
+                Rough::Not => {
+                    self.shorten();
+                }
+                Rough::Noise(size) if size > self.noise => {
+                    self.take_noise(size);
+                }
+                Rough::Noise(_) | Rough::Kink | Rough::Jump => (),
             }
         }
-        Ok(self.shortened < before)
+        Ok(self.factor != before)
     }
 
     /// The step of the products where it is not the first one, in bohr.
-    fn shorter_step(&self) -> Option<f64> {
-        (self.shortened < 1.0 && !self.jumped).then(|| self.step_factor() * FOUR_CALL_STEP_BOHR)
+    fn changed_step(&self) -> Option<f64> {
+        (self.step_factor() != 1.0).then(|| self.step_factor() * FOUR_CALL_STEP_BOHR)
     }
 
     fn can_be_shorter(&self) -> bool {
-        self.own_step && self.shortened > SHORTEST_STEP
+        self.own_step && self.factor > SHORTEST_STEP
     }
 
-    fn shorten(&mut self) {
-        if self.can_be_shorter() {
-            self.take_step((SHORTER_STEP * self.shortened).max(SHORTEST_STEP));
+    /// Take the next shorter step, where the run chooses it and has one.
+    fn shorten(&mut self) -> bool {
+        let shorter = self.can_be_shorter();
+        if shorter {
+            // A longer step for noise goes back to the first one.
+            let next = (SHORTER_STEP * self.factor).clamp(SHORTEST_STEP, 1.0);
+            self.change_step(if self.factor > 1.0 { 1.0 } else { next });
         }
-    }
-
-    fn take_step(&mut self, share: f64) {
-        self.shortened = share;
-        self.ready.clear();
-        self.alone.clear();
+        shorter
     }
 
     /// Refuse an orbit on which the surface jumps, where the products have a shorter step. The
     /// step was too long where a product failed first, and the jump can be at another place that
     /// the shorter displacements do not reach.
+    ///
+    /// With the first step nothing is refused. Where products took different steps, the first
+    /// one then stays for an orbit with a jump.
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
-        if self.shortened == 1.0 || self.jumped {
+        let first_step = self.factor >= 1.0;
+        if self.jumped || first_step && self.mixed.is_none() {
             return Ok(());
         }
-        self.jumped = self.jumps(&ORBIT_INTERVALS, |share| at(share * std::f64::consts::PI))?;
+        let rough = self.roughness(&ORBIT_INTERVALS, |share| at(share * std::f64::consts::PI))?;
+        if first_step {
+            self.mixed.take_if(|_| rough.jumps());
+            self.smooth_orbit = rough == Rough::Not;
+            return Ok(());
+        }
+        self.jumped = rough.jumps();
         if !self.jumped {
             return Ok(());
         }
@@ -5179,9 +5349,7 @@ impl EngineSurface {
     /// smooth surface. Where the run chose the step, it is shorter from here on, and the caller
     /// starts again.
     fn shorten_step(&mut self, failed: f64) -> SiError {
-        if self.can_be_shorter() {
-            self.shorten();
-        } else {
+        if !self.shorten() {
             self.too_long = true;
         }
         self.surface_at_fault(format!(
@@ -5207,7 +5375,7 @@ impl EngineSurface {
         if self.jumped {
             1.0
         } else {
-            self.shortened
+            self.factor
         }
     }
 
@@ -5219,8 +5387,10 @@ impl EngineSurface {
         let (change, larger) = (length(&change), length(narrow).max(length(wide)));
         // Numbers that are not finite pass, and the caller refuses them. A shorter step gets no
         // more room for the noise of the curvature than the first one.
+        let typical = (5.0 / 8.0 * narrow.len() as f64).sqrt() * self.noise / step;
         let apart = change > LARGEST_STEP_CHANGE * larger.max(self.largest_curvature)
-            && 2.0 * step * change > SMALLEST_GRADIENT_JUMP * self.step_factor();
+            && 2.0 * step * change > SMALLEST_GRADIENT_JUMP * self.step_factor().min(1.0)
+            && change > NOISE_ROOM * typical;
         if !apart {
             self.largest_curvature = self.largest_curvature.max(larger);
         }
@@ -5234,22 +5404,23 @@ impl EngineSurface {
         method: HvpMethod,
         step: f64,
     ) -> Result<Vec<Vec<f64>>, SiError> {
-        let step = self.step_factor() * step;
         let refuse = |_: &mut Self, _: &[_], _| Ok(false);
-        let along: Vec<Vec<f64>> = if method == HvpMethod::TwoCall {
-            let all =
-                self.central_differences(pairs, &[step], step, |_, d, _| energies_fit(d), refuse)?;
-            all.into_iter().flatten().collect()
-        } else {
-            let widths = [step, 2.0 * step];
-            let all = self.central_differences(
-                pairs,
-                &widths,
-                step,
-                |engine, d, factor| engine.steps_agree(&d[0].0, &d[1].0, factor * step),
-                refuse,
-            )?;
-            all.iter().map(|d| fourth_order(&d[0], &d[1])).collect()
+        let along: Vec<Vec<f64>> = loop {
+            let step = self.step_factor() * step;
+            let products = if method == HvpMethod::TwoCall {
+                self.central_differences(pairs, &[step], step, |_, d, _| energies_fit(d), refuse)?
+                    .map(|all| all.into_iter().flatten().collect())
+            } else {
+                let widths = [step, 2.0 * step];
+                let fit = |engine: &mut Self, d: &[(Vec<f64>, f64)], factor: f64| {
+                    engine.steps_agree(&d[0].0, &d[1].0, factor * step)
+                };
+                self.central_differences(pairs, &widths, step, fit, refuse)?
+                    .map(|all| all.iter().map(|d| fourth_order(&d[0], &d[1])).collect())
+            };
+            if let Some(products) = products {
+                break products;
+            }
         };
         let products = along.into_iter().zip(pairs);
         Ok(products
@@ -5271,27 +5442,31 @@ impl EngineSurface {
         step: f64,
         orbit: Option<&dyn Fn(f64) -> Vec<f64>>,
     ) -> Result<Vec<Row>, SiError> {
-        let step = self.step_factor() * step;
-        let widths = [0.5 * step, step, 2.0 * step];
         let used = if method == HvpMethod::TwoCall { 2 } else { 3 };
         let mut kink = None;
-        let keep = |engine: &mut Self, first: &[(Vec<f64>, f64)], broken| {
-            let (Some(orbit), [_, run, wide]) = (orbit, first) else {
-                return Ok(false);
+        let all = loop {
+            let step = self.step_factor() * step;
+            let widths = [0.5 * step, step, 2.0 * step];
+            let keep = |engine: &mut Self, first: &[(Vec<f64>, f64)], rough: Rough| {
+                let (Some(orbit), [_, run, wide]) = (orbit, first) else {
+                    return Ok(false);
+                };
+                if rough == Rough::Jump || !engine.steps_agree(&run.0, &wide.0, step) {
+                    return Ok(false);
+                }
+                if !rough.jumps() && kink.is_none() {
+                    let at = |share: f64| orbit(share * std::f64::consts::PI);
+                    kink = Some(engine.roughness(&ORBIT_INTERVALS, at)? == Rough::Kink);
+                }
+                let kept = rough == Rough::Kink || kink == Some(true);
+                engine.kept_a_kink |= kept;
+                Ok(kept)
             };
-            if broken == Break::Energy || !engine.steps_agree(&run.0, &wide.0, step) {
-                return Ok(false);
+            let fit = |_: &mut Self, d: &[(Vec<f64>, f64)], _| energies_fit(d);
+            if let Some(all) = self.central_differences(pairs, &widths[..used], step, fit, keep)? {
+                break all;
             }
-            if broken == Break::Smooth && kink.is_none() {
-                let at = |share: f64| orbit(share * std::f64::consts::PI);
-                kink = Some(engine.breaks(&ORBIT_INTERVALS, at)? == Break::Slope);
-            }
-            let kept = broken == Break::Slope || kink == Some(true);
-            engine.kept_a_kink |= kept;
-            Ok(kept)
         };
-        let fit = |_: &mut Self, d: &[_], _| energies_fit(d);
-        let all = self.central_differences(pairs, &widths[..used], step, fit, keep)?;
         let orders = |(mut d, (_, v)): (Vec<Vec<f64>>, &Row)| {
             let norm = length(v);
             d.iter_mut().flatten().for_each(|value| *value *= norm);
@@ -5508,6 +5683,8 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
     gate.set_product(move |x, v| lock_engine(&curvature)?.product(source, x, v));
     let path = Arc::clone(&handle);
     gate.set_orbit_check(move |at| lock_engine(&path)?.check_orbit(at));
+    let longer = Arc::clone(&handle);
+    gate.set_lengthen(move |x, v| lock_engine(&longer)?.lengthen_steps(x, v));
     let mixed = Arc::clone(&handle);
     gate.set_mixed_step(move || lock_engine(&mixed)?.shorten_a_mixed_step());
     let step = Arc::clone(&handle);
@@ -5672,7 +5849,7 @@ fn compared_step_error(
         let mut engine = lock_engine(handle)?;
         if engine.untried.0 == beta {
             if let Some(step) = engine.untried.1.pop() {
-                engine.take_step(step);
+                engine.change_step(step);
             }
         }
         return Ok(0.0);
@@ -5724,7 +5901,14 @@ fn compared_step_error(
         .map_err(failed)?;
         return Ok(0.0);
     }
-    let noise = products.noise() * product_noise(order) / step;
+    let (noise, step) = {
+        let engine = lock_engine(handle)?;
+        (
+            products.noise().max(engine.noise),
+            engine.step_factor() * step,
+        )
+    };
+    let noise = noise * product_noise(order) / step;
     let Differenced::Along { orbit, change, .. } = products else {
         return saddle_step_error(system, beta, order, noise, pairs).map_err(failed);
     };
@@ -5735,7 +5919,7 @@ fn compared_step_error(
     let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
     // A barrier that needs a shorter step is so narrow that few samples meet or
     // miss it by chance. They then have to suffice where nothing else was measured.
-    let narrow = lock_engine(handle)?.shorter_step().is_some();
+    let narrow = lock_engine(handle)?.step_factor() < 1.0;
     let points = if narrow && change.is_none() {
         *STEP_ERROR_POINTS.end()
     } else {
@@ -5770,7 +5954,8 @@ fn seek_step(
 ) -> Result<(), SiError> {
     let (first, refused) = {
         let mut engine = lock_engine(handle)?;
-        if engine.jumped || !engine.can_be_shorter() {
+        // Noise that asked for a longer step grows with every shorter one.
+        if engine.jumped || engine.factor > 1.0 || !engine.can_be_shorter() {
             return Ok(());
         }
         engine.sought = match engine.sought {
@@ -5781,13 +5966,13 @@ fn seek_step(
         if engine.sought == Sought::InVain {
             return Ok(());
         }
-        (engine.shortened, engine.shorter_step() == refused)
+        (engine.factor, engine.changed_step() == refused)
     };
     let mut at = |share: f64| {
-        lock_engine(handle)?.take_step(share);
+        lock_engine(handle)?.change_step(share);
         let measured = error(*STEP_ERROR_POINTS.start());
         // The products of the comparison can find the step too long, and shorten it.
-        let too_long = measured.is_err() && lock_engine(handle)?.shortened < share;
+        let too_long = measured.is_err() && lock_engine(handle)?.factor < share;
         if too_long {
             return Ok(f64::INFINITY);
         }
@@ -5816,7 +6001,7 @@ fn seek_step(
     let step = *found.as_ref().unwrap_or(&first);
     let mut engine = lock_engine(handle)?;
     engine.untried = (beta, vec![step, first]);
-    engine.take_step(step);
+    engine.change_step(step);
     found.map(|_| ())
 }
 
@@ -5830,7 +6015,7 @@ fn improve_step(
     {
         let mut engine = lock_engine(handle)?;
         let hopeless = engine.jumped || engine.kept_a_kink;
-        if hopeless || engine.shortened < 1.0 || !engine.can_be_shorter() {
+        if hopeless || engine.factor != 1.0 || !engine.can_be_shorter() {
             return Ok(());
         }
         engine.shorten();
@@ -5846,7 +6031,7 @@ fn improve_step(
 fn first_step(handle: &EngineHandle) -> Result<(), SiError> {
     let mut engine = lock_engine(handle)?;
     engine.jumped = false;
-    engine.take_step(1.0);
+    engine.change_step(1.0);
     Ok(())
 }
 
@@ -5857,9 +6042,9 @@ fn engine_stats(gate: &mut EngineGate, handle: &EngineHandle) -> SurfaceSnapshot
         (forces.0, forces.1, engine.exact_products, engine.hessians)
     });
     let other_steps = engine.as_ref().map_or(0, |engine| engine.other_steps);
-    let shorter_step = engine.and_then(|engine| engine.shorter_step());
+    let changed_step = engine.and_then(|engine| engine.changed_step());
     SurfaceSnapshot {
-        shorter_step,
+        changed_step,
         other_steps,
         force_calls: counts.map(|(calls, ..)| calls),
         engine_calls: counts.map(|(_, rounds, ..)| rounds),
@@ -5935,6 +6120,13 @@ impl Pes for WorkflowOracle {
         match self {
             Self::Cbe(pes) => pes.shorten_a_mixed_step(),
             Self::Rgpot(pes) => pes.shorten_a_mixed_step(),
+        }
+    }
+
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        match self {
+            Self::Cbe(pes) => pes.lengthen_steps(x, v),
+            Self::Rgpot(pes) => pes.lengthen_steps(x, v),
         }
     }
 
@@ -6078,7 +6270,7 @@ fn gpridge_stats(
             (forces.0, forces.1, engine.exact_products, engine.hessians)
         });
     SurfaceSnapshot {
-        shorter_step: None,
+        changed_step: None,
         other_steps: 0,
         force_calls: counts.map(|(calls, ..)| calls),
         engine_calls: counts.map(|(_, rounds, ..)| rounds),
@@ -6467,7 +6659,7 @@ mod tests {
     #[test]
     fn engine_calls_are_split_between_the_row_and_the_bend() {
         let counted = |force_calls| SurfaceSnapshot {
-            shorter_step: None,
+            changed_step: None,
             other_steps: 0,
             force_calls: Some(force_calls),
             engine_calls: Some(force_calls / 50),
@@ -6661,6 +6853,44 @@ mod tests {
             0
         }
 
+        thread_local! {
+            /// Error of the forces of [`rough`] in hartree/bohr.
+            pub static FORCE_ERROR: Cell<f64> = const { Cell::new(0.0) };
+        }
+        /// Height of [`rough`] in hartree. Its width is 1 bohr.
+        pub const ROUGH_HEIGHT: f64 = 0.02;
+
+        /// A smooth barrier along x and two vibrations. The forces have an error that changes
+        /// from one geometry to the next.
+        unsafe extern "C" fn rough(
+            _: *mut RgpotEnginePot,
+            _: c_long,
+            r: *const f64,
+            _: *const c_int,
+            forces: *mut f64,
+            energy: *mut f64,
+            _: *mut f64,
+            _: *const f64,
+            _: Option<CoordTransformFn>,
+            _: *mut c_void,
+        ) -> c_int {
+            use super::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
+            unsafe {
+                let place = (*r.cast::<[f64; 3]>()).map(|x| x * ANGSTROM_TO_BOHR);
+                let [x, y, z] = place;
+                let top = ROUGH_HEIGHT / x.cosh().powi(2);
+                *energy = (top + 0.05 * y * y + 0.08 * z * z) / EV_TO_HARTREE;
+                let slopes = [-2.0 * x.tanh() * top, 0.1 * y, 0.16 * z];
+                let phase = 1.0e6 * (x + 1.7 * y + 2.3 * z);
+                *forces.cast::<[f64; 3]>() = [0, 1, 2].map(|i| {
+                    let turn = (phase * f64::from(i + 2).sqrt() + f64::from(i)).sin();
+                    let error = FORCE_ERROR.get() * 2.0_f64.sqrt() * turn;
+                    -(slopes[i as usize] + error) * ANGSTROM_TO_BOHR / EV_TO_HARTREE
+                });
+            }
+            0
+        }
+
         /// Most geometries that [`batched`] answers in one call.
         pub const ROOM: usize = 5;
 
@@ -6767,6 +6997,10 @@ mod tests {
             open(EngineSymbols::new(version, create, destroy, narrow))
         }
 
+        pub fn rough_barrier() -> super::EngineSurface {
+            open(EngineSymbols::new(version, create, destroy, rough))
+        }
+
         pub fn surface(exact: bool) -> super::EngineSurface {
             let mut symbols = EngineSymbols::new(version, create, destroy, force);
             if exact {
@@ -6790,13 +7024,16 @@ mod tests {
                 ready: std::collections::VecDeque::new(),
                 alone: Vec::new(),
                 own_step: false,
-                shortened: 1.0,
+                factor: 1.0,
+                noise: 0.0,
+                measured: false,
                 sought: super::Sought::No,
                 untried: (0.0, Vec::new()),
                 jumped: false,
                 kept_a_kink: false,
                 other_steps: 0,
                 mixed: None,
+                smooth_orbit: false,
                 too_long: false,
                 misfit: None,
                 beside: Vec::new(),
@@ -7100,7 +7337,7 @@ mod tests {
         assert!(matches!(later, ProductError::Unknown(_)), "{later:?}");
 
         // After a shorter step the orbit is searched for a jump.
-        lock_engine(&handle).expect("engine").shortened = 0.25;
+        lock_engine(&handle).expect("engine").factor = 0.25;
         quartic::NO_ANSWER.set(true);
         let failed = ask(None).expect("rate");
         quartic::NO_ANSWER.set(false);
@@ -7170,7 +7407,7 @@ mod tests {
         assert!(error.contains("no jump"), "{error}");
         assert!(engine.calls < 3 * 160, "{}", engine.calls);
         let shorter = product(&mut engine).expect("a shorter step");
-        assert_eq!(engine.shortened, 0.25);
+        assert_eq!(engine.factor, 0.25);
         assert!((shorter[0] / exact - 1.0).abs() < 1e-2, "{shorter:?}");
 
         // Jumps of the slope or of the energy at random places and of random sizes, from the
@@ -7199,18 +7436,113 @@ mod tests {
                 let error = error.to_string();
                 assert!(error.contains("one smooth surface"), "{jump:?}: {error}");
             }
-            assert_eq!(engine.shortened, 1.0);
+            assert_eq!(engine.factor, 1.0);
             let line = |share: f64| vec![0.01 * (2.0 * share - 1.0), 0.0, 0.0];
-            assert!(
-                engine.jumps(&LINE_INTERVALS, line).expect("line"),
-                "{jump:?}"
-            );
+            let rough = engine.roughness(&LINE_INTERVALS, line).expect("line");
+            assert!(rough.jumps(), "{jump:?}");
         }
         quartic::JUMP.set([0.0; 3]);
     }
 
-    /// A symmetric Eckart barrier that is narrower than the first displacements.
-    fn narrow_config(temperatures: &[f64], strictness: Strictness) -> WorkflowConfig {
+    /// Noise is in every part of a path, a jump in one, and both together are a jump.
+    #[test]
+    fn noise_takes_longer_steps_and_is_told_from_a_jump() {
+        let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
+        let products = |engine: &mut EngineSurface| -> Vec<f64> {
+            (0..12)
+                .map(|n| {
+                    let x = [0.03 * f64::from(n), 0.01, -0.02];
+                    let product = engine
+                        .product(source, &x, &[1.0, 0.4, -0.3])
+                        .expect("product");
+                    let top = 2.0 * quartic::ROUGH_HEIGHT / x[0].cosh().powi(2);
+                    let bend = top * (2.0 - 3.0 / x[0].cosh().powi(2));
+                    [bend, 0.04, -0.048]
+                        .iter()
+                        .zip(product)
+                        .fold(0.0, |most: f64, (exact, got)| most.max((exact - got).abs()))
+                })
+                .collect()
+        };
+        for (noise, factor) in [
+            (0.0, 1.0),
+            (3.0e-8, 1.0),
+            (6.0e-7, 4.0),
+            (3.0e-6, 4.0),
+            (3.0e-5, 8.0),
+        ] {
+            quartic::FORCE_ERROR.set(noise);
+            let mut engine = quartic::rough_barrier();
+            engine.own_step = true;
+            let missed = products(&mut engine);
+            assert_eq!(engine.factor, factor, "{noise:e}");
+            // One measurement of 17 calls at most, and no product twice after it.
+            assert!(engine.calls <= 12 * 4 + 17 + 4 * 4, "{}", engine.calls);
+            let room = 4.0 * noise / (factor * FOUR_CALL_STEP_BOHR) + 1.0e-5;
+            let (_, last) = missed.split_at(6);
+            assert!(
+                last.iter().all(|error| *error < room),
+                "{noise:e}: {missed:?}"
+            );
+            if factor > 1.0 {
+                assert!(
+                    (0.5..2.0).contains(&(engine.noise / noise)),
+                    "{}",
+                    engine.noise
+                );
+            }
+
+            // A step that was given stays, and noise does not refuse its products.
+            let mut given = quartic::rough_barrier();
+            products(&mut given);
+            assert_eq!(given.factor, 1.0);
+        }
+
+        // Longer steps that do not fit the surface go back.
+        quartic::FORCE_ERROR.set(0.0);
+        let mut engine = quartic::narrow_barrier();
+        (engine.own_step, engine.factor) = (true, 4.0);
+        let mut ask = || {
+            engine
+                .product(source, &[0.0; 3], &[1.0, 0.0, 0.0])
+                .map(|_| ())
+        };
+        let tries = (0..4).position(|_| ask().is_ok());
+        assert_eq!((tries, engine.factor), (Some(1), 0.25));
+    }
+
+    /// The saddle alone leaves more than 0.05 of `ln κ` uncertain. The bar holds that.
+    #[test]
+    fn a_saddle_that_noise_hides_has_a_rate_with_a_larger_bar() {
+        let rate = |noise: f64| {
+            quartic::FORCE_ERROR.set(noise);
+            let mut surface = quartic::rough_barrier();
+            surface.own_step = true;
+            let config = barrier_config(&[150.0], Strictness::Production);
+            let mut rows = barrier_rows(&config, 1.0 * AMU, quartic::ROUGH_HEIGHT, surface, 0).0;
+            quartic::FORCE_ERROR.set(0.0);
+            let mut row = rows.remove(0);
+            row.stopping_bar.compare(1.0e-4, row.formula, row.status);
+            row
+        };
+        let clean = rate(0.0);
+        assert_eq!(clean.stopping_bar.target_met, Some(true));
+        let exact = clean.ln_kappa.expect("a rate");
+        for noise in [1.0e-6, 1.0e-5, 3.0e-5] {
+            let row = rate(noise);
+            let bar = row.stopping_bar.total.expect("a bar");
+            let value = row.ln_kappa.expect("a rate");
+            assert_eq!(row.stopping_bar.target_met, Some(false));
+            assert!(
+                (value - exact).abs() <= bar,
+                "{noise:e}: {value} {exact} {bar}"
+            );
+            assert!(row.evaluations.hvp_step_bohr > Some(FOUR_CALL_STEP_BOHR));
+        }
+    }
+
+    /// A run on a barrier of three coordinates.
+    fn barrier_config(temperatures: &[f64], strictness: Strictness) -> WorkflowConfig {
         let mut config: WorkflowConfig = toml::from_str(
             r#"
                 temperatures = [900.0]
@@ -7228,11 +7560,25 @@ mod tests {
         config
     }
 
-    /// The rows of the narrow barrier and the calls of its engine. The engine fails at
-    /// question `stops` of the monitor.
+    /// The rows of a symmetric Eckart barrier that is narrower than the first displacements,
+    /// and the calls of its engine. The engine fails at question `stops` of the monitor.
     fn narrow_rows(
         config: &WorkflowConfig,
         own_step: bool,
+        stops: usize,
+    ) -> (Vec<RateRecord>, u64) {
+        let mut surface = quartic::narrow_barrier();
+        surface.own_step = own_step;
+        let height = quartic::NARROW[0] * EV_TO_HARTREE;
+        barrier_rows(config, quartic::MASS.get() * AMU, height, surface, stops)
+    }
+
+    /// The same for a barrier of the given `height` in hartree.
+    fn barrier_rows(
+        config: &WorkflowConfig,
+        mass: f64,
+        height: f64,
+        surface: EngineSurface,
         stops: usize,
     ) -> (Vec<RateRecord>, u64) {
         // Any run that makes a report to fill.
@@ -7243,15 +7589,12 @@ mod tests {
         let geometry = Geometry {
             symbols: vec!["Hg".to_string()],
             coordinates_bohr: vec![0.0; 3],
-            masses_au: vec![quartic::MASS.get() * AMU; 3],
+            masses_au: vec![mass; 3],
             cell_angstrom: [0.0; 9],
             periodic_axes: [false; 3],
             fixed: vec![false; 3],
         };
-        let height = quartic::NARROW[0] * EV_TO_HARTREE;
         let source = HvpSource::new(HvpMethod::FourCall, None).expect("source");
-        let mut surface = quartic::narrow_barrier();
-        surface.own_step = own_step;
         let (mut gate, handle) = surface_gate(surface, source);
         let mut report = execute(&proton, WorkflowCommand::Rate).expect("report");
         report.results.clear();
@@ -7282,7 +7625,7 @@ mod tests {
 
     #[test]
     fn a_row_starts_again_with_a_shorter_step() {
-        let config = narrow_config(&[900.0, 700.0], Strictness::Production);
+        let config = barrier_config(&[900.0, 700.0], Strictness::Production);
         let mass = 200.0 * AMU;
         let [height, width] = quartic::NARROW;
         let (height, width) = (height * EV_TO_HARTREE, width * ANGSTROM_TO_BOHR);
@@ -7322,12 +7665,7 @@ mod tests {
                 }
                 let refusal = row.plain_refusal.or(row.refusal).expect("a refusal");
                 let reason = refusal.reason;
-                let cause = if wider > 1.0 {
-                    "product_noise"
-                } else {
-                    STEP_TOO_LONG
-                };
-                assert!(reason.contains(cause), "{reason}");
+                assert!(reason.contains(STEP_TOO_LONG), "{reason}");
             }
             let (rows, calls) = run(true);
             assert_eq!(rows.len(), 2);
@@ -7353,10 +7691,11 @@ mod tests {
         quartic::WIDER.set(1.9);
         let colder = |own_step| {
             let row = run(own_step).0.pop().expect("the colder row");
+            // A row whose own orbit is refused can still have the uniform rate.
             (row.ln_kappa, row.plain_refusal.or(row.refusal))
         };
         let reason = colder(false).1.expect("a refusal").reason;
-        assert!(reason.contains("product_noise"), "{reason}");
+        assert!(reason.contains(STEP_TOO_LONG), "{reason}");
         let value = colder(true).0.expect("a rate");
         let known = known(1.0 / (KB_DEFAULT * 700.0));
         assert!((value - known).abs() < 6.0e-5, "{value} {known}");
@@ -7370,8 +7709,8 @@ mod tests {
         quartic::JUMP.set([0.0187, 1.7e-4, 0.0]);
         quartic::WIDER.set(0.0134 / quartic::NARROW[1]);
         let row = |config: &WorkflowConfig| narrow_rows(config, true, 0).0.pop().expect("a row");
-        let certified = row(&narrow_config(&[597.1], Strictness::Certified));
-        let mut config = narrow_config(&[597.1], Strictness::Production);
+        let certified = row(&barrier_config(&[597.1], Strictness::Certified));
+        let mut config = barrier_config(&[597.1], Strictness::Production);
         config.determinant = crate::DeterminantRoute::Interpolated;
         let found = row(&config);
         quartic::JUMP.set([0.0; 3]);
@@ -7388,6 +7727,23 @@ mod tests {
         assert!(forces < 20_000, "{forces}");
     }
 
+    /// A shorter step fits the last product that needed another one, and would be refused for
+    /// the kink on the orbit. The points gave a rate with the first step, and it stays.
+    #[test]
+    fn a_kink_on_the_orbit_costs_no_rate_from_points() {
+        quartic::JUMP.set([0.0150, 1.02e-3, 0.0]);
+        quartic::WIDER.set(0.0199 / quartic::NARROW[1]);
+        let mut config = barrier_config(&[274.8], Strictness::Production);
+        config.determinant = crate::DeterminantRoute::Interpolated;
+        let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+        quartic::JUMP.set([0.0; 3]);
+        quartic::WIDER.set(1.0);
+        let value = row.ln_kappa.expect("a rate");
+        let bar = row.stopping_bar.total.expect("a bar");
+        assert!((value - 24.568_244_2).abs() <= bar, "{value} {bar:e}");
+        assert_eq!(row.evaluations.hvp_step_bohr, None);
+    }
+
     /// Displacements meet a kink that the orbit does not reach. That is no jump for the other
     /// products, and points that give a rate with the first step keep it.
     #[test]
@@ -7399,7 +7755,7 @@ mod tests {
         for (width, kelvin, kink, certified) in rows {
             quartic::JUMP.set(kink);
             quartic::WIDER.set(width / quartic::NARROW[1]);
-            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            let mut config = barrier_config(&[kelvin], Strictness::Production);
             config.determinant = crate::DeterminantRoute::Interpolated;
             let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
             quartic::JUMP.set([0.0; 3]);
@@ -7424,7 +7780,7 @@ mod tests {
         ] {
             quartic::JUMP.set(kink);
             quartic::WIDER.set(width / quartic::NARROW[1]);
-            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            let mut config = barrier_config(&[kelvin], Strictness::Production);
             config.determinant = crate::DeterminantRoute::Interpolated;
             let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
             quartic::JUMP.set([0.0; 3]);
@@ -7451,7 +7807,7 @@ mod tests {
         ] {
             quartic::JUMP.set(kink);
             quartic::WIDER.set(width / quartic::NARROW[1]);
-            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            let mut config = barrier_config(&[kelvin], Strictness::Production);
             config.determinant = crate::DeterminantRoute::Interpolated;
             let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
             quartic::JUMP.set([0.0; 3]);
@@ -7493,7 +7849,7 @@ mod tests {
             if let Ok(found) = found {
                 let (run, half) = &found[0];
                 assert!((run[0] - half[0]).abs() > 1.0e-3, "{found:?}");
-                assert!(!engine.jumped && engine.shortened == 1.0);
+                assert!(!engine.jumped && engine.factor == 1.0);
             }
         }
     }
@@ -7505,7 +7861,7 @@ mod tests {
         quartic::JUMP.set([0.02, 1.0e-3, 0.0]);
         quartic::WIDER.set(1.6);
         quartic::STIFFER.set(100.0);
-        let mut config = narrow_config(&[562.5], Strictness::Production);
+        let mut config = barrier_config(&[562.5], Strictness::Production);
         let mut row = |route| {
             config.determinant = route;
             narrow_rows(&config, true, 0).0.pop().expect("a row")
@@ -7569,7 +7925,7 @@ mod tests {
     fn enough_samples_tell_the_step_error_of_an_interpolated_row() {
         let products = |wider: f64, kelvin: f64| {
             quartic::WIDER.set(wider);
-            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            let mut config = barrier_config(&[kelvin], Strictness::Production);
             config.determinant = crate::DeterminantRoute::Interpolated;
             let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
             quartic::WIDER.set(1.0);
@@ -7592,7 +7948,7 @@ mod tests {
     #[test]
     fn a_certified_row_starts_again_with_a_shorter_step() {
         quartic::WIDER.set(1.9);
-        let certified = narrow_config(&[700.0], Strictness::Certified);
+        let certified = barrier_config(&[700.0], Strictness::Certified);
         // A failure that is found where a certified row is refused for noise. Three
         // questions come before the rows.
         let row = narrow_rows(&certified, false, 4).0.pop().expect("a row");
@@ -7610,7 +7966,7 @@ mod tests {
         let rows = |kelvin: &[f64], width: f64, kink: [f64; 3], own_step: bool| {
             quartic::JUMP.set(kink);
             quartic::WIDER.set(width / quartic::NARROW[1]);
-            let mut config = narrow_config(kelvin, Strictness::Production);
+            let mut config = barrier_config(kelvin, Strictness::Production);
             config.determinant = crate::DeterminantRoute::Interpolated;
             let rows = narrow_rows(&config, own_step, 0).0;
             quartic::JUMP.set([0.0; 3]);
@@ -7670,7 +8026,7 @@ mod tests {
             let mut surface = quartic::narrow_barrier();
             surface.own_step = own_step;
             let (_, handle) = surface_gate(surface, source);
-            let share = || lock_engine(&handle).expect("engine").shortened;
+            let share = || lock_engine(&handle).expect("engine").factor;
             let measure = |_| Ok(bend * share().powi(4) + noise / share());
             improve_step(&handle, bend + noise, measure).expect("a measurement");
             assert_eq!(share(), step, "{bend} {noise}");
@@ -7682,7 +8038,7 @@ mod tests {
         let (_, handle) = surface_gate(surface, source);
         let failed = improve_step(&handle, 1.0, |_| Err(SiError::runtime("no answer")));
         assert!(failed.is_err());
-        assert_eq!(lock_engine(&handle).expect("engine").shortened, 1.0);
+        assert_eq!(lock_engine(&handle).expect("engine").factor, 1.0);
     }
 
     #[test]
@@ -7690,7 +8046,7 @@ mod tests {
         let row = |wider: f64, noise: f64| {
             quartic::WIDER.set(wider);
             quartic::NOISE.set(noise);
-            let config = narrow_config(&[700.0 / wider], Strictness::Certified);
+            let config = barrier_config(&[700.0 / wider], Strictness::Certified);
             narrow_rows(&config, true, 0).0.pop().expect("a row")
         };
         // The narrower barrier needs the shorter step.
@@ -7718,7 +8074,7 @@ mod tests {
         quartic::WIDER.set(wider);
         quartic::MASS.set(1.0);
         let row = |kelvin: f64, strictness: Strictness| {
-            let config = narrow_config(&[kelvin], strictness);
+            let config = barrier_config(&[kelvin], strictness);
             narrow_rows(&config, true, 0).0.pop().expect("a row")
         };
         assert_eq!(row(2300.0, Strictness::Certified).status, "ok");
@@ -7756,7 +8112,7 @@ mod tests {
             let mut surface = quartic::narrow_barrier();
             surface.own_step = own_step;
             let (_, handle) = surface_gate(surface, source);
-            let share = || lock_engine(&handle).expect("engine").shortened;
+            let share = || lock_engine(&handle).expect("engine").factor;
             let mut steps = Vec::new();
             for &(beta, bend, noise) in rows {
                 let error = |_| Ok(bend * share().powi(4) + noise / share());
@@ -7789,23 +8145,23 @@ mod tests {
         lock_engine(&long).expect("engine").own_step = true;
         let error = |_| {
             let mut engine = lock_engine(&long)?;
-            let share = engine.shortened;
+            let share = engine.factor;
             if share > 0.3 {
                 return Err(engine.shorten_step(share));
             }
             Ok(1e-5 * share.powi(4))
         };
         seek_step(&long, 1.0, None, error).expect("a search");
-        assert_eq!(lock_engine(&long).expect("engine").shortened, 0.125);
+        assert_eq!(lock_engine(&long).expect("engine").factor, 0.125);
         // The row has not been tried with the shorter step that it has by now.
         for (refused, share) in [(None, 0.25), (Some(0.25 * FOUR_CALL_STEP_BOHR), 0.125)] {
             let (_, handle) = surface_gate(quartic::narrow_barrier(), source);
             lock_engine(&handle).expect("engine").own_step = true;
-            lock_engine(&handle).expect("engine").take_step(0.25);
+            lock_engine(&handle).expect("engine").change_step(0.25);
             seek_step(&handle, 1.0, refused, |_| Ok(1e-9)).expect("a search");
-            assert_eq!(lock_engine(&handle).expect("engine").shortened, share);
+            assert_eq!(lock_engine(&handle).expect("engine").factor, share);
         }
-        assert_eq!(lock_engine(&handle).expect("engine").shortened, 1.0);
+        assert_eq!(lock_engine(&handle).expect("engine").factor, 1.0);
     }
 
     #[test]
@@ -8135,7 +8491,7 @@ mod tests {
     #[test]
     fn a_refused_row_takes_no_surface_delta() {
         let before = SurfaceSnapshot {
-            shorter_step: None,
+            changed_step: None,
             other_steps: 0,
             force_calls: Some(10),
             engine_calls: Some(2),
@@ -8145,7 +8501,7 @@ mod tests {
             gp: Some(gp_stats([1, 2, 3, 4, 5, 6, 7])),
         };
         let after = SurfaceSnapshot {
-            shorter_step: None,
+            changed_step: None,
             other_steps: 0,
             force_calls: Some(18),
             engine_calls: Some(3),
@@ -8301,7 +8657,7 @@ mod tests {
         );
 
         let before = SurfaceSnapshot {
-            shorter_step: None,
+            changed_step: None,
             other_steps: 0,
             force_calls: Some(10),
             engine_calls: Some(2),
@@ -8311,7 +8667,7 @@ mod tests {
             gp: Some(gp_stats([1, 2, 3, 4, 5, 6, 7])),
         };
         let after = SurfaceSnapshot {
-            shorter_step: None,
+            changed_step: None,
             other_steps: 0,
             force_calls: Some(18),
             engine_calls: Some(3),
@@ -10401,6 +10757,18 @@ mod tests {
         assert!(reason.contains("at least 4000 times smaller"), "{reason}");
         bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
         assert_eq!((bar.target_met, bar.above_target), (Some(true), None));
+
+        // The orbit needs a third of this noise, and the whole bar 85 times less.
+        let mut bar = StoppingBar {
+            total: Some(0.85),
+            force_noise: Some(3e-6),
+            force_noise_allowed: Some(1e-6),
+            ..StoppingBar::default()
+        };
+        bar.compare(1e-2, Some(RateFormula::Gaussian), "ok");
+        assert_eq!(bar.force_noise_allowed, Some(3e-6 * 1e-2 / 0.85));
+        let reason = bar.above_target.expect("a reason");
+        assert!(reason.contains("at least 90 times smaller"), "{reason}");
     }
 
     #[test]

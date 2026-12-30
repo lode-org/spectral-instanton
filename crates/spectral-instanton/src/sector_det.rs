@@ -6751,6 +6751,9 @@ const MOST_SOFT_UNKNOWNS: usize = 600;
 /// Largest part of its eigenvalue that the waves may leave out of a soft mode. The
 /// response is then at most a factor two off, which the margins hold.
 const SOFT_MODE_ERROR: f64 = 0.5;
+/// The same for a mode at rest, as a part of the distance to the next mode. Its largest
+/// square is then at most 7 % too low.
+const SHAPE_ERROR: f64 = 0.01;
 
 /// How the logarithm of the ratio responds to a change of the curvature's
 /// integral over the half period, in first order: `½ ‖Fᵀ δS F‖₁`, where `F Fᵀ`
@@ -6792,17 +6795,23 @@ impl GridLevels<'_> {
     }
 }
 
-/// The mode in which the orbit itself is unstable, as a sum of waves of the Neumann
-/// sector.
+/// The mode in which the orbit itself is unstable, as a sum of waves of its `sector`.
 ///
 /// On a cold path it is the velocity of the orbit up to its eigenvalue, which goes to
 /// zero with the temperature. The time steps shift both alike, and the even sector takes
 /// off the shift of the velocity, its zero mode in the Dirichlet sector. Only what the
 /// two do not share leaves an error.
+///
+/// The response to that stays finite while the eigenvalue falls below every error of
+/// the samples. At a crossing it is at most `ψ²/ω`, where `ψ` is the velocity and `ω`
+/// the frequency with which it dies away ([`rate_of_rest`]), and elsewhere no more than
+/// that of the mean curvature. A path that rests at both ends has `ψ` for its mode and
+/// `ω` for the eigenvalue.
 struct OwnMode {
+    sector: Boundary,
     parts: Vec<f64>,
     /// The velocity as a sum of waves of the Dirichlet sector, if that is its only zero
-    /// mode.
+    /// mode and the path does not rest at both ends.
     velocity: Option<Vec<f64>>,
     /// Magnitude of the eigenvalue, in units of the half period `T⁻²`.
     eigenvalue: f64,
@@ -6956,7 +6965,7 @@ impl OwnMode {
                     };
                     let taken = (self.velocity.as_deref())
                         .map_or(0.0, |velocity| along(Boundary::Dirichlet, velocity));
-                    let along = along(Boundary::Neumann, &self.parts) - taken;
+                    let along = along(self.sector, &self.parts) - taken;
                     seen.add(weight, vec![along]);
                 }
             }
@@ -7156,9 +7165,10 @@ where
         )?;
         let mut soft = SoftModes::default();
         let mut resolved = true;
+        // The Dirichlet sector has the velocity, which the Neumann sector asks for.
         for (sector, known) in [
-            (Boundary::Neumann, &problem.neumann),
             (Boundary::Dirichlet, &problem.dirichlet),
+            (Boundary::Neumann, &problem.neumann),
         ] {
             let operator = SectorWaves {
                 sector,
@@ -7166,16 +7176,75 @@ where
                 half,
                 dim,
             };
-            resolved &= operator.soft_modes(waves, &mean, known, place, &mut soft)?;
+            let rest = match (sector, &soft.zero_modes[..]) {
+                (Boundary::Neumann, [velocity]) => {
+                    let mirrored = quarter_reflection.is_some();
+                    rate_of_rest(velocity, waves, stretches, mirrored, half, dim)
+                }
+                _ => None,
+            };
+            resolved &= operator.soft_modes(waves, &mean, known, place, rest, &mut soft)?;
         }
         if resolved || waves == most {
             if let (Some((_, own)), [_]) = (&mut soft.own, &soft.zero_modes[..]) {
-                own.velocity = soft.zero_modes.pop();
+                if matches!(own.sector, Boundary::Neumann) {
+                    own.velocity = soft.zero_modes.pop();
+                }
             }
             return Ok(soft);
         }
         waves = (2 * waves).min(most);
     }
+}
+
+/// The frequency, in units of `1/T`, with which the `velocity` of an orbit dies away on
+/// both sides of its crossing, the lower one of the two. `None` where it does not come to
+/// rest within the half period, or where the curvature along it is not known there.
+fn rate_of_rest(
+    velocity: &[f64],
+    waves: usize,
+    stretches: &[StretchNodes],
+    mirrored: bool,
+    half: f64,
+    dim: usize,
+) -> Option<f64> {
+    /// Part of its largest value that the velocity has fallen to.
+    const AT_REST: f64 = 1.0e-3;
+    /// Least time at rest, in units of `1/ω`.
+    const LONG: f64 = 2.0;
+    let steps = 4 * waves;
+    let at = |n: usize| Boundary::Dirichlet.sum_at(velocity, dim, n as f64 / steps as f64);
+    let speeds: Vec<f64> = (0..=steps).map(|n| norm(&at(n))).collect();
+    let (crossing, most) =
+        (speeds.iter().copied().enumerate()).max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let rests = |n: &usize| speeds[*n] < AT_REST * most;
+    let before = (0..crossing).rev().find(rests)?;
+    let after = (crossing..=steps).find(rests)?;
+    let rate = |n: usize| -> Option<f64> {
+        let time = n as f64 / steps as f64;
+        let nodes = stretches
+            .iter()
+            .flat_map(|StretchNodes { stretch, values }| {
+                let times =
+                    (0..values.len()).map(|k| (stretch.start + stretch.h * k as f64) / half);
+                times.zip(values)
+            });
+        let (_, omega) =
+            nodes.min_by(|(a, _), (b, _)| (a - time).abs().total_cmp(&(b - time).abs()))?;
+        let along = at(n);
+        let turned = omega.chunks_exact(dim).zip(&along);
+        let square = turned
+            .map(|(row, part)| part * dot(row, &along))
+            .sum::<f64>();
+        let rate = half * (square / dot(&along, &along)).sqrt();
+        (rate * time.min(1.0 - time) >= LONG).then_some(rate)
+    };
+    // The mirrored half has no samples, and rests as the other one does.
+    let first = rate(before)?;
+    if mirrored {
+        return Some(first);
+    }
+    Some(first.min(rate(after)?))
 }
 
 /// `T² (−∂² + Ω)` of one sector between its waves. A row or column is a wave times
@@ -7207,13 +7276,15 @@ impl SectorWaves<'_> {
 
     /// Adds the soft modes among the first `waves` to `soft`, and tells whether the
     /// waves resolve all of them. `mean` is the [`mean_frame`], and `known` holds the
-    /// zero modes at the `place` of the match.
+    /// zero modes at the `place` of the match. The orbit's own mode has the `rest` of
+    /// [`rate_of_rest`] in place of its eigenvalue, if there is one.
     fn soft_modes(
         &self,
         waves: usize,
         mean: &Array2<f64>,
         known: &SectorModes,
         place: f64,
+        rest: Option<f64>,
         soft: &mut SoftModes,
     ) -> Result<bool, SiError> {
         let size = waves * self.dim;
@@ -7232,6 +7303,11 @@ impl SectorWaves<'_> {
             (values, vectors) = linalg::eigh(&without(matrix, &zero_modes), size)?;
         }
         let left_out = self.left_out(&vectors, size)?;
+        let unstable = match self.sector {
+            Boundary::Neumann => self.own_mode(&values, &vectors, &soft.zero_modes),
+            Boundary::Dirichlet => None,
+        };
+        let peaks = self.peaks(&vectors, waves)?;
         let mut resolved = true;
         for (column, (value, left_out)) in values.iter().zip(left_out).enumerate() {
             let mode: Vec<f64> = vectors.iter().skip(column).step_by(size).copied().collect();
@@ -7239,14 +7315,27 @@ impl SectorWaves<'_> {
             if zero > 0.5 {
                 continue;
             }
-            let peak = self.peak(&mode, waves);
-            let square = dot(&peak, &peak);
-            let along: f64 = (mean.t().dot(&ndarray::aview1(&peak)).iter())
+            let peak = &peaks[column];
+            let square = dot(peak, peak);
+            let along: f64 = (mean.t().dot(&ndarray::aview1(peak)).iter())
                 .map(|part| part * part)
                 .sum();
             let counts = |value: f64| square * square > along * value;
-            // The first of the Neumann sector is the one along the path.
-            let own = column == 0 && *value < 0.0 && matches!(self.sector, Boundary::Neumann);
+            let own = unstable == Some(column);
+            if let (true, Some(rate), [velocity]) = (own, rest, &soft.zero_modes[..]) {
+                // Only its shape matters, and the next mode is `ω²` away.
+                resolved &= left_out <= SHAPE_ERROR * rate * rate;
+                let weight = rate.sqrt().recip();
+                let largest = peak.iter().map(|part| weight * part).collect();
+                let mode = OwnMode {
+                    sector: Boundary::Dirichlet,
+                    parts: velocity.clone(),
+                    velocity: None,
+                    eigenvalue: rate,
+                };
+                soft.own = Some((largest, mode));
+                continue;
+            }
             let value = value.abs();
             if left_out > SOFT_MODE_ERROR * value {
                 resolved &= !counts(value - left_out);
@@ -7255,6 +7344,7 @@ impl SectorWaves<'_> {
                 let largest = peak.iter().map(|part| weight * part).collect();
                 if own {
                     let mode = OwnMode {
+                        sector: Boundary::Neumann,
                         parts: mode,
                         velocity: None,
                         eigenvalue: value.max(f64::EPSILON),
@@ -7271,12 +7361,77 @@ impl SectorWaves<'_> {
         Ok(resolved)
     }
 
-    /// A `mode` at the time where it is largest.
-    fn peak(&self, mode: &[f64], waves: usize) -> Vec<f64> {
-        (0..=4 * waves)
-            .map(|at| (self.sector).sum_at(mode, self.dim, at as f64 / (4 * waves) as f64))
-            .max_by(|a, b| norm(a).total_cmp(&norm(b)))
-            .unwrap_or_default()
+    /// The column of the Neumann `vectors` in which the orbit itself is unstable.
+    ///
+    /// On a cold path it is the velocity of the orbit, the zero mode of the Dirichlet
+    /// sector, up to its eigenvalue. That falls exponentially with the temperature, far
+    /// below the error of the samples, and its sign then says nothing. On a warm path the
+    /// two differ, and it is the one mode with an eigenvalue below zero.
+    fn own_mode(&self, values: &[f64], vectors: &[f64], velocity: &[Vec<f64>]) -> Option<usize> {
+        let size = values.len();
+        let mut shared = vec![0.0; size];
+        for velocity in velocity {
+            // The velocity in the waves of this sector: `∫ cos(aπt) sin(bπt) dt` is
+            // `2b / π(b² − a²)` for an odd `a + b`, and zero otherwise.
+            let mut along = vec![0.0; size];
+            for (j, along) in along.chunks_exact_mut(self.dim).enumerate() {
+                let a = self.sector.wave(j);
+                for (k, parts) in velocity.chunks_exact(self.dim).enumerate() {
+                    let b = Boundary::Dirichlet.wave(k);
+                    if (a + b) % 2 == 0 {
+                        continue;
+                    }
+                    let (a, b) = (a as f64, b as f64);
+                    let height = self.sector.height(j) * Boundary::Dirichlet.height(k);
+                    let weight = height * 2.0 * b / (std::f64::consts::PI * (b * b - a * a));
+                    for (sum, part) in along.iter_mut().zip(parts) {
+                        *sum += weight * part;
+                    }
+                }
+            }
+            for (column, shared) in shared.iter_mut().enumerate() {
+                let mode = vectors.iter().skip(column).step_by(size);
+                *shared += mode.zip(&along).map(|(a, b)| a * b).sum::<f64>().powi(2);
+            }
+        }
+        // No two modes can share more than half of the velocity.
+        let velocity = shared.iter().position(|shared| *shared > 0.5);
+        velocity.or_else(|| {
+            values
+                .first()
+                .is_some_and(|value| *value < 0.0)
+                .then_some(0)
+        })
+    }
+
+    /// Each of the `modes`, the columns of a matrix, at the time where it is largest.
+    fn peaks(&self, modes: &[f64], waves: usize) -> Result<Vec<Vec<f64>>, SiError> {
+        let size = waves * self.dim;
+        let modes = ArrayView2::from_shape((size, size), modes)
+            .map_err(|_| SiError::runtime("the soft modes do not fit their waves"))?;
+        let times = 4 * waves;
+        let heights = Array2::from_shape_fn((times + 1, waves), |(at, k)| {
+            self.sector.at(k, at as f64 / times as f64)
+        });
+        // One table for each direction, with a row for each time.
+        let along: Vec<Array2<f64>> = (0..self.dim)
+            .map(|a| heights.dot(&modes.slice(ndarray::s![a..;self.dim, ..])))
+            .collect();
+        let peak = |mode: usize| {
+            let square = |at: usize| {
+                along
+                    .iter()
+                    .map(|part| part[[at, mode]].powi(2))
+                    .sum::<f64>()
+            };
+            let squares = (0..=times).map(square).enumerate();
+            let (at, _) = squares.fold(
+                (0, -1.0),
+                |most, next| if next.1 > most.1 { next } else { most },
+            );
+            along.iter().map(|part| part[[at, mode]]).collect()
+        };
+        Ok((0..size).map(peak).collect())
     }
 
     /// How much lower the eigenvalue of each of the `modes`, the columns of a matrix
@@ -11178,6 +11333,70 @@ mod tests {
         Ok(())
     }
 
+    /// The eigenvalue of the unstable mode falls below the error of the samples on a
+    /// cold path. The mode is then still the velocity, whatever sign the samples give the
+    /// eigenvalue, and the frequency at rest stands in for it.
+    #[test]
+    fn the_unstable_mode_is_known_by_the_velocity() -> Result<(), SiError> {
+        // The curvature along the velocity `sech(rate (t − ½))`, with `t` from 0 to 1.
+        let found = |rate: f64, error: f64| -> Result<SoftModes, SiError> {
+            let mut problem = SectorProblem {
+                dim: 1,
+                ..pair_problem(false)
+            };
+            let half = 0.5 * problem.beta;
+            problem.dirichlet = SectorModes {
+                psi: vec![1.0],
+                psi_dot: vec![0.0],
+                norm: vec![2.0 * half / rate],
+                count: 1,
+            };
+            let mut record = waved_record(0.0, 0.0, half);
+            let nodes = record.nodes.as_mut().expect("nodes");
+            let StretchNodes { stretch, values } = &mut nodes[0];
+            (stretch.steps, stretch.h) = (1000, half / 1000.0);
+            *values = (0..=1000)
+                .map(|n| {
+                    let bound = (rate * (f64::from(n) / 1000.0 - 0.5))
+                        .cosh()
+                        .powi(2)
+                        .recip();
+                    vec![(rate * rate * (1.0 - 2.0 * bound) + error) / (half * half)]
+                })
+                .collect();
+            let ends = 0.5 * (values[0][0] + values[1000][0]);
+            let sum = stretch.h * (values.iter().map(|value| value[0]).sum::<f64>() - ends);
+            soft_modes(&[sum], Some(&record), None, &problem)
+        };
+        for rate in [30.0, 60.0, 120.0] {
+            for error in [-1.0e-6, -1.0e-9, 0.0, 1.0e-9, 1.0e-6] {
+                let soft = found(rate, error)?;
+                assert!(soft.modes.is_empty(), "{rate} {error}: {:?}", soft.modes);
+                let (largest, own) = soft.own.expect("the unstable mode");
+                assert!(
+                    (own.eigenvalue / rate - 1.0).abs() < 0.01,
+                    "{rate}: {}",
+                    own.eigenvalue
+                );
+                // `ψ²/ω` with `ψ² = ω/2` at the crossing.
+                let response = largest[0] * largest[0];
+                assert!(
+                    (2.0 * response - 1.0).abs() < 0.07,
+                    "{rate} {error}: {response}"
+                );
+            }
+        }
+        // This path does not come to rest, and its eigenvalue is well above the error.
+        let (_, own) = found(8.0, 0.0)?.own.expect("the unstable mode");
+        assert!(own.velocity.is_some());
+        assert!(
+            own.eigenvalue > 1.0e-2 && own.eigenvalue < 1.0,
+            "{}",
+            own.eigenvalue
+        );
+        Ok(())
+    }
+
     /// A narrow bump in the middle of the half period, with the integral of its square one.
     fn crossing(time: f64) -> f64 {
         let width = 0.05;
@@ -11197,6 +11416,7 @@ mod tests {
                 .collect()
         };
         OwnMode {
+            sector: Boundary::Neumann,
             parts: parts(Boundary::Neumann),
             velocity: known.then(|| parts(Boundary::Dirichlet)),
             eigenvalue: 0.01,

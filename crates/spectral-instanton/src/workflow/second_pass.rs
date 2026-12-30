@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use super::crossover::{counted, integrated_formula, is_asked, take_over, waits, UniformCalls};
+use super::crossover::{
+    counted, integrated_formula, is_asked, take_over, waits, UniformCalls, WIDEST_BAR,
+};
 use super::rate_constant::HARTREE_TO_KCAL_MOL;
 use super::saddle::{locate_within, Target};
 use super::{
@@ -15,7 +17,7 @@ use crate::loose_modes::LooseModes;
 use crate::ridge_line::{self, RidgeLine};
 use crate::two_passes::{
     between, compare, holds_both, image, pointer, second_valley, shared_rate, straightens, Anchor,
-    Kind, Other, Pass, Pointer, Probe, Valley,
+    Kind, Other, Pass, Pointer, Probe, Shared, Valley,
 };
 use crate::uniform_rate::known_saddle;
 use crate::units::BOHR_TO_ANGSTROM;
@@ -315,6 +317,7 @@ pub(super) fn add<P: Pes>(
                 share,
                 &mut anchor,
             )
+            .and_then(with_known_error)
         });
         row.second_pass = Some(match rate {
             Ok(rate) => {
@@ -392,6 +395,17 @@ pub(super) fn add<P: Pes>(
         });
         row.wall_seconds += started.elapsed().as_secs_f64();
     }
+}
+
+/// A rate whose bar leaves everything open is none, and the one of the orbit stays.
+fn with_known_error(rate: Shared) -> Result<Shared, SiError> {
+    let bar = rate.model + rate.numerical;
+    if bar <= WIDEST_BAR {
+        return Ok(rate);
+    }
+    Err(SiError::runtime(format!(
+        "its error of {bar:.1} says nothing about it"
+    )))
 }
 
 /// What the levels on the line over a low ridge say of a rate that has only one pass.
@@ -847,6 +861,23 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    #[test]
+    fn a_rate_whose_bar_says_nothing_is_none() {
+        let known = |model| {
+            with_known_error(Shared {
+                ln_kappa: 72.3,
+                numerical: 0.1,
+                model,
+                hessians: 12,
+                second_side: 0.9,
+                ridge: 1.0e-3,
+            })
+        };
+        assert!(known(4.0).is_ok());
+        let why = known(136.0).err().expect("no rate").to_string();
+        assert!(why.contains("136.1"), "{why}");
     }
 
     #[test]

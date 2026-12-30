@@ -30,7 +30,7 @@ use crate::{
 const SAME_RATE: f64 = 0.1;
 const SAME_RATE_WITHIN: f64 = 0.05;
 /// Widest bar of a rate that is `ok`, a factor of 150.
-const WIDEST_BAR: f64 = 5.0;
+pub(super) const WIDEST_BAR: f64 = 5.0;
 /// Distance in `ln κ` between a plain rate next to the crossover and the one
 /// its neighbours give that marks the plain one as wrong.
 const NEIGHBOUR_TOLERANCE: f64 = 0.1;

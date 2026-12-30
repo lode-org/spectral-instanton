@@ -20,6 +20,9 @@ const LINE_LEVELS: usize = 6;
 /// says no more about it.
 const SMALLEST_CHANGE: f64 = 0.1;
 
+/// How close two atoms may come on the line, by the smaller of their distances at its ends.
+const CLOSEST: f64 = 0.75;
+
 /// Smallest share of a bar that is worth a part of its own.
 pub(crate) const SMALLEST_SHARE: f64 = 0.01;
 
@@ -76,6 +79,8 @@ pub(crate) fn along(energy: &[f64], gradient: &[f64], velocity: &[f64]) -> Resul
 ///
 /// A surface that needs no calls is a model made from the points of an orbit. It has
 /// an error of its own off that orbit, so there a misfit below the limit means nothing.
+/// Nor does it where the line takes atoms through each other, as it does to an orbit that
+/// an internal rotation has turned to the other side of the axis.
 pub(crate) fn from_saddle<P: Pes>(
     pes: &mut P,
     (x_ts, e_ts): (&[f64], f64),
@@ -98,8 +103,13 @@ pub(crate) fn from_saddle<P: Pes>(
     else {
         return Ok((0.0, 0));
     };
-    let model = pes.values_without_surface_calls();
-    let enough = if model { LARGEST_ENERGY_JUMP } else { enough };
+    let only_refused = pes.values_without_surface_calls()
+        || atoms_meet(&path[nearest * d..(nearest + 1) * d], x_ts);
+    let enough = if only_refused {
+        LARGEST_ENERGY_JUMP
+    } else {
+        enough
+    };
     let rise = energy[nearest] - e_ts;
     let mut trapezoid = 0.5 * dot(&gradient[nearest * d..(nearest + 1) * d], &line);
     let mut row = vec![trapezoid];
@@ -150,8 +160,30 @@ pub(crate) fn from_saddle<P: Pes>(
             break;
         }
     }
-    let fits = model || misfit <= enough;
+    let fits = only_refused || misfit <= enough;
     Ok((if fits { 0.0 } else { misfit }, taken as u64))
+}
+
+/// Whether two atoms come closer than [`CLOSEST`] on the straight way from `from` to `to`.
+fn atoms_meet(from: &[f64], to: &[f64]) -> bool {
+    let between = |x: &[f64], i: usize, j: usize| -> Vec<f64> {
+        (0..3).map(|k| x[3 * j + k] - x[3 * i + k]).collect()
+    };
+    let atoms = from.len() / 3;
+    (0..atoms).any(|i| {
+        (i + 1..atoms).any(|j| {
+            let (start, end) = (between(from, i, j), between(to, i, j));
+            let way: Vec<f64> = end.iter().zip(&start).map(|(b, a)| b - a).collect();
+            let length = dot(&way, &way);
+            if !(length > 0.0) {
+                return false;
+            }
+            let s = (-dot(&start, &way) / length).clamp(0.0, 1.0);
+            let near: Vec<f64> = start.iter().zip(&way).map(|(a, w)| a + s * w).collect();
+            let at_the_ends = dot(&start, &start).min(dot(&end, &end));
+            dot(&near, &near) < CLOSEST * CLOSEST * at_the_ends
+        })
+    })
 }
 
 pub(crate) fn no_gradient() -> SiError {
@@ -333,6 +365,17 @@ mod tests {
             miss > smooth.bar && miss <= jumped.bar,
             "{miss:e} {jumped:?}"
         );
+    }
+
+    #[test]
+    fn a_line_through_the_axis_of_a_turn_takes_atoms_through_each_other() {
+        let turned = |angle: f64| {
+            let (sine, cosine) = angle.to_radians().sin_cos();
+            [0.0, 0.0, 0.0, 0.0, 0.0, 2.8, 2.0 * cosine, 2.0 * sine, 3.3]
+        };
+        for (angle, meets) in [(0.0, false), (60.0, false), (120.0, true), (180.0, true)] {
+            assert_eq!(atoms_meet(&turned(0.0), &turned(angle)), meets, "{angle}");
+        }
     }
 
     #[test]

@@ -1096,7 +1096,14 @@ fn charge_harmonic_modes(row: &mut RateRecord, counts: f64) {
         return;
     }
     let made = soft_shift(row).filter(|_| harmonic);
-    let made = made.map(|shift| (shift + counts).abs());
+    let made = made.map(|shift| shift + counts);
+    // What lies beyond the end of the integral would make it larger.
+    let cut = (row.bend.as_ref()).and_then(|bend| bend.integrated.bar.cut);
+    let rest = made
+        .zip(cut)
+        .map(|(shift, cut)| (shift + cut).abs() - shift.abs());
+    let rest = rest.unwrap_or(0.0).max(0.0);
+    let made = made.map(f64::abs);
     // Beside a refused integral the warning says that the bar has no shift.
     let refused = (row.bend.as_ref()).is_some_and(|bend| bend.integrated.ln_kappa.is_none());
     let guessed = harmonic && made.is_none() && !refused;
@@ -1112,7 +1119,7 @@ fn charge_harmonic_modes(row: &mut RateRecord, counts: f64) {
     let Some(bar) = &mut best.bar else {
         return;
     };
-    *bar += (gap.unwrap_or(0.0) + beside.unwrap_or(0.0) - held).max(0.0);
+    *bar += (gap.unwrap_or(0.0) + rest + beside.unwrap_or(0.0) - held).max(0.0);
     if let Some(gap) = made {
         let _ = write!(
             best.reason,
@@ -1120,6 +1127,12 @@ fn charge_harmonic_modes(row: &mut RateRecord, counts: f64) {
              {gap:.2}{}, which the bar contains",
             with_counts(counts)
         );
+        if rest >= 0.005 {
+            let _ = write!(
+                best.reason,
+                ". It ends early, and the bar also contains the {rest:.2} that can lie beyond"
+            );
+        }
     }
     if let Some((shift, error)) = guessed {
         let _ = write!(
@@ -1979,6 +1992,29 @@ pub(super) mod tests {
             let best = row.recommended.as_ref().unwrap();
             assert_eq!(best.bar, None);
             assert!(!best.reason.contains("the bar contains"), "{}", best.reason);
+        }
+    }
+
+    #[test]
+    fn what_lies_beyond_an_integral_that_is_not_used_is_in_the_bar() {
+        // What lies beyond makes the integral larger, so it can only take away from a
+        // shift down.
+        for (integrated, cut, expected) in [
+            (80.0625, 0.05, 0.1125),
+            (80.0625, 0.001, 0.0635),
+            (79.9375, 0.05, 0.0625),
+            (79.99, 0.05, 0.04),
+        ] {
+            let mut row = row(80.0, integrated);
+            let part = &mut row.bend.as_mut().expect("a bend").integrated.bar;
+            part.cut = Some(cut);
+            row.recommended = Some(best(Formula::Plain, 80.0));
+            settle(&turning(), &mut row);
+            let best = row.recommended.expect("a rate");
+            let bar = best.bar.expect("a bar");
+            assert!((bar - 0.1 - expected).abs() < 1.0e-12, "{best:?}");
+            let named = expected - (integrated - 80.0_f64).abs() > 0.005;
+            assert_eq!(best.reason.contains("can lie beyond"), named, "{best:?}");
         }
     }
 

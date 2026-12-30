@@ -4313,7 +4313,7 @@ mod tests {
             .chain((0..20).map(|i| 40.0 + f64::from(i * i)))
             .collect();
         let found = |sector: &Sector| -> Vec<f64> {
-            let none = vec![0.0; sector.d];
+            let none = vec![0.0; sector.m * sector.d];
             let pairs = bends_of(sector, &none, &none).expect("pairs");
             (pairs.iter())
                 .map(|pair| (10.0 * pair.value).round() / 10.0)

@@ -12,7 +12,7 @@
 //! of the orbit. It shows how much of the rate one resonance carries.
 
 use crate::bend::{dot, is_pair};
-use crate::bend_states::{states_left_out, Slice, HALF};
+use crate::bend_states::{left_out_beside, states_left_out, Slice, HALF};
 use crate::cbe;
 use crate::cold::{system_motion, ColdSystem};
 use crate::error::SiError;
@@ -55,6 +55,12 @@ const END_BAR: f64 = WAVENUMBER;
 const SEPARATE_END_BAR: f64 = 30.0 * WAVENUMBER;
 /// Modes below this do not relax along the bend.
 const SLOW_MODE: f64 = 150.0 * WAVENUMBER;
+/// Steps that bring the stiff modes to rest beside a displaced bend, and the part of the
+/// displacement below which they are there.
+const RELAXATIONS: usize = 20;
+const AT_REST: f64 = 0.01;
+/// Part of the bend that the two modes taken for it have to hold where it is displaced.
+const STILL_THE_BEND: f64 = 0.5;
 /// Difference between the two sides of a path that is taken as symmetric.
 const MIRRORED: f64 = WAVENUMBER;
 /// Least quartic term that holds a bend with a negative force constant. One that is
@@ -128,7 +134,7 @@ pub struct PathEnd {
 }
 
 /// One point of the path. Energies are relative to the saddle.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Station {
     s: f64,
     energy: f64,
@@ -138,11 +144,40 @@ struct Station {
     /// Squared frequency of the bend.
     bend: f64,
     quartic: f64,
+    /// `None` where the bend is lost among the other modes when it is displaced.
+    beside: Option<Beside>,
     /// Lowest squared frequency of all modes across the path.
     softest: f64,
     /// Lowest squared frequency of all modes, that along the path included.
     lowest: f64,
     turns: Turns,
+}
+
+/// Frequencies of all modes across the path but the bend, with the bend at rest and
+/// displaced by `reach` to each side. Empty where the bend has become free motion.
+#[derive(Clone, Debug, Default)]
+struct Beside {
+    rest: Vec<f64>,
+    displaced: [Vec<f64>; 2],
+    reach: f64,
+}
+
+impl Beside {
+    /// Change of the free energy of these modes over the square of the bend. A mode below
+    /// [`SLOW_MODE`] counts as one of that frequency, because a mode that becomes a
+    /// rotation has no such limit.
+    fn change(&self, beta: f64) -> f64 {
+        if self.rest.is_empty() {
+            return 0.0;
+        }
+        let free = |modes: &[f64]| -> f64 {
+            (modes.iter().map(|mode| mode.max(SLOW_MODE)))
+                .map(|mode| 0.5 * mode + (-(-beta * mode).exp()).ln_1p() / beta)
+                .sum()
+        };
+        let [up, down] = self.displaced.each_ref().map(|modes| free(modes));
+        (0.5 * (up + down) - free(&self.rest)) / self.reach.powi(2)
+    }
 }
 
 /// Principal moments of inertia, the smallest first, and their axes.
@@ -221,12 +256,24 @@ impl From<NoPath> for SiError {
     }
 }
 
-/// The bend across the path at the saddle.
+/// How much higher `ln κ` is with the integral over the amplitude of the bend than with
+/// its exact states.
 #[derive(Clone, Copy, Debug)]
+pub(crate) struct StatesLeftOut {
+    /// For the potential of the bend alone. At least zero.
+    pub own: f64,
+    /// What the change of the other modes along the bend adds. It is negative where they
+    /// become softer, and `None` where it is not known.
+    pub beside: Option<f64>,
+}
+
+/// The bend across the path at the saddle.
+#[derive(Clone, Debug)]
 pub(crate) struct SaddleBend {
     /// The inverse temperature of the crossover.
     pub crossover: f64,
     slice: Slice,
+    beside: Option<Beside>,
 }
 
 impl SaddleBend {
@@ -237,13 +284,16 @@ impl SaddleBend {
                 square: saddle.bend,
                 quartic: saddle.quartic,
             },
+            beside: saddle.beside.clone(),
         }
     }
 
     /// What [`BendPath::states_left_out`] gives without the path. `None` where the
     /// states are not known.
-    pub(crate) fn states_left_out(&self, beta: f64) -> Option<f64> {
-        part_of_states(beta, &[raised(self.slice)?; HALF])
+    pub(crate) fn states_left_out(&self, beta: f64) -> Option<StatesLeftOut> {
+        let beside = self.beside.as_ref().map(|modes| [modes.change(beta); HALF]);
+        let half = [raised(self.slice)?; HALF];
+        part_of_states(beta, &half, beside.as_ref().map(|change| &change[..]))
     }
 }
 
@@ -296,7 +346,7 @@ pub(crate) fn bend_path<P: Pes>(
         s: 0.0,
         energy: 0.0,
         slope: 0.0,
-        ..middle
+        ..middle.clone()
     }];
     let mut shapes = [Vec::new(), Vec::new()];
     for (sign, shape) in [-1.0, 1.0].into_iter().zip(&mut shapes) {
@@ -460,6 +510,7 @@ impl<P: Pes> Walker<'_, P> {
             others: 0.0,
             bend: 0.0,
             quartic: 0.0,
+            beside: Some(Beside::default()),
             softest: (values[..kept].iter()).fold(f64::INFINITY, |least, v| least.min(*v)),
             lowest,
             turns: self.turns(y)?,
@@ -502,9 +553,113 @@ impl<P: Pes> Walker<'_, P> {
                 .map(|k| dot(&column(k), &third).powi(2) / (8.0 * values[k]))
                 .sum();
             station.quartic = fourth / 24.0 - relaxed;
-            *pair = Some([v, column(b)]);
+            let stiff: Vec<(Vec<f64>, f64, f64)> = (0..kept)
+                .filter(|k| !chosen.contains(k) && values[*k] > SLOW_MODE.powi(2))
+                .map(|k| {
+                    let mode = column(k);
+                    // The mode follows the bend by this much of its square.
+                    let follow = -0.5 * dot(&mode, &third) / values[k];
+                    (mode, values[k], follow)
+                })
+                .collect();
+            let bends = [v, column(b)];
+            let rest = (0..kept).filter(|k| !chosen.contains(k));
+            let rest = rest.map(|k| values[k].max(0.0).sqrt()).collect();
+            // The width of the lowest state of the bend.
+            let reach = 0.5 * self.reach;
+            let mut displaced = |r: f64| -> Result<Option<Vec<f64>>, SiError> {
+                let mut place: Vec<f64> = (y.iter().zip(&bends[0]))
+                    .map(|(y, bend)| y + r * bend)
+                    .collect();
+                for (mode, _, follow) in &stiff {
+                    let by = r * r * follow;
+                    place.iter_mut().zip(mode).for_each(|(p, m)| *p += by * m);
+                }
+                if !self.relax(&mut place, &stiff)? {
+                    return Ok(None);
+                }
+                self.modes_beside(&place, tangent, &bends)
+            };
+            station.beside = (displaced(reach)?.zip(displaced(-reach)?)).map(|(up, down)| Beside {
+                rest,
+                displaced: [up, down],
+                reach,
+            });
+            *pair = Some(bends);
         }
         Ok(station)
+    }
+
+    /// Bring the `stiff` modes, each with its squared frequency, to rest at `y`. False
+    /// where they do not get there.
+    fn relax(&mut self, y: &mut [f64], stiff: &[(Vec<f64>, f64, f64)]) -> Result<bool, SiError> {
+        let n = stiff.len();
+        let along = |walker: &mut Self, y: &[f64]| -> Result<Vec<f64>, SiError> {
+            let force = walker.force(y)?.1;
+            Ok(stiff.iter().map(|(mode, ..)| dot(mode, &force)).collect())
+        };
+        // The inverse of the Hessian, which starts as that without the displacement. The
+        // forces correct it, because a mode can be more than twice as stiff here.
+        let mut inverse = vec![0.0; n * n];
+        for (k, (_, square, _)) in stiff.iter().enumerate() {
+            inverse[k * n + k] = 1.0 / square;
+        }
+        let mut force = along(self, y)?;
+        for _ in 0..RELAXATIONS {
+            let step: Vec<f64> = (inverse.chunks_exact(n))
+                .map(|row| -dot(row, &force))
+                .collect();
+            for ((mode, ..), by) in stiff.iter().zip(&step) {
+                y.iter_mut().zip(mode).for_each(|(y, m)| *y += by * m);
+            }
+            if dot(&step, &step).sqrt() < AT_REST * self.reach {
+                return Ok(true);
+            }
+            let former = std::mem::replace(&mut force, along(self, y)?);
+            let change: Vec<f64> = force.iter().zip(&former).map(|(a, b)| a - b).collect();
+            let curve = dot(&step, &change);
+            if curve <= 0.0 {
+                continue;
+            }
+            let image: Vec<f64> = (inverse.chunks_exact(n))
+                .map(|row| dot(row, &change))
+                .collect();
+            let whole = (1.0 + dot(&change, &image) / curve) / curve;
+            for i in 0..n {
+                for j in 0..n {
+                    inverse[i * n + j] += whole * step[i] * step[j]
+                        - (image[i] * step[j] + step[i] * image[j]) / curve;
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Frequencies of the modes across `tangent` at `y`, without the two that hold most
+    /// of `bends`. `None` where these two hold too little of it.
+    fn modes_beside(
+        &mut self,
+        y: &[f64],
+        tangent: &[f64],
+        bends: &Pair,
+    ) -> Result<Option<Vec<f64>>, SiError> {
+        let d = y.len();
+        let hessian = self.hessian(y)?;
+        let mut out = self.rigid(y)?;
+        add_orthonormal(&mut out, tangent);
+        let kept = d - out.len();
+        let (values, vectors) = eigh(&restricted(&hessian, d, &out, true), d)?;
+        let mut modes: Vec<(f64, f64)> = (0..kept)
+            .map(|k| {
+                let mode: Vec<f64> = (0..d).map(|i| vectors[i * d + k]).collect();
+                let part = bends.iter().map(|bend| dot(bend, &mode).powi(2)).sum();
+                (part, values[k].max(0.0).sqrt())
+            })
+            .collect();
+        modes.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let held = 0.5 * (modes[0].0 + modes[1].0);
+        let beside = modes[2..].iter().map(|(_, mode)| *mode).collect();
+        Ok((held > STILL_THE_BEND).then_some(beside))
     }
 
     /// One side of the path, without the saddle. `slope` is the force and `s` the
@@ -777,8 +932,20 @@ fn raised(slice: Slice) -> Option<Slice> {
     bound(Slice { quartic, ..slice })
 }
 
-fn part_of_states(beta: f64, half: &[Slice]) -> Option<f64> {
-    Some(states_left_out(beta, half).ok()?.max(0.0))
+/// `beside` is the change of the other modes along the bend in each slice.
+fn part_of_states(beta: f64, half: &[Slice], beside: Option<&[f64]>) -> Option<StatesLeftOut> {
+    let own = states_left_out(beta, half).ok()?.max(0.0);
+    let beside = beside.and_then(|change| {
+        let moved = half.iter().zip(change).map(|(slice, change)| {
+            bound(Slice {
+                square: slice.square + 2.0 * change,
+                ..*slice
+            })
+        });
+        let moved = moved.collect::<Option<Vec<Slice>>>()?;
+        left_out_beside(beta, half, &moved, change).ok()
+    });
+    Some(StatesLeftOut { own, beside })
 }
 
 /// The path on an even grid.
@@ -805,7 +972,7 @@ impl BendPath {
     }
 
     /// A spline through one value of every station.
-    fn spline(&self, of: fn(&Station) -> f64) -> Result<ClampedSpline, SiError> {
+    fn spline(&self, of: impl Fn(&Station) -> f64) -> Result<ClampedSpline, SiError> {
         let s: Vec<f64> = self.stations.iter().map(|p| p.s).collect();
         ClampedSpline::new(&s, &self.stations.iter().map(of).collect::<Vec<_>>())
     }
@@ -814,11 +981,23 @@ impl BendPath {
     /// states, on the orbit of period `beta` of the potential along the path. Where that
     /// has no such orbit it is the value at the saddle. A negative quartic term counts as
     /// zero, which makes this an upper limit. `None` where the states are not known.
-    pub(crate) fn states_left_out(&self, beta: f64) -> Option<f64> {
+    pub(crate) fn states_left_out(&self, beta: f64) -> Option<StatesLeftOut> {
         let on_orbit = || {
             let bend = self.spline(|p| p.bend).ok()?;
             let quartic = self.spline(|p| p.quartic).ok()?;
-            let half: Option<Vec<Slice>> = (self.half_orbit(beta)?.into_iter())
+            let change = |p: &Station| p.beside.as_ref().map(|modes| modes.change(beta));
+            let changes = self.spline(|p| change(p).unwrap_or(0.0)).ok()?;
+            let places = self.half_orbit(beta)?;
+            let beside: Option<Vec<f64>> = (places.iter())
+                .map(|&x| {
+                    let piece = self.piece(x);
+                    let known = self.stations[piece..=piece + 1]
+                        .iter()
+                        .all(|p| p.beside.is_some());
+                    known.then(|| changes.eval(x).0)
+                })
+                .collect();
+            let half: Option<Vec<Slice>> = (places.into_iter())
                 .map(|x| {
                     let piece = self.piece(x);
                     let [one, two] = [&self.stations[piece], &self.stations[piece + 1]];
@@ -830,7 +1009,7 @@ impl BendPath {
                     })
                 })
                 .collect();
-            part_of_states(beta, &half?)
+            part_of_states(beta, &half?, beside.as_deref())
         };
         on_orbit().or_else(|| {
             let saddle = self.stations.iter().find(|station| station.s == 0.0)?;
@@ -1656,6 +1835,7 @@ mod tests {
                     others: 0.0,
                     bend: w2,
                     quartic,
+                    beside: Some(Beside::default()),
                     softest: w2,
                     lowest: 0.0,
                     turns: about([1.0; 3], [0, 1, 2]),
@@ -1718,8 +1898,10 @@ mod tests {
     fn the_states_left_out_need_a_known_bend() {
         let barrier = |s: f64| 0.018 / (s / 30.0).cosh().powi(2);
         let beta = 1.0 / (KELVIN * 150.0);
-        let part =
-            |quartic: fn(f64) -> f64| path(barrier, |s| (1.8e-6, quartic(s))).states_left_out(beta);
+        let part = |quartic: fn(f64) -> f64| {
+            let path = path(barrier, |s| (1.8e-6, quartic(s)));
+            path.states_left_out(beta).map(|part| part.own)
+        };
         let along = part(|s| 3.0e-9 * (-(s / 40.0).powi(2)).exp()).expect("a part");
         let whole = part(|_| 3.0e-9).expect("a part");
         assert!(0.05 < along && along < whole, "{along} {whole}");
@@ -1736,7 +1918,7 @@ mod tests {
                 if turned { -3.0e-9 } else { 3.0e-9 },
             )
         });
-        let saddle = unbound.states_left_out(beta).expect("a part");
+        let saddle = unbound.states_left_out(beta).expect("a part").own;
         assert!((saddle - whole).abs() < 1e-9);
     }
 
@@ -1784,6 +1966,7 @@ mod tests {
                 others: 0.004,
                 bend: 1.0e-6,
                 quartic: 0.0,
+                beside: None,
                 softest,
                 lowest: softest,
                 turns,
@@ -1800,8 +1983,8 @@ mod tests {
         assert!(!separate.well);
         assert_eq!(separate.level_bar_hartree, 30.0 * WAVENUMBER);
         // A linear saddle has two rotations.
-        let station = path(|_| 0.0, |_| (1.0e-6, 0.0)).stations[0];
-        let linear = path_end(&station, 0.0, &about([0.0, 1.0, 1.0], [0, 1, 2]))?;
+        let station = &path(|_| 0.0, |_| (1.0e-6, 0.0)).stations[0];
+        let linear = path_end(station, 0.0, &about([0.0, 1.0, 1.0], [0, 1, 2]))?;
         assert!(linear.free_rotations < 1e-14, "{linear:?}");
         // The moment about the first axis grows past the second, which stays.
         let crossed = end(1.0e-6, about([2.0, 4.0, 5.0], [1, 0, 2]))?;
@@ -1848,7 +2031,7 @@ mod tests {
         ]) {
             (station.quartic, station.bend) = (quartic, bend);
         }
-        path.stations = path.stations.iter().skip(1).step_by(2).copied().collect();
+        path.stations = path.stations.iter().skip(1).step_by(2).cloned().collect();
         let profile = path.profile()?;
         assert!(profile.quartic.iter().all(|c| *c >= 8.3e-12));
         Ok(())
@@ -1976,6 +2159,109 @@ mod tests {
             assert!(off.abs() < 2.0 && !end.well, "{off} {end:?}");
         }
         Ok(())
+    }
+
+    /// A barrier with a bend that takes a stiff bond along by `0.003` of its square and
+    /// changes the squared frequency of the bond by `stiffer` times its square.
+    struct BondAlongTheBend {
+        stiffer: f64,
+    }
+
+    impl BondAlongTheBend {
+        const BOND: f64 = 4000.0 * WAVENUMBER;
+        const TAKEN: f64 = 0.003;
+
+        fn gradient(&self, x: &[f64]) -> (f64, Vec<f64>) {
+            let barrier = CurvedValley::hump(0.024, 28.0, x[0]);
+            let square = x[2] * x[2] + x[3] * x[3];
+            let off = x[1] - Self::TAKEN * square;
+            let bond = Self::BOND.powi(2) * (1.0 + self.stiffer * square);
+            let turn = CurvedValley::BEND.powi(2) + Self::BOND.powi(2) * self.stiffer * off * off
+                - 2.0 * Self::TAKEN * bond * off;
+            let energy =
+                barrier[0] + 0.5 * bond * off * off + 0.5 * CurvedValley::BEND.powi(2) * square;
+            let gradient = vec![barrier[1], bond * off, turn * x[2], turn * x[3]];
+            (energy, gradient)
+        }
+    }
+
+    impl Pes for BondAlongTheBend {
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, _: u8) -> PesDeriv {
+            assert_eq!((n_geom, n_dof), (1, 4));
+            let (energy, gradient) = self.gradient(xs);
+            PesDeriv {
+                energy: vec![energy],
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let step = 1e-3;
+            let at = |part: f64| {
+                let moved: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + part * v).collect();
+                self.gradient(&moved).1
+            };
+            let (up, down) = (at(step), at(-step));
+            Ok(DirectionalProduct {
+                value: (up.iter().zip(&down))
+                    .map(|(up, down)| (up - down) / (2.0 * step))
+                    .collect(),
+                cubic: vec![0.0; 4],
+                quartic: vec![0.0; 4],
+                ops: 2,
+                scale: Self::BOND.powi(2),
+            })
+        }
+    }
+
+    #[test]
+    fn a_bond_that_changes_along_the_bend_is_seen_on_the_whole_path() -> Result<(), SiError> {
+        let system = ColdSystem {
+            masses: &[1.0; 4],
+            x_ts: &[0.0; 4],
+            e_ts: 0.024,
+            molecule: false,
+            periodic: false,
+        };
+        let beta = 1.0 / (KELVIN * 150.0);
+        let part = |stiffer: f64| -> Result<f64, SiError> {
+            let path = bend_path(&mut BondAlongTheBend { stiffer }, &system, beta)?;
+            let path = path.expect("a path");
+            // Half the change of the frequency is the energy of a cold bond, which also
+            // turns with the bend.
+            let known = (0.25 * stiffer + BondAlongTheBend::TAKEN.powi(2)) * BondAlongTheBend::BOND;
+            for station in &path.stations {
+                let change = station.beside.as_ref().expect("a bond").change(beta);
+                assert!(
+                    (change - known).abs() < 0.1 * known.abs() + 2e-8,
+                    "{change:e} for {known:e} at {}",
+                    station.s
+                );
+            }
+            let left = path.states_left_out(beta).expect("a part");
+            Ok(left.beside.expect("what the bond adds"))
+        };
+        let (softer, same, stiffer) = (part(-1.0e-4)?, part(0.0)?, part(1.0e-4)?);
+        assert!(
+            softer < -0.05 && same > 0.05 && stiffer > 2.0 * same,
+            "{softer} {same} {stiffer}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_bend_that_is_lost_on_the_path_has_no_part_beside_it() {
+        let barrier = |s: f64| 0.018 / (s / 30.0).cosh().powi(2);
+        let beta = 1.0 / (KELVIN * 150.0);
+        let mut path = path(barrier, |_| (1.8e-6, 3.0e-9));
+        let known = path.states_left_out(beta).expect("a part");
+        assert_eq!(known.beside, Some(0.0));
+        for station in path.stations.iter_mut().filter(|p| p.s.abs() < 10.0) {
+            station.beside = None;
+        }
+        let lost = path.states_left_out(beta).expect("a part");
+        assert_eq!((lost.own, lost.beside), (known.own, None));
     }
 
     #[test]

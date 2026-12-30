@@ -36,8 +36,36 @@ pub(crate) struct Slice {
 /// ring of period `beta` whose first half has the slices `half`.
 pub(crate) fn states_left_out(beta: f64, half: &[Slice]) -> Result<f64, SiError> {
     let dt = 0.5 * beta / half.len() as f64;
-    let ring: Vec<Slice> = half.iter().chain(half.iter().rev()).copied().collect();
-    let part = ln_by_amplitude(dt, &ring)? - step_error(dt, &ring) - ln_by_states(dt, half)?;
+    let ring = whole(half);
+    let still = vec![0.0; ring.len()];
+    let integral = ln_by_amplitude(dt, &ring, &still)?;
+    finite(integral - step_error(dt, &ring) - ln_by_states(dt, half)?)
+}
+
+/// What [`states_left_out`] grows by where the free energy of the other motions changes
+/// by `beside` times the squared amplitude of the bend. The states feel that in all
+/// motion of the bend, and the integral only in the one amplitude that it takes exactly.
+/// `moved` is `half` with that change in `w²`.
+pub(crate) fn left_out_beside(
+    beta: f64,
+    half: &[Slice],
+    moved: &[Slice],
+    beside: &[f64],
+) -> Result<f64, SiError> {
+    let dt = 0.5 * beta / half.len() as f64;
+    let ring = whole(half);
+    let states = ln_by_states(dt, moved)? - ln_by_states(dt, half)?;
+    let integral = ln_by_amplitude(dt, &ring, &whole(beside))?
+        - ln_by_amplitude(dt, &ring, &vec![0.0; ring.len()])?;
+    finite(integral - states)
+}
+
+/// The ring from its first half.
+fn whole<T: Copy>(half: &[T]) -> Vec<T> {
+    half.iter().chain(half.iter().rev()).copied().collect()
+}
+
+fn finite(part: f64) -> Result<f64, SiError> {
     if part.is_finite() {
         Ok(part)
     } else {
@@ -146,6 +174,8 @@ struct Ring {
     /// Second derivatives at rest.
     rest: Vec<f64>,
     quartic: Vec<f64>,
+    /// Weight of the squared amplitude of each slice, which moves no slice.
+    beside: Vec<f64>,
     /// The softest motion at rest.
     soft: Vec<f64>,
     /// Added along `soft`, so that every matrix here is positive.
@@ -153,7 +183,7 @@ struct Ring {
 }
 
 impl Ring {
-    fn new(dt: f64, slices: &[Slice]) -> Result<Self, SiError> {
+    fn new(dt: f64, slices: &[Slice], beside: &[f64]) -> Result<Self, SiError> {
         let n = slices.len();
         let mut rest = vec![0.0; n * n];
         for (i, slice) in slices.iter().enumerate() {
@@ -173,6 +203,7 @@ impl Ring {
             quartic: (slices.iter())
                 .map(|slice| dt.powi(3) * slice.quartic)
                 .collect(),
+            beside: beside.iter().map(|change| dt * dt * change).collect(),
             soft: (0..n).map(|i| vectors[i * n]).collect(),
             lift: values[0].abs() + values[1],
         })
@@ -221,7 +252,9 @@ impl Ring {
                 let action: f64 = (0..n)
                     .map(|i| {
                         let row = &self.rest[i * n..(i + 1) * n];
-                        0.5 * y[i] * dot(row, y) + self.quartic[i] * y[i].powi(4)
+                        0.5 * y[i] * dot(row, y)
+                            + self.quartic[i] * y[i].powi(4)
+                            + self.beside[i] * y[i].powi(2)
                     })
                     .sum();
                 return Ok(-action - 0.5 * (ln_radial + ln_around));
@@ -242,8 +275,8 @@ fn refused(error: SpdRefusal) -> SiError {
 }
 
 /// `ln` of the integral over the amplitude of the softest motion.
-fn ln_by_amplitude(dt: f64, slices: &[Slice]) -> Result<f64, SiError> {
-    let ring = Ring::new(dt, slices)?;
+fn ln_by_amplitude(dt: f64, slices: &[Slice], beside: &[f64]) -> Result<f64, SiError> {
+    let ring = Ring::new(dt, slices, beside)?;
     let mut y = vec![0.0; ring.n];
     let mut top = ring.at(0.0, &mut y)?;
     let mut reach = 0.1 / ring.lift.sqrt();
@@ -334,6 +367,25 @@ mod tests {
         let states = ln_by_states(dt, &[slice; HALF])?;
         let ground = -states / (2.0 * HALF as f64 * dt);
         assert!((ground - 1.150_188).abs() < 1e-5, "{ground}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_weak_change_beside_the_bend_is_that_of_its_mean_square() -> Result<(), SiError> {
+        // Along each of its two directions the states have ⟨q²⟩ = coth(βω/2) / 2ω, and the
+        // one amplitude has 1 / βω².
+        let (beta, omega) = (1.0 / (KELVIN * 150.0), 500.0 * WAVENUMBER);
+        let half = constant(omega * omega, 0.0);
+        let missed = 0.5 / ((0.5 * beta * omega).tanh() * omega) - 1.0 / (beta * omega * omega);
+        for change in [1.0e-9, -1.0e-9] {
+            let moved = constant(omega * omega + 2.0 * change, 0.0);
+            let part = left_out_beside(beta, &half, &moved, &[change; HALF])?;
+            let expected = 2.0 * beta * change * missed;
+            assert!(
+                (part / expected - 1.0).abs() < 0.02,
+                "{part} for {expected}"
+            );
+        }
         Ok(())
     }
 }

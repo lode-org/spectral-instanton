@@ -76,7 +76,7 @@ fn finite(part: f64) -> Result<f64, SiError> {
 }
 
 /// `ln` of the trace of the propagators of all slices.
-fn ln_by_states(dt: f64, half: &[Slice]) -> Result<f64, SiError> {
+pub(crate) fn ln_by_states(dt: f64, half: &[Slice]) -> Result<f64, SiError> {
     let n = RADIAL;
     let scale = best_scale(half);
     let mut whole = 0.0;

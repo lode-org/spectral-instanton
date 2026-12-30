@@ -1608,7 +1608,15 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
             )
         });
     }
-    if let Some(bend) = row.bend_estimate.as_ref().filter(|_| row.bend.is_none()) {
+    // `resonance::hold_bend_states` says what is known of these bends.
+    let held_there = row.unknown_bend.is_some() && config.internal_rotation.is_none();
+    let refusal = soft_refusal(config, row);
+    let near_split = refusal.filter(|reason| reason.contains(NEAR_SPLIT));
+    if held_there && near_split.is_none() {
+        return None;
+    }
+    let estimate = (row.bend_estimate.as_ref()).filter(|_| row.bend.is_none() && !held_there);
+    if let Some(bend) = estimate {
         let held = part.and_then(Result::ok).unwrap_or(0.0);
         let charged = !plain_is_wrong(row) && missing_error(row).is_none();
         return left_out(bend, allowed(row.recommended.as_ref()), held, charged);
@@ -1621,13 +1629,7 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
     } else {
         ("bend of the orbit", integrates_bend(config))
     };
-    // `resonance::hold_bend_states` names the bend and the key that integrates over it.
-    let unknown = row.unknown_bend;
-    if unknown == Some(UnknownBend::NotFollowed) && config.internal_rotation.is_none() {
-        return None;
-    }
-    let refusal = soft_refusal(config, row);
-    if let Some(reason) = refusal.filter(|reason| reason.contains(NEAR_SPLIT)) {
+    if let Some(reason) = near_split {
         let colder = if config.internal_rotation.is_some() && config.route == RateRoute::Uniform {
             ". Below that temperature use route = \"chirped\", which integrates over the rotation there"
         } else {
@@ -1641,7 +1643,7 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
     }
     let missing = match refusal {
         Some(reason) => format!("was refused: {reason}"),
-        None if unknown == Some(UnknownBend::Linear) => {
+        None if row.unknown_bend == Some(UnknownBend::Linear) => {
             "is not available for a linear molecule".to_string()
         }
         None if wanted => "needs the plain orbit, which was refused".to_string(),

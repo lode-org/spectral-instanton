@@ -947,62 +947,31 @@ fn sum_over(
     Ok(log_mean_exp(terms))
 }
 
-fn swept<P: Pes>(
-    ring: &mut Ring<'_, P>,
+/// What the integral leaves out beyond the last radius of `trail`, over the whole of
+/// it, in the direction where the integrand falls most slowly.
+fn beyond(
+    trail: &Trail,
     frame: &Frame,
-    settings: &BendSettings,
-    closer: f64,
-) -> Result<Swept, SiError> {
-    let ahead = toward(0.0);
-    let trail = first_ray(ring, frame, ahead, settings.fall, closer)?;
-    let first = First::new(&trail, frame, ahead, 1);
-    let radius = first.r[first.r.len() - 1];
-    let mut picks = picked(&trail, frame);
-    let needed = compared(&trail, &picks, frame);
-
-    let directions = settings.angular + 1;
-    let mut rings = Vec::new();
-    let mut lost = false;
-    for k in 1..directions {
-        let direction = toward(2.0 * PI * k as f64 / directions as f64);
-        let beside = side(ring, frame, &trail, ahead, direction, &picks, needed)?;
-        lost |= beside.len() < picks.len();
-        picks.truncate(beside.len());
-        rings.push((direction, beside));
-    }
-    let radii: Vec<f64> = picks.iter().map(|&i| trail[i].r).collect();
-    let sides: Vec<Side> = (rings.iter())
-        .map(|(direction, rings)| {
-            let curve = |value: &dyn Fn(&Station, [f64; 2]) -> f64| {
-                let differences = (rings.iter().zip(&picks))
-                    .map(|(s, &i)| value(s, *direction) - value(&trail[i], ahead));
-                Curve::new(&radii, differences, 3)
-            };
-            Side {
-                action: curve(&|s, _| s.action),
-                turn: curve(&turn),
-                log_prefactor: curve(&|s, _| s.log_prefactor),
-            }
-        })
-        .collect();
-    let nodes = radial_rule(RADII[1], radius)?;
-    let log_integral = sum_over(&nodes, &first, &sides, true)?;
-
-    // The tail of the slowest direction beyond the last radius. Where the ring ends
-    // the prefactor rises once more, as the fourth root of the distance, so the tail
-    // counts twice there.
-    let ends = height(&trail[trail.len() - 1], frame) > top_of(&trail, frame) - settings.fall;
+    fall: f64,
+    first: &First,
+    sides: &[Side],
+    log_integral: f64,
+) -> Result<f64, SiError> {
+    // Where the ring ends the prefactor rises once more, as the fourth root of the
+    // distance, so the tail counts twice there.
+    let radius = trail[trail.len() - 1].r;
+    let ends = height(&trail[trail.len() - 1], frame) > top_of(trail, frame) - fall;
     let step = 0.01 * radius;
     let (end, inside) = (
-        Waves::new(&first, &sides, radius, true)?,
-        Waves::new(&first, &sides, radius - step, true)?,
+        Waves::new(first, sides, radius, true)?,
+        Waves::new(first, sides, radius - step, true)?,
     );
     // There the integrand can also fall more slowly than before.
     let before = (1..10)
         .filter(|_| ends)
         .map(|tenths| {
             let r = 0.1 * tenths as f64 * radius;
-            Ok((r, Waves::new(&first, &sides, r, true)?))
+            Ok((r, Waves::new(first, sides, r, true)?))
         })
         .collect::<Result<Vec<_>, SiError>>()?;
     let mut cut = 0.0_f64;
@@ -1031,6 +1000,76 @@ fn swept<P: Pes>(
              lies beyond"
         )));
     }
+    Ok(cut)
+}
+
+/// Why there is no [`Swept`] integral.
+enum Stop {
+    /// A ring was lost beside the first direction, which itself was followed to its
+    /// end. It leaves out at most this part of the integral over it.
+    Beside {
+        cut: f64,
+        error: SiError,
+    },
+    Error(SiError),
+}
+
+impl From<SiError> for Stop {
+    fn from(error: SiError) -> Self {
+        Self::Error(error)
+    }
+}
+
+fn swept<P: Pes>(
+    ring: &mut Ring<'_, P>,
+    frame: &Frame,
+    settings: &BendSettings,
+    closer: f64,
+) -> Result<Swept, Stop> {
+    let ahead = toward(0.0);
+    let trail = first_ray(ring, frame, ahead, settings.fall, closer)?;
+    let first = First::new(&trail, frame, ahead, 1);
+    let radius = first.r[first.r.len() - 1];
+    let mut picks = picked(&trail, frame);
+    let needed = compared(&trail, &picks, frame);
+
+    let directions = settings.angular + 1;
+    let mut rings = Vec::new();
+    let mut lost = false;
+    for k in 1..directions {
+        let direction = toward(2.0 * PI * k as f64 / directions as f64);
+        let beside = match side(ring, frame, &trail, ahead, direction, &picks, needed)? {
+            Ok(beside) => beside,
+            Err(error) => {
+                let nodes = radial_rule(RADII[1], radius)?;
+                let integral = sum_over(&nodes, &first, &[], true)?;
+                let cut = beyond(&trail, frame, settings.fall, &first, &[], integral)?;
+                return Err(Stop::Beside { cut, error });
+            }
+        };
+        lost |= beside.len() < picks.len();
+        picks.truncate(beside.len());
+        rings.push((direction, beside));
+    }
+    let radii: Vec<f64> = picks.iter().map(|&i| trail[i].r).collect();
+    let sides: Vec<Side> = (rings.iter())
+        .map(|(direction, rings)| {
+            let curve = |value: &dyn Fn(&Station, [f64; 2]) -> f64| {
+                let differences = (rings.iter().zip(&picks))
+                    .map(|(s, &i)| value(s, *direction) - value(&trail[i], ahead));
+                Curve::new(&radii, differences, 3)
+            };
+            Side {
+                action: curve(&|s, _| s.action),
+                turn: curve(&turn),
+                log_prefactor: curve(&|s, _| s.log_prefactor),
+            }
+        })
+        .collect();
+    let nodes = radial_rule(RADII[1], radius)?;
+    let log_integral = sum_over(&nodes, &first, &sides, true)?;
+
+    let cut = beyond(&trail, frame, settings.fall, &first, &sides, log_integral)?;
     Ok(Swept {
         log_integral,
         trail,
@@ -1375,14 +1414,14 @@ struct Beside<'b> {
 impl Beside<'_> {
     /// The rings beside the stations `picks` of `trail`. Stations between them
     /// help where one is too far from the last. Fewer rings come back when one
-    /// after the first `needed` is lost.
+    /// after the first `needed` is lost, and the inner error when one before is.
     fn rings<P: Pes>(
         &self,
         ring: &mut Ring<'_, P>,
         trail: &Trail,
         picks: &[usize],
         needed: usize,
-    ) -> Result<Vec<Relaxed>, SiError> {
+    ) -> Result<Result<Vec<Relaxed>, SiError>, SiError> {
         let mut out = Vec::with_capacity(picks.len());
         // What the last rings differ by from the guess.
         let mut apart: Vec<(usize, Vec<f64>)> = Vec::new();
@@ -1420,12 +1459,12 @@ impl Beside<'_> {
                     let between = usize::midpoint(last, want);
                     if between == last {
                         if out.len() >= needed {
-                            return Ok(out);
+                            return Ok(Ok(out));
                         }
-                        return Err(SiError::runtime(format!(
+                        return Ok(Err(SiError::runtime(format!(
                             "the bend was lost at amplitude {:.3} beside the first direction",
                             of.r
-                        )));
+                        ))));
                     }
                     open.push(between);
                     continue;
@@ -1438,11 +1477,12 @@ impl Beside<'_> {
                 }
             }
         }
-        Ok(out)
+        Ok(Ok(out))
     }
 }
 
-/// Rings of another direction at the radii of the stations `picks` of `trail`.
+/// Rings of another direction at the radii of the stations `picks` of `trail`. The
+/// inner error says that one of them was lost, or that a second mode goes soft there.
 fn side<P: Pes>(
     ring: &mut Ring<'_, P>,
     frame: &Frame,
@@ -1451,7 +1491,7 @@ fn side<P: Pes>(
     direction: [f64; 2],
     picks: &[usize],
     needed: usize,
-) -> Result<Vec<Station>, SiError> {
+) -> Result<Result<Vec<Station>, SiError>, SiError> {
     let change = [direction[0] - ahead[0], direction[1] - ahead[1]];
     let turned = combine(&frame.plane, 2, &change, 1);
     let rings = Beside {
@@ -1467,22 +1507,29 @@ fn side<P: Pes>(
         order: 2,
     }
     .rings(ring, trail, picks, needed)?;
+    let rings = match rings {
+        Ok(rings) => rings,
+        Err(lost) => return Ok(Err(lost)),
+    };
     let scale = -2.0 * ring.step;
-    (rings.into_iter().zip(picks))
-        .map(|(found, &pick)| {
-            let weight = weighed(ring, &found, frame)?;
-            Ok(Station {
-                r: trail[pick].r,
-                action: found.action,
-                slope: [0, 1].map(|i| scale * found.multiplier[RIGID + i]),
-                tangent: None,
-                along: None,
-                log_prefactor: weight.log_prefactor,
-                sweeps: found.sweeps,
-                y: found.y,
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(rings.len());
+    for (found, &pick) in rings.into_iter().zip(picks) {
+        let (weight, _, _) = ring.measured(&found.y, found.action, frame, true)?;
+        if let Err(soft) = weight.require_index_one() {
+            return Ok(Err(soft));
+        }
+        out.push(Station {
+            r: trail[pick].r,
+            action: found.action,
+            slope: [0, 1].map(|i| scale * found.multiplier[RIGID + i]),
+            tangent: None,
+            along: None,
+            log_prefactor: weight.log_prefactor,
+            sweeps: found.sweeps,
+            y: found.y,
+        });
+    }
+    Ok(Ok(out))
 }
 
 fn weighed<P: Pes>(
@@ -1529,7 +1576,7 @@ fn tilted<P: Pes>(
         amplitude: &amplitude,
         order: 1,
     }
-    .rings(ring, trail, picks, 1)?;
+    .rings(ring, trail, picks, 1)??;
     let mut radii = vec![0.0];
     // The new amplitude over the old one.
     let straight = gram(&other.plane, 2, &combine(&frame.plane, 2, &ahead, 1), 1);
@@ -1577,7 +1624,7 @@ fn doubled<P: Pes>(
         amplitude: &|of| ahead.map(|u| u * of.r * 2.0_f64.sqrt()),
         order: 1,
     }
-    .rings(ring, trail, picks, needed)?;
+    .rings(ring, trail, picks, needed)??;
     (rings.iter())
         .map(|found| Ok(weighed(ring, found, frame)?.over(&frame.centre)))
         .collect()
@@ -1701,6 +1748,18 @@ fn require_index(eigenvalue: f64, index: usize) -> Result<(), SiError> {
     )))
 }
 
+/// `frame` whose first direction lies half way between two that a threefold axis
+/// makes the same as the present one, which is as far from it as any direction is.
+fn turned<P: Pes>(ring: &Ring<'_, P>, frame: Frame) -> Result<Frame, SiError> {
+    let along =
+        (frame.along).ok_or_else(|| SiError::runtime("the straight ring has no Hessians"))?;
+    let [c, s] = toward(PI);
+    let plane = combine(&frame.plane, 2, &[c, -s, s, c], 2);
+    let mut frame = ring.frame_on(frame.y, plane, frame.centre.action, &along)?;
+    frame.along = Some(along);
+    Ok(frame)
+}
+
 fn coarse<P: Pes>(
     ring: &mut Ring<'_, P>,
     (orbit, index): (&Orbit, usize),
@@ -1708,9 +1767,21 @@ fn coarse<P: Pes>(
     closer: f64,
     pair: Option<&Pair>,
 ) -> Result<Coarse, SiError> {
-    let (frame, eigenvalue) = straight_frame(ring, orbit, pair, None, None)?;
+    let (mut frame, eigenvalue) = straight_frame(ring, orbit, pair, None, None)?;
     require_index(eigenvalue, index)?;
-    let swept = swept(ring, &frame, settings, closer).map_err(unfinished)?;
+    let swept = match swept(ring, &frame, settings, closer) {
+        Err(Stop::Beside { cut, .. }) => {
+            frame = turned(ring, frame).map_err(unfinished)?;
+            swept(ring, &frame, settings, closer).map(|again| Swept {
+                cut: again.cut.max(cut),
+                ..again
+            })
+        }
+        found => found,
+    }
+    .map_err(|stop| match stop {
+        Stop::Beside { error, .. } | Stop::Error(error) => unfinished(error),
+    })?;
     let (gaussian, bent) = if index == 1 {
         (straight_gaussian(ring, &frame)?, None)
     } else {
@@ -2217,5 +2288,133 @@ mod tests {
             let miss = noisy.shift - exact.shift;
             assert!(miss.abs() < 0.1 * exact.bar.total(), "{index}: {miss}");
         }
+    }
+
+    /// [`SoftBend`] without a value where the bend of a geometry, `at` from `origin`
+    /// along two vectors, is larger than `from` within 10 degrees of `angle`.
+    struct Torn {
+        origin: Vec<f64>,
+        across: [Vec<f64>; 2],
+        from: f64,
+        angle: f64,
+        calls: u64,
+    }
+
+    impl Torn {
+        fn holds(&self, x: &[f64]) -> bool {
+            let shift: Vec<f64> = x.iter().zip(&self.origin).map(|(a, b)| a - b).collect();
+            let [a, b] = [0, 1].map(|i| dot(&self.across[i], &shift));
+            let apart = (b.atan2(a) - self.angle).cos();
+            a.hypot(b) < self.from || apart < 10.0_f64.to_radians().cos()
+        }
+    }
+
+    impl Pes for Torn {
+        fn evaluate(&mut self, xs: &[f64], n: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            self.calls += n as u64;
+            let mut out = SoftBend.evaluate(xs, n, n_dof, deriv);
+            for (energy, x) in out.energy.iter_mut().zip(xs.chunks_exact(n_dof)) {
+                if !self.holds(x) {
+                    *energy = f64::NAN;
+                }
+            }
+            out
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.calls += 2;
+            SoftBend.product(x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The directions of the first try are 0, 40 and 80 degrees, and those of the
+    /// second one 60, 100 and 140.
+    #[test]
+    fn a_bend_that_is_lost_beside_the_first_direction_is_followed_along_another() {
+        let geometry = SoftBend::geometry();
+        let system = ColdSystem {
+            masses: &geometry.masses_au,
+            x_ts: &geometry.coordinates_bohr,
+            e_ts: (SoftBend.evaluate(&geometry.coordinates_bohr, 1, 18, 0)).energy[0],
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 200.0);
+        let mut orbit = None;
+        cold_ln_kappa_with_orbit(
+            &mut SoftBend,
+            &system,
+            beta,
+            ColdOptions::default(),
+            |coeff, k_count, map| {
+                orbit = Some(Orbit::new(coeff, k_count, map));
+                Ok(())
+            },
+        )
+        .expect("rate");
+        let orbit = orbit.expect("orbit");
+        let mut torn = Torn {
+            origin: geometry.coordinates_bohr.clone(),
+            across: [vec![0.0; 18], vec![0.0; 18]],
+            from: f64::INFINITY,
+            angle: 0.0,
+            calls: 0,
+        };
+        let mut integral = |torn: &mut Torn| {
+            torn.calls = 0;
+            let mut ring = Ring::new(torn, &system, beta, 64);
+            let settings = BendSettings::default();
+            let found = coarse(&mut ring, (&orbit, 1), &settings, CLOSER, None);
+            let root = ring.root.clone();
+            (found, root, torn.calls)
+        };
+        let (whole, root, once) = integral(&mut torn);
+        let whole = whole.expect("the whole integral");
+        // The bend of the bead in the middle of the path.
+        let bead = &whole.frame.plane[2 * 18 * 32..2 * 18 * 33];
+        for i in [0, 1] {
+            let row: Vec<f64> = bead.chunks_exact(2).map(|v| v[i]).collect();
+            let square = dot(&row, &row);
+            torn.across[i] = row.iter().zip(&root).map(|(v, m)| v * m / square).collect();
+        }
+        // The picked rings go to 0.65 of the last radius and beyond.
+        torn.from = 0.5 * whole.swept.radius;
+
+        torn.angle = 40.0_f64.to_radians();
+        let (again, _, twice) = integral(&mut torn);
+        let again = again.expect("the second try");
+        let miss = again.swept.log_integral - whole.swept.log_integral;
+        assert!(miss.abs() < 3e-3, "{miss}");
+        let turned = dot(&again.frame.plane, &whole.frame.plane);
+        assert!(
+            (turned - 2.0 * 60.0_f64.to_radians().cos()).abs() < 1e-6,
+            "{turned}"
+        );
+        // What the first try left out on its own direction stays in the bar.
+        let Swept {
+            trail,
+            first,
+            nodes,
+            ..
+        } = &whole.swept;
+        let alone = sum_over(nodes, first, &[], true).expect("the sum along the first direction");
+        let fall = BendSettings::default().fall;
+        let left = beyond(trail, &whole.frame, fall, first, &[], alone).expect("the rest");
+        assert!(
+            left > 0.0 && again.swept.cut >= left,
+            "{} {left}",
+            again.swept.cut
+        );
+        assert!(once < twice && twice < 3 * once, "{once} {twice}");
+
+        // An end of the first direction itself is no reason for another.
+        torn.angle = 0.0;
+        let (lost, _, calls) = integral(&mut torn);
+        assert!(lost.is_err_and(|error| super::super::is_unfinished(&error)));
+        assert!(calls < once, "{once} {calls}");
     }
 }

@@ -149,8 +149,13 @@ fn two_closed_wells_whose_correlation_does_not_decay_have_no_rate() {
         let expected = biased_golden_rule_rate_zr(&closed(x0, bias), beta, 1e-4);
         assert_close(found.rate_zr / expected, 1.0, 0.05, &what);
     }
-    // Wells that end behind their minima have a continuous spectrum and an exact rate.
-    assert!(solve(&double_well(14.0), 14.0, 1e-4).is_ok());
+    // Wells that end behind their minima have a continuous spectrum, so their correlation
+    // function decays. The next order of the integral is `sinh(7) / 256` of the rate here.
+    let open = solve(&double_well(14.0), 14.0, 1e-4);
+    assert!(
+        matches!(open, Err(GeneralizedNaRefusal::TimeIntegral { .. })),
+        "{open:?}"
+    );
 }
 
 /// Wells at -4 and 4 with guesses for them that are closer to the crossing.

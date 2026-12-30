@@ -180,7 +180,11 @@ impl BridgedMolecule {
                 place.find().ok()
             })
             .collect();
+        let flat = self.molecule.require_reactant_bend(beta).is_err();
         let step = |which: usize| {
+            if flat {
+                return None;
+            }
             let log = all.first()?.steps[which]?;
             Some(log + of_step(which)).filter(|log| log.is_finite())
         };
@@ -195,7 +199,9 @@ impl BridgedMolecule {
             (None, Some(rate)) if rate > 0.0 => (Some(ln_certified(rate)), None),
             _ => (None, None),
         };
-        if let Some(refusal) = &row.refusal {
+        if let Some(refusal) = row.refusal.as_ref().filter(|_| alone.is_none()) {
+            reasons.push(refusal.reason.clone());
+        } else if let Some(refusal) = &row.refusal {
             reasons.push(format!(
                 "the reactant and the product have no path between them, so the rate is the \
                  classical one: {}",
@@ -259,6 +265,7 @@ impl BridgedMolecule {
             first_step: step(0),
             first_step_is_limit: all.first().is_some_and(|one| one.limit),
             second_step: step(1),
+            second_unknown: all.first().and_then(|one| one.second_unknown),
             errors,
             left: main.map_or(f64::NEG_INFINITY, |found| found.left),
             has_path: main.is_some(),
@@ -346,7 +353,11 @@ mod tests {
         molecule.bridge.gradient = molecule.molecule.crossed[1].gradient.clone();
         let near = molecule.thermal_row(1_000.0);
         assert!(near.first_step_rate_per_s.is_some(), "{:?}", near.warning);
-        assert!(!near.warning.unwrap_or_default().contains("first step to"));
+        // The bridge falls beside the product and never meets it, so there is no second step.
+        assert_eq!(near.two_step_rate_per_s, None);
+        let warning = near.warning.unwrap();
+        assert!(!warning.contains("first step to"), "{warning}");
+        assert!(warning.contains("second step from the bridge is not known"));
         let far = molecule.thermal_row(4_000.0);
         assert_eq!(far.status, "approximate");
         assert_eq!(

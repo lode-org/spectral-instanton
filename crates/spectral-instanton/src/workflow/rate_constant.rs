@@ -861,6 +861,10 @@ impl Reaction {
         let one = self.counts_saddles().then_some(1.0);
         let (recommended, bar) = match formula {
             _ if crossover::is_at_rest(row) => (one, 0.0),
+            // It holds both images of the saddle, whatever the orbit of the row is.
+            Some(Formula::TwoPasses) if row.second_pass.as_ref().is_some_and(|both| both.image) => {
+                (one, 0.0)
+            }
             Some(
                 Formula::BendIntegrated
                 | Formula::UniformBendIntegrated

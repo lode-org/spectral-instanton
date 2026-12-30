@@ -188,6 +188,13 @@ pub trait Pes {
         Ok(None)
     }
 
+    /// Energies from the evaluations of the last [`Self::product`] or
+    /// [`Self::independent_product`]: a distance from `x`, and the energies there
+    /// on both sides. Empty from a surface that does not keep them.
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        Vec::new()
+    }
+
     /// Gives the next answers of [`Self::independent_product`] other noise, a
     /// repeatable one for each `draw`. `false` from a surface that takes them
     /// from calls, and from one without noise.
@@ -353,6 +360,13 @@ pub trait Pes {
     /// Hessians along the orbit and no noise, because the points of
     /// [`Self::expect_hessians`] are too far apart to tell.
     fn noise_is_open(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Self::product`] is smooth along the orbit although
+    /// [`Self::redraw_noise`] has noise to draw, as in a fit of noisy Hessians.
+    /// Noise then never keeps a table of the determinant from converging.
+    fn products_are_smooth(&self) -> bool {
         false
     }
 
@@ -578,6 +592,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).independent_product(x, v)
     }
 
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        (**self).energies_of_product()
+    }
+
     fn redraw_noise(&mut self, draw: u64) -> bool {
         (**self).redraw_noise(draw)
     }
@@ -634,6 +652,10 @@ impl Pes for &mut (dyn Pes + '_) {
 
     fn noise_is_open(&self) -> bool {
         (**self).noise_is_open()
+    }
+
+    fn products_are_smooth(&self) -> bool {
+        (**self).products_are_smooth()
     }
 
     fn product_noise(&self) -> Option<f64> {
@@ -795,6 +817,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.noise_is_open()
     }
 
+    fn products_are_smooth(&self) -> bool {
+        self.surface.products_are_smooth()
+    }
+
     fn product_noise(&self) -> Option<f64> {
         self.surface.product_noise()
     }
@@ -817,6 +843,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
 
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.surface.independent_product(x, v)
+    }
+
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        self.surface.energies_of_product()
     }
 
     fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
@@ -982,6 +1012,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
         self.surface.noise_is_open()
     }
 
+    fn products_are_smooth(&self) -> bool {
+        self.surface.products_are_smooth()
+    }
+
     fn product_noise(&self) -> Option<f64> {
         self.surface.product_noise()
     }
@@ -1030,6 +1064,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
             self.products += 1;
         }
         product
+    }
+
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        self.surface.energies_of_product()
     }
 
     fn products(
@@ -1936,6 +1974,11 @@ mod tests {
             Ok(Some(v.to_vec()))
         }
 
+        fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+            self.hear("energies_of_product");
+            Vec::new()
+        }
+
         fn redraw_noise(&mut self, _: u64) -> bool {
             self.hear("redraw_noise");
             true
@@ -2000,6 +2043,11 @@ mod tests {
 
         fn noise_is_open(&self) -> bool {
             self.hear("noise_is_open");
+            true
+        }
+
+        fn products_are_smooth(&self) -> bool {
+            self.hear("products_are_smooth");
             true
         }
 
@@ -2125,6 +2173,7 @@ mod tests {
         let _ = pes.settled(&x);
         let _ = pes.product(&x, &v);
         let _ = pes.independent_product(&x, &v);
+        pes.energies_of_product();
         pes.redraw_noise(1);
         pes.measure_again();
         let _ = pes.check_orbit(&|_| x.to_vec());
@@ -2136,6 +2185,7 @@ mod tests {
         pes.expect_jumps(&[]);
         let _ = pes.shorten_a_mixed_step();
         pes.noise_is_open();
+        pes.products_are_smooth();
         pes.product_noise();
         pes.charge_noise(1.0);
         let _ = pes.directional(&x, &v);
@@ -2161,7 +2211,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 34);
+        assert_eq!(methods.len(), 36);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();

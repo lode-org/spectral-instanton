@@ -49,6 +49,9 @@ const SPACING: f64 = 0.6;
 /// How far the places go beyond either pass, in units of the distance of the two and of
 /// the width of the motion along `y` at the first. The larger one counts.
 const MARGIN: f64 = 0.55;
+/// [`Table::bent`] times this is in the bar. The surface to second order gives half of what a
+/// floor that turns with a molecule does to the rate.
+const BENT: f64 = 2.0;
 const WIDTHS: f64 = 2.5;
 /// Longest step of a component of the mass-weighted path, in `√m_e` bohr.
 const LONGEST: f64 = 8.0;
@@ -111,6 +114,9 @@ const AROUND_FOUND: f64 = 0.01;
 /// it goes in units of that way, and the most gradients at one place.
 const TO_POINTER: f64 = 4.0;
 const VALLEY_REACH: f64 = 3.5;
+const BEHIND_RIDGE: f64 = 3.0;
+/// Energy, in hartree, by which a search on a soft way can stop beside a saddle.
+const NEAR_ENERGY: f64 = 1.5e-4;
 const VALLEY_GRADIENTS: usize = 8;
 /// Distance from the floor of the valley at which the search goes on, that at which it
 /// stands next to the saddle, and the slope that counts as none.
@@ -257,9 +263,6 @@ impl Placement {
     }
 
     fn placed(&self, x: &[f64]) -> Vec<f64> {
-        if self.from == self.to && self.from == [0.0; 3] {
-            return x.to_vec();
-        }
         let centred: Vec<f64> = (x.iter().enumerate())
             .map(|(i, x)| x - self.from[i % 3])
             .collect();
@@ -442,7 +445,7 @@ pub(crate) fn pointer(
 
 /// What a saddle found from a [`Pointer`] is.
 pub(crate) enum Other {
-    /// The first pass again, or one that a symmetry makes of it.
+    /// The first pass again, in its own place.
     Same,
     Second(Pass),
 }
@@ -463,6 +466,9 @@ pub(crate) struct Pass {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Kind {
     Saddle,
+    /// The first pass of a free molecule again in another place, such as its mirror image.
+    /// The symmetry number of the saddle counts it, so each has half of the rate over both.
+    Image,
     /// With the least curvature on the way there.
     Shoulder {
         least: f64,
@@ -474,11 +480,136 @@ impl Pass {
     /// does not depend on how its orbit pointed here.
     pub fn share(&self, beta: f64) -> f64 {
         let flat = match self.kind {
-            Kind::Saddle => 1.0,
+            Kind::Saddle | Kind::Image => 1.0,
             Kind::Shoulder { least } => flatness(least, self.own, beta),
         };
         flat * lowness(self.energy, self.own, beta)
     }
+
+    /// Whether the straight way from the first pass to this one stays low enough for one motion
+    /// over both at `beta`.
+    pub fn is_joined<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+    ) -> Result<bool, SiError> {
+        let middle: Vec<f64> = (self.x.iter().zip(system.x_ts))
+            .map(|(a, b)| 0.5 * (a + b))
+            .collect();
+        let height = pes.settled(&middle)?.0 - system.e_ts;
+        Ok(lowness(height, self.own, beta) > 0.0)
+    }
+}
+
+/// The saddle of a free molecule again in another place next to `x`, which a rotation, a
+/// reflection or an exchange of equal atoms makes of the first one. The symmetry number counts
+/// both, so only one that keeps the direction of the reaction is taken: one that swaps the
+/// reactants with the products is not in that number.
+///
+/// A symmetry makes a saddle of a saddle, so the place is exact, and that of a search along a
+/// soft mode is not. The closest to `x` is taken, no farther from it than the first saddle is.
+/// With `beyond` it can also lie farther on in the direction of `x`: on a level floor a search
+/// stops anywhere on the way.
+pub(crate) fn image(
+    system: &ColdSystem<'_>,
+    hessian: &[f64],
+    x: &[f64],
+    beyond: bool,
+) -> Result<Option<Pass>, SiError> {
+    /// Most ways to name the atoms that are looked at.
+    const NAMES: usize = 200_000;
+    /// Least move of an atom to another place, in bohr.
+    const MOVED: f64 = 1.0e-2;
+    if !system.molecule {
+        return Ok(None);
+    }
+    let motion = system_motion(system)?;
+    let modes = saddle_modes(system, motion, hessian)?;
+    let Some((_, unstable)) = modes.iter().min_by(|(a, _), (b, _)| a.total_cmp(b)) else {
+        return Ok(None);
+    };
+    let way = farthest(x, system.x_ts);
+    let reach = if beyond { REACH[1] } else { way };
+    let step: Vec<f64> = (unstable.iter().zip(roots_of(system.masses)))
+        .map(|(u, root)| u / root)
+        .collect();
+    let apart = |x: &[f64], i: usize, j: usize| [0, 1, 2].map(|k| x[3 * i + k] - x[3 * j + k]);
+    let distance = |x: &[f64], i: usize, j: usize| {
+        let apart = apart(x, i, j);
+        dot(&apart, &apart).sqrt()
+    };
+    // How the distance of two atoms changes along the reaction coordinate.
+    let change = |i: usize, j: usize| {
+        dot(&apart(system.x_ts, i, j), &apart(&step, i, j)) / distance(system.x_ts, i, j)
+    };
+    let atoms = x.len() / 3;
+    let mut taken = Vec::with_capacity(atoms);
+    let mut next = 0;
+    let mut best: Option<(f64, Vec<f64>)> = None;
+    // Every way to name the atoms of the second saddle, one after the other.
+    for _ in 0..NAMES {
+        let i = taken.len();
+        if i == atoms {
+            let forward: f64 = (0..atoms)
+                .flat_map(|i| (0..i).map(move |j| (i, j)))
+                .map(|(i, j)| change(i, j) * change(taken[i], taken[j]))
+                .sum();
+            for side in [1.0, -1.0].into_iter().filter(|_| forward > 0.0) {
+                let mut other = vec![0.0; x.len()];
+                for (i, &name) in taken.iter().enumerate() {
+                    other[3 * name] = side * system.x_ts[3 * i];
+                    other[3 * name + 1..3 * name + 3]
+                        .copy_from_slice(&system.x_ts[3 * i + 1..3 * i + 3]);
+                }
+                let place = Placement::new(&other, system.x_ts, system.masses, motion)?;
+                let other = place.placed(&other);
+                let off = farthest(&other, x);
+                let known = best.as_ref().map_or(reach, |(off, _)| *off);
+                // A symmetry that the saddle has leaves it in its place.
+                let moved = farthest(&other, system.x_ts);
+                if off < known && moved > MOVED && (off <= way || off + 0.5 * way <= moved) {
+                    best = Some((off, other));
+                }
+            }
+        }
+        let fits = |other: &usize| {
+            system.masses[3 * i] == system.masses[3 * other]
+                && !taken.contains(other)
+                && (0..i).all(|j| {
+                    let there = distance(x, *other, taken[j]);
+                    (distance(system.x_ts, i, j) - there).abs() < 2.0 * 3.0_f64.sqrt() * reach
+                })
+        };
+        let found = if i < atoms {
+            (next..atoms).find(fits)
+        } else {
+            None
+        };
+        match (found, taken.is_empty()) {
+            (Some(other), _) => {
+                taken.push(other);
+                next = 0;
+            }
+            (None, true) => break,
+            (None, false) => next = taken.pop().map_or(atoms, |last| last + 1),
+        }
+    }
+    best.map(|(_, x)| {
+        Ok(Pass {
+            own: Frame::new(system, &x)?.curvature(hessian)?,
+            distance: farthest(&x, system.x_ts),
+            x,
+            kind: Kind::Image,
+            energy: 0.0,
+        })
+    })
+    .transpose()
+}
+
+/// Farthest move of an atom along an axis from one geometry to the other.
+fn farthest(from: &[f64], to: &[f64]) -> f64 {
+    (from.iter().zip(to)).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()))
 }
 
 /// Whether the way from the saddle to `x` takes the molecule through or next to a line.
@@ -506,20 +637,29 @@ fn next_to_line(system: &ColdSystem<'_>, x: &[f64]) -> Result<bool, SiError> {
     Ok(MolecularLine::through(x)?.off_axis < NEXT_TO_LINE * own)
 }
 
+/// What the saddle `x` is, to which the search from `start` in the second valley led.
 pub(crate) fn compare(
     system: &ColdSystem<'_>,
     hessian: &[f64],
     x: &[f64],
     energy: f64,
+    start: &[f64],
     pointer: &Pointer,
 ) -> Result<Other, SiError> {
     let motion = system_motion(system)?;
     let x = Placement::new(x, system.x_ts, system.masses, motion)?.placed(x);
-    let distance =
-        (x.iter().zip(system.x_ts)).fold(0.0_f64, |most, (a, b)| most.max((a - b).abs()));
+    let away = |from: &[f64]| farthest(&x, from);
+    let distance = away(system.x_ts);
     let energy = energy - system.e_ts;
-    if distance < 0.25 * pointer.distance || energy.abs() < SAME_ENERGY {
+    let equal = energy.abs() < SAME_ENERGY;
+    // Along a soft mode the search can stop beside the first pass with its energy.
+    if distance < 0.25 * pointer.distance || equal && distance < away(start) {
         return Ok(Other::Same);
+    }
+    if energy.abs() < NEAR_ENERGY {
+        if let Some(image) = image(system, hessian, &x, equal)? {
+            return Ok(Other::Second(image));
+        }
     }
     Ok(Other::Second(Pass {
         own: Frame::new(system, &x)?.curvature(hessian)?,
@@ -957,7 +1097,9 @@ fn follow<P: Pes>(
     };
     let end = (VALLEY_REACH - 0.5) * length;
     let mut stride = length / TO_POINTER;
-    while last.y < end {
+    // Once the floor falls behind a ridge, the second pass follows, also one far beyond the
+    // place that the orbits point to.
+    while last.y < end || fell && last.y < BEHIND_RIDGE * end {
         let y = last.y + stride;
         let Some(here) = floor.at(pes, y, between(&before, &last, y), ON_FLOOR)? else {
             stride *= 0.5;
@@ -1419,6 +1561,59 @@ impl Table {
     }
 }
 
+impl Table {
+    /// What the bend of the floor between the passes does to the logarithm of the rate, beyond
+    /// the second order that the fluctuations across `y` take along, for the path at rest `z`.
+    ///
+    /// The strip is straight. Where the floor turns away from it, as that of a twist by a large
+    /// angle, the energy at each place falls by `g·h⁻¹·g/2` on the way to it. One path across
+    /// `y` cannot follow, so its rate is too low by this.
+    fn bent(&self, z: &Array2<f64>, rigid: usize) -> Result<f64, SiError> {
+        let k = z.ncols();
+        let free = k - rigid;
+        let (v, g) = self.at(0, z.view());
+        let least = v.iter().copied().fold(f64::INFINITY, f64::min);
+        let weight = v.mapv(|v| (-self.beta * (v - least)).exp());
+        let weight = &weight / weight.sum();
+        let mut on_floor = 0.0;
+        let (mut mean, mut curvature, mut second) = (
+            vec![0.0; free],
+            vec![0.0; free * free],
+            vec![0.0; free * free],
+        );
+        for (n, (g, h)) in g.outer_iter().zip(self.h[0].outer_iter()).enumerate() {
+            let g: Vec<f64> = g.iter().skip(rigid).copied().collect();
+            let h: Vec<f64> = (0..free * free)
+                .map(|e| h[(rigid + e / free) * k + rigid + e % free])
+                .collect();
+            let fall = 0.5 * dot(&g, &linalg::solve(&h, free, &g)?);
+            on_floor += weight[n] * (self.beta * fall).exp();
+            for a in 0..free {
+                mean[a] += weight[n] * g[a];
+                for b in 0..free {
+                    curvature[a * free + b] += weight[n] * h[a * free + b];
+                    second[a * free + b] += weight[n] * (h[a * free + b] - self.beta * g[a] * g[b]);
+                }
+            }
+        }
+        for a in 0..free {
+            for b in 0..free {
+                second[a * free + b] += self.beta * mean[a] * mean[b];
+            }
+        }
+        let taken =
+            0.5 * (linalg::lu_logabs(&curvature, free)? - linalg::lu_logabs(&second, free)?);
+        let bent = on_floor.ln() - taken;
+        if bent.is_finite() {
+            Ok(bent)
+        } else {
+            Err(SiError::runtime(
+                "the way from pass to pass bends too much for one path",
+            ))
+        }
+    }
+}
+
 /// First and second derivatives of an even function of the angle at equal steps of half
 /// the period, from its values there.
 fn slopes(half: usize) -> [Array2<f64>; 2] {
@@ -1857,6 +2052,10 @@ fn newton_step(
         let c = dot(v, &force);
         force.iter_mut().zip(v).for_each(|(f, v)| *f -= c * v);
     }
+    // The path has left the part of the surface that the table knows.
+    if (second.iter().chain(&force)).any(|value| !value.is_finite()) {
+        return Ok(f64::INFINITY);
+    }
     let mut step = if follow {
         let (values, vectors) = linalg::eigh(&second, size)?;
         let mut step = vec![0.0; size];
@@ -1924,6 +2123,8 @@ struct Rest {
     /// See [`Shared`].
     second_side: f64,
     ridge: f64,
+    /// See [`Table::bent`].
+    bent: f64,
     /// Where it rests, and the direction in which it begins to move.
     place: Vec<f64>,
     unstable: Vec<f64>,
@@ -2099,6 +2300,7 @@ impl<'a> Solver<'a> {
             level: self.level(&table, &z, &here, -curvature)?,
             second_side,
             ridge,
+            bent: table.bent(&z, self.frame.rigid)?,
             place: z.row(0).to_vec(),
             unstable: u,
         };
@@ -2435,9 +2637,9 @@ struct Found {
     ridge: f64,
 }
 
-/// The rate over both passes at `β`, which has this `share` in that of the row. `orbit`
-/// starts the search for the path, and `anchor` gives the one close to the crossover, for a
-/// row that needs it.
+/// The rate over both passes at `β`, which has this `share` in that of the row, and for an
+/// image half of it. `orbit` starts the search for the path, and `anchor` gives the one close
+/// to the crossover, for a row that needs it.
 pub(crate) fn shared_rate<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -2450,6 +2652,11 @@ pub(crate) fn shared_rate<P: Pes>(
 ) -> Result<Shared, SiError> {
     let frame = Frame::new(system, &second.x)?;
     let solver = Solver::new(system, &frame, hessian, beta)?;
+    let passes = if second.kind == Kind::Image {
+        2.0_f64
+    } else {
+        1.0
+    };
     let (still, asked) = solver.at_rest(pes)?;
     let ratio = beta / still.beta_c;
     let close = if ratio < ANCHOR {
@@ -2463,25 +2670,53 @@ pub(crate) fn shared_rate<P: Pes>(
     if let Some(anchor) = close {
         let [ln_kappa, numerical, model] = anchor.rate(ratio)?;
         return Ok(Shared {
-            ln_kappa: still.level + ln_kappa,
+            ln_kappa: still.level + ln_kappa + still.bent - passes.ln(),
             numerical,
-            model,
+            model: model + BENT * still.bent.abs(),
             hessians: asked,
             second_side: still.second_side,
             ridge: still.ridge,
         });
     }
     let orbit = orbit.ok_or_else(|| SiError::runtime("no orbit leads to the path"))?;
-    let found = solver.shared(pes, &still, asked, solver.path_of(orbit)?)?;
+    let found = solver
+        .shared(pes, &still, asked, solver.path_of(orbit)?)
+        // The orbit about one pass can be far from the path that cuts the corner between both.
+        .or_else(|error| {
+            solver
+                .shared_from_waves(pes, &still, asked)
+                .map_err(|_| error)
+        })?;
     let uniform = found.own.uniform_with_share(share)?;
     Ok(Shared {
-        ln_kappa: still.level + uniform.ln_kappa,
+        ln_kappa: still.level + uniform.ln_kappa + still.bent - passes.ln(),
         numerical: found.own.bar,
-        model: uniform.bar.total() - uniform.bar.numerical,
+        model: uniform.bar.total() - uniform.bar.numerical + BENT * still.bent.abs(),
         hessians: found.hessians,
         second_side: found.second_side,
         ridge: found.ridge,
     })
+}
+
+/// Whether the orbit crosses the barrier in the middle between the passes, within a quarter
+/// of the way. The two valleys are one along it then: it is stable against the way from pass
+/// to pass, and its own rate has the motion over both. Each pass is turned onto the orbit by
+/// itself, because the straight line between two twisted ones is no guide.
+pub(crate) fn holds_both(
+    system: &ColdSystem<'_>,
+    second: &Pass,
+    orbit: &Orbit,
+) -> Result<bool, SiError> {
+    let motion = system_motion(system)?;
+    let roots = roots_of(system.masses);
+    let apart = |a: &[f64], b: &[f64]| -> Result<f64, SiError> {
+        let placed = Placement::new(a, b, system.masses, motion)?.placed(a);
+        let off = placed.iter().zip(b).zip(&roots);
+        Ok(off.map(|((a, b), root)| ((a - b) * root).powi(2)).sum())
+    };
+    let here = orbit.at(0.5 * PI)?;
+    let (first, other) = (apart(system.x_ts, &here)?, apart(&second.x, &here)?);
+    Ok((first - other).abs() < 0.5 * apart(&second.x, system.x_ts)?)
 }
 
 /// Derivatives of the way from one pass to the other in the coordinates.
@@ -2862,6 +3097,107 @@ mod tests {
             let cosine = dot(&a, &b) / (dot(&a, &a) * dot(&b, &b)).sqrt();
             assert!((cosine + 0.65).abs() < 0.05, "{cosine}");
         }
+    }
+
+    /// Hydrogen in front of a diatomic, nearer to one end of it. `across` says that the
+    /// reaction moves it from end to end and not away from both.
+    fn before_a_diatomic(ends: [f64; 2], across: bool) -> ([f64; 9], [f64; 9], Vec<f64>) {
+        let masses = [1.0, ends[0], ends[1]].map(|m| [m * AMU; 3]).concat();
+        let first = [2.0, 0.6, 0.0, 0.0, -1.3, 0.0, 0.0, 1.3, 0.0];
+        let other = [2.0, -0.6, 0.0, 0.0, -1.3, 0.0, 0.0, 1.3, 0.0];
+        let roots = roots_of(&masses);
+        let mut basis = Vec::new();
+        for v in rigid_motions(&first, &roots, ExternalMotion::Molecule { linear: false }) {
+            extend(&mut basis, v);
+        }
+        let mut way = vec![0.0; 9];
+        way[usize::from(across)] = 1.0;
+        extend(&mut basis, way);
+        let mode = &basis[6];
+        let own = |i: usize, j: usize| {
+            let held: f64 = basis[..6].iter().map(|v| v[i] * v[j]).sum();
+            f64::from(u8::from(i == j)) - held - 2.0 * mode[i] * mode[j]
+        };
+        let hessian = (0..81).map(|at| 1.0e-4 * own(at / 9, at % 9)).collect();
+        let place = Placement {
+            turn: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            from: [0.0; 3],
+            to: [0.0; 3],
+        };
+        // The second one as a search can leave it: turned about the middle of all.
+        let centre = |x: [f64; 9]| {
+            let total: f64 = masses.iter().step_by(3).sum();
+            let mean = [0, 1, 2]
+                .map(|a| (0..3).map(|i| masses[3 * i] * x[3 * i + a]).sum::<f64>() / total);
+            std::array::from_fn(|i| x[i] - mean[i % 3])
+        };
+        let other = place.placed(&centre(other));
+        (centre(first), std::array::from_fn(|i| other[i]), hessian)
+    }
+
+    fn compared(ends: [f64; 2], across: bool, energy: f64) -> Other {
+        let (first, other, hessian) = before_a_diatomic(ends, across);
+        let masses = [1.0, ends[0], ends[1]].map(|m| [m * AMU; 3]).concat();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &first,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let motion = system_motion(&system).expect("a molecule");
+        let place = Placement::new(&other, &first, &masses, motion).expect("a turn");
+        let start = place.placed(&other);
+        let distance = farthest(&start, &first);
+        assert!((1.0..1.3).contains(&distance), "{distance}");
+        let start_of = start.clone();
+        let pointer = Pointer { start, distance };
+        compare(&system, &hessian, &other, energy, &start_of, &pointer).expect("a place")
+    }
+
+    #[test]
+    fn an_exchange_of_equal_atoms_makes_an_image_and_one_of_isotopes_does_not() {
+        let kind = |ends, across, energy| match compared(ends, across, energy) {
+            Other::Second(pass) => Some((pass.kind, pass.energy)),
+            Other::Same => None,
+        };
+        let image = Some((Kind::Image, 0.0));
+        assert_eq!(kind([16.0; 2], false, 0.0), image);
+        // A search on a soft way stops with an energy that is a little off.
+        assert_eq!(kind([16.0; 2], false, 1.0e-5), image);
+        // The same energy does not make it the first pass.
+        let other = Some((Kind::Saddle, 0.0));
+        assert_eq!(kind([16.0, 16.001], false, 0.0), other);
+        // This exchange takes the products to the reactants, and the symmetry number has
+        // no such one.
+        assert_eq!(kind([16.0; 2], true, 0.0), other);
+    }
+
+    #[test]
+    fn an_image_is_found_farther_on_and_not_behind() {
+        let (first, other, hessian) = before_a_diatomic([16.0; 2], false);
+        let masses = [1.0, 16.0, 16.0].map(|m| [m * AMU; 3]).concat();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &first,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let motion = system_motion(&system).expect("a molecule");
+        let place = Placement::new(&other, &first, &masses, motion).expect("a turn");
+        let other = place.placed(&other);
+        let at = |part: f64, beyond: bool| {
+            let x: Vec<f64> = (first.iter().zip(&other))
+                .map(|(a, b)| a + part * (b - a))
+                .collect();
+            image(&system, &hessian, &x, beyond).expect("a look")
+        };
+        for (part, beyond) in [(0.1, true), (0.8, false), (1.3, true)] {
+            let found = at(part, beyond).unwrap_or_else(|| panic!("none from {part}"));
+            assert!(farthest(&found.x, &other) < 1.0e-9);
+        }
+        assert!(at(0.1, false).is_none() && at(-0.3, true).is_none());
     }
 
     #[test]

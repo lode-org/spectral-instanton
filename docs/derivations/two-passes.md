@@ -106,6 +106,46 @@ uniform rate therefore takes \(\Delta S\), \(\Delta E\) and \(k\) from paths at
 of their difference is in the bar. \(\ell(\beta)\) is calculated at the
 temperature itself.
 
+## A way that turns
+
+One path \(z\) serves all \(y\). Where the floor \(z_0(y)\) turns away from the
+straight line, as that of a twist by a large angle, the path cannot follow it,
+and every place pays for its distance from the floor. With the gradient \(g\)
+and the curvature \(h\) across \(y\) on the path at rest, the energy falls by
+\(g\cdot h^{-1}g/2\) on the way to the floor. The fluctuations across \(y\) take
+a part of this along to second order: they lower \(\langle h\rangle\) by
+\(\beta\) times the spread of \(g\). What is left,
+
+\[
+\Delta=\ln\bigl\langle e^{\beta g\cdot h^{-1}g/2}\bigr\rangle
+-\tfrac12\ln\frac{\det\langle h\rangle}
+{\det\bigl(\langle h\rangle-\beta\,\mathrm{cov}\,g\bigr)} ,
+\]
+
+with the means over \(y\) in the strip, is added to \(\ln\kappa\). The surface
+to second order gives about half of what a large turn does, so
+\(2|\Delta|\) is in the bar. Where the second determinant is not positive, the
+way bends too much for one path, and there is no such rate.
+
+## The saddle again in another place
+
+The second saddle can be the first one as its mirror image, or with equal atoms
+exchanged. Only a free molecule has such images, and only those count whose
+reaction goes in the same direction. Their places follow from the saddle, so no
+search decides about them.
+
+The symmetry number of a saddle counts its images already. The rate above holds
+both, so an image takes \(\ln 2\) off \(\ln\kappa\), and one orbit is counted. A
+second saddle that is no image, also one of the same energy, is in no symmetry
+number, and nothing comes off. Two isotopes that are nearly the same show this:
+\(\ln\kappa\) differs by \(\ln 2\) between equal and nearly equal masses, and so
+does the symmetry number, so \(\ln k\) is the same.
+
+One orbit can also cross in the middle between both saddles, as the planar one
+of a weakly twisted saddle. It is stable against the way from one to the other
+and has the motion over both. Where the way bends too much for the rate above,
+that orbit keeps its own rate.
+
 ## Which places count
 
 A second saddle always counts. A shoulder does not end the orbit, but the
@@ -147,7 +187,11 @@ is taken then.
   \(y\), and is in the bar where the rate of the orbit has it there.
 - A third pass beyond the second is refused.
 - The direction \(y\) is a straight line. Another choice changed the rates by
-  0.01 to 0.05, which is in the bar.
+  0.01 to 0.05, which is in the bar. Saddles twisted by a large angle stay up to
+  0.7 too low after the correction above, inside their bars.
+- The orbits have to lean towards the second place. Where the surface next to the
+  saddle does not show it at all, as for a narrow high ridge between two images
+  with nothing that couples the two motions, no search starts.
 - A bend that goes through the straight molecule has a second pass that is the
   first one turned round. It needs the angle as its coordinate, and this rate
   leaves it alone. The search for a second place ends at the straight molecule. A

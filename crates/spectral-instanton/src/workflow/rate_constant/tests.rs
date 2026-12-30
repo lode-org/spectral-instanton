@@ -1126,7 +1126,7 @@ impl Chain {
 
     /// Energy, gradient and the product of the Hessian with `v`.
     fn all(&self, x: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
-        let (mut energy, mut gradient, mut product) = (0.0, vec![0.0; 12], vec![0.0; 12]);
+        let (mut energy, mut gradient, mut product) = (0.0, vec![0.0; x.len()], vec![0.0; x.len()]);
         for Spring { k, at, parts } in &self.0 {
             let bonds: Vec<_> = (parts.iter())
                 .map(|&(i, j, share)| {
@@ -1161,7 +1161,7 @@ impl Chain {
 
 impl Pes for Chain {
     fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, _: u8) -> PesDeriv {
-        let all = |x| self.all(x, &[0.0; 12]);
+        let all = |x: &[f64]| self.all(x, &vec![0.0; x.len()]);
         let (energy, gradients): (Vec<_>, Vec<_>) =
             (xs.chunks(n_dof)).map(|x| (all(x).0, all(x).1)).unzip();
         PesDeriv {
@@ -1310,6 +1310,132 @@ fn the_rate_constants_count_the_orbits_of_each_saddle() {
     }
 }
 
+/// Hydrogen that leaves a diatomic from the side, over a barrier in the sum of its two
+/// distances, with a pass at either end, `ridge` between them in kcal/mol, and a path that
+/// leans to the other pass by `lean`.
+fn hop_row(ends: [f64; 2], [ridge, lean]: [f64; 2], temperature: f64) -> RateRecord {
+    const KCAL: f64 = 1.0 / 627.509_5;
+    const APART: f64 = 0.68;
+    const BOND: f64 = 2.6;
+    const SUM: f64 = 4.8;
+    let (high, wide, ridge, lean) = (10.5 * KCAL, 1.09_f64, ridge * KCAL, lean * KCAL);
+    let spring = |k: [f64; 3], at, away: f64| Spring {
+        k,
+        at,
+        parts: vec![(0, 1, 1.0 + away), (0, 2, 1.0 - away)],
+    };
+    let (part, back) = (lean / 6.0, lean * APART * APART / 0.01);
+    let mut pes = Chain(vec![
+        spring(
+            [-high / wide.powi(2), 0.0, 0.25 * high / wide.powi(4)],
+            SUM,
+            0.0,
+        ),
+        Spring {
+            k: [-4.0 * ridge / APART.powi(2), 0.0, ridge / APART.powi(4)],
+            at: 0.0,
+            parts: vec![(0, 1, 1.0), (0, 2, -1.0)],
+        },
+        Spring {
+            k: [0.22, 0.0, 0.0],
+            at: BOND,
+            parts: vec![(1, 2, 1.0)],
+        },
+        // The path leans towards the other pass, and both saddles stay in their places.
+        spring([0.0, part, 0.0], SUM, 1.0),
+        spring([0.0, part, 0.0], SUM, -1.0),
+        spring([-0.01, -2.0 * part, 0.0], SUM, 0.0),
+        spring([0.01, 0.0, 0.0], SUM + back, 0.0),
+    ]);
+    let (r, s) = (0.5 * (SUM + APART), 0.5 * (SUM - APART));
+    let y = 0.5 * (r * r - s * s) / BOND;
+    let x = (r * r - (y + 0.5 * BOND).powi(2)).sqrt();
+    let place = |x: f64| vec![x, y, 0.0, 0.0, -0.5 * BOND, 0.0, 0.0, 0.5 * BOND, 0.0];
+    let geometry = Geometry {
+        symbols: ["H", "O", "O"].map(String::from).to_vec(),
+        coordinates_bohr: place(x),
+        masses_au: [1.0, ends[0], ends[1]].map(|m| [m * AMU; 3]).concat(),
+        cell_angstrom: [0.0; 9],
+        periodic_axes: [false; 3],
+        fixed: vec![false; 9],
+    };
+    let rows: String = (place(x - 0.4).chunks(3).zip(&geometry.symbols))
+        .map(|(x, symbol)| {
+            let [a, b, c] = [x[0], x[1], x[2]].map(|x| x * BOHR_TO_ANGSTROM);
+            format!("{symbol} {a} {b} {c}\n")
+        })
+        .collect();
+    let file = std::env::temp_dir().join(format!(
+        "spectral-instanton-hop-{}-{}-{temperature}.xyz",
+        std::process::id(),
+        ends[1]
+    ));
+    std::fs::write(&file, format!("3\n\n{rows}")).unwrap();
+    // The well is on the axis of the diatomic for equal ends.
+    let number = if ends[0] == ends[1] { 2.0 } else { 1.0 };
+    let config = toml::from_str::<WorkflowConfig>(&format!(
+        r#"
+        temperatures = [{temperature:?}]
+        [system]
+        name = "hop"
+        geometry = "hop.xyz"
+        molecule = true
+        [pes]
+        kind = "rgpot"
+        engine = "engine.so"
+        config = "engine.capnp"
+        [rate_constant]
+        saddle_symmetry_number = 1.0
+        [[rate_constant.reactants]]
+        name = "well"
+        atoms = [0, 1, 2]
+        geometry = {file:?}
+        symmetry_number = {number:?}
+        "#
+    ))
+    .expect("test configuration");
+    let energy = pes.all(&geometry.coordinates_bohr, &[0.0; 9]).0;
+    let mut report = empty_report(&config);
+    run_generic_monitored(
+        &config,
+        WorkflowCommand::Rate,
+        &geometry,
+        energy,
+        &mut pes,
+        &mut report,
+        |_| SurfaceSnapshot::default(),
+        |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
+    );
+    std::fs::remove_file(file).unwrap();
+    let place = report.second_pass.as_ref().expect("a second pass");
+    assert_eq!((place.image, &place.refusal), (number == 2.0, &None));
+    report.results.remove(0)
+}
+
+/// Two passes are one saddle twice where the ends are equal, and the symmetry number has
+/// both. A little more mass at one end makes two saddles of them and does not change the rate.
+#[test]
+fn the_two_passes_that_a_symmetry_makes_count_once() {
+    for (surface, temperature) in [([1.5, 3.3], 260.0), ([1.0, 4.0], 145.0)] {
+        let [equal, near] = [16.0, 16.001].map(|end| hop_row([16.0, end], surface, temperature));
+        let of = |row: &RateRecord| {
+            let k = row.rate_constant.as_ref().expect("a rate constant");
+            let best = row.recommended.as_ref().expect("a rate");
+            assert_eq!(best.formula, Formula::TwoPasses);
+            assert_eq!(k.recommended_orbits, Some(1.0));
+            let ln_k = k.recommended.expect("a rate constant").ln_value;
+            assert!((ln_k - k.harmonic_tst.ln_value - best.ln_kappa).abs() < 1.0e-12);
+            (best.ln_kappa, ln_k, best.bar.expect("a bar"))
+        };
+        let ((kappa, k, bar), (kappas, ks, _)) = (of(&equal), of(&near));
+        assert!(
+            (kappas - kappa - 2.0_f64.ln()).abs() < 1.0e-3,
+            "{kappas} {kappa}"
+        );
+        assert!((ks - k).abs() < 1.0e-3 && bar < 1.5, "{ks} and {k}, {bar}");
+    }
+}
+
 mod cbe {
     use super::*;
     use crate::cbe::{cbe_test_guard, locate_cbe_library};
@@ -1354,9 +1480,24 @@ mod cbe {
                     k.lower.unwrap() < exact && exact < k.upper.unwrap(),
                     "{k:?}"
                 );
-                assert!(k.numerical_bar.unwrap() < 1.0e-3);
             }
+            assert!(k.plain_instanton.unwrap().numerical_bar.unwrap() < 1.0e-3);
         }
+        let bar_of = |row: &RateRecord| {
+            let k = row.rate_constant.as_ref().unwrap();
+            k.recommended.unwrap().numerical_bar.unwrap()
+        };
+        let [between, on_an_orbit, _] = &report.results[..] else {
+            unreachable!()
+        };
+        assert!(bar_of(on_an_orbit) < 1.0e-3);
+        // At 300 K the rate is read from four orbits with few calls each. Their
+        // bars are far wider than their errors. The value of the same four orbits,
+        // each solved from the saddle, is good to 6e-5.
+        let uniform = between.uniform.as_ref().unwrap();
+        let error = (uniform.ln_kappa.unwrap() - 1.657_801).abs();
+        assert!(error < 1.0e-3 && error < bar_of(between), "{error:e}");
+        assert!(bar_of(between) < 2.0e-2);
         let shared = report.rate_constant.as_ref().unwrap();
         let reaction = shared.reaction.as_ref().expect("reaction");
         assert!((reaction.barrier_kcal_mol - 15.01).abs() < 0.01);

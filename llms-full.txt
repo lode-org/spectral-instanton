@@ -4028,7 +4028,7 @@ It is absent where the recommended rate is not the plain one, with or without th
 | =numerical=               | Numerical error of =first_order=.                                                                                                                                        |
 | =change_with_temperature= | Change of =first_order= for one unit of $\ln T$, see below. Null where the row is not =ok= anyway, or where =whole_from= is =crossover=.                                 |
 | =whole=                   | Change of =ln κ= by the whole first order of the path, also with what the vibrations across it do by themselves. Null where =first_order= is small. No rate contains it. |
-| =whole_numerical=         | Numerical error of =whole=.                                                                                                                                              |
+| =whole_numerical=         | Numerical error of =whole=. Next to the crossover that of the plain rate is in it.                                                                                       |
 | =whole_from=              | =orbit=, or =crossover= next to the crossover temperature, see below.                                                                                                    |
 | =bar=                     | What it adds to =recommended.bar=, see below.                                                                                                                            |
 | =evaluations=             | Surface calls, see below.                                                                                                                                                |

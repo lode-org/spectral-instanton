@@ -23,8 +23,8 @@ use serde::Serialize;
 use super::anharmonic::Rigid;
 use super::crossover::{self, counted, Formula, UniformCalls};
 use super::{
-    effective_temperature, row_is_refused, RateRecord, SurfaceSnapshot, WorkflowConfig,
-    WorkflowReport, UNCERTAIN,
+    effective_temperature, row_is_refused, RateRecord, SurfaceSnapshot, WorkflowCommand,
+    WorkflowConfig, WorkflowReport, UNCERTAIN,
 };
 use crate::anharmonic::{noise_bar, PathSum};
 use crate::step_error::Orbit;
@@ -107,6 +107,11 @@ pub(super) fn cost(summary: &CouplingSummary) -> Option<String> {
     ))
 }
 
+/// The numerical error of the plain rate, which a difference from that rate has too.
+fn of_plain(row: &RateRecord) -> f64 {
+    row.stopping_bar.total.unwrap_or(0.0)
+}
+
 fn size((change, numerical): (f64, f64)) -> f64 {
     change.abs() + numerical
 }
@@ -134,6 +139,13 @@ pub(super) fn is_open(row: &RateRecord) -> bool {
         && !row_is_refused(row.status, row.refusal.is_some())
         && (row.recommended.as_ref())
             .is_some_and(|best| best.formula == Formula::Plain && best.bar.is_some())
+}
+
+/// Whether the row can end as `ok`. The symmetry numbers of a rate constant can still
+/// choose between the plain rate and the one over a soft mode, and give the `ok` back.
+fn can_be_ok(config: &WorkflowConfig, row: &RateRecord) -> bool {
+    let chosen_again = config.rate_constant.is_some() && crossover::soft_formula(row).is_some();
+    row.status == "ok" || (chosen_again && row.status == UNCERTAIN)
 }
 
 /// Take the coupling of the open rows from their orbits.
@@ -178,7 +190,7 @@ pub(super) fn measure<P: Pes>(
                     let options = || super::cold_options(config);
                     whole = rigid
                         .beyond_plain(pes, system, beta, plain, &options, &mut crossing)
-                        .map(|whole| (whole, CROSSOVER))
+                        .map(|(change, error)| ((change, error + of_plain(row)), CROSSOVER))
                         .or(whole);
                 }
                 out.whole = whole.map(|(whole, _)| whole.0);
@@ -186,7 +198,7 @@ pub(super) fn measure<P: Pes>(
                 out.whole_from = whole.map(|(_, from)| from);
             }
             let small = out.smaller().is_some_and(|first| size(first) <= LARGEST);
-            if row.status == "ok" && small && out.whole_from != Some(CROSSOVER) {
+            if can_be_ok(config, row) && small && out.whole_from != Some(CROSSOVER) {
                 let known = (&sum, &mut along);
                 match rigid.coupling_with_temperature(pes, system, beta, orbit, known) {
                     Ok(change) => out.change_with_temperature = Some(change),
@@ -221,8 +233,22 @@ fn refused(error: &SiError, evaluations: UniformCalls) -> CouplingSummary {
 /// Widen the bars. A rate that is still moved after this has the wrong bar.
 pub(super) fn charge(report: &mut WorkflowReport) {
     for row in &mut report.results {
+        if report.command == WorkflowCommand::Rate {
+            name_unmeasured(row);
+        }
         widen(row);
         mark(row);
+    }
+}
+
+/// A row that got the plain rate only from the symmetry numbers has no first order.
+fn name_unmeasured(row: &mut RateRecord) {
+    let turned_plain = row.path_coupling.is_none() && crossover::soft_formula(row).is_some();
+    if turned_plain && is_open(row) {
+        row.path_coupling = Some(CouplingSummary {
+            refusal: Some("it was not calculated".to_string()),
+            ..CouplingSummary::default()
+        });
     }
 }
 
@@ -239,7 +265,11 @@ fn widen(row: &mut RateRecord) {
     // The whole has the bend with its own potential, and the estimate of that is in the
     // bar already.
     let bend = (summary.smaller_whole()).and(row.bend_left_out);
-    let part = (new_part(row, size(smaller)) - bend.map_or(0.0, f64::abs)).max(0.0);
+    // The bar of the plain rate has its own numerical error already.
+    let crossing = (summary.smaller_whole()).filter(|_| summary.whole_from == Some(CROSSOVER));
+    let own = crossing.map_or(0.0, |_| of_plain(row));
+    let known = bend.map_or(0.0, f64::abs) + own;
+    let part = (new_part(row, size(smaller)) - known).max(0.0);
     if let Some(summary) = &mut row.path_coupling {
         summary.bar = Some(part);
     }
@@ -268,6 +298,10 @@ fn mark(row: &mut RateRecord) {
             (None, Some(why)) => format!(
                 "this rate is uncertain: it leaves out {what}, and how fast that changes with \
                      temperature is unknown: {why}"
+            ),
+            (None, None) if summary.whole_from != Some(CROSSOVER) && row.status == "ok" => format!(
+                "this rate is uncertain: it leaves out {what}, and how fast that changes with \
+                     temperature was not calculated"
             ),
             _ => return,
         },
@@ -385,6 +419,7 @@ mod tests {
         let with = |whole: f64| {
             let mut row = plain(Some(0.4));
             let summary = row.path_coupling.as_mut().expect("a coupling");
+            summary.change_with_temperature = Some(0.0);
             (summary.whole, summary.whole_numerical) = (Some(whole), Some(0.004));
             row
         };
@@ -397,6 +432,14 @@ mod tests {
         for (whole, part) in [(-0.1, 0.059), (-0.02, 0.0), (0.9, 0.386)] {
             let mut row = with(whole);
             row.bend_left_out = Some(-0.03);
+            assert!((widened(row).1.expect("a part") - part).abs() < 1e-12);
+        }
+        // Next to the crossover `whole_numerical` has the error of the plain rate, which
+        // the bar has too.
+        for (from, part) in [(ORBIT, 0.089), (CROSSOVER, 0.086)] {
+            let mut row = with(-0.1);
+            row.stopping_bar.total = Some(0.003);
+            row.path_coupling.as_mut().expect("a coupling").whole_from = Some(from);
             assert!((widened(row).1.expect("a part") - part).abs() < 1e-12);
         }
         let status = |mut row: RateRecord| {
@@ -417,8 +460,14 @@ mod tests {
             (row.status, row.warning)
         };
         assert_eq!(marked(Some(-0.74), None), ("ok", None));
-        // Where it was not asked for, as next to the crossover.
-        assert_eq!(marked(None, None), ("ok", None));
+        let (status, warning) = marked(None, None);
+        assert_eq!(status, UNCERTAIN);
+        assert!(warning.expect("a warning").contains("was not calculated"));
+        let mut crossing = plain(Some(0.01));
+        let summary = crossing.path_coupling.as_mut().expect("a coupling");
+        summary.whole_from = Some(CROSSOVER);
+        mark(&mut crossing);
+        assert_eq!((crossing.status, crossing.warning), ("ok", None));
         let (status, warning) = marked(Some(1.25), None);
         assert_eq!(status, UNCERTAIN);
         let warning = warning.expect("a warning");
@@ -432,13 +481,48 @@ mod tests {
         assert!(warning.expect("a warning").contains("no ring"));
     }
 
+    /// The symmetry numbers of the rate constant come after the first order.
+    #[test]
+    fn a_row_that_the_symmetry_numbers_give_its_ok_back_has_the_first_order_and_its_change() {
+        let mut row = plain(None);
+        row.path_coupling = None;
+        name_unmeasured(&mut row);
+        assert!(row.path_coupling.is_none());
+        let mut bend = super::super::BendSummary::default();
+        bend.integrated.ln_kappa = Some(5.2);
+        row.bend = Some(bend);
+        name_unmeasured(&mut row);
+        mark(&mut row);
+        assert_eq!(row.status, UNCERTAIN);
+        let warning = row.warning.clone().expect("a warning");
+        assert!(warning.contains("was not calculated"), "{warning}");
+
+        let config = |table: &str| -> WorkflowConfig {
+            toml::from_str(&format!(
+                "temperatures = [60.0]\n[system]\nname = \"bend\"\nmolecule = true\n[pes]\n\
+                 kind = \"cbe\"\nlibrary = \"libcbe.so\"\n{table}"
+            ))
+            .expect("a configuration")
+        };
+        let (bare, with) = (config(""), config("[rate_constant]\nreactants = []\n"));
+        assert!(!can_be_ok(&bare, &row));
+        assert!(can_be_ok(&with, &row));
+        row.bend = None;
+        assert!(!can_be_ok(&with, &row));
+        row.status = "ok";
+        assert!(can_be_ok(&bare, &row));
+    }
+
     #[test]
     fn a_rate_with_a_large_or_unknown_first_order_is_not_ok() {
         let marked = |mut row: RateRecord| {
             mark(&mut row);
             (row.status, row.warning)
         };
-        assert_eq!(marked(plain(Some(0.249))), ("ok", None));
+        let mut small = plain(Some(0.249));
+        let summary = small.path_coupling.as_mut().expect("a coupling");
+        summary.change_with_temperature = Some(0.0);
+        assert_eq!(marked(small), ("ok", None));
         let (status, warning) = marked(plain(Some(-3.87)));
         assert_eq!(status, UNCERTAIN);
         assert!(warning.expect("a warning").contains("by -3.87"));

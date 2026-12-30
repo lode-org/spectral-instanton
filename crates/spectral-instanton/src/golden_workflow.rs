@@ -876,12 +876,13 @@ impl GoldenRecord {
                 sum.ln_rate_error
             )
         });
+        let harmonic = self.reach.as_ref().filter(|_| !sum.reactant_levels);
         let warning = joined(
             error
                 .into_iter()
                 .chain(bend.clone())
                 .chain(light)
-                .chain(self.reach.as_ref().and_then(harmonic_reactant)),
+                .chain(harmonic.and_then(harmonic_reactant)),
         );
         let ln_rate_error = Some(sum.ln_rate_error).filter(|_| bend.is_none());
         Self {

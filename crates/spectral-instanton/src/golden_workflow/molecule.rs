@@ -2618,7 +2618,7 @@ impl Molecule {
         Some(look().unwrap_or_else(|error: SiError| ReachRecord::new(Err(error), Ok(None), None)))
     }
 
-    /// The sum over quantum states is over the harmonic partition function of the reactant. An
+    /// What a sum over quantum states has over the harmonic partition function of the reactant. An
     /// error is the reason why there is none, and a warning is that of a wide bend. The factor is
     /// that of a reactant that is almost straight.
     fn reactant_of_sum(
@@ -2658,7 +2658,8 @@ impl Molecule {
         let _one_thread = BlasThreadScope::new(1);
         let sum = || {
             let (bend, factor) = self.reactant_of_sum(beta)?;
-            let sum = molecule.rate(beta)?.over_reactant(factor);
+            let sum = molecule.rate(beta, factor)?;
+            let bend = bend.filter(|_| !sum.reactant_levels);
             // The states of a lower well are in the sum also where it is not on the way.
             let on_the_way = self.lower_well(beta, &mut Cost::default()).cloned();
             let (energy, place) = &sum.lowest;

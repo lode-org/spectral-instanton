@@ -1055,29 +1055,30 @@ fn a_wide_bend_of_the_reactant_is_in_the_sum_over_quantum_states_too() {
         assert!(reason.contains("bend S-O-C is flat"), "{reason}");
     }
     let soft = row("soft-reactant");
-    assert_eq!(soft["status"], "approximate", "{soft}");
-    assert!(soft["rate_per_s"].is_f64() && soft["ln_rate_error"].is_null());
+    assert!(soft["rate_per_s"].is_f64() && soft["ln_rate_error"].is_f64());
     assert_eq!(soft["ln_rate"], soft["state_sum"]["ln_rate"]);
-    let warning = soft["warning"].as_str().expect("a warning");
-    assert!(warning.contains("harmonic bend S-O-C is"), "{warning}");
+    assert_eq!(soft["state_sum"]["reactant_levels"], true);
+    let wide = |warning: &serde_json::Value| warning.to_string().contains("harmonic bend S-O-C is");
+    assert!(!wide(&soft["warning"]), "{soft}");
+    assert!(wide(&soft["state_sum"]["instanton"]["warning"]), "{soft}");
 }
 
-/// The harmonic bend and the turn of a reactant 8 degrees off its line have 1.69 times its
-/// classical partition function. The sum was over them, and its error was 0.10. The integral over
-/// the two distances and the angle is on the same surface.
+/// The harmonic bend and the turn of a reactant 8 degrees off its line have 2.58 times its
+/// partition function, which a path integral on the same surface has given. The sum is over the
+/// levels of the reactant and has no factor for this. The other rate is the one over the harmonic
+/// partition function.
 #[test]
 fn a_reactant_that_is_almost_straight_has_its_own_partition_function_in_the_sum() {
     let atoms = ["C", "O", "S"];
     let output = golden_rule_with(&libraries()[1], "almost-straight", &atoms, [1, 2], 2.0, "");
     let row = &rows(&output)[0];
     let number = |value: &serde_json::Value| value.as_f64().expect("a number");
-    let expected = 401_826.42_f64.ln() + 0.526;
+    let expected = 401_826.42_f64.ln() + 0.946;
     let distance = (number(&row["ln_rate"]) - expected).abs();
     assert!(distance < number(&row["ln_rate_error"]), "{row:#}");
-    let own = &row["state_sum"]["reactant"];
-    assert!((number(&own["ln_factor"]) + 0.526).abs() < number(&own["ln_error"]));
+    assert!(row["state_sum"]["reactant"].is_null());
+    assert_eq!(row["state_sum"]["reactant_levels"], true);
     assert_eq!(row["ln_rate"], row["state_sum"]["ln_rate"]);
-    assert_eq!(row["status"], "approximate");
 }
 
 /// The way from the crossing goes down to a well 0.0309 hartree below the minimum of the file.

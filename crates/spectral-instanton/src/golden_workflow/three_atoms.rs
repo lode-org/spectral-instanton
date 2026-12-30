@@ -8,8 +8,9 @@
 //!
 //! The projections `K` of the angular momentum on `R` are coupled where the levels of all of them
 //! fit into one matrix. In a larger molecule or at a higher temperature `K` is kept, and a factor
-//! at each geometry puts the classical average of the coupling in. The partition function of the
-//! reactant is the harmonic one, as for the instanton.
+//! at each geometry puts the classical average of the coupling in. The partition function of a
+//! reactant with one well is that of its own levels. Any other reactant has the harmonic one, as
+//! for the instanton, and the error has the difference.
 
 use ndarray::{s, Array2, Axis};
 use rayon::prelude::*;
@@ -23,12 +24,20 @@ use crate::units::EV_TO_HARTREE;
 use crate::SiError;
 
 /// Standard deviations of the Gaussian that stands for the equal energy of two states. The
-/// logarithm of the flux is taken to the width zero along the square of the width.
-const WINDOWS: [f64; 3] = [
+/// logarithm of the flux is taken to the width zero along the square of the width, from three of
+/// them that follow each other. In a box that ends soon behind the hop the levels of a light atom
+/// are further apart than the narrow ones.
+const WINDOWS: [f64; 7] = [
     0.015 * EV_TO_HARTREE,
     0.025 * EV_TO_HARTREE,
     0.035 * EV_TO_HARTREE,
+    0.05 * EV_TO_HARTREE,
+    0.07 * EV_TO_HARTREE,
+    0.105 * EV_TO_HARTREE,
+    0.14 * EV_TO_HARTREE,
 ];
+/// Threes of [`WINDOWS`] that follow each other.
+const LIMITS: usize = WINDOWS.len() - 2;
 /// Pairs of states further apart than this many widths add nothing.
 const WINDOW_REACH: f64 = 7.0;
 /// Share of [`Resolution::wall`] up to which the states of one stretch are kept.
@@ -64,6 +73,19 @@ const LEAST_COUPLED: f64 = 4.0;
 const LAST_SHARE: f64 = 2e-3;
 /// Largest `ln` error of a rate that is not approximate.
 const SURE: f64 = 0.3;
+/// Error of every rate, for what no change of the calculation shows.
+const LEAST_ERROR: f64 = 0.05;
+/// [`Limit::spread`] up to which a rate needs no longer grid.
+const STEADY: f64 = 0.1;
+/// Lengths in bohr that the grid gets beyond [`Resolution::margin`] where the rate still moves.
+const LONGER: [f64; 2] = [2.0, 4.0];
+/// Largest number of stretch states on a longer grid. The time goes with its third power, and
+/// more would not leave room for the coupling of the projections.
+const LONGER_BASIS: usize = 1500;
+/// Share of the momenta behind the last one below which a partition function has enough of them.
+const LAST_MOMENTUM: f64 = 1e-4;
+/// Least share of a partition function that its levels have.
+const LEAST_KNOWN: f64 = 0.5;
 
 /// What one calculation resolves.
 struct Resolution {
@@ -124,10 +146,15 @@ pub(super) struct ThreeAtoms<'a> {
 /// Parts of the error of `ln k`. Their sum is the error of the row.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct StateSumError {
-    /// Change of the limit of narrow windows without the widest one.
+    /// Change of the limit of narrow windows without the widest one, and with the next widths.
     pub windows: f64,
     /// Change on a coarser grid that ends earlier, with fewer angles and a lower cutoff.
     pub grid: f64,
+    /// Change with the last longer grid.
+    pub length: f64,
+    /// For a partition function of the reactant from its levels the change on the coarser grid
+    /// and a part of what is above the levels, else the distance from that partition function.
+    pub partition: f64,
     /// Part of the classical estimate for the states above the highest complete level.
     pub cutoff: f64,
     /// Interpolation between the angular momenta and between their projections.
@@ -135,6 +162,8 @@ pub struct StateSumError {
     /// The coupling of the projections: nothing where the states have it. Else the largest of the
     /// change by its classical average and of the difference between both in a small basis.
     pub projections: f64,
+    /// The same for every rate.
+    pub least: f64,
 }
 
 impl StateSumError {
@@ -142,11 +171,23 @@ impl StateSumError {
         let Self {
             windows,
             grid,
+            length,
+            partition,
             cutoff,
             rotation,
             projections,
+            least,
         } = *self;
-        exact_sum_f64(&[windows, grid, cutoff, rotation, projections])
+        exact_sum_f64(&[
+            windows,
+            grid,
+            length,
+            partition,
+            cutoff,
+            rotation,
+            projections,
+            least,
+        ])
     }
 }
 
@@ -166,8 +207,15 @@ pub struct StateSum {
     /// Largest projection of the angular momentum in the sum.
     pub largest_projection: usize,
     pub geometries: usize,
+    /// Widths of the Gaussians behind the rate, in meV.
+    pub widths_mev: [f64; 3],
+    /// Length in bohr that the grid has got because the rate still moved.
+    pub longer_bohr: f64,
+    /// Whether the partition function of the reactant is that of its levels and not the harmonic
+    /// one.
+    pub reactant_levels: bool,
     /// What the rate has in place of the harmonic bend and the turn of a reactant that is almost
-    /// straight.
+    /// straight. The levels of the reactant have both.
     pub reactant: Option<AlmostStraight>,
     /// Lowest energy of the reactant on the grid, and where it is.
     #[serde(skip)]
@@ -175,17 +223,6 @@ pub struct StateSum {
 }
 
 impl StateSum {
-    /// With the `factor` of the partition function of the reactant.
-    pub(super) fn over_reactant(self, factor: Option<AlmostStraight>) -> Self {
-        let own = factor.unwrap_or_default();
-        Self {
-            ln_rate: self.ln_rate - own.ln_factor,
-            ln_rate_error: self.ln_rate_error + own.ln_error,
-            reactant: factor,
-            ..self
-        }
-    }
-
     /// Whether the error is small enough for a rate that is not approximate.
     pub(super) fn is_sure(&self) -> bool {
         self.ln_rate_error <= SURE
@@ -265,6 +302,8 @@ struct Region {
     ranges: [[f64; 2]; 2],
     /// Lowest energy of either state in the ranges.
     bottom: f64,
+    /// Length of the grid beyond [`Resolution::margin`].
+    longer: [f64; 2],
 }
 
 /// Energies on the grid of one calculation, from the minimum of the reactant.
@@ -293,6 +332,42 @@ impl Grid {
             self.lengths[1][point % columns],
         ];
         (energy, jacobi.geometry(lengths, cosine))
+    }
+
+    /// Whether a surface of `list` is below `energy` where the grid ends in `R` and in `r`.
+    fn open(&self, list: &[usize], energy: f64) -> [bool; 2] {
+        let [rows, columns] = [0, 1].map(|k| self.lengths[k].len());
+        let below = |at: &dyn Fn(usize) -> usize, count: usize| {
+            self.values.iter().any(|values| {
+                (0..count).any(|k| list.iter().any(|&state| values[state][at(k)] < energy))
+            })
+        };
+        [
+            below(&|k| (rows - 1) * columns + k, columns),
+            below(&|k| k * columns + columns - 1, rows),
+        ]
+    }
+
+    /// Minima of the reactant below `energy` among the points of the grid.
+    fn minima(&self, energy: f64) -> usize {
+        let [rows, columns] = [0, 1].map(|k| self.lengths[k].len());
+        let around = |k: usize, count: usize| k.saturating_sub(1)..(k + 2).min(count);
+        let is_minimum = |node: usize, row: usize, column: usize| {
+            let own = self.values[node][0][row * columns + column];
+            own < energy
+                && around(node, self.values.len()).all(|n| {
+                    around(row, rows).all(|i| {
+                        around(column, columns).all(|j| {
+                            (n, i, j) == (node, row, column)
+                                || self.values[n][0][i * columns + j] > own
+                        })
+                    })
+                })
+        };
+        (0..self.values.len())
+            .flat_map(|node| (0..rows).map(move |row| (node, row)))
+            .map(|(node, row)| (0..columns).filter(|&k| is_minimum(node, row, k)).count())
+            .sum()
     }
 
     /// Classical number of the stretch states of both surfaces below `energy`, at every angle.
@@ -535,18 +610,42 @@ impl Surface {
             vectors.slice(s![.., ..count]).to_owned(),
         ))
     }
+
+    /// What couples the states `left` of the projection `k` to those of the next one, but for the
+    /// part with `J`.
+    fn to_next(
+        &self,
+        k: usize,
+        functions: [&Array2<f64>; 2],
+        [left, right]: [&Array2<f64>; 2],
+    ) -> Array2<f64> {
+        let mut lower = functions[0].slice(s![1.., ..]).to_owned();
+        for (row, mut function) in lower.rows_mut().into_iter().enumerate() {
+            let l = (row + k + 1) as f64;
+            function *= -(l * (l + 1.0) - (k * (k + 1)) as f64).sqrt();
+        }
+        let raised = lower.t().dot(functions[1]);
+        let n = self.energies.len();
+        let matrix = Array2::from_shape_fn((n, n), |(a, b)| {
+            raised[[self.node[a], self.node[b]]] * self.far[[a, b]]
+        });
+        left.t().dot(&matrix.dot(right))
+    }
 }
 
 /// `ln` of the flux times the partition function for one angular momentum and projection.
 #[derive(Clone, Copy)]
 struct Flux {
     /// For each of [`WINDOWS`].
-    windows: [f64; 3],
+    windows: [f64; WINDOWS.len()],
     /// The same without the factor for the coupling of the projections, for the middle window.
     apart: f64,
     /// `ln` of the part below the two energies of [`Top::marks`], for the middle window.
     below: [f64; 2],
 }
+
+/// Place in [`WINDOWS`] of the window that [`Flux::apart`] and [`Flux::below`] have.
+const MIDDLE: usize = 1;
 
 impl Flux {
     /// Each part of `known` added by `sum`, which gets the numbers of `known` and the logarithms.
@@ -557,15 +656,15 @@ impl Flux {
                 .collect::<Vec<_>>())
         };
         Self {
-            windows: [0, 1, 2].map(|k| of(&|flux| flux.windows[k])),
+            windows: std::array::from_fn(|k| of(&|flux| flux.windows[k])),
             apart: of(&|flux| flux.apart),
             below: [0, 1].map(|k| of(&|flux| flux.below[k])),
         }
     }
 
-    /// `ln` of the flux for windows of the width zero.
+    /// `ln` of the flux for windows of the width zero, from the narrowest ones.
     fn log(&self) -> f64 {
-        narrow(self.windows, 3)
+        narrow(&self.windows, 0, 3)
     }
 }
 
@@ -606,9 +705,15 @@ struct Pair {
     top: Top,
     /// Classical weight of the hop by the potential energy.
     hops: Vec<(f64, f64)>,
+    /// The same for the reactant.
+    rests: Vec<(f64, f64)>,
     geometries: usize,
     /// See [`StateSum::lowest`].
     lowest: (f64, [f64; 9]),
+    /// Whether a surface is below the cutoff at the end of `R` and of `r`.
+    open: [bool; 2],
+    /// Whether the reactant has one minimum below the cutoff and ends above it on every side.
+    one_well: bool,
 }
 
 /// The levels of both surfaces for one projection `K` at `J = K`, as the basis of all `J`.
@@ -637,6 +742,32 @@ impl Block {
     }
 }
 
+/// Classical share of the `places`, which have a weight at each potential energy, below the first
+/// of `marks`. The zero-point energy raises the levels by the amount that gives the ratio of the
+/// two shares `below`.
+fn share_below(places: &[(f64, f64)], marks: [f64; 2], below: [f64; 2], beta: f64) -> f64 {
+    let lowest = (places.iter()).fold(f64::INFINITY, |low, (energy, _)| low.min(*energy));
+    let share = |mark: f64, raised: f64| {
+        let terms = places.iter().map(|(energy, weight)| {
+            let own = weight * exp_certified(-beta * (energy - lowest));
+            [own * kinetic_share(beta * (mark - raised - energy)), own]
+        });
+        let (parts, all): (Vec<f64>, Vec<f64>) = terms.map(|[part, own]| (part, own)).unzip();
+        exact_sum_f64(&parts) / exact_sum_f64(&all)
+    };
+    let ratio = below[1] / below[0];
+    let [mut low, mut high] = [0.0, marks[1] - lowest];
+    for _ in 0..40 {
+        let raised = 0.5 * (low + high);
+        if share(marks[1], raised) > ratio * share(marks[0], raised) {
+            low = raised;
+        } else {
+            high = raised;
+        }
+    }
+    share(marks[0], 0.5 * (low + high))
+}
+
 /// Share of the classical flux below the kinetic energy `x k_B T`, for the six momenta of three
 /// atoms without the motion of the centre of mass.
 fn kinetic_share(x: f64) -> f64 {
@@ -659,30 +790,9 @@ fn same_node(matrix: &Array2<f64>, first: [&[usize]; 2], sides: [&Array2<f64>; 2
 }
 
 impl Pair {
-    /// Classical share of the flux below the first mark. The zero-point energy raises the
-    /// levels by the amount that gives the ratio of the two shares `below`.
+    /// Classical share of the flux below the first mark.
     fn classical_share(&self, top: Top, below: [f64; 2], beta: f64) -> f64 {
-        let marks = top.marks(beta);
-        let lowest = (self.hops.iter()).fold(f64::INFINITY, |low, (energy, _)| low.min(*energy));
-        let share = |mark: f64, raised: f64| {
-            let terms = self.hops.iter().map(|(energy, weight)| {
-                let own = weight * exp_certified(-beta * (energy - lowest));
-                [own * kinetic_share(beta * (mark - raised - energy)), own]
-            });
-            let (parts, all): (Vec<f64>, Vec<f64>) = terms.map(|[part, own]| (part, own)).unzip();
-            exact_sum_f64(&parts) / exact_sum_f64(&all)
-        };
-        let ratio = below[1] / below[0];
-        let [mut low, mut high] = [0.0, marks[1] - lowest];
-        for _ in 0..40 {
-            let raised = 0.5 * (low + high);
-            if share(marks[1], raised) > ratio * share(marks[0], raised) {
-                low = raised;
-            } else {
-                high = raised;
-            }
-        }
-        share(marks[0], 0.5 * (low + high))
+        share_below(&self.hops, top.marks(beta), below, beta)
     }
 
     /// The blocks of `list` up to the first one that has no levels on a surface, and with what
@@ -722,19 +832,10 @@ impl Pair {
             let states = [&own[0].1, &own[1].1];
             let next = (sides.get(place + 1)).filter(|_| coupled && list[place + 1] == k + 1);
             let next = next.map(|next| {
-                let mut lower = functions[place].slice(s![1.., ..]).to_owned();
-                for (row, mut function) in lower.rows_mut().into_iter().enumerate() {
-                    let l = (row + k + 1) as f64;
-                    function *= -(l * (l + 1.0) - (k * (k + 1)) as f64).sqrt();
-                }
-                let raised = lower.t().dot(&functions[place + 1]);
+                let functions = [&functions[place], &functions[place + 1]];
                 [0, 1].map(|side| {
-                    let surface = &self.surfaces[side];
-                    let n = surface.energies.len();
-                    let matrix = Array2::from_shape_fn((n, n), |(a, b)| {
-                        raised[[surface.node[a], surface.node[b]]] * surface.far[[a, b]]
-                    });
-                    states[side].t().dot(&matrix.dot(&next[side].1))
+                    let states = [states[side], &next[side].1];
+                    self.surfaces[side].to_next(k, functions, states)
                 })
             });
             let elements = |matrix: &Array2<f64>, [left, right]: [usize; 2]| {
@@ -766,8 +867,11 @@ impl Pair {
             weights: self.weights.clone(),
             top: self.top.lowered(cutoff, beta),
             hops: self.hops.clone(),
+            rests: self.rests.clone(),
             geometries: self.geometries,
             lowest: self.lowest,
+            open: self.open,
+            one_well: self.one_well,
         }
     }
 }
@@ -781,8 +885,9 @@ fn added(
     beta: f64,
 ) -> Option<Flux> {
     let low = levels.first()?.max(*others.first()?);
-    let widest = WINDOW_REACH * WINDOWS[2];
-    let mut terms: [Vec<f64>; 4] = Default::default();
+    let widest = WINDOW_REACH * WINDOWS[WINDOWS.len() - 1];
+    let mut terms: [Vec<f64>; WINDOWS.len()] = Default::default();
+    let mut apart = Vec::new();
     let mut below: [Vec<f64>; 2] = Default::default();
     let marks = top.marks(beta);
     for (a, energy) in levels.iter().enumerate() {
@@ -799,8 +904,8 @@ fn added(
             for (terms, width) in terms.iter_mut().zip(WINDOWS) {
                 terms.push(strength * window(width));
             }
-            let middle = window(WINDOWS[1]);
-            terms[3].push(elements[1][[a, b]].powi(2) * weight * middle);
+            let middle = window(WINDOWS[MIDDLE]);
+            apart.push(elements[1][[a, b]].powi(2) * weight * middle);
             for (below, mark) in below.iter_mut().zip(marks) {
                 if mean < mark {
                     below.push(strength * middle);
@@ -809,16 +914,213 @@ fn added(
         }
     }
     let sums = terms.map(|terms| exact_sum_f64(&terms));
-    if !sums.iter().all(|sum| *sum > 0.0) {
+    let apart = exact_sum_f64(&apart);
+    if !(apart > 0.0 && sums.iter().all(|sum| *sum > 0.0)) {
         return None;
     }
     let log =
         |sum: f64| ln_certified(sum) + 0.5 * ln_certified(2.0 * std::f64::consts::PI) - beta * low;
     Some(Flux {
-        windows: [0, 1, 2].map(|k| log(sums[k])),
-        apart: log(sums[3]),
+        windows: sums.map(log),
+        apart: log(apart),
         below: below.map(|terms| log(exact_sum_f64(&terms).max(f64::MIN_POSITIVE))),
     })
+}
+
+/// The levels of one surface for one projection, and what couples them.
+struct Rung<'a> {
+    projection: usize,
+    levels: &'a [f64],
+    far: &'a Array2<f64>,
+    next: Option<&'a Array2<f64>>,
+}
+
+/// Energy matrix of one surface for the angular momentum `j`, and where each projection starts.
+fn turning(ladder: &[Rung], j: usize) -> (Array2<f64>, Vec<usize>) {
+    let square = (j * (j + 1)) as f64;
+    let mut starts = vec![0];
+    for rung in ladder {
+        starts.push(starts[starts.len() - 1] + rung.levels.len());
+    }
+    let n = starts[ladder.len()];
+    let mut h = Array2::zeros((n, n));
+    for (place, rung) in ladder.iter().enumerate() {
+        let k = rung.projection;
+        let own = starts[place]..starts[place + 1];
+        let raised = square - (k * (k + 1)) as f64;
+        h.slice_mut(s![own.clone(), own.clone()])
+            .assign(&(rung.far * raised));
+        for (a, level) in own.clone().zip(rung.levels) {
+            h[[a, a]] += level;
+        }
+        if let (true, Some(next)) = (place + 1 < ladder.len(), rung.next) {
+            let other = starts[place + 1]..starts[place + 2];
+            let twice = if k == 0 { 2.0 } else { 1.0 };
+            let part = next.slice(s![..own.len(), ..other.len()]).to_owned()
+                * (raised * twice).max(0.0).sqrt();
+            h.slice_mut(s![other.clone(), own.clone()])
+                .assign(&part.t());
+            h.slice_mut(s![own, other]).assign(&part);
+        }
+    }
+    (h, starts)
+}
+
+/// The levels of the reactant for one projection `K` at `J = K`, and what couples them.
+struct Projection {
+    levels: Vec<f64>,
+    far: Array2<f64>,
+    /// See [`Block::next`].
+    next: Option<Array2<f64>>,
+}
+
+/// The levels of the reactant with the coupling of all projections, from the minimum. They need no
+/// energies of the surface beyond those of the sum.
+struct ReactantLevels {
+    /// For `K = 0, 1, 2, ...`.
+    projections: Vec<Projection>,
+    /// Highest level. It is that of the sum, or lower where there are more than
+    /// [`COUPLED_LEVELS`].
+    cutoff: f64,
+    /// The one of the sum.
+    top: Top,
+    /// See [`Pair::rests`].
+    rests: Vec<(f64, f64)>,
+}
+
+impl Pair {
+    fn reactant_levels(&self) -> Result<ReactantLevels, SiError> {
+        let surface = &self.surfaces[0];
+        let functions: Vec<_> = (0..self.cosines.len())
+            .take_while(|k| *k + 4 < self.cosines.len())
+            .map(|k| legendre(k, &self.cosines, &self.weights))
+            .collect();
+        let mut found: Vec<(Vec<f64>, Array2<f64>)> = Vec::new();
+        let step = rayon::current_num_threads().max(4);
+        while found.len() < functions.len() {
+            let from = found.len();
+            let own: Vec<_> = (from..functions.len().min(from + step))
+                .into_par_iter()
+                .map(|k| surface.levels([k, k], &functions[k], self.top.cutoff))
+                .collect::<Result<_, SiError>>()?;
+            let count = own.len();
+            let open = own.iter().take_while(|(levels, _)| !levels.is_empty());
+            let kept = open.count();
+            found.extend(own.into_iter().take(kept));
+            if kept < count {
+                break;
+            }
+        }
+        let mut all: Vec<f64> = (found.iter())
+            .flat_map(|(levels, _)| levels.iter().copied())
+            .collect();
+        all.sort_by(f64::total_cmp);
+        let cutoff = (all.get(COUPLED_LEVELS)).map_or(self.top.cutoff, |level| *level);
+        let sides: Vec<(Vec<f64>, Array2<f64>)> = (found.into_iter())
+            .map(|(levels, states)| {
+                let count = levels.partition_point(|level| *level < cutoff);
+                (
+                    levels[..count].to_vec(),
+                    states.slice(s![.., ..count]).to_owned(),
+                )
+            })
+            .take_while(|(levels, _)| !levels.is_empty())
+            .collect();
+        let first = [&surface.first[..], &surface.first[..]];
+        let projections = (0..sides.len())
+            .into_par_iter()
+            .map(|k| {
+                let (levels, states) = &sides[k];
+                Projection {
+                    levels: levels.clone(),
+                    far: same_node(&surface.far, first, [states, states]),
+                    next: sides.get(k + 1).map(|(_, next)| {
+                        surface.to_next(k, [&functions[k], &functions[k + 1]], [states, next])
+                    }),
+                }
+            })
+            .collect();
+        Ok(ReactantLevels {
+            projections,
+            cutoff,
+            top: self.top,
+            rests: self.rests.clone(),
+        })
+    }
+}
+
+impl ReactantLevels {
+    /// The levels below the cutoff at the angular momentum `j`, each one once.
+    fn at(&self, j: usize) -> Result<Vec<f64>, SiError> {
+        let ladder: Vec<Rung> = (self.projections.iter().enumerate())
+            .take(j + 1)
+            .map(|(projection, own)| Rung {
+                projection,
+                levels: &own.levels,
+                far: &own.far,
+                next: own.next.as_ref(),
+            })
+            .collect();
+        let mut levels = Vec::new();
+        // Even and odd under a reflection, as for the flux.
+        for ladder in [&ladder[..], ladder.get(1..).unwrap_or_default()] {
+            if !ladder.is_empty() {
+                let (h, _) = turning(ladder, j);
+                let n = h.nrows();
+                levels.extend(linalg::eigvalsh_values(&linalg::into_row_major(h), n)?);
+            }
+        }
+        levels.retain(|level| *level < self.cutoff);
+        levels.sort_by(f64::total_cmp);
+        Ok(levels)
+    }
+
+    /// `ln` of the partition function of the vibrations and the rotation, from the minimum, and
+    /// the part of it that is the classical estimate for the levels above the cutoff. `None` when
+    /// most of it is above.
+    fn log_partition(&self, beta: f64) -> Result<Option<(f64, f64)>, SiError> {
+        let lowered = self.top.lowered(self.cutoff, beta);
+        let marks = Top {
+            above: lowered.above.max(0.0),
+            ..lowered
+        }
+        .marks(beta);
+        // Below each of the marks.
+        let mut known: [Vec<(usize, f64)>; 2] = Default::default();
+        for group in MOMENTA.chunks(4) {
+            let found: Vec<(usize, Vec<f64>)> = (group.par_iter())
+                .map(|j| Ok((*j, self.at(*j)?)))
+                .collect::<Result<_, SiError>>()?;
+            let mut open = true;
+            for (j, levels) in found {
+                for (known, mark) in known.iter_mut().zip(marks) {
+                    let below = levels.iter().take_while(|level| **level < mark);
+                    let terms: Vec<f64> = below.map(|level| -beta * level).collect();
+                    if terms.is_empty() {
+                        open = false;
+                    } else {
+                        known.push((j, log_sum_exp_certified(&terms)));
+                    }
+                }
+            }
+            let known = &known[0];
+            if !open || known.len() < 3 {
+                break;
+            }
+            let last = over_momenta(&known[known.len() - 2..]);
+            if exp_certified(last - over_momenta(known)) < LAST_MOMENTUM {
+                break;
+            }
+        }
+        if known.iter().any(Vec::is_empty) {
+            return Ok(None);
+        }
+        let [log, lower] = known.map(|known| over_momenta(&known));
+        let below = [1.0, exp_certified(lower - log)];
+        let share = share_below(&self.rests, marks, below, beta);
+        let above = -ln_certified(share);
+        Ok((share > LEAST_KNOWN).then_some((log + above, above)))
+    }
 }
 
 /// The flux of the angular momentum `j` between the levels of `blocks`, whose projections follow
@@ -830,33 +1132,17 @@ fn turned(
     top: Top,
     beta: f64,
 ) -> Result<Option<Flux>, SiError> {
-    let square = (j * (j + 1)) as f64;
     let solve = |side: usize| {
-        let mut starts = vec![0];
-        for block in blocks {
-            starts.push(starts[starts.len() - 1] + block.levels[side].len());
-        }
-        let n = starts[blocks.len()];
-        let mut h = Array2::zeros((n, n));
-        for (place, block) in blocks.iter().enumerate() {
-            let k = block.projection;
-            let own = starts[place]..starts[place + 1];
-            let raised = square - (k * (k + 1)) as f64;
-            h.slice_mut(s![own.clone(), own.clone()])
-                .assign(&(&block.far[side] * raised));
-            for (a, level) in own.clone().zip(&block.levels[side]) {
-                h[[a, a]] += level;
-            }
-            if let (true, Some(next)) = (place + 1 < blocks.len(), &block.next) {
-                let other = starts[place + 1]..starts[place + 2];
-                let twice = if k == 0 { 2.0 } else { 1.0 };
-                let part = next[side].slice(s![..own.len(), ..other.len()]).to_owned()
-                    * (raised * twice).max(0.0).sqrt();
-                h.slice_mut(s![other.clone(), own.clone()])
-                    .assign(&part.t());
-                h.slice_mut(s![own, other]).assign(&part);
-            }
-        }
+        let ladder: Vec<Rung> = (blocks.iter())
+            .map(|block| Rung {
+                projection: block.projection,
+                levels: &block.levels[side],
+                far: &block.far[side],
+                next: block.next.as_ref().map(|next| &next[side]),
+            })
+            .collect();
+        let (h, starts) = turning(&ladder, j);
+        let n = h.nrows();
         let (values, vectors) = linalg::eigh_of(h)?;
         let vectors = Array2::from_shape_vec((n, n), vectors)
             .map_err(|_| SiError::value("levels of the coupled projections"))?;
@@ -986,15 +1272,19 @@ fn momenta(
     Ok(Known::new(&found, &over_momenta))
 }
 
-/// The sum over `known`, and its change without every second one from the place `from` on.
-fn with_rotation(known: &[(usize, Flux)], from: usize, sum: &Sum) -> (Flux, f64) {
+/// The sum over `known`, and the change of its limits without every second one from the place
+/// `from` on.
+fn with_rotation(known: &[(usize, Flux)], from: usize, sum: &Sum) -> (Flux, [f64; LIMITS]) {
     let whole = Flux::added(known, sum);
     let last = known.len() - 1;
     let fewer: Vec<_> = (known.iter().enumerate())
         .filter(|(place, _)| *place < from || (place - from) % 2 == 0 || *place == last)
         .map(|(_, value)| *value)
         .collect();
-    let change = (Flux::added(&fewer, sum).log() - whole.log()).abs();
+    let fewer = Flux::added(&fewer, sum);
+    let change = std::array::from_fn(|first| {
+        (narrow(&fewer.windows, first, 3) - narrow(&whole.windows, first, 3)).abs()
+    });
     (whole, change)
 }
 
@@ -1030,7 +1320,7 @@ fn together(pair: &Pair, blocks: &[Block], top: Top, beta: f64) -> Result<Summed
 /// The sum over the projections of `blocks` and those between them, with the factor for their
 /// coupling.
 fn apart(pair: &Pair, blocks: &[Block], top: Top, beta: f64) -> Result<Summed, SiError> {
-    let found: Vec<(usize, Option<(Flux, f64)>, Option<f64>)> = (blocks.par_iter())
+    let found: Vec<(usize, Option<(Flux, [f64; LIMITS])>, Option<f64>)> = (blocks.par_iter())
         .map(|block| {
             let k = block.projection;
             let list: Vec<usize> = std::iter::once(k)
@@ -1055,8 +1345,13 @@ fn apart(pair: &Pair, blocks: &[Block], top: Top, beta: f64) -> Result<Summed, S
     }
     let turning = (found.iter().take(known.len()))
         .filter_map(|(_, whole, _)| Some((*whole)?.1))
-        .fold(0.0, f64::max);
-    let (flux, rotation) = with_rotation(&known, 2, &over_projections);
+        .fold([0.0; LIMITS], |largest, own| {
+            std::array::from_fn(|first| f64::max(largest[first], own[first]))
+        });
+    let (flux, mut rotation) = with_rotation(&known, 2, &over_projections);
+    for (own, turning) in rotation.iter_mut().zip(turning) {
+        *own += turning;
+    }
     let gaps: Vec<(usize, f64)> = (found.iter())
         .filter_map(|(k, _, lost)| Some((*k, (*lost)?)))
         .collect();
@@ -1065,7 +1360,7 @@ fn apart(pair: &Pair, blocks: &[Block], top: Top, beta: f64) -> Result<Summed, S
         without_gap(flux.log(), lost)?;
     }
     let largest = known[known.len() - 1].0;
-    Summed::new(pair, flux, turning + rotation, false, largest, top, beta)
+    Summed::new(pair, flux, rotation, false, largest, top, beta)
 }
 
 /// The blocks of [`PROJECTIONS`], until the last ones add nothing. Those of one list here are
@@ -1195,15 +1490,35 @@ fn hops(grid: &Grid, thermal: f64) -> Vec<(f64, f64)> {
         .collect()
 }
 
-/// `ln` of a flux for windows of the width zero, from the straight line through `count` widths.
-fn narrow(windows: [f64; 3], count: usize) -> f64 {
-    let squares: Vec<f64> = WINDOWS[..count].iter().map(|w| w * w).collect();
+/// Classical weight of the reactant in steps of a tenth of `thermal` in its energy.
+fn rests(grid: &Grid, thermal: f64) -> Vec<(f64, f64)> {
+    let step = 0.1 * thermal;
+    let columns = grid.lengths[1].len();
+    let mut found = std::collections::BTreeMap::<i64, f64>::new();
+    for (values, weight) in grid.values.iter().zip(&grid.weights) {
+        for (point, energy) in values[0].iter().enumerate() {
+            if *energy < grid.wall {
+                let area = grid.lengths[0][point / columns] * grid.lengths[1][point % columns];
+                *found.entry((energy / step).floor() as i64).or_default() += weight * area * area;
+            }
+        }
+    }
+    (found.into_iter())
+        .map(|(place, weight)| ((place as f64 + 0.5) * step, weight))
+        .collect()
+}
+
+/// `ln` of a flux for windows of the width zero, from the straight line through `count` widths
+/// from the place `from` on.
+fn narrow(windows: &[f64; WINDOWS.len()], from: usize, count: usize) -> f64 {
+    let squares: Vec<f64> = WINDOWS[from..from + count].iter().map(|w| w * w).collect();
+    let windows = &windows[from..from + count];
     let mean = |values: &[f64]| exact_sum_f64(values) / count as f64;
-    let (x, y) = (mean(&squares), mean(&windows[..count]));
+    let (x, y) = (mean(&squares), mean(windows));
     let slope = exact_sum_f64(
         &squares
             .iter()
-            .zip(&windows)
+            .zip(windows)
             .map(|(square, value)| (square - x) * (value - y))
             .collect::<Vec<_>>(),
     ) / exact_sum_f64(
@@ -1215,12 +1530,56 @@ fn narrow(windows: [f64; 3], count: usize) -> f64 {
     y - slope * x
 }
 
+/// The limit of narrow windows from the three widths that agree best with what is around them.
+struct Limit {
+    /// Place of the first width in [`WINDOWS`].
+    first: usize,
+    log: f64,
+    /// See [`StateSumError`].
+    windows: f64,
+    grid: f64,
+}
+
+impl Limit {
+    fn new(fine: &Summed, coarse: &Summed) -> Self {
+        let of = |first: usize| {
+            let log = fine.limits[first];
+            let beside = [first.checked_sub(1), Some(first + 1)]
+                .into_iter()
+                .flatten();
+            let beside = beside
+                .filter_map(|other| fine.limits.get(other))
+                .map(|other| (other - log).abs())
+                .fold(0.0, f64::max);
+            Self {
+                first,
+                log,
+                windows: (log - fine.fewer[first]).abs() + beside,
+                grid: (log - coarse.limits[first]).abs(),
+            }
+        };
+        (0..LIMITS)
+            .map(of)
+            .min_by(|a, b| a.spread().total_cmp(&b.spread()))
+            .expect("there are widths")
+    }
+
+    fn spread(&self) -> f64 {
+        self.windows + self.grid
+    }
+}
+
 /// One calculation, added over the angular momenta and their projections.
 struct Summed {
+    /// With the narrowest windows.
     log: f64,
-    windows: f64,
+    /// `ln` of the flux from each three of [`WINDOWS`] that follow each other, and from the first
+    /// two of them.
+    limits: [f64; LIMITS],
+    fewer: [f64; LIMITS],
     cutoff: f64,
-    rotation: f64,
+    /// For each of `limits`.
+    rotation: [f64; LIMITS],
     projections: f64,
     /// Whether the levels have the coupling of the projections.
     coupled: bool,
@@ -1233,7 +1592,7 @@ impl Summed {
     fn new(
         pair: &Pair,
         flux: Flux,
-        rotation: f64,
+        rotation: [f64; LIMITS],
         coupled: bool,
         largest: usize,
         top: Top,
@@ -1242,7 +1601,7 @@ impl Summed {
         let log = flux.log();
         let below = flux
             .below
-            .map(|below| exp_certified(below - flux.windows[1]));
+            .map(|below| exp_certified(below - flux.windows[MIDDLE]));
         if below[0] < LAST_SHARE {
             return Err(refuse(
                 "almost no states that meet are below the highest complete level".to_string(),
@@ -1252,10 +1611,13 @@ impl Summed {
         // the error is that of the whole part above the mark.
         let above = -ln_certified(pair.classical_share(top, below, beta));
         let tail = ln_certified(below[0]) + above;
-        let factor = flux.windows[1] - flux.apart;
+        let factor = flux.windows[MIDDLE] - flux.apart;
+        let limits =
+            |count: usize| std::array::from_fn(|first| narrow(&flux.windows, first, count) + tail);
         Ok(Self {
             log: log + tail,
-            windows: (narrow(flux.windows, 2) - log).abs(),
+            limits: limits(3),
+            fewer: limits(2),
             cutoff: TAIL_ERROR * tail.abs().max(above),
             rotation,
             projections: if coupled { 0.0 } else { factor.abs() },
@@ -1415,7 +1777,8 @@ impl ThreeAtoms<'_> {
         Ok(reactant.max(product).max(0.0) + zero_point + above / beta)
     }
 
-    fn region(&self, beta: f64) -> Result<Region, SiError> {
+    /// The grid ends `longer` bohr later in `R` and in `r`.
+    fn region(&self, beta: f64, longer: [f64; 2]) -> Result<Region, SiError> {
         const STEP: f64 = 0.2;
         const FARTHEST: f64 = 14.0;
         let jacobi = Jacobi::best(self.masses, self.crossing);
@@ -1476,7 +1839,7 @@ impl ThreeAtoms<'_> {
                 lengths[last].max(start[k] - 1.0),
             ];
         }
-        let inside = |k: usize, i: usize| lengths[i] <= ranges[k][1] + FINE.margin;
+        let inside = |k: usize, i: usize| lengths[i] <= ranges[k][1] + FINE.margin + longer[k];
         let bottom = (0..n * n)
             .filter(|p| inside(0, p / n) && inside(1, p % n))
             .map(|p| energies[p])
@@ -1485,6 +1848,7 @@ impl ThreeAtoms<'_> {
             jacobi,
             ranges,
             bottom,
+            longer,
         })
     }
 
@@ -1497,7 +1861,8 @@ impl ThreeAtoms<'_> {
         });
         let lengths = [0, 1].map(|k| {
             let [first, last] = region.ranges[k];
-            let count = ((last + own.margin - first) / steps[k]).ceil() as usize + 1;
+            let count =
+                ((last + own.margin + region.longer[k] - first) / steps[k]).ceil() as usize + 1;
             (0..count)
                 .map(|i| first + i as f64 * steps[k])
                 .collect::<Vec<f64>>()
@@ -1601,63 +1966,171 @@ impl ThreeAtoms<'_> {
         };
         let couplings = [coupling(true), coupling(false)];
         let hops = hops(&grid, 1.0 / beta);
+        let rests = rests(&grid, 1.0 / beta);
+        let one_well = grid.open(&[0], cutoff) == [false; 2] && grid.minima(cutoff) == 1;
         Ok(Pair {
             surfaces,
             couplings,
             hops,
+            rests,
             top: Top { cutoff, above },
             geometries: grid.values.len() * grid.values[0][0].len(),
             lowest: grid.lowest(jacobi),
+            open: grid.open(&[0, 1], cutoff),
+            one_well,
             cosines: grid.cosines,
             weights: grid.weights,
         })
     }
 
-    /// The rate at the inverse temperature `beta`.
-    pub(super) fn rate(&self, beta: f64) -> Result<StateSum, SiError> {
-        let wells = self.wells()?;
-        let region = self.region(beta)?;
+    /// The flux on a grid that is `longer`. A sum before it had the projections coupled or not,
+    /// and this one has to be the same.
+    fn sum_on(&self, beta: f64, longer: [f64; 2], before: Option<bool>) -> Result<Found, SiError> {
+        let region = self.region(beta, longer)?;
         let fine = self.pair(&region, beta, &FINE)?;
-        let sum = whole_sum(&fine, beta, None)?;
+        let counts = fine
+            .surfaces
+            .each_ref()
+            .map(|surface| surface.energies.len());
+        if before.is_some() && counts[0] + counts[1] > LONGER_BASIS {
+            return Err(refuse(format!(
+                "a longer grid has more than {LONGER_BASIS} stretch states"
+            )));
+        }
+        let sum = whole_sum(&fine, beta, before)?;
         let coarse = Resolution {
             above: COARSE.above.min(fine.top.above - 1.0),
             least: 0.0,
             ..COARSE
         };
         let coarse = self.pair(&region, beta, &coarse)?;
-        let (coarse, compared) = rayon::join(
+        let (other, compared) = rayon::join(
             || whole_sum(&coarse, beta, Some(sum.coupled)),
             || (!sum.coupled).then(|| compared(&fine, beta)).transpose(),
         );
-        let coarse = coarse?;
-        let error = StateSumError {
-            windows: sum.windows,
-            grid: (sum.log - coarse.log).abs(),
-            cutoff: sum.cutoff,
-            rotation: sum.rotation,
+        Ok(Found {
+            limit: Limit::new(&sum, &other?),
             // The difference in a small basis can be near zero by chance, so the size of the factor
             // counts too.
             projections: sum.projections.max(compared?.unwrap_or(0.0)),
+            sum,
+            counts,
+            pairs: [fine, coarse],
+        })
+    }
+
+    /// `ln` of the partition function of the reactant: from its levels where it has one well, and
+    /// else the harmonic one with the factor of a reactant that is almost `straight`.
+    fn partition(
+        &self,
+        [fine, coarse]: &[Pair; 2],
+        beta: f64,
+        straight: Option<AlmostStraight>,
+    ) -> Result<Partition, SiError> {
+        let wells = self.wells()?;
+        let own = straight.unwrap_or_default();
+        let harmonic = self.log_partition(beta)? + ln_certified(wells as f64) + own.ln_factor;
+        let [levels, other] =
+            [fine, coarse].map(|pair| pair.reactant_levels()?.log_partition(beta));
+        let from_levels = levels?.zip(other?).map(|((log, above), (other, _))| {
+            let error = (log - other).abs() + TAIL_ERROR * above;
+            (log, error)
+        });
+        Ok(match from_levels {
+            Some((log, error)) if wells == 1 && fine.one_well => Partition {
+                log,
+                error,
+                of_levels: true,
+                straight: None,
+            },
+            other => Partition {
+                log: harmonic,
+                error: own.ln_error
+                    + other.map_or(0.0, |(log, error)| (log - harmonic).abs() + error),
+                of_levels: false,
+                straight,
+            },
+        })
+    }
+
+    /// The rate at the inverse temperature `beta`. A reactant that is almost `straight` has a
+    /// factor for its harmonic partition function.
+    pub(super) fn rate(
+        &self,
+        beta: f64,
+        straight: Option<AlmostStraight>,
+    ) -> Result<StateSum, SiError> {
+        self.wells()?;
+        let mut found = self.sum_on(beta, [0.0; 2], None)?;
+        let partition = self.partition(&found.pairs, beta, straight)?;
+        let (mut length, mut longer_bohr) = (0.0, 0.0);
+        for longer in LONGER {
+            let open = found.pairs[0].open;
+            if found.limit.spread() <= STEADY || open == [false; 2] {
+                break;
+            }
+            let ways = open.map(|open| if open { longer } else { 0.0 });
+            // A longer grid that is too large leaves the rate of the shorter one.
+            let Ok(next) = self.sum_on(beta, ways, Some(found.sum.coupled)) else {
+                break;
+            };
+            length = (next.limit.log - found.limit.log).abs();
+            longer_bohr = longer;
+            found = next;
+        }
+        let Found {
+            limit,
+            sum,
+            projections,
+            counts,
+            pairs: [fine, _],
+        } = found;
+        let error = StateSumError {
+            windows: limit.windows,
+            grid: limit.grid,
+            length,
+            partition: partition.error,
+            cutoff: sum.cutoff,
+            rotation: sum.rotation[limit.first],
+            projections,
+            least: LEAST_ERROR,
         };
-        let partition = self.log_partition(beta)? + ln_certified(wells as f64);
-        let ln_rate = sum.log - partition - ln_certified(crate::dft::AU_TIME_S);
+        let ln_rate = limit.log - partition.log - ln_certified(crate::dft::AU_TIME_S);
         let ln_rate_error = finite(ln_rate, error.total())?;
         Ok(StateSum {
             ln_rate,
             ln_rate_error,
             error,
-            basis: fine
-                .surfaces
-                .each_ref()
-                .map(|surface| surface.energies.len()),
+            basis: counts,
             cutoff_ev: fine.top.cutoff / EV_TO_HARTREE,
             coupled_projections: sum.coupled,
             largest_projection: sum.largest,
             geometries: fine.geometries,
-            reactant: None,
+            widths_mev: std::array::from_fn(|k| 1e3 * WINDOWS[limit.first + k] / EV_TO_HARTREE),
+            longer_bohr,
+            reactant_levels: partition.of_levels,
+            reactant: partition.straight,
             lowest: fine.lowest,
         })
     }
+}
+
+/// The flux on one grid, fine and coarse.
+struct Found {
+    limit: Limit,
+    sum: Summed,
+    projections: f64,
+    /// Stretch states of the reactant and of the product.
+    counts: [usize; 2],
+    pairs: [Pair; 2],
+}
+
+/// The partition function of the reactant in a rate.
+struct Partition {
+    log: f64,
+    error: f64,
+    of_levels: bool,
+    straight: Option<AlmostStraight>,
 }
 
 #[cfg(test)]
@@ -1712,18 +2185,121 @@ mod tests {
     }
 
     /// The other value is that of a separate program with a finer grid, a higher cutoff and more
-    /// states of the stretches.
+    /// states of the stretches. It is 21.57884 over the harmonic partition function, and that of
+    /// the levels is higher by 0.03157.
     #[test]
     fn a_coupling_with_a_zero_has_the_rate_of_another_program() {
         let found =
-            with_the_bent_molecule(|molecule| molecule.rate(1.0 / (KELVIN * 600.0))).unwrap();
-        let difference = found.ln_rate - 21.578_84;
+            with_the_bent_molecule(|molecule| molecule.rate(1.0 / (KELVIN * 600.0), None)).unwrap();
+        let difference = found.ln_rate - 21.547_27;
         assert!(
             difference.abs() < found.ln_rate_error,
             "{difference} {found:?}"
         );
-        assert!(found.is_sure(), "{found:?}");
         assert!(found.coupled_projections && found.error.projections == 0.0);
+        assert!(found.reactant_levels && found.reactant.is_none());
+    }
+
+    /// The levels of the other program have the coupling of all projections too.
+    #[test]
+    fn the_partition_function_of_the_levels_is_that_of_another_program() {
+        for (temperature, expected) in [(300.0, -3.904_83), (600.0, 2.449_33)] {
+            let beta = 1.0 / (KELVIN * temperature);
+            let found = with_the_bent_molecule(|molecule| {
+                let region = molecule.region(beta, [0.0; 2]).unwrap();
+                let pairs = [FINE, COARSE].map(|own| molecule.pair(&region, beta, &own).unwrap());
+                molecule.partition(&pairs, beta, None).unwrap()
+            });
+            let difference = (found.log - expected).abs();
+            println!("{temperature}: {difference} {}", found.error);
+            assert!(found.of_levels && found.error < 0.1);
+            assert!(difference < found.error, "{difference} {}", found.error);
+        }
+    }
+
+    /// The reactant has a second minimum below the energy of the levels.
+    fn two_minima(x: &[[f64; 9]]) -> Result<Vec<[f64; 3]>, SiError> {
+        let mut found = bent(x)?;
+        for (x, energies) in x.iter().zip(&mut found) {
+            let [a, b, z] = internal(x);
+            let other = 0.004 + 0.1 * (a - 2.7).powi(2) + 0.15 * (b - 2.2).powi(2);
+            energies[0] = energies[0].min(other + 0.03 * (z + 0.3).powi(2));
+        }
+        Ok(found)
+    }
+
+    #[test]
+    fn a_reactant_with_a_second_minimum_keeps_its_harmonic_partition_function() {
+        let beta = 1.0 / (KELVIN * 300.0);
+        with_the_bent_molecule(|molecule| {
+            let molecule = ThreeAtoms {
+                states: &two_minima,
+                ..*molecule
+            };
+            let region = molecule.region(beta, [0.0; 2]).unwrap();
+            let pairs = [(); 2].map(|()| molecule.pair(&region, beta, &COARSE).unwrap());
+            assert!(!pairs[0].one_well);
+            let found = molecule.partition(&pairs, beta, None).unwrap();
+            assert!(!found.of_levels);
+            assert_eq!(found.log, molecule.log_partition(beta).unwrap());
+            let levels = pairs[0].reactant_levels().unwrap();
+            let (levels, _) = levels.log_partition(beta).unwrap().unwrap();
+            let distance = (levels - found.log).abs();
+            assert!(distance > 0.01 && found.error >= distance, "{distance}");
+        });
+    }
+
+    /// Two straight molecules of which the second one comes apart.
+    fn straight(x: &[[f64; 9]]) -> Result<Vec<[f64; 3]>, SiError> {
+        let at = |x: &[f64; 9]| {
+            let [a, b, z] = internal(x);
+            let bond = 0.5 * 0.866_357 * (b - 2.119_786).powi(2);
+            let other = 0.5 * 0.834_929 * (b - 2.149_888).powi(2);
+            let (stretched, bend) = (a - 2.406_333, 1.0 + z);
+            let near = stretched * (-stretched * stretched).exp();
+            [
+                0.136_981 * (1.0 - (-1.024_069 * (a - 1.985_925)).exp()).powi(2)
+                    + bond
+                    + (0.050_023 + 0.002_591 * bend + 0.005_861 * near) * bend,
+                0.022_547 * ((-1.244_156 * stretched).exp() - 1.0)
+                    + 0.006_368
+                    + other
+                    + (0.084_688 + 0.056_917 * bend + 0.030_579 * near) * bend,
+                4.556_335e-6
+                    * (-1.036_245 * (a - 2.289_717)).exp()
+                    * (1.0 - 0.250_561 * (b - 2.138_455))
+                    * (1.0 + 0.945_338 * bend),
+            ]
+        };
+        Ok(x.iter().map(at).collect())
+    }
+
+    /// The light atom that leaves has levels further apart than the narrow windows, and at 200 K
+    /// the grid that ends 3.2 bohr behind the hop is too short. The other values are from the
+    /// levels of the bonds and of the bend in a separate program. The rate from the narrow windows
+    /// over the harmonic partition function was 0.99 too high at 300 K, with an error of 0.18.
+    #[test]
+    fn a_light_atom_that_leaves_has_the_rate_of_another_program() {
+        let elements = ["H", "C", "O"].map(String::from);
+        let frequencies = [820.951_608, 820.951_608, 2_822.171_918, 4_917.796_49]
+            .map(|wavenumber| wavenumber * 4.556_335_252_912e-6);
+        let line = |a: f64, b: f64| [0.0, 0.0, -a, 0.0, 0.0, 0.0, 0.0, 0.0, b];
+        let molecule = ThreeAtoms {
+            elements: &elements,
+            masses: [1.008, 15.995, 1.008].map(|mass| mass * AMU),
+            minimum: &line(1.985_925, 2.119_786),
+            crossing: &line(2.289_717, 2.138_455),
+            frequencies: &frequencies,
+            zero: 0.0,
+            states: &straight,
+        };
+        for (temperature, expected, longer) in [(200.0, 16.883, true), (300.0, 16.893, false)] {
+            let found = molecule.rate(1.0 / (KELVIN * temperature), None).unwrap();
+            let difference = (found.ln_rate - expected).abs();
+            assert!(difference < 0.1 && found.is_sure(), "{expected} {found:?}");
+            assert_eq!(found.longer_bohr > 0.0, longer, "{found:?}");
+            assert!(found.widths_mev[0] > 20.0, "{found:?}");
+        }
     }
 
     /// The factor for the coupling of the projections is no more than an average, and its size
@@ -1732,7 +2308,7 @@ mod tests {
     fn the_comparison_finds_how_far_the_factor_is_from_coupled_projections() {
         let beta = 1.0 / (KELVIN * 600.0);
         let [coupled, factor, compared] = with_the_bent_molecule(|molecule| {
-            let region = molecule.region(beta).unwrap();
+            let region = molecule.region(beta, [0.0; 2]).unwrap();
             let pair = molecule.pair(&region, beta, &COARSE).unwrap();
             let [coupled, factor] =
                 [true, false].map(|coupled| whole_sum(&pair, beta, Some(coupled)).unwrap());
@@ -1749,7 +2325,7 @@ mod tests {
     fn a_small_basis_of_one_surface_is_refused() {
         let beta = 1.0 / (KELVIN * 600.0);
         with_the_bent_molecule(|molecule| {
-            let region = molecule.region(beta).unwrap();
+            let region = molecule.region(beta, [0.0; 2]).unwrap();
             let mut pair = molecule.pair(&region, beta, &COARSE).unwrap();
             compared_cutoff(&pair).unwrap();
             for energy in &mut pair.surfaces[1].energies {
@@ -1764,7 +2340,7 @@ mod tests {
     fn the_classical_number_of_stretch_states_is_close_to_the_true_one() {
         let beta = 1.0 / (KELVIN * 600.0);
         with_the_bent_molecule(|molecule| {
-            let region = molecule.region(beta).unwrap();
+            let region = molecule.region(beta, [0.0; 2]).unwrap();
             let cutoff = molecule.cutoff(beta, COARSE.above).unwrap();
             let grid = molecule.grid(&region, cutoff, &COARSE).unwrap();
             let found = [0, 1].map(|state| {
@@ -1813,7 +2389,7 @@ mod tests {
     /// `ln` of the flux falls along `J (J + 1)`, so the sum over a few momenta is that over all.
     fn flat(log: f64) -> Flux {
         Flux {
-            windows: [log; 3],
+            windows: [log; WINDOWS.len()],
             apart: log,
             below: [log; 2],
         }
@@ -1865,17 +2441,18 @@ mod tests {
         }
         let beta = 1.0 / (KELVIN * 600.0);
         with_the_bent_molecule(|molecule| {
-            let region = molecule.region(beta).unwrap();
+            let region = molecule.region(beta, [0.0; 2]).unwrap();
             let mut pair = molecule.pair(&region, beta, &COARSE).unwrap();
             // Nothing below the mark has the smallest number for its flux, at any size of the whole.
             for log in [0.0, -300.0] {
                 let mut flux = flat(log);
                 flux.below = [ln_certified(f64::MIN_POSITIVE); 2];
-                let sum = Summed::new(&pair, flux, 0.0, true, 0, pair.top, beta);
+                let sum = Summed::new(&pair, flux, [0.0; LIMITS], true, 0, pair.top, beta);
                 assert!(sum.is_err_and(|error| error.to_string().contains("complete level")));
             }
-            let summed =
-                |pair: &Pair| Summed::new(pair, flat(0.0), 0.0, true, 0, pair.top, beta).unwrap();
+            let summed = |pair: &Pair| {
+                Summed::new(pair, flat(0.0), [0.0; LIMITS], true, 0, pair.top, beta).unwrap()
+            };
             finite(summed(&pair).log, summed(&pair).cutoff).unwrap();
             pair.hops.clear();
             assert!(finite(summed(&pair).log, summed(&pair).cutoff).is_err());
@@ -1894,8 +2471,8 @@ mod tests {
     #[test]
     fn the_limit_of_narrow_windows_is_along_the_square_of_the_width() {
         let windows = WINDOWS.map(|width| 1.5 - 3e4 * width * width);
-        for count in [2, 3] {
-            assert!((narrow(windows, count) - 1.5).abs() < 1e-12);
+        for (first, count) in [(0, 2), (0, 3), (LIMITS - 1, 2), (LIMITS - 1, 3)] {
+            assert!((narrow(&windows, first, count) - 1.5).abs() < 1e-12);
         }
     }
 

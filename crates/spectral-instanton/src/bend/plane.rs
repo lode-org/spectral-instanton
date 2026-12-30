@@ -24,7 +24,7 @@ use rgmin::continuation::{
 
 use super::nodes::Along;
 use super::{
-    combine, dot, gram, polar, unfinished, BendBar, BendSettings, Frame, Ring, Steps, Weight,
+    combine, dot, gram, polar, unfinished, BendBar, BendSettings, Frame, Pair, Ring, Steps, Weight,
     LARGEST_REST, NEAR_SPLIT, RICHARDSON, RIGID,
 };
 use crate::cbe_ring::{Factor, Sector};
@@ -1646,8 +1646,8 @@ pub(crate) struct BendShift {
     pub(crate) beads: [usize; 2],
     /// The bent orbit, below the split.
     pub(crate) bent: Option<Cosines>,
-    pub(crate) forces: u64,
-    pub(crate) hvps: u64,
+    /// The pair of modes that was bent.
+    pub(crate) pair: Pair,
 }
 
 /// Distinct beads of the coarse ring.
@@ -1696,8 +1696,9 @@ fn coarse<P: Pes>(
     ring: &mut Ring<'_, P>,
     (orbit, index): (&Orbit, usize),
     settings: &BendSettings,
+    pair: Option<&Pair>,
 ) -> Result<Coarse, SiError> {
-    let (frame, eigenvalue) = straight_frame(ring, orbit, None, None)?;
+    let (frame, eigenvalue) = straight_frame(ring, orbit, pair, None, None)?;
     require_index(eigenvalue, index)?;
     let swept = swept(ring, &frame, settings).map_err(unfinished)?;
     let (gaussian, bent) = if index == 1 {
@@ -1725,6 +1726,7 @@ pub(crate) fn coarse_shift<P: Pes>(
     beta: f64,
     orbit: (&Orbit, usize),
     stiffest: f64,
+    pair: Option<&Pair>,
 ) -> Result<(f64, f64, Option<Cosines>), SiError> {
     let settings = BendSettings {
         angular: 1,
@@ -1733,7 +1735,7 @@ pub(crate) fn coarse_shift<P: Pes>(
     };
     let mut ring = Ring::new(pes, system, beta, beads(beta, stiffest, &settings));
     ring.tight = ROUGH;
-    let found = coarse(&mut ring, orbit, &settings)?;
+    let found = coarse(&mut ring, orbit, &settings, pair)?;
     let bent = (found.bent.as_ref()).map(|(bent, _)| super::cosines_of(&ring, &bent.y));
     let shift = found.swept.log_integral - found.gaussian;
     Ok((shift, found.swept.cut, bent))
@@ -1741,7 +1743,7 @@ pub(crate) fn coarse_shift<P: Pes>(
 
 /// [`BendShift`] for the straight `orbit` with its Morse index, on a surface
 /// whose stiffest vibration at the saddle has the frequency `stiffest`. The
-/// orbit is not solved again.
+/// orbit is not solved again. `pair` is the one to bend, or `None` for the lowest one.
 pub(crate) fn shift_over_plane<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -1749,19 +1751,24 @@ pub(crate) fn shift_over_plane<P: Pes>(
     orbit: (&Orbit, usize),
     stiffest: f64,
     settings: &BendSettings,
+    pair: Option<&Pair>,
 ) -> Result<BendShift, SiError> {
     let n = beads(beta, stiffest, settings);
     let mut ring = Ring::new(pes, system, beta, n);
-    let coarse = coarse(&mut ring, orbit, settings)?;
+    let coarse = coarse(&mut ring, orbit, settings, pair)?;
     let (frame, swept) = (&coarse.frame, &coarse.swept);
+    let pair = Pair {
+        beads: n,
+        plane: frame.plane.clone(),
+    };
 
-    let mut fine_calls = [0; 2];
     let mut fine_side = None;
     let checked = checked(&mut ring, frame, swept, settings, |pes| {
         let mut ring = Ring::new(pes, system, beta, 2 * n);
         let onto = super::refine(&frame.plane, n, 2 * ring.d);
         let known = frame.along.as_ref();
-        let (fine_frame, eigenvalue) = straight_frame(&mut ring, orbit.0, known, Some(&onto))?;
+        let (fine_frame, eigenvalue) =
+            straight_frame(&mut ring, orbit.0, Some(&pair), known, Some(&onto))?;
         require_index(eigenvalue, orbit.1)?;
         let values = doubled(
             &mut ring,
@@ -1771,7 +1778,6 @@ pub(crate) fn shift_over_plane<P: Pes>(
             &swept.picks,
             swept.needed,
         )?;
-        fine_calls = [ring.forces, ring.hvps];
         fine_side = Some((fine_frame, eigenvalue));
         Ok(values)
     })
@@ -1779,7 +1785,6 @@ pub(crate) fn shift_over_plane<P: Pes>(
     let (fine_frame, soft_eigenvalue) =
         fine_side.ok_or_else(|| SiError::runtime("the integral has no fine ring"))?;
     let mut seed = (coarse.bent.as_ref()).map(|(bent, _)| super::cosines_of(&ring, &bent.y));
-    let (mut forces, mut hvps) = (ring.forces, ring.hvps);
 
     let points = ring.points;
     let mut ring = Ring::new(pes, system, beta, 2 * n);
@@ -1814,8 +1819,6 @@ pub(crate) fn shift_over_plane<P: Pes>(
     } else {
         straight_gaussian(&ring, &fine_frame)?
     };
-    forces += ring.forces + fine_calls[0];
-    hvps += ring.hvps + fine_calls[1];
 
     // The bend amplitude of a ring grows with the root of the beads, and the
     // area with their number.
@@ -1842,16 +1845,17 @@ pub(crate) fn shift_over_plane<P: Pes>(
         soft_eigenvalue,
         beads: [2 * n, 4 * n],
         bent: seed,
-        forces,
-        hvps,
+        pair,
     })
 }
 
 /// The frame of the straight ring at `orbit` with the eigenvalue of its bend.
-/// `known` are Hessians of the same path, and the plane is turned onto `onto`.
+/// `pair` is the bend, or `None` for the lowest one. `known` are Hessians of the
+/// same path, and the plane is turned onto `onto`.
 pub(super) fn straight_frame<P: Pes>(
     ring: &mut Ring<'_, P>,
     orbit: &Orbit,
+    pair: Option<&Pair>,
     known: Option<&Along>,
     onto: Option<&[f64]>,
 ) -> Result<(Frame, f64), SiError> {
@@ -1865,8 +1869,14 @@ pub(super) fn straight_frame<P: Pes>(
     let along = ring.along(&y, ring.points, None)?;
     let mut blocks = along.at_beads(ring.n)?;
     ring.add_springs(&mut blocks);
-    let (mut eigenvalue, mut plane) =
-        super::bend_of(&ring.sector(&blocks, -1.0, &rigid, RIGID), &ring.root)?;
+    let bend = |ring: &Ring<'_, P>, blocks: &[Vec<f64>]| {
+        let sector = ring.sector(blocks, -1.0, &rigid, RIGID);
+        match pair {
+            None => super::bend_of(&sector, &ring.root),
+            Some(pair) => pair.on(&sector, &ring.root),
+        }
+    };
+    let (mut eigenvalue, mut plane) = bend(ring, &blocks)?;
     if let Some(onto) = onto {
         plane = combine(&plane, 2, &polar(&gram(&plane, 2, onto, 2)), 2);
     }
@@ -1876,7 +1886,7 @@ pub(super) fn straight_frame<P: Pes>(
     if ring.points > points {
         let mut blocks = along.at_beads(ring.n)?;
         ring.add_springs(&mut blocks);
-        (eigenvalue, _) = super::bend_of(&ring.sector(&blocks, -1.0, &rigid, RIGID), &ring.root)?;
+        (eigenvalue, _) = bend(ring, &blocks)?;
     }
     frame.centre = centre;
     frame.along = Some(along);
@@ -2056,7 +2066,7 @@ mod tests {
             .expect("rate");
             let orbit = orbit.expect("orbit");
             let mut ring = Ring::new(&mut pes, &system, beta, 64);
-            let (frame, _) = straight_frame(&mut ring, &orbit, None, None).expect("frame");
+            let (frame, _) = straight_frame(&mut ring, &orbit, None, None, None).expect("frame");
             let along = frame.along.as_ref().expect("Hessians");
             let more = ring
                 .with_more_points(&frame.y, along, &frame)
@@ -2104,7 +2114,8 @@ mod tests {
             let orbit = orbit.expect("orbit");
             let mut pes = SoftBend;
             let mut ring = Ring::new(&mut pes, &system, beta, beads);
-            let found = coarse(&mut ring, (&orbit, 3), &BendSettings::default()).expect("coarse");
+            let found =
+                coarse(&mut ring, (&orbit, 3), &BendSettings::default(), None).expect("coarse");
             let (bent, _) = found.bent.expect("bent orbit");
             assert!(bent.action < found.frame.centre.action);
             let mut force = |part: f64| {
@@ -2176,8 +2187,16 @@ mod tests {
             let [exact, noisy] = [0.0, 1e-6].map(|noise| {
                 let settings = BendSettings::default();
                 let mut pes = Noisy(noise, 0);
-                shift_over_plane(&mut pes, &system, beta, (&orbit, index), 0.02, &settings)
-                    .expect("integral")
+                shift_over_plane(
+                    &mut pes,
+                    &system,
+                    beta,
+                    (&orbit, index),
+                    0.02,
+                    &settings,
+                    None,
+                )
+                .expect("integral")
             });
             let miss = noisy.shift - exact.shift;
             assert!(miss.abs() < 0.1 * exact.bar.total(), "{index}: {miss}");

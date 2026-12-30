@@ -303,7 +303,7 @@ impl Place<'_, '_> {
     /// when there is none. That is so without an upper limit of the first step, which then has no
     /// rate, and where the limit is nothing next to the rate through the bridge.
     fn needs_no_steps(&self, limit: Option<f64>, factor: Option<f64>) -> bool {
-        let own = self.log_over_reactant(false, None);
+        let own = self.log_levels_over_reactant();
         let through = (self.over_first_step.zip(factor).zip(own)).map(|((a, b), own)| a + b - own);
         limit.is_none_or(|limit| through.is_some_and(|through| limit < through - NEGLIGIBLE))
     }
@@ -381,6 +381,16 @@ impl Place<'_, '_> {
             }
         };
         let turns = channel.log_turns_over_reactant(&places).ok()?;
+        Some(bends + turns).filter(|log| log.is_finite())
+    }
+
+    /// The same for the levels of the bridge. Their vibrations are those of the bridge alone, and
+    /// the bends of a crossing can be much softer.
+    fn log_levels_over_reactant(&self) -> Option<f64> {
+        let channel = self.without_rotation;
+        let bends = channel.log_bends_of(self.bridge, self.beta).ok()?;
+        let place = [(1.0, channel.molecule.crossing.clone())];
+        let turns = channel.log_turns_over_reactant(&place).ok()?;
         Some(bends + turns).filter(|log| log.is_finite())
     }
 
@@ -502,10 +512,13 @@ impl Place<'_, '_> {
             StepFrom::Path if self.has_open_bends(false) => Err(OPEN_BEND),
             _ => Ok(first),
         });
-        let first_log = first
-            .as_ref()
-            .ok()
-            .and_then(|(log, _, path)| Some(log + self.log_over_reactant(false, path.as_ref())?));
+        let first_log = first.as_ref().ok().and_then(|(log, from, path)| {
+            let over = match from {
+                StepFrom::Path => self.log_over_reactant(false, path.as_ref()),
+                _ => self.log_levels_over_reactant(),
+            };
+            Some(log + over?)
+        });
         let (first_from, no_first) = match first {
             Ok((_, from, _)) => (Some(from), None),
             Err(why) => (None, Some(why)),

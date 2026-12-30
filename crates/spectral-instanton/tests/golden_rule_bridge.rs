@@ -196,20 +196,25 @@ fn curves(name: &str, kind: &str, couplings: &str, bridge: &str) -> Output {
     curves_at(2.2, name, kind, couplings, bridge)
 }
 
-/// The same with the crossing of the outer states at this bond length.
-fn curves_at(crossing: f64, name: &str, kind: &str, couplings: &str, bridge: &str) -> Output {
-    let folder = folder(name);
-    let library = folder.join("curves.so");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgpot_two_curves.c");
+/// This engine of the fixtures as a library in the folder.
+fn build_engine(folder: &Path, library: &str, source: &str, define: Option<String>) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
-        .arg(format!("-DCROSSING={crossing}"))
+        .args(define)
         .args(["-shared", "-fPIC", "-O1", "-o"])
-        .arg(&library)
-        .arg(&source)
+        .arg(folder.join(library))
+        .arg(fixtures.join(source))
         .arg("-lm")
         .status()
         .expect("run the C compiler");
     assert!(built.success());
+}
+
+/// The same with the crossing of the outer states at this bond length.
+fn curves_at(crossing: f64, name: &str, kind: &str, couplings: &str, bridge: &str) -> Output {
+    let folder = folder(name);
+    let define = format!("-DCROSSING={crossing}");
+    build_engine(&folder, "curves.so", "rgpot_two_curves.c", Some(define));
     for (file, bond) in [("minimum.xyz", 1.83), ("crossing.xyz", crossing)] {
         let [x, y, z] = [0.48, 0.6, 0.64].map(|part| part * bond * 0.529_177_210_903);
         std::fs::write(folder.join(file), format!("2\n\nO 0 0 0\nH {x} {y} {z}\n")).unwrap();
@@ -367,6 +372,67 @@ fn both_steps_of_a_molecule_have_a_path_on_the_surfaces_of_their_engines() {
             assert!(!warning.contains(text), "{warning}");
         }
     }
+}
+
+/// The reactant is bent and the crossing point is straight. The second derivatives leave the bend
+/// of the crossing of the reactant and the bridge open, and that of the bridge is stiff.
+#[test]
+fn the_levels_of_a_straight_bridge_have_its_own_bend_in_their_upper_limit() {
+    let folder = folder("limit-from-levels");
+    build_engine(&folder, "springs.so", "rgpot_springs.c", None);
+    let states = [
+        (
+            "reactant",
+            "morse 0 1 0.08759935311904214 1.3249355269083352 2.1\n\
+             morse 1 2 0.1491367016426918 1.2659317923532296 2.3\n\
+             cosine 0 1 2 0 0.20605384370343915 -0.6944939267844126\n",
+        ),
+        (
+            "bridge",
+            "energy 0.021559179986464158\n\
+             morse 0 1 0.09435676485982018 1.297344658862931 2.315729226309043\n\
+             morse 1 2 0.12697596066388683 1.2979503818425349 2.375016437045827\n\
+             cosine 0 1 2 0.035100094392710265 0.055155139401113384 -1\n",
+        ),
+        (
+            "product",
+            "energy 0.012883817299308223\n\
+             morse 0 1 0.2245016962459776 1.0876474914625807 2.291635793515813\n\
+             morse 1 2 0.17880415160769916 0.9555299711542441 2.381566529672065\n\
+             cosine 0 1 2 0.05982840077100468 0.036757069870018 -1\n",
+        ),
+    ];
+    for (state, terms) in states {
+        std::fs::write(folder.join(format!("{state}.txt")), terms).unwrap();
+    }
+    for (file, hydrogen, oxygen) in [
+        (
+            "minimum",
+            "0.7995587126191 0 -0.77177175424618",
+            1.2171075850769,
+        ),
+        ("crossing", "0 0 -1.19559478217113", 1.24337329831238),
+    ] {
+        let text = format!("3\n\nH {hydrogen}\nC 0 0 0\nO 0 0 {oxygen}\n");
+        std::fs::write(folder.join(format!("{file}.xyz")), text).unwrap();
+    }
+    let config = folder.join("config.toml");
+    let text = "schema_version = 1\ntemperatures = [2000.0]\n[system]\nname = \"straight\"\n\
+                [model]\nkind = \"bridge\"\nmasses_amu = [4000.0, 3000.0, 6400.0]\n\
+                reactant_bridge_coupling_cm1 = 7.717728404734452\n\
+                bridge_product_coupling_cm1 = 21.577686281983585\n\
+                [model.surfaces]\nkind = \"rgpot\"\n\
+                minimum = \"minimum.xyz\"\ncrossing = \"crossing.xyz\"\n\
+                reactant = { engine = \"springs.so\", config = \"reactant.txt\" }\n\
+                product = { engine = \"springs.so\", config = \"product.txt\" }\n\
+                [model.bridge]\nengine = \"springs.so\"\nconfig = \"bridge.txt\"\n";
+    std::fs::write(&config, text).unwrap();
+    let row = report(&golden_rule(&config, &[]))["results"][0].clone();
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("is an upper limit of it"), "{warning}");
+    // The classical rate over the two surfaces, which is exact for masses this large.
+    let over = number(&row, "first_step_rate_per_s") / 8.37e7;
+    assert!((1.0..100.0).contains(&over), "{over} {row:#}");
 }
 
 /// A molecule of two atoms of this length with quadratic surfaces along its bond, at its minimum

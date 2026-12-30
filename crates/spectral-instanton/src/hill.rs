@@ -4088,19 +4088,19 @@ impl HillMatrix {
         } else {
             f64::INFINITY
         };
-        let matched = if kahan.is_finite() {
-            kahan.min(weyl)
-        } else {
-            weyl
-        };
-        if !matched.is_finite() {
+        let values = spectrum.values.to_vec();
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a Hill eigenvalue"),
+            });
+        }
+        let Some(matched) = matched_radius(&values, weyl, kahan) else {
             return Err(SiError::runtime(format!(
                 "the {count} FEAST vectors of the Hill matrix have overlap error {overlap:e}"
             )));
-        }
+        };
         let radius = add_up(matched, floor);
-        let values = spectrum.values.to_vec();
-        if values.iter().any(|value| !value.is_finite()) || !radius.is_finite() {
+        if !radius.is_finite() {
             return Err(SiError::NonFinite {
                 quantity: std::borrow::Cow::Borrowed("a Hill eigenvalue"),
             });
@@ -4123,6 +4123,24 @@ impl HillMatrix {
             dim,
         })
     }
+}
+
+/// Radius within which each of the ascending `values` has its own
+/// eigenvalue, or `None`.
+///
+/// A Weyl radius puts some eigenvalue within `weyl` of each value, and two
+/// values can lean on the same one. Only when the enclosures of radius `weyl`
+/// are pairwise disjoint does the inertia count of the window give each its
+/// own. Otherwise the matching is Kahan's bound `kahan`, which is infinite
+/// for vectors far from orthonormal.
+fn matched_radius(values: &[f64], weyl: f64, kahan: f64) -> Option<f64> {
+    use crate::outward::{add_up, sub_down};
+    let disjoint = weyl.is_finite()
+        && values
+            .windows(2)
+            .all(|pair| sub_down(pair[1], weyl) > add_up(pair[0], weyl));
+    let matched = if disjoint { weyl.min(kahan) } else { kahan };
+    matched.is_finite().then_some(matched)
 }
 
 fn disk_need(lo: f64, hi: f64) -> f64 {
@@ -4189,8 +4207,10 @@ pub fn hill_eigenvalues(
 /// eigenvalues of the stored matrix within the Frobenius norm of the
 /// residuals over the smallest singular value of the Ritz vectors. That
 /// singular value is at least `sqrt(1 - k δ / (1 - δ))` for `k` vectors whose
-/// overlaps are within `δ` of the identity. The largest Weyl radius is the
-/// same kind of bound. `radius` is the smaller of the two, plus the floor.
+/// overlaps are within `δ` of the identity. The largest Weyl radius matches
+/// them only when the values are farther apart than twice that radius, since
+/// two values may otherwise sit beside one eigenvalue. `radius` is the
+/// smaller valid bound, plus the floor.
 /// The floor stands in for the rounding of the Hill matrix. A value within
 /// `radius` of an edge is refused, so each matched eigenvalue is in the
 /// window and the matching covers it.
@@ -5207,6 +5227,28 @@ mod double_frequency_nyquist {
             "the FEAST Hill window did not add a certified radius"
         );
         Ok(())
+    }
+
+    /// Two values closer than twice the Weyl radius may both sit beside one
+    /// eigenvalue, so their matching radius is Kahan's.
+    #[test]
+    fn clustered_feast_values_take_the_kahan_radius() {
+        let (weyl, kahan) = (1.0e-13, 3.0e-13);
+        assert_eq!(
+            super::matched_radius(&[1.0, 2.0], weyl, kahan),
+            Some(weyl),
+            "separated FEAST values lost the Weyl radius"
+        );
+        assert_eq!(
+            super::matched_radius(&[1.0, 1.0 + 1.0e-14], weyl, kahan),
+            Some(kahan),
+            "clustered FEAST values were matched within the Weyl radius"
+        );
+        assert_eq!(
+            super::matched_radius(&[1.0, 1.0], weyl, f64::INFINITY),
+            None,
+            "clustered FEAST values without Kahan's bound were matched"
+        );
     }
 
     /// The constant curvature `0.25` is the eigenvalue of the zero frequency,

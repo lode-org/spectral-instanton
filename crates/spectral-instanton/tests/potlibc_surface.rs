@@ -185,7 +185,7 @@ fn every_option_of_the_rate_takes_a_named_surface() {
     // The search of the uniform route stops at 150 K on this surface.
     let uniform = "route = \"uniform\"\nstrictness = \"production\"";
     let found = &rows(&barrier_with("barrier", uniform))[0];
-    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["status"], "uncertain", "{found}");
     assert!(found["bend"].is_null(), "the default is off: {found}");
     let bar = found["stopping_bar"]["total"].as_f64().expect("bar")
         + direct[0]["stopping_bar"]["total"].as_f64().expect("bar");

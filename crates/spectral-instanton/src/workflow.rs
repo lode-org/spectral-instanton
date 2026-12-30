@@ -451,8 +451,8 @@ pub struct RateRecord {
     /// for. [`StoppingBar::above_target`] then has the reason. `bend-unfinished`
     /// when the integral over the bend, or over another pair of modes that can be the
     /// bend, was begun and could not be finished, so the bar of the rate does not hold
-    /// what that mode does. `uncertain` when the run could not measure the error of the
-    /// approximation for another reason, or when the bar is so wide that it says
+    /// what that mode does. `uncertain` when the run did not or could not measure the error
+    /// of the approximation for another reason, or when the bar is so wide that it says
     /// nothing about the rate, see
     /// [`RateRecord::warning`].
     pub status: &'static str,
@@ -1516,6 +1516,7 @@ pub fn execute(
         row.stopping_bar.compare(target, row.formula, row.status);
     }
     crossover::mark_wide_bars(&mut report.results);
+    crossover::mark_without_recommendation(config, command, &mut report.results);
     Remedies::of(config, report.hvp).add_to_report(&mut report);
     Ok(report)
 }
@@ -10294,7 +10295,8 @@ mod tests {
         let run = |settings: &str| {
             let report = execute(&proton(settings), WorkflowCommand::Rate).expect("proton rate");
             let row = report.results[0].clone();
-            assert_eq!(row.status, "ok", "{settings}");
+            // The run recommends no rate, so only the numerical part is known.
+            assert_eq!(row.status, UNCERTAIN, "{settings}");
             assert_eq!(row.stopping_bar.target_met, Some(true), "{settings}");
             assert_eq!(row.stopping_bar.above_target, None, "{settings}");
             (report.target, row)

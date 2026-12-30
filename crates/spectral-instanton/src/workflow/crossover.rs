@@ -1221,6 +1221,41 @@ pub(super) fn mark_wide_bars(rows: &mut [RateRecord]) {
     }
 }
 
+/// A run without the uniform rate recommends none and has no error of the formula.
+/// Its rows are not `ok`, however small their numerical error is. The uniform rate
+/// does not help a row that is integrated over a soft mode.
+///
+/// This comes after the rate constants and every other warning.
+pub(super) fn mark_without_recommendation(
+    config: &WorkflowConfig,
+    command: WorkflowCommand,
+    rows: &mut [RateRecord],
+) {
+    if is_asked(config) || command == WorkflowCommand::Orbit {
+        return;
+    }
+    // The uniform rate reads chirped orbits, so with the other route it takes both.
+    let keys = if config.uniform.is_none() {
+        "route = \"chirped\", or with uniform = true, which solves the orbit a second time"
+    } else {
+        "uniform = true"
+    };
+    for row in rows {
+        let has_rate = !row_is_refused(row.status, row.refusal.is_some());
+        if !has_rate || integrated_formula(row).is_some() {
+            continue;
+        }
+        row.warn(&format!(
+            "this rate is uncertain: how far the formula is from the exact rate is not known and \
+             not in the error of this row, which is the numerical one alone; the command \
+             estimates it with {keys}"
+        ));
+        if row.status == "ok" {
+            row.status = UNCERTAIN;
+        }
+    }
+}
+
 /// Why the rate of a row that is integrated in place of the plain one has no error
 /// for the path. The bar of the integral is `stopping_bar.total`.
 const ONLY_INTEGRATED: &str = "the plain orbit is unstable against a soft mode, so only the rate \
@@ -1854,6 +1889,55 @@ pub(super) mod tests {
         });
         mark_wide_bars(std::slice::from_mut(&mut without));
         assert_eq!(without.status, "ok");
+    }
+
+    #[test]
+    fn a_rate_without_a_recommendation_is_not_ok() {
+        let marked = |keys: &str, command, row: &RateRecord| {
+            let config: WorkflowConfig = toml::from_str(&format!(
+                "temperatures = [150.0]\n{keys}\n[system]\nname = \"x\"\n\
+                 [pes]\nkind = \"proton\"\n"
+            ))
+            .expect("config");
+            let mut row = row.clone();
+            mark_without_recommendation(&config, command, std::slice::from_mut(&mut row));
+            (row.status, row.warning.unwrap_or_default())
+        };
+        let plain = row(80.0, 80.0);
+        let off = "uniform = false";
+        for (keys, named) in [
+            (off, "with uniform = true"),
+            (
+                "uniform = false\nroute = \"uniform\"",
+                "with uniform = true",
+            ),
+            (
+                "route = \"uniform\"",
+                "with route = \"chirped\", or with uniform = true",
+            ),
+        ] {
+            for command in [WorkflowCommand::Rate, WorkflowCommand::Scan] {
+                let (status, warning) = marked(keys, command, &plain);
+                assert_eq!(status, UNCERTAIN, "{keys}");
+                assert!(warning.contains(named), "{warning}");
+            }
+            let orbit = marked(keys, WorkflowCommand::Orbit, &plain);
+            assert_eq!(orbit, ("ok", String::new()));
+        }
+        for keys in ["", "uniform = true\nroute = \"uniform\""] {
+            let asked = marked(keys, WorkflowCommand::Rate, &plain);
+            assert_eq!(asked, ("ok", String::new()));
+        }
+
+        let mut noisy = plain.clone();
+        noisy.status = NOISE_LIMITED;
+        let (status, warning) = marked(off, WorkflowCommand::Rate, &noisy);
+        assert_eq!(status, NOISE_LIMITED);
+        assert!(warning.contains("uniform = true"), "{warning}");
+        let mut integrated = plain.clone();
+        integrated.formula = Some(RateFormula::BendIntegrated);
+        let kept = marked(off, WorkflowCommand::Rate, &integrated);
+        assert_eq!(kept, ("ok", String::new()));
     }
 
     #[test]

@@ -7,13 +7,18 @@ use super::coupling;
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
 use super::{
-    above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, BEND_UNFINISHED,
-    NOISE_LIMITED, UNCERTAIN,
+    above_target, crossover, Formula, RateFormula, RateRecord, WorkflowCommand, WorkflowReport,
+    BEND_UNFINISHED, NOISE_LIMITED, UNCERTAIN,
 };
 
 const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
                       calculation, not a bound. Where they are missing, nothing here estimates \
                       the error of the formula.";
+
+/// The orbit command recommends no rate, so none of its rows has an error of the formula.
+const ERROR_OF_AN_ORBIT: &str = "The numerical error is that of the calculation only, not the \
+                                 distance to the exact rate. The rate command gives the error of \
+                                 the formula.";
 
 type Constant = fn(&RowRateConstants) -> Option<&RateConstant>;
 
@@ -161,7 +166,13 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         .iter()
         .any(|row| crossover::best(row).is_some())
     {
-        line(&mut out, ERRORS);
+        line(
+            &mut out,
+            match report.command {
+                WorkflowCommand::Orbit => ERROR_OF_AN_ORBIT,
+                WorkflowCommand::Rate | WorkflowCommand::Scan => ERRORS,
+            },
+        );
     }
     if let Some(left_out) = report.bar_leaves_out {
         line(&mut out, &format!("This error leaves out {left_out}."));

@@ -236,6 +236,15 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - All these models have harmonic vibrations across the path. On a real molecule the anharmonicity of the other vibrations can change the missing part. So the warning says that the rate can be too low, not that it is.
 - At the bottom of a well next to the barrier the reactant may be bound, and then no energy has to be left out. This was not tested against an exact rate.
 
+* The rate integrated over a single soft direction
+- The integral was tested on 105 models of a barrier with one soft direction and an exact rate, by a rule that was fixed before any of these rates was known. 75 of them also have a stiff bond of 3000 to 4500 cm^{-1}. 103 were integrated. The error in =ln κ= was 0.13 to 0.17 in the middle of the three draws and at most 0.52, against 1.3 to 1.7 and at most 4.6 without the integral. One row that was right before is =uncertain= now, because its integral takes too many calls.
+- *One of these rows is =ok= and 3.1 too high.* Its direction is so soft that the ring is just unstable against it before it is relaxed. The command then takes the next motion for the softest one, finds it stiff, and does not look at the soft one.
+- The bars are wide: about 0.6 in the middle with =uniform = false= and 1.0 with the uniform rate. In 3 of the 103 rows the integral made the error larger by 0.1 to 0.3, inside the bar.
+- *A curvature with corners is hardly tested.* In 110 models whose curvature across the path has two corners the determinant did not converge, so no row was integrated. In 21 of them the uniform rate was recommended alone, and the exact rate was outside its bar in 17. These 21 rows are =uncertain= now.
+- From a =ratio= of 0.3 on nothing is measured, and such rates can miss their bar too. In these models more than half of them did.
+- A direction that leads over a ridge to the mirror image of a bent orbit, and one that turns along the path, have no integral. See [[file:output.org][=soft_direction=]].
+- Of 600 rates on published surfaces of molecules none got the integral. 8 of them are no longer =ok=, all beside a ridge, and 6 of these belong to one saddle.
+
 * The rate integrated over an internal rotation
 - One rotation is integrated, and you name its atoms. The program does not look for soft rotations: a small =action_range= tells you that the one you named is soft, and nothing warns you about one that you did not name.
 - Every other mode stays Gaussian at each angle. The =coordinate= part shows how far the result depends on the choice of the angle, which an exact integral does not. It is not a bound on this approximation.

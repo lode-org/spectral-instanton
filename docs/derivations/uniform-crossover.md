@@ -421,6 +421,14 @@ formula is the value, \(s\) where the second rate is, and a mean in between. For
 value. The rate of the four orbits keeps its value too, and its bar gets the same part,
 which falls to zero at the crossover temperature.
 
+That part says nothing about a stiffness that has a slope at the top itself, because an
+orbit about the top loses on one side what it gets on the other. The zero-point energy
+still moves the top there. With the third derivatives at the saddle this is the sum
+that the rate from the barrier top has in its bar with the factor 1.25 (below). The rate
+of the orbits has it too: whole at and above the crossover, falling to zero at
+\(\rho=1.22\). The bar takes the larger of the two parts, not their sum. Where the
+derivatives at the saddle give no result, the rate stays and is `uncertain`.
+
 An anharmonic correction of second order around the orbit contains \(s\).
 `CrossoverRate::zero_point_push` is what the value has of it, and such a correction has
 to take that off first. The integral over a soft bend contains it for the bend. Where a

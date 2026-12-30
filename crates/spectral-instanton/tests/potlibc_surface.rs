@@ -338,7 +338,12 @@ fn an_integral_that_gives_no_rate_does_not_end_the_search() {
 
 /// The rate of one soft direction, with keys at the top and at the end of the input.
 fn stiff_saddle(name: &str, options: &str, tables: &str) -> Output {
-    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-stiff-saddle");
+    let options = format!("temperatures = [150.0]\n{options}");
+    soft_saddle("stiff-saddle", name, &options, tables)
+}
+
+fn soft_saddle(surface: &str, name: &str, options: &str, tables: &str) -> Output {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("potlibc-{surface}"));
     std::fs::create_dir_all(&directory).expect("create the directory of the case");
     std::fs::write(directory.join("saddle.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("geometry");
     let config = directory.join(format!("{name}.toml"));
@@ -346,7 +351,6 @@ fn stiff_saddle(name: &str, options: &str, tables: &str) -> Output {
         &config,
         format!(
             r#"
-                temperatures = [150.0]
                 {options}
                 [system]
                 name = "one soft direction"
@@ -354,7 +358,7 @@ fn stiff_saddle(name: &str, options: &str, tables: &str) -> Output {
                 masses_amu = [1.0]
                 [pes]
                 kind = "potlibc"
-                surface = "stiff-saddle"
+                surface = "{surface}"
                 library = "{}"
                 {tables}
             "#,
@@ -401,6 +405,28 @@ fn a_soft_direction_is_integrated_where_its_motion_is_not_harmonic() {
         let calls = of(own, "/evaluations/hvps").expect("calls");
         assert!(calls > 0.0 && of(row, "/total_evaluations/hvps").expect("calls") > calls);
         assert!(row["stopping_bar"].get("soft_direction").is_none());
+    }
+}
+
+/// The plain rate is refused below the crossover temperature of 300 K, and above it
+/// there is no orbit.
+#[test]
+fn a_uniform_rate_alone_is_uncertain_where_a_direction_is_soft() {
+    for (name, option) in [("on", ""), ("off", "direction_integral = false")] {
+        let options = format!("temperatures = [200.0, 330.0]\n{option}");
+        let rows = rows(&soft_saddle("creased-saddle", name, &options, ""));
+        for (row, status) in rows.iter().zip(["uncertain", "ok"]) {
+            assert_eq!(row["status"], status, "{row}");
+            assert_eq!(row["recommended"]["formula"], "uniform");
+            assert!(row["ln_kappa"].is_null());
+        }
+        let own = &rows[0]["soft_direction"];
+        let ratio = own["ratio"].as_f64().expect("ratio");
+        assert!(ratio > 0.0 && ratio < 0.3, "{ratio}");
+        assert_eq!(own["integrated"], false);
+        let warning = rows[0]["warning"].as_str().expect("warning");
+        assert!(warning.contains("the plain rate that the integral starts from was refused"));
+        assert!(rows[1]["soft_direction"].is_null());
     }
 }
 

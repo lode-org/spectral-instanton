@@ -3,8 +3,11 @@
 
 use super::crossover::{self, Formula, Recommendation, UniformCalls};
 use super::{surface_takes_bend, RateRecord, RateRoute, WorkflowConfig, UNCERTAIN};
-use crate::bend::single::{Along, SOFT};
+use crate::bend::single::{along_softest, Along, Look, SOFT};
+use crate::cold::ColdSystem;
 use crate::error::SiError;
+use crate::step_error::Orbit;
+use crate::Pes;
 
 use serde::Serialize;
 use std::f64::consts::PI;
@@ -92,6 +95,33 @@ pub(super) fn withhold(found: &mut Along) {
     }
 }
 
+/// Whether the row has the uniform rate and no plain one, below the crossover. The
+/// integral starts from the plain rate, so such a row can only be told that it needs one.
+pub(super) fn is_uniform_alone(row: &RateRecord) -> bool {
+    let formula = row.recommended.as_ref().map(|best| best.formula);
+    row.ln_kappa.is_none()
+        && formula == Some(Formula::Uniform)
+        && (row.uniform.as_ref()).is_some_and(|uniform| uniform.temperature_ratio < 1.0)
+}
+
+/// The direction of a row of [`is_uniform_alone`] on the orbit that its own search found.
+pub(super) fn of_uniform_alone<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    orbit: Option<&Orbit>,
+    saddle: &mut Option<Vec<f64>>,
+) -> Result<Option<Along>, SiError> {
+    let orbit =
+        orbit.ok_or_else(|| SiError::runtime("the search found no orbit at this temperature"))?;
+    let mut found = along_softest(pes, system, beta, orbit, saddle, Look::RatioOfRefused)?;
+    if let Some(found) = found.as_mut().filter(|found| found.ratio < SOFT) {
+        let reason = "the plain rate that the integral starts from was refused";
+        found.refusal = Some(reason.to_string());
+    }
+    Ok(found)
+}
+
 impl SoftDirection {
     /// `None` where nothing was asked of the surface.
     pub(super) fn new(
@@ -139,9 +169,9 @@ pub(super) fn numerical(row: &RateRecord) -> f64 {
 /// Whether the rate of the row is one that the direction is harmonic in.
 fn is_harmonic(row: &RateRecord) -> bool {
     let formula = row.recommended.as_ref().map(|best| best.formula);
-    crossover::over_soft_mode(row).is_none()
-        && row.ln_kappa.is_some()
-        && matches!(formula, None | Some(Formula::Plain | Formula::Uniform))
+    let plain =
+        row.ln_kappa.is_some() && matches!(formula, None | Some(Formula::Plain | Formula::Uniform));
+    crossover::over_soft_mode(row).is_none() && (plain || is_uniform_alone(row))
 }
 
 /// Put the direction into the recommendation of a row that is settled otherwise.
@@ -159,6 +189,13 @@ pub(super) fn apply(row: &mut RateRecord) {
         } else {
             leave_out(row, &mut own, &found);
         }
+    }
+    if let (None, Some(reason), true) = (&own.found, &own.refusal, is_uniform_alone(row)) {
+        let text = format!(
+            "this rate is uncertain: it takes every motion across the path as harmonic, and the \
+             softest one could not be looked at: {reason}"
+        );
+        warn(row, text, true);
     }
     row.soft_direction = Some(own);
 }
@@ -277,6 +314,10 @@ fn leave_out(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
             return;
         }
     };
+    warn(row, text, uncertain);
+}
+
+fn warn(row: &mut RateRecord, text: String, uncertain: bool) {
     row.warning = Some(match row.warning.take() {
         Some(other) => format!("{text}. {other}"),
         None => text,
@@ -463,6 +504,41 @@ mod tests {
                 .warning
                 .is_some_and(|text| text.contains("the ring was lost"));
             assert_eq!(warned, status == UNCERTAIN);
+        }
+    }
+
+    #[test]
+    fn a_uniform_rate_alone_is_uncertain_where_its_direction_is_soft_or_not_known() {
+        let lost = || SiError::runtime("the search found no orbit");
+        let soft = |ratio| {
+            Ok(Some(Along {
+                ratio,
+                shift: None,
+                refusal: Some("the plain rate was refused".to_string()),
+                ..found(false, 0.0, 0.0)
+            }))
+        };
+        for (of_crossover, found, says) in [
+            (0.6, soft(0.29), Some("the plain rate was refused")),
+            (0.6, soft(0.31), None),
+            (0.6, Err(lost()), Some("the search found no orbit")),
+            (0.6, Ok(None), None),
+            (1.1, Err(lost()), None),
+        ] {
+            let mut row = with(self::found(false, 0.0, 0.0), Some(0.4));
+            row.ln_kappa = None;
+            row.uniform = Some(crossover::UniformSummary {
+                temperature_ratio: of_crossover,
+                ln_kappa: Some(11.5),
+                ..Default::default()
+            });
+            assert_eq!(is_uniform_alone(&row), of_crossover < 1.0);
+            row.soft_direction = SoftDirection::new(found, UniformCalls::default(), true);
+            apply(&mut row);
+            assert_eq!(row.status, if says.is_some() { UNCERTAIN } else { "ok" });
+            let warning = row.warning.unwrap_or_default();
+            assert!(warning.contains(says.unwrap_or("")) && warning.is_empty() == says.is_none());
+            assert!(near(row.recommended.and_then(|best| best.bar), 0.4));
         }
     }
 }

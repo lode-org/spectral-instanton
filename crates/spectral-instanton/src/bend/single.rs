@@ -88,6 +88,17 @@ pub(crate) struct Along {
     pub ridge: bool,
 }
 
+/// What is taken of the softest direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    Ratio,
+    /// The ratio for an orbit whose own rate was refused. More than one motion can be
+    /// unstable there.
+    RatioOfRefused,
+    /// Also places along it, and the integral where that is needed.
+    Places,
+}
+
 /// What the direction changes in `ln κ`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Change {
@@ -720,17 +731,20 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
 }
 
 /// Lowest stable even mode of the ring `y` that is no rigid motion, is not along the
-/// path and is no pair: its eigenvalue and vector.
+/// path and is no pair: its eigenvalue and vector. With `unstable` it can also be one
+/// that the orbit is unstable against, beside the motion through the barrier.
 fn softest_across<P: Pes>(
     ring: &mut super::Ring<'_, P>,
     y: &[f64],
+    unstable: bool,
 ) -> Result<Option<(f64, Vec<f64>)>, SiError> {
     let rigid = orthonormal(&ring.generators(y), ring.rigid)?;
     let blocks = ring.blocks(y)?;
     let sector = ring.sector(&blocks, -1.0, &rigid, ring.rigid);
     let (values, vectors) = softest(&sector, &sector.factor()?)?;
     let velocity = ring.velocity(y);
-    for (i, value) in values.iter().enumerate().filter(|(_, value)| **value > 0.0) {
+    let takes = |(i, value): &(usize, &f64)| **value > 0.0 || (unstable && *i > 0);
+    for (i, value) in values.iter().enumerate().filter(takes) {
         let mode: Vec<f64> = vectors
             .iter()
             .skip(i)
@@ -746,6 +760,11 @@ fn softest_across<P: Pes>(
         let pair = is_pair(&values, i) || (i > 0 && is_pair(&values, i - 1));
         return Ok((!pair).then_some((*value, mode)));
     }
+    if unstable {
+        return Err(SiError::runtime(
+            "none of the softest motions of the orbit goes across the path",
+        ));
+    }
     Ok(None)
 }
 
@@ -754,14 +773,14 @@ fn softest_across<P: Pes>(
 /// Two places on each side show whether the change is large, and more places are
 /// taken only then. `None` where the direction belongs to a pair of modes, where the
 /// system has rigid motions of another kind than those of a nonlinear molecule, and
-/// at or above the crossover. Without `measures` only the ratio is taken.
+/// at or above the crossover.
 pub(crate) fn along_softest<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     orbit: &Orbit,
     saddle: &mut Option<Vec<f64>>,
-    measures: bool,
+    look: Look,
 ) -> Result<Option<Along>, SiError> {
     let rigid = match system_motion(system)? {
         ExternalMotion::Molecule { linear: false } => super::RIGID,
@@ -785,6 +804,7 @@ pub(crate) fn along_softest<P: Pes>(
     if free {
         ring.gradient(&start)?;
     }
+    let unstable = look == Look::RatioOfRefused;
     let along = |ratio| Along {
         ratio,
         over,
@@ -794,7 +814,7 @@ pub(crate) fn along_softest<P: Pes>(
         refusal: None,
         ridge: false,
     };
-    let Some((value, _)) = softest_across(&mut ring, &start)? else {
+    let Some((value, _)) = softest_across(&mut ring, &start, unstable)? else {
         return Ok(None);
     };
     // The ring is relaxed only where that can decide something.
@@ -802,11 +822,11 @@ pub(crate) fn along_softest<P: Pes>(
         return Ok(Some(along(value / reference)));
     }
     let y = ring.relax(start)?;
-    let Some((value, mode)) = softest_across(&mut ring, &y)? else {
+    let Some((value, mode)) = softest_across(&mut ring, &y, unstable)? else {
         return Ok(None);
     };
     let mut found = along(value / reference);
-    if found.ratio >= SOFT || !measures {
+    if found.ratio >= SOFT || look != Look::Places {
         return Ok(Some(found));
     }
     let first = (FIRST / (ring.step * value.max(LEAST * reference))).sqrt();
@@ -945,7 +965,7 @@ fn error_of_beads<P: Pes>(
     let mut start = beads_on(&ring, orbit)?;
     widen(&mut start, d, widening(n, over));
     let y = ring.relax(start)?;
-    let Some((value, mut mode)) = softest_across(&mut ring, &y)? else {
+    let Some((value, mut mode)) = softest_across(&mut ring, &y, false)? else {
         return Ok(None);
     };
     if dot(&mode[..d], &plane[..d]) < 0.0 {

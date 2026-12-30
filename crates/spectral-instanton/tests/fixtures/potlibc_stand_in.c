@@ -67,6 +67,7 @@ static const surface surfaces[] = {
     {"soft-reactant", 3, {6, 8, 16}},
     {"softens", 1, {1}},
     {"stiff-saddle", 1, {1}},
+    {"creased-saddle", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
     {"noisy", 1, {1}},
@@ -376,8 +377,9 @@ static double crease(const surface *s, const double *x)
 }
 
 /* "stiff-saddle": a sech^2 barrier of opacity 18 at its crossover of 300 K. The mode along y is
- * softest beside the saddle, and a wall of y^4 keeps the path on y = 0. */
-static void stiff_saddle(const double *x, double *energy, double *g1, double *h2)
+ * softest beside the saddle, and a wall of y^4 keeps the path on y = 0. With a crease its
+ * stiffness has two corners on one side, and the determinant does not converge there. */
+static void stiff_saddle(const double *x, double *energy, double *g1, double *h2, int creased)
 {
     double top = 18.0 * kelvin * 300.0, a = sqrt(2.0 * top / mass) / (2.0 * acos(-1.0) * kelvin * 300.0);
     double t = tanh(x[0] / a), c = 1.0 - t * t, y = x[1], rigid = 0.012, held = 0.005;
@@ -392,6 +394,16 @@ static void stiff_saddle(const double *x, double *energy, double *g1, double *h2
     h2[0] = top * c2 + 0.5 * k2 * y * y;
     h2[1] = k1 * y;
     h2[2] = k + 12.0 * held * y * y;
+    for (int i = 0; creased && i < 2; ++i) {
+        double slope = i ? 0.02 : -0.02, u = x[0] - (i ? 0.3 : 0.1);
+        if (u > 0.0) {
+            *energy += 0.5 * slope * u * y * y;
+            g1[0] += 0.5 * slope * y * y;
+            g1[1] += slope * u * y;
+            h2[1] += slope * y;
+            h2[2] += slope * u;
+        }
+    }
 }
 
 /* A barrier along x whose mode along y softens away from it, so that the path
@@ -439,9 +451,10 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
         *energy = turn(x, crease(s, x), force);
         return SUCCESS;
     }
-    if (is(s, "stiff-saddle")) {
+    int creased = is(s, "creased-saddle");
+    if (creased || is(s, "stiff-saddle")) {
         double g1[3], h2[3];
-        stiff_saddle(x, energy, g1, h2);
+        stiff_saddle(x, energy, g1, h2, creased);
         for (int k = 0; k < 3; ++k) {
             force[k] = -g1[k];
         }
@@ -510,9 +523,10 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
         }
         return SUCCESS;
     }
-    if (is(s, "stiff-saddle")) {
+    int creased = is(s, "creased-saddle");
+    if (creased || is(s, "stiff-saddle")) {
         double energy, g1[3], h2[3];
-        stiff_saddle(x, &energy, g1, h2);
+        stiff_saddle(x, &energy, g1, h2, creased);
         product[0] = h2[0] * v[0] + h2[1] * v[1];
         product[1] = h2[1] * v[0] + h2[2] * v[1];
         product[2] = across * v[2];

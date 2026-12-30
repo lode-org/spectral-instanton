@@ -18,6 +18,7 @@ use rgpot_core::engine::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::bend::single::{along_softest, Look};
 use crate::bend::{softest_candidate, Candidate, OtherPairs, Pair, NEAR_SPLIT};
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::line;
@@ -3189,8 +3190,10 @@ fn run_rows<P: Pes>(
             integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
         straight.push(orbit.clone().filter(|_| undecided));
         let gaussian = record.formula == Some(RateFormula::Gaussian);
-        let looks = soft_direction::asked(config).is_some() && gaussian && !failed;
-        across.push(orbit.clone().filter(|_| looks && record.refusal.is_none()));
+        // A refused row can get the uniform rate.
+        let rated = gaussian || record.refusal.is_some();
+        let looks = soft_direction::asked(config).is_some() && rated && !failed;
+        across.push(orbit.clone().filter(|_| looks));
         let asks = own_rotor && !failed && record.refusal.is_none();
         if let Some(Orbit {
             coeff,
@@ -3344,14 +3347,29 @@ fn run_rows<P: Pes>(
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
         let measures = soft_direction::asked(config);
-        if let Some((orbit, measures)) = across.zip(measures).filter(|_| looks_across(row)) {
+        if measures.is_some() && soft_direction::is_uniform_alone(row) {
+            let started = Instant::now();
+            let kelvin = effective_temperature(config, row.temperature_k);
+            let beta = 1.0 / (KB_DEFAULT * kelvin);
+            let (found, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                let (orbit, saddle) = (across.as_ref(), &mut saddle_hessian);
+                soft_direction::of_uniform_alone(pes, &system, beta, orbit, saddle)
+            });
+            row.soft_direction = SoftDirection::new(found, evaluations, true);
+            row.wall_seconds += started.elapsed().as_secs_f64();
+        } else if let Some((orbit, measures)) = across.zip(measures).filter(|_| looks_across(row)) {
             let started = Instant::now();
             let kelvin = effective_temperature(config, row.temperature_k);
             let beta = 1.0 / (KB_DEFAULT * kelvin);
             let withheld = measures && soft_direction::is_settled_without(config, row);
             let (mut found, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
-                let (saddle, places) = (&mut saddle_hessian, measures && !withheld);
-                crate::bend::single::along_softest(pes, &system, beta, &orbit, saddle, places)
+                let saddle = &mut saddle_hessian;
+                let look = if measures && !withheld {
+                    Look::Places
+                } else {
+                    Look::Ratio
+                };
+                along_softest(pes, &system, beta, &orbit, saddle, look)
             });
             if let (true, Ok(Some(found))) = (withheld, &mut found) {
                 soft_direction::withhold(found);

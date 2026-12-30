@@ -200,15 +200,83 @@ fn every_option_of_the_rate_takes_a_named_surface() {
     }
 }
 
-/// `[pes]` of a named surface has no key for the products or for the forces.
+/// `[pes]` of a named surface has no key for the products or for the forces. The digits of
+/// the machine decide the noise here, so one row can have a rate where its neighbour is
+/// refused, for the noise or for what it hides.
 #[test]
 fn noise_in_the_products_names_no_setting_that_a_surface_does_not_have() {
-    for row in rows(&barrier("noisy")) {
-        let reason = row["plain_refusal"]["reason"].as_str().expect("reason");
-        assert!(reason.contains("product_noise"), "{reason}");
-        for setting in ["hvp_step_bohr", "self-consistent", "engine"] {
-            assert!(!reason.contains(setting), "{reason}");
+    let temperatures: Vec<String> = [290.0, 150.0]
+        .iter()
+        .flat_map(|kelvin| (0..4).map(move |step| (kelvin - 1e-6 * f64::from(step)).to_string()))
+        .collect();
+    let at = |surface: &str| {
+        let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-noisier");
+        std::fs::create_dir_all(&directory).expect("create the directory of the case");
+        std::fs::write(directory.join("saddle.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("geometry");
+        let config = directory.join(format!("{surface}.toml"));
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                    temperatures = [{}]
+                    [system]
+                    name = "stand-in"
+                    geometry = "saddle.xyz"
+                    masses_amu = [1.0]
+                    [pes]
+                    kind = "potlibc"
+                    surface = "{surface}"
+                    library = "{}"
+                "#,
+                temperatures.join(", "),
+                libraries()[0].display()
+            ),
+        )
+        .expect("write config");
+        rows(&command(&config))
+    };
+    let (exact, noisier) = (at("barrier"), at("noisier"));
+    assert_eq!((exact.len(), noisier.len()), (8, 8));
+    let mut of_noise = 0;
+    for (exact, row) in exact.iter().zip(&noisier) {
+        let reasons: Vec<&str> = ["refusal", "plain_refusal"]
+            .iter()
+            .filter_map(|field| row[field]["reason"].as_str())
+            .collect();
+        for reason in &reasons {
+            of_noise += usize::from(reason.contains("product_noise"));
+            for setting in ["hvp_step_bohr", "self-consistent", "engine"] {
+                assert!(!reason.contains(setting), "{reason}");
+            }
         }
+        let rate = &row["recommended"];
+        let Some(value) = rate["ln_kappa"].as_f64() else {
+            assert_eq!(row["status"], "refused", "{row}");
+            assert!(!reasons.is_empty(), "{row}");
+            continue;
+        };
+        assert!(
+            row["status"] == "ok" || row["status"] == "uncertain",
+            "{row}"
+        );
+        let bar = rate["bar"].as_f64().expect("a bar");
+        let right = exact["recommended"]["ln_kappa"].as_f64().expect("a rate");
+        assert!((value - right).abs() <= bar, "{value} {right} {bar:e}");
+    }
+    assert!(of_noise > 0, "no row names the noise of the products");
+}
+
+#[test]
+fn less_noise_in_the_products_is_in_the_bar_of_the_rate() {
+    let (exact, noisy) = (rows(&barrier("barrier")), rows(&barrier("noisy")));
+    assert_eq!(noisy.len(), 2);
+    for (exact, row) in exact.iter().zip(&noisy) {
+        let [value, right] = [row, exact].map(|row| row["ln_kappa"].as_f64().expect("a rate"));
+        let [bar, clean] =
+            [row, exact].map(|row| row["stopping_bar"]["total"].as_f64().expect("a bar"));
+        assert!((value - right).abs() <= bar, "{value} {right} {bar:e}");
+        assert!(bar > 100.0 * clean, "{bar:e} {clean:e}");
+        assert_eq!(row["stopping_bar"]["target_met"], false);
     }
 }
 
@@ -727,10 +795,16 @@ fn golden_rule_with(
     ));
     std::fs::create_dir_all(&directory).expect("create the directory of the case");
     let masses = vec![mass.to_string(); atoms.len()].join(", ");
-    for (file, distance) in [("minimum", 1.33), ("crossing", 1.53)] {
-        let row = atoms.iter().zip([0.0, distance, distance + 1.06]);
-        let lines: String = row
-            .map(|(atom, z)| format!("{atom} 0.0 0.0 {z}\n"))
+    // Distance of the first two atoms, and how far the third is off their line.
+    let starts = match surface {
+        "almost-straight" => [(1.33, 0.15), (1.53, 0.0)],
+        "lower-well" => [(1.24, 0.0), (1.9, 0.0)],
+        _ => [(1.33, 0.0), (1.53, 0.0)],
+    };
+    for (file, (distance, off)) in ["minimum", "crossing"].iter().zip(starts) {
+        let row = [(0.0, 0.0), (0.0, distance), (off, distance + 1.06)];
+        let lines: String = (atoms.iter().zip(row))
+            .map(|(atom, (x, z))| format!("{atom} {x} 0.0 {z}\n"))
             .collect();
         std::fs::write(
             directory.join(format!("{file}.xyz")),
@@ -821,17 +895,17 @@ fn two_states_give_the_rate_of_the_same_states_in_one_coordinate() {
         let error = ratio(field) / inertia - 1.0;
         assert!(error.abs() < 0.03, "{field}: {error}");
     }
-    // The coupling grows along the bond, so there is no mean over the levels, and nothing says how
-    // far the instanton of two atoms is from it.
-    let left_out = molecule["reach"]["ln_error"].as_f64().expect("error");
-    assert!(left_out > 0.4, "{molecule}");
-    assert_eq!(molecule["status"], "approximate");
-    assert!(molecule["ln_rate_error"].is_null(), "{molecule}");
-    let warning = molecule["warning"].as_str().expect("warning");
-    assert!(
-        warning.contains("the coupling depends on the length of the bond"),
-        "{warning}"
-    );
+    // From the wave functions of every angular momentum with the coupling inside the integral, by
+    // Numerov's method and by the Green's function of the product. The coupling at the crossing
+    // alone gives 11.38409.
+    let exact = 11.382_07;
+    let [found, error] = ["ln_rate", "ln_rate_error"].map(|field| {
+        let number = molecule[field].as_f64();
+        number.unwrap_or_else(|| panic!("{molecule}"))
+    });
+    assert_eq!(molecule["status"], "ok");
+    assert!(error < 1.5e-3, "{error}");
+    assert!((found - exact).abs() < error, "{found} {error}");
 }
 
 /// Two surfaces with the same harmonic vibrations, one with less room for its bend. The bond
@@ -973,6 +1047,44 @@ fn a_wide_bend_of_the_reactant_is_in_the_sum_over_quantum_states_too() {
     assert_eq!(soft["ln_rate"], soft["state_sum"]["ln_rate"]);
     let warning = soft["warning"].as_str().expect("a warning");
     assert!(warning.contains("harmonic bend S-O-C is"), "{warning}");
+}
+
+/// The harmonic bend and the turn of a reactant 8 degrees off its line have 1.69 times its
+/// classical partition function. The sum was over them, and its error was 0.10. The integral over
+/// the two distances and the angle is on the same surface.
+#[test]
+fn a_reactant_that_is_almost_straight_has_its_own_partition_function_in_the_sum() {
+    let atoms = ["C", "O", "S"];
+    let output = golden_rule_with(&libraries()[1], "almost-straight", &atoms, [1, 2], 2.0, "");
+    let row = &rows(&output)[0];
+    let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+    let expected = 401_826.42_f64.ln() + 0.526;
+    let distance = (number(&row["ln_rate"]) - expected).abs();
+    assert!(distance < number(&row["ln_rate_error"]), "{row:#}");
+    let own = &row["state_sum"]["reactant"];
+    assert!((number(&own["ln_factor"]) + 0.526).abs() < number(&own["ln_error"]));
+    assert_eq!(row["ln_rate"], row["state_sum"]["ln_rate"]);
+    assert_eq!(row["status"], "approximate");
+}
+
+/// The way from the crossing goes down to a well 0.0309 hartree below the minimum of the file.
+/// Without the sum the instanton counts from this minimum too.
+#[test]
+fn a_lower_well_on_the_way_to_the_crossing_leaves_the_error_open() {
+    let atoms = ["C", "O", "S"];
+    for keys in ["", "state_sum = false"] {
+        let output = golden_rule_with(&libraries()[1], "lower-well", &atoms, [1, 2], 2.0, keys);
+        let row = &rows(&output)[0];
+        assert_eq!(row["status"], "approximate", "{row:#}");
+        assert!(row["rate_per_s"].is_f64() && row["ln_rate_error"].is_null());
+        let warning = row["warning"].as_str().expect("a warning");
+        for part in ["lower well", "19.40 kcal/mol (16.3 k_B T)", "C 1 and O 2"] {
+            assert!(warning.contains(part), "{warning}");
+        }
+    }
+    let output = golden_rule_with(&libraries()[1], "two-wells", &atoms, [1, 2], 2.0, "");
+    let warning = &rows(&output)[0]["warning"];
+    assert!(warning.is_null(), "{warning}");
 }
 
 #[test]

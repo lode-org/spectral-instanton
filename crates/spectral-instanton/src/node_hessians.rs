@@ -1321,6 +1321,10 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         self.surface.check_orbit(at)
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.surface.lengthen_steps(x, v)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
     }
@@ -1468,6 +1472,10 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
             return self.surface.noise_is_open();
         }
         self.noise.is_some_and(|noise| noise.open)
+    }
+
+    fn products_are_smooth(&self) -> bool {
+        !self.active && self.surface.products_are_smooth()
     }
 
     fn product_noise(&self) -> Option<f64> {

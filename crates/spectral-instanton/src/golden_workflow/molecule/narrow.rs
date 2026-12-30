@@ -204,8 +204,11 @@ mod tests {
             let row = molecule.thermal_row(300.0, coupling);
             assert!(row.ln_rate.is_some(), "{feature}: {row:?}");
             assert_eq!(row.ln_rate_error.is_none(), is_narrow, "{feature}: {row:?}");
-            assert_eq!(row.status == "approximate", is_narrow, "{feature}: {row:?}");
+            // On the harmonic surfaces the instanton is 0.61 times the integral, so the row without
+            // a feature is approximate too. It keeps its error.
+            assert_eq!(row.status, "approximate", "{feature}: {row:?}");
             let warning = row.warning.unwrap_or_default();
+            assert!(is_narrow || warning.contains("0.61 times the integral"));
             assert_eq!(warning.contains("a feature that is narrower"), is_narrow);
             // The energies are those of the first row.
             let engines = molecule.engines.as_ref().unwrap();

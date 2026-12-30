@@ -35,6 +35,8 @@ const SAME_MEAN: f64 = 1e-4;
 const NOISE_STEP: u32 = 4;
 /// Angular momenta that the levels between two of them are interpolated from.
 const NODES: u32 = 4;
+/// Places in a mass-weighted length of one that are told apart.
+const PLACES_OF_COUPLING: f64 = 1e8;
 
 /// The instanton beside a rate over the levels, and how many levels the rate has.
 #[derive(Clone, Debug, Serialize)]
@@ -53,7 +55,8 @@ pub struct LevelMeanRecord {
     pub highest_angular_momentum: u32,
 }
 
-/// The mean over the levels for a coupling of one hartree, in atomic units.
+/// The mean over the levels in atomic units, for a coupling of one hartree or for the one that
+/// changes along the bond.
 struct Mean {
     log: f64,
     error: f64,
@@ -279,13 +282,19 @@ impl Molecule {
     /// The row of a temperature. Two atoms have the mean over the levels of their bond, with the
     /// instanton beside it.
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {
+        self.thermal(temperature, coupling).0
+    }
+
+    /// The same with the paths of its instanton.
+    pub fn thermal(&self, temperature: f64, coupling: f64) -> (GoldenRecord, Vec<Crossed<'_>>) {
         let started = Instant::now();
         let calls_before = self.engine_calls();
-        let row = |check| self.row_of_paths(temperature, coupling, check).0;
+        let row = |check| self.row_of_paths(temperature, coupling, check);
         let beta = 1.0 / (KB_HARTREE * temperature);
         // The quadratic surfaces of files have the exact rate of their own beside the instanton.
         if self.modes() != 1 || self.engines.is_none() {
-            return row(self.modes() != 1).with_state_sum(self.state_sum(beta), started);
+            let (row, paths) = row(self.modes() != 1);
+            return (row.with_state_sum(self.state_sum(beta), started), paths);
         }
         let mut cost = Cost::default();
         let found = match self.over_levels(beta, &mut cost) {
@@ -295,15 +304,22 @@ impl Molecule {
         let (mean, noise) = match found {
             OverLevels::Rate { mean, noise } => (mean, noise),
             OverLevels::Unknown(reason) => {
-                let row = row(true).without_levels(&reason);
-                return GoldenRecord {
+                let (row, paths) = row(true);
+                let row = GoldenRecord {
                     engine_calls: self.engine_calls_since(calls_before),
-                    ..row
+                    ..row.without_levels(&reason)
                 };
+                return (row, paths);
             }
         };
-        let row = row(false);
+        let (row, mut paths) = row(false);
+        // The levels of a lower well on the way to the crossing are in the mean.
+        for path in &mut paths {
+            path.is_open = false;
+        }
         let count = self.crossings.kinds[0].count as f64;
+        // One that changes along the bond is in the overlaps.
+        let coupling = if self.has_coupling() { 1.0 } else { coupling };
         let log = mean.log + ln_certified(count) + 2.0 * ln_certified(coupling.abs())
             - ln_certified(AU_TIME_S);
         let error = Some(mean.error + self.file_error(beta) + noise.unwrap_or(0.0))
@@ -328,7 +344,7 @@ impl Molecule {
         let is_doubtful =
             self.is_doubtful(1.0, beta) || error.is_none_or(|error| error > ln_certified(WIDE));
         let rate = exp_certified(log);
-        GoldenRecord {
+        let row = GoldenRecord {
             status: if is_doubtful { "approximate" } else { "ok" },
             ratio_to_classical: (row.classical_rate_per_s)
                 .filter(|_| error.is_some())
@@ -354,15 +370,12 @@ impl Molecule {
             }),
             wall_seconds: started.elapsed().as_secs_f64(),
             ..row
-        }
-        .with_a_number()
+        };
+        (row.with_a_number(), paths)
     }
 
     fn over_levels(&self, beta: f64, cost: &mut Cost) -> Result<OverLevels, NoResult> {
         let unknown = |reason: &str| Ok(OverLevels::Unknown(reason.to_string()));
-        if self.has_coupling() {
-            return unknown("the coupling depends on the length of the bond");
-        }
         if self.crossings.kinds.len() != 1 {
             return unknown("the crossings are of more than one kind");
         }
@@ -395,14 +408,28 @@ impl Molecule {
 }
 
 impl Channel<'_> {
-    /// Both states along the bond, up to the levels that a temperature needs.
+    /// Both states along the bond, up to the levels that a temperature needs, with a coupling that
+    /// changes along it.
     fn bond_for_mean(&self, beta: f64, cost: &mut Cost) -> Option<BondStates> {
         let calls = || self.molecule.engines.as_ref().map_or(0, Engines::calls);
         let before = calls();
         let mut states = self.along_bond();
+        let coupling = self.coupling_along_bond();
         let mut known = HashMap::new();
-        let mut states =
-            |distance: f64| *(known.entry(distance.to_bits())).or_insert_with(|| states(distance));
+        // The surface gives the coupling in the call for the states. The same place can come with
+        // another rounding.
+        let couplings = RefCell::new(HashMap::new());
+        let place = |distance: f64| (distance * PLACES_OF_COUPLING).round() as i64;
+        let mut states = |distance: f64| {
+            *known.entry(distance.to_bits()).or_insert_with(|| {
+                let found = states(distance);
+                if let Some(coupling) = &coupling {
+                    let there = coupling(distance);
+                    couplings.borrow_mut().insert(place(distance), there);
+                }
+                found
+            })
+        };
         let above = |energy: f64| energy.max(0.0) + TOP / beta;
         let mut highest = above(self.bond_crossing());
         let mut bond = None;
@@ -419,11 +446,19 @@ impl Channel<'_> {
             }
             highest = needed;
         }
-        if let Some(bond) = &mut bond {
-            bond.sample_for_rates(&mut states);
-        }
+        let mut along_bond = |distance: f64| {
+            let Some(coupling) = &coupling else {
+                return Some([1.0, 0.0]);
+            };
+            let known = couplings.borrow().get(&place(distance)).copied();
+            known.unwrap_or_else(|| coupling(distance))
+        };
+        let sampled = bond.and_then(|mut bond| {
+            bond.sample_with_coupling(&mut states, &mut along_bond)?;
+            Some(bond)
+        });
         cost.gradients += (calls() - before) as usize;
-        bond
+        sampled
     }
 
     /// Error of the logarithm of a mean by the noise of the slopes along the bond. `None` for an
@@ -465,8 +500,8 @@ impl Channel<'_> {
 
 impl GoldenRecord {
     /// The row with its instanton, which can miss the rate of two atoms by any factor without a
-    /// sign. Its error does not hold that. An integral over real time has an error that is
-    /// estimated against the exact rate, and keeps it.
+    /// sign. Its error holds that only where the line to the hop has an exact rate. An integral over
+    /// real time has an error that is estimated against the exact rate, and keeps it.
     fn without_levels(self, reason: &str) -> Self {
         if self.refusal.is_some() {
             return self;
@@ -481,7 +516,7 @@ impl GoldenRecord {
                     "the rate is checked on the line to the hop only, where the bond does not \
                      turn, because {no_mean}"
                 ),
-                None,
+                self.ln_rate_error,
             ),
             (None, 0) => (
                 format!(

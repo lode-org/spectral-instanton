@@ -170,6 +170,15 @@ added to it. The path that goes round twice has its pole at \(\rho=2\). It is
 only in \(\pi\rho/\sin\pi\rho\), and from \(\rho=1.5\) on the correction is
 \(\Gamma\) of the orbit itself on the uniform rate.
 
+*The reactants are taken off at the temperature of each orbit.* \(g\) and
+\(\Gamma_\mathrm{top}\) are those of the path less \(\Gamma\) of the reactants at the
+same \(\beta\). At one energy the first order belongs to the orbit of that energy, and
+its period is \(\beta\) of that orbit and not of the row. A vibration that the path and
+the reactants share then cancels at every energy, and does not change the rate.
+Taken off once, at \(\beta\) of the row, it leaves its change between the two
+temperatures. On a barrier with eight stretches of 3000 cm⁻¹ beside it, that take no part,
+this made \(\ln\kappa\) up to 0.08 too high at 600 K.
+
 *The push of the zero-point energy counts once.* \(\Gamma\) contains the push of the
 orbit to another energy, \(h'^2/2W''\). The uniform rate can hold the same term as
 \(s=\tilde h^2/4A\) ([derivation](uniform-crossover.md)), where a mode across the path
@@ -240,14 +249,14 @@ without the correction for the recommended rate:
 
 | \(T\) (K) | without the correction | with it | bar |
 |---|---|---|---|
-| 500 | +0.250 | −0.008 | 0.32 |
-| 256 | +0.124 | −0.006 | 0.26 |
-| 228 | −0.006 | −0.011 | 0.26 |
-| 200 | −0.254 | +0.008 | 0.36 |
-| 185 | −0.009 | +0.038 | 0.49 |
-| 170 | −0.097 | +0.085 | 0.49 |
-| 120 | −0.462 | −0.458 | 0.50 |
-| 100 | −0.110 | −0.256 | 0.37 |
+| 500 | +0.250 | −0.009 | 0.29 |
+| 256 | +0.124 | +0.005 | 0.24 |
+| 228 | −0.006 | +0.004 | 0.24 |
+| 200 | −0.254 | +0.028 | 0.34 |
+| 185 | −0.009 | +0.062 | 0.48 |
+| 170 | −0.097 | +0.112 | 0.47 |
+| 120 | −0.161 | −0.282 | 0.49 |
+| 100 | −0.108 | −0.253 | 0.36 |
 
 At 21 of 33 temperatures no part is above the limits, and the exact value is inside
 the bar at all 21. From 120 K down the recommended rate holds \(s\), and the

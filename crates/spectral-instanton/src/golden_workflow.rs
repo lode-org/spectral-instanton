@@ -35,6 +35,7 @@ mod on_line;
 mod noise;
 mod reach;
 mod real_time;
+mod shared_wells;
 mod three_atoms;
 mod turning;
 mod unlisted_wells;
@@ -209,6 +210,8 @@ pub enum ModelConfig {
         reactant_symmetry_number: u32,
         #[serde(default = "one")]
         crossing_symmetry_number: u32,
+        #[serde(default = "one")]
+        reactant_optical_isomers: u32,
         #[serde(default = "one")]
         crossing_optical_isomers: u32,
     },
@@ -411,6 +414,7 @@ impl ModelConfig {
                 crossing_moments_amu_bohr2,
                 reactant_symmetry_number,
                 crossing_symmetry_number,
+                reactant_optical_isomers,
                 crossing_optical_isomers,
             } => {
                 let lengths = (mean_gradient_hartree_bohr, gradient_difference_hartree_bohr);
@@ -443,11 +447,8 @@ impl ModelConfig {
                     height_kcal_mol: crossing_height_kcal_mol,
                     frequencies: [reactant_frequencies_cm1, crossing_frequencies_cm1],
                     moments: [reactant_moments_amu_bohr2, crossing_moments_amu_bohr2],
-                    symmetry: [
-                        reactant_symmetry_number,
-                        crossing_symmetry_number,
-                        crossing_optical_isomers,
-                    ],
+                    symmetry: [reactant_symmetry_number, crossing_symmetry_number],
+                    isomers: [reactant_optical_isomers, crossing_optical_isomers],
                 })?;
                 (Model::CrossingPoint(Box::new(crossing)), coupling_cm1)
             }
@@ -525,7 +526,8 @@ impl GoldenConfig {
             )));
         }
         config.scales()?;
-        input_range::require(&config)?;
+        let temperatures = config.temperatures.as_deref().unwrap_or_default();
+        input_range::require(temperatures, &config.model)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
             // The files are read once, for the report.
@@ -1268,7 +1270,7 @@ fn energy_rows(
 
 pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     let scales = config.scales()?;
-    input_range::require(config)?;
+    input_range::require(scales.temperatures.unwrap_or_default(), &config.model)?;
     let (model, coupling) = config.model.build()?;
     input_range::require_warm(scales.temperatures.unwrap_or_default(), &model)?;
     let at_energies = scales

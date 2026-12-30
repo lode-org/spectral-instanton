@@ -387,6 +387,33 @@ On 45 models with such modes, 15 of them with two, all drawn after the rule was 
 root mean square error in \(\ln\kappa\) between \(\rho=0.8\) and 1.15 falls from 0.40 to
 0.06. No rate lies outside its bar, where it was 5 of 135.
 
+**The same below \(\rho=1.22\).** A row with an orbit of its own has the plain rate of that
+orbit, which takes \(t\) at one depth and leaves out that the lowered barrier moves the
+orbit. The integral with \(W_s\) has that. Its largest contribution lies where
+\(W_s'=\rho\), and the bare barrier has there an orbit up to 1.6 times colder than the row.
+With the four orbits alone, 69 to 91 % of the integral at \(\rho=2\) came from the straight
+continuation below the last of them, and the rate was up to 1.6 too low. So orbits are added,
+each 1.25 times colder, until at most 5 % lies below the coldest.
+
+The integral has \(t\) to all orders along the path. It has nothing of what the modes do
+across the path by themselves, their own anharmonicity among it. With \(c_w\) for the first
+order of the whole path about the orbit of the row and \(c_\parallel\) for the terms with a leg
+along it,
+
+\[
+\ln\kappa=\ln\!\left[\rho\int e^{\rho\varepsilon-\ln(1+e^{W_s(\varepsilon)})}\,\mathrm{d}\varepsilon\right]
++c_w-c_\parallel .
+\]
+
+\(c_\parallel\) is left out because the integral has the same effect without a limit on its
+size: on ten barriers it was 0.4 to 6.7, and the orders after the first took back up to 2.5
+of it. The size of \(c_w-c_\parallel\) is in the bar. From \(\rho=1.22\), where the four
+orbits give the rate, to \(\rho=1.36\) the rate goes over linearly in \(\rho\).
+
+On 25 models with such a mode, drawn after the rule was fixed, the root mean square error in
+\(\ln\kappa\) was 0.17 from \(\rho=1.25\) to 2, 0.22 at 2.5 and 0.22 at 2.99. With the plain
+rate it was 2.1 down to \(\rho=2\).
+
 **A mode that is stiffer along the orbit.** Its frequency is higher away from the
 saddle, so \(h<0\), and the factor \(e^{n\delta_n h}\) of the \(n\)-fold orbit,
 \(\delta_n=\rho/n-1\), grows above the crossover. It grows most in the term with

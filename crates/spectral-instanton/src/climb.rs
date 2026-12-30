@@ -327,11 +327,29 @@ impl WarmSession {
     where
         O: HessianObjective + HessianVector,
     {
+        let report = self.last_step(obj, x, climb)?;
+        if !self.has_converged(&report) {
+            return Err(SiError::optimizer_not_converged(
+                report.grad_norm,
+                self.control.gtol,
+            ));
+        }
+        Ok(report)
+    }
+
+    fn has_converged(&self, report: &Report) -> bool {
+        report.grad_norm <= self.control.gtol
+    }
+
+    /// The step that reaches the tolerance, or the last one of all.
+    fn last_step<O>(&mut self, obj: &O, x: &mut Array1<f64>, climb: bool) -> Result<Report, SiError>
+    where
+        O: HessianObjective + HessianVector,
+    {
         let mut last = None;
-        let mut converged = false;
         for _ in 0..COSINE_LIMIT {
             let report = self.step_value(obj, x, climb)?;
-            converged = report.grad_norm.is_finite() && report.grad_norm <= self.control.gtol;
+            let converged = self.has_converged(&report);
             last = Some(report);
             if converged {
                 break;
@@ -341,12 +359,6 @@ impl WarmSession {
         if !report.grad_norm.is_finite() {
             return Err(SiError::runtime(
                 "rgmin returned a non-finite gradient norm",
-            ));
-        }
-        if !converged {
-            return Err(SiError::optimizer_not_converged(
-                report.grad_norm,
-                self.control.gtol,
             ));
         }
         Ok(report)
@@ -493,6 +505,28 @@ where
     latched_error(&obj.error)?;
     let report = report?;
     Ok((obj.into_gate()?, x.to_vec(), report, session.builds()))
+}
+
+/// Where [`relax_minimum`] ends, and whether it has reached its tolerance.
+///
+/// The minimiser takes only steps that lower the energy. Next to a minimum a step gains less than
+/// the noise of the energy, and the minimiser can then stand still above its tolerance.
+pub(crate) fn relax_downhill<F>(
+    gate: RgpotGate<F>,
+    x0: &[f64],
+    motion: crate::spectral::ExternalMotion,
+) -> Result<(Vec<f64>, Report, bool), SiError>
+where
+    F: FnMut(&[f64]) -> Result<(f64, Vec<f64>), SiError> + Send,
+{
+    let obj = BoundObjective::new(gate, x0.len());
+    let mut session = WarmSession::minimum(x0.len(), motion)?;
+    let mut x = Array1::from_vec(x0.to_vec());
+    let report = session.last_step(&obj, &mut x, false);
+    latched_error(&obj.error)?;
+    let report = report?;
+    let converged = session.has_converged(&report);
+    Ok((x.to_vec(), report, converged))
 }
 
 fn open_bounds(dim: usize) -> Bounds<f64> {

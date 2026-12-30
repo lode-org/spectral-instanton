@@ -18,7 +18,7 @@ use rgpot_core::engine::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::bend::NEAR_SPLIT;
+use crate::bend::{softest_candidate, Candidate, OtherPairs, Pair, NEAR_SPLIT};
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::line;
 use crate::pes::unit_directions;
@@ -447,10 +447,11 @@ pub struct RateRecord {
     /// `ok` when the row has a rate, plain or uniform, and `noise-limited` when
     /// noise of the forces keeps that rate from the `certified` that was asked
     /// for. [`StoppingBar::above_target`] then has the reason. `bend-unfinished`
-    /// when the integral over the bend was begun and could not be finished, so the
-    /// bar of the rate does not hold what the bend does. `uncertain` when the run
-    /// could not measure the error of the approximation for another reason, or when
-    /// the bar is so wide that it says nothing about the rate, see
+    /// when the integral over the bend, or over another pair of modes that can be the
+    /// bend, was begun and could not be finished, so the bar of the rate does not hold
+    /// what that mode does. `uncertain` when the run could not measure the error of the
+    /// approximation for another reason, or when the bar is so wide that it says
+    /// nothing about the rate, see
     /// [`RateRecord::warning`].
     pub status: &'static str,
     /// The value to use, and why.
@@ -459,6 +460,10 @@ pub struct RateRecord {
     /// the products.
     #[serde(skip)]
     pub unsettled: Option<Recommendation>,
+    /// How far the integral over the bend would move the recommended rate, where its bar
+    /// has the estimate of that.
+    #[serde(skip)]
+    pub bend_left_out: Option<f64>,
     /// What can make the rate wrong by more than its bar.
     pub warning: Option<String>,
     /// The plain rate of the single orbit at this temperature.
@@ -800,9 +805,13 @@ pub struct BendSummary {
     pub evaluations: IntegralEvaluations,
     /// Why there is no integrated rate next to a Gaussian one.
     pub refusal: Option<String>,
+    /// The pairs of modes beside the integrated one that can be the bend too.
+    pub other_pairs: Option<OtherPairs>,
     /// The straight orbit with the integrated rate on it.
     #[serde(skip)]
     pub(crate) own: Option<crate::OwnOrbit>,
+    #[serde(skip)]
+    pub(crate) pair: Option<Pair>,
 }
 
 /// How far the bend would move the rate: the plain one, from a small part of the
@@ -819,6 +828,36 @@ pub struct BendEstimate {
     pub evaluations: UniformCalls,
     /// Why there is no estimate. The bend then counts as soft.
     pub refusal: Option<String>,
+    /// The pairs of modes that can be the bend too and move the rate less.
+    pub other_pairs: Option<OtherPairs>,
+    #[serde(skip)]
+    pub(crate) pair: Option<Pair>,
+}
+
+impl BendEstimate {
+    fn new(candidates: &Result<Vec<Candidate>, SiError>, evaluations: UniformCalls) -> Self {
+        let candidates = match candidates {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                return Self {
+                    evaluations,
+                    refusal: Some(error.to_string()),
+                    ..Self::default()
+                }
+            }
+        };
+        let chosen = softest_candidate(candidates);
+        let best = candidates.get(chosen);
+        let shift = best.map(|best| &best.shift);
+        Self {
+            shift: shift.and_then(|shift| Some(shift.as_ref().ok()?.0)),
+            bar: shift.and_then(|shift| Some(shift.as_ref().ok()?.1)),
+            evaluations,
+            refusal: shift.and_then(|shift| Some(shift.as_ref().err()?.to_string())),
+            other_pairs: OtherPairs::beside(candidates, chosen),
+            pair: best.map(|best| best.pair.clone()),
+        }
+    }
 }
 
 /// See [`crate::cold::leave::straightening_shift`].
@@ -917,7 +956,9 @@ impl BendSummary {
                 hessians: None,
             },
             refusal: None,
+            other_pairs: rate.others.clone(),
             own: rate.own.clone().ok(),
+            pair: Some(rate.pair.clone()),
         }
     }
 }
@@ -1496,6 +1537,7 @@ fn run_surface(
                         status: "ok",
                         recommended: None,
                         unsettled: None,
+                        bend_left_out: None,
                         warning: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
@@ -2352,15 +2394,16 @@ fn run_generic_monitored<P: Pes + Send>(
         if report.results.iter().any(corrected) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path and what the ones softer than the barrier do at the \
-                 saddle. The first-order correction estimates it",
+                 energy moves the path, what the ones softer than the barrier do at the \
+                 saddle, and how far a soft bend moves the recommended rate. The first-order \
+                 correction estimates it",
             );
         } else if (report.results.iter()).any(|row| crossover::best(row).is_some()) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path and what the ones softer than the barrier do at the \
-                 saddle. For a molecule the table [anharmonic] estimates it with \
-                 the rate command",
+                 energy moves the path, what the ones softer than the barrier do at the \
+                 saddle, and how far a soft bend moves the recommended rate. For a molecule the \
+                 table [anharmonic] estimates it with the rate command",
             );
         }
     }
@@ -2970,6 +3013,7 @@ fn run_rows<P: Pes>(
                 effective,
                 &mut record,
                 &previous,
+                None,
                 &mut saddle_hessian,
                 &mut monitor,
                 |bent, calls| step_error(&system, beta, bent, calls, free),
@@ -3217,15 +3261,11 @@ fn run_rows<P: Pes>(
             let started = Instant::now();
             let kelvin = effective_temperature(config, row.temperature_k);
             let beta = 1.0 / (KB_DEFAULT * kelvin);
-            let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
-                crate::bend::estimated_shift(pes, &system, beta, &orbit, &mut saddle_hessian)
+            let (candidates, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                let saddle = &mut saddle_hessian;
+                crate::bend::estimated_shifts(pes, &system, beta, &orbit, saddle, true)
             });
-            row.bend_estimate = Some(BendEstimate {
-                shift: shift.as_ref().ok().map(|(shift, _)| *shift),
-                bar: shift.as_ref().ok().map(|(_, error)| *error),
-                evaluations,
-                refusal: shift.err().map(|error| error.to_string()),
-            });
+            row.bend_estimate = Some(BendEstimate::new(&candidates, evaluations));
             if crossover::needs_bend(row) {
                 let before = monitor(pes);
                 integrate_bend(
@@ -3234,6 +3274,7 @@ fn run_rows<P: Pes>(
                     kelvin,
                     row,
                     &before,
+                    candidates.ok(),
                     &mut saddle_hessian,
                     &mut monitor,
                     |bent, calls| step_error(&system, beta, bent, calls, free),
@@ -3249,11 +3290,20 @@ fn run_rows<P: Pes>(
             let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
                 crate::bend::shift_at_rest(pes, &system, beta)
             });
-            row.bend_estimate = Some(BendEstimate {
-                shift: shift.as_ref().ok().map(|(shift, _)| *shift),
-                bar: shift.as_ref().ok().map(|(_, error)| *error),
-                evaluations,
-                refusal: shift.err().map(|error| error.to_string()),
+            row.bend_estimate = Some(match shift {
+                Ok(rest) => BendEstimate {
+                    shift: Some(rest.shift),
+                    bar: Some(rest.error),
+                    evaluations,
+                    refusal: None,
+                    other_pairs: rest.others,
+                    pair: Some(rest.pair),
+                },
+                Err(error) => BendEstimate {
+                    evaluations,
+                    refusal: Some(error.to_string()),
+                    ..BendEstimate::default()
+                },
             });
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
@@ -3292,8 +3342,9 @@ fn run_rows<P: Pes>(
 }
 
 /// Integrate the rate of `record` over the soft bend, and return the calls of the
-/// surface after it. `before` has those before it. `keep` takes the bent orbit
-/// that replaces a straight one of index 3.
+/// surface after it. `before` has those before it. `candidates` are the pairs that
+/// were estimated. `keep` takes the bent orbit that replaces a straight one of
+/// index 3.
 #[allow(clippy::too_many_arguments)]
 fn integrate_bend<P: Pes>(
     pes: &mut P,
@@ -3301,6 +3352,7 @@ fn integrate_bend<P: Pes>(
     kelvin: f64,
     record: &mut RateRecord,
     before: &SurfaceSnapshot,
+    candidates: Option<Vec<Candidate>>,
     saddle_hessian: &mut Option<Vec<f64>>,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
     mut step_error: impl FnMut(Differenced<'_>, u64) -> Result<ProductError, SiError>,
@@ -3319,6 +3371,7 @@ fn integrate_bend<P: Pes>(
         system,
         kelvin,
         &BendSettings::default(),
+        candidates,
         |pes| before_bent = Some(monitor(pes)),
     );
     let mut bend_failure = None;
@@ -3716,6 +3769,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         status: "ok",
         recommended: None,
         unsettled: None,
+        bend_left_out: None,
         warning: None,
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
@@ -3780,6 +3834,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         status: "refused",
         recommended: None,
         unsettled: None,
+        bend_left_out: None,
         warning: None,
         formula: None,
         ln_kappa: None,
@@ -6399,6 +6454,8 @@ mod tests {
             beads: [256, 512],
             forces: 1000,
             hvps: 5000,
+            pair: Pair::default(),
+            others: None,
             own: Err(SiError::runtime("no orbit")),
         }
     }
@@ -8477,6 +8534,7 @@ mod tests {
             refusal: None,
             recommended: None,
             unsettled: None,
+            bend_left_out: None,
             warning: None,
             uniform: None,
             plain_refusal: None,
@@ -8779,6 +8837,90 @@ mod tests {
                 assert_eq!(more.is_some(), bar.is_some());
                 assert!((more.unwrap_or(0.0) - bar.unwrap_or(0.0)).abs() < 1.0e-12);
             }
+        }
+    }
+
+    /// The uniform rate of the first of `temperatures` on an Eckart barrier with its
+    /// crossover at 300 K, whose plain orbit `spoil` can change. The search for the
+    /// shared orbit `n`, counted from one, fails where `fails(n)`.
+    fn uniform_with_shared_orbits(
+        temperatures: &[f64],
+        spoil: impl Fn(&mut ColdRate),
+        fails: impl Fn(usize) -> bool,
+    ) -> UniformSummary {
+        let config: WorkflowConfig = toml::from_str(&format!(
+            "schema_version = 1\ntemperatures = {temperatures:?}\nuniform = false\n\
+             [system]\nname = \"eckart\"\n\
+             [pes]\nkind = \"eckart\"\nopacity = 12.0\ncrossover_temperature = 300.0\n"
+        ))
+        .expect("config");
+        let mut barrier = crate::Eckart::from_opacity(12.0, 300.0).expect("barrier");
+        let masses = [barrier.mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0],
+            e_ts: barrier.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let mut report = execute(&config, WorkflowCommand::Rate).expect("report");
+        let config = WorkflowConfig {
+            uniform: Some(true),
+            ..config
+        };
+        let beta = 1.0 / (KB_DEFAULT * temperatures[0]);
+        let mut orbit =
+            crate::cold_ln_kappa_with_options(&mut barrier, &system, beta, eckart_options(&config))
+                .expect("orbit");
+        spoil(&mut orbit);
+        let asked = std::cell::Cell::new(0);
+        let options = || {
+            asked.set(asked.get() + 1);
+            ColdOptions {
+                ln_kappa_target: if fails(asked.get()) {
+                    1.0e-300
+                } else {
+                    target(&config)
+                },
+                ..eckart_options(&config)
+            }
+        };
+        crossover::add_uniform(
+            &config,
+            &mut barrier,
+            &system,
+            &saddle::Left::default(),
+            options,
+            vec![Some(orbit)],
+            &[],
+            &mut None,
+            &mut report,
+            &mut |_| SurfaceSnapshot::default(),
+        );
+        report.results.swap_remove(0).uniform.expect("uniform")
+    }
+
+    /// A row whose own orbit gives no uniform rate takes it from the shared orbits,
+    /// also when no other row has asked for them.
+    #[test]
+    fn a_row_alone_has_the_uniform_rate_that_it_has_in_a_list() {
+        let rate = |temperatures: &[f64]| {
+            // The orbit lies above the barrier now, and is refused. The four usual
+            // orbits are found, and no closer one.
+            let above = |orbit: &mut ColdRate| orbit.b_int = orbit.action - 1.0;
+            let found = uniform_with_shared_orbits(temperatures, above, |asked| asked > 4);
+            (found.ln_kappa, found.bar.total)
+        };
+        assert_eq!(rate(&[240.0]), rate(&[240.0, 330.0]));
+    }
+
+    /// Where the usual orbits give no rate, a row next to the crossover takes it from
+    /// the closer ones and not from its own orbit, which would start with a step.
+    #[test]
+    fn closer_orbits_go_before_the_own_one_next_to_the_crossover() {
+        for (ratio, shared) in [(1.10, true), (1.20, true), (1.25, false)] {
+            let found = uniform_with_shared_orbits(&[300.0 / ratio], |_| {}, |asked| asked <= 4);
+            assert_eq!(found.own.is_none(), shared, "{ratio}: {found:?}");
         }
     }
 
@@ -9182,6 +9324,7 @@ mod tests {
             refusal,
             recommended: None,
             unsettled: None,
+            bend_left_out: None,
             warning: None,
             uniform: None,
             plain_refusal: None,

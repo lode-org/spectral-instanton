@@ -1558,6 +1558,13 @@ fn missing_error(row: &RateRecord) -> Option<String> {
     if integrated_formula(row).is_some() {
         return Some(ONLY_INTEGRATED.to_string());
     }
+    let too_soft = (row.uniform.as_ref()).and_then(|uniform| uniform.too_soft.as_ref());
+    if let Some(reason) = too_soft.filter(|_| over_bend(row).is_none()) {
+        return Some(format!(
+            "the bend is too soft for a harmonic one next to the crossover temperature, and the \
+             rate with the bend held straight was refused: {reason}"
+        ));
+    }
     if let Some(Err(reason)) = needed_part(row) {
         return Some(format!(
             "it can be far too high, because what the soft modes across the path do to it is \
@@ -2602,6 +2609,31 @@ pub(super) mod tests {
         let left = or_too_soft(&row, best(Formula::Uniform, 1.5));
         assert_eq!((left.ln_kappa, left.bar), (1.5, None));
         assert!(left.reason.contains("no orbits"), "{}", left.reason);
+    }
+
+    #[test]
+    fn a_rate_that_lost_its_bar_to_a_soft_bend_is_uncertain() {
+        let config = turning();
+        let settled = |too_soft: Option<&str>| {
+            let mut row = row(2.0, 1.95);
+            row.recommended = Some(best(Formula::Uniform, 1.5));
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(1.5),
+                temperature_ratio: 1.1,
+                too_soft: too_soft.map(str::to_string),
+                ..UniformSummary::default()
+            });
+            settle(&config, &mut row);
+            row
+        };
+        let known = settled(None);
+        assert_eq!(known.status, "ok");
+        assert!(known.recommended.expect("a rate").bar.is_some());
+        let left = settled(Some("no orbits"));
+        assert_eq!(left.status, UNCERTAIN);
+        assert_eq!(left.recommended.expect("a rate").ln_kappa, 1.5);
+        let warning = left.warning.expect("a warning");
+        assert!(warning.contains("no orbits"), "{warning}");
     }
 
     /// A row at `T/T_c` with the bend held straight, and with the integral along the

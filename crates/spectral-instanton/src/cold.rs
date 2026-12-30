@@ -2854,6 +2854,8 @@ struct LastCorrection {
     /// A step as long as this one to the other side, where the orbit is as likely
     /// to be there.
     ahead: Option<Vec<f64>>,
+    /// Steps by which noise of the forces can have moved the orbit, one for each draw.
+    drawn: Vec<Vec<f64>>,
 }
 
 impl LastCorrection {
@@ -2867,6 +2869,7 @@ impl LastCorrection {
             measure: false,
             noise: false,
             ahead: None,
+            drawn: vec![],
         }
     }
 
@@ -2882,6 +2885,7 @@ impl LastCorrection {
             measure: false,
             noise: false,
             ahead: None,
+            drawn: vec![],
         }
     }
 
@@ -4194,6 +4198,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                 measure: false,
                 noise: false,
                 ahead: Some(between(&found.point, &ahead)),
+                drawn: vec![],
             });
         }
         Ok(found)
@@ -5445,6 +5450,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
                         measure: false,
                         noise: false,
                         ahead: None,
+                        drawn: vec![],
                     });
                     return Ok(TerminalStage::Settled {
                         point: trial,
@@ -9339,6 +9345,7 @@ impl ColdOrbit {
             measure: last.measure,
             noise: last.noise,
             ahead: None,
+            drawn: vec![],
         });
         let total = |a: u64, b: u64| {
             a.checked_add(b)
@@ -14383,7 +14390,17 @@ fn finish_with_hill<P: Pes>(
                 change = change.abs().max(ahead.abs());
                 products += more;
             }
-            (orbit_error(change, correction.left)?, products)
+            // The noise is as likely to push to either side, so one of them is enough.
+            let mut squares = 0.0;
+            for step in &correction.drawn {
+                let (change, more) = beside(step, 1.0)?;
+                squares += change * change;
+                products += more;
+            }
+            let draws = correction.drawn.len().max(1) as f64;
+            let of_forces = sector_det::NOISE_ROOM * (squares / draws).sqrt();
+            let measured = orbit_error(change, correction.left)?;
+            (measured.hypot(of_forces), products)
         }
     };
     let det_hvps = det_hvps

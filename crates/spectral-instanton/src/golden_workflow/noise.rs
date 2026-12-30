@@ -44,7 +44,7 @@ const WITHIN: f64 = 0.997_300_203_936_739_8;
 const FIRST_ORDER: f64 = 1e-4;
 
 /// Random signs and numbers, the same in every run.
-pub(super) struct Signs(u64);
+pub(crate) struct Signs(u64);
 
 impl Signs {
     pub fn new(seed: u64) -> Self {

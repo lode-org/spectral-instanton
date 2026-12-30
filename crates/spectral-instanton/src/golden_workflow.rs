@@ -37,6 +37,8 @@ mod turning;
 mod valence;
 mod wide_bend;
 
+pub(crate) use noise::Signs;
+
 use std::fs;
 use std::path::Path;
 use std::time::Instant;

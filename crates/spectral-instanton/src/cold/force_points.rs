@@ -15,12 +15,15 @@
 //! The path past a corner also has more of the higher cosines than the search
 //! sees. Its finest forces give them, and the orbit is corrected for them last.
 
+use super::noise::scatter;
 use super::{
     every_second_node, inf_norm, keep_mirrored, lift, mass_scaled, norm, project, saddle_solve,
     LastCorrection, Local, Machine, Point, Precond, HALVING, ORBIT_ERROR_SHARE,
 };
+use crate::anharmonic::NOISE_DRAWS;
 use crate::chirp::{self, ChirpGrid};
 use crate::error::SiError;
+use crate::golden_workflow::Signs;
 use crate::orbit::COSINE_LIMIT;
 use crate::pes::Pes;
 
@@ -73,6 +76,11 @@ const LEFT_UNSEEN: f64 = 0.35;
 /// The step that measures the rest, in units of its estimate. Half of the change
 /// that it makes goes into the bar.
 const MEASURED_STEP: f64 = 4.0;
+
+/// Forces with noise of their own in the integral of a corrected orbit, counted in
+/// those on its points: those of the orbit, and the finest ones of an earlier path less
+/// the ones on the points there.
+const SETS_OF_FORCES: f64 = 2.0;
 
 /// An orbit of the search corrected for the forces between its points.
 pub(super) struct Refined {
@@ -180,8 +188,12 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             noise,
             path,
         } = self.follow(&mut point, &mut local, &pre, finer, close, tol, false)?;
-        if found.settled && !noise {
-            if let Some(wider) = self.with_more_cosines(&point, &local, &path, close, tol)? {
+        // Noise below what the corner does shows in no change of the integral, and the
+        // orbit can settle in spite of it.
+        let noisy = noise || self.finest_scatter().is_some();
+        if found.settled || noisy {
+            let wider = self.with_more_cosines(&point, &local, &path, close, tol, noisy)?;
+            if let Some(wider) = wider {
                 let further = self.counter.gradient - doubled;
                 return Ok(Some(Refined { further, ..wider }));
             }
@@ -191,8 +203,9 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             None => rest,
         };
         let further = self.counter.gradient - doubled;
-        let refined = self.with_error(point, local, found, &rest, None, noise)?;
-        Ok(Some(Refined { further, ..refined }))
+        let refined = self.with_error(point, local, found, &rest, None, noisy)?;
+        self.with_noise(Refined { further, ..refined }, &pre, tol)
+            .map(Some)
     }
 
     /// Moves the orbit at `point` to where the force integral of `finer` has it. The
@@ -275,6 +288,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         path: &[f64],
         close: f64,
         tol: f64,
+        noisy: bool,
     ) -> Result<Option<Refined>, SiError> {
         let d = self.d();
         let k_count = 2 * point.k_count;
@@ -350,8 +364,9 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             None => rest,
         };
         let left: Vec<f64> = tail.iter().map(|value| share * value).collect();
-        self.with_error(point, local, found, &open, Some(&left), noise)
-            .map(Some)
+        let noisy = noisy || noise;
+        let refined = self.with_error(point, local, found, &open, Some(&left), noisy)?;
+        self.with_noise(refined, &pre, tol).map(Some)
     }
 
     /// What `finest`, the forces on the most points of a path, make of the
@@ -481,6 +496,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             left: HALVING,
             measure: true,
             noise: noise || !found.settled,
+            drawn: vec![],
         });
         let open = beyond.map_or(0.0, |beyond| self.correction_norm(beyond, 0.0, k_count));
         Ok(Refined {
@@ -490,6 +506,57 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             point,
             local,
         })
+    }
+
+    /// `refined` with the steps by which noise of its forces can have moved the orbit.
+    ///
+    /// The noise is in all cosines of the orbit, and `ln κ` follows some of them more
+    /// than the soft shift of the path. The correction that is left is one draw of it
+    /// and can be small by chance.
+    fn with_noise(
+        &mut self,
+        mut refined: Refined,
+        pre: &Precond,
+        tol: f64,
+    ) -> Result<Refined, SiError> {
+        let Refined { point, local, .. } = &mut refined;
+        let (k_count, d) = (point.k_count, self.d());
+        let Some(last) = local.correction.take() else {
+            return Ok(refined);
+        };
+        let mut drawn = vec![];
+        if let Some(noise) = self.finest_scatter().filter(|_| last.noise) {
+            let mut signs = Signs::new(1);
+            let mut largest = 0.0_f64;
+            for draw in 0..NOISE_DRAWS {
+                // One draw can be short by chance.
+                if draw == 2 && !matters(largest, ORBIT_ERROR_SHARE * tol) {
+                    drawn.clear();
+                    break;
+                }
+                let field: Vec<f64> = (0..local.grid.nodes() * d)
+                    .map(|at| SETS_OF_FORCES.sqrt() * noise[at % d] * signs.normal())
+                    .collect();
+                let change = self.force_integral(&field, &local.grid, &local.rigid, k_count)?;
+                let step = self.correction_to(local, pre, &change, k_count)?;
+                largest = largest.max(self.correction_norm(&step, 0.0, k_count));
+                drawn.push(self.scaled(&step, k_count));
+            }
+        }
+        local.correction = Some(LastCorrection { drawn, ..last });
+        Ok(refined)
+    }
+
+    /// The noise of each component of the forces on the finest points, or `None` where
+    /// none has any.
+    fn finest_scatter(&self) -> Option<Vec<f64>> {
+        let (finest, d) = (self.linear.noise.finest.as_ref()?, self.d());
+        let of = |a: usize| -> f64 {
+            let along: Vec<f64> = finest.iter().skip(a).step_by(d).copied().collect();
+            scatter(&along, 1).unwrap_or(0.0)
+        };
+        let noise: Vec<f64> = (0..d).map(of).collect();
+        noise.iter().any(|size| *size > 0.0).then_some(noise)
     }
 
     /// How far the force integral of `local` is from the one on every second

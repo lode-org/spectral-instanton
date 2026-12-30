@@ -295,11 +295,15 @@ fn leave_out(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
     } else {
         String::new()
     };
-    let what = format!(
-        "one direction across the orbit is soft: its eigenvalue is {:.2} of that of the softest \
-         vibration of the saddle",
-        found.ratio
-    );
+    let what = if found.ratio > 0.0 {
+        format!(
+            "one direction across the orbit is soft: its eigenvalue is {:.2} of that of the \
+             softest vibration of the saddle",
+            found.ratio
+        )
+    } else {
+        "one direction across the orbit is soft: its eigenvalue is not above zero".to_string()
+    };
     let part = own.bar.map_or(String::new(), |bar| {
         format!(". The bar has {bar:.2} for what it does to ln kappa")
     });

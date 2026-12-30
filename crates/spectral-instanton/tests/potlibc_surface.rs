@@ -425,6 +425,28 @@ fn the_text_names_the_integral_over_a_direction_and_no_noise_as_the_reason_of_a_
     assert!(!text.contains("noisy"), "{text}");
 }
 
+/// The orbit leaves the line between 301.5 and 302 K. There the ring that starts from
+/// it is unstable against the direction, and the plain rate has a pole.
+#[test]
+fn a_direction_that_the_ring_is_unstable_against_is_not_passed_over() {
+    let options = "temperatures = [303.0, 301.8, 301.3]\nuniform = false";
+    let rows = rows(&soft_saddle("softens", "split", options, ""));
+    let ratio = |row: &serde_json::Value| row["soft_direction"]["ratio"].as_f64().expect("ratio");
+    for row in [&rows[0], &rows[2]] {
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["soft_direction"]["integrated"], true, "{row}");
+        assert!(ratio(row) > 0.0 && ratio(row) < 0.05, "{row}");
+        let shift = row["soft_direction"]["shift"].as_f64().expect("shift");
+        assert!(shift < -2.0, "{shift}");
+    }
+    let row = &rows[1];
+    assert_eq!(row["status"], "uncertain", "{row}");
+    assert!(ratio(row) < 0.0, "{row}");
+    let warning = row["warning"].as_str().expect("warning");
+    assert!(warning.contains("not above zero"), "{warning}");
+    assert!(warning.contains("unstable against it"), "{warning}");
+}
+
 /// The plain rate is refused below the crossover temperature of 300 K, and above it
 /// there is no orbit.
 #[test]

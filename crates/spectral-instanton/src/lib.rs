@@ -286,6 +286,7 @@ mod rigid;
 mod rpipc;
 mod shooting;
 mod spectral;
+mod split_pair;
 mod step_error;
 mod surface;
 mod twoloop;

@@ -141,6 +141,10 @@ pub(super) fn measure<P: Pes>(
                 let Some(soft) = Softest::of(&modes.values) else {
                     return Ok(None);
                 };
+                // The integral over a bend has the pair, also where isotopes split it.
+                if matches!(soft, Softest::Close(_)) && surface.is_split_pair(&rest)? {
+                    return Ok(None);
+                }
                 saddle = Some((modes, soft));
             }
             let Some((modes, soft)) = &saddle else {
@@ -348,7 +352,9 @@ fn takes(row: &RateRecord) -> bool {
 
 /// The sizes of the changes of several soft vibrations go to the bar, with the part that
 /// the change of a single one has there. A large sum, or one that is not known, takes the
-/// `ok`.
+/// `ok`. So does the softest one where its way is known only with the others held: there is
+/// no softer motion for it to slide into, so the others move strongly along it, and what
+/// that does is not in its change.
 fn widen(row: &mut RateRecord) {
     let Some(summary) = &mut row.soft_motion else {
         return;
@@ -374,15 +380,20 @@ fn widen(row: &mut RateRecord) {
     }
     let refusal = (summary.refusal.as_ref())
         .or_else(|| (summary.close.iter()).find_map(|motion| motion.refusal.as_ref()));
-    if refusal.is_none() && sum <= LARGEST {
+    let held = (summary.close.first()).is_some_and(|softest| softest.others_held);
+    if refusal.is_none() && !held && sum <= LARGEST {
         return;
     }
-    let rest = refusal.map_or_else(
-        || String::from(". Together they can move it further"),
-        |refusal| {
+    let rest = match refusal {
+        Some(refusal) => {
             format!(". The bar does not contain all of it, because one is not known: {refusal}")
-        },
-    );
+        }
+        None if held => String::from(
+            ". The bar may not contain all of it, because the softest one could be followed only \
+             with the others held at rest",
+        ),
+        None => String::from(". Together they can move it further"),
+    };
     let why = format!(
         "this rate is uncertain: it takes the soft vibrations of the saddle at {names} cm^-1 as \
          harmonic, but the other vibrations change along them. What each does alone moves ln \
@@ -548,6 +559,22 @@ mod tests {
             assert_eq!((rate.formula, rate.ln_kappa), (Formula::Plain, 5.0));
             assert!((rate.bar.expect("a bar") - 0.2 - part).abs() < 1e-12);
             assert!(!moved(&row));
+        }
+    }
+
+    #[test]
+    fn a_softest_vibration_followed_with_the_others_held_takes_the_ok() {
+        for (held, status) in [([false, true], "ok"), ([true, false], UNCERTAIN)] {
+            let motion = |others_held| CloseMotion {
+                change: Some(0.05),
+                others_held,
+                ..CloseMotion::default()
+            };
+            let soft = SoftMotionSummary {
+                close: held.map(motion).to_vec(),
+                ..SoftMotionSummary::default()
+            };
+            assert_eq!(settled(Formula::Plain, soft).status, status);
         }
     }
 

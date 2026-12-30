@@ -20,17 +20,15 @@
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
-use crate::bend::is_pair;
 use crate::error::SiError;
 use crate::linalg;
 use crate::pes::Pes;
 use crate::spectral::{projection_basis, ExternalMotion};
+use crate::split_pair::{are_equal, is_split_pair};
 use crate::step_error::Orbit;
 
 /// A motion is one of its own where the next vibration is this many times as fast.
 const APART: f64 = 2.0;
-/// Difference of the curvatures of two equal vibrations over their size.
-const EQUAL: f64 = 1e-2;
 /// Action of a step along the valley, and the longest step in mass-weighted units.
 const STEP: f64 = 0.35;
 const LONGEST: f64 = 12.0;
@@ -157,19 +155,25 @@ impl<'a, P: Pes> Weighted<'a, P> {
         Ok((energy, self.cartesian(&slope)))
     }
 
-    fn hessian(&mut self, y: &[f64]) -> Result<Vec<f64>, SiError> {
-        let (x, d) = (self.cartesian(y), y.len());
-        let raw = match self.pes.whole_hessian(&x)? {
+    fn raw_hessian(&mut self, x: &[f64]) -> Result<Vec<f64>, SiError> {
+        let d = x.len();
+        let raw = match self.pes.whole_hessian(x)? {
             Some(whole) => whole,
             None => {
                 let mut directions = vec![0.0; d * d];
                 directions.iter_mut().step_by(d + 1).for_each(|v| *v = 1.0);
-                self.pes.products(&x, &directions, 1, d, d)?
+                self.pes.products(x, &directions, 1, d, d)?
             }
         };
         if raw.len() != d * d {
             return Err(SiError::runtime("the surface returned no whole Hessian"));
         }
+        Ok(raw)
+    }
+
+    fn hessian(&mut self, y: &[f64]) -> Result<Vec<f64>, SiError> {
+        let d = y.len();
+        let raw = self.raw_hessian(&self.cartesian(y))?;
         let root = &self.root;
         Ok((0..d * d)
             .map(|at| {
@@ -202,6 +206,12 @@ impl<'a, P: Pes> Weighted<'a, P> {
             })
             .collect();
         Ok(Modes { values, vectors })
+    }
+
+    /// See [`is_split_pair`].
+    pub fn is_split_pair(&mut self, y: &[f64]) -> Result<bool, SiError> {
+        let x = self.cartesian(y);
+        is_split_pair(&self.raw_hessian(&x)?, &x, self.masses, self.motion)
     }
 
     /// Relax `y` across the directions `still` and the external motions. `None` where it
@@ -269,7 +279,8 @@ pub(crate) enum Softest {
     /// The next vibration is much faster.
     Alone(Soft),
     /// The softest first, and what lies less than [`APART`] times above it. A pair of
-    /// equal vibrations is not here, because the integral over a bend takes it.
+    /// equal vibrations is not here, because the integral over a bend takes it. Where the
+    /// pair is the softest there is nothing here.
     Close(Vec<Soft>),
 }
 
@@ -282,9 +293,11 @@ impl Softest {
         let mut bound: Vec<usize> = (0..values.len()).filter(|&k| values[k] > 0.0).collect();
         bound.sort_by(|&i, &j| values[i].total_cmp(&values[j]));
         let sorted: Vec<f64> = bound.iter().map(|&k| values[k]).collect();
-        // Two values alone are a pair to `is_pair` at any distance.
-        let equal = |i: usize| is_pair(&sorted, i) && sorted[i + 1] - sorted[i] < EQUAL * sorted[i];
-        let highest = (APART * APART * sorted.first()?).min(-barrier);
+        let equal = |i: usize| are_equal(&sorted, i);
+        if sorted.is_empty() || equal(0) {
+            return None;
+        }
+        let highest = (APART * APART * sorted[0]).min(-barrier);
         let motions: Vec<Soft> = (0..sorted.len())
             .take_while(|&i| sorted[i] < highest)
             .filter(|&i| !equal(i) && !(i > 0 && equal(i - 1)))
@@ -504,31 +517,40 @@ impl Valley {
             places.truncate(PLACES);
         }
         let count = places.len() as f64;
-        let mut lengths = Vec::new();
-        let mut levels = Vec::new();
-        for at in self.chosen() {
+        let mut level = |at: usize| -> Result<f64, SiError> {
             let mut level = 0.0;
-            if at != self.rest {
-                for place in &places {
-                    let (value, _) = self.value(surface, beta, at, &place.shift, &place.ahead)?;
-                    level += (value - place.rest) / count;
-                }
+            for place in &places {
+                let (value, _) = self.value(surface, beta, at, &place.shift, &place.ahead)?;
+                level += (value - place.rest) / count;
             }
-            lengths.push(self.points[at].s);
-            levels.push(level);
+            Ok(level)
+        };
+        let chosen = self.chosen();
+        let (left, right): (Vec<usize>, Vec<usize>) = (chosen.into_iter())
+            .filter(|at| *at != self.rest)
+            .partition(|at| *at < self.rest);
+        let mut lost = None;
+        let mut sides = Vec::with_capacity(2);
+        for side in [left.into_iter().rev().collect(), right] {
+            let (side, end) = known_part(&side, beta, &mut level);
+            lost = lost.or(end);
+            sides.push(side);
         }
-        let lowest = levels.iter().copied().fold(0.0, f64::min);
-        if beta * lowest < -TOP {
-            return Err(SiError::runtime(format!(
-                "the energy along this motion falls {:.0} kT below that of the orbit, which is \
-                 then no measure of it",
-                -beta * lowest
-            )));
+        sides[0].reverse();
+        sides[0].push((self.rest, 0.0));
+        let (lengths, levels): (Vec<f64>, Vec<f64>) = (sides.iter().flatten())
+            .map(|(at, level)| (self.points[*at].s, *level))
+            .unzip();
+        if lengths.len() < 3 {
+            return Err(lost.unwrap_or_else(|| SiError::runtime("this motion has no way")));
         }
         let mean = places.iter().map(|place| place.curvature).sum::<f64>() / count;
         let frequency = mean.max(SOFTEST * square).sqrt();
         let [free, fixed] = quantum_sums(&lengths, &levels, beta)?;
         let ends = 0.5 * (free - fixed).abs();
+        if let Some(error) = lost.filter(|_| 2.0 * ends > ENDS) {
+            return Err(error);
+        }
         if self.broken && 2.0 * ends > ENDS {
             return Err(SiError::runtime(format!(
                 "the way of this motion breaks off, and its end matters: free and fixed ends \
@@ -548,6 +570,35 @@ impl Valley {
             places: places.len(),
         })
     }
+}
+
+/// The points of one side with their energies, from the saddle outwards, and why it ends
+/// early where it does. Far from the saddle a point moved along the orbit can have lost
+/// the valley. The side then ends at the highest point before that.
+fn known_part(
+    side: &[usize],
+    beta: f64,
+    level: &mut impl FnMut(usize) -> Result<f64, SiError>,
+) -> (Vec<(usize, f64)>, Option<SiError>) {
+    let mut known: Vec<(usize, f64)> = Vec::with_capacity(side.len());
+    for &at in side {
+        let error = match level(at) {
+            Ok(energy) if beta * energy >= -TOP => {
+                known.push((at, energy));
+                continue;
+            }
+            Ok(energy) => SiError::runtime(format!(
+                "the energy along this motion falls {:.0} kT below that of the orbit, which is \
+                 then no measure of it",
+                -beta * energy
+            )),
+            Err(error) => error,
+        };
+        let highest = (0..known.len()).max_by(|&i, &j| known[i].1.total_cmp(&known[j].1));
+        known.truncate(highest.map_or(0, |highest| highest + 1));
+        return (known, Some(error));
+    }
+    (known, None)
 }
 
 /// Add the points in the direction `ahead` to `side`, which begins with the saddle.
@@ -945,6 +996,20 @@ mod tests {
     }
 
     #[test]
+    fn a_side_ends_before_the_point_that_lost_the_valley() {
+        let levels = [Ok(1.0), Ok(6.0), Ok(4.0), Ok(-20.0), Ok(30.0)];
+        let level = |levels: &[Result<f64, SiError>], at: usize| levels[at].clone();
+        let (side, lost) = known_part(&[0, 1, 2, 3, 4], 1.0, &mut |at| level(&levels, at));
+        assert_eq!(side, [(0, 1.0), (1, 6.0)]);
+        assert!(lost.expect("a reason").to_string().contains("20 kT"));
+        let levels = [Ok(1.0), Ok(6.0), Err(SiError::runtime("no force"))];
+        let (side, lost) = known_part(&[0, 1, 2], 1.0, &mut |at| level(&levels, at));
+        assert_eq!((side.len(), lost.is_some()), (2, true));
+        let (side, lost) = known_part(&[0, 1], 1.0, &mut |at| level(&levels, at));
+        assert_eq!((side.len(), lost.is_some()), (2, false));
+    }
+
+    #[test]
     fn a_vibration_at_rest_counts_nowhere() {
         let model = Model {
             change: 3.0 * MODEL.soft * MODEL.soft / MODEL.stiff,
@@ -967,6 +1032,7 @@ mod tests {
         assert_eq!(of(&[-25.0, 1.0, 2.0, 3.0, 5.0]), (false, vec![1, 2, 3]));
         // The integral over a bend has the pair.
         assert_eq!(of(&[-25.0, 1.0, 1.0, 100.0]), (false, vec![]));
+        assert_eq!(of(&[-25.0, 1.0, 1.0, 3.0, 100.0]), (false, vec![]));
         assert_eq!(of(&[-25.0, 1.0, 2.0, 2.0, 100.0]), (false, vec![1]));
         // Faster than the barrier.
         assert_eq!(of(&[-2.0, 1.0, 3.0]), (false, vec![1]));

@@ -96,6 +96,14 @@ impl LevelAverage {
         least > 0.0 && most / least < factor
     }
 
+    /// `ln` of the ratio for the middle width when the average is settled, and how far the ratios
+    /// are from each other.
+    pub(super) fn settled(&self) -> Option<(f64, f64)> {
+        let [first, middle, last] = self.ratios.map(ln_certified);
+        let spread = first.max(middle).max(last) - first.min(middle).min(last);
+        self.is_settled().then_some((middle, spread))
+    }
+
     /// How far a rate is from the average.
     pub(super) fn warning(&self, log_ratio: f64) -> String {
         let width = match self.is_settled() {

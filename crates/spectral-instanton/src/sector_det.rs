@@ -6495,10 +6495,10 @@ fn add_turned(sum: &mut [f64], s: &[f64], reflection: &[f64], dim: usize) -> Res
 /// Factor on the node sums in [`curvature_defect`]. The finest sum stands for
 /// the integral and has an error of its own.
 const CURVATURE_DEFECT_MARGIN: f64 = 2.0;
-/// The same factor on the response at the mean curvature alone, where the grid is
-/// not divided. Close to an instability the determinant responds more than that,
-/// and [`soft_modes`] are not found on every path. In scans over jumps and cusps at
-/// all positions the error was at most 2.7 times the unscaled estimate.
+/// The same factor on the response at the mean curvature alone. Close to an
+/// instability the determinant responds more than that, and [`soft_modes`] are not
+/// found on every path. In scans over jumps and cusps at all positions the error was
+/// at most 2.7 times the unscaled estimate.
 const MEAN_DEFECT_MARGIN: f64 = 4.0;
 /// The same factor on [`misfit_at_the_ends`]. The node sums do not show that error,
 /// so nothing else holds a part of it.
@@ -6554,9 +6554,6 @@ fn defect_with(
     error: impl Fn(&Response, &[f64]) -> Result<f64, SiError>,
 ) -> Result<f64, SiError> {
     let all = shifts_of_the_sums(nodes, sums, divided, |shift| error(response, shift))?;
-    if divided {
-        return Ok(CURVATURE_DEFECT_MARGIN * all);
-    }
     let mean = response.at_the_mean();
     let at_the_mean = shifts_of_the_sums(nodes, sums, divided, |shift| error(&mean, shift))?;
     Ok((CURVATURE_DEFECT_MARGIN * all).max(MEAN_DEFECT_MARGIN * at_the_mean))
@@ -6594,15 +6591,6 @@ fn shifts_of_the_sums(
         total += error(&signed)?;
     }
     Ok(total)
-}
-
-/// Factor of [`curvature_defect`] at the mean curvature.
-fn mean_margin(divided: bool) -> f64 {
-    if divided {
-        CURVATURE_DEFECT_MARGIN
-    } else {
-        MEAN_DEFECT_MARGIN
-    }
 }
 
 /// The most that `jumps` move the extrapolant through the levels with the squared
@@ -8551,7 +8539,7 @@ struct NodeSumErrors {
     shown: Vec<f64>,
     /// Error from the places of the jumps that the grid is divided at.
     placed: f64,
-    /// [`mean_margin`] of the grid.
+    /// [`MEAN_DEFECT_MARGIN`].
     margin: f64,
 }
 
@@ -8896,7 +8884,7 @@ where
         } else {
             SCATTER_ROOM
         };
-        let most = room * mean_margin(divided) * newest.lebesgue * noise.shift;
+        let most = room * MEAN_DEFECT_MARGIN * newest.lebesgue * noise.shift;
         eprintln!(
             "sector determinant: noise of the products may leave {most:.3e} between the nodes"
         );
@@ -8981,7 +8969,7 @@ where
             jumps,
             shown,
             placed: table.jumps.iter().map(|jump| jump.error).sum(),
-            margin: mean_margin(table.grid.is_divided()),
+            margin: MEAN_DEFECT_MARGIN,
         };
         let room = if self.options.noisy_forces {
             NOISY_SCATTER_ROOM
@@ -10670,6 +10658,20 @@ mod tests {
             }
         }
         assert!(left_out > 0);
+        Ok(())
+    }
+
+    /// The waves can miss a mode close to zero on every grid.
+    #[test]
+    fn a_response_without_soft_modes_keeps_the_factor_of_the_mean() -> Result<(), SiError> {
+        let mean = Response::new(&[4.0], 1.0, &[])?;
+        let (nodes, sums) = ([1.0, 0.25, 0.0625], [vec![1.3], vec![1.1], vec![1.0]]);
+        for divided in [false, true] {
+            let bare = shifts_of_the_sums(&nodes, &sums, divided, |shift| mean.of(shift))?;
+            let defect = curvature_defect(&nodes, &sums, divided, &mean)?;
+            assert!(bare > 0.0);
+            assert_eq!(defect, MEAN_DEFECT_MARGIN * bare, "{divided}");
+        }
         Ok(())
     }
 

@@ -131,9 +131,8 @@ fn is_large(row: &RateRecord, size: f64) -> bool {
 }
 
 /// Whether the rate of the row is the plain one, which has nothing in its bar for the
-/// coupling. A run without the uniform rate recommends none and prints this one. The bar of the uniform rate has held on every model with an exact rate.
-/// A rate over the channels of the bend already puts the curvature of the path into
-/// the bar.
+/// coupling. A run without the uniform rate recommends none and prints this one. A rate
+/// over the channels of the bend already puts the curvature of the path into the bar.
 pub(super) fn is_open(row: &RateRecord) -> bool {
     let checked = (row.resonance.as_ref()).is_some_and(|check| check.ln_kappa.is_some());
     !checked

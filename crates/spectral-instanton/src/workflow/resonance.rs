@@ -16,6 +16,7 @@ use crate::bend_channels::{
 };
 use crate::cold::system_motion;
 use crate::spectral::ExternalMotion;
+use crate::split_pair::is_split_pair;
 use crate::uniform_rate::{crossover_beta_of, known_saddle};
 use crate::{ColdSystem, Pes, KB_DEFAULT};
 
@@ -83,6 +84,35 @@ pub enum UnknownBend {
     NotFollowed,
     /// The integral over the bend is not defined for a linear molecule.
     Linear,
+    /// The two bends would be equal if all isotopes of hydrogen had one mass.
+    SplitByMasses,
+}
+
+/// What the row of a bend says that no setting integrates.
+fn no_way_to_the_bend(unknown: UnknownBend) -> Option<&'static str> {
+    match unknown {
+        UnknownBend::NotFollowed => None,
+        UnknownBend::Linear => Some(
+            "this rate is uncertain: the saddle is linear and has two equal bends. How far their \
+             quantum states move the rate is not in the bar, and no setting calculates it for a \
+             linear molecule",
+        ),
+        UnknownBend::SplitByMasses => Some(
+            "this rate is uncertain: the saddle has two bends that only the isotopes of hydrogen \
+             set apart. How far they move the rate is not in the bar, and no setting calculates it",
+        ),
+    }
+}
+
+/// [`is_split_pair`] at the saddle with the mass-weighted `hessian`.
+fn is_split(system: &ColdSystem<'_>, hessian: &[f64]) -> bool {
+    let d = system.masses.len();
+    let cartesian: Vec<f64> = (hessian.iter().enumerate())
+        .map(|(i, value)| value * (system.masses[i / d] * system.masses[i % d]).sqrt())
+        .collect();
+    system_motion(system)
+        .and_then(|motion| is_split_pair(&cartesian, system.x_ts, system.masses, motion))
+        .unwrap_or(false)
 }
 
 fn is_linear(system: &ColdSystem<'_>) -> bool {
@@ -97,8 +127,8 @@ fn follows_path(config: &WorkflowConfig) -> bool {
 }
 
 /// Mark the rows below the crossover temperature of a molecule with two equal bends at
-/// the saddle, where [`check`] does not follow the path or the molecule is linear. This
-/// takes no call where `saddle` is known.
+/// the saddle, where [`check`] does not follow the path or the molecule is linear, and of one
+/// whose bends only the isotopes of hydrogen set apart. This takes no call where `saddle` is known.
 pub(super) fn look_for_bend<P: Pes>(
     config: &WorkflowConfig,
     pes: &mut P,
@@ -110,13 +140,9 @@ pub(super) fn look_for_bend<P: Pes>(
     let has_rate = |row: &RateRecord| !row_is_refused(row.status, row.refusal.is_some());
     // The command "orbit" recommends no rate.
     let asks = report.command == WorkflowCommand::Rate && report.results.iter().any(has_rate);
-    let reason = if is_linear(system) {
-        UnknownBend::Linear
-    } else {
-        UnknownBend::NotFollowed
-    };
-    let known = reason == UnknownBend::NotFollowed && follows_path(config);
-    if !system.molecule || known || !asks {
+    let linear = is_linear(system);
+    let known = !linear && follows_path(config);
+    if !system.molecule || !asks {
         return;
     }
     let started = Instant::now();
@@ -137,9 +163,23 @@ pub(super) fn look_for_bend<P: Pes>(
     };
     let mut values = modes.values;
     values.sort_by(f64::total_cmp);
-    if softest_pair(&values).is_none() {
+    let reason = if softest_pair(&values).is_some() {
+        if known {
+            return;
+        }
+        if linear {
+            UnknownBend::Linear
+        } else {
+            UnknownBend::NotFollowed
+        }
+    } else if saddle
+        .as_ref()
+        .is_some_and(|hessian| is_split(system, hessian))
+    {
+        UnknownBend::SplitByMasses
+    } else {
         return;
-    }
+    };
     for row in report.results.iter_mut().filter(|row| has_rate(row)) {
         let kelvin = effective_temperature(config, row.temperature_k);
         row.unknown_bend = (1.0 / (KB_DEFAULT * kelvin) > crossover).then_some(reason);
@@ -305,18 +345,15 @@ pub(super) fn charge(report: &mut WorkflowReport) {
 ///
 /// Where the path is not followed, none of this is known, and on 270 models with an exact
 /// rate 195 bars did not hold it. The orbit alone does not show which. These models have a
-/// bent saddle. A linear one has no integral over the bend, and its rows only get a warning:
-/// all ten that were compared with an exact rate, of H + H2, were inside their bars.
+/// bent saddle. The same is so for a linear one: of 25 rows of new models 21 were outside.
+/// No exact rate shows whether the bar of bends that only isotopes set apart is right.
 pub(super) fn hold_bend_states(config: &WorkflowConfig, rows: &mut [RateRecord]) {
     for row in rows {
         if row_is_refused(row.status, row.refusal.is_some()) || is_above(row) {
             continue;
         }
-        if row.unknown_bend == Some(UnknownBend::Linear) {
-            row.warn(
-                "the saddle is linear and has two equal bends. How far their quantum states move \
-                 the rate is not in the bar, and no setting calculates it for a linear molecule",
-            );
+        if let Some(text) = row.unknown_bend.and_then(no_way_to_the_bend) {
+            leave_uncertain(row, text.to_string());
             continue;
         }
         let shift = beside_states(row);
@@ -326,14 +363,7 @@ pub(super) fn hold_bend_states(config: &WorkflowConfig, rows: &mut [RateRecord])
         let tried = row.bend.is_some() || row.bend_estimate.is_some();
         let open = row.recommended.is_none() || !tried;
         if not_followed || (followed && shift.is_none() && open) {
-            if row.status == "ok" {
-                row.status = UNCERTAIN;
-            }
-            let text = bend_left_open(config);
-            row.warning = Some(match row.warning.take() {
-                Some(other) => format!("{text}. {other}"),
-                None => text,
-            });
+            leave_uncertain(row, bend_left_open(config));
         }
         if not_followed || (shift.is_none() && !followed) {
             continue;
@@ -372,6 +402,17 @@ pub(super) fn hold_bend_states(config: &WorkflowConfig, rows: &mut [RateRecord])
             ));
         }
     }
+}
+
+/// Take `ok` from `row` and put `text` before its warning.
+fn leave_uncertain(row: &mut RateRecord, text: String) {
+    if row.status == "ok" {
+        row.status = UNCERTAIN;
+    }
+    row.warning = Some(match row.warning.take() {
+        Some(other) => format!("{text}. {other}"),
+        None => text,
+    });
 }
 
 /// What the bar of a cold rate with two equal bends at the saddle lacks, and the keys that
@@ -868,16 +909,17 @@ mod tests {
     }
 
     #[test]
-    fn a_linear_saddle_keeps_its_status_and_its_bar() {
-        for followed in [false, true] {
-            for status in ["ok", UNCERTAIN] {
+    fn a_bend_that_no_setting_integrates_leaves_no_rate_ok() {
+        for unknown in [UnknownBend::Linear, UnknownBend::SplitByMasses] {
+            for (followed, status) in [(false, "ok"), (true, "ok"), (false, "noise-limited")] {
                 let mut row = recommended(10.0);
                 row.bend = None;
                 row.status = status;
-                row.unknown_bend = Some(UnknownBend::Linear);
+                row.unknown_bend = Some(unknown);
                 row.resonance = followed.then(|| rate(0.02));
                 hold_bend_states(&config("", "cbe"), std::slice::from_mut(&mut row));
-                assert_eq!(row.status, status);
+                let left = if status == "ok" { UNCERTAIN } else { status };
+                assert_eq!(row.status, left);
                 assert_eq!(row.recommended.and_then(|best| best.bar), Some(0.4));
                 let warning = row.warning.expect("a warning");
                 assert!(warning.contains("not in the bar"), "{warning}");

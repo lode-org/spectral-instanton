@@ -1608,6 +1608,10 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
             )
         });
     }
+    // `resonance::hold_bend_states` says that nothing integrates over these bends.
+    if row.unknown_bend == Some(UnknownBend::SplitByMasses) && config.internal_rotation.is_none() {
+        return None;
+    }
     if let Some(bend) = row.bend_estimate.as_ref().filter(|_| row.bend.is_none()) {
         let held = part.and_then(Result::ok).unwrap_or(0.0);
         let charged = !plain_is_wrong(row) && missing_error(row).is_none();

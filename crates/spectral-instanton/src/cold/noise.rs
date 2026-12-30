@@ -849,7 +849,7 @@ pub(crate) mod tests {
         for seed in 0..10 {
             let (found, gradients) = rate(2.0e-6, seed);
             let error = (found.log_kappa - clean.log_kappa).abs();
-            assert!(found.force_noise.is_some(), "draw {seed}");
+            assert!(found.measured_noise.is_some(), "draw {seed}");
             assert!(
                 error <= found.bar,
                 "draw {seed}: {error:e}, bar {:e}",

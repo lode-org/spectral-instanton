@@ -7334,7 +7334,9 @@ impl EndMisfit {
 ///
 /// Two stretches that meet at a corner share the node there. A product from a
 /// difference of forces shifts it alone, and both sides then predict the same
-/// curvature. Behind a jump they don't.
+/// curvature. Behind a jump they don't. The same holds where each side has its own
+/// reading of the corner. What is between the two readings counts in full, so both
+/// sides are charged alone where they are behind a jump.
 ///
 /// Where the legs meet at a `smooth` place, the nodes on both sides together
 /// predict the curvature there, far better than those on one side where it changes
@@ -7358,22 +7360,28 @@ fn misfit_at_the_ends(
     let predicted = |nodes: &[&[f64]], count: usize| extrapolate(&nodes[1..=count], 1.0);
     let mut total = EndMisfit::default();
     let stretches = finest.and_then(|record| record.nodes.as_deref());
-    let mut ends: Vec<(f64, f64, Vec<&[f64]>, f64)> = Vec::new();
+    let mut ends: Vec<(f64, f64, f64, Vec<&[f64]>, f64)> = Vec::new();
     for StretchNodes { stretch, values } in stretches.unwrap_or_default() {
         let inward: Vec<&[f64]> = values.iter().map(Vec::as_slice).collect();
         let outward: Vec<&[f64]> = inward.iter().rev().copied().collect();
-        for (nodes, read) in [inward, outward].into_iter().zip(stretch.ends) {
+        let places = [0, stretch.steps].map(|at| stretch.start + stretch.h * at as f64);
+        let sides = [inward, outward].into_iter().zip(places);
+        for ((nodes, place), read) in sides.zip(stretch.ends) {
             let most = nodes.len().saturating_sub(1);
             let misfit = least(most, &|count| {
                 difference(nodes[0], &predicted(&nodes, count))
             })?;
-            ends.push((read, stretch.h.abs(), nodes, misfit));
+            ends.push((read, place, stretch.h.abs(), nodes, misfit));
         }
     }
-    while let Some((read, h, nodes, misfit)) = ends.pop() {
+    while let Some((read, place, h, nodes, misfit)) = ends.pop() {
         let smooth = smooth.filter(|place| place.at == read);
-        let other = ends.iter().position(|end| end.0 == read);
-        let Some((_, other_h, others, other_misfit)) = other.map(|at| ends.remove(at)) else {
+        // Beside a corner each side can have its own reading of it.
+        let same = |end: f64| (end - place).abs() <= 8.0 * f64::EPSILON * place.abs();
+        let other = (ends.iter().position(|end| end.0 == read))
+            .or_else(|| ends.iter().position(|end| same(end.1)));
+        let other = other.map(|at| ends.remove(at));
+        let Some((other_read, _, other_h, others, other_misfit)) = other else {
             // The mirrored jump is as far away on the other side.
             let turned = match smooth.and_then(|place| place.reflection) {
                 Some(reflection) => turned_nodes(&nodes, reflection)?,
@@ -7387,6 +7395,22 @@ fn misfit_at_the_ends(
             total.jump += legs * h * misfit;
             continue;
         };
+        if other_read != read {
+            let most = nodes.len().min(others.len()).saturating_sub(1);
+            let apart = least(most, &|count| {
+                difference(&predicted(&nodes, count), &predicted(&others, count))
+            })?;
+            let jump = h.max(other_h) * (apart + error(&difference(nodes[0], others[0]))?);
+            let node = 0.5 * (h + other_h) * misfit.min(other_misfit);
+            let alone = h * misfit + other_h * other_misfit;
+            if END_DEFECT_MARGIN * jump + node < END_DEFECT_MARGIN * alone {
+                total.jump += legs * jump;
+                total.node += legs * node;
+            } else {
+                total.jump += legs * alone;
+            }
+            continue;
+        }
         let across = smooth.and_then(|_| misfit_across(&nodes, &others, other_h / h));
         let [apart, shifted] = if let Some((across, share)) = across {
             let misfit = error(&across)?;
@@ -11435,8 +11459,9 @@ mod tests {
         };
         let unit = response.of(&[1.0])?;
         let (steps, h, change) = (32, 1.0 / 64.0, 0.1);
-        let of = |shift: f64, jump: f64| {
-            let leg = |start: f64, h: f64, before: f64| {
+        // Each side reads the corner `away` from it.
+        let read = |away: f64, shifts: [f64; 2], jump: f64| {
+            let leg = |start: f64, h: f64, before: f64, shift: f64| {
                 let at = |k: usize| 1.0 + 0.5 * h.abs() * (steps - k) as f64 + before;
                 let mut values: Vec<Vec<f64>> = (0..=steps).map(|k| vec![at(k)]).collect();
                 values[steps] = vec![1.0 + shift];
@@ -11444,7 +11469,7 @@ mod tests {
                     start,
                     h,
                     steps,
-                    ends: [start, 0.5],
+                    ends: [start, 0.5 - away * h.signum()],
                     clear: [0.0; 2],
                     beside: [None; 2],
                 };
@@ -11452,10 +11477,14 @@ mod tests {
             };
             let record = CurvatureRecord {
                 sum: vec![1.0],
-                nodes: Some(vec![leg(0.0, h, jump), leg(1.0, -h, 0.0)]),
+                nodes: Some(vec![
+                    leg(0.0, h, jump, shifts[0]),
+                    leg(1.0, -h, 0.0, shifts[1]),
+                ]),
             };
             misfit_at_the_ends(Some(&record), 1.0, None, |shift| response.of(shift))
         };
+        let of = |shift: f64, jump: f64| read(0.0, [shift; 2], jump);
         let whole = h * change * unit;
         let node = of(change, 0.0)?;
         assert!(node.jump < 1.0e-9 * whole, "{}", node.jump / whole);
@@ -11463,6 +11492,17 @@ mod tests {
         let jump = of(0.0, change)?;
         assert!((jump.jump / whole - 1.0).abs() < 1.0e-9);
         assert!(jump.node < 1.0e-9 * whole, "{}", jump.node / whole);
+
+        let apart = |shifts, jump| read(1.0e-3, shifts, jump);
+        let own = apart([change; 2], 0.0)?;
+        assert!(own.jump < 1.0e-9 * whole, "{}", own.jump / whole);
+        assert!((own.node / whole - 1.0).abs() < 1.0e-9);
+        // A jump between the nodes, a narrow peak on one side, and a jump at the place.
+        for (shifts, jump) in [([0.0; 2], change), ([change, 0.0], 0.0)] {
+            let own = apart(shifts, jump)?;
+            assert!((own.jump / whole - 1.0).abs() < 1.0e-9, "{shifts:?}");
+        }
+        assert!(apart([change, 0.0], change)?.jump < 1.0e-9 * whole);
 
         // Every level has the shift with a step of its own.
         let nodes: Vec<f64> = (1..=6)

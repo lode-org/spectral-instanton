@@ -2846,7 +2846,7 @@ It does not include:
 - Below the crossover the plain rate can come closer to the exact one than the uniform rate does. On the Eckart barrier of opacity 12 at 0.8 times the crossover temperature it is off by 0.04 and the uniform rate by 0.19. Two errors of opposite sign cancel there, and nothing in a run shows this.
 
 * What the first-order anharmonic correction does not hold
-=[anharmonic]= takes every mode to the first order in =ħ=. It stands in fields of its own, and no recommended rate contains it. Its bar, =anharmonic.bar.next_order=, is the size of its largest part. That is an estimate of the next order and no bound. On a curved path it also has =resonance.curvature=. On two models with an exact rate it left that rate out in four of seven rows, by up to 0.13 in $\ln k$, and all seven were below the size limit of 0.5, so the absence of =anharmonic.warning= says nothing about the error. The correction made six of the seven rates better. On eight more models, with a stiff mode, one or two bends or both, the exact rate was outside this bar in four of 23 rows below that limit, and the correction made 18 of them better.
+=[anharmonic]= takes every mode to the first order in =ħ=. It stands in fields of its own, and no recommended rate contains it. Its bar, =anharmonic.bar.next_order=, is the size of its largest part. That is an estimate of the next order and no bound. On a curved path it also has =resonance.curvature=. On two models with an exact rate it left that rate out in four of seven rows, by up to 0.13 in $\ln k$, and all seven were below the size limit of 0.5, so the absence of =anharmonic.warning= says nothing about the error. The correction made six of the seven rates better. On eight more models, with a stiff mode, one or two bends or both, the exact rate was outside this bar in four of 23 rows below that limit, and the correction made 18 of them better. These counts are without =stiff_vibrations=. With it the rate was tested on eight models with one to four stiff vibrations across the path, drawn after the rule was fixed, from 200 to 80 K. The term was right within 0.001 in all 14 rows that have one, where it is at most 0.10 in size. It made no rate worse by more than 0.02. The exact rate was still outside the bar in six of 33 rows, by up to 0.4 in $\ln k$ beyond it, the same six as without the term. There the zero-point energy changes so much along the path that its first order is not enough.
 
 - H + CH4 on the CBE surface, in cm³/s. The exact rates are published MCTDH values, and those of ring-polymer dynamics (RPMD) are on the same surface:
 
@@ -2855,9 +2855,9 @@ It does not include:
 |   500 | 2.72e-16 | 2.98e-16                  | 0.18          | 1.80e-16 | 2.57e-16 |
 |   300 | 1.03e-19 | 1.25e-19                  | 0.28          | 8.4e-20  | 1.14e-19 |
 |   250 | 3.47e-21 | 4.59e-21                  | 0.36          | 3.1e-21  | -        |
-|   200 | 5.53e-23 | 7.39e-23                  | 0.37          | -        | 6.15e-23 |
+|   200 | 5.53e-23 | -                         | -             | -        | 6.15e-23 |
 
-  The correction moves the rate *away* from MCTDH, by 0.09 at 500 K and by 0.20 and 0.28 at 300 and 250 K. The bar leaves out the MCTDH rate at all three, by 0.32, 0.12 and 0.03. It holds all three RPMD rates. The uniform rate without the correction is closer to MCTDH because errors cancel in it.
+  The correction moves the rate *away* from MCTDH, by 0.09 at 500 K and by 0.20 and 0.28 at 300 and 250 K. The bar leaves out the MCTDH rate at all three, by 0.32, 0.12 and 0.03. It holds both RPMD rates. At 200 K there is no corrected rate: the vibrations that keep still along the path change so much there that no path with their force was found, see =stiff_vibrations= in [[file:output.org][the output]]. Without that term it was 7.39e-23, with a bar of 0.37 that said nothing of this. The uniform rate without the correction is closer to MCTDH because errors cancel in it.
 - D + D2 on the CCI surface of potlibc, collinear, less the exact quantum rate on the same surface. Values are $\ln\kappa$. The rate without the correction is the recommended one, and the bar is =next_order= and =numerical= together:
 
 | T (K) | exact | without the correction | with it | bar  |
@@ -4049,6 +4049,7 @@ Nothing can react below the lowest level of the reactants, and nothing below tha
 | =bar.orbits=            | Part of =recommended.bar=: what one orbit less changes, and the energies beyond the orbits. |
 | =bar.level=             | Part of =recommended.bar=: what =level_bar_hartree= changes.                              |
 | =bar.first_order=       | Part of =recommended.bar=: the size of =anharmonic.correction=, where =shift= changes the rate. Null otherwise. |
+| =bar.stiff_modes=       | The same for =anharmonic.stiff_vibrations=. |
 | =orbits_at=             | =β/β_c= of the further orbits behind =shift=.                                             |
 | =refusal=               | Why the integral over the energies was not made, or null.                                 |
 
@@ -4098,7 +4099,9 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =correction= | First-order change of =ln κ= by every mode that =integrated_mode= does not hold, less that of the reactants. |
 | =formula=, =formula_ln_kappa= | The formula that is corrected and its =ln κ=: the rate before a soft mode is integrated, also where =recommended= holds that integral. For the uniform formula it is =uniform.ln_kappa= less =uniform.zero_point_push=, because =correction= has that term. |
 | =integrates=, =integrated_mode= | The mode that is integrated (=bend= or =internal-rotation=) and what its integral changes. Zero where =formula= is that integral. At and above the crossover it is the =shift= of =bend_estimate= from the saddle. |
-| =ln_kappa= | =formula_ln_kappa + integrated_mode + correction=. Null where a size is above its limit, and where =reactant_level.shift= changes the recommended rate. |
+| =stiff_vibrations= | What the vibrations in which the path never moves add beyond first order, see below. Null below 0.01, next to the crossover, above it and with an internal rotation. |
+| =stiff_first_order= | Their part of =correction=, as far as it acts on the path. |
+| =ln_kappa= | =formula_ln_kappa + integrated_mode + correction + stiff_vibrations=. Null where a size is above its limit, and where =reactant_level.shift= changes the recommended rate. |
 | =ln_kappa_bar= | The numerical bar of =ln_kappa=: the error of the calculation only. The error to expect is this and =bar.next_order= together, which is usually many times larger. |
 | =ln_kappa_bar_leaves_out= | Says that =ln_kappa_bar= has no part for the higher orders. Null without that bar. |
 | =warning= | Which size is above its limit, or that the row is below 0.6 of the crossover temperature, see below. Null does not mean that the first order is enough. |
@@ -4116,11 +4119,14 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =beads= | Change at the last doubling of the beads, and at the last doubling of the times along the path at which the surface is differentiated. |
 | =step= | Change of the correction when the third and fourth derivatives come from the shorter of the two difference steps alone. Next to the crossover it goes through the integral over the energy like the noise, so each row has its own. Zero where the surface gives these derivatives itself. |
 | =noise= | What noise in the forces leaves open where the Hessian-vector products are differences of forces: four times its typical effect on the correction. The noise is measured at every time along the path. Zero where the surface gives its third and fourth derivatives itself. |
-| =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction, and =resonance.curvature= on top of it. |
+| =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction, and =resonance.curvature= and =bar.stiff_vibrations= on top of it. |
+| =stiff_vibrations= | A quarter of =stiff_vibrations=, for what that term leaves out. It is in =next_order=. |
 | =resummation= | Next to the crossover, what =e^g= differs from =1 + g=. |
 | =zero_point_push= | How much of the first order is the push of the zero-point energy across the path on the path. |
 
-=warning= is set and =ln_kappa= left out where the correction, the part of one soft mode or the push is above 0.5, or the numerical error above 0.1. This limits the size and is no test of the first order. Below 0.6 of the crossover temperature =warning= says that the correction is not reliable, and =ln_kappa= stays, because nothing in the row shows whether it is wrong. Where =reactant_level.shift= is not zero, =ln_kappa= is left out as well: the recommended rate has only energies from the lowest level of the reactants up, and the first order belongs to a rate with the energies below it. =warning= says so, and =reactant_level.bar.first_order= has the size of the correction. No part of the bar is a bound. On H + CH4 the bar of the corrected rate leaves out the published exact rate at 500, 300 and 250 K, see [[file:limitations.org][the limitations]].
+*Stiff vibrations across the path.* In a symmetric reaction some vibrations stay at rest along the whole path. Their zero-point energy still changes along it, and that is a force on the path. The first order has this force once. Where the vibrations are stiff and change much, the force moves the path, and =stiff_vibrations= is what that adds to the first order: the plain rate over the path with that force, less the one without it and less =stiff_first_order=. Where no path with that force is found, there is no =ln_kappa=, and =warning= has the reason. The term belongs to =ln_kappa= of this object only, and no recommended rate has it. It is expensive: on model barriers it takes about ten times the Hessian-vector products of the first order. Where the search for the path fails it can be a hundred times, as in H + CH4 at 200 K with 1.2 million products.
+
+=warning= is set and =ln_kappa= left out where the correction, the part of one soft mode, the push or =stiff_vibrations= is above 0.5, or the numerical error above 0.1. This limits the size and is no test of the first order. Below 0.6 of the crossover temperature =warning= says that the correction is not reliable, and =ln_kappa= stays, because nothing in the row shows whether it is wrong. Where =reactant_level.shift= is not zero, =ln_kappa= is left out as well: the recommended rate has only energies from the lowest level of the reactants up, and the first order belongs to a rate with the energies below it. =warning= says so, and =reactant_level.bar.first_order= has the size of the correction. No part of the bar is a bound. On H + CH4 the bar of the corrected rate leaves out the published exact rate at 500, 300 and 250 K, see [[file:limitations.org][the limitations]].
 
 ** =stopping_bar=
 All in units of =ln κ=. Each is null where the plain rate was refused. These are errors of the calculation. The error of the approximation is usually far larger, and only =recommended.bar= and =uniform.bar= estimate it.
@@ -4301,7 +4307,8 @@ reactant_level_hartree, reactant_level_bar_hartree,
 reactant_level_mean_energy_hartree, reactant_level_spread_hartree,
 reactant_level_shift, reactant_level_bar_threshold,
 reactant_level_bar_orbits, reactant_level_bar_level,
-reactant_level_bar_first_order, reactant_level_refusal, charge,
+reactant_level_bar_first_order, reactant_level_bar_stiff_modes,
+reactant_level_refusal, charge,
 charge_note, bar_energies, force_noise, force_noise_allowed,
 uniform_bar_soft_modes
 #+end_src
@@ -4325,6 +4332,8 @@ With =[anharmonic]= these are the last ones:
 #+begin_src text
 anharmonic_correction, anharmonic_bar_numerical, anharmonic_bar_next_order,
 anharmonic_bar_orbits, anharmonic_bar_resummation, anharmonic_bar_zero_point_push,
+anharmonic_bar_stiff_vibrations, anharmonic_stiff_vibrations,
+anharmonic_stiff_first_order,
 anharmonic_formula, anharmonic_formula_ln_kappa,
 anharmonic_integrates, anharmonic_integrated_mode, anharmonic_crossover_shape,
 anharmonic_path, anharmonic_path_of_integrated_mode, anharmonic_saddle,

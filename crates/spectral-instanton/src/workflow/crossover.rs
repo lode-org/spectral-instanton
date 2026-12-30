@@ -2949,7 +2949,9 @@ pub(super) mod tests {
                 of_soft,
             )
         };
-        let own = settled(Formula::Plain, Ok(0.2)).0.expect("a bar");
+        // The integral over a turn is recommended in place of the plain rate, and its own
+        // bar comes on top.
+        let own = settled(Formula::Plain, Ok(0.0)).0.expect("a bar") - 0.01;
         for (formula, part) in [
             (Formula::RotationIntegrated, 0.2),
             (Formula::UniformRotationIntegrated, 0.7),
@@ -2965,7 +2967,8 @@ pub(super) mod tests {
         assert!((of_soft.expect("a bar") - 0.7).abs() < 1e-12, "{of_soft:?}");
         assert!(warning.expect("a reason").contains("no gradient"));
 
-        // The plain rate that the counts bring close to the integral has a bar.
+        // Counts that bring the plain rate close to the integral do not make it the
+        // recommended one, whose bar would be known.
         let mut row = row(4.0, 2.0);
         row.bend = None;
         let mut turn = RotationSummary::default();
@@ -2980,15 +2983,11 @@ pub(super) mod tests {
         });
         row.recommended = Some(best(Formula::Plain, 4.0));
         settle(&config, &mut row);
-        for (counts, formula, status) in [
-            (0.0, Formula::RotationIntegrated, UNCERTAIN),
-            (2.0, Formula::Plain, "ok"),
-            (0.0, Formula::RotationIntegrated, UNCERTAIN),
-        ] {
+        for counts in [0.0, 2.0] {
             settle_counts(&config, &mut row, counts);
             let best = row.recommended.as_ref().expect("a rate");
-            assert_eq!((best.formula, row.status), (formula, status));
-            assert_eq!(best.bar.is_some(), status == "ok", "{best:?}");
+            let rate = (best.formula, best.bar, row.status);
+            assert_eq!(rate, (Formula::RotationIntegrated, None, UNCERTAIN));
         }
     }
 

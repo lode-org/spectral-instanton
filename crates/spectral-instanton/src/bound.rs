@@ -706,27 +706,17 @@ fn uncertified() -> SiError {
 }
 
 pub(crate) fn abs_diff(left: f64, right: f64) -> Result<f64, SiError> {
-    let gap = left - right;
-    if !gap.is_finite() {
-        return Err(uncertified());
-    }
-    let magnitude = if gap < 0.0 { -gap } else { gap };
+    // A nearest subtraction can land on the certification bar when the real
+    // gap sits one rounding above it.
+    let magnitude = if left >= right {
+        crate::outward::add_up(left, -right)
+    } else {
+        crate::outward::add_up(right, -left)
+    };
     if !magnitude.is_finite() {
         return Err(uncertified());
     }
-    // A nearest subtraction can land on the certification bar when the real
-    // gap sits one rounding above it. An inexact gap steps outward.
-    let exact = (gap + right) == left && (left - gap) == right;
-    if exact {
-        Ok(magnitude)
-    } else {
-        let outward = magnitude.next_up();
-        if outward.is_finite() {
-            Ok(outward)
-        } else {
-            Err(uncertified())
-        }
-    }
+    Ok(magnitude)
 }
 
 #[cfg(test)]
@@ -1304,5 +1294,32 @@ mod tests {
                 Err(SiError::Numeric(NumericRefusal::UncertifiedRate))
             ));
         }
+    }
+
+    /// `1 - (-2^-54)` rounds down to one and `1 - (-(2^-53 + 2^-60))`
+    /// rounds up to `1 + 2^-52`. Both upward gaps are `1 + 2^-52`. A
+    /// nearest gap that already rounded up stays where it is.
+    #[test]
+    fn an_inexact_gap_is_the_upward_rounding() {
+        let one_up = 1.0_f64.next_up();
+        let below = 2.0_f64.powi(-54);
+        let above = 2.0_f64.powi(-53) + 2.0_f64.powi(-60);
+        assert_eq!(1.0 + below, 1.0);
+        assert_eq!(1.0 + above, one_up);
+        for (right, name) in [(below, "2^-54"), (above, "2^-53 + 2^-60")] {
+            for gap in [abs_diff(1.0, -right), abs_diff(-right, 1.0)] {
+                let gap = gap.expect("a finite gap");
+                assert_eq!(
+                    gap.to_bits(),
+                    one_up.to_bits(),
+                    "abs_diff of 1 and -({name}) is {gap:e}, the upward gap is {one_up:e}"
+                );
+            }
+        }
+        assert_eq!(abs_diff(0.25, 0.25).unwrap().to_bits(), 0.0_f64.to_bits());
+        assert!(matches!(
+            abs_diff(f64::MAX, -f64::MAX),
+            Err(SiError::Numeric(NumericRefusal::UncertifiedRate))
+        ));
     }
 }

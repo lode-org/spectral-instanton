@@ -1,0 +1,1 @@
+A ``golden-rule`` rate of a molecule of three or more atoms with engines is ``approximate`` without an error when the reactant has a bump or a dip next to its minimum that is narrower than a vibration. The levels feel it much less than the instanton does, and two of 80 test molecules had a rate that was wrong by a factor of 3 and of 6 with the status ``ok``.

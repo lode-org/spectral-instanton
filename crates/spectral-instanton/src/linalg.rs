@@ -2,7 +2,8 @@
 //! Reference BLAS is the serial paper path. Set a threaded BLAS to one thread
 //! before a timed run if the process is not linked to the reference library.
 
-use faer::c64;
+use faer::linalg::matmul::triangular::{self, BlockStructure};
+use faer::{c64, Accum, MatMut, MatRef, Par};
 
 use crate::error::{SiError, SpdRefusal};
 use crate::outward::{div_up, neg_ln_one_minus_up};
@@ -61,6 +62,41 @@ pub fn project_out(q: &[f64], n: usize, rank: usize, r: &mut [f64]) {
     let qz = apply_q(q, n, rank, &z);
     for i in 0..n {
         r[i] -= qz[i];
+    }
+}
+
+/// Add `Σ_j weights[j] r_j r_jᵀ` to the lower half of `out`, with the row `r_j`
+/// of length `n` from the row-major `rows`. [`mirror_lower`] fills the other half.
+///
+/// The product runs on one thread, so its rounding does not depend on their
+/// number. It is not the rounding of a sum in the order of `j`.
+pub(crate) fn add_weighted_rows(out: &mut [f64], rows: &[f64], weights: &[f64], n: usize) {
+    if n == 0 || weights.is_empty() {
+        return;
+    }
+    let mut weighted = rows.to_vec();
+    for (row, weight) in weighted.chunks_exact_mut(n).zip(weights) {
+        row.iter_mut().for_each(|entry| *entry *= weight);
+    }
+    triangular::matmul(
+        MatMut::from_row_major_slice_mut(out, n, n),
+        BlockStructure::TriangularLower,
+        Accum::Add,
+        MatRef::from_column_major_slice(&weighted, n, weights.len()),
+        BlockStructure::Rectangular,
+        MatRef::from_row_major_slice(rows, weights.len(), n),
+        BlockStructure::Rectangular,
+        1.0,
+        Par::Seq,
+    );
+}
+
+/// Copy the lower half of the row-major `n` by `n` matrix `a` to its upper half.
+pub(crate) fn mirror_lower(a: &mut [f64], n: usize) {
+    for r in 1..n {
+        for c in 0..r {
+            a[c * n + r] = a[r * n + c];
+        }
     }
 }
 

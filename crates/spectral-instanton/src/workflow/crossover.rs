@@ -340,7 +340,8 @@ pub(super) fn counted<P: Pes, T>(
     }
     let forces = match (before.force_calls, after.force_calls) {
         (Some(before), Some(after)) => after - before,
-        _ => calls.gradient,
+        // An engine counts energies that are asked for alone too.
+        _ => calls.energy,
     };
     (
         result,

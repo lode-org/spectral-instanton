@@ -23,7 +23,6 @@ use serde::{Deserialize, Serialize};
 use crate::spin_boson::log_vibrational_partition;
 
 use super::bond::level_rates::{AtAnEnergy, Product};
-use super::both_ends::Between;
 use super::bond::{unknown_interference, BondStates, Level, Probability};
 use super::correlation::{without_free_bends, Average, Correlation, QuadraticPath, SUM_ERROR, WIDTHS};
 use super::fixed_energy::{
@@ -99,7 +98,7 @@ mod uphill;
 use engine_line::{KnownLine, LineRatio};
 use inverted::FittedMolecule;
 use lower_well::LowerWell;
-use through_both_files::Joined;
+use through_both_files::{Joined, Searched};
 pub use inverted::SurfaceFitRecord;
 pub use level_mean::LevelMeanRecord;
 pub use through_both_files::AnharmonicReactant;
@@ -5095,7 +5094,7 @@ pub(super) struct Channel<'a> {
     /// and no rate comes from it.
     internal: [Quadratic; 2],
     /// The reactant through both files, in place of the quadratic surface.
-    between: Option<Between>,
+    between: Option<Searched>,
     /// The part of the rotation in the flux of a path.
     rotation: Rotation,
     /// The last path, from which the next one starts.
@@ -11712,7 +11711,7 @@ mod tests {
             [reactant, product],
             [[2.3016, 2.2755, -0.1864], crossing],
         );
-        has_a_rate_without_return(&molecule, 1.252_268e10);
+        has_a_rate_without_return(&molecule, 1.252_268e10, "ok");
 
         // Here the bend of the product is so soft that a return can come 700 widths later.
         let reactant: Bent = |[a, b, z]| {
@@ -11736,11 +11735,12 @@ mod tests {
             [reactant, product],
             [[2.390_732_9, 2.594_173_7, -0.799_100_8], crossing],
         );
-        has_a_rate_without_return(&molecule, 1.801_277e7);
+        has_a_rate_without_return(&molecule, 1.801_277e7, "approximate");
     }
 
-    /// For a product that bends down in straight steps, at 1000 K.
-    fn has_a_rate_without_return(molecule: &Molecule, expected: f64) {
+    /// For a product that bends down in straight steps, at 1000 K. The files leave open how the
+    /// anharmonic bend goes on, so the row can be further off than its quadratic surfaces.
+    fn has_a_rate_without_return(molecule: &Molecule, expected: f64, status: &str) {
         let channels = molecule.channels(Rotation::Without).unwrap();
         let product = &channels[0].internal[1];
         let (curvatures, _) = linalg::eigh(&product.hessian, product.gradient.len()).unwrap();
@@ -11751,9 +11751,12 @@ mod tests {
             !returned.is_some_and(|share| share > DOUBTFUL_RETURN),
             "{returned:?}"
         );
-        assert!(row.ln_rate_error.is_some(), "{:?}", row.warning);
-        let off = (row.rate_per_s.unwrap() / expected).ln();
-        assert!(off.abs() < 0.07, "{off}");
+        let off = |row: &GoldenRecord| (row.rate_per_s.unwrap() / expected).ln().abs();
+        let quadratic = off(&molecule.quadratic_row(1000.0, 1e-4));
+        assert!(quadratic < 0.07, "{quadratic}");
+        assert_eq!(row.status, status, "{:?}", row.warning);
+        let error = row.ln_rate_error.unwrap();
+        assert!(off(&row) < error, "{} {error}", off(&row));
     }
 
     /// The integral over the bonds and the angle, with the crossing as a delta function, from an

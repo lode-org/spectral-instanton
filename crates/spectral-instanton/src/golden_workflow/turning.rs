@@ -288,6 +288,12 @@ pub(super) trait InFrame {
     /// Energy, gradient and, if `second`, the row-major Hessian in Cartesian coordinates. An empty
     /// one stands for no Hessian.
     fn local(&self, moved: &[f64], second: bool) -> (f64, Vec<f64>, Vec<f64>);
+
+    /// Why the search for a path gets no more points of the surface, before it asks for `more`.
+    fn ask_for(&self, more: usize) -> Result<(), SiError> {
+        let _ = more;
+        Ok(())
+    }
 }
 
 /// One state to second order at the crossing point, on a molecule in space.
@@ -475,9 +481,24 @@ impl InFrame for Box<dyn InFrame + '_> {
     fn local(&self, moved: &[f64], second: bool) -> (f64, Vec<f64>, Vec<f64>) {
         (**self).local(moved, second)
     }
+
+    fn ask_for(&self, more: usize) -> Result<(), SiError> {
+        (**self).ask_for(more)
+    }
 }
 
 impl<S: InFrame> Pes for InSpace<S> {
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        self.0.ask_for(n_geom)?;
+        Ok(self.evaluate(xs, n_geom, n_dof, deriv))
+    }
+
     /// Not a number where the atoms are too close to a line, which no path passes.
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         let mut energies = Vec::with_capacity(n_geom);

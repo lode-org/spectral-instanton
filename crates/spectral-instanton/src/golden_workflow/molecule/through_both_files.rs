@@ -11,6 +11,12 @@ use super::*;
 use crate::golden_workflow::both_ends::{Between, Compared, Ends, LARGEST_BETWEEN};
 use crate::golden_workflow::turning::InFrame;
 
+/// Points of one surface through both files after which the search for its instanton ends. A usual
+/// one takes 100 to 1000 points of both surfaces, and the longest one with a rate among 1108
+/// molecules took 10500. Without an end some of those without a rate go on for a quarter of an
+/// hour.
+const MOST_POINTS: usize = 20_000;
+
 /// A reactant that has other second derivatives at its minimum than at the crossing point.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct AnharmonicReactant {
@@ -107,10 +113,28 @@ impl Joined {
     }
 }
 
+/// A surface through both files and how many points of it the search for its path had.
+pub(super) struct Searched {
+    surface: Between,
+    points: Cell<usize>,
+}
+
+impl Searched {
+    fn is_over(&self) -> bool {
+        self.points.get() > MOST_POINTS
+    }
+
+    fn refusal() -> SiError {
+        SiError::runtime(format!(
+            "the search for its path is not over at its limit of {MOST_POINTS} points"
+        ))
+    }
+}
+
 /// A surface between the files on the molecule that is turned onto its crossing point.
 pub(super) struct BetweenFiles<'a> {
     channel: &'a Channel<'a>,
-    surface: &'a Between,
+    searched: &'a Searched,
 }
 
 impl InFrame for BetweenFiles<'_> {
@@ -120,13 +144,14 @@ impl InFrame for BetweenFiles<'_> {
 
     fn local(&self, moved: &[f64], second: bool) -> (f64, Vec<f64>, Vec<f64>) {
         let channel = self.channel;
+        let surface = &self.searched.surface;
         let roots: Vec<f64> = channel.masses.iter().map(|mass| mass.sqrt()).collect();
         let weighted: Vec<f64> = moved.iter().zip(&roots).map(|(x, root)| x * root).collect();
         let from_crossing = channel.along_internal(&weighted);
-        let from_minimum: Vec<f64> = (from_crossing.iter().zip(&self.surface.way))
+        let from_minimum: Vec<f64> = (from_crossing.iter().zip(&surface.way))
             .map(|(x, way)| x + way)
             .collect();
-        let (energy, slope, hessian) = self.surface.at(&from_minimum, second);
+        let (energy, slope, hessian) = surface.at(&from_minimum, second);
         let internal = &channel.split.internal;
         let (d, n) = internal.dim();
         let gradient = (internal.rows().into_iter().zip(&roots))
@@ -148,15 +173,24 @@ impl InFrame for BetweenFiles<'_> {
         });
         (energy, gradient, full.collect())
     }
+
+    fn ask_for(&self, more: usize) -> Result<(), SiError> {
+        let points = &self.searched.points;
+        points.set(points.get().saturating_add(more));
+        if self.searched.is_over() {
+            return Err(Searched::refusal());
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Channel<'a> {
     /// The reactant on the molecule in space.
     pub(super) fn reactant_in_space(&self) -> Box<dyn InFrame + '_> {
         match &self.between {
-            Some(surface) => Box::new(BetweenFiles {
+            Some(searched) => Box::new(BetweenFiles {
                 channel: self,
-                surface,
+                searched,
             }),
             None => Box::new(self.turning(0)),
         }
@@ -212,14 +246,25 @@ impl<'a> Channel<'a> {
         coupling: f64,
     ) -> Result<LobattoGoldenRate, SiError> {
         let own = Self {
-            between: Some(surface),
+            between: Some(Searched {
+                surface,
+                points: Cell::new(0),
+            }),
             ..Self::new(self.molecule, self.kind, self.rotation)?
         };
-        instanton(&own, beta, coupling).or_else(|error| {
+        let is_over = || own.between.as_ref().is_some_and(Searched::is_over);
+        let found = instanton(&own, beta, coupling).or_else(|error| {
+            if is_over() {
+                return Err(error);
+            }
             *own.refused.borrow_mut() = RefusedPaths::default();
             *own.last.borrow_mut() = Some((beta, Start::of_path(start, beta)));
             instanton(&own, beta, coupling).map_err(|_| error)
-        })
+        });
+        if is_over() {
+            return Err(Searched::refusal());
+        }
+        found
     }
 
     /// What the order of the minima and of the lowest levels leaves open in a rate on this path of
@@ -342,9 +387,32 @@ impl<'a> Channel<'a> {
 #[cfg(test)]
 impl Molecule {
     /// The row of a temperature whose reactant stays the quadratic surface of the crossing point,
-    /// for what belongs to these surfaces alone.
-    pub(in crate::golden_workflow) fn quadratic_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {
-        self.row_of_paths(temperature, coupling, [true, false]).0
+    /// for what belongs to these surfaces alone. The printed row says that rate too.
+    pub(in crate::golden_workflow) fn quadratic_row(
+        &self,
+        temperature: f64,
+        coupling: f64,
+    ) -> GoldenRecord {
+        let quadratic = self.row_of_paths(temperature, coupling, [true, false]).0;
+        let printed = self.thermal_row(temperature, coupling);
+        let channels = [&quadratic, &printed].map(|row| row.channels.iter().flatten());
+        let [own, shown] = channels;
+        for (own, shown) in own.zip(shown) {
+            let ways = own.equivalent_crossings as f64 / own.wells_at_a_crossing as f64;
+            let ways = ln_certified(ways);
+            let own = own.rate_per_s.map(ln_certified);
+            let known = match &shown.anharmonic_reactant {
+                Some(both) => {
+                    let is_ok = printed.status == "ok";
+                    assert!(!is_ok || both.is_through_both_files, "{both:?}");
+                    Some(both.ln_rate_of_quadratic_surfaces + ways)
+                }
+                None => shown.rate_per_s.map(ln_certified),
+            };
+            let apart = own.zip(known).map(|(own, known)| (own - known).abs());
+            assert!(apart.is_none_or(|apart| apart < 1e-6), "{own:?} {known:?}");
+        }
+        quadratic
     }
 }
 

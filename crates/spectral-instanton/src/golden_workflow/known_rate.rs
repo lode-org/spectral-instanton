@@ -17,9 +17,9 @@ pub(super) const ONE_COORDINATE: &str = "one-coordinate";
 /// to the average is kept, because it is often the better one of the two.
 const FROM_THE_AVERAGE: f64 = 1.1;
 
-/// What the estimate of the exact rate leaves out: up to 2e-7 of the rate on 178 rows with an exact
-/// one from another program, because both of its runs take the same steps along the product.
-const OF_THE_STEPS: f64 = 1e-6;
+/// Least error of the exact rate. Its two runs can agree by chance, and the other programs that it was
+/// compared with are no closer than 3e-7 themselves.
+const LEAST_ERROR: f64 = 1e-6;
 
 /// A rate that needs no steepest descent.
 pub(super) struct KnownRate {
@@ -46,7 +46,7 @@ impl Diabatic {
             return Some(KnownRate {
                 source: ONE_COORDINATE,
                 ln_rate: rate.log_rate,
-                error: rate.error + OF_THE_STEPS,
+                error: rate.error + LEAST_ERROR,
             });
         }
         let (log, error) = self.first_pass_of_quadratic_states(beta)?;

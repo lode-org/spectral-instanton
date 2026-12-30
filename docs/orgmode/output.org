@@ -209,6 +209,8 @@ A single direction across the orbit can be soft without a partner of equal curva
 
 Without the integral the rate stays, and one and a half times the sizes of both parts go into its bar: into =recommended.bar=, or into =stopping_bar.soft_direction= on a row that recommends no rate. A row is =uncertain= where these sizes add up to more than 0.5 and to more than the bar without them, or are not known. =warning= then says why there is no integral.
 
+A direction can also turn along the path, as where it bends one bond at one end of the orbit and another bond at the other end. No single coordinate holds it then, and there is no integral. The places still say how far the motion is from harmonic, so its size goes into the bar.
+
 *A bent orbit has no such integral.* There the soft direction leads over a ridge to the mirror image of the orbit, and an integral from one orbit would count a part of the other. The command recognizes it by the action, which rises along the direction and then falls again by more than 0.05. The rate is left alone, and =refusal= says so.
 
 [[file:method.org][The method page]] has the formula and [[file:limitations.org][the limitations]] its error against exact rates.

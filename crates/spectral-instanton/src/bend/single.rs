@@ -166,6 +166,29 @@ fn between(places: &[&Place]) -> Result<Vec<Place>, SiError> {
     Ok(out)
 }
 
+/// The change where every bead moves by the same share of the direction: the integral
+/// over the places, over that with the harmonic action. It leaves out that the
+/// motion is quantized along the path, so it says how large the change is and no more.
+fn of_places(places: &[&Place], curvature: f64) -> Result<Option<Change>, SiError> {
+    if places.len() < 4 {
+        return Ok(None);
+    }
+    let places = between(places)?;
+    let sum = |fall: &dyn Fn(&Place) -> f64| -> f64 {
+        let ends = places.windows(2).map(|pair| {
+            0.5 * (pair[1].z - pair[0].z) * ((-fall(&pair[0])).exp() + (-fall(&pair[1])).exp())
+        });
+        ends.sum::<f64>().ln()
+    };
+    let harmonic = sum(&|place| 0.5 * curvature * place.z.powi(2));
+    let found = Change {
+        whole: sum(&|place| place.fall()) - harmonic,
+        action: sum(&|place| place.action) - harmonic,
+        spread: 0.0,
+    };
+    Ok((found.whole.is_finite() && found.action.is_finite()).then_some(found))
+}
+
 /// The direction on half the ring, for the particle in imaginary time.
 struct Shape {
     step: f64,
@@ -642,9 +665,6 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
     /// The change from the places so far, up to the ridge where there is one. Every
     /// other place is left out with `few`.
     fn change(&self, whole: bool, few: bool) -> Result<Option<Change>, SiError> {
-        let Some(shape) = &self.shape else {
-            return Ok(None);
-        };
         let orbit = Place {
             r: 0.0,
             z: 0.0,
@@ -666,7 +686,12 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
             places.extend(kept.map(|(_, place)| place));
         }
         places.sort_by(|a, b| a.z.total_cmp(&b.z));
-        shape.change(&places, whole)
+        match &self.shape {
+            Some(shape) => shape.change(&places, whole),
+            // Without the shape of the direction there is no integral.
+            None if whole => Ok(None),
+            None => of_places(&places, self.bent.curvature),
+        }
     }
 
     fn refusal(&self) -> Option<String> {
@@ -879,11 +904,13 @@ fn measure<P: Pes>(
             found.integrated = true;
             return Ok(());
         }
-        found.refusal = Some(
+        let reason = if valley.shape.is_none() {
             "the direction turns along the path, so the motion along it is not that of one \
              coordinate"
-                .to_string(),
-        );
+        } else {
+            "the other motions beside it leave too few places for its potential"
+        };
+        found.refusal = Some(reason.to_string());
     }
     if let Some(shift) = valley.change(false, false)? {
         found.shift = Some(shift);
@@ -1042,6 +1069,35 @@ mod tests {
         let places: Vec<&Place> = places.iter().collect();
         assert_eq!(shape.change(&places, true).expect("a sum"), None);
         assert!(shape.change(&places, false).expect("a sum").is_some());
+    }
+
+    #[test]
+    fn places_alone_give_the_classical_change() {
+        let change = |held: f64, extra: f64| {
+            let places: Vec<Place> = (-8..=8)
+                .map(|i| {
+                    let z = 0.75 * f64::from(i);
+                    Place {
+                        r: z.abs(),
+                        z,
+                        action: 0.5 * z * z + held * z.powi(4),
+                        prefactor: -extra * z * z,
+                        slope: (z + 4.0 * held * z.powi(3)) * z.signum(),
+                        moved: Vec::new(),
+                    }
+                })
+                .collect();
+            let places: Vec<&Place> = places.iter().collect();
+            of_places(&places, 1.0).expect("a sum").expect("a change")
+        };
+        let none = change(0.0, 0.0);
+        assert!(none.size() < 1e-9, "{none:?}");
+        let stiffer = change(0.0, 0.25);
+        assert!((stiffer.whole + 0.5 * 1.5_f64.ln()).abs() < 1e-3);
+        assert!(stiffer.action.abs() < 1e-9);
+        // The first orders of x⁴ are -3h + 48h².
+        let held = change(1e-3, 0.0);
+        assert!((held.whole + 0.003 - 48e-6).abs() < 1e-5, "{held:?}");
     }
 
     #[test]

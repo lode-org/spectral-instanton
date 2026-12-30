@@ -31,8 +31,8 @@ use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE, KB_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, BendRate, BendSettings, CbePes, CertifyOptions, ColdCurvature,
     ColdFluctuation, ColdGridMap, ColdOptions, ColdRate, ColdRotors, ColdSystem, ForceNoise,
-    GaussianOrbit, OrbitRoute, Pes, RgpotGate, Rotation, RotationOrbit, RotationRate,
-    RotationSettings, SiError, AMU, KB_DEFAULT,
+    GaussianOrbit, OrbitRoute, Pes, RgpotGate, RotationOrbit, RotationRate, RotationSettings,
+    SiError, AMU, KB_DEFAULT,
 };
 use crate::forcegate::{LARGEST_ENERGY_JUMP, SMALLEST_GRADIENT_JUMP, WRONG_STATE};
 use crate::orbit_hessians::Missed;
@@ -59,6 +59,7 @@ pub(crate) mod saddle;
 mod symmetry;
 mod text;
 mod torsion;
+mod turn;
 mod uniform;
 
 pub use anharmonic::{
@@ -78,6 +79,7 @@ pub use resonance::ResonanceSummary;
 pub use saddle::StationaryPoint;
 use remedy::{Remedies, JUMPING_ERROR, START_AGAIN, STEP_TOO_LONG, THE_DETERMINANT_NEEDS};
 use saddle::Target;
+pub use turn::{InternalRotation, SoftTurn};
 pub use uniform::RateRoute;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -169,9 +171,13 @@ pub struct WorkflowConfig {
     /// route where the recommended rate needs it, and nowhere otherwise.
     #[serde(default)]
     pub bend_integral: Option<bool>,
-    /// Integrate the rate over a hindered internal rotation. Default: no.
+    /// Integrate the rate over a hindered internal rotation: the one that this table
+    /// names, or with `true` or `false` one that the run finds itself or none. Default: `true`.
     #[serde(default)]
-    pub internal_rotation: Option<Rotation>,
+    pub internal_rotation: Option<InternalRotation>,
+    /// The turn that the run found at the saddle.
+    #[serde(skip)]
+    pub(crate) soft_turn: Option<SoftTurn>,
     #[serde(default)]
     pub output: Option<OutputConfig>,
     /// Reactants of an absolute rate constant.
@@ -421,6 +427,10 @@ pub struct WorkflowReport {
     /// The crossover and the orbits behind `uniform`. `None` when the command
     /// or the configuration does not ask for the uniform rate.
     pub crossover: Option<CrossoverSummary>,
+    /// The soft mode of the saddle that is the turn of a part of the molecule. Absent
+    /// where the run finds none or did not look.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soft_turn: Option<SoftTurn>,
     pub results: Vec<RateRecord>,
     /// What no bar of `recommended`, `uniform` or a rate constant has a part for.
     /// Absent where nothing is across the path.
@@ -1495,6 +1505,7 @@ pub fn execute(
         saddle: None,
         provenance,
         crossover: None,
+        soft_turn: None,
         results: Vec::new(),
         bar_leaves_out: None,
         rate_constant: None,
@@ -1973,7 +1984,7 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
             "bend_integral needs a molecule on a cbe, rgpot or potlibc surface",
         ));
     }
-    if config.internal_rotation.is_some() {
+    if config.named_turn().is_some() {
         if !matches!(
             config.pes,
             PesConfig::Cbe { .. } | PesConfig::Rgpot { .. } | PesConfig::Potlibc(_)
@@ -1983,7 +1994,7 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
                 "internal_rotation needs a molecule on a cbe, rgpot or potlibc surface",
             ));
         }
-        if integrates_bend(config) {
+        if asks_for_bend(config) {
             return Err(SiError::value(
                 "internal_rotation and bend_integral cannot be combined: set bend_integral = false",
             ));
@@ -2344,6 +2355,14 @@ fn run_generic_monitored<P: Pes + Send>(
     let geometry = settled.as_ref().unwrap_or(geometry);
     let atoms = orbit_atoms(config, geometry);
     let free = free_coordinates(&config.system, geometry);
+    let with_turn = match &free {
+        None => {
+            let system = cold_system(config, geometry, None, saddle_energy);
+            turn::look(config, pes, &system, report, &mut monitor)
+        }
+        Some(_) => None,
+    };
+    let config = with_turn.as_ref().unwrap_or(config);
     match &free {
         None => run_rows(
             config,
@@ -2393,15 +2412,17 @@ fn run_generic_monitored<P: Pes + Send>(
         if report.results.iter().any(corrected) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path, what the ones softer than the barrier do at the \
-                 saddle, and how far a soft bend moves the recommended rate. The first-order \
+                 energy moves the path, how far a soft bend moves the recommended rate, what \
+                 path_coupling holds, and, for a uniform rate and one integrated over a turn, \
+                 what the modes softer than the barrier do at the saddle. The first-order \
                  correction estimates it",
             );
         } else if (report.results.iter()).any(|row| crossover::best(row).is_some()) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path, what the ones softer than the barrier do at the \
-                 saddle, and how far a soft bend moves the recommended rate. For a molecule the \
+                 energy moves the path, how far a soft bend moves the recommended rate, what \
+                 path_coupling holds, and, for a uniform rate and one integrated over a turn, \
+                 what the modes softer than the barrier do at the saddle. For a molecule the \
                  table [anharmonic] estimates it with the rate command",
             );
         }
@@ -2661,7 +2682,7 @@ fn run_rows<P: Pes>(
             })
         });
         let mut loosened = noisy.as_ref().map(announce);
-        let integrates = integrates_bend(config) || config.internal_rotation.is_some();
+        let integrates = integrates_bend(config) || config.turn().is_some();
         let missed = if integrates && !searches {
             Missed::Refused
         } else {
@@ -2955,7 +2976,7 @@ fn run_rows<P: Pes>(
                 && current.hessians == previous.hessians;
             // A row whose step became shorter on the way starts again below.
             let stayed = current.shorter_step == shorter_step;
-            let integral = config.internal_rotation.is_some() || config.bend_integral == Some(true);
+            let integral = config.turn().is_some() || config.bend_integral == Some(true);
             let quiet = noisy.is_none() && rate.force_noise.is_none();
             let error = products.known() - left.error(beta).unwrap_or(f64::INFINITY);
             if gaussian
@@ -3026,7 +3047,7 @@ fn run_rows<P: Pes>(
             );
             record.wall_seconds = started.elapsed().as_secs_f64();
         }
-        if config.internal_rotation.is_some()
+        if config.turn().is_some()
             && orbit.is_none()
             && record.refusal.is_some()
             && takes_integral(&record)
@@ -3040,12 +3061,9 @@ fn run_rows<P: Pes>(
             };
             apply_rotation(&mut record, Err(SiError::runtime(reason)));
         }
-        if let (Some(rotation), Some(orbit), false, true) = (
-            &config.internal_rotation,
-            &orbit,
-            failed,
-            takes_integral(&record),
-        ) {
+        if let (Some(rotation), Some(orbit), false, true) =
+            (config.turn(), &orbit, failed, takes_integral(&record))
+        {
             let mut before_turned = None;
             let mut rate = crate::rotation::integrate_over_rotation(
                 pes,
@@ -3211,9 +3229,9 @@ fn run_rows<P: Pes>(
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }
         }
+        coupled.push(orbit.filter(|_| command == WorkflowCommand::Rate));
         // A row that a soft mode was integrated for has another orbit.
         let plain = record.formula == Some(RateFormula::Gaussian);
-        coupled.push(orbit.filter(|_| plain && command == WorkflowCommand::Rate));
         orbits.push(solved.filter(|_| plain));
         limited.push(noisy);
         orbit_limit.push(too_noisy_for);
@@ -3482,7 +3500,12 @@ fn production_options(config: &WorkflowConfig) -> ColdOptions<'static> {
     options
 }
 
+/// Of a bend and a turn the turn is integrated.
 fn integrates_bend(config: &WorkflowConfig) -> bool {
+    config.turn().is_none() && asks_for_bend(config)
+}
+
+fn asks_for_bend(config: &WorkflowConfig) -> bool {
     config.bend_integral.unwrap_or(
         (config.route == RateRoute::Chirped || config.anharmonic.is_some())
             && matches!(config.pes, PesConfig::Cbe { .. }),
@@ -3511,7 +3534,7 @@ fn bend_may_apply(config: &WorkflowConfig, system: &ColdSystem<'_>, error: &SiEr
             ..
         }
     ) && surface_takes_bend(&config.pes)
-        && config.internal_rotation.is_none()
+        && config.turn().is_none()
         && matches!(
             crate::cold::system_motion(system),
             Ok(crate::spectral::ExternalMotion::Molecule { linear: false })
@@ -9154,6 +9177,7 @@ mod tests {
                 blas: "test".to_string(),
                 thread_policy: "serial".to_string(),
             },
+            soft_turn: None,
             crossover: None,
             results: vec![row],
             bar_leaves_out: None,

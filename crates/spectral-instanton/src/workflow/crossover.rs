@@ -7,10 +7,10 @@ use serde::Serialize;
 
 use super::saddle::Left;
 use super::{
-    effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
-    surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
-    SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
-    FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
+    asks_for_bend, effective_temperature, integrates_bend, optional, reactant_level,
+    row_is_refused, surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal,
+    SurfaceSnapshot, SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport,
+    BEND_UNFINISHED, FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
 use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
 use crate::cold::{CountedPes, OTHER_ROTORS};
@@ -767,7 +767,7 @@ pub(super) fn add_uniform<P: Pes>(
     if report.results.iter().any(wants) {
         let (loose, calls) = counted(pes, monitor, |pes| LooseModes::new(pes, system, &modes));
         summary.count(calls);
-        let turn = config.internal_rotation.as_ref();
+        let turn = config.turn();
         let slope = turn.and_then(|turn| angle_slope(turn, system.x_ts));
         for row in report.results.iter_mut().filter(|row| wants(row)) {
             let beta = beta_of(row);
@@ -957,7 +957,7 @@ fn unfinished<'a>(config: &WorkflowConfig, row: &'a RateRecord) -> Option<&'a st
 
 /// Why the integral over the soft mode of the row was refused.
 fn soft_refusal<'a>(config: &WorkflowConfig, row: &'a RateRecord) -> Option<&'a str> {
-    let refusal = if config.internal_rotation.is_some() {
+    let refusal = if config.turn().is_some() {
         (row.internal_rotation.as_ref()).and_then(|turn| turn.refusal.as_deref())
     } else {
         (row.bend.as_ref()).and_then(|bend| bend.refusal.as_deref())
@@ -1153,7 +1153,7 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
         .filter(|size| size.is_finite())
         .unwrap_or(0.0);
     // The other warnings of a plain rate say what its bar now contains.
-    let kept = if rests_on_uniform(row) || config.internal_rotation.is_some() {
+    let kept = if rests_on_uniform(row) || config.turn().is_some() {
         row.warning.take()
     } else {
         determinant_warning(row)
@@ -1371,7 +1371,10 @@ fn or_integrated(row: &RateRecord, best: Recommendation, counts: f64) -> Recomme
         return best;
     };
     let gap = (shift + counts).abs();
-    if gap <= allowed(Some(&best)) {
+    // The well of a turn is not harmonic, and the plain rate can miss equal positions of
+    // it. Two such errors can cancel in the gap, and the rate is wrong all the same.
+    let small = gap <= allowed(Some(&best));
+    if small && integral != Formula::RotationIntegrated {
         return best;
     }
     let bar = (best.bar.zip(own)).map(|(bar, own)| bar + (own - shared_error(row)));
@@ -1391,6 +1394,12 @@ fn or_integrated(row: &RateRecord, best: Recommendation, counts: f64) -> Recomme
                 "a mode across the orbit is soft here: the plain rate lies {gap:.2} from the one \
                  integrated over that mode{counted}{}",
                 match best.bar {
+                    Some(_) if small => {
+                        format!(
+                            ", which is less than {}. A turn is integrated all the same",
+                            what_decides(&best)
+                        )
+                    }
                     Some(_) => format!(", more than {}", what_decides(&best)),
                     None => format!(". Nothing measures the rest of the error: {}", best.reason),
                 }
@@ -1409,9 +1418,10 @@ fn or_integrated(row: &RateRecord, best: Recommendation, counts: f64) -> Recomme
             numerical: best.numerical,
             reason: format!(
                 "a mode across the orbit is soft here: the integral over it moves the plain rate \
-                 by {:.2}{counted}, more than {}, and this is the uniform rate moved by as much. \
+                 by {:.2}{counted}, {} than {}, and this is the uniform rate moved by as much. \
                  The uniform one is used because {}",
                 shift + counts,
+                if small { "less" } else { "more" },
                 what_decides(&best),
                 best.reason
             ),
@@ -1465,14 +1475,14 @@ fn or_integrated_at_rest(best: Recommendation, shift: f64, own: f64) -> Recommen
 pub(super) fn needs_bend_at_rest(config: &WorkflowConfig, row: &RateRecord) -> bool {
     is_at_rest(row)
         && config.system.molecule
-        && config.internal_rotation.is_none()
-        && integrates_bend(config)
+        && config.named_turn().is_none()
+        && asks_for_bend(config)
 }
 
 /// The warning of a row at or above the crossover without an integral over the
 /// soft mode.
 fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> {
-    if config.internal_rotation.is_some() {
+    if config.turn().is_some() {
         return Some(
             "the internal rotation is harmonic in this rate, which can then be far too high. The \
              integral over it needs an orbit, so its rates below the crossover temperature show \
@@ -1566,14 +1576,14 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
     if let Some(Err(_)) = part {
         return None;
     }
-    let (mode, wanted) = if config.internal_rotation.is_some() {
+    let (mode, wanted) = if config.turn().is_some() {
         ("internal rotation", true)
     } else {
         ("bend of the orbit", integrates_bend(config))
     };
     let refusal = soft_refusal(config, row);
     if let Some(reason) = refusal.filter(|reason| reason.contains(NEAR_SPLIT)) {
-        let colder = if config.internal_rotation.is_some() && config.route == RateRoute::Uniform {
+        let colder = if config.turn().is_some() && config.route == RateRoute::Uniform {
             ". Below that temperature use route = \"chirped\", which integrates over the rotation there"
         } else {
             ""
@@ -1597,7 +1607,7 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
     if let Some(Ok(size)) = part {
         return Some(format!(
             "the bar contains what the modes softer than the barrier do at the saddle, {size:.2}. A \
-             {mode} that is softer than that would not show: the rate integrated over it {missing}. \
+             softer {mode} would not show: the rate integrated over it {missing}. \
              This rate can then be too high or too low by more than the bar. Towards the \
              temperature where the orbit splits it grows without limit"
         ));
@@ -3075,6 +3085,13 @@ pub(super) mod tests {
         let hot = or_integrated(&row, best(Formula::Uniform, 79.0), 0.0);
         let expected = (Formula::UniformRotationIntegrated, 77.0);
         assert_eq!((hot.formula, hot.ln_kappa), expected);
+        // The plain rate of a turn can be wrong where the integral does not move it.
+        let near = or_integrated(&row, best(Formula::Plain, 78.05), 2.0);
+        assert_eq!(
+            (near.formula, near.ln_kappa),
+            (Formula::RotationIntegrated, 78.0)
+        );
+        assert!(near.reason.contains("which is less than the bar. A turn"));
         row.stopping_bar.total = Some(1.0e-5);
         row.recommended = Some(or_integrated(&row, best(Formula::Plain, 80.0), 0.0));
         let formula = row.recommended.as_ref().map(|best| best.formula);

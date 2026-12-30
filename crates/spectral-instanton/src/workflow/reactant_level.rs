@@ -10,8 +10,8 @@ use super::anharmonic;
 use super::crossover::{self, counted, PathSummary};
 use super::rate_constant::HARTREE_TO_WAVENUMBER;
 use super::{
-    cold_options, integrates_bend, Formula, RateFormula, RateRecord, SurfaceSnapshot,
-    WorkflowConfig, WorkflowReport,
+    cold_options, asks_for_bend, Formula, RateFormula, RateRecord, SurfaceSnapshot, WorkflowConfig,
+    WorkflowReport,
 };
 use crate::bend::{straight_orbit_over_bend, BendSettings, Pair};
 use crate::bend_channels::PathEnd;
@@ -119,10 +119,10 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
     if config.pes.kind() == "eckart" {
         return;
     }
-    let how = if config.internal_rotation.is_some() || !config.system.molecule {
+    let how = if config.named_turn().is_some() || !config.system.molecule {
         "The command follows the path to both sides only for a molecule without \
          [internal_rotation]"
-    } else if integrates_bend(config) {
+    } else if asks_for_bend(config) {
         "The command follows the path to both sides only from a saddle with a degenerate bend"
     } else {
         "bend_integral = true follows the path to both sides where the saddle has a degenerate bend"

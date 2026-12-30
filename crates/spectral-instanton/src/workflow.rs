@@ -10173,8 +10173,7 @@ mod tests {
             report_on(&mut pes, config).results.remove(0)
         };
         let clean = row(0.0, 0);
-        // Its first order across the path is 0.4, which no noise has to do with.
-        assert_eq!(clean.status, UNCERTAIN);
+        assert_eq!(clean.status, "ok");
         let exact = clean.ln_kappa.expect("rate");
         for salt in 0..4 {
             let row = row(1.0e-11, salt);

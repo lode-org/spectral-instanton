@@ -189,9 +189,10 @@ is taken then.
 - The direction \(y\) is a straight line. Another choice changed the rates by
   0.01 to 0.05, which is in the bar. Saddles twisted by a large angle stay up to
   0.7 too low after the correction above, inside their bars.
-- The orbits have to lean towards the second place. Where the surface next to the
-  saddle does not show it at all, as for a narrow high ridge between two images
-  with nothing that couples the two motions, no search starts.
+- The orbits have to lean towards the second place, or a line along a vibration of
+  the saddle has to lead there over a ridge of up to about eight quanta. Where
+  neither shows it, as behind a higher ridge between two images with nothing that
+  couples the two motions, no search starts.
 - A bend that goes through the straight molecule has a second pass that is the
   first one turned round. It needs the angle as its coordinate, and this rate
   leaves it alone. The search for a second place ends at the straight molecule. A

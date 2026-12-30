@@ -594,13 +594,14 @@ impl Problem {
     /// Asserts that the bar of a propagated determinant covers its error, and
     /// returns the error.
     fn covered_by(&self, name: &str, det: &SectorDet) -> f64 {
+        let bar = det.bar + det.middle_error;
         let error = (det.raw - self.exact()).abs();
         assert!(
-            error <= det.bar,
+            error <= bar,
             "{name}: {} differs from {} by {error:e}, bar {:e}",
             det.raw,
             self.exact(),
-            det.bar
+            bar
         );
         error
     }
@@ -1803,9 +1804,12 @@ const WITHOUT_A_REFLECTION: &str = "\
 fn a_corner_and_a_jump_where_the_legs_meet_are_read_beside_a_jump_elsewhere() -> Result<(), SiError>
 {
     for row in WITHOUT_A_REFLECTION.lines() {
-        let problem = at_the_meeting(row, false);
-        let det = plain_or_at_corner(&problem, 5e-5)?;
-        problem.covered_by(row, &det);
+        let mut problem = at_the_meeting(row, false);
+        for precise in [true, false] {
+            problem.precise = precise;
+            let det = plain_or_at_corner(&problem, 5e-5)?;
+            problem.covered_by(row, &det);
+        }
     }
     Ok(())
 }
@@ -1870,10 +1874,55 @@ const WITH_A_REFLECTION: &str = "\
 #[test]
 fn a_corner_and_a_jump_in_the_middle_of_a_reflected_path_are_read() -> Result<(), SiError> {
     for row in WITH_A_REFLECTION.lines() {
-        let problem = at_the_meeting(row, true);
-        let det = problem.shoot_reflected(problem.panels(), 5e-5)?;
-        problem.covered_by(row, &det);
+        let mut problem = at_the_meeting(row, true);
+        for precise in [true, false] {
+            problem.precise = precise;
+            let det = problem.shoot_reflected(problem.panels(), 5e-5)?;
+            problem.covered_by(row, &det);
+        }
     }
+    Ok(())
+}
+
+/// No reading settles this corner, so its whole size goes into an error of its own.
+/// The more vibrations have it, the larger that is.
+#[test]
+fn a_corner_in_the_middle_that_stays_open_is_refused_only_where_it_is_large() -> Result<(), SiError>
+{
+    const ROW: &str =
+        "0.0229795369 1.231086 0.0648213 1.196261 1.103603 4.028185808 -0.3162503 3.163695";
+    let with = |vibrations: usize| {
+        let mut directions = Vec::new();
+        let mut omega_max = 0.0;
+        for _ in 0..vibrations {
+            let one = at_the_meeting(ROW, false);
+            omega_max = one.omega_max;
+            directions.extend(one.directions.into_iter().take(1));
+        }
+        let mut problem = Problem::new(16.0, omega_max, directions);
+        problem.precise = false;
+        problem
+    };
+    let one = with(1);
+    let det = one.shoot(one.panels(), 5e-5, 1)?;
+    println!("bar {:e} middle {:e}", det.bar, det.middle_error);
+    one.covered_by("one", &det);
+    assert!(
+        det.middle_error > 1e-2 && det.middle_error < 0.05,
+        "{det:?}"
+    );
+    // Neither the tolerance nor the noise knows of it.
+    assert!(det.bar <= 5e-5 && det.noise == 0.0, "{det:?}");
+    let many = with(12);
+    let refused = many.shoot(many.panels(), 5e-5, 1);
+    assert!(
+        matches!(
+            refused,
+            Err(SiError::Sector(SectorRefusal::CurvatureUnresolved { defect, tol, .. }))
+                if tol == 0.05 && defect > tol
+        ),
+        "{refused:?}"
+    );
     Ok(())
 }
 

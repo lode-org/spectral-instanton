@@ -719,6 +719,7 @@ fn above_target(
     // A rate is refused above the target, except for what the noise of the
     // products adds to the determinant.
     let jump = parts.force_jump.unwrap_or(0.0);
+    let middle = parts.middle_of_the_path.unwrap_or(0.0);
     let added = parts.added_after_the_check();
     let noisy = bar - added > target.max(added);
     let source = match formula {
@@ -727,6 +728,11 @@ fn above_target(
              target"
                 .to_string()
         }
+        Some(RateFormula::Gaussian) if middle > jump.max(energies).max(products) => format!(
+            "the curvature of the surface changes in the middle of the path, within less than \
+             a time step, which leaves an estimated error of {middle:.1e} in the determinant. \
+             A smaller target does not lower it"
+        ),
         Some(RateFormula::Gaussian) if jump >= energies && jump >= products && jump > 0.0 => {
             format!(
                 "the force of the surface jumps where the fluctuations of the orbit reach, which \
@@ -1056,6 +1062,10 @@ pub struct StoppingBar {
     /// fit its gradients. Absent where it is less than one hundredth of the rest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub energies: Option<f64>,
+    /// Estimated error of the determinant from a change of the curvature in the
+    /// middle of the path. Absent where none shows there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub middle_of_the_path: Option<f64>,
     /// Why the error in `products` is unknown although the surface has a way to
     /// measure it. Every bar of the row that would contain it is then `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1070,7 +1080,8 @@ pub struct StoppingBar {
     pub force_jump_refusal: Option<String>,
     /// Whether `total` is at most the target. It can be more in a row that has
     /// a rate, because the target does not limit these errors:
-    /// [`Self::products`], [`Self::energies`], [`Self::force_jump`], that of noisy
+    /// [`Self::products`], [`Self::energies`], [`Self::force_jump`],
+    /// [`Self::middle_of_the_path`], that of noisy
     /// forces in the determinant, and that of the integral over a soft mode.
     pub target_met: Option<bool>,
     /// Why `total` is above the target.
@@ -1126,7 +1137,15 @@ impl StoppingBar {
 
     /// The errors the solver did not know when it checked the target.
     fn added_after_the_check(&self) -> f64 {
-        self.products.unwrap_or(0.0) + self.energies.unwrap_or(0.0) + self.force_jump.unwrap_or(0.0)
+        [
+            self.products,
+            self.energies,
+            self.force_jump,
+            self.middle_of_the_path,
+        ]
+        .into_iter()
+        .flatten()
+        .sum()
     }
 
     fn compare(&mut self, target: f64, formula: Option<RateFormula>, status: &str) {
@@ -1164,6 +1183,20 @@ impl ProductError {
 }
 
 impl RateRecord {
+    fn warn_of_the_middle(&mut self, target: f64) {
+        let of_neighbours = (self.uniform.as_ref()).and_then(|own| own.middle_of_the_path);
+        let part = (self.stopping_bar.middle_of_the_path.into_iter())
+            .chain(of_neighbours)
+            .fold(0.0, f64::max);
+        if part > target {
+            self.warn(&format!(
+                "the curvature of the surface changes in the middle of the path, within less \
+                 than a time step. That leaves an estimated error of {part:.1e} in ln κ, which \
+                 the bar contains and a smaller target does not lower"
+            ));
+        }
+    }
+
     /// Take away the bars of all rates of the row where a part of them is
     /// unknown.
     fn forget_bars(&mut self) {
@@ -1456,6 +1489,7 @@ pub fn execute(
     let target = report.target;
     for row in &mut report.results {
         row.stopping_bar.compare(target, row.formula, row.status);
+        row.warn_of_the_middle(target);
     }
     Remedies::of(config, report.hvp).add_to_report(&mut report);
     Ok(report)
@@ -3509,6 +3543,7 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
             record.formula = Some(RateFormula::BendIntegrated);
             record.ln_kappa = Some(rate.log_kappa);
             record.stopping_bar.total = Some(rate.bar.total());
+            record.stopping_bar.middle_of_the_path = gaussian.middle_bar;
             record.stopping_bar.force_noise = gaussian.measured_noise.map(|noise| noise.size);
             record.stopping_bar.force_noise_allowed =
                 gaussian.measured_noise.map(|noise| noise.allowed);
@@ -3566,6 +3601,7 @@ fn apply_rotation(record: &mut RateRecord, rate: Result<RotationRate, SiError>) 
                 total: Some(rate.bar.total()),
                 force_noise: turned.stopping_bar.force_noise,
                 force_noise_allowed: turned.stopping_bar.force_noise_allowed,
+                middle_of_the_path: turned.stopping_bar.middle_of_the_path,
                 ..StoppingBar::default()
             },
             components: RateComponents::default(),
@@ -3628,6 +3664,7 @@ impl FirstRate {
     }
 
     /// Whether `other` has a smaller bar, with every part known, and agrees with this rate.
+    /// The step of the products does not change what the middle of the path leaves.
     fn is_improved_by(&self, other: &RateRecord) -> bool {
         let rate = |row: &RateRecord| {
             let bar = &row.stopping_bar;
@@ -3638,7 +3675,11 @@ impl FirstRate {
             return false;
         };
         let first = self.record.ln_kappa.zip(self.record.stopping_bar.total);
-        first.is_none_or(|(before, wide)| bar < wide && (value - before).abs() <= bar + wide)
+        let middle = |row: &RateRecord| row.stopping_bar.middle_of_the_path.unwrap_or(0.0);
+        first.is_none_or(|(before, wide)| {
+            bar - middle(other) < wide - middle(&self.record)
+                && (value - before).abs() <= bar + wide
+        })
     }
 }
 
@@ -3713,6 +3754,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
             energies: rate.energy_bar,
+            middle_of_the_path: rate.middle_bar,
             force_noise: rate.measured_noise.map(|noise| noise.size),
             force_noise_allowed: rate.measured_noise.map(|noise| noise.allowed),
             ..StoppingBar::default()
@@ -4013,6 +4055,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 "force_noise",
                 "force_noise_allowed",
                 "uniform_bar_soft_modes",
+                "bar_middle_of_the_path",
             ]),
         )
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
@@ -4197,6 +4240,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                     of_any_rate(row.stopping_bar.force_noise),
                     of_any_rate(row.stopping_bar.force_noise_allowed),
                     of_any_rate(crossover::soft_modes(row)),
+                    number(row.stopping_bar.middle_of_the_path),
                 ]),
             )
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
@@ -8104,7 +8148,7 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,bar_middle_of_the_path"
         );
         assert_eq!(
             lines.next().expect("ok row"),
@@ -8582,6 +8626,7 @@ mod tests {
                 force_jump_refusal: None,
                 interpolation: None,
                 energies: None,
+                middle_of_the_path: None,
                 target_met: Some(false),
                 above_target: Some("the bar is above the target".to_string()),
                 force_noise: Some(0.5),
@@ -10320,6 +10365,34 @@ mod tests {
         let (bar, _) = shown(RateFormula::BendIntegrated, 3e-4);
         let reason = bar.above_target.expect("a reason");
         assert!(reason.contains("soft mode"), "{reason}");
+    }
+
+    #[test]
+    fn a_change_of_the_curvature_in_the_middle_of_the_path_is_in_the_row() {
+        for (part, warned) in [(2.2e-2, true), (3e-6, false)] {
+            let mut rate = any_cold_rate();
+            rate.middle_bar = Some(part);
+            rate.bar = part + 2e-5;
+            let mut row = record_from_cold(150.0, rate, Instant::now());
+            row.stopping_bar.compare(1e-4, row.formula, row.status);
+            row.warn_of_the_middle(1e-4);
+            let bar = &row.stopping_bar;
+            assert_eq!(bar.middle_of_the_path, Some(part));
+            assert_eq!(bar.target_met, Some(!warned));
+            let says = |text: &Option<String>| {
+                (text.as_ref()).is_some_and(|text| text.contains("in the middle of the path"))
+            };
+            assert_eq!([says(&bar.above_target), says(&row.warning)], [warned; 2]);
+
+            // The same of an orbit next to the crossover, behind the uniform rate.
+            let mut row = measurement_row("ok", None);
+            row.uniform = Some(crossover::UniformSummary {
+                middle_of_the_path: Some(part),
+                ..crossover::UniformSummary::default()
+            });
+            row.warn_of_the_middle(1e-4);
+            assert_eq!(says(&row.warning), warned);
+        }
     }
 
     #[test]

@@ -823,6 +823,11 @@ pub struct ColdRate {
     /// `None` where it is below one hundredth of the rest of `bar`, and on a
     /// rate read from a checkpoint.
     pub energy_bar: Option<f64>,
+    /// Estimate of what a change of the curvature in the middle of the orbit does to
+    /// the determinant, [`crate::sector_det::SectorDet::middle_error`]. `bar`
+    /// contains it, and the target does not limit it. `None` where no such change
+    /// shows, and on a rate read from a checkpoint.
+    pub middle_bar: Option<f64>,
     /// The noise of the forces that kept the orbit from the target, and the larger
     /// one that `orbit_bar` holds for it. `None` where the target stands, and on
     /// a rate read from a checkpoint.
@@ -8847,7 +8852,7 @@ fn step_pair_rate(fine: ColdRate, log_kappa_doubled: f64) -> Result<StepPairRate
     };
     let bar = crate::bound::add_bar(fine.bar, step_bar);
     let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
-    if bar.is_nan() || bar > limit {
+    if bar.is_nan() || bar - fine.middle_bar.unwrap_or(0.0) > limit {
         return Err(SiError::fd_jet(FdJetRefusal::HessianStepBar {
             log_kappa: fine.log_kappa,
             log_kappa_doubled,
@@ -12874,11 +12879,12 @@ fn better_determinant(
         (Ok(removed), Ok(expanded)) => (removed, expanded),
     };
     let apart = (removed.raw - expanded.raw).abs();
-    if apart > removed.bar + expanded.bar {
+    let bars = [&removed, &expanded].map(|det| det.bar + det.middle_error);
+    if apart > bars[0] + bars[1] {
         return Err(SiError::sector(SectorRefusal::FormsApart {
             apart,
-            removed: removed.bar,
-            expanded: expanded.bar,
+            removed: bars[0],
+            expanded: bars[1],
         }));
     }
     Ok(if expanded.bar < removed.bar {
@@ -13420,6 +13426,7 @@ fn finish_with_hill<P: Pes>(
     }
     let omega_max = onset::grid_frequency(&saddle.values, beta, highest.sqrt());
     let mut product_change = None;
+    let mut middle_error = 0.0;
     let mut symmetry_bar = 0.0;
     let mut coarse = (omega_max * half).ceil() as usize;
     if (quarter || sector_options.integrator != sector_det::SymplecticIntegrator::StormerTwoStep)
@@ -13753,6 +13760,7 @@ fn finish_with_hill<P: Pes>(
                     det.products = pes.products - asked;
                     product_change = det.product_change.clone();
                     symmetry_bar = det.reflection_error;
+                    middle_error = det.middle_error;
                     det
                 }
                 ColdDeterminant::ChirpLogDomain => {
@@ -14075,6 +14083,8 @@ fn finish_with_hill<P: Pes>(
     // The limit above is on what the solver can reduce.
     let energy_bar = energy_fit::charge(beta * mismatch, bar);
     let bar = energy_bar.map_or(bar, |charge| crate::bound::add_bar(bar, charge));
+    let middle_bar = (middle_error > 0.0).then_some(middle_error);
+    let bar = middle_bar.map_or(bar, |middle| crate::bound::add_bar(bar, middle));
     let rate = ColdRate {
         log_kappa,
         bar,
@@ -14082,6 +14092,7 @@ fn finish_with_hill<P: Pes>(
         continuum_estimate,
         product_change,
         energy_bar,
+        middle_bar,
         force_noise: *force_noise,
         measured_noise: *measured_noise,
         orbit_bar: split.orbit_bar,
@@ -15438,6 +15449,7 @@ fn read_rate(
         continuum_estimate: None,
         product_change: None,
         energy_bar: None,
+        middle_bar: None,
         force_noise: None,
         measured_noise: None,
         orbit_bar,
@@ -21397,6 +21409,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            middle_bar: None,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 1e-8,
@@ -24902,6 +24915,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            middle_bar: None,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 0.0,
@@ -28392,6 +28406,7 @@ pub(crate) mod tests {
                 continuum_estimate,
                 product_change,
                 energy_bar,
+                middle_bar,
                 force_noise,
                 measured_noise,
                 orbit_bar,
@@ -28468,6 +28483,7 @@ pub(crate) mod tests {
             }
             assert_eq!(*product_change, None);
             assert_eq!(*energy_bar, None);
+            assert_eq!(*middle_bar, None);
             assert_eq!(*force_noise, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
             assert!(continuum > 0.0 && continuum <= *det_bar);
@@ -31506,6 +31522,7 @@ pub(crate) mod tests {
             neumann_cond: None,
             product_change: None,
             reflection_error: 0.0,
+            middle_error: 0.0,
             kink_schur_abs: None,
         };
         let refused = || Err(SiError::runtime("refused"));
@@ -31564,6 +31581,7 @@ pub(crate) mod tests {
                 neumann_cond: None,
                 product_change: None,
                 reflection_error: 0.0,
+                middle_error: 0.0,
                 kink_schur_abs: None,
             })
         };
@@ -32357,6 +32375,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            middle_bar: None,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 0.0,

@@ -115,6 +115,10 @@ pub struct UniformSummary {
     /// where the row has no plain rate whose own orbit was searched for one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_jump: Option<f64>,
+    /// [`super::StoppingBar::middle_of_the_path`] of the neighbouring orbits, the
+    /// largest one, where the rate was read from them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub middle_of_the_path: Option<f64>,
     /// Temperature over the crossover temperature.
     pub temperature_ratio: f64,
     /// Surface calls of this row beyond `evaluations` and `crossover`.
@@ -621,7 +625,7 @@ pub(super) fn add_uniform<P: Pes>(
                 let products = products.as_ref().map_err(|error| error.to_string());
                 let products = *products.map_err(SiError::runtime)?;
                 rate.bar.numerical += jump;
-                Ok::<_, SiError>((rate, products, family.force_noise()))
+                Ok::<_, SiError>((rate, products, family.force_noise(), family.middle()))
             };
             let mut rate = match &family {
                 Some(Ok(family)) => of_family(family, false).map_err(|error| error.to_string()),
@@ -654,8 +658,8 @@ pub(super) fn add_uniform<P: Pes>(
                 });
                 calls = spent;
                 let measured = row.stopping_bar.products.unwrap_or(0.0);
-                rate =
-                    (alone.map(|rate| (rate, measured, None))).map_err(|error| error.to_string());
+                rate = (alone.map(|rate| (rate, measured, None, None)))
+                    .map_err(|error| error.to_string());
                 shared = rate.is_err();
             }
             if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio) {
@@ -694,13 +698,13 @@ pub(super) fn add_uniform<P: Pes>(
         // A row without a plain rate had no orbit to search for a jump.
         let mut force_jump = None;
         let rate = match rate {
-            Ok((mut rate, products, noise)) if row.ln_kappa.is_none() => {
+            Ok((mut rate, products, noise, middle)) if row.ln_kappa.is_none() => {
                 let count = |calls| summary.count(calls);
                 let part = neighbours.jump(pes, system, beta_c, ratio, monitor, count);
                 part.map(|part| {
                     rate.bar.numerical += part;
                     force_jump = Some(part).filter(|part| *part > 0.0);
-                    (rate, products, noise)
+                    (rate, products, noise, middle)
                 })
             }
             rate => rate,
@@ -756,20 +760,20 @@ fn has_noisy_forces(row: &RateRecord) -> bool {
     (row.refusal.as_ref()).is_some_and(|refusal| refusal.kind == FORCE_NOISE)
 }
 
-fn apply(
-    row: &mut RateRecord,
-    rate: Result<(CrossoverRate, f64, Option<ForceNoise>), String>,
-    ratio: f64,
-    calls: UniformCalls,
-) {
+/// A rate from orbits, the error of its products, and of these orbits the noise of
+/// the forces and the part of the bar from the middle of the path.
+type OfOrbits = (CrossoverRate, f64, Option<ForceNoise>, Option<f64>);
+
+fn apply(row: &mut RateRecord, rate: Result<OfOrbits, String>, ratio: f64, calls: UniformCalls) {
     let mut summary = UniformSummary {
         temperature_ratio: 1.0 / ratio,
         evaluations: calls,
         ..UniformSummary::default()
     };
     match rate {
-        Ok((rate, products, noise)) => {
+        Ok((rate, products, noise, middle)) => {
             summary.products = products;
+            summary.middle_of_the_path = middle;
             // A row whose own search measured the noise keeps that.
             if let (None, Some(noise)) = (row.stopping_bar.force_noise, noise) {
                 row.stopping_bar.force_noise = Some(noise.size);

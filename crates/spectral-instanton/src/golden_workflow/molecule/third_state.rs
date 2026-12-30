@@ -12,8 +12,8 @@ use rgsafemath_core::{exp_certified, ln_certified};
 use super::bridge_factor::{AtKind, Place};
 use super::{
     coordinate_masses, distance, engine_gate, force_calls, read_xyz, Channel, EngineGate,
-    HvpMethod, LobattoGoldenRate, Molecule, Rotation, State, SurfacePoint, SurfacesConfig,
-    CHOICE_OF_PATH, SAME_POINT,
+    HvpMethod, LobattoGoldenRate, Molecule, OppositeOrders, Rotation, State, SurfacePoint,
+    SurfacesConfig, CHOICE_OF_PATH, SAME_POINT,
 };
 use crate::bridge_state::path::log_partition;
 use crate::dft::AU_TIME_S;
@@ -171,7 +171,8 @@ impl BridgedMolecule {
         // The warning of a row that is not `ok` is among the reasons below.
         let choice = (places.iter())
             .filter(|_| row.status == "ok")
-            .find_map(|(channel, _)| channel.opposite_orders(CHOICE_OF_PATH));
+            .filter_map(|(channel, path)| channel.opposite_orders((*path)?, beta, CHOICE_OF_PATH));
+        let choice = OppositeOrders::worst(choice);
         let all: Vec<AtKind> = (places.into_iter())
             .filter_map(|(channel, path)| {
                 let place = Place {

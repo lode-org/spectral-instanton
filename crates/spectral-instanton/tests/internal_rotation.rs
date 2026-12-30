@@ -67,6 +67,9 @@ struct Top {
     twist: f64,
     /// Share of the barrier that is gone at the other planar shape.
     lowered: f64,
+    /// Largest error of a force.
+    noise: f64,
+    calls: u64,
 }
 
 /// Pairs held by springs, with the constant.
@@ -103,6 +106,8 @@ impl Top {
             skew: 0.0,
             twist: 0.0,
             lowered: 0.0,
+            noise: 0.0,
+            calls: 0,
         }
     }
 
@@ -210,7 +215,10 @@ impl Pes for Top {
             let x: Vec<Dual> = x.iter().map(|&v| Dual::real(v)).collect();
             let (e, g) = self.jet(&x);
             energy.push(e);
-            gradient.extend(g.iter().map(|v| v.re));
+            for v in g {
+                self.calls += 1;
+                gradient.push(v.re + self.noise * (2.3 * (self.calls as f64).powi(2)).sin());
+            }
         }
         PesDeriv {
             energy,
@@ -458,4 +466,20 @@ fn a_turn_past_angles_without_an_orbit_is_refused() {
     top.lowered = 0.4;
     let error = solve(&mut top, &Top::masses(), 245.0).expect_err("no orbit at some angles");
     assert!(error.to_string().contains("shrinks to a point"), "{error}");
+}
+
+#[test]
+fn noisy_forces_end_the_integral_over_the_turn_within_its_bar() {
+    let mut top = Top::new(1e-3, 0.0);
+    let quiet = solve(&mut top, &Top::masses(), 170.0).expect("a rate");
+    for (noise, times) in [(1e-7, 1.0), (1e-6, 3.0)] {
+        top.noise = noise;
+        let noisy = solve(&mut top, &Top::masses(), 170.0);
+        let noisy = noisy.unwrap_or_else(|error| panic!("{noise}: {error}"));
+        let place = format!("{noise}: {} {:?}", noisy.log_kappa, noisy.bar);
+        let off = (noisy.log_kappa - quiet.log_kappa).abs();
+        assert!(off < noisy.bar.beads, "{place}");
+        assert!(noisy.bar.beads > times * quiet.bar.beads, "{place}");
+        assert!(noisy.bar.total() < 0.05, "{place}");
+    }
 }

@@ -36,6 +36,7 @@
 
 use std::f64::consts::PI;
 
+use crate::bend::Pair;
 use crate::cbe::SaddleModes;
 use crate::cold::{system_motion, ColdSystem};
 use crate::degenerate_pair::Paired;
@@ -387,10 +388,33 @@ impl LooseModes {
     pub fn size(&self, beta: f64) -> Result<f64, SiError> {
         let mut sum = 0.0;
         for mode in &self.modes {
-            let of_path = self.of_path(self.quartic, mode.taken, beta)?;
-            sum += (mode.shift(beta).abs() + of_path) * mode.classical(beta);
+            sum += self.size_of(mode, beta)?;
         }
         finite(sum)
+    }
+
+    fn size_of(&self, mode: &Mode, beta: f64) -> Result<f64, SiError> {
+        let of_path = self.of_path(self.quartic, mode.taken, beta)?;
+        Ok((mode.shift(beta).abs() + of_path) * mode.classical(beta))
+    }
+
+    /// The degenerate pairs among the modes, each with its part of the larger
+    /// [`Self::size`].
+    pub(crate) fn pairs(&self, beta: f64) -> Result<Vec<(Pair, f64)>, SiError> {
+        let own = self.size(beta)?;
+        let from = match &self.short {
+            Some(short) if short.size(beta)? > own => short,
+            _ => self,
+        };
+        let mut pairs = Vec::new();
+        for mode in &from.modes {
+            if let [Some(first), Some(second)] = mode.at {
+                let vectors = &from.all.vectors;
+                let pair = Pair::at_point(&vectors[first], &vectors[second]);
+                pairs.push((pair, from.size_of(mode, beta)?));
+            }
+        }
+        Ok(pairs)
     }
 
     /// The same for a plain rate with an integral over a coordinate, without what

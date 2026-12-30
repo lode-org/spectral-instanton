@@ -180,7 +180,11 @@ impl BridgedMolecule {
                 place.find().ok()
             })
             .collect();
+        let flat = self.molecule.require_reactant_bend(beta).is_err();
         let step = |which: usize| {
+            if flat {
+                return None;
+            }
             let log = all.first()?.steps[which]?;
             Some(log + of_step(which)).filter(|log| log.is_finite())
         };
@@ -195,7 +199,9 @@ impl BridgedMolecule {
             (None, Some(rate)) if rate > 0.0 => (Some(ln_certified(rate)), None),
             _ => (None, None),
         };
-        if let Some(refusal) = &row.refusal {
+        if let Some(refusal) = row.refusal.as_ref().filter(|_| alone.is_none()) {
+            reasons.push(refusal.reason.clone());
+        } else if let Some(refusal) = &row.refusal {
             reasons.push(format!(
                 "the reactant and the product have no path between them, so the rate is the \
                  classical one: {}",

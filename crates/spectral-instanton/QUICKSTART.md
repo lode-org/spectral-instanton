@@ -282,7 +282,7 @@ cargo run --release --bin spectral-instanton -- \
 ```
 
 Expected: one row at 150 K with `status` `ok`, `ln_kappa`
-`1114.3970945219687`, `stopping_bar.total` `5.063848518096467e-8`,
+`1114.397094522047`, `stopping_bar.total` `8.540447553495715e-8`,
 `orbit.cosines` 48 and `orbit.morse_index` 1.
 
 ## Exit status
@@ -321,11 +321,17 @@ cargo run --release --bin spectral-instanton -- \
 ```
 
 ```text
-T (K)   ln kappa          numerical error   recommended k (cm³/s)               plain instanton k (cm³/s)           harmonic TST k (cm³/s)   formula
-300     1.692804 ± 0.40   6.0e-5            1.0318e-19 (6.91e-20 to 1.54e-19)   1.8439e-19 (6.91e-20 to 4.92e-19)   1.8985e-20               uniform
-250     2.735544 ± 0.31   5.7e-5            3.4670e-21 (2.54e-21 to 4.73e-21)   4.2244e-21 (2.54e-21 to 7.02e-21)   2.2486e-22               uniform
-200     5.244090 ± 0.25   5.8e-5            5.6531e-23 (4.42e-23 to 7.24e-23)   5.6531e-23 (4.42e-23 to 7.24e-23)   2.9841e-25               gaussian
+T (K)   ln kappa          numerical error             recommended k (cm³/s)               plain instanton k (cm³/s)           harmonic TST k (cm³/s)   formula
+300     1.657801 ± 0.51   1.2e-2 (above the target)   9.9629e-20 (6.00e-20 to 1.65e-19)   1.8439e-19 (6.00e-20 to 5.66e-19)   1.8985e-20               uniform
+250     2.736733 ± 0.37   5.8e-5                      3.4711e-21 (2.40e-21 to 5.02e-21)   4.2244e-21 (2.40e-21 to 7.44e-21)   2.2486e-22               uniform
+200     5.221210 ± 0.36   5.8e-5                      5.5252e-23 (3.86e-23 to 7.91e-23)   5.6531e-23 (3.86e-23 to 8.28e-23)   2.9841e-25               uniform
+300 K: the bar 1.2e-2 is above the target 1.0e-4: the target does not limit every part of it
 ```
+
+At 300 K the rate is read from four orbits close to the crossover, which are
+solved with few calls of the surface. That makes the numerical error large
+there. With `orbit = "direct"` each of them is solved from the saddle, and
+`ln κ` is 1.657801 with a numerical error of 6.0e-5.
 
 Both rate constants come with the range that the estimated error of their
 formula allows. The recommended one is the one to use. The plain instanton one

@@ -482,6 +482,18 @@ impl Correlation {
         Some(largest / weights[0]).filter(|share| share.is_finite())
     }
 
+    /// Action of a path in units of `hbar`.
+    pub fn action(&self, path: &QuadraticPath) -> f64 {
+        // The analytic part has the zero-point energies too.
+        let zero_point = |state: usize, time: f64| {
+            let frequencies = self.states[state].frequencies.iter();
+            0.5 * time * frequencies.map(|w| w.re).sum::<f64>()
+        };
+        let time = path.time;
+        let zero_points = zero_point(0, self.beta - time) + zero_point(1, time);
+        -self.log(time, 0.0).analytic.re - zero_points
+    }
+
     /// Leading order of [`Self::log_integral`], which is what the instanton between the surfaces
     /// gives. `s` has to be the time that makes the action stationary.
     ///

@@ -102,11 +102,11 @@ pub use level_mean::LevelMeanRecord;
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
 const GRADIENT_ERROR: f64 = 3e-6;
-/// Hessians of an engine along a path. The largest order takes 34, and two elements on each
-/// surface have 36 nodes. The gradients between the nodes of a cold path are off by up to
-/// 4 % of the largest one, and those of another electronic state by about all of it.
+/// Hessians of an engine along a path. The largest order takes 66, and the rate and its error from
+/// the nodes of a cold path take about 240. The gradients between the nodes of such a path are off
+/// by up to 4 % of the largest one, and those of another electronic state by about all of it.
 const PATH_HESSIANS: PathCurvatureOptions = PathCurvatureOptions {
-    max_order: 16,
+    max_order: 32,
     tolerance: 0.5 * FINE_ENOUGH,
     gradient_tolerance: 0.1,
 };
@@ -244,6 +244,13 @@ const SAME_ACTION: f64 = 0.01;
 const SAME_TIMES: f64 = 1e-3;
 /// Difference of the actions of two paths below which a rate has a warning.
 const CLOSE_ACTIONS: f64 = 3.0;
+/// Largest part of the time by which the path of the quadratic surfaces is off from the one of the
+/// engines next to it, where no other path is looked for.
+const CLOSE_TIMES: f64 = 0.05;
+/// Action of the path of the quadratic surfaces over that of a path of the engines above which no
+/// path next to the former is looked for. The quadratic surfaces of one bond had 45 where the
+/// search on the engines came down to 22.
+const FAR_ACTION: f64 = 2.5;
 /// Largest difference of the Hessians of one state from two sources, by the largest entry.
 const SAME_CURVATURE: f64 = 1e-3;
 /// Largest slope in hartree/bohr along the seam at the lowest crossing of two engines.
@@ -5085,6 +5092,23 @@ fn net_pull(x: &[f64], gradient: &[f64], masses_amu: &[f64]) -> [f64; 2] {
     [blue_norm2(&force), blue_norm2(&torque)]
 }
 
+/// How far a search goes for a path of the engines.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Effort {
+    /// Only a few steps to the path next to the start.
+    Near,
+    /// Any path that a search from the start finds with few Hessians.
+    FewHessians,
+    /// Both, and then a search with a Hessian at every node.
+    Everything,
+}
+
+/// A path from the minimum of the reactant, with the Hessians along it.
+struct RestingPath {
+    path: LobattoGoldenRate,
+    nearby: NearbyHessians,
+}
+
 /// Points of a path, in the coordinates of its surfaces.
 #[derive(Clone)]
 struct Start {
@@ -5092,6 +5116,8 @@ struct Start {
     share: f64,
     hop: Vec<f64>,
     turning: [Vec<f64>; 2],
+    /// The whole path, where it is one of this temperature.
+    path: Option<Rc<LobattoGoldenOrbit>>,
 }
 
 /// Whether the second derivative by the time has the hop held, for a path with this part of the
@@ -5175,6 +5201,7 @@ impl Start {
             share: 1.0 - path.time / correlation.beta(),
             hop: path.hop.clone(),
             turning: [turning(0), turning(1)],
+            path: None,
         }
     }
 
@@ -5184,6 +5211,7 @@ impl Start {
             share: orbit.tau() / beta,
             hop: orbit.hop().to_vec(),
             turning: [orbit.turning_reactant(), orbit.turning_product()].map(<[f64]>::to_vec),
+            path: Some(Rc::new(orbit.clone())),
         }
     }
 
@@ -5209,6 +5237,7 @@ impl Start {
             share: share.clamp(least, most),
             hop: shift(&self.hop, &old.hop, &new.hop),
             turning: [0, 1].map(|k| shift(&self.turning[k], &old.turning[k], &new.turning[k])),
+            path: None,
         }
     }
 
@@ -6100,6 +6129,7 @@ impl<'a> Channel<'a> {
             share,
             hop,
             turning: [reactant, product],
+            path: None,
         }
     }
 
@@ -6204,9 +6234,114 @@ impl<'a> Channel<'a> {
         (Some(rest), calls)
     }
 
+    /// Where the product comes down to the minimum of the reactant on the way of the free fall.
+    fn fallen(&self, beta: f64) -> Option<Vec<f64>> {
+        /// Part of the way at the first place.
+        const FIRST: f64 = 0.125;
+        /// Secants between the last two places.
+        const SECANTS: usize = 3;
+        let engines = self.molecule.engines.as_ref()?;
+        let fall = self.placed(self.free_fall(beta));
+        if !is_normal(fall.share) {
+            return None;
+        }
+        let energy = |x: &[f64]| -> Option<f64> {
+            let (energy, _) = engines.states[1].borrow_mut().one(x).ok()?;
+            Some(energy - engines.zero)
+        };
+        let crossing = &self.molecule.crossing;
+        let place = |far: f64| -> Vec<f64> {
+            let atoms = crossing.iter().zip(&fall.turning[1]);
+            atoms.map(|(hop, x)| hop + far * (x - hop)).collect()
+        };
+        let mut above = (0.0, self.internal[1].energy);
+        let mut far = FIRST;
+        let mut below = loop {
+            let x = place(far);
+            if distance(&x, crossing) > REST_REACH {
+                return None;
+            }
+            let own = (far, energy(&x)?);
+            if own.1 <= 0.0 {
+                break own;
+            }
+            above = own;
+            far *= 2.0;
+        };
+        let zero =
+            |[(near, high), (far, low)]: [(f64, f64); 2]| near + (far - near) * high / (high - low);
+        for _ in 0..SECANTS {
+            let middle = zero([above, below]);
+            let own = (middle, energy(&place(middle))?);
+            if own.1 > 0.0 {
+                above = own;
+            } else {
+                below = own;
+            }
+        }
+        Some(place(zero([above, below])))
+    }
+
+    /// The path that a search from the minimum of the reactant finds with few Hessians, for a
+    /// product that comes down to it.
+    ///
+    /// In the cold a path rests at the minimum for most of its time. A search from the crossing
+    /// point can take hundreds of steps to get there, or fail. With a higher product only
+    /// [`Self::risen_path`] stays at the crossing, so there is none.
+    fn resting_path(
+        &self,
+        beta: f64,
+        coupling: f64,
+        options: &LobattoGoldenOptions,
+    ) -> Option<RestingPath> {
+        if self.rise(beta).is_some() {
+            return None;
+        }
+        let (start, nearby) = self.start_at_rest(&self.fallen(beta)?, beta)?;
+        let before = self.nearby.replace(nearby);
+        let starts = [start.clone(), start];
+        let found = self.search(starts, beta, coupling, options, Effort::FewHessians);
+        let nearby = self.nearby.replace(before);
+        if found.is_err() {
+            // The searches that follow count without this one.
+            self.refused.borrow_mut().begin();
+        }
+        let path = found.ok()?;
+        Some(RestingPath { path, nearby })
+    }
+
+    /// The path next to that of the quadratic surfaces, if it can have an action close to the one
+    /// of `resting` and is another path. A few steps lead there or nowhere.
+    fn path_beside(
+        &self,
+        resting: &LobattoGoldenRate,
+        beta: f64,
+        coupling: f64,
+        options: &LobattoGoldenOptions,
+    ) -> Option<LobattoGoldenRate> {
+        let correlation = self.correlation(beta).ok()?;
+        let path = self.harmonic_path(&correlation).ok()?;
+        let share = 1.0 - path.time / beta;
+        let is_next_to_it = (share - resting.orbit.tau() / beta).abs() < CLOSE_TIMES;
+        let far = FAR_ACTION * resting.orbit.action().max(CLOSE_ACTIONS);
+        if is_next_to_it || correlation.action(&path) > far {
+            return None;
+        }
+        let starts = self.first_starts(beta);
+        let found = self.search(starts, beta, coupling, options, Effort::Near);
+        found.ok().filter(|path| !is_same_path(resting, path))
+    }
+
+    /// Takes the path from the minimum of the reactant as the last one.
+    fn keep_resting(&self, resting: RestingPath, beta: f64) -> LobattoGoldenRate {
+        *self.nearby.borrow_mut() = resting.nearby;
+        *self.last.borrow_mut() = Some((beta, Start::of_path(&resting.path, beta)));
+        resting.path
+    }
+
     /// A start from the minimum of the reactant, where it rests, through the crossing point to the
-    /// turning point of `rest`, with the Hessians that are known on the way.
-    fn second_start(&self, rest: &LowerRest, beta: f64) -> Option<(Start, NearbyHessians)> {
+    /// turning point on the product, with the Hessians that are known on the way.
+    fn start_at_rest(&self, turning: &[f64], beta: f64) -> Option<(Start, NearbyHessians)> {
         /// Largest part of the time that the start has on the product.
         const LONGER: f64 = 0.5;
         let Molecule {
@@ -6219,7 +6354,7 @@ impl<'a> Channel<'a> {
         let (rotation, left) = self.frame.onto(minimum)?;
         let hessian = turned_hessian(&rotation, &reactant.hessian, minimum.len());
         let minimum = crossing.iter().zip(left).map(|(c, x)| c + x).collect();
-        let steps = rest.turning.iter().zip(crossing).zip(&self.masses);
+        let steps = turning.iter().zip(crossing).zip(&self.masses);
         let steps: Vec<f64> = steps.map(|((x, c), m)| m.sqrt() * (x - c)).collect();
         // There and back with half the speed that the energy has at the crossing point.
         let time = 4.0 * blue_norm2(&steps) / (2.0 * self.internal[1].energy).sqrt();
@@ -6227,7 +6362,8 @@ impl<'a> Channel<'a> {
         let start = Start {
             share,
             hop: crossing.clone(),
-            turning: [minimum, rest.turning.clone()],
+            turning: [minimum, turning.to_vec()],
+            path: None,
         };
         let at = |fraction: f64, hessian: Vec<f64>| PlacedHessian { fraction, hessian };
         let [first, product] = crossed
@@ -6238,10 +6374,11 @@ impl<'a> Channel<'a> {
     }
 
     /// `path`, or the path of a second search where a molecule at rest shows that it is not the one
-    /// of the rate.
+    /// of the rate. `resting` is that of a search from the minimum that was made before.
     fn lowest_path(
         &self,
         mut path: LobattoGoldenRate,
+        resting: Option<RestingPath>,
         beta: f64,
         coupling: f64,
         options: &LobattoGoldenOptions,
@@ -6263,7 +6400,7 @@ impl<'a> Channel<'a> {
             return Ok(path);
         }
         let first = path.orbit.action();
-        match self.second_path(&path, &rest, beta, coupling, options) {
+        match self.second_path(&path, resting, &rest, beta, coupling, options) {
             Ok((mut second, found)) => {
                 keep(found);
                 second.calls += path.calls;
@@ -6283,26 +6420,33 @@ impl<'a> Channel<'a> {
         }
     }
 
-    /// The path from [`Self::second_start`], if it is `first` again or no molecule at rest is below
-    /// it too.
+    /// `resting` or the path from [`Self::start_at_rest`], if it is `first` again or no molecule at
+    /// rest is below it too.
     ///
     /// A molecule at rest has another energy on each surface, so it is no path of a rate itself.
     /// Its low action only asks for a search from there, and `first` stays when that ends at it.
     fn second_path(
         &self,
         first: &LobattoGoldenRate,
+        resting: Option<RestingPath>,
         rest: &LowerRest,
         beta: f64,
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<(LobattoGoldenRate, SecondPath), String> {
-        let start = self.second_start(rest, beta);
-        let (start, nearby) = start.ok_or("There is no start for another path")?;
-        *self.nearby.borrow_mut() = nearby;
-        let mut path = self
-            .search([start.clone(), start], beta, coupling, options, false)
-            .map_err(|error| format!("A second search found no path: {error}"))?;
-        *self.last.borrow_mut() = Some((beta, Start::of_path(&path, beta)));
+        let mut path = if let Some(resting) = resting {
+            self.keep_resting(resting, beta)
+        } else {
+            let start = self.start_at_rest(&rest.turning, beta);
+            let (start, nearby) = start.ok_or("There is no start for another path")?;
+            *self.nearby.borrow_mut() = nearby;
+            let starts = [start.clone(), start];
+            let path = self
+                .search(starts, beta, coupling, options, Effort::FewHessians)
+                .map_err(|error| format!("A second search found no path: {error}"))?;
+            *self.last.borrow_mut() = Some((beta, Start::of_path(&path, beta)));
+            path
+        };
         if is_same_path(first, &path) {
             return Ok((path, SecondPath::Same));
         }
@@ -6399,6 +6543,7 @@ impl<'a> Channel<'a> {
             share: start.share,
             hop: self.geometry(&start.hop),
             turning: start.turning.map(|point| self.geometry(&point)),
+            path: None,
         }
     }
 
@@ -6486,13 +6631,28 @@ impl<'a> Channel<'a> {
         }
         Some(match [before, beta].map(|beta| self.harmonic_start(beta)) {
             [Ok((old, first)), Ok((new, second))] if first == second => last.moved(&old, &new),
-            _ => last,
+            _ => Start { path: None, ..last },
         })
     }
 
-    /// Calls `with` with the path of the quadratic surfaces moved to `start`, which the path of a
-    /// rate is next to. `None` where the start is of the other regime.
+    /// Calls `with` with the path of `start`, or with that of the quadratic surfaces moved to
+    /// `start`, which the path of a rate is next to. `None` where the start is of the other regime.
+    ///
+    /// The path of a coarser mesh is a few steps from the one of this mesh. From its ends alone a
+    /// search can take hundreds, because the action of a cold path hardly depends on its times.
     fn guided<T>(&self, start: &Start, beta: f64, with: impl FnOnce(&Guide<'_>) -> T) -> Option<T> {
+        let known = start
+            .path
+            .as_ref()
+            .filter(|_| self.molecule.engines.is_some());
+        if let Some(path) = known {
+            let at = |state: usize, part: f64| path.at(state, part);
+            // The degree of its elements is the only thing that can be refused.
+            at(0, 0.0).ok()?;
+            return Some(with(&|state: usize, part: f64| {
+                at(state, part).unwrap_or_default()
+            }));
+        }
         let correlation = self.correlation(beta).ok()?;
         let path = self.harmonic_path(&correlation).ok()?;
         let harmonic = self.placed(Start::of_harmonic(&correlation, &path));
@@ -6541,18 +6701,18 @@ impl<'a> Channel<'a> {
     /// For the first one all variables change together. This takes few steps and also finds a path
     /// that is a minimum in the time, which the search along the time leaves.
     ///
-    /// Engines search with a Hessian at every node, where nothing else helps, only when the search
-    /// is `thorough`. One that is not looks for another path than the one next to `near`.
+    /// The effort is that of a search with engines. One with [`Effort::FewHessians`] looks for
+    /// another path than the one next to `near`.
     fn search(
         &self,
         starts: [Start; 2],
         beta: f64,
         coupling: f64,
         options: &LobattoGoldenOptions,
-        thorough: bool,
+        effort: Effort,
     ) -> Result<LobattoGoldenRate, SiError> {
         let shift = self.product_shift(beta).unwrap_or(0.0);
-        let found = self.search_raised(shift, starts, beta, coupling, options, thorough)?;
+        let found = self.search_raised(shift, starts, beta, coupling, options, effort)?;
         Ok(found.with_lower_product(shift))
     }
 
@@ -6564,7 +6724,7 @@ impl<'a> Channel<'a> {
         beta: f64,
         coupling: f64,
         options: &LobattoGoldenOptions,
-        thorough: bool,
+        effort: Effort,
     ) -> Result<LobattoGoldenRate, SiError> {
         let normal = is_normal(near.share);
         let close = LobattoGoldenOptions {
@@ -6608,16 +6768,19 @@ impl<'a> Channel<'a> {
                     &mut self.nearby.borrow_mut(),
                     GRADIENT_ERROR,
                     &mut self.refused.borrow_mut(),
-                    thorough,
+                    effort == Effort::Everything,
                     guide,
                 )
             };
-            if thorough {
+            if effort != Effort::FewHessians {
                 let close =
                     self.guided(&near, beta, |guide| solve(&close_seed, Some(guide), &close));
                 if let Some(found) = close.and_then(same) {
                     return Ok(found);
                 }
+            }
+            if effort == Effort::Near {
+                return Err(SiError::runtime("there is no path next to the start"));
             }
             let found = solve(&seed, None, &from_start);
             match &found {
@@ -6684,7 +6847,14 @@ impl<'a> Channel<'a> {
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
         let starts = [start.clone(), start];
-        let mut found = self.search_raised(lifts[1], starts, betas[1], coupling, options, true)?;
+        let mut found = self.search_raised(
+            lifts[1],
+            starts,
+            betas[1],
+            coupling,
+            options,
+            Effort::Everything,
+        )?;
         if !same_crossing([&path.orbit, &found.orbit], betas, lifts[1] - lifts[0]) {
             return Err(SiError::runtime(ANOTHER_CROSSING));
         }
@@ -6707,7 +6877,13 @@ impl<'a> Channel<'a> {
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
         self.set_shift(beta, None);
-        let first = self.search(self.first_starts(beta), beta, coupling, options, true);
+        let first = self.search(
+            self.first_starts(beta),
+            beta,
+            coupling,
+            options,
+            Effort::Everything,
+        );
         let risen = first.and_then(|mut path| {
             let (mut lift, mut step) = (0.0, 1.0);
             while lift < 1.0 {
@@ -6756,7 +6932,10 @@ impl<'a> Channel<'a> {
             };
             self.set_shift(next, Some(shift));
             let start = self.next_start(next);
-            let start = start.unwrap_or_else(|| Start::of_path(&path, own));
+            let start = start.unwrap_or_else(|| Start {
+                path: None,
+                ..Start::of_path(&path, own)
+            });
             match self.next_path(&path, start, [own, next], [shift; 2], coupling, options) {
                 Ok(found) => {
                     (path, own) = (found, next);
@@ -6777,7 +6956,7 @@ impl<'a> Channel<'a> {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
-        let found = self.search(starts, beta, coupling, options, true)?;
+        let found = self.search(starts, beta, coupling, options, Effort::Everything)?;
         *self.last.borrow_mut() = Some((beta, Start::of_path(&found, beta)));
         Ok(found)
     }
@@ -7028,7 +7207,8 @@ impl<'a> Channel<'a> {
             let mut starts = closed.into_iter().chain([start.clone()]);
             let path = starts.find_map(|start| {
                 let starts = [start.clone(), start];
-                self.search(starts, beta, coupling, &options, true).ok()
+                self.search(starts, beta, coupling, &options, Effort::Everything)
+                    .ok()
             })?;
             Some(internal(&path, beta))
         };
@@ -7233,13 +7413,27 @@ impl ThermalPaths for Channel<'_> {
             None => solve(self.first_starts(beta), beta),
         };
         let alone = last.is_none();
+        let mut resting = None;
         let mut found = match last {
             Some(last) => again(last, beta).or_else(|_| {
                 *self.last.borrow_mut() = None;
                 checked = false;
                 first()
             }),
-            None => first(),
+            None => match self.resting_path(beta, coupling, options) {
+                None => first(),
+                Some(mut own) => {
+                    let beside = self.path_beside(&own.path, beta, coupling, options);
+                    Ok(if let Some(mut path) = beside {
+                        path.calls += std::mem::take(&mut own.path.calls);
+                        *self.last.borrow_mut() = Some((beta, Start::of_path(&path, beta)));
+                        resting = Some(own);
+                        path
+                    } else {
+                        self.keep_resting(own, beta)
+                    })
+                }
+            },
         };
         if let Err(refusal) = &found {
             if self.refused.borrow_mut().settle(beta, refusal) {
@@ -7275,7 +7469,7 @@ impl ThermalPaths for Channel<'_> {
         }
         let mut found = found?;
         if !checked {
-            found = self.lowest_path(found, beta, coupling, options)?;
+            found = self.lowest_path(found, resting, beta, coupling, options)?;
         }
         self.require_symmetry(&found)?;
         let judged = (beta, found.orbit.action(), self.second(beta));
@@ -7699,7 +7893,7 @@ mod tests {
                         beta,
                         1e-4,
                         &channel.options(beta),
-                        true,
+                        Effort::Everything,
                     )
                     .is_ok()
             })
@@ -7835,7 +8029,11 @@ mod tests {
         let molecule = pyramid([LIGHT; 3], false);
         let channel = &molecule.channels(Rotation::Without).unwrap()[0];
         let beta = 1.0 / (KB_HARTREE * 300.0);
-        let closed = flat_path(channel, beta, 2).log_rate;
+        let path = flat_path(channel, beta, 2);
+        let correlation = channel.correlation(beta).unwrap();
+        let action = correlation.action(&channel.harmonic_path(&correlation).unwrap());
+        assert!((action - path.orbit.action()).abs() < 1e-8, "{action}");
+        let closed = path.log_rate;
         let [reactant, product] = channel.internal.clone();
         let masses = vec![1.0; reactant.gradient.len()];
         let mut pair = DiabaticPair::new(reactant, product, 1.0, 1.0, masses, beta).unwrap();
@@ -8072,6 +8270,7 @@ mod tests {
             share,
             hop: vec![0.0],
             turning: [vec![0.0], vec![0.0]],
+            path: None,
         };
         let moved = |last: f64, old: f64, new: f64| {
             let found = start(last).moved(&start(old), &start(new));
@@ -9016,6 +9215,49 @@ mod tests {
         assert!((row.rate_per_s.unwrap().ln() - log).abs() < 1e-9);
     }
 
+    /// From the crossing point the search for the path of the first molecule took 45 000 calls. In
+    /// the second one it was there after 5 000, and the search on the next mesh took 430 000 to
+    /// come back to it. The exact numbers are from the same program as above.
+    #[test]
+    fn a_cold_path_that_is_far_from_the_crossing_point_takes_few_calls() {
+        let early_bump = (
+            [
+                0.177_138_44,
+                1.086_000_1,
+                2.240_141_1,
+                0.025_834_286,
+                2.745_678_9,
+            ],
+            [
+                [-0.001_486_352, 2.154_517_1, 0.076_631_271],
+                [0.002_862_548_5, 3.086_318_2, 0.261_116_71],
+            ],
+        );
+        let deep_dip = (
+            [
+                0.244_091_16,
+                0.710_489_22,
+                2.311_196_2,
+                0.020_702_627,
+                4.795_956_5,
+            ],
+            [
+                [0.0, 2.311_196_2, 1.0],
+                [-0.014_906_23, 3.310_994_1, 0.133_900_31],
+            ],
+        );
+        for ((shape, bumps), temperature, exact, action) in [
+            (early_bump, 75.0, 13.875, 17.13),
+            (deep_dip, 50.0, 13.923, 13.59),
+        ] {
+            let molecule = bond_with_bumps(2.014_101_78, shape, bumps);
+            let row = molecule.thermal_row(temperature, 10.0 * INVERSE_CM);
+            assert_right(&row, exact);
+            assert!((row.action.unwrap() - action).abs() < 0.01, "{row:?}");
+            assert!(row.engine_calls < Some(4_488), "{:?}", row.engine_calls);
+        }
+    }
+
     /// Where the two paths of a molecule change over, the instanton says so. The exact numbers are from
     /// the same program as above.
     #[test]
@@ -9143,7 +9385,7 @@ mod tests {
             ..options.clone()
         };
         let before = molecule.engine_calls().unwrap();
-        let found = channel.lowest_path(first, beta, coupling, &steps);
+        let found = channel.lowest_path(first, None, beta, coupling, &steps);
         let error = found.err().unwrap();
         assert_eq!(refusal_kind(&error), "numerical-refusal");
         let text = error.to_string();
@@ -9178,7 +9420,7 @@ mod tests {
             let first = channel.solve(start, beta, coupling, &options).unwrap();
             *channel.second.borrow_mut() = Some((beta, SecondPath::Above(1.0)));
             channel
-                .lowest_path(first, beta, coupling, &options)
+                .lowest_path(first, None, beta, coupling, &options)
                 .unwrap();
             channel.second(beta)
         };

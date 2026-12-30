@@ -470,7 +470,7 @@ fn eckart_thermal(tau: f64, hbar: f64) -> Result<f64, SiError> {
     Ok(tau / hbar * total)
 }
 
-fn matched_record() -> Result<serde_json::Value, SiError> {
+fn matched_record() -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let lambda = 2.0_f64.sqrt();
     let c = 2.0 * std::f64::consts::PI / lambda;
     let nf = saddle_normal_form(lambda, &[], &[0.0], &[16.0])?;

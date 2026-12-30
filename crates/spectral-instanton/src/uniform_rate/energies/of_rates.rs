@@ -73,6 +73,18 @@ struct Rates {
     colder: i32,
 }
 
+/// Integral of `√(1 + quantum/E)` over the energies from `least` to `most`. The root has no
+/// bound at the level, and a value of it there says nothing about a step of the sum.
+fn grown(quantum: f64, least: f64, most: f64) -> f64 {
+    if most - least < 1.0e-6 * most {
+        return (most - least) * (1.0 + quantum / most).sqrt();
+    }
+    let below = |energy: f64| {
+        (energy * (energy + quantum)).sqrt() + quantum * (energy / quantum).sqrt().asinh()
+    };
+    below(most) - below(least)
+}
+
 impl Threshold {
     fn moments_of(&self, curve: &Curve, beta: f64) -> Result<Moments, SiError> {
         let mut ln = [0.0; 3];
@@ -290,9 +302,11 @@ impl Threshold {
                 crosses = true;
                 break;
             }
-            let weight = here.variance * own * width * (here.ln_density(own, beta) - unit).exp();
-            sum += weight;
-            bound += weight * (1.0 + quantum / here.mean.max(f64::MIN_POSITIVE)).sqrt();
+            let wide = here.variance * own * width;
+            let density = (here.ln_density(own, beta) - unit).exp();
+            let least = (here.mean - 0.5 * wide).max(0.0);
+            sum += density * wide;
+            bound += density * grown(quantum, least, here.mean + 0.5 * wide);
             end = Some((own, here));
         }
         let Some((last, coldest)) = end else {
@@ -308,9 +322,13 @@ impl Threshold {
         let warmer = (0.5 * PI * warmest.variance).sqrt()
             * (warmest.ln_density(hot, beta) - unit + ln_erfcx(start)?).exp();
         let at_end = (coldest.ln_density(last, beta) - unit).exp();
+        let mut inside = sum;
         let colder = if crosses {
             // The level can lie inside the last cell.
-            at_end * (coldest.mean - 0.5 * coldest.variance * last * width)
+            let left = coldest.mean - 0.5 * coldest.variance * last * width;
+            bound += at_end * grown(quantum, 0.0, left.max(0.0));
+            inside += at_end * left;
+            at_end * left
         } else {
             at_end * self.colder(coldest, (last - beta).max(0.0), None)?.0[0]
         };
@@ -324,7 +342,7 @@ impl Threshold {
         let own = Some(self.moments_of(&curve, beta)?).filter(|own| own.variance > 0.0);
         Ok(Integral {
             ln: all.ln(),
-            threshold: 2.0 * (bound / sum).ln(),
+            threshold: 2.0 * (bound / inside).ln(),
             open: (TAIL * tails / all).ln_1p(),
             own,
             below: own.is_some_and(|own| own.mean < self.heat(beta)),
@@ -371,6 +389,43 @@ mod tests {
 
     fn with_all(ratio: f64) -> Result<f64, SiError> {
         Ok(exact(ratio * BETA_C, -WELL))
+    }
+
+    #[test]
+    fn the_growth_over_a_step_is_that_of_its_parts() {
+        let quantum = 3.0e-4;
+        let parts = |from: f64, to: f64| -> f64 {
+            let at = |i: usize| from + (to - from) * i as f64 / 7.0;
+            (0..7).map(|i| grown(quantum, at(i), at(i + 1))).sum()
+        };
+        for (from, to) in [(0.0, 1.0e-5), (1.0e-3, 1.4e-3), (0.0, 0.02)] {
+            let whole = grown(quantum, from, to);
+            assert!((whole - parts(from, to)).abs() < 1.0e-9 * whole, "{from}");
+        }
+        assert!((grown(quantum, 0.0, 1.0e-5) / 1.0e-5 - 11.015_008).abs() < 1.0e-6);
+        let narrow = grown(quantum, 1.0e-2, 1.0e-2 + 1.0e-9) / 1.0e-9;
+        assert!((narrow - 1.03_f64.sqrt()).abs() < 1.0e-6);
+    }
+
+    /// The step of the sum that has the level in it is a part of the bar like the others.
+    #[test]
+    fn the_bar_does_not_depend_on_where_the_points_lie() {
+        let beta = 3.0 * BETA_C;
+        let bar = |warmest: f64| {
+            let known = |ratio: &f64| Known {
+                beta: ratio * BETA_C,
+                ln_kappa: exact(ratio * BETA_C, -WELL),
+            };
+            let ratios = [warmest, 1.06, 1.325, 1.656, 2.07, 2.588, 3.0];
+            let rates: Vec<Known> = ratios.iter().map(known).collect();
+            let curve = Curve::through(&rates).expect("curve");
+            let own = threshold().moments_of(&curve, beta).expect("moments");
+            let found = threshold().over_rates(&rates, beta, own.ln_weight);
+            found.expect("integral").threshold
+        };
+        let mut bars = [0.85, 0.8502, 0.8504, 0.8506, 0.8508].map(bar);
+        bars.sort_by(f64::total_cmp);
+        assert!(bars[4] - bars[0] < 0.01, "{bars:?}");
     }
 
     #[test]

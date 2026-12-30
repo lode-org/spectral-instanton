@@ -43,6 +43,9 @@ pub(super) struct Level {
     /// Whether it may be the level of a bound reactant. That one reacts from single
     /// levels and not from every energy above the lowest one.
     pub bound: bool,
+    /// How far the lowest level with an odd `J` lies above `energy` for each reactant.
+    /// Zero where it has none of its own.
+    pub odd: [f64; 2],
 }
 
 impl Level {
@@ -53,6 +56,7 @@ impl Level {
             bar,
             free_rotations: None,
             bound: false,
+            odd: [0.0; 2],
         }
     }
 
@@ -62,6 +66,7 @@ impl Level {
             bar: end.level_bar_hartree,
             free_rotations: Some(end.free_rotations),
             bound: end.well,
+            odd: [0.0; 2],
         }
     }
 }
@@ -182,6 +187,10 @@ pub struct LevelSummary {
     /// `β/β_c` of the orbits behind `shift`, without the one of the row.
     pub orbits_at: Vec<f64>,
     pub refusal: Option<String>,
+    /// How much lower `ln κ` is from each level of [`Level::odd`] up. `None` where the
+    /// energies of the rate are not known.
+    #[serde(skip)]
+    pub(super) if_odd: Option<[f64; 2]>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -349,6 +358,7 @@ pub(super) fn cut<P: Pes>(
                     }
                 }
                 let beside = outside.as_ref().and_then(Option::as_ref);
+                let if_odd = &mut summary.if_odd;
                 let (energies, calls) = counted(pes, &mut monitor, |pes| {
                     let (threshold, _) = saddle
                         .as_ref()
@@ -385,6 +395,10 @@ pub(super) fn cut<P: Pes>(
                         orbit.map_err(SiError::runtime)
                     })?;
                     let moved = energies.if_level_moves(level.bar)?;
+                    if level.odd != [0.0; 2] {
+                        let [first, second] = level.odd.map(|above| energies.if_level_moves(above));
+                        *if_odd = Some([first?, second?]);
+                    }
                     Ok(Found::Cut(energies, moved, beside.is_some()))
                 });
                 if let Some(crossover) = &mut report.crossover {

@@ -4,10 +4,12 @@
 H + H2 on a Sato (LEPS) surface: an atom, a linear reactant and a linear
 saddle. The rearrangement of four Lennard-Jones atoms: a unimolecular reaction
 with a nonlinear reactant and saddle. The values are the references of the
-tests of `workflow::rate_constant`.
+tests of `workflow::rate_constant`, with the quantum rotation and with the
+classical one. The sums over the rotational levels of H2, D2 and HD are those of
+`workflow::rotor`.
 """
 
-from itertools import combinations
+from itertools import combinations, product
 
 import mpmath as mp
 
@@ -62,7 +64,27 @@ def frequencies(potential, x, mass, zeros):
     return [mp.sqrt(v) for v in kept if v > 0], [v for v in kept if v < 0]
 
 
-def log_partition(freqs, x, mass, beta, linear):
+def levels(y, first=0, step=1):
+    """Sum over J = first, first + step, ... at beta B = y."""
+    last = int(mp.sqrt(100 / y)) + 10
+    return mp.fsum(
+        (2 * j + 1) * mp.exp(-y * j * (j + 1)) for j in range(first, last, step)
+    )
+
+
+def mixed(y, even_share, gas):
+    """Two equal nuclei, scaled to 1 / y in the heat. `even_share` is the part of the
+    nuclear states with even J."""
+    even, odd = levels(y, 0, 2), levels(y, 1, 2)
+    return 2 * {
+        "normal": 1 / (even_share / even + (1 - even_share) / odd),
+        "equilibrium": even_share * even + (1 - even_share) * odd,
+        "even": even,
+        "odd": odd,
+    }[gas]
+
+
+def log_partition(freqs, x, mass, beta, linear, rotation="classical"):
     """Vibrations and rotation, without the symmetry number."""
     value = -mp.fsum(mp.log(2 * mp.sinh(beta * w / 2)) for w in freqs)
     atoms = len(x) // 3
@@ -76,16 +98,25 @@ def log_partition(freqs, x, mass, beta, linear):
                 inertia[a, b] += mass * (square - y[a] * y[b])
     moments = sorted(mp.eigsy(inertia, eigvals_only=True))
     if linear:
-        return value + mp.log(2 * moments[2] / beta)
-    return value + (mp.log(mp.pi) + mp.fsum(mp.log(2 * m / beta) for m in moments)) / 2
+        y = beta / (2 * moments[2])
+        return value + mp.log({
+            "classical": lambda: 1 / y,
+            "quantum": lambda: levels(y),
+            "normal H2": lambda: mixed(y, mp.mpf(1) / 4, "normal"),
+        }[rotation]())
+    value += (mp.log(mp.pi) + mp.fsum(mp.log(2 * m / beta) for m in moments)) / 2
+    if rotation == "classical":
+        return value
+    a, b, c = (1 / (2 * m) for m in moments)
+    return value + beta / 12 * (2 * (a + b + c) - b * c / a - c * a / b - a * b / c)
 
 
 def report(name, x, barrier, rows):
     print(name)
     print("  saddle (bohr):", [mp.nstr(v, 20) for v in x])
     print("  barrier (hartree):", mp.nstr(barrier, 20))
-    for temperature, value in rows:
-        print(f"  {temperature} K: ln k = {mp.nstr(value, 18)}")
+    for temperature, rotation, value in rows:
+        print(f"  {temperature} K, {rotation} rotation: ln k = {mp.nstr(value, 18)}")
 
 
 def atom_and_diatomic():
@@ -101,15 +132,16 @@ def atom_and_diatomic():
     assert not unstable
     barrier = leps([r_ts, 2 * r_ts, r_ts]) - leps([r_h2, far, far])
     rows = []
-    for temperature in (300, 200):
+    for rotation, temperature in product(("quantum", "classical"), (300, 200)):
         beta = 1 / (KB * temperature)
         reduced = mass * 2 / 3
-        rows.append((temperature, mp.fsum([
+        of_h2 = "normal H2" if rotation == "quantum" else rotation
+        rows.append((temperature, rotation, mp.fsum([
             # Two ends of H2, and the degeneracies 2 / (2 · 1).
             mp.log(2),
             -mp.log(2 * mp.pi * beta) - beta * barrier,
-            log_partition(freqs, saddle, mass, beta, True),
-            -log_partition(freqs_h2, h2, mass, beta, True),
+            log_partition(freqs, saddle, mass, beta, True, rotation),
+            -log_partition(freqs_h2, h2, mass, beta, True, of_h2),
             mp.mpf(3) / 2 * mp.log(2 * mp.pi * beta / reduced),
             3 * mp.log(BOHR_CM) - mp.log(TIME_S),
         ])))
@@ -138,19 +170,34 @@ def four_atoms():
     assert not unstable
     barrier = energy(a, b) - lennard_jones(distances(well))
     rows = []
-    for temperature in (300, 200):
+    for rotation, temperature in product(("quantum", "classical"), (300, 200)):
         beta = 1 / (KB * temperature)
-        rows.append((temperature, mp.fsum([
+        rows.append((temperature, rotation, mp.fsum([
             # Symmetry numbers 12 and 4.
             mp.log(3),
             -mp.log(2 * mp.pi * beta) - beta * barrier,
-            log_partition(freqs, saddle, mass, beta, False),
-            -log_partition(freqs_well, well, mass, beta, False),
+            log_partition(freqs, saddle, mass, beta, False, rotation),
+            -log_partition(freqs_well, well, mass, beta, False, rotation),
             -mp.log(TIME_S),
         ])))
     report("Four Lennard-Jones atoms", saddle, barrier, rows)
 
 
+def rotors():
+    """`ln` of the rotational partition function over the classical one."""
+    print("Rotors, at beta B:")
+    for y in map(mp.mpf, ("0.01", "0.3", "1.5", "40")):
+        parts = [("every J", levels(y))]
+        for name, share in (("H2", mp.mpf(1) / 4), ("D2", mp.mpf(2) / 3)):
+            para, ortho = ("even", "odd") if share < 0.5 else ("odd", "even")
+            for gas in ("normal", "equilibrium", para, ortho):
+                label = {para: "para", ortho: "ortho"}.get(gas, gas)
+                parts.append((f"{name} {label}", mixed(y, share, gas)))
+        for name, value in parts:
+            print(f"  {mp.nstr(y, 4)} {name}: {mp.nstr(mp.log(value * y), 17)}")
+
+
 if __name__ == "__main__":
+    rotors()
     atom_and_diatomic()
     four_atoms()

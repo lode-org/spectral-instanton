@@ -54,6 +54,7 @@ mod rate_constant;
 mod reactant_level;
 pub(crate) mod remedy;
 mod resonance;
+mod rotor;
 pub(crate) mod saddle;
 mod symmetry;
 mod text;
@@ -73,6 +74,7 @@ pub use rate_constant::{
 };
 pub use reactant_level::{LevelBar, LevelSummary};
 pub use resonance::ResonanceSummary;
+pub use rotor::{NuclearSpin, RotationCount, RotationModel};
 pub use saddle::StationaryPoint;
 use remedy::{Remedies, JUMPING_ERROR, START_AGAIN, STEP_TOO_LONG, THE_DETERMINANT_NEEDS};
 use saddle::Target;

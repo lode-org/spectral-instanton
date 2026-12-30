@@ -490,6 +490,14 @@ the bend. That integral lets the top of the barrier move with the bend, of which
 has the harmonic part, so together they count it twice. On four models with a
 threefold axis such rates were too low by up to 0.4 against path-integral values.
 
+With the integral along the orbit of the temperature the rate is
+\(\ln\kappa_\mathrm{bend}+(\ln\kappa_\mathrm{uniform}-\ln\kappa_\mathrm{plain})\).
+The first term has the potential of the bend. The harmonic bend, and what is counted
+twice, are only in the bracket. The part of \(s_1\) and \(s_2\) that belongs to the
+integrated pair therefore counts with no more than the size of the bracket. The other
+soft modes are harmonic in the first term too and count in full. At and above the
+crossover there is no orbit and no bracket, and \(s_1\) stays whole.
+
 This is a size and not an expansion with a known remainder. It looks at the saddle, so
 a mode that is softer on the orbit than at the saddle is not in it.
 

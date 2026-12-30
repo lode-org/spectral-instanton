@@ -1350,6 +1350,18 @@ impl Pair {
             }));
         }
         orthonormal(&out, 2)
+    /// The pair of modes `first` and `second` at a point, in mass-weighted coordinates.
+    pub(crate) fn at_point(first: &[f64], second: &[f64]) -> Self {
+        Self {
+            beads: 1,
+            plane: first
+                .iter()
+                .zip(second)
+                .flat_map(|(a, b)| [*a, *b])
+                .collect(),
+        }
+    }
+
     }
 
     /// The share of `plane` in this pair, from 0 to 1.

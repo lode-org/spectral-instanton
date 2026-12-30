@@ -12,7 +12,7 @@ use super::{
     SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
-use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
+use crate::bend::{OtherPairs, Pair, NEAR_SPLIT, UNFINISHED};
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
@@ -170,6 +170,9 @@ pub struct UniformSummary {
     /// bars. No formula is chosen by it either.
     #[serde(skip)]
     pub soft_modes: Option<Result<f64, String>>,
+    /// The pairs of equal modes in it, each with its part.
+    #[serde(skip)]
+    pub(crate) soft_pairs: Vec<(Pair, f64)>,
     /// The same without the mode of the internal rotation of the configuration.
     #[serde(skip)]
     pub beside_rotation: Option<Result<f64, String>>,
@@ -784,6 +787,8 @@ pub(super) fn add_uniform<P: Pes>(
             if let Some(uniform) = &mut row.uniform {
                 if uniform.ln_kappa.is_some() {
                     uniform.soft_modes = Some(read(&|loose| loose.size(beta)));
+                    let pairs = loose.as_ref().ok().and_then(|loose| loose.pairs(beta).ok());
+                    uniform.soft_pairs = pairs.unwrap_or_default();
                 }
                 if !matches!(uniform.soft_modes, Some(Ok(_))) {
                     uniform.at_saddle = Some(read(&|loose| loose.at_saddle(beta)));
@@ -1002,11 +1007,36 @@ fn rests_on_uniform(row: &RateRecord) -> bool {
     })
 }
 
+/// How much of [`soft_part`] the integral over the bend holds already.
+///
+/// Along the orbit of the row the recommended rate is the integrated one and what the
+/// uniform rate has beyond the plain one. The integral takes the bend with its own
+/// potential, so the harmonic bend can only be wrong in that second part, and its size
+/// at the saddle counts up to that. The other soft modes stay harmonic in both and
+/// count in full.
+fn counted_twice(row: &RateRecord) -> f64 {
+    let is_moved = (row.recommended.as_ref())
+        .is_some_and(|best| best.formula == Formula::UniformBendIntegrated);
+    if !is_moved || is_at_rest(row) || row.straightening.is_some() {
+        return 0.0;
+    }
+    let held = || {
+        let uniform = row.uniform.as_ref()?;
+        let bend = row.bend.as_ref()?;
+        bend.integrated.ln_kappa?;
+        let pair = bend.pair.as_ref()?;
+        let (_, size) = uniform.soft_pairs.iter().find(|(own, _)| own.is(pair))?;
+        Some((size - (uniform.ln_kappa? - row.ln_kappa?).abs()).max(0.0))
+    };
+    held().unwrap_or(0.0)
+}
+
 /// What the bar of the recommended rate needs for the soft modes. `None` where the
 /// rate rests on neither the uniform one nor the integral over a rotation.
 fn needed_part(row: &RateRecord) -> Option<Result<f64, &str>> {
     if rests_on_uniform(row) {
-        soft_part(row)
+        let twice = counted_twice(row);
+        soft_part(row).map(|part| part.map(|part| part - twice))
     } else if rests_on_rotation(row) {
         row.uniform.as_ref()?.beside_rotation.as_ref().map(borrowed)
     } else {
@@ -1018,7 +1048,8 @@ fn needed_part(row: &RateRecord) -> Option<Result<f64, &str>> {
 /// where it rests on the uniform one. Where it is unknown [`mark_uncertain`] has the
 /// bar and the warning. A rate with the integral over a bend or an internal
 /// rotation gets it too: the orbits of the family have a part of what the integral
-/// takes off, and with a bend it was up to 0.4 too low.
+/// takes off, and with a bend it was up to 0.4 too low. What a bend integrated along
+/// the orbit of the row holds of it is left out, see [`counted_twice`].
 ///
 /// The integral over a rotation on top of the plain rate needs no orbit of the
 /// family. It holds the potential of the rotated mode and the path that relaxes in
@@ -2807,6 +2838,61 @@ pub(super) mod tests {
         integrated.integrated.ln_kappa = Some(78.0);
         integrated.integrated.bar.total = Some(0.02);
         assert!(warning(&turn("uniform"), &with(None, Some(integrated))).is_none());
+    }
+
+    /// The bend and another pair of equal modes, with 0.5 and 0.2 of the size.
+    #[test]
+    fn a_bend_with_its_own_integral_counts_once() {
+        let mode = |k: usize| {
+            let mut mode = [0.0; 4];
+            mode[k] = 1.0;
+            mode
+        };
+        let pairs = [
+            (Pair::at_point(&mode(2), &mode(3)), 0.2),
+            (Pair::at_point(&mode(0), &mode(1)), 0.5),
+        ];
+        let bar = |change: fn(&mut RateRecord), ratio: f64, uniform: f64| {
+            let mut row = row(2.0, 1.0);
+            let turned = [[0.8, -0.6, 0.0, 0.0], [0.6, 0.8, 0.0, 0.0]];
+            let bend = row.bend.as_mut().expect("the integral");
+            bend.pair = Some(Pair::at_point(&turned[0], &turned[1]));
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(uniform),
+                bar: UniformBar {
+                    total: Some(0.1),
+                    ..UniformBar::default()
+                },
+                temperature_ratio: ratio,
+                soft_modes: Some(Ok(0.7)),
+                soft_pairs: pairs.to_vec(),
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(best(Formula::UniformBendIntegrated, uniform - 1.0));
+            change(&mut row);
+            charge_soft_modes(&mut row);
+            row.recommended.and_then(|best| best.bar).expect("a bar")
+        };
+        let near = |value: f64, expected: f64| assert!((value - expected).abs() < 1e-12, "{value}");
+        let whole = 0.1 + 0.7;
+        for uniform in [1.9, 2.1] {
+            near(bar(|_| (), 0.9, uniform), 0.1 + 0.2 + 0.1);
+        }
+        // The two rates are further apart than the size.
+        near(bar(|_| (), 0.9, 1.2), whole);
+        // The path rests at the saddle.
+        near(bar(|_| (), 1.1, 1.9), whole);
+        let changes: [fn(&mut RateRecord); 6] = [
+            |row| row.ln_kappa = None,
+            |row| row.bend.as_mut().expect("the integral").pair = None,
+            |row| row.bend.as_mut().expect("the integral").integrated.ln_kappa = None,
+            |row| row.uniform.as_mut().expect("a rate").soft_pairs.truncate(1),
+            |row| row.straightening = Some(StraighteningSummary::default()),
+            |row| row.recommended.as_mut().expect("a rate").formula = Formula::Uniform,
+        ];
+        for change in changes {
+            near(bar(change, 0.9, 1.9), whole);
+        }
     }
 
     #[test]

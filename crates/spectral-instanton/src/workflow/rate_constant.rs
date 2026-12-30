@@ -41,7 +41,7 @@ use crate::{ColdSystem, DirectionalProduct, Pes, PesDeriv, Phase, SiError, AMU, 
 const ATOMIC_UNIT_OF_TIME_S: f64 = 2.418_884_326_585_7e-17;
 /// CODATA 2018.
 pub(super) const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_20;
-const HARTREE_TO_KCAL_MOL: f64 = 627.509_474;
+pub(super) const HARTREE_TO_KCAL_MOL: f64 = 627.509_474;
 
 /// Default of `separation_angstrom`.
 const SEPARATION: f64 = 20.0;
@@ -861,6 +861,10 @@ impl Reaction {
         let one = self.counts_saddles().then_some(1.0);
         let (recommended, bar) = match formula {
             _ if crossover::is_at_rest(row) => (one, 0.0),
+            // It holds both images of the saddle, whatever the orbit of the row is.
+            Some(Formula::TwoPasses) if row.second_pass.as_ref().is_some_and(|both| both.image) => {
+                (one, 0.0)
+            }
             Some(
                 Formula::BendIntegrated
                 | Formula::UniformBendIntegrated
@@ -868,7 +872,10 @@ impl Reaction {
             ) => (one, 0.0),
             Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => (turned, 0.0),
             _ if crossover::plain(row).is_some() => (own, excess),
-            Some(Formula::Plain | Formula::Uniform | Formula::FromReactantLevel) | None => {
+            Some(
+                Formula::Plain | Formula::Uniform | Formula::TwoPasses | Formula::FromReactantLevel,
+            )
+            | None => {
                 let colder = (rows.iter())
                     .filter(|other| other.temperature_k < row.temperature_k)
                     .filter(|other| crossover::plain(other).is_some())

@@ -293,6 +293,7 @@ mod twoloop;
 mod thimble;
 mod uniform_crossover;
 mod uniform_rate;
+mod two_passes;
 mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;

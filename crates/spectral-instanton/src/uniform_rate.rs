@@ -158,8 +158,12 @@ impl CrossoverBar {
 
     /// `self`, unless a `change` with the model is too large for a value.
     fn checked(self, change: f64) -> Result<Self, SiError> {
+        self.checked_within(change, MODEL_LIMIT)
+    }
+
+    fn checked_within(self, change: f64, limit: f64) -> Result<Self, SiError> {
         let model = change.max(self.orbits);
-        if model <= MODEL_LIMIT && self.total().is_finite() {
+        if model <= limit && self.total().is_finite() {
             return Ok(self);
         }
         Err(SiError::runtime(format!(
@@ -771,7 +775,7 @@ fn quieter_rate<P: Pes>(
     })
 }
 
-fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
+pub(crate) fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
     let map = ChirpMap::from_parts(
         rate.map == ColdMap::Plain,
         rate.theta_star,
@@ -842,6 +846,52 @@ impl OwnOrbit {
             [gap, depth],
             [ln_kappa, bar, 0.0],
         )
+    }
+
+    /// Energy of the saddle above that of the orbit, the derivative of the action gap by `β`.
+    pub(crate) fn depth(&self, beta_c: f64) -> f64 {
+        let ratio = self.ratio;
+        self.action_gap / beta_c * (self.slope + (1.0 + ratio) / (ratio * (ratio - 1.0)))
+    }
+
+    /// A path that is not the orbit of one saddle, with its own crossover. `gap` is
+    /// the action of its path at rest minus that of the path, and `depth` the
+    /// derivative of it by `β`.
+    pub(crate) fn of_values(
+        [beta, beta_c]: [f64; 2],
+        [gap, depth]: [f64; 2],
+        [ln_kappa, bar]: [f64; 2],
+        next_order: f64,
+    ) -> Result<Self, SiError> {
+        let ratio = beta / beta_c;
+        let delta = ratio - 1.0;
+        if !(delta > 0.0 && gap > 0.0 && depth > 0.0) {
+            return Err(SiError::runtime(
+                "the path does not lie below the barrier on the cold side of its crossover",
+            ));
+        }
+        let ln_a = gap.ln() + ratio.ln() - 2.0 * delta.ln();
+        let own = Self {
+            ratio,
+            ln_kappa,
+            bar,
+            tolerance: 0.0,
+            action_gap: gap,
+            ln_a,
+            slope: beta_c * depth / gap - (1.0 + ratio) / (ratio * delta),
+            h: (ln_kappa - gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
+            next_order,
+            next_order_here: next_order,
+            force_noise: None,
+        };
+        if [own.ln_a, own.slope, own.h, own.next_order]
+            .iter()
+            .all(|value| value.is_finite())
+        {
+            Ok(own)
+        } else {
+            Err(SiError::runtime("the path gave a value that is not finite"))
+        }
     }
 
     fn read<P: Pes>(
@@ -923,8 +973,15 @@ impl OwnOrbit {
     /// over, without a step in the temperature. Elsewhere the distance between
     /// the two is a part of the bar.
     pub fn uniform(&self) -> Result<CrossoverRate, SiError> {
-        let mut rate = self.of_this_orbit()?;
-        if let Ok(moved) = self.moved().of_this_orbit() {
+        self.uniform_with_share(1.0)
+    }
+
+    /// [`Self::uniform`] for a value that has only this `share` in a rate, so that what
+    /// it leaves open may be larger by as much.
+    pub(crate) fn uniform_with_share(&self, share: f64) -> Result<CrossoverRate, SiError> {
+        let limit = MODEL_LIMIT / share;
+        let mut rate = self.of_this_orbit(limit)?;
+        if let Ok(moved) = self.moved().of_this_orbit(limit) {
             let change = (moved.ln_kappa - rate.ln_kappa).abs();
             rate.bar.numerical = self.bar.max(self.tolerance + change);
         }
@@ -941,7 +998,7 @@ impl OwnOrbit {
         }
     }
 
-    fn of_this_orbit(&self) -> Result<CrossoverRate, SiError> {
+    fn of_this_orbit(&self, limit: f64) -> Result<CrossoverRate, SiError> {
         let shape = Shape::alone(self);
         let steady = Shape {
             ln_a: vec![self.ln_a],
@@ -949,8 +1006,8 @@ impl OwnOrbit {
         };
         faded(
             shape.held_weight(self.ratio),
-            || self.held(&shape, &steady),
-            || self.multiplied(&shape, &steady),
+            || self.held(&shape, &steady, limit),
+            || self.multiplied(&shape, &steady, limit),
         )
     }
 
@@ -964,14 +1021,14 @@ impl OwnOrbit {
         }
     }
 
-    fn held(&self, shape: &Shape, steady: &Shape) -> Result<CrossoverRate, SiError> {
+    fn held(&self, shape: &Shape, steady: &Shape, limit: f64) -> Result<CrossoverRate, SiError> {
         let (ln_kappa, zero_point_push) = shape.held(self.ratio)?;
         let change = shape.held_change(steady, self.ratio)?;
         Ok(CrossoverRate {
             ln_kappa,
             bar: self
                 .part(change, shape.held_open(ln_kappa, self.ratio))
-                .checked(change)?,
+                .checked_within(change, limit)?,
             zero_point_push,
             neighbours_plain: None,
         })
@@ -979,7 +1036,12 @@ impl OwnOrbit {
 
     /// The rate that multiplies with the factor, or with the second order of the
     /// zero-point energy.
-    fn multiplied(&self, shape: &Shape, steady: &Shape) -> Result<CrossoverRate, SiError> {
+    fn multiplied(
+        &self,
+        shape: &Shape,
+        steady: &Shape,
+        limit: f64,
+    ) -> Result<CrossoverRate, SiError> {
         let deep = self.action_gap > DEEP_GAP;
         let push = shape.push(self.ratio);
         let with_push = if deep {
@@ -1024,7 +1086,7 @@ impl OwnOrbit {
             } else {
                 pushed + kept * (value - pushed)
             },
-            bar: self.part(change, open).checked(change)?,
+            bar: self.part(change, open).checked_within(change, limit)?,
             zero_point_push: (1.0 - kept) * share,
             neighbours_plain: None,
         })
@@ -1230,6 +1292,20 @@ impl CrossoverFamily {
             next_order,
             paths,
         })
+    }
+
+    /// The family of one path, for a path that has no relatives.
+    pub(crate) fn of_one(orbit: OwnOrbit, beta_c: f64) -> Self {
+        Self {
+            beta_c,
+            orbits: vec![orbit],
+            refused: vec![],
+            fit: Shape::alone(&orbit),
+            dropped: vec![],
+            moved: vec![Shape::alone(&orbit.moved())],
+            next_order: vec![orbit.next_order],
+            paths: vec![],
+        }
     }
 
     /// `ln κ` from the integral over the unstable mode of the barrier with its quartic part,

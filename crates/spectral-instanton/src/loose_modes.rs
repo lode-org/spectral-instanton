@@ -414,6 +414,25 @@ impl LooseModes {
     /// Such a rate is far below the crossover, where the zero-point part of a mode
     /// that is mostly quartic is the larger one. It is in here.
     pub fn size_beside(&self, beta: f64, slope: &[f64], drop: Option<f64>) -> Result<f64, SiError> {
+        self.beside(beta, slope, drop, |mode| mode.quantum_shift(beta).abs())
+    }
+
+    /// The same for a rate that is exact along the coordinate and rests on the uniform
+    /// formula, whose bar has the classical part of the modes only, as [`Self::size`].
+    pub fn size_across(&self, beta: f64, slope: &[f64]) -> Result<f64, SiError> {
+        self.beside(beta, slope, None, |mode| {
+            mode.shift(beta).abs() * mode.classical(beta)
+        })
+    }
+
+    /// `own` is what a mode does at the saddle that does not move the coordinate.
+    fn beside(
+        &self,
+        beta: f64,
+        slope: &[f64],
+        drop: Option<f64>,
+        own: impl Fn(&Mode) -> f64,
+    ) -> Result<f64, SiError> {
         let moves: Vec<f64> = (self.all.values.iter().zip(&self.all.vectors))
             .map(|(value, vector)| {
                 let parts = vector.iter().zip(slope).zip(&self.root);
@@ -452,7 +471,7 @@ impl LooseModes {
             let taken = share * mode.taken;
             let left = on_path.map_or(left, |path| left.max(path.min(taken)));
             let of_path = self.of_path(left, taken, beta)?;
-            sum += share * mode.quantum_shift(beta).abs() + of_path * mode.classical(beta);
+            sum += share * own(mode) + of_path * mode.classical(beta);
         }
         finite(sum)
     }

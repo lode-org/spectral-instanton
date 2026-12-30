@@ -36,6 +36,7 @@ use crate::{
 };
 use crate::forcegate::{LARGEST_ENERGY_JUMP, SMALLEST_GRADIENT_JUMP, WRONG_STATE};
 use crate::orbit_hessians::Missed;
+use crate::two_passes::Probe;
 use crate::orbit_file::{self, CosineOrbit, OrbitAtoms, OrbitFile};
 
 pub(crate) const FOUR_CALL_STEP_BOHR: f64 = 5.0e-3;
@@ -55,6 +56,7 @@ mod reactant_level;
 pub(crate) mod remedy;
 mod resonance;
 pub(crate) mod saddle;
+mod second_pass;
 mod symmetry;
 mod text;
 mod torsion;
@@ -67,6 +69,7 @@ pub use crossover::{
     CrossoverSummary, FailedOrbit, Formula, Recommendation, UniformBar, UniformCalls,
     UniformSummary,
 };
+pub use second_pass::{SecondPassBar, SecondPassReport, SecondPassSummary};
 pub use rate_constant::{
     RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
     RowRateConstants, SpeciesSummary,
@@ -419,6 +422,10 @@ pub struct WorkflowReport {
     /// The crossover and the orbits behind `uniform`. `None` when the command
     /// or the configuration does not ask for the uniform rate.
     pub crossover: Option<CrossoverSummary>,
+    /// The second pass next to the saddle of the rates. Absent where the orbits point
+    /// to none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_pass: Option<SecondPassReport>,
     pub results: Vec<RateRecord>,
     /// What no bar of `recommended`, `uniform` or a rate constant has a part for.
     /// Absent where nothing is across the path.
@@ -490,6 +497,10 @@ pub struct RateRecord {
     /// saddle, or straight beside a bent one. `None` where both have one shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub straightening: Option<StraighteningSummary>,
+    /// The rate over this pass and a second one next to it. Absent where the orbits
+    /// point to no second pass.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub second_pass: Option<SecondPassSummary>,
     /// The rate integrated over an internal rotation and the Gaussian rate,
     /// side by side. `None` when the configuration names no rotation.
     pub internal_rotation: Option<RotationSummary>,
@@ -1294,11 +1305,12 @@ impl TotalEvaluations {
         let estimate = (row.bend_estimate.as_ref()).map(|estimate| estimate.evaluations);
         let straightening = (row.straightening.as_ref()).map(|bend| bend.evaluations);
         let resonance = (row.resonance.as_ref()).map(|check| check.evaluations);
+        let second = (row.second_pass.as_ref()).map(|second| second.evaluations);
         let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
             .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
             .chain(
                 (uniform.into_iter().chain(estimate))
-                    .chain(straightening.into_iter().chain(resonance))
+                    .chain(straightening.into_iter().chain(resonance).chain(second))
                     .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
             );
         let mut total = Self::default();
@@ -1488,6 +1500,7 @@ pub fn execute(
         saddle: None,
         provenance,
         crossover: None,
+        second_pass: None,
         results: Vec::new(),
         bar_leaves_out: None,
         rate_constant: None,
@@ -1571,6 +1584,7 @@ fn run_surface(
                         bend: None,
                         bend_estimate: None,
                         straightening: None,
+                        second_pass: None,
                         total_evaluations: None,
                         internal_rotation: None,
                         anharmonic: None,
@@ -3220,7 +3234,19 @@ fn run_rows<P: Pes>(
         .max_by(|a, b| a.ln_kappa_error.total_cmp(&b.ln_kappa_error))
         .cloned();
     let config = if any_limited { &loosened } else { config };
-    crossover::add_uniform(
+    let probes: Vec<Option<Probe>> = (orbits.iter())
+        .zip(&report.results)
+        .map(|(rate, row)| {
+            let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+            let rate = rate.as_ref()?;
+            Some(Probe {
+                orbit: crate::uniform_rate::path_of(rate).ok()?,
+                beta,
+                depth: (rate.b_int - rate.action) / beta,
+            })
+        })
+        .collect();
+    let (family, soft) = crossover::add_uniform(
         config,
         pes,
         &system,
@@ -3235,6 +3261,17 @@ fn run_rows<P: Pes>(
         orbits,
         &lost_to_noise,
         &mut saddle_hessian,
+        report,
+        &mut monitor,
+    );
+    second_pass::add(
+        config,
+        pes,
+        &system,
+        &probes,
+        family.as_ref(),
+        soft,
+        &saddle_hessian,
         report,
         &mut monitor,
     );
@@ -3805,6 +3842,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         bend: None,
         bend_estimate: None,
         straightening: None,
+        second_pass: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -3835,6 +3873,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         bend: None,
         bend_estimate: None,
         straightening: None,
+        second_pass: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -8171,6 +8210,7 @@ mod tests {
             bend: None,
             bend_estimate: None,
             straightening: None,
+            second_pass: None,
             total_evaluations: None,
             internal_rotation: None,
             anharmonic: None,
@@ -8921,6 +8961,7 @@ mod tests {
             },
             bend_estimate: None,
             straightening: None,
+            second_pass: None,
             total_evaluations: None,
             evaluations: Evaluations {
                 hvp_step_bohr: None,
@@ -9136,6 +9177,7 @@ mod tests {
                 thread_policy: "serial".to_string(),
             },
             crossover: None,
+            second_pass: None,
             results: vec![row],
             bar_leaves_out: None,
             rate_constant: None,

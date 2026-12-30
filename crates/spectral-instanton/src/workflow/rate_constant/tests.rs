@@ -567,6 +567,7 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
             thread_policy: String::new(),
         },
         crossover: None,
+        second_pass: None,
         results: Vec::new(),
         bar_leaves_out: None,
         rate_constant: None,
@@ -1125,7 +1126,7 @@ impl Chain {
 
     /// Energy, gradient and the product of the Hessian with `v`.
     fn all(&self, x: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
-        let (mut energy, mut gradient, mut product) = (0.0, vec![0.0; 12], vec![0.0; 12]);
+        let (mut energy, mut gradient, mut product) = (0.0, vec![0.0; x.len()], vec![0.0; x.len()]);
         for Spring { k, at, parts } in &self.0 {
             let bonds: Vec<_> = (parts.iter())
                 .map(|&(i, j, share)| {
@@ -1160,7 +1161,7 @@ impl Chain {
 
 impl Pes for Chain {
     fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, _: u8) -> PesDeriv {
-        let all = |x| self.all(x, &[0.0; 12]);
+        let all = |x: &[f64]| self.all(x, &vec![0.0; x.len()]);
         let (energy, gradients): (Vec<_>, Vec<_>) =
             (xs.chunks(n_dof)).map(|x| (all(x).0, all(x).1)).unzip();
         PesDeriv {
@@ -1307,6 +1308,222 @@ fn the_rate_constants_count_the_orbits_of_each_saddle() {
     for k in [k.recommended.unwrap(), k.plain_instanton.unwrap()] {
         assert!(k.bar.unwrap() >= bar + excess);
     }
+}
+
+/// Hydrogen that leaves a diatomic from the side, over a barrier in the sum of its two
+/// distances, with a pass at either end, `ridge` between them in kcal/mol, and a path that
+/// leans to the other pass by `lean`.
+fn hop_row(ends: [f64; 2], surface: [f64; 2], temperature: f64) -> RateRecord {
+    let number = if ends[0] == ends[1] { 2.0 } else { 1.0 };
+    let mut report = hop_beside(ends, &[], surface, temperature, [1.0, number]);
+    let place = report.second_pass.as_ref().expect("a second pass");
+    assert_eq!((place.image, &place.refusal), (number == 2.0, &None));
+    report.results.remove(0)
+}
+
+/// The same with atoms of the masses `beside` that watch, in the plane that mirrors one end to
+/// the other. Two of them, on either side, hold the hydrogen in that of the three.
+fn hop_beside(
+    ends: [f64; 2],
+    beside: &[f64],
+    [ridge, lean]: [f64; 2],
+    temperature: f64,
+    [saddle, well]: [f64; 2],
+) -> WorkflowReport {
+    const KCAL: f64 = 1.0 / 627.509_5;
+    const APART: f64 = 0.68;
+    const BOND: f64 = 2.6;
+    const SUM: f64 = 4.8;
+    let (high, wide, ridge, lean) = (10.5 * KCAL, 1.09_f64, ridge * KCAL, lean * KCAL);
+    let spring = |k: [f64; 3], at, away: f64| Spring {
+        k,
+        at,
+        parts: vec![(0, 1, 1.0 + away), (0, 2, 1.0 - away)],
+    };
+    let (part, back) = (lean / 6.0, lean * APART * APART / 0.01);
+    let mut pes = Chain(vec![
+        spring(
+            [-high / wide.powi(2), 0.0, 0.25 * high / wide.powi(4)],
+            SUM,
+            0.0,
+        ),
+        Spring {
+            k: [-4.0 * ridge / APART.powi(2), 0.0, ridge / APART.powi(4)],
+            at: 0.0,
+            parts: vec![(0, 1, 1.0), (0, 2, -1.0)],
+        },
+        Spring {
+            k: [0.22, 0.0, 0.0],
+            at: BOND,
+            parts: vec![(1, 2, 1.0)],
+        },
+        // The path leans towards the other pass, and both saddles stay in their places.
+        spring([0.0, part, 0.0], SUM, 1.0),
+        spring([0.0, part, 0.0], SUM, -1.0),
+        spring([-0.01, -2.0 * part, 0.0], SUM, 0.0),
+        spring([0.01, 0.0, 0.0], SUM + back, 0.0),
+    ]);
+    let (r, s) = (0.5 * (SUM + APART), 0.5 * (SUM - APART));
+    let y = 0.5 * (r * r - s * s) / BOND;
+    let x = (r * r - (y + 0.5 * BOND).powi(2)).sqrt();
+    let watching: Vec<[f64; 3]> = (0..beside.len())
+        .map(|i| match i {
+            0 => [x + 0.2, 0.0, 4.0],
+            1 => [x, 0.0, -4.3],
+            _ => {
+                let (turn, far) = (0.5 * i as f64 - 0.7, 4.0 + 3.0 * (i % 2) as f64);
+                [-far * turn.sin(), 0.0, far * turn.cos()]
+            }
+        })
+        .collect();
+    let place = |x: f64| {
+        let three = [x, y, 0.0, 0.0, -0.5 * BOND, 0.0, 0.0, 0.5 * BOND, 0.0];
+        [three.to_vec(), watching.concat()].concat()
+    };
+    let start = place(x);
+    let mut hold = |i: usize, j: usize, k: f64| {
+        let apart = [0, 1, 2].map(|n| start[3 * i + n] - start[3 * j + n]);
+        pes.0.push(Spring {
+            k: [k, 0.0, 0.0],
+            at: apart.iter().map(|r| r * r).sum::<f64>().sqrt(),
+            parts: vec![(i, j, 1.0)],
+        });
+    };
+    for i in 3..3 + beside.len() {
+        hold(i, 1, 1.0);
+        hold(i, 2, 1.0);
+        (3..i).rev().take(2).for_each(|j| hold(i, j, 1.0));
+        if i < 5 {
+            hold(0, i, 0.002);
+        }
+    }
+    let atoms = 3 + beside.len();
+    let geometry = Geometry {
+        symbols: (0..atoms)
+            .map(|i| if i == 0 { "H" } else { "O" }.to_string())
+            .collect(),
+        coordinates_bohr: start,
+        masses_au: [&[1.0, ends[0], ends[1]], beside]
+            .concat()
+            .iter()
+            .flat_map(|m| [m * AMU; 3])
+            .collect(),
+        cell_angstrom: [0.0; 9],
+        periodic_axes: [false; 3],
+        fixed: vec![false; 3 * atoms],
+    };
+    let rows: String = (place(x - 0.4).chunks(3).zip(&geometry.symbols))
+        .map(|(x, symbol)| {
+            let [a, b, c] = [x[0], x[1], x[2]].map(|x| x * BOHR_TO_ANGSTROM);
+            format!("{symbol} {a} {b} {c}\n")
+        })
+        .collect();
+    let file = std::env::temp_dir().join(format!(
+        "spectral-instanton-hop-{}-{}-{atoms}-{temperature}.xyz",
+        std::process::id(),
+        ends[1]
+    ));
+    std::fs::write(&file, format!("{atoms}\n\n{rows}")).unwrap();
+    let all: Vec<usize> = (0..atoms).collect();
+    let config = toml::from_str::<WorkflowConfig>(&format!(
+        r#"
+        temperatures = [{temperature:?}]
+        [system]
+        name = "hop"
+        geometry = "hop.xyz"
+        molecule = true
+        [pes]
+        kind = "rgpot"
+        engine = "engine.so"
+        config = "engine.capnp"
+        [rate_constant]
+        saddle_symmetry_number = {saddle:?}
+        [[rate_constant.reactants]]
+        name = "well"
+        atoms = {all:?}
+        geometry = {file:?}
+        symmetry_number = {well:?}
+        "#
+    ))
+    .expect("test configuration");
+    let energy = pes.all(&geometry.coordinates_bohr, &vec![0.0; 3 * atoms]).0;
+    let mut report = empty_report(&config);
+    run_generic_monitored(
+        &config,
+        WorkflowCommand::Rate,
+        &geometry,
+        energy,
+        &mut pes,
+        &mut report,
+        |_| SurfaceSnapshot::default(),
+        |_, _, _, _, _| Ok(ProductError::Estimate(Some(0.0))),
+    );
+    std::fs::remove_file(file).unwrap();
+    report
+}
+
+/// Two passes are one saddle twice where the ends are equal, and the symmetry number has
+/// both. A little more mass at one end makes two saddles of them and does not change the rate.
+#[test]
+fn the_two_passes_that_a_symmetry_makes_count_once() {
+    for (surface, temperature) in [([1.5, 3.3], 260.0), ([1.0, 4.0], 145.0)] {
+        let [equal, near] = [16.0, 16.001].map(|end| hop_row([16.0, end], surface, temperature));
+        let of = |row: &RateRecord| {
+            let k = row.rate_constant.as_ref().expect("a rate constant");
+            let best = row.recommended.as_ref().expect("a rate");
+            assert_eq!(best.formula, Formula::TwoPasses);
+            assert_eq!(k.recommended_orbits, Some(1.0));
+            let ln_k = k.recommended.expect("a rate constant").ln_value;
+            assert!((ln_k - k.harmonic_tst.ln_value - best.ln_kappa).abs() < 1.0e-12);
+            (best.ln_kappa, ln_k, best.bar.expect("a bar"))
+        };
+        let ((kappa, k, bar), (kappas, ks, _)) = (of(&equal), of(&near));
+        assert!(
+            (kappas - kappa - 2.0_f64.ln()).abs() < 1.0e-3,
+            "{kappas} {kappa}"
+        );
+        assert!((ks - k).abs() < 1.0e-3 && bar < 1.5, "{ks} and {k}, {bar}");
+    }
+}
+
+/// Ten equal atoms have more names than are looked at. The exchange of the two ends is still
+/// found, and where it is none the row says that the symmetry number may count it.
+#[test]
+fn the_image_of_a_molecule_with_many_equal_atoms_counts_once() {
+    let of = |end: f64, beside: &[f64], numbers: [f64; 2]| {
+        let mut report = hop_beside([16.0, end], beside, [1.5, 3.3], 260.0, numbers);
+        let place = report.second_pass.take().expect("a second pass");
+        (place, report.results.remove(0))
+    };
+    let rate = |row: &RateRecord| {
+        let k = row.rate_constant.as_ref().expect("a rate constant");
+        let best = row.recommended.as_ref().expect("a rate");
+        let ln_k = k.recommended.expect("a rate constant").ln_value;
+        assert_eq!((best.formula, row.status), (Formula::TwoPasses, "ok"));
+        assert_eq!(k.recommended_orbits, Some(1.0));
+        assert!((ln_k - k.harmonic_tst.ln_value - best.ln_kappa).abs() < 1.0e-12);
+        (best.ln_kappa, ln_k)
+    };
+    // The mirror image is in the symmetry number of the saddle.
+    let (place, row) = of(16.0, &[16.0; 8], [0.5, 1.0]);
+    assert!(place.image, "{:?}", place.refusal);
+    let (kappa, k) = rate(&row);
+    // No two atoms are equal, each saddle and the well have a mirror image of their own, and
+    // the rate has both saddles.
+    let apart = [
+        15.993, 15.995, 15.997, 15.999, 16.002, 16.003, 16.005, 16.007,
+    ];
+    let (place, row) = of(16.001, &apart, [0.5; 2]);
+    assert!(!place.image);
+    let (kappas, ks) = rate(&row);
+    let twice = kappas - kappa - 2.0_f64.ln();
+    assert!(twice.abs() < 1.0e-3, "{kappas} {kappa}");
+    assert!((ks - k).abs() < 1.0e-3, "{ks} {k}");
+
+    let (place, row) = of(16.001, &[16.0; 8], [0.5; 2]);
+    assert_eq!(row.status, "uncertain");
+    let why = place.refusal.expect("a reason");
+    assert!(why.contains("too many equal atoms"), "{why}");
 }
 
 mod cbe {

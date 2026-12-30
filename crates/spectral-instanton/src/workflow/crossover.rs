@@ -72,10 +72,7 @@ pub struct PathSummary {
 
 impl CrossoverSummary {
     pub(super) fn count(&mut self, calls: UniformCalls) {
-        self.evaluations.forces += calls.forces;
-        self.evaluations.hvps += calls.hvps;
-        let hessians = self.evaluations.hessians.zip(calls.hessians);
-        self.evaluations.hessians = hessians.map(|(before, more)| before + more);
+        self.evaluations.add(calls);
     }
 
     /// Counts and lists the four usual orbits.
@@ -124,6 +121,15 @@ pub struct UniformCalls {
     pub hvps: u64,
     /// Whole Hessians of the rgpot engine, which are not among `hvps`.
     pub hessians: Option<u64>,
+}
+
+impl UniformCalls {
+    pub(super) fn add(&mut self, calls: Self) {
+        self.forces += calls.forces;
+        self.hvps += calls.hvps;
+        let hessians = self.hessians.zip(calls.hessians);
+        self.hessians = hessians.map(|(before, more)| before + more);
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -200,6 +206,9 @@ pub enum Formula {
     /// The uniform rate with the shift that the integral over the bend gives.
     UniformBendIntegrated,
     UniformRotationIntegrated,
+    /// One path for the pass of the saddle and a second one next to it, with the
+    /// motion between them exact.
+    TwoPasses,
     /// The plain or the uniform rate without the energies below the lowest
     /// level of the reactants.
     FromReactantLevel,
@@ -216,6 +225,7 @@ impl Formula {
             Self::RotationIntegrated => "rotation-integrated",
             Self::UniformBendIntegrated => "uniform-bend-integrated",
             Self::UniformRotationIntegrated => "uniform-rotation-integrated",
+            Self::TwoPasses => "two-passes",
             Self::FromReactantLevel => "from-reactant-level",
             Self::BendIntegratedFromReactantLevel => "bend-integrated-from-reactant-level",
         }
@@ -403,6 +413,19 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         return None;
     }
     let formula = row.recommended.as_ref().map(|best| best.formula);
+    if let (Some(best), Some(Formula::TwoPasses)) = (&row.recommended, formula) {
+        let known = (row.second_pass.as_ref()).is_some_and(|second| second.bar.numerical.is_some());
+        let products = row
+            .uniform
+            .as_ref()
+            .map_or(0.0, |uniform| uniform.products + uniform.charged);
+        return Some(Estimate {
+            ln_kappa: best.ln_kappa,
+            bar: best.bar,
+            // By the share of each rate that it is made of.
+            numerical: known.then_some(best.numerical + products),
+        });
+    }
     if let (Some(best), Some(_)) = (&row.recommended, straightening_shift(row)) {
         let numerical = match (best.formula, &row.uniform) {
             (Formula::Uniform | Formula::UniformBendIntegrated, Some(uniform)) => {
@@ -549,6 +572,8 @@ impl Neighbours {
 ///
 /// `saddle` keeps the mass-weighted Hessian of the saddle.
 ///
+/// Returns the orbits near the crossover and the soft modes, where a row needed them.
+///
 /// `lost_to_noise` marks the rows whose own search ended in noise of the forces.
 /// The orbits near the crossover are searched for on the same forces, and took
 /// five times the calls to end the same way.
@@ -564,9 +589,9 @@ pub(super) fn add_uniform<P: Pes>(
     saddle: &mut Option<Vec<f64>>,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-) {
+) -> (Option<CrossoverFamily>, Option<LooseModes>) {
     if !is_asked(config) || report.command == WorkflowCommand::Orbit {
-        return;
+        return (None, None);
     }
     let started = Instant::now();
     let mut summary = CrossoverSummary::default();
@@ -583,7 +608,7 @@ pub(super) fn add_uniform<P: Pes>(
             summary.refusal = Some(reason);
             summary.wall_seconds = started.elapsed().as_secs_f64();
             report.crossover = Some(summary);
-            return;
+            return (None, None);
         }
     };
     orbits.resize(report.results.len(), None);
@@ -764,6 +789,7 @@ pub(super) fn add_uniform<P: Pes>(
         let uniform = (row.uniform.as_ref()).is_some_and(|own| own.ln_kappa.is_some());
         uniform || lacks_uniform(row)
     };
+    let mut soft = None;
     if report.results.iter().any(wants) {
         let (loose, calls) = counted(pes, monitor, |pes| LooseModes::new(pes, system, &modes));
         summary.count(calls);
@@ -787,9 +813,11 @@ pub(super) fn add_uniform<P: Pes>(
                     .map(|slope| read(&|loose| loose.size_beside(beta, slope, drop)));
             }
         }
+        soft = loose.ok();
     }
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
+    (family.and_then(Result::ok).or(closer.flatten()), soft)
 }
 
 /// Whether the row has a rate, and no uniform one to compare it with.
@@ -923,7 +951,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
                  {shift:.2} here; bend_integral = true gives that rate"
             );
         }
-        or_straightened(row, best)
+        or_two_passes(row, or_straightened(row, best))
     });
     let warnings = [
         determinant_warning(row),
@@ -986,6 +1014,10 @@ fn borrowed(size: &Result<f64, String>) -> Result<f64, &str> {
     size.as_ref().map(|size| *size).map_err(String::as_str)
 }
 
+fn recommends(row: &RateRecord, formula: Formula) -> bool {
+    (row.recommended.as_ref()).is_some_and(|best| best.formula == formula)
+}
+
 /// Whether the row recommends a rate whose bar has the part of the soft modes.
 fn rests_on_uniform(row: &RateRecord) -> bool {
     let best = row.recommended.as_ref();
@@ -997,10 +1029,28 @@ fn rests_on_uniform(row: &RateRecord) -> bool {
     })
 }
 
+/// What the soft modes add to the bar of a rate over two passes, by the shares of the two
+/// rates. It is there where the bar of the rate without the second pass has them, and where
+/// there is no such rate: the plain rate says in its warning that its bar leaves them out.
+fn part_beside_passes(row: &RateRecord) -> Option<Result<f64, &str>> {
+    if row.unsettled.as_ref()?.formula == Formula::Plain {
+        return None;
+    }
+    let second = row.second_pass.as_ref()?;
+    let beside = second.soft_modes.as_ref().map(borrowed)?;
+    if second.share == 1.0 {
+        return Some(beside);
+    }
+    let whole = soft_part(row)?;
+    Some(beside.and_then(|beside| Ok(second.share * beside + (1.0 - second.share) * whole?)))
+}
+
 /// What the bar of the recommended rate needs for the soft modes. `None` where the
 /// rate rests on neither the uniform one nor the integral over a rotation.
 fn needed_part(row: &RateRecord) -> Option<Result<f64, &str>> {
-    if rests_on_uniform(row) {
+    if recommends(row, Formula::TwoPasses) {
+        part_beside_passes(row)
+    } else if rests_on_uniform(row) {
         soft_part(row)
     } else if rests_on_rotation(row) {
         row.uniform.as_ref()?.beside_rotation.as_ref().map(borrowed)
@@ -1143,7 +1193,9 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     };
     let unfinished = unfinished(config, row).map(str::to_string);
     let uniform = row.uniform.as_ref();
-    let at_saddle = uniform.and_then(|own| own.at_saddle.clone().or(own.soft_modes.clone()));
+    // Nor is a rate without tunnelling the end of what a second pass can do.
+    let at_saddle = (uniform.filter(|_| lost_second_pass(row).is_none()))
+        .and_then(|own| own.at_saddle.clone().or(own.soft_modes.clone()));
     let harmonic = row.unsettled.as_ref().map(|best| best.ln_kappa);
     // `forget_bar` takes the bar away then, and says so.
     let forgotten = row.stopping_bar.products_failure.is_some();
@@ -1240,6 +1292,12 @@ fn missing_error(row: &RateRecord) -> Option<String> {
             "{too_high}. The integral over the bend was refused: {reason}"
         ));
     }
+    if let Some(why) = lost_second_pass(row) {
+        return Some(format!(
+            "the potential has a second pass or a shoulder next to the saddle, and the rate over \
+             both was not found: {why}"
+        ));
+    }
     if integrated_formula(row).is_some() {
         return Some(ONLY_INTEGRATED.to_string());
     }
@@ -1250,7 +1308,8 @@ fn missing_error(row: &RateRecord) -> Option<String> {
         ));
     }
     let alone = row.unsettled.as_ref()?;
-    if alone.formula != Formula::Plain || alone.bar.is_some() {
+    let settled = alone.formula != Formula::Plain || alone.bar.is_some();
+    if settled || recommends(row, Formula::TwoPasses) {
         return None;
     }
     let uniform = row.uniform.as_ref();
@@ -1329,6 +1388,130 @@ fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
             best.reason
         ),
     }
+}
+
+/// Bar from which the rate over two passes gives way to that of the orbit if both agree.
+const WIDE_BAR: f64 = 1.0;
+
+/// Whether the row has no rate only because the orbits below the crossover do not fix the
+/// uniform one.
+pub(super) fn waits(row: &RateRecord) -> bool {
+    let uniform = (row.uniform.as_ref()).is_some_and(|uniform| uniform.refusal.is_some());
+    uniform && row.ln_kappa.is_none() && row.recommended.is_none() && !has_noisy_forces(row)
+}
+
+/// Gives the rate over two passes to a row that has none of the orbit.
+pub(super) fn take_over(row: &mut RateRecord, ln_kappa: f64, bar: f64, numerical: f64) {
+    let why = (row.uniform.as_ref()).and_then(|uniform| uniform.refusal.as_deref());
+    row.recommended = Some(Recommendation {
+        formula: Formula::TwoPasses,
+        ln_kappa,
+        bar: Some(bar),
+        zero_point_push: 0.0,
+        numerical,
+        reason: format!(
+            "a second pass or a shoulder lies next to the saddle, and the motion from one to the \
+             other is one with a single rate. The orbits of the saddle alone give none here: {}",
+            why.unwrap_or("there is no orbit")
+        ),
+    });
+    row.status = "ok";
+    row.plain_refusal = row.refusal.take();
+}
+
+/// Next to a second pass or a shoulder the orbit does not have the rate, and the one over
+/// both takes its place, by its share. Where that place or that rate was not found,
+/// nothing measures how far the rate of the orbit is off.
+fn or_two_passes(row: &RateRecord, best: Recommendation) -> Recommendation {
+    let Some(second) = &row.second_pass else {
+        return best;
+    };
+    let unknown = |why: &str| Recommendation {
+        bar: None,
+        reason: format!(
+            "{}. The potential has a second pass or a shoulder next to the saddle, and nothing \
+             measures how far that moves this rate: {why}",
+            best.reason
+        ),
+        ..best.clone()
+    };
+    if let Some(why) = lost_second_pass(row) {
+        return unknown(why);
+    }
+    if second.in_orbit {
+        return Recommendation {
+            reason: format!(
+                "{}. The potential has a second pass or a shoulder next to the saddle, and the \
+                 orbit is one for both",
+                best.reason
+            ),
+            ..best
+        };
+    }
+    let Some(ln_kappa) = second
+        .ln_kappa
+        .filter(|_| best.formula != Formula::TwoPasses)
+    else {
+        return best;
+    };
+    let (share, rest) = (second.share, 1.0 - second.share);
+    let gap = best.ln_kappa - ln_kappa;
+    let own = second.bar.total;
+    let bar = match best.bar {
+        Some(bar) => own.map(|own| share * own + rest * bar),
+        None => own.map(|own| own + rest * gap.abs()),
+    };
+    // Where the rate over both is known badly, and says no more than that the one of the
+    // orbit is right within its own smaller bar.
+    if let (Some(wide), Some(narrow)) = (bar, best.bar) {
+        // The orbit can be one for both images, and then its rate counts otherwise.
+        let agree = !second.image && (share * gap).abs() <= narrow;
+        if wide > WIDE_BAR && narrow < wide && agree {
+            return Recommendation {
+                reason: format!(
+                    "{}. The potential has a second pass or a shoulder next to the saddle, and the \
+                     rate over both agrees within this bar and has a larger one ({:.2} \u{b1} {wide:.2})",
+                    best.reason,
+                    ln_kappa + rest * gap,
+                ),
+                ..best
+            };
+        }
+    }
+    let part = if rest > 0.0 {
+        format!(", and has a share of {share:.2} here because that place is not flat for this temperature")
+    } else if second.image {
+        ". The second one is the saddle in another place, which the symmetry number of the saddle \
+         counts, so this is the rate for each of them"
+            .to_string()
+    } else {
+        String::new()
+    };
+    Recommendation {
+        formula: Formula::TwoPasses,
+        ln_kappa: ln_kappa + rest * gap,
+        bar,
+        zero_point_push: rest * best.zero_point_push,
+        numerical: share * second.bar.numerical.unwrap_or(0.0) + rest * best.numerical,
+        reason: format!(
+            "a second pass or a shoulder lies next to the saddle, and the motion from one to the \
+             other is one with a single rate. It lies {:.2} from the {} rate of the orbit{part}",
+            gap.abs(),
+            best.formula.name(),
+        ),
+    }
+}
+
+/// Why the rate over both passes is not in a row that needs it.
+fn lost_second_pass(row: &RateRecord) -> Option<&str> {
+    let second = row.second_pass.as_ref()?;
+    if second.in_orbit {
+        return None;
+    }
+    if second.ln_kappa.is_none() {
+        return Some(second.refusal.as_deref().unwrap_or(""));
+    }
+    (row.straightening.is_some()).then_some("the molecule becomes straight as well")
 }
 
 /// How far the integral over the soft mode of the row moves its plain rate.
@@ -1481,7 +1664,8 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
                 .to_string(),
         );
     }
-    match soft_part(row) {
+    let part = needed_part(row).filter(|_| !rests_on_rotation(row));
+    match part {
         Some(Err(_)) => return None,
         Some(Ok(size)) if size <= NEIGHBOUR_TOLERANCE => return None,
         _ => {}
@@ -1499,7 +1683,7 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
         }
         None => "is not available on this surface".to_string(),
     };
-    Some(match soft_part(row) {
+    Some(match part {
         Some(Ok(size)) => format!(
             "a mode across the path is soft at the saddle, and this rate has it harmonic. Its own \
              potential changes ln kappa by up to about {size:.2}, which the bar contains. The \
@@ -1547,7 +1731,7 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
             )
         });
     }
-    let part = soft_part(row).filter(|_| rests_on_uniform(row));
+    let part = needed_part(row).filter(|_| !rests_on_rotation(row));
     if let Some(straightening) = &row.straightening {
         return straightening.refusal.as_deref().map(|reason| {
             format!(
@@ -1600,6 +1784,18 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
              {mode} that is softer than that would not show: the rate integrated over it {missing}. \
              This rate can then be too high or too low by more than the bar. Towards the \
              temperature where the orbit splits it grows without limit"
+        ));
+    }
+    let beside = (row.second_pass.as_ref())
+        .filter(|_| recommends(row, Formula::TwoPasses))
+        .and_then(|second| second.bar.soft_modes)
+        .filter(|size| *size > NEIGHBOUR_TOLERANCE);
+    if let Some(size) = beside {
+        return Some(format!(
+            "the modes softer than the barrier are harmonic in this rate, but for the motion \
+             between the passes. Their own potential changes ln kappa by up to about {size:.2} at \
+             the saddle, and the bar does not contain that. The rate integrated over a {mode} \
+             {missing}"
         ));
     }
     Some(format!(

@@ -87,6 +87,9 @@ fn part_of_the_error<P: Pes>(
         return Ok(0.0);
     }
     let shift = shift_of_the_mean(pes, system.x_ts, &vibrations, asked)?;
+    if !shift.iter().all(|a| a.is_finite()) {
+        return Err(not_finite());
+    }
     let largest = shift.iter().fold(0.0_f64, |most, a| most.max(a.abs()));
     if !(largest > 0.0) {
         return Ok(0.0);
@@ -107,9 +110,13 @@ fn part_of_the_error<P: Pes>(
     if part.is_finite() {
         Ok(part)
     } else {
-        Err(SiError::NonFinite {
-            quantity: std::borrow::Cow::Borrowed("part of an error of the forces"),
-        })
+        Err(not_finite())
+    }
+}
+
+fn not_finite() -> SiError {
+    SiError::NonFinite {
+        quantity: std::borrow::Cow::Borrowed("part of an error of the forces"),
     }
 }
 
@@ -231,6 +238,11 @@ mod tests {
         steady: f64,
         growing: f64,
         fitted: bool,
+        /// How many places [`ln_kappa_force_error`] can ask for before the force is no
+        /// longer finite.
+        finite: u64,
+        /// The same as a number of all places.
+        lost_from: u64,
         places: u64,
     }
 
@@ -243,6 +255,8 @@ mod tests {
                 steady,
                 growing,
                 fitted: false,
+                finite: u64::MAX,
+                lost_from: u64::MAX,
                 places: 0,
             }
         }
@@ -262,6 +276,10 @@ mod tests {
                     Self::K * (1.0 - y) * y + self.steady + self.growing * tanh * tanh,
                     Self::K * r[2],
                 ]);
+                if self.places > self.lost_from {
+                    gradient.truncate(gradient.len() - d);
+                    gradient.extend([f64::NAN; 3]);
+                }
             }
             PesDeriv {
                 energy,
@@ -324,6 +342,7 @@ mod tests {
             hessian.extend(pes.product(&saddle, &unit)?);
         }
         let before = pes.places;
+        pes.lost_from = pes.finite.saturating_add(before);
         let (part, asked) = ln_kappa_force_error(pes, &system, BETA, &orbit, calls, 1e-4, &hessian);
         assert_eq!(asked, pes.places - before);
         Ok((rate, part?, asked))
@@ -362,6 +381,26 @@ mod tests {
             assert!(asked(calls)?.2 as f64 <= SHARE * calls as f64);
         }
         Ok(())
+    }
+
+    /// A force that is not finite is no error of zero, neither about the saddle nor on the orbit.
+    #[test]
+    fn a_force_that_is_not_finite_is_no_part_of_zero() {
+        let about_the_saddle = 1 + 2 * 2;
+        for finite in [
+            0,
+            about_the_saddle - 1,
+            about_the_saddle,
+            about_the_saddle + 4,
+        ] {
+            let mut barrier = Barrier::new(0.0, 1e-4);
+            barrier.finite = finite;
+            let found = rate(&mut barrier, 1000).map(|(_, part, _)| part);
+            assert!(
+                matches!(found, Err(SiError::NonFinite { .. })),
+                "{finite}: {found:?}"
+            );
+        }
     }
 
     #[test]

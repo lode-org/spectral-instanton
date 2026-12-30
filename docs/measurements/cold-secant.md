@@ -4,13 +4,11 @@
 It then takes the surface curvature once on a uniform grid and evaluates one bordered Hill determinant.
 `ColdCurvature::Products` is the default path.
 The default Hill spectrum is the dense eigensolver.
-The secant proton rows at 150 K and 100 K, the 50 K bar, the 30 K outcome and the secant H + CH4 rows were recorded with the opt-in FEAST Hill window on OpenBLAS.
-The 150 K and 100 K proton secant rows were measured on one thread of reference BLAS 3.12.0 and reference LAPACK 3.12.0 (`libblas3` and `liblapack3` 3.12.0-3build1.1) with that FEAST window, after the bordered forcing stayed on the whole side and the certification bar summed upward.
-This measurement was taken after the series was rebased onto `b986d755`.
+The 150 K and 100 K proton secant rows and the nodal model rows were measured on one thread of reference BLAS 3.12.0 and reference LAPACK 3.12.0 (`libblas3` and `liblapack3` 3.12.0-3build1.1).
+Those proton rows use the opt-in FEAST Hill window.
+The 150 K and 100 K products rows were measured with the same libraries on develop commit `5a6ccd46`, with the default route.
+The 50 K bar, the 30 K outcome and the secant H + CH4 rows were recorded with that FEAST window on OpenBLAS.
 The other rows, and the gradient and HVP counts at 50 K and 30 K, were recorded on base commit `31fc7631` with the dense Hill spectrum.
-The 100 K nodal model rows were remeasured on `ea39d578` with reference BLAS 3.12.0 and reference LAPACK 3.12.0.
-Develop's cold orbit search moved both 100 K blocks, and the 150 K blocks still print the previous six digits.
-The 150 K nodal model rows were recorded with the secant bordered forcing kept on the whole right-hand side.
 The malonaldehyde rows are the status lines `si-malonaldehyde-rgpot` prints.
 Proton and H + CH4 temperatures are `pre_codata_kelvin(T)`.
 Malonaldehyde temperatures are raw kelvin, as the driver uses.
@@ -21,10 +19,10 @@ The 20 K and 10 K proton GY values are `PROTON_GY_REFEREES`, the independent ref
 
 | T (K) | schedule | ln kappa | bar | tabulated distance | gradients | HVP count | outcome |
 |---:|:---|---:|---:|---:|---:|---:|:---|
-| 150 | products | `1114.3970944337` | `5.24e-5` | `8.8e-8` | 2122 | 9341 | rate |
+| 150 | products | `1114.3970944054` | `6.00e-5` | `1.17e-7` | 2109 | 6758 | rate |
 | 150 | Powell | `1114.3970945063` | `5.03e-5` | `1.57e-8` | 3447 | 1028 | rate |
 | 150 | Bofill | `1114.3970945081` | `5.03e-5` | `1.39e-8` | 3373 | 1028 | rate |
-| 100 | products | `2150.6218435743` | `5.44e-5` | `3.0e-8` | 3007 | 26193 | rate |
+| 100 | products | `2150.6218435743` | `6.77e-5` | `2.97e-8` | 2957 | 20817 | rate |
 | 100 | Powell | `2150.6218439971` | `5.87e-5` | `4.53e-7` | 7454 | 2052 | rate |
 | 100 | Bofill | `2150.6218459925` | `7.30e-5` | `2.45e-6` | 7355 | 2052 | rate |
 | 50 | Powell | | `2.24e-1` | | 7827 | 8196 | bar refusal |

@@ -1237,6 +1237,15 @@ mod tests {
     }
 
     #[test]
+    fn the_driver_note_names_the_schedule_flag() {
+        let note = include_str!("../../../../docs/measurements/malonaldehyde-rgpot.md");
+        assert!(
+            note.contains("`--schedule products|powell|bofill`"),
+            "malonaldehyde-rgpot.md does not document --schedule products|powell|bofill"
+        );
+    }
+
+    #[test]
     fn the_secant_schedule_is_accepted_on_the_half_route_only() {
         let powell = parsed("engine config - half --schedule powell").unwrap();
         assert_eq!(powell.schedule, Some(NodalUpdate::Powell));

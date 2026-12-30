@@ -651,7 +651,7 @@ pub enum NodalUpdate {
     Bofill,
 }
 
-/// A cold rate from [`ColdCurvature::Secant`] with what its determinant cost.
+/// A cold rate from [`ColdCurvature::Secant`] and the cost of its determinant.
 #[derive(Debug, Clone)]
 pub struct ColdSecantRate {
     /// `det_levels` is the number of retained Hill Matsubara modes,
@@ -47316,8 +47316,6 @@ pub(crate) mod tests {
     ///
     /// These are measurements. Each sum is above the ln κ certification
     /// limit, so each is the refusal [`SiError::UncertifiedNodalModel`].
-    /// The 150 K rows were recorded with the secant bordered forcing kept
-    /// on the whole right-hand side.
     fn recorded_nodal_model_bar(update: NodalUpdate, temperature: f64) -> (f64, f64, f64) {
         match (update, temperature) {
             (NodalUpdate::Powell, 150.0) => (8.333630e-2, 2.853796e-4, 8.362168e-2),
@@ -47328,44 +47326,30 @@ pub(crate) mod tests {
         }
     }
 
-    /// The 150 K nodal rows moved with the whole-side forcing.
-    /// The measurement note must not keep attributing every nodal row to
-    /// `7a02c0fa`.
+    /// The measurement note prints every recorded nodal row and names one
+    /// BLAS for the remeasured proton rows.
     #[test]
-    fn the_nodal_model_note_splits_the_150_k_rows_from_7a02c0fa() {
+    fn the_secant_note_prints_the_recorded_nodal_rows() {
         let note = include_str!("../../../docs/measurements/cold-secant.md");
-        if note.contains("The nodal model rows were recorded on `7a02c0fa` with OpenBLAS.") {
-            panic!("cold-secant.md attributes every nodal model row to 7a02c0fa");
+        if note.contains("The secant proton rows at 150 K and 100 K") {
+            panic!("cold-secant.md attributes the 150 K and 100 K proton rows to OpenBLAS");
         }
-        if !note.contains("The 100 K nodal model rows were remeasured on `ea39d578` with reference BLAS 3.12.0 and reference LAPACK 3.12.0.") {
-            panic!("cold-secant.md dropped the 100 K nodal remeasure on ea39d578");
+        if !note.contains("The 150 K and 100 K proton secant rows and the nodal model rows were measured on one thread of reference BLAS 3.12.0 and reference LAPACK 3.12.0 (`libblas3` and `liblapack3` 3.12.0-3build1.1).") {
+            panic!("cold-secant.md dropped the reference BLAS of the measured rows");
         }
-        if !note.contains("The 150 K nodal model rows were recorded with the secant bordered forcing kept on the whole right-hand side.")
-        {
-            panic!(
-                "cold-secant.md does not record the 150 K nodal rows against the whole-side forcing"
-            );
-        }
-        let (block, jacobian, model_bar) = recorded_nodal_model_bar(NodalUpdate::Powell, 150.0);
-        let row = format!(
-            "| 150 | Powell | `{block:.6e}` | `{jacobian:.6e}` | `{model_bar:.6e}` | uncertified |"
-        );
-        if !note.contains(&row) {
-            panic!("cold-secant.md dropped the recorded 150 K Powell nodal bar {row}");
-        }
-        let (block, jacobian, model_bar) = recorded_nodal_model_bar(NodalUpdate::Powell, 100.0);
-        let row = format!(
-            "| 100 | Powell | `{block:.6e}` | `{jacobian:.6e}` | `{model_bar:.6e}` | uncertified |"
-        );
-        if !note.contains(&row) {
-            panic!("cold-secant.md dropped the recorded 100 K Powell nodal bar {row}");
-        }
-        let (block, jacobian, model_bar) = recorded_nodal_model_bar(NodalUpdate::Bofill, 100.0);
-        let row = format!(
-            "| 100 | Bofill | `{block:.6e}` | `{jacobian:.6e}` | `{model_bar:.6e}` | uncertified |"
-        );
-        if !note.contains(&row) {
-            panic!("cold-secant.md dropped the recorded 100 K Bofill nodal bar {row}");
+        for temperature in [150.0, 100.0] {
+            for (update, name) in [
+                (NodalUpdate::Powell, "Powell"),
+                (NodalUpdate::Bofill, "Bofill"),
+            ] {
+                let (block, jacobian, model_bar) = recorded_nodal_model_bar(update, temperature);
+                let row = format!(
+                    "| {temperature} | {name} | `{block:.6e}` | `{jacobian:.6e}` | `{model_bar:.6e}` | uncertified |"
+                );
+                if !note.contains(&row) {
+                    panic!("cold-secant.md dropped the recorded {temperature} K {name} nodal bar {row}");
+                }
+            }
         }
     }
 

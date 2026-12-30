@@ -233,10 +233,6 @@ const SAME_ACTION: f64 = 0.01;
 const SAME_TIMES: f64 = 1e-3;
 /// Difference of the actions of two paths below which a rate has a warning.
 const CLOSE_ACTIONS: f64 = 3.0;
-/// Largest distance of the logarithms of the smooth density of states and of the counted levels where
-/// the smooth one holds. The smooth one is an average over the quanta of all vibrations. The energy
-/// often does not reach that of a fast one, which then has only its lowest level.
-const SAME_COUNT: f64 = 0.02;
 /// Largest difference of the Hessians of one state from two sources, by the largest entry.
 const SAME_CURVATURE: f64 = 1e-3;
 /// Largest slope in hartree/bohr along the seam at the lowest crossing of two engines.
@@ -2852,7 +2848,7 @@ impl Molecule {
                     + bends(beta)
             })?;
             let noise = (raised.log - density.log).abs();
-            // The exact density below does not have the bends.
+            // The density of one vibration below does not have the bends.
             let of_bends = density.log - harmonic.log;
             let mut open = Vec::with_capacity(channels.len());
             for channel in channels {
@@ -2881,7 +2877,6 @@ impl Molecule {
                         .map_err(NoResult::closed),
                 );
             }
-            let smooth = log_smooth_density(&self.frequencies, (&rotor, rotation), energy)?;
             let counted = move |beta: f64, longest: f64| {
                 counted_density(
                     &self.frequencies,
@@ -2894,13 +2889,12 @@ impl Molecule {
                     energy,
                 )
             };
-            // One vibration has one level in a quantum at every energy.
-            let known = match (smooth, self.modes()) {
-                (smooth, 1) => smooth,
-                (smooth, _) => counted(harmonic.beta, harmonic.beta).map_or(smooth, |count| {
-                    let close = |(log, _): &(f64, f64)| (log - count).abs() < SAME_COUNT;
-                    Some(smooth.filter(close).unwrap_or((count, 0.0)))
-                }),
+            // One vibration has one level in a quantum at every energy, and steepest descent is off by
+            // several percent. With more of them the density is that of N(E), so that both sides of
+            // the rate are the same average over the levels.
+            let known = match self.modes() {
+                1 => log_smooth_density(&self.frequencies, (&rotor, rotation), energy)?,
+                _ => None,
             };
             let mut states = match known {
                 Some((log, error)) => Density {
@@ -2929,13 +2923,12 @@ impl Molecule {
                     None => states.error = f64::INFINITY,
                 }
             }
-            // Without the bends, as the exact rate of the harmonic surfaces.
-            let known = known.map(|(log, _)| log);
+            // The density of the rate without the bends, as the exact rate of the harmonic surfaces.
+            let own = known.map_or(harmonic.log, |(log, _)| log);
             // The levels have the same weight here as in N(E), so levels with one rate give this rate
             // in every window.
-            let over_counted = known.map(|known| {
-                move |beta: f64, width: f64| Some(known - counted(beta, beta / width)?)
-            });
+            let over_counted =
+                move |beta: f64, width: f64| Some(own - counted(beta, beta / width)?);
             Ok((open, states, density.beta, over_counted))
         };
         let prepared = prepare();
@@ -3043,9 +3036,7 @@ impl Molecule {
                 // Two atoms have separate levels at every energy, and the overlap knows these.
                 if self.modes() > 1 && !solved.comes_back() {
                     let found = channel.log_exact_over_instanton(&flux, energy);
-                    let found = found.and_then(|over_instanton| {
-                        let over_counted = (over_counted.as_ref())
-                            .ok_or("the levels of the reactant cannot be counted")?;
+                    let found = found.map(|over_instanton| {
                         let averages = over_instanton.iter().zip(WIDTHS);
                         let rate = averages.map(|(average, width)| {
                             average.map(|log, window| {
@@ -3053,11 +3044,11 @@ impl Molecule {
                             })
                         });
                         let rate = rate.collect();
-                        Ok(Measured {
+                        Measured {
                             flux: over_instanton,
                             rate,
                             rest: flux.total_error() + rest + SUM_ERROR,
-                        })
+                        }
                     });
                     solved.measured = Some(found);
                 }
@@ -8299,6 +8290,77 @@ mod tests {
             let left = distance - row.time_integral_factor.unwrap().ln();
             assert!(left.abs() < 0.005, "{energy}: {left}");
         }
+    }
+
+    /// `ratios_to_exact` compares the rate of the row, so it has the density of this rate. The exact
+    /// `N(E)` belongs to the levels of the reactant in the same window and with the same weight, which
+    /// are added here one by one.
+    #[test]
+    fn the_ratio_to_the_exact_rate_has_the_density_of_the_row() {
+        let coupling = 1e-4;
+        let molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), false);
+        let zero_point = 0.5 * exact_sum_f64(&molecule.frequencies);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        for energy_kcal in [8.0, 12.0] {
+            let energy = energy_kcal * KCAL_MOL;
+            let row = molecule.energy_row(energy_kcal, None, coupling);
+            let own = row.reactant_states_per_kcal_mol.unwrap() / KCAL_MOL;
+            let ratios = row.energy_average.unwrap().ratios_to_exact;
+            assert_eq!(ratios.len(), WIDTHS.len());
+            let surface_energy = energy + zero_point;
+            let start = channel.start_beta(surface_energy).unwrap();
+            let cost = &mut Cost::default();
+            let flux = flux(channel, surface_energy, start, coupling, cost).unwrap();
+            let beta = flux.at.beta;
+            let over_instanton = channel.log_exact_over_instanton(&flux, surface_energy);
+            let over_instanton = over_instanton.unwrap();
+            for ((ratio, over_instanton), width) in ratios.iter().zip(over_instanton).zip(WIDTHS) {
+                let longest = beta / width;
+                let mut levels = vec![0.0];
+                for omega in &molecule.frequencies {
+                    let ladder = |level: f64| (0..).map(move |n| level + n as f64 * omega);
+                    let top = energy + 9.0 / longest;
+                    levels = (levels.into_iter())
+                        .flat_map(|level| ladder(level).take_while(|level| *level < top))
+                        .collect();
+                }
+                let in_window = |level: &f64| {
+                    let above = level - energy;
+                    let square = (longest * above).powi(2);
+                    let window = (1.5 - 0.5 * square) * (-0.5 * square).exp();
+                    window * (-beta * above).exp() * longest / (2.0 * PI).sqrt()
+                };
+                let density: f64 = levels.iter().map(in_window).sum();
+                let expected = (density / own).ln() - over_instanton.own().unwrap();
+                let distance = ratio.unwrap().ln() - expected;
+                assert!(distance.abs() < 1e-3, "{energy_kcal} {width}: {distance}");
+            }
+        }
+    }
+
+    /// With several vibrations the density of a row comes from steepest descent, as its `N(E)`. One
+    /// vibration has the exact density of its levels.
+    #[test]
+    fn the_density_of_a_row_is_of_the_kind_of_its_probability() {
+        // This product falls apart. A molecule that comes back has no error.
+        let molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), false);
+        assert!(molecule.modes() > 1);
+        let energy = 12.0;
+        let row = molecule.energy_row(energy, None, 1e-4);
+        let density = thermal_density(molecule.modes(), energy * KCAL_MOL, &|beta| {
+            log_vibrational_partition(&molecule.frequencies, beta)
+        })
+        .unwrap();
+        let found = (row.reactant_states_per_kcal_mol.unwrap() / KCAL_MOL).ln();
+        assert!((found - density.log).abs() < 1e-9, "{found} {density:?}");
+        assert_eq!(row.reactant_next_order, Some(density.next_order));
+        assert!(row.ln_error.unwrap() > density.remainder);
+
+        let omega = 2000.0 * INVERSE_CM;
+        let row = two_atoms(omega, 3.5, 2.0, -0.3).energy_row(2.0 * omega / KCAL_MOL, None, 1e-4);
+        let quanta = row.reactant_states_per_kcal_mol.unwrap() * omega / KCAL_MOL;
+        assert!((quanta - 1.0).abs() < 1e-9, "{quanta}");
+        assert_eq!(row.reactant_next_order, None);
     }
 
     /// A Morse bond with engines has the distance of its real levels, which falls with the energy.

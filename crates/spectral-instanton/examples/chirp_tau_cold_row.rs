@@ -60,6 +60,8 @@ fn kind_name(error: &SiError) -> &'static str {
         SiError::FdJet(_) => "FdJet",
         SiError::RpiPc(_) => "RpiPc",
         SiError::Acc1x(_) => "Acc1x",
+        SiError::UnresolvedHillMode { .. } => "UnresolvedHillMode",
+        SiError::UncertifiedNodalModel { .. } => "UncertifiedNodalModel",
         SiError::Shape(_) => "Shape",
         SiError::Spd(_) => "Spd",
         SiError::Preconditioner(_) => "Preconditioner",

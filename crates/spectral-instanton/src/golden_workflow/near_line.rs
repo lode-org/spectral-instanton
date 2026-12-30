@@ -693,6 +693,19 @@ impl BendPlane {
         }
     }
 
+    /// The factor of the reactant in a rate that has no harmonic bend at the crossing. `None`
+    /// where the turn and the harmonic bend are enough.
+    pub(super) fn alone(
+        &self,
+        crossing: Option<&Self>,
+        beta: f64,
+    ) -> Result<Option<AlmostStraight>, SiError> {
+        if self.is_higher_than(HIGH, beta) {
+            return Ok(None);
+        }
+        Ok(self.correction(crossing, beta)?.map(AlmostStraight::from))
+    }
+
     /// Refuses a factor that is too uncertain at the reactant (0) or the crossing (1).
     fn require(&self, place: usize, found: &Correction) -> Result<(), SiError> {
         let place = ["minimum of the reactant", "crossing point"][place];

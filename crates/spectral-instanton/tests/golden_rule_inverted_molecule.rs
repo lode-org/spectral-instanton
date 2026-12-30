@@ -71,6 +71,20 @@ const SHORT: Curves = Curves {
     line: [0.122_880_539_387_573_46, -0.109_893_156_377_140_34],
     crossing: 1.022_456_533_338_239_2,
 };
+/// A bond with a second well between this minimum and the crossing, 0.0171 hartree below.
+const TWO_WELLS: Curves = Curves {
+    rest: 2.5,
+    well: &[0.24, -2.2 / 3.0, 0.5],
+    line: [0.17 / 3.0, -0.05],
+    crossing: 1.0,
+};
+/// The same bond from its lower minimum.
+const FROM_THE_LOWER: Curves = Curves {
+    rest: 3.3,
+    well: &[0.4, 2.6 / 3.0, 0.5],
+    line: [0.1012 / 3.0, -0.05],
+    crossing: 0.2,
+};
 /// Hartree.
 const COUPLING: f64 = 4e-4;
 const HARTREE_CM1: f64 = 219_474.631_363_2;
@@ -490,6 +504,33 @@ fn methyl(name: &str, order: [usize; 3]) -> Value {
         .to_string(),
     );
     golden_rule(&place.join("config.toml"))["results"].clone()
+}
+
+/// The mean has the levels of both wells, so the rate is the same from either minimum. The
+/// instanton counts from the given one, 3.6 k_BT above the other at 1500 K.
+#[test]
+fn two_atoms_have_the_levels_of_a_lower_well_in_their_rate() {
+    let temperatures = [600.0, 1500.0];
+    let [upper, lower] = [("upper-well", TWO_WELLS), ("lower-well", FROM_THE_LOWER)]
+        .map(|(name, curves)| molecule(name, &curves, 100.0, &temperatures)["results"].clone());
+    for place in [0, 1] {
+        let [upper, lower] = [&upper[place], &lower[place]];
+        for row in [upper, lower] {
+            assert_eq!(row["status"], "ok", "{row:#}");
+            assert!(row["warning"].is_null(), "{row:#}");
+        }
+        let apart = number(upper, "ln_rate") - number(lower, "ln_rate");
+        assert!(apart.abs() < 1e-4, "{apart}");
+        assert!(apart.abs() < number(upper, "ln_rate_error"), "{apart}");
+    }
+    let instanton = &upper[1]["level_mean"];
+    assert_eq!(instanton["instanton_status"], "approximate");
+    assert!(instanton["ln_instanton_rate_error"].is_null());
+    let warning = instanton["instanton_warning"].as_str().unwrap();
+    assert!(
+        warning.contains("the reactant has a lower well"),
+        "{warning}"
+    );
 }
 
 /// The hydrogens of a methyl group have their numbers by chance. In the other order two of them

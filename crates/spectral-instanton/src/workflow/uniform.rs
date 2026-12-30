@@ -709,6 +709,21 @@ mod tests {
         assert_eq!(value(&off.results[0]).0, Formula::Uniform);
         let warning = off.results[0].warning.as_ref().expect("no integral");
         assert!(warning.contains("bend_integral = true"), "{warning}");
+        // The saddle has a pair of equal bends, which matters below the crossover only.
+        for settings in [
+            "bend_integral = false",
+            "route = \"uniform\"\nuniform = true",
+        ] {
+            let (off, _) = soft_bend_report(&temperatures[1..], settings);
+            let status = off.results.iter().map(|row| row.status);
+            assert_eq!(
+                status.collect::<Vec<_>>(),
+                ["uncertain", "ok"],
+                "{settings}"
+            );
+            let warning = off.results[0].warning.as_ref().expect("no path");
+            assert!(warning.contains("two equal bends"), "{warning}");
+        }
         // Above the crossover the saddle takes the place of the orbit. A separate
         // program gave -0.5782 for the shift.
         assert_eq!(value(hot).0, Formula::UniformBendIntegrated);

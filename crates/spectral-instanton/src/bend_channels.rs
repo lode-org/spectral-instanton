@@ -297,6 +297,11 @@ impl SaddleBend {
     }
 }
 
+/// The first of the two equal bends among the ascending `values` of a saddle.
+pub(crate) fn softest_pair(values: &[f64]) -> Option<usize> {
+    (1..values.len()).find(|&i| values[i] > 0.0 && is_pair(values, i))
+}
+
 /// `None` where the saddle has no degenerate bend or `beta` is not below the
 /// crossover temperature.
 pub(crate) fn bend_path<P: Pes>(
@@ -310,7 +315,7 @@ pub(crate) fn bend_path<P: Pes>(
     order.sort_by(|&a, &b| saddle.values[a].total_cmp(&saddle.values[b]));
     let values: Vec<f64> = order.iter().map(|&i| saddle.values[i]).collect();
     let vector = |i: usize| saddle.vectors[order[i]].clone();
-    let Some(first) = (1..values.len()).find(|&i| values[i] > 0.0 && is_pair(&values, i)) else {
+    let Some(first) = softest_pair(&values) else {
         return Ok(None);
     };
     if !(values[0] < 0.0) {

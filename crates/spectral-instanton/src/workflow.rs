@@ -74,7 +74,7 @@ pub use rate_constant::{
     RowRateConstants, SpeciesSummary,
 };
 pub use reactant_level::{LevelBar, LevelSummary};
-pub use resonance::ResonanceSummary;
+pub use resonance::{ResonanceSummary, UnknownBend};
 pub use saddle::StationaryPoint;
 use remedy::{Remedies, JUMPING_ERROR, START_AGAIN, STEP_TOO_LONG, THE_DETERMINANT_NEEDS};
 use saddle::Target;
@@ -465,6 +465,9 @@ pub struct RateRecord {
     /// has the estimate of that.
     #[serde(skip)]
     pub bend_left_out: Option<f64>,
+    /// Why nothing shows how far the states of two equal bends move this rate.
+    #[serde(skip)]
+    pub unknown_bend: Option<resonance::UnknownBend>,
     /// What can make the rate wrong by more than its bar.
     pub warning: Option<String>,
     /// The plain rate of the single orbit at this temperature.
@@ -1554,6 +1557,7 @@ fn run_surface(
                         recommended: None,
                         unsettled: None,
                         bend_left_out: None,
+                        unknown_bend: None,
                         warning: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
@@ -2466,7 +2470,9 @@ fn run_generic_monitored<P: Pes + Send>(
     reactant_level::name_unknown_side(config, known.is_some(), &mut report.results);
     resonance::charge(report);
     bend_energies::charge(&mut report.results);
-    resonance::hold_bend_states(&mut report.results);
+    if report.command == WorkflowCommand::Rate {
+        resonance::hold_bend_states(config, &mut report.results);
+    }
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
             monitor(pes).failure
@@ -3265,6 +3271,14 @@ fn run_rows<P: Pes>(
         report,
         &mut monitor,
     );
+    resonance::look_for_bend(
+        config,
+        pes,
+        &system,
+        &mut saddle_hessian,
+        report,
+        &mut monitor,
+    );
     let mut families = bend_energies::Families::default();
     for (((row, orbit), noisy), orbit_noise) in report
         .results
@@ -3795,6 +3809,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         recommended: None,
         unsettled: None,
         bend_left_out: None,
+        unknown_bend: None,
         warning: None,
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
@@ -3861,6 +3876,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         recommended: None,
         unsettled: None,
         bend_left_out: None,
+        unknown_bend: None,
         warning: None,
         formula: None,
         ln_kappa: None,
@@ -8223,6 +8239,7 @@ mod tests {
             recommended: None,
             unsettled: None,
             bend_left_out: None,
+            unknown_bend: None,
             warning: None,
             uniform: None,
             plain_refusal: None,
@@ -9014,6 +9031,7 @@ mod tests {
             recommended: None,
             unsettled: None,
             bend_left_out: None,
+            unknown_bend: None,
             warning: None,
             uniform: None,
             plain_refusal: None,

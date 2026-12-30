@@ -28,8 +28,8 @@ use super::anharmonic::Rigid;
 use super::crossover::{self, counted, Formula, UniformCalls};
 use super::turn;
 use super::{
-    effective_temperature, row_is_refused, RateRecord, SurfaceSnapshot, WorkflowCommand,
-    WorkflowConfig, WorkflowReport, UNCERTAIN,
+    effective_temperature, row_is_refused, RateFormula, RateRecord, SurfaceSnapshot,
+    WorkflowCommand, WorkflowConfig, WorkflowReport, UNCERTAIN,
 };
 use crate::anharmonic::{noise_bar, Held, PathSum};
 use crate::rotation::Turn;
@@ -72,7 +72,8 @@ pub struct CouplingSummary {
     /// First order of the reactants, taken off `whole` for such a turn. Only with
     /// `[anharmonic]`.
     pub reactants: Option<f64>,
-    /// What it adds to the bar of `recommended`. `None` on a refused row.
+    /// What it adds to the bar of `recommended`. `None` on a refused row and without
+    /// a recommended rate.
     pub bar: Option<f64>,
     pub evaluations: UniformCalls,
     /// Why `first_order` or `change_with_temperature` is not known. The row is then not
@@ -149,19 +150,21 @@ fn is_large(row: &RateRecord, size: f64) -> bool {
     size > LARGEST || bar.is_some_and(|bar| new_part(row, size) > ADDED * bar)
 }
 
-/// Whether the row recommends the plain rate or the one integrated over a turn, which
-/// have nothing in their bar for the coupling. The bar of the uniform rate has held on
-/// every model with an exact rate.
-/// A rate over the channels of the bend already puts the curvature of the path into
-/// the bar.
+/// Whether the rate of the row is the plain one or the one integrated over a turn, which
+/// have nothing in their bar for the coupling. A run without the uniform rate recommends
+/// none and prints the plain one. A rate over the channels of the bend already puts the
+/// curvature of the path into the bar.
 pub(super) fn is_open(row: &RateRecord) -> bool {
     let checked = (row.resonance.as_ref()).is_some_and(|check| check.ln_kappa.is_some());
     !checked
         && !row_is_refused(row.status, row.refusal.is_some())
-        && (row.recommended.as_ref()).is_some_and(|best| {
-            matches!(best.formula, Formula::Plain | Formula::RotationIntegrated)
-                && best.bar.is_some()
-        })
+        && match &row.recommended {
+            Some(best) => {
+                matches!(best.formula, Formula::Plain | Formula::RotationIntegrated)
+                    && best.bar.is_some()
+            }
+            None => row.formula == Some(RateFormula::Gaussian) && row.ln_kappa.is_some(),
+        }
 }
 
 fn has_bar(row: &RateRecord) -> bool {
@@ -172,12 +175,20 @@ fn has_bar(row: &RateRecord) -> bool {
 /// The turn that the recommended rate has as a harmonic vibration, and why.
 fn harmonic_turn(config: &WorkflowConfig, row: &RateRecord) -> Option<String> {
     let turn = config.any_turn()?;
-    let formula = row.recommended.as_ref()?.formula;
-    if !matches!(formula, Formula::Plain | Formula::BendIntegrated) {
+    let formula = row.recommended.as_ref().map(|best| best.formula);
+    if !matches!(
+        formula,
+        None | Some(Formula::Plain | Formula::BendIntegrated)
+    ) {
         return None;
     }
+    let integrated = (row.internal_rotation.as_ref()).is_some_and(|own| own.refusal.is_none());
     let why = if config.turn().is_none() {
         "the configuration turns the integral over it off".to_string()
+    } else if formula.is_none() && integrated {
+        "a run without the uniform rate recommends none, and the integral over it stands beside \
+         this one"
+            .to_string()
     } else {
         let refusal = row
             .internal_rotation
@@ -248,6 +259,7 @@ pub(super) fn measure<P: Pes>(
                 ..CouplingSummary::default()
             };
             let part = size((sum.gamma, sum.beads_bar));
+            // Only a turn needs the whole where there is no bar that it could widen.
             if out.harmonic_turn.is_some() {
                 match rigid.whole(pes, system, beta, orbit, held) {
                     Ok(sum) => {
@@ -257,7 +269,7 @@ pub(super) fn measure<P: Pes>(
                     }
                     Err(error) => out.refusal = Some(error.to_string()),
                 }
-            } else if is_large(row, part) {
+            } else if row.recommended.is_some() && is_large(row, part) {
                 // Without the whole the part along the path counts.
                 let sum = rigid.whole(pes, system, beta, orbit, held).ok();
                 let mut whole = sum.map(|sum| ((sum.gamma, numerical(&sum)), ORBIT));
@@ -342,7 +354,7 @@ fn take_off_the_reactants(row: &mut RateRecord) {
 }
 
 fn widen(row: &mut RateRecord) {
-    if crossover::best(row).is_none() {
+    if crossover::best(row).is_none() || row.recommended.is_none() {
         return;
     }
     let Some(summary) = &row.path_coupling else {
@@ -406,9 +418,13 @@ fn mark(row: &mut RateRecord) {
         ),
         None => {
             let why = why.unwrap_or("it was not calculated");
+            let bar = match &row.recommended {
+                Some(_) => ", so the bar does not contain it",
+                None => "",
+            };
             format!(
-                "this rate is uncertain: it leaves out {what}, and the size of that is unknown, \
-                 so the bar does not contain it: {why}"
+                "this rate is uncertain: it leaves out {what}, and the size of that is \
+                 unknown{bar}: {why}"
             )
         }
     };
@@ -674,6 +690,31 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_is_harmonic_in_a_plain_rate_that_is_the_only_one() {
+        let config: WorkflowConfig = toml::from_str(
+            "temperatures = [100.0]\n[system]\nname = \"turn\"\nmolecule = true\n[pes]\nkind = \
+             \"cbe\"\nlibrary = \"libcbe.so\"\n[internal_rotation]\naxis = [0, 1]\nrotor = \
+             [2]\nframe = [3]\n",
+        )
+        .expect("a configuration");
+        let mut row = plain(None);
+        assert!(harmonic_turn(&config, &row).is_some());
+        row.recommended.as_mut().expect("a rate").formula = Formula::RotationIntegrated;
+        assert_eq!(harmonic_turn(&config, &row), None);
+        row.recommended = None;
+        let mut integral = super::super::RotationSummary::default();
+        for (refusal, says) in [
+            (None, "stands beside this one"),
+            (Some("no ring"), "no ring"),
+        ] {
+            integral.refusal = refusal.map(str::to_string);
+            row.internal_rotation = Some(integral.clone());
+            let turn = harmonic_turn(&config, &row).expect("a turn");
+            assert!(turn.contains(says), "{turn}");
+        }
+    }
+
+    #[test]
     fn the_rate_over_a_turn_has_its_first_order_too() {
         let mut row = plain(None);
         row.recommended.as_mut().expect("a rate").formula = Formula::RotationIntegrated;
@@ -718,6 +759,42 @@ mod tests {
         let mut open = plain(None);
         open.recommended.as_mut().expect("a rate").bar = None;
         assert!(!is_open(&open));
+    }
+
+    /// A run with `uniform = false` recommends no rate.
+    #[test]
+    fn a_plain_rate_without_a_recommended_one_loses_its_ok_and_gets_no_bar() {
+        let alone = |change: Option<f64>| {
+            let mut row = plain(change);
+            (row.recommended, row.uniform) = (None, None);
+            row.formula = Some(RateFormula::Gaussian);
+            row
+        };
+        assert!(is_open(&alone(None)));
+        let mut integrated = alone(None);
+        integrated.formula = Some(RateFormula::BendIntegrated);
+        assert!(!is_open(&integrated));
+        let mut empty = alone(None);
+        empty.ln_kappa = None;
+        assert!(!is_open(&empty));
+
+        for (change, says) in [
+            (Some(0.4), "by +0.40"),
+            (None, "the size of that is unknown:"),
+        ] {
+            let mut row = alone(change);
+            widen(&mut row);
+            mark(&mut row);
+            assert_eq!(row.path_coupling.as_ref().expect("a coupling").bar, None);
+            assert_eq!((row.status, row.ln_kappa), (UNCERTAIN, Some(5.0)));
+            let warning = row.warning.expect("a warning");
+            assert!(warning.contains(says), "{warning}");
+        }
+        let mut small = alone(Some(0.1));
+        let summary = small.path_coupling.as_mut().expect("a coupling");
+        summary.change_with_temperature = Some(0.0);
+        mark(&mut small);
+        assert_eq!((small.status, small.warning), ("ok", None));
     }
 
     #[test]

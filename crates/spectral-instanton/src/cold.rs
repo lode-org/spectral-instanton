@@ -9097,14 +9097,15 @@ pub fn cold_ln_kappa_step_pair<P: HessianStepPair>(
 /// rounds outward. A total above the certification bar is
 /// [`FdJetRefusal::HessianStepBar`]. A non-finite input keeps the nearest
 /// magnitude, and a NaN bar is that same refusal. Two finite values whose
-/// gap overflows return [`NumericRefusal::UncertifiedRate`].
+/// gap overflows return [`NumericRefusal::UncertifiedRate`]. The certification
+/// bar does not limit [`ColdRate::unstable_bar`], which is added afterwards.
 fn step_pair_rate(fine: ColdRate, log_kappa_doubled: f64) -> Result<StepPairRate, SiError> {
     let step_bar = if fine.log_kappa.is_finite() && log_kappa_doubled.is_finite() {
         crate::bound::abs_diff(fine.log_kappa, log_kappa_doubled)?
     } else {
         (fine.log_kappa - log_kappa_doubled).abs()
     };
-    let bar = crate::bound::add_bar(fine.bar, step_bar);
+    let bar = crate::bound::add_bar(fine.solver_bar(), step_bar);
     let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
     if bar.is_nan() || bar > limit {
         return Err(SiError::fd_jet(FdJetRefusal::HessianStepBar {
@@ -9114,6 +9115,7 @@ fn step_pair_rate(fine: ColdRate, log_kappa_doubled: f64) -> Result<StepPairRate
             limit,
         }));
     }
+    let bar = (fine.unstable_bar).map_or(bar, |own| crate::bound::add_bar(bar, own));
     Ok(StepPairRate {
         rate: ColdRate { bar, ..fine },
         log_kappa_doubled_step: log_kappa_doubled,
@@ -28639,6 +28641,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// The part of the orbit's unstable mode refuses no pair, and the bar has it.
+    #[test]
+    fn a_step_pair_is_not_refused_for_the_unstable_mode() {
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let own = 16.0 * limit;
+        let fine = ColdRate {
+            log_kappa: 0.0,
+            bar: 0.5 * limit + own,
+            unstable_bar: Some(own),
+            ..proton_rate_at(150.0, None)
+        };
+        let pair = step_pair_rate(fine.clone(), 0.25 * limit).expect("a rate");
+        let whole = 0.75 * limit + own;
+        assert!((pair.rate.bar - whole).abs() < 1.0e-12 * whole);
+        assert!(step_pair_rate(fine, limit).is_err());
+    }
+
     /// A summed bar of exactly the certification bar certifies; the next
     /// double above it and a NaN step term refuse with both rates.
     #[test]
@@ -28648,6 +28667,7 @@ pub(crate) mod tests {
         let fine = ColdRate {
             log_kappa: 0.0,
             bar: half,
+            unstable_bar: None,
             ..proton_rate_at(150.0, None)
         };
         let at = step_pair_rate(fine.clone(), half).unwrap();

@@ -3716,6 +3716,7 @@ impl FirstRate {
     }
 
     /// Whether `other` has a smaller bar, with every part known, and agrees with this rate.
+    /// The part of the orbit's unstable mode does not count for the size.
     fn is_improved_by(&self, other: &RateRecord) -> bool {
         let rate = |row: &RateRecord| {
             let bar = &row.stopping_bar;
@@ -3726,7 +3727,10 @@ impl FirstRate {
             return false;
         };
         let first = self.record.ln_kappa.zip(self.record.stopping_bar.total);
-        first.is_none_or(|(before, wide)| bar < wide && (value - before).abs() <= bar + wide)
+        let own = |row: &RateRecord| row.stopping_bar.unstable_mode.unwrap_or(0.0);
+        first.is_none_or(|(before, wide)| {
+            bar - own(other) < wide - own(&self.record) && (value - before).abs() <= bar + wide
+        })
     }
 }
 
@@ -8003,6 +8007,22 @@ mod tests {
         assert!(forces(kept) > forces(first));
         let reason = kept.stopping_bar.shorter_step.as_ref().expect("a reason");
         assert!(reason.starts_with("is refused: "), "{reason}");
+
+        // The part of the orbit's unstable mode decides nothing between the two.
+        let with = |numerical: f64, unstable: f64| {
+            let mut row = first.clone();
+            row.stopping_bar.total = Some(numerical + unstable);
+            row.stopping_bar.unstable_mode = Some(unstable);
+            row
+        };
+        let before = FirstRate {
+            record: with(1.0e-3, 0.0),
+            solved: None,
+            orbit: None,
+            orbit_file: None,
+        };
+        assert!(before.is_improved_by(&with(1.0e-4, 1.0e-2)));
+        assert!(!before.is_improved_by(&with(2.0e-3, 0.0)));
 
         // The step became shorter within the first try, and that is no second one.
         let row = &rows(&[424.1], 0.0116, [0.0226, 2.41e-4, 0.0], true)[0];

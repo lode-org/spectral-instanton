@@ -91,7 +91,7 @@ impl Generator {
     }
 
     /// `sign · turn · v`.
-    fn turned(&self, v: &[f64], sign: f64) -> Option<Vec<f64>> {
+    pub(crate) fn turned(&self, v: &[f64], sign: f64) -> Option<Vec<f64>> {
         let d = v.len();
         self.turn.as_ref().map(|turn| {
             turn.chunks_exact(d)
@@ -1426,7 +1426,7 @@ fn rigid_border(y: &[f64], d: usize, motions: &[Generator]) -> Result<(Vec<f64>,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::node_hessians::random_sign;
     use crate::path_derivatives::STEP;
@@ -1435,7 +1435,7 @@ mod tests {
 
     /// A spring between every two atoms.
     #[derive(Default)]
-    struct Springs {
+    pub(crate) struct Springs {
         stiffness: f64,
         rest: Vec<f64>,
         /// Error of every component of a product, with a random sign.
@@ -1444,6 +1444,19 @@ mod tests {
     }
 
     impl Springs {
+        /// None of them pulls at `x`.
+        pub(crate) fn at_rest(stiffness: f64, x: &[f64]) -> Self {
+            let rest = Self::pairs(x.len() / 3).map(|(i, j)| {
+                let apart = (0..3).map(|k| (x[3 * i + k] - x[3 * j + k]).powi(2));
+                apart.sum::<f64>().sqrt()
+            });
+            Self {
+                stiffness,
+                rest: rest.collect(),
+                ..Self::default()
+            }
+        }
+
         fn pairs(atoms: usize) -> impl Iterator<Item = (usize, usize)> {
             (0..atoms).flat_map(move |i| (0..i).map(move |j| (i, j)))
         }
@@ -1578,7 +1591,7 @@ mod tests {
         }
     }
 
-    fn at_rest(stiffness: f64, x: &[f64], masses: &[f64], beta: f64) -> PathSum {
+    pub(crate) fn at_rest(stiffness: f64, x: &[f64], masses: &[f64], beta: f64) -> PathSum {
         at_rest_with(stiffness, x, masses, beta, 0.0, 0)
     }
 
@@ -1591,14 +1604,6 @@ mod tests {
         random: u64,
     ) -> PathSum {
         let masses: Vec<f64> = masses.iter().flat_map(|m| [*m; 3]).collect();
-        let rest = Springs::pairs(x.len() / 3)
-            .map(|(i, j)| {
-                (0..3)
-                    .map(|k| (x[3 * i + k] - x[3 * j + k]).powi(2))
-                    .sum::<f64>()
-                    .sqrt()
-            })
-            .collect();
         let linear = spectral::molecule_is_linear(x, &masses).expect("shape");
         let motions = generators(x, &masses, ExternalMotion::Molecule { linear }).expect("motions");
         let system = ColdSystem {
@@ -1611,10 +1616,9 @@ mod tests {
         let lightest = masses.iter().copied().fold(f64::INFINITY, f64::min);
         path_sum(
             &mut Springs {
-                stiffness,
-                rest,
                 noise,
                 random,
+                ..Springs::at_rest(stiffness, x)
             },
             &system,
             beta,

@@ -18,6 +18,7 @@ use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64};
 
 use crate::error::SiError;
 use crate::pes::Pes;
+use crate::workflow::FOUR_CALL_STEP_BOHR;
 
 /// Directions along which a surface gives a product twice, at one geometry.
 pub(super) const DIRECTIONS: usize = 8;
@@ -117,6 +118,17 @@ fn energy_samples(along: &[[[f64; 3]; 3]]) -> Vec<f64> {
 }
 
 impl HessianNoise {
+    /// Standard deviation of one component of a gradient. A column of a Hessian comes from four
+    /// gradients with the weights 8 and 1 over 12 steps.
+    pub(super) fn of_a_force(&self) -> f64 {
+        let samples: Vec<f64> = self.columns.iter().flatten().copied().collect();
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let of_a_column = blue_norm2(&samples) / (samples.len() as f64).sqrt();
+        of_a_column * 12.0 * FOUR_CALL_STEP_BOHR / 130.0_f64.sqrt()
+    }
+
     /// `None` for a surface that knows no second way to a product.
     pub fn measure(surface: &mut impl Pes, x: &[f64]) -> Result<Option<Self>, SiError> {
         let mut signs = Signs::new(1);

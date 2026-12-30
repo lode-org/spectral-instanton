@@ -127,14 +127,14 @@ impl Molecule {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::workflow::EngineEval;
 
     /// A heavy atom with hydrogen and oxygen on it, and a dip or a bump on the curve of hydrogen
     /// at 2 bohr, next to its minimum at 1.83 bohr. The other bond and the angle are the same in
     /// both states.
-    fn bond_with(feature: f64) -> Molecule {
+    pub(in super::super) fn bond_with(feature: f64) -> Molecule {
         let (rest, bond) = (1.83, 2.3);
         let along = move |r: f64, product: bool| -> [f64; 2] {
             let morse = |r: f64| {

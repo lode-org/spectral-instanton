@@ -5,6 +5,7 @@
 //! minimum often reaches several crossing points that are rearrangements of the one in the
 //! file. The rate is the sum over them, and isotopes can make some of them different.
 
+mod anharmonic;
 mod bridge_factor;
 mod engine_line;
 pub(super) mod third_state;
@@ -94,6 +95,7 @@ mod narrow;
 mod nearest_image;
 mod uphill;
 
+use anharmonic::AnharmonicShare;
 use engine_line::{KnownLine, LineRatio};
 use inverted::FittedMolecule;
 use lower_well::LowerWell;
@@ -1270,6 +1272,8 @@ struct Engines {
     /// What the energies along the vibrations of the reactant have beside smooth curves, once a
     /// row needed them.
     narrow: OnceCell<Result<Vec<narrow::Rest>, SiError>>,
+    /// Third and fourth derivatives at the minimum and in the crossing, once a row needed them.
+    anharmonic: OnceCell<Result<anharmonic::Anharmonic, SiError>>,
     /// The surfaces around the minimum of the reactant for an inverted crossing, once a row
     /// needed them.
     fit: RefCell<Option<FittedMolecule>>,
@@ -1296,6 +1300,7 @@ impl Engines {
             opening: Cell::new(f64::INFINITY),
             behind_the_rim: OnceCell::new(),
             narrow: OnceCell::new(),
+            anharmonic: OnceCell::new(),
             fit: RefCell::new(None),
             lines: RefCell::new(Vec::new()),
         }
@@ -2924,6 +2929,13 @@ impl Molecule {
                 Ok(rates)
             });
         }
+        let anharmonic = (total.as_ref().ok().filter(|_| check))
+            .and_then(|_| self.anharmonic_share(beta, &mut cost));
+        let anharmonic_error = match &anharmonic {
+            None => 0.0,
+            Some(Ok(share)) => share.log_error,
+            Some(Err(_)) => f64::INFINITY,
+        };
         for solved in solved.iter_mut().flatten().flatten() {
             let (factor, error) = match bend {
                 Some(bend) => {
@@ -2937,7 +2949,7 @@ impl Molecule {
             solved.fourth_orders =
                 FourthOrders::new(&self.fourth_orders, &solved.near_line, beta, bend.is_some());
             let error = error + solved.near_line.ln_error() + solved.fourth_orders.ln_error;
-            let error = error + self.wells_error(beta);
+            let error = error + self.wells_error(beta) + anharmonic_error;
             solved.error = (solved.error.map(|known| known + error)).filter(|sum| sum.is_finite());
             // The error of a rate whose molecule comes back stays unknown.
             if let Some(reach) = reach.as_ref().filter(|_| !solved.comes_back()) {
@@ -2954,6 +2966,14 @@ impl Molecule {
         let opening = found.and_then(|_| self.next_to_the_opening(beta, &mut cost));
         let narrow = (found.filter(|_| check)).and_then(|_| self.narrow_feature(beta, &mut cost));
         let may_be_far = opening.is_some() || narrow.is_some();
+        let is_harmonic = !matches!(&anharmonic, Some(share) if !share.as_ref().is_ok_and(AnharmonicShare::is_small));
+        let not_harmonic = anharmonic.and_then(|share| match share {
+            Ok(share) => share.warning(),
+            Err(error) => Some(format!(
+                "how far the vibrations are from harmonic is not known, so the rate has no error: \
+                 {error}"
+            )),
+        });
         let best = unknown.as_ref().filter(|_| found.is_none());
         let best = best.and_then(|unsure| {
             let exact = check.then(|| self.exact_of_bond(beta, coupling, &mut cost));
@@ -3006,6 +3026,7 @@ impl Molecule {
                 Some(_) if self.is_doubtful(1.0, beta) || large_bends(&solved) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) if !self.is_right_on_the_line(&solved) => "approximate",
+                Some(_) if !is_harmonic => "approximate",
                 Some(_) => "ok",
             },
             integral_over_leading: None,
@@ -3045,6 +3066,7 @@ impl Molecule {
                     .into_iter())
                 .chain(opening)
                 .chain(narrow)
+                .chain(not_harmonic)
                 .chain(self.almost_linear(&solved)),
             ),
             refusal: total.as_ref().err().cloned(),

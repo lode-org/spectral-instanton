@@ -4,6 +4,8 @@
 //! the reactants once every row is known. `ln_kappa` and `recommended` stay as
 //! they are: no measure is known that tells where the first order is enough.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use super::rate_constant::{relaxed_reactants, Fragments, RateConstantConfig, ReactantConfig};
@@ -47,6 +49,8 @@ const OF_THE_BAR: PathSettings = PathSettings {
     at_finest: Some(0.1),
     ..PathSettings::USUAL
 };
+/// What the bar of a corrected value has no part for.
+const HIGHER_ORDERS: &str = "the orders after the first, which bar.next_order estimates";
 /// Displacement in bohr off the line of a linear run that is still rounding.
 const OFF_LINE: f64 = 1e-6;
 
@@ -102,6 +106,8 @@ pub struct AnharmonicSummary {
     pub ln_kappa: Option<f64>,
     /// Numerical bar of `ln_kappa`. The error of the theory is in `bar`.
     pub ln_kappa_bar: Option<f64>,
+    /// What `ln_kappa_bar` has no part for. Absent without that bar.
+    pub ln_kappa_bar_leaves_out: Option<&'static str>,
     /// Which size is above its limit, or that the row is too cold for the first
     /// order. Its absence does not mean that the first order is enough.
     pub warning: Option<String>,
@@ -125,7 +131,7 @@ struct Parts {
     without_mode: Option<PathSum>,
     /// `β/β_c` of a row that needs the orbits of [`Crossing`].
     near: Option<f64>,
-    crossing: Option<Through>,
+    crossing: Option<Shared>,
     /// Numerical error of `path_of_integrated_mode` at the saddle.
     of_mode_bar: f64,
 }
@@ -136,52 +142,64 @@ impl Parts {
     }
 }
 
+/// The orbits that a row next to the crossover shares with others.
+#[derive(Clone, Debug)]
+struct Shared {
+    crossing: Arc<Crossing>,
+    /// `β/β_c` of the row, and the sum of the barrier top there where the poles
+    /// are far.
+    ratio: f64,
+    own: Option<PathSum>,
+}
+
 /// One row of the integral over the energy of the orbits.
 #[derive(Clone, Debug)]
 struct Through {
-    terms: Terms,
-    /// The same with one orbit left out, or without the energies below the
+    /// `ln κ` with `e^g`, with `g` to first order only, and without it.
+    ln_kappa: [f64; 3],
+    /// Before the reactants are taken off. The rate does not need it, and a
+    /// vibration that cancels in the rate can spoil it.
+    path: Option<Terms>,
+    /// Largest change when one orbit is left out, or the energies below the
     /// coldest one.
-    others: Vec<Terms>,
-    /// The same with each draw of the noise. `None` where that leaves no rate.
-    noisy: [Option<Terms>; NOISE_DRAWS],
-    /// The same with the shorter difference step alone.
-    shorter: Option<Terms>,
-    /// Numerical bar of the orbits.
-    bar: f64,
-}
-
-/// `ln κ` of a [`Through`] with `Γ` of the reactants taken off.
-struct Corrected {
-    with: f64,
-    /// With `g` to first order only.
-    linear: f64,
-    without: f64,
-    /// Errors of `with` by the choice of the orbits, the noise and the step.
-    orbits: f64,
-    noise: f64,
+    fewer: f64,
+    /// Change by each draw of the noise. Infinite where that leaves no rate.
+    noise: [f64; NOISE_DRAWS],
+    /// Change with the shorter difference step alone.
     step: f64,
+    /// Largest `beads_bar` of the reactants.
+    beads: f64,
 }
 
-impl Through {
-    fn corrected(&self, apart: f64) -> Result<Corrected, SiError> {
-        let [with, linear, without] = self.terms.ln_kappa(apart)?;
-        let change = (self.others.iter()).map(|other| {
-            (other.ln_kappa(apart)).map_or(f64::INFINITY, |[other, ..]| (other - with).abs())
-        });
-        let from_here = |moved: Option<Terms>| {
-            (moved.and_then(|moved| moved.ln_kappa(apart).ok()))
-                .map_or(f64::INFINITY, |[moved, ..]| moved - with)
-        };
-        Ok(Corrected {
-            with,
-            linear,
-            without,
-            orbits: self.bar + change.fold(0.0, f64::max),
-            noise: noise_bar(&self.noisy.map(from_here)),
-            step: from_here(self.shorter).abs(),
-        })
+/// The sums of all reactants at one temperature.
+#[derive(Clone, Copy, Debug, Default)]
+struct Apart {
+    gamma: f64,
+    step: f64,
+    noise: [f64; NOISE_DRAWS],
+    beads: f64,
+}
+
+impl Apart {
+    fn of(terms: &[(String, PathSum)]) -> Self {
+        let mut out = Self::default();
+        for (_, sum) in terms {
+            out.gamma += sum.gamma;
+            out.step += sum.step;
+            out.beads += sum.beads_bar;
+            for (all, one) in out.noise.iter_mut().zip(sum.noise) {
+                *all += one;
+            }
+        }
+        out
     }
+}
+
+/// The reactants where [`Crossing`] needs them.
+struct Reactant {
+    row: Apart,
+    tops: Vec<Apart>,
+    orbits: Vec<Apart>,
 }
 
 /// Estimates, not bounds.
@@ -223,8 +241,9 @@ pub struct ReactantTerm {
     pub value: f64,
 }
 
-/// Surface calls, which the `evaluations` of the row leave out. The first row
-/// next to the crossover counts the orbits that all such rows share.
+/// Surface calls, which the `evaluations` of the row leave out. What rows share,
+/// the orbits next to the crossover and the derivatives of the reactants, counts
+/// in the first of them.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct AnharmonicCalls {
     pub forces: u64,
@@ -245,11 +264,6 @@ impl AnharmonicSummary {
             refusal: Some(reason.into()),
             ..Self::default()
         }
-    }
-
-    fn add(&mut self, sum: &PathSum) {
-        self.add_bars(sum);
-        self.count(sum);
     }
 
     fn add_bars(&mut self, sum: &PathSum) {
@@ -361,7 +375,7 @@ pub(super) fn of_path<P: Pes>(
     orbit: Option<&Orbit>,
 ) -> Option<AnharmonicSummary> {
     config.anharmonic.as_ref()?;
-    let bend = (row.bend.as_ref()).is_some_and(|bend| bend.integrated.ln_kappa.is_some());
+    let bend = (row.bend.as_ref()).and_then(|bend| bend.pair.as_ref());
     let turn = (row.internal_rotation.as_ref())
         .is_some_and(|turn| turn.integrated.ln_kappa.is_some())
         .then_some(config.internal_rotation.as_ref())
@@ -378,8 +392,7 @@ pub(super) fn of_path<P: Pes>(
         };
         let held = match (&angle, bend) {
             (Some(angle), _) => Some(Held::Turn(angle)),
-            (None, true) => Some(Held::Bend),
-            (None, false) => None,
+            (None, bend) => bend.map(Held::Bend),
         };
         let ratio = beta / rigid.beta_c;
         let near = ratio <= COLDEST;
@@ -418,7 +431,7 @@ pub(super) fn of_path<P: Pes>(
         summary.bar.zero_point_push = own.and_then(|sum| sum.push);
         summary.integrates = match held {
             Some(Held::Turn(_)) => Some("internal-rotation"),
-            Some(Held::Bend) => Some("bend"),
+            Some(Held::Bend(_)) => Some("bend"),
             _ => None,
         };
         Ok(summary)
@@ -503,7 +516,7 @@ impl Rigid {
         beta: f64,
         plain: f64,
         options: &impl Fn() -> ColdOptions<'static>,
-        crossing: &mut Option<Result<Crossing, SiError>>,
+        crossing: &mut Option<Result<Arc<Crossing>, SiError>>,
     ) -> Option<(f64, f64)> {
         let ratio = beta / self.beta_c;
         if ratio > COLDEST || Top::needs_own(ratio) {
@@ -512,12 +525,25 @@ impl Rigid {
         let crossing = crossing.get_or_insert_with(|| {
             let root = system.masses.iter().map(|m| m.sqrt()).collect();
             let mut at_top = PathDerivatives::at_rest(system.x_ts, root, &self.motions);
-            Crossing::new(self, pes, system, options, &mut at_top)
+            Crossing::new(self, pes, system, options, &mut at_top).map(Arc::new)
         });
         let crossing = crossing.as_ref().ok()?;
-        let rate = crossing.through(ratio, None).ok()?.corrected(0.0).ok()?;
-        let error = crossing.beads_bar() + rate.orbits + rate.noise + rate.step;
-        error.is_finite().then_some((rate.with - plain, error))
+        let row = Shared {
+            crossing: Arc::clone(crossing),
+            ratio,
+            own: None,
+        };
+        let none = Reactant {
+            row: Apart::default(),
+            tops: vec![Apart::default(); crossing.tops.len()],
+            orbits: vec![Apart::default(); crossing.orbits.len()],
+        };
+        let rate = crossing.through(&row, &none).ok()?;
+        let error =
+            crossing.beads_bar() + crossing.bar + rate.fewer + noise_bar(&rate.noise) + rate.step;
+        error
+            .is_finite()
+            .then_some((rate.ln_kappa[0] - plain, error))
     }
 
     fn sum<P: Pes>(
@@ -540,16 +566,11 @@ impl Rigid {
 }
 
 /// The orbits and barrier tops that every row next to the crossover shares.
+#[derive(Clone, Debug)]
 pub(super) struct Crossing {
-    top: Top,
-    whole: Table,
-    fewer: Vec<Table>,
-    /// The tables with each draw of the noise in every orbit and barrier top.
-    noisy: [Option<(Top, Table)>; NOISE_DRAWS],
-    /// The table with the shorter difference step alone in all of them.
-    shorter: Option<(Top, Table)>,
-    /// `β/β_c` of an orbit with its sum.
-    orbits: Vec<(f64, PathSum)>,
+    beta_c: f64,
+    orbits: Vec<(Sample, PathSum)>,
+    /// At [`TOPS`].
     tops: Vec<PathSum>,
     /// Largest numerical bar of `ln κ` of an orbit.
     bar: f64,
@@ -567,9 +588,6 @@ impl Crossing {
         for ratio in TOPS {
             tops.push(rigid.top(pes, system, ratio, at_top)?);
         }
-        let gammas: Vec<f64> = tops.iter().map(|sum| sum.gamma).collect();
-        let top = Top::new(&gammas)?;
-        let mut samples = Vec::with_capacity(ORBITS.len());
         let mut orbits = Vec::with_capacity(ORBITS.len());
         let mut refused = Vec::new();
         let mut bar = 0.0_f64;
@@ -577,43 +595,21 @@ impl Crossing {
             match rigid.sample(pes, system, ratio, options) {
                 Ok((sample, sum, own)) => {
                     bar = bar.max(own);
-                    samples.push(sample);
-                    orbits.push((ratio, sum));
+                    orbits.push((sample, sum));
                 }
                 Err(error) => refused.push(format!("{error} at β/β_c = {ratio}")),
             }
         }
-        if samples.len() < LEAST_ORBITS {
+        if orbits.len() < LEAST_ORBITS {
             return Err(SiError::runtime(format!(
                 "only {} of {} orbits below the crossover were found: {}",
-                samples.len(),
+                orbits.len(),
                 ORBITS.len(),
                 refused.join("; ")
             )));
         }
-        let fewer = (0..samples.len())
-            .map(|skip| {
-                let mut rest = samples.clone();
-                rest.remove(skip);
-                Table::new(&rest, &top)
-            })
-            .collect::<Result<_, _>>()?;
-        let moved = |change: &dyn Fn(&PathSum) -> f64| {
-            let gammas: Vec<f64> = tops.iter().map(|sum| sum.gamma + change(sum)).collect();
-            let mut samples = samples.clone();
-            for (sample, (_, sum)) in samples.iter_mut().zip(&orbits) {
-                sample.gamma += change(sum);
-            }
-            let top = Top::new(&gammas).ok()?;
-            let table = Table::new(&samples, &top).ok()?;
-            Some((top, table))
-        };
         Ok(Self {
-            noisy: std::array::from_fn(|draw| moved(&|sum| sum.noise[draw])),
-            shorter: moved(&|sum| sum.step),
-            whole: Table::new(&samples, &top)?,
-            top,
-            fewer,
+            beta_c: rigid.beta_c,
             orbits,
             tops,
             bar,
@@ -624,27 +620,64 @@ impl Crossing {
         (self.orbits.iter()).fold(0.0, |most, (_, sum)| most.max(sum.beads_bar))
     }
 
-    /// `own` is the sum of the barrier top at `ratio` where the table needs it.
-    fn through(&self, ratio: f64, own: Option<&PathSum>) -> Result<Through, SiError> {
-        let moved = |made: &Option<(Top, Table)>, change: &dyn Fn(&PathSum) -> f64| {
-            let (top, table) = made.as_ref()?;
-            let own = own.map(|sum| sum.gamma + change(sum));
-            table.terms(top, ratio, own, false).ok()
+    /// The inverse temperatures of the barrier tops and of the orbits.
+    fn betas(&self) -> [Vec<f64>; 2] {
+        let of = |ratio: f64| ratio * self.beta_c;
+        let orbits = self.orbits.iter().map(|(sample, _)| of(sample.ratio));
+        [TOPS.map(of).to_vec(), orbits.collect()]
+    }
+
+    /// The integral at `row.ratio` with `gamma` of every orbit and barrier top,
+    /// without the orbit `skip`.
+    fn terms(
+        &self,
+        row: &Shared,
+        reactants: &Reactant,
+        gamma: &dyn Fn(&PathSum, &Apart) -> f64,
+        skip: Option<usize>,
+        short: bool,
+    ) -> Result<Terms, SiError> {
+        let tops = self.tops.iter().zip(&reactants.tops);
+        let top = Top::new(&tops.map(|(sum, off)| gamma(sum, off)).collect::<Vec<_>>())?;
+        let samples: Vec<Sample> = (self.orbits.iter().zip(&reactants.orbits).enumerate())
+            .filter(|(at, _)| Some(*at) != skip)
+            .map(|(_, ((sample, sum), off))| Sample {
+                gamma: gamma(sum, off),
+                ..*sample
+            })
+            .collect();
+        let own = row.own.as_ref().map(|sum| gamma(sum, &reactants.row));
+        Table::new(&samples, &top)?.terms(&top, row.ratio, own, short)
+    }
+
+    /// The first order of the reactants belongs to the temperature of each orbit
+    /// and barrier top. Taken off there, a vibration that the path and the reactants
+    /// share cancels at every energy.
+    fn through(&self, row: &Shared, reactants: &Reactant) -> Result<Through, SiError> {
+        let net = |sum: &PathSum, off: &Apart| sum.gamma - off.gamma;
+        let ln_kappa = self.terms(row, reactants, &net, None, false)?.ln_kappa()?;
+        let change = |terms: Result<Terms, SiError>| {
+            (terms.and_then(|terms| terms.ln_kappa()))
+                .map_or(f64::INFINITY, |[moved, ..]| moved - ln_kappa[0])
         };
-        let noisy = std::array::from_fn(|draw| moved(&self.noisy[draw], &|sum| sum.noise[draw]));
-        let shorter = moved(&self.shorter, &|sum| sum.step);
-        let own = own.map(|sum| sum.gamma);
-        let terms = |table: &Table, short| table.terms(&self.top, ratio, own, short);
-        let mut others = vec![terms(&self.whole, true)?];
-        for table in &self.fewer {
-            others.push(terms(table, false)?);
+        let mut fewer = change(self.terms(row, reactants, &net, None, true)).abs();
+        for skip in 0..self.orbits.len() {
+            let one = change(self.terms(row, reactants, &net, Some(skip), false));
+            fewer = fewer.max(one.abs());
         }
+        let shorter = |sum: &PathSum, off: &Apart| net(sum, off) + sum.step - off.step;
+        let of_reactants = reactants.tops.iter().chain(&reactants.orbits);
         Ok(Through {
-            noisy,
-            shorter,
-            terms: terms(&self.whole, false)?,
-            others,
-            bar: self.bar,
+            ln_kappa,
+            path: (self.terms(row, reactants, &|sum, _| sum.gamma, None, false)).ok(),
+            fewer,
+            noise: std::array::from_fn(|draw| {
+                let noisy =
+                    |sum: &PathSum, off: &Apart| net(sum, off) + sum.noise[draw] - off.noise[draw];
+                change(self.terms(row, reactants, &noisy, None, false))
+            }),
+            step: change(self.terms(row, reactants, &shorter, None, false)).abs(),
+            beads: of_reactants.fold(reactants.row.beads, |most, off| most.max(off.beads)),
         })
     }
 }
@@ -757,12 +790,13 @@ pub(super) fn near_crossover<P: Pes>(
         let root = system.masses.iter().map(|m| m.sqrt()).collect();
         let mut at_top = PathDerivatives::at_rest(system.x_ts, root, &rigid.motions);
         let crossing = Crossing::new(rigid, pes, system, &options, &mut at_top)?;
-        Ok((crossing, rigid, at_top))
+        Ok((Arc::new(crossing), rigid, at_top))
     });
     let mut first = true;
     for row in &mut report.results {
         let Some(ratio) = near(row) else { continue };
         let at_rest = crossover::shift_at_rest(row).is_some();
+        let pair = (row.bend_estimate.as_ref()).and_then(|bend| bend.pair.clone());
         let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
         let Some(summary) = &mut row.anharmonic else {
             continue;
@@ -772,7 +806,6 @@ pub(super) fn near_crossover<P: Pes>(
             let own = Top::needs_own(ratio)
                 .then(|| rigid.top(pes, system, beta / rigid.beta_c, at_top))
                 .transpose()?;
-            let through = crossing.through(ratio, own.as_ref())?;
             let sums = || crossing.orbits.iter().map(|(_, sum)| sum);
             if std::mem::take(&mut first) {
                 for sum in sums().chain(&crossing.tops) {
@@ -783,17 +816,24 @@ pub(super) fn near_crossover<P: Pes>(
                 summary.count(own);
             }
             summary.bar.beads = Some(crossing.beads_bar());
-            let nearest = (crossing.orbits.iter())
-                .min_by(|a, b| (a.0 - ratio).abs().total_cmp(&(b.0 - ratio).abs()));
+            let nearest = (crossing.orbits.iter()).min_by(|a, b| {
+                (a.0.ratio - ratio)
+                    .abs()
+                    .total_cmp(&(b.0.ratio - ratio).abs())
+            });
             // The integral takes the push to another energy at every energy.
             if let Some(sum) = summary.parts.orbit.as_ref().or(nearest.map(|(_, sum)| sum)) {
                 summary.largest_mode = Some(sum.largest_mode);
                 summary.bar.zero_point_push = sum.push_at_energy;
             }
-            summary.parts.crossing = Some(through);
+            summary.parts.crossing = Some(Shared {
+                crossing: Arc::clone(crossing),
+                ratio,
+                own,
+            });
             if at_rest {
                 let (first, bar, [hvps, forces]) =
-                    crate::bend::first_order_at_rest(pes, system, beta)?;
+                    crate::bend::first_order_at_rest(pes, system, beta, pair.as_ref())?;
                 summary.integrates = Some("bend");
                 summary.path_of_integrated_mode = Some(first);
                 summary.parts.of_mode_bar = bar;
@@ -838,25 +878,44 @@ pub(super) fn attach<P: Pes + Send>(
     if let Some(reason) = failure(pes) {
         fragments = Err(SiError::runtime(reason));
     }
-    let mut sums: Vec<(f64, Reactants)> = Vec::new();
-    for row in report.results.iter_mut().filter(|row| ready(row)) {
-        let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
-        finish(row, beta, &mut |beta| {
-            let known = sums.iter().find(|(at, _)| (at / beta - 1.0).abs() < 1e-9);
-            if let Some((_, known)) = known {
-                return known.clone();
+    let beta_of =
+        |row: &RateRecord| 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+    // Each temperature with the accepted change of the sum there.
+    let mut wanted: Vec<(f64, f64)> = Vec::new();
+    for row in report.results.iter().filter(|row| ready(row)) {
+        let shared = (row.anharmonic.as_ref()).and_then(|own| own.parts.crossing.as_ref());
+        let [tops, orbits] = shared.map_or_else(Default::default, |own| own.crossing.betas());
+        let plain = PathSettings::default().settled;
+        let tops = tops.into_iter().map(|beta| (beta, SADDLE_SETTLED));
+        let others = orbits.into_iter().chain([beta_of(row)]);
+        for (beta, settled) in tops.chain(others.map(|beta| (beta, plain))) {
+            match wanted.iter_mut().find(|(known, _)| same(*known, beta)) {
+                Some((_, known)) => *known = known.min(settled),
+                None => wanted.push((beta, settled)),
             }
-            let terms = fragments
-                .as_ref()
-                .map_err(ToString::to_string)
-                .and_then(|fragments| {
-                    reactant_sums(&settings, &geometry, fragments, pes, beta)
-                        .map_err(|error| error.to_string())
-                });
-            sums.push((beta, terms.clone()));
+        }
+    }
+    let mut sums: Vec<Reactants> = match &fragments {
+        Ok(fragments) => reactant_sums(&settings, &geometry, fragments, pes, &wanted),
+        Err(error) => vec![Err(error.to_string()); wanted.len()],
+    };
+    for row in report.results.iter_mut().filter(|row| ready(row)) {
+        let beta = beta_of(row);
+        finish(row, beta, &mut |beta| {
+            let at = (wanted.iter().position(|(known, _)| same(*known, beta)))
+                .ok_or_else(|| "their sum at this temperature is missing".to_string())?;
+            let terms = sums[at].clone();
+            // Each call counts in the first row that uses it.
+            for (_, sum) in sums[at].iter_mut().flatten() {
+                (sum.hvps, sum.forces) = (0, 0);
+            }
             terms
         });
     }
+}
+
+fn same(one: f64, other: f64) -> bool {
+    (one / other - 1.0).abs() < 1e-9
 }
 
 impl AnharmonicSummary {
@@ -866,6 +925,7 @@ impl AnharmonicSummary {
         let correction = self.correction?;
         self.ln_kappa = None;
         self.ln_kappa_bar = None;
+        self.ln_kappa_bar_leaves_out = None;
         let cut = "the recommended rate keeps only energies from the lowest level of the reactants \
                    up, and the first order belongs to a rate with the energies below it. So there is \
                    no corrected rate, and the bar of the recommended one contains the size of the \
@@ -906,17 +966,20 @@ pub(super) fn warn_in_the_cold(results: &mut [RateRecord]) {
     }
 }
 
+/// The reactants at every inverse temperature of `wanted`, with the accepted change
+/// of the sum. Their third and fourth derivatives are
+/// the same at each of them and are calculated once.
 fn reactant_sums<P: Pes>(
     settings: &RateConstantConfig,
     geometry: &Geometry,
     fragments: &Fragments,
     pes: &mut P,
-    beta: f64,
-) -> Result<Vec<(String, PathSum)>, SiError> {
-    let mut out = Vec::new();
+    wanted: &[(f64, f64)],
+) -> Vec<Reactants> {
+    let mut out: Vec<Reactants> = vec![Ok(Vec::new()); wanted.len()];
     for (i, reactant) in settings.reactants.iter().enumerate() {
-        let sum = if reactant.atoms.len() == 1 {
-            Ok(PathSum::default())
+        let sums = if reactant.atoms.len() == 1 {
+            Ok(wanted.iter().map(|_| Ok(PathSum::default())).collect())
         } else {
             fragments.with_part(i, &reactant.atoms, pes, |mut part, body| {
                 let system = |masses, x_ts| ColdSystem {
@@ -926,23 +989,13 @@ fn reactant_sums<P: Pes>(
                     molecule: true,
                     periodic: false,
                 };
-                let settings = PathSettings::default();
                 if !geometry.has_fixed() {
                     let motion = crate::spectral::ExternalMotion::Molecule {
                         linear: body.linear,
                     };
                     let motions = generators(body.x, body.masses, motion)?;
                     let system = system(body.masses, body.x);
-                    let path = Path::Rest(body.x);
-                    return path_sum(
-                        &mut part,
-                        &system,
-                        beta,
-                        body.stiffest,
-                        &motions,
-                        &path,
-                        &settings,
-                    );
+                    return Ok(at_rest(&mut part, &system, body.stiffest, &motions, wanted));
                 }
                 let axis = line_axis(geometry)?;
                 let off = (body.x.iter().enumerate())
@@ -957,24 +1010,53 @@ fn reactant_sums<P: Pes>(
                 let fixed: Vec<bool> = (0..body.x.len()).map(|at| at % 3 != axis).collect();
                 let free = FreeCoordinates::new(body.x, body.masses, &fixed, [false; 3]);
                 let shift = free.masses().iter().map(|mass| mass.sqrt()).collect();
-                path_sum(
+                Ok(at_rest(
                     &mut FreeSurface {
                         surface: &mut part,
                         free: &free,
                     },
                     &system(free.masses(), free.start()),
-                    beta,
                     body.stiffest,
                     &[Generator::translation(shift)],
-                    &Path::Rest(free.start()),
-                    &settings,
-                )
+                    wanted,
+                ))
             })
         };
-        let sum = sum.map_err(|error| SiError::runtime(format!("{}: {error}", reactant.name)))?;
-        out.push((reactant.name.clone(), sum));
+        let sums: Vec<Result<PathSum, SiError>> =
+            sums.unwrap_or_else(|error| wanted.iter().map(|_| Err(error.clone())).collect());
+        for (all, sum) in out.iter_mut().zip(sums) {
+            match (&mut *all, sum) {
+                (Ok(terms), Ok(sum)) => terms.push((reactant.name.clone(), sum)),
+                (Ok(_), Err(error)) => *all = Err(format!("{}: {error}", reactant.name)),
+                (Err(_), _) => {}
+            }
+        }
     }
-    Ok(out)
+    out
+}
+
+/// The sums of the molecule at rest at `system.x_ts`.
+fn at_rest<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    stiffest: f64,
+    motions: &[Generator],
+    wanted: &[(f64, f64)],
+) -> Vec<Result<PathSum, SiError>> {
+    let root = system.masses.iter().map(|m| m.sqrt()).collect();
+    let mut along = PathDerivatives::at_rest(system.x_ts, root, motions);
+    let path = Path::Rest(system.x_ts);
+    (wanted.iter())
+        .map(|&(beta, settled)| {
+            let settings = PathSettings {
+                settled,
+                ..PathSettings::default()
+            };
+            path_sum_with(
+                pes, system, beta, stiffest, motions, &path, &settings, &mut along,
+            )
+        })
+        .collect()
 }
 
 /// Combine the path of `row` with its reactants and with the formula that the
@@ -1029,10 +1111,9 @@ pub(super) fn finish(
     if let Some(sum) = of_path {
         summary.add_bars(sum);
     }
-    let mut apart = 0.0;
+    let apart = Apart::of(&terms).gamma;
     for (name, sum) in &terms {
-        apart += sum.gamma;
-        summary.add(sum);
+        summary.count(sum);
         summary.reactants.push(ReactantTerm {
             name: name.clone(),
             value: sum.gamma,
@@ -1040,23 +1121,49 @@ pub(super) fn finish(
     }
     let integrated = summary.path_of_integrated_mode.unwrap_or(0.0);
     let (whole, resummation, leading);
-    if let Some(through) = &parts.crossing {
-        let rate = match through.corrected(apart) {
-            Ok(rate) => rate,
-            Err(error) => {
-                summary.refusal = Some(error.to_string());
+    if let Some(row) = &parts.crossing {
+        let mut at = |betas: &[f64]| -> Result<Vec<Apart>, String> {
+            (betas.iter())
+                .map(|beta| {
+                    let terms = reactants(*beta).map_err(|why| format!("the reactants: {why}"))?;
+                    terms.iter().for_each(|(_, sum)| summary.count(sum));
+                    Ok(Apart::of(&terms))
+                })
+                .collect()
+        };
+        let [tops, orbits] = row.crossing.betas();
+        let through = at(&tops)
+            .and_then(|tops| Ok((tops, at(&orbits)?)))
+            .and_then(|(tops, orbits)| {
+                let row_of = Apart::of(&terms);
+                let reactants = Reactant {
+                    row: row_of,
+                    tops,
+                    orbits,
+                };
+                (row.crossing.through(row, &reactants)).map_err(|error| error.to_string())
+            });
+        let through = match through {
+            Ok(through) => through,
+            Err(reason) => {
+                summary.refusal = Some(reason);
                 return;
             }
         };
-        summary.bar.orbits = Some(rate.orbits);
-        summary.bar.noise = Some(summary.bar.noise.unwrap_or(0.0) + rate.noise);
-        summary.bar.step = Some(summary.bar.step.unwrap_or(0.0) + rate.step);
-        (whole, leading) = (rate.with - base.ln_kappa, rate.without - base.ln_kappa);
-        resummation = rate.with - rate.linear;
-        summary.path = Some((through.terms.orbits_whole / through.terms.orbits).ln());
-        summary.saddle = Some(through.terms.top_first);
+        let [with, linear, without] = through.ln_kappa;
+        summary.bar.orbits = Some(row.crossing.bar + through.fewer);
+        summary.bar.noise = Some(noise_bar(&through.noise));
+        summary.bar.step = Some(through.step);
+        summary.bar.beads = Some(summary.bar.beads.unwrap_or(0.0) + through.beads);
+        (whole, leading) = (with - base.ln_kappa, without - base.ln_kappa);
+        resummation = with - linear;
+        summary.path = (through.path).map(|path| (path.orbits_whole / path.orbits).ln());
+        summary.saddle = through.path.map(|path| path.top_first);
         summary.crossover_shape = Some(leading);
     } else {
+        for (_, sum) in &terms {
+            summary.add_bars(sum);
+        }
         let gamma = parts.orbit.map_or(0.0, |sum| sum.gamma);
         (whole, leading, resummation) = (gamma - apart, 0.0, 0.0);
         summary.path = Some(gamma);
@@ -1119,6 +1226,7 @@ pub(super) fn finish(
     // Next to the crossover the value of the formula cancels, and with it its bar.
     let formula_bar = parts.crossing.as_ref().map_or(base.bar, |_| Some(0.0));
     summary.ln_kappa_bar = (formula_bar.zip(integral_bar)).map(|(bar, own)| bar + own + numerical);
+    summary.ln_kappa_bar_leaves_out = summary.ln_kappa_bar.map(|_| HIGHER_ORDERS);
 }
 
 /// The rate that the correction belongs to.
@@ -1435,6 +1543,21 @@ mod tests {
             ratios: &[f64],
             monitor: impl FnMut(&mut P) -> SurfaceSnapshot,
         ) -> Vec<RateRecord> {
+            let mut rows = self.unfinished(surface, ratios, monitor);
+            for row in &mut rows {
+                finish(row, 1.0 / (KB_DEFAULT * row.temperature_k), &mut |_| {
+                    Ok(Vec::new())
+                });
+            }
+            rows
+        }
+
+        fn unfinished<P: Pes + Send>(
+            &self,
+            surface: &mut P,
+            ratios: &[f64],
+            monitor: impl FnMut(&mut P) -> SurfaceSnapshot,
+        ) -> Vec<RateRecord> {
             let temperatures: Vec<f64> = ratios.iter().map(|ratio| CROSSOVER / ratio).collect();
             let config: WorkflowConfig = toml::from_str(&format!(
                 "schema_version = 1\ntemperatures = {temperatures:?}\nuniform = true\n\
@@ -1471,11 +1594,6 @@ mod tests {
                 monitor,
                 |_, _, _, _, _| Ok(crate::workflow::ProductError::Estimate(Some(0.0))),
             );
-            for row in &mut report.results {
-                finish(row, 1.0 / (KB_DEFAULT * row.temperature_k), &mut |_| {
-                    Ok(Vec::new())
-                });
-            }
             report.results
         }
     }
@@ -1655,6 +1773,97 @@ mod tests {
                 last = Some(error);
             }
         }
+    }
+
+    /// A vibration that the path and the reactants share changes no rate. Its first
+    /// order grows as the temperature falls, and each orbit has it at its own.
+    #[test]
+    fn a_vibration_that_takes_no_part_cancels_at_every_row_next_to_the_crossover() {
+        let barrier = Asymmetric::new(22.0, -1.0);
+        let ratios = [0.4, 0.7, 0.9, 1.0, 1.1, 1.43];
+        let beta_c = 1.0 / (KB_DEFAULT * CROSSOVER);
+        // Eight stretches of an O-H bond.
+        let of = |beta: f64| PathSum {
+            gamma: 0.55 * beta / beta_c,
+            ..PathSum::default()
+        };
+        let mut rows = barrier.unfinished(&mut barrier.surface.clone(), &ratios, |_| {
+            SurfaceSnapshot::default()
+        });
+        let value = |row: &RateRecord, reactants: &dyn Fn(f64) -> f64| {
+            let mut row = row.clone();
+            let beta = 1.0 / (KB_DEFAULT * row.temperature_k);
+            finish(&mut row, beta, &mut |beta| {
+                Ok(vec![("beside".to_string(), of(reactants(beta)))])
+            });
+            row.anharmonic.and_then(|own| own.ln_kappa)
+        };
+        for row in &mut rows {
+            let alone = value(row, &|_| 0.0).expect("a corrected rate");
+            let row_beta = 1.0 / (KB_DEFAULT * row.temperature_k);
+            let own = row.anharmonic.as_mut().expect("a sum");
+            let shared = own.parts.crossing.as_mut().expect("the orbits");
+            if let Some(sum) = &mut shared.own {
+                sum.gamma += of(row_beta).gamma;
+            }
+            let crossing = Arc::make_mut(&mut shared.crossing);
+            for (sum, ratio) in crossing.tops.iter_mut().zip(TOPS) {
+                sum.gamma += of(ratio * beta_c).gamma;
+            }
+            for (sample, sum) in &mut crossing.orbits {
+                sum.gamma += of(sample.ratio * beta_c).gamma;
+            }
+            let beside = value(row, &|beta| beta).expect("a corrected rate");
+            assert!((beside - alone).abs() < 1e-9, "{beside} {alone}");
+            // Taken off at the temperature of the row it leaves a part, most of all in the
+            // heat.
+            if row_beta < 0.5 * beta_c {
+                let once = value(row, &|_| row_beta).map_or(f64::INFINITY, |once| once - alone);
+                assert!(once.abs() > 0.03, "{once}");
+            }
+        }
+    }
+
+    /// What the path and the reactants share can be so large that the fit through the
+    /// path alone fails. The rate needs only the difference.
+    #[test]
+    fn a_path_without_a_fit_of_its_own_keeps_the_corrected_rate() {
+        let barrier = Asymmetric::new(22.0, -1.0);
+        let beta_c = 1.0 / (KB_DEFAULT * CROSSOVER);
+        // Turns the sign of the double pole at the crossover.
+        let shared = |ratio: f64| (1.0 - ratio).powi(-2);
+        let mut rows = barrier.unfinished(&mut barrier.surface.clone(), &[0.7], |_| {
+            SurfaceSnapshot::default()
+        });
+        let row = &mut rows[0];
+        let finished = |row: &RateRecord, reactants: &dyn Fn(f64) -> f64| {
+            let mut row = row.clone();
+            let beta = 1.0 / (KB_DEFAULT * row.temperature_k);
+            finish(&mut row, beta, &mut |beta| {
+                let sum = PathSum {
+                    gamma: reactants(beta / beta_c),
+                    ..PathSum::default()
+                };
+                Ok(vec![("beside".to_string(), sum)])
+            });
+            row.anharmonic.expect("a correction")
+        };
+        let alone = finished(row, &|_| 0.0);
+        assert!(alone.path.is_some() && alone.saddle.is_some());
+        let own = row.anharmonic.as_mut().expect("a sum");
+        let crossing = own.parts.crossing.as_mut().expect("the orbits");
+        let crossing = Arc::make_mut(&mut crossing.crossing);
+        for (sum, ratio) in crossing.tops.iter_mut().zip(TOPS) {
+            sum.gamma += shared(ratio);
+        }
+        for (sample, sum) in &mut crossing.orbits {
+            sum.gamma += shared(sample.ratio);
+        }
+        let beside = finished(row, &shared);
+        assert_eq!(beside.refusal, None);
+        assert_eq!((beside.path, beside.saddle), (None, None));
+        let change = beside.ln_kappa.expect("a rate") - alone.ln_kappa.expect("a rate");
+        assert!(change.abs() < 1e-8, "{change}");
     }
 
     #[test]

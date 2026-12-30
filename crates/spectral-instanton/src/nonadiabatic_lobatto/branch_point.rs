@@ -330,6 +330,7 @@ impl<'a, R: Pes, P: Pes> Correlation<'a, R, P> {
             hessians: options.keep_hessians.then(|| {
                 Arc::new(TakenHessians {
                     path: hessians,
+                    sampled: None,
                     swept,
                     sweep,
                     free,

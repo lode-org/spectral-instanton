@@ -76,6 +76,9 @@ const CLASSICAL: f64 = 0.5;
 const SEAM_ERROR: f64 = 0.1;
 /// Relative difference of the two curvatures of a straight molecule a little off its line.
 const SAME: f64 = 0.03;
+/// Relative step of a curvature for the slope of a factor. The partition function has rounding
+/// and the end of its basis, which a smaller step would bring out.
+const SMALL: f64 = 1e-3;
 /// Relative size of the last levels and momenta in the partition function.
 const LAST: f64 = 1e-10;
 /// Change of the logarithm of the partition function with a larger basis.
@@ -561,6 +564,47 @@ impl BendPlane {
         }))
     }
 
+    /// What [`NearLine::ln_factor`] has from the second derivatives here. The rest is geometry.
+    fn curvatures(&self) -> Vec<f64> {
+        match self {
+            Self::Straight { softest, seam, .. } => {
+                let of_seam = seam.map(|seam| [seam.quartic, seam.share]);
+                [*softest]
+                    .into_iter()
+                    .chain(of_seam.into_iter().flatten())
+                    .collect()
+            }
+            Self::Bent { along, across, .. } => vec![*along, *across],
+        }
+    }
+
+    /// Small changes of [`Self::curvatures`].
+    fn steps(&self) -> Vec<f64> {
+        match self {
+            Self::Straight { softest, seam, .. } => {
+                let of_seam = seam.map(|seam| [seam.quartic.abs().max(f64::MIN_POSITIVE), 1.0]);
+                let sizes = [*softest].into_iter().chain(of_seam.into_iter().flatten());
+                sizes.map(|size| SMALL * size).collect()
+            }
+            // At a minimum there is no curvature across.
+            Self::Bent { along, .. } => vec![SMALL * along; 2],
+        }
+    }
+
+    /// With `step` added to one of [`Self::curvatures`].
+    fn changed(mut self, k: usize, step: f64) -> Self {
+        match (&mut self, k) {
+            (Self::Straight { softest, .. }, 0) => *softest += step,
+            (Self::Straight { seam, .. }, _) => {
+                if let Some(seam) = seam {
+                    *[&mut seam.quartic, &mut seam.share][k - 1] += step;
+                }
+            }
+            (Self::Bent { along, across, .. }, _) => *[along, across][k] += step,
+        }
+        self
+    }
+
     pub fn is_straight(&self) -> bool {
         matches!(self, Self::Straight { .. })
     }
@@ -742,6 +786,52 @@ impl BendPlane {
                 }))
             }
         }
+    }
+}
+
+/// How a number that has a [`BendPlane`] changes with what the plane has from second derivatives,
+/// in first order. The number itself can take long, and noise asks for many small changes.
+pub(super) struct BendSlopes {
+    /// Of [`BendPlane::curvatures`].
+    at: Vec<f64>,
+    slopes: Vec<f64>,
+}
+
+impl BendSlopes {
+    /// Of the number that `of` takes from `plane`. A place without a plane changes nothing.
+    pub fn new(
+        plane: Option<&BendPlane>,
+        of: impl Fn(&BendPlane) -> Result<f64, SiError>,
+    ) -> Result<Self, SiError> {
+        let Some(plane) = plane else {
+            return Ok(Self {
+                at: Vec::new(),
+                slopes: Vec::new(),
+            });
+        };
+        let at = plane.curvatures();
+        let exact = of(plane)?;
+        let slope = |(k, step): (usize, f64)| Ok((of(&plane.changed(k, step))? - exact) / step);
+        let slopes = plane.steps().into_iter().enumerate().map(slope);
+        Ok(Self {
+            slopes: slopes.collect::<Result<_, SiError>>()?,
+            at,
+        })
+    }
+
+    /// Change of the number from the plane of [`Self::new`] to this one at the same structure.
+    pub fn change(&self, plane: Option<&BendPlane>) -> Result<f64, SiError> {
+        if self.at.is_empty() {
+            return Ok(0.0);
+        }
+        let Some(plane) = plane else {
+            return Err(SiError::value("the noise leaves no stable bend"));
+        };
+        let changes = plane.curvatures().into_iter().zip(&self.at);
+        let parts = changes.zip(&self.slopes);
+        Ok(parts
+            .map(|((now, before), slope)| slope * (now - before))
+            .sum())
     }
 }
 
@@ -1507,5 +1597,23 @@ mod tests {
         let expected = gap * gap / (2.0 * softness);
         let ratio = seam.quartic / expected;
         assert!((ratio - 1.0).abs() < 1e-3, "{} {expected}", seam.quartic);
+    }
+
+    /// The slopes give the change of a factor by a small change of the curvatures, and a plane
+    /// that is gone has no change.
+    #[test]
+    fn slopes_give_the_change_of_a_factor() {
+        for plane in [bent(1.0, 2.6), bent(0.2, 0.4)] {
+            let slopes = BendSlopes::new(Some(&plane), |plane| Ok(factor(plane, 1.0))).unwrap();
+            assert_eq!(slopes.change(Some(&plane)).unwrap(), 0.0);
+            let by = 0.01 * plane.curvatures()[0];
+            let [less, more] = [-by, by].map(|by| plane.changed(0, by));
+            let exact = factor(&more, 1.0) - factor(&less, 1.0);
+            let found = slopes.change(Some(&more)).unwrap() - slopes.change(Some(&less)).unwrap();
+            assert!((found / exact - 1.0).abs() < 0.02, "{found} {exact}");
+            assert!(slopes.change(None).is_err());
+        }
+        let nothing = BendSlopes::new(None, |_| Ok(1.0)).unwrap();
+        assert_eq!(nothing.change(None).unwrap(), 0.0);
     }
 }

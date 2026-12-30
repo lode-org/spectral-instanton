@@ -253,7 +253,7 @@ pub fn imaginary_mode(h_ts: &[f64], masses: &[f64]) -> Result<(Vec<f64>, f64), S
     Ok((cart, ev[0]))
 }
 
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+pub(crate) fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],

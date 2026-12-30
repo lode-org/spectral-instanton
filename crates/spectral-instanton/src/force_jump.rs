@@ -40,10 +40,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, SQRT_2};
 
+use crate::cold::kick::GRAZE;
 use crate::cold::system_motion;
 use crate::error::SiError;
 use crate::pes::{measured_hessian, measured_hessians};
-use crate::step_error::{saddle_modes, variances, Orbit};
+use crate::step_error::{answers, saddle_modes, variances, Orbit};
 use crate::{ColdSystem, ForceKick, Pes};
 
 /// Parts of `ln κ` below this are neither followed nor added.
@@ -104,6 +105,20 @@ const SETTLED: usize = 3;
 /// Halvings after these where the orbit crosses a crease. They cost a gradient
 /// each and leave the place to a thousandth of the step between two nodes.
 const SHARPER: usize = 7;
+/// Halvings after these where the orbit grazes a crease. How far it goes past it
+/// can be less than the error of the orbit.
+const SHARPEST: usize = 30;
+/// Mapped angle to either side at which the distance from the crease is taken there.
+const AROUND: f64 = 0.01 * PI;
+/// Points of the integral of the force around that place.
+const PUSHES: usize = 12;
+/// Distance from the crease, in widths, within which the orbit may graze it.
+const ALMOST: f64 = 0.25;
+/// Most steps to the place where the orbit grazes a crease, and how far one can go.
+const TURNS: usize = 5;
+const FARTHEST_TURN: f64 = 0.2 * PI;
+/// Share of the error of the orbit that stands for a depth below that error.
+const SHALLOWEST: f64 = 0.01;
 /// Times of the half period at which a crease is followed, and how far from the
 /// expected place it is looked for, in widths of the fluctuations.
 const FOLLOWED: usize = 8;
@@ -1044,7 +1059,7 @@ impl Follow<'_> {
                 if last.distance(&x).abs() > FAR * self.width(&last.normal) {
                     break;
                 }
-                let Some((foot, jump)) = self.across(surface, &last, &x)? else {
+                let Some((foot, jump)) = self.across(surface, &last, &x, 0)? else {
                     continue;
                 };
                 last = Crease::new(phi, foot, &jump, &last.normal, self.masses);
@@ -1054,7 +1069,7 @@ impl Follow<'_> {
                 let mut jumps = vec![last.jump];
                 for sign in [1.0, -1.0] {
                     let x = self.shaken(&last, sign);
-                    if let Some((_, jump)) = self.across(surface, &last, &x)? {
+                    if let Some((_, jump)) = self.across(surface, &last, &x, 0)? {
                         jumps.push(norm(&jump));
                     }
                 }
@@ -1072,6 +1087,265 @@ impl Follow<'_> {
             kept.push(find);
         }
         Ok(kept)
+    }
+
+    /// Where the orbit may only graze the crease of `sheet`: between its turning
+    /// points it comes closest to it, or goes furthest past it, and it is behind it
+    /// for less than [`GRAZE`] of the half period or may touch it. `kicks` are the
+    /// crossings that the determinant found.
+    fn grazes<P: Pes>(
+        &self,
+        surface: &mut Surface<'_, P>,
+        sheet: &[Crease],
+        kicks: &[ForceKick],
+        beta: f64,
+    ) -> Result<Vec<Graze>, SiError> {
+        let d = self.masses.len();
+        let nearby = |(phi, x): (&f64, &[f64])| {
+            let near = &sheet[nearest(sheet, *phi)];
+            near.distance(x).abs() < ALMOST * self.width(&near.normal)
+        };
+        if !(self.path.phi.iter().zip(self.path.x.chunks_exact(d))).any(nearby) {
+            return Ok(Vec::new());
+        }
+        // A normal that is a little off moves the place by much where the orbit runs
+        // along the crease.
+        let mut finds = Vec::with_capacity(sheet.len());
+        for find in sheet {
+            let x = self.orbit.at_mapped(find.phi);
+            if let Some((foot, jump)) = self.across(surface, find, &x, 2 * SHARPER)? {
+                finds.push(Crease::new(
+                    find.phi,
+                    foot,
+                    &jump,
+                    &find.normal,
+                    self.masses,
+                ));
+            }
+        }
+        finds.sort_by(|a, b| a.phi.total_cmp(&b.phi));
+        // A crease can bend, so its distance has a step where the closest find
+        // changes. Each find is taken as far as the next ones.
+        let mut turns: Vec<(f64, &Crease, f64)> = Vec::new();
+        for (at, find) in finds.iter().enumerate() {
+            let from = at.checked_sub(1).map_or(0.0, |last| finds[last].phi);
+            let to = finds.get(at + 1).map_or(PI, |next| next.phi);
+            let far: Vec<(f64, f64)> = (self.path.phi.iter().zip(self.path.x.chunks_exact(d)))
+                .filter(|(phi, _)| (from..=to).contains(*phi))
+                .map(|(phi, x)| (*phi, find.distance(x)))
+                .collect();
+            for three in far.windows(3) {
+                let [last, here, next] = [three[0].1, three[1].1, three[2].1];
+                let side = if here > last && here >= next {
+                    1.0
+                } else if here < last && here <= next {
+                    -1.0
+                } else {
+                    continue;
+                };
+                turns.push((three[1].0, find, side));
+            }
+        }
+        turns.sort_by(|a, b| (a.0 - a.1.phi).abs().total_cmp(&(b.0 - b.1.phi).abs()));
+        let mut found: Vec<Graze> = Vec::new();
+        let mut asked: Vec<f64> = Vec::new();
+        for (phi, near, side) in turns {
+            if asked.iter().any(|other| (other - phi).abs() < 2.0 * AROUND) {
+                continue;
+            }
+            // What a pair may take of the half period, and how far the orbit gets in it.
+            let pair = GRAZE * 0.5 * beta;
+            let rate = 2.0 * PI / (beta * self.orbit.map.inverse(phi)?.g);
+            let bend = dot(&near.normal, &self.orbit.derivative_mapped(phi, 2)) * rate * rate;
+            let deepest = bend.abs() * pair * pair / 8.0;
+            let far = near.distance(&self.orbit.at_mapped(phi)).abs();
+            if far > deepest + GRAZE * self.width(&near.normal) {
+                continue;
+            }
+            asked.push(phi);
+            let Some(mut graze) = self.graze(surface, near, phi, side, beta)? else {
+                continue;
+            };
+            let (before, after): (Vec<_>, Vec<_>) = (kicks.iter())
+                .filter(|kick| self.is_of(kick, near))
+                .partition(|kick| kick.phi < graze.phi);
+            let last = before.into_iter().max_by(|a, b| a.phi.total_cmp(&b.phi));
+            let next = after.into_iter().min_by(|a, b| a.phi.total_cmp(&b.phi));
+            let known = last
+                .zip(next)
+                .filter(|(last, next)| dot(&last.jump, &next.jump) < 0.0);
+            let is_one = match known {
+                Some((last, next)) => {
+                    graze.kicks = vec![last.phi, next.phi];
+                    last.grazes && next.grazes
+                }
+                None => {
+                    let time = (graze.behind()).map(|a| (8.0 * graze.depth.max(0.0) / a).sqrt());
+                    graze.depth > -graze.astray && time.is_some_and(|time| time < pair)
+                }
+            };
+            if is_one {
+                found.push(graze);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether `kick` can be a crossing of `crease`.
+    fn is_of(&self, kick: &ForceKick, crease: &Crease) -> bool {
+        let along = self.orbit.derivative_mapped(kick.phi, 1);
+        let at = self.orbit.at_mapped(kick.phi);
+        let place = Crease::new(kick.phi, at, &kick.jump, &along, self.masses);
+        crease.is_one_with(&place, self.width(&place.normal))
+    }
+
+    /// The deepest place of the orbit behind the crease of `near`, close to `phi`,
+    /// without the answers of its fluctuations. `side` is that of the normal.
+    fn graze<P: Pes>(
+        &self,
+        surface: &mut Surface<'_, P>,
+        near: &Crease,
+        phi: f64,
+        side: f64,
+        beta: f64,
+    ) -> Result<Option<Graze>, SiError> {
+        let orbit = self.orbit;
+        let mut near = near.clone();
+        let mut phi = phi;
+        for _ in 0..TURNS {
+            // The crease can bend. Its distance at three places has that.
+            let step = AROUND.min(0.5 * phi).min(0.5 * (PI - phi));
+            let mut depths = [0.0; 3];
+            let mut middle = None;
+            for (at, depth) in [1.0, 0.0, -1.0].into_iter().zip(&mut depths) {
+                let x = orbit.at_mapped(phi + at * step);
+                let Some((foot, jump)) = self.across(surface, &near, &x, SHARPEST)? else {
+                    return Ok(None);
+                };
+                let size = norm(&jump);
+                let falls = dot(&jump, &near.normal) < 0.0;
+                let out = if falls { -side / size } else { side / size };
+                let out: Vec<f64> = jump.iter().map(|g| out * g).collect();
+                *depth = (x.iter().zip(&foot).zip(&out))
+                    .map(|((x, at), n)| (x - at) * n)
+                    .sum();
+                if at == 0.0 {
+                    middle = Some((foot, out, if falls { -size } else { size }));
+                }
+            }
+            let Some((foot, out, jump)) = middle else {
+                return Ok(None);
+            };
+            let slope = (depths[0] - depths[2]) / (2.0 * step);
+            let curve = (depths[0] - 2.0 * depths[1] + depths[2]) / (step * step);
+            let more = -slope / curve;
+            let there = phi + more;
+            if !(curve < 0.0 && more.abs() < FARTHEST_TURN && there > 0.0 && there < PI) {
+                return Ok(None);
+            }
+            if more.abs() < step {
+                let depth = depths[1] + 0.5 * slope * more;
+                return self.graze_at(surface, there, depth, curve, (foot, out, jump), beta);
+            }
+            phi = there;
+            let along: Vec<f64> = out.iter().map(|n| side * n).collect();
+            near.normal = along;
+            near.at = foot;
+        }
+        Ok(None)
+    }
+
+    /// [`Self::graze`] once the place `phi` is known. The crease goes through `foot`
+    /// there with the normal `out`, and the gradient jumps by `jump` along it.
+    /// `curve` is the second derivative of the depth.
+    fn graze_at<P: Pes>(
+        &self,
+        surface: &mut Surface<'_, P>,
+        phi: f64,
+        depth: f64,
+        curve: f64,
+        (foot, out, jump): (Vec<f64>, Vec<f64>, f64),
+        beta: f64,
+    ) -> Result<Option<Graze>, SiError> {
+        let orbit = self.orbit;
+        let rate = 2.0 * PI / (beta * orbit.map.inverse(phi)?.g);
+        // Before the crease along the normal of the way out.
+        let width = self.width(&out);
+        let before: Vec<f64> = (foot.iter().zip(&out))
+            .map(|(x, n)| x - 1e-6 * width * n)
+            .collect();
+        let gradient = surface.gradient(&before)?;
+        let pushed: f64 = (out.iter().zip(&gradient).zip(self.masses))
+            .map(|((n, g), m)| n * g / m)
+            .sum();
+        let lightness: f64 = (out.iter().zip(self.masses)).map(|(n, m)| n * n / m).sum();
+        let of_orbit = dot(&out, &orbit.derivative_mapped(phi, 2)) * rate * rate;
+        // The rest is what the crease bends along the way.
+        let before = -pushed - (curve * rate * rate - of_orbit);
+        let bent = curve - of_orbit / (rate * rate);
+        let felt = [phi, depth, jump, before - jump * lightness, bent];
+        let felt = self.felt(surface, felt, (&foot, &out), beta)?;
+        Ok(Some(Graze {
+            phi,
+            depth,
+            astray: dot(&out, &orbit.astray(phi)).abs(),
+            kicks: Vec::new(),
+            out,
+            jump,
+            lightness,
+            before,
+            felt,
+            answers: [0.0; 2],
+        }))
+    }
+
+    /// What the orbit feels of the push behind the crease along `out`, as a share of
+    /// what acts there on an orbit that goes past it by `depth`: the change of the
+    /// velocity around `phi` that the surface before the crease does not make. The
+    /// crease goes through `foot` there, and bends away from its plane by `bent`. The
+    /// series smears the push over the step between two nodes.
+    fn felt<P: Pes>(
+        &self,
+        surface: &mut Surface<'_, P>,
+        [phi, depth, jump, behind, bent]: [f64; 5],
+        (foot, out): (&[f64], &[f64]),
+        beta: f64,
+    ) -> Result<f64, SiError> {
+        if !(depth > 0.0 && behind > 0.0) {
+            return Ok(0.0);
+        }
+        let orbit = self.orbit;
+        // The orbit is even about both turning points.
+        let rate = |phi: f64| -> Result<f64, SiError> {
+            let phi = PI - (PI - phi.abs()).abs();
+            Ok(2.0 * PI / (beta * orbit.map.inverse(phi)?.g))
+        };
+        let time = (2.0 * depth / behind).sqrt();
+        let half = time * rate(phi)?;
+        let wide = half + 2.0 * PI / orbit.k_count as f64;
+        let lightness: f64 = (out.iter().zip(self.masses)).map(|(n, m)| n * n / m).sum();
+        let [mut smooth, mut turned] = [0.0; 2];
+        for end in [-wide, wide] {
+            let speed = dot(out, &orbit.derivative_mapped(phi + end, 1)) * rate(phi + end)?;
+            turned += end.signum() * speed;
+        }
+        let rule = crate::quad::gauss_legendre_rule(PUSHES)?;
+        for (node, weight) in rule.nodes.iter().zip(&rule.weights) {
+            let at = node * wide;
+            let x = orbit.at_mapped(phi + at);
+            let past: f64 = (x.iter().zip(foot).zip(out))
+                .map(|((x, at), n)| (x - at) * n)
+                .sum();
+            let gradient = surface.gradient(&x)?;
+            let mut pushed: f64 = (out.iter().zip(&gradient).zip(self.masses))
+                .map(|((n, g), m)| n * g / m)
+                .sum();
+            if past + 0.5 * bent * at * at > 0.0 {
+                pushed -= jump * lightness;
+            }
+            smooth += weight * wide * pushed / rate(phi + at)?;
+        }
+        Ok((turned - smooth) / (2.0 * time * jump * lightness))
     }
 
     /// The point of `crease`, moved within its plane by every vibration at once.
@@ -1094,6 +1368,7 @@ impl Follow<'_> {
         surface: &mut Surface<'_, P>,
         crease: &Crease,
         x: &[f64],
+        sharper: usize,
     ) -> Result<Option<(Vec<f64>, Vec<f64>)>, SiError> {
         let half = ASTRAY * self.width(&crease.normal);
         let out = crease.distance(x);
@@ -1110,8 +1385,118 @@ impl Follow<'_> {
         ];
         let small = |jump: &[f64]| norm(jump) < 0.02 * crease.jump;
         Ok(surface
-            .jump_between(line, known, |_, g| g, small, 0)?
+            .jump_between(line, known, |_, g| g, small, sharper)?
             .map(|(t, jump)| (line(t).0, jump)))
+    }
+}
+
+/// The place where the orbit goes past a crease and back, or almost touches it.
+#[derive(Clone, Debug)]
+struct Graze {
+    phi: f64,
+    /// Normal of the crease, on the way out.
+    out: Vec<f64>,
+    /// Places of the two crossings, where the determinant found them.
+    kicks: Vec<f64>,
+    /// How far it goes past the crease, negative where it stays before it.
+    depth: f64,
+    /// How far the orbit may be from its place there, across the crease.
+    astray: f64,
+    /// Jump of the force across the crease, negative where the force falls.
+    jump: f64,
+    /// Inverse mass across the crease.
+    lightness: f64,
+    /// Acceleration of the orbit back from the crease, relative to it, by the
+    /// surface before it.
+    before: f64,
+    /// Share of the jump that the orbit feels there.
+    felt: f64,
+    /// Fluctuations across the crease, see [`answers`].
+    answers: [f64; 2],
+}
+
+impl Graze {
+    /// How far an orbit goes past the crease that feels the jump, if the one here
+    /// is off by `further`. `None` where no such orbit reaches the crease.
+    ///
+    /// The path without the jump goes past it by `s`. The force behind the crease
+    /// acts for the time `2√(2d/a)` on each way, with the acceleration `a` there.
+    /// It moves the path by `4 J G √(2d/a)` along the crease as a whole, with the
+    /// answer `G` of the part that is the same on both ways, and bends it by
+    /// `J d/(m a)` at the place itself.
+    fn settled(&self, further: f64) -> Option<f64> {
+        let [slope, bent] = self.pull()?;
+        let smooth = self.smooth()? - further;
+        let square = slope * slope + 4.0 * (1.0 - bent) * smooth;
+        let root = (square.max(0.0).sqrt() - slope) / (2.0 * (1.0 - bent));
+        (square >= 0.0 && root > 0.0).then_some(root * root)
+    }
+
+    /// How much less far that path can go until no orbit goes past the crease, where
+    /// the jump pushes the orbit on.
+    fn edge(&self) -> Option<f64> {
+        let [slope, bent] = self.pull()?;
+        let smooth = self.smooth()?;
+        (slope < 0.0 && bent < 1.0).then(|| smooth + slope * slope / (4.0 * (1.0 - bent)))
+    }
+
+    /// How far the path without the jump goes past the crease.
+    fn smooth(&self) -> Option<f64> {
+        let [slope, bent] = self.pull()?;
+        let here = self.depth.max(0.0);
+        Some(self.depth + self.felt * (slope * here.sqrt() - bent * here))
+    }
+
+    /// What the jump takes off the depth `d`, over `√d` and over `-d`.
+    fn pull(&self) -> Option<[f64; 2]> {
+        let behind = self.behind()?;
+        Some([
+            4.0 * self.jump * self.answers[0] * (2.0 / behind).sqrt(),
+            self.jump * self.lightness / behind,
+        ])
+    }
+
+    fn with(&self, answers: [f64; 2]) -> Self {
+        Self {
+            answers,
+            ..self.clone()
+        }
+    }
+
+    /// Largest size of the change of `ln κ` by the two kicks, at the depth of the
+    /// orbit that feels the jump and at the least one that the error of the orbit
+    /// leaves open. Where that error can hide the whole depth, or reaches a place
+    /// where no such orbit exists, the kicks have no limit, and [`SHALLOWEST`] of
+    /// the error stands for the depth.
+    fn most(&self) -> f64 {
+        let settled = self.settled(0.0);
+        let least = self.settled(self.astray);
+        let hidden = least.is_none() || settled.is_none_or(|depth| depth <= self.astray);
+        let hidden = (hidden && self.astray > 0.0).then_some(SHALLOWEST * self.astray);
+        // Two such orbits meet at the edge, where the kicks have no limit either.
+        let edge = (self.edge()).filter(|edge| hidden.is_some() && *edge > 0.0);
+        let edge = edge.and_then(|edge| self.settled(edge - SHALLOWEST * self.astray));
+        (settled.into_iter().chain(least).chain(hidden).chain(edge))
+            .filter_map(|depth| self.change(depth))
+            .fold(0.0, |most, change| most.max(change.abs()))
+    }
+
+    /// Acceleration back from the crease behind it.
+    fn behind(&self) -> Option<f64> {
+        Some(self.before - self.jump * self.lightness).filter(|behind| *behind > 0.0)
+    }
+
+    /// Change of `ln κ` by the two kicks of an orbit that goes past the crease by
+    /// `depth`.
+    fn change(&self, depth: f64) -> Option<f64> {
+        let behind = self.behind()?;
+        let bent = self.jump * self.lightness / behind;
+        let kick = 2.0 * self.jump / (2.0 * behind * depth).sqrt();
+        let change: f64 = (self.answers.iter())
+            .map(|answer| 1.0 - bent * bent + 2.0 * kick * answer * (1.0 + bent))
+            .map(|factor| -0.5 * factor.abs().ln())
+            .sum();
+        Some(change).filter(|change| change.is_finite())
     }
 }
 
@@ -1125,6 +1510,10 @@ pub(crate) struct JumpParts {
     /// The part of `fluctuations` that makes the exact rate smaller, from creases
     /// with a surface that lies higher behind them.
     pub lowering: f64,
+    /// Change of the rate by the kicks of the pairs of crossings with which the
+    /// orbit only grazes a crease, found or not. The leading order in `ħ` has it
+    /// and the exact rate does not.
+    pub grazed: f64,
 }
 
 impl JumpParts {
@@ -1268,11 +1657,15 @@ fn parts_of_the_jumps<P: Pes>(
         }
     }
 
+    let points = (products as usize / masses.len()).clamp(*POINTS.start(), *POINTS.end());
+    let mut hessians = if sheets.is_empty() {
+        Vec::new()
+    } else {
+        surface.hessians_along(orbit, masses, points)?
+    };
     let widths = if sheets.is_empty() {
         Vec::new()
     } else {
-        let points = (products as usize / masses.len()).clamp(*POINTS.start(), *POINTS.end());
-        let hessians = surface.hessians_along(orbit, masses, points)?;
         let normals: Vec<&[f64]> = (sheets.iter().flatten())
             .map(|crease| &crease.normal[..])
             .collect();
@@ -1311,6 +1704,42 @@ fn parts_of_the_jumps<P: Pes>(
         }
     }
     let mut parts = JumpParts::default();
+    let mut grazed = Vec::with_capacity(sheets.len());
+    for (sheet, held) in sheets.iter().zip(&held) {
+        let found = follow.grazes(surface, sheet, kicks, beta)?;
+        if hessians.is_empty() && !found.is_empty() {
+            hessians = surface.hessians_along(orbit, masses, points)?;
+        }
+        let left_out = |kick: &ForceKick| if kick.grazes { kick.change } else { 0.0 };
+        let mut alone: f64 = held.iter().map(|(kick, _)| left_out(kick)).sum();
+        for graze in &found {
+            let pair = |kick: &ForceKick| graze.kicks.contains(&kick.phi);
+            let of_pair: f64 = (kicks.iter()).filter(|kick| pair(kick)).map(left_out).sum();
+            alone -= of_pair;
+            let mut others = Vec::new();
+            for kick in kicks.iter().filter(|kick| !pair(kick)) {
+                let theta = orbit.map.inverse(kick.phi)?.theta;
+                others.push((theta, kick_of(orbit, beta, masses, kick)?));
+            }
+            let along: Vec<f64> = (graze.out.iter().zip(masses))
+                .map(|(n, m)| n / m.sqrt())
+                .collect();
+            let place = orbit.map.inverse(graze.phi)?.theta;
+            let star = path.fastest(orbit, masses)?;
+            let answers = answers(
+                system,
+                beta,
+                orbit,
+                &hessians,
+                star,
+                &others,
+                (&along, place),
+            )?;
+            parts.grazed += (1.0 + REST_LEFT_OUT) * of_pair.max(graze.with(answers).most());
+        }
+        parts.grazed += (1.0 + REST_LEFT_OUT) * alone.max(0.0);
+        grazed.push(!found.is_empty());
+    }
     let mut row = 0;
     for (number, (sheet, held)) in sheets.iter_mut().zip(&mut held).enumerate() {
         let of_kicks = (held.iter())
@@ -1333,7 +1762,7 @@ fn parts_of_the_jumps<P: Pes>(
         }
         if held.is_empty() {
             // A crossing without a kick is missing in the rate itself.
-            if number < sheets_crossed {
+            if number < sheets_crossed && !grazed[number] {
                 parts.leading += MARGIN * path.part(sheet, width);
             } else {
                 parts.add_fluctuations(path.beyond(sheet, width), &sheet[0]);
@@ -1356,7 +1785,10 @@ fn parts_of_the_jumps<P: Pes>(
                 parts.leading += kick.change * (MARGIN * 0.5 * bent + SMALLEST_REST);
             } else {
                 let mean = path.between(from, to).beyond(sheet, width);
-                let leading = (1.0 + REST_LEFT_OUT) * kick.change;
+                let leading = match kick.grazes {
+                    true => 0.0,
+                    false => (1.0 + REST_LEFT_OUT) * kick.change,
+                };
                 parts.leading += leading;
                 parts.add_fluctuations((mean - leading).max(0.0), place);
             }
@@ -1364,13 +1796,30 @@ fn parts_of_the_jumps<P: Pes>(
         }
         row += sheet.len();
     }
-    if (parts.leading + parts.fluctuations).is_finite() {
+    if (parts.leading + parts.fluctuations + parts.grazed).is_finite() {
         Ok(parts)
     } else {
         Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("part of a jump of the force"),
         })
     }
+}
+
+/// The kick `k` of a crossing in mass-weighted coordinates: the part `k kᵀ δ` of the
+/// Hessian, or `-k kᵀ δ` where the second one is negative.
+fn kick_of(
+    orbit: &Orbit,
+    beta: f64,
+    masses: &[f64],
+    kick: &ForceKick,
+) -> Result<(Vec<f64>, f64), SiError> {
+    let rate = 2.0 * PI / (beta * orbit.map.inverse(kick.phi)?.g);
+    let size = norm(&kick.jump);
+    let speed = rate * dot(&kick.jump, &orbit.derivative_mapped(kick.phi, 1)) / size;
+    let along = (kick.jump.iter().zip(masses))
+        .map(|(jump, m)| jump / size / m.sqrt() * (size / speed.abs()).sqrt())
+        .collect();
+    Ok((along, speed.signum()))
 }
 
 /// Sign of a vibration on a line beside a turning point.
@@ -1464,6 +1913,10 @@ fn weigh(hessian: &mut [f64], masses: &[f64]) {
             *h /= (a * b).sqrt();
         }
     }
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
 fn norm(v: &[f64]) -> f64 {
@@ -1647,7 +2100,8 @@ pub(crate) mod tests {
         let kicks = rate.kicks.as_deref().unwrap_or(&[]);
         let (part, calls) = ln_kappa_force_jump(pes, &system, BETA, &orbit, 1000, &mut None, kicks);
         // The part also has the kicks that the determinant leaves out.
-        let bar = rate.bar - rate.kicks_left_out.unwrap_or(0.0);
+        let left_out = [rate.kicks_left_out, rate.kicks_grazed];
+        let bar = rate.bar - left_out.into_iter().flatten().sum::<f64>();
         Ok((rate.log_kappa, bar, part?.both(), calls))
     }
 
@@ -1778,6 +2232,231 @@ pub(crate) mod tests {
             }
         }
         Ok(())
+    }
+
+    /// One hydrogen atom on a bent path, `V = h exp(-s²) + k/2 (y − g b(s))² + z²/10`
+    /// with `s = x/l` and `b = (s/√(1 + s²))³`. Behind the line through `at` with the
+    /// normal `normal` the gradient is larger by `jump` along it.
+    struct Grazed {
+        shape: [f64; 4],
+        jump: f64,
+        normal: [f64; 2],
+        at: [f64; 2],
+    }
+
+    impl Grazed {
+        /// `b` and its first two derivatives by `s`.
+        fn path(&self, s: f64) -> [f64; 3] {
+            let q = 1.0 + s * s;
+            [
+                s.powi(3) * q.powf(-1.5),
+                3.0 * s * s * q.powf(-2.5),
+                s * (6.0 - 9.0 * s * s) * q.powf(-3.5),
+            ]
+        }
+
+        fn energy_and_gradient(&self, r: &[f64]) -> (f64, [f64; 3]) {
+            let [h, l, k, g] = self.shape;
+            let s = r[0] / l;
+            let [b, slope, _] = self.path(s);
+            let (hill, off) = (h * (-s * s).exp(), r[1] - g * b);
+            let past = dot(&self.normal, &[r[0] - self.at[0], r[1] - self.at[1]]);
+            let jump = if past > 0.0 { self.jump } else { 0.0 };
+            (
+                hill + 0.5 * k * off * off + 0.1 * r[2] * r[2] + jump * past,
+                [
+                    (-2.0 * s * hill - k * off * g * slope) / l + jump * self.normal[0],
+                    k * off + jump * self.normal[1],
+                    0.2 * r[2],
+                ],
+            )
+        }
+    }
+
+    impl Pes for Grazed {
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, deriv: u8) -> PesDeriv {
+            let (energy, gradient): (Vec<_>, Vec<_>) = (xs.chunks_exact(d))
+                .map(|r| self.energy_and_gradient(r))
+                .unzip();
+            PesDeriv {
+                energy,
+                gradient: (deriv > 0).then(|| gradient.concat()),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let [h, l, k, g] = self.shape;
+            let s = x[0] / l;
+            let [b, slope, bend] = self.path(s);
+            let (hill, off) = (h * (-s * s).exp(), x[1] - g * b);
+            let cross = -k * g * slope / l;
+            let along = (4.0 * s * s - 2.0) * hill + k * g * (g * slope * slope - off * bend);
+            Ok(vec![
+                along / (l * l) * v[0] + cross * v[1],
+                cross * v[0] + k * v[1],
+                0.2 * v[2],
+            ])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The exact rate of the first row is 8.83, and its orbit goes 3.4e-6 bohr past
+    /// the line, between two nodes. The determinant finds both crossings in the
+    /// second row and leaves them out. The path of the last one stays 4e-5 bohr
+    /// before the line. The rates with the kicks are from orbits by quadrature.
+    #[test]
+    fn the_bar_reaches_to_the_rate_with_the_kicks_of_a_grazed_crease() -> Result<(), SiError> {
+        let mass = [1.008 * 1822.888486; 3];
+        for (barrier, beta, with_kicks, found_by_the_determinant) in [
+            (
+                Grazed {
+                    shape: [
+                        0.023446388471824044,
+                        0.7394019404694152,
+                        0.07265525540664566,
+                        0.31369855031885346,
+                    ],
+                    jump: 0.00021490575903840222,
+                    normal: [0.12999117775205488, -0.9915151505179504],
+                    at: [0.6417504555236907, 0.06066997363060549],
+                },
+                1497.5294746353457,
+                6.249500070237955,
+                false,
+            ),
+            (
+                Grazed {
+                    shape: [
+                        0.016748100180558036,
+                        0.5847248058041385,
+                        0.09717108367804371,
+                        0.21435128024130357,
+                    ],
+                    jump: 6.331461627136788e-5,
+                    normal: [-0.15321906634306082, 0.9881922473430769],
+                    at: [-0.6797884398380692, -0.07180501532114558],
+                },
+                1679.813381231331,
+                9.464820152808436,
+                true,
+            ),
+            (
+                Grazed {
+                    shape: [
+                        0.01651365692026844,
+                        0.8535047221616905,
+                        0.07012149757387415,
+                        0.41249635175609656,
+                    ],
+                    jump: 0.00041212643783897294,
+                    normal: [-0.11625035790936845, 0.9932199425534828],
+                    at: [-0.5110302324244161, -0.04177104887883262],
+                },
+                1599.1695356817684,
+                4.066793082206771,
+                false,
+            ),
+        ] {
+            let mut barrier = barrier;
+            let system = ColdSystem {
+                masses: &mass,
+                x_ts: &[0.0; 3],
+                e_ts: barrier.shape[0],
+                molecule: false,
+                periodic: false,
+            };
+            // Those of the `rate` command.
+            let options = ColdOptions {
+                minimum_cosines: 3,
+                grid_map: crate::cold::ColdGridMap::KineticMoments,
+                determinant: crate::cold::ColdDeterminant::UniformStormer,
+                fluctuation: crate::cold::ColdFluctuation::Shooting,
+                ..ColdOptions::default()
+            };
+            let mut orbit = None;
+            let rate = crate::cold::found_or_on_the_surface(
+                &mut barrier,
+                &system,
+                beta,
+                options,
+                Default::default(),
+                crate::orbit_hessians::Missed::Searched,
+                &mut |coeff: &[f64], k_count: usize, map| {
+                    orbit = Some(Orbit::new(coeff, k_count, map));
+                    Ok(())
+                },
+            )?;
+            let mut orbit = orbit.expect("an orbit");
+            orbit.astray.clone_from(&rate.astray);
+            let kicks = rate.kicks.as_deref().unwrap_or(&[]);
+            let grazes = kicks.iter().any(|kick| kick.grazes);
+            assert_eq!(rate.kicks_grazed.is_some(), grazes);
+            assert_eq!(grazes, found_by_the_determinant, "{kicks:?}");
+            let (parts, _) =
+                ln_kappa_force_jump(&mut barrier, &system, beta, &orbit, 1000, &mut None, kicks);
+            let parts = parts?;
+            let own = rate.bar - rate.kicks_grazed.unwrap_or(0.0);
+            let miss = (rate.log_kappa - with_kicks).abs();
+            assert!(own < 0.02, "{own:e}");
+            assert!(miss <= own + parts.grazed, "{miss} {parts:?}");
+            assert_eq!(parts.grazed > 0.0, miss > own, "{miss} {parts:?}");
+            assert!(parts.grazed < 2.0 * miss, "{miss} {parts:?}");
+        }
+        Ok(())
+    }
+
+    /// The depths and the changes are from orbits by quadrature, with the kicks and
+    /// without them. The two paths without the jump are the same in the first two
+    /// rows: one orbit was found on the smooth surface, and one feels all of it.
+    #[test]
+    fn a_grazed_crease_moves_the_orbit_and_the_rate_as_the_quadrature() {
+        let (jump, lightness) = (9.287172272726905e-5, 5.442260961454813e-4);
+        let smooth = Graze {
+            phi: 1.0,
+            out: Vec::new(),
+            kicks: Vec::new(),
+            depth: 1.47011951164705e-6,
+            astray: 0.0,
+            jump,
+            lightness,
+            before: 1.7027363068294928e-6,
+            felt: 0.0,
+            answers: [0.020799413655006305, 0.01755002292245343],
+        };
+        let (depth, change) = (2.862835595488832e-8, -3.2094483302415724);
+        let settled = smooth.settled(0.0).expect("an orbit");
+        assert!((settled / depth - 1.0).abs() < 0.01, "{settled:e}");
+        assert!((smooth.change(settled).expect("a change") - change).abs() < 0.01);
+        let whole = Graze {
+            depth: settled,
+            felt: 1.0,
+            ..smooth.clone()
+        };
+        let again = whole.settled(0.0).expect("an orbit");
+        assert!((again / settled - 1.0).abs() < 1.0e-9, "{again:e}");
+        assert!((whole.most() - smooth.most()).abs() < 1.0e-9);
+        // An error as large as the depth leaves a hundredth of it.
+        let astray = 2.0e-6;
+        let hidden = Graze {
+            astray,
+            ..smooth.clone()
+        };
+        assert_eq!(hidden.settled(astray), None);
+        let most = smooth.change(0.01 * astray).expect("a change").abs();
+        assert_eq!(hidden.most(), most);
+        // The path stays before a crease that pushes on, and an orbit goes past it.
+        let pushed = Graze {
+            depth: -1.0e-6,
+            jump: -jump,
+            ..smooth
+        };
+        assert!(pushed.settled(0.0).is_some_and(|depth| depth > 0.0));
+        let edge = pushed.edge().expect("an edge");
+        assert!(pushed.settled(0.999 * edge).is_some() && pushed.settled(1.001 * edge).is_none());
     }
 
     /// The orbit is much slower on the high side, and the time of its mean kinetic
@@ -2084,7 +2763,7 @@ pub(crate) mod tests {
             assert!(off < part + bar + 0.03, "{case}");
             assert!(off > bar + 0.03, "{case}");
             assert!(part < 3.0 * off, "{case}");
-            assert!(calls.forces < 400, "{case}, {calls:?}");
+            assert!(calls.forces < 430, "{case}, {calls:?}");
         }
         Ok(())
     }

@@ -53,6 +53,8 @@ pub(crate) struct Orbit {
     pub coeff: Vec<f64>,
     pub k_count: usize,
     pub map: ChirpMap,
+    /// [`crate::ColdRate::astray`] of the search for it.
+    pub astray: Vec<f64>,
 }
 
 impl Orbit {
@@ -61,6 +63,7 @@ impl Orbit {
             coeff: coeff.to_vec(),
             k_count,
             map,
+            astray: Vec::new(),
         }
     }
 
@@ -71,9 +74,18 @@ impl Orbit {
 
     /// Derivative of the order `order`, at most two, by the mapped coordinate.
     pub fn derivative_mapped(&self, phi: f64, order: u32) -> Vec<f64> {
+        self.series(&self.coeff, phi, order)
+    }
+
+    /// How far the orbit may be from its place at `phi`.
+    pub fn astray(&self, phi: f64) -> Vec<f64> {
+        self.series(&self.astray, phi, 0)
+    }
+
+    fn series(&self, coeff: &[f64], phi: f64, order: u32) -> Vec<f64> {
         let d = self.coeff.len() / self.k_count;
         let mut x = vec![0.0; d];
-        for (k, row) in self.coeff.chunks_exact(d).enumerate() {
+        for (k, row) in coeff.chunks_exact(d).enumerate() {
             let basis = self.map.basis(k, phi, order);
             for (x, c) in x.iter_mut().zip(row) {
                 *x += basis * c;
@@ -411,6 +423,81 @@ pub(crate) fn variances(
         variances: out,
         unstable,
     })
+}
+
+/// The two parts of the variance of the fluctuations about the orbit along the
+/// mass-weighted `direction` at the angle `place`: of those that are the same on the
+/// way there and on the way back, and of the others. The first part has the
+/// unstable mode of a cold orbit with its negative sign, so it says how the orbit
+/// itself answers a push at `place` that comes on both ways. In the other part the
+/// time is held at `star`, as in [`variances`]. `kicks` are what jumps of the force
+/// elsewhere add to the Hessian: an angle with a vector and its sign.
+pub(crate) fn answers(
+    system: &ColdSystem<'_>,
+    beta: f64,
+    orbit: &Orbit,
+    hessians: &[Vec<f64>],
+    star: f64,
+    kicks: &[(f64, (Vec<f64>, f64))],
+    (direction, place): (&[f64], f64),
+) -> Result<[f64; 2], SiError> {
+    let d = system.masses.len();
+    let hessians: Vec<&[f64]> = hessians.iter().map(Vec::as_slice).collect();
+    let motion = system_motion(system)?;
+    let field = Field::new(orbit, d, &hessians)?;
+    let size = field.waves * d;
+    // As in `variances`, half of it in each part.
+    let rest = beta / (4.0 * PI * PI * field.waves as f64) * dot(direction, direction);
+    let mut out = [rest; 2];
+    for (parity, out) in [Parity::Even, Parity::Odd].into_iter().zip(&mut out) {
+        let mut a = fluctuations(parity, beta, d, field.waves, &field.harmonics);
+        for (theta, (kick, sign)) in kicks {
+            let kick: Vec<f64> = (0..size)
+                .map(|i| parity.at(i / d, *theta) * kick[i % d])
+                .collect();
+            // The orbit comes past twice in the period.
+            for (row, left) in a.chunks_exact_mut(size).zip(&kick) {
+                for (a, right) in row.iter_mut().zip(&kick) {
+                    *a += sign * 2.0 / beta * left * right;
+                }
+            }
+        }
+        let zero = match parity {
+            Parity::Even => {
+                zero_modes(parity, system, motion, &field.x, &field.theta, field.waves)?
+            }
+            Parity::Odd => {
+                let mut held = orbit.derivative_mapped(orbit.map.forward(star)?, 1);
+                (held.iter_mut().zip(system.masses)).for_each(|(v, m)| *v *= m.sqrt());
+                let square = dot(&held, &held);
+                let stiffest = (0..size)
+                    .map(|i| a[i * (size + 1)].abs())
+                    .fold(0.0, f64::max);
+                let held: Vec<f64> = (0..size)
+                    .map(|i| parity.at(i / d, star) * held[i % d])
+                    .collect();
+                for (row, left) in a.chunks_exact_mut(size).zip(&held) {
+                    for (a, right) in row.iter_mut().zip(&held) {
+                        *a += 1e3 * stiffest / square * left * right;
+                    }
+                }
+                (Vec::new(), 0)
+            }
+        };
+        project_symmetric(&zero.0, size, zero.1, &mut a);
+        let (values, vectors) = linalg::eigh(&a, size)?;
+        for (mode, value) in values.iter().enumerate() {
+            let v: Vec<f64> = (0..size).map(|i| vectors[i * size + mode]).collect();
+            if overlap(&zero.0, zero.1, &v) > 0.5 {
+                continue;
+            }
+            let along: f64 = (v.chunks_exact(d).enumerate())
+                .map(|(k, row)| dot(row, direction) * parity.at(k, place))
+                .sum();
+            *out += along * along / (value * beta);
+        }
+    }
+    Ok(out)
 }
 
 /// Fluctuations about an orbit that are the same on the way there and on the way

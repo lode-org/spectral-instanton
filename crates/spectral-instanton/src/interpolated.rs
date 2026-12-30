@@ -545,7 +545,7 @@ fn settled(
         )));
     }
     // These refuse no rate, so the limit above does not see them.
-    let beside = [rate.kicks_left_out, rate.energy_bar];
+    let beside = [rate.kicks_left_out, rate.kicks_grazed, rate.energy_bar];
     rate.bar = (beside.into_iter().flatten()).fold(split.total, add_bar);
     rate.det_bar = split.det_bar;
     rate.orbit_bar = split.orbit_bar;

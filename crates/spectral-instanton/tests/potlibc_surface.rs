@@ -594,7 +594,7 @@ fn the_report_gives_the_charge_or_why_it_is_not_known() {
     let mut lines = csv.lines();
     assert!(lines.next().expect("header").ends_with(
         ",charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,\
-         bar_jump_next_order,bar_jump_fluctuations"
+         bar_jump_next_order,bar_jump_fluctuations,bar_kicks_grazed"
     ));
     for line in lines {
         assert!(line.contains(&format!(",,{unknown},,,,")), "{line}");

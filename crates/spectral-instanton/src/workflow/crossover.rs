@@ -422,7 +422,7 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
             (Formula::Uniform | Formula::UniformBendIntegrated, Some(uniform)) => {
                 uniform.bar.numerical
             }
-            _ => row.stopping_bar.total,
+            _ => row.stopping_bar.without_grazed(),
         };
         return Some(Estimate {
             ln_kappa: best.ln_kappa,
@@ -455,7 +455,7 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         (Some(formula), _, Some((integrated, ln_kappa, bar))) if formula == integrated => {
             (ln_kappa, bar)
         }
-        _ => (row.ln_kappa?, row.stopping_bar.total),
+        _ => (row.ln_kappa?, row.stopping_bar.without_grazed()),
     };
     Some(Estimate {
         ln_kappa,
@@ -481,7 +481,7 @@ pub(super) fn plain(row: &RateRecord) -> Option<Estimate> {
     Some(Estimate {
         ln_kappa,
         bar: best.and_then(|best| Some((ln_kappa - best.ln_kappa).abs() + best.bar?)),
-        numerical: row.stopping_bar.total,
+        numerical: row.stopping_bar.without_grazed(),
     })
 }
 

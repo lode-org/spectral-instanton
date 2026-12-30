@@ -5672,6 +5672,16 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         Ok((corrected.residual_norm <= target).then_some(corrected))
     }
 
+    /// Whether an orbit at `local`, found in the class of [`Linear::mirror`],
+    /// misses `target` with its whole residual.
+    fn leaves_mirror(&self, local: &Local, target: f64) -> Result<bool, SiError> {
+        if self.linear.mirror.is_none() {
+            return Ok(false);
+        }
+        let whole = mass_scaled(&local.eval.residual, self.system.masses);
+        Ok(inf_norm(&whole)? > target)
+    }
+
     /// The reflection of coordinates about the saddle that maps `point` onto
     /// itself with half a period reversed, and `point` moved into its class.
     ///
@@ -12348,6 +12358,7 @@ fn march_to<P: Pes>(
         let mut carried_diagnostic: Option<f64> = None;
         let mut stalled = false;
         let mut shift_before = f64::INFINITY;
+        let trusted = radius;
         let corrected =
             loop {
                 let constraint = if terminal {
@@ -12384,6 +12395,14 @@ fn march_to<P: Pes>(
                     }
                     Outcome::Accepted(c) => c,
                 };
+                // The surface has the reflection where the first orbit runs. A
+                // larger one can reach a part that has not. The orbits are then
+                // off the symmetric paths, and no jump from those ends on one.
+                if !terminal && machine.leaves_mirror(&c.local, target)? {
+                    machine.linear.mirror = None;
+                    radius = trusted;
+                    break None;
+                }
                 let c = if terminal || by_energy {
                     c
                 } else {

@@ -1630,6 +1630,15 @@ where
     }
 }
 
+/// The number from which a test surface draws its noise at the coordinate `x`.
+///
+/// It is the same within about 1e-9. Drawn from the last bits of `x`, the noise
+/// would be another one with each mathematics library.
+#[cfg(test)]
+pub(crate) fn noise_place(x: f64) -> u64 {
+    (x * f64::from(1 << 30)).round() as i64 as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

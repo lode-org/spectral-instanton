@@ -543,6 +543,46 @@ fn an_orbit_through_a_corner_of_its_curvature_has_a_rate() {
     }
 }
 
+/// A Gaussian of 0.011 hartree and 0.6 bohr that falls faster on one side from a
+/// tenth of its width on. Closer to the top it is symmetric to the last bit.
+fn half_seamed(x: f64) -> [f64; 3] {
+    let (height, width) = (0.011_028_326_529_536_201, 0.6);
+    let s = x / width;
+    let past = (s - 0.1).max(0.0);
+    let slope = 2.0 * s + 3.0 * past * past;
+    let g = height * (-s * s - past.powi(3)).exp();
+    [
+        g,
+        -slope * g / width,
+        (slope * slope - 2.0 - 6.0 * past) * g / (width * width),
+    ]
+}
+
+/// The first orbit lies where the surface is symmetric to the last bit, and the
+/// larger ones do not. A search that kept to symmetric paths would get close to
+/// the temperature with paths that are no orbits of this surface, and give up.
+#[test]
+fn a_search_drops_a_reflection_that_the_surface_loses_further_out() {
+    let case = Case::new(half_seamed, 0.0, 0.0, 12.0);
+    for ratio in [1.755, 1.8, 1.88, 1.945, 2.03, 2.145] {
+        let run = |curvature| {
+            let options = ColdOptions {
+                curvature,
+                ..ColdOptions::default()
+            };
+            let mut line = Barrier::line(half_seamed);
+            cold_ln_kappa_with_options(&mut line, &case.system(), ratio * case.beta_c, options)
+                .unwrap_or_else(|error| panic!("{ratio}: {error}"))
+        };
+        let rate = run(ColdCurvature::Interpolated);
+        let given_up = rate.carried_fallback.map(|fallback| fallback.reason);
+        assert!(given_up.is_none(), "{ratio}: {given_up:?}");
+        let direct = run(ColdCurvature::Surface);
+        let apart = (rate.log_kappa - direct.log_kappa).abs();
+        assert!(apart <= rate.bar + direct.bar, "{ratio}: {apart:e}");
+    }
+}
+
 /// The same with a harmonic mode across the orbit, which leaves the rate as it
 /// is. The two legs of the determinant then meet at a point that each reaches
 /// with other rounding, and its two Hessians are no noise.

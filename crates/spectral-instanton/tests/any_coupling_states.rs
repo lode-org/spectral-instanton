@@ -923,9 +923,16 @@ fn a_far_off_path_with_coupled_coordinates_is_marked_as_the_golden_rule_marks_it
     assert!(!warning.contains("instanton equations alone"), "{warning}");
 }
 
-/// A cold path that rests in the product, whose lowest point on the line lies above the reactant. This
-/// is all that `golden-rule` has against the rate. `x4` and `y4` are quartic terms of the reactant.
-fn resting_path(name: &str, x4: f64, y4: f64) -> Value {
+/// A well with the quartic terms `x4` and `y4` that crosses `product` at 0.5 bohr on `x`, where the
+/// product is `[slope, curvature]` along `x`. `mixed` is its term in `x y^2`.
+fn well_and_product(
+    name: &str,
+    [x4, y4]: [f64; 2],
+    [slope, curvature]: [f64; 2],
+    mixed: f64,
+    temperature: f64,
+) -> PathBuf {
+    let crossing = 0.025 + x4 / 16.0;
     let file = json!({
         "coordinates": ["x", "y"],
         "states": [
@@ -936,11 +943,11 @@ fn resting_path(name: &str, x4: f64, y4: f64) -> Value {
                 { "coefficient": y4, "powers": { "y": 4 } },
             ] },
             { "name": "b", "energy_hartree": [
-                { "coefficient": 0.154 + x4 / 16.0 },
-                { "coefficient": -0.375, "powers": { "x": 1 } },
-                { "coefficient": 0.234, "powers": { "x": 2 } },
+                { "coefficient": crossing - 0.5 * slope - 0.25 * curvature },
+                { "coefficient": slope, "powers": { "x": 1 } },
+                { "coefficient": curvature, "powers": { "x": 2 } },
                 { "coefficient": 0.05, "powers": { "y": 2 } },
-                { "coefficient": 0.01, "powers": { "x": 1, "y": 2 } },
+                { "coefficient": mixed, "powers": { "x": 1, "y": 2 } },
             ] },
         ],
         "couplings": [{
@@ -952,32 +959,89 @@ fn resting_path(name: &str, x4: f64, y4: f64) -> Value {
     let folder = folder(name);
     std::fs::write(folder.join("states.json"), file.to_string()).unwrap();
     let config = folder.join("config.toml");
-    let text = "temperatures = [200.0]\n[system]\nname = \"rests\"\n\
-                [model]\nkind = \"diabatic\"\nmasses_amu = [1.0071927, 1.0071927]\n\
-                [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
-                reactant = \"a\"\nproduct = \"b\"\n";
+    let text = format!(
+        "temperatures = [{temperature}]\n[system]\nname = \"{name}\"\n\
+         [model]\nkind = \"diabatic\"\nmasses_amu = [1.0071927, 1.0071927]\n\
+         [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+         reactant = \"a\"\nproduct = \"b\"\n"
+    );
     std::fs::write(&config, text).unwrap();
-    report(&any_coupling(&config, &[]))["results"][0].clone()
+    config
 }
 
+/// A cold path that rests in the product, whose lowest point on the line lies above the reactant. This
+/// is all that `golden-rule` has against the rate. `quartic` are terms of the reactant.
+fn resting_path(name: &str, quartic: [f64; 2]) -> PathBuf {
+    well_and_product(name, quartic, [-0.375, 0.234], 0.01, 200.0)
+}
+
+fn first_row(output: &Output) -> Value {
+    report(output)["results"][0].clone()
+}
+
+fn golden_rule_row(config: &Path) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg("golden-rule")
+        .arg(config)
+        .output()
+        .expect("run spectral-instanton");
+    first_row(&output)
+}
+
+/// Nothing says how far the golden-rule rate is from the exact one.
 #[test]
-fn a_path_that_rests_in_the_product_has_a_rate_with_a_wide_error() {
-    let row = resting_path("rests-in-the-product", 0.0, 0.0);
-    assert_eq!(row["status"], "ok", "{row}");
-    assert!(number(&row, "log10_error") > 0.3, "{row}");
-    let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("the product turns up again"), "{warning}");
+fn a_path_that_rests_in_the_product_has_a_rate_without_an_error() {
+    let config = resting_path("rests-in-the-product", [0.0, 0.0]);
+    let row = first_row(&any_coupling(&config, &[]));
+    assert!(row["log10_error"].is_null(), "{row}");
+    assert!(row["errors"]["golden_rule"].is_null(), "{row}");
+    assert!(number(&row["errors"], "reactant") > 0.0, "{row}");
+
+    let golden = golden_rule_row(&config);
+    assert!(golden["ln_rate_error"].is_null(), "{golden}");
+    for row in [row, golden] {
+        assert_eq!(row["status"], "approximate", "{row}");
+        assert!(number(&row, "rate_per_s") > 0.0, "{row}");
+        let warning = row["warning"].as_str().unwrap();
+        assert!(warning.contains("the product turns up again"), "{warning}");
+        assert!(warning.contains("6.4 times too low"), "{warning}");
+        assert!(!warning.contains("instanton equations alone"), "{warning}");
+    }
 }
 
 /// The error of the reactant alone is 0.42 and then 0.53, and 0.5 is the largest one of a rate.
 #[test]
-fn the_wide_error_of_a_resting_path_takes_the_ok_and_not_the_rate() {
-    let row = resting_path("rests-with-a-rate", 0.1, 0.1);
-    assert_eq!(row["status"], "approximate", "{row}");
-    assert!(number(&row, "rate_per_s") > 0.0, "{row}");
-    assert!(number(&row, "log10_error") > 0.5, "{row}");
-    let row = resting_path("rests-without-a-rate", 0.1, 0.14);
-    assert_eq!(row["status"], "refused", "{row}");
+fn a_resting_path_without_an_error_is_refused_for_a_part_that_is_known() {
+    let row = |name: &str, y4: f64| {
+        let config = resting_path(name, [0.1, y4]);
+        first_row(&any_coupling(&config, &[]))
+    };
+    let kept = row("rests-with-a-rate", 0.1);
+    assert_eq!(kept["status"], "approximate", "{kept}");
+    assert!(number(&kept, "rate_per_s") > 0.0, "{kept}");
+    assert!(kept["log10_error"].is_null(), "{kept}");
+    let lost = row("rests-without-a-rate", 0.14);
+    assert_eq!(lost["status"], "refused", "{lost}");
+}
+
+/// The distance of the instanton from the levels is in the error once.
+#[test]
+fn the_golden_rule_of_two_coupled_coordinates_is_the_rate_from_the_levels() {
+    let config = well_and_product("levels", [0.05, 0.0], [-0.15, 0.0], 0.03, 300.0);
+    let golden = golden_rule_row(&config);
+    assert_eq!(golden["status"], "ok", "{golden}");
+    let row = first_row(&any_coupling(&config, &[]));
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["golden_rule_method"], "levels", "{row}");
+    assert!(row["warning"].is_null(), "{row}");
+    let ratio = number(&row, "rate_per_s") / number(&golden, "rate_per_s");
+    assert!((ratio - 1.0).abs() < 1e-5, "{ratio}");
+
+    let instanton = number(&golden["coupled_levels"], "ln_instanton_rate");
+    let away = (number(&golden, "ln_rate") - instanton).abs();
+    assert!(away > 0.02, "{golden}");
+    let error = number(&row["errors"], "golden_rule") * std::f64::consts::LN_10;
+    assert!((error - away - 0.1).abs() < 1e-4, "{error} {away}");
 }
 
 #[test]

@@ -1624,6 +1624,47 @@ fn a_vibration_that_takes_no_part_does_not_bring_back_a_refused_rate() {
     assert!(named, "{reason}");
 }
 
+/// The same product next to a harmonic reactant with one well, where the levels of both states have a
+/// rate as well: that of the first pass.
+#[test]
+fn a_rate_from_the_levels_is_compared_with_the_states_without_a_vibration_too() {
+    let place = -0.8;
+    let model = Model {
+        reactant: vec![
+            constant(0.05 * place * place),
+            term(-0.1 * place, "x", 1),
+            term(0.05, "x", 2),
+        ],
+        product: vec![
+            constant(-0.003_403_896_321_994_719),
+            term(-0.049_662_765_543_574_38, "x", 1),
+            term(-0.032_657_560_506_266_14, "x", 2),
+            term(0.023_336_994_615_213_02, "x", 4),
+            term(-0.004_484_691_738_547_705, "x", 5),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[place]]),
+        crossings: json!([[-0.347035563496]]),
+        ..Model::shipped()
+    };
+    let both = with_a_vibration(model, None);
+    let config = states(
+        "levels-with-a-vibration",
+        &both.file(),
+        &[2.0, 2.0],
+        &[1000.0],
+    );
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let row = report(&output)["results"][0].clone();
+    assert!(row["coupled_levels"]["functions"].is_u64(), "{row}");
+    assert_eq!(row["status"], "refused", "{row}");
+    assert!(row["rate_per_s"].is_null(), "{row}");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    let named = reason.contains("times the exact one of the states without y");
+    assert!(named, "{reason}");
+}
+
 fn deep_neighbour() -> Model {
     let mut model = one_barrier_more(
         [
@@ -1741,6 +1782,7 @@ fn a_path_that_rests_in_the_product_has_no_ratio_on_the_line() {
     assert!(on_the_line(cold).is_empty(), "{cold}");
     let warning = cold["warning"].as_str().unwrap();
     assert!(warning.contains("the product turns up again"), "{warning}");
+    assert!(cold["ln_rate_error"].is_null(), "{cold}");
     assert_eq!(warm["status"], "ok", "{warm}");
     assert!((on_the_line(warm)[0] - 0.94).abs() < 0.01, "{warm}");
 }

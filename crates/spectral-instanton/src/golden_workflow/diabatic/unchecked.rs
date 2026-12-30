@@ -17,6 +17,8 @@ use crate::golden_workflow::correlation::Correlation;
 use crate::golden_workflow::line_check::Line;
 use crate::nonadiabatic_lobatto::{mass_weighted, per_root_mass, row_major};
 
+const ESTIMATED: &str = "no exact rate is known, so the error bar is an estimate";
+
 /// The parts of the error, each with what it comes from.
 pub(super) struct Estimate([(f64, &'static str); 3]);
 
@@ -26,13 +28,17 @@ impl Estimate {
         self.0.iter().map(|(part, _)| part.abs()).sum()
     }
 
+    /// Whether `reason` is the [`Self::warning`] of an estimate.
+    pub fn is_warning(reason: &str) -> bool {
+        reason.starts_with(ESTIMATED)
+    }
+
     pub fn warning(&self) -> String {
         let size = |part: &(f64, &str)| part.0.abs();
         let largest = self.0.iter().max_by(|a, b| size(a).total_cmp(&size(b)));
         let (part, origin) = largest.expect("an estimate has three parts");
         format!(
-            "no exact rate is known, so the error bar is an estimate and can be too small. Its \
-             largest part, a factor of {:.2}, is {origin}",
+            "{ESTIMATED} and can be too small. Its largest part, a factor of {:.2}, is {origin}",
             exp_certified(part.abs())
         )
     }
@@ -40,8 +46,8 @@ impl Estimate {
 
 impl Diabatic {
     /// The error of a row whose rate is that of one path, from the instanton over the exact rate
-    /// `on_line` of each path. `None` for one coordinate, where the line is the whole model, for
-    /// several wells or paths, and where one of the parts is not known.
+    /// on the line of each path. `None` for one coordinate, where the line is the whole
+    /// model, for several wells or paths, and where one of the parts is not known.
     pub(super) fn estimate(
         &self,
         paths: &[Found],

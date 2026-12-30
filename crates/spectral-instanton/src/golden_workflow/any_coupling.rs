@@ -307,7 +307,7 @@ pub struct JoinedRecord {
 pub struct JoinedErrors {
     /// The formula that joins the limits.
     pub formula: f64,
-    /// Null where the golden rule of a molecule has no error.
+    /// Null where nothing says how far the golden rule is off.
     pub golden_rule: Option<f64>,
     pub lower_surface: f64,
     pub lower_surface_limit: f64,
@@ -467,6 +467,9 @@ struct Golden {
     log_rate: f64,
     /// Estimated error of `log_rate` as a golden-rule rate.
     error: Option<f64>,
+    /// Whether nothing says how far the instanton is off. `error` is then only what is known. It
+    /// can refuse a rate, and the row has none.
+    is_unknown: bool,
     method: &'static str,
     /// `ln k` of the instanton, from which the limit of the lower surface follows.
     instanton: f64,
@@ -577,14 +580,24 @@ impl Golden {
 
     /// This instanton with what the row of the golden rule knows about it.
     fn with_doubts(self, doubts: Doubts) -> Self {
+        // The levels show the whole distance.
+        let known = doubts.levels.map(|levels| (levels - self.instanton).abs());
+        let doubts = Doubts {
+            away: known.unwrap_or(doubts.away),
+            ..doubts
+        };
         let warnings = self.warning.into_iter().chain(doubts.warning);
         let warnings: Vec<String> = warnings.collect();
-        let least = doubts.least.max(doubts.away + GOLDEN_ERROR);
+        let of_row = doubts.least.unwrap_or(0.0);
+        let least = of_row.max(doubts.away + GOLDEN_ERROR);
         let error = self.error.map(|error| error.max(least));
-        let away = self.away.max(doubts.away).max(doubts.least);
+        let away = self.away.max(doubts.away).max(of_row);
         let added = |new: f64, old: f64| (new - old) * (new + old);
         Self {
+            log_rate: doubts.levels.unwrap_or(self.log_rate),
+            method: doubts.levels.map_or(self.method, |_| "levels"),
             error,
+            is_unknown: doubts.least.is_none(),
             warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
             away,
             added: [
@@ -677,6 +690,7 @@ fn golden_of(
         Some((log_rate, error)) => Golden {
             log_rate,
             error: Some((log_rate - instanton).hypot(error).hypot(numerical)),
+            is_unknown: false,
             method: "exact",
             instanton,
             scale: 0.0,
@@ -694,6 +708,7 @@ fn golden_of(
         None => Golden {
             log_rate: instanton,
             error: Some(GOLDEN_ERROR.hypot(numerical)),
+            is_unknown: false,
             method: "instanton",
             instanton,
             scale: 0.0,
@@ -780,12 +795,16 @@ impl<'a> Reaction<'a, Diabatic> {
             let time = beta - path.orbit.tau();
             let orders = states.harmonic_orders(beta, time, path.orbit.hop())?;
             let golden = golden_of(path, log_rate, None)?;
-            let golden = golden.with_orders(orders, states.is_harmonic());
             // The integral over the time of quadratic states needs no steepest descent.
-            if golden.method == "time-integral" {
-                return Ok(golden);
+            if states.is_harmonic() && orders.is_some() {
+                return Ok(golden.with_orders(orders, true));
             }
-            Ok(golden.with_doubts(states.doubts(beta)?))
+            let doubts = states.doubts(beta)?;
+            let golden = match doubts.levels {
+                Some(_) => golden,
+                None => golden.with_orders(orders, false),
+            };
+            Ok(golden.with_doubts(doubts))
         };
         let golden = golden().and_then(|golden| {
             let is_exact = golden.method == "exact";
@@ -859,6 +878,7 @@ impl<'a> Reaction<'a, Effective> {
             Golden {
                 log_rate,
                 error,
+                is_unknown: false,
                 method: weak.method,
                 instanton,
                 scale: log_rate - instanton,
@@ -1199,7 +1219,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         // Without a coupling the states change nothing, because the golden rule is not theirs.
         let grown = (lower.ln_rate - lower.limit).abs().min(1.0);
         errors.effective_states = golden.apart.hypot(golden.misfit) * weight.max(grown);
-        if golden.method != "exact" && golden.levels.is_none() {
+        if !matches!(golden.method, "exact" | "levels") && golden.levels.is_none() {
             let coupling = self.states.coupling(&self.crossing);
             let spread = modes.spread(&coupling, self.states.masses(), beta);
             errors.coupling_change = (1.0 - weight) * ln_certified(1.0 + spread);
@@ -1217,6 +1237,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
                 errors.largest(keep_fast_modes)
             )));
         }
+        errors.golden_rule = errors.golden_rule.filter(|_| !golden.is_unknown);
         row.rate_per_s = Some(exp_certified(ln_rate - ln_certified(AU_TIME_S)));
         row.log10_reduced_rate = Some(reduced(ln_rate));
         row.log10_error = errors.total().map(|error| error / LN_10);

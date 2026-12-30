@@ -231,20 +231,28 @@ pub(super) struct Diabatic {
     pub(super) frequencies: Vec<Vec<f64>>,
     /// How many of the last wells the file does not list.
     unlisted: usize,
+    /// Whether this is only a part of the reactant, see [`Self::as_listed`].
+    lacks_wells: bool,
     /// Its minima without a level of their own that the file does not list.
     flat: Vec<Vec<f64>>,
 }
 
-/// Error of an instanton that has no ratio on its line because it rests in the product. The largest
-/// distance from the exact rate in the known models is a factor of 1.4, half of this in `ln`.
-const PAST_PRODUCT: f64 = 2.0;
+/// What is known about an instanton that has no ratio on its line because it rests in the product:
+/// 36 rows of three random draws with two or three coordinates that have an exact rate, from a grid
+/// or from the levels. 27 of them are within a factor of 2.
+const RESTS_IN_PRODUCT: &str =
+    "the rate has no error bar: in 36 known cases with two or three coordinates the instanton of \
+     such a path was up to 6.4 times too low and up to 4.3 times too high";
 
 /// What the golden rule knows about the instanton of states that have no exact rate.
 pub(super) struct Doubts {
     /// Largest distance of `ln k` from a rate that it is compared with.
     pub away: f64,
-    /// Smallest error of `ln k` where the only doubt is that such a rate is missing.
-    pub least: f64,
+    /// Error of the row, or `None` where nothing says how far the instanton is off.
+    pub least: Option<f64>,
+    /// `ln k` from the levels of both states in atomic units, where the row has this rate. It takes
+    /// the place of the instanton, and `away` and `least` are not about it.
+    pub levels: Option<f64>,
     pub is_ok: bool,
     pub warning: Option<String>,
 }
@@ -458,6 +466,7 @@ impl Diabatic {
     pub(super) fn as_listed(&self) -> Result<Self, SiError> {
         Ok(Self {
             flat: self.flat.clone(),
+            lacks_wells: self.unlisted > 0,
             ..Self::of_states(self.listed_states())?
         })
     }
@@ -512,12 +521,23 @@ impl Diabatic {
 
     /// What the row of the golden rule knows about the instanton of the only well.
     pub(super) fn doubts(&self, beta: f64) -> Result<Doubts, SiError> {
-        let (row, only_unchecked) = self.row_and_missing_check(1.0 / (KB_HARTREE * beta));
+        let row = self.thermal_row(1.0 / (KB_HARTREE * beta));
         if let Some(refusal) = row.refusal {
             return Err(SiError::value(format!(
                 "the golden rule of these states is refused: {}",
                 refusal.reason
             )));
+        }
+        if row.coupled_levels.is_some_and(|own| own.refusal.is_none()) {
+            return Ok(Doubts {
+                away: 0.0,
+                least: Some(0.0),
+                levels: row
+                    .ln_rate
+                    .map(|log_rate| log_rate + ln_certified(AU_TIME_S)),
+                is_ok: row.status == "ok",
+                warning: row.warning,
+            });
         }
         let paths = row.paths.iter().flatten();
         let on_lines = paths.filter_map(|path| path.instanton_over_exact_on_line);
@@ -527,14 +547,14 @@ impl Diabatic {
             .chain(levels.map(|levels| levels.farthest()))
             .chain(row.harmonic_ratio_to_exact.map(ln_certified));
         let reasons = row.warning.as_deref().unwrap_or_default().split("; ");
-        let reasons = reasons.filter(|own| !own.is_empty() && *own != NUMERICAL_ALONE);
+        // Both are about the error of that row alone.
+        let is_about_error = |own: &str| own == NUMERICAL_ALONE || Estimate::is_warning(own);
+        let reasons = reasons.filter(|own| !own.is_empty() && !is_about_error(own));
         Ok(Doubts {
             away: away.map(f64::abs).fold(0.0, f64::max),
-            least: match only_unchecked {
-                true => ln_certified(PAST_PRODUCT),
-                false => 0.0,
-            },
-            is_ok: row.status == "ok" || only_unchecked,
+            least: row.ln_rate_error,
+            levels: None,
+            is_ok: row.status == "ok",
             warning: joined(reasons.map(str::to_string)),
         })
     }
@@ -623,6 +643,7 @@ impl Diabatic {
             model,
             frequencies: Vec::new(),
             unlisted: 0,
+            lacks_wells: false,
             flat: Vec::new(),
         };
         // The frequencies do not depend on the temperature.
@@ -1492,11 +1513,6 @@ impl Diabatic {
     }
 
     pub fn thermal_row(&self, temperature: f64) -> GoldenRecord {
-        self.row_and_missing_check(temperature).0
-    }
-
-    /// The row, and whether it has a rate that would be `ok` with a ratio on the line of each path.
-    fn row_and_missing_check(&self, temperature: f64) -> (GoldenRecord, bool) {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
         let per_second = ln_certified(AU_TIME_S);
@@ -1745,6 +1761,9 @@ impl Diabatic {
         let alone = !estimated && error.is_some() && away.is_none();
         let estimate = alone.then(|| self.estimate(&paths, counts, &checked.on_line, beta));
         let estimate = estimate.flatten();
+        // The numerical error alone would say that such a rate is right.
+        let rests = alone && checked.past_product && estimate.is_none();
+        let error = error.filter(|_| !rests);
         let away = away.or(estimate.as_ref().map(Estimate::log_error));
         let error = error.map(|error| match (away, estimated) {
             (Some(away), true) => error.max(away),
@@ -1875,12 +1894,12 @@ impl Diabatic {
             && !far_off
             && flat.is_none()
             && doubts.into_iter().all(Option::is_none);
-        let past_product = checked.past_product;
+        let is_good = is_good && !checked.past_product;
         let record = GoldenRecord {
             temperature_k: temperature,
             status: match found {
                 None => "refused",
-                Some(_) if is_good && !past_product => "ok",
+                Some(_) if is_good => "ok",
                 Some(_) => "approximate",
             },
             integral_over_leading: ratio,
@@ -1911,11 +1930,12 @@ impl Diabatic {
                     wide,
                     far,
                     compared,
-                    alone.then(|| match &estimate {
+                    error.filter(|_| alone).map(|_| match &estimate {
                         Some(estimate) => estimate.warning(),
                         None => NUMERICAL_ALONE.to_string(),
                     }),
                     checked.warning,
+                    rests.then(|| RESTS_IN_PRODUCT.to_string()),
                     closed.clone(),
                     lower,
                     one_well,
@@ -1945,7 +1965,6 @@ impl Diabatic {
             wall_seconds: started.elapsed().as_secs_f64(),
         };
         let refuses = refuses.filter(|_| found.is_some());
-        let only_unchecked = found.is_some() && refuses.is_none() && is_good && past_product;
         let record = match refuses {
             Some(reason) => {
                 let refusal = refused(&SiError::runtime(reason));
@@ -1957,26 +1976,27 @@ impl Diabatic {
             }
             None => record.with_a_number(),
         };
-        let (record, only_unchecked) = match self.rate_from_levels(beta) {
+        let record = match self.rate_from_levels(beta) {
             Some(Ok(rate)) => {
                 let record = with_levels(record, &rate, closed, classical_rate);
-                (record, false)
+                match self.far_without_spectators(rate.log, beta) {
+                    Some(reason) => record.without_rate(refused(&SiError::runtime(reason))),
+                    None => record,
+                }
             }
             Some(Err(error)) => {
                 let coupled_levels = Some(CoupledLevelsRecord::refused(&error));
-                let record = GoldenRecord {
+                GoldenRecord {
                     coupled_levels,
                     ..record
-                };
-                (record, only_unchecked)
+                }
             }
-            None => (record, only_unchecked),
+            None => record,
         };
-        let record = GoldenRecord {
+        GoldenRecord {
             wall_seconds: started.elapsed().as_secs_f64(),
             ..record
-        };
-        (record, only_unchecked)
+        }
     }
 
     /// The rate from the levels of both states, for two or three coordinates with one well and one
@@ -1988,7 +2008,11 @@ impl Diabatic {
             return None;
         };
         let known = (2..=3).contains(&self.masses.len()) && !self.is_harmonic();
-        if !known || !self.other_minima.is_empty() || self.lower_crossing().is_some() {
+        if !known
+            || self.lacks_wells
+            || !self.other_minima.is_empty()
+            || self.lower_crossing().is_some()
+        {
             return None;
         }
         let [reactant, product] = &self.states;

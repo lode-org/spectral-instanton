@@ -458,6 +458,7 @@ Where the plain rate was refused each of these fields is null.
 
 The orbit of the row is still solved:
 - where these orbits give no uniform rate, or one of them is straight beside a bent saddle or bent beside a straight one,
+- where the products along these orbits need a shorter step than the first one,
 - with =uniform = false= or =route = "uniform"=,
 - for the =orbit= command and with an orbit file,
 - where the bend is integrated: on the =cbe= surface by default, and with =bend_integral = true=,

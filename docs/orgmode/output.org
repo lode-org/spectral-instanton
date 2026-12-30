@@ -267,38 +267,28 @@ The text output names each row that has =whole= and what it took. No key turns =
 ** =soft_motion=
 A molecule can move along a soft vibration of the saddle at little cost in energy. On the way the frequencies of the stiff vibrations change, and with them their zero-point energy. The plain rate takes that energy at the saddle only. On models this made it up to 7.3 too low in =ln κ=, beside a bar of 0.2.
 
-The run looks for this where the recommended rate is the plain one, the molecule is free and not linear, and the softest vibration of the saddle is softer than the barrier and at least two times softer than the next one. It then follows that vibration from the saddle to both sides with everything else relaxed. The way ends at the first ridge, or where the energy is 14 $k_BT$ and three quanta of the vibration above the saddle at the warmest temperature. At each place it adds the free energy of the other vibrations. This is done at six places over half a period of the orbit, or at three where both sides of the barrier are equal, and averaged. The quantum sum over the vibration in this potential takes the place of the harmonic sum. =recommended.ln_kappa= has the difference, and the =ln_kappa= of the row stays the plain rate.
+The run looks for this where the recommended rate is the plain one, the molecule is free and not linear, and the softest vibration of the saddle is softer than the barrier. Where the next vibration is at least two times faster, it follows the softest one from the saddle to both sides with everything else relaxed. The way ends at the first ridge, or where the energy is 14 $k_BT$ and three quanta of the vibration above the saddle at the warmest temperature. At each place it adds the free energy of the other vibrations. This is done at six places over half a period of the orbit, or at three where both sides of the barrier are equal, and averaged. The quantum sum over the vibration in this potential takes the place of the harmonic sum. =recommended.ln_kappa= has the difference, and the =ln_kappa= of the row stays the plain rate.
 
 | Field                | Meaning                                                                                                                                       |
 |----------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|
 | =frequency_cm1=      | Frequency of the soft vibration at the saddle.                                                                                                |
 | =next_frequency_cm1= | Frequency of the next vibration.                                                                                                              |
-| =change=             | Change of =ln κ= by it. The recommended rate has it, and the plain one not. Null where there is =close=.                                      |
+| =change=             | Change of =ln κ= by it. The recommended rate has it, and the plain one not.                                                                   |
 | =ends=               | Half the difference that free and fixed ends of the way make to =change=. An end on a ridge has states of both kinds, so there it is no error. |
 | =other_vibrations=   | Change of =ln κ= by the first order of the other vibrations at the saddle, less that of the reactants. No rate contains it.                   |
 | =reactants=          | The part of the reactants in it. Null where the configuration names none.                                                                     |
-| =bar=                | What it adds to =recommended.bar=: a tenth of =change= and all of =other_vibrations=. With =close= it is 1.1 times the sum of the sizes there. |
+| =bar=                | What it adds to =recommended.bar=: a tenth of =change= and all of =other_vibrations=.                                                         |
 | =places=             | Places of the orbit over which =change= is averaged.                                                                                          |
-| =close=              | The softest vibrations where the next one is less than two times faster, see below. Absent otherwise.                                         |
 | =evaluations=        | Surface calls. The first row that needs the way has the calls for it.                                                                         |
 | =refusal=            | Why =change= is not known.                                                                                                                    |
 
 The row is =uncertain= where =other_vibrations= is above 0.25 in size. It is also =uncertain= where the way cannot be followed. The plain rate then stays, and =warning= names the vibration. A row with an integral over the turn in =[internal_rotation]= has no =soft_motion=, because that integral takes the place of it.
 
-The way is also refused where its energy falls more than 14 $k_BT$ below that of the orbit, because the orbit then says nothing about it. If that happens only far from the saddle, the way ends at its highest point before, and it is refused only if the place of the end matters.
+The way is also refused where its energy falls more than 14 $k_BT$ below that of the orbit, because the orbit then says nothing about it.
 
-*Two soft vibrations close to each other.* Where the next vibration is less than two times faster than the softest one, neither can move the rate alone. The run then follows each vibration that is less than two times faster than the softest one and softer than the barrier, and =close= has one entry for each:
+*Two soft vibrations close to each other.* Where the next vibration is less than two times faster than the softest one, the two move the rate together, and the run does not calculate by how much. The row is =uncertain=, =refusal= says so, and the rate and its bar stay as they are. *The bar does not reach the exact rate there: on models the rate was up to 4.4 too low in =ln κ=, beside bars of 0.2 to 0.4.*
 
-| Field           | Meaning                                                                                                                            |
-|-----------------+------------------------------------------------------------------------------------------------------------------------------------|
-| =frequency_cm1= | Frequency of the vibration at the saddle.                                                                                          |
-| =change=        | Change of =ln κ= by this vibration alone. No rate contains it.                                                                     |
-| =others_held=   | Whether the other soft vibrations were held at rest, because the way could not be followed with them relaxed.                      |
-| =refusal=       | Why =change= is not known.                                                                                                         |
-
-The rate stays the plain one. Its bar grows by 1.1 times the sum of the sizes of =change=. The row is =uncertain= where that sum is above 0.25, where one of them is not known, or where the softest one could be followed only with the others held at rest. =warning= says which. In the last case the vibrations are strongly coupled, and =change= is then too small. The vibrations can move the rate together by more than the sum, so the bar of such a row need not reach the exact rate.
-
-Two equal vibrations, such as the bends of a saddle with a threefold axis, are not looked at here. Neither are two that only different isotopes of hydrogen split. To find these the run takes the frequencies at the saddle once more, with the same mass for H, D and T. The integral over a bend takes the equal ones. No part of the bar measures those that isotopes split.
+Two equal vibrations, such as the bends of a saddle with a threefold axis, are left to the integral over a bend and have no =soft_motion=. So are two that only different isotopes of hydrogen split, as in D + CH_{3}D. To find these the run takes the vibrations of the saddle once more, with the same mass for H, D and T. *The integral over a bend does not take two that isotopes split, and nothing in the row measures them.* A third vibration that is close to such two is not looked at either.
 
 *What it costs.* On models the way took 55 Hessians, once in a run, and the places of the orbit 42 for each row. A saddle without such a vibration costs nothing more with =rate=, and one Hessian with =scan=.
 

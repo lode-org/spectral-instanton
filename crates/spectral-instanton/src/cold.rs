@@ -28013,7 +28013,7 @@ pub(crate) mod tests {
         };
         let moved = |rate: &ColdRate| rate.log_kappa - exact;
         let (whole, half) = (rate(1.0, None)?, rate(0.5, None)?);
-        let (held, longer) = (rate(1.0, Some(0.9))?, rate(1.0, Some(1.05))?);
+        let (held, longer) = (rate(1.0, Some(0.99))?, rate(1.0, Some(1.05))?);
         let all = [&whole, &half, &held, &longer].map(|rate| (moved(rate), rate.bar, rate.forces));
         assert_eq!(held.log_kappa, longer.log_kappa, "{all:?}");
         let way = |rate: &ColdRate| moved(rate) / moved(&held);

@@ -241,6 +241,8 @@ const LOST_ACTION: f64 = 0.3;
 /// Largest error of the logarithm of a rate from images of the minimum that may be wells of their
 /// own, for a row that is `ok`.
 const WELLS_THAT_MEET: f64 = 0.3;
+/// The same error from which a row has a warning.
+const WELLS_THAT_ADD: f64 = 0.05;
 /// Differences of the action and of the relative time on the reactant below which two paths are the
 /// same one. The closest actions of two paths that were seen were 0.49 apart.
 const SAME_ACTION: f64 = 0.01;
@@ -2538,27 +2540,28 @@ impl Molecule {
     /// What a row says about images of the minimum that count as the minimum itself.
     fn meeting_warning(&self, beta: f64) -> Option<String> {
         let error = self.crossings.ln_of_wells(beta);
-        if error <= ln_certified(DOUBTFUL_FACTOR) {
+        if error <= WELLS_THAT_ADD {
             return None;
         }
-        let energy = self.crossings.largest_energy();
-        let place = if energy.is_finite() {
-            format!(
-                "up to {:.2} kcal/mol higher on its harmonic surface",
-                energy / KCAL_MOL
-            )
+        let energy = self.crossings.largest_link();
+        let image = if energy.is_finite() {
+            // Rounded up, so that it is never zero.
+            let energy = (100.0 * energy / KCAL_MOL - 1e-6).ceil() / 100.0;
+            format!("an image of it that is up to {energy:.2} kcal/mol higher")
         } else {
-            "different from the minimum of its harmonic surface".to_string()
+            "another minimum".to_string()
         };
         let source = match self.engines {
-            Some(_) => "the Hessian does",
-            None => "the files do",
+            Some(_) => "The Hessian does",
+            None => "The files do",
         };
         Some(format!(
-            "a swap of equal atoms makes a minimum that is {place}, and it counts as the same one. \
-             If it is a well of its own, the partition function lacks a part of it and the rate is \
-             up to {:.2} times too large. The error has {error:.2} in ln k for this, also for a \
-             symmetric molecule, because {source} not tell the two apart",
+            "the minimum may not be symmetric: a swap of equal atoms or a reflection makes {image} \
+             on its harmonic surface. If they are separate wells of a symmetric surface, the rate \
+             is up to {:.2} times too large, because the partition function has only one of them. \
+             {source} not tell this from an optimization that stopped early, so the error has \
+             {error:.2} in ln k for it. To decide it, minimize again with symmetry \
+             or with tighter limits",
             exp_certified(error)
         ))
     }
@@ -4349,12 +4352,12 @@ impl Molecule {
             let doubt = if energy.is_finite() {
                 format!(
                     "an image of the minimum is {:.1} kcal/mol higher on its harmonic surface and \
-                     counts as the same one",
+                     counts as the same one: if the surface itself is",
                     energy / KCAL_MOL
                 )
             } else {
                 "the structure in the file of the minimum is symmetric and counts as such, but the \
-                 minimum of its harmonic surface is not"
+                 minimum of its harmonic surface is not: if the minimum is"
                     .to_string()
             };
             let excess = self.excess_of_symmetry(solved);
@@ -4367,7 +4370,7 @@ impl Molecule {
                  product"
                     .to_string()
             };
-            warnings.push(format!("{doubt}: if the minimum is not symmetric, {error}"));
+            warnings.push(format!("{doubt} not symmetric, {error}"));
         }
         warnings.extend(self.meeting_warning(coldest));
         joined(warnings)

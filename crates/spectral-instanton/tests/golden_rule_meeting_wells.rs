@@ -149,9 +149,8 @@ fn check(case: &Case) {
         );
         assert!(off > -0.05 && off < error, "{all}");
         assert_eq!(row["status"], *status, "{all}");
-        let says_so = warning.contains("the files do not tell the two apart");
-        // The rate itself is within 0.08.
-        assert_eq!(says_so, error > 0.08 + 1.2_f64.ln(), "{all}");
+        let says_so = warning.contains("the minimum may not be symmetric");
+        assert_eq!(says_so, !case.name.starts_with("equal"), "{all}");
     }
 }
 
@@ -193,6 +192,30 @@ fn two_bonds_that_are_almost_equal_have_an_error_for_their_other_well() {
     check(&case("far", 3.15, rows));
 }
 
+/// The two bonds are equal at the crossing point, so both wells have the same one. The springs make
+/// the forces equal there too.
+#[test]
+fn two_wells_with_one_crossing_have_the_same_error() {
+    let case = |name, first: f64, rows| Case {
+        name,
+        elements: ["S", "O", "O"],
+        masses: [1.6e5; 3],
+        minimum: [first, 3.05, 3.1],
+        crossing: [3.4, 3.4, 3.2],
+        constants: [[0.12 * (3.4 - 3.05) / (3.4 - first), 0.12, 0.2], [0.3; 3]],
+        crossings: 1,
+        rows,
+    };
+    let rows = &[(100.0, 4.149e-11, "ok"), (300.0, 5.423e3, "ok")];
+    check(&case("equal-shared", 3.05, rows));
+    // 0.33 kcal/mol.
+    let rows = &[
+        (100.0, 1.797e-9, "approximate"),
+        (300.0, 1.681e4, "approximate"),
+    ];
+    check(&case("shared", 3.1132, rows));
+}
+
 /// The same with the lowest one of the six surfaces that three equal atoms make.
 #[test]
 fn three_equal_atoms_have_an_error_for_all_their_wells() {
@@ -216,7 +239,7 @@ fn three_equal_atoms_have_an_error_for_all_their_wells() {
     let rows = &[
         (100.0, 9.587e1, "approximate"),
         (300.0, 1.257e8, "approximate"),
-        (1000.0, 1.261e10, "ok"),
+        (1000.0, 1.261e10, "approximate"),
     ];
     check(&case(
         "three-steps",

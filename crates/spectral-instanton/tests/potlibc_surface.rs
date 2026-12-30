@@ -442,6 +442,8 @@ fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
         + number(&uniform["total"])
         - number(&uniform["numerical"])
         - (every - others)
+        // Only a rate that rests on the uniform one has this part in its bar.
+        - number(&uniform["zero_point_slope"])
         + gap.abs();
     let bar = number(&row["recommended"]["bar"]);
     assert!((bar - once).abs() < 1e-6, "{bar} and {once}");

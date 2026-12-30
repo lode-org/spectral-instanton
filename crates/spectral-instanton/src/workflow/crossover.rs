@@ -178,7 +178,7 @@ pub struct UniformSummary {
     pub zero_point_slope: Option<ZeroPointSlopeSummary>,
     /// The same until [`settle`] puts it into the bars. No formula is chosen by it.
     #[serde(skip)]
-    pub slope: Option<Result<Change, String>>,
+    pub(crate) slope: Option<Result<Change, String>>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]

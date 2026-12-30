@@ -380,6 +380,11 @@ static double crease(const surface *s, const double *x)
     return is(s, "creased-turn") && sqrt(axis) > 4.6 ? -slope_jump : 0.0;
 }
 
+static double stepped(const surface *s)
+{
+    return is(s, "stepped-turn") ? energy_step : 0.0;
+}
+
 /* A barrier along x whose mode along y softens away from it, so that the path
  * leaves the line y = 0 in the cold. */
 static const double top_of_line = 0.018968, half = 0.91544, stiff = 0.018497;
@@ -422,7 +427,7 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
     double sech = 1.0 / cosh(x[0] / width());
     (void)count;
     if (turns(s)) {
-        *energy = turn(x, crease(s, x), is(s, "stepped-turn") ? energy_step : 0.0, force);
+        *energy = turn(x, crease(s, x), stepped(s), force);
         return SUCCESS;
     }
     if (is(s, "softens")) {
@@ -481,7 +486,7 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
             for (int i = 0; i < 12; ++i) {
                 at[i] = x[i] + (side ? -step : step) * v[i];
             }
-            turn(at, crease(s, x), side ? behind : ahead);
+            turn(at, crease(s, x), stepped(s), side ? behind : ahead);
         }
         for (int i = 0; i < 12; ++i) {
             product[i] = (behind[i] - ahead[i]) / (2.0 * step);

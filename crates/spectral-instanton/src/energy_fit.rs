@@ -491,12 +491,13 @@ mod tests {
     }
 
     #[test]
-    fn atoms_that_change_places_on_a_line_have_no_way_around() {
-        let (_, apart) = bow(
-            &[0.0, 0.0, 0.0, 0.0, 0.0, 2.0],
-            &[0.0, 0.0, 2.0, 0.0, 0.0, -2.0],
-        );
-        assert!(!apart);
+    fn two_atoms_that_change_places_turn_around_each_other() {
+        let start = [0.0, 0.0, 0.0, 0.0, 0.0, 2.0];
+        let line = [0.0, 0.0, 2.0, 0.0, 0.0, -2.0];
+        let (bow, apart) = bow(&start, &line);
+        assert!(apart);
+        let middle = on_line(&start, &line, &bow, 0.5);
+        assert!((norm(&pair(&middle, 0, 1)) - 2.0).abs() < 1e-6);
     }
 
     #[test]

@@ -2890,9 +2890,16 @@ mod tests {
             .expect("Hessians along the orbit");
             let samples = spectral::mass_weighted_full(&hessians, rate.nodes, &masses);
             let hat = hill::fft_axis0(&samples, rate.nodes, d).expect("harmonics");
-            let (kernel, rank) =
-                hill::analytic_kernel_vectors(&rate.coeff, rate.k_count, &masses, beta, modes, 7)
-                    .expect("kernel vectors");
+            let (kernel, rank) = hill::analytic_kernel_vectors(
+                &rate.coeff,
+                rate.k_count,
+                &masses,
+                beta,
+                modes,
+                7,
+                None,
+            )
+            .expect("kernel vectors");
 
             let start = std::time::Instant::now();
             let core = crate::hill_band::HillCore {

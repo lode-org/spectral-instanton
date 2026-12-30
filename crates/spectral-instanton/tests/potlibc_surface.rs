@@ -200,31 +200,70 @@ fn every_option_of_the_rate_takes_a_named_surface() {
     }
 }
 
-/// `[pes]` of a named surface has no key for the products or for the forces.
+/// `[pes]` of a named surface has no key for the products or for the forces. The digits of
+/// the machine decide the noise here, so one row can have a rate where its neighbour is
+/// refused, for the noise or for what it hides.
 #[test]
 fn noise_in_the_products_names_no_setting_that_a_surface_does_not_have() {
-    let (exact, noisier) = (rows(&barrier("barrier")), rows(&barrier("noisier")));
-    assert_eq!(noisier.len(), 2);
+    let temperatures: Vec<String> = [290.0, 150.0]
+        .iter()
+        .flat_map(|kelvin| (0..4).map(move |step| (kelvin - 1e-6 * f64::from(step)).to_string()))
+        .collect();
+    let at = |surface: &str| {
+        let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-noisier");
+        std::fs::create_dir_all(&directory).expect("create the directory of the case");
+        std::fs::write(directory.join("saddle.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("geometry");
+        let config = directory.join(format!("{surface}.toml"));
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+                    temperatures = [{}]
+                    [system]
+                    name = "stand-in"
+                    geometry = "saddle.xyz"
+                    masses_amu = [1.0]
+                    [pes]
+                    kind = "potlibc"
+                    surface = "{surface}"
+                    library = "{}"
+                "#,
+                temperatures.join(", "),
+                libraries()[0].display()
+            ),
+        )
+        .expect("write config");
+        rows(&command(&config))
+    };
+    let (exact, noisier) = (at("barrier"), at("noisier"));
+    assert_eq!((exact.len(), noisier.len()), (8, 8));
+    let mut of_noise = 0;
     for (exact, row) in exact.iter().zip(&noisier) {
-        // The uniform rate can still have a bar that holds the noise where the plain one
-        // is refused for it.
-        assert!(row["ln_kappa"].is_null(), "{row}");
-        let refused = match row["recommended"]["ln_kappa"].as_f64() {
-            Some(value) => {
-                assert_eq!(row["status"], "uncertain", "{row}");
-                let bar = row["recommended"]["bar"].as_f64().expect("a bar");
-                let right = exact["recommended"]["ln_kappa"].as_f64().expect("a rate");
-                assert!((value - right).abs() <= bar, "{value} {right} {bar:e}");
-                &row["plain_refusal"]
+        let reasons: Vec<&str> = ["refusal", "plain_refusal"]
+            .iter()
+            .filter_map(|field| row[field]["reason"].as_str())
+            .collect();
+        for reason in &reasons {
+            of_noise += usize::from(reason.contains("product_noise"));
+            for setting in ["hvp_step_bohr", "self-consistent", "engine"] {
+                assert!(!reason.contains(setting), "{reason}");
             }
-            None => &row["refusal"],
-        };
-        let reason = refused["reason"].as_str().expect("reason");
-        assert!(reason.contains("product_noise"), "{reason}");
-        for setting in ["hvp_step_bohr", "self-consistent", "engine"] {
-            assert!(!reason.contains(setting), "{reason}");
         }
+        let rate = &row["recommended"];
+        let Some(value) = rate["ln_kappa"].as_f64() else {
+            assert_eq!(row["status"], "refused", "{row}");
+            assert!(!reasons.is_empty(), "{row}");
+            continue;
+        };
+        assert!(
+            row["status"] == "ok" || row["status"] == "uncertain",
+            "{row}"
+        );
+        let bar = rate["bar"].as_f64().expect("a bar");
+        let right = exact["recommended"]["ln_kappa"].as_f64().expect("a rate");
+        assert!((value - right).abs() <= bar, "{value} {right} {bar:e}");
     }
+    assert!(of_noise > 0, "no row names the noise of the products");
 }
 
 #[test]

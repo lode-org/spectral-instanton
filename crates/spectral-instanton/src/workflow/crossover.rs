@@ -988,7 +988,9 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     if row.status == "ok" {
         if unfinished(config, row).is_some() {
             row.status = BEND_UNFINISHED;
-        } else if row.stopping_bar.products_failure.is_some() {
+        } else if row.stopping_bar.products_failure.is_some()
+            || row.stopping_bar.kicks_refusal.is_some()
+        {
             row.status = UNCERTAIN;
         }
     }

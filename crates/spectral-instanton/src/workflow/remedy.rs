@@ -130,6 +130,7 @@ impl Remedies {
             .chain(&mut row.warning)
             .chain(&mut bar.above_target)
             .chain(&mut bar.products_failure)
+            .chain(&mut bar.kicks_refusal)
             .chain(&mut bar.force_jump_refusal)
             .chain(row.uniform.iter_mut().flat_map(|part| &mut part.refusal))
             .chain(row.bend.iter_mut().flat_map(|part| &mut part.refusal))

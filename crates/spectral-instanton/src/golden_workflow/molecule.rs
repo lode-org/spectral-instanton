@@ -37,6 +37,7 @@ use super::lowest_levels::{
 use super::miss::{Miss, USELESS};
 use super::noise::{deviation_of, noise_bar, HessianNoise, Signs, DRAWS};
 use super::near_line::{log_turn, moment_about_axis, needed, BendPlane, NearLine, States};
+use super::flat_seam::{self, FlatSeam, SeamWidth};
 use super::fourth_order::{self, FourthOrder, FourthOrders};
 use super::on_line::{Moved, OntoLine};
 use super::reach::{Around, ReachRecord, Vibrations};
@@ -608,6 +609,8 @@ struct Solved {
     near_line: NearLine,
     /// Only `error` has it.
     fourth_orders: FourthOrders,
+    /// Only `error` has it. For a row at a temperature.
+    seam: Option<SeamWidth>,
     path: LobattoGoldenRate,
     /// `None` where the harmonic surfaces say nothing about the rate, and for a fixed energy.
     miss: Option<Miss>,
@@ -2225,6 +2228,20 @@ impl Molecule {
         Ok([rate / reactant, crossing])
     }
 
+    /// The seam of files whose structures are bent. Engines have surfaces of any order, and a
+    /// structure on a line has bends of its own.
+    fn flat_seam(&self, masses: &[f64]) -> Result<Option<FlatSeam>, SiError> {
+        if self.engines.is_some() || self.elements.len() < 3 {
+            return Ok(None);
+        }
+        let crossing = (&self.crossing[..], &self.crossed);
+        let minimum = (&self.minimum[..], &self.reactant.hessian[..]);
+        match valence::bent(&self.elements, crossing, minimum, masses)? {
+            Some(bent) => FlatSeam::new(bent),
+            None => Ok(None),
+        }
+    }
+
     /// What the rate at this temperature leaves out. An engine without a coupling of its own
     /// takes too long for the energies. `hop` is the geometry of the hop, or the crossing point
     /// when there are several paths.
@@ -2401,16 +2418,18 @@ impl Molecule {
                         Some(Ok(line)) => self.by_the_line(*line)?,
                         _ => [0.0; 2],
                     };
+                    let error = path
+                        .error
+                        .total()
+                        .map(|error| error + errors + self.partition_noise(beta) + open + missed);
+                    let seam = channel.seam.as_ref().map(|seam| seam.at(beta, error));
+                    let open_seam = seam.and_then(|seam| seam.ln_error).unwrap_or(0.0);
                     Ok(Solved {
                         log: path.log_rate_times_zr - partition.log - per_second + extra_turn
                             - of_bend.ln_factor
                             - correction,
-                        error: path
-                            .error
-                            .total()
-                            .map(|error| {
-                                error + errors + self.partition_noise(beta) + open + missed
-                            })
+                        error: error
+                            .map(|error| error + open_seam)
                             .filter(|error| error.is_finite()),
                         noise,
                         beta,
@@ -2423,6 +2442,7 @@ impl Molecule {
                         passages: Passages::Averaged,
                         near_line,
                         fourth_orders: FourthOrders::default(),
+                        seam,
                         miss,
                         check: checked,
                         excess,
@@ -2547,6 +2567,7 @@ impl Molecule {
                 Some(_) if self.is_doubtful(1.0, beta) || large_bends(&solved) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) if !self.is_right_on_the_line(&solved) => "approximate",
+                Some(_) if has_flat_seam(&solved) => "approximate",
                 Some(_) => "ok",
             },
             integral_over_leading: None,
@@ -2563,7 +2584,7 @@ impl Molecule {
             ln_rate: found.map(|total| total.log),
             ln_rate_error: error
                 .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved) && !may_be_far)
-                .filter(|_| !has_unknown_error(&solved)),
+                .filter(|_| !has_unknown_error(&solved) && !has_unknown_width(&solved)),
             noise_bar: found.and_then(|total| total.noise),
             action: single.map(|solved| solved.path.orbit.action()),
             product_time_fraction: single.map(Solved::product_share),
@@ -2900,6 +2921,7 @@ impl Molecule {
                     passages: Passages::Averaged,
                     near_line,
                     fourth_orders,
+                    seam: None,
                     miss: None,
                     check,
                     excess,
@@ -3758,6 +3780,9 @@ impl Molecule {
                     .to_string(),
             );
         }
+        if has_flat_seam(solved) {
+            warnings.push(flat_seam::WARNING.to_string());
+        }
         warnings.extend(self.rigid_warning());
         let unchecked = |check: &&Check| check.held.is_none();
         let error = |check: &Check| check.quadratic.as_ref().err().map(ToString::to_string);
@@ -3976,6 +4001,18 @@ fn open_bends(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Optio
 fn large_bends(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
     let mut solved = solved.iter().flatten().flatten();
     solved.any(|own| own.fourth_orders.is_large())
+}
+
+/// Whether the second derivatives of the files do not say how wide the seam is.
+fn has_flat_seam(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+    let mut seams = solved.iter().flatten().flatten().filter_map(|own| own.seam);
+    seams.any(SeamWidth::is_flat)
+}
+
+/// Whether nothing is known about the error of this width.
+fn has_unknown_width(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+    let mut seams = solved.iter().flatten().flatten().filter_map(|own| own.seam);
+    seams.any(|seam| seam.ln_error.is_none())
 }
 
 /// Whether so much comes back in one of the channels that the first pass is no rate.
@@ -4530,6 +4567,8 @@ pub(super) struct Channel<'a> {
     angles: Option<[AngleForces; 2]>,
     /// Share of the reactant in the energy of the crossing.
     share: f64,
+    /// The seam of two states from files that are bent at both structures.
+    seam: Option<FlatSeam>,
     /// Whether both have a factor in a rate at one energy.
     needed: bool,
     /// The turn of the states to second order at the crossing point.
@@ -4791,6 +4830,7 @@ impl<'a> Channel<'a> {
         rotation: Rotation,
     ) -> Result<Self, SiError> {
         let masses = coordinate_masses(&kind.masses);
+        let seam = molecule.flat_seam(&masses)?;
         let split = RigidSplit::new(&molecule.crossing, &masses, true)?;
         let vibrations = masses.len() - split.modes;
         let one_is_straight = vibrations != molecule.modes();
@@ -4835,6 +4875,7 @@ impl<'a> Channel<'a> {
             moments,
             angles,
             share,
+            seam,
             needed: false,
             frame,
             internal,
@@ -9740,6 +9781,7 @@ mod tests {
             passages: Passages::Averaged,
             near_line: NearLine::default(),
             fourth_orders: FourthOrders::default(),
+            seam: None,
             miss: None,
             check: channel.check(&path, beta, &mut Cost::default()),
             excess: Excess::Small(0.0),

@@ -21,6 +21,7 @@ mod diabatic;
 mod effective;
 mod fitted_surfaces;
 mod fixed_energy;
+mod flat_seam;
 mod fourth_order;
 mod harmonic_orders;
 mod input_range;

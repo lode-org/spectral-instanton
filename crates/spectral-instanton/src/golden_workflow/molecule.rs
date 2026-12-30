@@ -10674,14 +10674,15 @@ mod tests {
         assert!(warning.contains(orders), "{warning}");
         assert!(warning.contains("is at least 0.5"), "{warning}");
 
-        for molecule in [soft_product(), engines_of(|| pyramid([LIGHT; 3], false))] {
+        // The light atoms swing far along the seam of the files, which has a larger error.
+        let agreeing = engines_of(|| pyramid([LIGHT; 3], false));
+        for (molecule, flat_seam) in [(soft_product(), true), (agreeing, false)] {
             let row = molecule.thermal_row(4_000.0, 1e-4);
-            assert!(
-                row.ln_rate_error.unwrap() < CHOICE_OF_PATH,
-                "{:?}",
-                row.ln_rate_error
-            );
-            assert!(!row.warning.unwrap_or_default().contains("opposite orders"));
+            let error = row.ln_rate_error.unwrap();
+            assert_eq!(error > CHOICE_OF_PATH, flat_seam, "{error}");
+            let warning = row.warning.unwrap_or_default();
+            assert_eq!(warning.contains("swings far along the seam"), flat_seam);
+            assert!(!warning.contains("opposite orders"), "{warning}");
         }
     }
 

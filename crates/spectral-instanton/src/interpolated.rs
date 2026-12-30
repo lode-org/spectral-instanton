@@ -258,8 +258,10 @@ fn converged<P: Pes>(
             Ok(())
         },
     );
+    // The part of the unstable mode is in the bar and decides nothing.
+    let decides = |rate: &ColdRate| rate.bar - rate.unstable_bar.unwrap_or(0.0);
     let mut rate = match (direct, wide) {
-        (Ok(rate), Some(mut found)) if found.rate.bar <= rate.bar => {
+        (Ok(rate), Some(mut found)) if decides(&found.rate) <= decides(&rate) => {
             found.rate.det_hvps += rate.det_hvps;
             found.rate.hvps += rate.det_hvps;
             return Ok(found);
@@ -562,9 +564,10 @@ fn settled(
             split.total
         )));
     }
-    rate.bar = rate
-        .energy_bar
-        .map_or(split.total, |energies| add_bar(split.total, energies));
+    rate.bar = [rate.unstable_bar, rate.energy_bar]
+        .into_iter()
+        .flatten()
+        .fold(split.total, add_bar);
     rate.det_bar = split.det_bar;
     rate.orbit_bar = split.orbit_bar;
     rate.roundoff_bar = split.roundoff_bar;

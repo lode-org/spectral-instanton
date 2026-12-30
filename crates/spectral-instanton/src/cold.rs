@@ -822,6 +822,11 @@ pub struct ColdRate {
     /// and on a rate read from a checkpoint. The error says why the measurement
     /// failed: `bar` then leaves out an error of unknown size.
     pub product_change: Option<Result<f64, String>>,
+    /// What the orbit's own unstable mode adds to the error that the time steps of the
+    /// determinant leave. `bar` contains it, `det_bar` does not, and the target does not
+    /// limit it. `None` where the mode responds no more than the others, and on a rate
+    /// read from a checkpoint.
+    pub unstable_bar: Option<f64>,
     /// Estimate of what energies along the orbit that do not fit its gradients
     /// do to the action. `bar` contains it, and the target does not limit it.
     /// `None` where it is below one hundredth of the rest of `bar`, and on a
@@ -14032,6 +14037,7 @@ fn finish_with_hill<P: Pes>(
         det_bar,
         continuum_estimate,
         noise_bar,
+        unstable_bar,
         det_products,
         det_levels,
         det_panels,
@@ -14161,6 +14167,7 @@ fn finish_with_hill<P: Pes>(
                 det.bar,
                 Some(det.continuum_estimate),
                 det.noise,
+                det.unstable_mode,
                 det.products,
                 det.levels,
                 det.coarse_steps,
@@ -14183,6 +14190,7 @@ fn finish_with_hill<P: Pes>(
                 det.raw,
                 det.estimate,
                 None,
+                0.0,
                 0.0,
                 det.products,
                 det.levels,
@@ -14482,14 +14490,19 @@ fn finish_with_hill<P: Pes>(
         .and_then(|forces| forces.checked_add(link_forces))
         .ok_or_else(|| SiError::runtime("the force count overflowed"))?;
     // The limit above is on what the solver can reduce.
+    let unstable_bar = (unstable_bar > 0.0).then_some(unstable_bar);
     let energy_bar = energy_fit::charge(beta * mismatch, bar);
-    let bar = energy_bar.map_or(bar, |charge| crate::bound::add_bar(bar, charge));
+    let bar = [unstable_bar, energy_bar]
+        .into_iter()
+        .flatten()
+        .fold(bar, crate::bound::add_bar);
     let rate = ColdRate {
         log_kappa,
         bar,
         det_bar: split.det_bar,
         continuum_estimate,
         product_change,
+        unstable_bar,
         energy_bar,
         force_noise: *force_noise,
         measured_noise: *measured_noise,
@@ -15882,6 +15895,7 @@ fn read_rate(
         det_bar,
         continuum_estimate: None,
         product_change: None,
+        unstable_bar: None,
         energy_bar: None,
         force_noise: None,
         measured_noise: None,
@@ -21871,6 +21885,7 @@ pub(crate) mod tests {
             det_bar: 1e-8,
             continuum_estimate: None,
             product_change: None,
+            unstable_bar: None,
             energy_bar: None,
             force_noise: None,
             measured_noise: None,
@@ -25393,6 +25408,7 @@ pub(crate) mod tests {
             det_bar: 0.0,
             continuum_estimate: None,
             product_change: None,
+            unstable_bar: None,
             energy_bar: None,
             force_noise: None,
             measured_noise: None,
@@ -28890,6 +28906,7 @@ pub(crate) mod tests {
                 det_bar,
                 continuum_estimate,
                 product_change,
+                unstable_bar,
                 energy_bar,
                 force_noise,
                 measured_noise,
@@ -28967,7 +28984,7 @@ pub(crate) mod tests {
                 assert_finite(value, field);
             }
             assert_eq!(*product_change, None);
-            assert_eq!(*energy_bar, None);
+            assert_eq!((*unstable_bar, *energy_bar), (None, None));
             assert_eq!(*force_noise, None);
             assert_eq!(*measured_noise, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
@@ -32000,6 +32017,7 @@ pub(crate) mod tests {
             continuum_estimate: 0.0,
             step_estimate: 0.0,
             noise: 0.0,
+            unstable_mode: 0.0,
             products: 3,
             levels: 2,
             coarse_steps: 8,
@@ -32058,6 +32076,7 @@ pub(crate) mod tests {
                 continuum_estimate: bar,
                 step_estimate,
                 noise: 0.0,
+                unstable_mode: 0.0,
                 products: 3,
                 levels: 13,
                 coarse_steps: 56,
@@ -32857,6 +32876,7 @@ pub(crate) mod tests {
             det_bar: 0.0,
             continuum_estimate: None,
             product_change: None,
+            unstable_bar: None,
             energy_bar: None,
             force_noise: None,
             measured_noise: None,

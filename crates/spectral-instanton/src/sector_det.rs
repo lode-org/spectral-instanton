@@ -400,6 +400,11 @@ pub struct SectorDet {
     /// [`SectorOptions::noisy_forces`]. Zero where the table converged without
     /// it and no stored Hessian carries it.
     pub noise: f64,
+    /// What the orbit's own unstable mode adds to the error that the time steps leave
+    /// between their nodes. It is no part of [`SectorDet::bar`]: on a cold path the
+    /// mode can respond a hundred times as much as the others, and steps short enough
+    /// to show that a smooth curvature does not need them cost more than they tell.
+    pub unstable_mode: f64,
     pub products: u64,
     pub levels: usize,
     pub coarse_steps: usize,
@@ -4622,6 +4627,7 @@ where
                 continuum_estimate: 0.5 * gap,
                 step_estimate: 0.5 * gap,
                 noise: 0.0,
+                unstable_mode: 0.0,
                 products: prop.products,
                 levels: level,
                 coarse_steps: coarse,
@@ -6633,6 +6639,21 @@ fn defect_of(
     }
 }
 
+/// How much more [`defect_of`] is with the orbit's own unstable mode.
+fn defect_of_the_unstable_mode(
+    nodes: &[f64],
+    sums: &[Vec<f64>],
+    divided: bool,
+    response: Option<&Response>,
+    steps: f64,
+) -> Result<f64, SiError> {
+    let Some(whole) = response.and_then(|response| response.whole.as_deref()) else {
+        return Ok(0.0);
+    };
+    let all = defect_of(nodes, sums, divided, Some(whole), steps)?;
+    Ok((all - defect_of(nodes, sums, divided, response, steps)?).max(0.0))
+}
+
 /// [`defect_of`] with half the step, as far as the levels show it: every second
 /// level is one of that grid. Infinite with fewer than three of them.
 fn defect_with_half_the_step(
@@ -6715,6 +6736,9 @@ struct Response {
     ends: EndMisfit,
     /// The same with [`Response::of_a_jump`].
     end_jumps: EndMisfit,
+    /// The response with the orbit's own unstable mode, which the others leave out.
+    /// It decides nothing and is charged as [`SectorDet::unstable_mode`].
+    whole: Option<Box<Response>>,
 }
 
 impl Response {
@@ -6732,6 +6756,7 @@ impl Response {
             frame,
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         })
     }
 
@@ -6753,8 +6778,14 @@ impl Response {
         let Some(integral) = sums.last() else {
             return Ok(None);
         };
-        let soft = soft_modes(integral, finest, quarter_reflection, problem)?;
-        let mut response = Self::new(integral, 0.5 * problem.beta, &soft)?;
+        let half = 0.5 * problem.beta;
+        let SoftModes { mut modes, own } =
+            soft_modes(integral, finest, quarter_reflection, problem)?;
+        let mut response = Self::new(integral, half, &modes)?;
+        if let Some(own) = own {
+            modes.push(own);
+            response.whole = Some(Box::new(Self::new(integral, half, &modes)?));
+        }
         if let Grid::Divided { smooth_match } = grid {
             let smooth = smooth_match.then_some(SmoothMatch {
                 at: problem.tau_star,
@@ -6766,11 +6797,23 @@ impl Response {
             } else {
                 1.0
             };
-            response.ends = misfit_at_the_ends(finest, legs, smooth, |shift| response.of(shift))?;
-            response.end_jumps =
-                misfit_at_the_ends(finest, legs, smooth, |shift| response.of_a_jump(shift))?;
+            if let Some(whole) = &mut response.whole {
+                whole.see_the_ends(finest, legs, smooth)?;
+            }
+            response.see_the_ends(finest, legs, smooth)?;
         }
         Ok(Some(response))
+    }
+
+    fn see_the_ends(
+        &mut self,
+        finest: Option<&CurvatureRecord>,
+        legs: f64,
+        smooth: Option<SmoothMatch<'_>>,
+    ) -> Result<(), SiError> {
+        self.ends = misfit_at_the_ends(finest, legs, smooth, |shift| self.of(shift))?;
+        self.end_jumps = misfit_at_the_ends(finest, legs, smooth, |shift| self.of_a_jump(shift))?;
+        Ok(())
     }
 
     /// The response at the mean curvature alone. It tells whether noise explains
@@ -6782,6 +6825,7 @@ impl Response {
             frame: self.frame.slice(ndarray::s![.., ..dim]).to_owned(),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         }
     }
 
@@ -6825,6 +6869,14 @@ fn mean_frame(integral: &[f64], half: f64) -> Result<Array2<f64>, SiError> {
     }))
 }
 
+/// What [`soft_modes`] finds.
+#[derive(Default)]
+struct SoftModes {
+    modes: Vec<Vec<f64>>,
+    /// The mode in which the orbit itself is unstable.
+    own: Option<Vec<f64>>,
+}
+
 /// The modes of both sectors that respond more than the mean curvature does in
 /// their direction: `φ |λ|^{−1/2}` at the time where `φ` is largest, with the
 /// eigenvalue `λ` in units of the half period `T⁻²`.
@@ -6843,7 +6895,7 @@ fn soft_modes<X>(
     finest: Option<&CurvatureRecord>,
     quarter_reflection: Option<&[f64]>,
     problem: &SectorProblem<'_, X>,
-) -> Result<Vec<Vec<f64>>, SiError>
+) -> Result<SoftModes, SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
 {
@@ -6873,7 +6925,7 @@ where
             half,
             dim,
         )?;
-        let mut soft = Vec::new();
+        let mut soft = SoftModes::default();
         let mut resolved = true;
         for (sector, known) in [
             (Boundary::Neumann, &problem.neumann),
@@ -6930,7 +6982,7 @@ impl SectorWaves<'_> {
         mean: &Array2<f64>,
         known: &SectorModes,
         place: f64,
-        soft: &mut Vec<Vec<f64>>,
+        soft: &mut SoftModes,
     ) -> Result<bool, SiError> {
         let size = waves * self.dim;
         let mut matrix = vec![0.0; size * size];
@@ -6961,12 +7013,19 @@ impl SectorWaves<'_> {
                 .map(|part| part * part)
                 .sum();
             let counts = |value: f64| square * square > along * value;
+            // The first of the Neumann sector is the one along the path.
+            let own = column == 0 && *value < 0.0 && matches!(self.sector, Boundary::Neumann);
             let value = value.abs();
             if left_out > SOFT_MODE_ERROR * value {
                 resolved &= !counts(value - left_out);
             } else if counts(value) {
                 let weight = value.max(f64::EPSILON).sqrt().recip();
-                soft.push(peak.iter().map(|part| weight * part).collect());
+                let mode = peak.iter().map(|part| weight * part).collect();
+                if own {
+                    soft.own = Some(mode);
+                } else {
+                    soft.modes.push(mode);
+                }
             }
         }
         Ok(resolved)
@@ -9016,15 +9075,18 @@ where
                 .map(|count| of(&table.nodes[..count], &sums[..count]))
                 .collect::<Result<Vec<f64>, SiError>>()
         };
+        let of_jumps = |response: &Response| {
+            of_each_level(&|nodes, sums| {
+                let steps = levels.len() as f64 / sums.len() as f64;
+                let of_a_jump = Response::of_a_jump;
+                let inside =
+                    defect_with(nodes, sums, table.grid.is_divided(), response, of_a_jump)?;
+                Ok(inside + steps * response.end_jumps.error(nodes))
+            })
+        };
         let (jumps, shown) = match (&response, &at_the_mean) {
             (Some(response), Some(at_the_mean)) => (
-                of_each_level(&|nodes, sums| {
-                    let steps = levels.len() as f64 / sums.len() as f64;
-                    let of_a_jump = Response::of_a_jump;
-                    let inside =
-                        defect_with(nodes, sums, table.grid.is_divided(), response, of_a_jump)?;
-                    Ok(inside + steps * response.end_jumps.error(nodes))
-                })?,
+                of_jumps(response)?,
                 of_each_level(&|nodes, sums| {
                     curvature_defect(nodes, sums, table.grid.is_divided(), at_the_mean)
                 })?,
@@ -9075,6 +9137,10 @@ where
             }));
         }
         within_noise_limit(at + 1, bar, self.options.noise_limit())?;
+        let unstable_mode = match response.as_ref().and_then(|found| found.whole.as_deref()) {
+            Some(whole) => (of_jumps(whole)?[at] - sums.jumps[at]).max(0.0),
+            None => 0.0,
+        };
         let level = &levels[at];
         let [dirichlet, neumann, kink] = level.conditions;
         let reflection_error = self.reflection_error(levels)?;
@@ -9091,6 +9157,7 @@ where
             continuum_estimate: truncation,
             step_estimate: truncation,
             noise: bar,
+            unstable_mode,
             products: self.products,
             levels: at + 1,
             coarse_steps: table.coarse,
@@ -9837,6 +9904,13 @@ where
                         continuum_estimate: truncation.max(defect),
                         step_estimate: steps.max(defect),
                         noise: 0.0,
+                        unstable_mode: defect_of_the_unstable_mode(
+                            &nodes,
+                            &periodic,
+                            divided,
+                            response.as_ref(),
+                            1.0,
+                        )?,
                         products: prop.products,
                         levels: level,
                         coarse_steps: coarse,
@@ -10054,6 +10128,13 @@ where
                     continuum_estimate: bar,
                     step_estimate: bar,
                     noise: 0.0,
+                    unstable_mode: defect_of_the_unstable_mode(
+                        nodes_of,
+                        sums_of,
+                        divided,
+                        response.as_ref(),
+                        steps,
+                    )?,
                     products: prop.products,
                     levels: at,
                     coarse_steps: coarse,
@@ -10853,6 +10934,7 @@ mod tests {
             frame: Array2::from_elem((1, 1), 1.0),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         };
         let mut record = waved_record(1.0, 0.5, 1.0);
         let smooth = misfit_at_the_ends(Some(&record), 1.0, None, |shift| response.of(shift))?;
@@ -10878,6 +10960,7 @@ mod tests {
             frame: Array2::from_elem((1, 1), 1.0),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         };
         let unit = response.of(&[1.0])?;
         let (steps, h, change) = (32, 1.0 / 64.0, 0.1);
@@ -10928,6 +11011,7 @@ mod tests {
             frame: Array2::from_elem((1, 1), 1.0),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         };
         let leg = |start: f64, steps: usize, jump: f64| {
             let h = (0.5 - start) / steps as f64;
@@ -10985,6 +11069,7 @@ mod tests {
             frame: Array2::from_elem((1, 1), 1.0),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         };
         for levels in 3..=13 {
             let nodes: Vec<f64> = (1..=levels).map(|k| f64::from(k).powi(-2)).collect();
@@ -16955,6 +17040,7 @@ mod tests {
             frame: Array2::eye(dim),
             ends: EndMisfit::default(),
             end_jumps: EndMisfit::default(),
+            whole: None,
         };
         let shift = |diagonal: [f64; 6]| {
             let mut shift = vec![0.0; dim * dim];

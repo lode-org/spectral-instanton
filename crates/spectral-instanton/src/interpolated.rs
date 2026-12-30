@@ -1464,6 +1464,11 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         session.asks_directly() && session.surface.noise_is_open()
     }
 
+    fn products_are_smooth(&self) -> bool {
+        let session = self.0.borrow();
+        session.fitted() || session.surface.products_are_smooth()
+    }
+
     fn expect_hessians(
         &mut self,
         course: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,

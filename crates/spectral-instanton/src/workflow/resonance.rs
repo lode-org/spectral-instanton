@@ -6,12 +6,15 @@ use std::time::Instant;
 use serde::Serialize;
 
 use super::crossover::{self, counted, UniformCalls};
+use super::rate_constant::apart::{level_apart, ApartCalls, FreeLevel};
+use super::reactant_level::{choice, Level};
 use super::{
-    effective_temperature, integrates_bend, row_is_refused, RateRecord, SurfaceSnapshot,
+    effective_temperature, integrates_bend, row_is_refused, Geometry, RateRecord, SurfaceSnapshot,
     WorkflowConfig, WorkflowReport,
 };
-use crate::bend_channels::{bend_path, channel_rates, ChannelRate, PathEnd, WINDOW};
-use crate::{ColdSystem, Pes, KB_DEFAULT};
+use crate::bend_channels::{bend_path, channel_rates, BendPath, ChannelRate, PathEnd, WINDOW};
+use crate::golden_workflow::valence::pieces;
+use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
 
 /// Part of the rate in [`WINDOW`] above which the row is approximate.
 const CARRIED: f64 = 0.1;
@@ -56,20 +59,22 @@ pub struct ResonanceSummary {
     pub refusal: Option<String>,
 }
 
-/// The lowest level on both sides of the barrier, as in [`ResonanceSummary`].
-#[derive(Clone, Copy, Debug)]
+/// The lowest level on both sides of the barrier. That of a complex is replaced by the
+/// one of the separate molecules where these count.
+#[derive(Clone, Debug)]
 pub(super) struct Sides {
-    pub ends: [PathEnd; 2],
+    pub ends: [Level; 2],
     pub reactant_end: Option<usize>,
 }
 
 /// Check the rows below the crossover temperature of a molecule whose bend is
 /// integrated. A uniform rate needs the levels at both sides above it too, and must not
 /// depend on whether the input has a colder row.
-pub(super) fn check<P: Pes>(
+pub(super) fn check<P: Pes + Send>(
     config: &WorkflowConfig,
     pes: &mut P,
     system: &ColdSystem<'_>,
+    geometry: &Geometry,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
 ) -> Option<Sides> {
@@ -83,12 +88,44 @@ pub(super) fn check<P: Pes>(
     let started = Instant::now();
     let beta =
         |row: &RateRecord| 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
-    let (path, evaluations) = counted(pes, monitor, |pes| bend_path(pes, system));
+    let (path, mut evaluations) = counted(pes, monitor, |pes| bend_path(pes, system));
     let mut sides = None;
     let mut summaries: Vec<(usize, ResonanceSummary)> = Vec::new();
     match path {
         Ok(None) => {}
-        Ok(Some(path)) => {
+        Ok(Some(mut path)) => {
+            let reactant_end = reactant_end(config, path.shapes());
+            let coldest = (report.results.iter())
+                .map(|row| effective_temperature(config, row.temperature_k))
+                .fold(f64::INFINITY, f64::min);
+            let accuracy = report.target * KB_DEFAULT * coldest;
+            let mut ends = path.ends();
+            let levels = [0, 1].map(|side| {
+                let (level, calls) = level_of_end(
+                    config,
+                    pes,
+                    geometry,
+                    &path,
+                    system.e_ts,
+                    side,
+                    reactant_end,
+                    accuracy,
+                    monitor,
+                );
+                add(&mut evaluations, calls);
+                let taken = level.choice.as_ref().map(|choice| choice.taken);
+                if [choice::REACTANTS, choice::PRODUCTS]
+                    .map(Some)
+                    .contains(&taken)
+                {
+                    path.open_from(level.energy - system.e_ts);
+                }
+                if taken != Some(choice::COMPLEX) {
+                    let parts = pieces(&geometry.symbols, &path.shapes()[side]).len();
+                    ends[side] = ends[side].of_parts(parts);
+                }
+                level
+            });
             let below: Vec<usize> = (0..report.results.len())
                 .filter(|&i| beta(&report.results[i]) > path.crossover())
                 .collect();
@@ -99,13 +136,14 @@ pub(super) fn check<P: Pes>(
                     Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
                 }
             }
-            let reactant_end = reactant_end(config, path.shapes());
-            let ends = path.ends();
             for (_, summary) in &mut summaries {
                 summary.ends = Some(ends);
                 summary.reactant_end = reactant_end;
             }
-            sides = Some(Sides { ends, reactant_end });
+            sides = Some(Sides {
+                ends: levels,
+                reactant_end,
+            });
         }
         Err(error) => {
             let below = (0..report.results.len()).filter(|&i| !is_above(&report.results[i]));
@@ -119,6 +157,100 @@ pub(super) fn check<P: Pes>(
         crossover.wall_seconds += seconds;
     }
     sides
+}
+
+fn add(calls: &mut UniformCalls, more: UniformCalls) {
+    calls.forces += more.forces;
+    calls.hvps += more.hvps;
+    calls.hessians = calls.hessians.zip(more.hessians).map(|(a, b)| a + b);
+}
+
+/// The level at an end of the path. Where that is a complex of two molecules, they are
+/// taken apart, unless it is known to be on the side of known reactants or nobody can say
+/// on which side it is.
+#[allow(clippy::too_many_arguments)]
+fn level_of_end<P: Pes + Send>(
+    config: &WorkflowConfig,
+    pes: &mut P,
+    geometry: &Geometry,
+    path: &BendPath,
+    e_ts: f64,
+    side: usize,
+    reactant_end: Option<usize>,
+    accuracy: f64,
+    monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+) -> (Level, UniformCalls) {
+    let shape = &path.shapes()[side];
+    let end = path.ends()[side];
+    let parts = pieces(&geometry.symbols, shape);
+    let reactants_known = config.rate_constant.is_some() || config.reactant_level_hartree.is_some();
+    let is_asked = match reactant_end {
+        Some(of_reactants) => side != of_reactants,
+        None => !reactants_known,
+    };
+    let mut calls = UniformCalls {
+        forces: 0,
+        hvps: 0,
+        hessians: Some(0),
+    };
+    if end.separate || parts.len() < 2 || !is_asked {
+        let mut level = Level::of_end(&end.of_parts(parts.len()));
+        if parts.len() < 2 && level.bar.is_none() {
+            level.doubt = Some(choice::of_ridge(reactants_known));
+        }
+        return (level, calls);
+    }
+    let free = if let [one, other] = &parts[..] {
+        let mut complex = geometry.clone();
+        complex.coordinates_bohr.clone_from(shape);
+        if config.pes.kind() == "cbe" {
+            // This surface never sees the box of a `.con` file.
+            complex.cell_angstrom = [0.0; 9];
+        }
+        let separation = (config.rate_constant.as_ref()).and_then(|own| own.separation_angstrom);
+        free_level(pes, monitor, &mut calls, |pes| {
+            level_apart(&complex, [one, other], separation, accuracy, pes)
+        })
+    } else {
+        Err(SiError::runtime(format!(
+            "the end of the path has {} molecules, and only two are taken apart",
+            parts.len()
+        )))
+    };
+    let top = choice::Top {
+        energy: e_ts + path.zero_point(),
+        rotations: path.rotations(),
+    };
+    (choice::of_complex(&end, free, top, reactants_known), calls)
+}
+
+/// Run `solve` until all of its products have one step.
+fn free_level<P: Pes>(
+    pes: &mut P,
+    monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+    calls: &mut UniformCalls,
+    mut solve: impl FnMut(&mut P) -> (Result<FreeLevel, SiError>, ApartCalls),
+) -> Result<FreeLevel, SiError> {
+    loop {
+        let before = monitor(pes);
+        let (found, own) = solve(pes);
+        let after = monitor(pes);
+        let forces = (before.force_calls.zip(after.force_calls)).map(|(from, to)| to - from);
+        add(
+            calls,
+            UniformCalls {
+                forces: forces.unwrap_or(own.forces),
+                hvps: own.hvps,
+                hessians: (before.hessians.zip(after.hessians)).map(|(from, to)| to - from),
+            },
+        );
+        if let Some(reason) = after.failure {
+            return Err(SiError::runtime(reason));
+        }
+        if before.changed_step == after.changed_step {
+            return found;
+        }
+    }
 }
 
 /// The end where the two reactants are farther apart. A reaction makes a bond between

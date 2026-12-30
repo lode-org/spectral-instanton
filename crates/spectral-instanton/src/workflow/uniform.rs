@@ -429,7 +429,7 @@ mod tests {
             ];
             let masses = [12.0, 1.0, 12.0, 1.0, 1.0, 1.0];
             Geometry {
-                symbols: ["C", "H", "C", "H", "H", "H"].map(String::from).to_vec(),
+                symbols: ["Si", "H", "Si", "H", "H", "H"].map(String::from).to_vec(),
                 coordinates_bohr,
                 masses_au: masses.iter().flat_map(|m| [m * 1822.89; 3]).collect(),
                 cell_angstrom: [0.0; 9],
@@ -849,9 +849,9 @@ mod tests {
             let [found, whole] = [found.2, whole.2].map(|bar| bar.expect("a bar"));
             assert!((found - whole).abs() < 1.0e-5, "{} K", row.temperature_k);
             assert_eq!(value(row).0, Formula::UniformBendIntegrated);
-            // The higher side is a well, and the input names no reactants.
-            let of_well = |warning: &String| warning.contains("that side is a well");
-            assert!(row.warning.iter().all(of_well), "{:?}", row.warning);
+            // The bend is unstable at the higher end, and the input names no reactants.
+            let of_ridge = |warning: &String| warning.contains("ends on a ridge");
+            assert!(row.warning.iter().all(of_ridge), "{:?}", row.warning);
             assert_eq!(row.bend.is_some(), row.temperature_k < 250.0);
             let own = row.uniform.as_ref().and_then(|rate| rate.ln_kappa);
             let shift = row.bend_estimate.as_ref().and_then(|bend| bend.shift);
@@ -888,9 +888,9 @@ mod tests {
         let along = &soft.bend.as_ref().expect("bend").integrated;
         let beyond = value(soft).1 - along.ln_kappa.expect("integrated");
         assert!(beyond.abs() < 5.0e-3, "{beyond}");
-        // The path shows both sides, and the higher one is a well. Only the reactants,
-        // which this input does not name, tell whether anything is bound in it. The sign
-        // of the unstable mode, which is arbitrary, decides which end comes first.
+        // The path shows both sides, and the higher one is a ridge, whose minimum has no
+        // known level. Only the reactants, which this input does not name, give one. The
+        // sign of the unstable mode, which is arbitrary, decides which end comes first.
         for row in [soft, uniform] {
             let mut ends = (row.resonance.as_ref())
                 .and_then(|check| check.ends)
@@ -898,8 +898,8 @@ mod tests {
             ends.sort_by(|a, b| a.level_hartree.total_cmp(&b.level_hartree));
             let [lower, higher] = ends;
             assert!(higher.well && higher.level_hartree > lower.level_hartree);
-            let warning = row.warning.as_ref().expect("a well on the higher side");
-            assert!(warning.contains("that side is a well"), "{warning}");
+            let warning = row.warning.as_ref().expect("a ridge on the higher side");
+            assert!(warning.contains("ends on a ridge"), "{warning}");
             assert!(!warning.contains("was not looked at"), "{warning}");
         }
 

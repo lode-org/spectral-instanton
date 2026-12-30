@@ -321,7 +321,7 @@ pub(super) fn of_path<P: Pes>(
     orbit: Option<&Orbit>,
 ) -> Option<AnharmonicSummary> {
     config.anharmonic.as_ref()?;
-    let bend = (row.bend.as_ref()).is_some_and(|bend| bend.integrated.ln_kappa.is_some());
+    let bend = (row.bend.as_ref()).and_then(|bend| bend.pair.as_ref());
     let turn = (row.internal_rotation.as_ref())
         .is_some_and(|turn| turn.integrated.ln_kappa.is_some())
         .then_some(config.internal_rotation.as_ref())
@@ -338,8 +338,7 @@ pub(super) fn of_path<P: Pes>(
         };
         let held = match (&angle, bend) {
             (Some(angle), _) => Some(Held::Turn(angle)),
-            (None, true) => Some(Held::Bend),
-            (None, false) => None,
+            (None, bend) => bend.map(Held::Bend),
         };
         let ratio = beta / rigid.beta_c;
         let near = ratio <= COLDEST;
@@ -378,7 +377,7 @@ pub(super) fn of_path<P: Pes>(
         summary.bar.zero_point_push = own.and_then(|sum| sum.push);
         summary.integrates = match held {
             Some(Held::Turn(_)) => Some("internal-rotation"),
-            Some(Held::Bend) => Some("bend"),
+            Some(Held::Bend(_)) => Some("bend"),
             _ => None,
         };
         Ok(summary)
@@ -649,6 +648,7 @@ pub(super) fn near_crossover<P: Pes>(
     for row in &mut report.results {
         let Some(ratio) = near(row) else { continue };
         let at_rest = crossover::shift_at_rest(row).is_some();
+        let pair = (row.bend_estimate.as_ref()).and_then(|bend| bend.pair.clone());
         let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
         let Some(summary) = &mut row.anharmonic else {
             continue;
@@ -680,7 +680,7 @@ pub(super) fn near_crossover<P: Pes>(
             summary.parts.crossing = Some(through);
             if at_rest {
                 let (first, bar, [hvps, forces]) =
-                    crate::bend::first_order_at_rest(pes, system, beta)?;
+                    crate::bend::first_order_at_rest(pes, system, beta, pair.as_ref())?;
                 summary.integrates = Some("bend");
                 summary.path_of_integrated_mode = Some(first);
                 summary.parts.of_mode_bar = bar;

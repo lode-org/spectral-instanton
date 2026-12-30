@@ -7333,10 +7333,12 @@ mod tests {
     fn the_error_of_the_products_is_that_of_the_nearest_shared_orbit() {
         let charged = |row: &RateRecord| row.uniform.as_ref().expect("a rate").charged;
         let rate = |row: &RateRecord| row.recommended.as_ref().expect("a rate").ln_kappa;
-        // That of the row's own orbit is 25 and 150 times as large here.
+        // That of the row's own orbit is 60 and 120 times as large here. With ten times this
+        // noise it can be too large for a plain rate.
+        let noise = 1e-6;
         let ratios = [0.991, 0.999];
-        let short = wide_rows(1e-5, &ratios, |_| ());
-        let long = wide_rows(1e-5, &ratios, |config| config.bend_integral = Some(true));
+        let short = wide_rows(noise, &ratios, |_| ());
+        let long = wide_rows(noise, &ratios, |config| config.bend_integral = Some(true));
         for (row, whole) in short.iter().zip(&long) {
             assert!(row.ln_kappa.is_none() && whole.ln_kappa.is_some());
             let (shared, own) = (charged(row), charged(whole));

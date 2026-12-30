@@ -740,6 +740,23 @@ pub(crate) mod tests {
         assert_eq!([forces + 2, hvps + 24], received);
     }
 
+    /// The search for the straight orbit ends in a refusal there, and its calls
+    /// belong to the integral that gives the rate.
+    #[test]
+    fn a_row_below_the_split_counts_the_search_that_was_refused() {
+        for determinant in ["interpolated", "direct"] {
+            let settings = format!("determinant = \"{determinant}\"");
+            let (report, received) = soft_bend_report(&[120.0], &settings);
+            let row = &report.results[0];
+            assert_eq!(row.formula, Some(RateFormula::BendIntegrated), "{row:?}");
+            let total = row.total_evaluations.as_ref().expect("the calls");
+            let shared = report.crossover.expect("crossover").evaluations;
+            let counted = [shared.forces + total.forces, shared.hvps + total.hvps];
+            // The energy and the gradient at the saddle belong to no row.
+            assert_eq!([counted[0] + 2, counted[1]], received, "{determinant}");
+        }
+    }
+
     pub(crate) fn system_of<'a>(geometry: &'a Geometry, x_ts: &'a [f64]) -> ColdSystem<'a> {
         ColdSystem {
             masses: &geometry.masses_au,

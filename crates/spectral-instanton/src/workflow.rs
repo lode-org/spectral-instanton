@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::bend::{softest_candidate, Candidate, OtherPairs, Pair, Solved, NEAR_SPLIT};
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::line;
-use crate::pes::unit_directions;
+use crate::pes::{unit_directions, CallTally};
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
 use crate::step_error::{
     extrapolation, ln_kappa_step_error, product_noise, saddle_step_error, step_error_products,
@@ -897,7 +897,8 @@ pub struct BendGaussian {
     pub morse_index: Option<usize>,
 }
 
-/// Surface calls of an integral, which `evaluations` leaves out.
+/// Surface calls of an integral, which `evaluations` leaves out. They hold those of
+/// a search for the straight orbit whose Morse index refused the plain rate.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct IntegralEvaluations {
     pub forces: u64,
@@ -909,6 +910,13 @@ pub struct IntegralEvaluations {
     pub exact_hvps: Option<u64>,
     /// Whole Hessians of the rgpot engine, which are not among `hvps`.
     pub hessians: Option<u64>,
+}
+
+impl IntegralEvaluations {
+    fn add<P: ?Sized>(&mut self, calls: &CallTally<'_, P>) {
+        self.forces += calls.geometries;
+        self.hvps += calls.products;
+    }
 }
 
 impl BendSummary {
@@ -2616,6 +2624,8 @@ fn run_rows<P: Pes>(
     let mut first_rate: Option<FirstRate> = None;
     // Whether the row looks for another orbit than the one that no integral took.
     let mut searches = false;
+    // Calls of the searches for the orbit of the row.
+    let mut searched = IntegralEvaluations::default();
     while let Some(&temperature) = temperatures.get(report.results.len()) {
         let (started, first) = again
             .take()
@@ -2730,15 +2740,18 @@ fn run_rows<P: Pes>(
                 (RateRoute::Chirped, crate::DeterminantRoute::Direct) => {
                     let mut find = |pes: &mut P, options| {
                         let found = &mut found_orbit;
-                        crate::cold::found_or_on_the_surface(
-                            pes,
+                        let mut pes = CallTally::new(pes);
+                        let rate = crate::cold::found_or_on_the_surface(
+                            &mut pes,
                             &system,
                             beta,
                             options,
                             Default::default(),
                             missed,
                             found,
-                        )
+                        );
+                        searched.add(&pes);
+                        rate
                     };
                     let strict = options.certify.strict;
                     let rotors = options.rotors;
@@ -2764,16 +2777,18 @@ fn run_rows<P: Pes>(
                     })
                 }
                 (RateRoute::Chirped, crate::DeterminantRoute::Interpolated) => {
-                    crate::interpolated::interpolated_with_orbit(
-                        pes,
+                    let mut counted = CallTally::new(pes);
+                    let found = crate::interpolated::interpolated_with_orbit(
+                        &mut counted,
                         &system,
                         beta,
                         options,
                         missed,
                         first_rate.as_ref().map(FirstRate::points),
                         &mut found_orbit,
-                    )
-                    .and_then(|mut found| {
+                    );
+                    searched.add(&counted);
+                    found.and_then(|mut found| {
                         keep_orbit(pes, &mut found.rate)?;
                         interpolation = Some((found.nodes, found.change, found.direct));
                         Ok(record_from_cold(temperature, found.rate, started))
@@ -3002,6 +3017,11 @@ fn run_rows<P: Pes>(
             || config.anharmonic.is_some()
             || record.refusal.is_some();
         if !failed && integrates_bend(config) && takes_integral(&record) && needed {
+            let before = if record.refusal.is_some() {
+                &first
+            } else {
+                &previous
+            };
             previous = integrate_bend(
                 pes,
                 &system,
@@ -3009,7 +3029,7 @@ fn run_rows<P: Pes>(
                 known_orbit(orbit.as_ref(), solved.as_ref(), negative),
                 || production_options(config),
                 &mut record,
-                &previous,
+                (before, &searched),
                 None,
                 &mut saddle_hessian,
                 &mut monitor,
@@ -3218,6 +3238,7 @@ fn run_rows<P: Pes>(
         orbit_limit.push(too_noisy_for);
         report.results.push(record);
         searches = false;
+        searched = IntegralEvaluations::default();
     }
     let any_limited =
         limited.iter().any(Option::is_some) || orbit_limit.iter().any(Option::is_some);
@@ -3275,7 +3296,7 @@ fn run_rows<P: Pes>(
                     known_orbit(Some(&orbit), solved.as_ref(), None),
                     || production_options(config),
                     row,
-                    &before,
+                    (&before, &IntegralEvaluations::default()),
                     candidates.ok(),
                     &mut saddle_hessian,
                     &mut monitor,
@@ -3355,9 +3376,10 @@ fn known_orbit<'o>(
 }
 
 /// Integrate the rate of `record` over the soft bend, and return the calls of the
-/// surface after it. `before` has those before it. `candidates` are the pairs that
-/// were estimated. `keep` takes the bent orbit that replaces a straight one of
-/// index 3.
+/// surface after it. `before` has those before it, and `searched` those of the search
+/// that refused the row, which both belong to the integral when it gives the rate.
+/// `candidates` are the pairs that were estimated. `keep` takes the bent orbit that
+/// replaces a straight one of index 3.
 ///
 /// `options` never ask for the strict certificate: the determinant of a bent orbit
 /// far below the split cannot give it, and the row is no better than `uncertain`.
@@ -3369,7 +3391,7 @@ fn integrate_bend<P: Pes>(
     solved: Option<Solved<'_>>,
     options: impl Fn() -> ColdOptions<'static>,
     record: &mut RateRecord,
-    before: &SurfaceSnapshot,
+    (before, searched): (&SurfaceSnapshot, &IntegralEvaluations),
     candidates: Option<Vec<Candidate>>,
     saddle_hessian: &mut Option<Vec<f64>>,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
@@ -3428,6 +3450,8 @@ fn integrate_bend<P: Pes>(
                 keep(pes, &mut bend.gaussian)?;
                 bend.forces += bend.gaussian.forces - counted;
             }
+            bend.forces += searched.forces;
+            bend.hvps += searched.hvps;
             Ok(bend)
         });
     }

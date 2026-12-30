@@ -132,7 +132,7 @@ Null on a refused row and where the bend is not integrated. Without =bend_integr
 | =straight_orbit_morse_index=        | 1 where the straight orbit is stable against the bend and 3 where it is not.                                                                             |
 | =soft_eigenvalue=                   | The eigenvalue of the bend on the straight orbit, in atomic units of a squared frequency. It is zero at a split.                                         |
 | =beads=                             | The two ring sizes of the integral.                                                                                                                      |
-| =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out and =total_evaluations= has them. |
+| =evaluations=                       | =forces=, =engine_calls=, =solver_force_requests=, =hvps=, =exact_hvps= and =hessians= that the integral took, with the meanings below. The =evaluations= of the row leave them out and =total_evaluations= has them. Where the straight orbit has index 3, the calls of its search are among them. |
 | =refusal=                           | Why there is no integrated rate beside a Gaussian one. The numbers above are then null.                                                                  |
 | =other_pairs=                       | The other pairs of equal modes that can be the bend, which the rate has harmonic: null where there is none, else =shift= and =refusal= as below.          |
 
@@ -417,7 +417,7 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 Where the plain rate was refused every field in this object is null.
 
 ** =total_evaluations=
-The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening=, =internal_rotation= and =resonance=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.
+The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening=, =internal_rotation= and =resonance=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal, unless the integral over the bend then gives the rate. Null on a refused row.
 
 | Field                    | Meaning                                                                                                                                       |
 |--------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|

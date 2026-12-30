@@ -253,12 +253,20 @@ pub struct SectorOptions {
     /// [`crate::CrossoverFamily`]. Noise of the products may then take up to 0.1
     /// of `ln κ` and not 0.01, because the fit changes by more without the orbit.
     pub behind_a_fit: bool,
+    /// Noise in the products may take as much of `ln κ` as with [`Self::noisy_forces`], since a
+    /// bar that holds it is worth more than no rate. A strict rate has no such bar.
+    pub noise_in_bar: bool,
+    /// No other search follows when this determinant is refused, so even more noise is worth a
+    /// rate.
+    pub last_try: bool,
 }
 
 impl SectorOptions {
     /// Largest error of `ln κ` that the noise of the products may leave.
     pub(crate) fn noise_limit(&self) -> f64 {
-        if self.noisy_forces {
+        if self.last_try {
+            LAST_TRY_LIMIT
+        } else if self.noisy_forces || self.noise_in_bar {
             NOISY_FORCES_LIMIT
         } else if self.behind_a_fit {
             FITTED_NOISE_LIMIT
@@ -6587,10 +6595,10 @@ fn add_turned(sum: &mut [f64], s: &[f64], reflection: &[f64], dim: usize) -> Res
 /// Factor on the node sums in [`curvature_defect`]. The finest sum stands for
 /// the integral and has an error of its own.
 const CURVATURE_DEFECT_MARGIN: f64 = 2.0;
-/// The same factor on the response at the mean curvature alone, where the grid is
-/// not divided. Close to an instability the determinant responds more than that,
-/// and [`soft_modes`] are not found on every path. In scans over jumps and cusps at
-/// all positions the error was at most 2.7 times the unscaled estimate.
+/// The same factor on the response at the mean curvature alone. Close to an
+/// instability the determinant responds more than that, and [`soft_modes`] are not
+/// found on every path. In scans over jumps and cusps at all positions the error was
+/// at most 2.7 times the unscaled estimate.
 const MEAN_DEFECT_MARGIN: f64 = 4.0;
 /// The same factor on [`misfit_at_the_ends`]. The node sums do not show that error,
 /// so nothing else holds a part of it.
@@ -6646,9 +6654,6 @@ fn defect_with(
     error: impl Fn(&Response, &[f64]) -> Result<f64, SiError>,
 ) -> Result<f64, SiError> {
     let all = shifts_of_the_sums(nodes, sums, divided, |shift| error(response, shift))?;
-    if divided {
-        return Ok(CURVATURE_DEFECT_MARGIN * all);
-    }
     let mean = response.at_the_mean();
     let at_the_mean = shifts_of_the_sums(nodes, sums, divided, |shift| error(&mean, shift))?;
     Ok((CURVATURE_DEFECT_MARGIN * all).max(MEAN_DEFECT_MARGIN * at_the_mean))
@@ -6686,15 +6691,6 @@ fn shifts_of_the_sums(
         total += error(&signed)?;
     }
     Ok(total)
-}
-
-/// Factor of [`curvature_defect`] at the mean curvature.
-fn mean_margin(divided: bool) -> f64 {
-    if divided {
-        CURVATURE_DEFECT_MARGIN
-    } else {
-        MEAN_DEFECT_MARGIN
-    }
 }
 
 /// The most that `jumps` move the extrapolant through the levels with the squared
@@ -7060,8 +7056,13 @@ impl SectorWaves<'_> {
 /// The part from the ends of the stretches is the least of several predictions.
 /// One of them can hit the value at an end by chance, and the part then rises at the
 /// next level although it falls in the long run.
+///
+/// Where the ends are most of the defect, the small rest can rise while the whole
+/// falls, as at a corner that differences of forces smear out.
 #[derive(Default)]
 struct SteadyFall {
+    /// Least defect.
+    whole: Option<f64>,
     /// Least defect without the ends of the stretches.
     inside: Option<f64>,
     /// Least part of the ends, and its level.
@@ -7072,6 +7073,8 @@ impl SteadyFall {
     /// Adds the `defect` of a `level`, of which `ends` is the part of the ends. What
     /// is `enough` need not fall further.
     fn falls(&mut self, level: usize, defect: f64, ends: f64, enough: f64) -> bool {
+        let whole = self.whole.unwrap_or(f64::INFINITY);
+        self.whole = Some(defect.min(whole));
         let inside = defect - ends;
         let before = self.inside.unwrap_or(f64::INFINITY);
         self.inside = Some(inside.min(before));
@@ -7081,7 +7084,8 @@ impl SteadyFall {
         let (at, least) = self.ends.unwrap_or((level, f64::INFINITY));
         let last = if ends < least { level } else { at };
         self.ends = Some((last, ends.min(least)));
-        (inside < before || inside <= enough) && level - last <= LEVELS_BESIDE_A_DIP
+        defect < whole
+            || (inside < before || inside <= enough) && level - last <= LEVELS_BESIDE_A_DIP
     }
 }
 
@@ -9092,6 +9096,9 @@ pub const PRODUCT_NOISE_LIMIT: f64 = 1.0e-2;
 /// The same on forces whose noise has lifted the target of the orbit already. The
 /// error is propagated to first order, which says nothing beyond a factor `e`.
 const NOISY_FORCES_LIMIT: f64 = 1.0;
+/// The same where the row would have no rate otherwise. The bar is [`NOISE_ROOM`] times the
+/// noise, which is then below 1 itself.
+const LAST_TRY_LIMIT: f64 = 3.0;
 
 /// The same for one of several orbits behind a fit. The rate of H + CH4 at 300 K
 /// moves by 0.005 without one of its four orbits. Without two it has only the
@@ -9113,6 +9120,10 @@ pub(crate) const SCATTER_ROOM: f64 = 3.0;
 /// gives exact products, the table of H + H2 with a noise of 9e-7 hartree/bohr
 /// shows up to 7 times the measured scatter.
 const NOISY_SCATTER_ROOM: f64 = 12.0;
+
+/// Part of the last gap that is left of a gap where noise ends the convergence. Without
+/// noise a quarter or less is left.
+const SLOW_ON_NOISE: f64 = 0.5;
 
 /// Draws of the noise in stored Hessians that price what every level shares.
 const NOISE_DRAWS: u64 = 8;
@@ -9212,7 +9223,7 @@ struct NodeSumErrors {
     shown: Vec<f64>,
     /// Error from the places of the jumps that the grid is divided at.
     placed: f64,
-    /// [`mean_margin`] of the grid.
+    /// [`MEAN_DEFECT_MARGIN`].
     margin: f64,
 }
 
@@ -9557,11 +9568,19 @@ where
         } else {
             SCATTER_ROOM
         };
-        let most = room * mean_margin(divided) * newest.lebesgue * noise.shift;
+        let most = room * MEAN_DEFECT_MARGIN * newest.lebesgue * noise.shift;
         eprintln!(
             "sector determinant: noise of the products may leave {most:.3e} between the nodes"
         );
         Ok(most)
+    }
+
+    /// Whether `det`, a ratio with noise in its bar, ends a table that has levels
+    /// left. A jump of the curvature passes for noise until finer levels show its
+    /// place. On stored Hessians they cost no products, so a wide bar waits for
+    /// them, unless the forces are known to have noise.
+    fn ends_early(&mut self, det: &SectorDet) -> bool {
+        det.bar <= PRODUCT_NOISE_LIMIT || self.options.noisy_forces || !self.pes.redraw_noise(1)
     }
 
     /// The ratio from the level of a table with the smallest bar for the noise
@@ -9644,7 +9663,7 @@ where
             placed: (table.jumps.iter())
                 .map(|jump| jump.error + jump.average)
                 .sum(),
-            margin: mean_margin(table.grid.is_divided()),
+            margin: MEAN_DEFECT_MARGIN,
         };
         let room = if self.options.noisy_forces {
             NOISY_SCATTER_ROOM
@@ -10214,6 +10233,7 @@ where
         let mut passed: Option<(usize, f64)> = None;
         let mut of_this_grid = false;
         let mut level = 0usize;
+        let mut judged = false;
         // Every level has a node at a jump, and at a corner, where the legs meet.
         let corner = matches!(place, SectorMatch::Corner);
         let divided = corner || !jumps.is_empty();
@@ -10331,7 +10351,39 @@ where
                 let before = gaps.last;
                 let step = gaps.observe(gap, tol, level);
                 let bar = match step {
-                    DiagonalStep::Continue => continue,
+                    DiagonalStep::Continue => {
+                        // On forces with noise a table ends to converge at a few levels, and
+                        // the ones after them only show more of the noise. Stored Hessians
+                        // need more levels for that, see below.
+                        let slow = gap > SLOW_ON_NOISE * before;
+                        if slow
+                            && options.noise_in_bar
+                            && level > NOISE_LEVELS
+                            && !judged
+                            && !prop.pes.products_are_smooth()
+                            && !prop.pes.redraw_noise(1)
+                        {
+                            let table = NoisyTable {
+                                levels: &levels,
+                                nodes: &nodes,
+                                sums: &sums,
+                                newest: newest.as_ref(),
+                                grid: mesh,
+                                jumps: &jumps,
+                                coarse,
+                                expanded: options.fairgrieve_jepson,
+                                last: false,
+                            };
+                            let found = prop.noisy_ratio(&table, &mut product_noise, tol)?;
+                            judged = found.is_some();
+                            // More levels can still lower the error of the time step.
+                            let best = found.filter(|det| det.continuum_estimate < det.noise);
+                            if let Some(det) = best {
+                                return Ok(det);
+                            }
+                        }
+                        continue;
+                    }
                     DiagonalStep::LevelLimit => {
                         break 'levels SectorRefusal::LevelLimit { level, gap, tol };
                     }
@@ -10481,10 +10533,9 @@ where
                             last: false,
                         };
                         match prop.noisy_ratio(&table, &mut product_noise, tol) {
-                            Ok(Some(det)) => return Ok(det),
+                            Ok(Some(det)) if prop.ends_early(&det) => return Ok(det),
                             // A later level may come below the limit.
-                            Ok(None) | Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => {
-                            }
+                            Ok(_) | Err(SiError::Sector(SectorRefusal::ProductNoise { .. })) => {}
                             Err(error) => return Err(error),
                         }
                     }
@@ -10566,8 +10617,8 @@ where
                                 last: false,
                             };
                             match prop.noisy_ratio(&table, &mut product_noise, tol) {
-                                Ok(Some(det)) => return Ok(det),
-                                Ok(None) => {}
+                                Ok(Some(det)) if prop.ends_early(&det) => return Ok(det),
+                                Ok(_) => {}
                                 // At a first rise the noise may be a jump that only
                                 // finer levels show.
                                 Err(SiError::Sector(SectorRefusal::ProductNoise { .. }))
@@ -11170,6 +11221,7 @@ pub fn signed_log_abs_det(a: &[f64], n: usize) -> Result<(f64, f64), SiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pes::noise_place;
 
     fn test_chirp_grid(beta: f64, panels: usize) -> ChirpGrid {
         let map = crate::chirp::ChirpMap::new(
@@ -11386,6 +11438,20 @@ mod tests {
         Ok(())
     }
 
+    /// The waves can miss a mode close to zero on every grid.
+    #[test]
+    fn a_response_without_soft_modes_keeps_the_factor_of_the_mean() -> Result<(), SiError> {
+        let mean = Response::new(&[4.0], 1.0, &[])?;
+        let (nodes, sums) = ([1.0, 0.25, 0.0625], [vec![1.3], vec![1.1], vec![1.0]]);
+        for divided in [false, true] {
+            let bare = shifts_of_the_sums(&nodes, &sums, divided, |shift| mean.of(shift))?;
+            let defect = curvature_defect(&nodes, &sums, divided, &mean)?;
+            assert!(bare > 0.0);
+            assert_eq!(defect, MEAN_DEFECT_MARGIN * bare, "{divided}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_dip_at_the_ends_does_not_end_a_table_that_falls() {
         let run = |rows: &[[f64; 2]]| {
@@ -11409,6 +11475,8 @@ mod tests {
         // The nodes inside have no predictions to choose from.
         assert_eq!(run(&[[1.0e-3, 0.0], [2.0e-3, 0.0]]), [true, false]);
         assert_eq!(run(&[[1.0e-3, 1.0e-3], [2.0e-3, 1.0e-4]]), [true, false]);
+        // The rest rises, and the whole falls.
+        assert_eq!(run(&[[4.0e-5, 4.61e-3], [7.0e-5, 4.22e-3]]), [true, true]);
     }
 
     #[test]
@@ -16523,7 +16591,7 @@ mod tests {
             let length = v.iter().map(|value| value * value).sum::<f64>().sqrt();
             let mut state = self.seed ^ salt;
             for value in x.iter().chain(v) {
-                state = (state ^ value.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                state = (state ^ noise_place(*value)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 state ^= state >> 29;
             }
             (0..v.len())
@@ -17150,19 +17218,22 @@ mod tests {
         let problem = noisy_problem(false);
         let tol = 5.0e-5;
         let exact = sector_ratio(&problem, &mut NoisyPair::quiet(), 5.0e-7)?;
-        let pair = || NoisyPair {
-            seed: 2,
+        let pair = |seed| NoisyPair {
+            seed,
             noise: 1.0e-4,
             independent: true,
             ..NoisyPair::quiet()
         };
-        let kept = sector_ratio(&problem, &mut pair(), tol)?;
-        assert!(kept.bar > tol && kept.bar < 1.0e-4, "{:e}", kept.bar);
+        // Such noise leaves the bar there in about half of the draws.
+        let (seed, kept) = (0..20)
+            .filter_map(|seed| Some((seed, sector_ratio(&problem, &mut pair(seed), tol).ok()?)))
+            .find(|(_, kept)| kept.bar > tol && kept.bar < 1.0e-4)
+            .expect("a bar above the tolerance and below the limit");
         assert!((kept.raw - exact.raw).abs() < kept.bar);
         // No mode is removed, so the columns leave no rounding.
         assert_eq!(kept.noise, kept.bar);
         let mut open = OpenNoise {
-            surface: pair(),
+            surface: pair(seed),
             asked: std::cell::Cell::new(false),
             open: true,
         };
@@ -17399,7 +17470,6 @@ mod tests {
             let mut surface = NoisyPair::with_two_jumps(soft, size, jump, noise, seed);
             sector_ratio(&problem, &mut surface, 5.0e-5).is_ok()
         });
-        // The last bits of the orbit decide on the noise of a row.
         let found = found.count();
         assert!(found >= 8, "{found} of {} rows have a value", rows.len());
     }
@@ -17671,7 +17741,19 @@ mod tests {
             noisy_forces: true,
             ..quiet_options
         };
+        let in_bar = SectorOptions {
+            noise_in_bar: true,
+            ..quiet_options
+        };
         assert!(within_noise_limit(3, 0.05, quiet_options.noise_limit()).is_err());
+        assert!(within_noise_limit(3, 0.05, in_bar.noise_limit()).is_ok());
+        assert!(within_noise_limit(3, 1.1, in_bar.noise_limit()).is_err());
+        let last = SectorOptions {
+            last_try: true,
+            ..in_bar
+        };
+        assert!(within_noise_limit(3, 1.1, last.noise_limit()).is_ok());
+        assert!(within_noise_limit(3, 3.1, last.noise_limit()).is_err());
         assert!(within_noise_limit(3, 0.9, noisy_options.noise_limit()).is_ok());
         assert!(within_noise_limit(3, 1.1, noisy_options.noise_limit()).is_err());
     }

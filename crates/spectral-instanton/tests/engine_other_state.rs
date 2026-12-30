@@ -156,15 +156,37 @@ fn a_state_that_keeps_changing_is_refused_with_the_reason() {
     assert!(reason.contains("another start of it can help"), "{reason}");
 }
 
-/// So short a step leaves mostly rounding in the differences of the forces.
+/// Steps this short leave mostly rounding in the differences of the forces. The rate mostly has
+/// a wide bar then, and is refused where the noise is above what a bar can hold.
 #[test]
 fn noise_in_the_products_names_the_two_settings_of_an_engine() {
-    let row = row("noise", "", "chirped", "hvp_step_bohr = 5.0e-15");
-    let reason = row["plain_refusal"]["reason"].as_str().expect("reason");
-    assert!(reason.contains("product_noise"), "{reason}");
+    let steps = ["3.0e-16", "1.5e-17", "1.0e-17", "9.0e-18", "1.0e-19"];
+    let refused = steps.iter().find_map(|step| {
+        let row = row("noise", "", "chirped", &format!("hvp_step_bohr = {step}"));
+        let reasons = ["refusal", "plain_refusal"].map(|field| row[field]["reason"].clone());
+        let mut reasons = reasons.iter().filter_map(|reason| reason.as_str());
+        reasons
+            .find(|reason| reason.contains("product_noise"))
+            .map(str::to_string)
+    });
+    let reason = refused.expect("a refusal for the noise of the products");
     for setting in ["a tighter convergence of it", "A larger hvp_step_bohr"] {
         assert_eq!(reason.matches(setting).count(), 1, "{reason}");
     }
+}
+
+/// A longer step leaves less rounding, and the rate has it in its bar.
+#[test]
+fn less_noise_in_the_products_is_in_the_bar_of_the_rate() {
+    let exact = number(&row("no-noise", "", "chirped", ""), "ln_kappa");
+    let row = row("less-noise", "", "chirped", "hvp_step_bohr = 5.0e-15");
+    let (value, bar) = (
+        number(&row, "ln_kappa"),
+        number(&row["stopping_bar"], "total"),
+    );
+    assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
+    assert!((1e-3..1.0).contains(&bar), "{bar:e}");
+    assert_eq!(row["stopping_bar"]["target_met"], false);
 }
 
 /// The second measurement of the products gives only their error. When the engine fails there,

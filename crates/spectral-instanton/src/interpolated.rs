@@ -50,6 +50,7 @@ use crate::orbit_hessians::{self, LastOrbit, Missed};
 use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
+use crate::sector_det::{self, SectorOptions};
 
 /// Points at first. The even points of a level are the level before.
 const FIRST_POINTS: usize = 9;
@@ -208,14 +209,34 @@ fn converged<P: Pes>(
     // One type for every surface, so that the solver is compiled once for them.
     let mut surface: &mut dyn Pes = pes;
     let session = RefCell::new(Session::new(&mut surface, system.masses));
-    let refused = match on_points(&session, system, beta, options, start, most, &mut observe) {
-        Err(error) if most.is_none() && session.borrow().has_orbit() => error,
-        found => return found,
-    };
+    let (refused, wide) =
+        match on_points(&session, system, beta, options, start, most, &mut observe) {
+            Err(error) if most.is_none() && session.borrow().has_orbit() => (error, None),
+            Err(error) => return Err(error),
+            Ok(found) => {
+                // The bar has room for the scatter of products with different steps, too. One step
+                // leaves less, where a shorter one fits the whole orbit.
+                let quiet = SectorOptions {
+                    noisy_forces: found.rate.force_noise.is_some(),
+                    ..Default::default()
+                };
+                let limit = quiet.noise_limit();
+                match sector_det::within_noise_limit(found.rate.det_levels, found.noise, limit) {
+                    Err(error)
+                        if most.is_some() || session.borrow_mut().shorten_a_mixed_step()? =>
+                    {
+                        return Err(error);
+                    }
+                    // A jump of the curvature passes for noise in the fit, but not on the surface.
+                    Err(error) => (error, Some(found)),
+                    Ok(_) => return Ok(found),
+                }
+            }
+        };
     // Products with different steps scatter in the Hessians, and would in the
     // direct determinant. The row starts again when the step became shorter.
     let scatters = refused.has_no_series() || refused.is_product_noise();
-    if scatters && session.borrow_mut().surface.shorten_a_mixed_step()? {
+    if scatters && session.borrow_mut().shorten_a_mixed_step()? {
         return Err(refused);
     }
     let (nodes, products) = {
@@ -225,7 +246,7 @@ fn converged<P: Pes>(
         (session.fit.points(), session.determinant_products)
     };
     let mut pass = options.reborrow(false);
-    let mut rate = rate_from_or_found(
+    let direct = rate_from_or_found(
         &mut Interpolating(&session),
         system,
         beta,
@@ -236,7 +257,16 @@ fn converged<P: Pes>(
             session.borrow_mut().leave_the_record();
             Ok(())
         },
-    )?;
+    );
+    let mut rate = match (direct, wide) {
+        (Ok(rate), Some(mut found)) if found.rate.bar <= rate.bar => {
+            found.rate.det_hvps += rate.det_hvps;
+            found.rate.hvps += rate.det_hvps;
+            return Ok(found);
+        }
+        (Err(SiError::Sector(_)), Some(found)) => return Ok(found),
+        (direct, _) => direct?,
+    };
     rate.det_hvps += products;
     rate.hvps += products;
     Ok(InterpolatedRate {
@@ -1183,6 +1213,16 @@ impl<'p, P: Pes> Session<'p, P> {
         self.path.is_some() && !self.surface_refused
     }
 
+    /// [`Pes::shorten_a_mixed_step`], for which the surface sees the orbit first. A shorter
+    /// step does not help where the surface jumps there.
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        if let Some(path) = &self.path {
+            let at = |angle: f64| path.position(-angle.cos());
+            self.surface.check_orbit(&at)?;
+        }
+        self.surface.shorten_a_mixed_step()
+    }
+
     /// Whether the fit answers for the determinant.
     fn fitted(&self) -> bool {
         self.on_orbit && !self.direct
@@ -1347,6 +1387,15 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
 
     fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
         self.0.borrow_mut().surface.check_orbit(at)
+    }
+
+    /// Only for the direct determinant. The caller asks for the one from the fit.
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        let session = &mut *self.0.borrow_mut();
+        if !session.asks_directly() {
+            return Ok(false);
+        }
+        session.shorten_a_mixed_step()
     }
 
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
@@ -1850,17 +1899,22 @@ mod tests {
     }
 
     #[test]
-    fn noise_above_its_limit_is_refused() {
+    fn noise_far_above_the_target_is_in_the_bar() {
         proton(|system, beta| {
-            let mut surface = Noisy {
-                well: CoupledWell::new(1.0),
-                size: 1.0e-3,
-                seed: 1,
+            let rate = |size: f64| {
+                let mut surface = Noisy {
+                    well: CoupledWell::new(1.0),
+                    size,
+                    seed: 1,
+                };
+                cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default())
+                    .expect("interpolated rate")
+                    .rate
             };
-            let refused =
-                cold_ln_kappa_interpolated(&mut surface, system, beta, ColdOptions::default());
-            let refused = refused.expect_err("too much noise").to_string();
-            assert!(refused.contains("product_noise"), "{refused}");
+            let (quiet, noisy) = (rate(0.0), rate(1.0e-3));
+            let error = (noisy.log_kappa - quiet.log_kappa).abs();
+            assert!(error < noisy.bar, "{error:e} {:e}", noisy.bar);
+            assert!(noisy.bar > 100.0 * quiet.bar, "{:e}", noisy.bar);
         });
     }
 

@@ -1440,12 +1440,14 @@ impl Molecule {
                     // A free molecule has no periodic images.
                     let check_images = false;
                     // The Hessians are differences of forces, also where the engine has exact
-                    // products. Differenced products show the noise of the forces.
+                    // products. Differenced products show the noise of the forces. Their step is
+                    // given, because the engine would take a longer one than the Hessians have
+                    // where it finds noise.
                     engine_gate(
                         &state.engine,
                         &state.config,
                         Some(HvpMethod::FourCall),
-                        None,
+                        Some(FOUR_CALL_STEP_BOHR),
                         check_images,
                         None,
                         &minimum,
@@ -1771,7 +1773,7 @@ impl Molecule {
         let remedies = engines.states[0].borrow().remedies();
         engines
             .left
-            .error(beta)
+            .small_error(beta)
             .map(|error| error + onto_line)
             .map_err(|error| remedies.added_to_error(error))
     }

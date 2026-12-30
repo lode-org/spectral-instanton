@@ -12,6 +12,7 @@
 //! no call. [`scatter`] tells from the forces at hand which ones have it.
 
 use super::force_points::SOFTEST_ORBIT_FACTOR;
+use super::noise::scatter;
 use super::{dot, norm, system_motion_for, Local, Machine, Point, ORBIT_ERROR_SHARE, SOFT};
 use crate::carried::NodalCurvature;
 use crate::chirp;
@@ -46,81 +47,6 @@ const MODEL_ERROR: f64 = 0.25;
 /// 2⁶⁴ over the golden ratio. The highest bits of its multiples are signs without
 /// a pattern.
 const SIGNS: u64 = 0x9E37_79B9_7F4A_7C15;
-
-/// Orders of the two differences whose sizes are compared. Noise has the same size
-/// in both, and a smooth path far less in the higher one.
-const ORDERS: [usize; 2] = [6, 10];
-
-/// Least share of the lower difference that the higher one has where it is noise.
-const NOISE_STAYS: f64 = 0.1;
-
-/// Fewest points that show noise.
-const FEWEST: usize = 25;
-
-/// Scatter over the largest force that is not taken for noise. The last cosines of
-/// a path that ends just beyond a corner leave up to 5e-10 on model barriers.
-const ROUNDING: f64 = 2e-9;
-
-/// Median of the size of a normal variable, in standard deviations.
-const MEDIAN: f64 = 0.6745;
-
-/// Typical error of one component of the forces at evenly spaced points of a path,
-/// or `None` where they are smooth but for a few places.
-///
-/// Noise is in the differences at every point. A corner of the curvature is in
-/// those of the points next to it, which do not change the median. The last cosine
-/// of a path is a ripple with a period of four points. The higher difference leaves
-/// that period out, and a ripple beside it is weaker in one half of the path.
-pub(super) fn scatter(forces: &[f64], d: usize) -> Option<f64> {
-    if forces.len() < FEWEST * d {
-        return None;
-    }
-    // The size of the difference at every point, a list for each component.
-    let sizes = |order: usize, ripple: bool| -> Vec<Vec<f64>> {
-        let mut weights = vec![1.0];
-        let steps = std::iter::repeat_n(&[-1.0, 1.0][..], order);
-        for step in steps.chain(ripple.then_some(&[1.0, 0.0, 1.0][..])) {
-            weights = convolved(&weights, step);
-        }
-        let gain = norm(&weights);
-        (0..d)
-            .map(|a| {
-                let along: Vec<f64> = forces.iter().skip(a).step_by(d).copied().collect();
-                (along.windows(weights.len()))
-                    .map(|part| dot(part, &weights).abs() / gain)
-                    .collect()
-            })
-            .collect()
-    };
-    let level = |sizes: &mut dyn Iterator<Item = &[f64]>| {
-        let sum: f64 = sizes.map(|part| median(part).powi(2)).sum();
-        (sum / d as f64).sqrt() / MEDIAN
-    };
-    let low = level(&mut sizes(ORDERS[0], false).iter().map(Vec::as_slice));
-    let high = sizes(ORDERS[1], true);
-    let half = high.first()?.len() / 2;
-    let first = level(&mut high.iter().map(|part| &part[..half]));
-    let second = level(&mut high.iter().map(|part| &part[half..]));
-    let found = level(&mut high.iter().map(Vec::as_slice));
-    let largest = (forces.iter()).fold(0.0_f64, |most, value| most.max(value.abs()));
-    (found > ROUNDING * largest && first.min(second) >= NOISE_STAYS * low).then_some(found)
-}
-
-fn convolved(a: &[f64], b: &[f64]) -> Vec<f64> {
-    let mut out = vec![0.0; a.len() + b.len() - 1];
-    for (i, a) in a.iter().enumerate() {
-        for (j, b) in b.iter().enumerate() {
-            out[i + j] += a * b;
-        }
-    }
-    out
-}
-
-fn median(values: &[f64]) -> f64 {
-    let mut values = values.to_vec();
-    values.sort_by(f64::total_cmp);
-    values.get(values.len() / 2).copied().unwrap_or(0.0)
-}
 
 /// The weights of the nodes in the residual.
 fn node_weights(local: &Local) -> impl Iterator<Item = f64> + '_ {
@@ -355,44 +281,6 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Forces along half a period with a corner at `corner` and noise of `size`.
-    fn forces(points: usize, corner: f64, size: f64) -> Vec<f64> {
-        let mut state = 1_u64;
-        (0..=points)
-            .flat_map(|at| {
-                let x = (std::f64::consts::PI * at as f64 / points as f64).cos();
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1);
-                let noise = (state >> 11) as f64 / (1_u64 << 53) as f64 - 0.5;
-                [
-                    x * (-x * x).exp() + (x - corner).max(0.0) + size * noise,
-                    0.0,
-                ]
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_corner_is_no_scatter_and_noise_is() {
-        for points in [48, 96, 384] {
-            for corner in [0.2, 0.7, 0.99, 0.999, 0.9999] {
-                assert_eq!(
-                    scatter(&forces(points, corner, 0.0), 2),
-                    None,
-                    "{points}, {corner}"
-                );
-                // Evenly drawn from an interval of this length, in one of two components.
-                let typical = 1e-6 / 24_f64.sqrt();
-                let found = scatter(&forces(points, corner, 1e-6), 2).expect("noise");
-                assert!(
-                    (found / typical - 1.0).abs() < 0.5,
-                    "{points}, {corner}: {found:e}"
-                );
-            }
-        }
-    }
 
     #[test]
     fn a_push_takes_the_larger_side() -> Result<(), SiError> {

@@ -159,3 +159,148 @@ fn an_orbit_without_a_corner_takes_no_more_points() {
         assert!(!surface.calls.contains(&(4 * rate.k_count)));
     }
 }
+
+/// `V = h exp(−u² − c max(u − a, 0)²)` with `u = x/l`, whose curvature jumps at
+/// `u = a`, and an even vibration across the path. With `noise` each force is
+/// off by up to that much, by an amount that depends on the point alone.
+struct Jump {
+    height: f64,
+    width: f64,
+    strength: f64,
+    corner: f64,
+    noise: f64,
+}
+
+impl Pes for Jump {
+    fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
+        let (mut energy, mut gradient, mut hessian) = (vec![], vec![], vec![]);
+        for x in points.chunks_exact(width).take(count) {
+            let (value, slope, bend) = self.at(x[0], x[1]);
+            let off = (x[0].to_bits() ^ x[1].to_bits().rotate_left(17))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                >> 11;
+            let off = self.noise * (off as f64 / (1_u64 << 52) as f64 - 1.0);
+            energy.push(value);
+            gradient.extend([slope[0] + off, slope[1]]);
+            hessian.extend(bend);
+        }
+        PesDeriv {
+            energy,
+            gradient: (order > 0).then_some(gradient),
+            hessian: (order > 1).then_some(hessian),
+        }
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let (_, _, bend) = self.at(x[0], x[1]);
+        Ok(vec![bend[0] * v[0], bend[3] * v[1]])
+    }
+}
+
+impl Jump {
+    fn at(&self, x: f64, y: f64) -> (f64, [f64; 2], [f64; 4]) {
+        let u = x / self.width;
+        let past = (u - self.corner).max(0.0);
+        let top = self.height * (-u * u - self.strength * past * past).exp();
+        let slope = 2.0 * (u + self.strength * past);
+        let bend = 2.0 + if past > 0.0 { 2.0 * self.strength } else { 0.0 };
+        (
+            top + 0.025 * y * y,
+            [-top * slope / self.width, 0.05 * y],
+            [
+                top * (slope * slope - bend) / (self.width * self.width),
+                0.0,
+                0.0,
+                0.05,
+            ],
+        )
+    }
+
+    fn rate(&mut self, beta: f64) -> ColdRate {
+        let system = ColdSystem {
+            masses: &[1822.888_486_209; 2],
+            x_ts: &[0.0; 2],
+            e_ts: self.height,
+            molecule: false,
+            periodic: false,
+        };
+        cold_ln_kappa_with_options(self, &system, beta, ColdOptions::default()).expect("a rate")
+    }
+}
+
+/// The turning points are 2.7e-4, 7.3e-4 and 4.6e-4 of the way past the corner.
+/// `ln κ` comes from the integrals between the turning points with 30 digits. It
+/// was off by 9.6e-4 with a bar of 1.1e-4 in the first row, where the changes
+/// between more and more points were taken for noise. In the other two the
+/// forces between the points have to be taken on the path of the corrected orbit.
+#[test]
+fn a_turning_point_just_past_a_corner_keeps_the_bar() {
+    for (height, width, strength, corner, beta, expected) in [
+        (
+            0.011028326529536201,
+            0.6,
+            3.0,
+            0.7,
+            1306.5951772878368,
+            3.0541357911791374,
+        ),
+        (
+            0.007377268909423079,
+            0.620852926471713,
+            4.950635501606047,
+            0.6866973517237323,
+            1641.9684896924591,
+            2.9315821709815424,
+        ),
+        (
+            0.017938692178643464,
+            0.8581879669472143,
+            3.907396794999536,
+            0.6141826860752306,
+            1405.1485383676015,
+            3.479303337497901,
+        ),
+    ] {
+        let mut surface = Jump {
+            height,
+            width,
+            strength,
+            corner,
+            noise: 0.0,
+        };
+        let rate = surface.rate(beta);
+        let miss = rate.log_kappa - expected;
+        assert!(rate.bar < 2e-4, "{beta}: bar {:e}", rate.bar);
+        assert!(
+            miss.abs() < rate.bar,
+            "{beta}: off by {miss:e}, bar {:e}",
+            rate.bar
+        );
+    }
+}
+
+/// Noise that is smaller than what the corner does shows in the last changes
+/// only. It is still in the bar.
+#[test]
+fn noise_beside_a_corner_is_in_the_bar() {
+    for noise in [1e-9, 1e-8, 1e-7] {
+        let mut surface = Jump {
+            height: 0.011028326529536201,
+            width: 0.6,
+            strength: 3.0,
+            corner: 0.7,
+            noise,
+        };
+        let rate = surface.rate(1306.5951772878368);
+        let miss = rate.log_kappa - 3.0541357911791374;
+        assert!(
+            miss.abs() < rate.bar,
+            "{noise:e}: off by {miss:e}, bar {:e}",
+            rate.bar
+        );
+    }
+}

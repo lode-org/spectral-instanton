@@ -2790,8 +2790,8 @@ struct LastCorrection {
     /// Whether noise of the forces is what keeps the point from the orbit. The
     /// limit of [`sector_det::PRODUCT_NOISE_LIMIT`] then holds for its error.
     noise: bool,
-    /// A step as long as this one to the other side, where noise makes the orbit
-    /// as likely to be there.
+    /// A step as long as this one to the other side, where the orbit is as likely
+    /// to be there.
     ahead: Option<Vec<f64>>,
 }
 
@@ -14164,7 +14164,8 @@ fn finish_with_hill<P: Pes>(
     // Noise can be all of it then, and refuses no rate here.
     let from_forces = measured.is_some_and(|correction| correction.noise)
         && orbit_error <= sector_det::PRODUCT_NOISE_LIMIT;
-    let of_forces = measured.is_some_and(|correction| correction.ahead.is_some());
+    let of_forces =
+        measured.is_some_and(|correction| correction.ahead.is_some() && !correction.measure);
     let noise_bar = if of_forces || from_forces || orbit_error <= products_error {
         noise_bar + (orbit_bar - tol)
     } else {

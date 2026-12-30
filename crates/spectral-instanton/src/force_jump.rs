@@ -51,6 +51,18 @@ const SMALLEST_PART: f64 = 3e-3;
 /// Factor on the first-order part. Against exact rates of a barrier with a
 /// bent path the first order was up to 24 % too small.
 const MARGIN: f64 = 1.5;
+/// Factor on the widths of the fluctuations in the second count of what they pick
+/// up beyond a crease, see [`Path::beyond`].
+const WIDER: f64 = 1.15;
+/// Widths up to which the first order was compared with sampled fluctuations. The
+/// second count grows no further from there, and [`Surface::harder_to_reach`]
+/// is asked.
+const COMPARED: f64 = 2.5;
+/// The second count over the first order at [`COMPARED`] widths.
+const WIDEST: f64 = 3.0194;
+/// Parts of the way from the orbit to a crease in the integral of
+/// [`Surface::harder_to_reach`]. Even, for the rule of Simpson.
+const WAY: usize = 8;
 /// Least share of a kick in the determinant that is left for the bar.
 const SMALLEST_REST: f64 = 0.02;
 /// Share of a left-out kick that the bar gets beside its change. The quadrature
@@ -172,6 +184,8 @@ struct Crease {
     /// `Jσ/ω = 2μJσ³` over `σ³`, with the mass `μ` along the normal, or zero
     /// where the gradient grows across the crease.
     order: f64,
+    /// Factor on the distance of the orbit, see [`Surface::harder_to_reach`].
+    further: f64,
 }
 
 impl Crease {
@@ -188,6 +202,7 @@ impl Crease {
             normal,
             jump: size,
             order: if falls { 2.0 * size / lightness } else { 0.0 },
+            further: 1.0,
         }
     }
 
@@ -386,10 +401,26 @@ impl Path {
             if let Some(near) = sheet.get(at) {
                 let width = width(at, *phi);
                 let second = SECOND_ORDER * near.order * width.powi(3);
-                sum += time * near.jump * excess(near.distance(x), width) * (1.0 + second);
+                sum += time
+                    * near.jump
+                    * excess(near.further * near.distance(x), width)
+                    * (1.0 + second);
             }
         }
         sum
+    }
+
+    /// [`Self::part`] with its margin, for what the fluctuations pick up beyond a
+    /// crease that the orbit stays away from: the larger of [`MARGIN`] times the
+    /// part and the part of fluctuations that are [`WIDER`]. At a distance of a
+    /// few widths only the tail of the normal density reaches the crease. A small
+    /// error of the width, or a mode that is softer than its curvature at the
+    /// orbit, changes the part there by more than the margin. The second count
+    /// stops at [`WIDEST`] times the part.
+    fn beyond(&self, sheet: &[Crease], width: impl Fn(usize, f64) -> f64) -> f64 {
+        let wider = self.part(sheet, |find, phi| WIDER * width(find, phi));
+        let part = self.part(sheet, width);
+        wider.clamp(MARGIN * part, WIDEST * part)
     }
 
     /// The path with the time between the coordinates `from` and `to` only.
@@ -420,6 +451,22 @@ impl Path {
         };
         let straight = 0.5 * crease.jump * width * width / speed;
         (part.part(&[flat], |_, _| width) / straight - 1.0).abs()
+    }
+
+    /// The point of the orbit that comes closest to `sheet` in widths, with the
+    /// find there and the number of widths.
+    fn closest(
+        &self,
+        sheet: &[Crease],
+        width: impl Fn(usize, f64) -> f64,
+    ) -> Option<(&[f64], usize, f64)> {
+        let d = self.x.len() / self.phi.len();
+        (self.phi.iter().zip(self.x.chunks_exact(d)))
+            .map(|(phi, x)| {
+                let at = nearest(sheet, *phi);
+                (x, at, sheet[at].distance(x).abs() / width(at, *phi))
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2))
     }
 
     /// Coordinates that cut the half period into `parts` equal times, each in
@@ -471,6 +518,63 @@ impl<'a, P: Pes> Surface<'a, P> {
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.calls.products += 1;
         self.pes.product(x, v)
+    }
+
+    /// How many times further away a crease is for the fluctuations than its
+    /// `widths` say. At least one.
+    ///
+    /// The normal density has the exponent `widths²/2`, from the curvatures
+    /// along the orbit. On the surface a fluctuation needs an action to reach
+    /// the crease from the point `x` of the orbit. In a short period it stays
+    /// there, which takes `βU`, and in a long one it goes there and back, which
+    /// takes `2∫√(2U) ds`. The linear part of the energy keeps the orbit on its
+    /// path and is no part of `U`. The easiest of the directions in `ways` counts.
+    /// The exponent is at least half of that action, because a bent way can be
+    /// easier still. On a harmonic surface half of it is less than the exponent
+    /// unless the frequencies on the way differ by more than a factor of 6.
+    fn harder_to_reach(
+        &mut self,
+        crease: &Crease,
+        x: &[f64],
+        widths: f64,
+        beta: f64,
+        masses: &[f64],
+        ways: &[Vec<f64>],
+    ) -> Result<f64, SiError> {
+        let d = x.len();
+        let gradient = self.gradient(x)?;
+        let mut least = f64::INFINITY;
+        for way in ways {
+            let across: f64 = way.iter().zip(&crease.normal).map(|(w, n)| w * n).sum();
+            let step: Vec<f64> = (way.iter())
+                .map(|w| -crease.distance(x) / across * w)
+                .collect();
+            let points: Vec<f64> = (0..=WAY)
+                .flat_map(|i| {
+                    let part = i as f64 / WAY as f64;
+                    x.iter().zip(&step).map(move |(x, s)| x + part * s)
+                })
+                .collect();
+            self.calls.forces += WAY as u64 + 1;
+            let energy = self.pes.try_evaluate(&points, WAY + 1, d, 0)?.energy;
+            let slope: f64 = gradient.iter().zip(&step).map(|(g, s)| g * s).sum();
+            let rise = |i: usize| (energy[i] - energy[0] - i as f64 / WAY as f64 * slope).max(0.0);
+            let length = (step.iter().zip(masses).map(|(s, m)| m * s * s))
+                .sum::<f64>()
+                .sqrt();
+            let mean: f64 = (0..=WAY)
+                .map(|i| {
+                    let weight = match i {
+                        0 | WAY => 1.0,
+                        _ if i % 2 == 1 => 4.0,
+                        _ => 2.0,
+                    };
+                    weight / (3 * WAY) as f64 * (2.0 * rise(i)).sqrt()
+                })
+                .sum();
+            least = least.min((2.0 * length * mean).min(beta * rise(WAY)));
+        }
+        Ok((least.sqrt() / widths).max(1.0))
     }
 
     /// Mass-weighted Hessians at the middles of `points` equal parts of the
@@ -859,6 +963,20 @@ impl Follow<'_> {
         Vibrations::width(self.vibrations.all(), self.masses, normal)
     }
 
+    /// The most likely displacement of the vibrations that goes along `normal`.
+    fn spread(&self, normal: &[f64]) -> Vec<f64> {
+        let mut mean = vec![0.0; normal.len()];
+        for (v, variance) in self.vibrations.all() {
+            let along: f64 = (v.iter().zip(normal).zip(self.masses))
+                .map(|((v, n), m)| v * n / m.sqrt())
+                .sum();
+            for ((x, v), m) in mean.iter_mut().zip(v).zip(self.masses) {
+                *x += variance * along * v / m.sqrt();
+            }
+        }
+        mean
+    }
+
     /// `find` and the crease that it belongs to, at the times of the half period
     /// where it matters.
     ///
@@ -1158,7 +1276,7 @@ fn parts_of_the_jumps<P: Pes>(
     }
     let mut parts = JumpParts::default();
     let mut row = 0;
-    for (number, (sheet, held)) in sheets.iter().zip(&mut held).enumerate() {
+    for (number, (sheet, held)) in sheets.iter_mut().zip(&mut held).enumerate() {
         let of_kicks = (held.iter())
             .flat_map(|(kick, _)| kick.widths)
             .fold(0.0, f64::max);
@@ -1169,13 +1287,20 @@ fn parts_of_the_jumps<P: Pes>(
             let at = ((phi / PI * WIDTHS as f64) as usize).min(WIDTHS - 1);
             widths[row + find][at]
         };
+        if held.is_empty() && number >= sheets_crossed {
+            if let Some((x, at, far)) = path.closest(sheet, width).filter(|at| at.2 > COMPARED) {
+                let normal = &sheet[at].normal;
+                let ways = [normal.clone(), follow.spread(normal)];
+                let further = surface.harder_to_reach(&sheet[at], x, far, beta, masses, &ways)?;
+                sheet.iter_mut().for_each(|crease| crease.further = further);
+            }
+        }
         if held.is_empty() {
             // A crossing without a kick is missing in the rate itself.
-            let part = MARGIN * path.part(sheet, width);
             if number < sheets_crossed {
-                parts.leading += part;
+                parts.leading += MARGIN * path.part(sheet, width);
             } else {
-                parts.add_fluctuations(part, &sheet[0]);
+                parts.add_fluctuations(path.beyond(sheet, width), &sheet[0]);
             }
         }
         held.sort_by(|(a, _), (b, _)| a.phi.total_cmp(&b.phi));
@@ -1194,7 +1319,7 @@ fn parts_of_the_jumps<P: Pes>(
                     .sum();
                 parts.leading += kick.change * (MARGIN * 0.5 * bent + SMALLEST_REST);
             } else {
-                let mean = MARGIN * path.between(from, to).part(sheet, width);
+                let mean = path.between(from, to).beyond(sheet, width);
                 let leading = (1.0 + REST_LEFT_OUT) * kick.change;
                 parts.leading += leading;
                 parts.add_fluctuations((mean - leading).max(0.0), place);
@@ -1933,6 +2058,105 @@ pub(crate) mod tests {
         let width = across.iter().map(|a| a * a).sum::<f64>().sqrt();
         assert!(out(0).abs() < 0.1 * width && out(1).abs() < 0.1 * width);
         assert!((0..lines).any(|line| out(line).abs() >= width));
+    }
+
+    /// A path that stays at one distance from a crease for a time of one.
+    #[test]
+    fn far_from_a_crease_the_width_counts_more_than_the_margin() {
+        let width = 0.2;
+        let up = [1.0e-3];
+        let sheet = [Crease::new(0.0, vec![0.0], &up, &up, &[1.0])];
+        let at = |widths: f64| {
+            let path = Path {
+                phi: vec![0.5 * PI],
+                x: vec![widths * width],
+                time: vec![1.0],
+            };
+            let part = path.part(&sheet, |_, _| width);
+            path.beyond(&sheet, |_, _| width) / part
+        };
+        for near in [0.0, 0.5, 1.0] {
+            assert!((at(near) - MARGIN).abs() < 1.0e-9, "{near}: {}", at(near));
+        }
+        // Tails of the normal density: e(s, 1.15 σ) / e(s, σ).
+        for (far, ratio) in [
+            (1.5, 1.7701),
+            (2.0, 2.2503),
+            (COMPARED, WIDEST),
+            (4.0, WIDEST),
+        ] {
+            assert!((at(far) - ratio).abs() < 2.0e-3, "{far}: {}", at(far));
+        }
+    }
+
+    /// Two vibrations of unlike frequencies and masses, with a steep but smooth
+    /// wall in one direction where its size is not zero.
+    struct Wall(f64);
+
+    impl Wall {
+        const STIFFNESS: [f64; 2] = [0.2, 0.05];
+        const MASSES: [f64; 2] = [2000.0, 20000.0];
+
+        /// The ways to a crease across `normal`, straight and along the
+        /// vibrations, and the width there.
+        fn ways(normal: [f64; 2], beta: f64) -> ([Vec<f64>; 2], f64) {
+            let along = [0, 1].map(|i| {
+                let omega = (Self::STIFFNESS[i] / Self::MASSES[i]).sqrt();
+                0.5 / (Self::MASSES[i] * omega * (0.5 * beta * omega).tanh()) * normal[i]
+            });
+            let width = (along[0] * normal[0] + along[1] * normal[1]).sqrt();
+            ([normal.to_vec(), along.to_vec()], width)
+        }
+    }
+
+    impl Pes for Wall {
+        fn evaluate(&mut self, xs: &[f64], n: usize, _: usize, _: u8) -> PesDeriv {
+            let mut out = PesDeriv {
+                energy: Vec::with_capacity(n),
+                gradient: Some(Vec::with_capacity(2 * n)),
+                hessian: None,
+            };
+            for x in xs.chunks_exact(2) {
+                let [a, b] = Self::STIFFNESS;
+                out.energy
+                    .push(0.5 * (a * x[0] * x[0] + b * x[1] * x[1]) + self.0 * x[0].powi(4));
+                let gradient = [a * x[0] + 4.0 * self.0 * x[0].powi(3), b * x[1]];
+                (out.gradient.as_mut().expect("asked for")).extend(gradient);
+            }
+            out
+        }
+    }
+
+    /// A crease behind a wall is further away than its distance says, and on a
+    /// harmonic surface it is not, at any temperature and for any direction.
+    #[test]
+    fn a_wall_before_a_crease_keeps_the_fluctuations_away() -> Result<(), SiError> {
+        for normal in [[1.0, 0.0], [0.6, 0.8], [0.1, 0.99_f64]] {
+            let size = norm(&normal);
+            let normal = normal.map(|n| n / size);
+            for beta in [30.0, 300.0, 3000.0] {
+                let (ways, width) = Wall::ways(normal, beta);
+                let x = [0.02, -0.05];
+                let at = [0, 1].map(|i| x[i] + 3.0 * width * normal[i]).to_vec();
+                let crease = Crease::new(0.0, at, &normal, &normal, &Wall::MASSES);
+                let further = |wall: f64| {
+                    Surface::new(&mut Wall(wall)).harder_to_reach(
+                        &crease,
+                        &x,
+                        3.0,
+                        beta,
+                        &Wall::MASSES,
+                        &ways,
+                    )
+                };
+                assert!((further(0.0)? - 1.0).abs() < 1.0e-9, "{normal:?} {beta}");
+                assert!((further(-0.1)? - 1.0).abs() < 1.0e-9, "{normal:?} {beta}");
+                if normal[0] == 1.0 {
+                    assert!(further(5.0)? > 1.5, "{beta}: {}", further(5.0)?);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

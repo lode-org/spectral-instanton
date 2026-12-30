@@ -2980,14 +2980,7 @@ fn run_rows<P: Pes>(
         let mut failed = surface_failure.is_some();
         let mut scattered = matches!(&result, Err(error) if error.stays_on_a_tighter_orbit());
         // A fault of the surface says something about the rate before it too.
-        let uncertified = match &result {
-            Ok(_) => noisy.is_some() || too_noisy_for.is_some(),
-            Err(error) => {
-                NoisyForces::met_in(error, differences).is_some()
-                    || error.stays_on_a_tighter_orbit()
-                    || error.can_be_noise()
-            }
-        };
+        let uncertified = result.is_err() || noisy.is_some() || too_noisy_for.is_some();
         let mut record = match (result, surface_failure) {
             (_, Some(reason)) => refused(temperature, SiError::runtime(reason), started),
             (Ok(mut row), None) => {
@@ -10905,7 +10898,7 @@ mod tests {
         }
     }
 
-    /// The shorter step makes the products too noisy for `certified`.
+    /// The shorter step makes the products too noisy for `certified`, or gives no rate at all.
     #[test]
     fn a_certified_rate_stays_where_a_shorter_step_gives_none() {
         use crate::force_jump::tests::{BentBarrier, MASSES};
@@ -10927,6 +10920,12 @@ mod tests {
         };
         let narrow = row(0.0, 1);
         let kept = row(1.0e-6, 1);
+        // A refusal that has nothing to do with noise.
+        let other = row(f64::NAN, 1);
+        assert_eq!(
+            (&other.status, other.ln_kappa),
+            (&kept.status, kept.ln_kappa)
+        );
         let half = 0.5 * FOUR_CALL_STEP_BOHR;
         for (row, step, products) in [(&narrow, Some(half), None), (&kept, None, Some(WIDE))] {
             assert_eq!(row.status, "ok", "{:?}", row.refusal);

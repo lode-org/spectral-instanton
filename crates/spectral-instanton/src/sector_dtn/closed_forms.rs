@@ -594,13 +594,14 @@ impl Problem {
     /// Asserts that the bar of a propagated determinant covers its error, and
     /// returns the error.
     fn covered_by(&self, name: &str, det: &SectorDet) -> f64 {
+        let bar = det.bar + det.middle_error;
         let error = (det.raw - self.exact()).abs();
         assert!(
-            error <= det.bar,
+            error <= bar,
             "{name}: {} differs from {} by {error:e}, bar {:e}",
             det.raw,
             self.exact(),
-            det.bar
+            bar
         );
         error
     }
@@ -1729,6 +1730,199 @@ fn an_averaged_corner_beside_an_averaged_jump_has_the_right_value() -> Result<()
         let name = format!("{slopes:?} at {at}, jump {jump} {beside} beside it, half width {wide}");
         problem.covered_by(&name, &det);
     }
+    Ok(())
+}
+
+/// Averaged over a short time, a corner and a small jump where the legs meet move the
+/// one node there, on every level by the same area. Another jump on the way divides
+/// the grid, and the end terms of its stretches then take away what the corner adds
+/// to the node sums. The table settles on a wrong value.
+///
+/// A row has half width, distance of the jump from the corner in half widths, jump,
+/// slopes before and after the corner, its place, and the other jump and its place.
+fn at_the_meeting(row: &str, reflected: bool) -> Problem {
+    let (beta, half) = (16.0, 8.0);
+    let numbers: Vec<f64> = (row.split_whitespace())
+        .map(|number| number.parse().expect("a number"))
+        .collect();
+    let [wide, beside, jump, before, after, at, other, elsewhere] = numbers[..] else {
+        panic!("{row}: {} numbers", numbers.len());
+    };
+    let there = at + beside * wide;
+    // Both sides are level at the turning points.
+    let (left, right) = (0.5 * PI / at, 0.5 * PI / (half - at));
+    let sharp = move |tau: f64| {
+        let side = match tau > at {
+            true => after / right * (right * (tau - at)).sin(),
+            false => before / left * (left * (at - tau)).sin(),
+        };
+        2.0 + side + if tau > there { jump } else { 0.0 }
+    };
+    let area = move |tau: f64| {
+        let side = match tau > at {
+            true => after * ((1.0 - (right * (tau - at)).cos()) / right.powi(2)),
+            false => -before * ((1.0 - (left * (at - tau)).cos()) / left.powi(2)),
+        };
+        2.0 * tau + side + jump * (tau - there).max(0.0)
+    };
+    let fold = move |tau: f64| if reflected { tau.min(half - tau) } else { tau };
+    let w = move |tau: f64| {
+        let tau = fold(tau);
+        let mean = match wide > 0.0 {
+            true => (area(tau + wide) - area(tau - wide)) / (2.0 * wide),
+            false => sharp(tau),
+        };
+        mean + if tau > fold(elsewhere) { other } else { 0.0 }
+    };
+    let mut bends = vec![(at, wide), (there, wide), (elsewhere, 0.0)];
+    if reflected {
+        bends.extend(bends.clone().iter().map(|(at, wide)| (half - at, *wide)));
+        // The mean of the mirrored path has its bend in the middle.
+        bends.push((0.5 * half, 0.0));
+    }
+    let highest = before.max(after).max(0.0) * half / PI;
+    let direction = integrated(Box::new(w), &bends, beta);
+    let omega_max = (2.0 + highest + jump + other.abs()).sqrt();
+    Problem::new(beta, omega_max, vec![direction, harmonic(1.1, beta)])
+}
+
+const WITHOUT_A_REFLECTION: &str = "\
+0.0142531569 1.549443 0.07336319 0.211719 2.781417 4.024510877 0.02481048 1.909514
+0.0154400479 0.94022 0.0818662 0.663425 2.545042 4.025516169 0.3894611 0.712431
+0.0124999468 1.261365 0.06438728 1.561496 0.663024 4.028945128 0.04721954 2.852996
+0.01328724 1.858069 0.03812546 0.239036 0.90008 4.033470375 -0.09759244 6.456686
+0.0281281377 0.552013 0.03327743 1.141053 -0.328539 4.040960125 0.03386935 1.086737
+0.0426281779 1.653577 0.07803537 1.030504 0.553039 3.962338047 0.09616002 5.717563
+0.02546843 0.41579 0.04172013 0.618363 0.647419 4.032961414 0.08156683 4.983277
+0.0302583626 1.558933 0.07066909 2.483669 0.90519 3.982296207 -0.2283048 1.117876
+0.0224606676 -1.396178 0.01840869 -0.247286 -0.252265 3.963147768 -0.0399772 1.658548
+0.0108600379 1.575794 0.05003574 2.538262 2.356147 4.010203238 0.3722224 6.364301
+0.0141720968 0.733043 0.04675566 0.853425 1.40724 4.020682567 -0.1640824 2.95888
+0.0224116232 0.479087 0.04296508 2.058132 -0.264284 4.023952398 -0.1533053 1.569978";
+
+#[test]
+fn a_corner_and_a_jump_where_the_legs_meet_are_read_beside_a_jump_elsewhere() -> Result<(), SiError>
+{
+    for row in WITHOUT_A_REFLECTION.lines() {
+        let mut problem = at_the_meeting(row, false);
+        for precise in [true, false] {
+            problem.precise = precise;
+            let det = plain_or_at_corner(&problem, 5e-5)?;
+            problem.covered_by(row, &det);
+        }
+    }
+    Ok(())
+}
+
+/// The first row was off by 2.1e-3 with a bar of 1.5e-6.
+const WITH_A_REFLECTION: &str = "\
+0.0252899112 -0.97303 0.05923662 -0.579962 -0.62777 3.950948741 -0.02045765 2.446642
+0.0365528045 -1.326017 0.02004326 -0.302817 -0.581408 3.97898231 0.212731 0.831317
+0.0436661476 -1.48941 0.008911579 -0.265934 -0.646114 4.002354128 -0.2158251 1.373453
+0.022728964 -0.853719 0.01462595 -0.663084 -0.599264 3.99027304 -0.1008775 1.842742
+0.046462688 -0.02896 0.02915711 -0.233247 -0.589955 3.974299791 0.3338263 0.937993
+0.0448281913 -0.878552 0.009896406 -0.20021 -0.497347 3.994389905 0.1548901 2.345965
+0.0179507245 -0.4607 0.01609682 -0.403448 -0.443117 3.980985466 0.1298694 3.265865
+0.0115676933 -1.267749 0.0118498 -0.443659 -0.490494 3.987314851 -0.02602655 1.506388
+0.00851179235 -1.558641 0.01042668 -0.371232 -0.253803 3.983318114 0.02689751 1.650604
+0.0122876756 -0.691524 0.013488 -0.223178 -0.612434 3.983858384 -0.04452866 2.204228
+0.0492195175 -0.502511 0.01098905 -0.607429 -0.213797 4.006836708 -0.4663896 0.69616
+0.0212716183 -1.674969 0.005532774 -0.201551 -0.417896 3.993703877 0.3122396 0.548997
+0.0307612543 -0.94928 0.006623819 -0.330919 -0.409648 3.997586593 -0.3706672 2.585876
+0.0397222115 -1.405957 0.003393035 -0.254958 -0.30791 4.008773252 -0.02926789 2.646522
+0.0112932849 1.797969 0.02774741 -0.595437 -0.250096 3.971092863 0.2019621 2.38153
+0.0223682063 -0.881762 0.007081733 -0.275765 -0.610393 3.995628214 -0.09204392 1.95669
+0.0280495415 1.691906 0.01491146 0.254748 -0.426338 3.945257999 0.03982955 2.539273
+0.0288070907 -1.437055 0.003702478 -0.442055 -0.241458 4.003823411 0.09972875 3.190249
+0.031103794 -1.55871 0.002907434 -0.225481 -0.246284 4.003413197 -0.06197927 2.569398
+0.0181625925 -0.882261 0.006497848 -0.589982 -0.32563 3.995456174 -0.02426805 1.656036
+0.0354912071 1.507694 0.09248488 0.370692 -0.599103 3.977883672 0.06205052 0.842629
+0.00547824578 -1.267939 0.006722454 -0.301721 -0.280331 3.98845038 -0.03549719 1.937739
+0.0112587851 -1.332802 0.00430579 -0.345208 -0.488118 3.996004385 -0.2699296 0.842078
+0.0148471722 -1.947921 0.002427443 -0.4941 -0.289435 4.001282852 -0.05713092 2.126909
+0.0161235926 -1.13353 0.003745641 -0.539382 -0.43506 4.000378444 -0.03290837 2.868419
+0.00484984434 -0.787726 0.006688256 -0.258529 -0.649206 3.992631915 0.09475877 2.007111
+0.0189909774 -1.709874 0.002020382 -0.313664 -0.622964 4.006190115 0.06119663 1.898052
+0.00718352835 -1.865195 0.002868087 -0.20856 -0.416441 3.995700538 0.02513001 2.170406
+0.00750750023 1.987565 0.08573233 -0.562594 -0.316629 3.99123639 -0.03027305 0.688051
+0.010104073 -0.754719 0.004126764 -0.326643 -0.203231 3.992362289 0.1731678 1.229214
+0.0282836672 1.62629 0.08098902 0.367785 -0.491125 3.98055149 0.04565258 0.716419
+0.0182003274 -0.214998 0.007821263 -0.437176 -0.488015 3.998015278 -0.2634559 2.225135
+0.00391396673 -1.675759 0.003807507 -0.295506 -0.425864 3.994721834 0.3681436 1.657943
+0.0161859897 1.103632 0.09592395 -0.439006 -0.322751 3.996835912 -0.4659367 1.581831
+0.0245210077 -0.487787 0.002408519 0.290165 -0.45754 3.986951282 0.0654916 1.857929
+0.0495664832 0.659444 0.08589599 0.26063 -0.642679 4.01407929 -0.4083824 1.397153
+0.00254741273 -1.179556 0.003944631 -0.320354 -0.640734 3.995895659 0.06486599 1.189822
+0.0196978374 0.960469 0.07615309 -0.223025 -0.357119 3.999174236 0.1639723 1.102662
+0.00866996569 -0.475758 0.004245359 -0.317203 -0.48847 3.995151829 0.2408809 2.944372
+0.0126554292 1.939374 0.08766894 0.355702 -0.508032 3.987564902 -0.3420987 1.411018
+0.0234818054 0.988495 0.04232069 0.236277 -0.539713 3.99792949 -0.05416834 2.50589
+0.00558371766 1.803177 0.0843734 -0.344518 -0.43646 3.994996529 0.0905917 1.750503
+0.00353576451 1.743279 0.009224495 -0.216145 -0.599739 3.992983262 -0.4506557 0.565446
+0.00168279021 -1.067112 0.002727829 -0.351872 -0.634218 3.997233691 0.0849735 2.589678
+0.00406268211 1.416464 0.01231043 -0.520682 -0.449558 3.995294936 -0.2347694 2.598518
+0.00571169425 1.198494 0.01580856 -0.400579 -0.571569 3.995915668 0.118361 2.698039
+0.00125805921 -1.541676 0.002031901 -0.581779 -0.230582 3.99749877 -0.2652814 1.683701
+0.00398051358 1.712442 0.0109119 -0.208304 -0.410509 3.994830039 -0.02191569 2.604004
+0.0048641912 1.479017 0.07029058 -0.229579 -0.596672 3.997336961 -0.02722417 0.51354
+0.00490339618 1.405484 0.05972543 -0.263879 -0.58184 3.997638026 0.155421 2.104584
+0.00375802716 1.48716 0.006356558 -0.539472 0.259732 3.997232152 0.07983172 2.16196
+0.00154939598 1.417007 0.03863372 -0.647469 -0.484902 3.999278301 -0.02223841 0.558481
+0.00246197025 1.61572 0.02929295 -0.582044 0.355995 3.998421113 -0.2556931 1.401157
+0.00102510199 1.495915 0.0922082 -0.574751 0.20653 3.999486912 -0.1268963 1.262428";
+
+#[test]
+fn a_corner_and_a_jump_in_the_middle_of_a_reflected_path_are_read() -> Result<(), SiError> {
+    for row in WITH_A_REFLECTION.lines() {
+        let mut problem = at_the_meeting(row, true);
+        for precise in [true, false] {
+            problem.precise = precise;
+            let det = problem.shoot_reflected(problem.panels(), 5e-5)?;
+            problem.covered_by(row, &det);
+        }
+    }
+    Ok(())
+}
+
+/// No reading settles this corner, so its whole size goes into an error of its own.
+/// The more vibrations have it, the larger that is.
+#[test]
+fn a_corner_in_the_middle_that_stays_open_is_refused_only_where_it_is_large() -> Result<(), SiError>
+{
+    const ROW: &str =
+        "0.0229795369 1.231086 0.0648213 1.196261 1.103603 4.028185808 -0.3162503 3.163695";
+    let with = |vibrations: usize| {
+        let mut directions = Vec::new();
+        let mut omega_max = 0.0;
+        for _ in 0..vibrations {
+            let one = at_the_meeting(ROW, false);
+            omega_max = one.omega_max;
+            directions.extend(one.directions.into_iter().take(1));
+        }
+        let mut problem = Problem::new(16.0, omega_max, directions);
+        problem.precise = false;
+        problem
+    };
+    let one = with(1);
+    let det = one.shoot(one.panels(), 5e-5, 1)?;
+    println!("bar {:e} middle {:e}", det.bar, det.middle_error);
+    one.covered_by("one", &det);
+    assert!(
+        det.middle_error > 1e-2 && det.middle_error < 0.05,
+        "{det:?}"
+    );
+    // Neither the tolerance nor the noise knows of it.
+    assert!(det.bar <= 5e-5 && det.noise == 0.0, "{det:?}");
+    let many = with(12);
+    let refused = many.shoot(many.panels(), 5e-5, 1);
+    assert!(
+        matches!(
+            refused,
+            Err(SiError::Sector(SectorRefusal::CurvatureUnresolved { defect, tol, .. }))
+                if tol == 0.05 && defect > tol
+        ),
+        "{refused:?}"
+    );
     Ok(())
 }
 

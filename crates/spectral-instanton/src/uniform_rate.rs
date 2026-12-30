@@ -112,6 +112,8 @@ pub struct OwnOrbit {
     pub next_order_here: f64,
     /// Noise of the forces that its search measured.
     pub(crate) force_noise: Option<ForceNoise>,
+    /// Part of `bar` that [`ColdRate::middle_bar`] describes.
+    pub(crate) middle: Option<f64>,
 }
 
 /// Parts of the error estimate of `ln κ`. None is a bound.
@@ -675,12 +677,15 @@ fn quieter_rate<P: Pes>(
     let first = find(&mut taken)?;
     let (target, curvature) = (taken.ln_kappa_target, taken.curvature);
     let other = curvature == ColdCurvature::Interpolated && !taken.noisy_forces;
-    if !(other && first.bar - first.orbit_bar > LARGE_NOISE) {
+    // An error from the shape of the curvature is no noise, and a second search has
+    // it again.
+    let of_noise = |rate: &ColdRate| rate.bar - rate.middle_bar.unwrap_or(0.0);
+    if !(other && of_noise(&first) - first.orbit_bar > LARGE_NOISE) {
         return Ok((first, target));
     }
     options.curvature = ColdCurvature::Surface;
     Ok(match find(&mut options) {
-        Ok(second) if second.bar < first.bar => (second, options.ln_kappa_target),
+        Ok(second) if of_noise(&second) < of_noise(&first) => (second, options.ln_kappa_target),
         _ => (first, target),
     })
 }
@@ -721,6 +726,7 @@ impl OwnOrbit {
         )?;
         Ok(Self {
             force_noise: rate.measured_noise,
+            middle: rate.middle_bar,
             ..own
         })
     }
@@ -806,6 +812,7 @@ impl OwnOrbit {
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
             force_noise: None,
+            middle: None,
         };
         let read = [
             own.ln_a,
@@ -1205,6 +1212,11 @@ impl CrossoverFamily {
     pub(crate) fn force_noise(&self) -> Option<ForceNoise> {
         (self.orbits.iter().filter_map(|orbit| orbit.force_noise))
             .max_by(|a, b| a.target.total_cmp(&b.target))
+    }
+
+    /// The largest [`OwnOrbit::middle`].
+    pub(crate) fn middle(&self) -> Option<f64> {
+        (self.orbits.iter().filter_map(|orbit| orbit.middle)).max_by(f64::total_cmp)
     }
 
     fn largest_bar(&self) -> f64 {

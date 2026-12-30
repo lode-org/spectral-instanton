@@ -502,8 +502,8 @@ struct Change {
     noise: f64,
 }
 
-/// The bar of `rate` with `left` more for its determinant, without the part of
-/// the energies, which the target does not limit.
+/// The bar of `rate` with `left` more for its determinant, without the parts that
+/// the target does not limit: that of the energies and that of the middle of the orbit.
 fn limited_bar(rate: &ColdRate, left: f64) -> ColdBarSplit {
     let mut split = publish_cold_split(
         rate.det_bar + left,
@@ -535,6 +535,9 @@ fn settled(
     rate.bar = rate
         .energy_bar
         .map_or(split.total, |energies| add_bar(split.total, energies));
+    rate.bar = rate
+        .middle_bar
+        .map_or(rate.bar, |middle| add_bar(rate.bar, middle));
     rate.det_bar = split.det_bar;
     rate.orbit_bar = split.orbit_bar;
     rate.roundoff_bar = split.roundoff_bar;

@@ -60,18 +60,23 @@ impl AnharmonicShare {
         self.log_error < LARGEST_SHARE && !self.curves_down
     }
 
-    pub fn warning(&self) -> Option<String> {
-        let down = self.curves_down.then(|| {
-            "the reactant curves down at the crossing point, where its harmonic vibrations say \
-             little"
-                .to_string()
-        });
+    /// `has_error` is whether the row has an error, which then contains this one.
+    pub fn warning(&self, has_error: bool) -> Option<String> {
         let large = (self.log_error >= LARGEST_SHARE).then(|| {
             format!(
-                "the vibrations are not harmonic: to first order this is different at the minimum \
-                 and in the crossing by a factor of {:.2} in the rate, which the error contains",
-                exp_certified(self.log_error)
+                "the vibrations are not harmonic, which can change the rate by a factor of {:.1}{}",
+                exp_certified(self.log_error),
+                if has_error {
+                    ". The error has this factor"
+                } else {
+                    ""
+                }
             )
+        });
+        let down = self.curves_down.then(|| {
+            "the reactant curves down at the crossing point, where its vibrations at the minimum \
+             say little"
+                .to_string()
         });
         joined(large.into_iter().chain(down))
     }

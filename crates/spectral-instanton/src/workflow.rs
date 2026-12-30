@@ -448,7 +448,8 @@ pub struct RateRecord {
     /// for. [`StoppingBar::above_target`] then has the reason. `bend-unfinished`
     /// when the integral over the bend was begun and could not be finished, so the
     /// bar of the rate does not hold what the bend does. `uncertain` when the run
-    /// could not measure the error of the approximation for another reason, see
+    /// could not measure the error of the approximation for another reason, or when
+    /// the bar is so wide that it says nothing about the rate, see
     /// [`RateRecord::warning`].
     pub status: &'static str,
     /// The value to use, and why.
@@ -457,6 +458,10 @@ pub struct RateRecord {
     /// the products.
     #[serde(skip)]
     pub unsettled: Option<Recommendation>,
+    /// How far the integral over the bend would move the recommended rate, where its bar
+    /// has the estimate of that.
+    #[serde(skip)]
+    pub bend_left_out: Option<f64>,
     /// What can make the rate wrong by more than its bar.
     pub warning: Option<String>,
     /// The plain rate of the single orbit at this temperature.
@@ -513,7 +518,7 @@ const NOISE_LIMITED: &str = "noise-limited";
 const BEND_UNFINISHED: &str = "bend-unfinished";
 
 /// `status` of a row with a rate and no measure of its error but the size of the
-/// tunnelling itself.
+/// tunnelling itself, or with a bar as wide as that.
 const UNCERTAIN: &str = "uncertain";
 
 /// What noise of the forces keeps from the accuracy `asked`, and by how much.
@@ -723,7 +728,7 @@ fn above_target(
     let noisy = bar - added > target.max(added);
     let source = match formula {
         Some(RateFormula::Gaussian) if noisy => {
-            "the forces are noisy, and what that does to the determinant is not limited by the \
+            "the forces are noisy, and what that does to the rate is not limited by the \
              target"
                 .to_string()
         }
@@ -1457,6 +1462,7 @@ pub fn execute(
     for row in &mut report.results {
         row.stopping_bar.compare(target, row.formula, row.status);
     }
+    crossover::mark_wide_bars(&mut report.results);
     Remedies::of(config, report.hvp).add_to_report(&mut report);
     Ok(report)
 }
@@ -1485,6 +1491,7 @@ fn run_surface(
                         status: "ok",
                         recommended: None,
                         unsettled: None,
+                        bend_left_out: None,
                         warning: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
@@ -2341,15 +2348,16 @@ fn run_generic_monitored<P: Pes + Send>(
         if report.results.iter().any(corrected) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path and what the ones softer than the barrier do at the \
-                 saddle. The first-order correction estimates it",
+                 energy moves the path, what the ones softer than the barrier do at the \
+                 saddle, and how far a soft bend moves the recommended rate. The first-order \
+                 correction estimates it",
             );
         } else if (report.results.iter()).any(|row| crossover::best(row).is_some()) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path and what the ones softer than the barrier do at the \
-                 saddle. For a molecule the table [anharmonic] estimates it with \
-                 the rate command",
+                 energy moves the path, what the ones softer than the barrier do at the \
+                 saddle, and how far a soft bend moves the recommended rate. For a molecule the \
+                 table [anharmonic] estimates it with the rate command",
             );
         }
     }
@@ -3702,6 +3710,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         status: "ok",
         recommended: None,
         unsettled: None,
+        bend_left_out: None,
         warning: None,
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
@@ -3766,6 +3775,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         status: "refused",
         recommended: None,
         unsettled: None,
+        bend_left_out: None,
         warning: None,
         formula: None,
         ln_kappa: None,
@@ -7955,6 +7965,7 @@ mod tests {
             refusal: None,
             recommended: None,
             unsettled: None,
+            bend_left_out: None,
             warning: None,
             uniform: None,
             plain_refusal: None,
@@ -8480,6 +8491,36 @@ mod tests {
         );
     }
 
+    /// The barrier is a third of the quantum of its top, so the bar is about 2.5
+    /// at every temperature. In the cold there is more tunnelling than that.
+    #[test]
+    fn a_rate_with_a_bar_wider_than_its_tunnelling_is_uncertain() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                temperatures = [270.0, 100.0]
+                [system]
+                name = "eckart"
+                [pes]
+                kind = "eckart"
+                opacity = 2.0
+                crossover_temperature = 300.0
+            "#,
+        )
+        .expect("config");
+        let report = execute(&config, WorkflowCommand::Rate).unwrap();
+        let [warm, cold] = &report.results[..] else {
+            panic!("two rows");
+        };
+        let bar = |row: &RateRecord| crossover::best(row).and_then(|best| best.bar);
+        assert_eq!((warm.status, cold.status), (UNCERTAIN, "ok"));
+        assert!(bar(warm) > Some(2.0) && bar(cold) > Some(2.0));
+        let warning = warm.warning.as_ref().expect("a warning");
+        assert!(warning.contains("without tunnelling"), "{warning}");
+        let text = render(&report, OutputFormat::Text).unwrap();
+        assert_eq!(text.matches(" (uncertain)").count(), 1, "{text}");
+    }
+
     #[test]
     fn a_row_is_read_by_its_recommended_formula() {
         let config: WorkflowConfig = toml::from_str(
@@ -8630,6 +8671,7 @@ mod tests {
             refusal,
             recommended: None,
             unsettled: None,
+            bend_left_out: None,
             warning: None,
             uniform: None,
             plain_refusal: None,

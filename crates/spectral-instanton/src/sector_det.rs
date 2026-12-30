@@ -6968,8 +6968,13 @@ impl SectorWaves<'_> {
 /// The part from the ends of the stretches is the least of several predictions.
 /// One of them can hit the value at an end by chance, and the part then rises at the
 /// next level although it falls in the long run.
+///
+/// Where the ends are most of the defect, the small rest can rise while the whole
+/// falls, as at a corner that differences of forces smear out.
 #[derive(Default)]
 struct SteadyFall {
+    /// Least defect.
+    whole: Option<f64>,
     /// Least defect without the ends of the stretches.
     inside: Option<f64>,
     /// Least part of the ends, and its level.
@@ -6980,6 +6985,8 @@ impl SteadyFall {
     /// Adds the `defect` of a `level`, of which `ends` is the part of the ends. What
     /// is `enough` need not fall further.
     fn falls(&mut self, level: usize, defect: f64, ends: f64, enough: f64) -> bool {
+        let whole = self.whole.unwrap_or(f64::INFINITY);
+        self.whole = Some(defect.min(whole));
         let inside = defect - ends;
         let before = self.inside.unwrap_or(f64::INFINITY);
         self.inside = Some(inside.min(before));
@@ -6989,7 +6996,8 @@ impl SteadyFall {
         let (at, least) = self.ends.unwrap_or((level, f64::INFINITY));
         let last = if ends < least { level } else { at };
         self.ends = Some((last, ends.min(least)));
-        (inside < before || inside <= enough) && level - last <= LEVELS_BESIDE_A_DIP
+        defect < whole
+            || (inside < before || inside <= enough) && level - last <= LEVELS_BESIDE_A_DIP
     }
 }
 
@@ -10688,6 +10696,8 @@ mod tests {
         // The nodes inside have no predictions to choose from.
         assert_eq!(run(&[[1.0e-3, 0.0], [2.0e-3, 0.0]]), [true, false]);
         assert_eq!(run(&[[1.0e-3, 1.0e-3], [2.0e-3, 1.0e-4]]), [true, false]);
+        // The rest rises, and the whole falls.
+        assert_eq!(run(&[[4.0e-5, 4.61e-3], [7.0e-5, 4.22e-3]]), [true, true]);
     }
 
     #[test]

@@ -116,13 +116,11 @@ pub(crate) fn from_saddle<P: Pes>(
     let (bow, apart) = bow(x_ts, &line);
     let enough = if model { LARGEST_ENERGY_JUMP } else { enough };
     let rise = energy[nearest] - e_ts;
-    // The line is `x_ts + s line + 4 s (1 - s) bow`.
-    let along = |s: f64| -> Vec<f64> {
-        (line.iter().zip(&bow))
-            .map(|(a, b)| a + 4.0 * (1.0 - 2.0 * s) * b)
-            .collect()
-    };
-    let mut trapezoid = 0.5 * dot(&gradient[nearest * d..(nearest + 1) * d], &along(1.0));
+    let mut trapezoid = 0.5
+        * dot(
+            &gradient[nearest * d..(nearest + 1) * d],
+            &along_line(&line, &bow, 1.0),
+        );
     let mut row = vec![trapezoid];
     let mut taken = 0_usize;
     let mut misfit = (rise - trapezoid).abs();
@@ -143,7 +141,7 @@ pub(crate) fn from_saddle<P: Pes>(
             .ok_or_else(no_gradient)?;
         taken += points;
         let sum: f64 = (middle.chunks_exact(d).enumerate())
-            .map(|(i, g)| dot(g, &along(at(i))))
+            .map(|(i, g)| dot(g, &along_line(&line, &bow, at(i))))
             .sum();
         trapezoid = 0.5 * (trapezoid + width * sum);
         // Romberg's extrapolation.
@@ -177,11 +175,33 @@ pub(crate) fn from_saddle<P: Pes>(
     Ok((if fits { 0.0 } else { misfit }, taken as u64))
 }
 
-/// The point `x_ts + s line + 4 s (1 - s) bow`.
+/// The point at `s` of the line: `x_ts + s line`, and with a bow
+/// `x_ts + (1 - cos πs) / 2 line + sin πs bow`, which is the arc of a turn by half a period.
 fn on_line(x_ts: &[f64], line: &[f64], bow: &[f64], s: f64) -> Vec<f64> {
+    let (share, aside) = if is_straight(bow) {
+        (s, 0.0)
+    } else {
+        let (sine, cosine) = (PI * s).sin_cos();
+        (0.5 * (1.0 - cosine), sine)
+    };
     (x_ts.iter().zip(line).zip(bow))
-        .map(|((ts, a), b)| ts + s * a + 4.0 * s * (1.0 - s) * b)
+        .map(|((ts, a), b)| ts + share * a + aside * b)
         .collect()
+}
+
+/// The derivative of [`on_line`] by `s`.
+fn along_line(line: &[f64], bow: &[f64], s: f64) -> Vec<f64> {
+    if is_straight(bow) {
+        return line.to_vec();
+    }
+    let (sine, cosine) = (PI * s).sin_cos();
+    (line.iter().zip(bow))
+        .map(|(a, b)| PI * (0.5 * sine * a + cosine * b))
+        .collect()
+}
+
+fn is_straight(bow: &[f64]) -> bool {
+    bow.iter().all(|b| *b == 0.0)
 }
 
 /// How far the middle of the line from `x_ts` to `x_ts + line` has to go aside to keep the
@@ -252,7 +272,7 @@ fn to_mean_distances(x: &[f64], from: &[f64], to: &[f64]) -> (Vec<f64>, f64) {
 /// Whether two atoms come closer than [`CLOSEST`] on the line.
 fn atoms_meet(x_ts: &[f64], line: &[f64], bow: &[f64]) -> bool {
     let atoms = x_ts.len() / 3;
-    let straight = bow.iter().all(|b| *b == 0.0);
+    let straight = is_straight(bow);
     let end = on_line(x_ts, line, bow, 1.0);
     let looks: Vec<Vec<f64>> = (1..LOOKS)
         .map(|i| on_line(x_ts, line, bow, i as f64 / LOOKS as f64))

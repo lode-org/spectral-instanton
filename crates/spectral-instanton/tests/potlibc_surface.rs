@@ -421,8 +421,10 @@ fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
         let jump = number(&bar["force_jump"]);
         assert!(jump > 1e-3, "{bar}");
         let left = number(&integrated["gaussian"]) - jump - number(&bar["products"]);
+        // The line to the turned orbit crosses the crease as well, so its integral keeps a
+        // small rest.
         assert!(
-            left > 0.0 && left < 2e-4,
+            left > 0.0 && left < 5e-4,
             "{orbit}: {left:e} beside {jump:e}"
         );
         assert_eq!(turn["gaussian"]["bar"], integrated["gaussian"]);

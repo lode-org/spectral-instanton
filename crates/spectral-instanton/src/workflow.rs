@@ -18,7 +18,7 @@ use rgpot_core::engine::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::bend::NEAR_SPLIT;
+use crate::bend::{softest_candidate, Candidate, OtherPairs, Pair, NEAR_SPLIT};
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::line;
 use crate::pes::unit_directions;
@@ -448,10 +448,11 @@ pub struct RateRecord {
     /// `ok` when the row has a rate, plain or uniform, and `noise-limited` when
     /// noise of the forces keeps that rate from the `certified` that was asked
     /// for. [`StoppingBar::above_target`] then has the reason. `bend-unfinished`
-    /// when the integral over the bend was begun and could not be finished, so the
-    /// bar of the rate does not hold what the bend does. `uncertain` when the run
-    /// could not measure the error of the approximation for another reason, or when
-    /// the bar is so wide that it says nothing about the rate, see
+    /// when the integral over the bend, or over another pair of modes that can be the
+    /// bend, was begun and could not be finished, so the bar of the rate does not hold
+    /// what that mode does. `uncertain` when the run could not measure the error of the
+    /// approximation for another reason, or when the bar is so wide that it says
+    /// nothing about the rate, see
     /// [`RateRecord::warning`].
     pub status: &'static str,
     /// The value to use, and why.
@@ -460,6 +461,10 @@ pub struct RateRecord {
     /// the products.
     #[serde(skip)]
     pub unsettled: Option<Recommendation>,
+    /// How far the integral over the bend would move the recommended rate, where its bar
+    /// has the estimate of that.
+    #[serde(skip)]
+    pub bend_left_out: Option<f64>,
     /// What can make the rate wrong by more than its bar.
     pub warning: Option<String>,
     /// The plain rate of the single orbit at this temperature.
@@ -813,9 +818,13 @@ pub struct BendSummary {
     pub evaluations: IntegralEvaluations,
     /// Why there is no integrated rate next to a Gaussian one.
     pub refusal: Option<String>,
+    /// The pairs of modes beside the integrated one that can be the bend too.
+    pub other_pairs: Option<OtherPairs>,
     /// The straight orbit with the integrated rate on it.
     #[serde(skip)]
     pub(crate) own: Option<crate::OwnOrbit>,
+    #[serde(skip)]
+    pub(crate) pair: Option<Pair>,
 }
 
 /// How far the bend would move the rate: the plain one, from a small part of the
@@ -832,6 +841,36 @@ pub struct BendEstimate {
     pub evaluations: UniformCalls,
     /// Why there is no estimate. The bend then counts as soft.
     pub refusal: Option<String>,
+    /// The pairs of modes that can be the bend too and move the rate less.
+    pub other_pairs: Option<OtherPairs>,
+    #[serde(skip)]
+    pub(crate) pair: Option<Pair>,
+}
+
+impl BendEstimate {
+    fn new(candidates: &Result<Vec<Candidate>, SiError>, evaluations: UniformCalls) -> Self {
+        let candidates = match candidates {
+            Ok(candidates) => candidates,
+            Err(error) => {
+                return Self {
+                    evaluations,
+                    refusal: Some(error.to_string()),
+                    ..Self::default()
+                }
+            }
+        };
+        let chosen = softest_candidate(candidates);
+        let best = candidates.get(chosen);
+        let shift = best.map(|best| &best.shift);
+        Self {
+            shift: shift.and_then(|shift| Some(shift.as_ref().ok()?.0)),
+            bar: shift.and_then(|shift| Some(shift.as_ref().ok()?.1)),
+            evaluations,
+            refusal: shift.and_then(|shift| Some(shift.as_ref().err()?.to_string())),
+            other_pairs: OtherPairs::beside(candidates, chosen),
+            pair: best.map(|best| best.pair.clone()),
+        }
+    }
 }
 
 /// See [`crate::cold::leave::straightening_shift`].
@@ -930,7 +969,9 @@ impl BendSummary {
                 hessians: None,
             },
             refusal: None,
+            other_pairs: rate.others.clone(),
             own: rate.own.clone().ok(),
+            pair: Some(rate.pair.clone()),
         }
     }
 }
@@ -1509,6 +1550,7 @@ fn run_surface(
                         status: "ok",
                         recommended: None,
                         unsettled: None,
+                        bend_left_out: None,
                         warning: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
@@ -2365,15 +2407,16 @@ fn run_generic_monitored<P: Pes + Send>(
         if report.results.iter().any(corrected) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path and what the ones softer than the barrier do at the \
-                 saddle. The first-order correction estimates it",
+                 energy moves the path, what the ones softer than the barrier do at the \
+                 saddle, and how far a soft bend moves the recommended rate. The first-order \
+                 correction estimates it",
             );
         } else if (report.results.iter()).any(|row| crossover::best(row).is_some()) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path and what the ones softer than the barrier do at the \
-                 saddle. For a molecule the table [anharmonic] estimates it with \
-                 the rate command",
+                 energy moves the path, what the ones softer than the barrier do at the \
+                 saddle, and how far a soft bend moves the recommended rate. For a molecule the \
+                 table [anharmonic] estimates it with the rate command",
             );
         }
     }
@@ -2997,6 +3040,7 @@ fn run_rows<P: Pes>(
                 effective,
                 &mut record,
                 &previous,
+                None,
                 &mut saddle_hessian,
                 &mut monitor,
                 |bent, calls| step_error(&system, beta, bent, calls, free),
@@ -3244,15 +3288,11 @@ fn run_rows<P: Pes>(
             let started = Instant::now();
             let kelvin = effective_temperature(config, row.temperature_k);
             let beta = 1.0 / (KB_DEFAULT * kelvin);
-            let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
-                crate::bend::estimated_shift(pes, &system, beta, &orbit, &mut saddle_hessian)
+            let (candidates, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                let saddle = &mut saddle_hessian;
+                crate::bend::estimated_shifts(pes, &system, beta, &orbit, saddle, true)
             });
-            row.bend_estimate = Some(BendEstimate {
-                shift: shift.as_ref().ok().map(|(shift, _)| *shift),
-                bar: shift.as_ref().ok().map(|(_, error)| *error),
-                evaluations,
-                refusal: shift.err().map(|error| error.to_string()),
-            });
+            row.bend_estimate = Some(BendEstimate::new(&candidates, evaluations));
             if crossover::needs_bend(row) {
                 let before = monitor(pes);
                 integrate_bend(
@@ -3261,6 +3301,7 @@ fn run_rows<P: Pes>(
                     kelvin,
                     row,
                     &before,
+                    candidates.ok(),
                     &mut saddle_hessian,
                     &mut monitor,
                     |bent, calls| step_error(&system, beta, bent, calls, free),
@@ -3276,11 +3317,20 @@ fn run_rows<P: Pes>(
             let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
                 crate::bend::shift_at_rest(pes, &system, beta)
             });
-            row.bend_estimate = Some(BendEstimate {
-                shift: shift.as_ref().ok().map(|(shift, _)| *shift),
-                bar: shift.as_ref().ok().map(|(_, error)| *error),
-                evaluations,
-                refusal: shift.err().map(|error| error.to_string()),
+            row.bend_estimate = Some(match shift {
+                Ok(rest) => BendEstimate {
+                    shift: Some(rest.shift),
+                    bar: Some(rest.error),
+                    evaluations,
+                    refusal: None,
+                    other_pairs: rest.others,
+                    pair: Some(rest.pair),
+                },
+                Err(error) => BendEstimate {
+                    evaluations,
+                    refusal: Some(error.to_string()),
+                    ..BendEstimate::default()
+                },
             });
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
@@ -3319,8 +3369,9 @@ fn run_rows<P: Pes>(
 }
 
 /// Integrate the rate of `record` over the soft bend, and return the calls of the
-/// surface after it. `before` has those before it. `keep` takes the bent orbit
-/// that replaces a straight one of index 3.
+/// surface after it. `before` has those before it. `candidates` are the pairs that
+/// were estimated. `keep` takes the bent orbit that replaces a straight one of
+/// index 3.
 #[allow(clippy::too_many_arguments)]
 fn integrate_bend<P: Pes>(
     pes: &mut P,
@@ -3328,6 +3379,7 @@ fn integrate_bend<P: Pes>(
     kelvin: f64,
     record: &mut RateRecord,
     before: &SurfaceSnapshot,
+    candidates: Option<Vec<Candidate>>,
     saddle_hessian: &mut Option<Vec<f64>>,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
     mut step_error: impl FnMut(Differenced<'_>, u64) -> Result<ProductError, SiError>,
@@ -3346,6 +3398,7 @@ fn integrate_bend<P: Pes>(
         system,
         kelvin,
         &BendSettings::default(),
+        candidates,
         |pes| before_bent = Some(monitor(pes)),
     );
     let mut bend_failure = None;
@@ -3749,6 +3802,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant, asked: f
         status: "ok",
         recommended: None,
         unsettled: None,
+        bend_left_out: None,
         warning: (rate.error_of_the_bend)
             .and_then(|open| across_the_line("the orbit", open, asked)),
         formula: Some(RateFormula::Gaussian),
@@ -3814,6 +3868,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         status: "refused",
         recommended: None,
         unsettled: None,
+        bend_left_out: None,
         warning: None,
         formula: None,
         ln_kappa: None,
@@ -4582,14 +4637,22 @@ const BINOMIALS: [f64; 6] = [-1.0, 5.0, -10.0, 10.0, -5.0, 1.0];
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Rough {
     Not,
-    /// The energy or the gradient jumps somewhere.
+    /// The gradient alone jumps somewhere, as at a kink.
+    Kink,
+    /// The energy jumps somewhere, whatever the gradient does.
     Jump,
     /// Every part of the path carries an error of this size in the components of the gradient,
     /// in hartree/bohr.
     Noise(f64),
 }
 
-/// Intervals that [`EngineSurface::jumps`] cuts the displacements of a product into, one after
+impl Rough {
+    fn jumps(self) -> bool {
+        matches!(self, Self::Kink | Self::Jump)
+    }
+}
+
+/// Intervals that [`EngineSurface::roughness`] cuts the displacements of a product into, one after
 /// the other.
 const LINE_INTERVALS: [i32; 4] = [16, 32, 64, 128];
 /// The same for an orbit from one turning point to the other.
@@ -4667,6 +4730,8 @@ pub(crate) struct EngineSurface {
     /// A jump was seen where products disagreed or on an orbit. The run then keeps the first
     /// step, which is less likely to miss one.
     jumped: bool,
+    /// The last step error of a rate was measured next to a kink. A shorter step does not help there.
+    kept_a_kink: bool,
     /// Differenced products that were in order only with one of [`OTHER_PRODUCT_STEPS`].
     other_steps: u64,
     /// The line of the last one of them.
@@ -4743,6 +4808,7 @@ impl EngineSurface {
                 sought: Sought::No,
                 untried: (0.0, Vec::new()),
                 jumped: false,
+                kept_a_kink: false,
                 other_steps: 0,
                 mixed: None,
                 smooth_orbit: false,
@@ -4993,12 +5059,16 @@ impl EngineSurface {
     /// judged: `fit` may depend on the pairs before it, and the answer must not
     /// depend on the size of a batch. `None` where noise in the forces changed
     /// the step, and the caller asks again with it.
+    ///
+    /// Where they fit with no step, `keep` gets the differences of the first one and what the
+    /// surface does on their line, and says whether they stay.
     fn central_differences(
         &mut self,
         pairs: &[Row],
         widths: &[f64],
         nominal: f64,
         fit: impl Fn(&mut Self, &[(Vec<f64>, f64)], f64) -> bool,
+        mut keep: impl FnMut(&mut Self, &[(Vec<f64>, f64)], Rough) -> Result<bool, SiError>,
     ) -> Result<Option<Vec<Vec<Vec<f64>>>>, SiError> {
         let around = |x: &[f64], unit: &[f64], factor: f64| -> Vec<Vec<f64>> {
             let steps = widths.iter().flat_map(|width| {
@@ -5036,6 +5106,7 @@ impl EngineSurface {
                 longest: widths.iter().copied().fold(0.0, f64::max),
             };
             let mut factor = 1.0;
+            let mut first = None;
             let mut others = OTHER_PRODUCT_STEPS.into_iter();
             loop {
                 let differences: Vec<_> = sides
@@ -5061,14 +5132,16 @@ impl EngineSurface {
                     found.push(differences.into_iter().map(|(along, _)| along).collect());
                     break;
                 }
+                let first = first.get_or_insert(differences);
                 let Some(next) = others.next() else {
                     // The surface bends within the longer step, which would pass for a jump.
                     if self.own_step && self.factor > 1.0 {
                         self.change_step(1.0);
                         return Ok(None);
                     }
-                    match self.roughness_along(&line())? {
-                        Rough::Noise(size) if size > MORE_NOISE * self.noise => {
+                    let rough = self.roughness_along(&line())?;
+                    if let Rough::Noise(size) = rough {
+                        if size > MORE_NOISE * self.noise {
                             if self.take_noise(size) {
                                 return Ok(None);
                             }
@@ -5076,9 +5149,15 @@ impl EngineSurface {
                             others = OTHER_PRODUCT_STEPS.into_iter();
                             continue;
                         }
-                        Rough::Not | Rough::Noise(_) => return Err(self.shorten_step(nominal)),
-                        Rough::Jump => (),
                     }
+                    if keep(self, first, rough)? {
+                        found.push(first.drain(..).map(|(along, _)| along).collect());
+                        break;
+                    }
+                    if !rough.jumps() {
+                        return Err(self.shorten_step(nominal));
+                    }
+                    self.jumped = true;
                     return Err(self.surface_at_fault(format!(
                         "the gradients of the engine near one geometry do not belong to one smooth surface: the Hessian-vector product along one direction stays inconsistent with {} different steps. {WRONG_STATE}{START_AGAIN}",
                         1 + OTHER_PRODUCT_STEPS.len(),
@@ -5191,12 +5270,11 @@ impl EngineSurface {
             }
             let even = largest <= EVENLY_ROUGH * median && noise <= LARGEST_NOISE;
             let energies = differences.iter().map(|(energy, _)| energy);
-            rough =
-                if even && energies.fold(0.0, |most: f64, e| most.max(*e)) <= LARGEST_ENERGY_JUMP {
-                    Rough::Noise(noise)
-                } else {
-                    Rough::Jump
-                };
+            rough = match energies.fold(0.0, |most: f64, e| most.max(*e)) <= LARGEST_ENERGY_JUMP {
+                true if even => Rough::Noise(noise),
+                true => Rough::Kink,
+                false => Rough::Jump,
+            };
             // Half the distance leaves a jump, or noise, as large as it was.
             if largest > 0.5 * before {
                 return Ok(rough);
@@ -5211,9 +5289,7 @@ impl EngineSurface {
         if self.jumped {
             return Ok(Rough::Jump);
         }
-        let rough = self.roughness(&LINE_INTERVALS, |share| line.at(share))?;
-        self.jumped = rough == Rough::Jump;
-        Ok(rough)
+        self.roughness(&LINE_INTERVALS, |share| line.at(share))
     }
 
     /// A step that fits everywhere, in place of one that some products could not take. The
@@ -5236,7 +5312,7 @@ impl EngineSurface {
                 Rough::Noise(size) if size > self.noise => {
                     self.take_noise(size);
                 }
-                Rough::Noise(_) | Rough::Jump => (),
+                Rough::Noise(_) | Rough::Kink | Rough::Jump => (),
             }
         }
         Ok(self.factor != before)
@@ -5275,11 +5351,11 @@ impl EngineSurface {
         }
         let rough = self.roughness(&ORBIT_INTERVALS, |share| at(share * std::f64::consts::PI))?;
         if first_step {
-            self.mixed.take_if(|_| rough == Rough::Jump);
+            self.mixed.take_if(|_| rough.jumps());
             self.smooth_orbit = rough == Rough::Not;
             return Ok(());
         }
-        self.jumped = rough == Rough::Jump;
+        self.jumped = rough.jumps();
         if !self.jumped {
             return Ok(());
         }
@@ -5347,17 +5423,19 @@ impl EngineSurface {
         method: HvpMethod,
         step: f64,
     ) -> Result<Vec<Vec<f64>>, SiError> {
+        let refuse = |_: &mut Self, _: &[_], _| Ok(false);
         let along: Vec<Vec<f64>> = loop {
             let step = self.step_factor() * step;
             let products = if method == HvpMethod::TwoCall {
-                self.central_differences(pairs, &[step], step, |_, d, _| energies_fit(d))?
+                self.central_differences(pairs, &[step], step, |_, d, _| energies_fit(d), refuse)?
                     .map(|all| all.into_iter().flatten().collect())
             } else {
                 let widths = [step, 2.0 * step];
-                self.central_differences(pairs, &widths, step, |engine, d, factor| {
+                let fit = |engine: &mut Self, d: &[(Vec<f64>, f64)], factor: f64| {
                     engine.steps_agree(&d[0].0, &d[1].0, factor * step)
-                })?
-                .map(|all| all.iter().map(|d| fourth_order(&d[0], &d[1])).collect())
+                };
+                self.central_differences(pairs, &widths, step, fit, refuse)?
+                    .map(|all| all.iter().map(|d| fourth_order(&d[0], &d[1])).collect())
             };
             if let Some(products) = products {
                 break products;
@@ -5370,18 +5448,41 @@ impl EngineSurface {
     }
 
     /// Products of each pair with the step and with half of it.
+    ///
+    /// A long step alone can keep the energies from fitting their gradients. With `orbit`, the
+    /// one of a rate that has all its products, that does not count against products that agree
+    /// as those of the rate had to, next to a kink of the surface: what the step does to them is
+    /// in the difference with half of it. A shorter step does not help where the kink is on the
+    /// orbit, see [`Self::check_orbit`].
     fn step_pairs(
         &mut self,
         pairs: &[Row],
         method: HvpMethod,
         step: f64,
+        orbit: Option<&dyn Fn(f64) -> Vec<f64>>,
     ) -> Result<Vec<Row>, SiError> {
         let used = if method == HvpMethod::TwoCall { 2 } else { 3 };
+        let mut kink = None;
         let all = loop {
             let step = self.step_factor() * step;
             let widths = [0.5 * step, step, 2.0 * step];
+            let keep = |engine: &mut Self, first: &[(Vec<f64>, f64)], rough: Rough| {
+                let (Some(orbit), [_, run, wide]) = (orbit, first) else {
+                    return Ok(false);
+                };
+                if rough == Rough::Jump || !engine.steps_agree(&run.0, &wide.0, step) {
+                    return Ok(false);
+                }
+                if !rough.jumps() && kink.is_none() {
+                    let at = |share: f64| orbit(share * std::f64::consts::PI);
+                    kink = Some(engine.roughness(&ORBIT_INTERVALS, at)? == Rough::Kink);
+                }
+                let kept = rough == Rough::Kink || kink == Some(true);
+                engine.kept_a_kink |= kept;
+                Ok(kept)
+            };
             let fit = |_: &mut Self, d: &[(Vec<f64>, f64)], _| energies_fit(d);
-            if let Some(all) = self.central_differences(pairs, &widths[..used], step, fit)? {
+            if let Some(all) = self.central_differences(pairs, &widths[..used], step, fit, keep)? {
                 break all;
             }
         };
@@ -5771,15 +5872,29 @@ fn compared_step_error(
         first_step(handle)?;
         return Ok(0.0);
     }
+    let along = match &products {
+        Differenced::Along { orbit, .. } => {
+            lock_engine(handle)?.kept_a_kink = false;
+            Some(*orbit)
+        }
+        _ => None,
+    };
+    let at = along.map(|orbit| {
+        move |angle: f64| {
+            let x = orbit.at_mapped(angle);
+            free.map_or_else(|| x.clone(), |free| free.point(&x))
+        }
+    });
+    let path = at.as_ref().map(|at| at as &dyn Fn(f64) -> Vec<f64>);
     let pairs = |asked: &[Row]| {
         let mut engine = lock_engine(handle)?;
         let Some(free) = free else {
-            return engine.step_pairs(asked, source.method, step);
+            return engine.step_pairs(asked, source.method, step, path);
         };
         let whole = asked
             .iter()
             .map(|(x, v)| (free.point(x), free.direction(v)));
-        let products = engine.step_pairs(&whole.collect::<Vec<_>>(), source.method, step)?;
+        let products = engine.step_pairs(&whole.collect::<Vec<_>>(), source.method, step, path)?;
         let kept = |(run, half): &Row| (free.gradient(run), free.gradient(half));
         Ok(products.iter().map(kept).collect())
     };
@@ -5913,7 +6028,8 @@ fn improve_step(
 ) -> Result<(), SiError> {
     {
         let mut engine = lock_engine(handle)?;
-        if engine.jumped || engine.factor != 1.0 || !engine.can_be_shorter() {
+        let hopeless = engine.jumped || engine.kept_a_kink;
+        if hopeless || engine.factor != 1.0 || !engine.can_be_shorter() {
             return Ok(());
         }
         engine.shorten();
@@ -6372,6 +6488,8 @@ mod tests {
             beads: [256, 512],
             forces: 1000,
             hvps: 5000,
+            pair: Pair::default(),
+            others: None,
             own: Err(SiError::runtime("no orbit")),
         }
     }
@@ -6919,6 +7037,7 @@ mod tests {
                 sought: super::Sought::No,
                 untried: (0.0, Vec::new()),
                 jumped: false,
+                kept_a_kink: false,
                 other_steps: 0,
                 mixed: None,
                 smooth_orbit: false,
@@ -7327,7 +7446,7 @@ mod tests {
             assert_eq!(engine.factor, 1.0);
             let line = |share: f64| vec![0.01 * (2.0 * share - 1.0), 0.0, 0.0];
             let rough = engine.roughness(&LINE_INTERVALS, line).expect("line");
-            assert_eq!(rough, Rough::Jump, "{jump:?}");
+            assert!(rough.jumps(), "{jump:?}");
         }
         quartic::JUMP.set([0.0; 3]);
     }
@@ -7654,6 +7773,90 @@ mod tests {
             if let Some(exact) = certified {
                 let bar = row.stopping_bar.total.expect("a bar");
                 assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
+            }
+        }
+    }
+
+    /// The exact values are integrals over the barrier, without a determinant. A shorter step is
+    /// refused on an orbit with a kink, and helps where the kink is beside the orbit.
+    #[test]
+    fn a_kink_beside_a_sample_of_the_step_error_costs_no_rate() {
+        for (width, kelvin, kink, exact, shorter) in [
+            (0.0197, 260.1, [0.0065, 4.54e-3, 0.0], 27.688_898, false),
+            (0.0137, 588.7, [0.0198, 1.48e-3, 0.0], 7.446_694, true),
+        ] {
+            quartic::JUMP.set(kink);
+            quartic::WIDER.set(width / quartic::NARROW[1]);
+            let mut config = barrier_config(&[kelvin], Strictness::Production);
+            config.determinant = crate::DeterminantRoute::Interpolated;
+            let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+            quartic::JUMP.set([0.0; 3]);
+            quartic::WIDER.set(1.0);
+            let value = row.ln_kappa.expect("a rate");
+            let bar = row.stopping_bar.total.expect("a bar");
+            assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
+            assert!(bar < 6.0e-3, "{bar:e}");
+            assert_eq!(row.evaluations.hvp_step_bohr.is_some(), shorter, "{kelvin}");
+            // No second try, which such a kink refuses.
+            assert_eq!(row.stopping_bar.shorter_step, None);
+        }
+    }
+
+    /// A kink passes for noise of the forces while the levels of the determinant are coarse. In
+    /// the first row it does so in the fit of the Hessians, whose products are smooth. In the
+    /// second one it does in the Hessians themselves, until finer levels show its place.
+    #[test]
+    fn a_kink_that_passes_for_noise_costs_no_rate() {
+        // The exact values are integrals over the barrier, without a determinant.
+        for (width, kelvin, kink, exact) in [
+            (0.0199, 274.8, [0.0150, 1.02e-3, 0.0], 24.568_244),
+            (0.0158, 453.3, [0.0211, 4.02e-3, 0.0], 11.089_543),
+        ] {
+            quartic::JUMP.set(kink);
+            quartic::WIDER.set(width / quartic::NARROW[1]);
+            let mut config = barrier_config(&[kelvin], Strictness::Production);
+            config.determinant = crate::DeterminantRoute::Interpolated;
+            let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+            quartic::JUMP.set([0.0; 3]);
+            quartic::WIDER.set(1.0);
+            let value = row.ln_kappa.expect("a rate");
+            let bar = row.stopping_bar.total.expect("a bar");
+            assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
+            assert!(bar < 3.0e-3, "{bar:e}");
+        }
+    }
+
+    /// The energies fit with no step here, on either side of the barrier.
+    #[test]
+    fn only_a_kink_is_kept_where_no_step_fits() {
+        let orbit = |angle: f64| vec![0.06 * angle.cos(), 0.0, 0.0];
+        // The kink is on the line of the first place and on the orbit.
+        let kink = [0.0065, 4.54e-3, 0.0];
+        for (jump, x, path, kept) in [
+            (kink, 0.0208, true, true),
+            (kink, -0.0208, true, true),
+            (kink, 0.0208, false, false),
+            ([0.0065, 0.0, 0.01], 0.0208, true, false),
+            // The central differences with the step and with twice of it do not agree.
+            ([0.0065, 20.0, 0.0], 0.0208, true, false),
+            // A shorter step helps without a kink on the orbit.
+            ([0.0; 3], 0.0208, true, false),
+        ] {
+            quartic::JUMP.set(jump);
+            quartic::WIDER.set(0.0197 / quartic::NARROW[1]);
+            let mut engine = quartic::narrow_barrier();
+            engine.own_step = true;
+            engine.largest_curvature = 74.0;
+            let row = [(vec![x, 0.0, 0.0], vec![1.0, 0.0, 0.0])];
+            let path = path.then_some(&orbit as &dyn Fn(f64) -> Vec<f64>);
+            let found = engine.step_pairs(&row, HvpMethod::FourCall, FOUR_CALL_STEP_BOHR, path);
+            quartic::JUMP.set([0.0; 3]);
+            quartic::WIDER.set(1.0);
+            assert_eq!(found.is_ok(), kept, "{jump:?} {x}");
+            if let Ok(found) = found {
+                let (run, half) = &found[0];
+                assert!((run[0] - half[0]).abs() > 1.0e-3, "{found:?}");
+                assert!(!engine.jumped && engine.factor == 1.0);
             }
         }
     }
@@ -8141,7 +8344,7 @@ mod tests {
         let pair = |engine: &mut EngineSurface, method| {
             let row = [(x.to_vec(), v.to_vec())];
             engine
-                .step_pairs(&row, method, 1.0e-2)
+                .step_pairs(&row, method, 1.0e-2, None)
                 .expect("pair")
                 .remove(0)
         };
@@ -8365,6 +8568,7 @@ mod tests {
             refusal: None,
             recommended: None,
             unsettled: None,
+            bend_left_out: None,
             warning: None,
             uniform: None,
             plain_refusal: None,
@@ -8667,6 +8871,90 @@ mod tests {
                 assert_eq!(more.is_some(), bar.is_some());
                 assert!((more.unwrap_or(0.0) - bar.unwrap_or(0.0)).abs() < 1.0e-12);
             }
+        }
+    }
+
+    /// The uniform rate of the first of `temperatures` on an Eckart barrier with its
+    /// crossover at 300 K, whose plain orbit `spoil` can change. The search for the
+    /// shared orbit `n`, counted from one, fails where `fails(n)`.
+    fn uniform_with_shared_orbits(
+        temperatures: &[f64],
+        spoil: impl Fn(&mut ColdRate),
+        fails: impl Fn(usize) -> bool,
+    ) -> UniformSummary {
+        let config: WorkflowConfig = toml::from_str(&format!(
+            "schema_version = 1\ntemperatures = {temperatures:?}\nuniform = false\n\
+             [system]\nname = \"eckart\"\n\
+             [pes]\nkind = \"eckart\"\nopacity = 12.0\ncrossover_temperature = 300.0\n"
+        ))
+        .expect("config");
+        let mut barrier = crate::Eckart::from_opacity(12.0, 300.0).expect("barrier");
+        let masses = [barrier.mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0],
+            e_ts: barrier.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let mut report = execute(&config, WorkflowCommand::Rate).expect("report");
+        let config = WorkflowConfig {
+            uniform: Some(true),
+            ..config
+        };
+        let beta = 1.0 / (KB_DEFAULT * temperatures[0]);
+        let mut orbit =
+            crate::cold_ln_kappa_with_options(&mut barrier, &system, beta, eckart_options(&config))
+                .expect("orbit");
+        spoil(&mut orbit);
+        let asked = std::cell::Cell::new(0);
+        let options = || {
+            asked.set(asked.get() + 1);
+            ColdOptions {
+                ln_kappa_target: if fails(asked.get()) {
+                    1.0e-300
+                } else {
+                    target(&config)
+                },
+                ..eckart_options(&config)
+            }
+        };
+        crossover::add_uniform(
+            &config,
+            &mut barrier,
+            &system,
+            &saddle::Left::default(),
+            options,
+            vec![Some(orbit)],
+            &[],
+            &mut None,
+            &mut report,
+            &mut |_| SurfaceSnapshot::default(),
+        );
+        report.results.swap_remove(0).uniform.expect("uniform")
+    }
+
+    /// A row whose own orbit gives no uniform rate takes it from the shared orbits,
+    /// also when no other row has asked for them.
+    #[test]
+    fn a_row_alone_has_the_uniform_rate_that_it_has_in_a_list() {
+        let rate = |temperatures: &[f64]| {
+            // The orbit lies above the barrier now, and is refused. The four usual
+            // orbits are found, and no closer one.
+            let above = |orbit: &mut ColdRate| orbit.b_int = orbit.action - 1.0;
+            let found = uniform_with_shared_orbits(temperatures, above, |asked| asked > 4);
+            (found.ln_kappa, found.bar.total)
+        };
+        assert_eq!(rate(&[240.0]), rate(&[240.0, 330.0]));
+    }
+
+    /// Where the usual orbits give no rate, a row next to the crossover takes it from
+    /// the closer ones and not from its own orbit, which would start with a step.
+    #[test]
+    fn closer_orbits_go_before_the_own_one_next_to_the_crossover() {
+        for (ratio, shared) in [(1.10, true), (1.20, true), (1.25, false)] {
+            let found = uniform_with_shared_orbits(&[300.0 / ratio], |_| {}, |asked| asked <= 4);
+            assert_eq!(found.own.is_none(), shared, "{ratio}: {found:?}");
         }
     }
 
@@ -9070,6 +9358,7 @@ mod tests {
             refusal,
             recommended: None,
             unsettled: None,
+            bend_left_out: None,
             warning: None,
             uniform: None,
             plain_refusal: None,

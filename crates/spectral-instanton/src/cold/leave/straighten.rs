@@ -417,7 +417,9 @@ mod tests {
         second: f64,
         /// Typical error of a component of the gradient in hartree/bohr.
         noise: f64,
-        /// The same for an error across the line that is the same at every geometry.
+        /// Which draw of that error.
+        seed: u32,
+        /// Size of an error across the line that is the same at every geometry.
         push: f64,
     }
 
@@ -429,12 +431,14 @@ mod tests {
             second: -0.046,
             noise: 0.0,
             push: 0.0,
+            seed: 1,
         };
         const STRAIGHTENS: Self = Self {
             first: -0.01,
             second: 0.05,
             noise: 0.0,
             push: 0.0,
+            seed: 1,
         };
 
         fn saddle(&self) -> [f64; 9] {
@@ -554,7 +558,7 @@ mod tests {
             let all: Vec<_> = (xs.chunks_exact(n_dof))
                 .map(|x| {
                     let mut at = self.at(x, &[0.0; 9]);
-                    add_noise(x, &mut at.1, self.noise, 1);
+                    add_noise(x, &mut at.1, self.noise, self.seed);
                     for (atom, share) in [0.5, -1.0, 0.5].into_iter().enumerate() {
                         at.1[3 * atom] += share * self.push;
                     }
@@ -620,30 +624,46 @@ mod tests {
     /// Noise moves the atoms of both orbits here as far off the line as a bend does. The
     /// first orbit is straight and has two rotations. The second one is bent in truth
     /// and has three.
+    ///
+    /// The bar holds four root mean squares of eight draws, and a Student variable is
+    /// above that once in 250 rates. So a miss among the 48 draws of an orbit is no
+    /// fault. More than two come by chance once in 1000 such sets, and one of twice the
+    /// bar once in 20 000 rates. A bar without the noise of the products, or without that
+    /// of the orbit, is refused here.
     #[test]
     fn noise_hides_no_shape_of_an_orbit_about_to_bend() -> Result<(), SiError> {
-        for (ratio, straight, least) in [(1.044, true, 6), (1.036, false, 4)] {
+        const DRAWS: u32 = 6;
+        const MISSES: usize = 2;
+        for (ratio, straight, least) in [(1.044, true, 36), (1.036, false, 24)] {
             let clean = Row::STRAIGHTENS.rate(ratio, ColdRotors::Any)?.0.log_kappa;
-            let mut rates = 0;
-            for noise in (5..13).map(|at| 2.0e-7 * f64::from(at)) {
+            let (mut rates, mut missed) = (0, Vec::new());
+            for (seed, step) in (1..=DRAWS).flat_map(|seed| (5..13).map(move |at| (seed, at))) {
+                let noise = 2.0e-7 * f64::from(step);
                 let noisy = Row {
                     noise,
+                    seed,
                     ..Row::STRAIGHTENS
                 };
                 let Ok((rate, shift)) = noisy.rate_and_shift(ratio, ColdRotors::Any) else {
                     continue;
                 };
                 let (found, bar) = (rate.log_kappa, rate.bar);
-                assert_eq!(rate.linear, Some(straight), "{ratio}, {noise:e}");
-                assert!(
-                    (found - clean).abs() <= bar,
-                    "{ratio}, {noise:e}: {found} ± {bar}, {clean} without noise"
-                );
+                let row = format!("{ratio}, {noise:e}, draw {seed}: {found} ± {bar}, {clean}");
+                assert_eq!(rate.linear, Some(straight), "{row}");
                 // Only the straight orbit has another shape than the saddle.
-                assert_eq!(matches!(shift, Ok(None)), !straight, "{ratio}, {noise:e}");
+                assert_eq!(matches!(shift, Ok(None)), !straight, "{row}");
+                let error = (found - clean).abs();
+                assert!(error <= 2.0 * bar, "{row}");
+                if !(error <= bar) {
+                    missed.push(row);
+                }
                 rates += 1;
             }
             assert!(rates >= least, "{ratio}: {rates} rates");
+            assert!(
+                missed.len() <= MISSES,
+                "{rates} rates, outside: {missed:#?}"
+            );
         }
         Ok(())
     }
@@ -699,6 +719,7 @@ mod tests {
             second: -0.01,
             noise,
             push: 0.0,
+            seed: 1,
         };
         let clean = slightly(0.0).rate(1.6, ColdRotors::Any)?.0.log_kappa;
         let mut rates = 0;

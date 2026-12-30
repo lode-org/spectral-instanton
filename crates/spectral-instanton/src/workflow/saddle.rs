@@ -926,6 +926,7 @@ pub(super) mod tests {
     use super::*;
     use crate::cbe::AMU;
     use crate::held::FreeSurface;
+    use crate::pes::noise_place;
     use crate::{PesDeriv, KB_DEFAULT};
 
     /// Barrier of an atom along x with a stiff and a soft mode across it. The
@@ -956,7 +957,7 @@ pub(super) mod tests {
 
         fn error(&self, x: &[f64], component: u64) -> f64 {
             let mut bits = x.iter().fold(component, |hash, x| {
-                (hash ^ x.to_bits())
+                (hash ^ noise_place(*x))
                     .wrapping_mul(0x9E37_79B9_7F4A_7C15)
                     .rotate_left(29)
             });

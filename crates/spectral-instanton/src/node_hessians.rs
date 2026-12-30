@@ -1474,6 +1474,10 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         self.noise.is_some_and(|noise| noise.open)
     }
 
+    fn products_are_smooth(&self) -> bool {
+        !self.active && self.surface.products_are_smooth()
+    }
+
     fn product_noise(&self) -> Option<f64> {
         self.surface.product_noise()
     }

@@ -4108,7 +4108,7 @@ No rate is changed where =level_bar_hartree= is =kT= or more. Many fitted surfac
 | =evaluations=       | Gradients, products and whole Hessians of this row on top of =evaluations= and =crossover.evaluations=. |
 | =refusal=           | Why there is no uniform rate, or null.                                                                                                     |
 
-*Two sources at and above the crossover.* The rate from the barrier top needs no orbit. It is taken where the orbits give no rate and where its bar is smaller. Two rates from different sources differ by less than the sum of their bars. A purely parabolic barrier has no orbits, and only this source gives its rate. The parts of the bar then mean:
+*Two sources at and above the crossover.* The rate from the barrier top needs no orbit. It is taken where the orbits give no rate and where its bar is smaller. Two rates from different sources differ by less than the sum of their bars. A purely parabolic barrier has no orbits, and only this source gives its rate. At and below its crossover temperature it has no finite rate. With =uniform= the row is then refused at once with the kind =parabolic-barrier=. The barrier counts as a parabola where the slope at depths of 4 to 1024 $k_B T_c$ below the saddle, on both sides, is that of the parabola to 1 %. This takes one or two gradients for any other barrier and ten for a parabola, and only in a run with a row at or below the crossover. The parts of the bar then mean:
 
 - =bar.next_order=: the next order in the energy along the path and in the modes across it.
 - =bar.continuation=: how far the energy along the unstable mode is from a polynomial of fourth order.
@@ -4244,7 +4244,7 @@ Where the plain rate was refused each of these fields is null.
 ** =refusal= and =plain_refusal=
 | Field    | Meaning                                                                                                                                                      |
 |----------+--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =insufficient-memory=, =force-noise=, =numerical-refusal=. |
+| =kind=   | One of =invalid-input=, =morse-index=, =outside-prediction-support=, =non-convergence=, =insufficient-resolution=, =route-unavailable=, =insufficient-memory=, =force-noise=, =parabolic-barrier=, =numerical-refusal=. |
 | =reason= | The message of the underlying error.                                                                                                                         |
 
 * Rate constants

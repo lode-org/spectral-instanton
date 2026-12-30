@@ -10,7 +10,7 @@ use super::{
     effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
     surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
     SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
-    FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
+    FORCE_JUMP_SHARE, FORCE_NOISE, PARABOLIC_BARRIER, REFUSED_TOO, UNCERTAIN,
 };
 use crate::barrier_top::{BarrierTop, Shift, TopRate};
 use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
@@ -81,6 +81,14 @@ pub struct PathSummary {
 }
 
 impl CrossoverSummary {
+    /// The calls that measured the saddle, before the rows.
+    pub(super) fn of_saddle(evaluations: UniformCalls) -> Self {
+        Self {
+            evaluations,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn count(&mut self, calls: UniformCalls) {
         self.evaluations.add(calls);
     }
@@ -402,6 +410,11 @@ pub(super) fn integrated_formula(row: &RateRecord) -> Option<Formula> {
     }
 }
 
+/// Whether [`add_uniform`] gives the rows a uniform rate.
+pub(super) fn runs(config: &WorkflowConfig, command: WorkflowCommand) -> bool {
+    is_asked(config) && command != WorkflowCommand::Orbit
+}
+
 /// `ln κ` integrated over the soft mode of the row, with its formula and bar.
 /// The bar is `None` where a part of it is unknown.
 fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, Option<f64>)> {
@@ -608,13 +621,18 @@ pub(super) fn add_uniform<P: Pes>(
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
 ) {
-    if !is_asked(config) || report.command == WorkflowCommand::Orbit {
+    if !runs(config, report.command) {
         return;
     }
     let started = Instant::now();
-    let mut summary = CrossoverSummary::default();
     let (found, calls) = counted(pes, monitor, |pes| known_saddle(pes, system, saddle));
-    summary.evaluations = calls;
+    let mut summary = match report.crossover.take() {
+        Some(mut summary) => {
+            summary.count(calls);
+            summary
+        }
+        None => CrossoverSummary::of_saddle(calls),
+    };
     let found = found.and_then(|modes| Ok((crossover_beta_of(&modes)?, modes)));
     let (beta_c, modes) = match found {
         Ok(found) => found,
@@ -650,7 +668,8 @@ pub(super) fn add_uniform<P: Pes>(
     for i in order {
         let row = &report.results[i];
         let beta = beta_of(row);
-        if integrated_formula(row).is_none() && beta < COVERED * beta_c {
+        let covered = integrated_formula(row).is_none() && !is_below_a_parabola(row);
+        if covered && beta < COVERED * beta_c {
             let rests = beta <= beta_c;
             from_top[i] = tops.look(pes, system, &modes, beta, rests, left, monitor);
         }
@@ -662,7 +681,9 @@ pub(super) fn add_uniform<P: Pes>(
         .iter()
         .zip(&from_top)
         .enumerate()
-        .filter(|(_, (row, _))| integrated_formula(row).is_none() && !has_noisy_forces(row))
+        .filter(|(_, (row, _))| {
+            integrated_formula(row).is_none() && !has_noisy_forces(row) && !is_below_a_parabola(row)
+        })
         .any(|(at, (row, top))| {
             let ratio = beta_of(row) / beta_c;
             if is_lost(at, ratio) || top.needs_no_orbits() {
@@ -697,6 +718,8 @@ pub(super) fn add_uniform<P: Pes>(
             )
         } else if has_noisy_forces(row) {
             Err("the forces of the surface are too noisy for an orbit".to_string())
+        } else if is_below_a_parabola(row) {
+            Err("a parabola has no orbit".to_string())
         } else {
             let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
             let is_near = ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio);
@@ -878,6 +901,11 @@ fn lacks_uniform(row: &RateRecord) -> bool {
 /// A refusal for noise holds for the orbits of the crossover too.
 fn has_noisy_forces(row: &RateRecord) -> bool {
     (row.refusal.as_ref()).is_some_and(|refusal| refusal.kind == FORCE_NOISE)
+}
+
+/// Whether no search can find an orbit for the row.
+fn is_below_a_parabola(row: &RateRecord) -> bool {
+    (row.refusal.as_ref()).is_some_and(|refusal| refusal.kind == PARABOLIC_BARRIER)
 }
 
 /// What the saddle alone gives.

@@ -75,6 +75,42 @@ const AS_LARGE: f64 = 0.97;
 /// factor has a pole at 2.
 const COLDEST_HELD: f64 = 1.5;
 
+/// Depths below the saddle, in `k_B T_c`, at which [`is_a_parabola`] compares the slope.
+/// A Gaussian barrier fails at the first one unless it is 200 of these high, and at
+/// the last one unless it is 50,000 high.
+const DEPTHS: [f64; 5] = [4.0, 16.0, 64.0, 256.0, 1024.0];
+/// Largest distance of that slope from the one of the parabola, as a share of it. The
+/// curvature at the saddle has an error too, and so have forces with noise.
+const SAME_SLOPE: f64 = 1e-2;
+
+/// Whether the barrier is a parabola on both sides, as deep down as [`DEPTHS`]. No
+/// orbit exists there at any temperature. Any other barrier takes one or two gradients.
+pub(crate) fn is_a_parabola<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    modes: &SaddleModes,
+) -> Result<bool, SiError> {
+    let frame = Frame::new(system, modes);
+    if frame.has_one_unstable_mode().is_err() {
+        return Ok(false);
+    }
+    let omega = frame.omega();
+    for depth in DEPTHS {
+        let far = (depth / (PI * omega)).sqrt();
+        for side in [far, -far] {
+            let mut at = vec![0.0; frame.len()];
+            at[0] = side;
+            let (_, slope) = frame.energy_and_slope(pes, system.e_ts, &at)?;
+            let along = slope[0] + omega * omega * side;
+            let across = slope[1..].iter().map(|slope| slope * slope).sum::<f64>();
+            if along.hypot(across.sqrt()) > SAME_SLOPE * omega * omega * far {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Parts of the error estimate of [`BarrierTop::rate`]. None is a bound.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct TopBar {
@@ -2274,6 +2310,57 @@ pub(crate) mod tests {
                 assert!(rate.bar.total() < 0.1, "{place}");
             }
         }
+    }
+
+    /// Whether `along`, with a mode across it that is `coupling` times `x²` away from
+    /// its minimum, counts as a parabola, and the gradients that this took.
+    fn counts_as_a_parabola(along: impl Fn(f64) -> [f64; 3], coupling: f64) -> (bool, usize) {
+        let gradients = std::cell::Cell::new(0);
+        let mut surface = Surface::new(|x: &[f64]| {
+            gradients.set(gradients.get() + 1);
+            let shift = [
+                -coupling * x[0] * x[0],
+                -2.0 * coupling * x[0],
+                -2.0 * coupling,
+            ];
+            plane([along(x[0]), shift, [0.5, 0.0, 0.0]], x[1])
+        });
+        let system = system(&[1.0; 2], &[0.0; 2], along(0.0)[0], false);
+        let modes = known_saddle(&mut surface, &system, &mut None).expect("modes");
+        gradients.set(0);
+        let found = is_a_parabola(&mut surface, &system, &modes).expect("gradients");
+        (found, gradients.get())
+    }
+
+    #[test]
+    fn only_a_barrier_that_never_bends_counts_as_a_parabola() {
+        let parabola = |x: f64| [-0.5 * x * x, -x, -1.0];
+        assert_eq!(counts_as_a_parabola(parabola, 0.0), (true, 10));
+        assert_eq!(counts_as_a_parabola(parabola, 0.1), (false, 1));
+        // `V''` is -1 at the top of each, and `k_B T_c` is 1/2π.
+        let gauss = |height: f64| {
+            move |x: f64| {
+                let top = height * (-0.5 * x * x / height).exp();
+                [
+                    top,
+                    -x * top / height,
+                    (x * x / height - 1.0) * top / height,
+                ]
+            }
+        };
+        for (opacity, gradients) in [(5.0, 1), (60.0, 1), (1000.0, 3)] {
+            let found = counts_as_a_parabola(gauss(opacity / (2.0 * PI)), 0.0);
+            assert_eq!(found, (false, gradients), "{opacity}");
+        }
+        // The same top as the parabola, and flat from 100 `k_B T_c` down.
+        let cut = (200.0 / (2.0 * PI)).sqrt();
+        let flat = |x: f64| match x.abs() < cut {
+            true => parabola(x),
+            false => [-0.5 * cut * cut, 0.0, 0.0],
+        };
+        assert!(!counts_as_a_parabola(flat, 0.0).0);
+        let one_side = |x: f64| if x > 0.0 { parabola(x) } else { flat(x) };
+        assert!(!counts_as_a_parabola(one_side, 0.0).0);
     }
 
     /// The orbits of a parabola would be searched for without end.

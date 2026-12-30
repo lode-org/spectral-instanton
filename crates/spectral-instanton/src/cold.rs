@@ -25,6 +25,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rgmin::root::RootError;
@@ -8483,6 +8484,10 @@ impl Pes for CountedPes<'_> {
         self.inner.shorten_a_mixed_step()
     }
 
+    fn kick_choice(&self) -> Option<Rc<Cell<crate::pes::KickChoice>>> {
+        self.inner.kick_choice()
+    }
+
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let product = self.inner.independent_product(x, v);
         if !matches!(product, Ok(None)) {
@@ -8847,7 +8852,6 @@ fn observed_rate<P: Pes>(
             fluctuation: options.fluctuation,
             curvature: options.curvature,
             flow_gate: options.certify.jacobi_flow,
-            without_kicks: false,
         },
         hill,
     )
@@ -9115,7 +9119,6 @@ pub fn cold_ln_kappa_step_pair<P: HessianStepPair>(
                 fluctuation,
                 curvature,
                 flow_gate: false,
-                without_kicks: false,
             },
         )
     };
@@ -9842,7 +9845,6 @@ fn correct_seeded_rate<P: Pes>(
             fluctuation: ColdFluctuation::Shooting,
             curvature: ColdCurvature::Surface,
             flow_gate,
-            without_kicks: false,
         },
     )
 }
@@ -11719,7 +11721,6 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
             fluctuation: ColdFluctuation::Shooting,
             curvature: ColdCurvature::Surface,
             flow_gate: false,
-            without_kicks: false,
         },
     )?;
     if !(rate.log_kappa.is_finite() && rate.bar.is_finite() && rate.bar >= 0.0) {
@@ -12108,7 +12109,6 @@ fn cold_ln_kappa_tangent<P: Pes>(
             fluctuation: ColdFluctuation::Shooting,
             curvature: options.curvature,
             flow_gate: options.certify.jacobi_flow,
-            without_kicks: false,
         },
     )
 }
@@ -13463,9 +13463,6 @@ struct FinishParams<'a, 's> {
     fluctuation: ColdFluctuation,
     curvature: ColdCurvature,
     flow_gate: bool,
-    /// Whether the determinant takes the path as one without a jump of the
-    /// force. What the jumps can do to it then goes into the bar.
-    without_kicks: bool,
 }
 
 fn finish<P: Pes>(pes: &mut P, params: FinishParams<'_, '_>) -> Result<ColdRate, SiError> {
@@ -13567,31 +13564,38 @@ fn finish_with_hill<P: Pes>(
     params: FinishParams<'_, '_>,
     hill: HillHessian,
 ) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
-    let kicked = Cell::new(false);
-    match finish_once(pes, params, hill, &kicked) {
-        // The grid that a kick needs, or the kick itself, can leave a table that
-        // does not converge where that of a smooth path does.
-        Err(refusal @ SiError::Sector(_)) if kicked.get() => {
-            eprintln!(
-                "sector determinant: leaving out the kicks of the force, with them it gave: {refusal}"
-            );
-            let params = FinishParams {
-                without_kicks: true,
-                ..params
-            };
-            finish_once(pes, params, hill, &kicked)
+    let asked = pes.kick_choice();
+    let kicked = asked.as_ref().and_then(|asked| asked.get().kicked);
+    let other = Cell::new(None);
+    let found = finish_once(pes, params, hill, kicked, &other);
+    if let Some(asked) = asked {
+        let choice = asked.get();
+        asked.set(crate::pes::KickChoice {
+            other: choice.other.or(other.get()),
+            ..choice
+        });
+        return found;
+    }
+    // The grid that a kick needs, or the kick itself, can leave a table that does
+    // not converge where that of a smooth path does. And a small jump that was
+    // left out can keep the table of the smooth path from converging.
+    match (found, other.get()) {
+        (Err(refusal @ SiError::Sector(_)), Some(kicked)) => {
+            crate::pes::KickChoice::announce(kicked, &refusal);
+            finish_once(pes, params, hill, Some(kicked), &other)
         }
-        found => found,
+        (found, _) => found,
     }
 }
 
-/// [`finish_with_hill`] with one choice of the kicks. `kicked` says whether the
-/// determinant has some and may be asked for without them.
+/// [`finish_with_hill`] with the choice `kicked` of [`crate::pes::KickChoice`].
+/// `other` gets the choice to try next where this one is refused, if there is one.
 fn finish_once<P: Pes>(
     pes: &mut P,
     params: FinishParams<'_, '_>,
     hill: HillHessian,
-    kicked: &Cell<bool>,
+    kicked: Option<bool>,
+    other: &Cell<Option<bool>>,
 ) -> Result<(ColdRate, crate::lobatto_cert::CertificateSlot), SiError> {
     if params.determinant == ColdDeterminant::ChirpLogDomain
         && params.sector_options.fairgrieve_jepson
@@ -13614,7 +13618,6 @@ fn finish_once<P: Pes>(
         fluctuation,
         curvature,
         flow_gate,
-        without_kicks,
     } = params;
     let ColdOrbit {
         saddle,
@@ -13699,7 +13702,7 @@ fn finish_once<P: Pes>(
         &crate::step_error::Orbit::new(&point.coeff, point.k_count, local.grid.map),
         beta,
         tol,
-        without_kicks,
+        kicked,
     );
     let velocity = chirp::grid_series(&point.coeff, point.k_count, masses.len(), &local.grid, 1)?;
     let steps = kicks.steps_of_the_slope(&point.coeff, point.k_count, local.grid.map, masses.len());
@@ -13708,7 +13711,7 @@ fn finish_once<P: Pes>(
     if !takes_kicks {
         kicks.take_none();
     }
-    kicked.set(kicks.any(true));
+    other.set(kicks.other.filter(|_| takes_kicks));
     pes.set_phase(Phase::Orbit);
     let mut turns_freely = NodeHessians::<P>::turns_freely(pes, system.molecule);
     let mut at_nodes: Option<(NodalCurvature, Vec<f64>)> = None;
@@ -14418,15 +14421,17 @@ fn finish_once<P: Pes>(
                     };
                     // Products with different steps leave a table without a series,
                     // or pass for noise. A row without a determinant then starts
-                    // again, and nothing measured before that counts.
+                    // again, and nothing measured before that counts. A small jump
+                    // that was left out can do the same, so it is taken first.
                     let starts_again = Cell::new(false);
+                    let takes_them_next = kicked.is_none() && other.get() == Some(true);
                     let has_one = Cell::new(false);
                     let shortens = |pes: &mut NodeHessians<'_, dyn Pes>, error: &SiError| {
                         let scatters = error.has_no_series() || error.is_product_noise();
-                        let asks = scatters && !has_one.get();
+                        let asks = scatters && !has_one.get() && !takes_them_next;
                         starts_again.set(asks && pes.shorten_a_mixed_step()?);
                         if starts_again.get() {
-                            kicked.set(false);
+                            other.set(None);
                         }
                         Ok::<_, SiError>(starts_again.get())
                     };
@@ -14769,7 +14774,7 @@ fn finish_once<P: Pes>(
         let moved = orbit.corrected(pes, system, principal_axes, correction, det_hvps)?;
         if let Some(mut orbit) = moved {
             orbit.forces += kicks.calls.forces + pushes;
-            kicked.set(false);
+            other.set(None);
             // The wrapper above is rebuilt on the surface underneath, so a
             // corrected orbit does not nest another NodeHessians.
             return finish_with_hill(
@@ -27820,7 +27825,6 @@ pub(crate) mod tests {
                     fluctuation: ColdFluctuation::Shooting,
                     curvature: ColdCurvature::Surface,
                     flow_gate: false,
-                    without_kicks: false,
                 },
             )
         };
@@ -27882,7 +27886,6 @@ pub(crate) mod tests {
                 fluctuation: ColdFluctuation::Shooting,
                 curvature: ColdCurvature::Surface,
                 flow_gate: false,
-                without_kicks: false,
             },
         )?;
         let error = (rate.log_kappa - exact).abs();
@@ -28981,7 +28984,6 @@ pub(crate) mod tests {
                 fluctuation: ColdFluctuation::Shooting,
                 curvature: ColdCurvature::Surface,
                 flow_gate: false,
-                without_kicks: false,
             },
         );
         assert!(
@@ -35800,7 +35802,6 @@ pub(crate) mod tests {
                     fluctuation: ColdFluctuation::Shooting,
                     curvature: ColdCurvature::Surface,
                     flow_gate: false,
-                    without_kicks: false,
                 },
             ) {
                 Err(SiError::Index { .. }) => {}
@@ -36114,7 +36115,6 @@ pub(crate) mod tests {
                     fluctuation,
                     curvature,
                     flow_gate,
-                    without_kicks: false,
                 },
             )
         };
@@ -38040,7 +38040,6 @@ pub(crate) mod tests {
                         fluctuation: ColdFluctuation::Shooting,
                         curvature: ColdCurvature::Surface,
                         flow_gate: false,
-                        without_kicks: false,
                     },
                 )
             };
@@ -40270,7 +40269,6 @@ pub(crate) mod tests {
                 fluctuation: ColdFluctuation::DtnPanels,
                 curvature: ColdCurvature::Surface,
                 flow_gate: true,
-                without_kicks: false,
             },
         )
         .expect_err("finish refuses the flow gate on panels");
@@ -41384,7 +41382,6 @@ pub(crate) mod tests {
                 fluctuation: ColdFluctuation::Shooting,
                 curvature: ColdCurvature::Surface,
                 flow_gate: false,
-                without_kicks: false,
             },
         );
         assert!(
@@ -42116,7 +42113,6 @@ pub(crate) mod tests {
                 fluctuation: ColdFluctuation::Shooting,
                 curvature: ColdCurvature::Surface,
                 flow_gate: false,
-                without_kicks: false,
             },
         )
         .expect_err("finish refuses the combination on its own");
@@ -42140,7 +42136,6 @@ pub(crate) mod tests {
                 fluctuation: ColdFluctuation::Shooting,
                 curvature: ColdCurvature::Surface,
                 flow_gate: false,
-                without_kicks: false,
             },
         );
         match continued {
@@ -45708,7 +45703,6 @@ pub(crate) mod tests {
                 fluctuation: ColdFluctuation::Shooting,
                 curvature: ColdCurvature::Surface,
                 flow_gate: false,
-                without_kicks: false,
             },
         )
     }

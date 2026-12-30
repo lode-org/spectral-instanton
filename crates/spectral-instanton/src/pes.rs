@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::fmt;
+use std::rc::Rc;
 
 use maryada::IntervalOps;
 
@@ -135,6 +137,30 @@ pub struct PesDeriv {
     pub hessian: Option<Vec<f64>>,
 }
 
+/// Whether a determinant takes the jumps of the force, [`Pes::kick_choice`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KickChoice {
+    /// Without them it takes the path as a smooth one, and what they can do to it
+    /// goes into the bar. `None` leaves out only small ones.
+    pub kicked: Option<bool>,
+    /// The other choice, from a determinant whose orbit crosses such a jump.
+    pub other: Option<bool>,
+}
+
+impl KickChoice {
+    pub(crate) fn announce(kicked: bool, refusal: &SiError) {
+        let (now, before) = if kicked {
+            ("with", "without")
+        } else {
+            ("without", "with")
+        };
+        eprintln!(
+            "sector determinant: once more {now} the kicks of the force, {before} them it gave: {refusal}"
+        );
+    }
+}
+
 /// Python `pes(xs, deriv)` with `xs` of shape `(n_geom, n_dof)` and `deriv` in {0, 1, 2}.
 ///
 /// A thread-local surface plugs in here. An rgpot CPMD evaluator and a gpridge
@@ -225,6 +251,13 @@ pub trait Pes {
     /// rate, so the caller refuses and the row starts again.
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         Ok(false)
+    }
+
+    /// Where the caller tries the determinant with and without the jumps of the
+    /// force, the choice for the next one. `None` leaves that to the determinant.
+    #[doc(hidden)]
+    fn kick_choice(&self) -> Option<Rc<Cell<KickChoice>>> {
+        None
     }
 
     /// The whole Hessian at `x`, row-major, from a surface that makes one for
@@ -618,6 +651,10 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).shorten_a_mixed_step()
     }
 
+    fn kick_choice(&self) -> Option<Rc<Cell<KickChoice>>> {
+        (**self).kick_choice()
+    }
+
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         (**self).whole_hessian(x)
     }
@@ -847,6 +884,10 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.shorten_a_mixed_step()
     }
 
+    fn kick_choice(&self) -> Option<Rc<Cell<KickChoice>>> {
+        self.surface.kick_choice()
+    }
+
     fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
         self.surface.product(x, v)
     }
@@ -1049,6 +1090,10 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
+    }
+
+    fn kick_choice(&self) -> Option<Rc<Cell<KickChoice>>> {
+        self.surface.kick_choice()
     }
 
     fn try_evaluate(
@@ -2059,6 +2104,16 @@ mod tests {
             Ok(false)
         }
 
+        fn kick_choice(&self) -> Option<Rc<Cell<KickChoice>>> {
+            self.hear("kick_choice");
+            None
+        }
+
+        fn gradient_is_smooth(&self) -> bool {
+            self.hear("gradient_is_smooth");
+            true
+        }
+
         fn noise_is_open(&self) -> bool {
             self.hear("noise_is_open");
             true
@@ -2202,6 +2257,8 @@ mod tests {
         pes.expect_independent_products(&mut std::iter::empty());
         pes.expect_jumps(&[]);
         let _ = pes.shorten_a_mixed_step();
+        pes.kick_choice();
+        pes.gradient_is_smooth();
         pes.noise_is_open();
         pes.products_are_smooth();
         pes.product_noise();
@@ -2229,7 +2286,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 36);
+        assert_eq!(methods.len(), 38);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();

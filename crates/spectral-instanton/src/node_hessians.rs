@@ -23,16 +23,19 @@
 //! does not show it either. After [`Pes::measure_again`] the independent
 //! products come from Hessians that the surface measured in its second way.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
+use std::rc::Rc;
 
 use rgsafemath_core::dot2;
 
 use crate::carried::{invariant_hessian, rigid_basis, rigid_columns, NodalCurvature};
 use crate::error::SiError;
 use crate::pes::{
-    dense_hessian, whole_hessian, BernsteinOrbit, DirectionalProduct, Pes, PesDeriv, Phase,
+    dense_hessian, whole_hessian, BernsteinOrbit, DirectionalProduct, KickChoice, Pes, PesDeriv,
+    Phase,
 };
 use crate::rigid::RigidSymmetry;
 
@@ -1323,6 +1326,10 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
+    }
+
+    fn kick_choice(&self) -> Option<Rc<Cell<KickChoice>>> {
+        self.surface.kick_choice()
     }
 
     fn try_evaluate(

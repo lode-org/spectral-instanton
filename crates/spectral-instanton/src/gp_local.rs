@@ -27,8 +27,10 @@
 //! `d` coordinates into the `D = 3 n_atoms` Cartesian layout the process
 //! requires, flat in the orthogonal directions, and takes the answers back.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::cbe::saddle_modes;
@@ -38,7 +40,7 @@ use crate::goal_acquisition::select_rate_directed_nodes;
 use crate::gpridge::{GpCurvaturePes, GpStats, GpTimers, TRAINS_SECOND_DERIVATIVES};
 use crate::hill::action_tolerance;
 use crate::orbit::{scan_until_slope_rises, OrbitSeed};
-use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{DirectionalProduct, KickChoice, Pes, PesDeriv, Phase};
 
 /// An orthonormal affine chart `R = origin + A q` from `d` coordinates into
 /// `D`. `basis` is `A`, row-major `D x d`.
@@ -465,6 +467,14 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.inner.shorten_a_mixed_step()
+    }
+
+    fn kick_choice(&self) -> Option<Rc<Cell<KickChoice>>> {
+        self.inner.kick_choice()
+    }
+
+    fn gradient_is_smooth(&self) -> bool {
+        self.inner.gradient_is_smooth()
     }
 
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {

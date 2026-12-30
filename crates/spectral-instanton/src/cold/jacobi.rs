@@ -1164,7 +1164,6 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             fluctuation: ColdFluctuation::Shooting,
             curvature: options.curvature,
             flow_gate: options.certify.jacobi_flow,
-            without_kicks: false,
         },
     )?;
     let delta_beta = beta - beta_orbit;

@@ -44,7 +44,9 @@
 //! a mirror plane leaves. The relaxed rings are followed outwards with
 //! [`rgmin::continuation`].
 
+use std::cell::Cell;
 use std::f64::consts::PI;
+use std::rc::Rc;
 
 use rgmin::continuation::{
     continue_natural, Advance, ContinuationError, Leg, NaturalBranch, NaturalOptions,
@@ -61,7 +63,8 @@ use crate::cold::{
 use crate::error::SiError;
 use crate::node_hessians::{rigid_motions_are_free, NodeHessians};
 use crate::pes::{
-    BernsteinOrbit, DirectionalProduct, EnclosedProduct, Pes, PesDeriv, Phase, TaylorRefusal,
+    BernsteinOrbit, DirectionalProduct, EnclosedProduct, KickChoice, Pes, PesDeriv, Phase,
+    TaylorRefusal,
 };
 use crate::quad::gauss_jacobi_rule;
 use crate::rigid::RigidSymmetry;
@@ -390,6 +393,14 @@ impl Pes for Counted<'_> {
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.pes.shorten_a_mixed_step()
+    }
+
+    fn kick_choice(&self) -> Option<Rc<Cell<KickChoice>>> {
+        self.pes.kick_choice()
+    }
+
+    fn gradient_is_smooth(&self) -> bool {
+        self.pes.gradient_is_smooth()
     }
 
     fn try_evaluate(

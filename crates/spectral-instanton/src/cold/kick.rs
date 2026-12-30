@@ -147,6 +147,9 @@ pub(super) struct Kicks {
     found: Vec<Found>,
     /// Whether the determinant takes the path as one without crossings.
     ignored: bool,
+    /// The other choice for `ignored`, where the determinant has one: whether it
+    /// takes the kicks then.
+    pub other: Option<bool>,
     pub calls: Calls,
 }
 
@@ -218,14 +221,14 @@ impl super::ColdRate {
 
 impl Kicks {
     /// Look for the crossings of the orbit. A smooth surface is asked nothing.
-    /// With `ignored` the determinant takes none of them, however large.
+    /// `kicked` says whether the determinant takes them, also small or large ones.
     pub fn find<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
         orbit: &Orbit,
         beta: f64,
         tol: f64,
-        ignored: bool,
+        kicked: Option<bool>,
     ) -> Self {
         let masses = system.masses;
         let (crossings, mut calls) = crossings_that_matter(pes, masses, orbit, beta, tol, 0.0);
@@ -288,11 +291,14 @@ impl Kicks {
                 found
             })
             .collect();
-        let kicks = Self {
+        let ignored = !kicked.unwrap_or(all > SMALL_KICKS * tol);
+        let mut kicks = Self {
             found,
-            ignored: ignored || all <= SMALL_KICKS * tol,
+            ignored,
+            other: None,
             calls,
         };
+        kicks.other = kicks.any(true).then_some(ignored);
         if kicks.ignored {
             kicks.take_none();
         }

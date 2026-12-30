@@ -30,10 +30,11 @@
 //! answers are kept and replayed when the determinant is formed again on more
 //! points, so the search is paid once.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::f64::consts::PI;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 
 use rgsafemath_core::{blue_norm2, dot2, Neumaier};
 use serde::{Deserialize, Serialize};
@@ -47,7 +48,7 @@ use crate::cold::{
 use crate::error::SiError;
 use crate::node_hessians::{corners_of, noise_in, with_noise, Noise, EXACT, POINTS_FOR_CORNERS};
 use crate::orbit_hessians::{self, LastOrbit, Missed};
-use crate::pes::{measured_hessians, DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::pes::{measured_hessians, DirectionalProduct, KickChoice, Pes, PesDeriv, Phase};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
 use crate::rigid::RigidSymmetry;
 
@@ -208,10 +209,21 @@ fn converged<P: Pes>(
     // One type for every surface, so that the solver is compiled once for them.
     let mut surface: &mut dyn Pes = pes;
     let session = RefCell::new(Session::new(&mut surface, system.masses));
-    let refused = match on_points(&session, system, beta, options, start, most, &mut observe) {
+    let mut refused = match on_points(&session, system, beta, options, start, most, &mut observe) {
         Err(error) if most.is_none() && session.borrow().has_orbit() => error,
         found => return found,
     };
+    // The grid of the determinant differs with and without the jumps of the force,
+    // and the Hessians can settle on one of the two alone.
+    let other = session.borrow().kicks.get().other;
+    if let Some(kicked) = other {
+        KickChoice::announce(kicked, &refused);
+        session.borrow_mut().starts_again_with(kicked);
+        refused = match on_points(&session, system, beta, options, start, most, &mut observe) {
+            Err(error) if session.borrow().has_orbit() => error,
+            found => return found,
+        };
+    }
     // Products with different steps scatter in the Hessians, and would in the
     // direct determinant. The row starts again when the step became shorter.
     let scatters = refused.has_no_series() || refused.is_product_noise();
@@ -1150,6 +1162,7 @@ struct Session<'p, P> {
     fitted: HashSet<u64>,
     /// The surface has shown the noise beside the points.
     confirmed: bool,
+    kicks: Rc<Cell<KickChoice>>,
 }
 
 impl<'p, P: Pes> Session<'p, P> {
@@ -1169,7 +1182,19 @@ impl<'p, P: Pes> Session<'p, P> {
             direct: false,
             fitted: HashSet::new(),
             confirmed: false,
+            kicks: Rc::default(),
         }
+    }
+
+    /// Forgets the Hessians and keeps the orbit, for determinants with the other
+    /// choice for the jumps of the force.
+    fn starts_again_with(&mut self, kicked: bool) {
+        self.fit = HessianFit::default();
+        self.confirmed = false;
+        self.kicks.set(KickChoice {
+            kicked: Some(kicked),
+            other: None,
+        });
     }
 
     /// Whether the points so far and those up to `points` on each piece are more
@@ -1495,6 +1520,12 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         } else {
             session.charged = noise;
         }
+    }
+
+    /// The direct determinant makes the choice itself.
+    fn kick_choice(&self) -> Option<Rc<Cell<KickChoice>>> {
+        let session = self.0.borrow();
+        (!session.direct).then(|| Rc::clone(&session.kicks))
     }
 
     /// The orbit search only: on the orbit the products of the fit are cheaper.

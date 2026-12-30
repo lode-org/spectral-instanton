@@ -1196,7 +1196,6 @@ pub(crate) fn rate_from<P: Pes>(
             fluctuation: options.fluctuation,
             curvature: options.curvature,
             flow_gate: options.certify.jacobi_flow,
-            without_kicks: false,
         },
     )
 }

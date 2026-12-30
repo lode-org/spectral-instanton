@@ -342,6 +342,10 @@ impl Pes for Counted<'_> {
         self.pes.noise_is_open()
     }
 
+    fn products_are_smooth(&self) -> bool {
+        self.pes.products_are_smooth()
+    }
+
     fn product_noise(&self) -> Option<f64> {
         self.pes.product_noise()
     }
@@ -3744,36 +3748,62 @@ mod tests {
 
     /// Six atoms, three on a line and a ring of three around it. Each part of the
     /// energy is `k u² / 2 + c u⁴` of the change `u` of a bond or of two.
-    struct Umbrella;
+    struct Umbrella {
+        barrier: [f64; 2],
+        along: f64,
+        to_ring: f64,
+        in_ring: f64,
+        from_middle: f64,
+        from_end: f64,
+    }
 
     /// Two atoms and the sign of their distance in `u`.
     type Bond = (usize, usize, f64);
 
     impl Umbrella {
-        const PARTS: [(f64, f64, &'static [Bond]); 14] = [
-            (
-                -0.005_609_673_170_511_094,
-                0.000_619_523_686_452_418_5,
-                &[(0, 1, 1.0), (1, 2, -1.0)],
-            ),
-            (0.2 / 3.0, 0.0, &[(0, 1, 1.0), (1, 2, 1.0)]),
-            (Self::TO_RING, 0.0, &[(2, 3, 1.0)]),
-            (Self::TO_RING, 0.0, &[(2, 4, 1.0)]),
-            (Self::TO_RING, 0.0, &[(2, 5, 1.0)]),
-            (Self::IN_RING, 0.0, &[(3, 4, 1.0)]),
-            (Self::IN_RING, 0.0, &[(4, 5, 1.0)]),
-            (Self::IN_RING, 0.0, &[(3, 5, 1.0)]),
-            (Self::FROM_MIDDLE, 0.0, &[(1, 3, 1.0)]),
-            (Self::FROM_MIDDLE, 0.0, &[(1, 4, 1.0)]),
-            (Self::FROM_MIDDLE, 0.0, &[(1, 5, 1.0)]),
-            (Self::FROM_END, 0.0, &[(0, 3, 1.0)]),
-            (Self::FROM_END, 0.0, &[(0, 4, 1.0)]),
-            (Self::FROM_END, 0.0, &[(0, 5, 1.0)]),
-        ];
-        const TO_RING: f64 = 0.071_705_760_758_552_44;
-        const IN_RING: f64 = 0.014_671_754_440_961_178;
-        const FROM_MIDDLE: f64 = 0.004_311_239_256_160_928;
-        const FROM_END: f64 = 0.000_133_431_850_206_083_6;
+        fn parts(&self) -> [(f64, f64, &'static [Bond]); 14] {
+            let [top, quartic] = self.barrier;
+            [
+                (top, quartic, &[(0, 1, 1.0), (1, 2, -1.0)]),
+                (self.along, 0.0, &[(0, 1, 1.0), (1, 2, 1.0)]),
+                (self.to_ring, 0.0, &[(2, 3, 1.0)]),
+                (self.to_ring, 0.0, &[(2, 4, 1.0)]),
+                (self.to_ring, 0.0, &[(2, 5, 1.0)]),
+                (self.in_ring, 0.0, &[(3, 4, 1.0)]),
+                (self.in_ring, 0.0, &[(4, 5, 1.0)]),
+                (self.in_ring, 0.0, &[(3, 5, 1.0)]),
+                (self.from_middle, 0.0, &[(1, 3, 1.0)]),
+                (self.from_middle, 0.0, &[(1, 4, 1.0)]),
+                (self.from_middle, 0.0, &[(1, 5, 1.0)]),
+                (self.from_end, 0.0, &[(0, 3, 1.0)]),
+                (self.from_end, 0.0, &[(0, 4, 1.0)]),
+                (self.from_end, 0.0, &[(0, 5, 1.0)]),
+            ]
+        }
+
+        /// One whose ring ends on another bend coordinate.
+        fn ending() -> Self {
+            Self {
+                barrier: [-0.005_609_673_170_511_094, 0.000_619_523_686_452_418_5],
+                along: 0.2 / 3.0,
+                to_ring: 0.071_705_760_758_552_44,
+                in_ring: 0.014_671_754_440_961_178,
+                from_middle: 0.004_311_239_256_160_928,
+                from_end: 0.000_133_431_850_206_083_6,
+            }
+        }
+
+        /// One a little below its crossover, with its energies divided by `by`.
+        fn below_crossover(by: f64) -> Self {
+            Self {
+                barrier: [-0.015_576_351_024_998_443, 0.000_835_973_160_778_984_6].map(|v| v / by),
+                along: 0.2 / by,
+                to_ring: 0.297_565_217_293_163_43 / by,
+                in_ring: 0.058_737_366_921_863_89 / by,
+                from_middle: 0.013_809_317_061_910_392 / by,
+                from_end: 0.000_291_389_422_755_007_2 / by,
+            }
+        }
 
         /// The saddle, where every `u` is zero.
         fn saddle() -> Vec<f64> {
@@ -3795,9 +3825,9 @@ mod tests {
 
         /// The gradient of each part's `u`, and the product of its Hessian with
         /// `v`, for a part with the first two derivatives `slope`.
-        fn along(x: &[f64], v: &[f64], mut add: impl FnMut(f64, [f64; 2], &[f64], &[f64])) {
+        fn along(&self, x: &[f64], v: &[f64], mut add: impl FnMut(f64, [f64; 2], &[f64], &[f64])) {
             let saddle = Self::saddle();
-            for (k, c, bonds) in Self::PARTS {
+            for (k, c, bonds) in self.parts() {
                 let (mut u, mut du, mut turned) = (0.0, vec![0.0; 18], vec![0.0; 18]);
                 for &bond in bonds {
                     let (i, j, sign) = bond;
@@ -3826,7 +3856,7 @@ mod tests {
             let (mut energy, mut gradient) = (Vec::new(), Vec::new());
             for x in xs.chunks_exact(d) {
                 let (mut e, mut g) = (0.0, vec![0.0; d]);
-                Self::along(x, &vec![0.0; d], |part, [first, _], du, _| {
+                self.along(x, &vec![0.0; d], |part, [first, _], du, _| {
                     e += part;
                     g.iter_mut().zip(du).for_each(|(g, du)| *g += first * du);
                 });
@@ -3842,7 +3872,7 @@ mod tests {
 
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
             let mut out = vec![0.0; x.len()];
-            Self::along(x, v, |_, [first, second], du, turned| {
+            self.along(x, v, |_, [first, second], du, turned| {
                 let along = second * dot(du, v);
                 for (out, (du, turned)) in out.iter_mut().zip(du.iter().zip(turned)) {
                     *out += along * du + first * turned;
@@ -3877,12 +3907,45 @@ mod tests {
                 periodic: false,
             };
             let settings = BendSettings::default();
-            let rate = bend_integrated_rate(&mut Umbrella, &system, 65.178_273, &settings);
+            let rate =
+                bend_integrated_rate(&mut Umbrella::ending(), &system, 65.178_273, &settings);
             let rate = rate.unwrap_or_else(|error| panic!("{by}: {error}"));
             let place = format!("{by}: {} {:?}", rate.log_kappa, rate.bar);
             assert!((rate.log_kappa - expected).abs() < 1e-3, "{place}");
             assert!(rate.bar.total() < 0.012, "{place}");
             assert!(rate.bar.cut < 1e-3, "{place}");
+        }
+    }
+
+    /// With heavier masses and energies as much lower, the straight orbit is the
+    /// same and its residual smaller. The first step below the crossover still has
+    /// to end on the branch.
+    #[test]
+    fn heavier_masses_leave_the_straight_orbit_as_it_is() {
+        let found = [1.0, 10.0].map(|by| {
+            let masses: Vec<f64> = [
+                3.092_513, 1.137_749, 3.021_390, 2.155_711, 2.155_711, 2.155_711,
+            ]
+            .iter()
+            .flat_map(|mass| [by * mass * 1_822.888_486; 3])
+            .collect();
+            let x_ts = Umbrella::saddle();
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &x_ts,
+                e_ts: 0.0,
+                molecule: true,
+                periodic: false,
+            };
+            let beta = by / (crate::units::KB_HARTREE * 232.410_741_582_928_58);
+            let straight = Straight::solve(&mut Umbrella::below_crossover(by), &system, beta);
+            let straight = straight.unwrap_or_else(|error| panic!("{by}: {error}"));
+            straight.rate.map(|rate| rate.log_kappa)
+        });
+        match found {
+            [Ok(light), Ok(heavy)] => assert!((light - heavy).abs() < 1e-5, "{light} {heavy}"),
+            [Err(light), Err(heavy)] => assert_eq!(light, heavy),
+            other => panic!("{other:?}"),
         }
     }
 

@@ -24,10 +24,12 @@ use crate::{
     ForceNoise, OwnOrbit, Pes, SiError, KB_DEFAULT,
 };
 
-/// Part of the bar below which the plain and the uniform rate count as one.
+/// Part of the bar below which the plain and the uniform rate count as one, and the
+/// distance in `ln κ` that this may be at most. A wide bar would else hide a step in
+/// the temperature.
 const SAME_RATE: f64 = 0.1;
-/// Widest bar of a rate that is `ok`, a factor of 150. The plain and the uniform
-/// rate of such a row differ by at most [`SAME_RATE`] of it where they count as one.
+const SAME_RATE_WITHIN: f64 = 0.05;
+/// Widest bar of a rate that is `ok`, a factor of 150.
 const WIDEST_BAR: f64 = 5.0;
 /// Distance in `ln κ` between a plain rate next to the crossover and the one
 /// its neighbours give that marks the plain one as wrong.
@@ -71,6 +73,23 @@ pub struct PathSummary {
 impl CrossoverSummary {
     pub(super) fn count(&mut self, calls: UniformCalls) {
         self.evaluations = self.evaluations.with(calls);
+    }
+
+    /// Counts and lists the four usual orbits.
+    fn take(
+        &mut self,
+        family: &Result<CrossoverFamily, String>,
+        calls: UniformCalls,
+        neighbours: &mut Neighbours,
+    ) {
+        self.count(calls);
+        match family {
+            Ok(family) => {
+                self.list(family);
+                neighbours.add(family, false);
+            }
+            Err(reason) => self.refusal = Some(reason.clone()),
+        }
     }
 
     /// Lists the orbits of `family` that are not listed yet.
@@ -463,34 +482,52 @@ pub(super) fn plain(row: &RateRecord) -> Option<Estimate> {
 /// each. Their rates leave it out, and so does every rate read off them.
 #[derive(Default)]
 struct Neighbours {
-    orbits: Vec<(SolvedOrbit, Option<Result<f64, String>>)>,
+    orbits: Vec<Neighbour>,
     saddle: Option<Vec<f64>>,
 }
 
+struct Neighbour {
+    solved: SolvedOrbit,
+    /// Of the closer family. Another row can have asked for it.
+    closer: bool,
+    jump: Option<Result<f64, String>>,
+}
+
 impl Neighbours {
-    fn add(&mut self, family: &CrossoverFamily) {
-        let solved = family.paths.iter().map(|solved| (solved.clone(), None));
+    fn add(&mut self, family: &CrossoverFamily, closer: bool) {
+        let solved = family.paths.iter().map(|solved| Neighbour {
+            solved: solved.clone(),
+            closer,
+            jump: None,
+        });
         self.orbits.extend(solved);
         self.orbits
-            .sort_by(|(a, _), (b, _)| a.ratio.total_cmp(&b.ratio));
+            .sort_by(|a, b| a.solved.ratio.total_cmp(&b.solved.ratio));
     }
 
     /// The larger of the parts at the orbits on either side of `ratio`, that of
     /// the warmest orbit above it. Only these two orbits are searched, once each.
+    /// The orbits of the closer family count for a rate that is read off them.
     fn jump<P: Pes>(
         &mut self,
         pes: &mut P,
         system: &ColdSystem<'_>,
         beta_c: f64,
-        ratio: f64,
+        (ratio, closer): (f64, bool),
         monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
         mut count: impl FnMut(UniformCalls),
     ) -> Result<f64, String> {
-        let colder = self.orbits.partition_point(|(at, _)| at.ratio < ratio);
-        let end = self.orbits.len().min(colder + 1);
+        let mut orbits: Vec<&mut Neighbour> = self
+            .orbits
+            .iter_mut()
+            .filter(|orbit| closer || !orbit.closer)
+            .collect();
+        let colder = orbits.partition_point(|orbit| orbit.solved.ratio < ratio);
+        let end = orbits.len().min(colder + 1);
         let mut part = 0.0_f64;
-        for (at, known) in &mut self.orbits[colder.saturating_sub(1)..end] {
-            let found = known.get_or_insert_with(|| {
+        for orbit in &mut orbits[colder.saturating_sub(1)..end] {
+            let at = &orbit.solved;
+            let found = orbit.jump.get_or_insert_with(|| {
                 let budget = (FORCE_JUMP_SHARE * at.hvps as f64) as u64;
                 let saddle = &mut self.saddle;
                 let (found, calls) = counted(pes, monitor, |pes| {
@@ -562,7 +599,14 @@ pub(super) fn add_uniform<P: Pes>(
     let is_lost = |at: usize, ratio: f64| {
         lost_to_noise.get(at) == Some(&true) && ratio >= CrossoverFamily::OWN_ORBIT_CAN
     };
-    let family = report
+    let usual = |pes: &mut P, monitor: &mut _| {
+        let (family, calls) = counted(pes, monitor, |pes| {
+            CrossoverFamily::of_saddle(pes, system, &modes, &options, None)
+        });
+        (family.map_err(|error| error.to_string()), calls)
+    };
+    let mut neighbours = Neighbours::default();
+    let mut family = report
         .results
         .iter()
         .enumerate()
@@ -576,23 +620,12 @@ pub(super) fn add_uniform<P: Pes>(
                 || (row.ln_kappa.is_none() && ratio <= CrossoverFamily::COLDEST)
         })
         .then(|| {
-            let (family, calls) = counted(pes, monitor, |pes| {
-                CrossoverFamily::of_saddle(pes, system, &modes, &options, None)
-            });
-            summary.count(calls);
-            family.map_err(|error| error.to_string())
+            let (family, calls) = usual(pes, monitor);
+            summary.take(&family, calls, &mut neighbours);
+            family
         });
-    let mut neighbours = Neighbours::default();
-    match &family {
-        Some(Ok(family)) => {
-            summary.list(family);
-            neighbours.add(family);
-        }
-        Some(Err(reason)) => summary.refusal = Some(reason.clone()),
-        None => {}
-    }
     let mut closer: Option<Option<CrossoverFamily>> = None;
-    for (at, (row, orbit)) in report.results.iter_mut().zip(orbits).enumerate() {
+    for (at, (row, mut orbit)) in report.results.iter_mut().zip(orbits).enumerate() {
         let beta = beta_of(row);
         let ratio = beta / beta_c;
         summary.temperature_k = Some(row.temperature_k * ratio);
@@ -601,6 +634,7 @@ pub(super) fn add_uniform<P: Pes>(
             ..UniformCalls::default()
         };
         let mut own = None;
+        let mut off_closer = false;
         let mut shared = true;
         let rate = if integrated_formula(row).is_some() {
             Err(
@@ -611,6 +645,7 @@ pub(super) fn add_uniform<P: Pes>(
             Err("the forces of the surface are too noisy for an orbit".to_string())
         } else {
             let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
+            let is_near = ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio);
             // The errors of the products and of the saddle, together where the
             // row has an orbit.
             let jump = row.stopping_bar.force_jump.unwrap_or(0.0);
@@ -647,56 +682,64 @@ pub(super) fn add_uniform<P: Pes>(
                     1.0 / ratio
                 )),
             };
-            if has_orbit && (ratio >= CrossoverFamily::OWN_ORBIT_FROM || rate.is_err()) {
-                // Products stay off the orbit until the formula is chosen. The
-                // force jump is already known, and the bar of the orbit has the
-                // error of the energies.
-                let (alone, spent) = counted(pes, monitor, |pes| {
-                    let mut orbit = match orbit {
-                        Some(orbit) => orbit,
-                        None => cold_ln_kappa_with_options(pes, system, beta, options())?,
-                    };
-                    orbit.bar += jump;
-                    // It moves ln κ and not the size of the orbit.
-                    orbit.orbit_bar += jump;
-                    own.insert(OwnOrbit::new(pes, system, beta, beta_c, &orbit)?)
-                        .uniform()
-                });
-                calls = spent;
-                let measured = row.stopping_bar.products.unwrap_or(0.0);
-                rate =
-                    (alone.map(|rate| (rate, measured, None))).map_err(|error| error.to_string());
-                shared = rate.is_err();
-            }
-            if rate.is_err() && ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio) {
-                let closer = closer.get_or_insert_with(|| {
-                    let known = match &family {
-                        Some(Ok(family)) => &family.orbits[..],
-                        _ => &[],
-                    };
-                    let (closer, calls) = counted(pes, monitor, |pes| {
-                        CrossoverFamily::of_saddle(pes, system, &modes, &options, Some(known))
+            // Next to the crossover the orbits of a family go before the one of the
+            // row: they meet it where it takes over, and nowhere before.
+            let is_far = ratio >= CrossoverFamily::OWN_ORBIT_FROM;
+            for takes_own in [is_far, !is_far] {
+                if takes_own && has_orbit && (is_far || rate.is_err()) {
+                    // Products stay off the orbit until the formula is chosen. The
+                    // force jump is already known, and the bar of the orbit has the
+                    // error of the energies.
+                    let (alone, spent) = counted(pes, monitor, |pes| {
+                        let mut orbit = match orbit.take() {
+                            Some(orbit) => orbit,
+                            None => cold_ln_kappa_with_options(pes, system, beta, options())?,
+                        };
+                        orbit.bar += jump;
+                        // It moves ln κ and not the size of the orbit.
+                        orbit.orbit_bar += jump;
+                        own.insert(OwnOrbit::new(pes, system, beta, beta_c, &orbit)?)
+                            .uniform()
                     });
-                    summary.count(calls);
-                    let closer = closer.ok();
-                    if let Some(closer) = &closer {
-                        summary.list(closer);
-                        neighbours.add(closer);
-                        summary.refusal = None;
+                    calls = spent;
+                    let measured = row.stopping_bar.products.unwrap_or(0.0);
+                    rate = (alone.map(|rate| (rate, measured, None)))
+                        .map_err(|error| error.to_string());
+                    shared = rate.is_err();
+                }
+                if !takes_own && rate.is_err() && is_near {
+                    // The rate must not depend on whether another row needed them.
+                    let family = &*family.get_or_insert_with(|| {
+                        let (family, calls) = usual(pes, monitor);
+                        summary.take(&family, calls, &mut neighbours);
+                        family
+                    });
+                    let closer = closer.get_or_insert_with(|| {
+                        let known = family.as_ref().map_or(&[][..], |family| &family.orbits);
+                        let (closer, calls) = counted(pes, monitor, |pes| {
+                            CrossoverFamily::of_saddle(pes, system, &modes, &options, Some(known))
+                        });
+                        summary.count(calls);
+                        let closer = closer.ok();
+                        if let Some(closer) = &closer {
+                            summary.list(closer);
+                            neighbours.add(closer, true);
+                            summary.refusal = None;
+                        }
+                        closer
+                    });
+                    let tries = [
+                        (closer.as_ref(), false, true),
+                        (closer.as_ref(), true, true),
+                        (family.as_ref().ok(), true, false),
+                    ];
+                    let read = tries.into_iter().find_map(|(family, bounded, is_closer)| {
+                        Some((of_family(family?, bounded).ok()?, is_closer))
+                    });
+                    if let Some((read, is_closer)) = read {
+                        rate = Ok(read);
+                        off_closer = is_closer;
                     }
-                    closer
-                });
-                let usual = family.as_ref().and_then(|family| family.as_ref().ok());
-                let tries = [
-                    (closer.as_ref(), false),
-                    (closer.as_ref(), true),
-                    (usual, true),
-                ];
-                let read = tries
-                    .into_iter()
-                    .find_map(|(family, bounded)| of_family(family?, bounded).ok());
-                if let Some(read) = read {
-                    rate = Ok(read);
                 }
             }
             rate
@@ -706,7 +749,8 @@ pub(super) fn add_uniform<P: Pes>(
         let rate = match rate {
             Ok((mut rate, products, noise)) if row.ln_kappa.is_none() => {
                 let count = |calls| summary.count(calls);
-                let part = neighbours.jump(pes, system, beta_c, ratio, monitor, count);
+                let part =
+                    neighbours.jump(pes, system, beta_c, (ratio, off_closer), monitor, count);
                 part.map(|part| {
                     rate.bar.numerical += part;
                     force_jump = Some(part).filter(|part| *part > 0.0);
@@ -1712,13 +1756,14 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
         });
     };
     let gap = (plain - rate.ln_kappa).abs();
+    let differ = gap > (SAME_RATE * bar).min(SAME_RATE_WITHIN);
     if let Some(expected) = contradicted(row, rate) {
         return uniform(format!(
             "the plain rate does not follow the orbits farther below the crossover temperature, \
              which give ln kappa = {expected:.3} for it"
         ));
     }
-    if gap > SAME_RATE * bar && rate.zero_point_push > 0.5 * gap {
+    if differ && rate.zero_point_push > 0.5 * gap {
         return uniform(format!(
             "a mode across the path stiffens along the orbit, and its zero-point energy changes \
              the path. The plain rate leaves that out: it is {:.2} of this one",
@@ -1731,30 +1776,22 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
              the uniform one, more than the bar"
         ));
     }
-    if gap > SAME_RATE * bar {
+    if differ {
         return uniform(format!(
             "it is one formula on both sides of the crossover temperature. The plain rate lies \
              {gap:.2} from it, within the bar"
         ));
     }
-    let reason = if gap > SAME_RATE * WIDEST_BAR {
-        format!(
-            "the plain and the uniform rate differ by {gap:.1}. That is less than a tenth of the \
-             bar only because the bar is so wide, and does not make them the same rate"
-        )
-    } else {
-        format!(
-            "far below the crossover temperature the two are the same rate: they differ by \
-             {gap:.1e}, less than a tenth of the bar"
-        )
-    };
     Recommendation {
         formula: Formula::Plain,
         ln_kappa: plain,
         bar: Some(total + gap),
         zero_point_push,
         numerical,
-        reason,
+        reason: format!(
+            "far below the crossover temperature the two are the same rate: they differ by \
+             {gap:.1e}, less than a tenth of the bar"
+        ),
     }
 }
 
@@ -1803,16 +1840,16 @@ pub(super) mod tests {
             };
             recommend(&row(-21.75, 0.0), &rate, 3.0)
         };
-        let close = recommended(-21.5, 4.0);
-        assert_eq!((close.formula, close.bar), (Formula::Plain, Some(4.25)));
+        let close = recommended(-21.71875, 4.0);
+        assert_eq!((close.formula, close.bar), (Formula::Plain, Some(4.03125)));
         assert!(
             close.reason.contains("are the same rate"),
             "{}",
             close.reason
         );
         let far = recommended(1.0, 1000.0);
-        assert_eq!((far.ln_kappa, far.bar), (-21.75, Some(1022.75)));
-        assert!(far.reason.contains("differ by 22.8"), "{}", far.reason);
+        assert_eq!((far.ln_kappa, far.bar), (1.0, Some(1000.0)));
+        assert!(far.reason.contains("22.75 from it"), "{}", far.reason);
         assert!(!far.reason.contains("are the same rate"), "{}", far.reason);
     }
 

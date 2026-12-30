@@ -4636,6 +4636,8 @@ pub(crate) struct EngineSurface {
     /// A jump was seen where products disagreed or on an orbit. The run then keeps the first
     /// step, which is less likely to miss one.
     jumped: bool,
+    /// The last step error of a rate was measured next to a kink. A shorter step does not help there.
+    kept_a_kink: bool,
     /// Differenced products that were in order only with one of [`OTHER_PRODUCT_STEPS`].
     other_steps: u64,
     /// The line of the last one of them.
@@ -4647,6 +4649,16 @@ pub(crate) struct EngineSurface {
     /// The points of the last differenced product: their distance from the middle, and the
     /// energies on both sides.
     beside: Vec<[f64; 3]>,
+}
+
+/// What jumps on a path.
+#[derive(Clone, Copy, PartialEq)]
+enum Break {
+    Smooth,
+    /// The gradient alone, as at a kink.
+    Slope,
+    /// The energy, whatever the gradient does.
+    Energy,
 }
 
 /// The displacements of a differenced product.
@@ -4708,6 +4720,7 @@ impl EngineSurface {
                 sought: Sought::No,
                 untried: (0.0, Vec::new()),
                 jumped: false,
+                kept_a_kink: false,
                 other_steps: 0,
                 mixed: None,
                 too_long: false,
@@ -4956,12 +4969,16 @@ impl EngineSurface {
     /// state and is taken again with other steps, before the next pair is
     /// judged: `fit` may depend on the pairs before it, and the answer must not
     /// depend on the size of a batch.
+    ///
+    /// Where they fit with no step, `keep` gets the differences of the first one and what the
+    /// surface does on their line, and says whether they stay.
     fn central_differences(
         &mut self,
         pairs: &[Row],
         widths: &[f64],
         nominal: f64,
         fit: impl Fn(&mut Self, &[(Vec<f64>, f64)], f64) -> bool,
+        mut keep: impl FnMut(&mut Self, &[(Vec<f64>, f64)], Break) -> Result<bool, SiError>,
     ) -> Result<Vec<Vec<Vec<f64>>>, SiError> {
         let around = |x: &[f64], unit: &[f64], factor: f64| -> Vec<Vec<f64>> {
             let steps = widths.iter().flat_map(|width| {
@@ -4999,6 +5016,7 @@ impl EngineSurface {
                 longest: widths.iter().copied().fold(0.0, f64::max),
             };
             let mut factor = 1.0;
+            let mut first = None;
             let mut others = OTHER_PRODUCT_STEPS.into_iter();
             loop {
                 let differences: Vec<_> = sides
@@ -5020,10 +5038,22 @@ impl EngineSurface {
                     found.push(differences.into_iter().map(|(along, _)| along).collect());
                     break;
                 }
+                let first = first.get_or_insert(differences);
                 let Some(next) = others.next() else {
-                    if !self.jumps_along(&line())? {
+                    let broken = if self.jumped {
+                        Break::Energy
+                    } else {
+                        let line = line();
+                        self.breaks(&LINE_INTERVALS, |share| line.at(share))?
+                    };
+                    if keep(self, first, broken)? {
+                        found.push(first.drain(..).map(|(along, _)| along).collect());
+                        break;
+                    }
+                    if broken == Break::Smooth {
                         return Err(self.shorten_step(nominal));
                     }
+                    self.jumped = true;
                     return Err(self.surface_at_fault(format!(
                         "the gradients of the engine near one geometry do not belong to one smooth surface: the Hessian-vector product along one direction stays inconsistent with {} different steps. {WRONG_STATE}{START_AGAIN}",
                         1 + OTHER_PRODUCT_STEPS.len(),
@@ -5036,7 +5066,7 @@ impl EngineSurface {
         Ok(found)
     }
 
-    /// Whether the energy or the gradient jumps on a smooth path, which `at` gives from 0 to 1
+    /// What jumps on a smooth path, which `at` gives from 0 to 1
     /// and a little beyond. `levels` are the numbers of intervals to cut it into.
     ///
     /// The fifth differences of values at even distances `h` are `h⁵` times the fifth
@@ -5045,11 +5075,12 @@ impl EngineSurface {
     /// smooth part adds hardly changes from one to the next and cannot hide that, so no jump
     /// above a fifth of the limits is left once all of them are below. The path is longer
     /// by four intervals at both ends, for a jump next to an end to be in five of them too.
-    fn jumps(&mut self, levels: &[i32], at: impl Fn(f64) -> Vec<f64>) -> Result<bool, SiError> {
+    fn breaks(&mut self, levels: &[i32], at: impl Fn(f64) -> Vec<f64>) -> Result<Break, SiError> {
         const BINOMIALS: [f64; 6] = [-1.0, 5.0, -10.0, 10.0, -5.0, 1.0];
         let finest = levels[levels.len() - 1];
         let mut known = std::collections::BTreeMap::new();
         let mut before = f64::INFINITY;
+        let mut found = Break::Energy;
         for &intervals in levels {
             let stride = finest / intervals;
             let nodes: Vec<i32> = (-4..=intervals + 4).map(|node| node * stride).collect();
@@ -5059,7 +5090,7 @@ impl EngineSurface {
                     entry.insert(self.one(&point)?);
                 }
             }
-            let mut largest = 0.0_f64;
+            let (mut largest, mut of_energy) = (0.0_f64, 0.0_f64);
             for window in nodes.windows(BINOMIALS.len()) {
                 let mut energy = 0.0;
                 let mut gradient = vec![0.0; known[&nodes[0]].1.len()];
@@ -5070,29 +5101,33 @@ impl EngineSurface {
                         *sum += weight * slope;
                     }
                 }
-                let size = (energy.abs() / LARGEST_ENERGY_JUMP)
-                    .max(length(&gradient) / SMALLEST_GRADIENT_JUMP);
+                let energy = energy.abs() / LARGEST_ENERGY_JUMP;
+                let size = energy.max(length(&gradient) / SMALLEST_GRADIENT_JUMP);
                 if !size.is_finite() {
-                    return Ok(true);
+                    return Ok(Break::Energy);
                 }
-                largest = largest.max(size);
+                (largest, of_energy) = (largest.max(size), of_energy.max(energy));
             }
             if largest <= 1.0 {
-                return Ok(false);
+                return Ok(Break::Smooth);
             }
+            found = if of_energy <= 1.0 {
+                Break::Slope
+            } else {
+                Break::Energy
+            };
             // Half the distance leaves a jump as large as it was.
             if largest > 0.5 * before {
-                return Ok(true);
+                break;
             }
             before = largest;
         }
-        Ok(true)
+        Ok(found)
     }
 
-    /// Whether the surface jumps on `line`, or did before.
-    fn jumps_along(&mut self, line: &Line) -> Result<bool, SiError> {
-        self.jumped = self.jumped || self.jumps(&LINE_INTERVALS, |share| line.at(share))?;
-        Ok(self.jumped)
+    /// Whether the energy or the gradient jumps, see [`Self::breaks`].
+    fn jumps(&mut self, levels: &[i32], at: impl Fn(f64) -> Vec<f64>) -> Result<bool, SiError> {
+        Ok(self.breaks(levels, at)? != Break::Smooth)
     }
 
     /// A step that fits everywhere, in place of one that some products could not take. The
@@ -5206,14 +5241,20 @@ impl EngineSurface {
         step: f64,
     ) -> Result<Vec<Vec<f64>>, SiError> {
         let step = self.step_factor() * step;
+        let refuse = |_: &mut Self, _: &[_], _| Ok(false);
         let along: Vec<Vec<f64>> = if method == HvpMethod::TwoCall {
-            let all = self.central_differences(pairs, &[step], step, |_, d, _| energies_fit(d))?;
+            let all =
+                self.central_differences(pairs, &[step], step, |_, d, _| energies_fit(d), refuse)?;
             all.into_iter().flatten().collect()
         } else {
             let widths = [step, 2.0 * step];
-            let all = self.central_differences(pairs, &widths, step, |engine, d, factor| {
-                engine.steps_agree(&d[0].0, &d[1].0, factor * step)
-            })?;
+            let all = self.central_differences(
+                pairs,
+                &widths,
+                step,
+                |engine, d, factor| engine.steps_agree(&d[0].0, &d[1].0, factor * step),
+                refuse,
+            )?;
             all.iter().map(|d| fourth_order(&d[0], &d[1])).collect()
         };
         let products = along.into_iter().zip(pairs);
@@ -5223,17 +5264,40 @@ impl EngineSurface {
     }
 
     /// Products of each pair with the step and with half of it.
+    ///
+    /// A long step alone can keep the energies from fitting their gradients. With `orbit`, the
+    /// one of a rate that has all its products, that does not count against products that agree
+    /// as those of the rate had to, next to a kink of the surface: what the step does to them is
+    /// in the difference with half of it. A shorter step does not help where the kink is on the
+    /// orbit, see [`Self::check_orbit`].
     fn step_pairs(
         &mut self,
         pairs: &[Row],
         method: HvpMethod,
         step: f64,
+        orbit: Option<&dyn Fn(f64) -> Vec<f64>>,
     ) -> Result<Vec<Row>, SiError> {
         let step = self.step_factor() * step;
         let widths = [0.5 * step, step, 2.0 * step];
         let used = if method == HvpMethod::TwoCall { 2 } else { 3 };
-        let all =
-            self.central_differences(pairs, &widths[..used], step, |_, d, _| energies_fit(d))?;
+        let mut kink = None;
+        let keep = |engine: &mut Self, first: &[(Vec<f64>, f64)], broken| {
+            let (Some(orbit), [_, run, wide]) = (orbit, first) else {
+                return Ok(false);
+            };
+            if broken == Break::Energy || !engine.steps_agree(&run.0, &wide.0, step) {
+                return Ok(false);
+            }
+            if broken == Break::Smooth && kink.is_none() {
+                let at = |share: f64| orbit(share * std::f64::consts::PI);
+                kink = Some(engine.breaks(&ORBIT_INTERVALS, at)? == Break::Slope);
+            }
+            let kept = broken == Break::Slope || kink == Some(true);
+            engine.kept_a_kink |= kept;
+            Ok(kept)
+        };
+        let fit = |_: &mut Self, d: &[_], _| energies_fit(d);
+        let all = self.central_differences(pairs, &widths[..used], step, fit, keep)?;
         let orders = |(mut d, (_, v)): (Vec<Vec<f64>>, &Row)| {
             let norm = length(v);
             d.iter_mut().flatten().for_each(|value| *value *= norm);
@@ -5618,15 +5682,29 @@ fn compared_step_error(
         first_step(handle)?;
         return Ok(0.0);
     }
+    let along = match &products {
+        Differenced::Along { orbit, .. } => {
+            lock_engine(handle)?.kept_a_kink = false;
+            Some(*orbit)
+        }
+        _ => None,
+    };
+    let at = along.map(|orbit| {
+        move |angle: f64| {
+            let x = orbit.at_mapped(angle);
+            free.map_or_else(|| x.clone(), |free| free.point(&x))
+        }
+    });
+    let path = at.as_ref().map(|at| at as &dyn Fn(f64) -> Vec<f64>);
     let pairs = |asked: &[Row]| {
         let mut engine = lock_engine(handle)?;
         let Some(free) = free else {
-            return engine.step_pairs(asked, source.method, step);
+            return engine.step_pairs(asked, source.method, step, path);
         };
         let whole = asked
             .iter()
             .map(|(x, v)| (free.point(x), free.direction(v)));
-        let products = engine.step_pairs(&whole.collect::<Vec<_>>(), source.method, step)?;
+        let products = engine.step_pairs(&whole.collect::<Vec<_>>(), source.method, step, path)?;
         let kept = |(run, half): &Row| (free.gradient(run), free.gradient(half));
         Ok(products.iter().map(kept).collect())
     };
@@ -5752,7 +5830,8 @@ fn improve_step(
 ) -> Result<(), SiError> {
     {
         let mut engine = lock_engine(handle)?;
-        if engine.jumped || engine.shortened < 1.0 || !engine.can_be_shorter() {
+        let hopeless = engine.jumped || engine.kept_a_kink;
+        if hopeless || engine.shortened < 1.0 || !engine.can_be_shorter() {
             return Ok(());
         }
         engine.shorten();
@@ -6709,6 +6788,7 @@ mod tests {
                 sought: super::Sought::No,
                 untried: (0.0, Vec::new()),
                 jumped: false,
+                kept_a_kink: false,
                 other_steps: 0,
                 mixed: None,
                 too_long: false,
@@ -7328,6 +7408,90 @@ mod tests {
         }
     }
 
+    /// The exact values are integrals over the barrier, without a determinant. A shorter step is
+    /// refused on an orbit with a kink, and helps where the kink is beside the orbit.
+    #[test]
+    fn a_kink_beside_a_sample_of_the_step_error_costs_no_rate() {
+        for (width, kelvin, kink, exact, shorter) in [
+            (0.0197, 260.1, [0.0065, 4.54e-3, 0.0], 27.688_898, false),
+            (0.0137, 588.7, [0.0198, 1.48e-3, 0.0], 7.446_694, true),
+        ] {
+            quartic::JUMP.set(kink);
+            quartic::WIDER.set(width / quartic::NARROW[1]);
+            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            config.determinant = crate::DeterminantRoute::Interpolated;
+            let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+            quartic::JUMP.set([0.0; 3]);
+            quartic::WIDER.set(1.0);
+            let value = row.ln_kappa.expect("a rate");
+            let bar = row.stopping_bar.total.expect("a bar");
+            assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
+            assert!(bar < 6.0e-3, "{bar:e}");
+            assert_eq!(row.evaluations.hvp_step_bohr.is_some(), shorter, "{kelvin}");
+            // No second try, which such a kink refuses.
+            assert_eq!(row.stopping_bar.shorter_step, None);
+        }
+    }
+
+    /// A kink passes for noise of the forces while the levels of the determinant are coarse. In
+    /// the first row it does so in the fit of the Hessians, whose products are smooth. In the
+    /// second one it does in the Hessians themselves, until finer levels show its place.
+    #[test]
+    fn a_kink_that_passes_for_noise_costs_no_rate() {
+        // The exact values are integrals over the barrier, without a determinant.
+        for (width, kelvin, kink, exact) in [
+            (0.0199, 274.8, [0.0150, 1.02e-3, 0.0], 24.568_244),
+            (0.0158, 453.3, [0.0211, 4.02e-3, 0.0], 11.089_543),
+        ] {
+            quartic::JUMP.set(kink);
+            quartic::WIDER.set(width / quartic::NARROW[1]);
+            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            config.determinant = crate::DeterminantRoute::Interpolated;
+            let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+            quartic::JUMP.set([0.0; 3]);
+            quartic::WIDER.set(1.0);
+            let value = row.ln_kappa.expect("a rate");
+            let bar = row.stopping_bar.total.expect("a bar");
+            assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
+            assert!(bar < 3.0e-3, "{bar:e}");
+        }
+    }
+
+    /// The energies fit with no step here, on either side of the barrier.
+    #[test]
+    fn only_a_kink_is_kept_where_no_step_fits() {
+        let orbit = |angle: f64| vec![0.06 * angle.cos(), 0.0, 0.0];
+        // The kink is on the line of the first place and on the orbit.
+        let kink = [0.0065, 4.54e-3, 0.0];
+        for (jump, x, path, kept) in [
+            (kink, 0.0208, true, true),
+            (kink, -0.0208, true, true),
+            (kink, 0.0208, false, false),
+            ([0.0065, 0.0, 0.01], 0.0208, true, false),
+            // The central differences with the step and with twice of it do not agree.
+            ([0.0065, 20.0, 0.0], 0.0208, true, false),
+            // A shorter step helps without a kink on the orbit.
+            ([0.0; 3], 0.0208, true, false),
+        ] {
+            quartic::JUMP.set(jump);
+            quartic::WIDER.set(0.0197 / quartic::NARROW[1]);
+            let mut engine = quartic::narrow_barrier();
+            engine.own_step = true;
+            engine.largest_curvature = 74.0;
+            let row = [(vec![x, 0.0, 0.0], vec![1.0, 0.0, 0.0])];
+            let path = path.then_some(&orbit as &dyn Fn(f64) -> Vec<f64>);
+            let found = engine.step_pairs(&row, HvpMethod::FourCall, FOUR_CALL_STEP_BOHR, path);
+            quartic::JUMP.set([0.0; 3]);
+            quartic::WIDER.set(1.0);
+            assert_eq!(found.is_ok(), kept, "{jump:?} {x}");
+            if let Ok(found) = found {
+                let (run, half) = &found[0];
+                assert!((run[0] - half[0]).abs() > 1.0e-3, "{found:?}");
+                assert!(!engine.jumped && engine.shortened == 1.0);
+            }
+        }
+    }
+
     /// The row starts again with a shorter step, and its points split where the curvature
     /// across the orbit has a corner.
     #[test]
@@ -7811,7 +7975,7 @@ mod tests {
         let pair = |engine: &mut EngineSurface, method| {
             let row = [(x.to_vec(), v.to_vec())];
             engine
-                .step_pairs(&row, method, 1.0e-2)
+                .step_pairs(&row, method, 1.0e-2, None)
                 .expect("pair")
                 .remove(0)
         };
@@ -8338,6 +8502,90 @@ mod tests {
                 assert_eq!(more.is_some(), bar.is_some());
                 assert!((more.unwrap_or(0.0) - bar.unwrap_or(0.0)).abs() < 1.0e-12);
             }
+        }
+    }
+
+    /// The uniform rate of the first of `temperatures` on an Eckart barrier with its
+    /// crossover at 300 K, whose plain orbit `spoil` can change. The search for the
+    /// shared orbit `n`, counted from one, fails where `fails(n)`.
+    fn uniform_with_shared_orbits(
+        temperatures: &[f64],
+        spoil: impl Fn(&mut ColdRate),
+        fails: impl Fn(usize) -> bool,
+    ) -> UniformSummary {
+        let config: WorkflowConfig = toml::from_str(&format!(
+            "schema_version = 1\ntemperatures = {temperatures:?}\nuniform = false\n\
+             [system]\nname = \"eckart\"\n\
+             [pes]\nkind = \"eckart\"\nopacity = 12.0\ncrossover_temperature = 300.0\n"
+        ))
+        .expect("config");
+        let mut barrier = crate::Eckart::from_opacity(12.0, 300.0).expect("barrier");
+        let masses = [barrier.mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0],
+            e_ts: barrier.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let mut report = execute(&config, WorkflowCommand::Rate).expect("report");
+        let config = WorkflowConfig {
+            uniform: Some(true),
+            ..config
+        };
+        let beta = 1.0 / (KB_DEFAULT * temperatures[0]);
+        let mut orbit =
+            crate::cold_ln_kappa_with_options(&mut barrier, &system, beta, eckart_options(&config))
+                .expect("orbit");
+        spoil(&mut orbit);
+        let asked = std::cell::Cell::new(0);
+        let options = || {
+            asked.set(asked.get() + 1);
+            ColdOptions {
+                ln_kappa_target: if fails(asked.get()) {
+                    1.0e-300
+                } else {
+                    target(&config)
+                },
+                ..eckart_options(&config)
+            }
+        };
+        crossover::add_uniform(
+            &config,
+            &mut barrier,
+            &system,
+            &saddle::Left::default(),
+            options,
+            vec![Some(orbit)],
+            &[],
+            &mut None,
+            &mut report,
+            &mut |_| SurfaceSnapshot::default(),
+        );
+        report.results.swap_remove(0).uniform.expect("uniform")
+    }
+
+    /// A row whose own orbit gives no uniform rate takes it from the shared orbits,
+    /// also when no other row has asked for them.
+    #[test]
+    fn a_row_alone_has_the_uniform_rate_that_it_has_in_a_list() {
+        let rate = |temperatures: &[f64]| {
+            // The orbit lies above the barrier now, and is refused. The four usual
+            // orbits are found, and no closer one.
+            let above = |orbit: &mut ColdRate| orbit.b_int = orbit.action - 1.0;
+            let found = uniform_with_shared_orbits(temperatures, above, |asked| asked > 4);
+            (found.ln_kappa, found.bar.total)
+        };
+        assert_eq!(rate(&[240.0]), rate(&[240.0, 330.0]));
+    }
+
+    /// Where the usual orbits give no rate, a row next to the crossover takes it from
+    /// the closer ones and not from its own orbit, which would start with a step.
+    #[test]
+    fn closer_orbits_go_before_the_own_one_next_to_the_crossover() {
+        for (ratio, shared) in [(1.10, true), (1.20, true), (1.25, false)] {
+            let found = uniform_with_shared_orbits(&[300.0 / ratio], |_| {}, |asked| asked <= 4);
+            assert_eq!(found.own.is_none(), shared, "{ratio}: {found:?}");
         }
     }
 

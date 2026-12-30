@@ -1203,6 +1203,7 @@ pub(crate) fn rate_from<P: Pes>(
 mod tests {
     use super::super::{found_or_on_the_surface, CertifyOptions};
     use super::*;
+    use crate::error::ContinuationFailure;
     use crate::orbit_hessians::Missed;
     use crate::pes::{DirectionalProduct, PesDeriv};
 
@@ -1486,5 +1487,103 @@ mod tests {
         assert_eq!(with.log_kappa.to_bits(), without.log_kappa.to_bits());
         assert_eq!((with.forces, with.hvps), (without.forces, without.hvps));
         assert!(with.carried_fallback.is_none());
+    }
+
+    /// Two passes at `x = 0`, one behind the other along `y`, with a ridge
+    /// between them. The barrier is narrower towards the second pass, which is
+    /// also lower:
+    /// `-(w + s y) x²/2 + q x⁴/4 + f (y⁴/4 - (b + c) y³/3 + b c y²/2)`.
+    struct TwoPasses;
+
+    impl TwoPasses {
+        const W: f64 = 0.038;
+        const S: f64 = 0.042;
+        const Q: f64 = 0.02;
+        const F: f64 = 0.1;
+        /// The second pass and the ridge.
+        const B: f64 = 1.0;
+        const C: f64 = 0.45;
+
+        fn at(r: &[f64]) -> (f64, [f64; 2], [f64; 4]) {
+            let (x, y) = (r[0], r[1]);
+            let (both, product) = (Self::B + Self::C, Self::B * Self::C);
+            let w = Self::W + Self::S * y;
+            let floor = Self::F * y * y * (y * y / 4.0 - both * y / 3.0 + product / 2.0);
+            let slope = Self::F * y * (y - Self::B) * (y - Self::C);
+            let bend = Self::F * (3.0 * y * y - 2.0 * both * y + product);
+            (
+                x * x * (0.25 * Self::Q * x * x - 0.5 * w) + floor,
+                [x * (Self::Q * x * x - w), slope - 0.5 * Self::S * x * x],
+                [3.0 * Self::Q * x * x - w, -Self::S * x, -Self::S * x, bend],
+            )
+        }
+
+        fn crossover() -> f64 {
+            2.0 * PI * (PROTON / Self::W).sqrt()
+        }
+
+        fn rate(ratio: f64, missed: Missed) -> Result<ColdRate, SiError> {
+            let system = ColdSystem {
+                masses: &[PROTON; 2],
+                x_ts: &[0.0; 2],
+                e_ts: 0.0,
+                molecule: false,
+                periodic: false,
+            };
+            found_or_on_the_surface(
+                &mut Self,
+                &system,
+                ratio * Self::crossover(),
+                ColdOptions::default(),
+                Default::default(),
+                missed,
+                |_, _, _| Ok(()),
+            )
+        }
+    }
+
+    impl Pes for TwoPasses {
+        fn evaluate(&mut self, xs: &[f64], n: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let points: Vec<_> = (xs[..n * n_dof].chunks_exact(n_dof))
+                .map(Self::at)
+                .collect();
+            PesDeriv {
+                energy: points.iter().map(|point| point.0).collect(),
+                gradient: (deriv >= 1).then(|| points.iter().flat_map(|p| p.1).collect()),
+                hessian: (deriv >= 2).then(|| points.iter().flat_map(|p| p.2).collect()),
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let (_, _, h) = Self::at(x);
+            Ok(vec![h[0] * v[0] + h[1] * v[1], h[2] * v[0] + h[3] * v[1]])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The orbits of the first pass come to rest on the ridge, at a higher
+    /// temperature than they start from. The colder ones belong to the second
+    /// pass. Their actions are those of a ring of beads of another program.
+    #[test]
+    fn a_branch_that_ends_on_the_ridge_is_left_for_the_orbit_of_the_other_pass() {
+        for (ratio, action) in [(1.15, -55.1863), (1.3, -78.4863), (1.5, -110.0060)] {
+            let refused = TwoPasses::rate(ratio, Missed::Refused).expect_err("closed branch");
+            let SiError::ColdContinuation(ContinuationFailure::AtRestAgain { beta }) = refused
+            else {
+                panic!("{ratio}: {refused}");
+            };
+            assert!(beta < TwoPasses::crossover(), "{ratio}: {beta}");
+            assert!(may_have_missed(&refused));
+            let rate = TwoPasses::rate(ratio, Missed::Searched).expect("orbit");
+            assert_eq!(rate.index_one_count, 1, "{ratio}");
+            assert!(
+                (rate.action - action).abs() < 3e-3,
+                "{ratio}: {}",
+                rate.action
+            );
+        }
     }
 }

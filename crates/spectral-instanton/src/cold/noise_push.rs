@@ -8,12 +8,16 @@
 //!
 //! [`Machine::pushed_by_noise`] takes the softest direction of the orbit and the
 //! distance that the noise typically moves it there. `finish` calculates the
-//! determinant at twice that distance on both sides. Forces without noise make
-//! no call. [`scatter`] tells from the forces at hand which ones have it.
+//! determinant on both sides, at twice that distance, at half of this and at the
+//! step that the forces still ask for. Forces without noise make no call.
+//! [`scatter`] tells from the forces at hand which ones have it.
 
 use super::force_points::SOFTEST_ORBIT_FACTOR;
 use super::noise::scatter;
-use super::{dot, norm, system_motion_for, Local, Machine, Point, ORBIT_ERROR_SHARE, SOFT};
+use super::{
+    dot, mass_scaled, norm, project, system_motion_for, Local, Machine, Point, ORBIT_ERROR_SHARE,
+    SOFT,
+};
 use crate::carried::NodalCurvature;
 use crate::chirp;
 use crate::error::SiError;
@@ -25,6 +29,10 @@ pub(super) const LARGEST_PUSH: f64 = 0.1;
 
 /// Length of the measured step in typical pushes.
 const MEASURED_PUSH: f64 = 2.0;
+
+/// Shares of the measured step at which the change of `ln κ` is taken. The change
+/// is not monotone, and can be small at the whole step but large on the way.
+const SHARES: [f64; 2] = [1.0, 0.5];
 
 /// Relative accuracy of the solves.
 const SOLVE: f64 = 1e-3;
@@ -60,33 +68,22 @@ pub(super) struct Push {
     pub noise: f64,
     /// Step of the coefficients to one side.
     pub step: Vec<f64>,
+    /// Step along the same direction that the forces at the orbit still ask for.
+    /// A push that is larger than the typical one shows here.
+    pub left: Vec<f64>,
 }
 
 impl Push {
-    /// The larger change of `ln κ` on the two sides, and the products it took.
-    /// `beside` calculates one side. Where the determinant refuses a side the
-    /// change has no size.
+    /// The largest change of `ln κ` that the push makes on the two sides, plus that
+    /// of the step which the forces still ask for, and the products of both.
+    /// `beside` calculates one side.
     pub fn error(
         &self,
         beside: &mut impl FnMut(&[f64], f64) -> Result<(f64, u64), SiError>,
     ) -> Result<(f64, u64), SiError> {
-        let (mut error, mut products) = (0.0_f64, 0);
-        for sign in [-1.0, 1.0] {
-            match beside(&self.step, sign) {
-                Ok((change, more)) => {
-                    let change = if change.is_finite() {
-                        change.abs()
-                    } else {
-                        f64::INFINITY
-                    };
-                    error = error.max(change);
-                    products += more;
-                }
-                Err(SiError::Sector(_)) => error = f64::INFINITY,
-                Err(other) => return Err(other),
-            }
-        }
-        Ok((error, products))
+        let (pushed, products) = largest_change(&self.step, &SHARES, beside)?;
+        let (left, more) = largest_change(&self.left, &[1.0], beside)?;
+        Ok((pushed + left, products + more))
     }
 
     /// The refusal of a rate that a push changes by `error`, where `target` was
@@ -100,6 +97,32 @@ impl Push {
             target: error,
         }
     }
+}
+
+/// The largest change of `ln κ` at the `shares` of `step` on both sides, and the
+/// products it took. Where the determinant refuses a side the change has no size.
+fn largest_change(
+    step: &[f64],
+    shares: &[f64],
+    beside: &mut impl FnMut(&[f64], f64) -> Result<(f64, u64), SiError>,
+) -> Result<(f64, u64), SiError> {
+    let (mut largest, mut products) = (0.0_f64, 0);
+    for share in shares.iter().flat_map(|share| [-share, *share]) {
+        match beside(step, share) {
+            Ok((change, more)) => {
+                let change = if change.is_finite() {
+                    change.abs()
+                } else {
+                    f64::INFINITY
+                };
+                largest = largest.max(change);
+                products += more;
+            }
+            Err(SiError::Sector(_)) => largest = f64::INFINITY,
+            Err(other) => return Err(other),
+        }
+    }
+    Ok((largest, products))
 }
 
 impl<P: Pes> Machine<'_, '_, '_, P> {
@@ -177,8 +200,14 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             })
             .sum();
         let push = MEASURED_PUSH * noise * variance.sqrt() / eigenvalue;
-        let step: Vec<f64> = direction.iter().map(|value| push * value).collect();
-        let size = self.correction_norm(&step, 0.0, k_count);
+        let mut rest = mass_scaled(&local.eval.residual, self.system.masses);
+        project(&mut rest, &local.rigid);
+        let left = dot(&rest, &direction) / eigenvalue;
+        let along =
+            |length: f64| -> Vec<f64> { direction.iter().map(|value| length * value).collect() };
+        let (step, left) = (along(push), along(left));
+        let size =
+            self.correction_norm(&step, 0.0, k_count) + self.correction_norm(&left, 0.0, k_count);
         if !size.is_finite() {
             return Err(SiError::runtime(
                 "the push of the noise on the orbit was not finite",
@@ -188,6 +217,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             (size * SOFTEST_ORBIT_FACTOR > ORBIT_ERROR_SHARE * tol).then(|| Push {
                 noise,
                 step: self.scaled(&step, k_count),
+                left: self.scaled(&left, k_count),
             }),
         )
     }
@@ -257,7 +287,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             .collect();
         let mut stiffness = f64::INFINITY;
         for _ in 0..ITERATIONS {
-            super::project(&mut direction, &local.rigid);
+            project(&mut direction, &local.rigid);
             super::keep_mirrored(&mut direction, self.linear.mirror.as_deref());
             let length = norm(&direction);
             direction.iter_mut().for_each(|value| *value /= length);
@@ -316,5 +346,48 @@ mod tests {
                 other => panic!("{other}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push() -> Push {
+        Push {
+            noise: 1e-9,
+            step: vec![1.0],
+            left: vec![3.0],
+        }
+    }
+
+    #[test]
+    fn a_change_that_vanishes_at_the_whole_step_counts_from_the_way_to_it() {
+        let mut calls = 0;
+        let (error, products) = push()
+            .error(&mut |step: &[f64], share: f64| {
+                calls += 1;
+                let at = share * step[0];
+                let change = if step[0] == 3.0 { 0.5 } else { at * (1.0 - at) };
+                Ok((change, 10))
+            })
+            .unwrap();
+        // 2 at the whole step to the left, and the step that is left.
+        assert_eq!(error, 2.5);
+        assert_eq!((calls, products), (6, 60));
+
+        let (error, _) = push()
+            .error(&mut |step: &[f64], share: f64| {
+                let whole = step[0] == 3.0 || share.abs() == 1.0;
+                Ok((if whole { 0.0 } else { -0.25 }, 1))
+            })
+            .unwrap();
+        assert_eq!(error, 0.25);
+    }
+
+    #[test]
+    fn a_change_that_is_no_number_has_no_size() {
+        let (error, _) = push().error(&mut |_, _| Ok((f64::NAN, 1))).unwrap();
+        assert_eq!(error, f64::INFINITY);
     }
 }

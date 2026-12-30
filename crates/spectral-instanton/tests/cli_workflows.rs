@@ -755,8 +755,12 @@ fn the_first_order_correction_gives_the_exact_rate_of_a_barrier_through_the_cros
         assert_eq!(row["ln_kappa"], old["ln_kappa"]);
         assert_eq!(row["uniform"]["ln_kappa"], old["uniform"]["ln_kappa"]);
         let (own, best) = (&row["anharmonic"], &row["recommended"]);
-        assert_eq!(best, &old["recommended"]);
+        assert_eq!(best["ln_kappa"], old["recommended"]["ln_kappa"]);
         assert!(own["warning"].is_null(), "{own}");
+        let size = number(&own["correction"]).abs();
+        let bar = number(&old["recommended"]["bar"]);
+        assert_eq!(number(&best["bar"]), bar.max(size), "{best}");
+        assert!((number(&own["bar"]["recommended"]) - (size - bar).max(0.0)).abs() < 1e-15);
         let sum = number(&own["formula_ln_kappa"]) + number(&own["correction"]);
         assert!((sum - number(&own["ln_kappa"])).abs() < 1e-12, "{own}");
         assert!((sum - exact).abs() < 0.012, "{sum} {exact}");
@@ -792,11 +796,21 @@ fn a_correction_above_the_size_limit_gives_no_corrected_rate() {
     let without = row(text);
     let with = row(&format!("{text}[anharmonic]\n"));
     let own = &with["anharmonic"];
-    assert!(own["ln_kappa"].is_null());
-    assert!(own["warning"]
-        .as_str()
-        .is_some_and(|text| text.contains("above the size limit")));
-    assert_eq!(with["recommended"], without["recommended"]);
+    assert!(own["ln_kappa"].is_null() && own["correction"].is_null());
+    let warning = own["warning"].as_str().expect("a warning");
+    let size: f64 = warning
+        .strip_prefix("the first order of ")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|size| size.parse().ok())
+        .unwrap_or_else(|| panic!("no size in {warning}"));
+    assert!(warning.contains("above the size limit"), "{warning}");
+    let (best, plain) = (&with["recommended"], &without["recommended"]);
+    assert_eq!(best["ln_kappa"], plain["ln_kappa"]);
+    let bar = |rate: &serde_json::Value| rate["bar"].as_f64().expect("a bar");
+    assert!(
+        (bar(best) - bar(plain).max(size.abs())).abs() < 0.006,
+        "{best} {warning}"
+    );
     assert!(own["bar"]["next_order"].as_f64().expect("a number") > 0.5);
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
@@ -978,7 +992,11 @@ fn h_ch4_has_the_first_order_correction_of_a_second_program() {
     let row = &report["results"][0];
     assert_eq!(row["status"], "uncertain");
     let own = &row["anharmonic"];
-    let correction = own["correction"].as_f64().expect("a correction");
+    assert!(own["correction"].is_null(), "{own}");
+    let reactants: f64 = (own["reactants"].as_array().expect("reactants").iter())
+        .map(|term| term["value"].as_f64().expect("a number"))
+        .sum();
+    let correction = own["path"].as_f64().expect("the path") - reactants;
     assert!((correction - CBE_150K_FIRST_ORDER).abs() < 0.004, "{own}");
     assert!(own["integrates"].is_null());
     std::fs::remove_dir_all(directory).expect("remove temporary directory");

@@ -100,7 +100,7 @@ fn a_cut_rate_has_no_first_order_but_its_size_in_the_bar() {
     let cut = |shift: f64| {
         let mut row = row(0.2);
         let mut first_order = anharmonic::AnharmonicSummary::default();
-        first_order.correction = Some(-0.15);
+        first_order.size = Some(-0.15);
         first_order.ln_kappa = Some(79.85);
         first_order.ln_kappa_bar = Some(0.1);
         row.anharmonic = Some(first_order);

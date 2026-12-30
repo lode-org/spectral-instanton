@@ -1775,7 +1775,7 @@ pub(super) mod tests {
         row
     }
 
-    fn best(formula: Formula, ln_kappa: f64) -> Recommendation {
+    pub(in crate::workflow) fn best(formula: Formula, ln_kappa: f64) -> Recommendation {
         Recommendation {
             formula,
             ln_kappa,

@@ -364,11 +364,11 @@ The object is null when the crossover temperature was not found. =crossover.refu
 [[file:limitations.org][Limitations]] says what this bar covers and what it does not.
 
 ** =anharmonic=
-Present with the table =[anharmonic]=, null otherwise. The correction stands here only: neither =ln_kappa= of the row nor =recommended= nor a rate constant contains it.
+Present with the table =[anharmonic]=, null otherwise. The correction stands here only: neither =ln_kappa= of the row nor =recommended= nor a rate constant contains it. =recommended.bar= is at least as large as the correction, and as the first order of the reactants alone: the two cancel in part, and each is as large as what a rate without them can miss. The bars of the rate constants follow it.
 
 | Field | Meaning |
 |-------+---------|
-| =correction= | First-order change of =ln κ= by every mode that =integrated_mode= does not hold, less that of the reactants. |
+| =correction= | First-order change of =ln κ= by every mode that =integrated_mode= does not hold, less that of the reactants. Null where a size is above its limit, and =warning= has the number then. |
 | =formula=, =formula_ln_kappa= | The formula that is corrected and its =ln κ=: the rate before a soft mode is integrated, also where =recommended= holds that integral. For the uniform formula it is =uniform.ln_kappa= less =uniform.zero_point_push=, because =correction= has that term. |
 | =integrates=, =integrated_mode= | The mode that is integrated (=bend= or =internal-rotation=) and what its integral changes. Zero where =formula= is that integral. At and above the crossover it is the =shift= of =bend_estimate= from the saddle. |
 | =ln_kappa= | =formula_ln_kappa + integrated_mode + correction=. Null where a size is above its limit, and where =reactant_level.shift= changes the recommended rate. |
@@ -392,8 +392,9 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction, and =resonance.curvature= on top of it. |
 | =resummation= | Next to the crossover, what =e^g= differs from =1 + g=. |
 | =zero_point_push= | How much of the first order is the push of the zero-point energy across the path on the path. |
+| =recommended= | What the first order added to =recommended.bar=. Zero where that bar was larger already. |
 
-=warning= is set and =ln_kappa= left out where the correction, the part of one soft mode or the push is above 0.5, or the numerical error above 0.1. This limits the size and is no test of the first order. Below 0.6 of the crossover temperature =warning= says that the correction is not reliable, and =ln_kappa= stays, because nothing in the row shows whether it is wrong. Where =reactant_level.shift= is not zero, =ln_kappa= is left out as well: the recommended rate has only energies from the lowest level of the reactants up, and the first order belongs to a rate with the energies below it. =warning= says so, and =reactant_level.bar.first_order= has the size of the correction. No part of the bar is a bound. On H + CH4 the bar of the corrected rate leaves out the published exact rate at 500, 300 and 250 K, see [[file:limitations.org][the limitations]].
+=warning= is set and =ln_kappa= left out where the correction, the part of one soft mode or the push is above 0.5, or the numerical error above 0.1. For the first three =correction= is left out too. This limits the size and is no test of the first order. Below 0.6 of the crossover temperature =warning= says that the correction is not reliable, and =ln_kappa= stays, because nothing in the row shows whether it is wrong. Where =reactant_level.shift= is not zero, =ln_kappa= is left out as well: the recommended rate has only energies from the lowest level of the reactants up, and the first order belongs to a rate with the energies below it. =warning= says so, and =reactant_level.bar.first_order= has the size of the correction. No part of the bar is a bound. On H + CH4 the bar of the corrected rate leaves out the published exact rate at 500, 300 and 250 K, see [[file:limitations.org][the limitations]].
 
 ** =stopping_bar=
 All in units of =ln κ=. Each is null where the plain rate was refused. These are errors of the calculation. The error of the approximation is usually far larger, and only =recommended.bar= and =uniform.bar= estimate it.

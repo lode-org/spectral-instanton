@@ -750,7 +750,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             }
             let shift = -forces[RIGID] / angle.norm;
             multiplier += shift;
-            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest);
+            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest, fresh);
             if largest < 1e-7 || noisy {
                 if self.is_point(&y) {
                     return Err(SiError::runtime(

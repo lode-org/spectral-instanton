@@ -324,10 +324,11 @@ fn turn_on(
     rows(&run(command, &config))
 }
 
-/// The force jumps just past the turning points of the orbits. What that does to the
-/// rate is in the bar of the integral once, over the orbit from the saddle and over
-/// the turned one. The recommended bar has the error of the orbit once as well, where
-/// the integral and the uniform rate both start from it.
+/// The force jumps just past the turning points of the orbits, from the saddle and
+/// turned. The fluctuations that reach there make the exact rate higher than the
+/// instanton one, so the bar of the integral has no part of that. The recommended bar has
+/// it once, and the error of the orbit once as well, where the integral and the uniform
+/// rate both start from it.
 ///
 /// The part of the uniform bar for the soft modes is nearly all for the turn here. The
 /// uniform rate has the turn harmonic. The integral has its potential, and the path
@@ -341,9 +342,9 @@ fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
         let (turn, bar) = (&row["internal_rotation"], &row["stopping_bar"]);
         assert_eq!(turn["gaussian"]["orbit"], orbit, "{row}");
         let integrated = &turn["integrated"]["bar"];
-        let jump = number(&bar["force_jump"]);
-        assert!(jump > 1e-3, "{bar}");
-        let left = number(&integrated["gaussian"]) - jump - number(&bar["products"]);
+        let jump = number(&bar["jump_fluctuations"]);
+        assert!(jump > 1e-3 && bar["force_jump"].is_null(), "{bar}");
+        let left = number(&integrated["gaussian"]) - number(&bar["products"]);
         assert!(
             left > 0.0 && left < 2e-4,
             "{orbit}: {left:e} beside {jump:e}"
@@ -377,6 +378,8 @@ fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
         + gap.abs();
     let bar = number(&row["recommended"]["bar"]);
     assert!((bar - once).abs() < 1e-6, "{bar} and {once}");
+    let beside = number(&row["stopping_bar"]["jump_fluctuations"]);
+    assert!(number(&uniform["next_order"]) > beside, "{uniform}");
 }
 
 /// The integral starts from the orbit of each route, on the chirped one also

@@ -7568,23 +7568,44 @@ mod tests {
         }
     }
 
-    /// With the kick of a small jump the determinant settles only at the noise that the
-    /// smeared jump puts into the products, at 7e-3.
+    /// The smeared jump puts noise into the products. In the first row the determinant settles
+    /// at a smaller bar without the kick, also with all that the kick can do added to it.
     #[test]
     fn a_kick_that_noise_hides_is_left_out() {
-        quartic::JUMP.set([0.008508, 1.57e-3, 0.0]);
-        quartic::WIDER.set(0.014562 / quartic::NARROW[1]);
-        let mut config = narrow_config(&[437.64], Strictness::Production);
-        config.determinant = crate::DeterminantRoute::Interpolated;
-        let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
-        quartic::JUMP.set([0.0; 3]);
-        quartic::WIDER.set(1.0);
-        let (value, bar) = (row.ln_kappa.expect("a rate"), row.stopping_bar);
-        let total = bar.total.expect("a bar");
-        // An integral over the barrier, without a determinant.
-        assert!((value - 13.462_814).abs() <= total, "{value} {total:e}");
-        assert!(total < 1.0e-3, "{total:e}");
-        assert!(bar.kicks_left_out.is_some_and(|kick| kick > 0.0));
+        // The exact values are integrals over the barrier, without a determinant.
+        for (width, kelvin, jump, route, exact, most, left_out) in [
+            (
+                0.02431,
+                185.324,
+                [0.019967, 7.669e-3, 0.0],
+                crate::DeterminantRoute::Direct,
+                43.027_167,
+                4.0e-3,
+                true,
+            ),
+            (
+                0.014562,
+                437.64,
+                [0.008508, 1.57e-3, 0.0],
+                crate::DeterminantRoute::Interpolated,
+                13.462_814,
+                1.0e-3,
+                false,
+            ),
+        ] {
+            quartic::JUMP.set(jump);
+            quartic::WIDER.set(width / quartic::NARROW[1]);
+            let mut config = narrow_config(&[kelvin], Strictness::Production);
+            config.determinant = route;
+            let row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+            quartic::JUMP.set([0.0; 3]);
+            quartic::WIDER.set(1.0);
+            let (value, bar) = (row.ln_kappa.expect("a rate"), row.stopping_bar);
+            let total = bar.total.expect("a bar");
+            assert!((value - exact).abs() <= total, "{value} {exact} {total:e}");
+            assert!(total < most, "{total:e}");
+            assert_eq!(bar.kicks_left_out.is_some(), left_out, "{kelvin}");
+        }
     }
 
     /// The exact values are integrals over the barrier, without a determinant. A shorter step is

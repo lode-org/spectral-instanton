@@ -14475,6 +14475,10 @@ fn finish_with_hill<P: Pes>(
                         match found {
                             Ok(det) if det.bar + kicks.most(masses, beta) < noisy.bar => {
                                 with_kicks.set(Some(false));
+                                eprintln!(
+                                    "sector determinant: noise leaves a bar of {:.3e} with the kicks of the force and {:.3e} without them, leaving them out",
+                                    noisy.bar, det.bar
+                                );
                                 Ok(det)
                             }
                             _ => Ok(noisy),

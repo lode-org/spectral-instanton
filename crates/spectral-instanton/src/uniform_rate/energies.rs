@@ -17,6 +17,7 @@
 
 use super::outside::Factors;
 use super::{fit_polynomial, horner, Outside, OwnOrbit};
+use crate::bend::Spectrum;
 use crate::error::SiError;
 use crate::soft_mode::ln_erfcx;
 use crate::spectral::{log_two_sinh, PI};
@@ -580,6 +581,82 @@ impl Threshold {
         }
         let factor = (sums[0] / plain).ln();
         ([factor, widest(sums)], 2.0 * (bound / plain).ln())
+    }
+
+    /// What an energy above the lowest level of the saddle, with all of its rotations,
+    /// has above the reactant level.
+    fn above_level(&self, beta: f64) -> f64 {
+        self.top() + (self.half_rotations - 1.5) / beta
+    }
+
+    fn moments_of(&self, known: &Spectrum, beta: f64) -> [f64; 2] {
+        let [mean, spread] = known.moments();
+        [mean + self.above_level(beta), spread]
+    }
+
+    /// [`Threshold::is_close`] of a rate at `beta` whose energies are known.
+    pub(crate) fn is_near(&self, known: &Spectrum, beta: f64) -> bool {
+        let [mean, spread] = self.moments_of(known, beta);
+        mean < UNTOUCHED * spread
+    }
+
+    /// [`Threshold::energies`] of a rate at `beta` whose energies are known. `known` has
+    /// them above the lowest level of the saddle, with all of its rotations.
+    pub(crate) fn of_spectrum(
+        &self,
+        known: &Spectrum,
+        beta: f64,
+        outside: Option<&Outside>,
+    ) -> Result<Energies, SiError> {
+        let up = self.above_level(beta);
+        let [mean, spread] = self.moments_of(known, beta);
+        let mut energies = Energies {
+            mean,
+            spread,
+            shift: 0.0,
+            rest: Rest::default(),
+            soft: 0.0,
+            below: mean < self.heat(beta),
+            orbits_at: Vec::new(),
+            refusal: None,
+        };
+        if !self.is_near(known, beta) {
+            return Ok(energies);
+        }
+        let quantum = self.quantum();
+        let (mut plain, mut inside, mut bound) = (0.0, 0.0, 0.0);
+        let mut sums = Factors::default();
+        for (energy, share) in &known.shares {
+            plain += share;
+            let to = energy + up + 0.5 * known.width;
+            if to <= 0.0 {
+                continue;
+            }
+            let from = (to - known.width).max(0.0);
+            let share = share * (to - from) / known.width;
+            inside += share;
+            bound += share * (1.0 + quantum / (0.5 * (from + to))).sqrt();
+            for (sum, factor) in sums.iter_mut().zip(threshold_factor(outside, from, to)) {
+                *sum += share * factor;
+            }
+        }
+        if !(sums[0] > 0.0) {
+            return Err(SiError::runtime(
+                "this rate has no energy above the reactant level",
+            ));
+        }
+        // As in [`Threshold::energies`], without a step to a rate that stays as it is.
+        let part = ((UNTOUCHED - energies.mean / spread) / (UNTOUCHED - INTEGRATED)).min(1.0);
+        let shift = (sums[0] / plain).ln();
+        energies.shift = part * shift;
+        energies.rest.threshold = (1.0 - part) * shift.abs()
+            + if outside.is_some() {
+                part * widest(sums)
+            } else {
+                2.0 * (bound / inside).ln()
+            };
+        energies.allow_for_soft_mode(outside, part);
+        Ok(energies)
     }
 
     fn integrate(

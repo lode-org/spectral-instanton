@@ -1,5 +1,5 @@
 use super::super::{ChirpMap, ColdMap, Orbit};
-use super::{Band, Energies, Outside, OwnOrbit, Reach, Threshold};
+use super::{ln_share, Band, Energies, Outside, OwnOrbit, Reach, Rest, Spectrum, Threshold};
 use crate::outer_path::{walk, Scale};
 use crate::spectral::{ExternalMotion, PI};
 use crate::{cold_ln_kappa, ColdSystem, Pes, PesDeriv, SiError, KB_DEFAULT};
@@ -321,4 +321,45 @@ fn an_orbit_with_its_own_rate_put_on_it_is_the_same_orbit() {
         assert!((again.h - own.h).abs() < 1.0e-6);
         assert_eq!(again.ln_kappa, own.ln_kappa);
     }
+}
+
+/// Energies with a normal distribution `z` spreads above the reactant level lose the
+/// part below it.
+#[test]
+fn known_energies_below_the_level_are_left_out() {
+    let threshold = Threshold {
+        beta_c: 900.0,
+        barrier: 0.02,
+        frequencies: vec![0.004, 0.006],
+        half_rotations: 1.5,
+    };
+    let (beta, spread, width) = (2000.0, 1e-3, 2e-5);
+    let of = |z: f64| {
+        let shares = (-600..=600)
+            .map(|i| {
+                let away = f64::from(i) * width;
+                let energy = z * spread + away - threshold.above_level(beta);
+                (energy, (-0.5 * (away / spread).powi(2)).exp())
+            })
+            .collect();
+        Spectrum { width, shares }
+    };
+    for (z, part) in [(1.0, 1.0), (2.0, 1.0), (2.5, 0.5)] {
+        let known = of(z);
+        assert!(threshold.is_near(&known, beta));
+        let energies = threshold.of_spectrum(&known, beta, None).expect("energies");
+        assert!((energies.mean / spread - z).abs() < 1e-6);
+        assert!((energies.spread / spread - 1.0).abs() < 1e-3);
+        let expected = part * ln_share(z).expect("a share");
+        assert!(
+            (energies.shift - expected).abs() < 1e-3,
+            "{}",
+            energies.shift
+        );
+        assert!(energies.rest.threshold > 0.0);
+    }
+    let far = of(3.5);
+    assert!(!threshold.is_near(&far, beta));
+    let energies = threshold.of_spectrum(&far, beta, None).expect("energies");
+    assert_eq!((energies.shift, energies.rest), (0.0, Rest::default()));
 }

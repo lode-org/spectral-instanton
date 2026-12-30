@@ -1,0 +1,281 @@
+//! The energies behind the rates of the rows with a bend, where one temperature does
+//! not show them.
+
+use serde::Serialize;
+
+use super::crossover::{counted, Formula, UniformCalls, ESTIMATE_LIMIT};
+use super::{RateRecord, SurfaceSnapshot, UNCERTAIN};
+use crate::bend::{Family, Size, Spectrum};
+use crate::step_error::Orbit;
+use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
+
+/// The rate as an integral over the energies at each bend, in place of a Gaussian of
+/// energies about those of the orbit.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct EnergyIntegral {
+    /// Change of the plain `ln κ` by the energies of the straight orbits alone. It
+    /// decides whether the energies are integrated.
+    pub size: Option<f64>,
+    /// Change of `bend.integrated.ln_kappa` by the energies at each bend.
+    pub shift: Option<f64>,
+    /// Part of `bend.integrated.bar` for it. It has the largest change when one
+    /// temperature is left out, and what lies beyond the energies and the bends.
+    pub bar: Option<f64>,
+    /// Temperatures of the orbits behind `shift`.
+    pub temperatures_k: Vec<f64>,
+    /// Beyond `evaluations` of the row and those of `bend`. Later rows use the same
+    /// orbits.
+    pub evaluations: UniformCalls,
+    /// Why there is no `size` or no `shift`.
+    pub refusal: Option<String>,
+    #[serde(skip)]
+    pub(crate) spectrum: Option<Spectrum>,
+}
+
+pub(super) const CSV_COLUMNS: [&str; 5] = [
+    "energy_integral_size",
+    "energy_integral_shift",
+    "energy_integral_bar",
+    "energy_integral_refusal",
+    "bend_bar_energy_integral",
+];
+
+pub(super) fn cells(row: &RateRecord) -> [String; CSV_COLUMNS.len()] {
+    let found = row.energy_integral.as_ref();
+    let of = |read: fn(&EnergyIntegral) -> Option<f64>| super::optional(found.and_then(read));
+    let part = (row.bend.as_ref()).and_then(|bend| bend.integrated.bar.energy_integral);
+    [
+        of(|found| found.size),
+        of(|found| found.shift),
+        of(|found| found.bar),
+        (found.and_then(|found| found.refusal.clone())).unwrap_or_default(),
+        super::optional(part),
+    ]
+}
+
+/// The orbits of the other temperatures, for all rows of a run.
+#[derive(Default)]
+pub(super) struct Families(Vec<Family>);
+
+impl Families {
+    fn of<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+    ) -> Result<&mut Family, SiError> {
+        let found = match self.0.iter().position(|family| family.holds(beta)) {
+            Some(found) => found,
+            None => {
+                self.0.push(Family::new(pes, system, beta)?);
+                self.0.len() - 1
+            }
+        };
+        Ok(&mut self.0[found])
+    }
+
+    /// Compare the Gaussian of energies behind the plain rate of `row` with those of the
+    /// straight orbits. Returns what an integral over the energies needs, where it is worth
+    /// it.
+    pub(super) fn look<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        orbit: &Orbit,
+        kelvin: f64,
+        row: &mut RateRecord,
+        monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+    ) -> Option<Size> {
+        let plain = (row.recommended.as_ref()).is_some_and(|best| best.formula == Formula::Plain);
+        let ln_kappa = row.ln_kappa.filter(|_| plain)?;
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        let (size, evaluations) = counted(pes, monitor, |pes| {
+            let family = self.of(pes, system, beta)?;
+            family.size(pes, system, beta, orbit, ln_kappa)
+        });
+        let mut found = EnergyIntegral {
+            evaluations,
+            ..EnergyIntegral::default()
+        };
+        match &size {
+            Ok(size) => found.size = Some(size.shift),
+            Err(error) => found.refusal = Some(error.to_string()),
+        }
+        row.energy_integral = Some(found);
+        size.ok().filter(|size| size.shift.abs() > ESTIMATE_LIMIT)
+    }
+
+    /// Put the integral over the energies at each bend into the integrated rate of `row`.
+    pub(super) fn integrate<P: Pes>(
+        &mut self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        kelvin: f64,
+        size: Size,
+        row: &mut RateRecord,
+        monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
+    ) {
+        let (Some(bend), Some(found)) = (&mut row.bend, &mut row.energy_integral) else {
+            return;
+        };
+        let (Some(ln_kappa), Some(pair)) = (bend.integrated.ln_kappa, &bend.pair) else {
+            found.refusal = bend.refusal.clone();
+            return;
+        };
+        let beta = 1.0 / (KB_DEFAULT * kelvin);
+        let (integral, calls) = counted(pes, monitor, |pes| {
+            let family = self.of(pes, system, beta)?;
+            family.integrate(pes, system, beta, pair, size.zero)
+        });
+        found.evaluations.add(calls);
+        let integral = match integral {
+            Ok(integral) => integral,
+            Err(error) => {
+                found.refusal = Some(error.to_string());
+                return;
+            }
+        };
+        let new = integral.log_kappa + bend.beads_shift;
+        found.shift = Some(new - ln_kappa);
+        found.bar = Some(integral.bar);
+        found.temperatures_k = (integral.betas.iter())
+            .map(|beta| 1.0 / (KB_DEFAULT * beta))
+            .collect();
+        found.spectrum = Some(integral.spectrum);
+        bend.integrated.ln_kappa = Some(new);
+        bend.integrated.bar.energy_integral = found.bar;
+        if let Some(total) = &mut bend.integrated.bar.total {
+            *total += integral.bar;
+        }
+    }
+}
+
+/// Say what the energies did to the recommended rate of each row. Where they are not
+/// integrated the bar takes what the straight orbits show, and a row whose orbits do
+/// not show it is not `ok`.
+pub(super) fn charge(rows: &mut [RateRecord]) {
+    for row in rows {
+        let Some(found) = &row.energy_integral else {
+            continue;
+        };
+        let level = row.reactant_level.as_ref().and_then(|level| level.shift);
+        let Some(best) = &mut row.recommended else {
+            continue;
+        };
+        if let Some(shift) = found.shift {
+            let bent = matches!(
+                best.formula,
+                Formula::BendIntegrated | Formula::BendIntegratedFromReactantLevel
+            );
+            if bent {
+                best.reason.push_str(&format!(
+                    ". The energies at which it reacts are integrated at each bend, which moves \
+                     ln kappa by {shift:.2}"
+                ));
+            }
+            continue;
+        }
+        // That integral over the energies stands in the rate already.
+        if level.is_some_and(|shift| shift != 0.0) {
+            continue;
+        }
+        let why = found.refusal.clone().unwrap_or_default();
+        let Some(size) = found.size else {
+            if row.status == "ok" {
+                row.status = UNCERTAIN;
+            }
+            row.warn(&format!(
+                "the rate has a normal distribution of energies about that of the orbit, and \
+                 nothing measures what that leaves out, so the bar does not contain it: {why}"
+            ));
+            continue;
+        };
+        if let Some(bar) = &mut best.bar {
+            *bar += size.abs();
+            best.reason.push_str(&format!(
+                ". The bar contains what the energies of the orbits at other temperatures would \
+                 change ln kappa by, {size:.2}"
+            ));
+        }
+        if size.abs() > ESTIMATE_LIMIT {
+            row.warn(&format!(
+                "the energies at which this rate reacts are no normal distribution about that of \
+                 the orbit. The straight orbits of other temperatures move ln kappa by {size:.2} \
+                 for that. They could not be integrated at each bend: {why}"
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::crossover::tests::row;
+    use super::super::Recommendation;
+    use super::*;
+
+    fn charged(formula: Formula, found: EnergyIntegral) -> RateRecord {
+        let mut row = row(10.0, 10.0);
+        row.recommended = Some(Recommendation {
+            formula,
+            ln_kappa: 10.0,
+            bar: Some(0.4),
+            reason: "why".to_string(),
+            zero_point_push: 0.0,
+            numerical: 0.0,
+        });
+        row.energy_integral = Some(found);
+        charge(std::slice::from_mut(&mut row));
+        row
+    }
+
+    fn refused(size: Option<f64>) -> EnergyIntegral {
+        EnergyIntegral {
+            size,
+            refusal: Some("an end is open".to_string()),
+            ..EnergyIntegral::default()
+        }
+    }
+
+    #[test]
+    fn energies_that_are_not_integrated_widen_the_bar() {
+        for (formula, size, bar) in [
+            (Formula::BendIntegrated, -0.5, 0.9),
+            (Formula::Plain, 0.2, 0.6),
+        ] {
+            let row = charged(formula, refused(Some(size)));
+            let best = row.recommended.expect("a rate");
+            assert_eq!((best.ln_kappa, row.status), (10.0, "ok"));
+            assert!((best.bar.expect("a bar") - bar).abs() < 1e-12);
+            assert!(best.reason.contains(&format!("{size:.2}")));
+            let warned = row
+                .warning
+                .is_some_and(|text| text.contains("an end is open"));
+            assert_eq!(warned, size.abs() > ESTIMATE_LIMIT);
+        }
+    }
+
+    #[test]
+    fn a_row_without_a_size_is_not_ok() {
+        let row = charged(Formula::Plain, refused(None));
+        assert_eq!(row.status, UNCERTAIN);
+        assert_eq!(row.recommended.and_then(|best| best.bar), Some(0.4));
+        assert!(row.warning.expect("a warning").contains("an end is open"));
+    }
+
+    #[test]
+    fn integrated_energies_are_named_and_not_charged() {
+        let integrated = || EnergyIntegral {
+            size: Some(0.6),
+            shift: Some(0.42),
+            bar: Some(0.03),
+            ..EnergyIntegral::default()
+        };
+        for (formula, named) in [(Formula::BendIntegrated, true), (Formula::Plain, false)] {
+            let row = charged(formula, integrated());
+            let best = row.recommended.expect("a rate");
+            assert_eq!(best.bar, Some(0.4));
+            assert_eq!(best.reason.contains("ln kappa by 0.42"), named);
+            assert_eq!(row.warning, None);
+        }
+    }
+}

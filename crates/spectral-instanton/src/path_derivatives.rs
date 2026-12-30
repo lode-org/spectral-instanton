@@ -252,6 +252,13 @@ impl<'m> PathDerivatives<'m> {
         self.coupling_only
     }
 
+    /// Take as many times as `other` has.
+    pub(crate) fn with_the_steps_of(mut self, other: &Self) -> Self {
+        self.steps = other.steps;
+        self.fill();
+        self
+    }
+
     /// Mass-weighted positions of the distinct beads of a ring on the path.
     pub(crate) fn beads(&self, times: &BeadTimes) -> Result<Vec<f64>, SiError> {
         let mut out = Vec::with_capacity(times.n * self.root.len());
@@ -324,14 +331,18 @@ impl<'m> PathDerivatives<'m> {
         self.times.sort_by_key(|time| time.at);
     }
 
-    /// Halve the steps. `false` where they are the finest.
-    pub(crate) fn refine(&mut self) -> bool {
+    pub(crate) fn can_refine(&self) -> bool {
         let most = if self.coupling_only {
             MOST_OF_COUPLING
         } else {
             MOST
         };
-        if matches!(self.source, Source::Rest) || 2 * self.steps > most {
+        !matches!(self.source, Source::Rest) && 2 * self.steps <= most
+    }
+
+    /// Halve the steps. `false` where they are the finest.
+    pub(crate) fn refine(&mut self) -> bool {
+        if !self.can_refine() {
             return false;
         }
         self.steps *= 2;
@@ -976,7 +987,7 @@ fn bead_angle(k: usize, n: usize) -> f64 {
 }
 
 /// Weights of `n` beads in the value of their cosine series at `angle`.
-fn cosine_weights(angle: f64, n: usize) -> Vec<f64> {
+pub(crate) fn cosine_weights(angle: f64, n: usize) -> Vec<f64> {
     barycentric(
         angle,
         (0..n).map(|k| (bead_angle(k, n), bead_angle(k, n).sin())),

@@ -11,6 +11,10 @@
 //! most of that part back. Where the part is large, the whole first order of the path
 //! is taken as well, and the smaller of the two counts. Neither says much about the
 //! orders after it once it is large, so such a rate is not `ok`.
+//!
+//! A first order that changes fast with temperature says no more, also where it is
+//! small. On models with an exact rate its two parts cancelled there, and the rate missed
+//! by much more than the first order.
 
 use std::time::Instant;
 
@@ -29,6 +33,8 @@ use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
 /// Largest size of the first order with which a rate is `ok`. On models with an exact
 /// rate, what is left after a larger one can be as large as the first order itself.
 const LARGEST: f64 = 0.25;
+/// Largest change of the first order along the path with `ln T` with which a rate is `ok`.
+const FASTEST: f64 = 0.75;
 /// Part of the bar that the coupling may add before the whole first order is looked at.
 const ADDED: f64 = 1.0 / 3.0;
 const ORBIT: &str = "orbit";
@@ -42,6 +48,9 @@ pub struct CouplingSummary {
     pub first_order: Option<f64>,
     /// Numerical error of `first_order`.
     pub numerical: Option<f64>,
+    /// `d first_order / d ln T`. Only on a row that would be `ok` by its first order, and
+    /// not next to the crossover.
+    pub change_with_temperature: Option<f64>,
     /// Change of `ln κ` by the whole first order of the path, with what the vibrations
     /// across it do by themselves. Only where `first_order` is large. Next to the
     /// crossover it is what the rate through it has more to first order. The reactants
@@ -54,7 +63,8 @@ pub struct CouplingSummary {
     /// What it adds to the bar of `recommended`. `None` on a refused row.
     pub bar: Option<f64>,
     pub evaluations: UniformCalls,
-    /// Why it is not known. The bar then leaves it out, and the row is not `ok`.
+    /// Why `first_order` or `change_with_temperature` is not known. The row is then not
+    /// `ok`, and without the first the bar leaves it out.
     pub refusal: Option<String>,
 }
 
@@ -150,39 +160,45 @@ pub(super) fn measure<P: Pes>(
                 none => none.insert(Rigid::of(pes, system)?),
             };
             // Nothing lies across a path of one coordinate.
-            let Some(along) = rigid.coupling(pes, system, beta, orbit, false)? else {
+            let Some((sum, mut along)) = rigid.coupling(pes, system, beta, orbit)? else {
                 return Ok(None);
             };
-            let along = (along.gamma, along.beads_bar);
-            if !is_large(row, size(along)) {
-                return Ok(Some((along, None)));
+            let mut out = CouplingSummary {
+                first_order: Some(sum.gamma),
+                numerical: Some(sum.beads_bar),
+                ..CouplingSummary::default()
+            };
+            let part = size((sum.gamma, sum.beads_bar));
+            if is_large(row, part) {
+                // Without the whole the part along the path counts.
+                let sum = rigid.whole(pes, system, beta, orbit).ok();
+                let mut whole = sum.map(|sum| ((sum.gamma, numerical(&sum)), ORBIT));
+                let large = whole.is_none_or(|(whole, _)| size(whole) > LARGEST);
+                if let Some(plain) = row.ln_kappa.filter(|_| large && part > LARGEST) {
+                    let options = || super::cold_options(config);
+                    whole = rigid
+                        .beyond_plain(pes, system, beta, plain, &options, &mut crossing)
+                        .map(|whole| (whole, CROSSOVER))
+                        .or(whole);
+                }
+                out.whole = whole.map(|(whole, _)| whole.0);
+                out.whole_numerical = whole.map(|(whole, _)| whole.1);
+                out.whole_from = whole.map(|(_, from)| from);
             }
-            // Without the whole the part along the path counts.
-            let sum = rigid
-                .coupling(pes, system, beta, orbit, true)
-                .ok()
-                .flatten();
-            let mut whole = sum.map(|sum| ((sum.gamma, numerical(&sum)), ORBIT));
-            let large = whole.is_none_or(|(whole, _)| size(whole) > LARGEST);
-            if let Some(plain) = row.ln_kappa.filter(|_| large && size(along) > LARGEST) {
-                let options = || super::cold_options(config);
-                whole = rigid
-                    .beyond_plain(pes, system, beta, plain, &options, &mut crossing)
-                    .map(|whole| (whole, CROSSOVER))
-                    .or(whole);
+            let small = out.smaller().is_some_and(|first| size(first) <= LARGEST);
+            if row.status == "ok" && small && out.whole_from != Some(CROSSOVER) {
+                let known = (&sum, &mut along);
+                match rigid.coupling_with_temperature(pes, system, beta, orbit, known) {
+                    Ok(change) => out.change_with_temperature = Some(change),
+                    Err(error) => out.refusal = Some(error.to_string()),
+                }
             }
-            Ok(Some((along, whole)))
+            Ok(Some(out))
         });
         row.path_coupling = match sums {
-            Ok(None) => None,
-            Ok(Some((along, whole))) => Some(CouplingSummary {
-                first_order: Some(along.0),
-                numerical: Some(along.1),
-                whole: whole.map(|(whole, _)| whole.0),
-                whole_numerical: whole.map(|(whole, _)| whole.1),
-                whole_from: whole.map(|(_, from)| from),
+            Ok(summary) => summary.map(|summary| CouplingSummary {
                 evaluations,
-                ..CouplingSummary::default()
+                ..summary
             }),
             Err(error) => Some(refused(&error, evaluations)),
         };
@@ -239,17 +255,28 @@ fn mark(row: &mut RateRecord) {
         return;
     };
     let what = "what the motion along the path and the one across it do to each other";
+    let why = summary.refusal.as_deref();
     let text = match summary.smaller() {
-        Some(change) if size(change) <= LARGEST => return,
+        Some(change) if size(change) <= LARGEST => match (summary.change_with_temperature, why) {
+            (Some(change), _) if change.abs() > FASTEST => format!(
+                "this rate is uncertain: it leaves out {what}. That changes fast with \
+                     temperature, to first order by {:+.2} in ln kappa for 10 % in temperature \
+                     ({change:+.2} for one unit of ln T, and above {FASTEST} the first order is no \
+                     measure of the rest)",
+                change * 1.1_f64.ln()
+            ),
+            (None, Some(why)) => format!(
+                "this rate is uncertain: it leaves out {what}, and how fast that changes with \
+                     temperature is unknown: {why}"
+            ),
+            _ => return,
+        },
         Some((change, _)) => format!(
             "this rate is uncertain: it leaves out {what}. To first order that changes ln kappa by \
              {change:+.2}, and above {LARGEST} the first order is no measure of the rest"
         ),
         None => {
-            let why = summary
-                .refusal
-                .as_deref()
-                .unwrap_or("it was not calculated");
+            let why = why.unwrap_or("it was not calculated");
             format!(
                 "this rate is uncertain: it leaves out {what}, and the size of that is unknown, \
                  so the bar does not contain it: {why}"
@@ -295,8 +322,8 @@ mod tests {
         for (kelvin, exact) in [(41.78, 18.806), (32.5, 47.636), (25.43, 91.031)] {
             let beta = 1.0 / (KB_DEFAULT * kelvin);
             let (rate, orbit) = orbit_of(&mut tube, &system, beta);
-            let sum = rigid.coupling(&mut tube, &system, beta, &orbit, false);
-            let sum = sum.expect("a sum").expect("modes across the path");
+            let sum = rigid.coupling(&mut tube, &system, beta, &orbit);
+            let (sum, _) = sum.expect("a sum").expect("modes across the path");
             let miss = exact - rate;
             println!("{kelvin} {miss} {}", sum.gamma);
             assert!(miss > 0.03);

@@ -41,7 +41,7 @@ use crate::bead_times::BeadTimes;
 use crate::bend::{bend_of, beside, combine, dot, gram, is_pair, orthonormal, softest, Ring};
 use crate::cbe_ring::{Factor, Sector};
 use crate::error::SiError;
-use crate::path_derivatives::{blend, PathDerivatives, REDRAWN};
+use crate::path_derivatives::{blend, cosine_weights, PathDerivatives, REDRAWN};
 use crate::pes::Pes;
 use crate::rotation::Turn;
 use crate::spectral::{self, ExternalMotion};
@@ -55,6 +55,10 @@ const MOST_OF_STEP: f64 = 5.0;
 /// the beads, and the rounds that it may take.
 const STILL: f64 = 1e-7;
 const ROUNDS: usize = 12;
+/// Step in `ln T` of [`coupling_with_temperature`]. The diagrams of a cold orbit can be a
+/// hundred times their sum. The orbit is moved along a straight line, and with a step of
+/// 0.03 what that leaves out is larger than the change that is asked for.
+const HOTTER: f64 = 1e-3;
 /// Displacement in bohr for the third derivative of a held angle.
 const ANGLE_STEP: f64 = 1e-3;
 /// Draws of the noise of the products, and how many times their typical effect the
@@ -175,6 +179,14 @@ impl Diagrams {
         }
         sum.total()
     }
+
+    /// The changes of the four parts from `other`, added by their size.
+    fn moved_from(&self, other: &Self) -> f64 {
+        (self.quartic - other.quartic).abs()
+            + (self.tadpoles - other.tadpoles).abs()
+            + (self.sunset - other.sunset).abs()
+            + (self.jacobian - other.jacobian).abs()
+    }
 }
 
 /// `Γ` of one closed path.
@@ -225,15 +237,19 @@ pub(crate) struct PathSettings {
     pub at_finest: Option<f64>,
 }
 
+impl PathSettings {
+    pub(crate) const USUAL: Self = Self {
+        stiffest_step: 0.9,
+        minimum_beads: 16,
+        largest: 4700,
+        settled: 2e-3,
+        at_finest: None,
+    };
+}
+
 impl Default for PathSettings {
     fn default() -> Self {
-        Self {
-            stiffest_step: 0.9,
-            minimum_beads: 16,
-            largest: 4700,
-            settled: 2e-3,
-            at_finest: None,
-        }
+        Self::USUAL
     }
 }
 
@@ -288,25 +304,72 @@ pub(crate) fn path_sum<P: Pes>(
 /// derivatives it has only those with a leg along the path. What the vibrations
 /// across the path have by themselves is not in it, and reactants have much the same
 /// of that. It has no `largest_mode` and no `push`, and takes no more than Hessians
-/// on the path.
-pub(crate) fn coupling_sum<P: Pes>(
+/// on the path. They stay in the second value, for [`coupling_with_temperature`].
+pub(crate) fn coupling_sum<'m, P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     stiffest: f64,
-    motions: &[Generator],
-    orbit: &Orbit,
+    motions: &'m [Generator],
+    orbit: &'m Orbit,
     settings: &PathSettings,
-) -> Result<PathSum, SiError> {
+) -> Result<(PathSum, PathDerivatives<'m>), SiError> {
     let root = system.masses.iter().map(|m| m.sqrt()).collect();
     let mut along = PathDerivatives::along(orbit, root, motions).coupling_only();
     let path = Path::Orbit {
         orbit,
         held: Held::Nothing,
     };
-    path_sum_with(
+    let sum = path_sum_with(
         pes, system, beta, stiffest, motions, &path, settings, &mut along,
-    )
+    )?;
+    Ok((sum, along))
+}
+
+/// `dΓ/d ln T` of [`coupling_sum`], from a temperature that is higher by [`HOTTER`]. Both
+/// values are taken on its last ring with the same number of times, so most of their
+/// errors cancel.
+///
+/// At a fixed `2πτ/β` the orbit obeys `(2π/β)² y'' = ∇V`, so `H ∂y/∂ln β = −2 ÿ`. The
+/// orbit at the other temperature needs no solve of its own, only its Hessians.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn coupling_with_temperature<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    motions: &[Generator],
+    orbit: &Orbit,
+    sum: &PathSum,
+    along: &mut PathDerivatives<'_>,
+) -> Result<f64, SiError> {
+    let n = sum.beads / 2;
+    let path = Path::Orbit {
+        orbit,
+        held: Held::Nothing,
+    };
+    let mut ring = Loop::new(&mut *pes, system, beta, n, motions, &path, along)?;
+    let (here, ..) = ring.sum(along)?;
+    let moved = ring.when_hotter(orbit, HOTTER)?;
+
+    let root = system.masses.iter().map(|m| m.sqrt()).collect();
+    let mut along = PathDerivatives::along(&moved, root, motions)
+        .coupling_only()
+        .with_the_steps_of(along);
+    let path = Path::Orbit {
+        orbit: &moved,
+        held: Held::Nothing,
+    };
+    let mut ring = Loop::new(
+        pes,
+        system,
+        beta * (-HOTTER).exp(),
+        n,
+        motions,
+        &path,
+        &mut along,
+    )?;
+    let (there, ..) = ring.sum(&mut along)?;
+    Ok((there.total() - here.total()) / HOTTER)
 }
 
 /// [`path_sum`] with the derivatives in `along`, which takes those that are
@@ -426,6 +489,10 @@ type Sums = (Diagrams, Option<f64>, Vec<Tensors>);
 /// It is more than what is left where the surface is smooth, and shows the noise
 /// where it is not. More times do not help where the difference step leaves more
 /// than that, up to [`MOST_OF_STEP`]. The times hold for the finer rings too.
+///
+/// On the coarsest grids `Γ` can change little by chance while its parts still change
+/// a lot. A coupling needs no calls but Hessians, so all of its parts have to settle.
+/// Where they do not up to the finest grid, their change is its error.
 #[allow(clippy::too_many_arguments)]
 fn resolved<'m, 'p, P: Pes>(
     pes: &'p mut P,
@@ -439,7 +506,7 @@ fn resolved<'m, 'p, P: Pes>(
     hvps: &mut u64,
     of_times: &mut f64,
 ) -> Result<(Loop<'m, 'p, P>, Sums), SiError> {
-    let mut last: Option<f64> = None;
+    let mut last: Option<Diagrams> = None;
     let finer = settings.at_finest.is_some() && matches!(path, Path::Orbit { .. });
     loop {
         let n = *beads;
@@ -455,11 +522,18 @@ fn resolved<'m, 'p, P: Pes>(
         }
         let settled = match sums {
             Ok((ref now, shorter, _)) => {
-                let before = last.replace(now.total());
-                *of_times = before.map_or(0.0, |before| (now.total() - before).abs());
+                let before = last.replace(*now);
+                *of_times = before.map_or(0.0, |before| (now.total() - before.total()).abs());
                 let of_step = shorter.map_or(0.0, |shorter| (now.total() - shorter).abs());
                 let enough = of_step.min(MOST_OF_STEP * settings.settled);
-                before.is_some() && *of_times <= settings.settled.max(enough)
+                let same = before.is_some() && *of_times <= settings.settled.max(enough);
+                let of_parts = before.map_or(0.0, |before| now.moved_from(&before));
+                if same && along.has_coupling_only() && of_parts > settings.settled {
+                    *of_times = of_parts;
+                    !along.can_refine()
+                } else {
+                    same
+                }
             }
             // Too few times can give the path a wrong number of negative modes.
             Err(SiError::Index { .. }) => false,
@@ -998,6 +1072,38 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
         let (answer, _) = self.placed.even.solve(&factor, &change, &zeros);
         let by_energy = step * dot(&change, &shift).powi(2) / dot(&change, &answer);
         Ok(Some((whole, whole - by_energy)))
+    }
+
+    /// The orbit at a temperature that is higher by the factor `exp(shift)`, to first
+    /// order in `shift`. See [`coupling_with_temperature`].
+    fn when_hotter(&self, orbit: &Orbit, shift: f64) -> Result<Orbit, SiError> {
+        let Placed { times, y, even, .. } = &self.placed;
+        let (n, d, k) = (self.ring.n, self.ring.d, orbit.k_count);
+        // `−ÿ` of the ring, times `−2` and the change `−shift` of `ln β`.
+        let force: Vec<f64> = (self.ring.tension(y).iter())
+            .map(|pull| -2.0 * shift * pull)
+            .collect();
+        let (change, _) = even.solve(&even.factor()?, &force, &vec![0.0; even.k]);
+        let mut basis = Vec::with_capacity(k * k);
+        let mut moved = Vec::with_capacity(k * d);
+        for node in 0..k {
+            let phi = std::f64::consts::PI * (node as f64 + 0.5) / k as f64;
+            basis.extend((0..k).map(|k| orbit.map.basis(k, phi, 0)));
+            let (label, _) = times.label_at(orbit.map.inverse(phi)?.theta);
+            let mut x = vec![0.0; d];
+            for (w, bead) in (cosine_weights(label, n).iter()).zip(change.chunks_exact(d)) {
+                for ((x, v), root) in x.iter_mut().zip(bead).zip(&self.ring.root) {
+                    *x += w * v / root;
+                }
+            }
+            moved.extend(x);
+        }
+        let mut coeff = linalg::solve_columns(&basis, k, &moved, d)?;
+        coeff
+            .iter_mut()
+            .zip(&orbit.coeff)
+            .for_each(|(c, own)| *c += own);
+        Ok(Orbit::new(&coeff, k, orbit.map))
     }
 
     /// Direction in which the orbit changes with its energy, `H⁻¹ y''`. It is
@@ -1695,8 +1801,9 @@ pub(crate) mod tests {
             };
             let all = path_sum(&mut tube, &system, beta, stiffest, &[], &path, &settings)
                 .expect("the whole sum");
-            let part = coupling_sum(&mut tube, &system, beta, stiffest, &[], &orbit, &settings)
-                .expect("the part along the path");
+            let (part, _) =
+                coupling_sum(&mut tube, &system, beta, stiffest, &[], &orbit, &settings)
+                    .expect("the part along the path");
             println!("{kelvin} {} {}", all.gamma, part.gamma);
             assert!((all.gamma - part.gamma).abs() < 2e-3);
             assert!(part.gamma.abs() > 0.02);

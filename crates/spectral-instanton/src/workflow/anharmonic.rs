@@ -12,8 +12,8 @@ use super::{
     WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
 use crate::anharmonic::{
-    coupling_sum, generators, noise_bar, path_sum, path_sum_with, Generator, Held, Path,
-    PathSettings, PathSum, NOISE_DRAWS,
+    coupling_sum, coupling_with_temperature, generators, noise_bar, path_sum, path_sum_with,
+    Generator, Held, Path, PathSettings, PathSum, NOISE_DRAWS,
 };
 use crate::path_derivatives::PathDerivatives;
 use crate::cbe::saddle_modes;
@@ -40,10 +40,13 @@ const LARGEST_NUMERICAL: f64 = 0.1;
 const COLDEST_RATIO: f64 = 0.6;
 /// Accepted change of the sum at the barrier top. The poles multiply it.
 const SADDLE_SETTLED: f64 = 2e-4;
-/// The same for the coupling along the path, of which only the bar of a rate is made.
-const COUPLING_SETTLED: f64 = 5e-3;
-/// What the finest ring may still change that coupling by. It is added to its size.
-const COUPLING_AT_FINEST: f64 = 0.1;
+/// For a first order of which only the bar of a rate is made. What the finest ring still
+/// changes it by is added to its size.
+const OF_THE_BAR: PathSettings = PathSettings {
+    settled: 5e-3,
+    at_finest: Some(0.1),
+    ..PathSettings::USUAL
+};
 /// Displacement in bohr off the line of a linear run that is still rounding.
 const OFF_LINE: f64 = 1e-6;
 
@@ -447,35 +450,47 @@ impl Rigid {
         })
     }
 
-    /// [`coupling_sum`] of an orbit, or its [`path_sum`] for the `whole` first order.
-    /// `None` where nothing lies across the path.
-    pub(super) fn coupling<P: Pes>(
+    /// [`coupling_sum`] of an orbit. `None` where nothing lies across the path.
+    pub(super) fn coupling<'m, P: Pes>(
+        &'m self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        orbit: &'m Orbit,
+    ) -> Result<Option<(PathSum, PathDerivatives<'m>)>, SiError> {
+        if system.masses.len() <= self.motions.len() + 1 {
+            return Ok(None);
+        }
+        let (stiffest, motions) = (self.stiffest, &self.motions);
+        coupling_sum(pes, system, beta, stiffest, motions, orbit, &OF_THE_BAR).map(Some)
+    }
+
+    /// [`coupling_with_temperature`] of the values of [`Rigid::coupling`].
+    pub(super) fn coupling_with_temperature<P: Pes>(
         &self,
         pes: &mut P,
         system: &ColdSystem<'_>,
         beta: f64,
         orbit: &Orbit,
-        whole: bool,
-    ) -> Result<Option<PathSum>, SiError> {
-        if system.masses.len() <= self.motions.len() + 1 {
-            return Ok(None);
-        }
-        let settings = PathSettings {
-            settled: COUPLING_SETTLED,
-            at_finest: Some(COUPLING_AT_FINEST),
-            ..PathSettings::default()
+        (sum, along): (&PathSum, &mut PathDerivatives<'_>),
+    ) -> Result<f64, SiError> {
+        coupling_with_temperature(pes, system, beta, &self.motions, orbit, sum, along)
+    }
+
+    /// The whole first order of an orbit, as well as the bar of a rate needs it.
+    pub(super) fn whole<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        orbit: &Orbit,
+    ) -> Result<PathSum, SiError> {
+        let path = Path::Orbit {
+            orbit,
+            held: Held::Nothing,
         };
         let (stiffest, motions) = (self.stiffest, &self.motions);
-        if whole {
-            let path = Path::Orbit {
-                orbit,
-                held: Held::Nothing,
-            };
-            path_sum(pes, system, beta, stiffest, motions, &path, &settings)
-        } else {
-            coupling_sum(pes, system, beta, stiffest, motions, orbit, &settings)
-        }
-        .map(Some)
+        path_sum(pes, system, beta, stiffest, motions, &path, &OF_THE_BAR)
     }
 
     /// What the rate through the crossover to first order has more than `plain`, with

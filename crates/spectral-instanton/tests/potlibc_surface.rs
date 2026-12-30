@@ -408,6 +408,23 @@ fn a_soft_direction_is_integrated_where_its_motion_is_not_harmonic() {
     }
 }
 
+#[test]
+fn the_text_names_the_integral_over_a_direction_and_no_noise_as_the_reason_of_a_missed_target() {
+    let config = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-stiff-saddle/text.toml");
+    assert!(stiff_saddle("text", "", "").status.success());
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .args(["rate", "--format", "text"])
+        .arg(&config)
+        .output()
+        .expect("run");
+    let text = String::from_utf8(output.stdout).expect("text");
+    assert!(
+        text.contains("the target does not limit the error of the integral"),
+        "{text}"
+    );
+    assert!(!text.contains("noisy"), "{text}");
+}
+
 /// The plain rate is refused below the crossover temperature of 300 K, and above it
 /// there is no orbit.
 #[test]

@@ -2355,14 +2355,9 @@ impl Molecule {
         Some(bend.and_then(|bend| Ok((molecule.rate(beta)?, bend))))
     }
 
-    /// The row of a temperature with the paths that it is from. A crossing whose product has no
-    /// state is not among them.
-    pub fn thermal(&self, temperature: f64, coupling: f64) -> (GoldenRecord, Vec<Crossed<'_>>) {
-        self.row_of_paths(temperature, coupling, true)
-    }
-
-    /// The same. A row that has the instanton only beside its rate does not `check` it on the line
-    /// to the hop, and does not look for narrow features.
+    /// The row of a temperature from its instanton, with the paths. A crossing whose product has
+    /// no state is not among them. A row that has the instanton only beside its rate does not
+    /// `check` it on the line to the hop, and does not look for narrow features.
     fn row_of_paths(
         &self,
         temperature: f64,
@@ -2665,7 +2660,6 @@ impl Molecule {
                     let solved = solved.ok()?;
                     Some(Crossed {
                         log_rate: solved.log + per_second + ln_certified(channel.kind.count as f64),
-                        error: solved.error.filter(|_| !solved.has_unknown_error()),
                         log_internal: channel.log_internal_flux(&solved.path, beta)
                             - channel.log_bends(1, beta),
                         log_ratio_to_exact: solved.log_ratio_to_exact(),
@@ -4564,7 +4558,6 @@ pub(super) struct Crossed<'a> {
     pub path: LobattoGoldenRate,
     /// `ln k` of all of them, in atomic units.
     pub log_rate: f64,
-    pub error: Option<f64>,
     /// `ln(k Q)` of one of them with the partition function `Q` of the vibrations of the
     /// reactant, without the turn of the molecule as a rigid body.
     pub log_internal: f64,

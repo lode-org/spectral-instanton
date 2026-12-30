@@ -68,8 +68,12 @@ fn directory(name: &str) -> PathBuf {
 }
 
 fn golden_rule(config: &Path) -> Value {
+    run("golden-rule", config)
+}
+
+fn run(command: &str, config: &Path) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
-        .arg("golden-rule")
+        .arg(command)
         .arg(config)
         .output()
         .expect("run spectral-instanton");
@@ -238,6 +242,19 @@ fn an_inverted_crossing_between_engines_has_a_rate_close_to_the_exact_one() {
         let wider = bar - number(without_fit, "ln_rate_error");
         assert!(wider < left + 0.03, "{wider}: {row:#}");
     }
+}
+
+/// A coupling changes the rate along the path of an instanton, and here there is none.
+#[test]
+fn an_inverted_crossing_is_refused_at_any_coupling_with_its_golden_rule() {
+    let golden = &molecule("any", &INVERTED, 100.0, &[526.0])["results"][0];
+    let row = &run("any-coupling", &directory("any").join("config.toml"))["results"][0];
+    assert_eq!(row["status"], "refused", "{row:#}");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("integral over real time"), "{reason}");
+    let reduced = number(golden, "ln_rate") - (BOLTZMANN * 526.0 / 2.418_884_326_586e-17).ln();
+    let left = number(row, "log10_golden_rule") * std::f64::consts::LN_10 - reduced;
+    assert!(left.abs() < 1e-6, "{left}: {row:#}");
 }
 
 /// The path of the instanton stays where the product has a result, and the fit needs it at the

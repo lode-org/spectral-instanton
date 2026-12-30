@@ -279,13 +279,19 @@ impl Molecule {
     /// The row of a temperature. Two atoms have the mean over the levels of their bond, with the
     /// instanton beside it.
     pub fn thermal_row(&self, temperature: f64, coupling: f64) -> GoldenRecord {
+        self.thermal(temperature, coupling).0
+    }
+
+    /// The same with the paths of its instanton.
+    pub fn thermal(&self, temperature: f64, coupling: f64) -> (GoldenRecord, Vec<Crossed<'_>>) {
         let started = Instant::now();
         let calls_before = self.engine_calls();
-        let row = |check| self.row_of_paths(temperature, coupling, check).0;
+        let row = |check| self.row_of_paths(temperature, coupling, check);
         let beta = 1.0 / (KB_HARTREE * temperature);
         // The quadratic surfaces of files have the exact rate of their own beside the instanton.
         if self.modes() != 1 || self.engines.is_none() {
-            return row(self.modes() != 1).with_state_sum(self.state_sum(beta), started);
+            let (row, paths) = row(self.modes() != 1);
+            return (row.with_state_sum(self.state_sum(beta), started), paths);
         }
         let mut cost = Cost::default();
         let found = match self.over_levels(beta, &mut cost) {
@@ -295,14 +301,15 @@ impl Molecule {
         let (mean, noise) = match found {
             OverLevels::Rate { mean, noise } => (mean, noise),
             OverLevels::Unknown(reason) => {
-                let row = row(true).without_levels(&reason);
-                return GoldenRecord {
+                let (row, paths) = row(true);
+                let row = GoldenRecord {
                     engine_calls: self.engine_calls_since(calls_before),
-                    ..row
+                    ..row.without_levels(&reason)
                 };
+                return (row, paths);
             }
         };
-        let row = row(false);
+        let (row, paths) = row(false);
         let count = self.crossings.kinds[0].count as f64;
         let log = mean.log + ln_certified(count) + 2.0 * ln_certified(coupling.abs())
             - ln_certified(AU_TIME_S);
@@ -328,7 +335,7 @@ impl Molecule {
         let is_doubtful =
             self.is_doubtful(1.0, beta) || error.is_none_or(|error| error > ln_certified(WIDE));
         let rate = exp_certified(log);
-        GoldenRecord {
+        let row = GoldenRecord {
             status: if is_doubtful { "approximate" } else { "ok" },
             ratio_to_classical: (row.classical_rate_per_s)
                 .filter(|_| error.is_some())
@@ -354,8 +361,8 @@ impl Molecule {
             }),
             wall_seconds: started.elapsed().as_secs_f64(),
             ..row
-        }
-        .with_a_number()
+        };
+        (row.with_a_number(), paths)
     }
 
     fn over_levels(&self, beta: f64, cost: &mut Cost) -> Result<OverLevels, NoResult> {

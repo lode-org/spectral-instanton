@@ -203,8 +203,23 @@ fn every_option_of_the_rate_takes_a_named_surface() {
 /// `[pes]` of a named surface has no key for the products or for the forces.
 #[test]
 fn noise_in_the_products_names_no_setting_that_a_surface_does_not_have() {
-    for row in rows(&barrier("noisier")) {
-        let reason = row["refusal"]["reason"].as_str().expect("reason");
+    let (exact, noisier) = (rows(&barrier("barrier")), rows(&barrier("noisier")));
+    assert_eq!(noisier.len(), 2);
+    for (exact, row) in exact.iter().zip(&noisier) {
+        // The uniform rate can still have a bar that holds the noise where the plain one
+        // is refused for it.
+        assert!(row["ln_kappa"].is_null(), "{row}");
+        let refused = match row["recommended"]["ln_kappa"].as_f64() {
+            Some(value) => {
+                assert_eq!(row["status"], "uncertain", "{row}");
+                let bar = row["recommended"]["bar"].as_f64().expect("a bar");
+                let right = exact["recommended"]["ln_kappa"].as_f64().expect("a rate");
+                assert!((value - right).abs() <= bar, "{value} {right} {bar:e}");
+                &row["plain_refusal"]
+            }
+            None => &row["refusal"],
+        };
+        let reason = refused["reason"].as_str().expect("reason");
         assert!(reason.contains("product_noise"), "{reason}");
         for setting in ["hvp_step_bohr", "self-consistent", "engine"] {
             assert!(!reason.contains(setting), "{reason}");

@@ -10055,9 +10055,11 @@ mod tests {
         let of_files = channel.zero_point_shift();
         let beta = |kelvin: f64| 1.0 / (KB_HARTREE * kelvin);
         let cold = beta(20.0);
+        // A path at half of this temperature takes twenty times as long, for the same shift.
+        let cool = beta(40.0);
         let shift_and_rate = |channel: &Channel<'_>| {
-            let path = instanton(channel, cold, 1e-4).unwrap();
-            (channel.product_shift(cold), path.log_rate_times_zr)
+            let path = instanton(channel, cool, 1e-4).unwrap();
+            (channel.product_shift(cool), path.log_rate_times_zr)
         };
         let mut engines = turning_engines(soft_product());
         engines.frequencies = own.clone();

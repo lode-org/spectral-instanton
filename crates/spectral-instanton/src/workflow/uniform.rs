@@ -526,6 +526,15 @@ mod tests {
         temperatures: &[f64],
         settings: &str,
     ) -> (WorkflowReport, [u64; 2]) {
+        report_on(&mut SoftBend, geometry, temperatures, settings)
+    }
+
+    fn report_on<P: Pes + Send>(
+        surface: &mut P,
+        geometry: &Geometry,
+        temperatures: &[f64],
+        settings: &str,
+    ) -> (WorkflowReport, [u64; 2]) {
         let mut report = execute(&proton("uniform"), WorkflowCommand::Rate).expect("report");
         report.results.clear();
         let config: WorkflowConfig = toml::from_str(&format!(
@@ -541,9 +550,9 @@ mod tests {
             "#
         ))
         .expect("config");
-        let mut surface = SoftBend;
-        let mut pes = CallTally::new(&mut surface);
-        let saddle = pes.evaluate(&geometry.coordinates_bohr, 1, 18, 0).energy[0];
+        let mut pes = CallTally::new(surface);
+        let x = &geometry.coordinates_bohr;
+        let saddle = pes.evaluate(x, 1, x.len(), 0).energy[0];
         run_generic(
             &config,
             WorkflowCommand::Rate,
@@ -553,6 +562,168 @@ mod tests {
             &mut report,
         );
         (report, [pes.geometries, pes.products])
+    }
+
+    /// A light atom that goes through a heavy triangle's axis, `s` along it and `r` away
+    /// from it. A bend makes the barrier thinner, and the bend itself stiffens at first
+    /// along the path and softens further out:
+    ///
+    /// ```text
+    /// V = ½kr² + D/cosh²(as[1 + cr²/(1 + r²)]) + 0.15 kr² tanh²(2as)/cosh²(2as),
+    /// ```
+    ///
+    /// with 40 kJ/mol for `D`, a bend of 200 cm⁻¹, a crossover at 150 K and `cD = 0.7k`.
+    struct ThinnedByBend;
+
+    impl ThinnedByBend {
+        const HEIGHT: f64 = 40.0 / 2625.4996;
+        const MASS: f64 = 1822.888486209;
+        const SIDE: f64 = 4.0;
+
+        /// `[a, k, c]`.
+        fn shape() -> [f64; 3] {
+            let a = 2.0
+                * std::f64::consts::PI
+                * KB_DEFAULT
+                * 150.0
+                * (Self::MASS / (2.0 * Self::HEIGHT)).sqrt();
+            let k = Self::MASS * (200.0 / 219_474.631_363_2_f64).powi(2);
+            [a, k, 0.7 * k / Self::HEIGHT]
+        }
+
+        fn geometry() -> Geometry {
+            let out = Self::SIDE / 3.0_f64.sqrt();
+            let coordinates_bohr = vec![
+                out,
+                0.0,
+                0.0,
+                -0.5 * out,
+                2.0,
+                0.0,
+                -0.5 * out,
+                -2.0,
+                0.0,
+                0.0,
+                0.0,
+                2.5,
+            ];
+            let masses = [1.0e5, 1.0e5, 1.0e5, 1.0];
+            Geometry {
+                symbols: ["Xe", "Xe", "Xe", "H"].map(String::from).to_vec(),
+                coordinates_bohr,
+                masses_au: masses.iter().flat_map(|m| [m * Self::MASS; 3]).collect(),
+                cell_angstrom: [0.0; 9],
+                periodic_axes: [false; 3],
+                fixed: vec![false; 12],
+            }
+        }
+
+        /// The energy, and its derivatives by `s` and by `r²`.
+        fn model(s: f64, u: f64) -> [f64; 3] {
+            let [a, k, c] = Self::shape();
+            let thinner = 1.0 + c * u / (1.0 + u);
+            let tanh = (a * s * thinner).tanh();
+            let barrier = Self::HEIGHT * (1.0 - tanh * tanh);
+            let fall = -2.0 * a * tanh * barrier;
+            let near = (2.0 * a * s).tanh();
+            let square = near * near;
+            let stiffer = 0.15 * k * square * (1.0 - square);
+            let rise = 0.6 * k * a * near * (1.0 - square) * (1.0 - 2.0 * square);
+            [
+                0.5 * k * u + barrier + stiffer * u,
+                fall * thinner + rise * u,
+                0.5 * k + stiffer + fall * s * c / (1.0 + u).powi(2),
+            ]
+        }
+
+        fn at(x: &[f64]) -> (f64, Vec<f64>) {
+            let atom = |i: usize| [x[3 * i], x[3 * i + 1], x[3 * i + 2]];
+            let minus = |a: [f64; 3], b: [f64; 3]| [0, 1, 2].map(|k| a[k] - b[k]);
+            let dot = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| a[k] * b[k]).sum::<f64>();
+            let cross = |a: [f64; 3], b: [f64; 3]| {
+                [0, 1, 2].map(|k: usize| {
+                    let (i, j) = ((k + 1) % 3, (k + 2) % 3);
+                    a[i] * b[j] - a[j] * b[i]
+                })
+            };
+            let heavy = [atom(0), atom(1), atom(2)];
+            let normal = cross(minus(heavy[1], heavy[0]), minus(heavy[2], heavy[0]));
+            let area = dot(normal, normal).sqrt();
+            let normal = normal.map(|v| v / area);
+            let centre = [0, 1, 2].map(|k| heavy.iter().map(|p| p[k]).sum::<f64>() / 3.0);
+            let from = minus(atom(3), centre);
+            let height = dot(from, normal);
+            let off = [0, 1, 2].map(|k| from[k] - height * normal[k]);
+            let [mut energy, along, across] = Self::model(height - 2.5, dot(off, off));
+            let pull = [0, 1, 2].map(|k| along * normal[k] + 2.0 * across * off[k]);
+            // The plane of the triangle turns with it.
+            let turn = (along - 2.0 * height * across) / area;
+            let mut gradient = vec![0.0; 12];
+            for i in 0..3 {
+                let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                let side = minus(heavy[j], heavy[k]);
+                let turned = cross(side, off);
+                let length = dot(side, side).sqrt();
+                let stretch = length - Self::SIDE;
+                energy += 1.0e4 * stretch * stretch;
+                for a in 0..3 {
+                    gradient[3 * i + a] += turn * turned[a] - pull[a] / 3.0;
+                    let spring = 2.0e4 * stretch * side[a] / length;
+                    gradient[3 * j + a] += spring;
+                    gradient[3 * k + a] -= spring;
+                }
+            }
+            gradient[9..].copy_from_slice(&pull);
+            (energy, gradient)
+        }
+    }
+
+    impl Pes for ThinnedByBend {
+        fn evaluate(&mut self, xs: &[f64], _: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let (energy, gradients): (Vec<_>, Vec<_>) =
+                xs.chunks_exact(n_dof).map(Self::at).unzip();
+            PesDeriv {
+                energy,
+                gradient: (deriv > 0).then(|| gradients.concat()),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let step = 2.0e-3 / v.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let mut out = vec![0.0; x.len()];
+            for (at, weight) in [(1.0, 8.0), (-1.0, -8.0), (2.0, -1.0), (-2.0, 1.0)] {
+                let moved: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + at * step * v).collect();
+                for (out, g) in out.iter_mut().zip(Self::at(&moved).1) {
+                    *out += weight * g / (12.0 * step);
+                }
+            }
+            Ok(out)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The strong bends of a barrier that they make thinner are below their own crossover
+    /// where the straight molecule is above its own. The exact rates are those of the
+    /// states of `s` and the bend together, from a separate program: coupled channels on
+    /// a grid, with every energy above the lowest state of the reactants.
+    #[test]
+    fn a_barrier_that_a_bend_makes_thinner_has_its_exact_rate() {
+        let geometry = ThinnedByBend::geometry();
+        let exact = [(200.0, 1.1193), (222.0, 0.8773), (300.0, 0.4520)];
+        let temperatures = exact.map(|(kelvin, _)| kelvin);
+        let (report, _) = report_on(&mut ThinnedByBend, &geometry, &temperatures, "");
+        for (row, (kelvin, exact)) in report.results.iter().zip(exact) {
+            let best = row.recommended.as_ref().expect("a rate");
+            assert_eq!(best.formula, Formula::UniformBendIntegrated, "{kelvin} K");
+            let miss = (best.ln_kappa - exact).abs();
+            assert!(miss < 0.1, "{kelvin} K: {} {exact}", best.ln_kappa);
+            let bar = best.bar.expect("a bar");
+            assert!(miss < bar && bar < 0.3, "{kelvin} K: {miss} {bar}");
+        }
     }
 
     /// [`SoftBend`] with lengths and energies in other units. The harmonic saddle

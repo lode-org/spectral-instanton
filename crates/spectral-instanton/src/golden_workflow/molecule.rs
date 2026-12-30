@@ -6351,8 +6351,15 @@ impl<'a> Channel<'a> {
             reactant,
             ..
         } = self.molecule;
-        let (rotation, left) = self.frame.onto(minimum)?;
-        let hessian = turned_hessian(&rotation, &reactant.hessian, minimum.len());
+        // With other numbers of equal atoms the way would take them through each other.
+        let masses = &self.kind.masses;
+        let image = (self.molecule).nearer_minimum(crossing, masses, &mut Cost::default());
+        let (minimum, hessian) = match &image {
+            Some(image) => (image.of(minimum), image.of_hessian(&reactant.hessian)),
+            None => (minimum.clone(), reactant.hessian.clone()),
+        };
+        let (rotation, left) = self.frame.onto(&minimum)?;
+        let hessian = turned_hessian(&rotation, &hessian, minimum.len());
         let minimum = crossing.iter().zip(left).map(|(c, x)| c + x).collect();
         let steps = turning.iter().zip(crossing).zip(&self.masses);
         let steps: Vec<f64> = steps.map(|((x, c), m)| m.sqrt() * (x - c)).collect();

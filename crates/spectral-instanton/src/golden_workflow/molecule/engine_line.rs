@@ -6,7 +6,7 @@
 //! compares the instanton with the exact rate there, as [`crate::golden_workflow::line_check`] does
 //! for states from a file.
 
-use super::nearest_image::nearest_image;
+use super::nearest_image::{nearest_image, Image};
 use super::*;
 use crate::diabatic_states::Surface;
 use crate::golden_workflow::bound_to_free::{BoundToFree, ExactRate};
@@ -613,9 +613,9 @@ impl Molecule {
             let image = self.nearer_minimum(&hop, masses_amu, cost);
             let mut end = hop.clone();
             if let Some(image) = &image {
-                rgmin::align_rigid(&mut end, image, Some(masses_amu), [false; 3]);
+                rgmin::align_rigid(&mut end, &image.laid, Some(masses_amu), [false; 3]);
             }
-            let start = image.as_ref().unwrap_or(&self.minimum);
+            let start = image.as_ref().map_or(&self.minimum, |image| &image.laid);
             let line = EngineLine::sample(engines, start, &masses, &end, beta, cost);
             lines.push(KnownLine {
                 hop: hop.clone(),
@@ -632,12 +632,17 @@ impl Molecule {
 
     /// The image of the minimum that lies nearest to a hop. `None` when it is the minimum of the
     /// file, also for a surface that knows equal atoms by their numbers and has no minimum there.
-    fn nearer_minimum(&self, hop: &[f64], masses_amu: &[f64], cost: &mut Cost) -> Option<Vec<f64>> {
+    pub(super) fn nearer_minimum(
+        &self,
+        hop: &[f64],
+        masses_amu: &[f64],
+        cost: &mut Cost,
+    ) -> Option<Image> {
         let engines = self.engines.as_ref()?;
         let own = [&self.minimum[..], &self.masses_amu];
         let image = nearest_image(&self.elements, own, [hop, masses_amu])?;
         cost.gradients += 1;
-        let (energy, _) = engines.states[0].borrow_mut().settled(&image).ok()?;
+        let (energy, _) = engines.states[0].borrow_mut().settled(&image.laid).ok()?;
         ((energy - engines.zero).abs() < SAME_MINIMUM_ENERGY).then_some(image)
     }
 }

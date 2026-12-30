@@ -915,20 +915,24 @@ fn h_ch4_cbe_example_runs_end_to_end() {
     let total = &row["total_evaluations"]["gradient_equivalents"];
     assert!(total.as_u64().expect("total") < 34_000, "{total}");
     let recommended = row["recommended"].clone();
+    let estimate = |key: &str| row["bend_estimate"][key].as_f64().expect("estimate");
+    let known = estimate("shift").abs() + estimate("bar");
+    assert!(known > 0.07 && recommended["bar"].as_f64() > row["uniform"]["bar"]["total"].as_f64());
 
     let asked = format!("bend_integral = true\n{}", h_ch4_cbe_example());
     std::fs::write(&config, asked).expect("write config");
     let output = run("rate", &config, "json");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
     let row = &report["results"][0];
-    // The same rate. Only its bar has what the unused integral moves it by.
+    // The same rate. Its bar has what the unused integral moves it by, and without the
+    // integral the estimate of that with its error.
     let best = &row["recommended"];
     for key in ["formula", "ln_kappa"] {
         assert_eq!(best[key], recommended[key]);
     }
     let [with, without] =
         [best, &recommended].map(|rate| rate["bar"].as_f64().expect("recommended bar"));
-    assert!(with > without && with < without + 0.1, "{without} {with}");
+    assert!((with - without).abs() < 0.04, "{without} {with}");
     let total = &row["total_evaluations"]["gradient_equivalents"];
     assert!(total.as_u64().expect("total") > 400_000, "{total}");
     assert_eq!(row["bend"]["gaussian"]["ln_kappa"], row["ln_kappa"]);

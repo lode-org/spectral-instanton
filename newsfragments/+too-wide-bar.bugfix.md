@@ -1,0 +1,1 @@
+A rate whose bar is too wide to say anything about it is `uncertain` and no longer `ok`. That is a bar above 5 in `ln κ`, or one above both 1 and the size of `ln κ` itself. With a higher hill close behind the saddle, `rate` printed `ln κ` = -21.8 with a bar of 1028 as `ok`, where the exact value is 16.8. The rate and the bar stay as they are, and `warning` gives the reason.

@@ -116,7 +116,8 @@ pub enum KrylovSolver {
 /// rejected step.
 ///
 /// The last stage of a strict cold solve takes further corrections with one
-/// Jacobian. Each of them that moved the orbit has a record too.
+/// Jacobian, and a search with interpolated Hessians takes some that settle the
+/// distance between the jumps. Each of them that moved the orbit has a record too.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewtonIterate {

@@ -13392,7 +13392,9 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         // still miss the bar. A few more steps take the residual well below it:
         // surface Newton from there converges quadratically, and Newton on
         // interpolated curvature only needs the forces.
-        if curvature != ColdCurvature::Surface && !options.certify.strict {
+        if !matches!(curvature, ColdCurvature::Surface | ColdCurvature::Products)
+            && !options.certify.strict
+        {
             let tol = accuracy.search();
             let target = CARRIED_DETERMINANT_RESIDUAL_FRACTION
                 * machine.residual_limit(tol, marched.point.coeff.len());
@@ -45628,6 +45630,27 @@ pub(crate) mod tests {
             (default.forces, default.hvps)
         );
         assert_eq!((products.secant_applied, products.secant_skipped), (0, 0));
+        let options = ColdOptions {
+            curvature: ColdCurvature::Products,
+            ..ColdOptions::default()
+        };
+        let stored =
+            cold_ln_kappa_with_options(&mut CoupledWell::new(1.0), &system, beta, options)?;
+        assert_eq!(
+            (
+                stored.log_kappa.to_bits(),
+                stored.bar.to_bits(),
+                stored.forces,
+                stored.hvps
+            ),
+            (
+                default.log_kappa.to_bits(),
+                default.bar.to_bits(),
+                default.forces,
+                default.hvps
+            ),
+            "ColdOptions::curvature = Products is not the surface route"
+        );
         Ok(())
     }
 

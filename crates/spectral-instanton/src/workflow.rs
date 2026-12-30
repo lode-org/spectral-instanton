@@ -1571,6 +1571,7 @@ fn run_surface(
                             orbit: Some(rate.orbit_bar),
                             roundoff: Some(rate.roundoff_bar),
                             symmetry: Some(rate.symmetry_bar),
+                            unstable_mode: rate.unstable_bar,
                             products: Some(0.0),
                             ..StoppingBar::default()
                         },
@@ -7811,7 +7812,9 @@ mod tests {
             let value = row.ln_kappa.expect("a rate");
             let bar = row.stopping_bar.total.expect("a bar");
             assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
-            assert!(bar < 3.0e-3, "{bar:e}");
+            // The time steps make the rest smaller, and this part is only told.
+            let rest = bar - row.stopping_bar.unstable_mode.unwrap_or(0.0);
+            assert!(rest < 3.0e-3 && bar < 6.0e-3, "{bar:e} {rest:e}");
         }
     }
 
@@ -8703,7 +8706,7 @@ mod tests {
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -10228,7 +10231,9 @@ mod tests {
         let orbit = row.stopping_bar.orbit.expect("orbit bar");
         let roundoff = row.stopping_bar.roundoff.expect("roundoff bar");
         let symmetry = row.stopping_bar.symmetry.expect("symmetry bar");
-        assert_eq!(total, determinant + orbit + roundoff + symmetry);
+        let unstable = row.stopping_bar.unstable_mode.unwrap_or(0.0);
+        let limited = determinant + orbit + roundoff + symmetry;
+        assert_eq!(total, crate::bound::add_bar(limited, unstable));
         assert!(orbit > crate::action_tolerance());
         assert!(roundoff > 0.0);
         assert_eq!(symmetry, 0.0);
@@ -10258,8 +10263,10 @@ mod tests {
         let orbit = record.stopping_bar.orbit.expect("orbit bar");
         let roundoff = record.stopping_bar.roundoff.expect("roundoff bar");
         let symmetry = record.stopping_bar.symmetry.expect("symmetry bar");
+        let unstable = record.stopping_bar.unstable_mode.unwrap_or(0.0);
         assert!(symmetry > 0.0);
-        assert_eq!(total, determinant + orbit + roundoff + symmetry);
+        let limited = determinant + orbit + roundoff + symmetry;
+        assert_eq!(total, crate::bound::add_bar(limited, unstable));
         assert_ne!(total, determinant + orbit + roundoff);
     }
 
@@ -10453,9 +10460,10 @@ mod tests {
                 };
                 let bar = &noisy.stopping_bar;
                 let total = bar.total.expect("bar");
+                let limited = total - bar.unstable_mode.unwrap_or(0.0);
                 assert!(
-                    total <= target + crate::sector_det::PRODUCT_NOISE_LIMIT,
-                    "{total}"
+                    limited <= target + crate::sector_det::PRODUCT_NOISE_LIMIT,
+                    "{limited}"
                 );
                 assert_eq!(bar.target_met, Some(total <= target));
                 if total <= target {
@@ -10465,7 +10473,8 @@ mod tests {
                 }
                 assert!((noisy.ln_kappa.expect("rate") - exact).abs() <= total);
                 let reason = bar.above_target.as_ref().expect("a reason");
-                assert!(reason.contains("noisy"), "{reason}");
+                let of_noise = reason.contains("noisy");
+                assert!(of_noise || reason.contains("unstable mode"), "{reason}");
                 missed += 1;
             }
             // A target that has room for the noise is met.
@@ -11041,6 +11050,18 @@ mod tests {
             "{reason}"
         );
 
+        let mut bar = StoppingBar {
+            total: Some(4.1e-4),
+            unstable_mode: Some(3.2e-4),
+            energies: Some(1.0e-5),
+            ..StoppingBar::default()
+        };
+        bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
+        assert_eq!(bar.target_met, Some(false));
+        let reason = bar.above_target.expect("a reason");
+        assert!(reason.contains("unstable mode responds"), "{reason}");
+        assert!(reason.contains("error of 3.2e-4"), "{reason}");
+
         let (bar, _) = shown(RateFormula::BendIntegrated, 3e-4);
         let reason = bar.above_target.expect("a reason");
         assert!(reason.contains("soft mode"), "{reason}");
@@ -11078,7 +11099,9 @@ mod tests {
             let orbit = row.stopping_bar.orbit.expect("orbit bar");
             let roundoff = row.stopping_bar.roundoff.expect("roundoff bar");
             let symmetry = row.stopping_bar.symmetry.expect("symmetry bar");
-            assert_eq!(total, determinant + orbit + roundoff + symmetry);
+            let unstable = row.stopping_bar.unstable_mode.unwrap_or(0.0);
+            let sum = determinant + orbit + roundoff + symmetry + unstable;
+            assert!((total - sum).abs() < 1.0e-12 * sum, "{total:e} {sum:e}");
             assert!(row.evaluations.saddle_hvps > 0);
             assert!(row.evaluations.orbit_hvps > 0);
             assert!(row.evaluations.determinant_hvps > 0);
@@ -11094,5 +11117,37 @@ mod tests {
             production.results[0].stopping_bar.orbit,
             certified.results[0].stopping_bar.orbit
         );
+    }
+
+    /// Far below the crossover the unstable mode of the orbit responds so strongly
+    /// that its part alone is above the target. The row keeps its rate and says why.
+    #[test]
+    fn a_rate_above_the_target_for_the_unstable_mode_is_kept_and_says_so() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                temperatures = [50.0]
+                uniform = false
+                [system]
+                name = "Eckart"
+                [pes]
+                kind = "eckart"
+                opacity = 12.0
+                crossover_temperature = 300.0
+            "#,
+        )
+        .expect("config");
+        let report = execute(&config, WorkflowCommand::Rate).expect("Eckart rate");
+        let row = &report.results[0];
+        let bar = &row.stopping_bar;
+        let (total, unstable) = (
+            bar.total.expect("a bar"),
+            bar.unstable_mode.expect("a part"),
+        );
+        assert!(row.status == "ok" && row.ln_kappa.is_some());
+        assert!(unstable > 1.0e-4 && total - unstable <= 1.0e-4, "{bar:?}");
+        assert_eq!(bar.target_met, Some(false));
+        let reason = bar.above_target.as_deref().expect("a reason");
+        assert!(reason.contains("unstable mode"), "{reason}");
     }
 }

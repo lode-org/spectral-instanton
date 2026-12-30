@@ -10836,7 +10836,11 @@ mod tests {
                 let sums = [record.sum.clone()];
                 let response = Response::to(&sums, Some(&record), Grid::Uniform, None, &problem)?
                     .expect("finite sums");
-                let (all, mean_alone) = (response.of(&[1.0])?, response.at_the_mean().of(&[1.0])?);
+                let mean_alone = response.at_the_mean().of(&[1.0])?;
+                // The unstable mode is held apart from what decides.
+                assert_eq!(response.whole.is_some(), lowest < 0.0);
+                let all = response.whole.as_deref().unwrap_or(&response).of(&[1.0])?;
+                assert!(lowest > 0.0 || response.of(&[1.0])? < 0.5 * all);
                 assert!(
                     all >= 0.9 * exact && all <= 1.5 * exact,
                     "{depth} {lowest}: {all} {exact}"
@@ -10846,6 +10850,37 @@ mod tests {
                     "{depth} {lowest}: {mean_alone} {exact}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// The defect that decides on a table does not have the unstable mode, and the
+    /// two parts add up to the defect with it.
+    #[test]
+    fn the_unstable_mode_adds_to_the_defect_and_decides_nothing() -> Result<(), SiError> {
+        let problem = SectorProblem {
+            dim: 1,
+            ..pair_problem(false)
+        };
+        let half = 0.5 * problem.beta;
+        let wave = 3.0e3 / (half * half);
+        let nodes = [1.0, 0.25, 0.0625];
+        for lowest in [-2.0, 2.0] {
+            let mean = mean_with_a_zero_mode(wave, half) + lowest / (half * half);
+            let record = waved_record(mean, wave, half);
+            let sum = record.sum[0];
+            let sums = [1.3, 1.1, 1.0].map(|factor| vec![factor * sum]);
+            let response = Response::to(&sums, Some(&record), Grid::Uniform, None, &problem)?;
+            let own = defect_of_the_unstable_mode(&nodes, &sums, false, response.as_ref(), 1.0)?;
+            let decides = defect_of(&nodes, &sums, false, response.as_ref(), 1.0)?;
+            let response = response.expect("finite sums");
+            let Some(whole) = response.whole.as_deref() else {
+                assert!(lowest > 0.0 && own == 0.0, "{lowest}: {own}");
+                continue;
+            };
+            let all = defect_of(&nodes, &sums, false, Some(whole), 1.0)?;
+            assert!(own > decides, "{lowest}: {own} {decides}");
+            assert!((own + decides - all).abs() < 1.0e-12 * all);
         }
         Ok(())
     }

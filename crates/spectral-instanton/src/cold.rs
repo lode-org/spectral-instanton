@@ -1000,6 +1000,12 @@ impl ColdRate {
     pub fn newton_history(&self) -> &[NewtonIterate] {
         &self.newton
     }
+
+    /// `bar` without [`Self::unstable_bar`], which the target does not limit and
+    /// which decides nothing.
+    pub(crate) fn solver_bar(&self) -> f64 {
+        self.bar - self.unstable_bar.unwrap_or(0.0)
+    }
 }
 
 /// A point of the branch in one representation.
@@ -28365,7 +28371,7 @@ pub(crate) mod tests {
             default_distance < 1.0e-7,
             "default distance {default_distance}"
         );
-        assert!(default.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!(default.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
 
         let strict = proton_rate_at(450.0, None);
         let strict_distance = (strict.log_kappa - reference).abs();
@@ -28614,7 +28620,7 @@ pub(crate) mod tests {
             "step {:e} error {error:e}",
             pair.step_bar
         );
-        assert!(pair.rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!(pair.rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         let doubled = (pair.log_kappa_doubled_step - exact.log_kappa).abs();
         assert!(doubled > 3.0 * error, "doubled {doubled:e} error {error:e}");
         match proton_step_pair(2e-2) {
@@ -28984,7 +28990,8 @@ pub(crate) mod tests {
                 assert_finite(value, field);
             }
             assert_eq!(*product_change, None);
-            assert_eq!((*unstable_bar, *energy_bar), (None, None));
+            assert_finite_or_absent(*unstable_bar, "unstable_bar");
+            assert_eq!(*energy_bar, None);
             assert_eq!(*force_noise, None);
             assert_eq!(*measured_noise, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
@@ -31472,7 +31479,7 @@ pub(crate) mod tests {
     pub(crate) fn assert_certified_to(rate: &ColdRate, index: usize, contraction: f64) {
         let tol = crate::hill::action_tolerance() / (rate.coeff.len() as f64).sqrt();
         assert!(
-            rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+            rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             "bar {} exceeds certification bar {}",
             rate.bar,
             crate::hill::LN_KAPPA_CERTIFICATION_BAR
@@ -31688,7 +31695,7 @@ pub(crate) mod tests {
             let kelvin = spectral::pre_codata_kelvin(temp);
             let rate = proton_rate_at(kelvin, None);
             assert_referee(&rate, referee, 1);
-            assert!(rate.bar <= crate::hill::LN_KAPPA_TARGET);
+            assert!(rate.solver_bar() <= crate::hill::LN_KAPPA_TARGET);
             let started = std::time::Instant::now();
             let (negative, oscillations, maslov) = proton_periodic_index(&rate, kelvin);
             let wall_s = started.elapsed().as_secs_f64();
@@ -31718,7 +31725,7 @@ pub(crate) mod tests {
             // The orbit and the determinant take up to half of the target each,
             // and the rounding of the action comes on top.
             if temp >= 35.0 {
-                assert!(rate.bar <= 1.1 * crate::hill::LN_KAPPA_TARGET);
+                assert!(rate.solver_bar() <= 1.1 * crate::hill::LN_KAPPA_TARGET);
             }
         }
 
@@ -31751,7 +31758,7 @@ pub(crate) mod tests {
         let kelvin = spectral::pre_codata_kelvin(88.0);
         let strict = proton_rate_at(kelvin, None);
         assert_certified(&strict, 1);
-        assert!(strict.bar <= crate::hill::LN_KAPPA_TARGET);
+        assert!(strict.solver_bar() <= crate::hill::LN_KAPPA_TARGET);
         let default =
             try_proton_rate_with(kelvin, ColdOptions::default(), ColdPreconditioner::Saddle)
                 .expect("88 K default");
@@ -31782,7 +31789,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|error| panic!("default proton {temp} K: {error}"));
             assert_eq!(rate.index_one_count, 1);
             assert!(
-                (rate.log_kappa - strict).abs() <= rate.bar && rate.bar <= 1.0e-4,
+                (rate.log_kappa - strict).abs() <= rate.bar && rate.solver_bar() <= 1.0e-4,
                 "proton {temp} K: {} bar {:.2e}",
                 rate.log_kappa,
                 rate.bar
@@ -32281,7 +32288,7 @@ pub(crate) mod tests {
 
     /// A code-owned pin lies inside the rate's own bar. This is not a referee.
     fn within_pin(rate: &ColdRate, pin: f64) -> bool {
-        rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
+        rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
             && rate.index_one_count == 1
             && (rate.log_kappa - pin).abs() <= rate.bar
     }
@@ -33699,7 +33706,7 @@ pub(crate) mod tests {
         assert_eq!(first.coeff, direct.coeff);
         for (((temperature, pin), beta), predicted) in warm.iter().zip(&betas).zip(&ladder) {
             assert_eq!(predicted.index_one_count, 1);
-            assert!(predicted.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+            assert!(predicted.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
             assert!(
                 (predicted.log_kappa - pin).abs() <= predicted.bar,
                 "proton {temperature} K ln κ {} left the comparison value {pin} by more than bar {}",
@@ -33831,7 +33838,7 @@ pub(crate) mod tests {
                 let gap = rate.log_kappa - PROTON_30K_REFEREE;
                 assert!(
                     gap.abs() <= rate.bar
-                        && rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
+                        && rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
                         && rate.index_one_count == 1,
                     "30 K tangent gap {gap:.6e} bar {:.6e} k {} residual {:.3e} doublings {} calls {}",
                     rate.bar,
@@ -42615,7 +42622,8 @@ pub(crate) mod tests {
             if !(rate.log_kappa.is_finite()
                 && rate.bar.is_finite()
                 && rate.bar > 0.0
-                && rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
+                && rate.bar - rate.unstable_bar.unwrap_or(0.0)
+                    <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
                 && rate.conversion_bar.is_finite()
                 && rate.conversion_bar > 0.0
                 && rate.conversion_bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
@@ -42788,7 +42796,7 @@ pub(crate) mod tests {
         let gap = (carried.log_kappa - surface.log_kappa).abs();
         let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
         assert!(
-            gap <= limit && carried.bar <= limit && surface.bar <= limit,
+            gap <= limit && carried.solver_bar() <= limit && surface.solver_bar() <= limit,
             "gap {gap:.6e} carried bar {:.6e} surface bar {:.6e} limit {limit:.6e}",
             carried.bar,
             surface.bar
@@ -43504,7 +43512,7 @@ pub(crate) mod tests {
         assert_eq!(rate.index_one_count, 1);
         assert_eq!(rate.log_rot, 0.0);
         assert!(rate.log_kappa.is_finite());
-        assert!(rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!(rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         let shifted: Vec<f64> = saddle.iter().map(|value| value + 0.4).collect();
         let shifted_energy = surface.evaluate(&shifted, 1, atoms, 0).energy[0];
         let shifted_system = ColdSystem {
@@ -43622,7 +43630,7 @@ pub(crate) mod tests {
             rate.morse_kink_schur
         );
         assert!(rate.log_kappa.is_finite());
-        assert!(rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!(rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         Ok(())
     }
 
@@ -43668,7 +43676,7 @@ pub(crate) mod tests {
             "the doubled step left the same ln kappa"
         );
         assert!(pair.step_bar.is_finite());
-        assert!(pair.rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!(pair.rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         Ok(())
     }
 
@@ -44984,6 +44992,11 @@ pub(crate) mod tests {
         )
     }
 
+    /// The bar of `rate` when `limited` is the part that the limit holds.
+    fn with_the_unstable_mode(limited: f64, rate: &ColdRate) -> f64 {
+        crate::bound::add_bar(limited, rate.unstable_bar.unwrap_or(0.0))
+    }
+
     fn recover_priced_det(
         measured: &ColdRate,
         action_roundoff: f64,
@@ -44997,7 +45010,7 @@ pub(crate) mod tests {
         for _ in 0..256 {
             let split =
                 crate::bound::publish_cold_split(cursor, tol, heuristic, measured.symmetry_bar);
-            if split.total.to_bits() == measured.bar.to_bits()
+            if with_the_unstable_mode(split.total, measured).to_bits() == measured.bar.to_bits()
                 && split.det_bar.to_bits() == measured.det_bar.to_bits()
                 && split.orbit_bar.to_bits() == measured.orbit_bar.to_bits()
                 && split.roundoff_bar.to_bits() == measured.roundoff_bar.to_bits()
@@ -45113,7 +45126,7 @@ pub(crate) mod tests {
         let inside = finish_priced(0.0, tol)?;
         let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
         assert!(
-            inside.bar <= limit,
+            inside.solver_bar() <= limit,
             "the heuristic total {} must stay inside {limit}",
             inside.bar
         );
@@ -45210,10 +45223,7 @@ pub(crate) mod tests {
             };
             assert!(width > action_roundoff);
             match finish_priced(width, tol) {
-                Ok(rate) if rate.bar.to_bits() == limit.to_bits() => {
-                    assert!(rate.bar <= limit);
-                    return Ok(());
-                }
+                Ok(rate) if rate.bar == with_the_unstable_mode(limit, &rate) => return Ok(()),
                 Ok(rate) => notes.push(format!(
                     "tol {tol:.6e} width {width:.16e} certified {}",
                     rate.bar

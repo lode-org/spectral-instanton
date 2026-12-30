@@ -258,10 +258,8 @@ fn converged<P: Pes>(
             Ok(())
         },
     );
-    // The part of the unstable mode is in the bar and decides nothing.
-    let decides = |rate: &ColdRate| rate.bar - rate.unstable_bar.unwrap_or(0.0);
     let mut rate = match (direct, wide) {
-        (Ok(rate), Some(mut found)) if decides(&found.rate) <= decides(&rate) => {
+        (Ok(rate), Some(mut found)) if found.rate.solver_bar() <= rate.solver_bar() => {
             found.rate.det_hvps += rate.det_hvps;
             found.rate.hvps += rate.det_hvps;
             return Ok(found);
@@ -1718,10 +1716,8 @@ mod tests {
             assert_eq!(rate.action.to_bits(), direct.action.to_bits());
             assert_eq!(rate.orbit_hvps, direct.orbit_hvps);
             assert_eq!(rate.index_one_count, 1);
-            assert_eq!(
-                rate.bar,
-                ((rate.det_bar + rate.orbit_bar) + rate.roundoff_bar) + rate.symmetry_bar
-            );
+            let limited = ((rate.det_bar + rate.orbit_bar) + rate.roundoff_bar) + rate.symmetry_bar;
+            assert_eq!(rate.bar, add_bar(limited, rate.unstable_bar.unwrap_or(0.0)));
             assert!(rate.det_bar >= found.change);
 
             assert_eq!(surface.gradients, gradients);
@@ -2166,11 +2162,9 @@ mod tests {
         let found = cold_ln_kappa_interpolated(&mut SteepBarrier, &system, beta, usual())?;
         let miss = (found.rate.log_kappa - direct.log_kappa).abs();
         assert!(miss < 1.0e-6, "{miss:e}");
-        assert!(
-            found.rate.bar <= LN_KAPPA_CERTIFICATION_BAR,
-            "{:e}",
-            found.rate.bar
-        );
+        // The target does not limit the part of the orbit's unstable mode.
+        let limited = found.rate.solver_bar();
+        assert!(limited <= LN_KAPPA_CERTIFICATION_BAR, "{limited:e}");
         Ok(())
     }
 

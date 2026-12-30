@@ -1649,8 +1649,9 @@ impl Diabatic {
     }
 
     /// The rate from the levels of both states, for two or three coordinates with one well and one
-    /// crossing, as nothing shows whether the levels have found another one. `None` for all others, and for quadratic states with one coupling, which have the
-    /// closed form of [`Self::log_ratio_of_quadratic_states`].
+    /// crossing, as nothing shows whether the levels have found another one. `None` for all others,
+    /// and for quadratic states with one coupling, which have the closed form of
+    /// [`Self::log_ratio_of_quadratic_states`].
     fn rate_from_levels(&self, beta: f64) -> Option<Result<CoupledRate, SiError>> {
         let [crossing] = self.crossings.as_slice() else {
             return None;

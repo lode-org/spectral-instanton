@@ -64,6 +64,7 @@ use crate::trace::{SolverEvent, SolverTraceSink};
 
 mod checkpoint;
 mod force_points;
+mod noise_push;
 mod jacobi;
 pub(crate) mod leave;
 pub(crate) mod noise;
@@ -2809,6 +2810,8 @@ struct Local {
     symmetry: Option<crate::rigid::RigidSymmetry>,
     /// The correction by which the fixed-β corrector accepted this point.
     correction: Option<LastCorrection>,
+    /// What noise of the forces does to the place of the accepted orbit.
+    push: Option<noise_push::Push>,
     /// The search accepted half of these cosines, and the other half came with
     /// [`Machine::take_tail`].
     from_half: bool,
@@ -3675,6 +3678,7 @@ fn local_at<P: Pes>(
         whole: OnceCell::new(),
         symmetry,
         correction: None,
+        push: None,
         from_half: false,
     })
 }
@@ -4005,6 +4009,19 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         local: &Local,
         pre: &Precond,
     ) -> Result<Option<Vec<f64>>, LinearFailure> {
+        let k_count = point.k_count;
+        let mut moment = self.velocity_direction(point, local)?;
+        let whole = norm(&moment);
+        keep_mirrored(&mut moment, self.linear.mirror.as_deref());
+        if !(norm(&moment) > f64::EPSILON.sqrt() * whole) {
+            return Ok(None);
+        }
+        self.try_solve(local, pre, k_count, &moment, f64::EPSILON.sqrt())
+            .map(Some)
+    }
+
+    /// The velocity of the path as a step of the mass-weighted coefficients.
+    fn velocity_direction(&self, point: &Point, local: &Local) -> Result<Vec<f64>, SiError> {
         let (k_count, d) = (point.k_count, self.d());
         let mut velocity = chirp::grid_series(&point.coeff, k_count, d, &local.grid, 1)?;
         for (at, value) in velocity.iter_mut().enumerate() {
@@ -4013,13 +4030,7 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
         let moment = chirp::potential_projection(&velocity, k_count, d, &local.grid)?;
         let mut moment = self.scaled(&moment, k_count);
         project(&mut moment, &local.rigid);
-        let whole = norm(&moment);
-        keep_mirrored(&mut moment, self.linear.mirror.as_deref());
-        if !(norm(&moment) > f64::EPSILON.sqrt() * whole) {
-            return Ok(None);
-        }
-        self.try_solve(local, pre, k_count, &moment, f64::EPSILON.sqrt())
-            .map(Some)
+        Ok(moment)
     }
 
     /// Splits the shift along `u` off the Jacobian at `local`.
@@ -9146,6 +9157,7 @@ impl ColdOrbit {
         }
         let left = last.left - 1.0;
         local.from_half = self.local.from_half;
+        local.push = self.local.push.clone();
         local.correction = Some(LastCorrection {
             step: last.step.clone(),
             size: last.size,
@@ -9793,6 +9805,7 @@ fn correct_seeded_orbit<P: Pes>(
             contraction_diagnostic = refined.distance;
             corner_forces = refined.further;
         }
+        corrected.local.push = machine.pushed_by_noise(&corrected.point, &corrected.local, tol)?;
     }
     let (coeff, k_count) = stored_orbit_coefficients(
         &corrected.point.coeff,
@@ -12934,15 +12947,12 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         if !options.certify.strict {
             let before = machine.counter;
             let steps = machine.newton_steps;
-            let refined =
-                machine.with_more_force_points(&marched.point, &marched.local, accuracy.share());
+            let tol = accuracy.share();
+            let refined = machine.with_more_force_points(&marched.point, &marched.local, tol);
             let refined = match refined {
                 Ok(refined) => refined,
                 Err(error) => return Err(refuse(error, machine.linear)),
             };
-            marched.forces += machine.counter.gradient - before.gradient;
-            marched.hvps += machine.counter.hessian - before.hessian;
-            marched.newton_steps += machine.newton_steps - steps;
             if let Some(refined) = refined {
                 marched.point = refined.point;
                 marched.local = refined.local;
@@ -12950,6 +12960,14 @@ fn cold_orbit_with_linear<'s, P: Pes>(
                 marched.contraction_diagnostic = refined.distance;
                 corner_forces = refined.further;
             }
+            marched.local.push = match machine.pushed_by_noise(&marched.point, &marched.local, tol)
+            {
+                Ok(push) => push,
+                Err(error) => return Err(refuse(error, machine.linear)),
+            };
+            marched.forces += machine.counter.gradient - before.gradient;
+            marched.hvps += machine.counter.hessian - before.hessian;
+            marched.newton_steps += machine.newton_steps - steps;
         }
         (
             marched.point,
@@ -13826,6 +13844,8 @@ fn finish_with_hill<P: Pes>(
     };
     // A corner of the curvature at which the determinant was matched.
     let mut corner = None;
+    // Where the curvature jumps along the orbit.
+    let mut jumps = Vec::new();
     let panel_determinant = |pes: &mut NodeHessians<'_, dyn Pes>,
                              coeff: &[f64],
                              dirichlet: &SectorModes,
@@ -13983,6 +14003,7 @@ fn finish_with_hill<P: Pes>(
                     det.products = pes.products - asked;
                     product_change = det.product_change.clone();
                     symmetry_bar = det.reflection_error;
+                    jumps.clone_from(&det.jumps);
                     det
                 }
                 ColdDeterminant::ChirpLogDomain => {
@@ -14133,18 +14154,18 @@ fn finish_with_hill<P: Pes>(
                 .checked_mul(2 * coarse)
                 .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
             let here = matched_at(match_at)?;
-            sector_det::sector_ratio_change(&here, &there, pes, panels, sector_options)?
+            sector_det::sector_ratio_change(&here, &there, pes, panels, sector_options, &jumps)?
         };
         Ok((change + rest, products))
+    };
+    let mut beside = |step: &[f64], sign: f64| {
+        let steps = step.iter().copied().chain(std::iter::repeat(0.0));
+        let other: Vec<f64> = coeff.iter().zip(steps).map(|(c, s)| c + sign * s).collect();
+        change_to(&other)
     };
     let (orbit_error, error_products) = match measured {
         None => (0.0, 0),
         Some(correction) => {
-            let mut beside = |step: &[f64], sign: f64| {
-                let steps = step.iter().copied().chain(std::iter::repeat(0.0));
-                let other: Vec<f64> = coeff.iter().zip(steps).map(|(c, s)| c + sign * s).collect();
-                change_to(&other)
-            };
             let (mut change, mut products) = beside(&correction.step, -1.0)?;
             // `ln κ` has an extremum along a soft motion, and can be the same on
             // both sides of it.
@@ -14156,8 +14177,13 @@ fn finish_with_hill<P: Pes>(
             (orbit_error(change, correction.left)?, products)
         }
     };
+    let (push_bar, push_products) = match &local.push {
+        None => (0.0, 0),
+        Some(push) => push.error(&mut beside)?,
+    };
     let det_hvps = det_hvps
         .checked_add(error_products)
+        .and_then(|sum| sum.checked_add(push_products))
         .ok_or_else(|| SiError::runtime("the HVP count overflowed"))?;
     // Products from noisy forces have an error of their own, and the measured
     // error of the orbit holds it as well. Below it the two cannot be told
@@ -14191,6 +14217,14 @@ fn finish_with_hill<P: Pes>(
             );
         }
     }
+    // What noise does to the place of the orbit, with a push along its softest
+    // direction, has one limit.
+    if let Some(push) = &local.push {
+        let error = push_bar + orbit_error;
+        if error > noise_push::LARGEST_PUSH {
+            return Err(push.refusal(error, limit));
+        }
+    }
     let log_kappa = det_raw + phase + log_rot.value + log_2sinh - action;
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("ln κ was not finite"));
@@ -14214,16 +14248,17 @@ fn finish_with_hill<P: Pes>(
     }
     // The share also covers what the finite basis leaves, which no correction
     // shows, so a smaller measured error does not lower the bar.
-    let orbit_bar = tol.max(orbit_error);
+    let orbit_bar = tol.max(orbit_error) + push_bar;
     // Noise can be all of it then, and refuses no rate here.
-    let from_forces = measured.is_some_and(|correction| correction.noise)
-        && orbit_error <= sector_det::PRODUCT_NOISE_LIMIT;
+    let noisy = measured.is_some_and(|correction| correction.noise);
+    let from_forces =
+        local.push.is_some() || noisy && orbit_error <= sector_det::PRODUCT_NOISE_LIMIT;
     let of_forces =
         measured.is_some_and(|correction| correction.ahead.is_some() && !correction.measure);
     let noise_bar = if of_forces || from_forces || orbit_error <= products_error {
         noise_bar + (orbit_bar - tol)
     } else {
-        noise_bar
+        noise_bar + push_bar
     };
     let priced = local.eval.action_width;
     if !(priced.is_finite() && priced >= 0.0) {
@@ -31762,6 +31797,7 @@ pub(crate) mod tests {
     fn better_determinant_keeps_the_smaller_bar_and_refuses_a_contradiction() {
         let det = |raw: f64, bar: f64| sector_det::SectorDet {
             raw,
+            jumps: Vec::new(),
             bar,
             continuum_estimate: 0.0,
             step_estimate: 0.0,
@@ -31819,6 +31855,7 @@ pub(crate) mod tests {
         let det = |bar: f64, step_estimate: f64| {
             Ok(sector_det::SectorDet {
                 raw: 1.0,
+                jumps: Vec::new(),
                 bar,
                 // The rounding in the newest gap makes this as large as the bar.
                 continuum_estimate: bar,
@@ -33090,6 +33127,7 @@ pub(crate) mod tests {
             whole: OnceCell::new(),
             symmetry: None,
             correction: None,
+            push: None,
             from_half: false,
         };
         let pre = Precond::Nodal(AbsoluteRoot {
@@ -34410,6 +34448,7 @@ pub(crate) mod tests {
                 whole: OnceCell::new(),
                 symmetry: None,
                 correction: None,
+                push: None,
                 from_half: true,
             };
             index_on_half(&mut CurvatureIsPlace, &[1.0], &point, &local, None)
@@ -34652,6 +34691,7 @@ pub(crate) mod tests {
             whole: OnceCell::new(),
             symmetry: None,
             correction: None,
+            push: None,
             from_half: false,
         };
         match projected_morse_index(
@@ -38189,6 +38229,7 @@ pub(crate) mod tests {
             whole: OnceCell::new(),
             symmetry: None,
             correction: None,
+            push: None,
             from_half: false,
         };
         let pre = Precond::Nodal(AbsoluteRoot {
@@ -39184,6 +39225,7 @@ pub(crate) mod tests {
                 curvature: None,
                 symmetry: None,
                 correction: None,
+                push: None,
                 from_half: false,
             },
             residual_norm: 0.0,
@@ -41029,6 +41071,7 @@ pub(crate) mod tests {
                 curvature: None,
                 symmetry: None,
                 correction: None,
+                push: None,
                 from_half: false,
             },
             residual_norm: 0.0,

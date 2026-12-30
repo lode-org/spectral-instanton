@@ -37,6 +37,20 @@ const CERTAINLY_OTHER_FORCE: f64 = 0.3;
 /// random symmetric molecules it was at most 22 for 99 % at a way of up to 0.05 bohr.
 const STEEPEST: f64 = 20.0;
 
+/// Below this part of the force that leads to the middle between a crossing point and its image,
+/// the two are different ones. A crossing point that is a lowest one itself has no such force.
+const OTHER_CROSSING: f64 = 0.3;
+
+/// Above this part they are one symmetric crossing point from an optimization that stopped early.
+/// A harmonic seam has the whole force then.
+const SAME_CROSSING: f64 = 0.7;
+
+/// Error of a force in hartree/bohr below which it does not tell the two apart.
+const FORCE_ERROR: f64 = 2e-5;
+
+/// Distance of an image in bohr below which the forces are not asked.
+const NO_DISTANCE: f64 = 0.002;
+
 /// Atoms on the places of others, in the mirror image or not.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Rearrangement {
@@ -261,10 +275,14 @@ pub struct EquivalentCrossings {
 #[derive(Clone, Debug)]
 pub struct Crossings {
     pub kinds: Vec<EquivalentCrossings>,
-    /// Distance of the crossing point from the nearest image that counts as the same one although
-    /// [`rearrangements`] does not take it for it. Between these two limits it is open whether
-    /// there are two.
-    pub undecided_image: Option<f64>,
+    /// Distances of the crossing point from the images that count as the same one although each of
+    /// them may be another one.
+    pub open_images: Vec<f64>,
+    /// The ways from the crossing point to the images that are so close to it that the distance
+    /// alone would make them the same one, and that count as others.
+    pub close_images: Vec<Vec<f64>>,
+    /// The rearrangements of the minimum that lead to them.
+    pub apart: Vec<Rearrangement>,
     /// Set when the minimum may be one without the symmetry that the count is for: the largest
     /// energy of an image that adds a crossing, on the harmonic surface of the minimum, in
     /// hartree. Infinite when only the structure beside the minimum has the symmetry.
@@ -337,11 +355,29 @@ fn wells<'a>(own: &[Rearrangement], kept: impl Iterator<Item = &'a Rearrangement
     found.len()
 }
 
+/// What a crossing point and an image of it close by are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pair {
+    One,
+    Two,
+    /// One in the count, and perhaps two.
+    Open,
+}
+
 /// The slopes and the row-major Hessians of the reactant and the product at a crossing point.
 #[derive(Clone, Copy, Debug)]
 pub struct CrossingStates<'a> {
     pub gradients: [&'a [f64]; 2],
     pub hessians: [&'a [f64]; 2],
+}
+
+/// The crossing point of a file that the calculation has left for a lower one, and the states in
+/// the file. At the lowest crossing of the harmonic surfaces no force leads anywhere, so only the
+/// forces of the file tell one crossing from two.
+#[derive(Clone, Copy, Debug)]
+pub struct FileCrossing<'a> {
+    pub crossing: &'a [f64],
+    pub states: CrossingStates<'a>,
 }
 
 /// What a rearrangement of a structure does to vectors there.
@@ -440,39 +476,109 @@ impl<'a> Turned<'a> {
         }
         Some((is_same, largest))
     }
+
+    /// The largest distance of an atom from its place in the image.
+    fn away(&self) -> f64 {
+        let atoms = self.step.chunks_exact(3).map(blue_norm2);
+        atoms.fold(0.0, f64::max)
+    }
+
+    /// Whether the crossing point and its image are one, from the force along the seam. `away` is
+    /// the distance that decides where the force does not, and `masses` has one for each atom.
+    fn pair(&self, states: &CrossingStates<'_>, masses: &[f64], away: f64) -> Pair {
+        let by_distance = if away < SAME_PLACE {
+            Pair::One
+        } else {
+            Pair::Open
+        };
+        let [one, two] = states.gradients;
+        let apart: Vec<f64> = one.iter().zip(two).map(|(a, b)| a - b).collect();
+        let weighted = |slope: &[f64]| -> f64 {
+            let parts = slope.iter().zip(&apart).enumerate();
+            let parts = parts.map(|(k, (a, b))| a * b / masses[k / 3]);
+            exact_sum_f64(&parts.collect::<Vec<_>>())
+        };
+        let share = weighted(one) / weighted(&apart);
+        if self.away() < NO_DISTANCE || !share.is_finite() {
+            return by_distance;
+        }
+        let half: Vec<f64> = self.step.iter().map(|x| 0.5 * x).collect();
+        let on_seam = |[a, b]: [f64; 2]| (1.0 - share) * a + share * b;
+        let force = -on_seam(states.gradients.map(|slope| exact_dot_f64(slope, &half)));
+        let stiffness = on_seam(states.hessians.map(|hessian| {
+            let rows = hessian.chunks_exact(half.len());
+            let along: Vec<f64> = rows.map(|row| exact_dot_f64(row, &half)).collect();
+            exact_dot_f64(&along, &half)
+        }));
+        if stiffness - force < FORCE_ERROR * blue_norm2(&half) {
+            by_distance
+        } else if stiffness <= 0.0 || force < OTHER_CROSSING * stiffness {
+            Pair::Two
+        } else if force > SAME_CROSSING * stiffness {
+            Pair::One
+        } else {
+            Pair::Open
+        }
+    }
 }
 
 /// The crossing points around one minimum that are rearrangements of the one at `crossing`.
 ///
 /// A rearrangement that keeps the minimum takes the crossing point to one that the same well
-/// reaches as well. It is another one unless it also keeps the crossing point. Isotopes can sit
-/// on different places of it, and those crossing points are listed apart. `well` has the structure
+/// reaches as well. It is another one unless it also keeps the crossing point. Close to it the force
+/// along the seam decides, because two crossings can be as close as one is to its image after a
+/// loose optimization. Isotopes can sit on different places of it, and those crossing points are
+/// listed apart. `well` has the structure
 /// of the reactant, the minimum of its harmonic surface and the row-major Hessian. That minimum can
 /// be far away along a soft turn, where the surface is not harmonic. So a rearrangement that keeps
-/// only the structure counts too, but it is not certain. `states` are those at the crossing point.
+/// only the structure counts too, but it is not certain. `states` are those at the crossing point,
+/// and `file` has the one that it comes from.
 pub fn equivalent_crossings(
     elements: &[String],
     masses: &[f64],
     well: (&[f64], &[f64], &[f64]),
     crossing: &[f64],
     states: CrossingStates<'_>,
+    file: Option<FileCrossing<'_>>,
 ) -> Result<Crossings, SiError> {
-    let own = rearrangements(elements, None, crossing);
-    let mut images: Vec<(Vec<f64>, f64, usize)> = Vec::new();
-    let mut found: Vec<EquivalentCrossings> = Vec::new();
-    let mut undecided_image: Option<f64> = None;
     let kept = kept_by_reactant(elements, well);
-    for (operation, energy) in &kept {
-        let image = operation.apply(crossing, None);
-        let away = distance(&image, crossing);
-        if (SAME_PLACE..2.0 * SAME_PLACE).contains(&away) {
-            undecided_image = Some(undecided_image.map_or(away, |nearest| nearest.min(away)));
+    let pair = |operation: &Rearrangement| {
+        let turned = Turned::new(operation, crossing);
+        let away = turned.away();
+        let found = match file {
+            _ if away >= 2.0 * SAME_PLACE => Pair::Two,
+            Some(file) => Turned::new(operation, file.crossing).pair(&file.states, masses, away),
+            None => turned.pair(&states, masses, away),
+        };
+        (found, away, turned.step)
+    };
+    let is_new = |operation: &Rearrangement, known: &[Rearrangement]| {
+        let mut between = known.iter().map(|other| operation.after_reverse_of(other));
+        between.all(|between| pair(&between).0 != Pair::One)
+    };
+    let (mut apart, mut first_apart, mut open) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut close_images, mut open_images) = (Vec::new(), Vec::new());
+    for (operation, _) in &kept {
+        let (found, away, step) = pair(operation);
+        if found == Pair::Two && away < 2.0 * SAME_PLACE {
+            apart.push(operation.clone());
+            if is_new(operation, &first_apart) {
+                first_apart.push(operation.clone());
+                close_images.push(step);
+            }
+        } else if found == Pair::Open && is_new(operation, &open) {
+            open.push(operation.clone());
+            open_images.push(away);
         }
-        let known = images.iter_mut().find(|(other, ..)| {
-            let mut turned = image.clone();
-            rgmin::align_rigid(&mut turned, other, None, [false; 3]);
-            distance(&turned, other) < 2.0 * SAME_PLACE
-        });
+    }
+    let mut own = rearrangements(elements, None, crossing);
+    own.retain(|operation| !apart.contains(operation));
+    let mut images: Vec<(&Rearrangement, f64, usize)> = Vec::new();
+    let mut found: Vec<EquivalentCrossings> = Vec::new();
+    for (operation, energy) in &kept {
+        let known = images
+            .iter_mut()
+            .find(|(other, ..)| pair(&operation.after_reverse_of(other)).0 != Pair::Two);
         if let Some((_, least, _)) = known {
             *least = least.min(*energy);
             continue;
@@ -496,7 +602,7 @@ pub fn equivalent_crossings(
             });
         }
         found[kind].count += 1;
-        images.push((image, *energy, kind));
+        images.push((operation, *energy, kind));
     }
     if found.is_empty() {
         return Err(SiError::value("the structures have no atoms"));
@@ -513,6 +619,9 @@ pub fn equivalent_crossings(
     let mut sharing: Option<(f64, Vec<f64>)> = None;
     let mut unlike: Option<f64> = None;
     for (operation, image) in rearrangements_within(2.0 * SAME_PLACE, elements, None, crossing) {
+        if apart.contains(&operation) {
+            continue;
+        }
         let turned = Turned::new(&operation, crossing);
         let Some((is_same, change)) = turned.change_of_states(&states) else {
             continue;
@@ -544,7 +653,8 @@ pub fn equivalent_crossings(
     let energy = energy.fold(0.0, f64::max);
     Ok(Crossings {
         kinds: found,
-        undecided_image,
+        open_images,
+        close_images,
         undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(energy),
         links: links_between(&kept, well),
         wells: wells(&same, kept.iter().map(|(operation, _)| operation)),
@@ -552,6 +662,7 @@ pub fn equivalent_crossings(
         shared,
         undecided_sharing: sharing,
         undecided_force: unlike,
+        apart,
     })
 }
 
@@ -589,7 +700,7 @@ mod tests {
             hessians: [&flat; 2],
         };
         let well = (minimum, minimum, &hessian[..]);
-        equivalent_crossings(&elements(), masses, well, crossing, states).unwrap()
+        equivalent_crossings(&elements(), masses, well, crossing, states, None).unwrap()
     }
 
     fn all_around(hydrogen: [f64; 3], crossing: &[f64]) -> Crossings {
@@ -700,13 +811,16 @@ mod tests {
         let undecided = |height: f64| {
             let crossing = methoxy([(0.3, 0.0), (-0.9 - height, 150.0), (-0.9 + height, 210.0)]);
             let found = all_around([LIGHT; 3], &crossing);
-            (found.undecided_image, found.kinds[0].count)
+            (found.open_images, found.kinds[0].count)
         };
-        assert_eq!(undecided(0.0), (None, 3));
-        let (image, count) = undecided(0.08);
-        assert!((0.1..0.2).contains(&image.unwrap()), "{image:?}");
+        assert_eq!(undecided(0.0), (vec![], 3));
+        let (images, count) = undecided(0.08);
+        assert!(
+            matches!(images[..], [away] if (0.1..0.2).contains(&away)),
+            "{images:?}"
+        );
         assert_eq!(count, 3);
-        assert_eq!(undecided(0.3), (None, 6));
+        assert_eq!(undecided(0.3), (vec![], 6));
     }
 
     /// The first hydrogen atom of the minimum is higher than the others, so only the mirror
@@ -751,7 +865,7 @@ mod tests {
             gradients: [&none; 2],
             hessians: [&flat; 2],
         };
-        let found = equivalent_crossings(&elements, &masses, well, &bent, states).unwrap();
+        let found = equivalent_crossings(&elements, &masses, well, &bent, states, None).unwrap();
         assert_eq!(found.kinds.len(), 1);
         found.kinds[0].count
     }
@@ -802,7 +916,7 @@ mod tests {
             gradients,
             hessians: [&flat; 2],
         };
-        let found = equivalent_crossings(&elements, &masses, well, crossing, states).unwrap();
+        let found = equivalent_crossings(&elements, &masses, well, crossing, states, None).unwrap();
         assert_eq!(found.kinds.len(), 1);
         let kind = &found.kinds[0];
         let ways = kind.count as f64 / found.wells as f64;
@@ -920,7 +1034,8 @@ mod tests {
             gradients: known.each_ref().map(|(slope, _)| &slope[..]),
             hessians: known.each_ref().map(|(_, hessian)| &hessian[..]),
         };
-        let found = equivalent_crossings(&elements, &[LIGHT; 3], well, &crossing, states).unwrap();
+        let found =
+            equivalent_crossings(&elements, &[LIGHT; 3], well, &crossing, states, None).unwrap();
         assert_eq!(found.shared.is_some(), found.wells > 1);
         let change = found.shared.and_then(|image| image.other_force);
         (found.wells, change, found.undecided_force)
@@ -970,6 +1085,62 @@ mod tests {
         let change = change.expect("a doubt");
         assert_eq!(wells, 2);
         assert!((SAME_FORCE..OTHER_FORCE).contains(&change), "{change}");
+    }
+
+    /// The number of crossings, of close images and of open images for a triangle whose sides to two
+    /// equal atoms differ by so much at the crossing point. `part` is the part of the force to equal
+    /// sides that is there: all of it is a symmetric crossing, and none is a lowest one itself.
+    fn close_to_equal_sides(difference: f64, part: f64) -> [usize; 3] {
+        let triangle = |first: f64, second: f64| {
+            let (sin, cos) = 60_f64.to_radians().sin_cos();
+            vec![
+                0.0,
+                0.0,
+                0.0,
+                first,
+                0.0,
+                0.0,
+                second * cos,
+                second * sin,
+                0.0,
+            ]
+        };
+        let elements = ["S", "O", "O"].map(String::from);
+        let minimum = triangle(3.0, 3.0);
+        let crossing = triangle(3.2 + 0.5 * difference, 3.2 - 0.5 * difference);
+        let third = (0.3, 3.2);
+        let (reactant, of_reactant) = springs(&crossing, [(0.3, 3.0), (0.3, 3.0), third]);
+        let (even, of_product) = springs(&crossing, [(0.3, 3.4), (0.3, 3.4), third]);
+        let both = even.iter().zip(&reactant);
+        let product: Vec<f64> = both.map(|(a, b)| part * a - (1.0 - part) * b).collect();
+        let states = CrossingStates {
+            gradients: [&reactant, &product],
+            hessians: [&of_reactant, &of_product],
+        };
+        let mut stiff = vec![0.0; 81];
+        stiff.iter_mut().step_by(10).for_each(|own| *own = 0.3);
+        let well = (&minimum[..], &minimum[..], &stiff[..]);
+        let found =
+            equivalent_crossings(&elements, &[LIGHT; 3], well, &crossing, states, None).unwrap();
+        assert_eq!((found.kinds.len(), found.wells), (1, 1));
+        let [close, open] = [found.close_images.len(), found.open_images.len()];
+        assert_eq!(found.apart.is_empty(), close == 0);
+        [found.kinds[0].count, close, open]
+    }
+
+    #[test]
+    fn the_force_along_the_seam_tells_two_close_crossings_from_one() {
+        for difference in [0.02, 0.1, 0.17] {
+            assert_eq!(close_to_equal_sides(difference, 0.9), [1, 0, 0]);
+            assert_eq!(close_to_equal_sides(difference, 0.5), [1, 0, 1]);
+            assert_eq!(close_to_equal_sides(difference, 0.0), [2, 1, 0]);
+        }
+        // Noise of the forces is as large as what is missing here, so the distance decides.
+        assert_eq!(close_to_equal_sides(1e-4, 0.0), [1, 0, 0]);
+        assert_eq!(close_to_equal_sides(0.1, 1.0), [1, 0, 0]);
+        assert_eq!(close_to_equal_sides(0.17, 1.0), [1, 0, 1]);
+        // Farther away the distance is enough.
+        assert_eq!(close_to_equal_sides(0.6, 1.0), [2, 0, 0]);
     }
 
     #[test]

@@ -15,6 +15,7 @@ mod bond;
 mod bound_to_bound;
 mod bound_to_free;
 mod bridge;
+mod close_crossings;
 mod correlation;
 mod crossing_point;
 mod diabatic;

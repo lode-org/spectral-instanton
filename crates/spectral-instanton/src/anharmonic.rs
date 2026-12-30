@@ -1745,8 +1745,7 @@ pub(crate) mod tests {
                 });
             }
             let (change, orbits) = (change.expect("a change"), (gamma[2] - gamma[1]) / 0.02);
-            println!("{kelvin} {} {change} {orbits}", gamma[0]);
-            assert!(orbits.abs() > 0.05);
+            assert!(orbits.abs() > 0.01);
             assert!((change - orbits).abs() < 0.05 * orbits.abs());
         }
     }

@@ -12,6 +12,7 @@
 
 pub mod any_coupling;
 mod bond;
+mod bound_to_bound;
 mod bound_to_free;
 mod bridge;
 mod correlation;
@@ -20,12 +21,14 @@ mod diabatic;
 mod effective;
 mod fitted_surfaces;
 mod fixed_energy;
+mod fourth_order;
 mod harmonic_orders;
 mod input_range;
 mod line_check;
 mod line_integral;
 mod line_paths;
 mod lowest_levels;
+mod miss;
 mod molecule;
 mod near_line;
 mod on_line;
@@ -34,6 +37,7 @@ mod reach;
 mod real_time;
 mod three_atoms;
 mod turning;
+mod unlisted_wells;
 pub(crate) mod valence;
 mod wide_bend;
 
@@ -46,7 +50,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S, BOHR_PER_ANGSTROM};
-use crate::error::SiError;
+use crate::error::{GoldenRefusal, SiError};
 use crate::nonadiabatic_lobatto::{
     lobatto_golden_rule_rate, ElementLengths, LobattoGoldenOptions, LobattoGoldenRate,
 };
@@ -59,6 +63,7 @@ use crate::workflow::{
 
 pub use crate::diabatic_states::bridged::BridgedStatesConfig;
 pub use crate::diabatic_states::StatesConfig;
+pub use bound_to_bound::LevelAverage;
 pub use bridge::{BridgeConfig, BridgeErrors, BridgeRecord, BridgeSummary, BridgeSurfaceConfig};
 use bridge::Bridged;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
@@ -69,8 +74,10 @@ pub use fixed_energy::EnergyRecord;
 pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
 pub use molecule::{
-    ChannelRecord, EngineConfig, MoleculeSummary, StatesSource, SurfaceFitRecord, SurfacesConfig,
+    ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource, SurfaceFitRecord,
+    SurfacesConfig,
 };
+pub use fourth_order::FourthOrders;
 pub use near_line::{AlmostStraight, NearLine};
 pub use on_line::{MovedOntoLine, OntoLine};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
@@ -275,6 +282,12 @@ trait ThermalPaths {
 
     /// Whether the refusal of the path at `beta` stays on every finer mesh.
     fn is_settled(&self, _beta: f64) -> bool {
+        false
+    }
+
+    /// Whether a search without a stationary point on the first mesh is the last one. A finer
+    /// mesh rarely finds it, and takes several times as long.
+    fn gives_up(&self) -> bool {
         false
     }
 
@@ -512,7 +525,8 @@ impl GoldenConfig {
             )));
         }
         config.scales()?;
-        input_range::require(&config)?;
+        let temperatures = config.temperatures.as_deref().unwrap_or_default();
+        input_range::require(temperatures, &config.model)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
             // The files are read once, for the report.
@@ -694,10 +708,12 @@ pub struct GoldenRecord {
     pub classical_rate_per_s: Option<f64>,
     /// `ln k` with `k` in inverse seconds.
     pub ln_rate: Option<f64>,
-    /// Estimated error of `ln_rate` as a solution of the instanton equations. The
-    /// distance of the instanton from the exact rate is not part of it. With an integral over
-    /// a bend it has the error of the sum over its steps. With an integral over real time the
-    /// estimated distance to the exact rate is part of it. With a sum over quantum states it is
+    /// Estimated error of `ln_rate`: that of the instanton equations and, for a bath and for states
+    /// from a file, the distance to `exact_rate_per_s` or the logarithm of
+    /// `harmonic_ratio_to_exact`. Where a row has neither, `warning` says that the distance is not
+    /// known. With an integral over a bend it has the error of the sum over its steps. With an
+    /// integral over real time and with several wells it is an estimate of the distance to the
+    /// exact rate, and at least that distance where it is known. With a sum over quantum states it is
     /// the error of that sum, and nothing is left out but what [`StateSumRecord`] names.
     /// `None` when a molecule comes back to the crossing point, because the rate has the first
     /// pass only. An integral over real time keeps the error of the first pass then.
@@ -738,6 +754,9 @@ pub struct GoldenRecord {
     /// The integral over real time that has the place of the paths through inverted crossings.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_integral: Option<TimeIntegralRecord>,
+    /// The instanton of two atoms, whose rate is the mean over the levels of their bond.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level_mean: Option<LevelMeanRecord>,
     /// What the rate leaves out, for the states of a potlibc surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<ReachRecord>,
@@ -745,6 +764,10 @@ pub struct GoldenRecord {
     /// Where it has a rate, that is the rate of the row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_sum: Option<StateSumRecord>,
+    /// For states in one coordinate whose product is bound, the rate over the average over its
+    /// levels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level_average: Option<LevelAverage>,
     pub wall_seconds: f64,
 }
 
@@ -959,11 +982,14 @@ fn path_on(
 /// ends at [`MOST_ELEMENTS`], or when it no longer helps because the error is one of rounding. A
 /// mesh without a result does not end it, but [`MOST_FAILURES`] of them do once there is a result.
 /// Without any result the refusal is that of the finest mesh, and says how many elements that
-/// has. `solve` returns no other mesh when a finer one has the same refusal.
+/// has. In place of the next mesh `solve` returns why there is none, after the number of elements.
 pub(super) fn on_a_fine_mesh<T>(
     coarsest: ElementLengths,
     enough: f64,
-    mut solve: impl FnMut(&ElementLengths, usize) -> (Result<T, SiError>, Option<ElementLengths>),
+    mut solve: impl FnMut(
+        &ElementLengths,
+        usize,
+    ) -> (Result<T, SiError>, Result<ElementLengths, &'static str>),
     error: impl Fn(&T) -> f64,
 ) -> Result<T, SiError> {
     let mut elements = coarsest;
@@ -975,8 +1001,8 @@ pub(super) fn on_a_fine_mesh<T>(
             return best;
         }
         let ends = match &finer {
-            None => Some("more of them give the same path".to_string()),
-            Some(finer) => (finer.count() > MOST_ELEMENTS)
+            Err(why) => Some(why.to_string()),
+            Ok(finer) => (finer.count() > MOST_ELEMENTS)
                 .then(|| format!("the command uses at most {MOST_ELEMENTS}")),
         };
         if let Some(why) = ends {
@@ -1013,6 +1039,7 @@ fn instanton(
     coupling: f64,
 ) -> Result<LobattoGoldenRate, SiError> {
     let options = model.options(beta);
+    let mut may_be_found = false;
     on_a_fine_mesh(
         ElementLengths::of(&options),
         FINE_ENOUGH,
@@ -1022,8 +1049,22 @@ fn instanton(
                 ..options.clone()
             };
             let (found, finer) = path_on(model, beta, coupling, elements, options);
-            let settled = found.is_err() && model.is_settled(beta);
-            (found, (!settled).then_some(finer))
+            let unfound = matches!(
+                found,
+                Err(SiError::Golden(
+                    GoldenRefusal::StationaryTau { .. } | GoldenRefusal::HoppingPoint { .. }
+                ))
+            );
+            // A path that is too coarse for its error is an error too, but finer elements help it.
+            may_be_found |= !unfound;
+            let finer = if found.is_err() && model.is_settled(beta) {
+                Err("more of them give the same path")
+            } else if model.gives_up() && !may_be_found {
+                Err("this search is not repeated on more of them")
+            } else {
+                Ok(finer)
+            };
+            (found, finer)
         },
         |rate| rate.error.of_elements().unwrap_or(f64::INFINITY),
     )
@@ -1063,6 +1104,25 @@ fn far_from_exact(rate: &str, log_ratio: f64) -> Option<String> {
     })
 }
 
+/// The warning of a row that knows no distance to an exact rate.
+const NUMERICAL_ALONE: &str =
+    "the error bar is that of the instanton equations alone, and how far \
+    the instanton is from the exact rate is not known";
+
+/// Error of `ln k` where `numerical` is that of the equations and `away` the logarithm of the rate
+/// over the exact one. They are added, since the equations could have hidden a part of the distance.
+fn error_from_exact(numerical: f64, away: f64) -> f64 {
+    numerical + away.abs()
+}
+
+/// The warning of an error bar with which a rate is approximate.
+fn too_wide(error: f64) -> Option<String> {
+    (error > valence::LARGEST_ERROR).then(|| {
+        let factor = exp_certified(error);
+        format!("the rate is approximate: its error bar is a factor of {factor:.1}")
+    })
+}
+
 /// Whether a rate is within a factor of `limit` of the exact one, by the logarithm of the ratio.
 fn within(limit: f64, log_ratio: f64) -> bool {
     log_ratio.abs() <= ln_certified(limit)
@@ -1096,11 +1156,18 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         .zip(exact_log_rate)
         .map(|(found, exact)| found - exact);
     let close = log_ratio.is_none_or(|log_ratio| within(WRONG, log_ratio));
+    let numerical = solved.and_then(|rate| rate.error.total());
+    let error = numerical.map(|error| error_from_exact(error, log_ratio.unwrap_or(0.0)));
+    let wide = error.and_then(too_wide);
+    let far = log_ratio.and_then(|log_ratio| far_from_exact("the instanton rate", log_ratio));
+    let alone = numerical.filter(|_| log_ratio.is_none());
+    let alone = alone.map(|_| NUMERICAL_ALONE.to_string());
+    let damped_enough = returned.is_some_and(|share| share < APPROXIMATE_RETURN);
     GoldenRecord {
         temperature_k: temperature,
         status: match solved {
             None => "refused",
-            Some(_) if close && returned.is_some_and(|share| share < APPROXIMATE_RETURN) => "ok",
+            Some(_) if close && wide.is_none() && damped_enough => "ok",
             Some(_) => "approximate",
         },
         integral_over_leading: None,
@@ -1112,7 +1179,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         exact_rate_per_s: exact_log_rate.map(rate),
         classical_rate_per_s: Some(rate(classical)),
         ln_rate: log_rate.map(|value| value - per_second),
-        ln_rate_error: solved.and_then(|rate| rate.error.total()),
+        ln_rate_error: error,
         noise_bar: None,
         action: solved.map(|rate| rate.orbit.action()),
         product_time_fraction: solved.map(|rate| 1.0 - rate.orbit.tau() / beta),
@@ -1120,16 +1187,18 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         gradients: solved.map(|rate| rate.calls.gradients),
         hessians: solved.map(|rate| rate.calls.hessians),
         engine_calls: None,
-        warning: log_ratio.and_then(|log_ratio| far_from_exact("the instanton rate", log_ratio)),
+        warning: joined([wide, far, alone].into_iter().flatten()),
         refusal: instanton.as_ref().err().map(refusal),
         exact_refusal: exact.as_ref().err().map(refusal),
         classical_refusal: None,
         channels: None,
         paths: None,
         time_integral: None,
+        level_mean: None,
         target_met: None,
         reach: None,
         state_sum: None,
+        level_average: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
     .with_a_number()
@@ -1200,7 +1269,7 @@ fn energy_rows(
 
 pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     let scales = config.scales()?;
-    input_range::require(config)?;
+    input_range::require(scales.temperatures.unwrap_or_default(), &config.model)?;
     let (model, coupling) = config.model.build()?;
     input_range::require_warm(scales.temperatures.unwrap_or_default(), &model)?;
     let at_energies = scales
@@ -1339,6 +1408,15 @@ impl Table {
             ),
         };
         let mut table = Self { columns, rows };
+        if let GoldenResults::Temperatures(records) = results {
+            if records.iter().any(|row| row.level_mean.is_some()) {
+                table.columns.push("ln_instanton_rate");
+                for (cells, record) in table.rows.iter_mut().zip(records) {
+                    let beside = record.level_mean.as_ref();
+                    cells.push(optional(beside.and_then(|mean| mean.ln_instanton_rate)));
+                }
+            }
+        }
         if let GoldenResults::Energies(records) = results {
             if records.iter().any(|row| row.angular_momentum.is_some()) {
                 table.columns.push("angular_momentum");
@@ -1429,7 +1507,7 @@ mod tests {
         let solve = |elements: &ElementLengths, steps: usize| {
             let found = errors[solved.len()].ok_or_else(|| SiError::runtime("no path"));
             solved.push(steps > FEW_STEPS);
-            (found, Some(elements.finer(None)))
+            (found, Ok(elements.finer(None)))
         };
         let found = on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |error| *error);
         (found.ok(), solved)
@@ -1454,6 +1532,98 @@ mod tests {
         ];
         for (errors, best, full) in cases {
             assert_eq!(refined(errors), (best, full.to_vec()));
+        }
+    }
+
+    /// A path whose search has no stationary point on these meshes, and whose first mesh can be too
+    /// coarse for an estimate of its error.
+    struct Unconverged {
+        lines: Lines,
+        meshes: std::ops::Range<usize>,
+        refusal: GoldenRefusal,
+        coarse: bool,
+        gives_up: bool,
+        solved: std::cell::Cell<usize>,
+    }
+
+    impl ThermalPaths for Unconverged {
+        fn options(&self, beta: f64) -> LobattoGoldenOptions {
+            LobattoGoldenOptions {
+                reactant_check: ReactantCheck::NoReactant,
+                ..self.lines.options(beta)
+            }
+        }
+
+        fn path(
+            &self,
+            beta: f64,
+            coupling: f64,
+            options: &LobattoGoldenOptions,
+        ) -> Result<LobattoGoldenRate, SiError> {
+            let solved = self.solved.get();
+            self.solved.set(solved + 1);
+            if self.meshes.contains(&solved) {
+                return Err(SiError::golden(self.refusal));
+            }
+            let mut rate = self.lines.path(beta, coupling, options)?;
+            if self.coarse && solved == 0 {
+                rate.error.path = f64::INFINITY;
+            }
+            Ok(rate)
+        }
+
+        fn gives_up(&self) -> bool {
+            self.gives_up
+        }
+    }
+
+    /// The lowest levels need cold paths, and a search that fails takes several times as long on
+    /// each finer mesh. A rate still has all of them.
+    #[test]
+    fn only_a_path_of_a_rate_is_searched_again_on_finer_elements() {
+        let (residual, tolerance, iterations) = (1.0, 1e-10, 60);
+        let tau = GoldenRefusal::StationaryTau {
+            residual,
+            tolerance,
+            iterations,
+        };
+        // The same search, with its largest residual in the place of the hop.
+        let hop = GoldenRefusal::HoppingPoint {
+            residual,
+            tolerance,
+            iterations,
+        };
+        for (gives_up, coarse, meshes, refusal, solved) in [
+            (false, false, 0..1, tau, 2),
+            (true, false, 0..1, tau, 1),
+            (true, false, 0..1, hop, 1),
+            (true, false, 0..0, tau, 1),
+            (true, true, 1..2, tau, 3),
+        ] {
+            let found_once = !meshes.contains(&0);
+            let model = Unconverged {
+                lines: Lines {
+                    lines: CrossedLines::new(AMU_TO_AU, [0.03, -0.02]).unwrap(),
+                    attempt: None,
+                },
+                meshes,
+                refusal,
+                coarse,
+                gives_up,
+                solved: Default::default(),
+            };
+            let beta = model.lines.start(-5.0 * KCAL_MOL).unwrap();
+            let found = instanton(&model, beta, 5e-5);
+            assert_eq!(model.solved.get(), solved, "{gives_up} {coarse}");
+            match found {
+                Ok(_) => assert!(!gives_up || found_once),
+                Err(error) => {
+                    let reason = error.to_string();
+                    let expected = "elements, and this search is not repeated on more of them: \
+                                    golden_rule_refusal:";
+                    assert!(gives_up && reason.contains(expected), "{reason}");
+                }
+            }
         }
     }
 

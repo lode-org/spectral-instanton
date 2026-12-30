@@ -10,7 +10,7 @@ use super::{
     effective_temperature, integrates_bend, row_is_refused, RateRecord, SurfaceSnapshot,
     WorkflowConfig, WorkflowReport,
 };
-use crate::bend_channels::{bend_path, channel_rates, ChannelRate, PathEnd, WINDOW};
+use crate::bend_channels::{rates_along_path, ChannelRate, PathEnd, WINDOW};
 use crate::{ColdSystem, Pes, KB_DEFAULT};
 
 /// Part of the rate in [`WINDOW`] above which the row is approximate.
@@ -74,17 +74,16 @@ pub(super) fn check<P: Pes>(
     let started = Instant::now();
     let beta =
         |row: &RateRecord| 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
-    let coldest = report.results.iter().map(beta).fold(0.0, f64::max);
-    let (path, evaluations) = counted(pes, monitor, |pes| bend_path(pes, system, coldest));
+    let betas: Vec<f64> = report.results.iter().map(beta).collect();
+    let (path, evaluations) = counted(pes, monitor, |pes| rates_along_path(pes, system, &betas));
     let mut summaries: Vec<(usize, ResonanceSummary)> = Vec::new();
     match path {
         Ok(None) => {}
-        Ok(Some(path)) => {
-            let below: Vec<usize> = (0..report.results.len())
-                .filter(|&i| beta(&report.results[i]) > path.crossover())
+        Ok(Some((path, rates))) => {
+            let below: Vec<usize> = (0..betas.len())
+                .filter(|&i| betas[i] > path.crossover())
                 .collect();
-            let betas: Vec<f64> = below.iter().map(|&i| beta(&report.results[i])).collect();
-            match channel_rates(&path, &betas) {
+            match rates {
                 Ok(rates) => summaries.extend(below.into_iter().zip(rates.iter().map(of_rate))),
                 Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
             }
@@ -223,10 +222,14 @@ fn widen(row: &mut RateRecord) {
         own.bar.next_order = own.bar.next_order.map(|bar| bar + part);
     }
     let held = (row.reactant_level.as_ref()).and_then(|level| level.bar.first_order);
+    // The channels have the bend with its own potential and the rate has it harmonic.
+    // What that changes in `gain` is in the bar as the estimate of the bend.
+    let bend = row.bend_left_out.unwrap_or(0.0);
+    let twice = (part - missed(gain + bend)).max(0.0);
     let whole = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut());
     let end = match whole {
         Some(whole) => {
-            *whole += (part - held.unwrap_or(0.0)).max(0.0);
+            *whole += (part - twice - held.unwrap_or(0.0)).max(0.0);
             format!("The bar holds {part:.2} for it")
         }
         None => format!("This rate has no bar, and may miss about {part:.1} in ln kappa"),
@@ -247,7 +250,8 @@ fn widen(row: &mut RateRecord) {
 
 /// The channels have the resonance and the rate over the orbit does not, so their
 /// distance holds all of it. It also holds what the wave does at the level of the
-/// higher side, which is in the bar already.
+/// higher side and what the bend does to a rate that has it harmonic. Where these are
+/// in the bar already, they are left out here.
 fn mark(row: &mut RateRecord) {
     let Some(best) = crossover::best(row) else {
         return;
@@ -261,12 +265,13 @@ fn mark(row: &mut RateRecord) {
     let level = row.reactant_level.as_ref();
     let held = level.filter(|level| level.from_path);
     let held = held.and_then(|level| level.bar.threshold).unwrap_or(0.0);
+    let bend = row.bend_left_out.map_or(0.0, f64::abs);
     let bar = (best.ln_kappa - channels).abs() + step;
     summary.bar = Some(bar);
     let whole = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut());
     let end = match whole {
         Some(whole) => {
-            *whole += (bar - held).max(0.0);
+            *whole += (bar - held - bend).max(0.0);
             "The bar holds the change of ln kappa by it".to_string()
         }
         None => format!("This rate has no bar, and the resonance moves ln kappa by about {bar:.1}"),
@@ -384,6 +389,31 @@ mod tests {
         assert!((bar - 0.4 - 0.22).abs() < 1e-12, "{bar}");
         let next = row.anharmonic.and_then(|own| own.bar.next_order);
         assert!((next.expect("a size") - 0.82).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_estimate_of_the_bend_is_in_the_bar_once() {
+        // The bar has the estimate from the row before, 0.4 in all.
+        let widened = |share: f64, shift: Option<f64>| {
+            let mut row = recommended(18.5);
+            row.resonance = Some(rate(share));
+            row.bend_left_out = shift;
+            widen(&mut row);
+            mark(&mut row);
+            row.recommended.and_then(|best| best.bar).expect("a bar")
+        };
+        // The rate over the channels is 14.5.
+        let curved = |gain: f64| 0.4 + 0.02 * gain * gain;
+        for (shift, gain) in [(None, 4.0), (Some(-0.5), 3.5), (Some(0.5), 4.0)] {
+            let bar = widened(0.02, shift);
+            assert!((bar - curved(gain)).abs() < 1.0e-12, "{shift:?} {bar}");
+        }
+        for shift in [-0.5, 0.5] {
+            let less = widened(0.9, None) - widened(0.9, Some(shift));
+            assert!((less - 0.5).abs() < 1.0e-12, "{less}");
+        }
+        // The bar still reaches at least as far as without the bend.
+        assert!(widened(0.9, Some(-9.0)) >= 0.4);
     }
 
     #[test]

@@ -89,7 +89,7 @@ cargo run --release --bin spectral-instanton -- rate examples/config/proton.toml
 ```
 
 This is a two-coordinate model at 150 K. Expected: one row with `status`
-`ok`, `ln_kappa` 1114.3970945219687, `stopping_bar.total` 5.1e-8,
+`ok`, `ln_kappa` 1114.397094522047, `stopping_bar.total` 8.5e-8,
 `orbit.cosines` 48 and `orbit.morse_index` 1.
 
 ### Reading the result
@@ -102,7 +102,7 @@ This is a two-coordinate model at 150 K. Expected: one row with `status`
   a rate, but the forces are too noisy for the `certified` that was asked
   for, or products from their differences are not exact enough: it has the
   rate of `"production"`. A `bend-unfinished` row has a rate
-  whose bar lacks what a soft bend does. An `uncertain` row has a rate whose
+  whose bar lacks what a soft mode does. An `uncertain` row has a rate whose
   error could not be measured, and a `hill-undecided` one has a rate over a
   further hill without a bar. A refused row has no rate; its
   `refusal` field says why. The program does not print a partial rate as a

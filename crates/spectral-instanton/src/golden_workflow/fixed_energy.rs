@@ -7,6 +7,7 @@ use std::time::Instant;
 use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certified};
 use serde::Serialize;
 
+use super::correlation::{window, Average, WIDTHS, WINDOWS};
 use super::lowest_levels::{SharpLevel, SmoothPart};
 use super::molecule::PATH_GOAL;
 use super::{
@@ -72,7 +73,14 @@ pub struct EnergyRecord {
     /// That the vibrations of a larger molecule are not harmonic is not in the error. `None` when one
     /// of them is not known. The separate levels of a small molecule are not in it, see
     /// `level_scatter`.
+    ///
+    /// A molecule with an `energy_average` has the distance to its exact rate at the width `k_B T` in
+    /// place of the parts that steepest descent and the integral over the time leave. With engines
+    /// the larger one of both counts. It is `None` where this exact rate depends on the window.
     pub ln_error: Option<f64>,
+    /// How far the row is from the exact rate of the harmonic surfaces of a molecule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub energy_average: Option<EnergyAverage>,
     /// Of a molecule, the [`level_scatter`] of the reactant for a window of `k_B T` at the
     /// stationary temperature, over which `N(E)` changes by a factor of e.
     pub level_scatter: Option<f64>,
@@ -132,6 +140,94 @@ pub struct EnergyRecord {
     pub wall_seconds: f64,
 }
 
+/// The rate of a row against the exact rate on the harmonic surfaces. The levels of a molecule are
+/// separate, so this rate is an average over energies, and close to the lowest level it depends on
+/// the width of the average.
+#[derive(Clone, Debug, Serialize)]
+pub struct EnergyAverage {
+    /// `k_B T` at the stationary temperature, which `ln_error` has, and one half and one quarter of
+    /// it, where they do not take too many times.
+    pub widths_kcal_mol: Vec<f64>,
+    /// Instanton over exact rate for each of them. `None` where the average is not positive.
+    pub ratios_to_exact: Vec<Option<f64>>,
+    /// The first average, as the logarithm of the exact rate over that of the instanton.
+    #[serde(skip)]
+    thermal: Average,
+}
+
+/// Differences of the logarithm between the widths from which on a row has a warning.
+const DOUBTFUL_WIDTHS: f64 = 0.1;
+
+impl EnergyAverage {
+    /// `distances` are the logarithms of the exact rate over that of the instanton, the first one for
+    /// the width `thermal`.
+    pub(super) fn new(thermal: f64, distances: &[Average]) -> Option<Self> {
+        let widths = WIDTHS.iter().zip(distances);
+        let ratio = |one: &Average| one.own().map(|log| exp_certified(-log));
+        Some(Self {
+            widths_kcal_mol: widths
+                .map(|(width, _)| width * thermal / KCAL_MOL)
+                .collect(),
+            ratios_to_exact: distances.iter().map(ratio).collect(),
+            thermal: *distances.first()?,
+        })
+    }
+
+    /// Whether the exact rate at the first width is one that can check a rate.
+    pub(super) fn is_steady(&self) -> bool {
+        self.thermal.steady().is_some()
+    }
+
+    /// `estimate` is the error that the row would have without this comparison.
+    pub(super) fn warning(&self, estimate: Option<f64>) -> Option<String> {
+        let ends = |values: &mut dyn Iterator<Item = f64>| {
+            values.fold((f64::INFINITY, 0.0_f64), |(least, most), value| {
+                (least.min(value), most.max(value))
+            })
+        };
+        if !self.is_steady() {
+            let thermal = self.widths_kcal_mol[0];
+            let [wide, narrow] = [WINDOWS[0], WINDOWS[2]].map(|window| window * thermal);
+            let found = if self.thermal.0.contains(&None) {
+                "it is not always positive".to_string()
+            } else {
+                let mut ratios = self
+                    .thermal
+                    .0
+                    .iter()
+                    .flatten()
+                    .map(|log| exp_certified(-log));
+                let (least, most) = ends(&mut ratios);
+                format!("the instanton is {least:.2} to {most:.2} times it")
+            };
+            let estimate = estimate.map_or_else(String::new, |estimate| {
+                format!(". The estimate of the error without this check is {estimate:.2}")
+            });
+            return Some(format!(
+                "the levels of the harmonic surfaces show one by one, so the average of their exact \
+                 rate over the energy depends on its window: for {narrow:.2} to {wide:.2} kcal/mol \
+                 {found}. It cannot check this rate, and the row has no ln_error{estimate}"
+            ));
+        }
+        let (least, most) = ends(&mut self.ratios_to_exact.iter().flatten().copied());
+        let (narrow, wide) = ends(&mut self.widths_kcal_mol.iter().copied());
+        let vanishes = self.ratios_to_exact.contains(&None);
+        (vanishes || ln_certified(most / least) > DOUBTFUL_WIDTHS).then(|| {
+            let vanishes = if vanishes {
+                ", and for a narrow one this rate is not positive"
+            } else {
+                ""
+            };
+            format!(
+                "the exact rate of the harmonic surfaces depends on the width of the average over \
+                 the energy, because the levels show one by one: from {narrow:.2} to {wide:.2} \
+                 kcal/mol the instanton is {least:.2} to {most:.2} times this rate{vanishes}. \
+                 ln_error is for {wide:.2} kcal/mol"
+            )
+        })
+    }
+}
+
 /// How a row of a molecule of two atoms has its `N(E)`.
 #[derive(Clone, Debug, Serialize)]
 pub struct BondOverlap {
@@ -168,6 +264,7 @@ impl EnergyRecord {
             reactant_states_per_kcal_mol: None,
             ln_cumulative_probability: None,
             ln_error: None,
+            energy_average: None,
             time_integral_factor: None,
             next_order: None,
             reactant_next_order: None,
@@ -340,9 +437,10 @@ fn partition_decay(
 
 /// Logarithm of the levels of a body in a unit of energy, counted in a window around `energy`.
 ///
-/// The window has the thermal width `1 / beta`. It averages the levels with their Boltzmann
-/// factors, which change little around the energy that belongs to `beta`, and has no second moment,
-/// so that a density with a curvature stays right. `turning` is that of [`level_scatter`], and
+/// The window has the width `1 / longest` in the energy. It averages the levels with their Boltzmann
+/// factors at `beta`, and has no second moment, so that a density with a curvature stays right. Where
+/// few levels are in the window the count depends on `beta`, so one that divides an `N(E)` takes the
+/// one of that. `turning` is that of [`level_scatter`], and
 /// `log_partition` the logarithm of the whole partition function at `beta`. `None` where the window
 /// has no positive number of levels.
 ///
@@ -352,22 +450,21 @@ pub(super) fn counted_density(
     omega: &[f64],
     turning: (f64, &dyn Fn(f64) -> (f64, f64)),
     log_partition: f64,
-    beta: f64,
+    [beta, longest]: [f64; 2],
     energy: f64,
 ) -> Option<f64> {
-    /// The window leaves less than 1e-9 of the partition function after this time over `beta`.
+    /// The window leaves less than 1e-9 of the partition function after this time over `longest`.
     const LONGEST: f64 = 7.0;
     /// Distance in energy to the next window, over the thermal width and beyond the energy.
     const APART: f64 = 50.0;
     let (power, levels_of_turning) = turning;
     let step = 2.0 * PI * beta / (beta * energy + APART);
-    let count = (LONGEST * beta / step).ceil() as usize;
+    let count = (LONGEST * longest / step).ceil() as usize;
     let terms = (0..=count).map(|k| {
         let time = k as f64 * step;
         let (size, phase) = partition_decay(omega, levels_of_turning, beta, time);
         let share = if k == 0 { 0.5 } else { 1.0 };
-        let half_square = 0.5 * (time / beta).powi(2);
-        let window = (1.0 + half_square) * exp_certified(-half_square);
+        let window = window((time / longest).powi(2));
         let classical = (beta / beta.hypot(time)).powf(power);
         let angle = phase - power * (time / beta).atan() + time * energy;
         share * size * classical * window * angle.cos()
@@ -435,13 +532,24 @@ pub(super) fn level_scatter(
 
 /// Warning of a rate at an energy where the separate levels of the reactant count. `width` is that
 /// of [`level_scatter`].
-pub(super) fn separate_levels(scatter: f64, width: f64) -> Option<String> {
+pub(super) fn separate_levels(
+    scatter: f64,
+    width: f64,
+    average: Option<&EnergyAverage>,
+) -> Option<String> {
     (scatter > DOUBTFUL_SCATTER).then(|| {
+        let within = match average {
+            Some(average) if average.is_steady() => {
+                ". ln_error has this on the harmonic surfaces, for this width"
+            }
+            Some(_) => "",
+            None => ". ln_error does not contain it",
+        };
         format!(
             "the reactant has separate levels at this energy: averaged over {:.2} kcal/mol, the width \
              in which N(E) changes by a factor of e, their number differs by about {:.0} % from the \
-             smooth density of states, and the exact rate can differ by twice as much from this one. \
-             ln_error does not contain it",
+             smooth density of states, and the exact rate can differ by twice as much from this \
+             one{within}",
             width / KCAL_MOL,
             100.0 * scatter
         )
@@ -788,7 +896,7 @@ pub(super) fn flux(
             Err(error) if another || matches!(error, SiError::Coarse(_)) => Err(error),
             settled => Ok(settled),
         };
-        (found, Some(finer))
+        (found, Ok(finer))
     };
     on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |found| {
         found
@@ -955,6 +1063,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
         ln_error: flux
             .and_then(Flux::error)
             .map(|error| error + density.map_or(0.0, |density| density.error + density.remainder)),
+        energy_average: None,
         level_scatter: None,
         time_integral_factor: flux.and_then(Flux::log_time_factor).map(exp_certified),
         noise_bar: None,
@@ -988,7 +1097,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     .with_a_number()
 }
 
-pub(super) const CSV_COLUMNS: [&str; 32] = [
+pub(super) const CSV_COLUMNS: [&str; 34] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -1021,6 +1130,8 @@ pub(super) const CSV_COLUMNS: [&str; 32] = [
     "probability_without_lowest_levels",
     "time_integral_factor_without_lowest_levels",
     "ln_error_without_lowest_levels",
+    "average_widths_kcal_mol",
+    "average_ratios_to_exact",
 ];
 
 pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
@@ -1032,6 +1143,11 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         values.join(";")
     };
     let smooth = row.without_lowest_levels;
+    let averages = |values: fn(&EnergyAverage) -> Vec<Option<f64>>| {
+        let values = row.energy_average.as_ref().map(values);
+        let values: Vec<String> = values.into_iter().flatten().map(optional).collect();
+        values.join(";")
+    };
     let cells: [String; CSV_COLUMNS.len()] = [
         row.energy_kcal_mol.to_string(),
         row.status.to_string(),
@@ -1065,6 +1181,8 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         optional(smooth.map(|part| part.cumulative_probability)),
         optional(smooth.and_then(|part| part.time_integral_factor)),
         optional(smooth.and_then(|part| part.ln_error)),
+        averages(|average| average.widths_kcal_mol.iter().copied().map(Some).collect()),
+        averages(|average| average.ratios_to_exact.clone()),
     ];
     cells.into()
 }
@@ -1183,8 +1301,13 @@ mod tests {
                     .unwrap()
                     .beta;
                 let decay = rotor.decay(rotation, beta).unwrap();
-                let found =
-                    counted_density(&omega, (0.0, &decay), log_partition(beta), beta, energy);
+                let found = counted_density(
+                    &omega,
+                    (0.0, &decay),
+                    log_partition(beta),
+                    [beta; 2],
+                    energy,
+                );
                 let bodies = match rotation {
                     Rotation::Momentum(momentum) => rotor.levels(momentum).unwrap(),
                     _ => vec![0.0],

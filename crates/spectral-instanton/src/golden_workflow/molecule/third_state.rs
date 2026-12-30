@@ -24,6 +24,7 @@ use crate::golden_workflow::bridge::{
 };
 use crate::golden_workflow::{INVERSE_CM, KCAL_MOL};
 use crate::units::KB_HARTREE;
+use crate::workflow::FOUR_CALL_STEP_BOHR;
 
 /// Largest error of the rate through the bridge in a row that is `ok`.
 const LARGEST_ERROR: f64 = 0.7;
@@ -68,8 +69,9 @@ impl BridgedMolecule {
             (SurfacesConfig::Rgpot { crossing, .. }, Some(engine), Some(config), None) => {
                 let crossing = read_xyz(crossing, Some(masses_amu))?;
                 let hessians = Some(HvpMethod::FourCall);
+                let step = Some(FOUR_CALL_STEP_BOHR);
                 let (gate, engine, _): (EngineGate, _, _) =
-                    engine_gate(engine, config, hessians, None, false, None, &crossing)?;
+                    engine_gate(engine, config, hessians, step, false, None, &crossing)?;
                 let mut state = State::of_engine(&RefCell::new(gate), &molecule.crossing)?;
                 let engines = molecule.engines.as_mut();
                 let engines =
@@ -137,9 +139,9 @@ impl BridgedMolecule {
         let over_gap = 1.0 / gap.abs().max(1.0 / beta);
         // The two states alone, with the coupling of a bridge that is far away.
         let calls_before = self.molecule.engine_calls();
-        let (row, crossed) = self
-            .molecule
-            .thermal(temperature, first * second * over_gap);
+        let (row, crossed) =
+            self.molecule
+                .row_of_paths(temperature, first * second * over_gap, true);
         let per_second = ln_certified(AU_TIME_S);
         let channels = self.molecule.channels(Rotation::Without);
         let with_paths = crossed.len() == self.molecule.crossings.kinds.len();

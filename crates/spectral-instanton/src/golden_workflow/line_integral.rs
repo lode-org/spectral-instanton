@@ -18,7 +18,9 @@
 //!   on in a straight line above the crossing.
 //! - At the top of the barrier. A well behind it is reached with the weight
 //!   `T / (1 + T)`, where `T` is `exp(-W)` below the crossing and the transmission of the barrier
-//!   above it, and the well before it has the rest. Above the barrier there is one well only.
+//!   above it, and the well before it has the rest.
+//!
+//! Wells without a barrier between them at an energy are one well there and count once.
 //!
 //! A path less than one quantum above its minimum has the sum over levels in its rate, which the
 //! integral does not. Its instanton rate is taken as it is.
@@ -80,17 +82,12 @@ pub(super) fn integral_over_leading(
     counted: &[bool],
     beta: f64,
 ) -> Option<f64> {
-    let top = wells.first()?.top;
-    let crossing = Integral {
-        wells,
-        beta,
-        top,
-        single: wells.iter().all(CrossingLines::is_behind_barrier),
-    };
+    let order = nearest_first(wells, counted);
+    let crossing = Integral::new(wells, &order, beta)?;
     let (mut leading, mut points) = (Vec::new(), Vec::new());
-    for (well, _) in wells.iter().zip(counted).filter(|(_, counted)| **counted) {
-        crossing.below(well, &mut leading, &mut points)?;
-        crossing.above(well, &mut points)?;
+    for place in (0..order.len()).filter(|place| counted[order[*place]]) {
+        crossing.below(place, &mut leading, &mut points)?;
+        crossing.above(place, &mut points)?;
     }
     if leading.is_empty() {
         return None;
@@ -114,15 +111,16 @@ pub(super) fn ln_over_classical(
     well: usize,
     beta: f64,
 ) -> Option<f64> {
-    let crossing = Integral {
-        wells,
-        beta,
-        top: wells.first()?.top,
-        single: wells.iter().all(CrossingLines::is_behind_barrier),
-    };
+    let order = nearest_first(wells, &vec![true; wells.len()]);
+    let place = order.iter().position(|other| *other == well)?;
+    let crossing = Integral::new(wells, &order, beta)?;
+    // Another well can stand for this one above the crossing, so that `above` does not see this.
+    if !wells[well].is_behind_barrier() {
+        crossing.slope_near_crossing(&wells[well])?;
+    }
     let mut points = Vec::new();
-    crossing.below(&wells[well], &mut Vec::new(), &mut points)?;
-    crossing.above(&wells[well], &mut points)?;
+    crossing.below(place, &mut Vec::new(), &mut points)?;
+    crossing.above(place, &mut points)?;
     let shared = |(energy, log): (Option<f64>, f64)| {
         log - energy.map_or(0.0, |energy| crossing.ln_shared(energy))
     };
@@ -132,24 +130,67 @@ pub(super) fn ln_over_classical(
     log.is_finite().then_some(log)
 }
 
+/// The places of the wells in the order in which one stands for those that are one with it: the
+/// `counted` ones first, and then the nearest, as its path has all energies.
+fn nearest_first(wells: &[CrossingLines<'_>], counted: &[bool]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..wells.len()).collect();
+    order.sort_by(|&a, &b| {
+        let [own, other] = [a, b].map(|i| (!counted[i], wells[i].is_behind_barrier()));
+        let nearer = wells[a].distance().total_cmp(&wells[b].distance());
+        own.cmp(&other).then(nearer)
+    });
+    order
+}
+
+/// [`ln_over_classical`] for the path of these wells whose action at `beta` is closest to `action`,
+/// by steepest descent. `None` when the lines have no path at this temperature.
+pub(super) fn ln_of_path(wells: &[CrossingLines<'_>], beta: f64, action: f64) -> Option<f64> {
+    let order: Vec<usize> = (0..wells.len()).collect();
+    let crossing = &Integral::new(wells, &order, beta)?;
+    let of = |well| (0..2).flat_map(move |product| crossing.levels(well, product));
+    let own = wells
+        .iter()
+        .flat_map(|well| of(well).map(move |own| (well, own)));
+    let own = own.filter_map(|(well, (product, level))| {
+        let path = well.path(product, level)?;
+        let away = (beta * (path.energy - well.bottom) + path.decay() - action).abs();
+        Some((away, crossing.steepest_descent(well, product, level)?))
+    });
+    let (_, log) = own.min_by(|(a, _), (b, _)| a.total_cmp(b))?;
+    Some(log - ln_certified(2.0 * (PI / beta).sqrt()))
+}
+
 /// An energy between the wells and `ln` of its part of the integral without the factor
 /// `1 / (1 + T)`, or no energy for a path that is taken as it is.
 type Point = (Option<f64>, f64);
 
 struct Integral<'a> {
-    wells: &'a [CrossingLines<'a>],
+    wells: Vec<&'a CrossingLines<'a>>,
     beta: f64,
     top: f64,
-    /// No well is on the side of the crossing.
-    single: bool,
 }
 
 impl<'a> Integral<'a> {
+    fn new(wells: &'a [CrossingLines<'a>], order: &[usize], beta: f64) -> Option<Self> {
+        Some(Self {
+            wells: order.iter().map(|place| &wells[*place]).collect(),
+            beta,
+            top: wells.first()?.top,
+        })
+    }
+
+    /// Whether a well before this one in the list stands for both at this energy.
+    fn is_part_of_another(&self, well: usize, energy: f64) -> bool {
+        let mut before = self.wells[..well].iter();
+        before.any(|other| self.wells[well].is_one_with(other, energy))
+    }
+
     /// `ln(1 + T)` with the transmission from all wells behind the barrier.
     fn ln_shared(&self, energy: f64) -> f64 {
-        let behind = self.wells.iter().filter(|well| well.is_behind_barrier());
+        let behind = (self.wells.iter().enumerate())
+            .filter(|(i, well)| well.is_behind_barrier() && !self.is_part_of_another(*i, energy));
         let transmission: f64 = behind
-            .map(|well| {
+            .map(|(_, well)| {
                 if energy >= self.top {
                     return well.transmission(energy).unwrap_or(0.0);
                 }
@@ -205,13 +246,31 @@ impl<'a> Integral<'a> {
         Some(low)
     }
 
+    /// The product and the level of every path at `beta` that carries a rate.
+    fn levels(&self, well: &'a CrossingLines<'a>, product: usize) -> Vec<(usize, f64)> {
+        let level = |i: usize| -LEVELS + i as f64 * STEP;
+        let mut found = Vec::new();
+        let mut before = None;
+        for i in 0..=(2.0 * LEVELS / STEP) as usize {
+            let path = well.path(product, level(i));
+            let longer = path.as_ref().map(|path| path.period() >= self.beta);
+            let place = match (before, longer) {
+                (None, Some(false)) if i == 0 => Some(level(0)),
+                (Some(true), Some(false)) => {
+                    self.level_of_path(well, product, level(i - 1), level(i))
+                }
+                _ => None,
+            };
+            before = longer;
+            let carries = path.is_some_and(|path| path.carries_rate());
+            found.extend(place.filter(|_| carries).map(|level| (product, level)));
+        }
+        found
+    }
+
     /// Energies between the minimum of a well and the crossing.
-    fn below(
-        &self,
-        well: &'a CrossingLines<'a>,
-        leading: &mut Vec<f64>,
-        points: &mut Vec<Point>,
-    ) -> Option<()> {
+    fn below(&self, place: usize, leading: &mut Vec<f64>, points: &mut Vec<Point>) -> Option<()> {
+        let well = self.wells[place];
         let steps = (2.0 * LEVELS / STEP) as usize;
         let level = |i: usize| -LEVELS + i as f64 * STEP;
         for product in 0..2 {
@@ -224,14 +283,17 @@ impl<'a> Integral<'a> {
                 let Some(path) = path.as_ref().filter(|path| path.carries_rate()) else {
                     continue;
                 };
-                let place = match (i, longer(i)) {
+                let root = match (i, longer(i)) {
                     (0, Some(false)) => level(0),
                     (1.., Some(false)) if longer(i - 1) == Some(true) => {
                         self.level_of_path(well, product, level(i - 1), level(i))?
                     }
                     _ => continue,
                 };
-                let own = self.steepest_descent(well, product, place)?;
+                if self.is_part_of_another(place, path.energy) {
+                    continue;
+                }
+                let own = self.steepest_descent(well, product, root)?;
                 leading.push(own);
                 if path.energy - well.bottom < well.frequency() {
                     points.push((None, own));
@@ -241,6 +303,7 @@ impl<'a> Integral<'a> {
                 }
             }
             let rest = paths.iter().skip(first).flatten();
+            let rest = rest.filter(|path| !self.is_part_of_another(place, path.energy));
             points.extend(rest.filter_map(|path| self.point_below(well, path)));
         }
         Some(())
@@ -264,31 +327,30 @@ impl<'a> Integral<'a> {
         Some((Some(path.energy), log))
     }
 
-    /// Energies above the crossing.
-    fn above(&self, well: &'a CrossingLines<'a>, points: &mut Vec<Point>) -> Option<()> {
+    /// Change of the argument of the Airy function with the energy, where the decay grows below the
+    /// crossing.
+    fn slope_near_crossing(&self, well: &CrossingLines<'_>) -> Option<f64> {
         // The product falls along the first of its lines.
-        let near = (!well.is_behind_barrier())
-            .then(|| {
-                let path = well.path(0, NEAR_CROSSING)?;
-                Some(uniform_argument(path.decay()) / (self.top - path.energy))
-            })
-            .map(|slope| slope.filter(|slope| *slope > 0.0));
+        let path = well.path(0, NEAR_CROSSING)?;
+        let slope = uniform_argument(path.decay()) / (self.top - path.energy);
+        (slope > 0.0).then_some(slope)
+    }
+
+    /// Energies above the crossing.
+    fn above(&self, place: usize, points: &mut Vec<Point>) -> Option<()> {
+        let well = self.wells[place];
+        let near = (!well.is_behind_barrier()).then(|| self.slope_near_crossing(well));
         let steps = ((LEVELS + HIGHEST) / STEP) as usize;
         for i in 0..=steps {
             let level = -LEVELS + i as f64 * STEP;
             let excess = exp_certified(level) / self.beta;
             let energy = self.top + excess;
+            if self.is_part_of_another(place, energy) {
+                continue;
+            }
             let passed = match near {
                 Some(slope) => ln_uniform(-slope? * excess),
-                None => {
-                    let transmission = well.transmission(energy);
-                    let passed = match transmission {
-                        None if self.single => 1.0,
-                        None => continue,
-                        Some(part) => part,
-                    };
-                    ln_certified(2.0 * passed)
-                }
+                None => ln_certified(2.0 * well.transmission(energy).unwrap_or(1.0)),
             };
             let log = ln_certified(STEP) + 0.5 * ln_certified(excess) - self.beta * excess + passed;
             points.push((Some(energy), log));

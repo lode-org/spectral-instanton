@@ -453,6 +453,11 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
             .check_orbit(&|angle| self.free.point(&at(angle)))
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.surface
+            .lengthen_steps(&self.free.point(x), &self.free.direction(v))
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
     }
@@ -516,6 +521,10 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
 
     fn noise_is_open(&self) -> bool {
         self.surface.noise_is_open()
+    }
+
+    fn products_are_smooth(&self) -> bool {
+        self.surface.products_are_smooth()
     }
 
     fn product_noise(&self) -> Option<f64> {

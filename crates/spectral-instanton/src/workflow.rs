@@ -18,6 +18,7 @@ use rgpot_core::engine::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::barrier_top::is_a_parabola;
 use crate::bend::{softest_candidate, Candidate, OtherPairs, Pair, NEAR_SPLIT};
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::line;
@@ -27,6 +28,7 @@ use crate::step_error::{
     extrapolation, ln_kappa_step_error, product_noise, saddle_step_error, step_error_products,
     Orbit, Row,
 };
+use crate::uniform_rate::{crossover_beta_of, known_saddle};
 use crate::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE, KB_HARTREE};
 use crate::{
     cold_eckart_rate_with_options, BendRate, BendSettings, CbePes, CertifyOptions, ColdCurvature,
@@ -2625,6 +2627,19 @@ fn run_rows<P: Pes>(
     let mut saddle_calls = u64::from(config.route == RateRoute::Uniform);
     let mut saddle_hessian = None;
     let temperatures = command_temperatures(config, command);
+    let beta_at = |temperature| 1.0 / (KB_DEFAULT * effective_temperature(config, temperature));
+    // The search for the orbits of a parabola has no end of its own.
+    let mut parabola = None;
+    if crossover::runs(config, report.command) && !pes.curvature_without_surface_calls() {
+        let coldest = temperatures.iter().map(|&t| beta_at(t)).fold(0.0, f64::max);
+        let (found, calls) = crossover::counted(pes, &mut monitor, |pes| {
+            Parabola::find(pes, &system, &mut saddle_hessian, coldest)
+        });
+        // The rows say what is wrong with a saddle.
+        parabola = found.ok().flatten();
+        report.crossover = Some(crossover::CrossoverSummary::of_saddle(calls));
+        previous = monitor(pes);
+    }
     // Start and calls before a row that starts again with a shorter step.
     let mut again: Option<(Instant, SurfaceSnapshot)> = None;
     // The first rate of a row that starts again because its step alone misses the target.
@@ -2639,7 +2654,16 @@ fn run_rows<P: Pes>(
         let other_steps = previous.other_steps;
         previous = first.clone();
         let effective = effective_temperature(config, temperature);
-        let beta = 1.0 / (KB_DEFAULT * effective);
+        let beta = beta_at(temperature);
+        if let Some(parabola) = parabola.as_ref().filter(|found| found.has_no_rate(beta)) {
+            (report.results).push(parabola.refuse(temperature, beta, started));
+            lost_to_noise.push(false);
+            straight.push(None);
+            orbits.push(None);
+            limited.push(None);
+            orbit_limit.push(None);
+            continue;
+        }
         let mut too_noisy_for = None;
         let announce = |noisy: &NoisyForces| {
             let uncertain = if noisy.unsettled {
@@ -3895,6 +3919,50 @@ fn refusal_reason(error: &SiError) -> String {
 /// The kind of a refusal that no other temperature of the run can avoid,
 /// because all have the same forces.
 const FORCE_NOISE: &str = "force-noise";
+
+/// The kind of a refusal for a barrier without any orbit.
+const PARABOLIC_BARRIER: &str = "parabolic-barrier";
+
+/// A barrier that is a parabola as far down as `rate` looks.
+struct Parabola {
+    beta_c: f64,
+}
+
+impl Parabola {
+    /// Distance above the crossover, as a share of its temperature, that the rounding of
+    /// the curvature leaves unknown.
+    const AT: f64 = 1e-6;
+
+    fn find<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        saddle: &mut Option<Vec<f64>>,
+        coldest: f64,
+    ) -> Result<Option<Self>, SiError> {
+        let modes = known_saddle(pes, system, saddle)?;
+        let found = Self {
+            beta_c: crossover_beta_of(&modes)?,
+        };
+        Ok((found.has_no_rate(coldest) && is_a_parabola(pes, system, &modes)?).then_some(found))
+    }
+
+    fn has_no_rate(&self, beta: f64) -> bool {
+        beta >= (1.0 - Self::AT) * self.beta_c
+    }
+
+    fn refuse(&self, temperature: f64, beta: f64, started: Instant) -> RateRecord {
+        let reason = format!(
+            "the barrier is a parabola as far down as was looked, and a parabola has no finite \
+             rate at or below its crossover temperature, here {:.5} K",
+            temperature * beta / self.beta_c
+        );
+        let mut row = refused(temperature, SiError::runtime(reason), started);
+        if let Some(refusal) = &mut row.refusal {
+            refusal.kind = PARABOLIC_BARRIER.to_string();
+        }
+        row
+    }
+}
 
 pub(crate) fn refusal_kind(error: &SiError) -> &'static str {
     match error {
@@ -7583,9 +7651,9 @@ mod tests {
     fn a_certified_row_starts_again_with_a_shorter_step() {
         quartic::WIDER.set(1.9);
         let certified = narrow_config(&[700.0], Strictness::Certified);
-        // A failure that is found where a certified row is refused for noise. Three
-        // questions come before the rows.
-        let row = narrow_rows(&certified, false, 4).0.pop().expect("a row");
+        // A failure that is found where a certified row is refused for noise. Six
+        // questions come before the rows, and three of them ask for a parabola.
+        let row = narrow_rows(&certified, false, 7).0.pop().expect("a row");
         let reason = row.refusal.expect("a refusal").reason;
         assert!(reason.contains("the engine stopped"), "{reason}");
         let row = narrow_rows(&certified, true, 0).0.pop().expect("a row");
@@ -10214,6 +10282,87 @@ mod tests {
             &mut report,
         );
         report
+    }
+
+    /// `-x²/2` and a mode across it, with the forces that it was asked for.
+    struct ParabolicTop {
+        curvature: f64,
+        across: f64,
+        forces: usize,
+    }
+
+    impl Pes for ParabolicTop {
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, deriv: u8) -> crate::PesDeriv {
+            let k = [-self.curvature, self.across];
+            let points = xs.chunks_exact(d);
+            self.forces += points.len() * usize::from(deriv > 0);
+            crate::PesDeriv {
+                energy: (points.clone())
+                    .map(|x| 0.5 * (k[0] * x[0] * x[0] + k[1] * x[1] * x[1]))
+                    .collect(),
+                gradient: (deriv > 0).then(|| {
+                    points
+                        .clone()
+                        .flat_map(|x| [k[0] * x[0], k[1] * x[1]])
+                        .collect()
+                }),
+                hessian: (deriv > 1).then(|| points.flat_map(|_| [k[0], 0.0, 0.0, k[1]]).collect()),
+            }
+        }
+
+        fn product(&mut self, _: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![-self.curvature * v[0], self.across * v[1]])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_parabola_is_refused_at_and_below_its_crossover_without_a_search() {
+        let mut config = proton("");
+        config.uniform = Some(true);
+        let mut run = |ratios: &[f64], crossover: f64| {
+            config.temperatures = ratios.iter().map(|ratio| ratio * crossover).collect();
+            let mut pes = ParabolicTop {
+                curvature: 0.05,
+                across: 0.02,
+                forces: 0,
+            };
+            let report = report_on(&mut pes, config.clone());
+            (report, pes.forces)
+        };
+        let (hot, above) = run(&[1.0], 1.0e4);
+        let crossover = hot.crossover.expect("a summary").temperature_k;
+        let crossover = crossover.expect("a crossover");
+
+        let (report, forces) = run(&[0.9, 2.0, 1.0, 1.05], crossover);
+        assert!(forces < 100, "{forces} against {above}");
+        let summary = report.crossover.as_ref().expect("a summary");
+        assert!(summary.orbits_at.is_empty() && summary.failed_orbits.is_empty());
+        for (row, ratio) in report.results.iter().zip([0.9_f64, 2.0, 1.0, 1.05]) {
+            if ratio <= 1.0 {
+                assert_eq!(row.status, "refused", "{ratio}");
+                let refusal = row.refusal.as_ref().expect("a refusal");
+                assert_eq!(refusal.kind, PARABOLIC_BARRIER, "{ratio}");
+                let here = format!("here {crossover:.5} K");
+                assert!(refusal.reason.ends_with(&here), "{}", refusal.reason);
+                let own = row.uniform.as_ref().expect("a refusal");
+                assert_eq!(own.refusal.as_deref(), Some("a parabola has no orbit"));
+                assert!(own.ln_kappa.is_none() && row.ln_kappa.is_none(), "{ratio}");
+            } else {
+                assert_eq!(row.status, "ok", "{ratio}");
+                let half = std::f64::consts::PI / ratio;
+                let exact = (half / half.sin()).ln();
+                let found = row
+                    .uniform
+                    .as_ref()
+                    .and_then(|own| own.ln_kappa)
+                    .expect("a rate");
+                assert!((found - exact).abs() < 1e-6, "{ratio}: {found} {exact}");
+            }
+        }
     }
 
     /// The proton model with a step of the energy that its forces do not have.

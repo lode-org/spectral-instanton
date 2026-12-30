@@ -1,0 +1,1 @@
+`rate` refuses a parabolic barrier at and below its crossover temperature at once, with the kind `parabolic-barrier` and the reason: it has no finite rate there. Before, the row searched for an orbit that does not exist, for a minute or more.

@@ -196,7 +196,7 @@ mod tests {
     use super::*;
     use crate::PesDeriv;
 
-    const MASS: f64 = 1822.888_486;
+    const MASS: f64 = 1822.888486;
     const KCAL: f64 = 1.0 / 627.509_474;
 
     /// A barrier along `x`. Across it two passes at `y = ±0.343` with a ridge of `ridge`, or

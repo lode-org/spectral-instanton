@@ -553,6 +553,11 @@ impl RateRecord {
             Some(_) => "recommended.bar has it",
             None => "No bar of this row has it",
         };
+        let grazed = bar.kicks_grazed;
+        let left_to_it = match recommended {
+            Some(_) => ". recommended.bar does not have that part",
+            None => "",
+        };
         // One crease can raise the rate where another lowers it.
         let side = match bar.jump_lowering {
             0.0 => "The exact rate is the higher one. ",
@@ -565,6 +570,15 @@ impl RateRecord {
                  The rate itself can be off by up to about {beside:.1e} in ln kappa against an \
                  exact one, more than the bar {total:.1e} of ln_kappa, which is that of the \
                  instanton rate. {side}No setting makes it smaller. {holder}"
+            ));
+        }
+        if let Some(grazed) = grazed.filter(|grazed| *grazed > 0.5 * total) {
+            self.warn(&format!(
+                "the orbit only just goes past a place where the force of the surface jumps, or \
+                 may do so, and comes back. The plain instanton rate with that jump goes to zero \
+                 or to infinity as such an orbit comes to only touch the place, and an exact rate \
+                 does not. The bar {total:.1e} of ln_kappa reaches to that rate, for which \
+                 {grazed:.1e} of it stands{left_to_it}"
             ));
         }
         if next > total {
@@ -771,6 +785,7 @@ fn above_target(
     // A rate is refused above the target, except for what the noise of the
     // products adds to the determinant.
     let jump = parts.force_jump.unwrap_or(0.0);
+    let grazed = parts.kicks_grazed.unwrap_or(0.0);
     let added = parts.added_after_the_check();
     let noisy = bar - added > target.max(added);
     // Behind a jump of the force the cosines of a path fall so slowly that its
@@ -788,6 +803,15 @@ fn above_target(
             "the forces are noisy, and what that does to the rate is not limited by the \
              target"
                 .to_string()
+        }
+        Some(RateFormula::Gaussian)
+            if grazed > 0.0 && grazed >= jump && grazed >= energies && grazed >= products =>
+        {
+            format!(
+                "the orbit only just goes past a place where the force of the surface jumps, and \
+                 the plain instanton rate with that jump can be {grazed:.1e} away, added after the \
+                 target was checked"
+            )
         }
         Some(RateFormula::Gaussian)
             if parts.kicks_left_out == Some(jump) && jump >= energies && jump >= products =>
@@ -1178,6 +1202,14 @@ pub struct StoppingBar {
     /// the determinant with them is refused. `force_jump` is at least as large.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kicks_left_out: Option<f64>,
+    /// Change of `ln κ` by the jumps that the orbit goes past and back within a
+    /// tenth of its half period, or may go past within its error. It says how far
+    /// this rate can be from the plain instanton rate with these jumps, which goes
+    /// to zero or infinity as an orbit comes to only touch one. The exact rate
+    /// hardly feels a jump there, so `recommended.bar` does not have it, and
+    /// neither has `force_jump`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kicks_grazed: Option<f64>,
     /// Why the determinant with one of these jumps gave no value.
     /// `kicks_left_out` is then an estimate, which can be too small.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1246,9 +1278,23 @@ impl StoppingBar {
 
     /// Add what [`jump_of_the_force`] found.
     fn add_force_jump(&mut self, mut jump: Jump) {
-        let more = jump.beyond(self.kicks_left_out);
+        let more = jump.beyond(self.kicks_left_out) + self.add_grazed(jump.grazed);
         self.total = self.total.map(|total| total + more);
         self.set_force_jump(jump);
+    }
+
+    /// Raise `kicks_grazed` to `part`, and what `total` lacks of that.
+    fn add_grazed(&mut self, part: Option<f64>) -> f64 {
+        let held = self.kicks_grazed.unwrap_or(0.0);
+        let part = part.unwrap_or(0.0).max(held);
+        self.kicks_grazed = (part > 0.0).then_some(part);
+        part - held
+    }
+
+    /// `total` without `kicks_grazed`, for a rate that rests on this one and is
+    /// no plain instanton rate.
+    fn without_grazed(&self) -> Option<f64> {
+        (self.total).map(|total| (total - self.kicks_grazed.unwrap_or(0.0)).max(0.0))
     }
 
     fn set_force_jump(&mut self, jump: Jump) {
@@ -1260,7 +1306,15 @@ impl StoppingBar {
 
     /// The errors the solver did not know when it checked the target.
     fn added_after_the_check(&self) -> f64 {
-        self.products.unwrap_or(0.0) + self.energies.unwrap_or(0.0) + self.force_jump.unwrap_or(0.0)
+        [
+            self.products,
+            self.energies,
+            self.force_jump,
+            self.kicks_grazed,
+        ]
+        .into_iter()
+        .flatten()
+        .sum()
     }
 
     fn compare(&mut self, target: f64, formula: Option<RateFormula>, status: &str) {
@@ -2301,6 +2355,8 @@ const FORCE_JUMP_SHARE: f64 = 0.03;
 #[derive(Clone, Debug, Default)]
 struct Jump {
     part: Option<f64>,
+    /// [`StoppingBar::kicks_grazed`].
+    grazed: Option<f64>,
     fluctuations: Option<f64>,
     /// The part of `fluctuations` that makes the exact rate smaller.
     lowering: f64,
@@ -2323,16 +2379,23 @@ impl Jump {
     /// Add the errors of the orbit in the row to the rate integrated over the bend.
     fn add_to_bend(&mut self, products: &ProductError, bend: &mut BendRate) {
         let error = products.known() + self.beyond(bend.gaussian.kicks_left_out);
-        bend.gaussian.bar += error;
-        bend.bar.gaussian += error;
+        // The rate over the bend is no plain instanton rate, and only the plain one
+        // has the kicks of a crease that the orbit grazes.
+        let held = bend.gaussian.kicks_grazed.unwrap_or(0.0);
+        let grazed = self.grazed.unwrap_or(0.0).max(held);
+        bend.gaussian.bar += error + (grazed - held);
+        bend.bar.gaussian = (bend.bar.gaussian - held).max(0.0) + error;
     }
 
     /// Add the errors of the turned orbit to the rate integrated over the rotation.
     fn add_to_turn(&mut self, products: &ProductError, turn: &mut RotationRate) {
         let held = turn.turned.as_ref().and_then(|rate| rate.kicks_left_out);
         let error = products.known() + self.beyond(held);
-        turn.gaussian_bar += error;
-        turn.bar.gaussian += error;
+        let held = turn.turned.as_ref().and_then(|rate| rate.kicks_grazed);
+        let held = held.unwrap_or(0.0);
+        let grazed = self.grazed.unwrap_or(0.0).max(held);
+        turn.gaussian_bar += error + (grazed - held);
+        turn.bar.gaussian = (turn.bar.gaussian - held).max(0.0) + error;
     }
 }
 
@@ -2361,6 +2424,7 @@ fn jump_of_the_force<P: Pes>(
     let jump = Jump {
         part: (found.as_ref().ok()).and_then(|found| above_zero(found.leading)),
         fluctuations: (found.as_ref().ok()).and_then(|found| above_zero(found.fluctuations)),
+        grazed: (found.as_ref().ok()).and_then(|found| above_zero(found.grazed)),
         lowering: found.as_ref().map_or(0.0, |found| found.lowering),
         refusal: found.err().map(|error| error.to_string()),
         forces: calls.forces,
@@ -2936,6 +3000,9 @@ fn run_rows<P: Pes>(
             loosened = Some(announce(noisy.insert(found)));
         };
         let mut orbit = orbit.into_inner();
+        if let (Some(orbit), Some(rate)) = (&mut orbit, &solved) {
+            orbit.astray.clone_from(&rate.astray);
+        }
         let config = loosened.as_ref().unwrap_or(config);
         let lost = noisy.is_some() && result.as_ref().is_err_and(SiError::can_be_noise);
         lost_to_noise.push(lost);
@@ -3160,7 +3227,7 @@ fn run_rows<P: Pes>(
                 rotation,
                 &RotationSettings::default(),
                 orbit,
-                record.ln_kappa.zip(record.stopping_bar.total),
+                record.ln_kappa.zip(record.stopping_bar.without_grazed()),
                 ColdOptions {
                     curvature: ColdCurvature::Surface,
                     ..if too_noisy_for.is_some() {
@@ -3269,6 +3336,7 @@ fn run_rows<P: Pes>(
             coeff,
             k_count,
             map,
+            ..
         }) = orbit.as_ref().filter(|_| asks)
         {
             // A failure of this test is one of the shift too, which then says why.
@@ -3676,11 +3744,11 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
             // The bend solves the straight orbit again. Its integral over its
             // own Gaussian rate multiplies the rate that the row returns.
             let parts = crate::BendBar {
-                gaussian: bar,
+                gaussian: record.stopping_bar.without_grazed().unwrap_or(0.0),
                 ..rate.bar
             };
             bend.integrated.ln_kappa = Some(returned + (rate.log_kappa - rate.gaussian.log_kappa));
-            bend.integrated.bar.gaussian = Some(bar);
+            bend.integrated.bar.gaussian = Some(parts.gaussian);
             bend.integrated.bar.total = Some(parts.total());
             bend.gaussian.ln_kappa = Some(returned);
             bend.gaussian.bar = Some(bar);
@@ -3904,6 +3972,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             symmetry: Some(rate.symmetry_bar),
             force_jump: rate.kicks_left_out,
             kicks_left_out: rate.kicks_left_out,
+            kicks_grazed: rate.kicks_grazed,
             kicks_refusal: rate.kicks_refusal(),
             jump_next_order: rate.jump_next_order(),
             energies: rate.energy_bar,
@@ -4210,6 +4279,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 "uniform_bar_soft_modes",
                 "bar_jump_next_order",
                 "bar_jump_fluctuations",
+                "bar_kicks_grazed",
             ]),
         )
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
@@ -4396,6 +4466,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                     of_any_rate(crossover::soft_modes(row)),
                     number(row.stopping_bar.jump_next_order),
                     number(row.stopping_bar.jump_fluctuations),
+                    number(row.stopping_bar.kicks_grazed),
                 ]),
             )
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
@@ -6555,6 +6626,41 @@ mod tests {
         }
     }
 
+    /// The plain rate can be off by the kicks of a crease that the orbit grazes. A
+    /// rate that is integrated over a mode is no plain rate.
+    #[test]
+    fn a_grazed_crease_is_in_the_bar_of_the_plain_rate_only() {
+        let jump = || Jump {
+            grazed: Some(0.5),
+            ..Jump::default()
+        };
+        let exact = ProductError::Estimate(None);
+        for (held, more) in [(None, 0.5), (Some(0.25), 0.25), (Some(1.0), 0.0)] {
+            let mut bar = StoppingBar {
+                total: Some(1.0),
+                kicks_grazed: held,
+                ..StoppingBar::default()
+            };
+            let own = 1.0 - held.unwrap_or(0.0);
+            bar.add_force_jump(jump());
+            assert_eq!(bar.total, Some(1.0 + more));
+            assert_eq!(bar.without_grazed(), Some(own));
+            assert_eq!(bar.force_jump, None);
+
+            let mut bend = bend_rate(GaussianOrbit::Bent);
+            (bend.gaussian.bar, bend.bar.gaussian) = (1.0, 1.0);
+            bend.gaussian.kicks_grazed = held;
+            jump().add_to_bend(&exact, &mut bend);
+            assert_eq!((bend.gaussian.bar, bend.bar.gaussian), (1.0 + more, own));
+
+            let mut turn = rotation_rate(RotationOrbit::HalfPeriod);
+            (turn.gaussian_bar, turn.bar.gaussian) = (1.0, 1.0);
+            turn.turned.as_mut().expect("turned").kicks_grazed = held;
+            jump().add_to_turn(&exact, &mut turn);
+            assert_eq!((turn.gaussian_bar, turn.bar.gaussian), (1.0 + more, own));
+        }
+    }
+
     #[test]
     fn a_rate_integrated_over_a_rotation_stands_beside_the_gaussian_one() {
         let mut row = gaussian_row(8.0);
@@ -8583,11 +8689,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,bar_jump_next_order,bar_jump_fluctuations"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,bar_jump_next_order,bar_jump_fluctuations,bar_kicks_grazed"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,,,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,,,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -9170,22 +9276,26 @@ mod tests {
                 crate::cold_ln_kappa(&mut barrier.clone(), &system, beta).ok()
             })
             .collect();
-        let recommended = |held: Option<f64>, found: Option<f64>, next: Option<f64>| {
+        let recommended = |[held, found, next, grazed]: [Option<f64>; 4]| {
             let (mut report, mut orbits) = (plain.clone(), orbits.clone());
             for (row, orbit) in report.results.iter_mut().zip(&mut orbits) {
                 (row.uniform, row.recommended) = (None, None);
                 let bar = &mut row.stopping_bar;
                 bar.kicks_left_out = held;
                 bar.jump_next_order = next;
-                bar.total = bar.total.map(|total| total + held.unwrap_or(0.0));
+                bar.kicks_grazed = grazed;
+                let more = held.unwrap_or(0.0) + grazed.unwrap_or(0.0);
+                bar.total = bar.total.map(|total| total + more);
                 bar.add_force_jump(Jump {
                     part: found,
+                    grazed: grazed.map(|grazed| 2.0 * grazed),
                     fluctuations: next.map(|next| 2.0 * next),
                     ..Jump::default()
                 });
                 if let Some(orbit) = orbit {
                     orbit.kicks_left_out = held;
-                    orbit.bar += held.unwrap_or(0.0);
+                    orbit.kicks_grazed = grazed;
+                    orbit.bar += more;
                 }
             }
             crossover::add_uniform(
@@ -9207,21 +9317,33 @@ mod tests {
             });
             best.collect::<Vec<_>>()
         };
-        let smooth = recommended(None, None, None);
+        let smooth = recommended([None; 4]);
         assert!(smooth.iter().any(|best| best.formula == Formula::Plain));
         assert!(smooth.iter().any(|best| best.formula == Formula::Uniform));
         for found in [None, Some(0.25), Some(0.5)] {
-            for (best, smooth) in recommended(Some(0.5), found, None).iter().zip(&smooth) {
+            for (best, smooth) in recommended([Some(0.5), found, None, None])
+                .iter()
+                .zip(&smooth)
+            {
                 assert_eq!(best.formula, smooth.formula);
                 assert!((best.ln_kappa - smooth.ln_kappa).abs() < 1.0e-12);
                 let more = best.bar.expect("bar") - smooth.bar.expect("bar");
                 assert!((more - 0.5).abs() < 1.0e-12, "{more}");
             }
         }
-        for (best, smooth) in recommended(None, None, Some(0.125)).iter().zip(&smooth) {
+        for (best, smooth) in recommended([None, None, Some(0.125), None])
+            .iter()
+            .zip(&smooth)
+        {
             assert_eq!(best.formula, smooth.formula);
             let more = best.bar.expect("bar") - smooth.bar.expect("bar");
             assert!((more - 0.75).abs() < 1.0e-12, "{more}");
+        }
+        // The exact rate does not have the kicks of a crease that is only grazed.
+        for (best, smooth) in (recommended([None, None, None, Some(0.5)]).iter()).zip(&smooth) {
+            assert_eq!(best.formula, smooth.formula);
+            let more = best.bar.expect("bar") - smooth.bar.expect("bar");
+            assert!(more.abs() < 1.0e-12, "{more}");
         }
     }
 
@@ -9347,6 +9469,7 @@ mod tests {
                 products_failure: None,
                 force_jump: None,
                 kicks_left_out: None,
+                kicks_grazed: None,
                 kicks_refusal: None,
                 jump_next_order: None,
                 jump_fluctuations: None,

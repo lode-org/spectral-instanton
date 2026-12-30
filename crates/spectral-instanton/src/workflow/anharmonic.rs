@@ -1175,7 +1175,11 @@ impl Base {
         });
         let (formula, ln_kappa, bar) = match uniform {
             Some((ln_kappa, bar)) => (Formula::Uniform, ln_kappa, bar),
-            None => (Formula::Plain, row.ln_kappa?, row.stopping_bar.total),
+            None => (
+                Formula::Plain,
+                row.ln_kappa?,
+                row.stopping_bar.without_grazed(),
+            ),
         };
         let bend = (row.bend.as_ref()).map(|own| {
             let bar = &own.integrated.bar;

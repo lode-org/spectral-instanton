@@ -38,6 +38,9 @@ const SMALL_KICKS: f64 = 0.5;
 const DISTANCES: usize = 512;
 /// Steps of the search for the crossing on a path beside the orbit.
 const PLACE_STEPS: usize = 8;
+/// Part of the half period within which an orbit that goes past a crease and back
+/// only grazes it, see [`ForceKick::grazes`].
+pub(crate) const GRAZE: f64 = 0.1;
 /// Error of the place of a crossing, in units of `π / K`.
 const PLACE_ERROR: f64 = 1.0e-3;
 
@@ -48,6 +51,8 @@ struct Found {
     /// [`ForceKick::reach`] and [`ForceKick::widths`].
     reach: f64,
     widths: [f64; 2],
+    /// Its time, in units of the half period.
+    time: f64,
 }
 
 /// Where the force jumps on the orbit by enough to matter for `tol` of `ln κ` and
@@ -294,11 +299,13 @@ impl Kicks {
             .into_iter()
             .enumerate()
             .map(|(i, crossing)| {
+                let time = (orbit.map.inverse(crossing.phi)).map_or(f64::NAN, |at| at.theta / PI);
                 let mut found = Found {
                     crossing,
                     taken: Cell::new(false),
                     reach: 0.0,
                     widths: [0.0; 2],
+                    time,
                 };
                 // A width of zero belongs to fluctuations without a bound.
                 let known =
@@ -384,6 +391,29 @@ impl Kicks {
             .collect()
     }
 
+    /// The crossings of the pairs with which the orbit grazes a crease, the closest
+    /// pair first.
+    fn grazing(&self) -> Vec<usize> {
+        let mut order = self.left_out();
+        order.sort_by(|a, b| self.found[*a].time.total_cmp(&self.found[*b].time));
+        let gap = |pair: &[usize; 2]| self.found[pair[1]].time - self.found[pair[0]].time;
+        let mut pairs: Vec<[usize; 2]> = (order.windows(2))
+            .map(|pair| [pair[0], pair[1]])
+            .filter(|pair| {
+                let [there, back] = pair.map(|at| across(&self.found[at].crossing.jump).1);
+                gap(pair) < GRAZE && dot(&there, &back) < -0.9
+            })
+            .collect();
+        pairs.sort_by(|a, b| gap(a).total_cmp(&gap(b)));
+        let mut grazing = Vec::new();
+        for pair in pairs {
+            if !pair.iter().any(|at| grazing.contains(at)) {
+                grazing.extend(pair);
+            }
+        }
+        grazing
+    }
+
     /// Every crossing with the change of `ln κ` by its kick, where `changes` has
     /// it, and an estimate otherwise. Those that are left out share the change
     /// `together` by all of them where that is larger than their sum.
@@ -394,6 +424,7 @@ impl Kicks {
         masses: &[f64],
         beta: f64,
     ) -> Vec<ForceKick> {
+        let grazing = self.grazing();
         let mut kicks: Vec<ForceKick> = (self.found.iter().enumerate())
             .map(|(at, found)| ForceKick {
                 phi: found.crossing.phi,
@@ -408,6 +439,7 @@ impl Kicks {
                     .map(SiError::to_string),
                 reach: found.reach,
                 widths: found.widths,
+                grazes: grazing.contains(&at),
             })
             .collect();
         let sum: f64 = (kicks.iter().filter(|kick| !kick.taken))
@@ -575,6 +607,7 @@ mod tests {
             taken: Cell::new(taken),
             reach: if taken { 2.0 } else { 0.5 },
             widths: [0.1; 2],
+            time: phi / PI,
         };
         let kicks = Kicks {
             found: vec![found(0.1, false), found(1.0, true), found(0.2, false)],
@@ -596,6 +629,40 @@ mod tests {
             let left_out = kicks[0].change + kicks[2].change;
             assert!((left_out - sum).abs() < 1.0e-15, "{left_out}");
         }
+    }
+
+    /// The orbit goes past a crease and back in five hundredths of its half period,
+    /// and past it again soon after that. Only the closest two are one pair.
+    #[test]
+    fn a_grazed_crease_is_crossed_there_and_back_in_a_short_time() {
+        let pairs = |crossings: &[(f64, f64, bool)]| {
+            let found = (crossings.iter()).map(|(time, jump, taken)| Found {
+                crossing: Crossing {
+                    phi: PI * time,
+                    at: vec![0.0],
+                    jump: vec![*jump],
+                    velocity: vec![1.0],
+                },
+                taken: Cell::new(*taken),
+                reach: 0.1,
+                widths: [0.1; 2],
+                time: *time,
+            });
+            let kicks = Kicks {
+                found: found.collect(),
+                ..Kicks::default()
+            };
+            let kicks = kicks.measured(&[], None, &[1.0], 1.0);
+            kicks.iter().map(|kick| kick.grazes).collect::<Vec<_>>()
+        };
+        let there = (0.50, 1.0e-3, false);
+        let back = (0.55, -1.0e-3, false);
+        let again = (0.62, 1.0e-3, false);
+        assert_eq!(pairs(&[there, back]), [true, true]);
+        assert_eq!(pairs(&[again, there, back]), [false, true, true]);
+        assert_eq!(pairs(&[there, again]), [false, false]);
+        assert_eq!(pairs(&[there, (0.61, -1.0e-3, false)]), [false, false]);
+        assert_eq!(pairs(&[there, (0.55, -1.0e-3, true)]), [false, false]);
     }
 
     /// The force `x` with a jump at `x = 0.4` along `x = cos φ`. On a map that is
@@ -667,6 +734,7 @@ mod tests {
                     taken: Cell::new(false),
                     reach: 0.0,
                     widths: [0.0; 2],
+                    time: 0.5,
                 }],
                 ..Kicks::default()
             };

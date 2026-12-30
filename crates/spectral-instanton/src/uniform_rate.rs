@@ -810,7 +810,10 @@ fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
         rate.amplitude_mode,
         rate.amplitude,
     )?;
-    Ok(Orbit::new(&rate.coeff, rate.k_count, map))
+    Ok(Orbit {
+        astray: rate.astray.clone(),
+        ..Orbit::new(&rate.coeff, rate.k_count, map)
+    })
 }
 
 impl OwnOrbit {
@@ -841,7 +844,11 @@ impl OwnOrbit {
             [beta, beta_c],
             &orbit,
             path,
-            [rate.log_kappa, rate.bar - left_out, rate.orbit_bar],
+            [
+                rate.log_kappa,
+                rate.bar - left_out - rate.kicks_grazed.unwrap_or(0.0),
+                rate.orbit_bar,
+            ],
             [left_out, rate.jump_next_order().unwrap_or(0.0)],
         )?;
         Ok(Self {

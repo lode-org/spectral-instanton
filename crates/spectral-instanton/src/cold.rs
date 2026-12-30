@@ -66,7 +66,7 @@ use crate::trace::{SolverEvent, SolverTraceSink};
 mod checkpoint;
 mod force_points;
 mod jacobi;
-mod kick;
+pub(crate) mod kick;
 pub(crate) mod leave;
 pub(crate) mod noise;
 mod onset;
@@ -825,6 +825,11 @@ pub struct ForceKick {
     /// crossing: that at the crossing or that where the orbit is furthest from
     /// the crease, the larger one. Zero where it is not known.
     pub widths: [f64; 2],
+    /// Whether the orbit goes past the crease and back within a tenth of its half
+    /// period, and the determinant leaves both crossings out. The kicks of such a
+    /// pair grow without limit as the orbit comes to only touch the crease, and
+    /// the exact rate hardly feels it there.
+    pub grazes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -871,6 +876,12 @@ pub struct ColdRate {
     /// `bar` holds all of it. `None` where no kick is left out, and for a rate
     /// from a checkpoint.
     pub kicks_left_out: Option<f64>,
+    /// The same for the pairs of crossings with which the orbit only grazes a
+    /// crease, [`ForceKick::grazes`]. `bar` holds it, and `kicks_left_out` does not.
+    pub kicks_grazed: Option<f64>,
+    /// What the coefficients of the orbit may still be off, or nothing where the
+    /// search did not measure it.
+    pub(crate) astray: Vec<f64>,
     /// The noise of the forces where the search measured it, also where it leaves
     /// room for the target. `None` where nothing asked for it, and on a rate read
     /// from a checkpoint.
@@ -14959,10 +14970,19 @@ fn finish_once<P: Pes>(
     };
     // The value steps by this much where the orbit starts to take the kick, and
     // the bars on both sides of the step have to meet. It refuses no rate.
-    let left_out = force_kicks.iter().filter(|kick| !kick.taken);
-    let kicks_left_out =
-        (left_out.clone().count() > 0).then(|| left_out.map(|kick| kick.change).sum::<f64>());
-    let bar = bar + kicks_left_out.unwrap_or(0.0);
+    let left_out = |grazes: bool| {
+        (force_kicks.iter())
+            .filter(|kick| !kick.taken && kick.grazes == grazes)
+            .map(|kick| kick.change)
+            .reduce(|sum, change| sum + change)
+    };
+    let [kicks_left_out, kicks_grazed] = [false, true].map(left_out);
+    let bar = bar + kicks_left_out.unwrap_or(0.0) + kicks_grazed.unwrap_or(0.0);
+    let astray =
+        (local.correction.as_ref().or(local.tail.as_ref())).map_or_else(Vec::new, |correction| {
+            let distance = correction.distance();
+            correction.step.iter().map(|step| distance * step).collect()
+        });
     let hvps = saddle
         .products
         .checked_add(orbit_hvps)
@@ -14991,6 +15011,8 @@ fn finish_once<P: Pes>(
         product_change,
         kicks: (!force_kicks.is_empty()).then_some(force_kicks),
         kicks_left_out,
+        kicks_grazed,
+        astray,
         energy_bar,
         force_noise: *force_noise,
         measured_noise: *measured_noise,
@@ -15494,7 +15516,7 @@ fn solve_rung<P: Pes>(
     previous: Option<&(ColdRate, f64)>,
     options: ColdOptions<'_>,
 ) -> Result<ColdRate, SiError> {
-    match (route, previous) {
+    let mut found = match (route, previous) {
         (ColdLadderRoute::BetaRecycled, Some((rate, previous_beta))) => {
             cold_ln_kappa_seeded(pes, system, beta, rate, *previous_beta, options)
         }
@@ -15502,7 +15524,10 @@ fn solve_rung<P: Pes>(
             cold_ln_kappa_tangent(pes, system, beta, rate, *previous_beta, options)
         }
         _ => cold_ln_kappa_with_options(pes, system, beta, options),
-    }
+    }?;
+    // A checkpoint does not hold it, and no station reads it.
+    found.astray.clear();
+    Ok(found)
 }
 
 /// Recycled and tangent rungs carry a successful predecessor. Independent does not.
@@ -16349,6 +16374,8 @@ fn read_rate(
         product_change: None,
         kicks: None,
         kicks_left_out: None,
+        kicks_grazed: None,
+        astray: Vec::new(),
         energy_bar: None,
         force_noise: None,
         measured_noise: None,
@@ -22333,6 +22360,8 @@ pub(crate) mod tests {
             product_change: None,
             kicks: None,
             kicks_left_out: None,
+            kicks_grazed: None,
+            astray: Vec::new(),
             energy_bar: None,
             force_noise: None,
             measured_noise: None,
@@ -25840,6 +25869,8 @@ pub(crate) mod tests {
             product_change: None,
             kicks: None,
             kicks_left_out: None,
+            kicks_grazed: None,
+            astray: Vec::new(),
             energy_bar: None,
             force_noise: None,
             measured_noise: None,
@@ -29858,6 +29889,8 @@ pub(crate) mod tests {
                 product_change,
                 kicks,
                 kicks_left_out,
+                kicks_grazed,
+                astray,
                 energy_bar,
                 force_noise,
                 measured_noise,
@@ -29936,6 +29969,10 @@ pub(crate) mod tests {
             assert_eq!(*product_change, None);
             assert_eq!(*kicks, None);
             assert_eq!(*kicks_left_out, None);
+            assert_eq!(*kicks_grazed, None);
+            for value in astray {
+                assert_finite(*value, "astray");
+            }
             assert_eq!(*energy_bar, None);
             assert_eq!(*force_noise, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
@@ -33827,6 +33864,8 @@ pub(crate) mod tests {
             product_change: None,
             kicks: None,
             kicks_left_out: None,
+            kicks_grazed: None,
+            astray: Vec::new(),
             energy_bar: None,
             force_noise: None,
             measured_noise: None,

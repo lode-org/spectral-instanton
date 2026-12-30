@@ -1033,8 +1033,14 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     );
     let gaussian = bend["gaussian"]["ln_kappa"].as_f64().expect("bent orbit");
     assert!((gaussian - ln_kappa - 4.54).abs() < 0.05, "{gaussian}");
-    assert_eq!(row["recommended"]["formula"], "bend-integrated");
-    assert_eq!(row["recommended"]["ln_kappa"], row["ln_kappa"]);
+    // Energies below the lowest level of the reactants count for little here.
+    let recommended = &row["recommended"];
+    assert_eq!(
+        recommended["formula"],
+        "bend-integrated-from-reactant-level"
+    );
+    let without = recommended["ln_kappa"].as_f64().expect("rate") - ln_kappa;
+    assert!((-0.02..0.0).contains(&without), "{without}");
     let reach = row["recommended"]["bar"].as_f64().expect("a wide bar");
     assert!(reach >= ln_kappa, "{reach}");
 

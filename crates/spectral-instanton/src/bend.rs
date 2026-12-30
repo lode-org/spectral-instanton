@@ -3502,6 +3502,34 @@ mod tests {
     use crate::cbe::{masses, CbePes, CBE_TEST_LOCK};
     use crate::pes::PesDeriv;
 
+    /// A pair that is the only one is given up after the first point on its ray.
+    #[test]
+    fn the_first_point_of_an_estimate_shows_a_bend_that_is_too_soft() {
+        use crate::workflow::uniform::tests::{orbit_of_soft_bend, system_of, SoftBend};
+        let geometry = SoftBend::geometry();
+        let system = system_of(&geometry, &geometry.coordinates_bohr);
+        let beta = 1.0 / (KB_DEFAULT * 220.0);
+        let orbit = orbit_of_soft_bend(&system, beta);
+        let swing = |enough| {
+            let mut surface = SoftBend;
+            let ring = thrifty_ring(&mut surface, &system, beta, 24, true);
+            let mut ring = Unbent::new(ring, &orbit).expect("a straight ring");
+            let pairs = bends_of(&ring.sector, &ring.ring.root).expect("the pairs");
+            let (eigenvalue, plane) = pairs.into_iter().next().expect("a pair");
+            let straight = ring.ring.hvps;
+            let swing = ring
+                .bent(eigenvalue, plane)
+                .and_then(|bent| Swing::new(bent, enough));
+            (swing.map(|swing| swing.shift), ring.ring.hvps - straight)
+        };
+        let (soft, few) = swing(Some(0.1));
+        let error = soft.expect_err("a soft bend").to_string();
+        assert!(error.contains("has to be integrated"), "{error}");
+        let (whole, all) = swing(Some(10.0));
+        assert!(whole.expect("a shift") < -0.3);
+        assert!(0 < few && few < all, "{few} {all}");
+    }
+
     /// Three atoms with a spring between every two. The first is the one of
     /// `slope`, the derivative of its energy and the next one, by its stretch.
     struct Triangle {

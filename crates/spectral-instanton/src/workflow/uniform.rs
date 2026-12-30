@@ -740,7 +740,7 @@ pub(crate) mod tests {
         assert_eq!([forces + 2, hvps + 24], received);
     }
 
-    fn system_of<'a>(geometry: &'a Geometry, x_ts: &'a [f64]) -> ColdSystem<'a> {
+    pub(crate) fn system_of<'a>(geometry: &'a Geometry, x_ts: &'a [f64]) -> ColdSystem<'a> {
         ColdSystem {
             masses: &geometry.masses_au,
             x_ts,
@@ -750,7 +750,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn orbit_of_soft_bend(system: &ColdSystem<'_>, beta: f64) -> Orbit {
+    pub(crate) fn orbit_of_soft_bend(system: &ColdSystem<'_>, beta: f64) -> Orbit {
         let mut found = None;
         crate::cold::cold_ln_kappa_with_orbit(
             &mut SoftBend,
@@ -809,21 +809,22 @@ pub(crate) mod tests {
         assert!((estimate(beta).expect("an estimate").0 - measured).abs() < 1.0e-8);
         // The ring of a colder orbit is unstable or lost.
         assert!(estimate(beta * 220.0 / 120.0).is_err());
-        let early = |enough| {
+        // Two pairs can be the bend here. Both are compared by the whole estimate,
+        // however soft the first is.
+        let with = |enough| {
             let mut soft = SoftBend;
             let mut pes = CallTally::new(&mut soft);
-            let (saddle, enough) = (&mut None, Some(enough));
-            let mut found = crate::bend::estimated_shifts(
+            let saddle = &mut None;
+            let found = crate::bend::estimated_shifts(
                 &mut pes, &system, beta, &orbit, saddle, true, enough,
             )
-            .expect("a pair");
-            (found.remove(0).shift, pes.products)
+            .expect("the pairs");
+            let shifts = found.into_iter().map(|pair| pair.shift.expect("a shift"));
+            (shifts.collect::<Vec<_>>(), pes.products)
         };
-        let (soft, few) = early(0.1);
-        let error = soft.expect_err("a soft bend").to_string();
-        assert!(error.contains("has to be integrated"), "{error}");
-        let (whole, all) = early(10.0);
-        assert!(whole.is_ok() && 3 * few < 2 * all, "{few} {all}");
+        let whole = with(None);
+        assert!(whole.0.len() > 1, "{whole:?}");
+        assert_eq!(with(Some(0.1)), whole);
     }
 
     /// The axes of the bend plane do not turn with the molecule, so each of these

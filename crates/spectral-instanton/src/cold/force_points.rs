@@ -79,6 +79,8 @@ pub(super) struct Refined {
 struct Finer {
     /// The change from the points of the orbit to the finest ones.
     added: Vec<f64>,
+    /// The part of it that the first doubling makes.
+    doubled: Vec<f64>,
     /// What the finest points can still have wrong.
     rest: Vec<f64>,
     /// Whether noise of the forces is what keeps the integrals apart.
@@ -113,10 +115,17 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         if !matters(LEFT_AT_A_KINK * shown, ORBIT_ERROR_SHARE * tol) {
             return Ok(None);
         }
-        let mut finer = self.finer(point, local, &pre, DOUBLINGS, tol)?;
+        let mut finer = self.finer(point, local, &pre, None, tol)?;
         // A reflection that the warmer orbits have is gone behind a corner.
         if !finer.only_noise {
             self.linear.mirror = None;
+        }
+        // With noise beside a corner the distance to the orbit is all that the bar
+        // has, and most of it is along the soft shift of the path. The interpolated
+        // Jacobian made it ten times too short there. The search with the one of
+        // the surface follows this refusal.
+        if finer.noise && !finer.only_noise && self.interpolation.is_some() {
+            return Err(unsettled());
         }
         let close = ORBIT_ERROR_SHARE * tol / SOFTEST_ORBIT_FACTOR;
         let (mut point, mut local) = (point.clone(), local.clone());
@@ -163,7 +172,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
             if settled && !finer.noise && moved > close {
                 let share = before.as_ref().map(|(earlier, _)| moved / earlier);
                 if paths < PATHS && !share.is_some_and(|share| share <= SHORT) {
-                    let again = self.finer(&point, &local, &pre, DOUBLINGS_AGAIN, tol)?;
+                    let again = self.finer(&point, &local, &pre, Some(&finer), tol)?;
                     before = Some((moved, difference(&again.added, &finer.added)));
                     (finer, paths) = (again, paths + 1);
                     continue;
@@ -222,14 +231,18 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         lowest
     }
 
-    /// The force integral with the points doubled up to `doublings` times on the
-    /// path of `point`, as long as what is left matters for `tol` of `ln κ`.
+    /// The force integral with the points doubled on the path of `point`, as long
+    /// as what is left matters for `tol` of `ln κ`.
+    ///
+    /// `known` is what they changed on the path before the last correction. Where
+    /// the first doubling agrees with it to within its rest, the further ones,
+    /// which change less, are taken from there.
     fn finer(
         &mut self,
         point: &Point,
         local: &Local,
         pre: &Precond,
-        doublings: usize,
+        known: Option<&Finer>,
         tol: f64,
     ) -> Result<Finer, SiError> {
         let k_count = point.k_count;
@@ -240,11 +253,24 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         let (mut grid, mut gradient) = (local.grid.clone(), local.eval.gradient.clone());
         let mut finest = first.clone();
         let mut noise = false;
+        let doublings = known.map_or(DOUBLINGS, |_| DOUBLINGS_AGAIN);
         for _ in 0..doublings {
             (grid, gradient) = self.between(point, &grid, &gradient)?;
             let integral = self.force_integral(&gradient, &grid, local, k_count)?;
             let change = difference(&integral, &finest);
             finest = integral;
+            if let (Some(known), [_]) = (known, &changes[..]) {
+                let apart = difference(&change, &known.doubled);
+                if length(&apart) <= length(&known.rest) {
+                    return Ok(Finer {
+                        added: known.added.iter().zip(&apart).map(|(a, b)| a + b).collect(),
+                        doubled: change,
+                        rest: known.rest.clone(),
+                        noise: false,
+                        only_noise: false,
+                    });
+                }
+            }
             shown.push(length(&self.lowest(&change, k_count)));
             changes.push(change);
             noise = noisy(&shown, tol);
@@ -252,6 +278,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
                 break;
             }
         }
+        let doubled = changes.get(1).cloned().unwrap_or_default();
         let rest = if noise {
             // Noise leaves about as much as the last change.
             changes.pop().unwrap_or_default()
@@ -260,6 +287,7 @@ impl<P: Pes> Machine<'_, '_, '_, P> {
         };
         Ok(Finer {
             added: difference(&finest, &first),
+            doubled,
             rest,
             noise,
             only_noise: noise && matches!(shown[..], [a, b, ..] if !(b <= ONLY_NOISE * a)),

@@ -222,7 +222,7 @@ impl Jump {
 
     fn rate(&mut self, beta: f64) -> ColdRate {
         let system = ColdSystem {
-            masses: &[1822.888_486_209; 2],
+            masses: &[1.008 * 1822.888_486; 2],
             x_ts: &[0.0; 2],
             e_ts: self.height,
             molecule: false,

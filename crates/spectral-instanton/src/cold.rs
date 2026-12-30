@@ -14027,6 +14027,8 @@ fn finish_with_hill<P: Pes>(
     };
     // A corner of the curvature at which the determinant was matched.
     let mut corner = None;
+    // Where the curvature jumps along the orbit.
+    let mut jumps = Vec::new();
     let panel_determinant = |pes: &mut NodeHessians<'_, dyn Pes>,
                              coeff: &[f64],
                              dirichlet: &SectorModes,
@@ -14205,6 +14207,7 @@ fn finish_with_hill<P: Pes>(
                     det.products = pes.products - asked;
                     product_change = det.product_change.clone();
                     symmetry_bar = det.reflection_error;
+                    jumps.clone_from(&det.jumps);
                     det
                 }
                 ColdDeterminant::ChirpLogDomain => {
@@ -14360,7 +14363,7 @@ fn finish_with_hill<P: Pes>(
                 .checked_mul(2 * coarse)
                 .ok_or_else(|| SiError::runtime("coarse panel count overflowed"))?;
             let here = matched_at(match_at)?;
-            sector_det::sector_ratio_change(&here, &there, pes, panels, sector_options)?
+            sector_det::sector_ratio_change(&here, &there, pes, panels, sector_options, &jumps)?
         };
         Ok((change + rest, products))
     };
@@ -32057,6 +32060,7 @@ pub(crate) mod tests {
     fn better_determinant_keeps_the_smaller_bar_and_refuses_a_contradiction() {
         let det = |raw: f64, bar: f64| sector_det::SectorDet {
             raw,
+            jumps: Vec::new(),
             bar,
             continuum_estimate: 0.0,
             step_estimate: 0.0,
@@ -32114,6 +32118,7 @@ pub(crate) mod tests {
         let det = |bar: f64, step_estimate: f64| {
             Ok(sector_det::SectorDet {
                 raw: 1.0,
+                jumps: Vec::new(),
                 bar,
                 // The rounding in the newest gap makes this as large as the bar.
                 continuum_estimate: bar,

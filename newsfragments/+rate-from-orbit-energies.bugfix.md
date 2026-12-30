@@ -1,0 +1,1 @@
+Next to and above the crossover temperature `rate` also reads the orbits through the action as a function of the energy. A barrier that is narrower than its parabola right from the top now has a rate whose error bar holds the exact one, where it was refused or missed. Rates between the crossover temperature divided by 1.22 and well above it can change, by up to 19 % for H + CH4.

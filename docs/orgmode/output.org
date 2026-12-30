@@ -336,6 +336,8 @@ No rate is changed where =level_bar_hartree= is =kT= or more. Many fitted surfac
 | =evaluations=       | Gradients, products and whole Hessians of this row on top of =evaluations= and =crossover.evaluations=. |
 | =refusal=           | Why there is no uniform rate, or null.                                                                                                     |
 
+*Two ways to read the orbits.* At more than 1/1.22 of the crossover temperature the rate comes from four orbits below the crossover, continued to the temperature of the row. The first way is the uniform formula with a polynomial in the distance from the crossover. The second one is an integral over the energies, with the action of the orbits as a function of the energy. It also holds on a barrier that is narrower than its parabola right from the top, where the first way misses or gives nothing. The first rate gets twice the distance between the two into =bar.continuation=. Then the one with the smaller bar is the rate, and =source= is =orbits= for both. Colder rows have the rate of their own orbit, so the value can have a step near 1/1.22 of the crossover temperature. On H + CH_4 that is a step of 0.19 in =ln κ= between 280 and 270 K, less than half of the bar.
+
 *Two sources at and above the crossover.* The rate from the barrier top needs no orbit. It is taken where the orbits give no rate and where its bar is smaller. Two rates from different sources differ by less than the sum of their bars. A purely parabolic barrier has no orbits, and only this source gives its rate. The parts of the bar then mean:
 
 - =bar.next_order=: the next order in the energy along the path and in the modes across it.

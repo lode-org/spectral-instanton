@@ -710,20 +710,17 @@ pub(super) fn add_uniform<P: Pes>(
                 None => row.stopping_bar.products,
             };
             let products = products.map_or_else(|| left.error(beta), Ok);
-            let of_family = |family: &CrossoverFamily, bounded: bool| {
-                let rate = if bounded {
-                    family.bounded(beta)?
-                } else {
-                    family.uniform(beta)?
-                };
-                let mut rate = rate;
+            let of_family = |family: &CrossoverFamily, form: Form| {
+                let mut rate = form(family, beta)?;
                 let products = products.as_ref().map_err(|error| error.to_string());
                 let products = *products.map_err(SiError::runtime)?;
                 rate.bar.numerical += jump;
                 Ok::<_, SiError>((rate, products, family.force_noise()))
             };
             let mut rate = match &family {
-                Some(Ok(family)) => of_family(family, false).map_err(|error| error.to_string()),
+                Some(Ok(family)) => {
+                    of_family(family, CrossoverFamily::uniform).map_err(|error| error.to_string())
+                }
                 Some(Err(reason)) => Err(reason.clone()),
                 None if is_lost(at, ratio) => Err(
                     "noise of the forces ended the search for the orbit at this temperature, and \
@@ -783,19 +780,41 @@ pub(super) fn add_uniform<P: Pes>(
                         }
                         closer
                     });
-                    let tries = [
-                        (closer.as_ref(), false, true),
-                        (closer.as_ref(), true, true),
-                        (family.as_ref().ok(), true, false),
+                    let tries: [(_, Form, _); 3] = [
+                        (closer.as_ref(), CrossoverFamily::uniform, true),
+                        (closer.as_ref(), CrossoverFamily::bounded, true),
+                        (family.as_ref().ok(), CrossoverFamily::bounded, false),
                     ];
-                    let read = tries.into_iter().find_map(|(family, bounded, is_closer)| {
-                        Some((of_family(family?, bounded).ok()?, is_closer))
+                    let read = tries.into_iter().find_map(|(family, form, is_closer)| {
+                        Some((of_family(family?, form).ok()?, is_closer))
                     });
                     if let Some((read, is_closer)) = read {
                         rate = Ok(read);
                         off_closer = is_closer;
                     }
                 }
+            }
+            // From its own orbit on the row has a rate that no fit is behind.
+            let of_energies = (family.as_ref())
+                .filter(|_| !is_far || shared)
+                .and_then(|family| family.as_ref().ok())
+                .and_then(|family| of_family(family, CrossoverFamily::over_energies).ok());
+            if let Some((other, products, noise)) = of_energies {
+                let (held, taken) = match rate {
+                    Ok((found, own_products, own_noise)) => {
+                        let (held, taken) = found.beside(other);
+                        let rest = if taken {
+                            (products, noise)
+                        } else {
+                            (own_products, own_noise)
+                        };
+                        ((held, rest.0, rest.1), taken)
+                    }
+                    Err(_) => ((other, products, noise), true),
+                };
+                rate = Ok(held);
+                shared |= taken;
+                off_closer &= !taken;
             }
             rate
         };
@@ -893,6 +912,9 @@ struct Tops<'a> {
 /// A uniform rate, the error of the products that is not in its bar, and the noise
 /// of the forces that its orbits measured.
 type Uniform = (CrossoverRate, f64, Option<ForceNoise>);
+
+/// A way to read a rate off the orbits of a family.
+type Form = fn(&CrossoverFamily, f64) -> Result<CrossoverRate, SiError>;
 
 /// What the barrier top gives for one row.
 #[derive(Default)]

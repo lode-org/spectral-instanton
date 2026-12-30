@@ -1604,7 +1604,8 @@ fn a_normal_rate_far_from_the_exact_one_is_refused() {
     let time = number(&row["paths"][0], "product_time_fraction");
     assert!((0.0..1.0).contains(&time), "{row}");
     let reason = row["refusal"]["reason"].as_str().unwrap();
-    assert!(reason.contains("times the exact one"), "{reason}");
+    let named = reason.ends_with("times the exact one. The exact rate is in exact_rate_per_s");
+    assert!(named, "{reason}");
 }
 
 /// The crossing is 0.1 quanta above the bottom of the right one of two wells, and the path through it

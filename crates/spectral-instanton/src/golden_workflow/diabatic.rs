@@ -2040,6 +2040,14 @@ impl Diabatic {
             }
             None => record.with_a_number(),
         };
+        let refusal = record.refusal.map(|refusal| match exact {
+            Ok(_) if with_known => Refusal {
+                reason: format!("{}. The exact rate is in exact_rate_per_s", refusal.reason),
+                ..refusal
+            },
+            _ => refusal,
+        });
+        let record = GoldenRecord { refusal, ..record };
         // Only an exact rate brings back a refused row.
         let may_be_known = exact.is_err() && with_known;
         let has_rate = record.rate_per_s.is_some() && may_be_known;

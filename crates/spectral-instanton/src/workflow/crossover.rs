@@ -28,7 +28,7 @@ use crate::{
 /// distance in `ln κ` that this may be at most. A wide bar would else hide a step in
 /// the temperature.
 const SAME_RATE: f64 = 0.1;
-const SAME_RATE_WITHIN: f64 = 0.05;
+pub(super) const SAME_RATE_WITHIN: f64 = 0.05;
 /// Widest bar of a rate that is `ok`, a factor of 150.
 const WIDEST_BAR: f64 = 5.0;
 /// Distance in `ln κ` between a plain rate next to the crossover and the one
@@ -39,7 +39,7 @@ const NEIGHBOUR_TOLERANCE: f64 = 0.1;
 const ESTIMATE_MARGIN: f64 = 1.5;
 /// Largest estimate that a rate goes without the integral for, whatever its bar
 /// is. A softer bend is close to the temperature where the orbit splits.
-const ESTIMATE_LIMIT: f64 = 0.3;
+pub(super) const ESTIMATE_LIMIT: f64 = 0.3;
 
 /// Where the plain rate ends, and the orbits that carry the uniform one there.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -72,10 +72,7 @@ pub struct PathSummary {
 
 impl CrossoverSummary {
     pub(super) fn count(&mut self, calls: UniformCalls) {
-        self.evaluations.forces += calls.forces;
-        self.evaluations.hvps += calls.hvps;
-        let hessians = self.evaluations.hessians.zip(calls.hessians);
-        self.evaluations.hessians = hessians.map(|(before, more)| before + more);
+        self.evaluations.add(calls);
     }
 
     /// Counts and lists the four usual orbits.
@@ -124,6 +121,14 @@ pub struct UniformCalls {
     pub hvps: u64,
     /// Whole Hessians of the rgpot engine, which are not among `hvps`.
     pub hessians: Option<u64>,
+}
+
+impl UniformCalls {
+    pub(super) fn add(&mut self, calls: Self) {
+        self.forces += calls.forces;
+        self.hvps += calls.hvps;
+        self.hessians = (self.hessians.zip(calls.hessians)).map(|(before, more)| before + more);
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

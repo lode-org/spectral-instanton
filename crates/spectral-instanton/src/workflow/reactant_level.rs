@@ -305,6 +305,11 @@ pub(super) fn cut<P: Pes>(
                  as reactant_level_hartree",
             );
         }
+        // The energies of a rate that was integrated over them.
+        let spectrum = (row.energy_integral.as_ref())
+            .and_then(|found| found.spectrum.as_ref())
+            .filter(|_| whole == Ok(Reach::SoftMode));
+        let beta = 1.0 / (super::KB_DEFAULT * kelvin);
         let energies = match (known(level, kelvin), own) {
             (Err(reason), _) => Err(reason),
             (Ok(()), None) => match whole {
@@ -326,6 +331,9 @@ pub(super) fn cut<P: Pes>(
                         .map_err(|reason| SiError::runtime(reason.clone()))?;
                     if level.free_rotations.is_some() {
                         return Ok(false);
+                    }
+                    if let Some(spectrum) = spectrum {
+                        return Ok(threshold.is_near(spectrum, beta));
                     }
                     whole.map_or(Ok(false), |reach| threshold.is_close(&own, reach))
                 });
@@ -362,6 +370,11 @@ pub(super) fn cut<P: Pes>(
                             return Ok(Found::Plain(plain, reason));
                         }
                     };
+                    if let Some(spectrum) = spectrum {
+                        let energies = threshold.of_spectrum(spectrum, beta, beside)?;
+                        let moved = energies.if_level_moves(level.bar)?;
+                        return Ok(Found::Cut(energies, moved, beside.is_some()));
+                    }
                     let energies = threshold.energies(&own, reach, beside, |ratio| {
                         let known = solved.iter().find(|(at, over, _)| {
                             let same = match (over, &pair) {

@@ -590,7 +590,8 @@ fn the_report_gives_the_charge_or_why_it_is_not_known() {
     let csv = run(new, "no-charge", "[output]\nformat = \"csv\"", "");
     let mut lines = csv.lines();
     assert!(lines.next().expect("header").ends_with(
-        ",charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes"
+        ",charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes\
+         ,energy_integral_size,energy_integral_shift,energy_integral_bar,energy_integral_refusal,bend_bar_energy_integral"
     ));
     for line in lines {
         assert!(line.contains(&format!(",,{unknown},,,,")), "{line}");

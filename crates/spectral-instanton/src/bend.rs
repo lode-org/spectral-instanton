@@ -44,6 +44,9 @@
 //! a mirror plane leaves. The relaxed rings are followed outwards with
 //! [`rgmin::continuation`].
 
+mod energies;
+pub(crate) use energies::{Family, Size, Spectrum};
+
 use std::f64::consts::PI;
 
 use rgmin::continuation::{
@@ -250,6 +253,8 @@ pub struct BendRate {
     /// The straight orbit with the integrated rate on it, as
     /// [`straight_orbit_over_bend`] gives it at other temperatures.
     pub(crate) own: Result<OwnOrbit, SiError>,
+    /// Part of `log_kappa` that extrapolates the integral to rings of many beads.
+    pub(crate) beads_shift: f64,
 }
 
 /// A surface with a count of its calls, which a refused rate does not return.
@@ -474,6 +479,15 @@ struct Straight {
     hvps: u64,
 }
 
+/// Beads of the coarse ring whose stiffest mode turns by `phase` in one period.
+fn beads_of(phase: f64, settings: &BendSettings) -> usize {
+    let mut n = settings.minimum_beads.max(8).next_power_of_two();
+    while phase > settings.stiffest_step * (2 * n) as f64 {
+        n *= 2;
+    }
+    n
+}
+
 impl Straight {
     fn solve<P: Pes>(pes: &mut P, system: &ColdSystem<'_>, beta: f64) -> Result<Self, SiError> {
         let mut pes = Counted {
@@ -514,11 +528,7 @@ impl Straight {
 
     /// Distinct beads of the coarse ring.
     fn beads(&self, beta: f64, settings: &BendSettings) -> usize {
-        let mut n = settings.minimum_beads.max(8).next_power_of_two();
-        while beta * self.stiffest > settings.stiffest_step * (2 * n) as f64 {
-            n *= 2;
-        }
-        n
+        beads_of(beta * self.stiffest, settings)
     }
 
     fn index(&self) -> usize {
@@ -1137,21 +1147,30 @@ impl<'p, P: Pes> Ring<'p, P> {
 
     /// Frame through the straight ring `y` with the bend plane `plane`.
     fn frame(&mut self, y: Vec<f64>, plane: Vec<f64>) -> Result<Frame, SiError> {
+        let mut frame = self.unweighted_frame(y, &plane)?;
+        frame.centre = self.weight(&frame.y, &frame, true)?;
+        frame.centre.require_index_one()?;
+        Ok(frame)
+    }
+
+    /// [`Ring::frame`] without the weight of its centre, which takes no call of the
+    /// surface.
+    fn unweighted_frame(&self, y: Vec<f64>, plane: &[f64]) -> Result<Frame, SiError> {
         let rigid = orthonormal(&self.generators(&y), RIGID)?;
         // The plane is orthogonal to the rigid motions up to rounding only
         // when it holds eigenvectors.
-        let overlap = gram(&rigid, RIGID, &plane, 2);
+        let overlap = gram(&rigid, RIGID, plane, 2);
         let inside = combine(&rigid, RIGID, &overlap, 2);
         let outside: Vec<f64> = plane.iter().zip(&inside).map(|(a, b)| a - b).collect();
         let clean = orthonormal(&outside, 2)?;
-        let plane = combine(&clean, 2, &polar(&gram(&clean, 2, &plane, 2)), 2);
+        let plane = combine(&clean, 2, &polar(&gram(&clean, 2, plane, 2)), 2);
         let mut velocity = self.velocity(&y);
         let norm = dot(&velocity, &velocity).sqrt();
         if self.n > 1 {
             velocity.iter_mut().for_each(|v| *v /= norm);
         }
         let border = beside(&rigid, RIGID, &plane, 2);
-        let mut frame = Frame {
+        Ok(Frame {
             y,
             rigid,
             velocity,
@@ -1162,10 +1181,7 @@ impl<'p, P: Pes> Ring<'p, P> {
                 log_prefactor: 0.0,
                 index: (1, 0),
             },
-        };
-        frame.centre = self.weight(&frame.y, &frame, true)?;
-        frame.centre.require_index_one()?;
-        Ok(frame)
+        })
     }
 
     /// Stationary ring near `y` in the slice of `frame`, with a free bend.
@@ -2035,7 +2051,7 @@ fn bent_ring<P: Pes>(
     Err(SiError::runtime("the straight orbit has index 3 but no bent orbit was found").into())
 }
 
-fn require_molecule(system: &ColdSystem<'_>) -> Result<(), SiError> {
+pub(crate) fn require_molecule(system: &ColdSystem<'_>) -> Result<(), SiError> {
     match system_motion(system)? {
         spectral::ExternalMotion::Molecule { linear: false } => Ok(()),
         _ => Err(SiError::value(
@@ -2906,6 +2922,7 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         },
         others,
         own,
+        beads_shift: (1.0 + RICHARDSON) * doubling,
     })
 }
 
@@ -4221,7 +4238,7 @@ mod tests {
         assert!(error.to_string().contains("doubly degenerate"), "{error}");
     }
 
-    fn saddle_of_cbe() -> Vec<f64> {
+    pub(super) fn saddle_of_cbe() -> Vec<f64> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         std::fs::read(root.join("testdata/cbe_saddle_x.f64"))
             .expect("saddle")

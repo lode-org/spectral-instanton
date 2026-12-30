@@ -641,7 +641,8 @@ pub(super) fn add_uniform<P: Pes>(
             let is_near = ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio);
             // The errors of the products and of the saddle, together where the
             // row has an orbit.
-            let jump = row.stopping_bar.force_jump.unwrap_or(0.0);
+            let jump = row.stopping_bar.force_jump.unwrap_or(0.0)
+                + row.stopping_bar.force_error.unwrap_or(0.0);
             // A failed measurement is not an error of the products. It must not
             // choose the formula. The jump is already known and stays in the bar.
             let products = match &row.stopping_bar.products_failure {

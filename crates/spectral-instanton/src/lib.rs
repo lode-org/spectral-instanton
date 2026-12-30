@@ -40,6 +40,7 @@ pub mod flags;
 mod certified_math;
 mod climb;
 mod crossover_orbits;
+mod force_error;
 mod force_jump;
 mod forcegate;
 mod index;

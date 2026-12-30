@@ -329,7 +329,7 @@ pub use acc1x::{
 };
 pub use action::{action_solver_step, choose_action_stepper, ActionStepper};
 pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
-pub use bend::{bend_integrated_rate, BendBar, BendRate, BendSettings, GaussianOrbit};
+pub use bend::{bend_integrated_rate, BendBar, BendRate, BendSettings, GaussianOrbit, OtherPairs};
 pub use rotation::{
     rotation_integrated_rate, Rotation, RotationBar, RotationOrbit, RotationRate, RotationSettings,
 };

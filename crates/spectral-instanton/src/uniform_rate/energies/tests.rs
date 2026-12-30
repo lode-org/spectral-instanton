@@ -205,13 +205,17 @@ fn the_factor_of_the_path_fades_without_a_step() {
 /// fades with the factors.
 #[test]
 fn a_mode_that_turns_soft_widens_the_bar() {
+    let alone = Wells::new(0.0).rate(60.0).expect("rate").1;
+    assert_eq!(alone.wave, 0.0);
     for kelvin in [60.0, 130.0, 220.0] {
         let mut wells = Wells::with_path(0.0);
         let stiff = wells.rate(kelvin).expect("rate").1;
         wells.soft = true;
         let soft = wells.rate(kelvin).expect("rate").1;
         let z = stiff.mean / stiff.spread;
-        let expected = super::SOFT_LOSS * (super::UNTOUCHED - z).clamp(0.0, 1.0);
+        let part = (super::UNTOUCHED - z).clamp(0.0, 1.0);
+        let expected = super::SOFT_LOSS * part;
+        assert!((stiff.wave - part).abs() < 1.0e-12, "{kelvin}: {stiff:?}");
         assert_eq!(stiff.soft, 0.0);
         assert!((soft.soft - expected).abs() < 1.0e-12, "{kelvin}: {soft:?}");
         assert!(

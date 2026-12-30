@@ -24,6 +24,7 @@ fn energies(shift: f64, threshold: f64, below: bool) -> Energies {
         shift,
         rest: Default::default(),
         soft: 0.0,
+        wave: 0.0,
         below,
         orbits_at: vec![],
         refusal: None,
@@ -238,6 +239,57 @@ fn a_soft_mode_names_no_part_of_a_bar_that_is_missing() {
     apply(&mut row, &mut LevelSummary::default(), open, 0.0, true);
     let warning = row.warning.expect("a soft mode");
     assert!(warning.ends_with("only a part of that"), "{warning}");
+}
+
+/// The rate moves on in the direction of the integral over the bend, and half of that is
+/// in the bar.
+#[test]
+fn an_integrated_bend_moves_a_rate_of_slow_reactants() {
+    let moved_by = |shift: f64, formula: Formula, wave: f64, soft: f64| {
+        let mut row = crossover::tests::row(80.3 - shift, 80.3);
+        row.recommended = Some(Recommendation {
+            formula,
+            ln_kappa: 80.3,
+            bar: Some(0.2),
+            reason: "the bend is integrated".to_string(),
+            zero_point_push: 0.0,
+            numerical: 0.0,
+        });
+        let mut open = energies(-0.5, 0.1 + soft, true);
+        (open.wave, open.soft) = (wave, soft);
+        let mut summary = LevelSummary::default();
+        apply(&mut row, &mut summary, open, 0.0, true);
+        let best = row.recommended.expect("rate");
+        let added = summary.bend_shift.expect("a shift");
+        assert_eq!(summary.shift, Some(-0.5));
+        assert!((best.ln_kappa - 79.8 - added).abs() < 1.0e-12, "{best:?}");
+        let half = 0.5 * added.abs();
+        let threshold = summary.bar.threshold.expect("threshold");
+        assert!((threshold - 0.1 - soft - half).abs() < 1.0e-12);
+        assert!((best.bar.expect("bar") - 0.31 - soft - half).abs() < 1.0e-12);
+        (added, row.warning.expect("warning"))
+    };
+    let close = |found: f64, expected: f64| assert!((found - expected).abs() < 1.0e-12, "{found}");
+    for formula in [Formula::BendIntegrated, Formula::UniformBendIntegrated] {
+        for (shift, wave) in [(-0.3, 1.0), (-0.3, 0.5), (0.3, 0.5)] {
+            let (added, warning) = moved_by(shift, formula, wave, 0.0);
+            close(added, shift * wave);
+            let named = format!("moves ln kappa by {added:.2}");
+            assert!(
+                warning.contains(&named) && warning.contains("empirical"),
+                "{warning}"
+            );
+        }
+    }
+    // The harmonic rate diverges where the orbit splits.
+    let far = |shift, wave| moved_by(shift, Formula::BendIntegrated, wave, 0.0).0;
+    close(far(-2.0, 1.0), -SOFT_LOSS);
+    close(far(-2.0, 0.5), -SOFT_LOSS);
+    close(far(2.0, 1.0), SOFT_LOSS);
+    // The plain rate, a rate without a path and one with a soft mode have none of it.
+    close(moved_by(-0.3, Formula::Plain, 1.0, 0.0).0, 0.0);
+    close(moved_by(-0.3, Formula::BendIntegrated, 0.0, 0.0).0, 0.0);
+    close(moved_by(-0.3, Formula::BendIntegrated, 1.0, 0.4).0, 0.0);
 }
 
 fn end(level_hartree: f64, free_rotations: f64) -> PathEnd {

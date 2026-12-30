@@ -214,7 +214,10 @@ fn widen(row: &mut RateRecord) {
     let Some(channels) = summary.ln_kappa else {
         return;
     };
-    let gain = best.ln_kappa - channels;
+    // The empirical part for a bend says nothing about corners.
+    let level = row.reactant_level.as_ref();
+    let moved = level.and_then(|level| level.bend_shift).unwrap_or(0.0);
+    let gain = best.ln_kappa - moved - channels;
     let part = missed(gain);
     summary.curvature = Some(part);
     if let Some(own) = &mut row.anharmonic {
@@ -371,6 +374,19 @@ mod tests {
         assert!((part(little).expect("a part") - 0.08).abs() < 1e-12);
         assert_eq!(part(after(13.0, 0.02)), Some(0.0));
         assert_eq!(part(after(18.5, 0.9)), None);
+    }
+
+    #[test]
+    fn the_empirical_part_of_a_bend_leaves_the_part_of_the_curvature() {
+        let mut row = recommended(18.1);
+        row.resonance = Some(rate(0.02));
+        row.reactant_level = Some(LevelSummary {
+            bend_shift: Some(-0.4),
+            ..Default::default()
+        });
+        widen(&mut row);
+        let bar = row.recommended.and_then(|best| best.bar).expect("a bar");
+        assert!((bar - 0.72).abs() < 1e-12, "{bar}");
     }
 
     #[test]

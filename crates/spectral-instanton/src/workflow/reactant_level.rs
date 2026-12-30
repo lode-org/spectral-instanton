@@ -19,7 +19,7 @@ use crate::cbe::saddle_modes;
 use crate::cold::system_motion;
 use crate::outer_path::{walk, Scale};
 use crate::spectral::PI;
-use crate::uniform_rate::{ln_share, Energies, Outside, Reach, Threshold, UNTOUCHED};
+use crate::uniform_rate::{ln_share, Energies, Outside, Reach, Threshold, SOFT_LOSS, UNTOUCHED};
 use crate::{cold_ln_kappa_with_options, ColdSystem, OwnOrbit, Pes, SiError};
 
 /// Smallest change of `ln κ` that is worth a sentence.
@@ -30,6 +30,9 @@ const VISIBLE: f64 = 0.005;
 const LEAST_WAVE: f64 = 0.45;
 /// Change of `ln κ` by the level from which on all of that is in the bar.
 const WHOLE_WAVE: f64 = 0.05;
+/// Share of [`missed_of_bend`] that stays in the bar. With it all 29 rows of the models
+/// with a known exact rate lie inside.
+const MISSED_IN_BAR: f64 = 0.5;
 
 /// The lowest level at which anything can react, in hartree on the scale of the
 /// surface, and the most that it is known to.
@@ -177,6 +180,9 @@ pub struct LevelSummary {
     pub spread_hartree: Option<f64>,
     /// What `recommended` holds for them on top of the rate it started from.
     pub shift: Option<f64>,
+    /// What `recommended` holds beside `shift` for a bend that is far from harmonic on the
+    /// barrier, an empirical correction.
+    pub bend_shift: Option<f64>,
     /// Parts of `recommended.bar`.
     pub bar: LevelBar,
     /// `β/β_c` of the orbits behind `shift`, without the one of the row.
@@ -602,6 +608,27 @@ fn warn(row: &mut RateRecord, warning: String) {
     });
 }
 
+/// What is added to `ln κ` for a bend that stays stiff beside the barrier and is far from
+/// harmonic on it, where the reactants are slow. It is an empirical correction: the share
+/// that the factor of the wave has, times what the integral over the bend moves the plain
+/// rate by. Close coupling on models of an atom and a rotor chose the form and the limit,
+/// and nothing shows that this distance is the cause of the error. In every one of them the
+/// integral moved the rate down. The harmonic rate diverges where the orbit splits, and the
+/// distance with it, so the limit is that of a mode that turns soft, which has its own part.
+fn missed_of_bend(row: &RateRecord, energies: &Energies) -> f64 {
+    let bent = row.recommended.as_ref().is_some_and(|best| {
+        matches!(
+            best.formula,
+            Formula::BendIntegrated | Formula::UniformBendIntegrated
+        )
+    });
+    if !bent || energies.soft > 0.0 {
+        return 0.0;
+    }
+    let moved = crossover::soft_shift(row).unwrap_or(0.0);
+    (energies.wave * moved).clamp(-SOFT_LOSS, SOFT_LOSS)
+}
+
 /// `moved` is what the bar of the level changes. `path` says whether `energies`
 /// know the potential beside the barrier.
 fn apply(
@@ -619,16 +646,21 @@ fn apply(
         let part = (energies.shift.abs() / WHOLE_WAVE).min(1.0);
         energies.rest.threshold = part * open.max(LEAST_WAVE);
     }
+    let missed = missed_of_bend(row, &energies);
+    let left = MISSED_IN_BAR * missed.abs();
+    energies.rest.threshold += left;
+    let moves = energies.shift != 0.0 || missed != 0.0;
     summary.mean_energy_hartree = Some(energies.mean);
     summary.spread_hartree = Some(energies.spread);
     summary.shift = Some(energies.shift);
+    summary.bend_shift = Some(missed);
     summary.bar = LevelBar {
         threshold: Some(energies.rest.threshold),
         orbits: Some(energies.rest.orbits),
         level: Some(moved),
         first_order: None,
     };
-    if energies.shift != 0.0 {
+    if moves {
         summary.bar.first_order = row
             .anharmonic
             .as_mut()
@@ -642,8 +674,8 @@ fn apply(
     best.bar = best
         .bar
         .map(|bar| bar + energies.rest.total() + moved + summary.bar.first_order.unwrap_or(0.0));
-    if energies.shift != 0.0 {
-        best.ln_kappa += energies.shift;
+    if moves {
+        best.ln_kappa += energies.shift + missed;
         if energies.shift.abs() >= VISIBLE {
             best.reason = format!(
                 "only energies from {} up count here, each with the factor that its wave has \
@@ -693,6 +725,17 @@ fn apply(
             "a mode across the path turns soft beside the barrier, as a bend that becomes a \
              rotation does. Such a mode is far from harmonic on the barrier too, and this rate has \
              only a part of that{in_bar}"
+        )),
+        (_, true) if missed.abs() >= VISIBLE => Some(format!(
+            "much of this rate comes from energies close to the lowest level of the reactants. A \
+             bend that is far from harmonic takes energy from the motion along the path there, and \
+             the orbits have only a part of that. An empirical correction from models with an exact \
+             rate moves ln kappa by {missed:.2} for it{}",
+            if best.bar.is_some() {
+                format!(", and the bar has {left:.2}")
+            } else {
+                String::new()
+            }
         )),
         (true, false) => Some(format!(
             "{below}. A level of a well close to it can still raise or lower ln kappa by up to \

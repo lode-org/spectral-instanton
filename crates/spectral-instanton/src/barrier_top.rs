@@ -1003,8 +1003,8 @@ impl Terms {
     }
 
     /// The value for a barrier whose frequency is `stretch` times the one here,
-    /// with `opening` as the mean inverse of the smallest moment over that at the
-    /// saddle.
+    /// with `opening` as the smallest moment at the saddle over its mean along the
+    /// soft modes.
     fn value_at(&self, beta: f64, stretch: f64, opening: f64) -> Result<Value, SiError> {
         let beta_c = self.beta_c();
         let ratio = beta / beta_c * stretch;
@@ -1709,14 +1709,14 @@ fn alone<P: Pes>(pes: &mut P, frame: &Frame<'_>, e_ts: f64) -> Result<Vec<Alone>
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::pes::PesDeriv;
     use crate::uniform_rate::{crossover_beta_of, known_saddle};
     use crate::{ColdOptions, CrossoverFamily};
 
     /// Energy, gradient and Hessian at one point.
-    type Point = (f64, Vec<f64>, Vec<f64>);
+    pub(crate) type Point = (f64, Vec<f64>, Vec<f64>);
 
     /// An analytic surface that counts its products.
     struct Surface<F> {
@@ -1962,7 +1962,7 @@ mod tests {
     /// Transfer of an atom between two others, over the three distances: a barrier
     /// in the difference of the bonds, a well for each bond, and one more function
     /// of the distance between the ends.
-    struct Molecule {
+    pub(crate) struct Molecule {
         masses: [f64; 3],
         /// Place of the last atom, with the middle one at the origin.
         saddle: [f64; 2],
@@ -1989,7 +1989,7 @@ mod tests {
     };
 
     /// O + HO at 142 degrees. Its stretch is a second soft mode.
-    const OXYGEN: Molecule = Molecule {
+    pub(crate) const OXYGEN: Molecule = Molecule {
         masses: [15.994_914_6, 1.007_825_03, 15.994_914_6],
         saddle: [1.561_585_365_489_251_8, 0.535_494_146_144_062_7],
         top: [0.160_699_547_440_483_1, 0.646_370_799_068_272_7],
@@ -2004,19 +2004,19 @@ mod tests {
     };
 
     impl Molecule {
-        fn masses(&self) -> Vec<f64> {
+        pub(crate) fn masses(&self) -> Vec<f64> {
             (self.masses.iter())
                 .flat_map(|mass| [mass * 1822.8885; 3])
                 .collect()
         }
 
-        fn saddle(&self) -> [f64; 9] {
+        pub(crate) fn saddle(&self) -> [f64; 9] {
             let [x, y] = self.saddle;
             [-x, y, 0.0, 0.0, 0.0, 0.0, x, y, 0.0]
         }
     }
 
-    fn bent(molecule: &Molecule, x: &[f64]) -> Point {
+    pub(crate) fn bent(molecule: &Molecule, x: &[f64]) -> Point {
         let gauss = |u: f64, height: f64, width: f64| {
             let (w, value) = (
                 width * width,

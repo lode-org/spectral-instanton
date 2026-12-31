@@ -2957,6 +2957,22 @@ impl Molecule {
                 solved.error = known.map(|(error, left_out)| error + left_out);
             }
         }
+        // The contours of the integral are on the harmonic surfaces and are compared with this.
+        let harmonic = self.total(&solved).ok().map(|total| total.log);
+        if let Some(Ok(share)) = &anharmonic {
+            let moved = self.first_order_of_shared_wells(share);
+            for (at, moved) in moved.into_iter().enumerate() {
+                let solved = solved.as_mut().ok().and_then(|all| all[at].as_mut().ok());
+                // Bends near a line have their fourth order in a factor of their own.
+                let Some(solved) = solved.filter(|own| own.near_line.is_empty()) else {
+                    continue;
+                };
+                solved.log -= moved;
+                if let Ok(rates) = &mut classical {
+                    rates[at][0] *= exp_certified(-moved);
+                }
+            }
+        }
         let total = self.total(&solved);
         let classical = classical.map(|rates| {
             let whole = bend.map(|bend| exp_certified(bend.ln_factor));
@@ -2993,7 +3009,11 @@ impl Molecule {
         }
         // The integral says how far an instanton can be off.
         let error = found.and_then(|total| match &unknown {
-            Some(unsure) => Some(unsure.error(total.log).max(total.error.unwrap_or(0.0))),
+            Some(unsure) => Some(
+                unsure
+                    .error(harmonic.unwrap_or(total.log))
+                    .max(total.error.unwrap_or(0.0)),
+            ),
             None => total.error.map(|error| error.max(total.least_error)),
         });
         let known_error = error

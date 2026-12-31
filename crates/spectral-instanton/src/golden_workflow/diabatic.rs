@@ -1818,11 +1818,13 @@ impl Diabatic {
         let away = away.or(estimated_away.map(Estimate::log_error));
         let rests = lacks.is_some() && checked.past_product;
         // The numerical error alone would say that the rate is right.
-        let error = error.filter(|_| lacks.is_none()).map(|error| match (away, estimated) {
-            (Some(away), true) => error.max(away),
-            (Some(away), false) => error_from_exact(error, away),
-            (None, _) => error,
-        });
+        let error = error
+            .filter(|_| lacks.is_none())
+            .map(|error| match (away, estimated) {
+                (Some(away), true) => error.max(away),
+                (Some(away), false) => error_from_exact(error, away),
+                (None, _) => error,
+            });
         let about_error = match &estimate {
             _ if !alone => None,
             Some(Ok(estimate)) => Some(estimate.warning()),

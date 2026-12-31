@@ -11943,8 +11943,9 @@ mod tests {
         );
         let [low, high] = open.ln_rate_range.unwrap();
         let log = open.ln_rate.unwrap();
-        assert!((log - low - error).abs() < 1e-12);
-        assert!((high - log + of_line - error).abs() < 1e-12);
+        let whole = error + of_width;
+        assert!((log - low - whole).abs() < 1e-12);
+        assert!((high - log + of_line - whole).abs() < 1e-12);
         assert!(open
             .correlation_return
             .is_none_or(|share| share < DOUBTFUL_RETURN));
@@ -12353,7 +12354,7 @@ mod tests {
         // The rate of the engines has the place, which is 9.6 kcal/mol lower. The files cannot tell.
         let factor = second.other_places.as_ref().unwrap().ln_factor.unwrap();
         assert!(factor > 7.0 && second.ln_rate_error.is_some(), "{second:?}");
-        assert_eq!(quadratic.ln_rate_error, None);
+        assert!(quadratic.ln_rate_error.unwrap() > 7.0);
         for row in [&quadratic, &second] {
             let warning = row.warning.as_ref().unwrap();
             assert!(warning.contains("have a second crossing"), "{warning}");

@@ -1369,7 +1369,7 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::Arc;
 
-    use super::super::{Engines, State};
+    use super::super::{Engines, Rotation, State};
     use super::*;
     use crate::units::KB_HARTREE;
     use crate::workflow::EngineEval;
@@ -1527,24 +1527,26 @@ mod tests {
         )
     }
 
+    /// The lowest cosine of a well of this bend.
+    fn lowest_bend(from: f64) -> f64 {
+        let slope = |z: f64| two_bends(z).1;
+        let (mut low, mut high) = (from - 0.05, from + 0.05);
+        assert!(slope(low) < 0.0 && slope(high) > 0.0);
+        for _ in 0..60 {
+            let middle = 0.5 * (low + high);
+            match slope(middle) > 0.0 {
+                true => high = middle,
+                false => low = middle,
+            }
+        }
+        low
+    }
+
     /// The rule for the bend of a crossing and this one must not both have the same place, and none
     /// of them may leave it to the other.
     #[test]
     fn a_place_that_differs_by_its_bend_counts_unless_an_integral_has_passed_it() {
-        let lowest = |from: f64| {
-            let slope = |z: f64| two_bends(z).1;
-            let (mut low, mut high) = (from - 0.05, from + 0.05);
-            assert!(slope(low) < 0.0 && slope(high) > 0.0);
-            for _ in 0..60 {
-                let middle = 0.5 * (low + high);
-                match slope(middle) > 0.0 {
-                    true => high = middle,
-                    false => low = middle,
-                }
-            }
-            low
-        };
-        let [own, other] = BENDS.map(lowest);
+        let [own, other] = BENDS.map(lowest_bend);
         let bent = molecule(with(2, two_bends), once, [CROSSED, BOTTOM[1], own]);
         // The integral of the other well from the pass on, over the harmonic width of this one.
         let curvature = (two_bends(own + 1e-4).1 - two_bends(own - 1e-4).1) / 2e-4;
@@ -1576,22 +1578,35 @@ mod tests {
     /// The integral over the bend has both places, and a place in a bond counts beside all of it.
     #[test]
     fn a_row_with_the_integral_over_its_bend_counts_no_place_twice() {
-        let row = |curve: Curve, gap: fn(f64) -> (f64, f64), z: f64| {
-            let one = molecule(curve, gap, [CROSSED, BOTTOM[1], z]);
-            let (row, _) = one.row_of_paths(1_000.0, COUPLING, true);
-            let near_line = row.channels.as_ref().unwrap()[0].near_line.unwrap();
-            assert!(near_line.over_all_angles);
-            let factor = near_line.crossing.unwrap().ln_factor;
-            (row.other_places.unwrap(), factor)
+        let own_bend = |one: &Molecule| {
+            let channels = one.channels(Rotation::Without).unwrap();
+            let factor = one.over_all_angles(&channels[0], 1, BETA).unwrap();
+            let engines = one.engines.as_ref().unwrap();
+            let way = engines.bends[1].get().unwrap().as_ref().unwrap();
+            let (atoms, range) = way.borrow().angles();
+            OwnBend {
+                ln_factor: factor.ln_factor,
+                passed: Some(PassedAngles { atoms, range }),
+            }
         };
-        let (found, factor) = row(with(2, two_bends), once, BENDS[0]);
+        let counted = |one: &Molecule, own: &OwnBend| match one.other_places(BETA, own).unwrap() {
+            Some(OtherPlaces::Counted(found)) => found,
+            _ => panic!("engines have a rate for each place"),
+        };
+        let at = [CROSSED, BOTTOM[1], lowest_bend(BENDS[0])];
+        let two_wells = molecule(with(2, two_bends), once, at);
+        let own = own_bend(&two_wells);
+        assert!(own.ln_factor > 0.1, "{own:?}");
+        let found = counted(&two_wells, &own);
         assert_eq!((found.places.len(), found.ln_factor), (0, Some(0.0)));
-        assert!(factor > 0.1, "{factor}");
+        let found = counted(&two_wells, &OwnBend::default());
+        assert_eq!(found.places.len(), 1);
 
-        let (found, factor) = row(Arc::new(well), twice, BOTTOM[2]);
         let two = molecule(Arc::new(well), twice, [CROSSED, BOTTOM[1], BOTTOM[2]]);
-        let ratio = counted(&two, &[]).ln_factor.unwrap().exp() - 1.0;
-        let expected = (1.0 + ratio * (-factor).exp()).ln();
+        let own = own_bend(&two);
+        let [found, alone] = [own, OwnBend::default()].map(|own| counted(&two, &own));
+        let ratio = alone.ln_factor.unwrap().exp() - 1.0;
+        let expected = (1.0 + ratio * (-own.ln_factor).exp()).ln();
         assert!((found.ln_factor.unwrap() - expected).abs() < 1e-6);
     }
 
@@ -1649,10 +1664,9 @@ mod tests {
         files.engines = None;
         let (alone, _) = files.from_the_minimum(1_000.0, COUPLING, true);
         let (row, _) = files.row_of_paths(1_000.0, COUPLING, true);
-        assert_eq!((row.status, row.ln_rate_error), ("approximate", None));
-        assert_eq!(row.ln_rate, alone.ln_rate);
-        let warning = row.warning.unwrap();
-        assert!(warning.contains("cross again"), "{warning}");
+        assert_eq!((row.status, row.ln_rate), ("approximate", alone.ln_rate));
+        // The check on these surfaces has the place in the error, and this adds what it may change.
+        assert!(row.ln_rate_error > alone.ln_rate_error);
         let found = row.other_places.unwrap();
         assert_eq!((found.places.len(), found.ln_factor), (1, None));
 
@@ -1741,8 +1755,11 @@ mod tests {
 
         let [_, mut files] = ring_of_three(twice);
         files.engines = None;
+        let (alone, _) = files.from_the_minimum(1_000.0, 1e-4, true);
         let (row, _) = files.row_of_paths(1_000.0, 1e-4, true);
-        assert_eq!((row.status, row.ln_rate_error), ("approximate", None));
+        let found = row.other_places.unwrap();
+        assert_eq!((row.status, found.places.len()), ("approximate", 1));
+        assert_eq!((row.ln_rate, found.ln_factor), (alone.ln_rate, None));
         let [_, mut files] = ring_of_three(once);
         files.engines = None;
         let found = files.other_places(BETA, &OwnBend::default()).unwrap();

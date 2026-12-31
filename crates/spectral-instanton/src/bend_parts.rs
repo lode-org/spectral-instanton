@@ -46,12 +46,14 @@ const LEVELS: usize = 20;
 const FIRST_ORDER: f64 = 0.05;
 /// Time slices of the period for the harmonic states of a bend.
 const TURNS: usize = 400;
-/// Most in `ln κ` by which the harmonic states of the bends, from the places above, may
-/// differ from those in the determinant of the rate.
-const APART: f64 = 1.0;
+/// Most in `ln κ` that the bends may have in the determinant of the rate beyond their
+/// harmonic states from the places above. With more of them the parts here are too small.
+/// With fewer they are too large, which a bar may be.
+const MISSED: f64 = 1.0;
 /// Most and fewest intervals of the half orbit between the second derivatives that take
-/// this determinant apart. They double until it is that of the rate, and the bends stay,
-/// to within [`SETTLED`] in `ln κ`.
+/// this determinant apart. They double until the bends stay to within [`SETTLED`] in
+/// `ln κ`. The whole determinant needs more of them in the cold, for the motion along the
+/// orbit.
 const FINEST: usize = 128;
 const COARSEST: usize = 4;
 const SETTLED: f64 = 0.1;
@@ -73,17 +75,16 @@ pub(crate) struct Bends {
     pub equal: bool,
 }
 
-/// The parts of the two bends for the rate of `orbit`, whose fluctuations have the factor
-/// `log_determinant` in `ln κ`. An error where the bends cannot be followed along the orbit,
-/// and where the orbit is unstable against one of them: the harmonic rate then has no states
-/// that these could be compared with. The same holds where the bends have other harmonic
-/// states in the rate than here, as where they turn against the whole molecule on the way.
+/// The parts of the two bends for the rate of `orbit`. An error where the bends cannot be
+/// followed along the orbit, and where the orbit is unstable against one of them: the
+/// harmonic rate then has no states that these could be compared with. The same holds where
+/// the bends have more harmonic states in the rate than here, as where they turn against the
+/// whole molecule on the way.
 pub(crate) fn bend_parts<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
     orbit: &Orbit,
-    log_determinant: f64,
     saddle: &SaddleModes,
     bends: &Bends,
 ) -> Result<BendParts, SiError> {
@@ -133,18 +134,18 @@ pub(crate) fn bend_parts<P: Pes>(
     let (places, pairs): (Vec<Place>, Vec<Pair>) = places.into_iter().unzip();
     let here = harmonic_states(&places, beta)?;
     let parts = parts_of(&places, beta, bends.equal)?;
-    let rate = along.states_in_the_rate(orbit, log_determinant, [&pairs[0], &pairs[PLACES - 1]])?;
-    let apart = most_apart(here, rate);
+    let rate = along.states_in_the_rate(orbit, [&pairs[0], &pairs[PLACES - 1]])?;
+    let missed = most_above(rate, here);
     eprintln!(
-        "bends around the orbit: {:.4} and {:.4} from {PLACES} places, {:.4} and {:.4} in the rate, apart {apart:.4}",
+        "bends around the orbit: {:.4} and {:.4} from {PLACES} places, {:.4} and {:.4} in the rate, {missed:.4} missed",
         here[0], here[1], rate[0], rate[1],
     );
-    if apart <= APART {
+    if missed <= MISSED {
         return Ok(parts);
     }
     Err(SiError::runtime(format!(
-        "the harmonic states of the bends differ by {apart:.1} in ln kappa between the rate and \
-         the places where the bends were measured"
+        "the bends have more harmonic states in the rate than where they were measured, by \
+         {missed:.1} in ln kappa"
     )))
 }
 
@@ -310,12 +311,11 @@ impl<P: Pes> AlongOrbit<'_, P> {
         Ok(out)
     }
 
-    /// What both bends add to `ln κ` in the determinant of the rate, whose factor is
-    /// `log_determinant`. `pairs` are the bends near the two turning points of `orbit`.
+    /// What both bends add to `ln κ` in the determinant of the rate. `pairs` are the bends
+    /// near the two turning points of `orbit`.
     fn states_in_the_rate(
         &mut self,
         orbit: &Orbit,
-        log_determinant: f64,
         pairs: [&Pair; 2],
     ) -> Result<[f64; 2], SiError> {
         let mut known: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
@@ -334,24 +334,21 @@ impl<P: Pes> AlongOrbit<'_, P> {
             }
             let places: Vec<&[f64]> = known.values().map(|place| &place[..]).collect();
             let curvature = Curvature::through(&places, self.roots.len(), self.beta);
-            let whole = curvature.log_factor(self.rank + 1)?;
             let now = self.states_around(&curvature.motions()?, &ends, pairs);
-            if (whole - log_determinant).abs() <= SETTLED {
-                match (&before, now) {
-                    (Some(Ok(before)), Ok(now)) if most_apart(*before, now) <= SETTLED => {
-                        return Ok(now);
-                    }
-                    (Some(Err(_)), Err(error)) => return Err(error),
-                    (_, now) => before = Some(now),
+            if let (Some(Ok(before)), Ok(now)) = (&before, &now) {
+                if most_apart(*before, *now) <= SETTLED {
+                    return Ok(*now);
                 }
-            } else {
-                before = Some(now);
             }
+            before = Some(now);
             intervals *= 2;
         }
+        if let Some(Err(refusal)) = before {
+            return Err(refusal);
+        }
         Err(SiError::runtime(format!(
-            "second derivatives at {} places of the orbit do not give the determinant of the \
-             rate, so its harmonic states of the bends are not known",
+            "second derivatives at {} places of the orbit do not settle the harmonic states of \
+             the bends in the rate",
             FINEST + 1
         )))
     }
@@ -772,10 +769,15 @@ fn unstable() -> SiError {
 /// Largest difference between two pairs of bends: of the two together, and of each one in the
 /// order of size, so that no two differences cancel.
 fn most_apart(a: [f64; 2], b: [f64; 2]) -> f64 {
+    most_above(a, b).max(most_above(b, a))
+}
+
+/// Most by which `a` is above `b`, for one bend or for the two together.
+fn most_above(a: [f64; 2], b: [f64; 2]) -> f64 {
     let order = |[a, b]: [f64; 2]| [a.min(b), a.max(b)];
     let (a, b) = (order(a), order(b));
     let (one, other) = (a[0] - b[0], a[1] - b[1]);
-    one.abs().max(other.abs()).max((one + other).abs())
+    one.max(other).max(one + other)
 }
 
 /// What a harmonic motion with this half trace, real and imaginary part, adds to `ln κ`.
@@ -1057,6 +1059,14 @@ mod tests {
     }
 
     #[test]
+    fn only_states_that_the_places_miss_count() {
+        let missed = |rate, here| (1e3 * most_above(rate, here)).round() / 1e3;
+        assert_eq!(missed([-0.1, -0.1], [-1.31, -1.31]), 2.42);
+        assert!(missed([-3.3, -3.3], [-0.94, -0.94]) < 0.0);
+        assert_eq!(missed([-2.3, -0.7], [-1.5, -1.5]), 0.8);
+    }
+
+    #[test]
     fn a_displaced_bend_that_is_half_another_mode_is_refused() {
         let of = |kept: f64| Across {
             values: vec![1.0; 2],
@@ -1126,36 +1136,6 @@ mod tests {
         }
     }
 
-    /// The factor of the determinant for a rate of [`Springs`].
-    fn determinant(x_ts: &[f64], masses: &[f64], orbit: &Orbit) -> f64 {
-        let roots: Vec<f64> = masses.iter().map(|mass| mass.sqrt()).collect();
-        let weighted =
-            |x: &[f64]| -> Vec<f64> { x.iter().zip(&roots).map(|(x, r)| x * r).collect() };
-        let rank = rigid_motions(&weighted(x_ts), &roots, None)
-            .expect("the motions")
-            .len();
-        let mut along = AlongOrbit {
-            pes: &mut Springs,
-            beta: 1500.0,
-            rank,
-            reach: 1.0,
-            equal: true,
-            both_ways: false,
-            roots: roots.clone(),
-            points: &[],
-        };
-        let places: Vec<Vec<f64>> = (0..=FINEST)
-            .map(|j| {
-                let x = orbit.at(PI * j as f64 / FINEST as f64).expect("a place");
-                along.curvature(&weighted(&x)).expect("the derivatives")
-            })
-            .collect();
-        let places: Vec<&[f64]> = places.iter().map(|place| &place[..]).collect();
-        Curvature::through(&places, roots.len(), along.beta)
-            .log_factor(rank + 1)
-            .expect("the determinant")
-    }
-
     #[test]
     fn a_turned_molecule_and_two_bends_apart_give_the_same_parts() {
         let masses = [1.0, 12.0, 1.0].map(|mass| [mass * 1822.9; 3]).concat();
@@ -1185,21 +1165,7 @@ mod tests {
             };
             let coeff = [x_ts.clone(), along([0.0; 3])].concat();
             let orbit = Orbit::new(&coeff, 2, ChirpMap::plain(1.0).expect("map"));
-            let determinant = determinant(&x_ts, &masses, &orbit);
-            let parts = |determinant: f64| {
-                bend_parts(
-                    &mut Springs,
-                    &system,
-                    1500.0,
-                    &orbit,
-                    determinant,
-                    &saddle,
-                    &bends,
-                )
-            };
-            let refusal = parts(determinant + 0.5).expect_err("another rate");
-            assert!(refusal.to_string().contains("determinant"), "{refusal}");
-            parts(determinant).expect("the parts")
+            bend_parts(&mut Springs, &system, 1500.0, &orbit, &saddle, &bends).expect("the parts")
         };
         let one = parts([0.0, 0.0, 1.0], true);
         assert!(one.quartic > 0.05 && one.beside > 0.01, "{one:?}");

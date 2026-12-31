@@ -9,14 +9,11 @@
 //! costs no digits of a soft one.
 
 use crate::error::SiError;
-use crate::linalg::{eigenvectors, lu_logabs, solve_columns};
+use crate::linalg::{eigenvectors, solve_columns};
 use std::f64::consts::PI;
 
 /// Time slices of the half orbit. Numerov's rule has an error of the fourth order in them.
 const SLICES: usize = 128;
-/// Shift that takes the zero modes out of the determinant, as a part of `(2π/β)²`. A second
-/// one of twice the size removes the first order.
-const SHIFT: f64 = 3e-3;
 
 /// One motion around the orbit.
 #[derive(Clone, Debug)]
@@ -31,7 +28,6 @@ pub(crate) struct Motion {
 pub(crate) struct Curvature {
     d: usize,
     dt: f64,
-    beta: f64,
     slices: Vec<Vec<f64>>,
 }
 
@@ -65,27 +61,15 @@ impl Curvature {
         Self {
             d,
             dt: 0.5 * beta / SLICES as f64,
-            beta,
             slices,
         }
-    }
-
-    /// `ln κ` of the determinant, with `zeros` zero modes taken out as in the rate.
-    pub fn log_factor(&self, zeros: usize) -> Result<f64, SiError> {
-        let first = SHIFT * (2.0 * PI / self.beta).powi(2);
-        let at = |shift: f64| -> Result<f64, SiError> {
-            let free = self.eliminate(shift, [1.0, 1.0], false, false)?.log;
-            let held = self.eliminate(shift, [-1.0, -1.0], false, false)?.log;
-            Ok(free + held - zeros as f64 * (shift * self.beta.powi(2)).ln())
-        };
-        Ok(-0.5 * (2.0 * at(first)? - at(2.0 * first)?))
     }
 
     /// All motions around the orbit.
     pub fn motions(&self) -> Result<Vec<Motion>, SiError> {
         let d = self.d;
-        let to_first = self.eliminate(0.0, [1.0, -1.0], false, true)?.across;
-        let to_last = self.eliminate(0.0, [1.0, -1.0], true, true)?.across;
+        let to_first = self.across(false)?;
+        let to_last = self.across(true)?;
         let (values, vectors) = eigenvectors(&product(&to_first, &to_last, d), d)?;
         Ok((values.into_iter().zip(vectors))
             .map(|([re, im], first)| {
@@ -101,34 +85,23 @@ impl Curvature {
             .collect())
     }
 
-    /// Solve the half orbit from one end, or from the other if `back`. An end is even (1)
-    /// or odd (-1). With `solution`, the displacement at the first slice for each unit
-    /// displacement at the last end.
-    fn eliminate(
-        &self,
-        shift: f64,
-        ends: [f64; 2],
-        back: bool,
-        solution: bool,
-    ) -> Result<Eliminated, SiError> {
+    /// The displacement at the first slice for each unit displacement at the last turning
+    /// point, free at the first, or the other way round if `back`.
+    fn across(&self, back: bool) -> Result<Vec<f64>, SiError> {
         let (d, square) = (self.d, self.dt * self.dt);
         let plus = |diagonal: f64, factor: f64, slice: &[f64]| -> Vec<f64> {
             let mut out: Vec<f64> = slice.iter().map(|w| factor * square * w).collect();
-            for i in 0..d {
-                out[i * d + i] += diagonal + factor * square * shift;
-            }
+            out.iter_mut().step_by(d + 1).for_each(|w| *w += diagonal);
             out
         };
         let slice = |i: usize| &self.slices[if back { SLICES - 1 - i } else { i }][..];
-        let beside = |i: usize| plus(1.0, -1.0 / 12.0, slice(i));
         let mut pivot = Vec::new();
-        let mut last = Vec::new();
+        let mut last: Vec<f64> = Vec::new();
         let mut across: Option<Vec<f64>> = None;
-        let mut log = 0.0;
         for i in 0..SLICES {
-            let here = beside(i);
+            let here = plus(1.0, -1.0 / 12.0, slice(i));
             let mut row = plus(2.0, 10.0 / 12.0, slice(i));
-            for (at, end) in [(0, ends[0]), (SLICES - 1, ends[1])] {
+            for (at, end) in [(0, 1.0), (SLICES - 1, -1.0)] {
                 if i == at {
                     row.iter_mut().zip(&here).for_each(|(r, t)| *r -= end * t);
                 }
@@ -137,31 +110,17 @@ impl Curvature {
                 let step = solve_columns(&pivot, d, &here, d)?;
                 let taken = product(&last, &step, d);
                 row.iter_mut().zip(&taken).for_each(|(r, t)| *r -= t);
-                if solution {
-                    across = Some(match across {
-                        Some(before) => product(&before, &step, d),
-                        None => step,
-                    });
-                }
+                across = Some(match across {
+                    Some(before) => product(&before, &step, d),
+                    None => step,
+                });
             }
-            log += lu_logabs(&row, d)? - lu_logabs(&here, d)?;
             (pivot, last) = (row, here);
         }
-        if solution {
-            last.iter_mut().for_each(|t| *t *= 2.0);
-            let end = solve_columns(&pivot, d, &last, d)?;
-            across = across.map(|before| product(&before, &end, d));
-        }
-        Ok(Eliminated {
-            log,
-            across: across.unwrap_or_default(),
-        })
+        last.iter_mut().for_each(|t| *t *= 2.0);
+        let end = solve_columns(&pivot, d, &last, d)?;
+        Ok(across.map_or_else(Vec::new, |before| product(&before, &end, d)))
     }
-}
-
-struct Eliminated {
-    log: f64,
-    across: Vec<f64>,
 }
 
 fn product(a: &[f64], b: &[f64], d: usize) -> Vec<f64> {
@@ -177,6 +136,7 @@ fn product(a: &[f64], b: &[f64], d: usize) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linalg::lu_logabs;
 
     fn curvature(of: impl Fn(f64) -> Vec<f64>, d: usize, beta: f64) -> Curvature {
         let places: Vec<Vec<f64>> = (0..=16).map(|j| of(PI * j as f64 / 16.0)).collect();
@@ -207,13 +167,6 @@ mod tests {
         for (found, expected) in traces.iter().zip(expected) {
             assert!((found - expected).abs() < 1e-5, "{found} {expected}");
         }
-        let log = found.log_factor(1).expect("the determinant");
-        let expected = -[(0.5 * stiff * beta).sinh(), (0.5 * soft * beta).sinh()]
-            .into_iter()
-            .chain([(0.5 * turns * beta).sin()])
-            .map(|s| (2.0 * s).ln())
-            .sum::<f64>();
-        assert!((log - expected).abs() < 1e-2, "{log} {expected}");
     }
 
     #[test]
@@ -231,7 +184,21 @@ mod tests {
         let parts: f64 = (motions.iter())
             .map(|motion| -0.5 * (2.0 * motion.half_trace[0] - 2.0).ln())
             .sum();
-        let whole = found.log_factor(0).expect("the determinant");
+        // The same from second differences on the closed orbit.
+        let (n, d) = (256_usize, 2_usize);
+        let step = (beta / n as f64).powi(2);
+        let mut ring = vec![0.0; (n * d).pow(2)];
+        for i in 0..n {
+            let w = of(2.0 * PI * i as f64 / n as f64);
+            for a in 0..d {
+                let row = (i * d + a) * n * d;
+                ring[row + i * d + a] += 2.0;
+                ring[row + (i + 1) % n * d + a] -= 1.0;
+                ring[row + (i + n - 1) % n * d + a] -= 1.0;
+                (0..d).for_each(|b| ring[row + i * d + b] += step * w[a * d + b]);
+            }
+        }
+        let whole = -0.5 * lu_logabs(&ring, n * d).expect("the determinant");
         assert!((parts - whole).abs() < 1e-3, "{parts} {whole}");
     }
 }

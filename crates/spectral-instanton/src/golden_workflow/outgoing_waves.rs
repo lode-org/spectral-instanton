@@ -32,11 +32,12 @@ use rayon::prelude::*;
 use rgsafemath_core::{blue_norm2, exp_certified, ln_certified};
 use serde::Serialize;
 
-use super::coupled_levels::ReactantLevels;
+use super::coupled_levels::{Center, ReactantLevels};
 use super::diabatic::Diabatic;
 use super::known_rate::KnownRate;
 use crate::diabatic_states::Polynomial;
 use crate::error::SiError;
+use crate::linalg;
 use crate::units::KB_HARTREE;
 use crate::workflow::Refusal;
 
@@ -102,8 +103,8 @@ const COLDER: f64 = 0.8;
 
 /// What a file says about the outgoing waves of its states, or what they gave.
 pub(super) enum ByWaves {
-    /// The states have another number of coordinates, several wells or a rate that is known without
-    /// the waves.
+    /// The states have another number of coordinates, or a rate that is known without the waves. For
+    /// `any-coupling` they can also have several wells.
     NotThese,
     SwitchedOff,
     /// With the highest temperature that they hold for.
@@ -115,20 +116,34 @@ impl ByWaves {
         "outgoing_waves is off, so nothing has checked what comes back from the product";
 
     pub fn new(states: &Diabatic, temperatures: &[f64], is_on: bool) -> Self {
+        Self::when(Diabatic::can_have_waves, states, temperatures, is_on)
+    }
+
+    /// The same for one well only.
+    pub fn of_one_well(states: &Diabatic, temperatures: &[f64], is_on: bool) -> Self {
+        let can = |own: &Diabatic| own.has_one_well() && own.can_have_waves();
+        Self::when(can, states, temperatures, is_on)
+    }
+
+    fn when(
+        can: impl Fn(&Diabatic) -> bool,
+        states: &Diabatic,
+        temperatures: &[f64],
+        is_on: bool,
+    ) -> Self {
         // A coordinate that takes no part cancels in the rate.
         let without = states.without_spectators().ok().flatten();
         let states = without.as_ref().unwrap_or(states);
-        if !states.can_have_waves() {
+        if !can(states) {
             return Self::NotThese;
         }
         if !is_on {
             return Self::SwitchedOff;
         }
         let waves = states.waves();
-        let frequencies = &states.frequencies[0];
         let mut left = temperatures.to_vec();
         left.sort_by(|a, b| b.total_cmp(a));
-        let way = match waves.way_out(frequencies) {
+        let way = match waves.way_out() {
             Ok(way) => way,
             Err(error) => return Self::Widths(vec![(f64::INFINITY, Err(error))]),
         };
@@ -138,7 +153,7 @@ impl ByWaves {
             if found.last().is_some_and(is_near) {
                 continue;
             }
-            let widths = waves.widths(&way, frequencies, 1.0 / (KB_HARTREE * hottest));
+            let widths = waves.widths(&way, 1.0 / (KB_HARTREE * hottest));
             let is_done = widths.is_ok();
             found.push((hottest, widths));
             if is_done {
@@ -289,14 +304,35 @@ const THREE: Method = Method {
     ],
 };
 
-/// The states, with two or three masses in atomic units and the minimum of the reactant.
-#[derive(Clone, Copy)]
+/// A well of the reactant besides the lowest one.
+pub(super) struct OtherWell {
+    /// From the lowest minimum, mass-weighted.
+    place: Point,
+    /// Its lowest level above that minimum, from the frequencies.
+    level: f64,
+}
+
+impl OtherWell {
+    /// `minima` are those of the lowest well and of this one, in bohr.
+    pub fn new(minima: [&[f64]; 2], masses: &[f64], level: f64) -> Self {
+        let mut place = [0.0; 3];
+        for (i, mass) in masses.iter().enumerate() {
+            place[i] = (minima[1][i] - minima[0][i]) * mass.sqrt();
+        }
+        Self { place, level }
+    }
+}
+
+/// The states, with two or three masses in atomic units.
 pub(super) struct Waves<'a> {
     pub reactant: &'a Polynomial,
     pub product: &'a Polynomial,
     pub coupling: &'a Polynomial,
     pub masses: &'a [f64],
+    /// The lowest minimum of the reactant and the frequencies there.
     pub minimum: &'a [f64],
+    pub frequencies: &'a [f64],
+    pub others: Vec<OtherWell>,
 }
 
 /// The rate and the parts of its error.
@@ -385,7 +421,9 @@ fn no_rate(reason: &str) -> SiError {
 }
 
 impl Widths {
-    /// `ln k`, and the share of the levels in the last `within` of the energy.
+    /// `ln k`, and the share of the levels in the last `within` of the energy. A level in a well without
+    /// a way to the product has a rate of almost zero, which can come out below zero. The share has
+    /// also the sizes of these.
     fn rate(&self, beta: f64, within: f64) -> (f64, f64) {
         let lowest = self.levels[0];
         let weight = |level: &f64| exp_certified(-beta * (level - lowest));
@@ -396,8 +434,8 @@ impl Widths {
         let sum: f64 = parts.iter().sum();
         let high = self.levels.iter().zip(&parts);
         let high: f64 = high
-            .filter(|(level, _)| **level > last)
-            .map(|(_, own)| own)
+            .filter(|(level, own)| **level > last || **own < 0.0)
+            .map(|(_, own)| own.abs())
             .sum();
         (ln_certified(sum / partition), high / sum)
     }
@@ -784,7 +822,8 @@ impl Waves<'_> {
 
     /// The way of least action, on the lower one of both states, from the reactant to a place where
     /// the product lies below all of its wells and goes on falling.
-    pub fn way_out(&self, frequencies: &[f64]) -> Result<Way, SiError> {
+    pub fn way_out(&self) -> Result<Way, SiError> {
+        let frequencies = self.frequencies;
         let zero_point = 0.5 * frequencies.iter().sum::<f64>();
         let across = zero_point - 0.5 * frequencies.iter().copied().fold(f64::INFINITY, f64::min);
         let [reactant, product] = self.surfaces(&Axes::OWN);
@@ -891,23 +930,92 @@ impl Waves<'_> {
         Err(no_rate("the product has no way out"))
     }
 
+    /// The quadratic surface that reaches the energy `top` where the reactant does, on the mean over
+    /// the region of all wells. An ellipsoid with these half axes `a` in `d` coordinates has the
+    /// variances `a^2 / (d + 2)`.
+    fn center(&self, top: f64) -> Result<Center, SiError> {
+        let d = self.masses.len();
+        let [reactant, _] = self.surfaces(&Axes::OWN);
+        let directions = directions(d);
+        let farthest = self.others.iter().map(|well| blue_norm2(&well.place));
+        let mut size: f64 = farthest.fold(20.0, f64::max);
+        let is_open = |radius: f64| {
+            let mut own = directions.iter();
+            own.any(|way| reactant.at(way.map(|part| radius * part)) < top)
+        };
+        while is_open(size) {
+            size *= 1.15;
+            if size > 1e5 {
+                return Err(no_rate("the reactant is open"));
+            }
+        }
+        let cells = Cells::new(d);
+        let cell = size / cells.half[0] as f64;
+        let points = [0, 1, 2].map(|i| cells.points(i, cell));
+        let plane = [points[1].clone(), points[2].clone()];
+        let energies = (points[0].iter()).flat_map(|u| reactant.across(*u).on(&plane));
+        let inside: Vec<Point> = energies
+            .enumerate()
+            .filter(|(_, energy)| *energy < top)
+            .map(|(number, _)| {
+                let own = cells.cell(number);
+                [0, 1, 2].map(|i| points[i][own[i]])
+            })
+            .collect();
+        let count = inside.len() as f64;
+        let mean = [0, 1, 2].map(|i| inside.iter().map(|own| own[i]).sum::<f64>() / count);
+        let variance = |cell: usize| {
+            let (i, k) = (cell / d, cell % d);
+            let own = inside
+                .iter()
+                .map(|own| (own[i] - mean[i]) * (own[k] - mean[k]));
+            own.sum::<f64>() / count
+        };
+        let variances: Vec<f64> = (0..d * d).map(variance).collect();
+        let (squares, vectors) = linalg::eigh(&variances, d)?;
+        if !squares.iter().all(|square| *square > 0.0) {
+            return Err(no_rate("the reactant is too narrow for the grid"));
+        }
+        let hessian = (0..d * d).map(|cell| {
+            let (i, k) = (cell / d, cell % d);
+            let part = |n: usize| vectors[i * d + n] * vectors[k * d + n] / squares[n];
+            2.0 * top / (d + 2) as f64 * (0..d).map(part).sum::<f64>()
+        });
+        Ok(Center {
+            place: mean[..d].to_vec(),
+            hessian: hessian.collect(),
+        })
+    }
+
     /// The rates of the levels of the reactant that count up to `1 / hottest`.
-    pub fn widths(
-        &self,
-        way: &Way,
-        frequencies: &[f64],
-        hottest: f64,
-    ) -> Result<AllWidths, SiError> {
+    pub fn widths(&self, way: &Way, hottest: f64) -> Result<AllWidths, SiError> {
         let method = self.method();
+        let frequencies = self.frequencies;
         let zero_point = 0.5 * frequencies.iter().sum::<f64>();
         let least = 0.5 * frequencies.iter().copied().fold(f64::INFINITY, f64::min);
         let across = f64::from(u8::from(method.has_zero_point)) * (zero_point - least);
-        let top = way.high.max(zero_point) + across + method.top / hottest;
+        let highest = self.others.iter().map(|well| well.level);
+        let highest = highest.fold(way.high.max(zero_point), f64::max);
+        let top = highest + across + method.top / hottest;
+        let center = (!self.others.is_empty()).then(|| self.center(top));
+        let center = center.transpose()?;
         let levels = |run: &Settings| {
             let limit = run.functions + top - zero_point;
             let limit = limit.is_finite().then_some(limit);
-            let most = run.most_functions;
-            ReactantLevels::new(self.reactant, self.masses, self.minimum, top, limit, most)
+            // The functions that several wells share are not as close to the levels, so all of them
+            // are taken, as many for each well as for a single one.
+            let limit = limit.filter(|_| center.is_none());
+            let most = run.most_functions * (1 + self.others.len());
+            let center = center.as_ref();
+            ReactantLevels::new(
+                self.reactant,
+                self.masses,
+                self.minimum,
+                center,
+                top,
+                limit,
+                most,
+            )
         };
         let runs = &method.runs;
         let (main, step) = (levels(&runs[0])?, levels(&runs[1])?);
@@ -1121,7 +1229,9 @@ impl Frame {
         };
 
         let mut decay = 0.0;
-        let mut reactant_ends = 0.0;
+        let wells = waves.others.iter().map(|well| axes.parts(well.place));
+        let wells: Vec<Point> = wells.collect();
+        let mut reactant_ends = wells.iter().map(|well| well[0]).fold(0.0, f64::max);
         while decay < GONE {
             let above = a.across(reactant_ends).lowest(&plane, |own| own).1 - top;
             decay = match above > 0.0 {
@@ -1181,9 +1291,11 @@ impl Frame {
         let end = end.ok_or_else(|| no_rate("the outgoing wave does not die out on the grid"))?;
         let last = line + 0.3 * (end - line);
         let size = (distance + end - line).max(60.0).max(line);
+        let farthest = wells.iter().map(|well| blue_norm2(well));
+        let size = farthest.fold(size, f64::max);
         let reached = BOXES.iter().find_map(|larger| {
             let region = Region::new(waves.masses.len(), larger * size, end);
-            region.reached([a, b], last, top + REACHED)
+            region.reached([a, b], &wells, last, top + REACHED)
         });
         let reached = reached.ok_or_else(|| {
             no_rate("the region that the levels reach is open to more than one side, or too large")
@@ -1244,7 +1356,8 @@ impl Frame {
 struct Region {
     /// Places along each axis.
     points: [Vec<f64>; 3],
-    /// The cell of the minimum of the reactant.
+    cell: f64,
+    /// The cell of the lowest minimum of the reactant.
     middle: [usize; 3],
 }
 
@@ -1259,12 +1372,34 @@ impl Region {
             let own = (0..=2 * middle[i]).map(|k| (k as f64 - middle[i] as f64) * cell * size);
             own.take_while(|x| i > 0 || *x < end).collect()
         });
-        Self { points, middle }
+        Self {
+            points,
+            cell: cell * size,
+            middle,
+        }
     }
 
-    /// First and last place, along each axis, that a level below `top` reaches from the minimum of
-    /// the reactant. `None` when they are not all inside the box. The product ends at `last`.
-    fn reached(&self, [a, b]: [&Turned; 2], last: f64, top: f64) -> Option<[[f64; 2]; 3]> {
+    /// The cell of a place, or `None` outside the box.
+    fn cell_of(&self, place: Point) -> Option<[usize; 3]> {
+        let mut cell = self.middle;
+        for i in 0..3 {
+            let away = (place[i] / self.cell).round() as isize;
+            let own = cell[i].checked_add_signed(away)?;
+            cell[i] = (own < self.points[i].len()).then_some(own)?;
+        }
+        Some(cell)
+    }
+
+    /// First and last place, along each axis, that a level below `top` reaches from the lowest
+    /// minimum of the reactant and from its other `wells`. `None` when they are not all inside the
+    /// box. The product ends at `last`.
+    fn reached(
+        &self,
+        [a, b]: [&Turned; 2],
+        wells: &[Point],
+        last: f64,
+        top: f64,
+    ) -> Option<[[f64; 2]; 3]> {
         let of = |state: &Turned| -> Vec<Across<f64>> {
             self.points[0].iter().map(|u| state.across(*u)).collect()
         };
@@ -1278,9 +1413,12 @@ impl Region {
         }
         let sides = [0, 1, 2].map(|i| self.points[i].len());
         let number = |[i, j, k]: [usize; 3]| (i * sides[1] + j) * sides[2] + k;
-        let mut seen = vec![false; sides.iter().product()];
-        seen[number(self.middle)] = true;
         let mut open = VecDeque::from([self.middle]);
+        for well in wells {
+            open.push_back(self.cell_of(*well)?);
+        }
+        let mut seen = vec![false; sides.iter().product()];
+        open.iter().for_each(|cell| seen[number(*cell)] = true);
         let mut extent = self.middle.map(|own| [own, own]);
         while let Some(cell) = open.pop_front() {
             for i in 0..3 {
@@ -1684,16 +1822,15 @@ impl Grid {
             *decay += own(slice);
             *decay > NOTHING
         };
-        let lowest = |i: &usize| self.reactant[*i].energies[0];
-        let middle = (0..self.places.len())
-            .min_by(|i, k| lowest(i).total_cmp(&lowest(k)))
-            .unwrap_or(0);
+        let is_in = |slice: &Slice| slice.energies[0] < top;
+        let first = self.reactant.iter().position(is_in).unwrap_or(0);
+        let last = self.reactant.iter().rposition(is_in).unwrap_or(0);
         let (mut right, mut left) = (0.0, 0.0);
-        let mut after = self.reactant[middle..].iter();
+        let mut after = self.reactant[last..].iter();
         let after = after.position(|slice| is_out(&mut right, slice));
-        let mut before = self.reactant[..middle].iter();
+        let mut before = self.reactant[..first].iter();
         let before = before.rposition(|slice| is_out(&mut left, slice));
-        let end = after.map_or(self.places.len(), |own| middle + own);
+        let end = after.map_or(self.places.len(), |own| last + own);
         before.map_or(0, |own| own + 1)..end
     }
 
@@ -1889,10 +2026,8 @@ impl Grid {
             own.re * next.im - own.im * next.re
         });
         let flux = flux.sum::<f64>() / self.step;
-        if !(flux.is_finite() && flux >= 0.0) {
-            return Err(no_rate(
-                "the flux of an outgoing wave is no positive number",
-            ));
+        if !flux.is_finite() {
+            return Err(no_rate("the flux of an outgoing wave is no number"));
         }
 
         let mut overlaps = vec![c64::new(0.0, 0.0); all.len()];

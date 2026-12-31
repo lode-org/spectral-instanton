@@ -3061,9 +3061,165 @@ fn turned_states_have_the_exact_rate_of_their_one_coordinate() {
     }
 }
 
+/// A product of powers of two coordinates.
+fn mixed(coefficient: f64, own: [&str; 2], powers: [i32; 2]) -> Value {
+    json!({"coefficient": coefficient, "powers": {own[0]: powers[0], own[1]: powers[1]}})
+}
+
+/// The second well of the reactant lies behind the first one, seen from the crossing.
+fn two_wells_behind_each_other() -> Model {
+    Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![
+            term(0.4732431518019925, "x", 2),
+            term(0.8071041072535756, "x", 3),
+            term(0.35203060579171036, "x", 4),
+            term(0.14598792527187812, "y", 2),
+            mixed(-0.021395743316994325, ["x", "y"], [1, 1]),
+        ],
+        product: vec![
+            constant(0.01913162741067386),
+            term(-0.09250049880511871, "x", 1),
+            term(0.12150502668007407, "x", 2),
+            term(-0.0444990782334745, "x", 3),
+            term(0.14598792527187812, "y", 2),
+            mixed(-0.08321368270956433, ["x", "y"], [1, 1]),
+            term(0.030104257084554425, "y", 1),
+            mixed(0.14943489048131942, ["x", "y"], [2, 2]),
+        ],
+        coupling: vec![constant(1e-05)],
+        minima: json!([[0.0, 0.0], [-1.1208209264682254, -0.08213280927984179]]),
+        crossings: json!([[0.1264452914716721, 0.0]]),
+    }
+}
+
+/// Two more wells of the reactant to both sides of the way out. Their levels hardly reach the product.
+fn three_wells_side_by_side() -> Model {
+    Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![
+            term(0.15768724258730965, "x", 2),
+            term(0.007598213135664464, "x", 4),
+            mixed(0.016794876470829036, ["x", "y"], [1, 1]),
+            term(0.2507955861121125, "y", 2),
+            term(-0.3483272029334896, "y", 4),
+            term(0.12094694546301722, "y", 6),
+        ],
+        product: vec![
+            constant(0.022187398114252785),
+            term(-0.03505174510191899, "x", 1),
+            term(0.01871686488202237, "x", 2),
+            term(-0.0029906786439243462, "x", 3),
+            term(0.2507955861121125, "y", 2),
+            mixed(0.08172093319636732, ["x", "y"], [1, 1]),
+            term(-0.004028165450066836, "y", 1),
+            mixed(0.06719655228342682, ["x", "y"], [2, 2]),
+        ],
+        coupling: vec![constant(1e-05)],
+        minima: json!([
+            [0.0, 0.0],
+            [-0.06390778711917211, 1.2005338896900812],
+            [0.06390778711917211, -1.2005338896900812]
+        ]),
+        crossings: json!([[0.2917741740045592, 0.0]]),
+    }
+}
+
+/// Two wells of the reactant with three coupled coordinates.
+fn two_wells_in_three_coordinates() -> Model {
+    Model {
+        coordinates: json!(["x", "y", "z"]),
+        reactant: vec![
+            term(0.08218108404596729, "x", 2),
+            term(0.09400534160033495, "x", 3),
+            term(0.028517575470718107, "x", 4),
+            mixed(0.120681113283423, ["y", "z"], [1, 1]),
+            term(0.21092741878555465, "y", 2),
+            mixed(0.059215839684037465, ["x", "y"], [1, 1]),
+            term(0.20977729214170598, "z", 2),
+            mixed(0.0025125840529745995, ["x", "z"], [1, 1]),
+        ],
+        product: vec![
+            constant(0.026965814381399174),
+            term(-0.05062799466553755, "x", 1),
+            term(0.03068430419371513, "x", 2),
+            term(-0.005222494075484998, "x", 3),
+            term(0.21092741878555465, "y", 2),
+            mixed(0.03683386272165772, ["x", "y"], [1, 1]),
+            term(-0.03548971429915911, "y", 1),
+            mixed(0.026164674200594575, ["x", "y"], [2, 2]),
+            term(0.20977729214170598, "z", 2),
+            mixed(-0.15363857923254456, ["x", "z"], [1, 1]),
+            term(0.0025536705179225586, "z", 1),
+            mixed(0.06917614542672008, ["x", "z"], [2, 2]),
+        ],
+        coupling: vec![constant(1e-05)],
+        minima: json!([
+            [0.0, 0.0, 0.0],
+            [
+                -1.6420934131588734,
+                0.24810318538329257,
+                -0.06153066100305816
+            ]
+        ]),
+        crossings: json!([[0.3361099281896852, 0.0, 0.0]]),
+    }
+}
+
+/// The levels of all wells feed the waves in one calculation. The exact rates are those of a separate
+/// program on a grid, which takes the levels of all wells too.
+#[test]
+fn several_wells_have_the_exact_rate_from_one_calculation() {
+    let cases = [
+        (
+            "waves-two-wells",
+            two_wells_behind_each_other(),
+            vec![4.684353305583264, 3.8669254190436],
+            17.3947,
+        ),
+        (
+            "waves-three-wells",
+            three_wells_side_by_side(),
+            vec![7.053460444700577, 7.409771590454091],
+            9.4333,
+        ),
+        (
+            "waves-wells-of-three",
+            two_wells_in_three_coordinates(),
+            vec![7.661066600640502, 4.893881201084631, 5.547221493183909],
+            10.9025,
+        ),
+    ];
+    for (name, model, masses, exact) in cases {
+        let row = &model.run(name, &masses, &[300.0])["results"][0];
+        assert_eq!(row["status"], "ok", "{name} {row}");
+        assert_eq!(
+            row["known_rate"]["source"], "outgoing-waves",
+            "{name} {row}"
+        );
+        let away = (number(row, "ln_rate") - exact).abs();
+        assert!(away < number(row, "ln_rate_error"), "{name} {away} {row}");
+        assert!(number(row, "ln_rate_error") < 0.01, "{name} {row}");
+    }
+}
+
+/// The first well in the file can be the higher one.
+#[test]
+fn the_order_of_the_wells_changes_no_rate_from_the_outgoing_waves() {
+    let masses = [4.684353305583264, 3.8669254190436];
+    let mut model = two_wells_behind_each_other();
+    let rate = |name: &str, model: &Model| {
+        let row = model.run(name, &masses, &[300.0])["results"][0].clone();
+        assert_eq!(row["known_rate"]["source"], "outgoing-waves", "{row}");
+        number(&row, "ln_rate")
+    };
+    let own = rate("waves-wells", &model);
+    model.minima.as_array_mut().unwrap().reverse();
+    assert!((rate("waves-wells-reversed", &model) - own).abs() < 1e-9);
+}
+
 /// Three coupled coordinates whose product turns up again behind the crossing. It has a way out.
 fn three_that_turn_up_again() -> Model {
-    let mixed = |coefficient: f64, own: [&str; 2], powers: [i32; 2]| json!({"coefficient": coefficient, "powers": {own[0]: powers[0], own[1]: powers[1]}});
     Model {
         coordinates: json!(["x", "y", "z"]),
         reactant: vec![

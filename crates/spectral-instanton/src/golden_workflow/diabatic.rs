@@ -706,7 +706,7 @@ impl Diabatic {
         std::iter::once(&self.minimum).chain(&self.other_minima)
     }
 
-    fn minimum(&self, well: usize) -> &[f64] {
+    pub(super) fn minimum(&self, well: usize) -> &[f64] {
         match well {
             0 => &self.minimum,
             _ => &self.other_minima[well - 1],
@@ -2154,7 +2154,12 @@ impl Diabatic {
     }
 
     pub(super) fn has_one_well(&self) -> bool {
-        !self.lacks_wells && self.other_minima.is_empty()
+        self.has_all_wells() && self.other_minima.is_empty()
+    }
+
+    /// Whether this has every well that was found, see [`Self::as_listed`].
+    pub(super) fn has_all_wells(&self) -> bool {
+        !self.lacks_wells
     }
 
     /// The rate from the levels of both states, for two or three coordinates with one well and one

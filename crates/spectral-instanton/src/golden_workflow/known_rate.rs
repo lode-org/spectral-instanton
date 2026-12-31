@@ -8,7 +8,7 @@ use rgsafemath_core::ln_certified;
 
 use super::bound_to_bound::LevelAverage;
 use super::diabatic::Diabatic;
-use super::outgoing_waves::Waves;
+use super::outgoing_waves::{OtherWell, Waves};
 
 /// Factor that the rate of the first pass can be away from an average over the levels, besides the
 /// spread of its widths: up to 1.10 on the rows whose first pass is known. An instanton that is nearer
@@ -38,19 +38,33 @@ impl Diabatic {
     }
 
     /// Whether the outgoing waves can give the rate, when all coordinates differ between the states:
-    /// two or three of them, one well of the reactant and no closed form.
+    /// two or three of them, all wells of the reactant and no closed form.
     pub(super) fn can_have_waves(&self) -> bool {
-        matches!(self.masses.len(), 2 | 3) && self.has_one_well() && !self.is_harmonic()
+        matches!(self.masses.len(), 2 | 3) && self.has_all_wells() && !self.is_harmonic()
     }
 
     pub(super) fn waves(&self) -> Waves<'_> {
         let [reactant, product] = &self.states;
+        let energy = |well: &usize| reactant.energy(self.minimum(*well));
+        let wells = 0..self.frequencies.len();
+        let first = wells.clone().min_by(|a, b| energy(a).total_cmp(&energy(b)));
+        let first = first.unwrap_or(0);
+        let others = wells.filter(|well| *well != first).map(|well| {
+            let zero_point = 0.5 * self.frequencies[well].iter().sum::<f64>();
+            OtherWell::new(
+                [first, well].map(|well| self.minimum(well)),
+                &self.masses,
+                energy(&well) - energy(&first) + zero_point,
+            )
+        });
         Waves {
             reactant,
             product,
             coupling: &self.coupling,
             masses: &self.masses,
-            minimum: &self.minimum,
+            minimum: self.minimum(first),
+            frequencies: &self.frequencies[first],
+            others: others.collect(),
         }
     }
 

@@ -185,7 +185,7 @@ fn every_option_of_the_rate_takes_a_named_surface() {
     // The search of the uniform route stops at 150 K on this surface.
     let uniform = "route = \"uniform\"\nstrictness = \"production\"";
     let found = &rows(&barrier_with("barrier", uniform))[0];
-    assert_eq!(found["status"], "ok", "{found}");
+    assert_eq!(found["status"], "uncertain", "{found}");
     assert!(found["bend"].is_null(), "the default is off: {found}");
     let bar = found["stopping_bar"]["total"].as_f64().expect("bar")
         + direct[0]["stopping_bar"]["total"].as_f64().expect("bar");
@@ -658,7 +658,8 @@ fn the_report_gives_the_charge_or_why_it_is_not_known() {
     let csv = run(new, "no-charge", "[output]\nformat = \"csv\"", "");
     let mut lines = csv.lines();
     assert!(lines.next().expect("header").ends_with(
-        ",charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes"
+        ",charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,\
+         reactant_level_bar_stiff_modes"
     ));
     for line in lines {
         assert!(line.contains(&format!(",,{unknown},,,,")), "{line}");

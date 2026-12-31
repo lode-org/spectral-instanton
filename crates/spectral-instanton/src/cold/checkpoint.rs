@@ -1114,6 +1114,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         map,
         amplitude_mode,
         amplitude,
+        at_nodes: Default::default(),
     };
     require_stored_rate(&rate)?;
     Ok(rate)
@@ -1464,6 +1465,7 @@ mod tests {
             map: ColdMap::Plain,
             amplitude_mode: AmplitudeMode::Envelope,
             amplitude: 0.25,
+            at_nodes: Default::default(),
         }
     }
 

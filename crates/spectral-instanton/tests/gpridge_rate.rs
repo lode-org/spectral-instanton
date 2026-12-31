@@ -89,16 +89,16 @@ fn a_learned_curvature_gives_the_rate_of_the_surface() {
     assert!((rate - exact).abs() <= bar + own, "{rate} and {exact}");
 }
 
-/// A tantalum atom at `x` between four that are held, in a cell of 9 angstrom.
-fn cell(place: &Path, name: &str, x: f64) -> PathBuf {
+/// A moving atom at `x` between four of tantalum that are held, in a cell of 9 angstrom.
+fn cell(place: &Path, name: &str, (element, mass): (&str, f64), x: f64) -> PathBuf {
     let file = place.join(name);
     std::fs::write(
         &file,
         format!(
             "{name}\nspectral-instanton\n9.0 9.0 9.0\n90.0 90.0 90.0\n\n\n2\n4 1\n\
-             180.94788 180.94788\nTa\nCoordinates of Component 1\n1.5 1.6 1.4 1 0\n\
+             180.94788 {mass}\nTa\nCoordinates of Component 1\n1.5 1.6 1.4 1 0\n\
              4.6 4.5 1.5 1 1\n4.5 1.4 4.6 1 2\n1.4 4.6 4.5 1 3\n\
-             Ta\nCoordinates of Component 2\n{x} 3.0 3.0 0 4\n"
+             {element}\nCoordinates of Component 2\n{x} 3.0 3.0 0 4\n"
         ),
     )
     .expect("write the cell");
@@ -163,8 +163,11 @@ fn serve(listener: UnixListener) {
     }
 }
 
-/// The rows of the ladder on that double well.
-fn ladder(name: &str, temperatures: &str, noise: &str) -> Value {
+const TANTALUM: (&str, f64) = ("Ta", 180.94788);
+const HYDROGEN: (&str, f64) = ("H", 1.007_825_03);
+
+/// The rows of the ladder on that double well, and the exit status.
+fn ladder(name: &str, atom: (&str, f64), temperatures: &str, noise: &str) -> (Value, Option<i32>) {
     let place = directory(name);
     let socket = place.join("worker.sock");
     let _ = std::fs::remove_file(&socket);
@@ -178,17 +181,19 @@ fn ladder(name: &str, temperatures: &str, noise: &str) -> Value {
         .arg("--dft-sock")
         .arg(&socket)
         .arg("--reactant")
-        .arg(cell(&place, "reactant.con", 2.4))
+        .arg(cell(&place, "reactant.con", atom, 2.4))
         .arg("--saddle")
-        .arg(cell(&place, "saddle.con", 3.0))
+        .arg(cell(&place, "saddle.con", atom, 3.0))
         .arg("--product")
-        .arg(cell(&place, "product.con", 3.6))
+        .arg(cell(&place, "product.con", atom, 3.6))
         .arg("--out")
         .arg(&place)
         .output()
         .expect("run si-gpridge-cpmd");
     let errors = String::from_utf8_lossy(&output.stderr);
-    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {errors}"))
+    let rows =
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {errors}"));
+    (rows, output.status.code())
 }
 
 /// Harmonic quantum transition state rate of the double well, as ln(k / s^-1). Its two
@@ -207,7 +212,12 @@ fn double_well_ln_k(kelvin: f64) -> f64 {
 #[ignore = "needs GPR_CAPI"]
 fn the_dft_ladder_prints_the_rate_of_the_surface_inside_its_bar() {
     for noise in ["1e-7", "1e-5", "1.94469e-4"] {
-        let rows = ladder(&format!("gpridge-ladder-{noise}"), "1500,600", noise);
+        let (rows, _) = ladder(
+            &format!("gpridge-ladder-{noise}"),
+            TANTALUM,
+            "1500,600",
+            noise,
+        );
         assert_eq!(rows.as_array().map(Vec::len), Some(2), "{rows}");
         for row in rows.as_array().unwrap() {
             let number = |key: &str| row[key].as_f64().unwrap_or_else(|| panic!("{key}: {row}"));
@@ -221,10 +231,73 @@ fn the_dft_ladder_prints_the_rate_of_the_surface_inside_its_bar() {
     }
 }
 
+/// Instanton rates of hydrogen in this double well from quadrature along its orbit, as
+/// ln(k / s^-1). Its crossover temperature is 158.6 K.
+const BELOW: [(u32, f64); 4] = [
+    (155, 24.328_26),
+    (150, 24.059_57),
+    (140, 23.645_08),
+    (120, 23.272_71),
+];
+
+fn assert_holds_the_rate_below(row: &Value) {
+    let (_, exact) = BELOW
+        .into_iter()
+        .find(|(kelvin, _)| row["temperature_K"] == json!(kelvin))
+        .expect("a temperature of the table");
+    assert_eq!(row["regime"], "instanton", "{row}");
+    assert_eq!(row["status"], "uncertain", "{row}");
+    let gap = row["ln_k_s"].as_f64().expect("a rate") - exact;
+    assert!(
+        gap.abs() <= row["ln_k_bar"].as_f64().expect("a bar"),
+        "gap {gap:e}: {row}"
+    );
+}
+
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn the_dft_ladder_keeps_its_rates_when_a_temperature_is_refused() {
+    // From 120 to 100 K the rate rises, and such a row is refused.
+    let (rows, code) = ladder("gpridge-ladder-below", HYDROGEN, "140,120,100", "1e-6");
+    let rows = rows.as_array().unwrap();
+    assert_eq!((rows.len(), code), (3, Some(0)), "{rows:?}");
+    for row in &rows[..2] {
+        assert_holds_the_rate_below(row);
+        assert!(row["ln_k_bar"].as_f64().unwrap() < 0.3, "{row}");
+    }
+    assert_eq!(rows[2]["status"], "refused", "{rows:?}");
+    assert!(rows[2]["ln_k_s"].is_null(), "{rows:?}");
+    assert!(!rows[2]["refusal"].as_str().unwrap().is_empty(), "{rows:?}");
+}
+
+/// Each orbit adds forces near the saddle and moves its learned curvatures. At 140 K they
+/// have moved ln k by 0.26, more than one deviation of the fit and the noise allow.
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn the_dft_ladder_knows_how_far_an_orbit_can_move_the_saddle() {
+    let (rows, _) = ladder(
+        "gpridge-ladder-moved",
+        HYDROGEN,
+        "155,150,140",
+        "1.94469e-4",
+    );
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    rows.iter().for_each(assert_holds_the_rate_below);
+}
+
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn the_dft_ladder_without_a_rate_says_so_in_its_exit_status() {
+    let (rows, code) = ladder("gpridge-ladder-refused", HYDROGEN, "20", "1.94469e-4");
+    assert_eq!(rows[0]["status"], "refused", "{rows}");
+    assert_eq!(code, Some(3), "{rows}");
+}
+
 #[test]
 #[ignore = "needs GPR_CAPI"]
 fn the_dft_ladder_prints_the_version_of_the_library() {
-    let rows = ladder("gpridge-ladder", "10000", "1e-6");
+    let (rows, _) = ladder("gpridge-ladder", TANTALUM, "10000", "1e-6");
 
     let (mut major, mut minor) = (0, 0);
     unsafe {

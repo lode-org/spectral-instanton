@@ -1402,7 +1402,8 @@ pub enum SiError {
     },
     /// The transition-state product in ln κ and the Hill surface are not the
     /// same model. `shift` is the trained product minus the product taken
-    /// before that surface was trained. A Hill gap does not measure it.
+    /// before that surface was trained, and larger than the error of that one.
+    /// A Hill gap does not measure it.
     InconsistentTsProduct {
         shift: f64,
     },
@@ -2794,7 +2795,7 @@ impl fmt::Display for SiError {
             ),
             SiError::InconsistentTsProduct { shift } => write!(
                 f,
-                "transition-state product and the Hill surface differ by {shift}"
+                "transition-state product and the Hill surface differ by {shift}, more than the error of the first"
             ),
             SiError::GridCeiling { requested, ceiling } => write!(
                 f,

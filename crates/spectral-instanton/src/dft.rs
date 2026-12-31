@@ -1090,10 +1090,43 @@ pub fn reactant_log_2sinh(eigenvalues: &[f64], beta: f64, rigid: usize) -> Resul
     Ok(sum)
 }
 
+/// How far the learned curvature `curvature` at `x` along the unit vector `u` is from the
+/// slope of the learned force between `x - step u` and `x + step u`.
+///
+/// Forces bought at both ends fix that slope. The curvature between them is the choice of
+/// the fit, and it can be off by several posterior deviations, because these take the
+/// fitted lengths of the kernel for known.
+#[cfg(feature = "gpridge")]
+fn curvature_beside_its_slope<O: Pes>(
+    pes: &mut GpCurvaturePes<O>,
+    x: &[f64],
+    u: &[f64],
+    step: f64,
+    curvature: f64,
+) -> Result<f64, SiError> {
+    let d = x.len();
+    let ends: Vec<f64> = [-step, step]
+        .iter()
+        .flat_map(|side| x.iter().zip(u).map(move |(&c, &a)| c + side * a))
+        .collect();
+    pes.set_phase(Phase::Surrogate);
+    let forces = pes.try_evaluate(&ends, 2, d, 1)?;
+    let gradient = forces
+        .gradient
+        .as_ref()
+        .ok_or_else(|| SiError::runtime("the learned surface gave no gradient"))?;
+    let rise: f64 = (0..d).map(|a| u[a] * (gradient[d + a] - gradient[a])).sum();
+    let beside = (curvature - rise / (2.0 * step)).abs();
+    if !beside.is_finite() {
+        return Err(SiError::NonFiniteCurvature);
+    }
+    Ok(beside)
+}
+
 /// Error of `Σ ln(2 sinh(β ω / 2))` over the stable motions of a learned Hessian at `x`,
-/// to first order: its posterior deviation, and the force noise of a curvature
-/// (`curvature_noise`, `sigma / delta`) in each motion, as in
-/// [`ActiveRefineOutcome::err_u_sum`]. The first `skipped` motions are left out.
+/// to first order: its posterior deviation, and in each motion the noise of a curvature
+/// from forces `step` away, `gradient_noise / step`, and what the learned curvature is
+/// beside the slope of the force over that step. The first `skipped` motions are left out.
 #[cfg(feature = "gpridge")]
 pub fn learned_log_2sinh_error<O: Pes>(
     pes: &mut GpCurvaturePes<O>,
@@ -1102,10 +1135,12 @@ pub fn learned_log_2sinh_error<O: Pes>(
     spectrum: &crate::index::VibrationalSpectrum,
     beta: f64,
     skipped: usize,
-    curvature_noise: f64,
+    gradient_noise: f64,
+    step: f64,
 ) -> Result<f64, SiError> {
     let d = x.len();
     let mut weight = vec![0.0; d * d];
+    let mut beside = 0.0;
     let motions = spectrum
         .eigenvalues
         .iter()
@@ -1122,9 +1157,16 @@ pub fn learned_log_2sinh_error<O: Pes>(
                 weight[a * d + b] += slope * mode[a] * mode[b] / (masses[a] * masses[b]).sqrt();
             }
         }
+        let mut along: Vec<f64> = mode.iter().zip(masses).map(|(v, m)| v / m.sqrt()).collect();
+        let length = along.iter().map(|v| v * v).sum::<f64>().sqrt();
+        along.iter_mut().for_each(|v| *v /= length);
+        let square = length * length;
+        beside +=
+            slope * square * curvature_beside_its_slope(pes, x, &along, step, eigenvalue / square)?;
     }
     let trace: f64 = weight.iter().step_by(d + 1).sum();
-    let error = pes.hessian_trace_variance(x, &weight)?.sqrt() + trace * curvature_noise;
+    let error =
+        pes.hessian_trace_variance(x, &weight)?.sqrt() + trace * gradient_noise / step + beside;
     if !error.is_finite() {
         return Err(SiError::NonFiniteCurvature);
     }
@@ -1350,8 +1392,9 @@ fn reduced_hyperbolic(arg: f64, positive: bool) -> Result<f64, SiError> {
 ///
 /// `settled` is true only when the loop met its ratio. Exhaustion is
 /// [`SiError::UnsettledCurvature`], not an Ok report that forces `settled`.
-/// `err_u_sum` adds every direction's deviation of the learned force slope and the
-/// finite-difference force noise `slope * sigma / delta` on that pass.
+/// `err_u_sum` adds every direction's deviation of the learned force slope, the
+/// finite-difference force noise `slope * sigma / delta`, and what the learned curvature
+/// is beside that slope, on that pass.
 #[cfg(feature = "gpridge")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActiveRefineOutcome {
@@ -1473,7 +1516,8 @@ pub fn active_curvature_refine<O: Pes>(
             // sum: a zero GP residual is not a zero Hill tail.
             let gp_err = slope * std_c;
             let force_noise = hill_force_noise(slope, gradient_noise, delta_step)?;
-            let err_u = gp_err + force_noise;
+            let beside = curvature_beside_its_slope(pes, center, &u, delta_step, mean_c)?;
+            let err_u = gp_err + force_noise + slope * beside;
             let tol_u = action_tolerance() / (d as f64) + force_noise;
             let ratio = gp_err / tol_u;
             if !(err_u.is_finite() && ratio.is_finite()) {
@@ -1598,13 +1642,7 @@ pub fn certify_hill_gap(gap: f64, noise_allowance: f64) -> Result<HillCertificat
     if !gap.is_finite() {
         return Err(SiError::NonFiniteCurvature);
     }
-    let bar = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
-    if gap < 0.0
-        || !bar.is_finite()
-        || bar <= 0.0
-        || !noise_allowance.is_finite()
-        || noise_allowance <= 0.0
-    {
+    if gap < 0.0 || !noise_allowance.is_finite() || noise_allowance <= 0.0 {
         return Err(SiError::value(
             "hill certification received a negative gap or an unusable allowance",
         ));
@@ -1614,11 +1652,7 @@ pub fn certify_hill_gap(gap: f64, noise_allowance: f64) -> Result<HillCertificat
             "Hill grid gap exceeds the surrogate noise allowance",
         ));
     }
-    if gap <= bar {
-        Ok(HillCertification::Certified)
-    } else {
-        Ok(HillCertification::SurrogateNoiseLimited)
-    }
+    Ok(certification_of(gap))
 }
 
 /// `trained − stale`. Both products have to be finite.
@@ -1656,14 +1690,16 @@ fn published_ln_kappa_bar_with_shift(
 /// `stale_log_2sinh` is the product from before orbit training.
 /// `trained_log_2sinh` is the product on the Hill surface. They cancel in
 /// ln k, so a Hill gap of zero does not see the difference. The absolute
-/// shift is added to the published bar. A shift whose magnitude exceeds
-/// [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`] is
-/// [`SiError::InconsistentTsProduct`]. At β = 3157.75 one stable eigenvalue
-/// moving from `1e-4` to `1.21e-4` shifts ln κ by `1.578875`. That split is
-/// the refusal, including when every `err_u` is zero, the Hill gap is zero,
-/// and `--gradient-noise 0` would make [`certify_hill_gap`] return
-/// [`HillCertification::Certified`] on a bar of `5e-8` that omits the shift.
-/// A smaller shift stays in the bar and can still certify.
+/// shift is added to the published bar.
+///
+/// More forces move the product, by about what was not known of it:
+/// `saddle_error`, the error of the product from before training
+/// ([`learned_log_2sinh_error`]). A larger shift is
+/// [`SiError::InconsistentTsProduct`], because that error was then too small.
+///
+/// `noise_allowance` is for the gap of the Hill grids. The published bar also
+/// holds what is not known of the curvatures, and decides only between
+/// [`HillCertification::Certified`] and [`HillCertification::SurrogateNoiseLimited`].
 pub fn certify_ts_surface(
     hill_gap: f64,
     noise_allowance: f64,
@@ -1671,14 +1707,29 @@ pub fn certify_ts_surface(
     krylov_allowance: f64,
     stale_log_2sinh: f64,
     trained_log_2sinh: f64,
+    saddle_error: f64,
 ) -> Result<(HillCertification, f64), SiError> {
+    if !(saddle_error.is_finite() && saddle_error >= 0.0) {
+        return Err(SiError::value(
+            "the error of the saddle product is not a finite number from zero up",
+        ));
+    }
     let shift = saddle_product_shift(stale_log_2sinh, trained_log_2sinh)?;
-    if shift.abs() > crate::hill::LN_KAPPA_CERTIFICATION_BAR {
+    if shift.abs() > saddle_error {
         return Err(SiError::InconsistentTsProduct { shift });
     }
+    certify_hill_gap(hill_gap, noise_allowance)?;
     let published =
         published_ln_kappa_bar_with_shift(hill_gap, refinement_err_u, krylov_allowance, shift)?;
-    Ok((certify_hill_gap(published, noise_allowance)?, published))
+    Ok((certification_of(published), published))
+}
+
+fn certification_of(bar: f64) -> HillCertification {
+    if bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR {
+        HillCertification::Certified
+    } else {
+        HillCertification::SurrogateNoiseLimited
+    }
 }
 
 /// Instanton certification from the pre-orbit spectrum and the trained one.
@@ -1703,6 +1754,7 @@ pub fn certify_production_saddle(
     beta: f64,
     pre_eigenvalues: &[f64],
     trained_eigenvalues: &[f64],
+    saddle_error: f64,
     orbit_charge: Option<f64>,
 ) -> Result<(HillCertification, f64), SiError> {
     let (stale, _) = spectrum_log_2sinh(pre_eigenvalues, beta, 1)?;
@@ -1714,6 +1766,7 @@ pub fn certify_production_saddle(
         krylov_allowance,
         stale,
         trained,
+        saddle_error,
     )?;
     let Some(charge) = orbit_charge else {
         return Ok((HillCertification::Incomplete, published));
@@ -1727,7 +1780,7 @@ pub fn certify_production_saddle(
     if !grown.is_finite() {
         return Err(SiError::NonFiniteCurvature);
     }
-    Ok((certify_hill_gap(grown, noise_allowance)?, grown))
+    Ok((certification_of(grown), grown))
 }
 
 /// Published ln κ bar: the Hill grid gap, every refinement `err_u`, and the
@@ -2368,16 +2421,15 @@ mod tests {
             certify_hill_gap(0.0, allowance).expect("gap alone"),
             HillCertification::Certified
         ));
-        let split = certify_ts_surface(0.0, allowance, &err_u, allowance, stale, trained);
+        let split = certify_ts_surface(0.0, allowance, &err_u, allowance, stale, trained, 0.5);
         assert!(matches!(
             split,
             Err(SiError::InconsistentTsProduct { shift }) if (shift - 1.578875).abs() < 1.0e-9
         ));
-        assert!(!matches!(split, Ok((HillCertification::Certified, _))));
         // Equal products are one surface. Production passes the pre-orbit
         // spectrum and the trained spectrum, not this pair.
         let (same, published) =
-            certify_ts_surface(0.0, allowance, &err_u, allowance, trained, trained)
+            certify_ts_surface(0.0, allowance, &err_u, allowance, trained, trained, 0.0)
                 .expect("one surface");
         assert!(same.accepted());
         let bare = published_ln_kappa_bar(0.0, &err_u, allowance).expect("no shift");
@@ -2401,13 +2453,29 @@ mod tests {
             beta,
             &pre,
             &trained,
+            1.5,
             Some(0.0),
         );
         assert!(matches!(
             split,
             Err(SiError::InconsistentTsProduct { shift }) if (shift - 1.578875).abs() < 1.0e-9
         ));
-        assert!(!matches!(split, Ok((HillCertification::Certified, _))));
+
+        // The same shift is what more forces can do where so much was open before.
+        let (cert, published) = certify_production_saddle(
+            0.0,
+            allowance,
+            &err_u,
+            allowance,
+            beta,
+            &pre,
+            &trained,
+            1.6,
+            Some(0.0),
+        )
+        .expect("inside the error of the saddle");
+        assert_eq!(cert, HillCertification::SurrogateNoiseLimited);
+        assert!((published - bare - 1.578875).abs() < 1.0e-9, "{published}");
 
         let nudged = [-1.0, 1.0e-4 + 1.27e-14];
         let (stale, _) = spectrum_log_2sinh(&pre, beta, 1).expect("pre");
@@ -2423,6 +2491,7 @@ mod tests {
             beta,
             &pre,
             &nudged,
+            1.0e-6,
             Some(0.0),
         )
         .expect("tiny shift");
@@ -2830,9 +2899,13 @@ mod tests {
         assert!((krylov - 1.44e-2).abs() < 5.0e-4, "krylov {krylov}");
         assert!((published - 5.9e-2).abs() < 1.0e-3, "published {published}");
         assert!(published > crate::hill::LN_KAPPA_CERTIFICATION_BAR);
-        let alone = certify_hill_gap(hill_gap, krylov).expect("gap alone");
-        assert!(alone.accepted());
-        let err = certify_hill_gap(published, krylov).expect_err("sum exceeds the allowance");
+        let (cert, bar) =
+            certify_ts_surface(hill_gap, krylov, &[err_u], krylov, 0.0, 0.0, 0.0).expect("a bar");
+        assert_eq!(cert, HillCertification::SurrogateNoiseLimited);
+        assert_eq!(bar, published);
+        // The gap of the grids has the allowance to itself.
+        let err = certify_ts_surface(krylov + krylov, krylov, &[err_u], krylov, 0.0, 0.0, 0.0)
+            .expect_err("the grids disagree");
         assert!(matches!(
             err,
             SiError::Runtime(ref msg)
@@ -2841,7 +2914,7 @@ mod tests {
     }
 
     #[test]
-    fn proton_force_noise_in_the_published_bar_is_refused() {
+    fn proton_force_noise_in_the_published_bar_is_not_certified() {
         let mass = 1822.8885;
         let sigma = 1.0816637158050408e-6;
         let beta = 1.0 / (crate::KB_DEFAULT * 100.0);
@@ -2860,6 +2933,7 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            0.0,
             Some(0.0),
         )
         .expect("gap 0 and err_u 0");
@@ -2869,7 +2943,7 @@ mod tests {
         assert!((published - (force + krylov)).abs() <= 1.0e-18);
         assert!(published > crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         assert!(published > krylov);
-        let err = certify_production_saddle(
+        let (cert, bar) = certify_production_saddle(
             0.0,
             krylov,
             &[force],
@@ -2877,14 +2951,12 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            0.0,
             Some(0.0),
         )
-        .expect_err("force noise exceeds the allowance");
-        assert!(matches!(
-            err,
-            SiError::Runtime(ref msg)
-                if msg == "Hill grid gap exceeds the surrogate noise allowance"
-        ));
+        .expect("a bar above the allowance is no refusal");
+        assert_eq!(cert, HillCertification::SurrogateNoiseLimited);
+        assert_eq!(bar, published);
     }
 
     #[test]
@@ -2941,6 +3013,7 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            0.0,
             Some(0.0),
         )
         .expect("bar without the orbit");
@@ -2952,6 +3025,7 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            0.0,
             Some(charge),
         )
         .expect("bar with the orbit");
@@ -2965,6 +3039,7 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            0.0,
             None,
         )
         .expect("no residual");
@@ -2984,6 +3059,7 @@ mod tests {
                 1.0,
                 &[-1.0, 1.0],
                 &[-1.0, 1.0],
+                0.0,
                 Some(charge),
             )
             .expect_err("certificate");

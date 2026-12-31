@@ -940,7 +940,8 @@ impl Molecule {
         let known = self.minimum_error(beta);
         let found = found.and_then(|found| known.clone().map(|_| found));
         let unit = 2.0 * ln_certified(coupling.abs()) - ln_certified(AU_TIME_S);
-        let more = self.file_error(beta) + self.wells_error(beta) + known.unwrap_or(0.0);
+        // The levels are those of a reactant with one minimum, so no image is a well of its own.
+        let more = self.file_error(beta) + self.sharing_error(beta) + known.unwrap_or(0.0);
         let more = [unit, more + row.noise_bar.unwrap_or(0.0)];
         let warnings = [
             self.found[0].warning("the reactant", "its minimum", beta),

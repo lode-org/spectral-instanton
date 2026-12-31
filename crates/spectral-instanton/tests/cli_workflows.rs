@@ -910,6 +910,11 @@ fn the_uniform_route_is_refused_where_it_does_not_apply() {
             "determinant setting",
         ),
         ("orbit = \"direct\"", proton, "orbit setting"),
+        (
+            "returns_by_trajectories = true",
+            proton,
+            "returns_by_trajectories needs",
+        ),
         ("", eckart, "proton, cbe, rgpot or potlibc"),
     ] {
         std::fs::write(

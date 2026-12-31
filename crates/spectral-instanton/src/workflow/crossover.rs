@@ -13,6 +13,7 @@ use super::{
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
 use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
+use crate::cbe::SaddleModes;
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
@@ -58,6 +59,9 @@ pub struct CrossoverSummary {
     /// The path from the saddle out to the separate species. `null` where every
     /// row is too warm for it, or without a level of the reactants.
     pub path: Option<PathSummary>,
+    /// The vibrations of the saddle.
+    #[serde(skip)]
+    pub(super) saddle: Option<SaddleModes>,
 }
 
 /// The path that gives the wave beside the barrier. Its calls are among
@@ -792,6 +796,7 @@ pub(super) fn add_uniform<P: Pes>(
             }
         }
     }
+    summary.saddle = Some(modes);
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
 }

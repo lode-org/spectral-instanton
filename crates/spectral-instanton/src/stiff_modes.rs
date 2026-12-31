@@ -1071,7 +1071,7 @@ impl<P: Pes> Problem<'_, '_, P> {
                 .collect();
             let columns = from_columns(&columns, state.y.len());
             volume = (linalg::eigvalsh(&gram(&columns, k, &columns, k), k)?.iter())
-                .map(|v| rgsafemath_core::ln_certified(v))
+                .map(|v| rgsafemath_core::ln_certified(*v))
                 .sum();
         }
         let sum = -state.action - 0.5 * (state.log_det + even.0 + odd.0)

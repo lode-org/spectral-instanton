@@ -509,7 +509,7 @@ impl Golden {
         }
         let reactant = &mut joined.errors.reactant;
         *reactant =
-            rgsafemath_core::hypot_certified(reactant, self.change_by_unlisted(joined.weight));
+            rgsafemath_core::hypot_certified(*reactant, self.change_by_unlisted(joined.weight));
         joined
     }
 

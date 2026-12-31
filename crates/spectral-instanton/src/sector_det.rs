@@ -4125,7 +4125,7 @@ where
                     "the matched Wronskian lost a nonzero direction",
                 ));
             }
-            log_product += rgsafemath_core::ln_certified(s);
+            log_product += rgsafemath_core::ln_certified(*s);
         }
         TwoFloat::from(log_product)
     };
@@ -4288,7 +4288,7 @@ where
                     "the matched Wronskian lost a nonzero direction",
                 ));
             }
-            log_product += rgsafemath_core::ln_certified(s);
+            log_product += rgsafemath_core::ln_certified(*s);
         }
         TwoFloat::from(log_product)
     };
@@ -5785,7 +5785,7 @@ fn inverse_growth_size(
                 largest = largest.max(twofloat_abs_upper(*value)?);
             }
             // An underflow must not make the bound zero.
-            let scale = rgsafemath_core::exp_certified(scale).max(f64::MIN_POSITIVE);
+            let scale = rgsafemath_core::exp_certified(*scale).max(f64::MIN_POSITIVE);
             total = widened_nonnegative_sum(total, outward_mul(largest, scale));
         }
         Ok(outward_mul(total, widen))
@@ -8934,7 +8934,7 @@ where
         sums: &[Vec<f64>],
         periodic: &[Vec<f64>],
         finest: Option<&CurvatureRecord>,
-        divided: bool,
+        _divided: bool,
         measured: Option<ProductNoise>,
     ) -> Result<f64, SiError> {
         let noise = if self.pes.noise_is_open() {

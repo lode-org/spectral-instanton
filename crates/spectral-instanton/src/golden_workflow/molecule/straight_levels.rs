@@ -783,7 +783,7 @@ impl Gaps {
     fn integral(&self, beta: f64) -> Result<[f64; 2], SiError> {
         let known = self.bins.iter().filter(|[weight, _]| *weight > 0.0);
         let known: Vec<[f64; 2]> = known
-            .map(|[weight, product]| [rgsafemath_core::ln_certified(weight), product / weight])
+            .map(|[weight, product]| [rgsafemath_core::ln_certified(*weight), product / weight])
             .collect();
         // `ln`, mean and variance of the gap in the weights at a real time.
         let at = |time: f64| {

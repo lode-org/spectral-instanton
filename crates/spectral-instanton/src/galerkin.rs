@@ -1646,7 +1646,7 @@ pub fn certify_cosine_galerkin_index_whole_space<P: Pes>(
         };
         weights.push(weight);
         for mode in 0..k_count {
-            cosines.push(rgsafemath_core::cos_certified(theta * exact_integer(mode)?));
+            cosines.push((theta * exact_integer(mode)?).cos());
         }
     }
     let mut x = vec![Interval::ZERO; nodes * d];

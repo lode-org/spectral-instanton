@@ -1105,7 +1105,7 @@ impl<'a> RealTime<'a> {
     /// `ln C`.
     fn log(&self, path: &Path) -> c64 {
         let coupling = self.coupling.derivatives(self.hop(path), 0..1)[0][0];
-        path.log_factor * 0.5 - path.action + rgsafemath_core::ln_certified(coupling * coupling)
+        path.log_factor * 0.5 - path.action + (coupling * coupling).ln()
     }
 
     /// The mean of the best straight line and the best curve, see [`share_of_curve`]. An error when

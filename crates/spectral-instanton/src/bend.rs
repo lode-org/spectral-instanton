@@ -3206,7 +3206,7 @@ fn coarse_sums<P: Pes>(
         let [value] = Ray {
             ring,
             frame: &frame,
-            direction: direction(rgsafemath_core::acos_certified(x), offset),
+            direction: direction(rgsafemath_core::acos_certified(*x), offset),
         }
         .integrate(radius, [settings.radial[1]])?;
         sum += w * rgsafemath_core::exp_certified(value) / PI;

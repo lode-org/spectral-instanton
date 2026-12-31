@@ -976,7 +976,7 @@ fn bead_angle(k: usize, n: usize) -> f64 {
 }
 
 /// Weights of `n` beads in the value of their cosine series at `angle`.
-fn cosine_weights(angle: f64, n: usize) -> Vec<f64> {
+pub(crate) fn cosine_weights(angle: f64, n: usize) -> Vec<f64> {
     barycentric(
         angle,
         (0..n).map(|k| (bead_angle(k, n), bead_angle(k, n).sin())),

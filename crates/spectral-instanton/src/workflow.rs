@@ -57,6 +57,7 @@ mod reactant_level;
 pub(crate) mod remedy;
 mod resonance;
 pub(crate) mod saddle;
+mod soft_mode;
 mod symmetry;
 mod text;
 mod torsion;
@@ -451,8 +452,8 @@ pub struct RateRecord {
     /// for. [`StoppingBar::above_target`] then has the reason. `bend-unfinished`
     /// when the integral over the bend, or over another pair of modes that can be the
     /// bend, was begun and could not be finished, so the bar of the rate does not hold
-    /// what that mode does. `uncertain` when the run could not measure the error of the
-    /// approximation for another reason, or when the bar is so wide that it says
+    /// what that mode does. `uncertain` when the run did not or could not measure the error
+    /// of the approximation for another reason, or when the bar is so wide that it says
     /// nothing about the rate, see
     /// [`RateRecord::warning`].
     pub status: &'static str,
@@ -468,6 +469,9 @@ pub struct RateRecord {
     pub bend_left_out: Option<f64>,
     /// What can make the rate wrong by more than its bar.
     pub warning: Option<String>,
+    /// Why noise of the forces hides the sign of a mode at the saddle.
+    #[serde(skip)]
+    pub hidden_mode: Option<String>,
     /// The plain rate of the single orbit at this temperature.
     /// Formula behind `ln_kappa`. `None` on a refused row.
     pub formula: Option<RateFormula>,
@@ -866,9 +870,13 @@ impl BendEstimate {
     }
 }
 
-/// See [`crate::cold::leave::straightening_shift`].
+/// See [`crate::cold::leave::straightening_shift`], and
+/// [`crate::cold::leave::soft_bend_shift`] where the orbit has the shape of the
+/// saddle.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StraighteningSummary {
+    /// Whether the orbit and the saddle are both straight or both bent.
+    pub same_shape: bool,
     /// Integral over the bend less the harmonic one, in `ln κ`.
     pub shift: Option<f64>,
     pub evaluations: UniformCalls,
@@ -1516,6 +1524,8 @@ pub fn execute(
         row.stopping_bar.compare(target, row.formula, row.status);
     }
     crossover::mark_wide_bars(&mut report.results);
+    soft_mode::mark(&mut report.results);
+    crossover::mark_without_recommendation(config, command, &mut report.results);
     Remedies::of(config, report.hvp).add_to_report(&mut report);
     Ok(report)
 }
@@ -1546,6 +1556,7 @@ fn run_surface(
                         unsettled: None,
                         bend_left_out: None,
                         warning: None,
+                        hidden_mode: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
                         stopping_bar: StoppingBar {
@@ -2625,6 +2636,7 @@ fn run_rows<P: Pes>(
     let mut orbits = Vec::new();
     let mut coupled = Vec::new();
     let mut straight = Vec::new();
+    let mut near_a_line = Vec::new();
     // `execute` asked for the energy at the saddle before this loop. The first
     // accepted row of the uniform route counts it.
     let mut saddle_calls = u64::from(config.route == RateRoute::Uniform);
@@ -3167,20 +3179,24 @@ fn run_rows<P: Pes>(
         let undecided =
             integrates_bend(config) && record.bend.is_none() && record.refusal.is_none() && !failed;
         straight.push(orbit.clone().filter(|_| undecided));
-        let asks = own_rotor && !failed && record.refusal.is_none();
+        // The integral over a rotation has an orbit of its own.
+        let asks = config.internal_rotation.is_none() && !failed && record.refusal.is_none();
+        let mut soft = None;
         if let Some(Orbit {
             coeff,
             k_count,
             map,
         }) = orbit.as_ref().filter(|_| asks)
         {
-            // A failure of this test is one of the shift too, which then says why.
+            // A failure of this test is one of the shift too, which then says why. An
+            // orbit that had to have the rotations of its saddle has its shape.
             let linear = solved.as_ref().and_then(|rate| rate.linear);
-            if crate::cold::leave::may_have_another_shape(
-                pes, &system, beta, coeff, *k_count, *map, linear,
-            )
-            .unwrap_or(true)
-            {
+            let mut same_shape = !own_rotor
+                || !crate::cold::leave::may_have_another_shape(
+                    pes, &system, beta, coeff, *k_count, *map, linear,
+                )
+                .unwrap_or(true);
+            if !same_shape {
                 let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
                     crate::cold::leave::straightening_shift(
                         pes, &system, beta, coeff, *k_count, *map, linear,
@@ -3189,12 +3205,14 @@ fn run_rows<P: Pes>(
                 match shift.transpose() {
                     Some(shift) => {
                         record.straightening = Some(StraighteningSummary {
+                            same_shape,
                             evaluations,
                             refusal: shift.as_ref().err().map(ToString::to_string),
                             shift: shift.ok(),
                         });
                     }
                     None => {
+                        same_shape = true;
                         record.evaluations.forces += evaluations.forces;
                         record.evaluations.hvps += evaluations.hvps;
                         if let Some(hessians) = evaluations.hessians {
@@ -3205,7 +3223,16 @@ fn run_rows<P: Pes>(
                 previous = monitor(pes);
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }
+            if same_shape {
+                if crate::cold::leave::is_near_a_line(pes, &system, beta, coeff, *k_count, *map)
+                    .unwrap_or(false)
+                {
+                    let hessians = solved.as_ref().and_then(|rate| rate.at_nodes.0.clone());
+                    soft = orbit.clone().map(|orbit| (orbit, hessians));
+                }
+            }
         }
+        near_a_line.push(soft);
         if config.anharmonic.is_some() && record.straightening.is_some() {
             record.anharmonic = Some(AnharmonicSummary::refused(
                 "the orbit is bent and the saddle straight, or the other way round, and the \
@@ -3225,6 +3252,9 @@ fn run_rows<P: Pes>(
             }
         }
         // A row that a soft mode was integrated for has another orbit.
+        if let Some(rate) = &mut solved {
+            rate.at_nodes.0 = None;
+        }
         let plain = record.formula == Some(RateFormula::Gaussian);
         coupled.push(orbit.filter(|_| plain && command == WorkflowCommand::Rate));
         orbits.push(solved.filter(|_| plain));
@@ -3263,10 +3293,11 @@ fn run_rows<P: Pes>(
         report,
         &mut monitor,
     );
-    for (((row, orbit), noisy), orbit_noise) in report
+    for ((((row, orbit), soft), noisy), orbit_noise) in report
         .results
         .iter_mut()
         .zip(straight)
+        .zip(near_a_line)
         .zip(&limited)
         .zip(&orbit_limit)
     {
@@ -3320,6 +3351,29 @@ fn run_rows<P: Pes>(
             });
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
+        if let Some(((orbit, hessians), enough)) = soft.zip(crossover::shift_that_moves(row)) {
+            let started = Instant::now();
+            let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+            let (shift, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
+                crate::cold::leave::soft_bend_shift(
+                    pes,
+                    &system,
+                    beta,
+                    &orbit.coeff,
+                    orbit.k_count,
+                    orbit.map,
+                    hessians.as_deref(),
+                    enough,
+                )
+            });
+            row.straightening = (!matches!(shift, Ok(None))).then(|| StraighteningSummary {
+                same_shape: true,
+                evaluations,
+                refusal: shift.as_ref().err().map(ToString::to_string),
+                shift: shift.ok().flatten(),
+            });
+            row.wall_seconds += started.elapsed().as_secs_f64();
+        }
         crossover::settle(config, row);
         match (noisy, &worst) {
             (Some(noisy), _) => noisy.mark(asked, row),
@@ -3339,6 +3393,14 @@ fn run_rows<P: Pes>(
             }
         }
     }
+    soft_mode::check(
+        config,
+        pes,
+        &system,
+        &mut saddle_hessian,
+        report,
+        &mut monitor,
+    );
     resonance::check(config, pes, &system, report, &mut monitor);
     coupling::measure(config, pes, &system, &coupled, report, &mut monitor);
     let coordinates = geometry.coordinates_bohr.len();
@@ -3785,6 +3847,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         unsettled: None,
         bend_left_out: None,
         warning: None,
+        hidden_mode: None,
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
@@ -3851,6 +3914,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         unsettled: None,
         bend_left_out: None,
         warning: None,
+        hidden_mode: None,
         formula: None,
         ln_kappa: None,
         stopping_bar: StoppingBar::default(),
@@ -4098,6 +4162,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 "force_noise",
                 "force_noise_allowed",
                 "uniform_bar_soft_modes",
+                "reactant_level_bar_stiff_modes",
             ]),
         )
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
@@ -4282,6 +4347,11 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                     of_any_rate(row.stopping_bar.force_noise),
                     of_any_rate(row.stopping_bar.force_noise_allowed),
                     of_any_rate(crossover::soft_modes(row)),
+                    optional(
+                        row.reactant_level
+                            .as_ref()
+                            .and_then(|level| level.bar.stiff_modes),
+                    ),
                 ]),
             )
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
@@ -6818,6 +6888,9 @@ mod tests {
             pub static STIFFER: Cell<f64> = const { Cell::new(0.0) };
             /// Size of the noise of the slope in eV/Angstrom.
             pub static NOISE: Cell<f64> = const { Cell::new(0.0) };
+            /// Curvature along z in eV/Angstrom^2, and by how much the slope grows with the
+            /// fifth power of z in eV/Angstrom^6.
+            pub static ALONG_Z: Cell<[f64; 2]> = const { Cell::new([40.0, 0.0]) };
         }
 
         /// A barrier along x that is narrower than the displacements of a four-call product,
@@ -6844,9 +6917,11 @@ mod tests {
                 let past = (x - corner).max(0.0);
                 let growth = STIFFER.get();
                 let stiff = 20.0 * (1.0 + growth * x.abs());
+                let [soft, wall] = ALONG_Z.get();
                 *energy = top
                     + 0.5 * stiff * y * y
-                    + 20.0 * z * z
+                    + 0.5 * soft * z * z
+                    + wall / 6.0 * z.powi(6)
                     + 0.5 * bend * past * past
                     + if beyond {
                         slope_jump * (x - place) + energy_jump
@@ -6860,7 +6935,8 @@ mod tests {
                 let noise = (bits >> 32) as f64 / f64::from(u32::MAX) - 0.5;
                 let step = step + bend * past + NOISE.get() * noise;
                 let across = 10.0 * growth * x.signum() * y * y;
-                *forces.cast::<[f64; 3]>() = [-slope - step - across, -stiff * y, -40.0 * z];
+                let along_z = soft * z + wall * z.powi(5);
+                *forces.cast::<[f64; 3]>() = [-slope - step - across, -stiff * y, -along_z];
             }
             0
         }
@@ -8076,6 +8152,51 @@ mod tests {
         quartic::NOISE.set(0.0);
     }
 
+    /// The light atom of a wide barrier whose third mode is softer than the products of the
+    /// row can show. The longer steps of a second look meet its walls and leave its sign open.
+    #[test]
+    fn a_row_with_a_mode_whose_sign_noise_hides_is_uncertain() {
+        let row = |walls: f64, noise: f64| {
+            let atomic = EV_TO_HARTREE.recip() * ANGSTROM_TO_BOHR.powi(2);
+            quartic::WIDER.set(40.0);
+            quartic::MASS.set(1.0);
+            quartic::NOISE.set(noise);
+            quartic::ALONG_Z.set([3.0e-5 * atomic, walls * atomic * ANGSTROM_TO_BOHR.powi(4)]);
+            let config: WorkflowConfig = toml::from_str(
+                "temperatures = [250.0]\n[system]\nname = \"light\"\n[pes]\nkind = \"rgpot\"\n\
+                 engine = \"none\"\nconfig = \"none\"\n",
+            )
+            .expect("config");
+            let mut row = narrow_rows(&config, true, 0).0.pop().expect("a row");
+            quartic::WIDER.set(1.0);
+            quartic::MASS.set(200.0);
+            quartic::NOISE.set(0.0);
+            quartic::ALONG_Z.set([40.0, 0.0]);
+            soft_mode::mark(std::slice::from_mut(&mut row));
+            row
+        };
+        // From one end to the other in eV/Angstrom, so 2e-7 hartree/bohr to each side.
+        let noise = 2.0e-5;
+        let hidden = row(5.0, noise);
+        assert!(hidden.stopping_bar.force_noise.is_some());
+        assert_eq!(hidden.status, UNCERTAIN, "{hidden:?}");
+        let warning = hidden.warning.expect("a warning");
+        assert!(
+            warning.contains("hides whether a mode across the path"),
+            "{warning}"
+        );
+        assert!(hidden.ln_kappa.is_some());
+        for (walls, noise) in [(0.0, noise), (5.0, 0.0)] {
+            let row = row(walls, noise);
+            assert!(row.ln_kappa.is_some(), "{walls} {noise}: {row:?}");
+            let warning = row.warning.unwrap_or_default();
+            assert!(
+                !warning.contains("hides whether a mode across the path"),
+                "{walls} {noise}: {warning}"
+            );
+        }
+    }
+
     /// Differences of forces smear a jump of the curvature over their step. This can pass for
     /// noise, and a shorter step that is sought for it does not help.
     #[test]
@@ -8576,6 +8697,7 @@ mod tests {
             unsettled: None,
             bend_left_out: None,
             warning: None,
+            hidden_mode: None,
             uniform: None,
             plain_refusal: None,
             wall_seconds: 0.0,
@@ -8716,11 +8838,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,reactant_level_bar_stiff_modes"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -9369,6 +9491,7 @@ mod tests {
             unsettled: None,
             bend_left_out: None,
             warning: None,
+            hidden_mode: None,
             uniform: None,
             plain_refusal: None,
             wall_seconds: 0.0,
@@ -10294,7 +10417,8 @@ mod tests {
         let run = |settings: &str| {
             let report = execute(&proton(settings), WorkflowCommand::Rate).expect("proton rate");
             let row = report.results[0].clone();
-            assert_eq!(row.status, "ok", "{settings}");
+            // The run recommends no rate, so only the numerical part is known.
+            assert_eq!(row.status, UNCERTAIN, "{settings}");
             assert_eq!(row.stopping_bar.target_met, Some(true), "{settings}");
             assert_eq!(row.stopping_bar.above_target, None, "{settings}");
             (report.target, row)

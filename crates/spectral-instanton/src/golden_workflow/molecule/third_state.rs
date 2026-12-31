@@ -87,6 +87,7 @@ impl BridgedMolecule {
                 ));
             }
         };
+        molecule.has_bridge = true;
         Ok(Self {
             molecule,
             bridge,

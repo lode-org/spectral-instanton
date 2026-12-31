@@ -178,6 +178,10 @@ impl FourthOrders {
         beta: f64,
         integrated: bool,
     ) -> Self {
+        // The integral over all angles has every order.
+        if near_line.over_all_angles {
+            return Self::default();
+        }
         let factors = [near_line.reactant, near_line.crossing];
         let mut changes = [None; 2];
         let (mut sum, mut sizes) = (0.0, 0.0);

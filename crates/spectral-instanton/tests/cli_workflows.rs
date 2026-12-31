@@ -911,7 +911,12 @@ fn h_ch4_cbe_example_runs_end_to_end() {
     // The uniform rate is recommended, so nothing needs the bend. The strictness
     // of this file takes more than the default, which needs 15,000. The check for a
     // resonance of the bend takes 3,700 of them.
-    assert!(row["bend"].is_null() && row["warning"].is_null());
+    assert!(row["bend"].is_null());
+    // The file has no reactants, so the stretches of the saddle move no rate.
+    let warning = row["warning"].as_str().expect("warning");
+    let stretches = "the vibrations of the saddle beyond their parabolas would move";
+    assert!(warning.starts_with(stretches), "{warning}");
+    assert!(row["vibration_shift"]["shift"].is_null());
     let total = &row["total_evaluations"]["gradient_equivalents"];
     assert!(total.as_u64().expect("total") < 34_000, "{total}");
     let recommended = row["recommended"].clone();

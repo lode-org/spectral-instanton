@@ -74,7 +74,7 @@ mod second_variation;
 use checkpoint::{
     checkpoint_path_ready, curvature_tag, determinant_from_tag, determinant_tag, fluctuation_tag,
     grid_from_tag, grid_tag, open_ladder as open_sealed, replace_file, require_finite_stored,
-    route_from_tag, route_tag, seal_version,
+    parts, parts::Parts, route_from_tag, route_tag, seal_version,
 };
 #[cfg(test)]
 use checkpoint::{crc32, version_crc};
@@ -1087,22 +1087,23 @@ pub struct ColdRate {
     pub continuum_estimate: Option<f64>,
     /// Size of the change of `ln κ` when its products come from
     /// [`Pes::independent_product`], with a margin for what a part of them
-    /// leaves open. It is no part of `bar`. `None` where it was not measured,
-    /// and on a rate read from a checkpoint. The error says why the measurement
-    /// failed: `bar` then leaves out an error of unknown size.
+    /// leaves open. It is no part of `bar`. `None` where it was not measured.
+    /// The error says why the measurement failed, or that the rate comes from a
+    /// checkpoint older than this field: `bar` then leaves out an error of
+    /// unknown size.
     pub product_change: Option<Result<f64, String>>,
     /// Estimate of what energies along the orbit that do not fit its gradients
     /// do to the action. `bar` contains it, and the target does not limit it.
     /// `None` where it is below one hundredth of the rest of `bar`, and on a
-    /// rate read from a checkpoint.
+    /// rate read from a checkpoint older than the field.
     pub energy_bar: Option<f64>,
     /// The noise of the forces that kept the orbit from the target, and the larger
     /// one that `orbit_bar` holds for it. `None` where the target stands, and on
-    /// a rate read from a checkpoint.
+    /// a rate read from a checkpoint older than the field.
     pub force_noise: Option<ForceNoise>,
     /// The noise of the forces where the search measured it, also where it leaves
     /// room for the target. `None` where nothing asked for it, and on a rate read
-    /// from a checkpoint.
+    /// from a checkpoint older than the field.
     pub measured_noise: Option<ForceNoise>,
     /// Error that the distance of the point from the orbit leaves in `ln κ`,
     /// or the tolerance where that is larger. It is measured with the last
@@ -16831,28 +16832,8 @@ fn count_fits(inp: &Get<'_>, count: usize, element: usize) -> Result<(), SiError
     Ok(())
 }
 
-fn seal(payload: &[u8]) -> Vec<u8> {
-    // Version 7 stores the periodic flag after the molecule flag.
-    // Version 6 stores the fluctuation route after the determinant and
-    // resumes a free system. Version 5 stores the determinant and resumes
-    // on shooting. Versions 3 and 4 store neither and resume on the uniform
-    // Störmer determinant.
-    // Version 8 stores the curvature tag and the carried rate fields.
-    // Version 7 resumes on the surface curvature with those fields unset.
-    // Version 9 stores the Jacobi-flow bit in the certify byte and the
-    // projected products, flow index, and flow products on each rate.
-    // Versions 3 through 8 resume with that gate off and those fields unset.
-    // A Chirp/None ladder with a zero coefficient keeps this version, so
-    // its bytes match the historical layout. Version 10 is `seal_encoded`.
-    seal_version(9, payload)
-}
-
 fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
-    if version == 9 {
-        seal(&payload)
-    } else {
-        seal_version(version, &payload)
-    }
+    seal_version(version, &payload)
 }
 
 /// Ladder files whose rates carry [`ColdRate::continuum_estimate`].
@@ -16861,56 +16842,26 @@ const LADDER_VERSION_CONTINUUM: u32 = 14;
 const LADDER_VERSION_LINEAR: u32 = 16;
 /// Ladder files whose rates carry [`ColdRate::meeting`] too.
 const LADDER_VERSION_MEETING: u32 = 18;
-
-/// Version 10 adds the time map and the amplitude, and version 12 the bounds and
-/// residuals of a Dirichlet-to-Neumann record. A ladder that needs neither keeps
-/// version 9. Version 14 stores what version 12 stores and, after each rate,
-/// its continuum estimate, version 16 also whether its orbit is straight, and
-/// version 18 how close that is to another one.
-/// Versions 11, 13, 15 and 17 are the prefix checkpoint of the `checkpoint` module.
-fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
-    if rows
-        .iter()
-        .any(|row| matches!(row, Ok(rate) if rate.meeting.is_some()))
-    {
-        return LADDER_VERSION_MEETING;
-    }
-    if rows
-        .iter()
-        .any(|row| matches!(row, Ok(rate) if rate.linear.is_some()))
-    {
-        return LADDER_VERSION_LINEAR;
-    }
-    if rows
-        .iter()
-        .any(|row| matches!(row, Ok(rate) if rate.continuum_estimate.is_some()))
-    {
-        return LADDER_VERSION_CONTINUUM;
-    }
-    let panels = rows
-        .iter()
-        .any(|row| matches!(row, Ok(rate) if rate.dtn.is_some()));
-    if panels {
-        return 12;
-    }
-    let custom_options = options.map != ColdMap::Chirp
-        || options.amplitude != AmplitudeMode::None
-        || options.amplitude_coefficient != 0.0;
-    let custom_row = rows.iter().any(|row| {
-        matches!(
-            row,
-            Ok(rate)
-                if rate.map != ColdMap::Chirp
-                    || rate.amplitude_mode != AmplitudeMode::None
-                    || rate.amplitude != 0.0
-        )
-    });
-    if custom_options || custom_row {
-        10
-    } else {
-        9
-    }
-}
+/// Ladder files whose rates end with the list of [`checkpoint::parts`]. This is the
+/// version that is written, and a further field needs none of its own.
+///
+/// Older files are still read:
+/// - Version 3 has neither the determinant nor the strict flag, version 4 has no
+///   determinant, and both resume on the uniform Störmer one. Version 5 stores the
+///   determinant and resumes on shooting.
+/// - Version 6 stores the fluctuation route after the determinant and resumes a
+///   free system. Version 7 stores the periodic flag after the molecule flag and
+///   resumes on the surface curvature.
+/// - Version 8 stores the curvature tag and the carried rate fields. Version 9
+///   stores the Jacobi-flow bit in the certify byte and the projected products, flow
+///   index and flow products on each rate.
+/// - Version 10 adds the time map and the amplitude, and version 12 the bounds and
+///   residuals of a Dirichlet-to-Neumann record. Version 14 adds the continuum
+///   estimate of each rate, version 16 whether its orbit is straight, and version
+///   18 how close that is to another one.
+///
+/// Versions 11, 13, 15, 17 and 19 are the prefix checkpoint of the `checkpoint` module.
+const LADDER_VERSION: u32 = 20;
 
 fn write_iterate(out: &mut Put, step: &crate::newton::NewtonIterate, extended: bool) {
     out.u64(step.iteration as u64);
@@ -21255,8 +21206,6 @@ fn encode_ladder(
     betas: &[f64],
     rows: &[Result<ColdRate, SiError>],
 ) -> Result<(Vec<u8>, u32), SiError> {
-    let version = ladder_version(options, rows);
-    let record = version >= 10;
     let mut out = Put { bytes: Vec::new() };
     out.bytes(digest)?;
     put_usize(&mut out, system.masses.len())?;
@@ -21288,16 +21237,12 @@ fn encode_ladder(
     out.flag(options.principal_axes);
     out.flag(options.slope_rung);
     out.u8(curvature_tag(options.curvature)?);
-    // Version 10 stores the time map, the amplitude mode and its coefficient.
-    // Version 9 resumes on Chirp/None with a zero coefficient.
-    if record {
-        write_representation(
-            &mut out,
-            options.map,
-            options.amplitude,
-            options.amplitude_coefficient,
-        );
-    }
+    write_representation(
+        &mut out,
+        options.map,
+        options.amplitude,
+        options.amplitude_coefficient,
+    );
     out.u8(route_tag(route));
     put_usize(&mut out, betas.len())?;
     for beta in betas {
@@ -21308,16 +21253,11 @@ fn encode_ladder(
         match row {
             Ok(rate) => {
                 out.u8(0);
-                write_rate(&mut out, rate, true, true, true, record)?;
-                if version >= LADDER_VERSION_CONTINUUM {
-                    out.opt_f64(rate.continuum_estimate);
-                }
-                if version >= LADDER_VERSION_LINEAR {
-                    out.opt_flag(rate.linear);
-                }
-                if version >= LADDER_VERSION_MEETING {
-                    out.opt_f64(rate.meeting);
-                }
+                write_rate(&mut out, rate, true, true, true, true)?;
+                out.opt_f64(rate.continuum_estimate);
+                out.opt_flag(rate.linear);
+                out.opt_f64(rate.meeting);
+                out.bytes(&parts::write(rate))?;
             }
             Err(err) => {
                 out.u8(1);
@@ -21325,7 +21265,7 @@ fn encode_ladder(
             }
         }
     }
-    Ok((out.bytes, version))
+    Ok((out.bytes, LADDER_VERSION))
 }
 
 fn decode_ladder(
@@ -21480,6 +21420,12 @@ fn decode_ladder(
                         require_finite_stored(value)?;
                     }
                 }
+                let stored = if version >= LADDER_VERSION {
+                    inp.raw()?
+                } else {
+                    Vec::new()
+                };
+                Parts::read(&stored)?.give_to(&mut rate)?;
                 rows.push(Ok(rate));
             }
             1 => {
@@ -23357,7 +23303,7 @@ pub(crate) mod tests {
             &[Ok(rate)],
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a jacobi-flow checkpoint was sealed as version {version}"
             )));
@@ -23397,7 +23343,7 @@ pub(crate) mod tests {
     }
 
     /// Bit 2 of the certify byte is the FEAST Hill window from version 9 on,
-    /// including version 16.
+    /// including the version that is written.
     /// A resume that asks for the dense spectrum is a system mismatch.
     /// The displayed refusal is the checkpoint system check.
     #[test]
@@ -23469,23 +23415,23 @@ pub(crate) mod tests {
         }
         let mut bent = blank_rate();
         bent.linear = Some(false);
-        let sealed_16 = seal_encoded(encode_ladder(
-            b"feast-hill-16",
+        let sealed_bent = seal_encoded(encode_ladder(
+            b"feast-hill-bent",
             &system,
             &feast,
             ColdLadderRoute::Independent,
             &betas,
             &[Ok(bent)],
         )?);
-        let (version, _) = open_sealed(&sealed_16)?;
-        if version != 16 {
+        let (version, _) = open_sealed(&sealed_bent)?;
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
-                "a bent feast_hill ladder sealed version {version}, not 16"
+                "a bent feast_hill ladder sealed version {version}"
             )));
         }
         match decode_ladder(
-            &sealed_16,
-            b"feast-hill-16",
+            &sealed_bent,
+            b"feast-hill-bent",
             &system,
             &feast,
             ColdLadderRoute::Independent,
@@ -23495,19 +23441,19 @@ pub(crate) mod tests {
                 [Ok(back)] if back.linear == Some(false) => {}
                 other => {
                     return Err(SiError::runtime(format!(
-                        "a version 16 feast_hill rate did not round-trip, got {other:?}"
+                        "a bent feast_hill rate did not round-trip, got {other:?}"
                     )))
                 }
             },
             Err(err) => {
                 return Err(SiError::runtime(format!(
-                    "a version 16 feast_hill ladder did not round-trip: {err}"
+                    "a bent feast_hill ladder did not round-trip: {err}"
                 )))
             }
         }
         match decode_ladder(
-            &sealed_16,
-            b"feast-hill-16",
+            &sealed_bent,
+            b"feast-hill-bent",
             &system,
             &ColdOptions::default(),
             ColdLadderRoute::Independent,
@@ -23517,7 +23463,7 @@ pub(crate) mod tests {
                 if err.to_string() == "cold checkpoint is for a different system" => {}
             other => {
                 return Err(SiError::runtime(format!(
-                    "a version 16 feast_hill ladder accepted a dense resume, got {other:?}"
+                    "a bent feast_hill ladder accepted a dense resume, got {other:?}"
                 )))
             }
         }
@@ -23780,6 +23726,12 @@ pub(crate) mod tests {
         }
     }
 
+    /// `rate` as it comes back from a file without the tagged parts.
+    fn from_an_older_file(mut rate: ColdRate) -> ColdRate {
+        rate.product_change = Some(Err(parts::NEVER_SAVED.to_string()));
+        rate
+    }
+
     /// A record with a different value in every field.
     fn panel_record() -> DtnDet {
         DtnDet {
@@ -23894,6 +23846,7 @@ pub(crate) mod tests {
         let _axes = inp.flag()?;
         let _slope = inp.flag()?;
         let _curvature = inp.u8()?;
+        let _representation = read_representation(&mut inp)?;
         let _route = inp.u8()?;
         let n_beta = get_usize(&mut inp)?;
         for _ in 0..n_beta {
@@ -23973,10 +23926,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A plain map with an envelope coefficient is version 10. Chirp/None
-    /// stays version 9, and the historical offsets stay in place.
+    /// A plain map with an envelope coefficient comes back as one.
     #[test]
-    fn a_plain_envelope_checkpoint_is_version_10() -> Result<(), SiError> {
+    fn a_plain_envelope_checkpoint_keeps_its_representation() -> Result<(), SiError> {
         let masses = [1.0];
         let x_ts = [0.0];
         let system = ColdSystem {
@@ -24006,7 +23958,7 @@ pub(crate) mod tests {
             &[Ok(rate)],
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 10 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a plain envelope checkpoint was sealed as version {version}"
             )));
@@ -24034,9 +23986,9 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// Chirp with a zero amplitude keeps ladder version 9.
+    /// Chirp with a zero amplitude comes back as that.
     #[test]
-    fn a_chirp_none_checkpoint_is_version_9() -> Result<(), SiError> {
+    fn a_chirp_none_checkpoint_keeps_its_representation() -> Result<(), SiError> {
         let masses = [1.0];
         let x_ts = [0.0];
         let system = ColdSystem {
@@ -24058,7 +24010,7 @@ pub(crate) mod tests {
             &[Ok(rate)],
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a Chirp/None checkpoint was sealed as version {version}"
             )));
@@ -24105,8 +24057,122 @@ pub(crate) mod tests {
         out.bytes
     }
 
+    /// The file of a ladder with default options, one mass and one blank rate as
+    /// an older `version` stored it. `sealed` is that file today. Version 18 also
+    /// takes a rate with [`ColdRate::meeting`].
+    fn older(sealed: &[u8], version: u32) -> Result<Vec<u8>, SiError> {
+        let (_, payload) = open_sealed(sealed)?;
+        let mut inp = Get {
+            bytes: payload,
+            at: 0,
+        };
+        // The scalars and tags of the system and the options after the digest.
+        let options_end = inp.raw()?.len() + 66;
+        let representation = 10;
+        let mut out = payload.to_vec();
+        let mut cut = 8 + parts::write(&blank_rate()).len();
+        cut += [18, 16, 14]
+            .iter()
+            .filter(|added| version < **added)
+            .count();
+        if version < 10 {
+            cut += representation;
+        }
+        out.truncate(payload.len() - cut);
+        if version < 10 {
+            out.drain(options_end..options_end + representation);
+        }
+        Ok(seal_version(version, &out))
+    }
+
+    /// A file from before the tagged parts can't say what the products did to the
+    /// rate, and neither can the rate that comes from it.
     #[test]
-    fn a_panel_record_seals_as_version_12_and_reads_from_version_9() -> Result<(), SiError> {
+    fn a_rate_from_an_older_ladder_says_that_its_product_error_is_unknown() -> Result<(), SiError> {
+        let (masses, x_ts, betas) = ([1.0], [0.0], [1.0]);
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let (route, options) = (ColdLadderRoute::Independent, ColdOptions::default());
+        let seal = |rate: ColdRate| -> Result<Vec<u8>, SiError> {
+            let rows = [Ok(rate)];
+            let encoded = encode_ladder(b"older", &system, &options, route, &betas, &rows)?;
+            Ok(seal_encoded(encoded))
+        };
+        let sealed = seal(blank_rate())?;
+        let decode =
+            |bytes: &[u8]| decode_ladder(bytes, b"older", &system, &options, route, &betas);
+        assert!(same_rows(&decode(&sealed)?, &[Ok(blank_rate())]));
+        for version in [9, 10, 12, 14, 16, 18] {
+            let expected = [Ok(from_an_older_file(blank_rate()))];
+            let found = decode(&older(&sealed, version)?)?;
+            assert!(same_rows(&found, &expected), "{version}: {found:?}");
+        }
+        let mut near = blank_rate();
+        near.meeting = Some(1.75);
+        let found = decode(&older(&seal(near.clone())?, 18)?)?;
+        assert!(
+            same_rows(&found, &[Ok(from_an_older_file(near))]),
+            "{found:?}"
+        );
+        Ok(())
+    }
+
+    /// Every part that a rate can leave out comes back from both formats.
+    #[test]
+    fn a_resumed_rate_keeps_every_optional_part() -> Result<(), SiError> {
+        for change in [Ok(2.5e-4), Err("no answer".to_string())] {
+            let mut rate = blank_rate();
+            parts::tests::fill(&mut rate, change);
+            rate.continuum_estimate = Some(7.0e-9);
+            rate.linear = Some(false);
+            rate.meeting = Some(1.75);
+            rate.flow_index = Some(1);
+            rate.flow_hvps = Some(4);
+            rate.index_margin = Some((1.25, 0.25));
+            rate.carried_fallback = Some(CarriedFallback {
+                reason: "carried orbit refused".to_string(),
+                forces: 3,
+                hvps: 5,
+            });
+            rate.sector_dirichlet_cond = Some(3.0);
+            rate.sector_neumann_cond = Some(5.0);
+            rate.sector_kink_schur_abs = Some(7.0);
+
+            let (masses, x_ts, betas) = ([1.0], [0.0], [1.0]);
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &x_ts,
+                e_ts: 0.0,
+                molecule: false,
+                periodic: false,
+            };
+            let route = ColdLadderRoute::Independent;
+            let path = std::env::temp_dir().join(format!("sicd-parts-{}", std::process::id()));
+            let prefix = ColdCheckpoint {
+                path: &path,
+                model_digest: b"parts",
+                options: ColdOptions::default(),
+            };
+            let rates = [rate.clone()];
+            write_cold_ladder_checkpoint(&system, &betas, route, &rates, &prefix)?;
+            let read = read_cold_ladder_checkpoint(&system, &betas, route, &prefix);
+            let _ = fs::remove_file(&path);
+            assert_eq!(read?, rates);
+
+            // Only the ladder stores a Dirichlet-to-Neumann record.
+            rate.dtn = Some(panel_record());
+            assert_eq!(decode_one_rate(rate.clone())?, rate);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_panel_record_is_kept_and_reads_from_version_9() -> Result<(), SiError> {
         let masses = [1.0];
         let x_ts = [0.0];
         let system = ColdSystem {
@@ -24126,9 +24192,9 @@ pub(crate) mod tests {
         };
         let mut with_record = blank_rate();
         with_record.dtn = Some(panel_record());
-        assert_eq!(open_sealed(&sealed(with_record)?)?.0, 12);
+        assert_eq!(open_sealed(&sealed(with_record)?)?.0, LADDER_VERSION);
 
-        let plain = sealed(blank_rate())?;
+        let plain = older(&sealed(blank_rate())?, 9)?;
         let (version, payload) = open_sealed(&plain)?;
         assert_eq!(version, 9);
         // The record's flag is followed by five conditioning fields, the index
@@ -24189,25 +24255,11 @@ pub(crate) mod tests {
             [Ok(rate)] => assert_eq!(rate.dtn.as_ref(), Some(&expected)),
             other => panic!("{other:?}"),
         }
-        // The ratio to another orbit needs version 18, and without it the same rate
-        // keeps version 16.
-        let mut near = blank_rate();
-        near.linear = Some(true);
-        for (meeting, version) in [(Some(1.75), 18), (None, 16)] {
-            near.meeting = meeting;
-            let bytes = sealed(near.clone())?;
-            assert_eq!(open_sealed(&bytes)?.0, version);
-            match decode(&bytes)?.as_slice() {
-                [Ok(rate)] => assert_eq!((rate.meeting, rate.linear), (meeting, Some(true))),
-                other => panic!("{other:?}"),
-            }
-        }
-        // A continuum estimate needs version 14, which keeps the panel record.
+        // A continuum estimate and the panel record are kept together.
         let mut separated = blank_rate();
         separated.continuum_estimate = Some(7.0e-9);
         separated.dtn = Some(panel_record());
         let bytes = sealed(separated)?;
-        assert_eq!(open_sealed(&bytes)?.0, 14);
         match decode(&bytes)?.as_slice() {
             [Ok(rate)] => {
                 assert_eq!(rate.continuum_estimate, Some(7.0e-9));
@@ -24215,14 +24267,12 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // Version 16 says whether the orbit is straight, and keeps the fields
-        // before it.
+        // So is whether the orbit is straight.
         for (linear, estimate) in [(true, None), (false, Some(7.0e-9))] {
             let mut turning = blank_rate();
             turning.linear = Some(linear);
             turning.continuum_estimate = estimate;
             let bytes = sealed(turning)?;
-            assert_eq!(open_sealed(&bytes)?.0, 16);
             match decode(&bytes)?.as_slice() {
                 [Ok(rate)] => {
                     assert_eq!(rate.linear, Some(linear));
@@ -24341,7 +24391,7 @@ pub(crate) mod tests {
             &rows,
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a determinant checkpoint was sealed as version {version}"
             )));
@@ -24428,7 +24478,7 @@ pub(crate) mod tests {
             &betas,
         )?;
         match decoded.as_slice() {
-            [Ok(stored)] if stored == &rate => {}
+            [Ok(stored)] if stored == &from_an_older_file(rate) => {}
             other => {
                 return Err(SiError::runtime(format!(
                     "a v4 checkpoint did not resume on uniform Störmer, got {other:?}"
@@ -24483,7 +24533,7 @@ pub(crate) mod tests {
             &rows,
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a route checkpoint was sealed as version {version}"
             )));
@@ -24607,7 +24657,7 @@ pub(crate) mod tests {
             &rows,
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a periodic checkpoint was sealed as version {version}"
             )));
@@ -24739,7 +24789,7 @@ pub(crate) mod tests {
             &rows,
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != LADDER_VERSION {
             return Err(SiError::runtime(format!(
                 "a carried checkpoint was sealed as version {version}"
             )));
@@ -24827,7 +24877,7 @@ pub(crate) mod tests {
             ColdLadderRoute::Independent,
             &betas,
         )?;
-        let expected = vec![Ok(blank_rate())];
+        let expected = vec![Ok(from_an_older_file(blank_rate()))];
         if !same_rows(&decoded, &expected) {
             return Err(SiError::runtime(
                 "a version 7 checkpoint did not resume on the surface route",
@@ -26039,7 +26089,7 @@ pub(crate) mod tests {
         )?;
         match decoded.as_slice() {
             [Ok(stored), Err(SiError::Runtime(text)), Err(SiError::Numeric(NumericRefusal::NonFiniteResidual)), Err(SiError::Checkpoint(CheckpointRefusal::Model)), Err(SiError::Checkpoint(CheckpointRefusal::System))]
-                if stored == &rate && text == "index" =>
+                if stored == &from_an_older_file(rate.clone()) && text == "index" =>
             {
                 Ok(())
             }

@@ -1073,8 +1073,9 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     assert!((gaussian - ln_kappa - 4.54).abs() < 0.05, "{gaussian}");
     assert_eq!(row["recommended"]["formula"], "bend-integrated");
     assert_eq!(row["recommended"]["ln_kappa"], row["ln_kappa"]);
-    let reach = row["recommended"]["bar"].as_f64().expect("a wide bar");
-    assert!(reach >= ln_kappa, "{reach}");
+    assert!(row["recommended"]["bar"].is_null());
+    let warning = row["warning"].as_str().expect("warning");
+    assert!(warning.contains("It has no error bar"), "{warning}");
 
     let text = text.replace("[50.0]", "[50.0, 60.0]");
     std::fs::write(&config, format!("bend_integral = false\n{text}")).expect("write config");

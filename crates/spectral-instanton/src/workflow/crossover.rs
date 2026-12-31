@@ -1490,7 +1490,7 @@ fn or_soft_bend(best: Recommendation, shift: f64) -> Recommendation {
         reason: format!(
             "the bend of the orbit is soft. The harmonic rate diverges at the temperature where \
              an orbit straightens, and the integral over the bend moves it by {shift:.2}, which \
-             the bar contains. Without that, {}",
+             a bar contains. Without that, {}",
             best.reason
         ),
     }
@@ -1534,7 +1534,7 @@ fn or_straightened(row: &RateRecord, best: Recommendation) -> Recommendation {
     let mut reason = format!(
         "the orbit and the saddle are not both straight or both bent. The harmonic rate \
          diverges at the temperature where the orbit straightens, and the integral over the \
-         bend moves it by {shift:.2}, which the bar contains. "
+         bend moves it by {shift:.2}, which a bar contains. "
     );
     if shift != whole {
         let _ = write!(
@@ -1729,12 +1729,12 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
     Some(match soft_part(row) {
         Some(Ok(size)) => format!(
             "a mode across the path is soft at the saddle, and this rate has it harmonic. Its own \
-             potential changes ln kappa by up to about {size:.2}, which the bar contains. The \
+             potential changes ln kappa by up to about {size:.2}, which a bar contains. The \
              integral over the potential of a bend at the saddle {missing}"
         ),
         _ => format!(
             "a soft bend would not show: the integral over its potential at the saddle {missing}. \
-             Where the bend is soft this rate can be too high or too low by more than the bar"
+             Where the bend is soft this rate can be too high or too low by more than a bar says"
         ),
     })
 }
@@ -2853,6 +2853,20 @@ pub(super) mod tests {
         });
         settle(&config, &mut moved);
         assert_eq!(seen(&moved), (UNCERTAIN, 1.0, Some(4.25)));
+
+        // The same without a bar, which no text then speaks of.
+        let mut moved = alone(9.0, &shape, Ok(0.25));
+        moved.straightening = Some(StraighteningSummary {
+            shift: Some(-4.0),
+            ..StraighteningSummary::default()
+        });
+        settle(&config, &mut moved);
+        assert_eq!(seen(&moved), (UNCERTAIN, 5.0, None));
+        let reason = moved.recommended.expect("a rate").reason;
+        assert!(
+            reason.contains("-4.00") && !reason.contains("the bar"),
+            "{reason}"
+        );
 
         // A range over a factor of more than 100 is no bar.
         for (ln_kappa, bar) in [(4.75, Some(5.0)), (4.875, None), (88.75, None)] {

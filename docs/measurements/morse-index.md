@@ -9,9 +9,10 @@ The Neumann–Dirichlet gap lies in `0..=n`.
 ## Finite cosine-Galerkin whole-space gate
 
 `certify_cosine_galerkin_index_whole_space` is the explicit opt-in gate for the
-complete retained cosine-Galerkin Hessian. It is a Rayleigh + Jacobi + Weyl
-certificate, not an LDLT certificate and not a claim about omitted continuum
-modes. Nodes, weights, basis values, coefficient synthesis, kinetic terms and
+complete retained cosine-Galerkin Hessian. It encloses the Rayleigh matrix in
+intervals and counts the signs of two LDLT factorizations by `rgmin`, shifted up
+and down by more than the error of the matrix and of the factorization. It is
+not a claim about omitted continuum modes. Nodes, weights, basis values, coefficient synthesis, kinetic terms and
 surface products are evaluated with outward interval arithmetic.
 
 The gate refuses before evaluating the surface when a coefficient is not

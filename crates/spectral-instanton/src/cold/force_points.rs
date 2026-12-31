@@ -42,7 +42,7 @@ const LEFT_AT_A_KINK: f64 = 1.0 / 7.0;
 
 /// About the most that `ln κ` changed for each unit that the orbit moved, on
 /// model barriers with a vibration across the path that is almost unstable.
-const SOFTEST_ORBIT_FACTOR: f64 = 1e4;
+pub(super) const SOFTEST_ORBIT_FACTOR: f64 = 1e4;
 
 /// Times that the points are doubled. What is left after that goes into the bar.
 const DOUBLINGS: usize = 4;

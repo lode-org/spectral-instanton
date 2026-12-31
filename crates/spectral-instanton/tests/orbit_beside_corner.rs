@@ -20,6 +20,8 @@ struct Ridge {
     stiffness: f64,
     corner: f64,
     bend: f64,
+    /// Largest error of a component of the forces, and the draw of it.
+    noise: (f64, u64),
     /// How many geometries each call asked for.
     calls: Vec<usize>,
 }
@@ -30,6 +32,7 @@ impl Ridge {
             stiffness,
             corner,
             bend,
+            noise: (0.0, 0),
             calls: vec![],
         }
     }
@@ -64,7 +67,21 @@ impl Ridge {
         (energy, gradient, hessian)
     }
 
+    /// The error of the force along `axis`, another one at each geometry.
+    fn error(&self, x: &[f64], axis: u64) -> f64 {
+        let (size, draw) = self.noise;
+        let mut state = x
+            .iter()
+            .fold(axis + 3 * draw, |state, x| mixed(state ^ x.to_bits()));
+        state = mixed(state);
+        size * (2.0 * (state >> 11) as f64 / (1u64 << 53) as f64 - 1.0)
+    }
+
     fn rate(&mut self, kelvin: f64, curvature: ColdCurvature) -> ColdRate {
+        self.try_rate(kelvin, curvature).expect("a rate")
+    }
+
+    fn try_rate(&mut self, kelvin: f64, curvature: ColdCurvature) -> Result<ColdRate, SiError> {
         let system = ColdSystem {
             masses: &[MASS; 2],
             x_ts: &[0.0; 2],
@@ -77,8 +94,15 @@ impl Ridge {
             ..ColdOptions::default()
         };
         cold_ln_kappa_with_options(self, &system, 1.0 / (KB_DEFAULT * kelvin), options)
-            .expect("a rate")
     }
+}
+
+/// The output of SplitMix64 for `state`.
+fn mixed(state: u64) -> u64 {
+    let mut z = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 impl Pes for Ridge {
@@ -88,7 +112,7 @@ impl Pes for Ridge {
         for x in points.chunks_exact(width).take(count) {
             let (value, slope, bend) = self.at(x[0], x[1]);
             energy.push(value);
-            gradient.extend(slope);
+            gradient.extend((0..2).map(|a| slope[a] + self.error(x, a as u64)));
             hessian.extend(bend);
         }
         PesDeriv {
@@ -494,4 +518,82 @@ fn a_corner_that_differences_of_forces_smear_out_has_a_rate() {
         "{miss:e} {:e}",
         rate.bar
     );
+}
+
+/// Noise pushes the orbit along the vibration that is almost unstable, which the
+/// saddle does not have. `ln κ` was off by several times its bar on both barriers.
+#[test]
+fn noise_along_a_soft_direction_is_in_the_bar_or_refuses_the_rate() {
+    for (kelvin, [stiffness, corner, bend], noise, expected, refused) in [
+        (
+            168.7859427989475,
+            [0.021175303539691045, 0.5854037341186243, -0.562828637280775],
+            2.7186750972688358e-9,
+            10.12611051267309,
+            false,
+        ),
+        (
+            228.07275175503614,
+            [
+                0.02163418902131313,
+                0.11289738829813774,
+                -0.1392848831291986,
+            ],
+            3e-8,
+            7.4235120352828385,
+            true,
+        ),
+    ] {
+        let (mut rates, mut named) = (0, 0);
+        for draw in 0..6 {
+            let mut surface = Ridge::new(stiffness, corner, bend);
+            surface.noise = (noise, draw);
+            match surface.try_rate(kelvin, ColdCurvature::Interpolated) {
+                Ok(rate) => {
+                    let miss = (rate.log_kappa - expected).abs();
+                    assert!(
+                        miss < rate.bar,
+                        "{kelvin}, draw {draw}: off by {miss:e}, bar {:e}",
+                        rate.bar
+                    );
+                    rates += 1;
+                }
+                Err(SiError::ForceNoise { noise: size, .. }) => {
+                    assert!((0.3 * noise..noise).contains(&size), "{size:e}");
+                    named += 1;
+                }
+                // Such noise can also stop the search or refuse the products.
+                Err(_) => {}
+            }
+        }
+        if refused {
+            assert!(named >= 3, "{kelvin}: {named} refusals name the noise");
+        } else {
+            // Two draws have no determinant: noise of the products does not explain what its
+            // finest levels still change by. One misses that limit by 2 %, so another
+            // rounding can move the count. Of 40 draws 32 have a rate.
+            assert_eq!(named, 0, "{kelvin}");
+            assert!(rates >= 4, "{kelvin}: {rates} rates");
+        }
+    }
+}
+
+/// Where the search has measured the noise on both sides of a soft motion, its error
+/// of the orbit missed the softest direction. The rate of the first draw was off
+/// by 1.5 times its bar. The push of the last draw is above 1 and is still a bar.
+#[test]
+fn the_bar_holds_the_push_where_the_search_has_measured_the_noise() -> Result<(), SiError> {
+    let expected = 4.052021930627501;
+    for draw in [9, 10, 19] {
+        let mut surface = Ridge::new(1.7003914515840696e-05, 1.0, 0.0);
+        surface.noise = (3.938195573253023e-8, draw);
+        let rate = surface.try_rate(205.61746398489757, ColdCurvature::Interpolated)?;
+        let miss = (rate.log_kappa - expected).abs();
+        assert!(
+            miss < rate.bar,
+            "draw {draw}: off by {miss:e}, bar {:e}",
+            rate.bar
+        );
+    }
+    Ok(())
 }

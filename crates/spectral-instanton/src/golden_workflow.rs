@@ -35,6 +35,7 @@ mod on_line;
 mod noise;
 mod reach;
 mod real_time;
+mod shared_wells;
 mod three_atoms;
 mod turning;
 mod unlisted_wells;
@@ -209,6 +210,8 @@ pub enum ModelConfig {
         reactant_symmetry_number: u32,
         #[serde(default = "one")]
         crossing_symmetry_number: u32,
+        #[serde(default = "one")]
+        reactant_optical_isomers: u32,
         #[serde(default = "one")]
         crossing_optical_isomers: u32,
     },
@@ -411,6 +414,7 @@ impl ModelConfig {
                 crossing_moments_amu_bohr2,
                 reactant_symmetry_number,
                 crossing_symmetry_number,
+                reactant_optical_isomers,
                 crossing_optical_isomers,
             } => {
                 let lengths = (mean_gradient_hartree_bohr, gradient_difference_hartree_bohr);
@@ -443,11 +447,8 @@ impl ModelConfig {
                     height_kcal_mol: crossing_height_kcal_mol,
                     frequencies: [reactant_frequencies_cm1, crossing_frequencies_cm1],
                     moments: [reactant_moments_amu_bohr2, crossing_moments_amu_bohr2],
-                    symmetry: [
-                        reactant_symmetry_number,
-                        crossing_symmetry_number,
-                        crossing_optical_isomers,
-                    ],
+                    symmetry: [reactant_symmetry_number, crossing_symmetry_number],
+                    isomers: [reactant_optical_isomers, crossing_optical_isomers],
                 })?;
                 (Model::CrossingPoint(Box::new(crossing)), coupling_cm1)
             }

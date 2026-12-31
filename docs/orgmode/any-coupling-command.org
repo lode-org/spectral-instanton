@@ -115,6 +115,7 @@ The product can have a well behind the crossing, and a part of the system then c
 
 - *What the formula had:* without the outgoing waves 6 rows up to 0.01 were =ok=, all right, and all of them stay =ok=. Five of the =approximate= rows there have a next order above 0.1. Their rates are 1.6 to 8 times too high, and the error holds the exact one.
 - *The price:* above 0.01 seven rows were =ok= and right, and they are =approximate= now.
+- *Three coordinates:* seven random models had couplings on both sides of the two limits. All 15 rows up to 0.01 are =ok= and inside the error, 12 of them from the outgoing waves. The six rows above are =approximate=, and three of them are right.
 - *Not tested:* models whose exact rate takes too long. In the draw these were 43.
 
 ** Fast modes

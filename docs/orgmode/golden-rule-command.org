@@ -81,6 +81,7 @@ This is every diabatic crossing seen from close by, and the exact result is know
 |---------------+-----------------+--------------------------------------------------------------------------------------|
 | =masses_amu=  | list of numbers | Mass of each coordinate, in the order of the coordinates in the file. For a potlibc surface the mass of each atom. |
 | =states=      | table           | The two states and their coupling, from [[*Diabatic states from a file][a file]] or from [[*Diabatic states from potlibc][potlibc]]. |
+| =outgoing_waves= | boolean      | Optional, =true=. With =false= two coupled coordinates have no rate from [[*Two coordinates from their outgoing waves][their outgoing waves]], and the row says that it was not checked. Only for states from a file. =any-coupling= accepts the key and has no such rate. |
 
 ** =[model]= with =kind = "crossing-point"=
 | Key                                | Type            | Meaning                                                                                   |
@@ -158,6 +159,7 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =time_integral=                   | For states from a file and for a molecule with engines: the [[*The integral over real time][integral over real time]] of an inverted crossing. |
 | =known_rate=                      | For states from a file: where a rate comes from that is [[*A rate in place of the instanton][in place of the instanton]], and the row that the instanton had. |
 | =level_average=                   | For one coordinate with a product that is bound: the instanton rate over the [[*Check of a rate without an exact one][average over the levels]] for three =widths=. |
+| =outgoing_waves=                  | For two coupled coordinates from a file: the parts of the error of [[*Two coordinates from their outgoing waves][the rate from the outgoing waves]], =ln_step_change=, =ln_end_change= and =share_of_highest=, or in =refusal= why there is none. Null with =outgoing_waves = false= and for the other states. |
 | =coupled_levels=                  | For two or three coordinates with states that are not quadratic: the instanton beside a rate [[*Two or three coordinates from their levels][from the levels]], or why the levels give none. |
 | =state_sum=                       | For three atoms with states from potlibc: [[*Three atoms: the sum over the quantum states][the sum over the quantum states]], which is the rate of the row then. |
 
@@ -171,7 +173,8 @@ CSV has one line for each temperature with these columns in this order, after =s
 | A bath, or states from a file, with =exact_rate_per_s=                 | The numerical error plus the distance $\lvert \ln (k / k_\mathrm{exact}) \rvert$            |
 | Quadratic states with =harmonic_ratio_to_exact=                        | The numerical error plus the logarithm of this ratio                                        |
 | An [[*The integral over real time][integral over real time]], or [[*Error bar of several wells][several wells]] | An estimate of the distance, and at least the distance to =exact_rate_per_s= in the row |
-| Two or three coordinates with a rate [[*Two or three coordinates from their levels][from the levels]] | The error of that rate, which is the exact one within it |
+| Two coordinates with a rate [[*Two coordinates from their outgoing waves][from their outgoing waves]] | The change of the rate with the grid, its end and the highest levels, at least 0.001 |
+| Two or three coordinates with a rate [[*Two or three coordinates from their levels][from the levels]] | The error of that rate, which is the exact one for the first pass |
 | A [[*A rate in place of the instanton][rate in place of the instanton]]                                | The numerical error of the exact rate, what the correlation function still has where its first pass ends, or $\ln 1.1$ plus the spread of the three averages over the levels |
 | Other states with several coordinates and one well                     | The numerical error plus an [[*Estimate without an exact rate][estimate]] of the distance. =warning= says so and names the largest part |
 | Several coordinates and one well where a part of this estimate is missing | Null, and the row is =approximate= |
@@ -1236,7 +1239,7 @@ The command moves each point to the minimum or to the lowest crossing next to it
 A normal mode with the wavenumber $\tilde\nu$ in units of $\sqrt{\mathrm{u}}\,\mathrm{bohr}$ is a coordinate with the mass 1 and the coefficient $\frac{1}{2} \cdot 1822.888 \cdot (4.55634 \times 10^{-6}\, \tilde\nu)^2$.
 
 ** The coupling
-The rate has the coupling at the hop, except for an [[*The integral over real time][integral over real time]]. This is the leading order, and the error is about the square of the change of the coupling over the width of the path. A row is refused when the coupling changes by more than half of its value over the thermal width of the reactant around the hop. A coupling that is zero at the crossing, as at a conical intersection, is such a case.
+The rate has the coupling at the hop, except for an [[*The integral over real time][integral over real time]]. This is the leading order, and the error is about the square of the change of the coupling over the width of the path. A row is refused when the coupling changes by more than half of its value over the thermal width of the reactant around the hop. A coupling that is zero at the crossing, as at a conical intersection, is such a case. Two coordinates with an open product still have the rate [[*Two coordinates from their outgoing waves][from their outgoing waves]], which has the coupling at every place.
 
 ** A crossing next to a barrier
 The reactant can have a barrier near the crossing. The configuration =crates/spectral-instanton/examples/config/golden-rule-beside-barrier.toml= is model A of Ye et al., J. Chem. Theory Comput. (2025), doi:10.1021/acs.jctc.5c01040. The reactant has two wells with a barrier between them, and it crosses a repulsive line on the side of the higher well. Both wells are in =minima_bohr=:
@@ -1354,7 +1357,7 @@ So a row with an inverted crossing between states from a file has the integral i
 - *The exact rate.* Where the row has an exact rate that is more than a factor of 2 away, the bar is at least that distance, and the row is =approximate=. Above a factor of 100 it is refused, and =exact_rate_per_s= stays.
 - *A product behind a barrier.* The product can have a well next to the crossing and be open only behind a barrier. $C$ then decays, but the system comes back from the barrier later. The integral has ended by then, and its rate can be wrong by many powers of ten. The command looks along the straight line from the well through the crossing. In one coordinate the row is refused when the barrier is more than $k_\mathrm{B} T$ above the lowest level of the reactant, unless an exact rate is within a factor of 1.5. With more than three coordinates the way out can lead around this barrier, so the row is =approximate= with a =warning=. A product that rises on both sides for good is not looked at here. An instanton in the normal regime has only the first pass too. Without an exact rate, its row is =approximate= when the barrier is above the energy of the path and above the lowest level of the reactant, and =ln_rate_error= is null. In random models in one coordinate this found all 273 paths that were more than 10 times off, and 3 of 58 that were within a factor of 1.5.
 - *The lowest pass in two or three coordinates.* The way out can bend away from the straight line, and the rate of the [[*Two or three coordinates from their levels][levels]] ends with the first pass as well. So the command looks for the lowest pass of the product over the whole surface, from the hop of each path that counts. A row without a path starts at the crossings of the file. The system crosses the pass with its other vibrations. Their zero-point energy is added to the pass, and that of the reactant across the way to the hop to the energy of the path. A vibration at the pass that is imaginary, or far from harmonic over the width of its lowest level, adds nothing. When the pass is above the path and above the lowest level of the reactant, the row is =approximate=, =ln_rate_error= is null, and the =warning= has the height. This holds for all sources of the rate but the exact one. Passes up to 0.2 hartree above the lowest level are looked for. When there is none, the straight line decides.
-- *What the pass does not show.* A part of the system can come back from a product that is open, and then the rate can be wrong without a mark. In three draws of random models with two coupled coordinates and a known exact rate, 36 rates from the levels and 59 from an instanton were =ok= and outside their error. One and five of them stay =ok=. They belong to three models without a barrier above the energy, and are between 0.92 and 1.21 times the exact rate. None of 58 right rates is marked. In the last draw, which was not used to find the rule, 1 of 15 and 4 of 23 stay.
+- *What the pass does not show.* A part of the system can come back from a product that is open, and then the rate can be wrong without a mark. In three draws of random models with two coupled coordinates and a known exact rate, 36 rates from the levels and 59 from an instanton were =ok= and outside their error. One and five of them stay =ok=. They belong to three models without a barrier above the energy, and are between 0.92 and 1.21 times the exact rate. None of 58 right rates is marked. In the last draw, which was not used to find the rule, 1 of 15 and 4 of 23 stay. With two coordinates [[*Two coordinates from their outgoing waves][the outgoing waves]] give the exact rate in all six of these rows. With three coordinates, and in a row that has no such rate, nothing marks them.
 
 For the well above this gives, relative to the exact rates:
 
@@ -1510,11 +1513,12 @@ The ratio on the line is a part of =ln_rate_error= with [[*Error bar of several 
 When the integral or the line that a row needs gives no ratio, =status= is =approximate= and the =warning= says why. A path of the normal regime that changes the state at least one quantum above the bottom of the well needs no ratio, unless it rests in the product. The ratio on a line is a check and not a correction, so the command does not multiply the rate by it.
 
 ** A rate in place of the instanton
-For some states the command knows a better rate than the instanton. It is then the rate of the row, with =status= =ok=, and =known_rate= has its =source= and, as =instanton=, the rate, error, =status=, =warning= and =refusal= of the instanton. The path, the action and the ratios of the checks in the row belong to the instanton. CSV has the rate of the instanton as =ln_instanton_rate=.
+For some states the command knows a better rate than the instanton. It is then the rate of the row, with =status= =ok=, and =known_rate= has its =source= and, as =instanton=, the rate, error, =status=, =warning= and =refusal= of the instanton. Without one of these sources the two or three coordinates can still have the rate [[*Two or three coordinates from their levels][from their levels]]. The path, the action and the ratios of the checks in the row belong to the instanton. CSV has the rate of the instanton as =ln_instanton_rate=.
 
 | =source=           | States                                                                                  | Rate                                                         |
 |--------------------+-----------------------------------------------------------------------------------------+--------------------------------------------------------------|
 | =one-coordinate=   | Only one coordinate differs between the states, with a product that is open on one side | [[*The exact rate][The exact rate]] in this coordinate       |
+| =outgoing-waves=   | Two coordinates that both differ between the states, one well of the reactant, and a product that is open to one side | [[*Two coordinates from their outgoing waves][The exact rate]] in both coordinates |
 | =quadratic-states= | Both quadratic, a constant coupling, any number of coordinates                          | The integral of the correlation function over its first pass |
 | =levels=           | Only one coordinate differs between the states, with a product that is bound            | The average over the levels with the middle width            |
 
@@ -1522,9 +1526,34 @@ A coordinate does not differ when its energy is the same in both states and it i
 
 The last two sources end with the first pass. When a barrier closes the product, such a row is =approximate= and has the =warning= about the barrier, like the instanton. With one coordinate and an exact rate =rate_per_s= stays the instanton, because =exact_rate_per_s= is next to it.
 
-A row whose instanton is refused has a rate only from the first source, because this one needs no path. It is =ok= then, =refusal= is null, and the path and its numbers are missing or belong to the refused instanton. This is so for a crossing near the bottom of a well where no path is found, and for a barrier of the product that makes the instanton more than a factor of 100 too high. With the other two sources, and with one coordinate alone, the row stays refused.
+A row whose instanton is refused has a rate only from the first two sources, because these need no path. It is =ok= then, =refusal= is null, and the path and its numbers are missing or belong to the refused instanton. This is so for a crossing near the bottom of a well where no path is found, and for a barrier of the product that makes the instanton more than a factor of 100 too high. With the other two sources, and with one coordinate alone, the row stays refused.
 
 For a crossing 0.05 quanta above the bottom of a well in two coordinates, one of which takes no part, the instanton at 300 K is 9.1 times too high, and the row has the exact rate. A [[file:any-coupling-command.org][rate at any coupling]] goes on from the instanton in all these rows, because the limit of strong coupling has the same path.
+
+** Two coordinates from their outgoing waves
+The instanton and the levels have the first pass through the crossing. When the product has a well behind the crossing, a part of the system can come back from the pass out of this well, also when the energy is above the pass. With two coupled coordinates from a file the command calculates the rate with this part. Each level $\phi_n$ of the reactant feeds a wave in the product,
+
+\[
+(E_n - H)\, \psi_n = \Delta\, \phi_n , \qquad k = \frac{\sum_n \mathrm{e}^{-\beta E_n}\, k_n}{\sum_n \mathrm{e}^{-\beta E_n}} ,
+\]
+
+and $k_n$ is the flux of $\psi_n$ through a line that the wave crosses only outwards. This is the exact golden-rule rate of the two coordinates. It is the rate of the row with the =source= =outgoing-waves= and =status= =ok=.
+
+- *Axis.* The first axis points from the reactant to the way out of the product. Nine angles to it are tried, and the one with the smallest grid is taken. Behind the line the axis turns into the complex plane, where outgoing waves die out, so the grid can end.
+- *Levels.* They go up to 15 $k_\mathrm{B} T$ above the pass of the highest temperature, and end earlier when the last ones add nothing.
+- *Error.* There are three runs: one with shorter steps and more vibrations across, and one with the line farther out, a longer end and another angle. $\ln k$ is taken at a step of zero from the first two. =ln_rate_error= is the change with the step, the change with the end and the share of the highest levels, and at least 0.001. Above 0.02 the row has no such rate.
+- *Without a rate.* The rate is missing when the reactant has several wells or is open, when the product is closed or open to more than one side, and when the calculation would take too long. The reason is in =refusal= of =outgoing_waves=, which is null for several wells. The row then has the rate that it would have without this calculation, with its own =status=.
+- *Time.* A file takes mostly between one second and two minutes of one core. =outgoing_waves = false= in =[model]= switches the calculation off. The =warning= then says that nothing has checked what comes back.
+
+In a model whose energy is 12 to 23 $k_\mathrm{B} T$ above the pass, the other rates were =ok= and too high:
+
+| Temperature | Without outgoing waves | Its error | With them, error 0.001 |
+|-------------+------------------------+-----------+------------------------|
+| 300 K       | 1.11 times the exact rate, from the levels | 0.007 | the exact rate |
+| 200 K       | 1.18 times, from the instanton | 0.03 | the exact rate |
+| 150 K       | 1.20 times, from the instanton | 0.04 | the exact rate |
+
+*Test.* A second calculation has no axis in the complex plane, no line and no flux: it follows the waves on a grid in the coordinates of the file until they have left, and integrates their correlation function to infinity. For 10 random models that were drawn after the method was fixed and for three older ones, all 39 rates at 300, 200 and 150 K are =ok= and within 0.1 % of it. Of 300 rows of older random models with two coupled coordinates, 291 have a rate from the outgoing waves. The other nine are =approximate=.
 
 ** Estimate without an exact rate
 This is for an instanton in several coordinates with states that are not quadratic, where the levels give no rate. Beside a rate from the levels it is in =ln_instanton_rate_error= and =instanton_warning=. When the reactant has one well and the rate is that of one path, =ln_rate_error= has three parts next to the numerical error, and they are added:

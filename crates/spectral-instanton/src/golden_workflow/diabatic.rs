@@ -27,6 +27,7 @@ use super::known_rate::KnownRate;
 use super::line_check::Line;
 use super::line_integral::{beside_barrier, integral_over_leading, ln_over_classical};
 use super::line_paths::{CrossingLines, LinePath, OnLine};
+use super::outgoing_waves::{ByWaves, OutgoingWavesRecord};
 use super::real_time::{INSTANTON, RealTime, Taken, TimeIntegral, TimeIntegralRecord, Unsure};
 use super::unlisted_wells::unlisted_wells;
 use super::{
@@ -566,7 +567,7 @@ impl Diabatic {
     /// What the row of the golden rule knows about the instanton of the only well. A rate that takes
     /// the place of the instanton is not in it, as the limit of the lower surface has the same path.
     pub(super) fn doubts(&self, beta: f64) -> Result<Doubts, SiError> {
-        let row = self.row(1.0 / (KB_HARTREE * beta), false);
+        let row = self.row(1.0 / (KB_HARTREE * beta), None);
         if let Some(refusal) = row.refusal {
             return Err(SiError::value(format!(
                 "the golden rule of these states is refused: {}",
@@ -669,7 +670,7 @@ impl Diabatic {
             return Ok((0.0, true));
         }
         let population = -self.log_share_of_first(beta)?;
-        let row = self.row(1.0 / (KB_HARTREE * beta), false);
+        let row = self.row(1.0 / (KB_HARTREE * beta), None);
         let Some(rate) = row.ln_rate else {
             let reason = row.refusal.map(|refusal| refusal.reason);
             return Err(SiError::value(format!(
@@ -1559,13 +1560,13 @@ impl Diabatic {
         (top - reactant.energy(high), square.max(0.0).sqrt())
     }
 
-    pub fn thermal_row(&self, temperature: f64) -> GoldenRecord {
-        self.row(temperature, true)
+    pub fn thermal_row(&self, temperature: f64, waves: &ByWaves) -> GoldenRecord {
+        self.row(temperature, Some(waves))
     }
 
     /// [`Self::thermal_row`], where only `with_known` lets a rate that is known without steepest
     /// descent take the place of the instanton.
-    fn row(&self, temperature: f64, with_known: bool) -> GoldenRecord {
+    fn row(&self, temperature: f64, with_known: Option<&ByWaves>) -> GoldenRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
         let per_second = ln_certified(AU_TIME_S);
@@ -2056,6 +2057,7 @@ impl Diabatic {
             known_rate: None,
             level_average: checked.levels.map(|(levels, _)| levels),
             coupled_levels: None,
+            outgoing_waves: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
         let refuses = refuses.filter(|_| found.is_some());
@@ -2071,7 +2073,7 @@ impl Diabatic {
             None => record.with_a_number(),
         };
         let refusal = record.refusal.map(|refusal| match exact {
-            Ok(_) if with_known => Refusal {
+            Ok(_) if with_known.is_some() => Refusal {
                 reason: format!("{}. The exact rate is in exact_rate_per_s", refusal.reason),
                 ..refusal
             },
@@ -2079,17 +2081,26 @@ impl Diabatic {
         });
         let record = GoldenRecord { refusal, ..record };
         // Only an exact rate brings back a refused row.
-        let may_be_known = exact.is_err() && with_known;
+        let may_be_known = exact.is_err() && with_known.is_some();
         let has_rate = record.rate_per_s.is_some() && may_be_known;
         let in_row = |known: KnownRate| KnownRate {
             ln_rate: known.ln_rate - per_second,
             ..known
         };
+        let waves = with_known.filter(|_| may_be_known);
+        let by_waves = waves.and_then(|waves| waves.rate(temperature));
+        let record = GoldenRecord {
+            outgoing_waves: by_waves.as_ref().map(OutgoingWavesRecord::new),
+            ..record
+        };
         let known = may_be_known.then(|| self.exact_in_one_coordinate(beta));
-        let known = known.flatten().or_else(|| {
-            let quadratic = has_rate.then(|| self.of_quadratic_states(beta));
-            quadratic.flatten()
-        });
+        let known = known
+            .flatten()
+            .or_else(|| Some(by_waves?.ok()?.known()))
+            .or_else(|| {
+                let quadratic = has_rate.then(|| self.of_quadratic_states(beta));
+                quadratic.flatten()
+            });
         let is_known = known.is_some();
         let record = match known {
             Some(known) => {
@@ -2130,10 +2141,17 @@ impl Diabatic {
                 }
             }
         };
+        let is_unchecked = matches!(waves, Some(ByWaves::SwitchedOff)) && record.ln_rate.is_some();
+        let unchecked = is_unchecked.then(|| ByWaves::NOT_CHECKED.to_string());
         GoldenRecord {
+            warning: joined(record.warning.into_iter().chain(unchecked)),
             wall_seconds: started.elapsed().as_secs_f64(),
             ..record
         }
+    }
+
+    pub(super) fn has_one_well(&self) -> bool {
+        !self.lacks_wells && self.other_minima.is_empty()
     }
 
     /// The rate from the levels of both states, for two or three coordinates with one well and one
@@ -2145,11 +2163,7 @@ impl Diabatic {
             return None;
         };
         let known = (2..=3).contains(&self.masses.len()) && !self.is_harmonic();
-        if !known
-            || self.lacks_wells
-            || !self.other_minima.is_empty()
-            || self.lower_crossing().is_some()
-        {
+        if !known || !self.has_one_well() || self.lower_crossing().is_some() {
             return None;
         }
         let [reactant, product] = &self.states;

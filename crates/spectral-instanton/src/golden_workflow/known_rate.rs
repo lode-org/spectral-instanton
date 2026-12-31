@@ -8,6 +8,7 @@ use rgsafemath_core::ln_certified;
 
 use super::bound_to_bound::LevelAverage;
 use super::diabatic::Diabatic;
+use super::outgoing_waves::Waves;
 
 /// Factor that the rate of the first pass can be away from an average over the levels, besides the
 /// spread of its widths: up to 1.10 on the rows whose first pass is known. An instanton that is nearer
@@ -34,6 +35,26 @@ impl Diabatic {
     fn in_one_coordinate(&self) -> Option<Self> {
         let own = self.without_spectators().ok()??;
         (own.masses.len() == 1).then_some(own)
+    }
+
+    /// Whether the outgoing waves can give the rate: two coordinates that both differ between the
+    /// states, one well of the reactant and no closed form.
+    pub(super) fn can_have_waves(&self) -> bool {
+        self.masses.len() == 2
+            && self.has_one_well()
+            && !self.is_harmonic()
+            && self.in_one_coordinate().is_none()
+    }
+
+    pub(super) fn waves(&self) -> Waves<'_> {
+        let [reactant, product] = &self.states;
+        Waves {
+            reactant,
+            product,
+            coupling: &self.coupling,
+            masses: &self.masses,
+            minimum: &self.minimum,
+        }
     }
 
     /// The exact rate in the only coordinate that differs between the states.

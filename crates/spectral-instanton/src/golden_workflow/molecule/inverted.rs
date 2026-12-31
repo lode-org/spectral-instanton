@@ -565,6 +565,7 @@ impl Molecule {
             known_rate: None,
             level_average: None,
             coupled_levels: None,
+            outgoing_waves: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
         .with_a_number()

@@ -230,13 +230,33 @@ springs do not outweigh the stiffest vibration, few beads at a low
 temperature, it is somewhat higher. A soft vibration of 10 cm-1 is far above
 it.
 
-**A free rotation of the reactant is refused only at the exact minimum.** A
-force that is left on the reactant gives the rotation a small eigenvalue. From
-about 1e-10 bohr off the minimum it is larger than rounding, and the reactant
-is accepted although its determinant then depends on that distance. If the
-orbit rotates freely too, its own ring stops the rate. If the orbit is held,
-for example at a surface, nothing does: do not pass a reactant that can
-rotate freely.
+**Off the minimum.** A force that is left on the reactant gives a free rotation
+a small eigenvalue, and the determinant would depend on how exactly the minimum
+was found. `rate_from_well` therefore takes the effect of this force off and
+refuses a reactant in which some atoms can turn or move freely as one piece.
+The error names the atoms, counted from 1.
+
+- **Which atoms are tried:** all of them, and every group that is closer
+  together than to the rest, such as a molecule in front of a surface or a
+  methyl group. A molecule that the edge of a periodic cell cuts in two is not
+  found, so keep its atoms together.
+- **Which coordinates:** three for each atom, with the same mass. Other
+  coordinates are left to the ring alone.
+- **A noisy Hessian** cannot tell a weak vibration from none, and the reactant is
+  refused with this reason. The noise is measured from the difference between
+  the two halves of the Hessian and from the translations that you pass. With
+  differences of gradients the limit is often 5 to 30 cm-1. Exact second
+  derivatives help, or tighter gradients with a step that suits them. With an
+  error of 1e-6 in each gradient a longer step helps: the limit fell from 260 to
+  80 cm-1 between 0.001 and 0.01 bohr. With gradients exact to rounding a shorter
+  one does: it fell from 25 to 2 cm-1 the other way. An average of the two halves
+  hides the noise, and a free rotation can then pass: hand over the Hessian as it
+  was computed.
+- **A two-atom molecule that is held by less than about 3 cm-1** can be refused
+  too if it is more than 1e-7 bohr off its minimum. Find the minimum more
+  exactly.
+- **A linear molecule within 2 degrees of the axis about which it turns freely**
+  is not found.
 
 ## Refusals
 

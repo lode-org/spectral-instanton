@@ -5,8 +5,11 @@
 //! harmonic ring polymer at the reactant minimum. The cosine spectral Hill
 //! determinant is not used here.
 
+use crate::block_score::local_basis;
+use crate::free_turn::{free_motion, Station};
 use crate::instanton::require_morse_index;
-use crate::pes::Pes;
+use crate::logdet::elimination_rounding;
+use crate::pes::{Pes, PesOut};
 use crate::ring::{fluctuation, global_translations, time_shift_vector, Ring};
 use crate::GenericPesError;
 
@@ -21,6 +24,7 @@ pub const AU_TIME_S: f64 = 2.4188843265857e-17;
 /// checkout.
 pub const KB_HARTREE: f64 = f64::from_bits(0x3eca90ad11890cbc);
 pub const AMU_AU: f64 = 1822.8885;
+const CM_PER_HARTREE: f64 = 219_474.631_363;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Jacobian {
@@ -192,7 +196,14 @@ pub fn rate_from_well<P: Pes>(
         Some(&time),
     )?;
     require_morse_index(1, fluct_i.n_negative_kept)?;
-    let (diag_r, spring_r) = reactant.dynamical_matrix(pes);
+    let at_reactant = pes.evaluate(&reactant.x, reactant.beads, reactant.dof, 2);
+    let (diag_r, spring_r) = reactant.dynamical_blocks(&at_reactant.hessian);
+    refuse_free_motion(
+        reactant,
+        &at_reactant,
+        translations_reactant,
+        2.0 * elimination_rounding(&diag_r, reactant.dof, spring_r),
+    )?;
     let fluct_r = fluctuation(&diag_r, reactant.dof, spring_r, translations_reactant, None)
         .map_err(|error| match error {
             GenericPesError::RegularizedPivot(why) => {
@@ -310,6 +321,63 @@ fn finish_rate(
         jacobian: Jacobian::SqrtS0OverTwoPi,
         turning,
     }
+}
+
+/// Refuses a reactant with a group of atoms that moves freely as one piece.
+/// `window` is the curvature that its ring takes for zero.
+///
+/// A reactant whose beads are not all in one place is left to the ring alone.
+fn refuse_free_motion(
+    reactant: &Ring,
+    out: &PesOut,
+    translations: &[Vec<f64>],
+    window: f64,
+) -> Result<(), GenericPesError> {
+    let n = reactant.dof;
+    let x = &reactant.x[..n];
+    if reactant.x.chunks_exact(n).any(|bead| bead != x) || out.gradient.len() < n {
+        return Ok(());
+    }
+    let removed = local_basis(translations, n)?;
+    let station = Station {
+        x,
+        masses: &reactant.masses,
+        gradient: &out.gradient[..n],
+        hessian: &out.hessian[..n * n],
+        removed: &removed,
+    };
+    let Some(motion) = free_motion(&station, window)? else {
+        return Ok(());
+    };
+    let names: Vec<String> = motion.atoms.iter().map(|a| (a + 1).to_string()).collect();
+    let names = match names.len() {
+        0..=8 => names.join(", "),
+        many => format!("{}, … ({many} atoms)", names[..6].join(", ")),
+    };
+    let limit = motion.resolution.sqrt() * CM_PER_HARTREE;
+    let why = if motion.noisy {
+        format!("the Hessian is too noisy to tell a vibration below {limit:.1} cm-1 from none")
+    } else {
+        format!(
+            "its vibration would be below {limit:.1e} cm-1, which the ring cannot tell from none"
+        )
+    };
+    let (what, advice) = if motion.shift {
+        (
+            "move",
+            "If the whole system moves, pass its translations to the call (`global_translations`).",
+        )
+    } else {
+        ("turn", "A ring cannot take out a rotation, so leave the rotation out of the coordinates and multiply the rate by its partition function, or use the `spectral-instanton` command for a free molecule.")
+    };
+    let held = if motion.noisy {
+        "use exact second derivatives, or tighter gradients with a step that suits them: a longer one where their error dominates, a shorter one where it does not"
+    } else {
+        "find the minimum more exactly"
+    };
+    Err(GenericPesError::RegularizedPivot(format!(
+        "the reactant: atoms {names} {what} freely as one piece: once the force left at this geometry is taken off, {why}. The rate would depend on how exactly the minimum was found. {advice} If a weak force does hold the atoms, {held}. See \"Directions without a restoring force\" in API.md of generic-pes-rate"
+    )))
 }
 
 pub fn collapsed_reactant(template: &Ring, x_min: &[f64]) -> Ring {

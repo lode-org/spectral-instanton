@@ -110,17 +110,21 @@ impl Ring {
     /// Neighbor blocks are `-spring I`, with `spring = 1/β_N^2`.
     /// Mass weighting is applied once.
     pub fn dynamical_matrix<P: Pes>(&self, pes: &mut P) -> (Vec<Vec<f64>>, f64) {
+        let out = pes.evaluate(&self.x, self.beads, self.dof, 2);
+        self.dynamical_blocks(&out.hessian)
+    }
+
+    /// [`Self::dynamical_matrix`] from the Hessian of each bead.
+    pub(crate) fn dynamical_blocks(&self, hessian: &[f64]) -> (Vec<Vec<f64>>, f64) {
         let n = self.dof;
         let spring = 1.0 / self.beta_n().powi(2);
-        let out = pes.evaluate(&self.x, self.beads, n, 2);
         let mut diag = Vec::with_capacity(self.beads);
         for bead in 0..self.beads {
             let mut block = vec![0.0; n * n];
             for a in 0..n {
                 for b in 0..n {
-                    let h = 0.5
-                        * (out.hessian[(bead * n + a) * n + b]
-                            + out.hessian[(bead * n + b) * n + a]);
+                    let h =
+                        0.5 * (hessian[(bead * n + a) * n + b] + hessian[(bead * n + b) * n + a]);
                     block[a * n + b] = h / (self.masses[a] * self.masses[b]).sqrt();
                 }
                 block[a * n + a] += 2.0 * spring;

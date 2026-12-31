@@ -263,6 +263,33 @@ eigensolver, and that no bead has a negative curvature.
 In 2300 random rings of 1 to 30 coordinates and 8 to 2048 beads the
 displacement was at most `0.017 w`.
 
+Off its minimum a reactant that can turn freely has no such zero, because the
+force `g` that is left gives the turn a curvature.
+A motion `v = ω × r + t` of some atoms as one piece that costs no energy
+satisfies `H v = ω × g` at every geometry, so `rate_from_well` tests, with
+masses, the smallest value of
+
+`|H v − ω × g| / |v|`
+
+over all `ω` and `t`, for all atoms and for every group that single linkage by
+the distances finds.
+The reactant is refused if this is no larger than `2w`, or than the noise of the
+Hessian for these atoms: the norm of `(H − Hᵀ)/2` over their columns, or that of
+`H t` for the translations `t` that are taken out, scaled to all coordinates.
+
+A linear group does not move when it turns about its own axis, but that turn has
+a part in `ω × g`.
+With any amount of it a force can account for the curvature of a weak vibration.
+So `(0.03 · 2w)² (|ω|² + |t|²)` is added to the square of the numerator, in units
+in which a turn across the group has `|ω| = |v|`.
+It leaves out a linear molecule less than 1.7 degrees from the axis about which
+it turns freely.
+
+With exact Hessians, 0 to 1e-4 bohr off the minimum, all 27000 free turns of
+molecules of two to five atoms were refused.
+Of 135000 cases in which 1 to 300 cm-1 held the molecule, 322 were refused:
+molecules of two atoms, held by 1 or 3 cm-1, 1e-7 bohr or more off the minimum.
+
 The time quasimode carries a residual `r = ‖(M − ρ I) v‖`.
 Block inertia of `M − σ I` and `M + σ I` counts eigenvalues in
 `[-σ, σ)`.

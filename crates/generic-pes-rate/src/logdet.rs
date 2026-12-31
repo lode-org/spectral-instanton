@@ -223,7 +223,7 @@ fn check_blocks(diag: &[Vec<f64>], n: usize) -> Result<(), GenericPesError> {
 /// basis). The number of beads enters through `‖M‖` alone. That the
 /// eigensolver is off by at most `(n + 2) ε` of the block is taken for granted.
 /// `‖M‖` is bounded by the largest row sum.
-fn elimination_rounding(diag: &[Vec<f64>], n: usize, spring: f64) -> f64 {
+pub(crate) fn elimination_rounding(diag: &[Vec<f64>], n: usize, spring: f64) -> f64 {
     let row = |row: &[f64]| row.iter().map(|value| value.abs()).sum::<f64>();
     let largest = diag
         .iter()

@@ -1126,8 +1126,9 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     let left_out = row["reactant_level"]["shift"].as_f64().expect("a shift");
     assert!((shift - left_out).abs() < 1e-9, "{shift} {left_out}");
     assert!(shift < 0.0 && shift > -0.02, "{shift}");
-    let reach = recommended["bar"].as_f64().expect("a wide bar");
-    assert!(reach >= ln_kappa, "{reach}");
+    assert!(recommended["bar"].is_null());
+    let warning = row["warning"].as_str().expect("warning");
+    assert!(warning.contains("It has no error bar"), "{warning}");
 
     let text = h_ch4_cbe_example().replace("[300.0]", "[50.0, 60.0]");
     std::fs::write(&config, format!("bend_integral = false\n{text}")).expect("write config");

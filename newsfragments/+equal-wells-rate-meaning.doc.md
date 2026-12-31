@@ -1,0 +1,1 @@
+The manual and the `validity` text of `spectral-instanton any-coupling` say what the rate between two equal wells means over a barrier below 2 k_BT: it is that of a reactant that stays in thermal equilibrium. The `validity` text said that `rate_error` holds the different ways to count how levels empty, which is not so for two equal wells.

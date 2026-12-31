@@ -6,10 +6,17 @@
 //! way, and at a crossing point also how the two states stay equal, so the energy is the one of
 //! the floor of the valley.
 //!
+//! Four atoms or more have several pairs, and two of them are coupled by a fourth order too. Its
+//! mean over all directions of the two bends is `b r^2 s^2`, and the mean of the directions 45 and
+//! 135 degrees apart is the same.
+//!
 //! Files have no such energies. A little off the line the two bends have different curvatures when
 //! `a` is not zero, `k - t = 8 a r^2`. The noise of a Hessian makes them different too, and next to
 //! the line even a small difference would be a very large `a`. So a file does not tell the two
 //! apart, and on the line it says nothing.
+//!
+//! The rate has the change that the energies show when it is small, the bends are soft against
+//! `k_B T` and the path tunnels little. Otherwise only the error has it.
 
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
 use serde::Serialize;
@@ -34,6 +41,17 @@ const STEEPEST: f64 = 0.5;
 /// Share of each change that the error has beyond their sum. The sum of the two changes misses the
 /// classical integral of 100 random linear molecules on springs by less than 0.3 of their sizes.
 const UNSURE: f64 = 0.3;
+/// Largest change by one structure that goes into the rate.
+const LARGEST_IN_RATE: f64 = std::f64::consts::LN_2;
+/// Largest quantum of a bend, in `k_B T`, whose change goes into the rate. The mean of the two
+/// states stands for the whole path there. In 257 random pairs of bends below it one change missed
+/// that of the levels by more than [`UNSURE`] of its size and 0.02, and in 229 above it 15 did.
+const STIFFEST_IN_RATE: f64 = 3.0;
+/// Largest logarithm by which tunnelling makes a rate faster whose change goes into the rate. The
+/// energies are those at the crossing point, and a path that tunnels more is long and far from it.
+/// Of 153 rates of random molecules with a change of 0.05 or more, 83 of the 109 below were closer
+/// to the exact one with it, and 20 of the 44 above.
+const MOST_TUNNELLING_IN_RATE: f64 = 3.0;
 /// Share of its curvature that a bend with a falling fourth order has to keep.
 const SOFTEST: f64 = 0.05;
 
@@ -48,6 +66,14 @@ pub(super) struct Bends {
     places: Vec<[f64; 2]>,
 }
 
+/// The fourth order that couples two pairs of bends.
+#[derive(Clone, Debug)]
+pub(super) struct Coupling {
+    pair: [usize; 2],
+    /// With both pairs at their first place, at their second, and so on.
+    places: Vec<f64>,
+}
+
 /// The fourth order of the bends of one linear structure.
 #[derive(Clone, Debug)]
 pub(super) enum FourthOrder {
@@ -55,8 +81,8 @@ pub(super) enum FourthOrder {
     Unknown,
     /// The files have it off its line, and the difference of the two curvatures would be this one.
     IfNotNoise { bends: Bends, difference: f64 },
-    /// From energies along every pair of bends, the softest one first.
-    Known(Vec<Bends>),
+    /// From energies along every pair of bends, the softest one first, and along two at once.
+    Known(Vec<Bends>, Vec<Coupling>),
 }
 
 /// Change of the logarithm of a rate by the fourth orders at its two structures.
@@ -65,8 +91,16 @@ pub struct FourthOrders {
     /// Null for a structure that is not linear and where it is not known.
     pub reactant: Option<f64>,
     pub crossing: Option<f64>,
+    /// What the rate has of it, as a term of its logarithm. Zero where only the error has it.
+    pub ln_factor: f64,
     /// What the error of the rate has of it.
     pub ln_error: f64,
+    /// Both changes without what the factor of a structure has already.
+    #[serde(skip)]
+    change: f64,
+    /// The sizes of the two.
+    #[serde(skip)]
+    sizes: f64,
 }
 
 impl Bends {
@@ -76,37 +110,105 @@ impl Bends {
         1.0 / (quantum * (0.5 * beta * quantum).tanh())
     }
 
-    /// Change of the logarithm of the partition function, by the places on both sides of the
-    /// width of the bend. Infinite where it has no value.
-    fn log_change(&self, beta: f64) -> f64 {
+    /// The last place within the width of the bend.
+    fn place(&self, beta: f64) -> usize {
         let width = Self::width(self.curvature, beta);
         let below = self.places.iter().rposition(|[square, _]| *square <= width);
-        let places = self.places.iter().skip(below.unwrap_or(0)).take(2);
+        below.unwrap_or(0)
+    }
+
+    /// Change of the logarithm of the partition function, by the places on both sides of the
+    /// width of the bend, and the fourth order that it is from. Infinite where it has no value.
+    fn largest_change(&self, beta: f64) -> [f64; 2] {
+        let places = self.places.iter().skip(self.place(beta)).take(2);
         places
-            .map(|[_, quartic]| self.log_change_by(*quartic, beta))
-            .fold(0.0, |a: f64, b| if b.abs() > a.abs() { b } else { a })
+            .map(|[_, quartic]| [self.log_change_by(*quartic, beta), *quartic])
+            .fold([0.0; 2], |a, b| if b[0].abs() > a[0].abs() { b } else { a })
+    }
+
+    fn log_change(&self, beta: f64) -> f64 {
+        self.largest_change(beta)[0]
     }
 
     fn log_change_by(&self, quartic: f64, beta: f64) -> f64 {
         if quartic >= 0.0 {
             return log_ratio_by_fourth_order(self.curvature, quartic, beta);
         }
-        // The best harmonic bend for an energy that falls below its own.
-        let mut curvature = self.curvature;
-        for _ in 0..200 {
-            let last = curvature;
-            curvature = self.curvature + 8.0 * quartic * Self::width(last, beta);
-            if !(curvature > SOFTEST * self.curvature) {
-                return f64::INFINITY;
-            }
-            if (curvature - last).abs() < 1e-12 * last {
-                break;
-            }
+        best_harmonic(&[[self.curvature, quartic]], &[], beta)
+    }
+}
+
+/// Change of the logarithm of the partition function by the best harmonic bends for energies with
+/// fourth orders. `bends` have the curvature and the fourth order of each pair, and `couplings`
+/// those of two pairs. Infinite where a bend would be too soft.
+fn best_harmonic(bends: &[[f64; 2]], couplings: &[([usize; 2], f64)], beta: f64) -> f64 {
+    let widths = |curvatures: &[f64]| -> Vec<f64> {
+        (curvatures.iter())
+            .map(|curvature| Bends::width(*curvature, beta))
+            .collect()
+    };
+    let mut curvatures: Vec<f64> = bends.iter().map(|[curvature, _]| *curvature).collect();
+    for _ in 0..200 {
+        let width = widths(&curvatures);
+        let mut next: Vec<f64> = (bends.iter().zip(&width))
+            .map(|([curvature, quartic], width)| curvature + 8.0 * quartic * width)
+            .collect();
+        for ([i, j], coupling) in couplings {
+            next[*i] += 2.0 * coupling * width[*j];
+            next[*j] += 2.0 * coupling * width[*i];
         }
-        let width = Self::width(curvature, beta);
-        let [with, without] = [curvature, self.curvature].map(|c| 2.0 * log_bend(c.sqrt(), beta));
-        let left = 0.5 * (self.curvature - curvature) * width + 2.0 * quartic * width * width;
-        with - without - beta * left
+        let holds = |(next, [own, _]): (&f64, &[f64; 2])| *next > SOFTEST * own;
+        if !next.iter().zip(bends).all(holds) {
+            return f64::INFINITY;
+        }
+        let same = |(next, last): (&f64, &f64)| (next - last).abs() < 1e-12 * last;
+        let done = next.iter().zip(&curvatures).all(same);
+        curvatures = next;
+        if done {
+            break;
+        }
+    }
+    let width = widths(&curvatures);
+    let mut parts = Vec::with_capacity(4 * bends.len() + couplings.len());
+    for (([own, quartic], curvature), width) in bends.iter().zip(&curvatures).zip(&width) {
+        parts.push(2.0 * log_bend(curvature.sqrt(), beta));
+        parts.push(-2.0 * log_bend(own.sqrt(), beta));
+        parts.push(-0.5 * beta * (own - curvature) * width);
+        parts.push(-2.0 * beta * quartic * width * width);
+    }
+    for ([i, j], coupling) in couplings {
+        parts.push(-beta * coupling * width[*i] * width[*j]);
+    }
+    exact_sum_f64(&parts)
+}
+
+/// Change of the logarithm of the partition function by the pairs of bends from `first` on, and by
+/// what couples them.
+fn log_change_of_all(bends: &[Bends], couplings: &[Coupling], first: usize, beta: f64) -> f64 {
+    let changes: Vec<[f64; 2]> = bends.iter().map(|own| own.largest_change(beta)).collect();
+    let own: f64 = changes.iter().skip(first).map(|[change, _]| change).sum();
+    let largest = |coupling: &Coupling| {
+        let [one, other] = coupling.pair.map(|k| bends[k].place(beta));
+        let places = coupling.places.iter().skip(one.min(other));
+        let places = places.take(2 + one.abs_diff(other));
+        places.fold(0.0, |a: f64, b| if b.abs() > a.abs() { *b } else { a })
+    };
+    let couplings: Vec<([usize; 2], f64)> = (couplings.iter())
+        .filter(|coupling| coupling.pair[0] >= first)
+        .map(|coupling| (coupling.pair, largest(coupling)))
+        .collect();
+    if couplings.is_empty() || !own.is_finite() {
+        return own;
+    }
+    let bends: Vec<[f64; 2]> = (bends.iter().zip(&changes))
+        .map(|(bends, [_, quartic])| [bends.curvature, *quartic])
+        .collect();
+    let without = best_harmonic(&bends, &[], beta);
+    let with = best_harmonic(&bends, &couplings, beta);
+    if without.is_finite() && with.is_finite() {
+        own + (with - without)
+    } else {
+        f64::INFINITY
     }
 }
 
@@ -140,25 +242,37 @@ impl FourthOrder {
         forces: &mut Forces<'_>,
     ) -> Result<Option<Self>, SiError> {
         let floor = Floor::new(x, states, weights, masses)?;
-        let mut known = Vec::new();
+        let (mut known, mut steps) = (Vec::<Bends>::new(), Vec::<Vec<f64>>::new());
         for (curvature, step) in floor.bends()? {
             let Some(places) = floor.places(curvature, &step, forces) else {
                 return Ok(None);
             };
             known.push(Bends { curvature, places });
+            steps.push(step);
         }
-        Ok(Some(Self::Known(known)))
+        let mut couplings = Vec::new();
+        for j in 0..known.len() {
+            for i in 0..j {
+                let two = [i, j].map(|k| (&known[k], &steps[k][..]));
+                let Some(places) = floor.coupling(two, forces) else {
+                    return Ok(None);
+                };
+                let pair = [i, j];
+                couplings.push(Coupling { pair, places });
+            }
+        }
+        Ok(Some(Self::Known(known, couplings)))
     }
 
     /// Change of the logarithm of the partition function of the structure. With `integrated` the
-    /// rate has an integral over the softest pair of bends.
+    /// rate has an integral over the softest pair of bends, with the others at every place of it.
     fn log_change(&self, beta: f64, integrated: bool) -> Option<f64> {
         match self {
             Self::Unknown => None,
             Self::IfNotNoise { bends, .. } => Some(bends.log_change(beta)),
-            Self::Known(bends) => {
-                let left = bends.iter().skip(usize::from(integrated));
-                Some(left.map(|bends| bends.log_change(beta)).sum())
+            Self::Known(bends, couplings) => {
+                let first = usize::from(integrated);
+                Some(log_change_of_all(bends, couplings, first, beta))
             }
         }
     }
@@ -184,7 +298,7 @@ impl FourthOrders {
         }
         let factors = [near_line.reactant, near_line.crossing];
         let mut changes = [None; 2];
-        let (mut sum, mut sizes) = (0.0, 0.0);
+        let (mut all, mut sum, mut sizes) = (0.0, 0.0, 0.0);
         for (place, order) in orders.iter().enumerate() {
             let Some(order) = order else {
                 continue;
@@ -198,6 +312,7 @@ impl FourthOrders {
                 let factor = factors[place].unwrap_or_default();
                 // Both are of the partition function of the structure.
                 let left = sign * (change - factor.ln_factor);
+                all += left;
                 let size = (left.abs() - factor.ln_error).max(0.0);
                 sum += size.copysign(left);
                 sizes += size;
@@ -212,7 +327,38 @@ impl FourthOrders {
         Self {
             reactant,
             crossing,
+            ln_factor: 0.0,
             ln_error: error,
+            change: all,
+            sizes,
+        }
+    }
+
+    /// With the changes in the rate where energies of engines give both, the bends are soft enough,
+    /// the changes small, and `tunnelling`, the logarithm of what it makes the rate faster by, too.
+    /// The rate has all of them or none, because they cancel in part.
+    pub(super) fn in_rate(
+        self,
+        orders: &[Option<FourthOrder>; 2],
+        beta: f64,
+        tunnelling: f64,
+    ) -> Self {
+        let is_soft = |bends: &Bends| beta * bends.curvature.sqrt() <= STIFFEST_IN_RATE;
+        let is_known = |order: &FourthOrder| match order {
+            FourthOrder::Known(bends, _) => bends.iter().all(is_soft),
+            _ => false,
+        };
+        let is_small = |change: &f64| change.abs() <= LARGEST_IN_RATE;
+        let changes = [self.reactant, self.crossing];
+        let is_near = tunnelling <= MOST_TUNNELLING_IN_RATE;
+        let are_known = orders.iter().flatten().all(is_known);
+        if !is_near || !are_known || !changes.iter().flatten().all(is_small) {
+            return self;
+        }
+        Self {
+            ln_factor: self.change,
+            ln_error: UNSURE * self.sizes,
+            ..self
         }
     }
 
@@ -264,7 +410,7 @@ pub(super) fn warning(
     });
     let known = || {
         let largest = largest.filter(|largest| !largest.is_small())?;
-        let from_energies = |order: &FourthOrder| matches!(order, FourthOrder::Known(_));
+        let from_energies = |order: &FourthOrder| matches!(order, FourthOrder::Known(..));
         if !orders.iter().flatten().any(from_energies) {
             return None;
         }
@@ -277,18 +423,20 @@ pub(super) fn warning(
         } else {
             "lets the energy fall along the bend, so its change of ln k has no value".into()
         };
-        let error = if has_error {
-            "the error does"
+        let has_it = if largest.ln_factor != 0.0 {
+            "The rate has it, and the error has a part of its size"
+        } else if has_error {
+            "The rate does not have it, and the error does"
         } else {
-            "the row has no error"
+            "The rate does not have it, and the row has no error"
         };
         Some(format!(
             "energies along the bends of the linear molecule have a fourth order, which {change}. \
-             The rate does not have it, and {error}"
+             {has_it}"
         ))
     };
     let unknown = || {
-        let unknown = |order: &FourthOrder| !matches!(order, FourthOrder::Known(_));
+        let unknown = |order: &FourthOrder| !matches!(order, FourthOrder::Known(..));
         orders.iter().flatten().any(unknown).then(|| {
             let misses = if has_error {
                 "the error of the rate can miss its part"
@@ -399,13 +547,14 @@ impl<'a> Floor<'a> {
             .collect())
     }
 
-    /// The atoms at the distance `r`, with bonds that keep their lengths. `None` where a bond
-    /// would be steep against the line.
-    fn at(&self, r: f64, step: &[f64]) -> Option<Vec<f64>> {
-        let mut shifts = vec![0.0; step.len()];
+    /// The atoms this far from the line in two directions, with bonds that keep their lengths.
+    /// `None` where a bond would be steep against the line.
+    fn at(&self, away: [&[f64]; 2]) -> Option<Vec<f64>> {
+        let mut shifts = vec![0.0; self.places.len()];
         for pair in self.order.windows(2) {
             let square = (self.places[pair[1]] - self.places[pair[0]]).powi(2);
-            let side = (r * (step[pair[1]] - step[pair[0]])).powi(2);
+            let [one, other] = away.map(|away| (away[pair[1]] - away[pair[0]]).powi(2));
+            let side = one + other;
             if !(side <= STEEPEST * square) {
                 return None;
             }
@@ -413,8 +562,37 @@ impl<'a> Floor<'a> {
             let shorter = -side / ((square - side).sqrt() + square.sqrt());
             shifts[pair[1]] = shifts[pair[0]] + shorter;
         }
-        let away: Vec<f64> = step.iter().map(|step| r * step).collect();
-        Some(self.line.shifted(self.x, &shifts, &away))
+        Some(self.line.shifted(self.x, &shifts, away))
+    }
+
+    /// The fourth order that couples two pairs of bends, with both at the places where each has
+    /// its own. `None` when no energy is known.
+    fn coupling(
+        &self,
+        [(one, along), (other, turned)]: [(&Bends, &[f64]); 2],
+        forces: &mut Forces<'_>,
+    ) -> Option<Vec<f64>> {
+        let alone = |bends: &Bends, [square, quartic]: [f64; 2]| {
+            (0.5 * bends.curvature + quartic * square) * square
+        };
+        let mut places = Vec::new();
+        for (a, b) in one.places.iter().zip(&other.places) {
+            let [r, s] = [a[0], b[0]].map(f64::sqrt);
+            // Its part along each of the two directions.
+            let s = s * std::f64::consts::FRAC_1_SQRT_2;
+            let mut rise = |sign: f64| {
+                let steps = along.iter().zip(turned);
+                let away: Vec<f64> = steps.map(|(p, q)| r * p + sign * s * q).collect();
+                let aside: Vec<f64> = turned.iter().map(|q| s * q).collect();
+                self.rise(&forces(&self.at([&away, &aside])?)?)
+            };
+            let Some(rises) = rise(1.0).zip(rise(-1.0)) else {
+                break;
+            };
+            let both = 0.5 * (rises.0 + rises.1) - alone(one, *a) - alone(other, *b);
+            places.push(both / (a[0] * b[0]));
+        }
+        (!places.is_empty()).then_some(places)
     }
 
     /// The fourth order at a few distances. `None` when no energy is known.
@@ -429,7 +607,9 @@ impl<'a> Floor<'a> {
         let mut places = Vec::new();
         let mut square = quantum.recip();
         while square <= farthest * (1.0 + 1e-9) {
-            let rise = (self.at(square.sqrt(), step)).and_then(|x| self.rise(&forces(&x)?));
+            let away: Vec<f64> = step.iter().map(|step| square.sqrt() * step).collect();
+            let place = self.at([&away, &vec![0.0; away.len()]]);
+            let rise = place.and_then(|x| self.rise(&forces(&x)?));
             let Some(rise) = rise else {
                 break;
             };
@@ -535,26 +715,26 @@ mod tests {
         let (unknown, says, doubtful) = at(&FourthOrder::Unknown);
         assert!(unknown.is_empty() && unknown.ln_error == 0.0 && !doubtful);
         assert!(says.unwrap().contains("not known"));
-        let (known, says, doubtful) = at(&FourthOrder::Known(vec![bends(3.0)]));
+        let (known, says, doubtful) = at(&FourthOrder::Known(vec![bends(3.0)], vec![]));
         assert!(known.crossing == large.crossing && known.is_large() && !doubtful);
         let size = -large.crossing.unwrap();
         assert!((known.ln_error / size - 1.0 - UNSURE).abs() < 1e-12);
-        let both = [(); 2].map(|()| Some(FourthOrder::Known(vec![bends(3.0)])));
+        let both = [(); 2].map(|()| Some(FourthOrder::Known(vec![bends(3.0)], vec![])));
         let equal = FourthOrders::new(&both, &none, BETA, false);
         assert!((equal.ln_error / size - 2.0 * UNSURE).abs() < 1e-12);
         assert!(says.unwrap().contains("crossing point"));
-        let (falls, says, _) = at(&FourthOrder::Known(vec![bends(-1.0)]));
+        let (falls, says, _) = at(&FourthOrder::Known(vec![bends(-1.0)], vec![]));
         assert!(falls.is_large());
         let says = says.unwrap();
         assert!(
             says.contains("no value") && says.ends_with("and the row has no error"),
             "{says}"
         );
-        let (zero, says, _) = at(&FourthOrder::Known(vec![bends(0.0)]));
+        let (zero, says, _) = at(&FourthOrder::Known(vec![bends(0.0)], vec![]));
         assert!(zero.ln_error == 0.0 && says.is_none());
         let failed = [
             Some(FourthOrder::Unknown),
-            Some(FourthOrder::Known(vec![bends(3.0)])),
+            Some(FourthOrder::Known(vec![bends(3.0)], vec![])),
         ];
         let found = FourthOrders::new(&failed, &none, BETA, false);
         let [with, without] =
@@ -581,10 +761,85 @@ mod tests {
         );
     }
 
+    /// What couples two pairs of bends changes the partition function by its mean when it is small,
+    /// with either sign. The integral over the softest pair has the couplings of that pair.
+    #[test]
+    fn a_coupling_of_two_pairs_counts_with_both_of_them() {
+        let two = |quartic: f64, coupling: f64| {
+            let pairs = [1.0, 1.7].map(|curvature| Bends {
+                curvature,
+                places: vec![[1.0, quartic]],
+            });
+            let coupling = Coupling {
+                pair: [0, 1],
+                places: vec![coupling],
+            };
+            FourthOrder::Known(pairs.to_vec(), vec![coupling])
+        };
+        for beta in [0.1, 1.0, BETA] {
+            let [one, other] = [1.0, 1.7].map(|curvature| Bends::width(curvature, beta));
+            let mean = beta * one * other;
+            for coupling in [1e-4 / mean, -1e-4 / mean] {
+                let change = two(0.0, coupling).log_change(beta, false).unwrap();
+                assert!((change / (-coupling * mean) - 1.0).abs() < 1e-2, "{change}");
+            }
+            let large = 0.4 / mean;
+            let change = two(0.0, large).log_change(beta, false).unwrap();
+            assert!(change < -0.2 && change > -0.4, "{change}");
+            let alone = two(1e-3, 0.0).log_change(beta, true);
+            assert_eq!(two(1e-3, large).log_change(beta, true), alone);
+        }
+        let falls = two(0.0, -9.0).log_change(1.0, false).unwrap();
+        assert!(falls.is_infinite());
+    }
+
+    /// The rate has the change of soft bends that energies show, when it is small.
+    #[test]
+    fn a_small_fourth_order_of_a_soft_bend_goes_into_the_rate() {
+        let known = |quartic: f64| Some(FourthOrder::Known(vec![bends(quartic)], vec![]));
+        let found = |orders: [Option<FourthOrder>; 2], beta: f64, tunnelling: f64| {
+            let measured = FourthOrders::new(&orders, &NearLine::default(), beta, false);
+            (measured, measured.in_rate(&orders, beta, tunnelling))
+        };
+        let soft = 0.9 * STIFFEST_IN_RATE;
+        let near = 0.99 * MOST_TUNNELLING_IN_RATE;
+        for orders in [
+            [known(0.02), known(0.1)],
+            [known(0.1), None],
+            [None, known(-0.01)],
+        ] {
+            let (measured, inside) = found(orders, soft, near);
+            let changes = [inside.reactant, inside.crossing].map(Option::unwrap_or_default);
+            assert!(inside.ln_factor != 0.0 && measured.ln_factor == 0.0);
+            assert!((inside.ln_factor - changes[0] - changes[1]).abs() < 1e-14);
+            let sizes = changes[0].abs() + changes[1].abs();
+            assert!((inside.ln_error - UNSURE * sizes).abs() < 1e-14);
+            let left = measured.ln_error - inside.ln_error;
+            assert!((left - inside.ln_factor.abs()).abs() < 1e-14);
+        }
+        let file = Some(FourthOrder::IfNotNoise {
+            bends: bends(1e-3),
+            difference: 1e-2,
+        });
+        let far = 1.01 * MOST_TUNNELLING_IN_RATE;
+        for (orders, beta, tunnelling) in [
+            ([known(0.02), known(0.1)], 1.1 * STIFFEST_IN_RATE, near),
+            ([known(0.02), known(0.1)], soft, far),
+            ([known(0.02), known(0.1)], soft, f64::NAN),
+            ([None, known(9.0)], soft, near),
+            ([known(-1.0), known(0.1)], soft, near),
+            ([Some(FourthOrder::Unknown), known(0.1)], soft, near),
+            ([None, file], soft, near),
+        ] {
+            let (measured, same) = found(orders, beta, tunnelling);
+            assert!(same.ln_factor == 0.0 && same.ln_error == measured.ln_error);
+        }
+    }
+
     /// The factor of a structure has a part of its fourth order, at the reactant as at the crossing.
     #[test]
     fn a_factor_of_either_structure_takes_its_part_out_of_the_error() {
-        let order = Some(FourthOrder::Known(vec![bends(3.0)]));
+        let order = Some(FourthOrder::Known(vec![bends(3.0)], vec![]));
         let change = bends(3.0).log_change(BETA);
         let factor = Some(AlmostStraight {
             ln_factor: change,
@@ -674,7 +929,7 @@ mod tests {
             };
             let states = std::slice::from_ref(&state);
             let found = FourthOrder::of_engines(&x, states, &[1.0], &masses, &mut forces);
-            let Some(FourthOrder::Known(known)) = found.unwrap() else {
+            let Some(FourthOrder::Known(known, _)) = found.unwrap() else {
                 panic!("no energies");
             };
             assert!(known.len() == 1 && known[0].places.len() == calls && calls <= 4);

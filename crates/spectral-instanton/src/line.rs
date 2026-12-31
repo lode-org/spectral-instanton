@@ -105,13 +105,16 @@ impl MolecularLine {
             .collect()
     }
 
-    /// `x` with every atom moved along the line and in one direction across it by its parts of
+    /// `x` with every atom moved along the line and in two directions across it by its parts of
     /// these steps.
-    pub fn shifted(&self, x: &[f64], along: &[f64], across: &[f64]) -> Vec<f64> {
-        let aside = self.direction_across();
-        (x.chunks_exact(3).zip(along.iter().zip(across)))
-            .flat_map(|(atom, (along, across))| {
-                [0, 1, 2].map(|k| atom[k] + along * self.axis[k] + across * aside[k])
+    pub fn shifted(&self, x: &[f64], along: &[f64], across: [&[f64]; 2]) -> Vec<f64> {
+        let (axis, one) = (self.axis, self.direction_across());
+        let turn = [(1, 2), (2, 0), (0, 1)];
+        let other = turn.map(|(i, j)| axis[i] * one[j] - axis[j] * one[i]);
+        (x.chunks_exact(3).enumerate())
+            .flat_map(|(i, atom)| {
+                let [a, b, c] = [along[i], across[0][i], across[1][i]];
+                [0, 1, 2].map(|k| atom[k] + a * axis[k] + b * one[k] + c * other[k])
             })
             .collect()
     }

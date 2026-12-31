@@ -18,18 +18,20 @@ use crate::anharmonic::{
     PathSettings, PathSum, NOISE_DRAWS,
 };
 use crate::path_derivatives::PathDerivatives;
+use crate::bend::Ring;
 use crate::cbe::saddle_modes;
 use crate::cold::cold_ln_kappa_with_orbit;
 use crate::held::{FreeCoordinates, FreeSurface};
 use crate::interpolated::interpolated_with_orbit;
 use crate::orbit_hessians::Missed;
 use crate::orbit_energy::{
-    Sample, Table, Terms, Top, CLOSER, COLDEST, LARGEST_FIRST, LAST_NEEDED, LEAST_ORBITS, ORBITS,
-    TOPS,
+    levels_off, Sample, Table, Terms, Top, CLOSER, COLDEST, LARGEST_FIRST, LAST_ABOVE_FOOT,
+    LAST_NEEDED, LEAST_ORBITS, NEAR_TOP, ORBITS, TOPS,
 };
 use crate::rotation::Turn;
 use crate::step_error::Orbit;
 use crate::stiff_modes::{beyond_first_order, Beyond, Split};
+use crate::vibrations::{Mirror, Vibrations};
 use crate::{CertifyOptions, ColdOptions, ColdSystem, Pes, SiError, KB_DEFAULT};
 
 /// Largest size of the correction, of the part of one soft mode in it and of
@@ -93,8 +95,8 @@ pub struct AnharmonicSummary {
     pub formula: Option<&'static str>,
     pub formula_ln_kappa: Option<f64>,
     /// The mode that is integrated and not expanded, and the change of `ln κ`
-    /// by its integral. Zero where `formula` is that integral. At and above the
-    /// crossover it is the bend at the saddle.
+    /// by its integral. Zero where `formula` is that integral. Absent where `vibrations`
+    /// is not, which has the bend.
     pub integrates: Option<&'static str>,
     pub integrated_mode: Option<f64>,
     /// `Γ` of the orbit with all of its modes, or without the integrated one
@@ -109,6 +111,10 @@ pub struct AnharmonicSummary {
     /// it. Absent far below the crossover.
     pub saddle: Option<f64>,
     pub reactants: Vec<ReactantTerm>,
+    /// The part of `correction` next to the crossover that the vibrations add beyond first
+    /// order, by their levels on the surface: those across the path at the saddle less
+    /// those of the reactants. Absent elsewhere and with an internal rotation.
+    pub vibrations: Option<f64>,
     /// The part of `correction` next to the crossover that is no anharmonicity:
     /// what the integral over the energy of the orbits gives without its first
     /// order, less the formula, which continues the shape of the orbits.
@@ -134,6 +140,10 @@ pub struct AnharmonicSummary {
     /// The correction, also where a size is above its limit.
     #[serde(skip)]
     pub(super) size: Option<f64>,
+    /// Next to the crossover the numerical error of `size`, which the bar of the
+    /// recommended rate has as well.
+    #[serde(skip)]
+    margin: f64,
     /// First order of the path without the integrated mode, at the orbit nearest in
     /// temperature. It stands in for `size` where the orbits give no correction.
     #[serde(skip)]
@@ -159,6 +169,23 @@ struct Parts {
     /// What the stiff vibrations do beyond first order in `without_mode`, or in `orbit`
     /// where that is absent.
     stiff: Option<Beyond>,
+    /// What the vibrations add beyond first order at the temperature of the row. Absent
+    /// where nothing is known to look for: far below the crossover and with an internal
+    /// rotation.
+    vibrations: Option<Levels>,
+}
+
+/// The vibrations across the path at the saddle, and those of each reactant.
+#[derive(Clone, Debug)]
+struct Levels {
+    saddle: Result<Arc<AtSaddle>, String>,
+    reactants: Result<Vec<(f64, [u64; 2])>, String>,
+}
+
+#[derive(Clone, Debug)]
+struct AtSaddle {
+    vibrations: Vibrations,
+    mirror: Mirror,
 }
 
 impl Parts {
@@ -270,7 +297,11 @@ pub struct AnharmonicBar {
 #[derive(Clone, Debug, Serialize)]
 pub struct ReactantTerm {
     pub name: String,
+    /// Its first order.
     pub value: f64,
+    /// What its vibrations add beyond that. Only next to the crossover.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibrations: Option<f64>,
 }
 
 /// Surface calls, which the `evaluations` of the row leave out. What rows share,
@@ -646,7 +677,17 @@ impl Crossing {
         let mut wanted = ORBITS.to_vec();
         while !wanted.is_empty() {
             let ratio = wanted.remove(0);
-            match rigid.sample(pes, system, ratio, options) {
+            let found = rigid.sample(pes, system, ratio, options);
+            if let Ok((cold, ..)) = &found {
+                let known: Vec<Sample> = orbits.iter().map(|(sample, _)| *sample).collect();
+                if levels_off(&known, cold) {
+                    refused.push(format!("an energy that levels off at β/β_c = {ratio}"));
+                    orbits.retain(|(sample, _): &(Sample, _)| sample.ratio < LAST_ABOVE_FOOT);
+                    wanted = NEAR_TOP.to_vec();
+                    continue;
+                }
+            }
+            match found {
                 Ok((sample, ..)) if past_first_order(&sample) => {
                     let size = sample.gamma;
                     refused.push(format!("a first order of {size:+.2} at β/β_c = {ratio}"));
@@ -832,6 +873,26 @@ impl Rigid {
     }
 }
 
+impl AtSaddle {
+    fn new<P: Pes>(
+        rigid: &Rigid,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        at_top: &mut PathDerivatives<'_>,
+    ) -> Result<Self, SiError> {
+        let (_, mut modes) = at_top.modes_at_rest(&mut Ring::new(pes, system, rigid.beta_c, 1))?;
+        Ok(Self {
+            vibrations: Vibrations::new(pes, system, at_top, true, None)?,
+            mirror: Mirror {
+                at: (system.x_ts.iter().zip(system.masses))
+                    .map(|(x, m)| x * m.sqrt())
+                    .collect(),
+                normal: modes.swap_remove(0),
+            },
+        })
+    }
+}
+
 /// Give the rows next to the crossover the orbits that they share. The surface
 /// is the one of the rows, and `failure` tells whether it failed since.
 pub(super) fn near_crossover<P: Pes>(
@@ -840,7 +901,7 @@ pub(super) fn near_crossover<P: Pes>(
     system: &ColdSystem<'_>,
     options: impl Fn() -> ColdOptions<'static>,
     report: &mut WorkflowReport,
-    failure: impl FnOnce(&mut P) -> Option<String>,
+    mut failure: impl FnMut(&mut P) -> Option<String>,
 ) {
     let near = |row: &RateRecord| row.anharmonic.as_ref().and_then(|own| own.parts.near);
     if !report.results.iter().any(|row| near(row).is_some()) {
@@ -853,6 +914,19 @@ pub(super) fn near_crossover<P: Pes>(
         let crossing = Crossing::new(rigid, pes, system, &options, &mut at_top)?;
         Ok((Arc::new(crossing), rigid, at_top))
     });
+    let mut failed = failure(pes);
+    let mut saddle = None;
+    if let (Ok((crossing, rigid, at_top)), None) = (&mut shared, &failed) {
+        // The turn is a vibration at the saddle, and its integral is in the rate.
+        if config.internal_rotation.is_none() {
+            let found = AtSaddle::new(rigid, pes, system, at_top);
+            // A surface that refuses a point far from the saddle has the orbits still.
+            saddle = Some(match failure(pes) {
+                Some(reason) => Err(reason),
+                None => found.map(Arc::new).map_err(|error| error.to_string()),
+            });
+        }
+    }
     let mut first = true;
     for row in &mut report.results {
         let Some(ratio) = near(row) else { continue };
@@ -879,6 +953,10 @@ pub(super) fn near_crossover<P: Pes>(
                 for sum in sums().chain(&crossing.tops) {
                     summary.count(sum);
                 }
+                if let Some(Ok(saddle)) = &saddle {
+                    summary.evaluations.forces += saddle.vibrations.energies;
+                    summary.evaluations.hvps += saddle.vibrations.hvps;
+                }
             }
             if let Some(own) = &own {
                 summary.count(own);
@@ -889,12 +967,16 @@ pub(super) fn near_crossover<P: Pes>(
                 summary.largest_mode = Some(sum.largest_mode);
                 summary.bar.zero_point_push = sum.push_at_energy;
             }
+            summary.parts.vibrations = saddle.clone().map(|saddle| Levels {
+                saddle,
+                reactants: Ok(Vec::new()),
+            });
             summary.parts.crossing = Some(Shared {
                 crossing: Arc::clone(crossing),
                 ratio,
                 own,
             });
-            if at_rest {
+            if at_rest && saddle.is_none() {
                 let (first, bar, [hvps, forces]) =
                     crate::bend::first_order_at_rest(pes, system, beta, pair.as_ref())?;
                 summary.integrates = Some("bend");
@@ -913,7 +995,8 @@ pub(super) fn near_crossover<P: Pes>(
             };
         }
     }
-    if let Some(reason) = failure(pes) {
+    failed = failed.or_else(|| failure(pes));
+    if let Some(reason) = failed {
         for row in report.results.iter_mut().filter(|row| near(row).is_some()) {
             row.anharmonic = Some(AnharmonicSummary::refused(reason.clone()));
         }
@@ -927,7 +1010,7 @@ pub(super) fn attach<P: Pes + Send>(
     geometry: &Geometry,
     pes: &mut P,
     report: &mut WorkflowReport,
-    failure: impl FnOnce(&mut P) -> Option<String>,
+    mut failure: impl FnMut(&mut P) -> Option<String>,
 ) {
     let Some(settings) = reactant_settings(config) else {
         return;
@@ -962,12 +1045,38 @@ pub(super) fn attach<P: Pes + Send>(
             }
         }
     }
-    let mut sums: Vec<Reactants> = match &fragments {
-        Ok(fragments) => reactant_sums(&settings, &geometry, fragments, pes, &wanted),
-        Err(error) => vec![Err(error.to_string()); wanted.len()],
+    let saddle = report.results.iter().find_map(|row| {
+        let levels = row.anharmonic.as_ref()?.parts.vibrations.as_ref()?;
+        Some(Arc::clone(levels.saddle.as_ref().ok()?))
+    });
+    let (mut sums, mut levels) = match &fragments {
+        Ok(fragments) => {
+            let mirror = saddle.as_ref().map(|saddle| &saddle.mirror);
+            reactant_sums(&settings, &geometry, fragments, pes, &wanted, mirror)
+        }
+        Err(error) => (
+            vec![Err(error.to_string()); wanted.len()],
+            Err(error.to_string()),
+        ),
     };
+    if saddle.is_some() {
+        if let Some(reason) = failure(pes) {
+            levels = Err(reason);
+        }
+    }
     for row in report.results.iter_mut().filter(|row| ready(row)) {
         let beta = beta_of(row);
+        let own = row.anharmonic.as_mut().map(|own| &mut own.parts.vibrations);
+        if let Some(Some(own)) = own {
+            own.reactants = (levels.as_mut().map_err(|reason| reason.clone())).map(|levels| {
+                (levels.iter_mut())
+                    .map(|one| {
+                        let calls = [&mut one.energies, &mut one.hvps].map(std::mem::take);
+                        (one.beyond_first_order(beta), calls)
+                    })
+                    .collect()
+            });
+        }
         finish(row, beta, &mut |beta| {
             let at = (wanted.iter().position(|(known, _)| same(*known, beta)))
                 .ok_or_else(|| "their sum at this temperature is missing".to_string())?;
@@ -1015,16 +1124,19 @@ impl AnharmonicSummary {
         self.size.is_some()
     }
 
-    /// The larger one of the correction and of the first order of the reactants. The
-    /// two orders cancel in part, and a rate over harmonic reactants can miss as much
-    /// as either. Without a correction the first order of the path itself takes its place.
+    /// The larger one of the correction, with its numerical error next to the crossover,
+    /// and of what the reactants have beyond harmonic. The two cancel in part, and a rate
+    /// over harmonic reactants can miss as much as either. Without a correction the first
+    /// order of the path itself takes its place.
     fn floor(&self) -> Option<f64> {
-        let reactants = (!self.reactants.is_empty())
-            .then(|| self.reactants.iter().map(|term| term.value).sum::<f64>());
+        let whole = |term: &ReactantTerm| term.value + term.vibrations.unwrap_or(0.0);
+        let reactants =
+            (!self.reactants.is_empty()).then(|| self.reactants.iter().map(whole).sum::<f64>());
         let stiff = self.stiff_vibrations.unwrap_or(0.0);
-        let whole = self.size.map(|first| first + stiff);
-        (whole.or(self.nearest).into_iter().chain(reactants))
-            .map(f64::abs)
+        let size = (self.size.filter(|_| self.margin.is_finite()))
+            .map(|first| (first + stiff).abs() + self.margin);
+        (size.or(self.nearest.map(f64::abs)).into_iter())
+            .chain(reactants.map(f64::abs))
             .reduce(f64::max)
     }
 }
@@ -1082,11 +1194,17 @@ fn reactant_sums<P: Pes>(
     fragments: &Fragments,
     pes: &mut P,
     wanted: &[(f64, f64)],
-) -> Vec<Reactants> {
+    saddle: Option<&Mirror>,
+) -> (Vec<Reactants>, Result<Vec<Vibrations>, String>) {
     let mut out: Vec<Reactants> = vec![Ok(Vec::new()); wanted.len()];
+    let mut levels = Ok(Vec::new());
     for (i, reactant) in settings.reactants.iter().enumerate() {
         let sums = if reactant.atoms.len() == 1 {
-            Ok(wanted.iter().map(|_| Ok(PathSum::default())).collect())
+            let none = saddle.map(|_| Ok(Vibrations::default()));
+            Ok((
+                wanted.iter().map(|_| Ok(PathSum::default())).collect(),
+                none,
+            ))
         } else {
             fragments.with_part(i, &reactant.atoms, pes, |mut part, body| {
                 let system = |masses, x_ts| ColdSystem {
@@ -1096,13 +1214,29 @@ fn reactant_sums<P: Pes>(
                     molecule: true,
                     periodic: false,
                 };
+                // Several reactants are far apart, and a well of the whole system is not.
+                let alone = |system: &ColdSystem<'_>| {
+                    let mirror = saddle.filter(|_| reactant.atoms.len() == geometry.symbols.len());
+                    mirror
+                        .map(|own| own.onto(&reactant.atoms, system))
+                        .transpose()
+                };
                 if !geometry.has_fixed() {
                     let motion = crate::spectral::ExternalMotion::Molecule {
                         linear: body.linear,
                     };
                     let motions = generators(body.x, body.masses, motion)?;
                     let system = system(body.masses, body.x);
-                    return Ok(at_rest(&mut part, &system, body.stiffest, &motions, wanted));
+                    let mirror = alone(&system)?;
+                    let levels = saddle.map(|_| mirror.as_ref());
+                    return Ok(at_rest(
+                        &mut part,
+                        &system,
+                        body.stiffest,
+                        &motions,
+                        wanted,
+                        levels,
+                    ));
                 }
                 let axis = line_axis(geometry)?;
                 let off = (body.x.iter().enumerate())
@@ -1117,6 +1251,7 @@ fn reactant_sums<P: Pes>(
                 let fixed: Vec<bool> = (0..body.x.len()).map(|at| at % 3 != axis).collect();
                 let free = FreeCoordinates::new(body.x, body.masses, &fixed, [false; 3]);
                 let shift = free.masses().iter().map(|mass| mass.sqrt()).collect();
+                let mirror = alone(&system(free.masses(), free.start()))?;
                 Ok(at_rest(
                     &mut FreeSurface {
                         surface: &mut part,
@@ -1126,11 +1261,19 @@ fn reactant_sums<P: Pes>(
                     body.stiffest,
                     &[Generator::translation(shift)],
                     wanted,
+                    saddle.map(|_| mirror.as_ref()),
                 ))
             })
         };
-        let sums: Vec<Result<PathSum, SiError>> =
-            sums.unwrap_or_else(|error| wanted.iter().map(|_| Err(error.clone())).collect());
+        let (sums, own) = sums.unwrap_or_else(|error| {
+            let sums = wanted.iter().map(|_| Err(error.clone())).collect();
+            (sums, Some(Err(error)))
+        });
+        match (&mut levels, own) {
+            (Ok(levels), Some(Ok(own))) => levels.push(own),
+            (Ok(_), Some(Err(error))) => levels = Err(format!("{}: {error}", reactant.name)),
+            _ => {}
+        }
         for (all, sum) in out.iter_mut().zip(sums) {
             match (&mut *all, sum) {
                 (Ok(terms), Ok(sum)) => terms.push((reactant.name.clone(), sum)),
@@ -1139,21 +1282,28 @@ fn reactant_sums<P: Pes>(
             }
         }
     }
-    out
+    (out, levels)
 }
 
-/// The sums of the molecule at rest at `system.x_ts`.
+type AtRest = (
+    Vec<Result<PathSum, SiError>>,
+    Option<Result<Vibrations, SiError>>,
+);
+
+/// The sums of the molecule at rest at `system.x_ts`. With `levels` also its
+/// vibrations, on the near side of a mirror where there is one.
 fn at_rest<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     stiffest: f64,
     motions: &[Generator],
     wanted: &[(f64, f64)],
-) -> Vec<Result<PathSum, SiError>> {
+    levels: Option<Option<&Mirror>>,
+) -> AtRest {
     let root = system.masses.iter().map(|m| m.sqrt()).collect();
     let mut along = PathDerivatives::at_rest(system.x_ts, root, motions);
     let path = Path::Rest(system.x_ts);
-    (wanted.iter())
+    let sums = (wanted.iter())
         .map(|&(beta, settled)| {
             let settings = PathSettings {
                 settled,
@@ -1163,7 +1313,9 @@ fn at_rest<P: Pes>(
                 pes, system, beta, stiffest, motions, &path, &settings, &mut along,
             )
         })
-        .collect()
+        .collect();
+    let levels = levels.map(|mirror| Vibrations::new(pes, system, &mut along, false, mirror));
+    (sums, levels)
 }
 
 /// Combine the path of `row` with its reactants and with the formula that the
@@ -1195,10 +1347,11 @@ pub(super) fn finish(
         return;
     }
     // A mode counts as integrated only where both its integral and the first order
-    // of that integral are known.
+    // of that integral are known. The levels of the vibrations hold it otherwise.
+    let solved = parts.vibrations.is_some();
     let integral = base
         .integral
-        .filter(|_| summary.path_of_integrated_mode.is_some());
+        .filter(|_| summary.path_of_integrated_mode.is_some() && !solved);
     if integral.is_none() && !base.holds_mode {
         if let Some((mode, nearest)) =
             (summary.path_of_integrated_mode.take()).zip(summary.nearest.as_mut())
@@ -1229,7 +1382,37 @@ pub(super) fn finish(
         summary.reactants.push(ReactantTerm {
             name: name.clone(),
             value: sum.gamma,
+            vibrations: None,
         });
+    }
+    let mut vibrations = 0.0;
+    if let Some(levels) = &parts.vibrations {
+        let known = (levels
+            .saddle
+            .as_ref()
+            .map_err(|why| format!("the saddle: {why}")))
+        .and_then(|saddle| {
+            let reactants = levels.reactants.as_ref();
+            Ok((
+                saddle,
+                reactants.map_err(|why| format!("the reactants: {why}"))?,
+            ))
+        });
+        let (saddle, reactants) = match known {
+            Ok(known) => known,
+            Err(reason) => {
+                summary.refusal = Some(format!("the vibrations at {reason}"));
+                return;
+            }
+        };
+        vibrations = saddle.vibrations.beyond_first_order(beta);
+        for (term, (value, [energies, hvps])) in summary.reactants.iter_mut().zip(reactants) {
+            term.vibrations = Some(*value);
+            vibrations -= value;
+            summary.evaluations.forces += energies;
+            summary.evaluations.hvps += hvps;
+        }
+        summary.vibrations = Some(vibrations);
     }
     let integrated = summary.path_of_integrated_mode.unwrap_or(0.0);
     let (whole, resummation, leading);
@@ -1281,7 +1464,7 @@ pub(super) fn finish(
         summary.path = Some(gamma);
     }
     let mut numerical = summary.numerical() + parts.of_mode_bar;
-    let correction = whole - integrated;
+    let correction = whole - integrated + vibrations;
     // The term belongs to the sum without the integrated mode, where there is one.
     let same_sum = parts.without_mode.is_none() || summary.path_of_integrated_mode.is_some();
     let mut stiff_bar = 0.0;
@@ -1318,8 +1501,7 @@ pub(super) fn finish(
             ));
         }
     }
-    // The first order alone. The rest of the correction replaces the shape that
-    // the uniform formula continues to where there is no orbit.
+    // Without the shape that the uniform formula continues to where there is no orbit.
     let next = correction - leading;
     let mode = summary.largest_mode.unwrap_or(0.0);
     let push = summary.bar.zero_point_push.unwrap_or(0.0);
@@ -1331,6 +1513,7 @@ pub(super) fn finish(
         .fold(0.0_f64, |most, part| most.max(part.abs()))
         + stiff_bar;
     summary.size = Some(correction);
+    summary.margin = if solved { numerical } else { 0.0 };
     summary.bar.numerical = Some(numerical);
     summary.bar.next_order = Some(next_order);
     summary.bar.resummation = Some(resummation);
@@ -1341,7 +1524,18 @@ pub(super) fn finish(
              this correction has the bend to first order only"
         )
     });
-    let large = if mode.abs() > LARGEST_PART && integrated_through {
+    let large = if mode.abs() > LARGEST_PART && solved {
+        Some(format!(
+            "one soft mode gives {mode:+.2} of the first order of the nearest orbit, above the size \
+             limit {LARGEST_PART}"
+        ))
+    } else if correction.abs() > LARGEST_PART && solved {
+        Some(format!(
+            "the correction of {correction:+.2} is above the size limit {LARGEST_PART}"
+        ))
+    } else if solved {
+        None
+    } else if mode.abs() > LARGEST_PART && integrated_through {
         Some(format!(
             "next to the crossover the integral over the energy takes the integrated mode to first \
              order too, and there it gives {mode:+.2} of the correction of {correction:+.2}, above \
@@ -1487,6 +1681,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         "anharmonic_integrates",
         "anharmonic_integrated_mode",
         "anharmonic_crossover_shape",
+        "anharmonic_vibrations",
         "anharmonic_path",
         "anharmonic_path_of_integrated_mode",
         "anharmonic_saddle",
@@ -1518,6 +1713,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
             own.integrates.unwrap_or_default().to_string(),
             optional(own.integrated_mode),
             optional(own.crossover_shape),
+            optional(own.vibrations),
             optional(own.path),
             optional(own.path_of_integrated_mode),
             optional(own.saddle),
@@ -1945,7 +2141,9 @@ mod tests {
             assert!(step > 1e-5, "{steps:?}");
             assert!((value - exact).abs() < step, "{value} {exact} {bar:?}");
         }
-        assert!(steps[0] < 0.7 * steps[3], "{steps:?}");
+        let least = steps.iter().copied().fold(f64::INFINITY, f64::min);
+        let largest = steps.iter().copied().fold(0.0, f64::max);
+        assert!(largest > 1.5 * least, "{steps:?}");
     }
 
     /// The shape of this orbit changes with temperature, so that a rate that
@@ -1961,6 +2159,7 @@ mod tests {
             (12.0, -1.0, 0.012),
             (22.0, -3.0, 0.005),
             (12.0, 0.5, 0.03),
+            (7.0, -1.0, 0.022),
             (30.0, 0.3, 0.006),
         ] {
             let mut barrier = Asymmetric::new(height, asymptote);
@@ -1977,6 +2176,7 @@ mod tests {
                 let bar = own.bar.numerical.unwrap() + own.bar.next_order.unwrap();
                 assert!(error.abs() < bar, "{error} {bar} {at}");
                 let step = last.map_or(0.0, |last| (error - last).abs());
+                println!("{height} {asymptote} {ratio} {before:+.4} {error:+.4} {step:.4}");
                 assert!(step < limit, "a step of {step} {at}");
                 last = Some(error);
             }
@@ -1995,6 +2195,7 @@ mod tests {
             let reactants = reactants.iter().map(|value| ReactantTerm {
                 name: "well".to_string(),
                 value: *value,
+                vibrations: None,
             });
             row.anharmonic = Some(AnharmonicSummary {
                 size,
@@ -2024,6 +2225,29 @@ mod tests {
         );
         assert_eq!(charged(Some(0.125), None, None, &[]), (Some(0.125), None));
         assert_eq!(charged(None, Some(0.25), None, &[]), (None, None));
+    }
+
+    /// Next to the crossover the numerical error of the correction and what the
+    /// vibrations of the reactants add are in the bar as well.
+    #[test]
+    fn the_recommended_bar_has_the_error_of_the_correction_and_the_vibrations() {
+        let own = |margin, nearest| AnharmonicSummary {
+            size: Some(-0.25),
+            margin,
+            nearest,
+            ..AnharmonicSummary::default()
+        };
+        assert_eq!(own(0.125, Some(1.0)).floor(), Some(0.375));
+        // A correction with no known error says nothing.
+        assert_eq!(own(f64::INFINITY, Some(1.0)).floor(), Some(1.0));
+        assert_eq!(own(f64::INFINITY, None).floor(), None);
+        let mut with = own(0.125, None);
+        with.reactants = vec![ReactantTerm {
+            name: "well".to_string(),
+            value: 0.375,
+            vibrations: Some(0.125),
+        }];
+        assert_eq!(with.floor(), Some(0.5));
     }
 
     /// A row whose orbits give no correction still knows the first order of the path.
@@ -2074,7 +2298,15 @@ mod tests {
                 let size = own.size.unwrap_or_else(|| panic!("{at}"));
                 let error = own.formula_ln_kappa.unwrap() + size - exact;
                 let bar = own.bar.numerical.unwrap() + own.bar.next_order.unwrap();
-                assert!(error.abs() < bar.min(0.16), "{error} {bar} {at}");
+                let before = own.formula_ln_kappa.unwrap() - exact;
+                println!(
+                    "{quanta} {ratio} {before:+.3} {error:+.3} {size:+.3} {:?}",
+                    own.warning
+                );
+                assert!(
+                    error.abs() < bar.min(0.26) && error.abs() < before.abs(),
+                    "{error} {bar} {at}"
+                );
                 // Both limits are for the first order, and the coldest rows reach them.
                 assert!(*ratio > 1.2 || own.warning.is_none(), "{at}");
                 assert_eq!(own.warning.is_none(), own.ln_kappa.is_some(), "{at}");

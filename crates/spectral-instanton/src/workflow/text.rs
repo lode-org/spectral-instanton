@@ -272,6 +272,10 @@ fn first_order(out: &mut String, rows: &[(f64, &AnharmonicSummary)]) {
             .map(str::to_string)
             .to_vec(),
     ];
+    let solved = rows.iter().any(|(_, own)| own.vibrations.is_some());
+    if solved {
+        parts[0].push("vibrations beyond first order".to_string());
+    }
     let mut notes = Vec::new();
     let signed = |value: Option<f64>| value.map_or("-".to_string(), |value| format!("{value:+.4}"));
     let size = |value: Option<f64>| value.map_or("-".to_string(), |value| format!("{value:.4}"));
@@ -299,16 +303,20 @@ fn first_order(out: &mut String, rows: &[(f64, &AnharmonicSummary)]) {
         }
         table.push(cells);
         let apart: f64 = own.reactants.iter().map(|term| term.value).sum();
-        parts.push(vec![
+        let mut cells = vec![
             temperature.to_string(),
             signed(own.path),
             signed(own.path_of_integrated_mode.map(|value| -value)),
             signed(Some(-apart)),
             signed(own.saddle.and(own.correction).map(|all| {
                 let mode = own.path_of_integrated_mode.unwrap_or(0.0);
-                all - (own.path.unwrap_or(0.0) - mode - apart)
+                all - own.vibrations.unwrap_or(0.0) - (own.path.unwrap_or(0.0) - mode - apart)
             })),
-        ]);
+        ];
+        if solved {
+            cells.push(signed(own.vibrations));
+        }
+        parts.push(cells);
     }
     if table.len() > 1 {
         aligned(out, &table);

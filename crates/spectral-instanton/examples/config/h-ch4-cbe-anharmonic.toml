@@ -26,8 +26,9 @@ atoms = [0, 1, 2, 3, 4]
 symmetry_number = 12              # Td
 electronic_degeneracy = 1
 
-# The reactants above are also those of the correction. It integrates the bend
-# and takes the other modes to first order.
+# The reactants above are also those of the correction. Next to the crossover it
+# solves the vibrations in pairs. In the cold it integrates the bend and takes the
+# other modes to first order.
 [anharmonic]
 
 [output]

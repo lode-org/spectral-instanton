@@ -217,6 +217,11 @@ impl Known {
 /// is their rounding.
 pub(crate) const EXACT: f64 = 64.0 * f64::EPSILON;
 
+/// Standard deviations of a difference of even noise beyond which the noise is
+/// uneven. A difference of even noise is beyond it once in 30000 times. One more
+/// Hessian is then measured, which does no harm.
+const UNEVEN: f64 = 4.0;
+
 /// Highest order of the divided differences in [`Differences`].
 const DIFFERENCES: usize = 16;
 
@@ -347,8 +352,13 @@ impl Differences {
     /// The least mean square over the orders, without the differences across
     /// `corners`. An order that loses more than half of them does not count.
     fn least(&self, corners: &[(f64, f64)]) -> f64 {
-        let mut least = f64::INFINITY;
-        for order in &self.orders {
+        self.best_order(corners).0
+    }
+
+    /// [`Self::least`] and the order that has it.
+    fn best_order(&self, corners: &[(f64, f64)]) -> (f64, usize) {
+        let (mut least, mut best) = (f64::INFINITY, 0);
+        for (at, order) in self.orders.iter().enumerate() {
             let (mut squares, mut count) = (0.0, 0);
             for (first, last, square) in order {
                 if !self.crosses(*first, *last, corners) {
@@ -357,10 +367,13 @@ impl Differences {
                 }
             }
             if 2 * count >= order.len() && count > 0 {
-                least = least.min(squares / count as f64);
+                let mean = squares / count as f64;
+                if mean < least {
+                    (least, best) = (mean, at);
+                }
             }
         }
-        least
+        (least, best)
     }
 
     /// The piece of `pieces` without which [`Self::least`] is smallest beside
@@ -504,16 +517,7 @@ fn beyond_the_turns<'h>(
 /// Sum of the squares of the divided difference over the whole `window`, with
 /// weights of length one.
 fn squared_difference(window: &[(f64, &[f64])]) -> f64 {
-    let length = window[window.len() - 1].0 - window[0].0;
-    let mut weights: Vec<f64> = (window.iter().enumerate())
-        .map(|(i, (time, _))| {
-            let others = window.iter().enumerate().filter(|(j, _)| *j != i);
-            let apart = others.map(|(_, (other, _))| 4.0 * (time - other) / length);
-            1.0 / apart.product::<f64>()
-        })
-        .collect();
-    let norm = weights.iter().map(|w| w * w).sum::<f64>().sqrt();
-    weights.iter_mut().for_each(|weight| *weight /= norm);
+    let weights = difference_weights(window);
     (0..window[0].1.len())
         .map(|ab| {
             let difference: f64 = window
@@ -524,6 +528,21 @@ fn squared_difference(window: &[(f64, &[f64])]) -> f64 {
             difference * difference
         })
         .sum()
+}
+
+/// The weights of the divided difference over the whole `window`, of length one.
+fn difference_weights(window: &[(f64, &[f64])]) -> Vec<f64> {
+    let length = window[window.len() - 1].0 - window[0].0;
+    let mut weights: Vec<f64> = (window.iter().enumerate())
+        .map(|(i, (time, _))| {
+            let others = window.iter().enumerate().filter(|(j, _)| *j != i);
+            let apart = others.map(|(_, (other, _))| 4.0 * (time - other) / length);
+            1.0 / apart.product::<f64>()
+        })
+        .collect();
+    let norm = weights.iter().map(|w| w * w).sum::<f64>().sqrt();
+    weights.iter_mut().for_each(|weight| *weight /= norm);
+    weights
 }
 
 /// The places between two points of `course` where it has corners beside those
@@ -1003,6 +1022,65 @@ pub(crate) fn noise_in(
     })
 }
 
+/// The size of the noise at each time of `course`, from the difference that gives
+/// it the most weight, in the order that [`noise_in`] takes the mean of. The other
+/// arguments are those of [`noise_in`]. With them the largest size that even
+/// noise shows. `None` where no size is above that.
+///
+/// The square of a difference of even noise has the distribution of `χ²/f` with
+/// `f = products (d + 1)/2` times its mean. The noise is uneven where a
+/// difference is larger than [`UNEVEN`] standard deviations allow, by the formula
+/// of Wilson and Hilferty.
+fn uneven_noise(
+    course: &[(f64, &[f64])],
+    known: &[(f64, f64)],
+    half: f64,
+    d: usize,
+    products: usize,
+) -> Option<(Vec<f64>, f64)> {
+    let thin = &without_pairs(course, known, half)[..];
+    let entries = thin.iter().flat_map(|(_, h)| h.iter());
+    let largest = entries.fold(0.0_f64, |most, h| most.max(h.abs()));
+    let of_products = 0.5 * (products * (d + 1)) as f64;
+    let exact = (EXACT * largest).powi(2) * of_products;
+    let differences = Differences::new(thin, half);
+    let found = if thin.len() < POINTS_FOR_CORNERS {
+        Vec::new()
+    } else {
+        corners_in(thin, &differences, known, exact).unwrap_or_default()
+    };
+    let corners = [known, &found].concat();
+    let (mean, best) = differences.best_order(&corners);
+    if !mean.is_finite() || mean <= exact {
+        return None;
+    }
+    let variance = 2.0 / (9.0 * of_products);
+    let even = mean * (1.0 - variance + UNEVEN * variance.sqrt()).powi(3);
+    let points = beyond_the_turns(thin, half, differences.orders.len());
+    let mut heaviest = vec![(0.0, mean); points.len()];
+    for (at, (first, last, square)) in differences.orders[best].iter().enumerate() {
+        if differences.crosses(*first, *last, &corners) {
+            continue;
+        }
+        let window = at..=at + best + 1;
+        let weights = difference_weights(&points[window.clone()]);
+        for (heaviest, weight) in heaviest[window].iter_mut().zip(weights) {
+            if weight.abs() > heaviest.0 {
+                *heaviest = (weight.abs(), *square);
+            }
+        }
+    }
+    let size = |square: f64| (square / of_products).sqrt();
+    // A point of a pair that was left out follows the other one of it.
+    let sizes: Vec<f64> = (course.iter())
+        .map(|(time, _)| {
+            let after = points.partition_point(|(other, _)| other <= time);
+            size(heaviest[after.saturating_sub(1)].1)
+        })
+        .collect();
+    (sizes.iter().any(|at| *at > size(even))).then_some((sizes, size(even)))
+}
+
 /// The points of `course` around each of its corners. None in a course too short
 /// to tell a corner from noise.
 pub(crate) fn corners_of(course: &[(f64, &[f64])], half: f64, d: usize) -> Vec<(f64, f64)> {
@@ -1020,6 +1098,15 @@ pub(crate) fn corners_of(course: &[(f64, &[f64])], half: f64, d: usize) -> Vec<(
 struct Redrawn {
     draw: u64,
     hessians: Vec<Option<Vec<f64>>>,
+}
+
+/// The noise at a Hessian where it is not the same everywhere.
+#[derive(Clone, Copy)]
+enum Local {
+    /// As [`Noise::size`], here.
+    Size(f64),
+    /// What the second measurement changes.
+    Change,
 }
 
 /// A surface whose products are those of its second way.
@@ -1102,6 +1189,8 @@ pub(crate) struct NodeHessians<'p, P: ?Sized> {
     known: Known,
     /// Times of all grids so far, each with the index of its Hessian.
     course: Vec<(f64, usize)>,
+    /// The half period that they are in.
+    half: f64,
     /// Times on both sides of each jump of the Hessians.
     jumps: Vec<(f64, f64)>,
     /// Whether the surface makes whole Hessians.
@@ -1109,6 +1198,8 @@ pub(crate) struct NodeHessians<'p, P: ?Sized> {
     /// Noise of the products along `course`.
     noise: Option<Noise>,
     redrawn: Redrawn,
+    /// The noise by the index of the Hessian after [`Pes::measure_noisy_points`].
+    local: BTreeMap<usize, Local>,
     /// The known Hessians from the second way of the surface, as far as they
     /// were asked for.
     again: Vec<Option<Vec<f64>>>,
@@ -1130,10 +1221,12 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
             active,
             known: Known::default(),
             course: Vec::new(),
+            half: 0.0,
             jumps: Vec::new(),
             whole: false,
             noise: None,
             redrawn: Redrawn::default(),
+            local: BTreeMap::new(),
             again: Vec::new(),
             measured_again: false,
             gradients: 0,
@@ -1183,6 +1276,7 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
             self.whole = false;
             self.noise = None;
             self.redrawn = Redrawn::default();
+            self.local = BTreeMap::new();
             self.again = Vec::new();
             self.generation = generation;
         }
@@ -1232,24 +1326,31 @@ impl<'p, P: Pes + ?Sized> NodeHessians<'p, P> {
         self.molecule && !self.whole
     }
 
-    fn measure_noise(&mut self, half: f64) -> Result<(), SiError> {
-        let hessians: Vec<(f64, &[f64])> = (self.course.iter())
-            .map(|(time, index)| (*time, self.known.hessians[*index].as_slice()))
-            .collect();
-        let Some(place) = self
-            .course
-            .first()
-            .map(|(_, index)| &self.known.at.places[*index])
-        else {
-            return Ok(());
+    /// Coordinates and, for each Hessian, products that have noise.
+    fn noisy_products(&self) -> Result<Option<(usize, usize)>, SiError> {
+        let Some((_, index)) = self.course.first() else {
+            return Ok(None);
         };
+        let place = &self.known.at.places[*index];
         let d = place.len();
         let known = if self.rigid_motions_are_exact() {
             rigid_basis(place, &vec![0.0; d])?.len()
         } else {
             0
         };
-        self.noise = noise_in(&hessians, &self.jumps, half, d, d - known);
+        Ok(Some((d, d - known)))
+    }
+
+    fn measure_noise(&mut self, half: f64) -> Result<(), SiError> {
+        self.half = half;
+        self.local.clear();
+        let Some((d, products)) = self.noisy_products()? else {
+            return Ok(());
+        };
+        let hessians: Vec<(f64, &[f64])> = (self.course.iter())
+            .map(|(time, index)| (*time, self.known.hessians[*index].as_slice()))
+            .collect();
+        self.noise = noise_in(&hessians, &self.jumps, half, d, products);
         Ok(())
     }
 
@@ -1365,6 +1466,11 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
             return Ok(None);
         };
         self.known.last = index;
+        if matches!(self.local.get(&index), Some(Local::Change)) {
+            // One call of an engine can fail among thousands.
+            let again = self.product_again(index, v);
+            again.or_else(|_| self.product_again(index, v))?;
+        }
         let exact = self.rigid_motions_are_exact();
         let redrawn = &mut self.redrawn;
         if redrawn.hessians.len() <= index {
@@ -1373,9 +1479,19 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         let hessian = match &mut redrawn.hessians[index] {
             Some(hessian) => hessian,
             unknown => {
-                let state = (redrawn.draw << 32) ^ index as u64;
+                let mut state = (redrawn.draw << 32) ^ index as u64;
                 let (place, known) = (&self.known.at.places[index], &self.known.hessians[index]);
-                unknown.insert(with_noise(known, place, exact, size, state)?)
+                let again = self.again.get(index).and_then(Option::as_ref);
+                unknown.insert(match (self.local.get(&index), again) {
+                    (Some(Local::Change), Some(again)) => {
+                        let sign = random_sign(&mut state, 1.0);
+                        (known.iter().zip(again))
+                            .map(|(known, again)| known + sign * (again - known))
+                            .collect()
+                    }
+                    (Some(Local::Size(size)), _) => with_noise(known, place, exact, *size, state)?,
+                    _ => with_noise(known, place, exact, size, state)?,
+                })
             }
         };
         let rows = hessian.chunks_exact(v.len());
@@ -1409,6 +1525,58 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
             return self.surface.measure_again();
         }
         self.measured_again = true;
+    }
+
+    fn measure_noisy_points(&mut self, share: f64) -> Result<bool, SiError> {
+        if !self.active {
+            return self.surface.measure_noisy_points(share);
+        }
+        self.local.clear();
+        let (Some(noise), Some((d, products)), true) =
+            (self.noise, self.noisy_products()?, share.is_finite())
+        else {
+            return Ok(false);
+        };
+        let hessians: Vec<(f64, &[f64])> = (self.course.iter())
+            .map(|(time, index)| (*time, self.known.hessians[*index].as_slice()))
+            .collect();
+        let Some((sizes, even)) = uneven_noise(&hessians, &self.jumps, self.half, d, products)
+        else {
+            return Ok(false);
+        };
+        let limit = even.max(share * noise.size);
+        let mut noisy = Vec::new();
+        for ((_, index), size) in self.course.iter().zip(sizes) {
+            let above = size > limit;
+            noisy.extend(above.then_some(*index));
+            let local = if above {
+                Local::Change
+            } else {
+                Local::Size(size)
+            };
+            self.local.insert(*index, local);
+        }
+        let Some(first) = noisy.first() else {
+            self.local.clear();
+            return Ok(false);
+        };
+        // A surface without a second way says so to the first question.
+        if self.again.iter().all(Option::is_none) {
+            let mut unit = vec![0.0; d];
+            unit[0] = 1.0;
+            let place = &self.known.at.places[*first];
+            if self.whole || self.surface.independent_product(place, &unit)?.is_none() {
+                self.local.clear();
+                return Ok(false);
+            }
+            self.products += 1;
+        }
+        eprintln!(
+            "sector determinant: {} of {} Hessians have more noise than the others and are measured again where a level takes them",
+            noisy.len(),
+            self.course.len()
+        );
+        Ok(true)
     }
 
     fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
@@ -2066,6 +2234,166 @@ mod tests {
             let everywhere = Differences::new(&course, 60.0).least(&[]);
             let noise = noise_in(&course, &[], 60.0, 2, 2).expect("noise");
             assert_eq!(noise.size, (everywhere / 3.0).sqrt(), "{seed}");
+        }
+    }
+
+    /// Even noise is not taken for uneven more often than now and then, and one
+    /// Hessian with more noise is found with few of its neighbours.
+    #[test]
+    fn a_hessian_with_more_noise_than_the_others_is_found() {
+        let times = times_of(&[14, 21, 28, 35, 42]);
+        let loud = times.len() / 3;
+        let mut taken = 0;
+        for seed in 1..=200 {
+            let mut state = seed;
+            let mut hessians: Vec<Vec<f64>> = (times.iter())
+                .map(|time| {
+                    let mut noise = || {
+                        let sum: f64 = (0..12).map(|_| random_sign(&mut state, 1e-8)).sum();
+                        sum / 12.0_f64.sqrt()
+                    };
+                    let along = (PI * time / 60.0).cos();
+                    let off = 0.3 * along + std::f64::consts::FRAC_1_SQRT_2 * noise();
+                    vec![along + noise(), off, off, noise()]
+                })
+                .collect();
+            let uneven = |hessians: &[Vec<f64>]| {
+                let course: Vec<(f64, &[f64])> = (times.iter().copied())
+                    .zip(hessians.iter().map(Vec::as_slice))
+                    .collect();
+                uneven_noise(&course, &[], 60.0, 2, 2)
+            };
+            taken += usize::from(uneven(&hessians).is_some());
+            hessians[loud][0] += 1e-5;
+            let (sizes, even) = uneven(&hessians).expect("one with more noise");
+            let above: Vec<usize> = (0..times.len()).filter(|at| sizes[*at] > even).collect();
+            assert!(above.contains(&loud) && above.len() <= 7, "{above:?}");
+        }
+        assert!(taken <= 20, "{taken}");
+    }
+
+    /// A well with loud products on a piece of [`swing`], at `loud` times the noise of
+    /// the others, and a second way unless it is missing.
+    struct Loud {
+        quiet: Rough,
+        loud: f64,
+        second: bool,
+        fails: usize,
+    }
+
+    impl Loud {
+        fn at(&mut self, x: &[f64], v: &[f64], way: f64) -> Result<Vec<f64>, SiError> {
+            let part = if (0.35..0.5).contains(&x[0]) {
+                self.loud
+            } else {
+                1.0
+            };
+            let exact = self.quiet.0.product(x, v)?;
+            let noisy = self.quiet.product(x, v)?;
+            Ok((exact.iter().zip(noisy))
+                .map(|(exact, noisy)| exact + way * part * (noisy - exact))
+                .collect())
+        }
+    }
+
+    impl Pes for Loud {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            self.quiet.evaluate(xs, n, d, deriv)
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            self.at(x, v, 1.0)
+        }
+
+        fn independent_product(
+            &mut self,
+            x: &[f64],
+            v: &[f64],
+        ) -> Result<Option<Vec<f64>>, SiError> {
+            if !self.second {
+                return Ok(None);
+            }
+            if self.fails > 0 {
+                self.fails -= 1;
+                return Err(SiError::runtime("no convergence"));
+            }
+            self.at(x, v, -2.0).map(Some)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// Where the noise is uneven, a draw takes what a second measurement changes,
+    /// which it asks for once and only where it is.
+    #[test]
+    fn a_draw_takes_the_measured_change_where_the_noise_is_uneven() {
+        let v = [0.4, -0.7];
+        let surface = |loud, second| Loud {
+            quiet: Rough(CoupledWell::new(1.0), 1e-8, true),
+            loud,
+            second,
+            fails: 0,
+        };
+        let mut well = surface(1e3, true);
+        let mut nodes = NodeHessians::new(&mut well, false, true);
+        expect_swing(&mut nodes);
+        assert!(nodes.measure_noisy_points(1e-3).expect("no error"));
+        // The first question whether there is a second way.
+        assert_eq!(nodes.products, 121);
+        let known: Vec<Vec<f64>> = (0..60)
+            .map(|i| nodes.product(&swing(i), &v).expect("product"))
+            .collect();
+        let changes: Vec<bool> = (0..60)
+            .map(|i| matches!(nodes.local[&i], Local::Change))
+            .collect();
+        nodes.surface.fails = 1;
+        for draw in 1..=2 {
+            assert!(nodes.redraw_noise(draw));
+            for i in 0..60 {
+                let drawn = nodes.independent_product(&swing(i), &v).expect("no error");
+                let drawn = drawn.expect("a second way");
+                let moved: Vec<f64> = drawn.iter().zip(&known[i]).map(|(a, b)| a - b).collect();
+                let size = moved.iter().map(|m| m * m).sum::<f64>().sqrt();
+                if changes[i] {
+                    let again = nodes.surface.at(&swing(i), &v, -2.0).expect("product");
+                    for ((moved, again), known) in moved.iter().zip(&again).zip(&known[i]) {
+                        let change = (again - known).abs();
+                        assert!((moved.abs() - change).abs() < 1e-12, "{moved} {change}");
+                    }
+                } else if (0.7..1.0).contains(&swing(i)[0].abs()) {
+                    // The smooth part of a low order of the differences is in it.
+                    assert!(size < 1e-6, "{i}: {size:.3e}");
+                }
+            }
+        }
+        // Two products for each of these Hessians, and the failed one.
+        let taken = changes.iter().filter(|change| **change).count() as u64;
+        let asked = nodes.products - 121;
+        assert!((1..=10).contains(&taken), "{taken}");
+        assert!(
+            (2 * taken..=2 * taken + 1).contains(&asked),
+            "{asked} {taken}"
+        );
+
+        // Back to one size everywhere, which needs no measurement.
+        let asked = nodes.products;
+        assert!(!nodes.measure_noisy_points(f64::INFINITY).expect("no error"));
+        assert!(nodes.redraw_noise(1));
+        for i in 0..60 {
+            nodes.independent_product(&swing(i), &v).expect("no error");
+        }
+        assert_eq!(nodes.products, asked);
+        // Noise that is allowed is not measured again.
+        assert!(!nodes.measure_noisy_points(1e3).expect("no error"));
+
+        for mut well in [surface(1.0, true), surface(1e3, false)] {
+            let mut nodes = NodeHessians::new(&mut well, false, true);
+            expect_swing(&mut nodes);
+            assert!(!nodes.measure_noisy_points(1e-3).expect("no error"));
+            assert_eq!(nodes.products, 120);
+            assert!(nodes.local.is_empty());
         }
     }
 

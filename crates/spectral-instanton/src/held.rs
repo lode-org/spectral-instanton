@@ -519,6 +519,10 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         self.surface.measure_again();
     }
 
+    fn measure_noisy_points(&mut self, share: f64) -> Result<bool, SiError> {
+        self.surface.measure_noisy_points(share)
+    }
+
     fn expect_jumps(&mut self, jumps: &[(f64, f64)]) {
         self.surface.expect_jumps(jumps);
     }

@@ -22,6 +22,8 @@ use super::{
 };
 use crate::error::SiError;
 use crate::family_inversion::Spline;
+use crate::forcegate::WRONG_STATE;
+use crate::held_action::{self, Slopes, MISFIT};
 use crate::linalg;
 use crate::pes::Pes;
 use crate::spectral::ExternalMotion;
@@ -94,6 +96,9 @@ pub(crate) struct Along {
     pub shift: Option<Change>,
     /// Numerical error of `shift` where it is integrated.
     pub error: Option<f64>,
+    /// What a jump of the energy along the direction adds to the bar of the row. That bar
+    /// has the jump between the saddle and the orbit.
+    pub energies: f64,
     pub integrated: bool,
     /// Why there is no integral although the direction needs one.
     pub refusal: Option<String>,
@@ -206,6 +211,25 @@ fn between(places: &[&Place]) -> Result<Vec<Place>, SiError> {
         out.push(pair[1].clone());
     }
     Ok(out)
+}
+
+/// The places, in the order of `z` and with the orbit among them, where each action is the
+/// one that the slopes give.
+fn by_slopes(places: &[&Place]) -> Result<Vec<Place>, SiError> {
+    let held = places.iter().map(|place| held_action::Place {
+        at: place.z,
+        action: place.action,
+        slope: place.slope_of_z(),
+    });
+    let slopes = Slopes::new(held.collect(), &[])?;
+    let orbit = slopes.work(0.0);
+    Ok((places.iter())
+        .map(|place| Place {
+            action: slopes.work(place.z) - orbit,
+            moved: Vec::new(),
+            ..**place
+        })
+        .collect())
 }
 
 /// The change where every bead moves by the same share of the direction: the integral
@@ -639,6 +663,18 @@ impl Way {
     fn has_open(&self) -> bool {
         (0..self.places.len()).any(|i| self.is_open(i))
     }
+
+    /// Whether only the energies fall behind the ridge. The slopes then lead over none, so
+    /// a jump of the energy looks like one.
+    fn only_energies_fall(&self) -> Result<bool, SiError> {
+        let orbit = Place::orbit();
+        let places: Vec<&Place> = [&orbit].into_iter().chain(&self.places).collect();
+        let mut top = 0.0_f64;
+        Ok(by_slopes(&places)?.iter().all(|place| {
+            top = top.max(place.action);
+            top - place.action <= RIDGE
+        }))
+    }
 }
 
 /// The rings along the direction.
@@ -783,9 +819,12 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
     /// The change from the places so far, up to the ridge where there is one. Every
     /// other place is left out with `few`.
     fn change(&self, whole: bool, few: bool) -> Result<Option<Change>, SiError> {
-        let ridge = self.has_ridge();
         let orbit = Place::orbit();
-        let mut places = vec![&orbit];
+        self.change_of(&self.kept(&orbit, few), whole)
+    }
+
+    fn kept<'a>(&'a self, orbit: &'a Place, few: bool) -> Vec<&'a Place> {
+        let mut places = vec![orbit];
         for way in &self.ways {
             let last = way.up_to_the_ridge().unwrap_or(way.places.len());
             let kept = way.places[..last].iter().enumerate();
@@ -793,14 +832,39 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
             places.extend(kept.map(|(_, place)| place));
         }
         places.sort_by(|a, b| a.z.total_cmp(&b.z));
+        places
+    }
+
+    fn change_of(&self, places: &[&Place], whole: bool) -> Result<Option<Change>, SiError> {
         match &self.shape {
             // Past the top of a ridge the potential does not rise, so nothing would hold
             // the particle there.
-            Some(shape) if !ridge => shape.change(&places, whole),
+            Some(shape) if !self.has_ridge() => shape.change(places, whole),
             // Without the shape of the direction there is no integral.
             _ if whole => Ok(None),
-            _ => of_places(&places, self.bent.curvature),
+            _ => of_places(places, self.bent.curvature),
         }
+    }
+
+    /// What the bar needs where `shift` is not the one that the slopes of the action give.
+    fn energies(&self, shift: Change, beta: f64, from_saddle: f64) -> Result<f64, SiError> {
+        let orbit = Place::orbit();
+        let other = by_slopes(&self.kept(&orbit, false))?;
+        let other = self.change_of(&other.iter().collect::<Vec<_>>(), false)?;
+        let other = other.ok_or_else(|| {
+            SiError::runtime("the slopes of the action along the direction give no change")
+        })?;
+        beside_the_orbit(shift.whole - other.whole, from_saddle, beta)
+    }
+
+    /// Whether every ridge is only a jump of the energy.
+    fn jumps_down(&self) -> Result<bool, SiError> {
+        for way in &self.ways {
+            if matches!(way.end, Some(Halt::Ridge)) && !way.only_energies_fall()? {
+                return Ok(false);
+            }
+        }
+        Ok(self.has_ridge())
     }
 
     fn has_ridge(&self) -> bool {
@@ -875,12 +939,13 @@ fn softest_across<P: Pes>(
 /// Two places on each side show whether the change is large, and more places are
 /// taken only then. `None` where the direction belongs to a pair of modes, where the
 /// system has rigid motions of another kind than those of a nonlinear molecule, and
-/// at or above the crossover.
+/// at or above the crossover. `from_saddle` is what the action of the orbit has of a jump
+/// of the energy between the saddle and it.
 pub(crate) fn along_softest<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    orbit: &Orbit,
+    (orbit, from_saddle): (&Orbit, f64),
     saddle: &mut Option<Vec<f64>>,
     look: Look,
 ) -> Result<Option<Along>, SiError> {
@@ -912,6 +977,7 @@ pub(crate) fn along_softest<P: Pes>(
         over,
         shift: None,
         error: None,
+        energies: 0.0,
         integrated: false,
         refusal: None,
         ridge: false,
@@ -941,6 +1007,7 @@ pub(crate) fn along_softest<P: Pes>(
     let valley = Bent::new(&mut ring, y, value, mode).map(|bent| Valley::new(bent, value));
     let measured = valley.and_then(|mut valley| {
         measure(&mut valley, first, &mut found)?;
+        count_energies(&valley, beta, from_saddle, &mut found);
         let looks = valley.ways.map(|way| way.places);
         Ok((looks, valley.shape, valley.bent.frame.plane))
     });
@@ -1065,6 +1132,43 @@ fn measure<P: Pes>(
         found.shift = size;
     }
     Ok(())
+}
+
+/// What a jump of the energy adds to the bar of a row, where the energies move the change by
+/// `moved`. That bar has `from_saddle` already, and one jump can be on both ways. Refused
+/// above the limit.
+fn beside_the_orbit(moved: f64, from_saddle: f64, beta: f64) -> Result<f64, SiError> {
+    let [taken, energies] = held_action::beside_orbit(0.0, from_saddle, &[moved], 0.0, beta)?;
+    Ok((taken + energies).max(0.0))
+}
+
+/// Puts a jump of the energy along the direction into what is found. Where it is too large
+/// nothing is known of the change.
+fn count_energies<P: Pes>(
+    valley: &Valley<'_, '_, P>,
+    beta: f64,
+    from_saddle: f64,
+    found: &mut Along,
+) {
+    let energies = match (valley.jumps_down(), found.shift) {
+        (Err(error), _) => Err(error),
+        (Ok(true), _) => {
+            found.ridge = false;
+            Err(SiError::runtime(format!(
+                "the energies of the surface {MISFIT}: they fall along the direction where the \
+                 gradients do not. {WRONG_STATE}"
+            )))
+        }
+        (Ok(false), None) => return,
+        (Ok(false), Some(shift)) => valley.energies(shift, beta, from_saddle),
+    };
+    match energies {
+        Ok(energies) => found.energies = energies,
+        Err(error) => {
+            (found.shift, found.error, found.integrated) = (None, None, false);
+            found.refusal = Some(error.to_string());
+        }
+    }
 }
 
 /// The place beside the nearest one that shows the error of the number of beads. A side
@@ -1320,6 +1424,56 @@ mod tests {
             losses: 0,
             end: None,
         }
+    }
+
+    /// A harmonic valley whose energy, and not its slope, moves by `step` past 1.2.
+    fn stepped(step: f64) -> Way {
+        way(&[0.5, 1.0, 1.5, 2.0].map(|r| {
+            let step = if r > 1.2 { step } else { 0.0 };
+            [r, 0.5 * r * r + step, r]
+        }))
+    }
+
+    #[test]
+    fn the_slopes_give_the_action_without_a_step_of_the_energy() {
+        let way = stepped(0.3);
+        let orbit = Place::orbit();
+        let mut places: Vec<Place> = way.places.clone();
+        for place in &mut places {
+            place.z = -place.r;
+        }
+        let mut both: Vec<&Place> = places.iter().rev().chain([&orbit]).collect();
+        both.extend(&way.places);
+        for (place, given) in by_slopes(&both).expect("slopes").iter().zip(both) {
+            assert!((place.action - 0.5 * given.r.powi(2)).abs() < 1e-12);
+            assert_eq!((place.z, place.slope), (given.z, given.slope));
+        }
+    }
+
+    #[test]
+    fn a_fall_of_the_energies_alone_is_no_ridge() {
+        let falls = |way: &Way| {
+            assert!(way.up_to_the_ridge().is_some());
+            way.only_energies_fall().expect("slopes")
+        };
+        assert!(falls(&stepped(-0.9)));
+        let ridge =
+            [0.5, 1.0, 1.5, 2.0].map(|r: f64| [r, r * r - 0.4 * r.powi(3), 2.0 * r - 1.2 * r * r]);
+        assert!(!falls(&way(&ridge)));
+    }
+
+    #[test]
+    fn a_jump_that_the_orbit_has_too_counts_once() {
+        let adds = |moved, from_saddle| beside_the_orbit(moved, from_saddle, 2e3).expect("small");
+        let near = |value: f64, right: f64| assert!((value - right).abs() < 1e-14, "{value}");
+        near(adds(-0.08, 0.0), 0.08);
+        // The orbit alone is on the other state, and the places beside it are not.
+        near(adds(0.1, 0.1), 0.0);
+        near(adds(0.07, 0.1), 0.0);
+        near(adds(0.0, -0.1), 0.0);
+        // Two jumps.
+        near(adds(-0.05, 0.1), 0.05);
+        beside_the_orbit(-0.15, 0.1, 2e3).expect_err("both are above the limit");
     }
 
     #[test]

@@ -3770,7 +3770,9 @@ fn run_rows<P: Pes>(
         // A refused row can get the uniform rate.
         let rated = gaussian || record.refusal.is_some();
         let looks = soft_direction::asked(config).is_some() && rated && !failed;
-        across.push(orbit.clone().filter(|_| looks));
+        let from_saddle = solved.as_ref().map_or(0.0, |rate| rate.from_saddle);
+        let looked_at = orbit.clone().filter(|_| looks);
+        across.push(looked_at.map(|orbit| (orbit, from_saddle)));
         // The integral over a rotation has an orbit of its own. The learned route refuses an
         // orbit of another shape than the saddle, and the test here can ask the true surface.
         let asks = config.internal_rotation.is_none()
@@ -3986,12 +3988,15 @@ fn run_rows<P: Pes>(
             let kelvin = effective_temperature(config, row.temperature_k);
             let beta = 1.0 / (KB_DEFAULT * kelvin);
             let (found, evaluations) = crossover::counted(pes, &mut monitor, |pes| {
-                let (orbit, saddle) = (across.as_ref(), &mut saddle_hessian);
+                let orbit = across.as_ref().map(|(orbit, _)| orbit);
+                let saddle = &mut saddle_hessian;
                 soft_direction::of_uniform_alone(pes, &system, beta, orbit, saddle)
             });
             row.soft_direction = SoftDirection::new(found, evaluations, true);
             row.wall_seconds += started.elapsed().as_secs_f64();
-        } else if let Some((orbit, measures)) = across.zip(measures).filter(|_| looks_across(row)) {
+        } else if let Some(((orbit, from_saddle), measures)) =
+            across.zip(measures).filter(|_| looks_across(row))
+        {
             let started = Instant::now();
             let kelvin = effective_temperature(config, row.temperature_k);
             let beta = 1.0 / (KB_DEFAULT * kelvin);
@@ -4003,7 +4008,7 @@ fn run_rows<P: Pes>(
                 } else {
                     Look::Ratio
                 };
-                along_softest(pes, &system, beta, &orbit, saddle, look)
+                along_softest(pes, &system, beta, (&orbit, from_saddle), saddle, look)
             });
             if let (true, Ok(Some(found))) = (withheld, &mut found) {
                 soft_direction::withhold(found);

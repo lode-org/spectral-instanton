@@ -408,6 +408,47 @@ fn a_soft_direction_is_integrated_where_its_motion_is_not_harmonic() {
     }
 }
 
+/// The energy moves beside the path, and the forces do not. The rate moves with it.
+#[test]
+fn a_step_of_the_energy_along_a_soft_direction_is_in_the_bar_or_refuses_the_integral() {
+    for uniform in [false, true] {
+        let row = |surface: &str| {
+            let options = format!("temperatures = [150.0]\nuniform = {uniform}");
+            rows(&soft_saddle(
+                surface,
+                &format!("step-{uniform}"),
+                &options,
+                "",
+            ))
+            .remove(0)
+        };
+        let best = |row: &serde_json::Value| {
+            ["ln_kappa", "bar"].map(|name| row["recommended"][name].as_f64().expect("a rate"))
+        };
+        let (smooth, stepped) = (row("stiff-saddle"), row("stepped-saddle"));
+        for row in [&smooth, &stepped] {
+            assert_eq!(row["status"], "ok", "{row}");
+            assert_eq!(row["soft_direction"]["integrated"], true, "{row}");
+        }
+        let energies = |row: &serde_json::Value| row["soft_direction"]["energies"].as_f64();
+        assert!(energies(&smooth).expect("a part") < 0.01, "{smooth}");
+        let part = energies(&stepped).expect("a part");
+        let ([rate, bar], [moved, wider]) = (best(&smooth), best(&stepped));
+        let moved = (moved - rate).abs();
+        assert!(moved > 0.05 && part > 0.9 * moved, "{moved} {part}");
+        assert!(wider - bar > 0.9 * part, "{bar} {wider} {part}");
+
+        let dropped = row("dropped-saddle");
+        assert_eq!(dropped["status"], "uncertain", "{dropped}");
+        assert_eq!(dropped["soft_direction"]["integrated"], false);
+        let warning = dropped["warning"].as_str().expect("a warning");
+        for part in ["do not fit its gradients", "another electronic state"] {
+            assert!(warning.contains(part), "{warning}");
+        }
+        assert!(!warning.contains("ridge"), "{warning}");
+    }
+}
+
 /// Where rates of one saddle at several temperatures contradict each other. They fall
 /// where a colder one is below a warmer one by more than both bars. They jump where one
 /// lies further than its bar from the polynomial in `1/T` through the nearest one on

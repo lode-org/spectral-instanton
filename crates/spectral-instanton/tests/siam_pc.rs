@@ -95,10 +95,13 @@ fn assert_rate_certified(label: &str, rate: &ColdRate) {
         "{label}: bar {} is non-finite or exceeds {LN_KAPPA_CERTIFICATION_BAR:.3e}",
         rate.bar
     );
-    assert_eq!(
-        rate.bar.to_bits(),
-        (rate.det_bar + rate.orbit_bar + rate.roundoff_bar + rate.symmetry_bar).to_bits(),
-        "{label}: bar breakdown does not sum bitwise"
+    let parts = rate.det_bar + rate.orbit_bar + rate.roundoff_bar + rate.symmetry_bar;
+    // The part of the energies is added last, and that sum is rounded up.
+    let total = rate.energy_bar.map_or(parts, |energies| parts + energies);
+    assert!(
+        rate.bar == total || (rate.energy_bar.is_some() && rate.bar == total.next_up()),
+        "{label}: bar {} is not the sum {total} of its parts",
+        rate.bar
     );
     assert_eq!(rate.orbit_bar, orbit_budget);
     assert!(rate.det_bar >= 0.0 && rate.roundoff_bar >= 0.0 && rate.symmetry_bar >= 0.0);

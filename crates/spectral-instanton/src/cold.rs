@@ -1047,6 +1047,24 @@ pub struct CarriedFallback {
     pub hvps: u64,
 }
 
+/// The Hessians at the nodes of the orbit of a rate, for the integral over its
+/// bend. They are no part of the rate: it has none after a checkpoint, and two
+/// rates are equal without them.
+#[derive(Clone, Default)]
+pub(crate) struct AtNodes(pub(crate) Option<std::sync::Arc<NodalCurvature>>);
+
+impl PartialEq for AtNodes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for AtNodes {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_tuple("AtNodes").field(&self.0.is_some()).finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColdRate {
     pub log_kappa: f64,
@@ -1230,6 +1248,7 @@ pub struct ColdRate {
     ///
     /// `None` on the chirp log-domain determinant.
     pub sector_kink_schur_abs: Option<f64>,
+    pub(crate) at_nodes: AtNodes,
     /// Time map the rate was solved on.
     pub map: ColdMap,
     /// Amplitude mode the rate was solved on.
@@ -14419,6 +14438,7 @@ fn finish_hill_rate(
         },
         amplitude_mode: map.amplitude_mode(),
         amplitude: map.amplitude_coefficient(),
+        at_nodes: AtNodes::default(),
     };
     Ok(ColdSecantRate {
         rate,
@@ -14669,14 +14689,23 @@ fn finish_with_hill<P: Pes>(
         }
     }
     let velocity = chirp::grid_series(&point.coeff, point.k_count, masses.len(), &local.grid, 1)?;
-    let mismatch = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
-    let link_forces = energy_fit::from_saddle(
+    let on_orbit = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
+    // The limit is the same for both routes, and the bar of the strict one lies far
+    // below it.
+    let asked = if strict {
+        limit.min(crate::hill::LN_KAPPA_TARGET)
+    } else {
+        limit
+    };
+    let (from_saddle, link_forces) = energy_fit::from_saddle(
         pes,
         (system.x_ts, system.e_ts),
         &local.eval.path,
         &local.eval.energy,
         &local.eval.gradient,
+        energy_fit::SMALLEST_SHARE * asked / beta,
     )?;
+    let mismatch = on_orbit + from_saddle;
     let mut nodal: Option<(NodalCurvature, Vec<f64>)> = None;
     let mut index_margin: Option<(f64, f64)> = None;
     let mut spectrum_bar = 0.0;
@@ -15798,6 +15827,7 @@ fn finish_with_hill<P: Pes>(
         },
         amplitude_mode: map.amplitude_mode(),
         amplitude: map.amplitude_coefficient(),
+        at_nodes: AtNodes(at_nodes.map(|(nodes, _)| std::sync::Arc::new(nodes))),
     };
     let certificate = match hill {
         HillHessian::SectorProducts => None,
@@ -17362,6 +17392,7 @@ fn read_rate(
         map,
         amplitude_mode,
         amplitude,
+        at_nodes: AtNodes::default(),
     };
     require_stored_rate(&rate)?;
     Ok(rate)
@@ -23667,6 +23698,7 @@ pub(crate) mod tests {
             map: ColdMap::Chirp,
             amplitude_mode: AmplitudeMode::None,
             amplitude: 0.0,
+            at_nodes: AtNodes::default(),
         }
     }
 
@@ -27190,6 +27222,7 @@ pub(crate) mod tests {
             map: ColdMap::Chirp,
             amplitude_mode: AmplitudeMode::None,
             amplitude: 0.0,
+            at_nodes: AtNodes::default(),
         }
     }
 
@@ -30692,6 +30725,7 @@ pub(crate) mod tests {
                 map: _,
                 amplitude_mode: _,
                 amplitude,
+                at_nodes: _,
             } = rate;
             for (field, value) in [
                 ("log_kappa", *log_kappa),
@@ -33447,6 +33481,7 @@ pub(crate) mod tests {
             let rate = proton_rate_at(kelvin, None);
             assert_referee(&rate, referee, 1);
             assert!(rate.bar <= crate::hill::LN_KAPPA_TARGET);
+            assert_eq!(rate.energy_bar, None, "proton {temp} K");
             let started = std::time::Instant::now();
             let (negative, oscillations, maslov) = proton_periodic_index(&rate, kelvin);
             let wall_s = started.elapsed().as_secs_f64();
@@ -34682,6 +34717,7 @@ pub(crate) mod tests {
             map: ColdMap::Chirp,
             amplitude_mode: AmplitudeMode::None,
             amplitude: 0.0,
+            at_nodes: AtNodes::default(),
         }
     }
 
@@ -35815,7 +35851,7 @@ pub(crate) mod tests {
         assert_referee(&rate, 2.273_406_797_500_543, 1);
         assert_eq!(rate.k_count, 24);
         assert_eq!(rate.newton_steps, 17);
-        assert_eq!(rate.forces, 1_162);
+        assert_eq!(rate.forces, 1_169);
         // A Newton step ends its Krylov solve at a relative residual, and the
         // last digits decide whether one more iteration of `2k + 1` products
         // runs.
@@ -44425,7 +44461,7 @@ pub(crate) mod tests {
         let strict = cbe_rate_at(335.55)?;
         // The strict rate on 192 cosines, whose residual is 6e-16.
         assert_referee(&strict, 2.272_732_913_092_209_4, 1);
-        assert_eq!(strict.forces, 1_270);
+        assert_eq!(strict.forces, 1_273);
         assert_eq!(strict.newton_steps, 17);
         assert_eq!(strict.k_count, 24);
         let default = cbe_rate_at_with_options(335.55, false)?;

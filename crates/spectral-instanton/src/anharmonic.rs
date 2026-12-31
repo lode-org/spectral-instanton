@@ -418,6 +418,20 @@ pub(crate) fn path_sum_with<P: Pes>(
     }
 }
 
+/// The distinct beads of the ring at rest along `path`, and the products for them.
+pub(crate) fn placed_beads<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    n: usize,
+    motions: &[Generator],
+    path: &Path<'_>,
+    along: &mut PathDerivatives<'_>,
+) -> Result<(Vec<f64>, u64), SiError> {
+    let ring = Loop::new(pes, system, beta, n, motions, path, along)?;
+    Ok((ring.placed.y, ring.ring.hvps))
+}
+
 /// The diagrams, `Γ` with the shorter difference step alone, and the derivatives.
 type Sums = (Diagrams, Option<f64>, Vec<Tensors>);
 

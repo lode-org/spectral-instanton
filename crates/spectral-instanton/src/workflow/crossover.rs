@@ -955,9 +955,9 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     row.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
     charge_soft_modes(row);
     move_beside_rotation(row);
-    mark_uncertain(config, row);
     let uniform = row.uniform.as_ref();
     let products = uniform.map_or(0.0, |uniform| uniform.products + uniform.charged);
+    mark_uncertain(config, row, products);
     if let Some(bar) = row.recommended.as_mut().and_then(|best| best.bar.as_mut()) {
         *bar += products;
     }
@@ -1091,7 +1091,8 @@ fn move_beside_rotation(row: &mut RateRecord) {
         let _ = write!(
             best.reason,
             ". The potential of the modes softer than the barrier moves ln kappa by {shift:.2} \
-             beside the internal rotation, which is in this rate, and a bar has its size too"
+             beside the internal rotation, which is in this rate. Where the row has a bar, the \
+             size of that is in it"
         );
     }
     if let Some(uniform) = &mut row.uniform {
@@ -1182,9 +1183,10 @@ fn name_unknown_pairs(row: &mut RateRecord) {
     let Some(pairs) = unknown_pairs(row) else {
         return;
     };
+    let bar = row.recommended.as_ref().and_then(|best| best.bar);
+    let missed = bar.map_or("", |_| ", and the bar does not contain it");
     let unknown = format!(
-        "nothing measures what other modes across the orbit do to this rate, and the bar does not \
-         contain it: {pairs}"
+        "nothing measures what other modes across the orbit do to this rate{missed}: {pairs}"
     );
     if let Some(best) = &mut row.recommended {
         let _ = write!(best.reason, ". But {unknown}");
@@ -1210,10 +1212,11 @@ fn name_unknown_pairs(row: &mut RateRecord) {
 ///
 /// Far below the crossover temperature most of the rate is tunnelling, and that range
 /// says nothing. Above [`WIDEST_BAR`] the rate has no bar, and the warning says why.
+/// `products` is what the bar gets on top.
 ///
 /// Where the integral over a soft mode was begun and has no end, that is the cause.
 /// The status then names it, and the warning has both.
-fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
+fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord, products: f64) {
     let Some(missing) = missing_error(row) else {
         return;
     };
@@ -1242,7 +1245,7 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
             let moved = harmonic.map_or(0.0, |harmonic| (harmonic - best.ln_kappa).abs());
             let tunnelling = (best.ln_kappa - shift).abs();
             let reach = tunnelling.max(moved) + part + along;
-            best.bar = Some(reach).filter(|reach| *reach <= WIDEST_BAR);
+            best.bar = Some(reach).filter(|reach| *reach + products <= WIDEST_BAR);
             let text = match best.bar {
                 Some(_) => {
                     "The bar is no error estimate: it reaches to the rate without tunnelling, or \
@@ -1765,7 +1768,7 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
         return (shift.abs() > left.bar.unwrap_or(NEIGHBOUR_TOLERANCE)).then(|| {
             format!(
                 "a mode across the orbit is soft here: the integral over it moves the plain rate \
-                 by {shift:.2}{counted}. That is not in this rate or its bar, because the \
+                 by {shift:.2}{counted}. That is not in this rate or a bar of it, because the \
                  plain rate that the integral starts from does not follow the orbits farther below \
                  the crossover temperature"
             )
@@ -1784,7 +1787,7 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
         return Some(format!(
             "the orbit and the saddle are not both straight or both bent, and the integral over \
              the bend was refused: {reason}. Close to the temperature where the orbit straightens \
-             this rate is too high, without limit, and the bar does not contain that"
+             this rate is too high, without limit, and a bar does not contain that"
         ));
     }
     if let Some(bend) = row.bend_estimate.as_ref().filter(|_| row.bend.is_none()) {
@@ -1809,7 +1812,7 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
         };
         return Some(format!(
             "this rate is too high: it diverges where the orbit splits, and this temperature is \
-             close to that. The rate integrated over the {mode} was refused: {reason}. The bar \
+             close to that. The rate integrated over the {mode} was refused: {reason}. A bar \
              does not contain this error. Use a temperature further away{colder}"
         ));
     }
@@ -1825,15 +1828,15 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
     };
     if let Some(Ok(size)) = part {
         return Some(format!(
-            "the bar contains what the modes softer than the barrier do at the saddle, {size:.2}. A \
+            "a bar contains what the modes softer than the barrier do at the saddle, {size:.2}. A \
              {mode} that is softer than that would not show: the rate integrated over it {missing}. \
-             This rate can then be too high or too low by more than the bar. Towards the \
+             This rate can then be too high or too low by more than a bar says. Towards the \
              temperature where the orbit splits it grows without limit"
         ));
     }
     Some(format!(
         "a soft {mode} would not show: the rate integrated over it {missing}. Where it is soft \
-         this rate can be too high or too low by more than the bar. Towards the temperature where \
+         this rate can be too high or too low by more than a bar says. Towards the temperature where \
          the orbit splits it grows without limit"
     ))
 }
@@ -1861,9 +1864,9 @@ fn left_out(bend: &BendEstimate, allowed: f64, held: f64, charged: bool) -> Opti
     let bar = if bend.shift.is_some() && charged {
         "The bar contains this estimate with its error".to_string()
     } else if held > 0.0 {
-        format!("The bar has only {held:.2} for this, from the saddle")
+        format!("A bar has only {held:.2} for this, from the saddle")
     } else {
-        "The bar does not contain this".to_string()
+        "A bar does not contain this".to_string()
     };
     Some(format!(
         "the bend of the orbit {what}. {bar}. bend_integral = true gives the rate integrated over \
@@ -2861,6 +2864,27 @@ pub(super) mod tests {
             assert_eq!(warning.contains("reaches to"), bar.is_some(), "{warning}");
         }
 
+        // What the bar gets on top counts, and no text speaks of a bar that is gone.
+        for (products, bar) in [(0.125, Some(4.875)), (0.5, None)] {
+            let mut cold = alone(4.5, &shape, Ok(0.25));
+            cold.uniform.as_mut().expect("a summary").products = products;
+            cold.bend_estimate = Some(BendEstimate {
+                shift: Some(0.05),
+                other_pairs: Some(OtherPairs {
+                    shift: 0.2,
+                    refusal: Some("Morse index 6".to_string()),
+                }),
+                ..BendEstimate::default()
+            });
+            settle(&config, &mut cold);
+            assert_eq!(seen(&cold), (UNCERTAIN, 4.5, bar));
+            let reason = cold.recommended.expect("a rate").reason;
+            for text in [reason, cold.warning.expect("a warning")] {
+                assert!(text.contains("Morse index 6"), "{text}");
+                assert_eq!(text.contains("the bar"), bar.is_some(), "{text}");
+            }
+        }
+
         let mut blind = alone(4.5, "no orbits", Err("not finite".to_string()));
         settle(&config, &mut blind);
         assert_eq!(seen(&blind), (UNCERTAIN, 4.5, None));
@@ -3327,9 +3351,8 @@ pub(super) mod tests {
         let (own, total, _, warning) = settled(Ok(0.7), Formula::Plain, 0.7, None);
         near(own, 0.1);
         near(total, 0.8);
-        assert!(
-            (warning.expect("a bend")).contains("can be too high or too low by more than the bar")
-        );
+        assert!((warning.expect("a bend"))
+            .contains("can be too high or too low by more than a bar says"));
         // A rate with the integral over the bend keeps it.
         for formula in [Formula::Uniform, Formula::UniformBendIntegrated] {
             // It holds more than the shift at the saddle already.

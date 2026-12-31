@@ -82,6 +82,7 @@ const LARGEST_STEP_CHANGE: f64 = 0.05;
 mod anharmonic;
 mod coupling;
 mod crossover;
+mod further_hill;
 mod line_noise;
 mod meeting;
 mod rate_constant;
@@ -104,6 +105,7 @@ pub use crossover::{
     CrossoverSummary, FailedOrbit, Formula, Recommendation, UniformBar, UniformCalls,
     UniformSummary,
 };
+pub use further_hill::{HillBar, HillRecord, HillSearch, HillSummary, WellRate};
 pub use soft_direction::SoftDirection;
 pub use rate_constant::{
     RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
@@ -228,6 +230,11 @@ pub struct WorkflowConfig {
     /// finds it.
     #[serde(default)]
     pub reactant_level_hartree: Option<f64>,
+    /// Whether the wells beside the barrier are ends of the reaction. Then no hill
+    /// behind them lowers the rate. Default: the one with the reactant of
+    /// `rate_constant` is, and both are in a periodic cell.
+    #[serde(default)]
+    pub well_is_end: Option<bool>,
     /// Give the first-order anharmonic correction beside `ln_kappa`.
     #[serde(default)]
     pub anharmonic: Option<AnharmonicConfig>,
@@ -559,7 +566,8 @@ pub struct RateRecord {
     /// what that mode does. `uncertain` when the run did not or could not measure the error
     /// of the approximation for another reason, or when the bar is so wide that it says
     /// nothing about the rate, see
-    /// [`RateRecord::warning`].
+    /// [`RateRecord::warning`]. `hill-undecided` when it is not known what a further
+    /// hill takes off, and the rate over it has no bar.
     pub status: &'static str,
     /// The value to use, and why.
     pub recommended: Option<Recommendation>,
@@ -628,6 +636,10 @@ pub struct RateRecord {
     /// `None` where that level is not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reactant_level: Option<LevelSummary>,
+    /// The rate into the well beside the barrier and over a further hill behind it.
+    /// `None` where no hill takes anything off the rate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub further_hill: Option<HillSummary>,
 }
 
 /// `status` of a row with a rate that noise of the forces keeps from the
@@ -1776,6 +1788,7 @@ fn run_surface(
                         wall_seconds: started.elapsed().as_secs_f64(),
                         rate_constant: None,
                         reactant_level: None,
+                        further_hill: None,
                     },
                     Err(error) => refused(temperature, error, started),
                 };
@@ -2195,6 +2208,7 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
         settings.validate(config, geometry)?;
     }
     reactant_level::validate(config)?;
+    further_hill::validate(config)?;
     validate_target(config)?;
     soft_direction::validate(config)?;
     anharmonic::validate(config, geometry)?;
@@ -2757,6 +2771,31 @@ fn run_generic_monitored<P: Pes + Send>(
     coupling::charge(report);
     meeting::mark(&mut report.results);
     anharmonic::charge(&mut report.results);
+    let reactant = (found.zip(config.rate_constant.as_ref()))
+        .and_then(|(reaction, settings)| reaction.one_reactant(settings));
+    let system = cold_system(config, geometry, free.as_ref(), saddle_energy);
+    match &free {
+        None => further_hill::attach(
+            config,
+            geometry,
+            pes,
+            &system,
+            None,
+            reactant.as_deref(),
+            report,
+            &mut monitor,
+        ),
+        Some(free) => further_hill::attach(
+            config,
+            geometry,
+            &mut FreeSurface { surface: pes, free },
+            &system,
+            Some(free),
+            reactant.as_deref(),
+            report,
+            |pes| monitor(pes.surface),
+        ),
+    }
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
             monitor(pes).failure
@@ -4404,6 +4443,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
         reactant_level: None,
+        further_hill: None,
     }
 }
 
@@ -4440,6 +4480,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
         reactant_level: None,
+        further_hill: None,
     }
 }
 
@@ -4670,7 +4711,9 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 "soft_direction_bar",
                 "soft_direction_refusal",
                 "bar_soft_direction",
-            ]),
+            ])
+            .into_iter()
+            .chain(further_hill::CSV_COLUMNS),
         )
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
     let charge = report.charge.as_ref();
@@ -4870,7 +4913,9 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                             .unwrap_or_default(),
                     ),
                     number(row.stopping_bar.soft_direction),
-                ]),
+                ])
+                .into_iter()
+                .chain(further_hill::cells(row)),
             )
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
     }
@@ -9803,6 +9848,7 @@ mod tests {
             wall_seconds: 0.0,
             rate_constant: None,
             reactant_level: None,
+            further_hill: None,
         };
         apply_surface_delta(&mut ok, &before, &after);
         assert_eq!(ok.evaluations.forces, 8);
@@ -9938,11 +9984,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,reactant_level_bar_stiff_modes,soft_direction_ratio,soft_direction_shift,soft_direction_bar,soft_direction_refusal,bar_soft_direction"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,reactant_level_bar_stiff_modes,soft_direction_ratio,soft_direction_shift,soft_direction_bar,soft_direction_refusal,bar_soft_direction,further_hill_recommended,further_hill_loss,further_hill_bar,further_hill_into_well_ln_kappa,further_hill_ln_kappa,further_hill_note"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,,,,,,,"
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,,,,,,,,,,,,,"
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -10601,6 +10647,7 @@ mod tests {
             wall_seconds: 0.0,
             rate_constant: None,
             reactant_level: None,
+            further_hill: None,
         }
     }
 
@@ -11957,9 +12004,11 @@ mod tests {
         assert!(reason.contains("noise of the forces"), "{reason}");
         let summary = report.crossover.expect("a summary");
         assert!(summary.orbits_at.is_empty() && summary.failed_orbits.is_empty());
+        // The first row has an orbit, and its path is searched for a further hill.
+        let hills = summary.further_hill.as_ref().expect("a look").evaluations;
         assert_eq!(
             (summary.evaluations.forces, summary.evaluations.hvps),
-            (0, 0)
+            (hills.forces, hills.hvps)
         );
     }
 

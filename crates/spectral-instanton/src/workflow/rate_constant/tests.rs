@@ -547,7 +547,7 @@ fn one_reactant_gives_the_reference_rate_constant_per_second() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
+pub(in crate::workflow) fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
     WorkflowReport {
         schema_version: 1,
         command: WorkflowCommand::Rate,

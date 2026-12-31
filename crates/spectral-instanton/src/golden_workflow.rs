@@ -41,7 +41,7 @@ mod shared_wells;
 mod three_atoms;
 mod turning;
 mod unlisted_wells;
-mod valence;
+pub(crate) mod valence;
 mod wide_bend;
 
 use std::fs;

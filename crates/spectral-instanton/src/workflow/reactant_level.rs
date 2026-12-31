@@ -6,7 +6,6 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use super::anharmonic;
 use super::crossover::{self, counted, PathSummary};
 use super::rate_constant::HARTREE_TO_WAVENUMBER;
 use super::{
@@ -30,6 +29,11 @@ const VISIBLE: f64 = 0.005;
 const LEAST_WAVE: f64 = 0.45;
 /// Change of `ln κ` by the level from which on all of that is in the bar.
 const WHOLE_WAVE: f64 = 0.05;
+
+const FIRST_ORDER: &str = "the recommended rate keeps only energies from the lowest level of the \
+                           reactants up, and the first order belongs to a rate with the energies \
+                           below it. So there is no corrected rate, and the bar of the recommended \
+                           one contains the size of the correction";
 
 /// The lowest level at which anything can react, in hartree on the scale of the
 /// surface, and the most that it is known to.
@@ -654,7 +658,9 @@ fn apply(
     };
     if energies.shift != 0.0 {
         (summary.bar.first_order, summary.bar.stiff_modes) = (row.anharmonic.as_mut())
-            .map_or((None, None), anharmonic::AnharmonicSummary::leave_out);
+            .map_or((None, None), |first_order| {
+                first_order.leave_out(FIRST_ORDER)
+            });
     }
     summary.orbits_at = energies.orbits_at;
     summary.refusal = energies.refusal;

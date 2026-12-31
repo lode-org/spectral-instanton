@@ -22,6 +22,10 @@ use crate::pes::Pes;
 use crate::spectral::{self, ExternalMotion};
 use crate::ColdSystem;
 
+pub(crate) mod cut;
+pub(crate) mod ends;
+pub(crate) mod floor;
+
 /// Most stations of one side.
 const MOST_STATIONS: usize = 90;
 /// Largest miss of the quadratic model over one step, in quantum energies and as

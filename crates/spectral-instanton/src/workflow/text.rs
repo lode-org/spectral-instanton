@@ -8,8 +8,8 @@ use super::coupling;
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
 use super::{
-    above_target, crossover, Formula, RateFormula, RateRecord, WorkflowCommand, WorkflowReport,
-    BEND_UNFINISHED, NOISE_LIMITED, UNCERTAIN,
+    above_target, crossover, further_hill, Formula, RateFormula, RateRecord, WorkflowCommand,
+    WorkflowReport, BEND_UNFINISHED, NOISE_LIMITED, UNCERTAIN,
 };
 
 const ERRORS: &str = "± and the range in brackets: the estimated error of the formula and of the \
@@ -79,6 +79,7 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 let mark = match row.status {
                     UNCERTAIN => " (uncertain)",
                     BEND_UNFINISHED => " (bend-unfinished)",
+                    further_hill::UNDECIDED => " (hill-undecided)",
                     _ if carried => " (approximate)",
                     _ => "",
                 };
@@ -111,6 +112,9 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                 Some((kelvin, _)) => *kelvin += &format!(", {}", row.temperature_k),
                 None => warnings.push((row.temperature_k.to_string(), text)),
             }
+        }
+        if let Some(hill) = (row.further_hill.as_ref()).filter(|hill| hill.is_into_well()) {
+            notes.push(format!("{} K: {}", row.temperature_k, hill.note));
         }
         let k = row.rate_constant.as_ref();
         let [best, plain] = [
@@ -177,6 +181,10 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     }
     if let Some(left_out) = report.bar_leaves_out {
         line(&mut out, &format!("This error leaves out {left_out}."));
+    }
+    let search = (report.crossover.as_ref()).and_then(|known| known.further_hill.as_ref());
+    if let Some(reason) = search.and_then(|search| search.refusal.as_ref()) {
+        line(&mut out, &format!("Hills behind the wells: {reason}."));
     }
     let corrections: Vec<_> = (report.results.iter())
         .filter_map(|row| Some((row.temperature_k, row.anharmonic.as_ref()?)))
@@ -372,8 +380,8 @@ fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
     if row.status == NOISE_LIMITED {
         return row.stopping_bar.above_target.clone();
     }
-    let formula = match row.recommended.as_ref().map(|best| best.formula) {
-        Some(Formula::Uniform | Formula::FromReactantLevel) => None,
+    let formula = match further_hill::formula(row) {
+        Some(Formula::Uniform | Formula::FromReactantLevel | Formula::OverFurtherHill) => None,
         Some(
             Formula::BendIntegrated
             | Formula::UniformBendIntegrated

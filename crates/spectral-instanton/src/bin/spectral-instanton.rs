@@ -273,7 +273,7 @@ fn main() {
         Ok(true) => {}
         Ok(false) => {
             eprintln!(
-                "spectral-instanton: every configured temperature or energy was refused, is noise-limited, is uncertain or has an unfinished bend"
+                "spectral-instanton: every configured temperature or energy was refused, is noise-limited, is uncertain, or has an unfinished bend or an undecided hill"
             );
             std::process::exit(NO_ROW_AS_ASKED);
         }

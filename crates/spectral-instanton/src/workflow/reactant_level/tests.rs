@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use super::super::anharmonic;
 use super::*;
 use crate::workflow::crossover::Recommendation;
 use crate::workflow::{refused, CouplingSummary, StraighteningSummary};

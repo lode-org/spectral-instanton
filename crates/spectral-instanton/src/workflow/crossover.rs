@@ -5,14 +5,16 @@ use std::time::Instant;
 
 use serde::Serialize;
 
+use super::further_hill::HillSearch;
 use super::saddle::Left;
 use super::{
-    effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
+    effective_temperature, further_hill, integrates_bend, optional, reactant_level, row_is_refused,
     soft_direction, surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal,
     SurfaceSnapshot, SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport,
     BEND_UNFINISHED, FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
 use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
+use crate::cbe::SaddleModes;
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
@@ -58,6 +60,13 @@ pub struct CrossoverSummary {
     /// The path from the saddle out to the separate species. `null` where every
     /// row is too warm for it, or without a level of the reactants.
     pub path: Option<PathSummary>,
+    /// The search for a hill behind the wells beside the barrier. Absent where
+    /// there was none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub further_hill: Option<HillSearch>,
+    /// The vibrations of the saddle.
+    #[serde(skip)]
+    pub(super) saddle: Option<SaddleModes>,
 }
 
 /// The path that gives the wave beside the barrier. Its calls are among
@@ -165,6 +174,9 @@ pub struct UniformSummary {
     /// The orbit of the row, where it has one.
     #[serde(skip)]
     pub own: Option<OwnOrbit>,
+    /// That orbit, or the nearest one of the family.
+    #[serde(skip)]
+    pub near: Option<OwnOrbit>,
     /// Whether the rate comes from the orbits of the crossover and not from the
     /// orbit of the row alone.
     #[serde(skip)]
@@ -220,6 +232,9 @@ pub enum Formula {
     FromReactantLevel,
     /// The same of a rate that is integrated over the bend.
     BendIntegratedFromReactantLevel,
+    /// One of the others, less what a hill behind the well beside the barrier
+    /// sends back.
+    OverFurtherHill,
 }
 
 impl Formula {
@@ -235,6 +250,7 @@ impl Formula {
             Self::UniformDirectionIntegrated => "uniform-direction-integrated",
             Self::FromReactantLevel => "from-reactant-level",
             Self::BendIntegratedFromReactantLevel => "bend-integrated-from-reactant-level",
+            Self::OverFurtherHill => "over-further-hill",
         }
     }
 }
@@ -420,6 +436,14 @@ pub(super) struct Estimate {
 pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
     if row_is_refused(row.status, row.refusal.is_some()) {
         return None;
+    }
+    if let Some(into_well) = further_hill::into_well(row) {
+        let over = row.recommended.as_ref()?;
+        return Some(Estimate {
+            ln_kappa: over.ln_kappa,
+            bar: over.bar,
+            numerical: best(&into_well)?.numerical,
+        });
     }
     let formula = row.recommended.as_ref().map(|best| best.formula);
     let along = matches!(
@@ -789,6 +813,13 @@ pub(super) fn add_uniform<P: Pes>(
         };
         apply(row, rate, ratio, calls);
         if let Some(uniform) = &mut row.uniform {
+            let nearest = [family.as_ref().and_then(|family| family.as_ref().ok())]
+                .into_iter()
+                .chain([closer.as_ref().and_then(Option::as_ref)])
+                .flatten()
+                .flat_map(|family| &family.orbits)
+                .min_by(|a, b| (a.ratio - ratio).abs().total_cmp(&(b.ratio - ratio).abs()));
+            uniform.near = own.or(nearest.copied());
             uniform.own = own;
             uniform.shared = shared;
             uniform.force_jump = force_jump;
@@ -827,6 +858,7 @@ pub(super) fn add_uniform<P: Pes>(
             }
         }
     }
+    summary.saddle = Some(modes);
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
 }

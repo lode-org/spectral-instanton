@@ -723,11 +723,17 @@ pub(super) fn add_uniform<P: Pes>(
                         // It moves ln κ and not the size of the orbit.
                         orbit.orbit_bar += jump;
                         let mut read = OwnOrbit::new(pes, system, beta, beta_c, &orbit)?;
+                        let usual = read.uniform();
                         if let Some(growth) = cornered {
-                            without_corner = Some(read.uniform()?);
                             read = read.beside_a_corner(growth);
                         }
-                        own.insert(read).uniform()
+                        // The bar of a row without a uniform rate needs the orbit too.
+                        let read = own.insert(read);
+                        if cornered.is_none() {
+                            return usual;
+                        }
+                        without_corner = Some(usual?);
+                        read.uniform()
                     });
                     calls = spent;
                     let measured = row.stopping_bar.products.unwrap_or(0.0);

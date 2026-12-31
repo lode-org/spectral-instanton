@@ -145,3 +145,124 @@ pub(super) fn is_near<P: Pes>(
     }
     Ok(false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::crossover::Formula;
+    use super::super::meeting::tests::Cornered;
+    use super::*;
+    use crate::uniform_rate::growth_beside_a_corner;
+    use crate::PesDeriv;
+
+    /// The orbit turns just past the corner.
+    #[allow(clippy::unreadable_literal)]
+    const PAST: Cornered = Cornered {
+        height: 0.02479763038643274,
+        width: 0.8180312105963925,
+        strength: 0.6870757007407922,
+        corner: 1.0628757666277504,
+        kelvin: 315_775.024_804_07 / 1587.70995257043,
+        levels_off: true,
+        ends: f64::INFINITY,
+    };
+    /// The run gives this row no uniform rate.
+    #[allow(clippy::unreadable_literal)]
+    const REFUSED: Cornered = Cornered {
+        height: 0.01645547468425486,
+        width: 0.6893034211608953,
+        strength: 10.481404609863645,
+        corner: 0.6654454394698028,
+        kelvin: 315_775.024_804_07 / 1207.4229539818552,
+        levels_off: false,
+        ends: 0.82,
+    };
+    const REASON: &str = "the surface has a corner near the turning point of the orbit";
+
+    #[test]
+    fn the_rate_beside_a_corner_has_the_width_of_the_whole_peak() {
+        let report = PAST.run(true);
+        let row = &report.results[0];
+        let growth = growth_beside_a_corner(row.orbit.meeting).expect("a correction");
+        let best = row.recommended.as_ref().expect("a recommendation");
+        assert!(best.reason.starts_with(REASON), "{}", best.reason);
+        assert_eq!((best.formula, row.status), (Formula::Uniform, "ok"));
+        let bar = best.bar.expect("a bar");
+        let miss = (best.ln_kappa - PAST.exact()).abs();
+        assert!(miss < bar, "{miss} against {bar}");
+        let uniform = row.uniform.as_ref().expect("a uniform rate");
+        assert!(uniform.bar.next_order.expect("a part") > growth.abs());
+        assert!(uniform.plain_without_corner);
+    }
+
+    #[test]
+    fn a_smooth_barrier_has_no_corner() {
+        let smooth = Cornered {
+            strength: 0.0,
+            ..PAST
+        };
+        let report = smooth.run(true);
+        let row = &report.results[0];
+        assert!(growth_beside_a_corner(row.orbit.meeting).is_some());
+        let best = row.recommended.as_ref().expect("a recommendation");
+        assert!(!best.reason.starts_with(REASON), "{}", best.reason);
+    }
+
+    #[test]
+    fn a_row_without_a_uniform_rate_keeps_the_next_order_in_its_bar() {
+        let report = REFUSED.run(true);
+        let row = &report.results[0];
+        let growth = growth_beside_a_corner(row.orbit.meeting).expect("a correction");
+        let uniform = row.uniform.as_ref().expect("an attempt");
+        assert!(uniform.refusal.is_some());
+        let own = uniform.own.as_ref().expect("the orbit of the row");
+        let along = own.next_order.abs() + own.next_order_here.abs();
+        assert!(along > growth.abs());
+        let best = row.recommended.as_ref().expect("a recommendation");
+        let bar = best.bar.expect("a bar");
+        assert!(bar >= best.ln_kappa.abs() + along, "{bar}");
+    }
+
+    /// Curvature 1 along the line up to `at`, and `1 + jump` from there on, with
+    /// `noise` in the force that changes its sign from call to call.
+    struct Bent {
+        at: f64,
+        jump: f64,
+        noise: f64,
+    }
+
+    impl Pes for Bent {
+        fn evaluate(&mut self, xs: &[f64], n: usize, _d: usize, _order: u8) -> PesDeriv {
+            let gradient = |(i, x): (usize, &f64)| {
+                let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                x + self.jump * (x - self.at).max(0.0) + sign * self.noise
+            };
+            PesDeriv {
+                energy: vec![0.0; n],
+                gradient: Some(xs[..n].iter().enumerate().map(gradient).collect()),
+                hessian: None,
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_jump_of_the_curvature_near_the_turning_point_is_a_corner() {
+        let line = Line::through(&[1.0], &[0.0]);
+        let found = |at: f64, jump: f64, noise: f64| {
+            line.has_a_corner(&mut Bent { at, jump, noise })
+                .expect("an answer")
+        };
+        assert!(found(1.013, 0.5, 0.0));
+        assert!(found(1.013, -0.5, 0.0));
+        assert!(!found(1.013, 0.05, 0.0));
+        assert!(!found(1.2, 0.5, 0.0));
+        assert!(!found(1.013, 0.0, 0.0));
+        assert!(!found(1.013, 0.0, 1.0e-3));
+        let mut path = Bent {
+            at: 0.9,
+            jump: 0.5,
+            noise: 0.0,
+        };
+        assert!(line.changes_at(&mut path, &[0.9]).expect("an answer"));
+        assert!(!line.changes_at(&mut path, &[0.8]).expect("an answer"));
+    }
+}

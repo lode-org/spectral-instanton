@@ -128,12 +128,13 @@ Null on a refused row and where the bend is not integrated. Without =bend_integr
 |-------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =integrated.ln_kappa=               | The rate integrated over the bend. It is the returned =ln_kappa= of a =bend-integrated= row.                                                             |
 | =integrated.bar.total=              | The sum of the parts below.                                                                                                                              |
-| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to, with the error of its products.                                                       |
+| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to, with the error of its products. A jump of the energy between the saddle and a bent orbit is in =energies= instead.                                                       |
 | =integrated.bar.beads=              | Estimate: the change when the beads are doubled, and what noise in the forces leaves open in the rings.                                                  |
 | =integrated.bar.radial=             | Estimate: the change between two orders of the radial quadrature.                                                                                        |
 | =integrated.bar.angular=            | Estimate: the change between one and two directions of the bend.                                                                                         |
 | =integrated.bar.cut=                | Estimate: the integral beyond the largest bend, in the direction that falls most slowly.                                                                 |
 | =integrated.bar.coordinate=         | Estimate: the larger change under two other choices of the bend coordinates. It shows part of what the Gaussian treatment of the other modes leaves out.   |
+| =integrated.bar.energies=           | Estimate: the change when the action along the bend comes from the forces and not from the energies, see [[file:config.org][another electronic state]]. |
 | =gaussian.orbit=                    | =straight=, or =one-bent-orbit= for one of the three equivalent bent orbits.                                                                             |
 | =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that one orbit. It is *not* multiplied by three. It is the returned =ln_kappa= of a =gaussian= row.                                 |
 | =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                 |
@@ -155,11 +156,12 @@ Null when the configuration has no =[internal_rotation]= and on a refused row.
 |-------------------------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | =integrated.ln_kappa=               | The rate integrated over the rotation. It is the returned =ln_kappa= of a =rotation-integrated= row.                                                                  |
 | =integrated.bar.total=              | The sum of the parts below.                                                                                                                                           |
-| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to, with the error of its products.                                                                                                    |
+| =integrated.bar.gaussian=           | The stopping bar of the Gaussian rate that the integral refers to, with the error of its products. A jump of the energy between the saddle and a turned orbit is in =energies= instead.                                                                                                    |
 | =integrated.bar.beads=              | Estimate: the change when the beads are doubled, and what noise in the forces leaves open in the rings.                                                               |
 | =integrated.bar.angle=              | Estimate: the change when the angles are doubled.                                                                                                                     |
 | =integrated.bar.coordinate=         | Estimate: the larger change when the angle counts one end of the orbit more or the other. It shows part of what the Gaussian treatment of the other modes leaves out. |
 | =integrated.bar.winding=            | Estimate: the share of the paths that turn once around the circle, for a free turn. The integral leaves them out.                                                     |
+| =integrated.bar.energies=           | Estimate: the change when the action at each angle comes from the forces and not from the energies, see [[file:config.org][another electronic state]]. |
 | =gaussian.orbit=                    | =saddle=, =half-period= for the orbit turned by half a period, or =turned= for the stable orbit at another angle.                                                     |
 | =gaussian.ln_kappa=, =gaussian.bar= | The Gaussian rate of that orbit. It is the returned =ln_kappa= of a =gaussian= row.                                                                                   |
 | =gaussian.morse_index=              | The Morse index of that orbit, always 1.                                                                                                                              |
@@ -695,7 +697,8 @@ soft_direction_ratio, soft_direction_shift, soft_direction_bar,
 soft_direction_refusal, bar_soft_direction,
 further_hill_recommended, further_hill_loss,
 further_hill_bar, further_hill_into_well_ln_kappa,
-further_hill_ln_kappa, further_hill_note, bar_force_error
+further_hill_ln_kappa, further_hill_note, bar_force_error,
+bend_bar_energies, internal_rotation_bar_energies
 #+end_src
 
 With =[rate_constant]= these follow:

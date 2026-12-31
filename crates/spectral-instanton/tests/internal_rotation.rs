@@ -67,6 +67,9 @@ struct Top {
     twist: f64,
     /// Share of the barrier that is gone at the other planar shape.
     lowered: f64,
+    /// Added to the energy, and not to the gradient, on the half of the period
+    /// away from the saddle.
+    jump: f64,
 }
 
 /// Pairs held by springs, with the constant.
@@ -103,6 +106,7 @@ impl Top {
             skew: 0.0,
             twist: 0.0,
             lowered: 0.0,
+            jump: 0.0,
         }
     }
 
@@ -189,6 +193,9 @@ impl Top {
             }
         }
         energy += height.re * wave.re;
+        if cos > 0.0 {
+            energy += self.jump;
+        }
         let low = real(self.lowered * BARRIER) * q * q;
         energy -= low.re * (0.5 + wave.re);
         slope = slope + real(4.0 / WIDTH) * low * s * q * (real(0.5) + wave);
@@ -447,6 +454,42 @@ fn a_twisted_orbit_between_two_planar_ones_is_found() {
     assert!(
         integrated < 0.1 && gaussian > 10.0 * integrated,
         "{integrated} {gaussian}"
+    );
+}
+
+/// A jump of the energy at some angle leaves the forces as they are. The rate then
+/// moves, and its bar has to hold that, whichever orbit the rate stands on.
+#[test]
+fn a_jump_of_the_energy_at_some_angle_is_in_the_bar() {
+    for (loss, twist, temperature, orbit) in [
+        (0.0, 0.0, 170.0, RotationOrbit::Saddle),
+        (3.0, 0.0, 90.0, RotationOrbit::HalfPeriod),
+        (1.0, 3e-4, 110.0, RotationOrbit::Turned),
+    ] {
+        let rate = |jump: f64| {
+            let mut top = Top::new(1e-3, loss);
+            top.twist = twist;
+            top.jump = jump;
+            solve(&mut top, &Top::masses(), temperature)
+        };
+        let smooth = rate(0.0).expect("smooth rate");
+        assert_eq!(smooth.gaussian_orbit, orbit);
+        let share = smooth.bar.energies / smooth.bar.total();
+        assert!(share < 0.2, "{:?}", smooth.bar);
+        for jump in [6e-5, -6e-5] {
+            let jumped = rate(jump).expect("rate");
+            let miss = (jumped.log_kappa - smooth.log_kappa).abs();
+            let rest = jumped.bar.total() - jumped.bar.energies;
+            println!("{orbit:?} {jump:e}: {miss:.4} {:?}", jumped.bar);
+            assert!(miss > rest && miss < jumped.bar.total(), "{miss} {rest}");
+        }
+    }
+    let mut top = Top::new(1e-3, 0.0);
+    top.jump = -2e-3;
+    let error = solve(&mut top, &Top::masses(), 170.0).expect_err("a rate over a jump");
+    assert!(
+        error.to_string().contains("do not fit its gradients"),
+        "{error}"
     );
 }
 

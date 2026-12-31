@@ -537,6 +537,7 @@ mod tests {
         report_on(&mut SoftBend, geometry, temperatures, settings)
     }
 
+    /// The same on another `surface`.
     fn report_on<P: Pes + Send>(
         surface: &mut P,
         geometry: &Geometry,
@@ -948,6 +949,70 @@ mod tests {
         // No row counts the energy at the saddle, the gradient that shows that
         // geometry to be stationary, nor the two Hessians of the refusal at 300 K.
         assert_eq!([forces + 2, hvps + 24], received);
+    }
+
+    /// [`SoftBend`] whose energy, and not its forces, moves by `step` past some bend.
+    struct SteppedBend {
+        step: f64,
+    }
+
+    impl Pes for SteppedBend {
+        fn evaluate(&mut self, xs: &[f64], n: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let mut out = SoftBend.evaluate(xs, n, n_dof, deriv);
+            for (energy, x) in out.energy.iter_mut().zip(xs.chunks_exact(n_dof)) {
+                let distance = |i: usize, j: usize| {
+                    let along = (0..3).map(|a| (x[3 * i + a] - x[3 * j + a]).powi(2));
+                    along.sum::<f64>().sqrt()
+                };
+                if distance(0, 1) + distance(1, 2) - distance(0, 2) > 0.05 {
+                    *energy += self.step;
+                }
+            }
+            out
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            SoftBend.product(x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The crossover lies between the two temperatures, so one row has the integral at
+    /// the saddle alone and the other one along its orbit too.
+    #[test]
+    fn a_step_of_the_energy_at_some_bend_is_in_the_bar_or_refuses_the_integral() {
+        let temperatures = [200.0, 300.0];
+        let rows = |step: f64| {
+            let geometry = SoftBend::geometry();
+            let (report, _) = report_on(
+                &mut SteppedBend { step },
+                &geometry,
+                &temperatures,
+                "bend_integral = true",
+            );
+            report.results
+        };
+        let best = |row: &RateRecord| row.recommended.clone().expect("a rate");
+        let smooth = rows(0.0);
+        for (row, smooth) in rows(-9.0e-5).iter().zip(&smooth) {
+            let (row, smooth) = (best(row), best(smooth));
+            assert_eq!(row.formula, Formula::UniformBendIntegrated);
+            let moved = (row.ln_kappa - smooth.ln_kappa).abs();
+            let wider = row.bar.expect("a bar") - smooth.bar.expect("a bar");
+            assert!(moved > 1.0e-3 && moved < wider, "{moved} {wider}");
+        }
+        let [cold, hot] = &rows(-3.0e-3)[..] else {
+            panic!("two rows");
+        };
+        for row in [cold, hot] {
+            assert_ne!(best(row).formula, Formula::UniformBendIntegrated);
+        }
+        assert_eq!(cold.status, "bend-unfinished");
+        let why = best(hot).reason;
+        assert!(why.contains(crate::held_action::MISFIT), "{why}");
     }
 
     fn system_of<'a>(geometry: &'a Geometry, x_ts: &'a [f64]) -> ColdSystem<'a> {

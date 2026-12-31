@@ -215,6 +215,7 @@ fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
         require_finite_stored(size)?;
     }
     require_stored_opt(rate.energy_bar)?;
+    require_finite_stored(rate.from_saddle)?;
     for noise in [rate.force_noise, rate.measured_noise]
         .into_iter()
         .flatten()
@@ -1091,6 +1092,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         continuum_estimate: None,
         product_change: None,
         energy_bar: None,
+        from_saddle: 0.0,
         force_noise: None,
         measured_noise: None,
         orbit_bar,
@@ -1456,6 +1458,7 @@ mod tests {
             continuum_estimate: Some(7e-7),
             product_change: None,
             energy_bar: None,
+            from_saddle: 0.0,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 2e-6,
@@ -2169,6 +2172,10 @@ mod tests {
             },
             ColdRate {
                 measured_noise: noise(1.0, 1.0, f64::NAN),
+                ..sample_rate(Vec::new())
+            },
+            ColdRate {
+                from_saddle: f64::NAN,
                 ..sample_rate(Vec::new())
             },
         ];

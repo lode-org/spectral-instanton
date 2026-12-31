@@ -184,8 +184,8 @@ pub enum ModelConfig {
         /// a potlibc surface.
         masses_amu: Vec<f64>,
         states: StatesConfig,
-        /// Whether `golden-rule` looks for the exact rate of states from a file in two coupled
-        /// coordinates. It does without this key.
+        /// Whether the exact golden-rule rate is looked for when the states from a file have two
+        /// or three coupled coordinates. It is without this key.
         #[serde(default)]
         outgoing_waves: Option<bool>,
     },
@@ -400,7 +400,7 @@ impl ModelConfig {
         }
     }
 
-    /// Whether two coupled coordinates from a file have their rate from the outgoing waves.
+    /// Whether two or three coupled coordinates from a file have their rate from the outgoing waves.
     fn has_waves(&self) -> bool {
         let is_off = matches!(
             self,
@@ -832,7 +832,7 @@ pub struct GoldenRecord {
     /// has no refusal, that is the rate of the row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coupled_levels: Option<CoupledLevelsRecord>,
-    /// For states in two coupled coordinates with a product that is open, how the exact rate from
+    /// For states in two or three coupled coordinates with a product that is open, how the exact rate from
     /// the outgoing waves was found, or why there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outgoing_waves: Option<OutgoingWavesRecord>,
@@ -880,7 +880,7 @@ impl GoldenRecord {
 #[derive(Clone, Debug, Serialize)]
 pub struct KnownRateRecord {
     /// `one-coordinate` for the exact rate in the only coordinate that differs between the states,
-    /// `outgoing-waves` for the exact rate of two coupled coordinates into an open product,
+    /// `outgoing-waves` for the exact rate of two or three coupled coordinates into an open product,
     /// `quadratic-states` for the integral of the correlation function over its first pass, and
     /// `levels` for the average over the levels of a bound product.
     pub source: &'static str,

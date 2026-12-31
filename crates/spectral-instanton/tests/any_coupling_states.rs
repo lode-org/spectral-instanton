@@ -1107,6 +1107,66 @@ fn a_barrier_beside_the_straight_line_leaves_the_rate_of_the_outgoing_waves() {
     assert!(away < number(&row, "log10_error") + rounded, "{row}");
 }
 
+/// Three coupled coordinates. The rate to all orders in the coupling is that of a separate program: the
+/// levels of the reactant that decay into the waves of the product and are coupled through them.
+#[test]
+fn three_coordinates_have_the_rate_of_the_outgoing_waves() {
+    let term = |coefficient: f64, x: i32, y: i32, z: i32| json!({ "coefficient": coefficient, "powers": { "x": x, "y": y, "z": z } });
+    let reactant = json!([
+        term(0.352_846_582_356_695_9, 2, 0, 0),
+        term(0.118_464_028_736_635_32, 4, 0, 0),
+        term(0.175_398_698_124_294_48, 0, 2, 0),
+        term(-0.124_651_390_843_205_27, 1, 1, 0),
+        term(0.072_465_108_842_781_1, 0, 0, 2),
+        term(0.036_464_272_428_876_87, 1, 0, 1),
+        term(0.000_434_589_404_480_143_7, 0, 1, 1),
+    ]);
+    let product = json!([
+        term(0.028_808_122_134_918_183, 0, 0, 0),
+        term(-0.031_392_460_568_720_11, 1, 0, 0),
+        term(0.022_737_569_761_145_66, 2, 0, 0),
+        term(-0.004_757_721_840_902_268, 3, 0, 0),
+        term(0.175_398_698_124_294_48, 0, 2, 0),
+        term(-0.072_010_157_566_922_21, 1, 1, 0),
+        term(-0.030_262_651_763_166_646, 0, 1, 0),
+        term(0.070_262_852_123_608_32, 2, 2, 0),
+        term(0.072_465_108_842_781_1, 0, 0, 2),
+        term(-0.074_717_919_312_410_27, 1, 0, 1),
+        term(-0.022_879_575_685_871_89, 0, 0, 1),
+        term(0.048_263_807_163_415_225, 2, 0, 2),
+    ]);
+    let states = json!({
+        "coordinates": ["x", "y", "z"],
+        "states": [
+            { "name": "a", "energy_hartree": reactant, "minima_bohr": [[0.0, 0.0, 0.0]] },
+            { "name": "b", "energy_hartree": product },
+        ],
+        "couplings": [{
+            "between": ["a", "b"],
+            "energy_hartree": [{ "coefficient": 3.454_006_252_871_296_3e-4 }],
+            "crossings_bohr": [[0.248_977_788_148_550_84, 0.0, 0.0]],
+        }],
+    });
+    let folder = folder("three-coordinates-waves");
+    std::fs::write(folder.join("states.json"), states.to_string()).unwrap();
+    let config = folder.join("config.toml");
+    let text = "temperatures = [300.0]\n[system]\nname = \"three\"\n\
+                [model]\nkind = \"diabatic\"\n\
+                masses_amu = [4.500947052426637, 4.076112235777935, 1.164107840591322]\n\
+                [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+                reactant = \"a\"\nproduct = \"b\"\n";
+    std::fs::write(&config, text).unwrap();
+    let row = report(&any_coupling(&config, &[]))["results"][0].clone();
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["golden_rule_method"], "outgoing-waves", "{row}");
+    assert!(
+        (1e-4..0.1).contains(&number(&row, "next_order_in_coupling")),
+        "{row}"
+    );
+    let away = (number(&row, "rate_per_s") / 1.472_89e8).log10().abs();
+    assert!(away < 0.003 && away < number(&row, "log10_error"), "{row}");
+}
+
 /// A well with the quartic terms `x4` and `y4` that crosses `product` at 0.5 bohr on `x`, where the
 /// product is `[slope, curvature]` along `x`. `mixed` is its term in `x y^2`.
 fn well_and_product(

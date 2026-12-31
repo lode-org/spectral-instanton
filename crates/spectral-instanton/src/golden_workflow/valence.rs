@@ -1392,8 +1392,9 @@ mod tests {
         }
     }
 
-    /// The rate of a molecule in files with these structures of the minimum and of the crossing.
-    fn rate(name: &str, minimum: &[f64], crossing: &[f64]) -> GoldenRecord {
+    /// The rate on the quadratic surfaces of a molecule in files with these structures of the minimum
+    /// and of the crossing, and the row that the command prints.
+    fn rates(name: &str, minimum: &[f64], crossing: &[f64]) -> [GoldenRecord; 2] {
         let place =
             std::env::temp_dir().join(format!("spectral-valence-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&place).unwrap();
@@ -1423,9 +1424,18 @@ mod tests {
             crossing_height_kcal_mol: None,
         };
         let molecule = Molecule::read(&[1.008, 15.999, 15.999, 1.008], &surfaces).unwrap();
-        let row = molecule.thermal_row(600.0, 1e-5);
+        let rows = [
+            molecule.quadratic_row(600.0, 1e-5),
+            molecule.thermal_row(600.0, 1e-5),
+        ];
         std::fs::remove_dir_all(&place).unwrap();
-        row
+        rows
+    }
+
+    /// A printed row is not `ok`, or its error holds the rate of the tight files.
+    fn holds(printed: &GoldenRecord, tight: &GoldenRecord) -> bool {
+        let off = (printed.ln_rate.unwrap() - tight.ln_rate.unwrap()).abs();
+        printed.status != "ok" || printed.ln_rate_error.is_some_and(|error| off < error)
     }
 
     #[test]
@@ -1433,7 +1443,8 @@ mod tests {
         let turn = (-0.4_f64).acos();
         let at = |oo: f64| peroxide([1.83, oo, 1.83], [1.75, 1.75], turn);
         let off = |oo: f64| peroxide([1.824, oo, 1.825], [1.753, 1.746], turn + 0.04);
-        let tight = rate("tight", &at(2.74), &at(CROSSED.0));
+        let [tight, printed] = rates("tight", &at(2.74), &at(CROSSED.0));
+        assert!(holds(&printed, &tight), "{printed:?}");
         // The instanton is 0.94 times the integral over the time, and nearly all of the error is that.
         assert!(tight.ln_rate_error.unwrap() < 0.14, "{tight:?}");
         for (name, minimum, crossing) in [
@@ -1441,7 +1452,8 @@ mod tests {
             ("crossing", at(2.74), off(CROSSED.0)),
             ("both", off(2.735), off(CROSSED.0)),
         ] {
-            let loose = rate(name, &minimum, &crossing);
+            let [loose, printed] = rates(name, &minimum, &crossing);
+            assert!(holds(&printed, &tight), "{name} {printed:?}");
             let apart = (loose.ln_rate.unwrap() - tight.ln_rate.unwrap()).abs();
             assert!(
                 apart < loose.ln_rate_error.unwrap(),
@@ -1456,9 +1468,11 @@ mod tests {
     fn a_file_far_from_the_crossing_gives_no_error() {
         let turn = (-0.4_f64).acos();
         let at = |oo: f64, more: f64| peroxide([1.83, oo, 1.83], [1.75, 1.75], turn + more);
+        let [tight, _] = rates("near", &at(2.74, 0.0), &at(CROSSED.0, 0.0));
         let mut with_error = [0, 0];
         for more in [0.05, 0.1, 0.2, 0.3, 0.4, 0.5] {
-            let row = rate("far", &at(2.74, 0.0), &at(CROSSED.0, more));
+            let [row, printed] = rates("far", &at(2.74, 0.0), &at(CROSSED.0, more));
+            assert!(holds(&printed, &tight), "{more} {printed:?}");
             let warning = row.warning.unwrap_or_default();
             let is_known = !warning.contains("so the rate has no error");
             assert_eq!(row.ln_rate_error.is_some(), is_known, "{more} {warning}");
@@ -1482,7 +1496,8 @@ mod tests {
         );
         assert!(found.is_none());
         let at = |oo: f64| peroxide([1.83, oo, 1.83], [1.75, 1.75], turn);
-        let row = rate("hidden", &hidden, &at(CROSSED.0));
+        let [row, printed] = rates("hidden", &hidden, &at(CROSSED.0));
+        assert_ne!(printed.status, "ok");
         assert_eq!(row.status, "approximate");
         assert!(row.ln_rate_error.unwrap() > LARGEST_ERROR, "{row:?}");
         let warning = row.warning.unwrap();

@@ -225,6 +225,26 @@ fn has_the_rates_of_the_line(found: &Value, straight: &Value, moved: [Option<f64
 
 const DOWN_TO_THE_COLD: &str = "temperatures = [1000.0, 300.0, 150.0]";
 
+/// The bends get stiffer by the stretched bond on the way to the crossing point, and the rate goes
+/// over it. Its atoms have no way across the line, so what the files give there is only noise.
+#[test]
+fn the_rate_has_no_step_next_to_the_line() {
+    let straight = run("cold-step", DOWN_TO_THE_COLD, &|_, x| x);
+    let rows = |report: &Value| report["results"].as_array().unwrap().clone();
+    for off in [1e-6, 1e-5, 1e-4, 1e-3] {
+        let place =
+            |atom: usize, [x, y, z]: [f64; 3]| [x + if atom == 1 { off } else { 0.0 }, y, z];
+        let found = run("step", DOWN_TO_THE_COLD, &place);
+        for (row, known) in rows(&found).iter().zip(&rows(&straight)) {
+            assert_eq!(row["status"], known["status"], "{off}: {row}");
+            for value in ["ln_rate", "ln_rate_error"] {
+                let [a, b] = [row, known].map(|row| row[value].as_f64().unwrap());
+                assert!((a - b).abs() < 1e-3, "{off} {value}: {a} {b}");
+            }
+        }
+    }
+}
+
 /// The bends of the two states differ, so a bend that is counted as a turn shows in the cold.
 #[test]
 fn an_almost_linear_molecule_is_put_onto_its_line() {
@@ -255,8 +275,9 @@ fn a_crossing_point_off_the_line_of_a_linear_minimum_is_put_onto_it() {
 }
 
 /// The minimum of the product is above that of the reactant, and its lowest level is 1.1 kcal/mol
-/// below. The numbers are from steepest descent at the smallest correlation function of these
-/// surfaces, computed without the code of this crate.
+/// below. The numbers are from steepest descent at the smallest correlation function of the
+/// quadratic surfaces of the crossing point, computed without the code of this crate. The printed
+/// rate is that of a reactant that also has the bends of the minimum.
 #[test]
 fn the_cold_rate_comes_from_the_state_with_the_higher_lowest_level() {
     let product = Product {
@@ -273,7 +294,9 @@ fn the_cold_rate_comes_from_the_state_with_the_higher_lowest_level() {
         .iter()
         .zip(expected)
     {
-        let found = row["ln_rate"].as_f64().unwrap_or_else(|| panic!("{row}"));
+        let both = &row["channels"][0]["anharmonic_reactant"];
+        let found = both["ln_rate_of_quadratic_surfaces"].as_f64();
+        let found = found.unwrap_or_else(|| panic!("{row}"));
         assert!((found - expected).abs() < 0.3, "{found} {expected}");
     }
     let row = &rows("higher-energy", "energies_kcal_mol = [60.0]")[0];

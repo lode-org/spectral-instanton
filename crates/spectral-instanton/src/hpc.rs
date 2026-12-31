@@ -824,21 +824,43 @@ pub fn lapack_symmetric_eigenvalues_only(matrix: ArrayView2<f64>) -> Result<Arra
             "lapack_symmetric_eigenvalues_only requires a non-empty square matrix",
         ));
     }
-    let n_i32 = i32::try_from(n).map_err(|_| SiError::value("matrix dimension exceeds i32"))?;
     let mut a = match matrix.as_slice() {
         Some(s) => s.to_vec(),
         None => matrix.to_owned().into_raw_vec_and_offset().0,
     };
+    dsyevd(b'N', n, &mut a)
+}
+
+/// Ascending eigenvalues of a symmetric matrix via `dsyevd`, and its eigenvectors in the rows.
+pub(crate) fn lapack_symmetric_eigen(
+    matrix: Array2<f64>,
+) -> Result<(Array1<f64>, Array2<f64>), SiError> {
+    let n = matrix.nrows();
+    if n == 0 || matrix.ncols() != n || matrix.iter().any(|entry| !entry.is_finite()) {
+        return Err(SiError::value(
+            "lapack_symmetric_eigen requires a finite non-empty square matrix",
+        ));
+    }
+    let (mut a, _) = matrix.into_raw_vec_and_offset();
+    let values = dsyevd(b'V', n, &mut a)?;
+    let vectors = Array2::from_shape_vec((n, n), a)
+        .map_err(|err| SiError::runtime(format!("lapack::dsyevd: {err}")))?;
+    Ok((values, vectors))
+}
+
+/// `dsyevd` on the lower triangle of `a`, which has the eigenvectors afterwards if `jobz` is `V`.
+fn dsyevd(jobz: u8, n: usize, a: &mut [f64]) -> Result<Array1<f64>, SiError> {
+    let n_i32 = i32::try_from(n).map_err(|_| SiError::value("matrix dimension exceeds i32"))?;
     let mut w = vec![0.0_f64; n];
     let mut work_query = [0.0_f64; 1];
     let mut iwork_query = [0_i32; 1];
     let mut info = 0_i32;
     unsafe {
         lapack::dsyevd(
-            b'N',
+            jobz,
             b'L',
             n_i32,
-            &mut a,
+            a,
             n_i32,
             &mut w,
             &mut work_query,
@@ -860,8 +882,7 @@ pub fn lapack_symmetric_eigenvalues_only(matrix: ArrayView2<f64>) -> Result<Arra
     info = 0;
     unsafe {
         lapack::dsyevd(
-            b'N', b'L', n_i32, &mut a, n_i32, &mut w, &mut work, lwork, &mut iwork, liwork,
-            &mut info,
+            jobz, b'L', n_i32, a, n_i32, &mut w, &mut work, lwork, &mut iwork, liwork, &mut info,
         );
     }
     if info != 0 {

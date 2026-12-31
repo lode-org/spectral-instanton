@@ -7,6 +7,7 @@
 
 pub(crate) mod bridged;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -90,7 +91,7 @@ struct CouplingEntry {
 struct TermEntry {
     coefficient: f64,
     #[serde(default)]
-    powers: std::collections::BTreeMap<String, i32>,
+    powers: BTreeMap<String, i32>,
 }
 
 /// A polynomial in several coordinates.
@@ -186,6 +187,18 @@ impl Polynomial {
         }
     }
 
+    /// The polynomial with these coefficients, each with its coordinates and their powers.
+    #[cfg(test)]
+    pub fn of_terms(terms: &[(f64, Vec<(usize, i32)>)]) -> Self {
+        let term = |(coefficient, powers): &(f64, Vec<(usize, i32)>)| Term {
+            coefficient: *coefficient,
+            powers: powers.clone(),
+        };
+        Self {
+            terms: terms.iter().map(term).collect(),
+        }
+    }
+
     fn sum(&self, x: &[f64], by: &[usize]) -> f64 {
         let parts = self.terms.iter().map(|term| term.derivative(x, by));
         exact_sum_f64(&parts.collect::<Vec<_>>())
@@ -268,6 +281,37 @@ impl Polynomial {
         let degree = coefficients.iter().rposition(|c| *c != 0.0);
         coefficients.truncate(degree.unwrap_or(0) + 1);
         Self::in_one_coordinate(&coefficients)
+    }
+
+    /// Coefficients of the powers of `q` at the points `origin + directions q`. The matrix is
+    /// row-major, with a column for each `q`.
+    pub fn turned(&self, origin: &[f64], directions: &[f64]) -> Vec<(Vec<usize>, f64)> {
+        let d = origin.len();
+        let mut sums: BTreeMap<Vec<usize>, Vec<f64>> = BTreeMap::new();
+        for term in &self.terms {
+            let mut product = BTreeMap::from([(vec![0; d], term.coefficient)]);
+            for &(place, power) in &term.powers {
+                for _ in 0..power {
+                    let mut next: BTreeMap<Vec<usize>, f64> = BTreeMap::new();
+                    for (powers, own) in product {
+                        for i in 0..d {
+                            let mut higher = powers.clone();
+                            higher[i] += 1;
+                            *next.entry(higher).or_default() += own * directions[place * d + i];
+                        }
+                        *next.entry(powers).or_default() += own * origin[place];
+                    }
+                    product = next;
+                }
+            }
+            for (powers, own) in product {
+                sums.entry(powers).or_default().push(own);
+            }
+        }
+        let sums = sums
+            .into_iter()
+            .map(|(powers, parts)| (powers, exact_sum_f64(&parts)));
+        sums.filter(|(_, sum)| *sum != 0.0).collect()
     }
 
     /// Degree and leading coefficient in one coordinate.

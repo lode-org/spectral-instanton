@@ -16,6 +16,7 @@ mod bound_to_bound;
 mod bound_to_free;
 mod bridge;
 mod correlation;
+mod coupled_levels;
 mod crossing_point;
 mod diabatic;
 mod effective;
@@ -65,6 +66,7 @@ use crate::workflow::{
 pub use crate::diabatic_states::bridged::BridgedStatesConfig;
 pub use crate::diabatic_states::StatesConfig;
 pub use bound_to_bound::LevelAverage;
+pub use coupled_levels::CoupledLevelsRecord;
 pub use bridge::{BridgeConfig, BridgeErrors, BridgeRecord, BridgeSummary, BridgeSurfaceConfig};
 use bridge::Bridged;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
@@ -769,6 +771,10 @@ pub struct GoldenRecord {
     /// levels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level_average: Option<LevelAverage>,
+    /// For states in two or three coupled coordinates, the rate from the levels of both. Where it
+    /// has no refusal, that is the rate of the row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coupled_levels: Option<CoupledLevelsRecord>,
     pub wall_seconds: f64,
 }
 
@@ -1200,6 +1206,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         reach: None,
         state_sum: None,
         level_average: None,
+        coupled_levels: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
     .with_a_number()
@@ -1410,11 +1417,19 @@ impl Table {
         };
         let mut table = Self { columns, rows };
         if let GoldenResults::Temperatures(records) = results {
-            if records.iter().any(|row| row.level_mean.is_some()) {
+            let has_levels =
+                |row: &GoldenRecord| row.level_mean.is_some() || row.coupled_levels.is_some();
+            if records.iter().any(has_levels) {
                 table.columns.push("ln_instanton_rate");
                 for (cells, record) in table.rows.iter_mut().zip(records) {
-                    let beside = record.level_mean.as_ref();
-                    cells.push(optional(beside.and_then(|mean| mean.ln_instanton_rate)));
+                    let mean = record.level_mean.as_ref();
+                    let coupled = record.coupled_levels.as_ref();
+                    let beside = match coupled.is_some_and(|own| own.refusal.is_some()) {
+                        true => record.ln_rate,
+                        false => coupled.and_then(|own| own.ln_instanton_rate),
+                    };
+                    let mean = mean.and_then(|mean| mean.ln_instanton_rate);
+                    cells.push(optional(mean.or(beside)));
                 }
             }
         }

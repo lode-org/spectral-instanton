@@ -155,9 +155,10 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =target_met=                      | Only with =time_integral=: whether =ln_rate_error= is at most a factor of 2. For two atoms with a mean over their levels the error is that of the mean. It is false too when there is no error bar, and when a molecule comes back to the crossing point. |
 | =time_integral=                   | For states from a file and for a molecule with engines: the [[*The integral over real time][integral over real time]] of an inverted crossing. |
 | =level_average=                   | For one coordinate with a product that is bound: the rate over the [[*Check of a rate without an exact one][average over the levels]] for three =widths=. |
+| =coupled_levels=                  | For two or three coordinates with states that are not quadratic: the instanton beside a rate [[*Two or three coordinates from their levels][from the levels]], or why the levels give none. |
 | =state_sum=                       | For three atoms with states from potlibc: [[*Three atoms: the sum over the quantum states][the sum over the quantum states]], which is the rate of the row then. |
 
-CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. Two atoms with engines have =ln_instanton_rate= after these. =git_sha= is last, and there is no wall time. A table with energies and temperatures has the columns of the rows at the energies and then those that only the averages have. An average has no =energy_kcal_mol=, a row at an energy has no =temperature_k=, and a cell without a value is empty.
+CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. Two atoms with engines, and states with =coupled_levels=, have =ln_instanton_rate= after these. =git_sha= is last, and there is no wall time. A table with energies and temperatures has the columns of the rows at the energies and then those that only the averages have. An average has no =energy_kcal_mol=, a row at an energy has no =temperature_k=, and a cell without a value is empty.
 
 ** The error of a rate
 =ln_rate_error= has two parts: how well the instanton equations are solved, and how far the instanton is from the exact golden-rule rate. In the example the first part is $6 \times 10^{-9}$ and the second one 0.009.
@@ -167,6 +168,7 @@ CSV has one line for each temperature with these columns in this order, after =s
 | A bath, or states from a file, with =exact_rate_per_s=                 | The numerical error plus the distance $\lvert \ln (k / k_\mathrm{exact}) \rvert$            |
 | Quadratic states with =harmonic_ratio_to_exact=                        | The numerical error plus the logarithm of this ratio                                        |
 | An [[*The integral over real time][integral over real time]], or [[*Error bar of several wells][several wells]] | An estimate of the distance, and at least the distance to =exact_rate_per_s= in the row |
+| Two or three coordinates with a rate [[*Two or three coordinates from their levels][from the levels]] | The error of that rate, which is the exact one within it |
 | Other states with several coordinates and one well                     | The numerical error plus an [[*Estimate without an exact rate][estimate]] of the distance. =warning= says so and names the largest part |
 | Several coordinates and one well where a part of this estimate is missing | Null, and the row is =approximate= |
 | A bath, or one coordinate, without an exact rate                        | The numerical error alone. =warning= says so, and the instanton can be further off than that |
@@ -1307,8 +1309,53 @@ with the levels $\phi_n$ of the whole reactant state and the product $\psi_E$ no
 
 The hydrogen atom is in its lowest level at 300 K. The well is far from harmonic over the width of this level, and the instanton does not contain it. The row has a =warning=.
 
+** Two or three coordinates from their levels
+With two or three coordinates and states that are not quadratic, the command calculates the levels $E_i$ of the reactant and $F_j$ of the product with all coordinates coupled. They give the correlation function and the golden-rule rate over its first decay:
+\[
+C(t) = \sum_{ij} e^{-(\beta - s) E_i - s F_j}\, e^{i t (E_i - F_j) / \hbar} \left| \langle \phi_i | \Delta | \chi_j \rangle \right|^2 , \qquad
+k = \frac{1}{\hbar^2 Z} \int C(t)\, dt ,
+\]
+where the $s$ on the left is the one with the smallest $C(0)$. The coupling is in the integral at every geometry, and the formula is the same in the normal and in the inverted regime. When the integral has converged, =rate_per_s=, =ln_rate= and =ln_rate_error= are those of this rate, and =coupled_levels= has the instanton beside it:
+
+| Field                                          | Meaning                                                                          |
+|------------------------------------------------+----------------------------------------------------------------------------------|
+| =ln_instanton_rate=, =ln_instanton_rate_error= | $\ln k$ of the instanton and its error, or both of the [[*The integral over real time][integral over real time]] of an inverted crossing. CSV has the first one too. |
+| =instanton_status=, =instanton_warning=        | What the row would have without the levels.                                      |
+| =instanton_refusal=                            | Why there is no instanton.                                                       |
+| =functions=                                    | How many functions the largest basis has.                                        |
+| =ln_basis_change=                              | The largest change of $\ln k$ over the last three bases.                         |
+| =ln_line_difference=                           | The largest difference of $\ln k$ between three values of $s$. The whole integral does not depend on $s$, but what its end leaves out does. |
+| =rest_at_end=                                  | The size of $C$ where the integral ends, over the integral.                      |
+| =return_time_fs=, =return_size=                | When $C$ comes back, and its size over that at the start, see below.             |
+| =refusal=                                      | Why the levels give no rate. The row is then that of the instanton, and the fields above are missing. |
+
+=ln_rate_error= is the sum of the three parts and 0.005. A rate is given with an error of at most 0.1 only. The other fields of the row, such as =paths=, =action= and =time_integral=, are those of the instanton.
+
+The basis has the products of the harmonic vibrations of the reactant up to an energy limit, at most 1000 with two coordinates and 2000 with three. The matrix elements of a polynomial are exact in it. It grows until three bases agree within 0.005 in $\ln k$.
+
+This needs one well and one crossing. Quadratic states with a constant coupling keep their [[*Check of a rate without an exact one][closed form]]. The levels give no rate in three cases:
+
+- *The function does not die out,* because the product holds the system and few levels carry the rate. This is the most frequent reason, mostly in the cold and in the normal regime.
+- *It comes back first,* by more than 2 % of its start.
+- *The basis is too small,* as for heavy atoms, high barriers and high temperatures.
+
+*A product that holds the system.* $C$ has died out, and later it comes back, because the system vibrates in the product. The rate is still that of the first pass, as in one coordinate, so the return changes neither the rate nor =ln_rate_error= nor =status=. The =warning= has the time and the size of the first return above 5 % of the start. What the later passes add depends on how long the product keeps its phase, which the command does not know. The return needs a larger basis than the rate. So the basis grows on, to at most 1000 functions, until three of them agree within 2 % on the time and 10 % on the size. When they do not agree, the =warning= is missing, although $C$ can come back.
+
+It was tested on 96 random models at 95 to 900 K, half of them inverted, with cubic and quartic terms that couple the coordinates. The exact rates were those of a second program in two bases with other centres and frequencies:
+
+| Coordinates | Regime   | Rows | Rate from the levels | Compared | Largest distance in $\ln k$ | Largest distance of the instanton |
+|-------------+----------+------+----------------------+----------+-----------------------------+-----------------------------------|
+| 2           | normal   |   48 |                   33 |       33 |                       0.003 |                              0.48 |
+| 2           | inverted |   48 |                   35 |       29 |                       0.014 |                              0.39 |
+| 3           | normal   |   36 |                    8 |        8 |                       0.004 |                              0.73 |
+| 3           | inverted |   36 |                   28 |       26 |                       0.017 |                              0.37 |
+
+=ln_rate_error= held in all 96 rows that could be compared. In the inverted rows the column on the right is mostly that of the integral over real time. One thing remains:
+
+- *The time.* With three coordinates the levels add up to 14 s to a row on one processor, and with two less than 5 s.
+
 ** Check of a rate without an exact one
-A row has an exact rate only for one coordinate and a product that is open on one side. Two things can take the other rates far from it although the =ln_error= of the path is small:
+A row has an exact rate only for one coordinate and a product that is open on one side, and one [[*Two or three coordinates from their levels][from the levels]] only where these converge. Two things can take the other rates far from it although the =ln_error= of the path is small:
 
 - *A crossing low in the well.* Steepest descent takes the reactant for a classical particle at the energy of the path. That fails when the crossing is less than about one quantum above the bottom of the well. In a harmonic well with a straight product the instanton at 300 and 1000 K is 0.55 to 9.1 times the exact rate for a crossing 0.05 quanta above the bottom, 0.56 to 1.2 times at 0.5 quanta, 0.95 to 1.06 times at 1.5 and 0.98 to 1.03 times at 3.
 - *The inverted regime.* The path has a negative time on one state there, and the harmonic width around it says little about an anharmonic well. In a soft well with one added vibration the instanton is 0.21 times the exact rate at 526 K.
@@ -1326,7 +1373,7 @@ The ratio on the line is a part of =ln_rate_error= with [[*Error bar of several 
 When the integral or the line that a row needs gives no ratio, =status= is =approximate= and the =warning= says why. A path of the normal regime that changes the state at least one quantum above the bottom of the well needs no ratio. The ratio is a check and not a correction, so the command does not multiply the rate by it.
 
 ** Estimate without an exact rate
-With several coordinates and states that are not quadratic no exact rate is known. When the reactant has one well and the rate is that of one path, =ln_rate_error= has three parts next to the numerical error, and they are added:
+This is for an instanton in several coordinates with states that are not quadratic, where the levels give no rate. Beside a rate from the levels it is in =ln_instanton_rate_error= and =instanton_warning=. When the reactant has one well and the rate is that of one path, =ln_rate_error= has three parts next to the numerical error, and they are added:
 
 | Part                                                                                                     | What it shows                                                         |
 |----------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------|

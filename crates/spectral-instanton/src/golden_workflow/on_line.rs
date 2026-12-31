@@ -11,6 +11,14 @@ use super::molecule::State;
 use crate::error::SiError;
 use crate::line::MolecularLine;
 
+/// The two bends of a linear molecule off its line, in mass-weighted atomic units.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Pair {
+    pub curvatures: [f64; 2],
+    /// The `a` of an energy `a r^4` that would make them different.
+    pub fourth_order: f64,
+}
+
 /// A structure that is on its line now.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Moved {
@@ -106,7 +114,7 @@ pub(super) fn log_change_of_pair(pair: [f64; 2], beta: f64) -> f64 {
 }
 
 /// Logarithm of the partition function of a harmonic bend.
-fn log_bend(quantum: f64, beta: f64) -> f64 {
+pub(super) fn log_bend(quantum: f64, beta: f64) -> f64 {
     let x = beta * quantum;
     -0.5 * x - (-(-x).exp_m1()).ln()
 }

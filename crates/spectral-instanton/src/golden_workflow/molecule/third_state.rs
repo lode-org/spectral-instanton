@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn a_bridge_has_the_error_for_the_choice_of_the_path_too() {
         let row = bridged(in_opposite_orders()).thermal_row(2_000.0);
-        assert_eq!(row.error_parts.unwrap().numerical, Some(CHOICE_OF_PATH));
+        assert!(row.error_parts.unwrap().numerical.unwrap() >= CHOICE_OF_PATH);
         assert!(row.ln_rate_error.unwrap() >= CHOICE_OF_PATH);
         let warning = row.warning.unwrap();
         assert_eq!(

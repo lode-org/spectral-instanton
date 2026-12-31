@@ -18,6 +18,7 @@ use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified, log_sum_exp_ce
 use serde::Serialize;
 
 use super::near_line::AlmostStraight;
+use crate::dft::AU_TIME_S;
 use crate::linalg;
 use crate::quad::gauss_legendre_rule;
 use crate::units::EV_TO_HARTREE;
@@ -143,10 +144,13 @@ pub(super) struct ThreeAtoms<'a> {
     pub states: &'a States<'a>,
 }
 
-/// Parts of the error of `ln k`. Their sum is the error of the row.
+/// Parts of the error of `ln k`. Their sum is the error of the row. Without a sharp rate they are
+/// those of the limit of narrow windows, and the row has no error.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct StateSumError {
-    /// Change of the limit of narrow windows without the widest one, and with the next widths.
+    /// Change of the limit of narrow windows without the widest one, and with the next widths. For
+    /// a bound product at least the distance from what has passed in the part of
+    /// [`PassRecord::part_fs`].
     pub windows: f64,
     /// Change on a coarser grid that ends earlier, with fewer angles and a lower cutoff.
     pub grid: f64,
@@ -195,8 +199,11 @@ impl StateSumError {
 #[derive(Clone, Debug, Serialize)]
 pub struct StateSum {
     pub ln_rate: f64,
-    pub ln_rate_error: f64,
+    /// `None` where no sharp rate is defined. The rate is then the size of the first pass.
+    pub ln_rate_error: Option<f64>,
     pub error: StateSumError,
+    /// For a bound product.
+    pub first_pass: Option<PassRecord>,
     /// Stretch states of the reactant and of the product in the basis.
     pub basis: [usize; 2],
     /// Highest state of the basis, from the minimum of the reactant.
@@ -222,10 +229,76 @@ pub struct StateSum {
     pub(super) lowest: (f64, [f64; 9]),
 }
 
+/// What has passed into a bound product until the flux changes its sign for the first time.
+#[derive(Clone, Debug, Serialize)]
+pub struct PassRecord {
+    pub time_fs: f64,
+    /// `ln` of the size of the first pass, as a rate.
+    pub ln_rate: f64,
+    /// Start and end of the part after it in which what has passed changes least.
+    pub part_fs: [f64; 2],
+    /// The least and the most that has passed in this part, over the first pass.
+    pub passed: [f64; 2],
+    /// Whether a sharp rate is defined.
+    pub settles: bool,
+    /// In words, whether the rate of the row is the first pass or what stays after it.
+    pub rate_is: String,
+}
+
+impl PassRecord {
+    /// `limit` is `ln` of the rate from narrow windows.
+    fn new(pass: &FirstPass, rate: impl Fn(f64) -> f64, limit: f64) -> Self {
+        let ln_rate = rate(pass.log);
+        let [from, to] = pass.part_fs;
+        let rate_is = if pass.settles() {
+            format!(
+                "what has passed and stays about the same from {from:.0} to {to:.0} fs. The first \
+                 pass of {:.0} fs is {:+.2} from it in ln k",
+                pass.time_fs,
+                ln_rate - limit
+            )
+        } else {
+            format!(
+                "the size of the first pass of {:.0} fs, because no sharp rate is defined",
+                pass.time_fs
+            )
+        };
+        Self {
+            time_fs: pass.time_fs,
+            ln_rate,
+            part_fs: pass.part_fs,
+            passed: pass.passed,
+            settles: pass.settles(),
+            rate_is,
+        }
+    }
+}
+
 impl StateSum {
     /// Whether the error is small enough for a rate that is not approximate.
-    pub(super) fn is_sure(&self) -> bool {
-        self.ln_rate_error <= SURE
+    fn is_sure(&self) -> bool {
+        self.ln_rate_error.is_some_and(|error| error <= SURE)
+    }
+
+    /// Why the rate is approximate.
+    pub(super) fn warning(&self) -> Option<String> {
+        if let Some(pass) = self.first_pass.as_ref().filter(|pass| !pass.settles) {
+            return Some(format!(
+                "no sharp rate is defined: the product is bound and its levels are far apart, so \
+                 what has passed does not settle after the first pass of {:.0} fs. The rate is \
+                 the size of this first pass",
+                pass.time_fs
+            ));
+        }
+        (!self.is_sure()).then(|| {
+            let error = self.ln_rate_error.unwrap_or(f64::INFINITY);
+            let other = (self.first_pass.as_ref())
+                .filter(|pass| (pass.ln_rate - self.ln_rate).abs() > SETTLED)
+                .map_or(String::new(), |pass| {
+                    format!(". The rate is {}", pass.rate_is)
+                });
+            format!("the sum over quantum states has an error of {error:.2} in ln k{other}")
+        })
     }
 }
 
@@ -634,7 +707,7 @@ impl Surface {
 }
 
 /// `ln` of the flux times the partition function for one angular momentum and projection.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Flux {
     /// For each of [`WINDOWS`].
     windows: [f64; WINDOWS.len()],
@@ -642,23 +715,178 @@ struct Flux {
     apart: f64,
     /// `ln` of the part below the two energies of [`Top::marks`], for the middle window.
     below: [f64; 2],
+    strengths: Strengths,
+}
+
+/// Step of the gap in [`Strengths`].
+const GAP_STEP: f64 = 1e-3 * EV_TO_HARTREE;
+/// Step of the time in [`FirstPass`], and the longest first pass. In fs.
+const TIME_STEP: f64 = 0.25;
+const LONGEST_PASS: f64 = 200.0;
+/// Largest change in `ln` of what has passed in the part of [`FirstPass::part_fs`] for a sharp rate.
+const SETTLED: f64 = 0.3;
+
+/// Strength of the pairs of levels over the gap between them, from which the flux over the time
+/// comes. A strength between two gaps of the list is shared by both.
+#[derive(Clone)]
+struct Strengths {
+    /// `ln` of the factor that all have.
+    log: f64,
+    gaps: Vec<f64>,
+}
+
+impl Strengths {
+    fn reach() -> f64 {
+        WINDOW_REACH * WINDOWS[WINDOWS.len() - 1]
+    }
+
+    fn new(log: f64) -> Self {
+        let steps = (2.0 * Self::reach() / GAP_STEP).ceil() as usize;
+        Self {
+            log,
+            gaps: vec![0.0; steps + 2],
+        }
+    }
+
+    fn add(&mut self, gap: f64, strength: f64) {
+        let place = (gap + Self::reach()) / GAP_STEP;
+        let (low, share) = (place.floor() as usize, place.fract());
+        self.gaps[low] += (1.0 - share) * strength;
+        self.gaps[low + 1] += share * strength;
+    }
+
+    fn added<'a>(known: impl Iterator<Item = (f64, &'a Self)> + Clone) -> Self {
+        let largest = known.clone().map(|(_, own)| own.log);
+        let mut whole = Self::new(largest.fold(f64::NEG_INFINITY, f64::max));
+        for (factor, own) in known {
+            let factor = factor * exp_certified(own.log - whole.log);
+            for (sum, strength) in whole.gaps.iter_mut().zip(&own.gaps) {
+                *sum += factor * strength;
+            }
+        }
+        whole
+    }
+
+    /// The flux at a time, and what has passed until then, in units of the common factor.
+    fn at(&self, time: f64) -> [f64; 2] {
+        let mut whole = [0.0; 2];
+        for (step, strength) in self.gaps.iter().enumerate().filter(|(_, own)| **own != 0.0) {
+            let gap = step as f64 * GAP_STEP - Self::reach();
+            let (sin, cos) = (gap * time).sin_cos();
+            let passed = if (gap * time).abs() < 1e-6 {
+                time
+            } else {
+                sin / gap
+            };
+            whole[0] += strength * cos;
+            whole[1] += 2.0 * strength * passed;
+        }
+        whole
+    }
+
+    /// The first pass, which ends where the flux changes its sign, and the part after it in which
+    /// what has passed changes least. This part starts before the thermal time, and lasts until
+    /// twice its start and at least until the thermal time. A coupling with a zero near the
+    /// crossing changes the sign of the flux before the molecule has passed.
+    fn first_pass(&self, beta: f64) -> FirstPass {
+        let step = TIME_STEP / (AU_TIME_S * 1e15);
+        let last = (LONGEST_PASS / TIME_STEP) as usize;
+        let end = (1..last)
+            .find(|k| self.at(*k as f64 * step)[0] <= 0.0)
+            .unwrap_or(last);
+        let thermal = (beta / step).ceil() as usize;
+        let passed: Vec<f64> = (0..=2 * end.max(thermal))
+            .map(|k| self.at(k as f64 * step)[1])
+            .collect();
+        let size = passed[end];
+        let part = |start: usize| {
+            let stop = (2 * start).max(thermal);
+            let [lowest, highest] = (passed[start..=stop].iter())
+                .fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], own| {
+                    [low.min(own / size), high.max(own / size)]
+                });
+            FirstPass {
+                time_fs: end as f64 * TIME_STEP,
+                log: self.log + ln_certified(size),
+                part_fs: [start, stop].map(|k| k as f64 * TIME_STEP),
+                passed: [lowest, highest],
+            }
+        };
+        (end + 1..=thermal).map(part).fold(part(end), |best, own| {
+            if own.change() < best.change() {
+                own
+            } else {
+                best
+            }
+        })
+    }
+}
+
+/// The flux into a bound product until it changes its sign for the first time. Levels that lie far
+/// apart bring the molecule back, and what has passed does not settle at a number.
+#[derive(Clone, Copy, Debug)]
+struct FirstPass {
+    time_fs: f64,
+    /// `ln` of what has passed.
+    log: f64,
+    /// Start and end of the part after it in which what has passed changes least.
+    part_fs: [f64; 2],
+    /// The least and the most that has passed in this part, over the first pass.
+    passed: [f64; 2],
+}
+
+impl FirstPass {
+    /// Largest distance of `log` from `ln` of what has passed in the part that changes least.
+    fn distance(&self, log: f64) -> f64 {
+        if self.passed[0] <= 0.0 {
+            return f64::INFINITY;
+        }
+        let distance = |passed: &f64| (self.log + ln_certified(*passed) - log).abs();
+        self.passed.iter().map(distance).fold(0.0, f64::max)
+    }
+
+    /// Change in `ln` of what has passed in this part.
+    fn change(&self) -> f64 {
+        if self.passed[0] <= 0.0 {
+            return f64::INFINITY;
+        }
+        ln_certified(self.passed[1] / self.passed[0])
+    }
+
+    fn settles(&self) -> bool {
+        self.change() <= SETTLED
+    }
 }
 
 /// Place in [`WINDOWS`] of the window that [`Flux::apart`] and [`Flux::below`] have.
 const MIDDLE: usize = 1;
 
 impl Flux {
-    /// Each part of `known` added by `sum`, which gets the numbers of `known` and the logarithms.
+    /// Each part of `known` added by `sum`.
     fn added(known: &[(usize, Self)], sum: &Sum) -> Self {
+        let factors = (sum.factors)(&known.iter().map(|(k, _)| *k).collect::<Vec<_>>());
         let of = |value: &dyn Fn(&Self) -> f64| {
-            sum(&(known.iter())
-                .map(|(k, flux)| (*k, value(flux)))
-                .collect::<Vec<_>>())
+            (sum.log)(
+                &(known.iter())
+                    .map(|(k, flux)| (*k, value(flux)))
+                    .collect::<Vec<_>>(),
+            )
         };
+        let windows: [f64; WINDOWS.len()] = std::array::from_fn(|k| of(&|flux| flux.windows[k]));
+        let mut strengths = Strengths::added(
+            (factors.iter().copied()).zip(known.iter().map(|(_, flux)| &flux.strengths)),
+        );
+        // A straight line between the terms is higher than one between their logarithms.
+        let widest = WINDOWS.len() - 1;
+        let line = (factors.iter().zip(known))
+            .map(|(factor, (_, flux))| ln_certified(*factor) + flux.windows[widest])
+            .collect::<Vec<_>>();
+        strengths.log += windows[widest] - log_sum_exp_certified(&line);
         Self {
-            windows: std::array::from_fn(|k| of(&|flux| flux.windows[k])),
+            windows,
             apart: of(&|flux| flux.apart),
             below: [0, 1].map(|k| of(&|flux| flux.below[k])),
+            strengths,
         }
     }
 
@@ -668,8 +896,62 @@ impl Flux {
     }
 }
 
-/// `ln` of a sum over all momenta, from `ln` of the terms of some of them.
-type Sum<'a> = dyn Fn(&[(usize, f64)]) -> f64 + 'a;
+/// A sum over all momenta or projections from some of them.
+struct Sum {
+    /// `ln` of the sum from the numbers of the known ones and `ln` of their terms.
+    log: fn(&[(usize, f64)]) -> f64,
+    /// Factor of each known one in the same sum with terms on a straight line between them. The
+    /// flux at a time can be negative and has no logarithm.
+    factors: fn(&[usize]) -> Vec<f64>,
+}
+
+const ALONE: Sum = Sum {
+    log: |known| log_sum_exp_certified(&known.iter().map(|(_, log)| *log).collect::<Vec<_>>()),
+    factors: |known| vec![1.0; known.len()],
+};
+const OVER_MOMENTA: Sum = Sum {
+    log: over_momenta,
+    factors: |known| {
+        let turns = |j: usize| (2 * j + 1) as f64;
+        factors(
+            known,
+            |j| (j * (j + 1)) as f64,
+            |from, j| turns(j).powi(2) / turns(from),
+        )
+    },
+};
+const OVER_PROJECTIONS: Sum = Sum {
+    log: over_projections,
+    factors: |known| {
+        factors(
+            known,
+            |k| (k * k) as f64,
+            |_, k| if k == 0 { 1.0 } else { 2.0 },
+        )
+    },
+};
+
+/// Factors of `known` in a sum over all numbers up to the last one, where `term(from, k)` is the
+/// factor of `k` for the value at `from`, and the values are on a straight line along `way`.
+fn factors(
+    known: &[usize],
+    way: impl Fn(usize) -> f64,
+    term: impl Fn(usize, usize) -> f64,
+) -> Vec<f64> {
+    let mut found = vec![0.0; known.len()];
+    for (place, pair) in known.windows(2).enumerate() {
+        let [from, to] = [pair[0], pair[1]];
+        for k in from..to {
+            let share = (way(k) - way(from)) / (way(to) - way(from));
+            found[place] += (1.0 - share) * term(from, k);
+            found[place + 1] += share * term(to, k);
+        }
+    }
+    if let (Some(factor), Some(last)) = (found.last_mut(), known.last()) {
+        *factor += term(*last, *last);
+    }
+    found
+}
 
 /// The highest energy of a basis.
 #[derive(Clone, Copy)]
@@ -712,6 +994,8 @@ struct Pair {
     lowest: (f64, [f64; 9]),
     /// Whether a surface is below the cutoff at the end of `R` and of `r`.
     open: [bool; 2],
+    /// Whether the product is above the cutoff at both ends.
+    bound: bool,
     /// Whether the reactant has one minimum below the cutoff and ends above it on every side.
     one_well: bool,
 }
@@ -871,6 +1155,7 @@ impl Pair {
             geometries: self.geometries,
             lowest: self.lowest,
             open: self.open,
+            bound: self.bound,
             one_well: self.one_well,
         }
     }
@@ -885,7 +1170,8 @@ fn added(
     beta: f64,
 ) -> Option<Flux> {
     let low = levels.first()?.max(*others.first()?);
-    let widest = WINDOW_REACH * WINDOWS[WINDOWS.len() - 1];
+    let widest = Strengths::reach();
+    let mut strengths = Strengths::new(-beta * low);
     let mut terms: [Vec<f64>; WINDOWS.len()] = Default::default();
     let mut apart = Vec::new();
     let mut below: [Vec<f64>; 2] = Default::default();
@@ -901,6 +1187,7 @@ fn added(
             let weight = exp_certified(-beta * (mean - low));
             let window = |width: f64| exp_certified(-0.5 * (gap / width).powi(2)) / width;
             let strength = elements[0][[a, b]].powi(2) * weight;
+            strengths.add(gap, strength);
             for (terms, width) in terms.iter_mut().zip(WINDOWS) {
                 terms.push(strength * window(width));
             }
@@ -924,6 +1211,7 @@ fn added(
         windows: sums.map(log),
         apart: log(apart),
         below: below.map(|terms| log(exact_sum_f64(&terms).max(f64::MIN_POSITIVE))),
+        strengths,
     })
 }
 
@@ -1180,10 +1468,7 @@ fn turned_together(
         .map(|blocks| turned(blocks, j, true, top, beta))
         .collect::<Result<_, SiError>>()?;
     let known: Vec<(usize, Flux)> = found.into_iter().flatten().enumerate().collect();
-    let sum = |logs: &[(usize, f64)]| {
-        log_sum_exp_certified(&logs.iter().map(|(_, log)| *log).collect::<Vec<_>>())
-    };
-    Ok((!known.is_empty()).then(|| Flux::added(&known, &sum)))
+    Ok((!known.is_empty()).then(|| Flux::added(&known, &ALONE)))
 }
 
 /// `ln` of the sum over all angular momenta. The flux over `2 J + 1` between two of `known` is
@@ -1218,7 +1503,7 @@ impl Known {
     fn new(found: &[(usize, Option<Flux>)], sum: &Sum) -> Self {
         let own = |found: &[(usize, Option<Flux>)]| -> Vec<(usize, Flux)> {
             (found.iter())
-                .filter_map(|(k, flux)| Some((*k, (*flux)?)))
+                .filter_map(|(k, flux)| Some((*k, flux.clone()?)))
                 .collect()
         };
         let end = found.iter().take_while(|(_, flux)| flux.is_some()).count();
@@ -1255,7 +1540,7 @@ fn momenta(
             .collect::<Result<_, SiError>>()?;
         found.extend(own);
         let known: Vec<(usize, Flux)> = (found.iter())
-            .filter_map(|(j, flux)| Some((*j, (*flux)?)))
+            .filter_map(|(j, flux)| Some((*j, flux.clone()?)))
             .collect();
         if known.is_empty() {
             break;
@@ -1264,12 +1549,12 @@ fn momenta(
         if known.len() < 2 {
             continue;
         }
-        let last = Flux::added(&known[known.len() - 2..], &over_momenta).log();
-        if exp_certified(last - Flux::added(&known, &over_momenta).log()) < LAST_SHARE {
+        let last = Flux::added(&known[known.len() - 2..], &OVER_MOMENTA).log();
+        if exp_certified(last - Flux::added(&known, &OVER_MOMENTA).log()) < LAST_SHARE {
             break;
         }
     }
-    Ok(Known::new(&found, &over_momenta))
+    Ok(Known::new(&found, &OVER_MOMENTA))
 }
 
 /// The sum over `known`, and the change of its limits without every second one from the place
@@ -1279,7 +1564,7 @@ fn with_rotation(known: &[(usize, Flux)], from: usize, sum: &Sum) -> (Flux, [f64
     let last = known.len() - 1;
     let fewer: Vec<_> = (known.iter().enumerate())
         .filter(|(place, _)| *place < from || (place - from) % 2 == 0 || *place == last)
-        .map(|(_, value)| *value)
+        .map(|(_, value)| value.clone())
         .collect();
     let fewer = Flux::added(&fewer, sum);
     let change = std::array::from_fn(|first| {
@@ -1310,7 +1595,7 @@ fn together(pair: &Pair, blocks: &[Block], top: Top, beta: f64) -> Result<Summed
     if known.fluxes.is_empty() {
         return Err(nothing_meets());
     }
-    let (flux, rotation) = with_rotation(&known.fluxes, 4, &over_momenta);
+    let (flux, rotation) = with_rotation(&known.fluxes, 4, &OVER_MOMENTA);
     if let Some(lost) = known.lost {
         without_gap(flux.log(), lost)?;
     }
@@ -1329,26 +1614,26 @@ fn apart(pair: &Pair, blocks: &[Block], top: Top, beta: f64) -> Result<Summed, S
             let own = std::slice::from_ref(block);
             let known = momenta(&list, &|j| turned(own, j, false, top, beta))?;
             let whole =
-                (!known.fluxes.is_empty()).then(|| with_rotation(&known.fluxes, 2, &over_momenta));
+                (!known.fluxes.is_empty()).then(|| with_rotation(&known.fluxes, 2, &OVER_MOMENTA));
             Ok((k, whole, known.lost))
         })
         .collect::<Result<_, SiError>>()?;
     let fluxes: Vec<(usize, Option<Flux>)> = (found.iter())
-        .map(|(k, whole, _)| (*k, whole.map(|(flux, _)| flux)))
+        .map(|(k, whole, _)| (*k, whole.as_ref().map(|(flux, _)| flux.clone())))
         .collect();
     let Known {
         fluxes: known,
         lost,
-    } = Known::new(&fluxes, &over_projections);
+    } = Known::new(&fluxes, &OVER_PROJECTIONS);
     if known.is_empty() {
         return Err(nothing_meets());
     }
     let turning = (found.iter().take(known.len()))
-        .filter_map(|(_, whole, _)| Some((*whole)?.1))
+        .filter_map(|(_, whole, _)| Some(whole.as_ref()?.1))
         .fold([0.0; LIMITS], |largest, own| {
             std::array::from_fn(|first| f64::max(largest[first], own[first]))
         });
-    let (flux, mut rotation) = with_rotation(&known, 2, &over_projections);
+    let (flux, mut rotation) = with_rotation(&known, 2, &OVER_PROJECTIONS);
     for (own, turning) in rotation.iter_mut().zip(turning) {
         *own += turning;
     }
@@ -1386,12 +1671,12 @@ fn listed_blocks(pair: &Pair, beta: f64) -> Result<Vec<Block>, SiError> {
                 })
                 .collect::<Result<_, _>>()?;
             let open = blocks.len() == group.end;
-            let [Some(first), last] = ends[..] else {
+            let [Some(first), last] = &ends[..] else {
                 return Ok(blocks);
             };
             // A last one without a flux can be a gap with others behind it.
-            let small = |last: Flux| exp_certified(last.log() - first.log()) < LAST_SHARE;
-            if !open || last.is_some_and(small) {
+            let small = |last: &Flux| exp_certified(last.log() - first.log()) < LAST_SHARE;
+            if !open || last.as_ref().is_some_and(small) {
                 return Ok(blocks);
             }
         }
@@ -1542,6 +1827,7 @@ struct Limit {
 
 impl Limit {
     fn new(fine: &Summed, coarse: &Summed) -> Self {
+        let pass = fine.first_pass.filter(FirstPass::settles);
         let of = |first: usize| {
             let log = fine.limits[first];
             let beside = [first.checked_sub(1), Some(first + 1)]
@@ -1550,7 +1836,7 @@ impl Limit {
             let beside = beside
                 .filter_map(|other| fine.limits.get(other))
                 .map(|other| (other - log).abs())
-                .fold(0.0, f64::max);
+                .fold(pass.map_or(0.0, |pass| pass.distance(log)), f64::max);
             Self {
                 first,
                 log,
@@ -1586,6 +1872,8 @@ struct Summed {
     largest: usize,
     /// `ln` of the flux below the first energy of [`Top::marks`].
     below: f64,
+    /// For a bound product.
+    first_pass: Option<FirstPass>,
 }
 
 impl Summed {
@@ -1624,6 +1912,13 @@ impl Summed {
             coupled,
             largest,
             below: flux.below[0],
+            first_pass: pair.bound.then(|| {
+                let pass = flux.strengths.first_pass(beta);
+                FirstPass {
+                    log: pass.log + tail,
+                    ..pass
+                }
+            }),
         })
     }
 }
@@ -1977,6 +2272,7 @@ impl ThreeAtoms<'_> {
             geometries: grid.values.len() * grid.values[0][0].len(),
             lowest: grid.lowest(jacobi),
             open: grid.open(&[0, 1], cutoff),
+            bound: grid.open(&[1], cutoff) == [false; 2],
             one_well,
             cosines: grid.cosines,
             weights: grid.weights,
@@ -2095,12 +2391,17 @@ impl ThreeAtoms<'_> {
             projections,
             least: LEAST_ERROR,
         };
-        let ln_rate = limit.log - partition.log - ln_certified(crate::dft::AU_TIME_S);
-        let ln_rate_error = finite(ln_rate, error.total())?;
+        let rate = |log: f64| log - partition.log - ln_certified(AU_TIME_S);
+        let first_pass =
+            (sum.first_pass.as_ref()).map(|pass| PassRecord::new(pass, rate, rate(limit.log)));
+        let unsettled = first_pass.as_ref().filter(|pass| !pass.settles);
+        let ln_rate = unsettled.map_or(rate(limit.log), |pass| pass.ln_rate);
+        let ln_rate_error = Some(finite(ln_rate, error.total())?).filter(|_| unsettled.is_none());
         Ok(StateSum {
             ln_rate,
             ln_rate_error,
             error,
+            first_pass,
             basis: counts,
             cutoff_ev: fine.top.cutoff / EV_TO_HARTREE,
             coupled_projections: sum.coupled,
@@ -2184,20 +2485,102 @@ mod tests {
         })
     }
 
-    /// The other value is that of a separate program with a finer grid, a higher cutoff and more
-    /// states of the stretches. It is 21.57884 over the harmonic partition function, and that of
-    /// the levels is higher by 0.03157.
+    /// The zero of the coupling ends the first pass early, and what has passed then does not stay,
+    /// although it changes little up to twice this time. The size of the first pass is from the
+    /// levels of a separate program. The limit of the narrow windows is that of another one with a
+    /// finer grid, a higher cutoff and more states of the stretches: 21.57884 over the harmonic
+    /// partition function, and that of the levels is higher by 0.03157.
     #[test]
-    fn a_coupling_with_a_zero_has_the_rate_of_another_program() {
-        let found =
-            with_the_bent_molecule(|molecule| molecule.rate(1.0 / (KELVIN * 600.0), None)).unwrap();
-        let difference = found.ln_rate - 21.547_27;
+    fn a_coupling_with_a_zero_has_the_first_pass_and_the_limit_of_other_programs() {
+        let beta = 1.0 / (KELVIN * 600.0);
+        let (found, limit) = with_the_bent_molecule(|molecule| {
+            let region = molecule.region(beta, [0.0; 2]).unwrap();
+            let pairs = [FINE, COARSE].map(|own| molecule.pair(&region, beta, &own).unwrap());
+            let partition = molecule.partition(&pairs, beta, None).unwrap();
+            let sum = whole_sum(&pairs[0], beta, None).unwrap();
+            let limit = sum.limits[0] - partition.log - ln_certified(AU_TIME_S);
+            (molecule.rate(beta, None).unwrap(), limit)
+        });
+        assert!((limit - 21.547_27).abs() < 0.2, "{limit}");
+        let pass = found.first_pass.as_ref().unwrap();
+        println!("{limit} {pass:?}");
+        assert!((pass.ln_rate - 23.870).abs() < 0.1, "{pass:?}");
         assert!(
-            difference.abs() < found.ln_rate_error,
-            "{difference} {found:?}"
+            (pass.time_fs - 3.5).abs() < 1.0 && !pass.settles,
+            "{pass:?}"
         );
         assert!(found.coupled_projections && found.error.projections == 0.0);
         assert!(found.reactant_levels && found.reactant.is_none());
+    }
+
+    /// Two bent molecules of which none comes apart.
+    fn bound(x: &[[f64; 9]]) -> Result<Vec<[f64; 3]>, SiError> {
+        let at = |x: &[f64; 9]| {
+            let [a, b, z] = internal(x);
+            let (mean, difference) = (0.5 * (a + b), (a - b).powi(2));
+            let bend = 0.03 * (z + 0.2).powi(2);
+            [
+                0.15 * (mean - 2.3).powi(2) + 0.06 * difference + bend,
+                0.003 + 0.15 * (mean - 2.75).powi(2) + 0.075 * difference + bend,
+                2e-4,
+            ]
+        };
+        Ok(x.iter().map(at).collect())
+    }
+
+    /// The levels of light atoms in a bound product lie far apart, and what has passed goes back.
+    /// The other values are from the levels of a separate program with a classical rotation: the
+    /// size of the first pass, its time, and what is left of it at the least up to twice the time.
+    #[test]
+    fn a_light_bound_product_has_no_sharp_rate() {
+        let elements = ["O", "S", "O"].map(String::from);
+        let frequencies = [592.300_872, 1_532.254_49, 2_004.130_941]
+            .map(|wavenumber| wavenumber * 4.556_335_252_912e-6);
+        let place = |bond: f64| {
+            let (sine, cosine) = (0.96_f64.sqrt() * bond, -0.2 * bond);
+            [sine, 0.0, cosine, 0.0, 0.0, 0.0, 0.0, 0.0, bond]
+        };
+        let molecule = ThreeAtoms {
+            elements: &elements,
+            masses: [2.0, 9.0, 2.0].map(|mass| mass * AMU),
+            minimum: &place(2.3),
+            crossing: &place(2.547_222),
+            frequencies: &frequencies,
+            zero: 0.0,
+            states: &bound,
+        };
+        let found = molecule.rate(1.0 / (KELVIN * 400.0), None).unwrap();
+        let pass = found.first_pass.as_ref().unwrap();
+        assert!((pass.ln_rate - 22.581).abs() < 0.1, "{found:?}");
+        assert!((pass.time_fs - 14.75).abs() < 1.0, "{found:?}");
+        assert!((pass.passed[0] - 0.051).abs() < 0.05, "{found:?}");
+        assert!(!pass.settles && !found.is_sure());
+        assert_eq!((found.ln_rate, found.ln_rate_error), (pass.ln_rate, None));
+        let warning = found.warning().unwrap();
+        assert!(
+            warning.contains("no sharp rate is defined") && warning.contains("first pass of 1"),
+            "{warning}"
+        );
+    }
+
+    /// Terms on a straight line between the known ones have the sum over all of them.
+    #[test]
+    fn the_factors_of_a_sum_hold_for_terms_on_a_line() {
+        let known = [0, 1, 2, 4, 7, 11];
+        let sum = |factors: Vec<f64>, term: &dyn Fn(usize) -> f64| {
+            let terms = factors.iter().zip(known).map(|(own, k)| own * term(k));
+            terms.sum::<f64>()
+        };
+        let turns = |j: usize| (2 * j + 1) as f64;
+        let line = |square: usize| 300.0 - 2.0 * square as f64;
+        let momenta = sum((OVER_MOMENTA.factors)(&known), &|j| {
+            turns(j) * line(j * (j + 1))
+        });
+        let expected: f64 = (0..=11).map(|j| turns(j).powi(2) * line(j * (j + 1))).sum();
+        assert!((momenta / expected - 1.0).abs() < 1e-12);
+        let projections = sum((OVER_PROJECTIONS.factors)(&known), &|k| line(k * k));
+        let both: f64 = (1..=11).map(|k| 2.0 * line(k * k)).sum();
+        assert!((projections / (line(0) + both) - 1.0).abs() < 1e-12);
     }
 
     /// The levels of the other program have the coupling of all projections too.
@@ -2277,7 +2660,7 @@ mod tests {
     /// The light atom that leaves has levels further apart than the narrow windows, and at 200 K
     /// the grid that ends 3.2 bohr behind the hop is too short. The other values are from the
     /// levels of the bonds and of the bend in a separate program. The rate from the narrow windows
-    /// over the harmonic partition function was 0.99 too high at 300 K, with an error of 0.18.
+    /// over the harmonic partition function was 0.99 too high at 300 K, with an error of 0.22.
     #[test]
     fn a_light_atom_that_leaves_has_the_rate_of_another_program() {
         let elements = ["H", "C", "O"].map(String::from);
@@ -2299,6 +2682,7 @@ mod tests {
             assert!(difference < 0.1 && found.is_sure(), "{expected} {found:?}");
             assert_eq!(found.longer_bohr > 0.0, longer, "{found:?}");
             assert!(found.widths_mev[0] > 20.0, "{found:?}");
+            assert!(found.first_pass.is_none());
         }
     }
 
@@ -2392,6 +2776,7 @@ mod tests {
             windows: [log; WINDOWS.len()],
             apart: log,
             below: [log; 2],
+            strengths: Strengths::new(log),
         }
     }
 
@@ -2417,11 +2802,11 @@ mod tests {
             let known = of(gap, fall);
             let next = MOMENTA.iter().position(|j| *j == gap[0]).unwrap();
             assert_eq!(known.fluxes.len(), next);
-            let log = Flux::added(&whole.fluxes, &over_momenta).log();
+            let log = Flux::added(&whole.fluxes, &OVER_MOMENTA).log();
             assert!(without_gap(log, known.lost.unwrap()).is_err(), "{gap:?}");
         }
         let cold = of(&[4], 1.0);
-        let log = Flux::added(&cold.fluxes, &over_momenta).log();
+        let log = Flux::added(&cold.fluxes, &OVER_MOMENTA).log();
         without_gap(log, cold.lost.unwrap()).unwrap();
         let ended = of(&MOMENTA[5..], 0.01);
         assert!(ended.lost.is_none() && ended.fluxes.len() == 5);

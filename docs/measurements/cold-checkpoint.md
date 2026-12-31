@@ -190,6 +190,7 @@ length in bytes as `u64`, and then one entry for each part.
 | 3 | `force_noise` | `size`, `allowed` and `target`, each `f64` |
 | 4 | `measured_noise` | as tag 3 |
 | 5 | `from_saddle` | one `f64` |
+| 6 | `curvature_jumps` | one `f64` for each jump of the curvature on the orbit |
 | 7 | `unstable_bar` | one `f64` |
 
 The writer stores every part that it knows, also an empty one. So an empty value
@@ -202,7 +203,8 @@ every tag.
 A rate without tag 1 comes back with an error as its `product_change`, which
 says that the file is older than this measurement. Without it the rate would
 look as if nothing were left out of its `bar`. Tags 2, 3 and 4 only name what
-`bar` already holds, and come back as `None`.
+`bar` already holds, and come back as `None`. Without tag 6 the list of jumps is
+empty, and a corner is searched for only on the lines past the turning points.
 
 A rate without tag 5 comes back with zero. Then an integral over a soft motion can count
 a jump of the energy between the orbit and the saddle twice, and its bar is too wide.

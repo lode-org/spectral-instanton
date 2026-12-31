@@ -240,6 +240,7 @@ fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
         require_finite_stored(noise.allowed)?;
         require_finite_stored(noise.target)?;
     }
+    (rate.curvature_jumps.iter().copied()).try_for_each(require_finite_stored)?;
     require_finite_stored(rate.orbit_bar)?;
     require_finite_stored(rate.roundoff_bar)?;
     require_finite_stored(rate.symmetry_bar)?;
@@ -1125,6 +1126,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         log_2sinh,
         b_int,
         meeting: None,
+        curvature_jumps: Vec::new(),
         residual_norm,
         contraction_diagnostic,
         index_one_count,
@@ -1390,6 +1392,7 @@ mod tests {
             && bits_opt(left.unstable_bar, right.unstable_bar)
             && left.force_noise == right.force_noise
             && left.measured_noise == right.measured_noise
+            && left.curvature_jumps == right.curvature_jumps
             && bits(left.orbit_bar, right.orbit_bar)
             && bits(left.roundoff_bar, right.roundoff_bar)
             && bits(left.symmetry_bar, right.symmetry_bar)
@@ -1509,6 +1512,7 @@ mod tests {
             log_2sinh: 0.5,
             b_int: 1.75,
             meeting: Some(0.75),
+            curvature_jumps: Vec::new(),
             residual_norm: 1e-9,
             contraction_diagnostic: 2e-4,
             index_one_count: 1,
@@ -2261,6 +2265,10 @@ mod tests {
             },
             ColdRate {
                 from_saddle: f64::NAN,
+                ..sample_rate(Vec::new())
+            },
+            ColdRate {
+                curvature_jumps: vec![0.5, f64::NAN],
                 ..sample_rate(Vec::new())
             },
         ];

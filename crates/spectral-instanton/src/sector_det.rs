@@ -438,6 +438,9 @@ pub struct SectorDet {
     /// of the second leg. Zero where both legs were propagated. It is no part
     /// of [`SectorDet::bar`].
     pub reflection_error: f64,
+    /// Where the grid is divided for a jump of the curvature along the path, in
+    /// shares of half the period.
+    pub jumps: Vec<f64>,
 }
 
 /// Change of a determinant when its products come from other evaluations, such
@@ -4708,6 +4711,7 @@ where
                 kink_schur_abs: None,
                 product_change: None,
                 reflection_error: 0.0,
+                jumps: Vec::new(),
             });
         }
         if previous.is_some() && gap.partial_cmp(&last_gap) != Some(std::cmp::Ordering::Less) {
@@ -9710,6 +9714,9 @@ where
             kink_schur_abs: Some(kink),
             product_change,
             reflection_error,
+            jumps: (table.jumps.iter())
+                .map(|jump| jump.at / (0.5 * problem.beta))
+                .collect(),
         }))
     }
 
@@ -10519,6 +10526,7 @@ where
                         kink_schur_abs: Some(even.kink_schur_abs),
                         product_change: None,
                         reflection_error: 0.0,
+                        jumps: jumps.iter().map(|jump| jump.at / half).collect(),
                     };
                     if more.is_empty() && defect <= tol.max(bar) && fell(defect) {
                         // The rounding grows with every level.
@@ -10768,6 +10776,7 @@ where
                     kink_schur_abs: Some(kink),
                     product_change: None,
                     reflection_error: 0.0,
+                    jumps: jumps.iter().map(|jump| jump.at / half).collect(),
                 };
                 if finer.is_none() || fallback.as_ref().is_none_or(|(old, _)| bar < old.bar) {
                     fallback = Some((det, levels.clone()));

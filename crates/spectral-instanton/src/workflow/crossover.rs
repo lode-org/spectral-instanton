@@ -8,10 +8,10 @@ use serde::Serialize;
 use super::further_hill::HillSearch;
 use super::saddle::Left;
 use super::{
-    bend_may_apply, effective_temperature, further_hill, integrates_bend, optional, reactant_level,
-    row_is_refused, soft_direction, surface_takes_bend, BendAverageBar, BendAverageSummary,
-    BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot, SystemConfig,
-    WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_SKIPPED, BEND_UNFINISHED,
+    bend_may_apply, corner, effective_temperature, further_hill, integrates_bend, optional,
+    reactant_level, row_is_refused, soft_direction, surface_takes_bend, BendAverageBar,
+    BendAverageSummary, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
+    SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_SKIPPED, BEND_UNFINISHED,
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
 use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
@@ -25,7 +25,8 @@ use crate::loose_modes::LooseModes;
 use crate::rotation::angle_slope;
 use crate::uniform_rate::straight::{may_be_soft, OverBend, SoftBend, StraightFamily};
 use crate::uniform_rate::{
-    crossover_beta_of, growth_at_a_meeting, known_saddle, RestBends, SolvedOrbit, Source, Threshold,
+    crossover_beta_of, growth_at_a_meeting, growth_beside_a_corner, known_saddle, RestBends,
+    SolvedOrbit, Source, Threshold,
 };
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
@@ -273,6 +274,10 @@ pub struct UniformSummary {
     /// `None` where the uniform rate has the orbit of the row itself.
     #[serde(skip)]
     pub above_neighbours: Option<f64>,
+    /// The row would recommend its plain rate without the corner near its turning
+    /// point. The checks of a plain rate still hold for it.
+    #[serde(skip)]
+    pub plain_without_corner: bool,
     /// The error of the products and of the saddle, until [`settle`] puts it into
     /// the bars. No formula is chosen by it: the row could not tell which one it
     /// would be where the measurement of that error fails.
@@ -858,6 +863,22 @@ pub(super) fn add_uniform<P: Pes>(
             hessians: summary.evaluations.hessians.map(|_| 0),
             ..UniformCalls::default()
         };
+        let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
+        // The growth beside a corner, and what the search for that corner took.
+        let (mut cornered, mut looked) = (None, None);
+        let own_orbit = (orbit.as_ref())
+            .filter(|_| has_orbit && integrated_formula(row).is_none() && !has_noisy_forces(row));
+        if let Some(orbit) = own_orbit {
+            if let Some(growth) = growth_beside_a_corner(orbit.meeting) {
+                let (found, spent) =
+                    counted(pes, monitor, |pes| corner::is_near(pes, system, orbit));
+                // Without an answer the row stays what it is without a corner.
+                cornered = Some(growth).filter(|_| matches!(found, Ok(true)));
+                looked = Some(spent);
+            }
+        }
+        // The uniform rate as it is without a corner.
+        let mut without_corner = None;
         let mut left_soft = too_soft.clone().filter(|_| allows_soft[at]);
         if let Some((straight, neighbours)) = straight.as_mut().filter(|(straight, _)| {
             allows_soft[at]
@@ -894,7 +915,8 @@ pub(super) fn add_uniform<P: Pes>(
             match with_errors {
                 Ok((mut rate, products, jump)) => {
                     rate.straight.bar.numerical += jump;
-                    rate.straight.bar.next_order += growth_at_a_meeting(row.orbit.meeting);
+                    rate.straight.bar.next_order +=
+                        growth_at_a_meeting(row.orbit.meeting) + cornered.map_or(0.0, f64::abs);
                     let of_path = CrossoverRate {
                         neighbours_plain: None,
                         ..rate.straight
@@ -903,8 +925,9 @@ pub(super) fn add_uniform<P: Pes>(
                     apply(
                         row,
                         Ok((of_path, products, noise)),
+                        None,
                         ratio,
-                        UniformCalls::default(),
+                        looked.unwrap_or_default(),
                     );
                     row.bend_estimate = Some(BendEstimate {
                         shift: Some(rate.shift.0),
@@ -944,7 +967,6 @@ pub(super) fn add_uniform<P: Pes>(
         } else if has_noisy_forces(row) {
             Err("the forces of the surface are too noisy for an orbit".to_string())
         } else {
-            let has_orbit = row.ln_kappa.is_some() && ratio >= CrossoverFamily::OWN_ORBIT_CAN;
             let is_near = ratio <= CrossoverFamily::COLDEST_CLOSER && !is_lost(at, ratio);
             // The errors of the products and of the saddle, together where the
             // row has an orbit.
@@ -1001,8 +1023,18 @@ pub(super) fn add_uniform<P: Pes>(
                         orbit.bar += jump;
                         // It moves ln κ and not the size of the orbit.
                         orbit.orbit_bar += jump;
-                        own.insert(OwnOrbit::new(pes, system, beta, beta_c, &orbit)?)
-                            .uniform()
+                        let mut read = OwnOrbit::new(pes, system, beta, beta_c, &orbit)?;
+                        let usual = read.uniform();
+                        if let Some(growth) = cornered {
+                            read = read.beside_a_corner(growth);
+                        }
+                        // The bar of a row without a uniform rate needs the orbit too.
+                        let read = own.insert(read);
+                        if cornered.is_none() {
+                            return usual;
+                        }
+                        without_corner = Some(usual?);
+                        read.uniform()
                     });
                     calls = spent;
                     let measured = row.stopping_bar.products.unwrap_or(0.0);
@@ -1045,8 +1077,15 @@ pub(super) fn add_uniform<P: Pes>(
                     }
                 }
             }
+            if let (true, Some(growth), Ok((rate, ..))) = (shared, cornered, &mut rate) {
+                without_corner = Some(*rate);
+                rate.bar.next_order += growth.abs();
+            }
             rate
         };
+        if let Some(looked) = looked {
+            calls.add(looked);
+        }
         // A row without a plain rate had no orbit to search for a jump.
         let mut force_jump = None;
         let rate = match rate {
@@ -1062,7 +1101,7 @@ pub(super) fn add_uniform<P: Pes>(
             }
             rate => rate,
         };
-        apply(row, rate, ratio, calls);
+        apply(row, rate, without_corner, ratio, calls);
         if let Some(uniform) = &mut row.uniform {
             let nearest = [family.as_ref().and_then(|family| family.as_ref().ok())]
                 .into_iter()
@@ -1246,6 +1285,7 @@ fn has_noisy_forces(row: &RateRecord) -> bool {
 fn apply(
     row: &mut RateRecord,
     rate: Result<(CrossoverRate, f64, Option<ForceNoise>), String>,
+    without_corner: Option<CrossoverRate>,
     ratio: f64,
     calls: UniformCalls,
 ) {
@@ -1277,7 +1317,14 @@ fn apply(
             };
             summary.plain_is_wrong = contradicted(row, &rate).is_some();
             summary.above_neighbours = above_neighbours(row, &rate);
-            row.recommended = Some(recommend(row, &rate, ratio));
+            let usual = without_corner.filter(|_| row.ln_kappa.is_some());
+            row.recommended = Some(match usual.map(|usual| recommend(row, &usual, ratio)) {
+                Some(usual) => {
+                    summary.plain_without_corner = usual.formula == Formula::Plain;
+                    beside_a_corner(&rate)
+                }
+                None => recommend(row, &rate, ratio),
+            });
             if row_is_refused(row.status, row.refusal.is_some()) {
                 row.status = "ok";
                 row.plain_refusal = row.refusal.take();
@@ -1788,7 +1835,7 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord, products: f64) 
     let forgotten = row.stopping_bar.products_failure.is_some();
     // The uniform rate of the own orbit has these two for its first bar.
     let along = (uniform.and_then(|own| own.own.as_ref()))
-        .map(|orbit| orbit.next_order.abs() + orbit.next_order_here.abs())
+        .map(|orbit| orbit.left_out())
         .filter(|size| size.is_finite())
         .unwrap_or(0.0);
     // The other warnings of a plain rate say what its bar now contains.
@@ -2554,6 +2601,20 @@ fn above_neighbours(row: &RateRecord, rate: &CrossoverRate) -> Option<f64> {
 fn contradicted(row: &RateRecord, rate: &CrossoverRate) -> Option<f64> {
     let agrees = above_neighbours(row, rate)?.abs() <= NEIGHBOUR_TOLERANCE;
     rate.neighbours_plain.filter(|_| !agrees)
+}
+
+/// The uniform rate of a row with a corner near its turning point.
+fn beside_a_corner(rate: &CrossoverRate) -> Recommendation {
+    Recommendation {
+        formula: Formula::Uniform,
+        ln_kappa: rate.ln_kappa,
+        bar: Some(rate.bar.total()),
+        zero_point_push: rate.bar.zero_point_push,
+        numerical: rate.bar.numerical,
+        reason: "the surface has a corner near the turning point of the orbit, and only this rate \
+                 has a bar for what that does"
+            .to_string(),
+    }
 }
 
 fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendation {

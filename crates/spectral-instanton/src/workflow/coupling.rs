@@ -16,6 +16,7 @@
 //! small. On models with an exact rate its two parts cancelled there, and the rate missed
 //! by much more than the first order.
 
+use std::f64::consts::PI;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -37,6 +38,11 @@ const LARGEST: f64 = 0.25;
 const FASTEST: f64 = 0.75;
 /// Part of the bar that the coupling may add before the whole first order is looked at.
 const ADDED: f64 = 1.0 / 3.0;
+/// Places along the path at which [`is_apart`] looks, and how closely they agree.
+const PLACES: usize = 7;
+const SAME: f64 = 1.0e-6;
+/// Its multiples have no period.
+const GOLDEN: f64 = 0.618_033_988_749_894_8;
 const ORBIT: &str = "orbit";
 const CROSSOVER: &str = "crossover";
 
@@ -141,6 +147,7 @@ fn is_large(row: &RateRecord, size: f64) -> bool {
 
 /// Whether the row recommends the plain rate, which has nothing in its bar for the
 /// coupling. The bar of the uniform rate has held on every model with an exact rate.
+/// Only a corner near the turning point takes a plain rate from the row without that.
 /// A rate over the channels of the bend already puts the curvature of the path into
 /// the bar. The integral over the softest direction is a plain rate with the coupling to
 /// that direction in it, and to no other one that is softer or nearly as soft.
@@ -151,6 +158,7 @@ pub(super) fn is_open(row: &RateRecord) -> bool {
         && (row.recommended.as_ref()).is_some_and(|best| {
             let plain = match best.formula {
                 Formula::Plain => true,
+                Formula::Uniform => plain_without_corner(row),
                 Formula::DirectionIntegrated => {
                     row.uniform.is_some() && soft_direction::is_beside_another(row)
                 }
@@ -158,6 +166,60 @@ pub(super) fn is_open(row: &RateRecord) -> bool {
             };
             plain && best.bar.is_some()
         })
+}
+
+fn plain_without_corner(row: &RateRecord) -> bool {
+    (row.uniform.as_ref()).is_some_and(|uniform| uniform.plain_without_corner)
+}
+
+/// Whether the path is straight and the surface across it is the same all along, so
+/// that the two motions do nothing to each other. The sum over the orbit does not
+/// settle beside a corner, where this is still known. It takes [`PLACES`] products.
+fn is_apart<P: Pes>(pes: &mut P, system: &ColdSystem<'_>, orbit: &Orbit) -> bool {
+    let place = |at: usize| orbit.at_mapped(PI * at as f64 / (PLACES - 1) as f64);
+    let (first, last) = (place(0), place(PLACES - 1));
+    let less = |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(a, b)| a - b).collect() };
+    let weighted = |a: &[f64], b: &[f64]| -> f64 {
+        let masses = system.masses.iter();
+        masses
+            .zip(a.iter().zip(b))
+            .map(|(m, (a, b))| m * a * b)
+            .sum()
+    };
+    let line = less(&last, &first);
+    let square = weighted(&line, &line);
+    let beside = |x: &[f64]| -> Vec<f64> {
+        let part = weighted(x, &line) / square;
+        x.iter()
+            .zip(&line)
+            .map(|(x, line)| x - part * line)
+            .collect()
+    };
+    // Any direction across the path that no symmetry of the surface picks.
+    let across: Vec<f64> = (1..=line.len())
+        .map(|at| (at as f64 * GOLDEN).fract() - 0.5)
+        .collect();
+    let across = beside(&across);
+    let mut known: Option<Vec<f64>> = None;
+    (0..PLACES).all(|at| {
+        let x = place(at);
+        let off = beside(&less(&x, &first));
+        if weighted(&off, &off) > (SAME * SAME) * square {
+            return false;
+        }
+        let Ok(pull) = pes.product(&x, &across) else {
+            return false;
+        };
+        let size = pull.iter().fold(0.0_f64, |most, pull| most.max(pull.abs()));
+        let largest = line.iter().fold(0.0_f64, |most, line| most.max(line.abs()));
+        let along: f64 = pull.iter().zip(&line).map(|(pull, line)| pull * line).sum();
+        let known = known.get_or_insert_with(|| pull.clone());
+        along.abs() <= SAME * size * largest
+            && pull
+                .iter()
+                .zip(known)
+                .all(|(pull, known)| (pull - *known).abs() <= SAME * size)
+    })
 }
 
 /// Whether the row can end as `ok`. The symmetry numbers of a rate constant can still
@@ -185,7 +247,11 @@ pub(super) fn measure<P: Pes>(
         };
         let started = Instant::now();
         let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+        let cornered = plain_without_corner(row);
         let (sums, evaluations) = counted(pes, monitor, |pes| {
+            if cornered && is_apart(pes, system, orbit) {
+                return Ok(None);
+            }
             let rigid = match &mut rigid {
                 Some(rigid) => rigid,
                 none => none.insert(Rigid::of(pes, system)?),

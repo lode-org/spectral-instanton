@@ -80,6 +80,7 @@ const OTHER_PRODUCT_STEPS: [f64; 3] = [0.9, 1.1, 0.5];
 const LARGEST_STEP_CHANGE: f64 = 0.05;
 
 mod anharmonic;
+mod corner;
 mod coupling;
 mod crossover;
 mod further_hill;

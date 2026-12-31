@@ -113,14 +113,15 @@ pub struct OwnOrbit {
     slope: f64,
     h: f64,
     /// First correction in `ħ` along the orbit to `-ln κ`, with the mean
-    /// slope of `∮V_ss dτ` between the orbit and the top of the barrier. Where
-    /// the orbit is about to meet another one it is larger in size by
-    /// [`growth_at_a_meeting`].
+    /// slope of `∮V_ss dτ` between the orbit and the top of the barrier.
     pub next_order: f64,
     /// The same with the slope at the energy of the orbit. The two agree for
     /// the symmetric Eckart barrier. On one that narrows fast the correction
     /// grows with the depth, and this is the larger.
     pub next_order_here: f64,
+    /// Size of what the width of the peak at the orbit does to its plain rate, from
+    /// [`growth_at_a_meeting`] or [`growth_beside_a_corner`].
+    growth: f64,
     /// Noise of the forces that its search measured.
     pub(crate) force_noise: Option<ForceNoise>,
 }
@@ -211,6 +212,9 @@ pub struct CrossoverFamily {
     /// The fit with one orbit moved, [`OwnOrbit::moved`].
     moved: Vec<Shape>,
     next_order: Vec<f64>,
+    /// [`OwnOrbit::growth`], in a fit of its own: added to the signed corrections
+    /// it could cancel between the orbits.
+    growth: Vec<f64>,
     /// The orbits that were solved for this family, without those it was given.
     pub(crate) paths: Vec<SolvedOrbit>,
 }
@@ -822,7 +826,19 @@ fn taken_out(growth: f64) -> f64 {
     (growth - SMALL_GROWTH).max(0.0)
 }
 
-fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
+/// Half the logarithm of [`ColdRate::meeting`] where that is up to 1, for an orbit
+/// that turns near a corner of the surface. It is negative.
+///
+/// Up to 1 the ratio is that of the mean width of the peak over the energies to the one
+/// at the orbit. Near a corner the width changes within the peak, and the mean is
+/// closer to the whole. On a smooth barrier the width at the orbit is right.
+pub(crate) fn growth_beside_a_corner(meeting: Option<f64>) -> Option<f64> {
+    meeting
+        .filter(|ratio| *ratio > 0.0 && *ratio <= 1.0)
+        .map(|ratio| 0.5 * ratio.ln())
+}
+
+pub(crate) fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
     let map = ChirpMap::from_parts(
         rate.map == ColdMap::Plain,
         rate.theta_star,
@@ -856,8 +872,8 @@ impl OwnOrbit {
     /// Read the orbit behind a returned plain rate. It needs a few products
     /// for the curvature along the path and no new orbit.
     ///
-    /// Where the orbit is about to meet another one, `next_order` has what the plain
-    /// rate grows by, and `ln_kappa` goes without what is above [`SMALL_GROWTH`].
+    /// Where the orbit is about to meet another one, the bar has what the plain rate
+    /// grows by, and `ln_kappa` goes without what is above [`SMALL_GROWTH`].
     pub fn new<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
@@ -877,11 +893,21 @@ impl OwnOrbit {
             [rate.log_kappa - taken_out(growth), rate.bar, rate.orbit_bar],
         )?;
         Ok(Self {
-            // A family fits this over its orbits, and parts of opposite sign cancel there.
-            next_order: own.next_order + growth.copysign(own.next_order),
+            growth,
             force_noise: rate.measured_noise,
             ..own
         })
+    }
+
+    /// This orbit with the width of the peak from [`growth_beside_a_corner`]. The rate
+    /// goes without all of `growth`, and the bar has its size.
+    pub(crate) fn beside_a_corner(self, growth: f64) -> Self {
+        Self {
+            ln_kappa: self.ln_kappa - growth,
+            h: self.h - growth / (self.ratio - 1.0),
+            growth: self.growth + growth.abs(),
+            ..self
+        }
     }
 
     /// `orbit` with a rate `ln_kappa` that is not its own Gaussian one, such as
@@ -964,6 +990,7 @@ impl OwnOrbit {
             h: transverse_share(ratio, ln_kappa, action_gap) / delta,
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
+            growth: 0.0,
             force_noise: None,
         };
         let read = [
@@ -1021,9 +1048,14 @@ impl OwnOrbit {
         )
     }
 
+    /// What the rate of this orbit alone leaves out along the path.
+    pub(crate) fn left_out(&self) -> f64 {
+        self.next_order.abs() + self.next_order_here.abs() + self.growth
+    }
+
     fn part(&self, change: f64, zero_point_push: f64) -> CrossoverBar {
         CrossoverBar {
-            next_order: self.next_order.abs() + self.next_order_here.abs(),
+            next_order: self.left_out(),
             continuation: ALONE_MARGIN * change,
             orbits: 0.0,
             zero_point_push,
@@ -1301,14 +1333,12 @@ impl CrossoverFamily {
                 Shape::through(&moved)
             })
             .collect::<Result<_, _>>()?;
-        let next_order = fit_polynomial(
-            1,
-            &orbits
-                .iter()
-                .map(|o| (o.ratio - 1.0, o.next_order))
-                .collect::<Vec<_>>(),
-            &[],
-        )?;
+        let line = |part: fn(&OwnOrbit) -> f64| {
+            let points: Vec<_> = orbits.iter().map(|o| (o.ratio - 1.0, part(o))).collect();
+            fit_polynomial(1, &points, &[])
+        };
+        let next_order = line(|orbit| orbit.next_order)?;
+        let growth = line(|orbit| orbit.growth)?;
         Ok(Self {
             beta_c,
             orbits,
@@ -1317,6 +1347,7 @@ impl CrossoverFamily {
             dropped,
             moved,
             next_order,
+            growth,
             paths,
         })
     }
@@ -1540,7 +1571,9 @@ impl CrossoverFamily {
         let delta = ratio - 1.0;
         // Above the crossover the barrier transmits from its top, and an
         // error of the exponent there enters through `β`.
-        let next_order = horner(&self.next_order, delta.max(0.0)).abs() * ratio.min(1.0);
+        let below = delta.max(0.0);
+        let growth = horner(&self.growth, below).max(0.0);
+        let next_order = (horner(&self.next_order, below).abs() + growth) * ratio.min(1.0);
         CrossoverRate {
             ln_kappa,
             bar: CrossoverBar {
@@ -1715,5 +1748,72 @@ mod tests {
         let (second, _) = quieter(8.0e-3, ColdCurvature::Interpolated, false)?;
         assert!(second.bar < first.bar, "{} {}", second.bar, first.bar);
         Ok(())
+    }
+
+    /// The part of the bar for the corrections of a family whose orbits have these
+    /// first corrections and growths, at `delta` below the crossover.
+    fn next_order_of(corrections: [f64; 4], growths: [f64; 4], delta: f64) -> f64 {
+        let beta_c = 12.0;
+        let system = ColdSystem {
+            masses: &[2.0 * (beta_c / (2.0 * PI)).powi(2)],
+            x_ts: &[0.0],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut surface = NoisyProducts { noise: 0.0 };
+        let family = CrossoverFamily::new(&mut surface, &system, beta_c, ColdOptions::default)
+            .expect("the usual orbits");
+        let orbits: Vec<_> = (family.orbits.iter().zip(corrections).zip(growths))
+            .map(|((orbit, next_order), growth)| OwnOrbit {
+                next_order,
+                growth,
+                ..*orbit
+            })
+            .collect();
+        assert_eq!(orbits.len(), FAMILY.len());
+        let options = ColdOptions::default;
+        let family = CrossoverFamily::at(
+            &mut surface,
+            &system,
+            beta_c,
+            None,
+            options,
+            &FAMILY,
+            &orbits,
+        )
+        .expect("the same orbits");
+        assert!(family.paths.is_empty());
+        let rate = family.uniform(beta_c * (1.0 + delta)).expect("a rate");
+        rate.bar.next_order
+    }
+
+    /// All orbits grow by the same, and their first corrections change sign between them.
+    #[test]
+    fn corrections_of_opposite_sign_leave_the_growth_in_the_bar() {
+        let corrections = [-0.02, -0.01, 0.01, 0.02];
+        for delta in [0.02, FAMILY[0], FAMILY[1]] {
+            let without = next_order_of(corrections, [0.0; 4], delta);
+            let with = next_order_of(corrections, [0.3; 4], delta);
+            assert!(
+                (with - without - NEXT_ORDER_MARGIN * 0.3).abs() < 1e-12,
+                "{delta}: {without} {with}"
+            );
+        }
+    }
+
+    /// The line through the growths falls below zero towards the crossover, where only
+    /// the coldest orbit has one.
+    #[test]
+    fn a_negative_growth_of_the_fit_takes_nothing_from_the_bar() {
+        for corrections in [[0.02; 4], [-0.02; 4]] {
+            let without = next_order_of(corrections, [0.0; 4], 0.02);
+            let with = next_order_of(corrections, [0.0, 0.0, 0.0, 0.5], 0.02);
+            assert!((without - NEXT_ORDER_MARGIN * 0.02).abs() < 1e-12);
+            assert_eq!(with, without);
+            let colder = FAMILY[3];
+            let grown = next_order_of(corrections, [0.0, 0.0, 0.0, 0.5], colder);
+            assert!(grown > next_order_of(corrections, [0.0; 4], colder) + 0.5);
+        }
     }
 }

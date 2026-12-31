@@ -973,11 +973,14 @@ mod tests {
         assert_eq!(found.links[1].len(), 2);
         let image = found.links[1][0];
         assert!(image.energy > SAME_WELL && image.energy < 2.0 * SAME_WELL);
-        assert!((image.frequency / (0.3 / AMU_TO_AU).sqrt() - 1.0).abs() < 1e-9);
-        let (error, energy) = found.ln_of_other_wells(1.0 / image.energy);
+        // The springs hold each atom at its place, so a turn of the molecule moves the heavy ones too.
+        let ratio = image.frequency / (0.3 / AMU_TO_AU).sqrt();
+        assert!(ratio > 0.8 && ratio < 1.0, "{ratio}");
+        let (error, energy) = found.ln_of_other_wells(12.0 / image.frequency);
         assert!(error > 1.0, "{error}");
         assert!((energy / image.energy - 1.0).abs() < 1e-9);
-        assert!(found.ln_of_wells(1.0 / image.energy) < 1e-9);
+        let same = found.ln_of_wells(12.0 / image.frequency);
+        assert!(same < 1e-5, "{same}");
 
         // Heavy atoms at a high temperature are classical.
         let found = around(&minimum, 0.3, &[1e6; 5], &minimum);

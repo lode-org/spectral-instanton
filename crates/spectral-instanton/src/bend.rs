@@ -3598,7 +3598,8 @@ mod tests {
 
         // Lost from the middle on until it gives up.
         surface.calls = start;
-        surface.lost = vec![start + once / 2..u64::MAX];
+        let rest = start + once / 2..u64::MAX;
+        surface.lost = vec![rest];
         let lost = light(&mut surface, 1.0).map(|found| found.0);
         assert!(lost.as_ref().is_err_and(is_unfinished), "{lost:?}");
         let window = start + once / 2..surface.calls;

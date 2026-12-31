@@ -1,0 +1,1 @@
+`golden-rule` at a fixed energy could print a lowest level below that of both states, where the energy of the thermal rate turns in a dip. The search for the level now goes on to at most four colder temperatures there.

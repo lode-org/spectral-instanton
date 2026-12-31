@@ -2270,10 +2270,10 @@ impl Molecule {
             .map(|(now, before)| now - before)
     }
 
-    /// Error of the logarithm of the rate from the minimum of an engine, or the refusal of a
-    /// geometry that is not the minimum at this temperature. The energy of a quadratic surface
-    /// is already the one of its minimum, and the error is that of the vibrations there and at the
-    /// crossing point.
+    /// Error of the logarithm of the rate from the minimum of an engine, however large it is, or
+    /// the refusal of a geometry that is not the minimum at this temperature. The energy of a
+    /// quadratic surface is already the one of its minimum, and the error is that of the vibrations
+    /// there and at the crossing point.
     fn minimum_error(&self, beta: f64) -> Result<f64, SiError> {
         self.require_reactant_bend(beta)?;
         self.minimum_error_beside_the_bend(beta)
@@ -2292,12 +2292,26 @@ impl Molecule {
         } = &self.reactant;
         let masses = coordinate_masses(&self.masses_amu);
         minimum_offset(&self.minimum, gradient, hessian, &masses, beta, true)?;
-        let remedies = engines.states[0].borrow().remedies();
-        engines
-            .left
-            .small_error(beta)
-            .map(|error| error + onto_line)
-            .map_err(|error| remedies.added_to_error(error))
+        engines.left.error(beta).map(|error| error + onto_line)
+    }
+
+    /// The part of [`Self::minimum_error`] from noise that is large enough to be named in a
+    /// warning and to count in `noise_bar`, and zero elsewhere.
+    fn unsure_minimum(&self, beta: f64) -> f64 {
+        let engines = self.engines.as_ref();
+        engines.map_or(0.0, |engines| engines.left.large(beta))
+    }
+
+    fn minimum_warning(&self, beta: f64) -> Option<String> {
+        let unsure = self.unsure_minimum(beta);
+        (unsure > 0.0).then(|| {
+            format!(
+                "the noise of the forces hides where the minimum of the reactant is, which can \
+                 change the rate by a factor of {:.2}. noise_bar contains that, and forces with \
+                 less noise make it smaller",
+                exp_certified(unsure)
+            )
+        })
     }
 
     /// The softest bend of a straight reactant at its minimum.
@@ -3248,7 +3262,7 @@ impl Molecule {
                         error: error
                             .map(|error| error + open_seam)
                             .filter(|error| error.is_finite()),
-                        noise,
+                        noise: noise.map(|noise| noise + self.unsure_minimum(beta)),
                         beta,
                         next_order: None,
                         remainder: 0.0,
@@ -3781,6 +3795,7 @@ impl Molecule {
                 // The vibrations of the minimum are in the density of states too, with at most the
                 // weight that they have here.
                 let left = 2.0 * self.minimum_error(flux.at.beta)?;
+                let of_minimum = 2.0 * self.unsure_minimum(flux.at.beta);
                 let along = self.deviation_by_path(&flux.path);
                 // `noise_bar` has this noise.
                 let certain = along.and_then(|along| {
@@ -3822,7 +3837,7 @@ impl Molecule {
                         .map(|error| error + rest)
                         .filter(|error| error.is_finite()),
                     // `flux.error` has the part of the width already.
-                    noise: noise.map(|noise| noise + flux.at.error_by_width()),
+                    noise: noise.map(|noise| noise + flux.at.error_by_width() + of_minimum),
                     measured: None,
                     beta: flux.at.beta,
                     next_order: Some(flux.at.next_order),
@@ -3873,6 +3888,7 @@ impl Molecule {
                     let twice = energy > channel.bond_crossing();
                     solved.take_overlap(overlap, coupling, twice);
                     if solved.passages.is_overlap() {
+                        solved.noise = solved.noise.map(|noise| noise + of_minimum);
                         solved.opposite = None;
                     }
                 }
@@ -4187,7 +4203,10 @@ impl Molecule {
             let of_level = shifted(bar_from_samples(DIRECTIONS, &[deviation, energy_noise[0]]));
             blue_norm2(&[of_level, noise_bar(&[of_samples])])
         });
-        let place = shifted(minimum) + shifted(self.zero_point_noise());
+        // Without a noise the whole distance stays in the other part.
+        let unsure = noise.map_or(0.0, |_| self.unsure_minimum(1.0 / quantum) * quantum);
+        let noise = noise.map(|noise| noise + shifted(unsure));
+        let place = shifted(minimum - unsure) + shifted(self.zero_point_noise());
         Some(Ok(RowOfABond {
             left: decay.error + place,
             decay,
@@ -4274,6 +4293,7 @@ impl Molecule {
                 [
                     row.decay.warning(zero_point),
                     unmeasured,
+                    self.minimum_warning(1.0 / self.frequencies[0]),
                     levels,
                     self.rigid_warning(),
                 ]
@@ -4612,6 +4632,7 @@ impl Molecule {
                 None => UNKNOWN_ERROR.to_string(),
             });
         }
+        warnings.extend(self.minimum_warning(coldest));
         warnings.extend(open_bends(solved).map(|near_line| near_line.warning(&self.elements)));
         warnings.extend(self.open_wells(solved).map(|beta| self.wells_warning(beta)));
         if comes_back(solved) {
@@ -10782,6 +10803,48 @@ mod tests {
         assert!(fixed_energy::csv_cells(&row)
             .iter()
             .any(|cell| says_why(cell)));
+    }
+
+    /// Noise that leaves the minimum uncertain leaves the rate, with a bar that contains it.
+    #[test]
+    fn an_uncertain_minimum_is_in_the_bar_of_the_rate() {
+        let noisy = |left: f64| {
+            let mut molecule = pyramid([LIGHT; 3], true);
+            set_noise(&mut molecule, 1e-9, 1e-9);
+            let beta = 1.0 / (KB_HARTREE * 4_000.0);
+            molecule.engines.as_mut().unwrap().left = saddle::Left::of_a_minimum(left, beta);
+            molecule
+        };
+        let hidden = |warning: &Option<String>| {
+            let warning = warning.as_deref().unwrap_or_default();
+            warning.contains("hides where the minimum of the reactant is")
+        };
+        let [still, small, large] =
+            [0.0, 0.04, 0.3].map(|left| noisy(left).thermal_row(4_000.0, 1e-4));
+        assert_eq!(
+            (small.ln_rate, small.noise_bar),
+            (still.ln_rate, still.noise_bar)
+        );
+        assert!(!hidden(&small.warning));
+        let more = small.ln_rate_error.unwrap() - still.ln_rate_error.unwrap();
+        assert!((more - 0.04).abs() < 1e-9, "{more}");
+
+        assert_eq!(large.ln_rate, still.ln_rate);
+        for (now, before) in [
+            (large.noise_bar, still.noise_bar),
+            (large.ln_rate_error, still.ln_rate_error),
+        ] {
+            let more = now.unwrap() - before.unwrap();
+            assert!((more - 0.3).abs() < 1e-9, "{more}");
+        }
+        assert!(hidden(&large.warning), "{:?}", large.warning);
+
+        let [still_at_energy, at_energy] =
+            [0.0, 0.3].map(|left| noisy(left).energy_row(9.0, None, 1e-4));
+        assert_eq!(at_energy.rate_per_s, still_at_energy.rate_per_s);
+        let more = at_energy.noise_bar.unwrap() - still_at_energy.noise_bar.unwrap();
+        assert!(more > 0.1, "{more}");
+        assert!(hidden(&at_energy.warning), "{:?}", at_energy.warning);
     }
 
     /// Without a minimum of the product no energy is too low for it.

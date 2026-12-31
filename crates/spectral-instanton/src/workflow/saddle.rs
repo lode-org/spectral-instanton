@@ -152,6 +152,24 @@ struct Remainder {
 }
 
 impl Left {
+    /// A minimum that is uncertain by an energy of `size` times the temperature.
+    #[cfg(test)]
+    pub fn of_a_minimum(size: f64, beta: f64) -> Self {
+        Self(Some(Remainder {
+            target: Target::Minimum,
+            here: Vec::new(),
+            beyond: Vec::new(),
+            offset: size / (NOISE_FACTOR * beta),
+            turn: 0.0,
+        }))
+    }
+
+    /// [`Self::error`] where it is large, and zero elsewhere.
+    pub fn large(&self, beta: f64) -> f64 {
+        let error = self.error(beta).ok();
+        error.filter(|error| *error > LARGEST_LEFT).unwrap_or(0.0)
+    }
+
     /// Error of the logarithm of the rate at `beta`: the changes of the energy
     /// and of the vibrations of the stationary point along the steps that are
     /// left.
@@ -182,19 +200,6 @@ impl Left {
         Err(SiError::NonFinite {
             quantity: format!("error of the {}", left.target.name()).into(),
         })
-    }
-
-    /// [`Self::error`] where it is small.
-    pub fn small_error(&self, beta: f64) -> Result<f64, SiError> {
-        let error = self.error(beta)?;
-        let Some(left) = self.0.as_ref().filter(|_| error > LARGEST_LEFT) else {
-            return Ok(error);
-        };
-        Err(SiError::runtime(format!(
-            "{TOO_NOISY} to find the {}: the logarithm of the rate stays uncertain by {error:.2}, \
-             and at most {LARGEST_LEFT} is accepted",
-            left.target.name()
-        )))
     }
 }
 
@@ -1172,8 +1177,9 @@ mod tests {
         let found = search(1.0e-3, [0.02, 0.0, 0.01]).expect("a stationary region");
         let error = found.left.error(beta).expect("a bar that holds it");
         assert!(error > LARGEST_LEFT, "{error}");
-        let reason = found.left.small_error(beta).expect_err("too noisy");
-        assert!(reason.to_string().contains("too noisy"), "{reason}");
+        assert_eq!(found.left.large(beta), error);
+        let near = search(1.0e-7, [0.02, 0.0, 0.01]).expect("saddle").left;
+        assert_eq!(near.large(beta), 0.0);
     }
 
     /// `Σ ½ k (c·(x − saddle))²` over pairs of `c` and `k`.

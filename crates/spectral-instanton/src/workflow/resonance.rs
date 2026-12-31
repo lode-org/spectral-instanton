@@ -432,10 +432,11 @@ pub(super) fn hold_bend_states(config: &WorkflowConfig, rows: &mut [RateRecord])
     }
 }
 
-/// Put the parts of two bends that nothing follows into the bar of `row`. On 294 rows of
-/// models with an exact rate, 217 bars did not hold it without them and every bar did with
-/// them. The rate stays, because the parts have no sign: which way a bend moves the rate
-/// does not show in their sizes. The row stays `ok` as long as its bar says something.
+/// Put the parts of two bends that nothing follows into the bar of `row`. On 291 rows of
+/// models with an exact rate, 209 bars did not hold it without them and one with them, by
+/// 0.14 on a row that is `uncertain`. The rate stays, because the parts have no sign: which
+/// way a bend moves the rate does not show in their sizes. The row stays `ok` as long as its
+/// bar says something.
 ///
 /// Without the parts the row is `uncertain`, and so is a rate that is not that of harmonic
 /// bends.

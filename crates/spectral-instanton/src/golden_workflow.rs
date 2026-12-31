@@ -75,8 +75,8 @@ pub use fixed_energy::EnergyRecord;
 pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
 pub use molecule::{
-    ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource,
-    StraightLevelsRecord, SurfaceFitRecord, SurfacesConfig,
+    ChannelRecord, EngineConfig, LevelMeanRecord, LevelsRecord, MoleculeSummary, StatesSource,
+    SurfaceFitRecord, SurfacesConfig,
 };
 pub use fourth_order::FourthOrders;
 pub use near_line::{AlmostStraight, NearLine};
@@ -764,7 +764,10 @@ pub struct GoldenRecord {
     pub level_mean: Option<LevelMeanRecord>,
     /// The instanton beside the rate of a straight molecule of three atoms from its levels.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub straight_levels: Option<StraightLevelsRecord>,
+    pub straight_levels: Option<LevelsRecord>,
+    /// The same for a bent molecule of three atoms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bent_levels: Option<LevelsRecord>,
     /// What the rate leaves out, for the states of a potlibc surface.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<ReachRecord>,
@@ -1202,6 +1205,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         level_mean: None,
         ln_rate_range: None,
         straight_levels: None,
+        bent_levels: None,
         target_met: None,
         reach: None,
         state_sum: None,
@@ -1419,7 +1423,7 @@ impl Table {
         };
         let mut table = Self { columns, rows };
         if let GoldenResults::Temperatures(records) = results {
-            let beside = |row: &GoldenRecord| match (&row.level_mean, &row.straight_levels) {
+            let beside = |row: &GoldenRecord| match (&row.level_mean, row.levels_of_three()) {
                 (Some(mean), _) => Some(mean.ln_instanton_rate),
                 (_, Some(levels)) if levels.refusal.is_none() => Some(levels.ln_instanton_rate),
                 _ => None,

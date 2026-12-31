@@ -456,7 +456,7 @@ impl Grid {
 }
 
 /// `n x n` kinetic energy on equidistant points.
-fn kinetic(n: usize, step: f64, mass: f64) -> Array2<f64> {
+pub(super) fn kinetic(n: usize, step: f64, mass: f64) -> Array2<f64> {
     let scale = 1.0 / (2.0 * mass * step * step);
     Array2::from_shape_fn((n, n), |(i, j)| match i.abs_diff(j) {
         0 => scale * std::f64::consts::PI.powi(2) / 3.0,
@@ -466,7 +466,7 @@ fn kinetic(n: usize, step: f64, mass: f64) -> Array2<f64> {
 
 /// Associated Legendre functions of the order `k` on the nodes, one function in a row, with the
 /// root of the weight. They are orthonormal on the nodes.
-fn legendre(k: usize, cosines: &[f64], weights: &[f64]) -> Array2<f64> {
+pub(super) fn legendre(k: usize, cosines: &[f64], weights: &[f64]) -> Array2<f64> {
     let count = cosines.len() - k;
     let mut table = Array2::zeros((count, cosines.len()));
     let first: f64 = (1..=k)
@@ -505,7 +505,7 @@ struct Surface {
 }
 
 /// A thread for each block of columns of the product `left^T right`.
-fn product(left: &Array2<f64>, right: &Array2<f64>) -> Array2<f64> {
+pub(super) fn product(left: &Array2<f64>, right: &Array2<f64>) -> Array2<f64> {
     let mut out = Array2::zeros((left.ncols(), right.ncols()));
     let width = right.ncols().div_ceil(rayon::current_num_threads()).max(1);
     let blocks: Vec<_> = out

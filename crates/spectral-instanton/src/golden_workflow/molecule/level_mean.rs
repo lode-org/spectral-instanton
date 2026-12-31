@@ -296,7 +296,7 @@ impl Molecule {
             let (row, paths) = row(self.modes() != 1);
             let row = row.with_state_sum(self.state_sum(beta), self.straight_and_light(), started);
             return (
-                self.with_levels_of_a_line(row, beta, coupling, calls_before, started),
+                self.with_levels(row, beta, coupling, calls_before, started),
                 paths,
             );
         }

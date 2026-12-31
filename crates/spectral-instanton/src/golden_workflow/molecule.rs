@@ -5,6 +5,7 @@
 //! minimum often reaches several crossing points that are rearrangements of the one in the
 //! file. The rate is the sum over them, and isotopes can make some of them different.
 
+mod bent_levels;
 mod bridge_factor;
 mod engine_line;
 pub(super) mod third_state;
@@ -100,11 +101,12 @@ use inverted::FittedMolecule;
 use lower_well::LowerWell;
 pub use inverted::SurfaceFitRecord;
 pub use level_mean::LevelMeanRecord;
-use straight_levels::StraightLevels;
-pub use straight_levels::StraightLevelsRecord;
+use straight_levels::LevelRates;
+pub use straight_levels::LevelsRecord;
 
-/// Mass between those of deuterium and tritium, in atomic mass units.
+/// Mass between those of deuterium and tritium, in atomic mass units, and one above tritium.
 const HEAVIER_THAN_DEUTERIUM: f64 = 2.5;
+const HEAVIER_THAN_TRITIUM: f64 = 3.5;
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
 const GRADIENT_ERROR: f64 = 3e-6;
 /// Hessians of an engine along a path. The largest order takes 34, and two elements on each
@@ -1270,9 +1272,10 @@ struct Engines {
     fit: RefCell<Option<FittedMolecule>>,
     /// The straight lines from the minimum to the hops of the rows.
     lines: RefCell<Vec<KnownLine>>,
-    /// The rates from the levels of a straight molecule, once a row needed them, and the inverse
-    /// temperatures of all rows that share them.
-    straight: RefCell<Option<Result<StraightLevels, SiError>>>,
+    /// The rates from the levels of a straight and of a bent molecule, once a row needed them, and
+    /// the inverse temperatures of all rows that share them.
+    straight: RefCell<Option<Result<LevelRates, SiError>>>,
+    bent: RefCell<Option<Result<LevelRates, SiError>>>,
     betas: RefCell<Vec<f64>>,
 }
 
@@ -1298,6 +1301,7 @@ impl Engines {
             fit: RefCell::new(None),
             lines: RefCell::new(Vec::new()),
             straight: RefCell::new(None),
+            bent: RefCell::new(None),
             betas: RefCell::new(Vec::new()),
         }
     }
@@ -2757,9 +2761,8 @@ impl Molecule {
             Some((Err(unsure), _)) => Some(unsure),
             None => None,
         };
-        // The levels of a straight molecule are its rate, and the instanton is beside them.
-        let has_levels =
-            check && matches!(self.straight_levels(beta), Some((_, Ok(_)))) && prepared.is_ok();
+        // The levels of a straight or a bent molecule are its rate, and the instanton is beside them.
+        let has_levels = check && matches!(self.levels(beta), Some((_, Ok(_)))) && prepared.is_ok();
         let (mut solved, mut classical) = match &prepared {
             Err(error) => (Err(NoResult::from(error.clone())), Err(error.clone())),
             Ok((channels, partition, left, at_minimum)) => {
@@ -3039,6 +3042,7 @@ impl Molecule {
             time_integral: unknown.map(|unsure| TimeIntegralRecord::new(&Err(unsure), None, beta)),
             level_mean: None,
             straight_levels: None,
+            bent_levels: None,
             reach,
             state_sum: None,
             level_average: None,
@@ -4367,24 +4371,26 @@ impl Molecule {
         joined(warnings)
     }
 
-    /// Why a rate at a temperature is not sure for a bent molecule of three atoms with a hydrogen or
-    /// deuterium atom on engines. Of 28 such rates with an error within a factor of 2, 9 had the
-    /// exact one outside it.
+    /// Why a rate at a temperature is not sure for a bent molecule of three atoms with an isotope of
+    /// hydrogen on engines, when it is not from the levels. Of 28 such rates with an error within a
+    /// factor of 2, 10 had the exact one outside it, and with tritium 2 of 33.
     fn bent_and_light(&self) -> Option<String> {
-        (self.has_light_atoms() && !self.is_straight()).then(|| light_atoms("bent"))
+        (self.has_atom_below(HEAVIER_THAN_TRITIUM) && !self.is_straight())
+            .then(|| light_atoms("bent", "hydrogen, deuterium or tritium"))
     }
 
     /// The same for a straight molecule whose sum over the quantum states is over the harmonic
     /// partition function of the reactant.
     fn straight_and_light(&self) -> Option<String> {
-        (self.has_light_atoms() && self.is_straight()).then(|| light_atoms("straight"))
+        (self.has_atom_below(HEAVIER_THAN_DEUTERIUM) && self.is_straight())
+            .then(|| light_atoms("straight", "hydrogen or deuterium"))
     }
 
-    /// Whether three atoms on engines have a hydrogen or deuterium atom.
-    fn has_light_atoms(&self) -> bool {
+    /// Whether three atoms on engines have one that is lighter than `limit`.
+    fn has_atom_below(&self, limit: f64) -> bool {
         self.engines.is_some()
             && self.elements.len() == 3
-            && (self.masses_amu.iter()).any(|mass| *mass < HEAVIER_THAN_DEUTERIUM)
+            && self.masses_amu.iter().any(|mass| *mass < limit)
     }
 
     /// The rate takes the rigid motions out of the gradients. Without a word a net force would
@@ -5252,9 +5258,9 @@ fn named(error: SiError) -> SiError {
 }
 
 /// Why the error of a rate does not hold for three atoms with hydrogen or deuterium.
-fn light_atoms(shape: &str) -> String {
+fn light_atoms(shape: &str, atoms: &str) -> String {
     format!(
-        "the molecule is {shape} and has three atoms, one of them hydrogen or deuterium. The error \
+        "the molecule is {shape} and has three atoms, one of them {atoms}. The error \
          does not have all that such light atoms change, and the exact rate can lie outside it"
     )
 }

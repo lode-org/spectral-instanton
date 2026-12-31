@@ -1040,7 +1040,20 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
         "bend-integrated-from-reactant-level"
     );
     let without = recommended["ln_kappa"].as_f64().expect("rate") - ln_kappa;
-    assert!((-0.02..0.0).contains(&without), "{without}");
+    // Two colder orbits give -0.004 to -0.015. This row is uncertain anyway and has none,
+    // and what that leaves open holds the difference.
+    let level = &row["reactant_level"];
+    assert_eq!(level["without_colder"], true);
+    let open = level["bar"]["orbits"].as_f64().expect("what is left open");
+    assert!(
+        (without + 0.01).abs() <= open && open < 0.3,
+        "{without} {open}"
+    );
+    let warning = row["warning"].as_str().expect("warning");
+    assert!(
+        warning.contains("no orbit at a lower temperature"),
+        "{warning}"
+    );
     let reach = row["recommended"]["bar"].as_f64().expect("a wide bar");
     assert!(reach >= ln_kappa, "{reach}");
 

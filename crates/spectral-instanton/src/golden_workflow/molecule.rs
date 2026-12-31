@@ -5126,6 +5126,8 @@ pub(super) struct Channel<'a> {
     nearby: RefCell<NearbyHessians>,
     /// Paths of the engines that have unstable fluctuations.
     refused: RefCell<RefusedPaths>,
+    /// The mesh on which a search between engines went on to higher temperatures, by `beta`.
+    hotter: RefCell<Vec<Hotter>>,
     /// Why the last temperature without an instanton has none.
     without_path: RefCell<Option<String>>,
     /// The last temperature, as `beta`, whose first path was not the lowest one.
@@ -5140,6 +5142,14 @@ pub(super) struct Channel<'a> {
     shifts: RefCell<Vec<(f64, Option<f64>)>>,
     /// Calls of the engines for these shifts.
     searched: Cell<Cost>,
+}
+
+/// The higher temperatures that were searched on one mesh, after no path was found at `beta`.
+#[derive(Clone, Copy, Debug)]
+struct Hotter {
+    beta: f64,
+    elements: usize,
+    temperatures: i32,
 }
 
 /// Whether the lowest level of the product is on the other side of that of the reactant than its
@@ -5464,6 +5474,7 @@ impl<'a> Channel<'a> {
                 }]
             })),
             refused: RefCell::default(),
+            hotter: RefCell::default(),
             without_path: RefCell::default(),
             second: RefCell::new(None),
             judged: RefCell::default(),
@@ -6209,6 +6220,7 @@ impl<'a> Channel<'a> {
         *self.second.borrow_mut() = None;
         self.judged.borrow_mut().clear();
         *self.refused.borrow_mut() = RefusedPaths::default();
+        self.hotter.borrow_mut().clear();
     }
 
     /// A hop at the crossing point and the turning points of the free fall from there.
@@ -7416,6 +7428,9 @@ impl ThermalPaths for Channel<'_> {
             return Err(refusal);
         }
         self.refused.borrow_mut().begin();
+        let elements = ElementLengths::of(options).count();
+        let is_coarser = |known: &Hotter| known.beta != beta || known.elements < elements;
+        self.hotter.borrow_mut().retain(is_coarser);
         // A finer mesh does not change which path is the right one.
         if let Some(SecondPath::Missing(error)) = self.second(beta) {
             return Err(error);
@@ -7469,8 +7484,21 @@ impl ThermalPaths for Channel<'_> {
                 .map_err(|_| refusal.clone());
         } else if alone && found.is_err() {
             let hotter = |step: i32| beta / COOLING.powi(step);
-            let warm = (1..=COOLING_STEPS)
+            // With engines each finer mesh takes several times as long. One mesh goes on to the
+            // higher temperatures, and the finer ones search at `beta` alone. Of 1280 molecules of
+            // three and four atoms with a rate, two had it from a finer mesh, and both like this. A
+            // way back from a higher temperature that only a finer mesh has is not found.
+            let searched = self.higher_temperatures(beta).is_some();
+            let steps = if searched { 0 } else { COOLING_STEPS };
+            let warm = (1..=steps)
                 .find(|step| solve(self.first_starts(hotter(*step)), hotter(*step)).is_ok());
+            if self.molecule.engines.is_some() && !searched {
+                self.hotter.borrow_mut().push(Hotter {
+                    beta,
+                    elements,
+                    temperatures: warm.unwrap_or(steps),
+                });
+            }
             for step in (0..warm.unwrap_or(0)).rev() {
                 let Some(last) = self.next_start(hotter(step)) else {
                     break;
@@ -7497,6 +7525,12 @@ impl ThermalPaths for Channel<'_> {
 
     fn gives_up(&self) -> bool {
         self.for_levels
+    }
+
+    fn higher_temperatures(&self, beta: f64) -> Option<(i32, usize)> {
+        let known = self.hotter.borrow();
+        let own = known.iter().find(|known| known.beta == beta)?;
+        Some((own.temperatures, own.elements))
     }
 
     fn log_internal_flux(&self, path: &LobattoGoldenRate, beta: f64) -> f64 {
@@ -8230,6 +8264,81 @@ mod tests {
             let gap = (row.ln_rate.unwrap() - ln_rate).abs();
             assert!(gap < 1e-3, "{kelvin}: {gap:e}");
         }
+    }
+
+    /// Both engines fail at every geometry, so each search ends at its first calls. There are four
+    /// at the temperature of the row, one on each mesh, and six at higher ones.
+    #[test]
+    fn higher_temperatures_without_a_path_are_not_searched_again_on_finer_elements() {
+        let mut molecule = pyramid([LIGHT; 3], true);
+        for state in &mut molecule.engines.as_mut().unwrap().states {
+            let fails: EngineEval = Box::new(|_: &[f64]| Err(SiError::runtime("no energy")));
+            *state = RefCell::new(RgpotGate::new(fails));
+        }
+        let calls = || molecule.engines.as_ref().unwrap().calls();
+        let beta = 1.0 / (KB_HARTREE * 300.0);
+        let coupling = 1e-4;
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let options = channel.options(beta);
+        let search = || {
+            let before = calls();
+            let starts = channel.first_starts(beta);
+            let found = channel.search(starts, beta, coupling, &options, true);
+            assert!(found.is_err());
+            calls() - before
+        };
+        // The first one also asks for the well of the product, which the molecule keeps.
+        search();
+        let one = search();
+        assert!(one > 0);
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let before = calls();
+        let reason = instanton(channel, beta, coupling).unwrap_err().to_string();
+        assert_eq!(calls() - before, 10 * one, "{one} {reason}");
+        assert!(reason.starts_with("no rate on 16 elements"), "{reason}");
+        let tried =
+            "Meshes tried at this temperature: 4. Higher temperatures tried: 6, on 4 elements";
+        assert!(reason.ends_with(tried), "{reason}");
+    }
+
+    /// The engines fail far from the crossing point, where the path of the row goes and those of
+    /// higher temperatures do not. So there is a path to start from, and no way back.
+    #[test]
+    fn a_refusal_without_a_way_back_says_how_many_temperatures_were_tried() {
+        let whole = pyramid([LIGHT; 3], true);
+        let beta = 1.0 / (KB_HARTREE * 200.0);
+        let reach = |step: i32| {
+            let channel = &whole.channels(Rotation::Without).unwrap()[0];
+            let path = instanton(channel, beta / COOLING.powi(step), 1e-4).unwrap();
+            let ends = [path.orbit.turning_reactant(), path.orbit.turning_product()];
+            let far = ends.map(|end| largest_stretch(&whole.crossing, end));
+            far[0].max(far[1])
+        };
+        let limit = 0.5 * (reach(0) + reach(4));
+        let mut molecule = pyramid([LIGHT; 3], true);
+        for state in &mut molecule.engines.as_mut().unwrap().states {
+            let crossing = whole.crossing.clone();
+            let none: EngineEval = Box::new(|_: &[f64]| unreachable!());
+            let mut everywhere = state.replace(RgpotGate::new(none));
+            let near: EngineEval = Box::new(move |x: &[f64]| {
+                if largest_stretch(&crossing, x) > limit {
+                    return Err(SiError::runtime("no energy"));
+                }
+                everywhere.one(x)
+            });
+            *state = RefCell::new(RgpotGate::new(near));
+        }
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let reason = instanton(channel, beta, 1e-4).unwrap_err().to_string();
+        let (tried, elements) = channel.higher_temperatures(beta).unwrap();
+        assert!(
+            tried < COOLING_STEPS && elements == 4,
+            "{tried} {elements}: {reason}"
+        );
+        assert!(
+            reason.contains("Meshes tried at this temperature: 4."),
+            "{reason}"
+        );
     }
 
     /// Both quadratic surfaces curve down here, too much for a path as long as the thermal

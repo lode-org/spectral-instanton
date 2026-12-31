@@ -294,6 +294,12 @@ trait ThermalPaths {
         false
     }
 
+    /// How many higher temperatures the last search for the path at `beta` went on to, and on how
+    /// many elements. `None` when it did not.
+    fn higher_temperatures(&self, _beta: f64) -> Option<(i32, usize)> {
+        None
+    }
+
     /// `ln(k Z)` of a path without its free motions as a rigid body.
     fn log_internal_flux(&self, path: &LobattoGoldenRate, _beta: f64) -> f64 {
         path.log_rate_times_zr
@@ -1041,7 +1047,8 @@ fn instanton(
 ) -> Result<LobattoGoldenRate, SiError> {
     let options = model.options(beta);
     let mut may_be_found = false;
-    on_a_fine_mesh(
+    let mut meshes = 0;
+    let found = on_a_fine_mesh(
         ElementLengths::of(&options),
         FINE_ENOUGH,
         |elements, steps| {
@@ -1050,6 +1057,7 @@ fn instanton(
                 ..options.clone()
             };
             let (found, finer) = path_on(model, beta, coupling, elements, options);
+            meshes += 1;
             let unfound = matches!(
                 found,
                 Err(SiError::Golden(
@@ -1068,7 +1076,16 @@ fn instanton(
             (found, finer)
         },
         |rate| rate.error.of_elements().unwrap_or(f64::INFINITY),
-    )
+    );
+    found.map_err(|error| match model.higher_temperatures(beta) {
+        Some((higher, elements)) if refusal_kind(&error) == "numerical-refusal" => {
+            SiError::runtime(format!(
+                "{error}. Meshes tried at this temperature: {meshes}. Higher temperatures tried: \
+                 {higher}, on {elements} elements"
+            ))
+        }
+        _ => error,
+    })
 }
 
 /// Share of the thermal time on the reactant at the start, from two lines with the slopes of

@@ -1,0 +1,1 @@
+`any-coupling` counts only the well of the reactant that the file of the states lists, in the rate and in the partition function. It names each further well in `warning`, and the error has what that well can change. A row where this is more than a tenth of the rate is `approximate`.

@@ -197,7 +197,7 @@ fn a_bent_molecule_without_levels_is_approximate_with_a_light_atom_only() {
         let warning = row["warning"].as_str().unwrap_or_default();
         warning.contains("the molecule is bent and has three atoms")
     };
-    let light = row("bent-light-molecule", [2.014, 12.0, 15.995]);
+    let light = row("bent-light-molecule", [2.014, 15.995, 15.995]);
     let refusal = light["bent_levels"]["refusal"]["reason"].as_str();
     assert!(
         refusal.unwrap_or_default().contains("functions"),

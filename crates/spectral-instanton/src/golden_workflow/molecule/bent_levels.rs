@@ -14,7 +14,7 @@
 use ndarray::{concatenate, s, Array1, Array2, Axis};
 use rayon::prelude::*;
 
-use super::straight_levels::{Ask, Gaps, LevelRates, OfLevels, Trace, LARGEST_ERROR, REACTANT};
+use super::straight_levels::{Ask, Gaps, LevelRates, OfLevels, Trace, REACTANT};
 use super::*;
 use crate::family_inversion::Spline;
 use crate::golden_workflow::three_atoms::{kinetic, legendre, product};
@@ -37,8 +37,9 @@ struct Basis {
 const fn basis(room: f64, contracted: f64) -> Basis {
     Basis { room, contracted }
 }
-/// The basis that shows the error, the one of the rate, and a larger one for a rate whose error is
-/// too large. The second row is for a light atom that stays, which has fewer levels.
+/// The basis that shows the error of the polynomial, the one that shows the error of the last one and
+/// has the part of the rotation, and the one of the rate. The second row is for a light atom that
+/// stays, which has fewer levels.
 const BASES: [[Basis; 3]; 2] = [
     [
         basis(0.016, 0.004),
@@ -58,8 +59,8 @@ const WALL: f64 = 0.02;
 const BENDS_ABOVE: f64 = 0.015;
 /// Levels up to this energy above `room` shift with the angular momentum.
 const TURNING_ABOVE: f64 = 0.008;
-/// Most states of one surface.
-const MOST_STATES: usize = 5000;
+/// Most states of one surface. The levels of so many take about 5 minutes on one core.
+const MOST_STATES: usize = 8000;
 /// Degrees of the polynomial of the rate and of its check, and places it can choose among.
 const DEGREES: [usize; 2] = [8, 6];
 const MOST_CHOICES: usize = 5000;
@@ -411,7 +412,7 @@ impl Region {
         let [minimum, crossing] = [triangle.minimum, triangle.crossing].map(as_angle);
         let hop = ask(0, triangle.crossing)?;
         let top = hop + 0.5 * (triangle.soft[0] + triangle.soft[1]) + 0.003;
-        let highest = top + bases[1].room;
+        let highest = top + bases[2].room;
         let ends = [
             [
                 (minimum[0] - BEFORE).max(SHORTEST[0]),
@@ -483,6 +484,7 @@ impl Region {
             });
             own.map(|i| energies[*i]).fold(f64::INFINITY, f64::min)
         };
+        // Higher levels have no weight at the temperatures of a rate.
         let highest = self.top + self.bases[1].room;
         let last_bond = |_: usize, b: usize| b + 1 == away;
         let last_apart = |a: usize, _: usize| a + 1 == apart;
@@ -494,7 +496,7 @@ impl Region {
         }
         if lowest_at(0, &last_apart) < highest {
             return Err(SiError::value(
-                "the reactant comes apart below the highest energy of the levels",
+                "the reactant comes apart below the energy up to which its levels count",
             ));
         }
         straight_levels::require_opening(lowest_at(1, &last_apart))?;
@@ -514,7 +516,8 @@ impl Region {
         match self.inside[0].iter().filter(is_lowest).count() {
             1 => Ok(()),
             _ => Err(SiError::value(
-                "the reactant has more than one minimum below the highest energy of the levels",
+                "the reactant has more than one minimum below the energy up to which its levels \
+                 count",
             )),
         }
     }
@@ -750,20 +753,22 @@ impl Region {
         let betas = groups.concat();
         let ratio = |[one, other, _]: Trace| one - other;
         let [fewer, own, more] = self.bases;
-        let levels = self.both(0, own)?;
-        let mut best = self.traces([&levels[0], &levels[1]], &betas)?;
-        let (mut turns, mut from) = (Vec::with_capacity(betas.len()), 0);
-        for group in groups {
-            turns.extend(self.turns(&levels, &best[from..from + group.len()], group)?);
-            from += group.len();
-        }
-        drop(levels);
         let of = |degree: usize, basis: Basis| {
             let levels = self.both(degree, basis)?;
             self.traces([&levels[0], &levels[1]], &betas)
         };
+        // The largest basis is first, so a molecule with too many functions ends here.
+        let best = of(0, more)?;
+        let levels = self.both(0, own)?;
+        let check = self.traces([&levels[0], &levels[1]], &betas)?;
+        let (mut turns, mut from) = (Vec::with_capacity(betas.len()), 0);
+        for group in groups {
+            turns.extend(self.turns(&levels, &check[from..from + group.len()], group)?);
+            from += group.len();
+        }
+        drop(levels);
         let (smaller, lower) = (of(0, fewer)?, of(1, fewer)?);
-        let rate = |i: usize, best: &[Trace], check: &[Trace]| OfLevels {
+        let rate = |i: usize| OfLevels {
             log: ratio(best[i]) + turns[i],
             parts: [
                 (ratio(best[i]) - ratio(check[i])).abs(),
@@ -772,22 +777,7 @@ impl Region {
             ],
             rotation: Some(turns[i]),
         };
-        let all = |best: &[Trace], check: &[Trace]| -> Vec<OfLevels> {
-            (0..betas.len()).map(|i| rate(i, best, check)).collect()
-        };
-        let found = all(&best, &smaller);
-        let is_open = |rate: &OfLevels| {
-            rate.error() > LARGEST_ERROR && rate.error() - rate.parts[0] <= LARGEST_ERROR
-        };
-        if !found.iter().any(is_open) {
-            return Ok(found);
-        }
-        // A larger basis with too many functions leaves the error as it is.
-        let Ok(larger) = of(0, more) else {
-            return Ok(found);
-        };
-        let check = std::mem::replace(&mut best, larger);
-        Ok(all(&best, &check))
+        Ok((0..betas.len()).map(rate).collect())
     }
 }
 

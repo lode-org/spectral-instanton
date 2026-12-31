@@ -673,6 +673,7 @@ fn apply(
             Formula::BendIntegrated | Formula::UniformBendIntegrated => {
                 Formula::BendIntegratedFromReactantLevel
             }
+            Formula::BendAveraged => Formula::BendAveraged,
             _ => Formula::FromReactantLevel,
         };
     }

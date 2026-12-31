@@ -1102,6 +1102,7 @@ pub(super) fn finish(
 ) {
     let base = Base::of(row);
     let straightens = crossover::straightening_shift(row);
+    let averaged = crossover::is_averaged(row);
     let Some(summary) = &mut row.anharmonic else {
         return;
     };
@@ -1257,7 +1258,13 @@ pub(super) fn finish(
     summary.bar.numerical = Some(numerical);
     summary.bar.next_order = Some(next_order);
     summary.bar.resummation = Some(resummation);
-    summary.warning = if let Some(shift) = straightens {
+    summary.warning = if averaged {
+        Some(
+            "the recommended rate is averaged over the bend and the turn of the saddle, and this \
+             correction has the bend to first order only"
+                .to_string(),
+        )
+    } else if let Some(shift) = straightens {
         Some(format!(
             "a bend of the orbit is soft, because the orbit is near the temperature where it \
              straightens. The integral over the bend moves the recommended rate by {shift:+.2}, and \
@@ -1584,6 +1591,10 @@ mod tests {
         assert_eq!((moved.formula_ln_kappa, moved.ln_kappa), (Some(1.0), None));
         let warning = moved.warning.expect("the bend is soft");
         assert!(warning.contains("by -0.20"), "{warning}");
+        let averaged = finished(Formula::BendAveraged);
+        assert_eq!(averaged.ln_kappa, None);
+        let warning = averaged.warning.expect("the bend is soft");
+        assert!(warning.contains("averaged over the bend"), "{warning}");
         let held = finished(Formula::Plain);
         assert_eq!((held.ln_kappa, held.warning), (Some(1.1), None));
     }

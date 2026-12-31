@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use super::*;
-use crate::workflow::crossover::Recommendation;
-use crate::workflow::{refused, CouplingSummary, StraighteningSummary};
+use crate::workflow::crossover::{self, Recommendation};
+use crate::workflow::{refused, BendAverageSummary, CouplingSummary, StraighteningSummary};
 
 fn row(bar: f64) -> RateRecord {
     let mut row = refused(60.0, SiError::runtime("none"), Instant::now());
@@ -59,6 +59,25 @@ fn the_shift_and_its_bar_go_into_the_recommended_rate() {
     let untouched = applied(0.2, energies(0.0, 0.1, false));
     let best = untouched.recommended.expect("rate");
     assert_eq!((best.formula, best.ln_kappa), (Formula::Plain, 80.0));
+}
+
+#[test]
+fn an_averaged_rate_from_the_level_up_stays_the_averaged_one() {
+    let mut row = row(0.2);
+    row.status = "ok";
+    row.refusal = None;
+    row.ln_kappa = Some(90.0);
+    row.bend_average = Some(BendAverageSummary {
+        ln_kappa: Some(80.0),
+        ..Default::default()
+    });
+    row.recommended.as_mut().expect("rate").formula = Formula::BendAveraged;
+    let mut level = LevelSummary::default();
+    apply(&mut row, &mut level, energies(-0.5, 0.1, false), 0.0, false);
+    let best = crossover::best(&row).expect("rate");
+    assert_eq!(best.ln_kappa, 79.5);
+    assert!((best.bar.expect("bar") - 0.31).abs() < 1.0e-15);
+    assert!(crossover::is_averaged(&row));
 }
 
 #[test]

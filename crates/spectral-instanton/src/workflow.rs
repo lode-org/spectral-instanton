@@ -497,6 +497,11 @@ pub struct RateRecord {
     /// saddle, or straight beside a bent one. `None` where both have one shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub straightening: Option<StraighteningSummary>,
+    /// The rate averaged over the bend of a saddle that can become straight. `None`
+    /// where the soft modes of the row are too stiff to matter, where the saddle has
+    /// no straight shape within reach, and away from the crossover temperature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bend_average: Option<BendAverageSummary>,
     /// The rate integrated over an internal rotation and the Gaussian rate,
     /// side by side. `None` when the configuration names no rotation.
     pub internal_rotation: Option<RotationSummary>,
@@ -882,6 +887,29 @@ pub struct StraighteningSummary {
     pub evaluations: UniformCalls,
     /// Why there is no shift.
     pub refusal: Option<String>,
+}
+
+/// See [`crate::bend_average`].
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BendAverageSummary {
+    pub ln_kappa: Option<f64>,
+    pub bar: BendAverageBar,
+    /// Why there is no such rate.
+    pub refusal: Option<String>,
+}
+
+/// An estimate, not a bound.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BendAverageBar {
+    pub total: Option<f64>,
+    /// The first correction in `ħ` along the barrier.
+    pub next_order: Option<f64>,
+    /// What the quantum fluctuations of the bend about its centroid change.
+    pub smearing: Option<f64>,
+    /// The points along the bend and the end of the path.
+    pub path: Option<f64>,
+    /// What a light atom that goes over between heavy ones can add to any rate from an orbit.
+    pub skew: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1598,6 +1626,7 @@ fn run_surface(
                         bend: None,
                         bend_estimate: None,
                         straightening: None,
+                        bend_average: None,
                         total_evaluations: None,
                         internal_rotation: None,
                         anharmonic: None,
@@ -3223,13 +3252,12 @@ fn run_rows<P: Pes>(
                 previous = monitor(pes);
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }
-            if same_shape {
-                if crate::cold::leave::is_near_a_line(pes, &system, beta, coeff, *k_count, *map)
+            if same_shape
+                && crate::cold::leave::is_near_a_line(pes, &system, beta, coeff, *k_count, *map)
                     .unwrap_or(false)
-                {
-                    let hessians = solved.as_ref().and_then(|rate| rate.at_nodes.0.clone());
-                    soft = orbit.clone().map(|orbit| (orbit, hessians));
-                }
+            {
+                let hessians = solved.as_ref().and_then(|rate| rate.at_nodes.0.clone());
+                soft = orbit.clone().map(|orbit| (orbit, hessians));
             }
         }
         near_a_line.push(soft);
@@ -3894,6 +3922,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         bend: None,
         bend_estimate: None,
         straightening: None,
+        bend_average: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -3926,6 +3955,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         bend: None,
         bend_estimate: None,
         straightening: None,
+        bend_average: None,
         total_evaluations: None,
         internal_rotation: None,
         anharmonic: None,
@@ -8687,6 +8717,7 @@ mod tests {
             bend: None,
             bend_estimate: None,
             straightening: None,
+            bend_average: None,
             total_evaluations: None,
             internal_rotation: None,
             anharmonic: None,
@@ -9441,6 +9472,7 @@ mod tests {
             },
             bend_estimate: None,
             straightening: None,
+            bend_average: None,
             total_evaluations: None,
             evaluations: Evaluations {
                 hvp_step_bohr: None,

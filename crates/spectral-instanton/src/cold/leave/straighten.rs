@@ -93,6 +93,7 @@ pub(crate) fn straightening_shift<P: Pes>(
 
 /// [`straightening_shift`], and with `known` the one of a straight orbit beside a
 /// straight saddle.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn searched_shift<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -537,7 +538,7 @@ impl TimeMetric {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::super::{found_or_on_the_surface, CountedPes};
     use super::*;
     use crate::cold::noise::tests::add_noise;
@@ -585,7 +586,7 @@ mod tests {
     /// force along the bend is `first + second tanh²` with the way of that atom,
     /// so the saddle can be straight where the orbit is bent, or the other way
     /// round.
-    struct Row {
+    pub(crate) struct Row {
         first: f64,
         second: f64,
         /// Typical error of a component of the gradient in hartree/bohr.
@@ -597,20 +598,24 @@ mod tests {
     const PAIRS: [(usize, usize); 3] = [(0, 1), (1, 2), (0, 2)];
 
     impl Row {
-        const BENDS: Self = Self {
+        pub const BENDS: Self = Self {
             first: 0.02,
             second: -0.046,
             noise: 0.0,
             seed: 1,
         };
-        const STRAIGHTENS: Self = Self {
+        pub const STRAIGHTENS: Self = Self {
             first: -0.01,
             second: 0.05,
             noise: 0.0,
             seed: 1,
         };
 
-        fn saddle(&self) -> [f64; 9] {
+        pub fn with_noise(self, noise: f64) -> Self {
+            Self { noise, ..self }
+        }
+
+        pub fn saddle(&self) -> [f64; 9] {
             // The bend at which its force and that of its stiffness are equal.
             let half = 0.5 * (5.0 - (-self.first / 0.1).max(0.0));
             let off = (6.25 - half * half).sqrt();
@@ -645,7 +650,7 @@ mod tests {
             (energy, slopes, curvatures)
         }
 
-        fn at(&self, x: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
+        pub fn at(&self, x: &[f64], v: &[f64]) -> (f64, Vec<f64>, Vec<f64>) {
             let apart = |x: &[f64], (i, j): (usize, usize)| {
                 [0, 1, 2].map(|axis| x[3 * i + axis] - x[3 * j + axis])
             };
@@ -722,13 +727,12 @@ mod tests {
         }
     }
 
+    /// The rate of an orbit with the shape of its saddle, the shift of its bend where
+    /// it matters and where it does not, and the forces that each took.
+    type SoftBend = (f64, Option<f64>, Option<f64>, [u64; 2]);
+
     impl Row {
-        /// The rate of an orbit with the shape of its saddle, the shift of its bend where
-        /// it matters and where it does not, and the forces that each took.
-        fn soft_bend(
-            &self,
-            ratio: f64,
-        ) -> Result<(f64, Option<f64>, Option<f64>, [u64; 2]), SiError> {
+        fn soft_bend(&self, ratio: f64) -> Result<SoftBend, SiError> {
             let masses = [12.0, 1.0, 12.0].map(|mass| [1822.89 * mass; 3]).concat();
             let x_ts = self.saddle();
             let system = ColdSystem {

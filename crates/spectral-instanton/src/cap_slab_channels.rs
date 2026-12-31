@@ -103,18 +103,10 @@ fn matches(x: &[usize], y: &[usize], shift: usize) -> Vec<(usize, usize)> {
 }
 
 fn sorted_eigh(a: &Mat<f64>) -> Result<(Vec<f64>, Mat<f64>), SiError> {
-    let evd = a
-        .self_adjoint_eigen(Side::Lower)
-        .map_err(|e| SiError::runtime(format!("eigh: {e:?}")))?;
-    let s = evd.S().column_vector();
-    let n = s.nrows();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| s[i].total_cmp(&s[j]));
-    let u = evd.U();
-    Ok((
-        order.iter().map(|&i| s[i]).collect(),
-        Mat::from_fn(a.nrows(), n, |r, c| u[(r, order[c])]),
-    ))
+    let n = a.nrows();
+    let rows: Vec<f64> = (0..n * n).map(|k| a[(k / n, k % n)]).collect();
+    let (values, vectors) = crate::linalg::eigh(&rows, n)?;
+    Ok((values, Mat::from_fn(n, n, |r, c| vectors[r * n + c])))
 }
 
 fn cols(a: &Mat<f64>, range: std::ops::Range<usize>) -> Mat<f64> {

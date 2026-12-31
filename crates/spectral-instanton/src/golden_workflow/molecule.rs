@@ -2987,7 +2987,7 @@ impl Molecule {
         Some(look().unwrap_or_else(|error: SiError| ReachRecord::new(Err(error), Ok(None), None)))
     }
 
-    /// The sum over quantum states is over the harmonic partition function of the reactant. An
+    /// What a sum over quantum states has over the harmonic partition function of the reactant. An
     /// error is the reason why there is none, and a warning is that of a wide bend. The factor is
     /// that of the integral over its bend, which the last number says, or else of a reactant that is
     /// almost straight. The crossing is in the sum as it is.
@@ -3035,7 +3035,8 @@ impl Molecule {
         let _one_thread = BlasThreadScope::new(1);
         let sum = || {
             let (bend, factor, over_all_angles) = self.reactant_of_sum(beta)?;
-            let sum = molecule.rate(beta)?.over_reactant(factor, over_all_angles);
+            let sum = molecule.rate(beta, factor, over_all_angles)?;
+            let bend = bend.filter(|_| !sum.reactant_levels);
             // The states of a lower well are in the sum also where it is not on the way.
             let on_the_way = self.lower_well(beta, &mut Cost::default()).cloned();
             let (energy, place) = &sum.lowest;
@@ -4931,8 +4932,8 @@ impl Molecule {
         (self.has_light_atoms() && !self.is_straight()).then(|| light_atoms("bent"))
     }
 
-    /// The same for the sum over the quantum states of a straight molecule, with a coupling that
-    /// changes. Of 8 such rates with an error of at most 0.3, 3 had the exact one outside it.
+    /// The same for a straight molecule whose sum over the quantum states is over the harmonic
+    /// partition function of the reactant.
     fn straight_and_light(&self) -> Option<String> {
         (self.has_light_atoms() && self.is_straight()).then(|| light_atoms("straight"))
     }

@@ -24057,8 +24057,8 @@ pub(crate) mod tests {
         out.bytes
     }
 
-    /// The file of a ladder with default options, one mass and one blank rate as
-    /// an older `version` stored it. `sealed` is that file today. Version 18 also
+    /// The file of a ladder with default options and one blank rate as an older
+    /// `version` stored it. `sealed` is that file today. Version 18 also
     /// takes a rate with [`ColdRate::meeting`].
     fn older(sealed: &[u8], version: u32) -> Result<Vec<u8>, SiError> {
         let (_, payload) = open_sealed(sealed)?;
@@ -24066,8 +24066,14 @@ pub(crate) mod tests {
             bytes: payload,
             at: 0,
         };
-        // The scalars and tags of the system and the options after the digest.
-        let options_end = inp.raw()?.len() + 66;
+        inp.raw()?;
+        for _coordinates in ["masses", "x_ts"] {
+            for _ in 0..get_usize(&mut inp)? {
+                inp.f64()?;
+            }
+        }
+        // The other scalars and tags of the system and the options.
+        let options_end = inp.at + 26;
         let representation = 10;
         let mut out = payload.to_vec();
         let mut cut = 8 + parts::write(&blank_rate()).len();
@@ -24318,6 +24324,7 @@ pub(crate) mod tests {
             &betas,
             &[Ok(rate)],
         )?);
+        let sealed = older(&sealed, 9)?;
         // The row's flag for a record is at offset 345; the record puts twenty
         // words in front of the count.
         if sealed.get(345) != Some(&0) {

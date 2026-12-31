@@ -58,6 +58,9 @@ pub struct CrossoverSummary {
     /// The path from the saddle out to the separate species. `null` where every
     /// row is too warm for it, or without a level of the reactants.
     pub path: Option<PathSummary>,
+    /// The vibrations of the saddle that are softer than the barrier.
+    #[serde(skip)]
+    pub loose: Option<Result<LooseModes, String>>,
 }
 
 /// The path that gives the wave beside the barrier. Its calls are among
@@ -161,6 +164,9 @@ pub struct UniformSummary {
     /// The orbit of the row, where it has one.
     #[serde(skip)]
     pub own: Option<OwnOrbit>,
+    /// [`CrossoverRate::orbit`] of the rate.
+    #[serde(skip)]
+    pub orbit: Option<[f64; 2]>,
     /// Whether the rate comes from the orbits of the crossover and not from the
     /// orbit of the row alone.
     #[serde(skip)]
@@ -805,6 +811,7 @@ pub(super) fn add_uniform<P: Pes>(
                     .map(|slope| read(&|loose| loose.size_beside(beta, slope, drop)));
             }
         }
+        summary.loose = Some(loose.map_err(|error| error.to_string()));
     }
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
@@ -843,6 +850,7 @@ fn apply(
             }
             summary.ln_kappa = Some(rate.ln_kappa);
             summary.zero_point_push = Some(rate.zero_point_push);
+            summary.orbit = Some(rate.orbit);
             summary.bar = UniformBar {
                 total: Some(rate.bar.total()),
                 next_order: Some(rate.bar.next_order),
@@ -1965,6 +1973,7 @@ pub(in crate::workflow) mod tests {
                 bar,
                 zero_point_push: 0.0,
                 neighbours_plain: None,
+                orbit: [0.0, 8.0],
             };
             recommend(&row(-21.75, 0.0), &rate, 3.0)
         };

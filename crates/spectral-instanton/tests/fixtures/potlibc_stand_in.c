@@ -72,6 +72,8 @@ static const surface surfaces[] = {
     {"second-valley", 1, {1}},
     {"walled", 1, {1}},
     {"walled-beside-soft", 1, {1}},
+    {"walled-beside-softer", 1, {1}},
+    {"walled-beside-two", 2, {1, 1}},
     {"walled-creased", 1, {1}},
     {"walled-beside-loose", 1, {1}},
     {"walled-beside-falling", 1, {1}},
@@ -484,7 +486,9 @@ static void softens_product(const double *x, const double *v, double *product)
 
 /* "walled": the barrier with a softer mode along y that ends at a wall of y^4. It is as stiff at
  * the saddle as on every orbit. In "walled-beside-soft" the mode along z is softer still, and
- * harmonic, so the exact rate over the harmonic saddle is the same. In "walled-creased" the
+ * harmonic, so the exact rate over the harmonic saddle is the same. In "walled-beside-softer" it
+ * is a third as stiff, and in "walled-beside-two" a second atom has another harmonic mode between
+ * the two and two stiff ones. In "walled-creased" the
  * stiffness of the mode along z has two corners on one side, and the determinant does not
  * converge there. In "walled-beside-loose" the mode along z is three times as stiff at the
  * saddle as the one along y and gives way away from it until z^6 holds it. In
@@ -515,10 +519,19 @@ static double stiffness_along_z(const surface *s, double x, double *slope)
 {
     *slope = 0.0;
     if (!is(s, "walled-creased")) {
-        return is(s, "walled-beside-soft") ? 0.7 * soft : gives_way(s) ? 3.0 * soft : across;
+        return is(s, "walled-beside-soft")                                      ? 0.7 * soft
+               : is(s, "walled-beside-softer") || is(s, "walled-beside-two")    ? soft / 3.0
+               : gives_way(s)                                                   ? 3.0 * soft
+                                                                                : across;
     }
     *slope = x > 0.1 && x < 0.3 ? -0.05 : 0.0;
     return across - 0.05 * fmin(fmax(x - 0.1, 0.0), 0.2);
+}
+
+/* The stiffness of the second atom of "walled-beside-two" along each axis. */
+static double of_second_atom(int axis)
+{
+    return axis == 0 ? 0.6 * soft : (7.0 + axis) * soft;
 }
 
 /* "rotor": beside the barrier the atom goes round in the plane of y and z, 2 bohr from a point
@@ -617,6 +630,10 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
         force[1] = -creal(round_gradient(x[1], x[2], &pull_z));
         force[2] = -creal(pull_z);
     }
+    for (int k = 0; k < 3 && is(s, "walled-beside-two"); ++k) {
+        force[3 + k] = -of_second_atom(k) * x[3 + k];
+        *energy -= 0.5 * force[3 + k] * x[3 + k];
+    }
     return SUCCESS;
 }
 
@@ -686,6 +703,9 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
         double complex pull_y = round_gradient(y, z, &pull_z);
         product[1] = cimag(pull_y) / 1e-30;
         product[2] = cimag(pull_z) / 1e-30;
+    }
+    for (int k = 0; k < 3 && is(s, "walled-beside-two"); ++k) {
+        product[3 + k] = of_second_atom(k) * v[3 + k];
     }
     return SUCCESS;
 }

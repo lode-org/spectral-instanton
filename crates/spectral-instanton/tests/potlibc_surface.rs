@@ -345,7 +345,10 @@ fn stiff_saddle(name: &str, options: &str, tables: &str) -> Output {
 fn soft_saddle(surface: &str, name: &str, options: &str, tables: &str) -> Output {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("potlibc-{surface}"));
     std::fs::create_dir_all(&directory).expect("create the directory of the case");
-    std::fs::write(directory.join("saddle.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("geometry");
+    let atoms = if surface == "walled-beside-two" { 2 } else { 1 };
+    let geometry = format!("{atoms}\n\n{}", "H 0.0 0.0 0.0\n".repeat(atoms));
+    std::fs::write(directory.join("saddle.xyz"), geometry).expect("geometry");
+    let masses = vec![1.0; atoms];
     let config = directory.join(format!("{name}.toml"));
     std::fs::write(
         &config,
@@ -355,7 +358,7 @@ fn soft_saddle(surface: &str, name: &str, options: &str, tables: &str) -> Output
                 [system]
                 name = "one soft direction"
                 geometry = "saddle.xyz"
-                masses_amu = [1.0]
+                masses_amu = {masses:?}
                 [pes]
                 kind = "potlibc"
                 surface = "{surface}"
@@ -576,6 +579,13 @@ fn a_direction_that_is_not_soft_is_integrated_too_where_it_ends_at_a_wall() {
         ("walled", "", "uniform-direction-integrated"),
         ("walled", "uniform = false", "direction-integrated"),
         ("walled-beside-soft", "", "uniform-direction-integrated"),
+        ("walled-beside-softer", "", "uniform-direction-integrated"),
+        (
+            "walled-beside-softer",
+            "uniform = false",
+            "direction-integrated",
+        ),
+        ("walled-beside-two", "", "uniform-direction-integrated"),
         ("walled-creased", "", "uniform-direction-integrated"),
     ] {
         let row = of(surface, formula, option);
@@ -584,7 +594,7 @@ fn a_direction_that_is_not_soft_is_integrated_too_where_it_ends_at_a_wall() {
         let own = &row["soft_direction"];
         assert!((number(own, "/ratio") - 1.0).abs() < 1e-6, "{own}");
         assert!((number(own, "/shift") - shift).abs() < 1e-6, "{own}");
-        let beside = surface == "walled-beside-soft";
+        let beside = surface.starts_with("walled-beside-");
         assert_eq!(own["integrates_second"], beside, "{own}");
         assert_eq!(
             (&own["turns"], &own["other_turns"]),

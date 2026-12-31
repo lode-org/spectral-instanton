@@ -31,13 +31,14 @@ const LARGEST_LEFT_OUT: f64 = 0.5;
 pub struct SoftDirection {
     /// Its eigenvalue over that of the softest vibration of the saddle.
     pub ratio: Option<f64>,
-    /// The same for the next motion that goes across the path in another direction.
+    /// The same for the next motion that goes across the path in another direction. With
+    /// `integrates_second` it is the one that is integrated.
     pub second_ratio: Option<f64>,
-    /// How far the other one of the two directions moves `ln κ`. Only where they are nearly
-    /// as soft. It is not in the rate.
+    /// How far the other directions that were looked at move `ln κ` together. It is not in
+    /// the rate.
     pub other_shift: Option<f64>,
-    /// Whether the integral is over the direction of `second_ratio`, because only that one
-    /// needs it.
+    /// Whether the integral is over the direction of `second_ratio`, because the softer ones
+    /// do not need it.
     pub integrates_second: bool,
     /// How far the integral over the direction moves `ln κ`. Without
     /// `integrated` it is an estimate from a few places. With `integrates_second` the
@@ -49,7 +50,7 @@ pub struct SoftDirection {
     /// Whether the direction of `shift` turns like an internal rotation. It has no
     /// integral then, and `shift` is the largest change that the full turn can make.
     pub turns: bool,
-    /// The same for the direction of `other_shift`.
+    /// The same for one of the directions of `other_shift`.
     pub other_turns: bool,
     /// What the bar of the row has for the direction.
     pub bar: Option<f64>,
@@ -203,9 +204,7 @@ impl SoftDirection {
             ratio: Some(found.ratio),
             second_ratio: found.second,
             integrates_second: found.of_next,
-            other_shift: (found.beside.as_ref())
-                .and_then(|beside| beside.shift)
-                .map(|shift| shift.whole),
+            other_shift: found.beside.as_ref().and_then(|beside| beside.shift),
             shift: found.shift.map(|shift| shift.whole),
             shift_of_action: found.shift.map(|shift| shift.action),
             turns: found.turns,
@@ -240,12 +239,14 @@ pub(super) fn numerical(row: &RateRecord) -> f64 {
     found.map_or(0.0, |found| found.error.unwrap_or(0.0) + found.energies)
 }
 
-/// Whether another direction across the path is nearly as soft as the integrated one.
-/// The integral says nothing of it, so the row keeps the checks that it had without.
+/// Whether another direction across the path is softer than the integrated one or nearly as
+/// soft. The integral says nothing of it, so the row keeps the checks that it had without.
 pub(super) fn is_beside_another(row: &RateRecord) -> bool {
     let own = row.soft_direction.as_ref().filter(|own| own.integrated);
-    let ratios = own.and_then(|own| own.ratio.zip(own.second_ratio));
-    ratios.is_some_and(|(ratio, second)| second < CLOSE * ratio)
+    own.is_some_and(|own| {
+        let ratios = own.ratio.zip(own.second_ratio);
+        own.integrates_second || ratios.is_some_and(|(ratio, second)| second < CLOSE * ratio)
+    })
 }
 
 /// Whether the rate of the row is one that the direction is harmonic in.
@@ -355,7 +356,7 @@ fn grown_push(row: &RateRecord, over: f64, shift: f64, covered: f64) -> Option<f
 
 fn which(found: &Along) -> &'static str {
     if found.of_next {
-        "a direction across the orbit that is nearly as soft as the softest one"
+        "a direction across the orbit that is stiffer than the softest one"
     } else {
         "the softest direction across the orbit"
     }
@@ -529,12 +530,12 @@ fn leave_out(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
     warn(row, text, uncertain);
 }
 
-/// The other one of two directions that are nearly as soft, which stays harmonic.
+/// The directions beside the one of the integral that were looked at, which stay harmonic.
 fn put_beside(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
     let Some(beside) = &found.beside else {
         return;
     };
-    let size = beside.shift.map(|shift| shift.size());
+    let size = beside.size;
     let part = size.map(|size| OF_LEFT_OUT * size + beside.energies);
     let mut allowed = LARGEST_LEFT_OUT;
     if let Some(bar) = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut()) {
@@ -547,12 +548,18 @@ fn put_beside(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
     let unfinished = uniform_was_alone(row) && beside.refusal.is_some();
     let uncertain =
         beside.both || beside.ridge || unfinished || size.is_none_or(|size| size > allowed);
-    let what = if found.of_next {
-        "the softest direction across the orbit is taken as harmonic, beside the integrated one, \
-         which is nearly as soft"
-    } else {
-        "a second direction across the orbit is nearly as soft as the softest one and is taken as \
-         harmonic"
+    let what = match (found.of_next, beside.count) {
+        (true, 1) => "the softest direction across the orbit is taken as harmonic, beside the \
+                      integrated one, which is stiffer"
+            .to_string(),
+        (true, count) => format!(
+            "the {count} softest directions across the orbit are taken as harmonic, beside the \
+             integrated one, which is stiffer"
+        ),
+        (false, 1) => "the next direction across the orbit is taken as harmonic".to_string(),
+        (false, count) => {
+            format!("the next {count} directions across the orbit are taken as harmonic")
+        }
     };
     let why = if beside.both {
         ", and both need an integral".to_string()
@@ -563,7 +570,7 @@ fn put_beside(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
         })
     };
     let part = part.map_or(String::new(), |part| {
-        format!(". The bar has {part:.2} for what it does to ln kappa")
+        format!(". The bar has {part:.2} for what that does to ln kappa")
     });
     if uncertain {
         let text = format!("this rate is uncertain: {what}{why}{part}");
@@ -988,7 +995,9 @@ mod tests {
                 Along {
                     second: Some(0.12),
                     beside: Some(Beside {
-                        shift,
+                        count: 1,
+                        shift: shift.map(|shift| shift.whole),
+                        size: shift.map(Change::size),
                         refusal: refusal.map(str::to_string),
                         energies: 0.0,
                         ridge,
@@ -1007,6 +1016,40 @@ mod tests {
             assert_eq!((own.turns, own.other_turns), (false, refusal.is_some()));
             assert_eq!(own.other_shift, shift.map(|shift| shift.whole));
         }
+    }
+
+    #[test]
+    fn a_stiffer_direction_that_is_integrated_leaves_the_softer_ones_and_the_checks() {
+        let row = with(
+            Along {
+                second: Some(0.5),
+                beside: Some(Beside {
+                    count: 2,
+                    shift: Some(0.02),
+                    size: Some(0.1),
+                    refusal: None,
+                    energies: 0.07,
+                    ridge: false,
+                    turns: false,
+                    both: false,
+                }),
+                of_next: true,
+                ..found(true, -0.2, -0.5)
+            },
+            Some(0.4),
+        );
+        assert_eq!((row.status, &row.warning), ("ok", &None));
+        assert!(is_beside_another(&row));
+        let best = row.recommended.expect("a rate");
+        assert!(near(
+            best.bar,
+            0.4 + 0.25 * 0.8 + 0.02 + 0.03 + 1.5 * 0.1 + 0.07
+        ));
+        for text in ["stiffer than the softest one", "the 2 softest directions"] {
+            assert!(best.reason.contains(text), "{}", best.reason);
+        }
+        let own = row.soft_direction.expect("it");
+        assert_eq!((own.other_shift, own.energies), (Some(0.02), Some(0.07)));
     }
 
     #[test]

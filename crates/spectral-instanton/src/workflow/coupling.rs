@@ -143,7 +143,7 @@ fn is_large(row: &RateRecord, size: f64) -> bool {
 /// coupling. The bar of the uniform rate has held on every model with an exact rate.
 /// A rate over the channels of the bend already puts the curvature of the path into
 /// the bar. The integral over the softest direction is a plain rate with the coupling to
-/// that direction in it, and to no other one that is nearly as soft.
+/// that direction in it, and to no other one that is softer or nearly as soft.
 pub(super) fn is_open(row: &RateRecord) -> bool {
     let checked = (row.resonance.as_ref()).is_some_and(|check| check.ln_kappa.is_some());
     !checked

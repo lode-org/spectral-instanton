@@ -85,7 +85,8 @@ const HESSIANS: usize = 400;
 /// direction, once without and once with a node along the path.
 const SAME: f64 = 0.7;
 /// Eigenvalue of the next direction over that of the softest one below which it is looked
-/// at too. A wall across a stiffer one is not seen.
+/// at too where the softest one needs an integral. Where it needs none the next one is
+/// looked at whatever its stiffness, because nothing else sees a wall there.
 pub(crate) const CLOSE: f64 = 2.0;
 /// Parts of the way from one place to the next in the potential of the particle.
 const PARTS: usize = 6;
@@ -125,9 +126,9 @@ pub(crate) struct Along {
     /// The motion turns like an internal rotation, so `shift` is only the largest change
     /// that the rest of the full turn can make.
     pub turns: bool,
-    /// The next direction, where it is nearly as soft and was looked at.
+    /// The directions beside the one of `shift` that were looked at.
     pub beside: Option<Beside>,
-    /// `shift` belongs to the next direction and [`Self::beside`] to the softest one.
+    /// `shift` belongs to the direction of `second` and [`Self::beside`] to the softer ones.
     pub of_next: bool,
     /// Gradient at the saddle of the coordinate that the integral is over, Cartesian.
     pub gradient: Option<Vec<f64>>,
@@ -141,13 +142,17 @@ fn mean_bead(ring: &[f64], d: usize) -> Vec<f64> {
         .collect()
 }
 
-/// What the places say of the other one of two directions that are nearly as soft.
+/// What the places say of the directions beside the one of [`Along`], together.
 #[derive(Clone, Debug)]
 pub(crate) struct Beside {
-    pub shift: Option<Change>,
-    /// Why the look at it did not end.
+    pub count: usize,
+    /// Change of `ln κ` by all of them.
+    pub shift: Option<f64>,
+    /// Sum of the sizes of their changes.
+    pub size: Option<f64>,
+    /// Why the look at the last one did not end.
     pub refusal: Option<String>,
-    /// Its [`Along::energies`]. Zero without `shift`.
+    /// Sum of their [`Along::energies`]. Zero without `size`.
     pub energies: f64,
     pub ridge: bool,
     pub turns: bool,
@@ -160,15 +165,30 @@ impl Along {
         self.integrated || self.shift.is_some_and(Change::is_large)
     }
 
-    fn as_beside(&self, both: bool) -> Beside {
-        Beside {
-            shift: self.shift,
-            refusal: self.refusal.clone(),
-            energies: self.shift.map_or(0.0, |_| self.energies),
-            ridge: self.ridge,
-            turns: self.turns,
+    /// Whether the places leave nothing open that the ones along another direction could add to.
+    fn is_known(&self) -> bool {
+        self.shift.is_some() && !self.ridge
+    }
+}
+
+impl Beside {
+    /// `None` without a direction.
+    fn of(looked: &[Along], both: bool) -> Option<Self> {
+        let sum = |part: fn(Change) -> f64| -> Option<f64> {
+            looked.iter().map(|one| one.shift.map(part)).sum()
+        };
+        let size = sum(Change::size);
+        let energies = looked.iter().map(|one| one.energies).sum();
+        (!looked.is_empty()).then(|| Self {
+            count: looked.len(),
+            shift: sum(|shift| shift.whole),
+            size,
+            energies: size.map_or(0.0, |_| energies),
+            refusal: looked.iter().find_map(|one| one.refusal.clone()),
+            ridge: looked.iter().any(|one| one.ridge),
+            turns: looked.iter().any(|one| one.turns),
             both,
-        }
+        })
     }
 }
 
@@ -554,7 +574,7 @@ impl Shape {
         let height = |x: f64| 0.5 * softest * x * x + potential(x).min(potential(-x));
         // Under a steep wall the potential is high long before the wave has died out.
         let (mut end, mut decay) = (0.0, 0.0);
-        for i in 1..=60 {
+        for i in 1..=2000 {
             end = 0.1 * f64::from(i) * range;
             decay += 0.1 * range * (2.0 * height(end).max(0.0)).sqrt();
             if i >= 10 && height(end) >= top && decay >= DECAY {
@@ -1120,14 +1140,6 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
     }
 }
 
-/// The softest direction across the path of a ring.
-struct Across {
-    value: f64,
-    mode: Vec<f64>,
-    /// The next one with its eigenvalue, see [`Along::second`].
-    second: Option<(f64, Vec<f64>)>,
-}
-
 /// Whether two modes move the beads in the same direction. The second can still have
 /// a node along the path. Where one of them rests the other has no say.
 fn is_same_direction(a: &[f64], b: &[f64], d: usize) -> bool {
@@ -1139,14 +1151,18 @@ fn is_same_direction(a: &[f64], b: &[f64], d: usize) -> bool {
     shared > SAME * all
 }
 
+/// Eigenvalue and mode of a direction across the path of a ring.
+type Direction = (f64, Vec<f64>);
+
 /// Lowest even mode of the ring `y` beside the motion through the barrier that is no
-/// rigid motion, is not along the path and is no pair. The ring can be unstable against
-/// it. With `needed` a ring without one is an error.
+/// rigid motion, is not along the path and is no pair, and after it the next ones in other
+/// directions, each with its eigenvalue. The ring can be unstable against the first. With
+/// `needed` a ring without one is an error.
 fn softest_across<P: Pes>(
     ring: &mut super::Ring<'_, P>,
     y: &[f64],
     needed: bool,
-) -> Result<Option<Across>, SiError> {
+) -> Result<Option<Vec<Direction>>, SiError> {
     let rigid = orthonormal(&ring.generators(y), ring.rigid)?;
     let blocks = ring.blocks(y)?;
     let sector = ring.sector(&blocks, -1.0, &rigid, ring.rigid);
@@ -1168,12 +1184,13 @@ fn softest_across<P: Pes>(
         .filter(|(_, _, mode)| is_across(mode));
     if let Some((i, value, mode)) = modes.next() {
         let pair = is_pair(&values, i) || (i > 0 && is_pair(&values, i - 1));
-        let second = modes.find(|(_, _, other)| !is_same_direction(&mode, other, ring.d));
-        return Ok((!pair).then_some(Across {
-            value,
-            mode,
-            second: second.map(|(_, value, mode)| (value, mode)),
-        }));
+        let mut across = vec![(value, mode)];
+        for (_, value, mode) in modes {
+            if !(across.iter()).any(|(_, other)| is_same_direction(other, &mode, ring.d)) {
+                across.push((value, mode));
+            }
+        }
+        return Ok((!pair).then_some(across));
     }
     if needed {
         return Err(SiError::runtime(
@@ -1228,10 +1245,13 @@ pub(crate) fn along_softest<P: Pes>(
     let Some(across) = softest_across(&mut ring, &y, needed)? else {
         return Ok(None);
     };
-    let (value, mode) = (across.value, across.mode);
+    let mut across = across.into_iter().peekable();
+    let Some((value, mode)) = across.next() else {
+        return Ok(None);
+    };
     let mut found = Along {
         ratio: value / reference,
-        second: across.second.as_ref().map(|(second, _)| second / reference),
+        second: across.peek().map(|(second, _)| second / reference),
         over,
         shift: None,
         error: None,
@@ -1264,38 +1284,38 @@ pub(crate) fn along_softest<P: Pes>(
             found.refusal = Some(error.to_string());
         }
     };
+    let unknown = found.clone();
     explore(value, mode, &mut found);
-    // Where the first direction already leaves the row uncertain the places add nothing.
-    let open = found.shift.is_some() && !found.ridge;
-    let close = (across.second).filter(|(second, _)| open && *second < CLOSE * value);
-    if let Some((second, mode)) = close {
-        let mut next = Along {
-            shift: None,
-            error: None,
-            energies: 0.0,
-            integrated: false,
-            refusal: None,
-            ridge: false,
-            turns: false,
-            gradient: None,
-            ..found.clone()
-        };
-        explore(second, mode, &mut next);
-        let both = found.needs_integral() && next.needs_integral();
-        found = if next.integrated && !found.needs_integral() {
-            Along {
-                beside: Some(found.as_beside(false)),
-                of_next: true,
-                ..next
-            }
+    let mut looked = vec![found];
+    for (next, mode) in across {
+        let (first, last) = (&looked[0], &looked[looked.len() - 1]);
+        let goes_on = if first.needs_integral() {
+            looked.len() == 1 && next < CLOSE * value
         } else {
-            Along {
-                beside: Some(next.as_beside(both)),
-                ..found
-            }
+            !last.needs_integral()
         };
+        // Where the last one already leaves the row uncertain the places add nothing.
+        if !(goes_on && last.is_known()) {
+            break;
+        }
+        let mut found = unknown.clone();
+        explore(next, mode, &mut found);
+        if !first.needs_integral() && found.integrated {
+            return Ok(Some(Along {
+                second: Some(next / reference),
+                beside: Beside::of(&looked, false),
+                of_next: true,
+                ..found
+            }));
+        }
+        looked.push(found);
     }
-    Ok(Some(found))
+    let found = looked.remove(0);
+    let both = found.needs_integral() && looked.iter().any(Along::needs_integral);
+    Ok(Some(Along {
+        beside: Beside::of(&looked, both),
+        ..found
+    }))
 }
 
 /// Gradient at the saddle of the coordinate along `mode`, a mass-weighted mean over a
@@ -1546,15 +1566,15 @@ fn error_of_beads<P: Pes>(
     widen(&mut start, d, widening(n, over));
     let y = ring.relax(start)?;
     let softest = softest_across(&mut ring, &y, false)?;
-    let Some(across) = softest.filter(|across| across.value > 0.0) else {
+    let Some(across) = softest.filter(|across| across[0].0 > 0.0) else {
         return Ok(None);
     };
-    // Two directions that are nearly as soft can change places on the smaller ring.
+    // Directions can change places on the smaller ring.
     let alike =
         |mode: &[f64]| dot(&mode[..d], &plane[..d]).abs() / dot(&mode[..d], &mode[..d]).sqrt();
-    let (value, mut mode) = match across.second {
-        Some((value, mode)) if alike(&mode) > alike(&across.mode) => (value, mode),
-        _ => (across.value, across.mode),
+    let nearest = |a: &Direction, b: &Direction| alike(&a.1).total_cmp(&alike(&b.1));
+    let Some((value, mut mode)) = across.into_iter().max_by(nearest) else {
+        return Ok(None);
     };
     if dot(&mode[..d], &plane[..d]) < 0.0 {
         mode.iter_mut().for_each(|v| *v = -*v);
@@ -1685,6 +1705,31 @@ mod tests {
                 "{beads}: {found:?} {whole}"
             );
         }
+    }
+
+    /// The wave of a stiff motion reaches far beyond places that hold its warm ring.
+    #[test]
+    fn a_stiff_harmonic_motion_has_no_change() {
+        let (n, step, eigenvalue) = (32, BETA / 64.0, 400.0 * SQUARE);
+        let shape = Shape {
+            step,
+            eigenvalue,
+            amplitude: vec![1.0 / (n as f64).sqrt(); n],
+        };
+        let places = [-1.0, -0.5, 0.0, 0.5, 1.0].map(|part| {
+            let z = part * (0.5 / (step * eigenvalue)).sqrt();
+            Place {
+                r: z.abs(),
+                z,
+                action: step * eigenvalue * z * z,
+                slope: 2.0 * step * eigenvalue * z.abs(),
+                ..Place::orbit()
+            }
+        });
+        let places: Vec<&Place> = places.iter().collect();
+        let change = shape.change(&places, false).expect("a sum");
+        let change = change.expect("a change");
+        assert!(change.whole.abs() < 1e-3, "{change:?}");
     }
 
     /// The integrand falls by the determinant alone while the wall is still low.

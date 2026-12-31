@@ -1907,7 +1907,8 @@ impl Diabatic {
                 self.closed_to_paths(own.filter(|(_, path)| share(path, total) > SMALL_SHARE))
             });
         // The levels end with the first pass as well, and they need no path.
-        let behind_pass = on_surface.then(|| {
+        let is_coupled = self.masses.len() > 1;
+        let behind_pass = is_coupled.then(|| {
             let own = paths.iter().filter(|path| !path.repeats);
             let own = own.filter(|path| counts(path) || is_inverted || from_time);
             let own = own.filter_map(|path| Some((path.well, path.solved()?)));
@@ -1915,7 +1916,11 @@ impl Diabatic {
                 own.filter(|(_, path)| share(path, total) > SMALL_SHARE)
                     .collect::<Vec<_>>()
             });
-            self.closed_by_a_pass(&own.unwrap_or_default())
+            let own = own.unwrap_or_default();
+            match on_surface {
+                true => self.closed_by_a_pass(&own),
+                false => self.sends_back_on_lines(&own),
+            }
         });
         let behind_pass = behind_pass.flatten();
         let closed_to_path = closed_to_path.or(behind_pass);

@@ -148,13 +148,28 @@ impl Line {
     /// The integral over real time ends before the system comes back, and the instanton has only the
     /// first pass, so both take such a product for an open one.
     pub fn closing_barrier(&self, energy: f64) -> Option<f64> {
-        let [reactant, product] = &self.model.states;
-        let [bottom, _, curvature] = reactant.along(0.0);
-        let level = energy.max(bottom + 0.5 * curvature.max(0.0).sqrt());
-        let falling = -product.along(self.hop)[1].signum();
-        let ways = [falling, -falling].map(|sign| self.top_before_way_out(sign, level));
-        let lowest = ways.into_iter().flatten().fold(f64::INFINITY, f64::min);
+        let level = energy.max(self.lowest_level());
+        let lowest = self.lowest_top(level);
         (lowest > level && lowest.is_finite()).then_some(lowest - level)
+    }
+
+    /// Whether the product is open and rises somewhere before each way out, so that a part of the
+    /// system comes back at every energy.
+    pub fn sends_back(&self) -> bool {
+        self.lowest_top(self.lowest_level()).is_finite()
+    }
+
+    fn lowest_level(&self) -> f64 {
+        let [bottom, _, curvature] = self.model.states[0].along(0.0);
+        bottom + 0.5 * curvature.max(0.0).sqrt()
+    }
+
+    /// The lower one of [`Self::top_before_way_out`] on both sides, and infinity for a product
+    /// without a way out.
+    fn lowest_top(&self, level: f64) -> f64 {
+        let falling = -self.model.states[1].along(self.hop)[1].signum();
+        let ways = [falling, -falling].map(|sign| self.top_before_way_out(sign, level));
+        ways.into_iter().flatten().fold(f64::INFINITY, f64::min)
     }
 
     /// Highest point of the product between the hop and the place on the side `sign` from where it

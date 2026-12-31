@@ -13,6 +13,10 @@
 //! elimination from the reactant outwards. That keeps the digits of a wave that is smaller than the
 //! rounding error of its source, which an overlap would lose.
 //!
+//! The same waves give the next order in the coupling. To all orders the levels are the poles `z` of
+//! the matrix `E_n delta_nm + S_nm(z)` with `S_nm(E_n) = <D phi_m | psi_n>`, and `dS_nn/dz` is minus
+//! the integral of `psi_n^2` along the axis.
+//!
 //! Three runs show the error: one with a shorter step and more vibrations, and one with the line
 //! farther out, a longer end and the axis turned.
 
@@ -71,6 +75,9 @@ const MARGIN: f64 = 25.0;
 const LEAST_OF_REACTANT: usize = 16;
 /// Part of the largest value of a level below which its tail comes from the equation itself.
 const TAIL: f64 = 1e-5;
+
+/// Two levels of the reactant that are closer count as this far apart, in hartree.
+const LEAST_APART: f64 = 1e-9;
 
 /// Decay of a level of the reactant behind which it has no part, as an exponent.
 const GONE: f64 = 12.0;
@@ -219,6 +226,8 @@ pub(super) struct WaveRate {
     step: f64,
     end: f64,
     top: f64,
+    /// Sum of the sizes of all parts of the next order in the coupling, over the rate.
+    pub next_order: f64,
 }
 
 impl WaveRate {
@@ -266,6 +275,19 @@ struct Widths {
     levels: Vec<f64>,
     /// Of the first of them, in atomic units.
     rates: Vec<f64>,
+    next_orders: Vec<NextOrder>,
+}
+
+/// What the next order in the coupling does to one level.
+#[derive(Clone, Debug)]
+struct NextOrder {
+    /// Shift of its energy.
+    shift: f64,
+    /// Change of its rate because the wave depends on the energy. It is large next to a narrow level
+    /// of the product.
+    own: f64,
+    /// Change of its rate by the mixing with each level, times the distance of both.
+    mixing: Vec<f64>,
 }
 
 /// The rates of the levels from the three runs, which hold for all temperatures up to the hottest.
@@ -296,6 +318,31 @@ impl Widths {
             .sum();
         (ln_certified(sum / partition), high / sum)
     }
+
+    /// The next order in the coupling over the rate, as the sum of the sizes of its parts. The parts of
+    /// two levels that mix are one part, because they cancel where the levels meet.
+    fn next_order(&self, beta: f64) -> f64 {
+        let levels = &self.levels;
+        let weight: Vec<f64> = (levels.iter())
+            .map(|level| exp_certified(-beta * (level - levels[0])))
+            .collect();
+        let known = self.next_orders.iter().zip(&weight);
+        let mean = known.map(|(own, p)| p * own.shift).sum::<f64>() / weight.iter().sum::<f64>();
+        let size = |n: usize| {
+            let own = &self.next_orders[n];
+            let pairs = (0..levels.len()).filter(|m| *m > n).map(|m| {
+                let other = self.next_orders.get(m);
+                let back = other.map_or(0.0, |other| weight[m] * other.mixing[n]);
+                let apart = (levels[m] - levels[n]).max(LEAST_APART);
+                (back - weight[n] * own.mixing[m]) / apart
+            });
+            let by_shift = beta * (mean - own.shift) * self.rates[n] * weight[n];
+            (weight[n] * own.own + pairs.sum::<f64>()).abs() + by_shift.abs()
+        };
+        let all: f64 = (0..self.next_orders.len()).map(size).sum();
+        let rates = self.rates.iter().zip(&weight);
+        all / rates.map(|(rate, p)| rate * p).sum::<f64>()
+    }
 }
 
 impl AllWidths {
@@ -309,6 +356,9 @@ impl AllWidths {
             step: change.abs(),
             end: (end.0 - main.0).abs(),
             top: main.1,
+            next_order: (self.runs.iter())
+                .map(|run| run.next_order(beta))
+                .fold(0.0, f64::max),
         };
         let error = rate.log_error();
         // Also refuses one that is not a number.
@@ -1091,12 +1141,17 @@ impl Grid {
             .map(|i| self.on_slice(i, levels))
             .collect();
         let numbers: Vec<usize> = (0..levels.energies.len()).collect();
-        let rates = (numbers.par_iter())
-            .map(|level| self.width(levels.energies[*level], *level, &parts))
+        let sources: Vec<Result<Vec<Vec<f64>>, SiError>> = (numbers.par_iter())
+            .map(|level| self.source(levels.energies[*level], *level, &parts))
+            .collect();
+        let waves: Vec<(f64, NextOrder)> = (numbers.par_iter())
+            .map(|level| self.width(levels.energies[*level], *level, &sources))
             .collect::<Result<_, _>>()?;
+        let (rates, next_orders) = waves.into_iter().unzip();
         Ok(Widths {
             levels: levels.energies.clone(),
             rates,
+            next_orders,
         })
     }
 
@@ -1180,12 +1235,29 @@ impl Grid {
         Ok(own)
     }
 
-    /// Flux of the outgoing wave that a level of the reactant feeds.
-    fn width(&self, level: f64, number: usize, parts: &[Mat<f64>]) -> Result<f64, SiError> {
+    /// The coupling times a level of the reactant, in the vibrations of the product.
+    fn source(
+        &self,
+        level: f64,
+        number: usize,
+        parts: &[Mat<f64>],
+    ) -> Result<Vec<Vec<f64>>, SiError> {
         let own = self.level(level, number, parts)?;
-        let sources: Vec<Vec<f64>> = (self.couplings.iter().zip(&own))
+        let slices = self.couplings.iter().zip(&own);
+        Ok(slices
             .map(|(coupling, own)| times(coupling.as_ref(), own))
-            .collect();
+            .collect())
+    }
+
+    /// Flux of the outgoing wave that a level of the reactant feeds, and the next order from it. A
+    /// level that reaches the line has no source. It is an error only where its own wave is needed.
+    fn width(
+        &self,
+        level: f64,
+        number: usize,
+        all: &[Result<Vec<Vec<f64>>, SiError>],
+    ) -> Result<(f64, NextOrder), SiError> {
+        let sources = all[number].as_ref().map_err(SiError::clone)?;
         let last = self.places.len() - 1;
         // Numerov's formula has the source of three points.
         let source = |i: usize| -> Vec<f64> {
@@ -1203,14 +1275,14 @@ impl Grid {
             sum.iter().map(|own| -2.0 * self.twelfth * own).collect()
         };
 
-        let mut before: Option<Mat<f64>> = None;
+        let mut inside: Vec<Mat<f64>> = Vec::with_capacity(last + 1);
         for i in 0..=last {
             let weights = self.product[i].energies.iter();
             let weights: Vec<f64> = weights.map(|own| self.weight(level, *own)).collect();
             let mut matrix = diagonal(&weights);
             let n = self.product[i].len();
             let mut right = source(i);
-            if let Some(before) = &before {
+            if let Some(before) = inside.last() {
                 let overlap = self.of_product[i - 1].transpose();
                 let columns = before.ncols() - 1;
                 let back = before.as_ref().subcols(0, columns);
@@ -1225,19 +1297,22 @@ impl Grid {
                 true => next[(k, l)],
                 false => right[k],
             });
-            before = Some(solve(&matrix, right));
+            inside.push(solve(&matrix, right));
         }
 
-        let real = before.expect("the grid has places in front of the line");
+        let real = inside.last();
+        let real = real.expect("the grid has places in front of the line");
         let real = Mat::from_fn(real.nrows(), real.ncols(), |a, b| {
             c64::new(real[(a, b)], 0.0)
         });
         let mut waves: Vec<Mat<c64>> = Vec::with_capacity(self.behind.len());
+        let mut inverses: Vec<Mat<c64>> = Vec::with_capacity(self.behind.len());
         for (k, behind) in self.behind.iter().enumerate() {
             let i = last + 1 + k;
             let overlap = &self.of_product[i - 1];
             let n = self.product[i].len();
             let mut matrix = behind.matrix(level, self.twelfth);
+            inverses.push(matrix.clone());
             let before = waves.last().unwrap_or(&real);
             let right = real_times(overlap.transpose(), before.as_ref());
             let columns = right.ncols() - 1;
@@ -1255,8 +1330,11 @@ impl Grid {
             waves.push(solve(&matrix, right));
         }
         let mut wave: Option<Vec<c64>> = None;
-        for own in waves.iter().rev() {
-            wave = Some(back(own.as_ref(), wave.as_deref()));
+        let mut squared = c64::new(0.0, 0.0);
+        for (k, own) in waves.iter().enumerate().rev() {
+            let own = back(own.as_ref(), wave.as_deref());
+            squared += self.behind[k].square * square_behind(&inverses[k], &own);
+            wave = Some(own);
         }
         let wave = wave.expect("the grid has places behind the line");
         let front = back(real.as_ref(), Some(&wave));
@@ -1269,11 +1347,42 @@ impl Grid {
             own.re * next.im - own.im * next.re
         });
         let flux = flux.sum::<f64>() / self.step;
-        match flux.is_finite() && flux >= 0.0 {
-            true => Ok(flux),
-            false => Err(no_rate(
+        if !(flux.is_finite() && flux >= 0.0) {
+            return Err(no_rate(
                 "the flux of an outgoing wave is no positive number",
-            )),
+            ));
+        }
+
+        let mut overlaps = vec![c64::new(0.0, 0.0); all.len()];
+        let mut wave = front;
+        for i in (0..=last).rev() {
+            if i < last {
+                wave = back_real(inside[i].as_ref(), &wave);
+            }
+            let energies = self.product[i].energies.iter();
+            let own = wave.iter().zip(energies);
+            let own: Vec<c64> = own
+                .map(|(own, energy)| *own / self.weight(level, *energy))
+                .collect();
+            squared += own.iter().map(|own| own * own).sum::<c64>();
+            for (sum, source) in overlaps.iter_mut().zip(all) {
+                let source = source.iter().flat_map(|source| &source[i]);
+                *sum += own.iter().zip(source).map(|(a, b)| a * b).sum::<c64>();
+            }
+        }
+        Ok((flux, self.next_order(flux, number, &overlaps, squared)))
+    }
+
+    /// The next order from the `overlaps` of the wave of the level `number` with all sources and from
+    /// the sum of its square over the slices.
+    fn next_order(&self, flux: f64, number: usize, overlaps: &[c64], squared: c64) -> NextOrder {
+        // The flux has digits that the overlap has lost.
+        let own = c64::new(overlaps[number].re * self.step, -0.5 * flux);
+        let mixing = overlaps.iter().map(|other| *other * self.step);
+        NextOrder {
+            shift: own.re,
+            own: 2.0 * (own * squared * self.step).im,
+            mixing: mixing.map(|other| -2.0 * (other * other).im).collect(),
         }
     }
 }
@@ -1320,6 +1429,29 @@ fn back(own: MatRef<c64>, next: Option<&[c64]>) -> Vec<c64> {
         (wave.iter_mut().zip(column)).for_each(|(sum, entry)| *sum += *entry * *next);
     }
     wave
+}
+
+/// The same with real matrices, so that the small imaginary part keeps its digits.
+fn back_real(own: MatRef<f64>, next: &[c64]) -> Vec<c64> {
+    let columns = own.ncols() - 1;
+    let constant = own.col(columns).iter();
+    let mut wave: Vec<c64> = constant.map(|own| c64::new(*own, 0.0)).collect();
+    for (k, next) in next.iter().enumerate() {
+        let column = own.col(k).iter();
+        (wave.iter_mut().zip(column)).for_each(|(sum, entry)| *sum += *next * *entry);
+    }
+    wave
+}
+
+/// Sum of the squares of a wave behind the line, from Numerov's variable and the matrix
+/// `12 (1 - T)^-1 - 10`.
+fn square_behind(inverse: &Mat<c64>, variable: &[c64]) -> c64 {
+    let rows = (0..variable.len()).map(|i| {
+        let sum = variable[i] * 10.0;
+        let parts = variable.iter().enumerate();
+        parts.fold(sum, |sum, (k, own)| sum + inverse[(i, k)] * own) / 12.0
+    });
+    rows.map(|own| own * own).sum()
 }
 
 impl Behind {

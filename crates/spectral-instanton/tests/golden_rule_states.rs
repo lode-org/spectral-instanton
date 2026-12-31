@@ -3040,6 +3040,62 @@ fn turned_states_have_the_exact_rate_of_their_one_coordinate() {
     }
 }
 
+/// Three coordinates have no rate from outgoing waves. The rate of the first pass is 1.33 times the one
+/// of a separate program here, and the row says that a part of the system comes back.
+#[test]
+fn an_open_product_in_three_coordinates_that_turns_up_again_is_marked() {
+    let mixed = |coefficient: f64, own: [&str; 2], powers: [i32; 2]| json!({"coefficient": coefficient, "powers": {own[0]: powers[0], own[1]: powers[1]}});
+    let mut model = Model {
+        coordinates: json!(["x", "y", "z"]),
+        reactant: vec![
+            term(0.030100793924321915, "x", 2),
+            term(0.004576634758438668, "x", 4),
+            term(0.06530826595067207, "y", 2),
+            mixed(0.03168954927468188, ["x", "y"], [1, 1]),
+            term(0.05933194890230445, "z", 2),
+            mixed(0.019339423939966495, ["x", "z"], [1, 1]),
+            mixed(-0.009589986263578806, ["y", "z"], [1, 1]),
+        ],
+        product: vec![
+            constant(0.1192154373333689),
+            term(-0.17540345404014107, "x", 1),
+            term(0.08376076825241198, "x", 2),
+            term(-0.012672366391342199, "x", 3),
+            term(0.06530826595067207, "y", 2),
+            mixed(0.01725469662830838, ["x", "y"], [1, 1]),
+            term(0.006109715695633428, "y", 1),
+            mixed(0.05199944693964723, ["x", "y"], [2, 2]),
+            term(0.05933194890230445, "z", 2),
+            mixed(-0.012452149644067703, ["x", "z"], [1, 1]),
+            term(-0.003792560307686864, "z", 1),
+            mixed(0.009687297650038486, ["x", "z"], [2, 2]),
+        ],
+        coupling: vec![constant(1e-05)],
+        minima: json!([[0.0, 0.0, 0.0]]),
+        crossings: json!([[0.8395890065163981, 0.0, 0.0]]),
+    };
+    let masses = [3.036992351229932, 3.0271683583421933, 1.3145298606513802];
+    let report = model.run("three-come-back", &masses, &[300.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(row["ln_rate_error"].is_null(), "{row}");
+    assert!((number(row, "ln_rate") - 2.3759) > 0.2, "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("turns up again behind the crossing"),
+        "{warning}"
+    );
+
+    // Without the terms that bring the product up again it falls for good.
+    let falls =
+        |own: &Value| !["{\"x\":2}", "{\"x\":3}"].contains(&own["powers"].to_string().as_str());
+    model.product.retain(falls);
+    let report = model.run("three-fall", &masses, &[300.0]);
+    let warning = &report["results"][0]["warning"];
+    let warning = warning.as_str().unwrap_or_default();
+    assert!(!warning.contains("turns up again behind"), "{warning}");
+}
+
 /// A product that holds the system has no way out, so the row keeps what it had.
 #[test]
 fn a_product_without_a_way_out_has_no_outgoing_waves() {

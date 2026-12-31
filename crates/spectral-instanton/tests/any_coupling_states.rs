@@ -667,7 +667,13 @@ fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bar
     let rows = report["results"].as_array().unwrap();
     assert_eq!(rows.len(), exact.len());
     for (row, (_, exact)) in rows.iter().zip(exact) {
-        assert_eq!(row["status"], "ok", "{row}");
+        // The product is open and the coupling strong, where nothing checks what comes back.
+        assert_eq!(row["status"], "approximate", "{row}");
+        let warning = row["warning"].as_str().unwrap();
+        assert!(
+            warning.contains("too strong here to take it alone"),
+            "{row}"
+        );
         assert_eq!(row["lower_surface_method"], "uniform-instanton", "{row}");
         let error = number(row, "log10_error");
         let distance = (number(row, "log10_reduced_rate") - exact).abs();
@@ -1054,7 +1060,7 @@ fn a_missing_well_without_a_known_error_leaves_the_rate_without_one() {
 /// through the crossing. The barrier in it closes the product. The exact golden rule, from the flux
 /// of outgoing waves in both coordinates, is 7.81e-19 per second, and that of the levels is 1.9e-7.
 #[test]
-fn a_barrier_beside_the_straight_line_leaves_the_rate_without_an_error() {
+fn a_barrier_beside_the_straight_line_leaves_the_rate_of_the_outgoing_waves() {
     let term = |coefficient: f64, x: i32, y: i32| json!({ "coefficient": coefficient, "powers": { "x": x, "y": y } });
     let reactant = json!([
         term(0.146_575_690_662_462_04, 2, 0),
@@ -1094,11 +1100,11 @@ fn a_barrier_beside_the_straight_line_leaves_the_rate_without_an_error() {
     let output = any_coupling(&config, &[]);
     assert_eq!(output.status.code(), Some(0));
     let row = report(&output)["results"][0].clone();
-    assert_eq!(row["status"], "approximate", "{row}");
-    assert_eq!(row["golden_rule_method"], "levels", "{row}");
-    assert!(row["log10_error"].is_null(), "{row}");
-    let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("closes the product"), "{warning}");
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["golden_rule_method"], "outgoing-waves", "{row}");
+    let away = (number(&row, "rate_per_s") / 7.81e-19).log10().abs();
+    let rounded = 0.0006;
+    assert!(away < number(&row, "log10_error") + rounded, "{row}");
 }
 
 /// A well with the quartic terms `x4` and `y4` that crosses `product` at 0.5 bohr on `x`, where the
@@ -1202,8 +1208,8 @@ fn a_resting_path_without_an_error_is_refused_for_a_part_that_is_known() {
     assert_eq!(lost["status"], "refused", "{lost}");
 }
 
-/// The distance of the instanton from the levels is in the error once. `golden-rule` has the rate
-/// from the outgoing waves next to it, which `any-coupling` does not take.
+/// The distance of the instanton from the levels is in the error once. Both commands have their rate
+/// from the outgoing waves otherwise.
 #[test]
 fn the_golden_rule_of_two_coupled_coordinates_is_the_rate_from_the_levels() {
     let config = well_and_product("levels", [0.05, 0.0], [-0.15, 0.0], 0.03, 300.0);
@@ -1215,7 +1221,8 @@ fn the_golden_rule_of_two_coupled_coordinates_is_the_rate_from_the_levels() {
     let row = first_row(&any_coupling(&config, &[]));
     assert_eq!(row["status"], "ok", "{row}");
     assert_eq!(row["golden_rule_method"], "levels", "{row}");
-    assert!(row["warning"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("outgoing_waves is off"), "{warning}");
     let ratio = number(&row, "rate_per_s") / number(&golden, "rate_per_s");
     assert!((ratio - 1.0).abs() < 1e-5, "{ratio}");
 
@@ -1224,6 +1231,191 @@ fn the_golden_rule_of_two_coupled_coordinates_is_the_rate_from_the_levels() {
     assert!(away > 0.02, "{golden}");
     let error = number(&row["errors"], "golden_rule") * std::f64::consts::LN_10;
     assert!((error - away - 0.1).abs() < 1e-4, "{error} {away}");
+}
+
+/// Two coupled coordinates whose product is open behind a well of its own.
+struct OpenBehindWell {
+    masses: [f64; 2],
+    /// Coefficients of `x^2`, `x^4`, `y^2` and `x y`.
+    reactant: [f64; 4],
+    /// Coefficients of `1`, `x`, `x^2`, `x^3`, `y^2`, `x y`, `y` and `x^2 y^2`.
+    product: [f64; 8],
+    coupling: f64,
+    crossing: f64,
+}
+
+const LEVELS_FAR_APART: OpenBehindWell = OpenBehindWell {
+    masses: [1.6479279326962102, 1.256714429749466],
+    reactant: [
+        0.15251047848158839,
+        0.04591190920220796,
+        0.03207077129149465,
+        -0.012596665597279682,
+    ],
+    product: [
+        0.07941783165718129,
+        -0.33517537128637137,
+        0.36161392987554375,
+        -0.10441749774593988,
+        0.03207077129149465,
+        0.04807291324057391,
+        0.0037003938044171086,
+        0.0040315983879896065,
+    ],
+    coupling: 1e-05,
+    crossing: 0.27752168931448334,
+};
+
+const UNDER_A_BARRIER: OpenBehindWell = OpenBehindWell {
+    masses: [5.5268555245672095, 6.557296850100211],
+    reactant: [
+        0.48033897468453585,
+        0.0803174103742373,
+        0.12158065951869909,
+        0.18193882427539054,
+    ],
+    product: [
+        0.06029423633763223,
+        -0.17581275012109931,
+        0.19363120800285494,
+        -0.056851099363563126,
+        0.12158065951869909,
+        -0.04226302847780402,
+        -0.015908746991940257,
+        0.010724545457867654,
+    ],
+    coupling: 4.1441111989737896e-05,
+    crossing: 0.2416218917467128,
+};
+
+const LEVELS_THAT_MEET: OpenBehindWell = OpenBehindWell {
+    masses: [7.7608257508894, 5.927544441049653],
+    reactant: [
+        0.6809575773932823,
+        0.25142573923204015,
+        0.07693768504406927,
+        0.10695264070006394,
+    ],
+    product: [
+        0.03353873363761341,
+        -0.14096080208594922,
+        0.10030200978014789,
+        -0.01829746886526705,
+        0.07693768504406927,
+        0.016465651518013935,
+        -0.004118199666638753,
+        0.020984804063738732,
+    ],
+    coupling: 0.00017143102556474576,
+    crossing: 0.14729908997641633,
+};
+
+impl OpenBehindWell {
+    fn rows(&self, name: &str, temperature: f64, factors: &[f64]) -> Vec<Value> {
+        let terms = |coefficients: &[f64], powers: &[[i32; 2]]| -> Vec<Value> {
+            let own = coefficients.iter().zip(powers);
+            own.map(|(own, [x, y])| {
+                let mut powers = json!({ "x": x, "y": y });
+                let kept = powers.as_object_mut().unwrap();
+                kept.retain(|_, power| *power != 0);
+                json!({ "coefficient": own, "powers": powers })
+            })
+            .collect()
+        };
+        let reactant = terms(&self.reactant, &[[2, 0], [4, 0], [0, 2], [1, 1]]);
+        let powers = [
+            [0, 0],
+            [1, 0],
+            [2, 0],
+            [3, 0],
+            [0, 2],
+            [1, 1],
+            [0, 1],
+            [2, 2],
+        ];
+        let file = json!({
+            "coordinates": ["x", "y"],
+            "states": [
+                { "name": "a", "minima_bohr": [[0.0, 0.0]], "energy_hartree": reactant },
+                { "name": "b", "energy_hartree": terms(&self.product, &powers) },
+            ],
+            "couplings": [{
+                "between": ["a", "b"],
+                "energy_hartree": [{ "coefficient": self.coupling }],
+                "crossings_bohr": [[self.crossing, 0.0]],
+            }],
+        });
+        let folder = folder(name);
+        std::fs::write(folder.join("states.json"), file.to_string()).unwrap();
+        let config = folder.join("config.toml");
+        let masses = self.masses;
+        let text = format!(
+            "temperatures = [{temperature}]\ncoupling_factors = {factors:?}\n\
+             [system]\nname = \"{name}\"\n\
+             [model]\nkind = \"diabatic\"\nmasses_amu = {masses:?}\n\
+             [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+             reactant = \"a\"\nproduct = \"b\"\n"
+        );
+        std::fs::write(&config, text).unwrap();
+        let report = report(&any_coupling(&config, &[]));
+        report["results"].as_array().unwrap().clone()
+    }
+}
+
+/// `ln` of the rate over the exact one per second, and the error of the row.
+fn away_from(row: &Value, exact: f64) -> [f64; 2] {
+    let error = number(row, "log10_error") * std::f64::consts::LN_10;
+    [(number(row, "rate_per_s") / exact).ln(), error]
+}
+
+/// The exact rates of the next tests are those of a separate program: the poles of the levels of the
+/// reactant that are coupled to the waves of the product and through them to each other. The rate of
+/// the first pass is 15 times too high here.
+#[test]
+fn a_weak_coupling_has_the_golden_rule_with_what_comes_back() {
+    let rows = LEVELS_FAR_APART.rows("waves-weak", 200.0, &[1.0, 100.0, 200.0]);
+    for (row, exact) in rows.iter().zip([1.4679e6, 1.5563e10]) {
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["golden_rule_method"], "outgoing-waves", "{row}");
+        assert!(row["warning"].is_null(), "{row}");
+        let [away, error] = away_from(row, exact);
+        assert!(away.abs() < error && error < 0.25, "{away} {row}");
+    }
+    // The lower surface has too large a part here, and it has no barrier of the product.
+    let strong = &rows[2];
+    assert!(number(strong, "adiabatic_weight") > 0.01, "{strong}");
+    assert_eq!(strong["status"], "approximate", "{strong}");
+    let warning = strong["warning"].as_str().unwrap();
+    assert!(warning.contains("exact golden rule"), "{warning}");
+}
+
+/// The change by the coupling is 100 times the weight of the lower surface. All parts of the next
+/// order have one sign here, so their sizes add up to the change itself.
+#[test]
+fn the_next_order_in_the_coupling_is_in_the_error() {
+    let row = &UNDER_A_BARRIER.rows("waves-next-order", 200.0, &[1.0])[0];
+    assert_eq!(row["status"], "ok", "{row}");
+    let change = -(2.990_300_346e-8_f64 / 2.995_370_266e-8).ln();
+    let next = number(row, "next_order_in_coupling");
+    assert!((next / change - 1.0).abs() < 0.05, "{next} {change}");
+    assert!(number(row, "adiabatic_weight") < 0.02 * change, "{row}");
+    let [away, error] = away_from(row, 2.990_300_346e-8);
+    assert!(away.abs() < error && error < 5.0 * change, "{away} {row}");
+}
+
+/// A level of the reactant lies on a narrow one of the product, and the coupling is stronger than the
+/// decay of that level.
+#[test]
+fn levels_that_meet_leave_an_approximate_rate() {
+    let row = &LEVELS_THAT_MEET.rows("waves-meet", 300.0, &[1.0])[0];
+    assert!(number(row, "adiabatic_weight") < 1e-3, "{row}");
+    assert!(number(row, "next_order_in_coupling") > 0.1, "{row}");
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert_eq!(row["golden_rule_method"], "outgoing-waves", "{row}");
+    let [away, error] = away_from(row, 13.0714);
+    assert!((0.4..error).contains(&away), "{away} {row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("next order in the coupling"), "{warning}");
 }
 
 #[test]

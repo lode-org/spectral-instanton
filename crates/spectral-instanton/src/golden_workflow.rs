@@ -382,6 +382,18 @@ impl ModelConfig {
         }
     }
 
+    /// Whether two coupled coordinates from a file have their rate from the outgoing waves.
+    fn has_waves(&self) -> bool {
+        let is_off = matches!(
+            self,
+            Self::Diabatic {
+                outgoing_waves: Some(false),
+                ..
+            }
+        );
+        !is_off
+    }
+
     /// The model and its coupling in atomic units. The file of diabatic states has a coupling
     /// of its own, as has a bridge, and the one here is 1. That of a potlibc surface is the one at
     /// the crossing point.
@@ -1359,13 +1371,7 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
         .energies
         .map(|energies| energy_rows(&model, config.at_energies(energies), coupling))
         .transpose()?;
-    let with_waves = !matches!(
-        config.model,
-        ModelConfig::Diabatic {
-            outgoing_waves: Some(false),
-            ..
-        }
-    );
+    let with_waves = config.model.has_waves();
     let thermal = scales
         .temperatures
         .map(|temperatures| thermal_rows(&model, temperatures, coupling, with_waves))

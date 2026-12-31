@@ -46,6 +46,8 @@
 
 use std::f64::consts::PI;
 
+pub(crate) mod single;
+
 use rgmin::continuation::{
     continue_natural, Advance, ContinuationError, Leg, NaturalBranch, NaturalOptions,
 };
@@ -396,6 +398,10 @@ impl Pes for Counted<'_> {
         self.pes.shorten_a_mixed_step()
     }
 
+    fn product_step(&self) -> Option<f64> {
+        self.pes.product_step()
+    }
+
     fn try_evaluate(
         &mut self,
         xs: &[f64],
@@ -613,6 +619,8 @@ pub(crate) struct Ring<'p, P: Pes> {
     pes: &'p mut P,
     pub(crate) n: usize,
     pub(crate) d: usize,
+    /// Rigid motions of the system: [`RIGID`], or none where a frame holds it.
+    pub(crate) rigid: usize,
     pub(crate) step: f64,
     pub(crate) spring: f64,
     pub(crate) root: Vec<f64>,
@@ -622,6 +630,9 @@ pub(crate) struct Ring<'p, P: Pes> {
     kept: Option<(Sector, Factor)>,
     pub(crate) forces: u64,
     pub(crate) hvps: u64,
+    /// Half the asymmetry of each of the last Hessians, which only errors of the products
+    /// have. The error of the symmetric part has the same size.
+    pub(crate) asymmetry: Vec<Vec<f64>>,
     /// No Hessian is taken once `hvps` has reached this.
     most_hvps: u64,
     /// Set for a ring that saves calls where its result needs no more digits.
@@ -658,6 +669,8 @@ struct Frame {
     rigid: Vec<f64>,
     velocity: Vec<f64>,
     plane: Vec<f64>,
+    /// Columns of the plane: two for a bend, one for a single direction.
+    width: usize,
     /// Rigid generators, then the plane.
     border: Vec<f64>,
     centre: Weight,
@@ -693,6 +706,9 @@ pub(crate) fn dot(a: &[f64], b: &[f64]) -> f64 {
 /// `aᵀ b` for row-major `a` with `p` columns and `b` with `q` columns.
 pub(crate) fn gram(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
     let mut out = vec![0.0; p * q];
+    if out.is_empty() {
+        return out;
+    }
     for (ra, rb) in a.chunks_exact(p).zip(b.chunks_exact(q)) {
         for (i, x) in ra.iter().enumerate() {
             for (j, y) in rb.iter().enumerate() {
@@ -715,6 +731,9 @@ pub(crate) fn combine(a: &[f64], p: usize, c: &[f64], q: usize) -> Vec<f64> {
 }
 
 pub(crate) fn beside(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
+    if p == 0 {
+        return b.to_vec();
+    }
     let mut out = Vec::with_capacity(a.len() + b.len());
     for (ra, rb) in a.chunks_exact(p).zip(b.chunks_exact(q)) {
         out.extend_from_slice(ra);
@@ -724,6 +743,9 @@ pub(crate) fn beside(a: &[f64], p: usize, b: &[f64], q: usize) -> Vec<f64> {
 }
 
 pub(crate) fn orthonormal(a: &[f64], columns: usize) -> Result<Vec<f64>, SiError> {
+    if columns == 0 {
+        return Ok(Vec::new());
+    }
     let (q, rank) = linalg::orthonormal_span(a, a.len() / columns, columns)?;
     if rank != columns {
         return Err(SiError::runtime(
@@ -740,6 +762,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             pes,
             n,
             d: system.masses.len(),
+            rigid: RIGID,
             step,
             spring: 1.0 / (step * step),
             root: system.masses.iter().map(|m| m.sqrt()).collect(),
@@ -748,6 +771,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             forces: 0,
             hvps: 0,
             most_hvps: u64::MAX,
+            asymmetry: Vec::new(),
             thrift: None,
             at_rest: Vec::new(),
             unsettled: None,
@@ -858,6 +882,7 @@ impl<'p, P: Pes> Ring<'p, P> {
 
     /// Mass-weighted Hessians at `n` Cartesian points.
     pub(crate) fn hessians(&mut self, x: &[f64], n: usize) -> Result<Vec<Vec<f64>>, SiError> {
+        self.asymmetry = vec![Vec::new(); n];
         if let Some(thrift) = &self.thrift {
             if same_ring(&thrift.bend.0, x) {
                 return Ok(thrift.bend.1.clone());
@@ -895,6 +920,12 @@ impl<'p, P: Pes> Ring<'p, P> {
         }
         let columns = self.pes.products(x, &directions, n, d, d)?;
         self.hvps += (n * d) as u64;
+        for (j, half) in self.asymmetry.iter_mut().enumerate() {
+            let column = |a: usize, b: usize| columns[(a * n + j) * d + b];
+            for a in 0..d {
+                half.extend((0..a).map(|b| 0.5 * (column(a, b) - column(b, a))));
+            }
+        }
         let hessians: Vec<Vec<f64>> = (0..n)
             .map(|j| {
                 let mut block = vec![0.0; d * d];
@@ -939,6 +970,9 @@ impl<'p, P: Pes> Ring<'p, P> {
 
     /// Mass-weighted generators of the rigid motions, about the ring's centre.
     pub(crate) fn generators(&self, y: &[f64]) -> Vec<f64> {
+        if self.rigid == 0 {
+            return Vec::new();
+        }
         let (n, d) = (self.n, self.d);
         let x = self.cartesian(y);
         let mut centre = [0.0; 3];
@@ -980,18 +1014,18 @@ impl<'p, P: Pes> Ring<'p, P> {
             let (_, g) = self.gradient(&y)?;
             let rhs: Vec<f64> = g.iter().map(|v| -v).collect();
             let again = factored.take().and_then(|(sector, factor)| {
-                let (step, _) = sector.solve(&factor, &rhs, &[0.0; RIGID]);
+                let (step, _) = sector.solve(&factor, &rhs, &vec![0.0; self.rigid]);
                 (self.largest(&step) < SHRINKS * before).then_some((sector, factor, step))
             });
             let fresh = again.is_none();
             let (sector, factor, step) = match again {
                 Some(again) => again,
                 None => {
-                    let rigid = orthonormal(&self.generators(&y), RIGID)?;
+                    let rigid = orthonormal(&self.generators(&y), self.rigid)?;
                     let blocks = self.blocks(&y)?;
-                    let sector = self.sector(&blocks, -1.0, &rigid, RIGID);
+                    let sector = self.sector(&blocks, -1.0, &rigid, self.rigid);
                     let factor = sector.factor()?;
-                    let (step, _) = sector.solve(&factor, &rhs, &[0.0; RIGID]);
+                    let (step, _) = sector.solve(&factor, &rhs, &vec![0.0; self.rigid]);
                     (sector, factor, step)
                 }
             };
@@ -1070,9 +1104,9 @@ impl<'p, P: Pes> Ring<'p, P> {
         let (action, _) = self.gradient(y)?;
         let blocks = self.blocks(y)?;
         let (border, borders) = if held {
-            (&frame.border, RIGID + 2)
+            (&frame.border, self.rigid + frame.width)
         } else {
-            (&frame.rigid, RIGID)
+            (&frame.rigid, self.rigid)
         };
         let sector = self.sector(&blocks, -1.0, border, borders);
         let even = sector.factor()?;
@@ -1082,13 +1116,13 @@ impl<'p, P: Pes> Ring<'p, P> {
             .checked_sub(borders)
             .zip(odd.negative.checked_sub(1))
             .ok_or_else(|| SiError::runtime("a bordered sector lost its border"))?;
-        let slice = gram(&frame.rigid, RIGID, &self.generators(y), RIGID);
+        let slice = gram(&frame.rigid, self.rigid, &self.generators(y), self.rigid);
         let phase = dot(&frame.velocity, &self.velocity(y));
         if !(phase > 0.0) {
             return Err(SiError::runtime("a bent ring left the phase slice"));
         }
         let log_prefactor =
-            linalg::lu_logabs(&slice, RIGID)? + phase.ln() - 0.5 * (even.logabs + odd.logabs);
+            linalg::lu_logabs(&slice, self.rigid)? + phase.ln() - 0.5 * (even.logabs + odd.logabs);
         self.kept = held.then_some((sector, even));
         Ok(Weight {
             action,
@@ -1154,27 +1188,39 @@ impl<'p, P: Pes> Ring<'p, P> {
         })
     }
 
-    /// Frame through the straight ring `y` with the bend plane `plane`.
+    /// Frame through the straight ring `y` with the bend plane `plane`, or the single
+    /// direction in it.
     fn frame(&mut self, y: Vec<f64>, plane: Vec<f64>) -> Result<Frame, SiError> {
-        let rigid = orthonormal(&self.generators(&y), RIGID)?;
+        let k = self.rigid;
+        let rigid = orthonormal(&self.generators(&y), k)?;
+        let width = plane.len() / y.len();
         // The plane is orthogonal to the rigid motions up to rounding only
         // when it holds eigenvectors.
-        let overlap = gram(&rigid, RIGID, &plane, 2);
-        let inside = combine(&rigid, RIGID, &overlap, 2);
-        let outside: Vec<f64> = plane.iter().zip(&inside).map(|(a, b)| a - b).collect();
-        let clean = orthonormal(&outside, 2)?;
-        let plane = combine(&clean, 2, &polar(&gram(&clean, 2, &plane, 2)), 2);
+        let outside: Vec<f64> = if k == 0 {
+            plane.clone()
+        } else {
+            let inside = combine(&rigid, k, &gram(&rigid, k, &plane, width), width);
+            plane.iter().zip(&inside).map(|(a, b)| a - b).collect()
+        };
+        let clean = orthonormal(&outside, width)?;
+        let plane = if width == 2 {
+            combine(&clean, 2, &polar(&gram(&clean, 2, &plane, 2)), 2)
+        } else {
+            let sign = dot(&clean, &plane).signum();
+            clean.iter().map(|v| sign * v).collect()
+        };
         let mut velocity = self.velocity(&y);
         let norm = dot(&velocity, &velocity).sqrt();
         if self.n > 1 {
             velocity.iter_mut().for_each(|v| *v /= norm);
         }
-        let border = beside(&rigid, RIGID, &plane, 2);
+        let border = beside(&rigid, k, &plane, width);
         let mut frame = Frame {
             y,
             rigid,
             velocity,
             plane,
+            width,
             border,
             centre: Weight {
                 action: 0.0,
@@ -1194,12 +1240,12 @@ impl<'p, P: Pes> Ring<'p, P> {
             let (_, g) = self.gradient(&y)?;
             let shift: Vec<f64> = y.iter().zip(&frame.y).map(|(a, b)| b - a).collect();
             let blocks = self.blocks(&y)?;
-            let sector = self.sector(&blocks, -1.0, &frame.rigid, RIGID);
+            let sector = self.sector(&blocks, -1.0, &frame.rigid, self.rigid);
             let rhs: Vec<f64> = g.iter().map(|v| -v).collect();
             let (step, _) = sector.solve(
                 &sector.factor()?,
                 &rhs,
-                &gram(&frame.rigid, RIGID, &shift, 1),
+                &gram(&frame.rigid, self.rigid, &shift, 1),
             );
             let largest = self.largest(&step);
             let scale = (0.1 / largest).min(1.0);
@@ -1226,14 +1272,14 @@ impl<'p, P: Pes> Ring<'p, P> {
     }
 
     /// Ring with bend `z` and every other mode stationary, and the derivative
-    /// of its action along the two bends.
+    /// of its action along the two bends. A single direction takes the first one.
     fn hold(
         &mut self,
         frame: &Frame,
         z: [f64; 2],
         mut y: Vec<f64>,
     ) -> Result<(Vec<f64>, [f64; 2]), SiError> {
-        let borders = RIGID + 2;
+        let borders = self.rigid + frame.width;
         let mut factored = self.kept.take();
         let mut fresh = false;
         let mut before = f64::INFINITY;
@@ -1242,8 +1288,9 @@ impl<'p, P: Pes> Ring<'p, P> {
             let (_, g) = self.gradient(&y)?;
             let shift: Vec<f64> = y.iter().zip(&frame.y).map(|(a, b)| a - b).collect();
             let mut miss = gram(&frame.border, borders, &shift, 1);
-            miss[RIGID] -= z[0];
-            miss[RIGID + 1] -= z[1];
+            for (miss, z) in miss[self.rigid..].iter_mut().zip(z) {
+                *miss -= z;
+            }
             let (rhs, target): (Vec<f64>, Vec<f64>) = (
                 g.iter().map(|v| -v).collect(),
                 miss.iter().map(|v| -v).collect(),
@@ -1279,10 +1326,11 @@ impl<'p, P: Pes> Ring<'p, P> {
                 }
                 let slope = -2.0 * self.step;
                 self.kept = Some((sector, factor));
-                return Ok((
-                    y,
-                    [slope * multiplier[RIGID], slope * multiplier[RIGID + 1]],
-                ));
+                let mut slopes = [0.0; 2];
+                for (slopes, along) in slopes.iter_mut().zip(&multiplier[self.rigid..]) {
+                    *slopes = slope * along;
+                }
+                return Ok((y, slopes));
             }
             if largest < 0.2 {
                 factored = Some((sector, factor));
@@ -2213,6 +2261,30 @@ fn thrifty_ring<'p, P: Pes>(
     ring
 }
 
+/// Beads that a small ring on `orbit` needs for its stiffest vibration.
+fn beads_for<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    orbit: &Orbit,
+    saddle: &cbe::SaddleModes,
+    free: bool,
+) -> Result<usize, SiError> {
+    let mut stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v));
+    for end in [0.0, PI] {
+        let mut point = thrifty_ring(pes, system, beta, 1, free);
+        let x = orbit.at(end)?;
+        let y: Vec<f64> = x.iter().zip(&point.root).map(|(x, r)| x * r).collect();
+        point.gradient(&y)?;
+        let hessian = point.hessians(&point.cartesian(&y), 1)?;
+        let (values, _) = linalg::eigh(&hessian[0], point.d)?;
+        stiffest = values.iter().fold(stiffest, |a, v| a.max(*v));
+    }
+    Ok((0.5 * beta * stiffest.sqrt() / ESTIMATE_STEP)
+        .ceil()
+        .max(8.0) as usize)
+}
+
 /// What one ray, or the mean of several, gives at the bend `u = curvature r²/2`.
 #[derive(Clone, Copy, Debug)]
 struct Look {
@@ -2318,6 +2390,7 @@ impl Fall {
 }
 
 /// One ray of [`estimated_shifts`] with the factored ring where it stands.
+#[derive(Clone)]
 struct Side {
     direction: [f64; 2],
     held: Held,
@@ -2370,6 +2443,18 @@ impl<'r, 'p, P: Pes> Bent<'r, 'p, P> {
     /// one that is close enough.
     fn look(&mut self, side: &mut Side, u: f64, guess: Option<Vec<f64>>) -> Result<Look, SiError> {
         let r = self.radius(u);
+        let weight = self.reach(side, r, guess)?;
+        let centre = &self.frame.centre;
+        Ok(Look {
+            u,
+            rise: weight.action - centre.action,
+            slope: side.held.slope * r / (2.0 * u),
+            prefactor: weight.log_prefactor - centre.log_prefactor,
+        })
+    }
+
+    /// The weight of the ring of `side` once it is taken to the amplitude `r`.
+    fn reach(&mut self, side: &mut Side, r: f64, guess: Option<Vec<f64>>) -> Result<Weight, Stop> {
         let mut ray = Ray {
             ring: &mut *self.ring,
             frame: &self.frame,
@@ -2384,22 +2469,19 @@ impl<'r, 'p, P: Pes> Bent<'r, 'p, P> {
             }
         };
         let weight = self.ring.weight(side.held.ring(), &self.frame, true)?;
-        weight.require_index_one()?;
+        weight
+            .require_index_one()
+            .map_err(|error| Stop::Lost { at: r, error })?;
         side.kept = self.ring.kept.take();
-        let centre = &self.frame.centre;
-        Ok(Look {
-            u,
-            rise: weight.action - centre.action,
-            slope: side.held.slope * r / (2.0 * u),
-            prefactor: weight.log_prefactor - centre.log_prefactor,
-        })
+        Ok(weight)
     }
 
     /// What the ring of `side` would be on the opposite ray if only the bend itself
     /// changed its sign.
     fn opposite(&self, side: &Side, u: f64) -> Vec<f64> {
+        let width = self.frame.width;
         let twice = side.direction.map(|c| -2.0 * self.radius(u) * c);
-        let across = combine(&self.frame.plane, 2, &twice, 1);
+        let across = combine(&self.frame.plane, width, &twice[..width], 1);
         (side.held.ring().iter().zip(&across))
             .map(|(y, a)| y + a)
             .collect()
@@ -2576,19 +2658,7 @@ pub(crate) fn estimated_shifts<P: Pes>(
     let saddle = known_saddle(pes, system, saddle)?;
     let ratio = beta / crossover_beta_of(&saddle)?;
     let free = turns_freely(pes, system, &saddle)?;
-    let mut stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v));
-    for end in [0.0, PI] {
-        let mut point = thrifty_ring(pes, system, beta, 1, free);
-        let x = orbit.at(end)?;
-        let y: Vec<f64> = x.iter().zip(&point.root).map(|(x, r)| x * r).collect();
-        point.gradient(&y)?;
-        let hessian = point.hessians(&point.cartesian(&y), 1)?;
-        let (values, _) = linalg::eigh(&hessian[0], point.d)?;
-        stiffest = values.iter().fold(stiffest, |a, v| a.max(*v));
-    }
-    let n = (0.5 * beta * stiffest.sqrt() / ESTIMATE_STEP)
-        .ceil()
-        .max(8.0) as usize;
+    let n = beads_for(pes, system, beta, orbit, &saddle, free)?;
     let mut fine = Unbent::new(thrifty_ring(pes, system, beta, n, free), orbit, ratio)?;
     let pairs = bends_of(&fine.sector, &fine.ring.root)?;
     if pairs.len() == 1 && !lone {

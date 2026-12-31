@@ -1579,11 +1579,13 @@ impl Diabatic {
         let estimated_away = estimate.as_ref().and_then(|own| own.as_ref().ok());
         let away = away.or(estimated_away.map(Estimate::log_error));
         // The numerical error alone would say that the rate is right.
-        let error = error.filter(|_| lacks.is_none()).map(|error| match (away, estimated) {
-            (Some(away), true) => error.max(away),
-            (Some(away), false) => error_from_exact(error, away),
-            (None, _) => error,
-        });
+        let error = error
+            .filter(|_| lacks.is_none())
+            .map(|error| match (away, estimated) {
+                (Some(away), true) => error.max(away),
+                (Some(away), false) => error_from_exact(error, away),
+                (None, _) => error,
+            });
         let compared = compared.then(|| {
             "the error bar is the distance to the exact rate, and no estimate of the formula"
                 .to_string()

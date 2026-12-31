@@ -426,7 +426,9 @@ cargo run --release --features gpridge --bin spectral-instanton -- \
 The orbit and its determinant are solved on a Gaussian process that learns
 forces and Hessians, for surfaces where each of them is expensive. This run
 asks for 27 forces and 10 Hessians. `target` is the largest accepted error of
-`ln κ`. The page `docs/orgmode/config.org` describes both settings.
+`ln κ`. The row is `uncertain` and the run ends with exit status 3, because the
+error of the formula is not in it. The page `docs/orgmode/config.org` describes
+both settings.
 
 ## Optional: gpridge curvature
 

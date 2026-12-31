@@ -2065,6 +2065,7 @@ mod tests {
                 certify: CertifyOptions {
                     strict: true,
                     jacobi_flow: false,
+                    feast_hill: false,
                 },
                 ..ColdOptions::default()
             };
@@ -2374,6 +2375,7 @@ mod tests {
             certify: CertifyOptions {
                 strict: true,
                 jacobi_flow: false,
+                feast_hill: false,
             },
             ..ColdOptions::default()
         };

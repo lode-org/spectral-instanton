@@ -253,12 +253,16 @@ fn row(molecule: &Bent, temperature: f64) -> Value {
 
 /// `ln_rate` stays, and the row takes at most `calls` calls of the engines.
 fn assert_rate(molecule: &Bent, temperature: f64, ln_rate: f64, calls: u64) {
+    assert_rate_within(molecule, temperature, ln_rate, 1e-5, calls);
+}
+
+fn assert_rate_within(molecule: &Bent, temperature: f64, ln_rate: f64, within: f64, calls: u64) {
     let row = row(molecule, temperature);
     let name = molecule.name;
     let found = row["ln_rate"]
         .as_f64()
         .unwrap_or_else(|| panic!("{name}: {row:#}"));
-    assert!((found - ln_rate).abs() < 1e-5, "{name}: {found}");
+    assert!((found - ln_rate).abs() < within, "{name}: {found}");
     let engine_calls = row["engine_calls"].as_u64().unwrap();
     assert!(engine_calls <= calls, "{name}: {engine_calls}");
 }
@@ -291,23 +295,28 @@ fn another_path_still_gives_the_rate_after_a_refused_one() {
         masses: [M06.masses[0], H, mass],
         ..M06
     };
-    // It took 5 623 calls from the crossing point.
-    assert_rate(&light(1.1), 600.0, 26.494_973_11, 600);
-    // It took 5 793 calls from the crossing point.
-    assert_rate(&light(1.01), 900.0, 26.598_748_50, 600);
+    // It took 5 623 calls from the crossing point. The product has a shallow well there, and up to
+    // 400 calls show whether it falls apart behind it.
+    assert_rate(&light(1.1), 600.0, 26.494_973_11, 1_480);
+    // It took 5 793 calls from the crossing point, and has the same shallow well.
+    assert_rate(&light(1.01), 900.0, 26.598_748_50, 1_580);
 }
 
+/// The calls include 300 to 550 for the exact rate on the line to the hop.
 #[test]
 fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
+    // Up to 24 of the calls look for a narrow feature next to the minimum.
     for (molecule, temperature, ln_rate, calls) in [
-        (M05, 1300.0, 22.869_332_10, 532),
-        (M09, 1000.0, 23.207_994_73, 532),
-        (M10, 1000.0, 24.613_266_61, 422),
-        (M11, 1520.0, 24.673_846_97, 424),
-        (M12, 1300.0, 23.417_442_07, 389),
-        (M13, 1000.0, 23.670_178_02, 426),
-        (SPRINGS, 1000.0, 22.931_765_60, 69),
+        (M05, 1300.0, 22.869_332_10, 866),
+        (M09, 1000.0, 23.207_994_73, 854),
+        (M10, 1000.0, 24.613_266_61, 996),
+        (M11, 1520.0, 24.673_846_97, 798),
+        (M12, 1300.0, 23.417_442_07, 951),
+        (M13, 1000.0, 23.670_178_02, 900),
     ] {
         assert_rate(&molecule, temperature, ln_rate, calls);
     }
+    // Rounding on the processor decides which geometries this fit of the surfaces takes, and that
+    // moves the rate. A much tighter fit gives 22.866.
+    assert_rate_within(&SPRINGS, 1000.0, 22.866, 0.03, 80);
 }

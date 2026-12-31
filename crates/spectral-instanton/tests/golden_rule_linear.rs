@@ -178,7 +178,11 @@ fn an_atom_next_to_the_line_changes_no_rate() {
                 assert_eq!(rotation(&found), Some(4), "{moved} {far}");
                 let row = first(&found);
                 assert_eq!(row["status"], first(&straight)["status"], "{row}");
-                assert_eq!(row["warning"].as_str(), Some(NOT_KNOWN), "{row}");
+                assert_eq!(row["warning"], first(&straight)["warning"], "{row}");
+                assert!(
+                    row["warning"].as_str().unwrap().contains(NOT_KNOWN),
+                    "{row}"
+                );
                 let near = row["rate_per_s"].as_f64().unwrap();
                 assert!((near / rate - 1.0).abs() < 1e-5, "{near} {rate}");
             }
@@ -337,20 +341,54 @@ fn a_bend_wider_than_the_sphere_has_no_rate() {
             assert!(warning.contains("harmonic bend O-C-S is"), "{warning}");
         }
         assert_ne!(rows[1]["status"], "refused");
-        assert_eq!(rows[2]["status"], "ok", "{}", rows[2]);
-        assert!(rows[2]["ln_rate_error"].is_number());
+        has_only_stiff_bends(&rows[2]);
+    }
+}
+
+/// Such a row has an error, and is not `ok` for what every linear molecule from files lacks.
+fn has_only_stiff_bends(row: &Value) {
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(row["ln_rate_error"].is_number(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("makes the bends too stiff"), "{warning}");
+}
+
+/// The pull of the crossing point on the bond makes the bends of its quadratic surface stiffer than
+/// those of the minimum. The expected values are for a surface that is quadratic in both bonds and
+/// the angle, from an independent program with the quantum states in three coordinates and the
+/// rotation of the whole molecule.
+#[test]
+fn a_linear_molecule_from_files_is_never_ok() {
+    let bends = [15.0, 30.0].map(|bend| bend * KB * 1000.0);
+    let rows = "temperatures = [150.0, 300.0]";
+    let product = Product {
+        height: 0.03,
+        ..STRAIGHT
+    };
+    let found = report(&output_of("pulled", rows, product, bends, &|_, x| x));
+    for (row, expected) in [22.249, 22.420].iter().enumerate() {
+        let row = &found["results"][row];
+        has_only_stiff_bends(row);
+        let below = expected - row["ln_rate"].as_f64().unwrap();
+        assert!(
+            below > 2.0 * row["ln_rate_error"].as_f64().unwrap(),
+            "{row}"
+        );
     }
 }
 
 /// The density of states at an energy has the same harmonic bend.
 #[test]
 fn a_flat_bend_has_no_rate_at_an_energy() {
-    let status = |name: &str, bend: f64| {
+    let row = |name: &str, bend: f64| {
         let found = report(&soft(name, "energies_kcal_mol = [40.0]", [bend, STIFF]));
-        first(&found)["status"].as_str().unwrap().to_string()
+        first(&found).clone()
     };
-    assert_eq!(status("flat-energy", 0.01), "refused");
-    assert_eq!(status("stiff-energy", STIFF), "ok");
+    assert_eq!(row("flat-energy", 0.01)["status"], "refused");
+    let stiff = row("stiff-energy", STIFF);
+    assert_eq!(stiff["status"], "approximate", "{stiff}");
+    let warning = stiff["warning"].as_str().unwrap();
+    assert!(warning.contains("makes the bends too stiff"), "{warning}");
 }
 
 /// The product falls along its bend, which leaves the crossing flat while the reactant is held.
@@ -364,7 +402,7 @@ fn a_flat_bend_in_the_crossing_has_no_rate() {
         reason.contains("crossing point is straight and its bend O-C-S is flat"),
         "{reason}"
     );
-    assert_eq!(row("held-crossing", [STIFF; 2])["status"], "ok");
+    has_only_stiff_bends(&row("held-crossing", [STIFF; 2]));
 }
 
 /// Just next to the line, bends that differ by 2 % have a very large fourth order or noise.

@@ -201,6 +201,17 @@ const OTHER_IMAGE: f64 = 4.0;
 const DOUBTFUL_SUM: f64 = 1.15;
 /// Largest factor that the energies below the lowest level of the reactant can add to a rate.
 const LARGEST_EXCESS: f64 = 2.0;
+/// Largest part of the error of `ln k` for energies where only one of the two reactant surfaces,
+/// that at the minimum and that at the crossing point, has states, in a row that is `ok`.
+const OPEN_LEVELS: f64 = 0.3;
+/// What the row of a linear molecule from files says, see [`Molecule::has_stiff_bends`].
+const STIFF_BENDS: &str =
+    "the molecule is linear, and the quadratic surface of its crossing point \
+                           makes the bends too stiff where a bond is stretched. States of the \
+                           reactant are then missing, the rate can be several times too small, and \
+                           the error of the row does not have this. Engines have the real bends";
+/// Step of the action, in which the rate gives the mean square of a coordinate.
+const ACTION_STEP: f64 = 1e-3;
 /// Least error of `ln k` where the minima and the lowest levels of the engines have opposite orders.
 /// The two paths differ there, and neither has the exact rate. In harmonic models of three
 /// vibrations this covers 94 % of 723 rates.
@@ -1011,6 +1022,9 @@ impl Passages {
 enum Excess {
     /// At most this logarithm of the factor by which the rate is too large.
     Small(f64),
+    /// The opposite: the lowest level of the surface that the rate comes from is above that of the
+    /// reactant. The rate is too small by at most this logarithm.
+    Missing(f64),
     /// The mean energy of the rate is below the lowest level by this.
     BelowLevel(f64),
     /// The path is below the minimum by this, on a quadratic surface without a mean energy.
@@ -1027,7 +1041,7 @@ impl Excess {
         const WAYS_OUT: &str = "Take a rate at a fixed energy, or engines, which know the surface \
                                 away from the crossing point";
         let (kind, reason) = match self {
-            Self::Small(_) | Self::Unknown => return Ok(()),
+            Self::Small(_) | Self::Missing(_) | Self::Unknown => return Ok(()),
             Self::BelowLevel(below) => (
                 "below-lowest-level",
                 format!(
@@ -1057,6 +1071,15 @@ impl Excess {
             ),
         };
         Err(NoResult::new(kind, reason))
+    }
+
+    /// Largest logarithm of the factor between the rate and the one with the states of the
+    /// reactant, in either direction.
+    fn log_error(self) -> f64 {
+        match self {
+            Self::Small(log) | Self::Missing(log) => log,
+            _ => 0.0,
+        }
     }
 }
 
@@ -2863,6 +2886,38 @@ impl Molecule {
         solved.any(|own| self.wells_may_meet(own.beta))
     }
 
+    /// Whether the quadratic surface of the crossing point makes the bends of a linear molecule too
+    /// stiff. A straight step of a bend stretches the bonds too, and a crossing point that pulls on a
+    /// bond takes that for a larger force constant of the bend. Both lowest levels do not give the
+    /// size of this, because the bend has many states below `k_B T`.
+    fn has_stiff_bends(&self) -> bool {
+        self.engines.is_none() && self.elements.len() > 2 && self.is_linear()
+    }
+
+    /// Whether the minimum and the crossing point are both on a line.
+    fn is_linear(&self) -> bool {
+        let masses = coordinate_masses(&self.masses_amu);
+        let on_line = |x: &[f64]| molecule_is_linear(x, &masses).unwrap_or(false);
+        on_line(&self.minimum) && on_line(&self.crossing)
+    }
+
+    /// The part of the error from energies where only one of the two quadratic surfaces of the
+    /// reactant has states. An engine has one surface, and the bound of [`Channel::excess_of_path`]
+    /// is only for the warning. For a linear molecule see [`Self::has_stiff_bends`].
+    fn states_error(&self, excess: Excess) -> f64 {
+        if self.engines.is_some() || self.has_stiff_bends() {
+            0.0
+        } else {
+            excess.log_error()
+        }
+    }
+
+    /// Whether this part is too large for a row that is `ok`.
+    fn states_are_open(&self, solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+        let mut solved = solved.iter().flatten().flatten();
+        solved.any(|own| self.states_error(own.excess) > OPEN_LEVELS)
+    }
+
     /// What a row says about such an error.
     fn wells_warning(&self, beta: f64) -> String {
         let wells = self.crossings.wells;
@@ -3262,10 +3317,10 @@ impl Molecule {
                         (_, Some(without)) => self.by_the_line_of(without)?,
                         _ => ByTheLine::default(),
                     };
-                    let error = path
-                        .error
-                        .total()
-                        .map(|error| error + errors + noise_at_minimum + open + missed);
+                    let error = path.error.total().map(|error| {
+                        let states = self.states_error(excess);
+                        error + errors + noise_at_minimum + open + missed + states
+                    });
                     let seam = channel.seam.as_ref().map(|seam| seam.at(beta, error));
                     let open_seam = seam.and_then(|seam| seam.ln_error).unwrap_or(0.0);
                     Ok(Solved {
@@ -3440,6 +3495,8 @@ impl Molecule {
                 Some(_) if self.open_wells(&solved).is_some() => "approximate",
                 Some(_) if self.any_wells_may_meet(&solved) => "approximate",
                 Some(_) if is_of_another_path(&solved) => "approximate",
+                Some(_) if self.states_are_open(&solved) => "approximate",
+                Some(_) if self.has_stiff_bends() => "approximate",
                 Some(_) if misses(&solved, error) || self.is_far_from_integral(&solved) => {
                     "approximate"
                 }
@@ -4024,6 +4081,7 @@ impl Molecule {
                         && !large_bends(&solved)
                         && self.open_wells(&solved).is_none()
                         && !self.any_wells_may_meet(&solved)
+                        && !self.has_stiff_bends()
                         && !rests_above(&solved)
                         && !is_unconfirmed(&solved)
                         && (total.measured.as_ref()).is_none_or(|sum| is_confirmed(&sum.rate))
@@ -4644,6 +4702,7 @@ impl Molecule {
             });
         }
         warnings.extend(self.minimum_warning(coldest));
+        warnings.extend(self.has_stiff_bends().then(|| STIFF_BENDS.to_string()));
         warnings.extend(open_bends(solved).map(|near_line| near_line.warning(&self.elements)));
         warnings.extend(self.open_wells(solved).map(|beta| self.wells_warning(beta)));
         if comes_back(solved) {
@@ -4670,6 +4729,19 @@ impl Molecule {
                 "a part of the rate comes from energies below the lowest level of the reactant, \
                  where the reactant has no states, and the rate can be {:.1} times too large",
                 exp_certified(excess)
+            ));
+        }
+        let missing = factors().filter_map(|solved| match solved.excess {
+            Excess::Missing(log) => Some(log),
+            _ => None,
+        });
+        let missing = missing.fold(0.0, f64::max);
+        if missing > ln_certified(DOUBTFUL_FACTOR) {
+            warnings.push(format!(
+                "the reactant surface at the crossing point has its lowest level above that of the \
+                 minimum, so the lowest states of the reactant are not in the rate, and it can be up \
+                 to {:.1} times too small",
+                exp_certified(missing)
             ));
         }
         if factors().any(|solved| matches!(solved.excess, Excess::Unknown)) {
@@ -6884,8 +6956,12 @@ impl<'a> Channel<'a> {
     }
 
     /// The path of the quadratic surfaces with the product higher by `shift`.
-    fn raised_path(&self, shift: f64, beta: f64) -> Result<QuadraticPath, SiError> {
-        let [reactant, (energy, gradient, hessian)] = self.surfaces();
+    fn raised_path(
+        surfaces: [(f64, &[f64], &[f64]); 2],
+        shift: f64,
+        beta: f64,
+    ) -> Result<QuadraticPath, SiError> {
+        let [reactant, (energy, gradient, hessian)] = surfaces;
         let product = (energy + shift, gradient, hessian);
         Correlation::new([reactant, product], beta)?.convergent_path()
     }
@@ -6940,7 +7016,7 @@ impl<'a> Channel<'a> {
         let correlation = self.correlation(beta).ok()?;
         let log = |path: QuadraticPath| correlation.log_leading(path.time);
         let without = log(self.stationary_path(&correlation).ok()?)?;
-        let excess = without - log(self.raised_path(shift, beta).ok()?)?;
+        let excess = without - log(Self::raised_path(self.surfaces(), shift, beta).ok()?)?;
         (excess > ln_certified(LARGEST_EXCESS)).then_some(shift)
     }
 
@@ -7353,7 +7429,7 @@ impl<'a> Channel<'a> {
     fn harmonic_path(&self, correlation: &Correlation) -> Result<QuadraticPath, SiError> {
         let beta = correlation.beta();
         match self.product_shift(beta) {
-            Some(shift) => self.raised_path(shift, beta),
+            Some(shift) => Self::raised_path(self.surfaces(), shift, beta),
             None => self.stationary_path(correlation),
         }
     }
@@ -7372,7 +7448,7 @@ impl<'a> Channel<'a> {
             Shifted::Always | Shifted::Never => shift,
         };
         match shift {
-            Some(shift) => self.raised_path(shift, beta),
+            Some(shift) => Self::raised_path(self.surfaces(), shift, beta),
             None => self.stationary_path(correlation),
         }
     }
@@ -8246,6 +8322,10 @@ impl<'a> Channel<'a> {
     /// the part below the lowest level. A surface that has a lowest level itself makes the rate
     /// too large by no more than its distance from the one of the minimum. Where a path next to
     /// this one is missing, the energy of this one decides.
+    ///
+    /// When the own lowest level is the higher one, the surface is too high at the minimum and right
+    /// at the crossing point. To first order, the action has the mean of this over the path and its
+    /// vibrations, see [`Self::way_to_the_bottom`].
     fn excess(&self, path: &LobattoGoldenRate, beta: f64, coupling: f64) -> Excess {
         if self.molecule.engines.is_some() {
             return Self::excess_of_path(path, beta);
@@ -8253,9 +8333,13 @@ impl<'a> Channel<'a> {
         let below = -path.orbit.energy();
         let lowest = 0.5 * exact_sum_f64(&self.molecule.frequencies);
         let (own, _) = self.lowest_levels(&mut Cost::default());
-        let depth = own.map_or(f64::INFINITY, |level| (beta * (lowest - level)).max(0.0));
-        if depth == 0.0 {
+        let depth = own.map_or(f64::INFINITY, |level| beta * (lowest - level));
+        if depth <= 0.0 && self.molecule.has_stiff_bends() {
             return Excess::Small(0.0);
+        }
+        if depth <= 0.0 {
+            let way = self.way_to_the_bottom(beta);
+            return Excess::Missing(-depth * way.map_or(1.0, |way| way.min(1.0)));
         }
         // The differences need the elements of `path`, which can be finer than the first ones.
         let options = LobattoGoldenOptions {
@@ -8302,6 +8386,40 @@ impl<'a> Channel<'a> {
         }
         let part_above = 0.5 * libm::erfc(-above / (2.0 * curvature.max(0.0)).sqrt());
         Excess::Small(depth.min(-ln_certified(part_above.max(f64::MIN_POSITIVE))))
+    }
+
+    /// How far a rate goes from the crossing point to the minimum of its quadratic reactant surface,
+    /// as a share `s` of this way and in the mean over the whole time. `None` where it is not known.
+    ///
+    /// This is the largest mean of `|s|` with the mean of `s^2` over the time on the reactant. A
+    /// reactant that is higher by `c s^2` changes `ln k` by `-c` times the integral of this over
+    /// the time, on the path and in all vibrations around it.
+    fn way_to_the_bottom(&self, beta: f64) -> Option<f64> {
+        let (bottom, _) = self.internal[0].bottom()?;
+        let whole = exact_dot_f64(&bottom, &bottom);
+        let [(energy, gradient, hessian), product] = self.surfaces();
+        let shift = self.product_shift(beta);
+        let changed = |height: f64| {
+            let n = bottom.len();
+            let more =
+                |cell: usize| 2.0 * height * bottom[cell / n] * bottom[cell % n] / whole.powi(2);
+            let hessian: Vec<f64> = (hessian.iter().enumerate())
+                .map(|(cell, curvature)| curvature + more(cell))
+                .collect();
+            let surfaces = [(energy, gradient, &hessian[..]), product];
+            let correlation = Correlation::new(surfaces, beta).ok()?;
+            let path = match shift {
+                Some(shift) => Self::raised_path(surfaces, shift, beta),
+                None => self.stationary_path(&correlation),
+            };
+            let time = path.ok()?.time;
+            Some((time, correlation.log_leading(time)?))
+        };
+        let step = ACTION_STEP / beta;
+        let ((_, higher), (_, lower)) = (changed(step)?, changed(-step)?);
+        let square = (lower - higher) / (2.0 * ACTION_STEP);
+        let (time, _) = changed(0.0)?;
+        Some((square * (beta - time) / beta).sqrt()).filter(|way| way.is_finite())
     }
 
     /// [`Self::excess`] at a fixed energy. This one is above the lowest level, so quadratic
@@ -8740,13 +8858,16 @@ mod tests {
     }
 
     pub(super) fn pyramid(hydrogen: [f64; 3], engines: bool) -> Molecule {
+        pyramid_of(&[&[14.003_074], &hydrogen[..]].concat(), engines)
+    }
+
+    fn pyramid_of(masses: &[f64], engines: bool) -> Molecule {
         let [minimum, reactant, product] = ["minimum", "reactant", "product"].map(shipped);
         let engine = |product: bool| {
             let surface: EngineEval = Box::new(move |x: &[f64]| Ok(springs(x, product)));
             RefCell::new(RgpotGate::new(surface))
         };
         let engines = engines.then(|| Engines::new([engine(false), engine(true)], 0.0, 0));
-        let masses = [&[14.003_074], &hydrogen[..]].concat();
         let at_minimum = (
             minimum.elements.clone(),
             minimum.coordinates_bohr.clone(),
@@ -8757,7 +8878,7 @@ mod tests {
             reactant.coordinates_bohr.clone(),
             [reactant, product].map(State::of_point),
         );
-        Molecule::new(&masses, at_minimum, at_crossing, engines).unwrap()
+        Molecule::new(masses, at_minimum, at_crossing, engines).unwrap()
     }
 
     /// A pyramid in the inverted regime: the product rises along the bond that breaks, and
@@ -9070,7 +9191,12 @@ mod tests {
 
     /// A reactant whose surface at the crossing point has a lowest level of its own.
     fn shifted_pyramid(depth: f64) -> Molecule {
-        let mut molecule = pyramid([LIGHT; 3], false);
+        with_level_below(pyramid([LIGHT; 3], false), depth)
+    }
+
+    /// The molecule with a crossing point at another energy, so that the lowest level of its
+    /// quadratic reactant surface there is this far below that of the minimum.
+    fn with_level_below(mut molecule: Molecule, depth: f64) -> Molecule {
         let channel = &molecule.channels(Rotation::Without).unwrap()[0];
         let level = channel.lowest_levels(&mut Cost::default()).0.unwrap();
         let shift = level + depth - 0.5 * exact_sum_f64(&molecule.frequencies);
@@ -9094,18 +9220,159 @@ mod tests {
             channel.excess(&path, beta, 1e-4)
         };
         for depth in [-1.0, -1e-9, 0.0, 1e-9, 1e-3, 0.5] {
-            let Excess::Small(log) = excess(depth) else {
-                panic!("{depth} is refused");
-            };
-            assert!(
-                (0.0..=depth.max(0.0) + 1e-9).contains(&log),
-                "{depth}: {log}"
-            );
+            match excess(depth) {
+                Excess::Small(log) => {
+                    assert!((0.0..=depth + 1e-9).contains(&log), "{depth}: {log}");
+                }
+                // The level is above that of the minimum by the whole of this.
+                Excess::Missing(log) => {
+                    assert!((log + depth).abs() < 1e-9, "{depth}: {log}");
+                }
+                _ => panic!("{depth} is refused"),
+            }
         }
         let Excess::BelowLevel(below) = excess(3.0) else {
             panic!("a level far below is not refused");
         };
         assert!((below / thermal - 3.0).abs() < 0.2, "{}", below / thermal);
+    }
+
+    /// The same bonds as files and as engines. The quadratic surface of the crossing point has its
+    /// lowest level 1.6 kcal/mol too high, and the rate from files is too small in the cold.
+    #[test]
+    fn the_error_of_files_holds_the_rate_on_the_whole_surface() {
+        for (temperature, status, least) in [
+            (200.0, "approximate", 2.5),
+            (300.0, "approximate", 1.2),
+            (600.0, "approximate", 0.3),
+            (1500.0, "ok", 0.05),
+        ] {
+            let [files, engines] = [false, true].map(|engines| {
+                let bond: Bond = |step| pulled(step, -0.1, -0.12);
+                pyramid_with([LIGHT; 3], bond, engines).thermal_row(temperature, 1e-4)
+            });
+            let below = engines.ln_rate.unwrap() - files.ln_rate.unwrap();
+            let error = files.ln_rate_error.unwrap();
+            assert!(
+                (least..error).contains(&below),
+                "{temperature}: {below} {error}"
+            );
+            assert_eq!(
+                [files.status, engines.status],
+                [status, "ok"],
+                "{temperature}"
+            );
+        }
+    }
+
+    /// A surface that is too high only at the minimum changes a rate only where the path goes there.
+    #[test]
+    fn a_path_close_to_the_crossing_does_not_see_a_minimum_that_is_too_high() {
+        let part = |temperature: f64| {
+            let thermal = KB_HARTREE * temperature;
+            let molecule = shifted_pyramid(-thermal);
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let path = instanton(channel, 1.0 / thermal, 1e-4).unwrap();
+            let Excess::Missing(log) = channel.excess(&path, 1.0 / thermal, 1e-4) else {
+                panic!("{temperature}: the level is not too high");
+            };
+            log
+        };
+        let parts = [40.0, 300.0, 1000.0].map(part);
+        assert!((parts[0] - 1.0).abs() < 1e-9, "{parts:?}");
+        assert!(parts.is_sorted_by(|a, b| a >= b), "{parts:?}");
+        assert!(parts[2] < 0.3, "{parts:?}");
+    }
+
+    /// The bend of a linear molecule is wrong at its crossing point in files. Two atoms have no bend,
+    /// and engines have the real one.
+    #[test]
+    fn only_a_linear_molecule_from_files_has_stiff_bends() {
+        for linear_reactant in [true, false] {
+            assert!(!one_is_linear(linear_reactant).has_stiff_bends());
+        }
+        let mut both = one_is_linear(true);
+        both.crossing = one_is_linear(false).crossing;
+        assert!(both.has_stiff_bends());
+        both.engines = pyramid([LIGHT; 3], true).engines;
+        assert!(!both.has_stiff_bends());
+
+        let mut bond = two_atoms(1000.0 * INVERSE_CM, 3.5, 2.0, 0.0);
+        bond.engines = None;
+        assert!(bond.is_linear() && !bond.has_stiff_bends());
+    }
+
+    /// The mean square of the way has a part of the path and a part of the vibrations around it. With
+    /// 100 times the mass at a tenth of the temperature the path is the same, and the vibrations
+    /// around it have a tenth of their mean square.
+    #[test]
+    fn the_way_to_the_bottom_has_the_vibrations_around_the_path() {
+        let squares = |times: f64| {
+            let beta = times.sqrt() / (KB_HARTREE * 300.0);
+            let masses = [14.003_074, LIGHT, LIGHT, LIGHT].map(|mass| mass * times);
+            let molecule = pyramid_of(&masses, false);
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let (bottom, _) = channel.internal[0].bottom().unwrap();
+            let whole = exact_dot_f64(&bottom, &bottom);
+            let bottom = channel.displacement(&bottom);
+            let path = instanton(channel, beta, 1e-4).unwrap();
+            let share = |x: &[f64]| {
+                let moved = x.iter().zip(&molecule.crossing).zip(&bottom);
+                let parts = moved.zip(&channel.masses);
+                let parts = parts.map(|(((x, start), step), mass)| mass * step * (x - start));
+                parts.sum::<f64>() / whole
+            };
+            let points = path.orbit.path(0);
+            let time = 0.5 * path.orbit.tau();
+            let mean = points.windows(2).map(|ends| {
+                let squares = [0, 1].map(|end| share(&ends[end].1).powi(2));
+                (ends[1].0 - ends[0].0).abs() * 0.5 * (squares[0] + squares[1]) / time
+            });
+            let on_reactant = path.orbit.tau() / beta;
+            let all = (channel.way_to_the_bottom(beta).unwrap() / on_reactant).powi(2);
+            [mean.sum::<f64>(), all]
+        };
+        let [[path, light], [_, heavy], [_, heaviest]] = [1.0, 1e2, 1e4].map(squares);
+        let ratio = (light - heavy) / (heavy - heaviest);
+        assert!(
+            light > heavy && (ratio / 10.0 - 1.0).abs() < 1e-3,
+            "{ratio}"
+        );
+        // The sum over the points of the path leaves out both ends.
+        let without = heaviest - (heavy - heaviest) / 99.0;
+        assert!((path / without - 1.0).abs() < 0.03, "{path} {without}");
+    }
+
+    /// Only one of the two reactant surfaces has states between the two lowest levels. The error has
+    /// the whole of it where the rate is too large, and otherwise what the path and its vibrations
+    /// see of it. The row is `ok` only while it is small.
+    #[test]
+    fn states_of_only_one_reactant_surface_are_in_the_error() {
+        let temperature = 200.0;
+        let row = |depth: f64| {
+            let molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.1, -0.12), false);
+            with_level_below(molecule, depth * KB_HARTREE * temperature)
+                .thermal_row(temperature, 1e-4)
+        };
+        let same = row(0.0).ln_rate_error.unwrap();
+        for (depth, part, text) in [(0.25, 0.25, "too large"), (-0.25, 0.22, "times too small")] {
+            let row = row(depth);
+            let more = row.ln_rate_error.unwrap() - same;
+            assert!((more - part).abs() < 0.02, "{depth}: {more}");
+            assert_eq!(row.status, "ok", "{depth}: {:?}", row.warning);
+            let warning = row.warning.unwrap();
+            assert!(warning.contains(text), "{depth}: {warning}");
+        }
+        for depth in [0.4, -0.4, -3.0] {
+            let row = row(depth);
+            let error = row.ln_rate_error.unwrap();
+            assert!(error > 0.8 * depth.abs(), "{depth}: {error}");
+            assert_eq!(row.status, "approximate", "{depth}");
+        }
+        let small = row(-0.05);
+        let warning = small.warning.unwrap_or_default();
+        assert_eq!(small.status, "ok", "{warning}");
+        assert!(!warning.contains("too small"), "{warning}");
     }
 
     #[test]
@@ -9259,8 +9526,9 @@ mod tests {
     /// With the second crossing the error has the distance to it.
     #[test]
     fn a_rate_stays_at_its_crossing_where_the_surfaces_cross_again() {
-        let [once, twice] =
-            [1.3, 1.6].map(|curvature| steep_pyramid(1, curvature).thermal_row(300.0, 1e-4));
+        let [once, twice] = [1.3, 1.6].map(|curvature| {
+            with_level_below(steep_pyramid(1, curvature), 0.0).thermal_row(300.0, 1e-4)
+        });
         let [first, second] = [&once, &twice].map(|row| row.ln_rate.unwrap());
         assert!((first - second).abs() < 0.01, "{first} {second}");
 
@@ -9285,21 +9553,48 @@ mod tests {
     /// surfaces of a heavy atom in the bond that breaks cross again, and the error of the
     /// row has the distance to that crossing.
     #[test]
-    fn a_rate_far_from_its_integral_is_approximate() {
-        for (curvature, status, second) in [
-            (1.24, "ok", false),
-            (1.26, "approximate", false),
-            (1.3, "approximate", true),
-        ] {
+    fn a_second_crossing_near_the_path_is_in_the_warning() {
+        for (curvature, second) in [(1.24, false), (1.26, false), (1.3, true)] {
             let mut molecule = pyramid([LIGHT, HEAVY, HEAVY], false);
             let along = molecule.crossed[1].gradient.clone();
             curve_down(&mut molecule.crossed[1], &along, curvature);
             let row = molecule.thermal_row(300.0, 1e-4);
             let warning = row.warning.unwrap();
-            assert_eq!(row.status, status, "{curvature}: {warning}");
+            assert_eq!(row.status, "approximate", "{curvature}: {warning}");
             assert_eq!(warning.contains("second crossing"), second, "{warning}");
-            let small = row.ln_rate_error.unwrap() < valence::LARGEST_ERROR;
-            assert_eq!(small, !second, "{curvature}: {warning}");
+        }
+    }
+
+    /// Where one kind of crossing does not know its miss, each counts with its own error.
+    #[test]
+    fn a_rate_far_from_its_integral_is_approximate() {
+        let molecule = pyramid([LIGHT, HEAVY, HEAVY], false);
+        let channels = molecule.channels(Rotation::Without).unwrap();
+        let beta = 1.0 / (KB_HARTREE * 300.0);
+        let (below, above) = (0.99 * valence::LARGEST_ERROR, 1.01 * valence::LARGEST_ERROR);
+        for (log_ratio, own, row, far) in [
+            (Some(0.1), below, below, false),
+            (Some(0.1), above, below, false),
+            (Some(0.1), below, above, true),
+            (None, below, below, false),
+            (None, above, below, true),
+        ] {
+            let kinds = [(log_ratio, own), (Some(0.1), below)];
+            let solved = channels
+                .iter()
+                .zip(kinds)
+                .map(|(channel, (log_ratio, own))| {
+                    Ok(Solved {
+                        error: Some(own),
+                        miss: Some(Miss {
+                            log_ratio,
+                            of_first_pass: false,
+                        }),
+                        ..solved_with_rate_one(channel, beta)
+                    })
+                });
+            let solved = Ok(solved.collect::<Vec<_>>());
+            assert_eq!(misses(&solved, Some(row)), far, "{log_ratio:?} {own} {row}");
         }
     }
 
@@ -11482,7 +11777,9 @@ mod tests {
         let log = |k: usize| correlation.log_leading(cold * k as f64 / 4000.0);
         let smallest = (1..4000).filter_map(log).fold(f64::INFINITY, f64::min);
         let [with, without] = [shift, 0.0].map(|shift| {
-            let time = channel.raised_path(shift, cold).unwrap().time;
+            let time = Channel::raised_path(channel.surfaces(), shift, cold)
+                .unwrap()
+                .time;
             correlation.log_leading(time).unwrap() - smallest
         });
         assert!(with.abs() < 0.1 && without > 5.0, "{with} {without}");
@@ -11829,7 +12126,7 @@ mod tests {
     /// differ.
     #[test]
     fn a_rate_far_from_its_integral_over_the_time_has_a_warning() {
-        let row = |kelvin: f64| pyramid([LIGHT; 3], false).thermal_row(kelvin, 1e-4);
+        let row = |kelvin: f64| shifted_pyramid(0.0).thermal_row(kelvin, 1e-4);
         let cold = row(100.0).warning.unwrap();
         assert!(cold.contains("comes back"), "{cold}");
         assert!(
@@ -11857,6 +12154,7 @@ mod tests {
                 molecule.engines.as_mut().unwrap().states[1] = product;
             } else {
                 molecule.engines = None;
+                molecule = with_level_below(molecule, 0.0);
             }
             molecule.thermal_row(600.0, 1e-4)
         };
@@ -11908,10 +12206,15 @@ mod tests {
         assert_eq!(warned.status, "approximate", "{:?}", warned.refusal);
         assert_eq!(warned.ln_rate_error, None);
         assert!(warned.warning.unwrap().contains("can come back"));
-        for (bond, engines) in [(held, false), (falling, false), (falling, true)] {
-            let row = row(bond, engines);
-            // The product turns on the line to the hop, so nothing checks the instanton of engines.
-            let status = if engines { "approximate" } else { "ok" };
+        let of_files = |bond| {
+            with_level_below(pyramid_with([LIGHT; 3], bond, false), 0.0).thermal_row(1e3, 1e-4)
+        };
+        // The product turns on the line to the hop, so nothing checks the instanton of engines.
+        for (row, status) in [
+            (of_files(held), "ok"),
+            (of_files(falling), "ok"),
+            (row(falling, true), "approximate"),
+        ] {
             assert_eq!(row.status, status, "{:?} {:?}", row.refusal, row.warning);
             assert!(row.ln_rate_error.is_some());
             assert!(!warns_of_a_return(&row.warning.unwrap_or_default()));
@@ -12284,8 +12587,14 @@ mod tests {
             let (energy, slope) = pulled(step.max(-0.1), -0.3, -0.05);
             (energy + slope * (step + 0.1).min(0.0), slope)
         };
-        let molecules = [(falling, false), (falling, true), (closed, true)]
-            .map(|(bond, engines)| pyramid_with([LIGHT; 3], bond, engines));
+        let molecules =
+            [(falling, false), (falling, true), (closed, true)].map(|(bond, engines)| {
+                let molecule = pyramid_with([LIGHT; 3], bond, engines);
+                match engines {
+                    true => molecule,
+                    false => with_level_below(molecule, 0.0),
+                }
+            });
         let rows = molecules.each_ref().map(|own| own.thermal_row(600.0, 1e-4));
         for row in &rows {
             assert_eq!(row.status, "approximate", "{:?}", row.refusal);
@@ -13523,7 +13832,10 @@ mod tests {
             // with bonds and angles it does not.
             assert!(!warns_of_a_return(&warning), "{warning}");
             let error = row.ln_rate_error.unwrap();
-            assert!(off < error && error < 0.4, "{rate:e} {error}");
+            // The bend at the crossing point is wide enough for a part of the way to the minimum,
+            // where its quadratic surface is too high.
+            let most = if linear_reactant { 0.9 } else { 0.5 };
+            assert!(off < error && error < most, "{rate:e} {error}");
             let classical = row.classical_rate_per_s.unwrap();
             assert!((classical / expected - 1.0).abs() < 0.05, "{classical:e}");
             let near_line = row.channels.unwrap()[0].near_line.unwrap();

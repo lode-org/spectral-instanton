@@ -7,7 +7,7 @@
 use ndarray::{Array2, ArrayView1, ArrayView2};
 use rgmin::vecops::{dot_slice, gemm, gemv, nrm2_slice, Dot2};
 
-use crate::logdet::{factor_cyclic, logdet_cyclic_strict};
+use crate::logdet::{eliminate_cyclic, factor_cyclic, logdet_cyclic_strict};
 use crate::relative::complement;
 use crate::GenericPesError;
 
@@ -161,7 +161,7 @@ fn score_transverse(
             block[i * n + i] += tau;
         }
     }
-    let (log_shift, n_neg) = logdet_cyclic_strict(&shifted, n, spring)?;
+    let (log_shift, n_neg) = eliminate_cyclic(&shifted, n, spring)?;
     let mut n_kept_neg = n_neg;
     if lambda + tau < 0.0 {
         n_kept_neg = n_kept_neg.saturating_sub(1);
@@ -232,7 +232,7 @@ fn n_negative_shifted(
             block[i * n + i] += add;
         }
     }
-    let (_log, n_neg) = logdet_cyclic_strict(&shifted, n, spring)?;
+    let (_log, n_neg) = eliminate_cyclic(&shifted, n, spring)?;
     Ok(n_neg)
 }
 

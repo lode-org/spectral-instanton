@@ -159,7 +159,12 @@ pub fn logdet_cyclic_blocks(
             "cyclic block logdet needs at least 2 beads".into(),
         )),
         2 => {
+            check_blocks(diag, n)?;
             let spec = jacobi_sym(&assemble_cyclic(diag, n, spring), 2 * n)?;
+            let width = 2.0 * elimination_rounding(diag, n, spring);
+            if spec.eigenvalues.iter().any(|value| value.abs() <= width) {
+                return Err(flat_direction(width));
+            }
             Ok((spec.log_abs_det, spec.n_negative))
         }
         _ => logdet_cyclic_strict(diag, n, spring),
@@ -169,10 +174,78 @@ pub fn logdet_cyclic_blocks(
 /// [`logdet_cyclic_blocks`] by block elimination alone, through
 /// `rgsaddle::block_cyclic::logdet_cyclic_strict`.
 ///
-/// A ring matrix with a zero eigenvalue is refused with
-/// [`GenericPesError::RegularizedPivot`]. The caller removes an exact zero
-/// mode before the call.
+/// A ring matrix with an eigenvalue within twice the rounding error of zero is
+/// refused with [`GenericPesError::RegularizedPivot`]. The caller removes an
+/// exact zero mode before the call.
+///
+/// The elimination alone does not see such an eigenvalue: its last block is
+/// then rounding, and is compared with its own size. So two eliminations with
+/// the matrix shifted to either side count the eigenvalues near zero first.
 pub fn logdet_cyclic_strict(
+    diag: &[Vec<f64>],
+    n: usize,
+    spring: f64,
+) -> Result<(f64, usize), GenericPesError> {
+    check_blocks(diag, n)?;
+    let width = 2.0 * elimination_rounding(diag, n, spring);
+    let below = |shift: f64| -> Result<usize, GenericPesError> {
+        let mut moved = diag.to_vec();
+        for block in &mut moved {
+            for value in block.iter_mut().step_by(n + 1) {
+                *value -= shift;
+            }
+        }
+        Ok(eliminate_cyclic(&moved, n, spring)?.1)
+    };
+    if below(width)? != below(-width)? {
+        return Err(flat_direction(width));
+    }
+    eliminate_cyclic(diag, n, spring)
+}
+
+fn check_blocks(diag: &[Vec<f64>], n: usize) -> Result<(), GenericPesError> {
+    if n == 0 || diag.iter().any(|block| block.len() != n * n) {
+        return Err(GenericPesError::InvalidInput(format!(
+            "every block of the ring needs {n} by {n} entries, and at least one"
+        )));
+    }
+    Ok(())
+}
+
+/// By how much an elimination can displace an eigenvalue of the ring.
+///
+/// With beads of no negative curvature every block of the elimination,
+/// `F_i = D_i − s² F_(i−1)⁻¹`, lies between `s` and `D_i`, and so does
+/// `s² F⁻¹`. In units of `(n + 2) ε ‖M‖`, `n + 2` being the operations behind
+/// one entry of a product of blocks, the blocks are then off by 3 (eigenvalues,
+/// inverse, difference), the closing block by 2, spread over the beads of a
+/// motion of the whole ring, and the input by 2 (mass weighting, change of the
+/// basis). The number of beads enters through `‖M‖` alone. That the
+/// eigensolver is off by at most `(n + 2) ε` of the block is taken for granted.
+/// `‖M‖` is bounded by the largest row sum.
+fn elimination_rounding(diag: &[Vec<f64>], n: usize, spring: f64) -> f64 {
+    let row = |row: &[f64]| row.iter().map(|value| value.abs()).sum::<f64>();
+    let largest = diag
+        .iter()
+        .flat_map(|block| block.chunks_exact(n).map(row))
+        .fold(0.0, f64::max);
+    7.0 * (n + 2) as f64 * f64::EPSILON * (largest + 2.0 * spring.abs())
+}
+
+fn flat_direction(width: f64) -> GenericPesError {
+    GenericPesError::RegularizedPivot(format!(
+        "a direction of the ring has no restoring force: an eigenvalue lies within {width:.1e} of \
+         zero, which is rounding, so there is no determinant. If the whole system can move freely, \
+         pass its translations to the call (`global_translations`). Give any other flat direction a \
+         restoring force or leave it out of the coordinates. A rotation cannot be taken out of a \
+         ring. See \"Directions without a restoring force\" in API.md of generic-pes-rate"
+    ))
+}
+
+/// The elimination of [`logdet_cyclic_strict`] alone. It does not notice an
+/// eigenvalue within rounding of zero, so the caller has to exclude one, or to
+/// need the count of negative eigenvalues only.
+pub(crate) fn eliminate_cyclic(
     diag: &[Vec<f64>],
     n: usize,
     spring: f64,
@@ -305,10 +378,90 @@ mod tests {
         logdet_cyclic_blocks(&diag, 2, 0.3).expect("a definite ring");
         logdet_cyclic_strict(&diag, 2, 0.3).expect("a definite ring");
         solve_cyclic_blocks(&diag, 2, 0.3, &[1.0; 10], 0.0).expect("a definite ring");
-        assert_eq!(ring_eliminations(), 3);
+        // A determinant takes one elimination and two that look for a zero.
+        assert_eq!(ring_eliminations(), 7);
         // Two beads are one dense matrix.
         logdet_cyclic_blocks(&diag[..2], 2, 0.3).expect("a definite pair");
-        assert_eq!(ring_eliminations(), 3);
+        assert_eq!(ring_eliminations(), 7);
+    }
+
+    /// `n` coordinates, the first `bound` of them with a curvature that varies
+    /// along the ring around `curvature`, the others with `softest`.
+    fn ring(
+        n: usize,
+        beads: usize,
+        spring: f64,
+        bound: usize,
+        curvature: f64,
+        softest: f64,
+    ) -> Vec<Vec<f64>> {
+        (0..beads)
+            .map(|bead| {
+                let wave = 1.0 + 0.3 * (0.4 * bead as f64).cos();
+                let mut block = vec![0.0; n * n];
+                for i in 0..n {
+                    let own = if i < bound { curvature * wave } else { softest };
+                    block[i * (n + 1)] = 2.0 * spring + own;
+                }
+                block
+            })
+            .collect()
+    }
+
+    /// Springs that round in different ways, down to two beads.
+    #[test]
+    fn a_ring_with_a_flat_direction_is_refused() {
+        for (n, bound) in [(1, 0), (2, 0), (2, 1), (6, 0), (6, 5)] {
+            for beads in [2, 8, 32, 64] {
+                for step in 0..20 {
+                    let spring = 0.013 * 1.7_f64.powi(step);
+                    let diag = ring(n, beads, spring, bound, 1.0, 0.0);
+                    let refused = logdet_cyclic_blocks(&diag, n, spring);
+                    assert!(
+                        matches!(&refused, Err(GenericPesError::RegularizedPivot(why))
+                            if why.contains("no restoring force")),
+                        "{n} {bound} {beads} {spring}: {refused:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Beside a vibration of 3000 cm-1, one of 1 to 50 cm-1 at 300 K keeps its
+    /// determinant, which is that of `4 s sin²(πj/P) + ω²` in closed form.
+    #[test]
+    fn a_soft_vibration_is_not_a_flat_direction() {
+        let per_cm = 1.0_f64 / 219_474.631_363;
+        let beta = 1.0 / (crate::KB_HARTREE * 300.0);
+        for beads in [16_usize, 64, 256] {
+            for soft in [1.0_f64, 10.0, 50.0] {
+                let spring = (beads as f64 / beta).powi(2);
+                let squares = [(3000.0 * per_cm).powi(2), (soft * per_cm).powi(2)];
+                let diag: Vec<_> = (0..beads)
+                    .map(|_| {
+                        let own = |i: usize| 2.0 * spring + squares[i];
+                        vec![own(0), 0.0, 0.0, own(1)]
+                    })
+                    .collect();
+                let (log, index) = logdet_cyclic_strict(&diag, 2, spring).unwrap();
+                let exact: f64 = squares
+                    .iter()
+                    .flat_map(|square| {
+                        (0..beads).map(move |j| {
+                            let s = (std::f64::consts::PI * j as f64 / beads as f64).sin();
+                            (4.0 * spring * s * s + square).ln()
+                        })
+                    })
+                    .sum();
+                assert_eq!(index, 0);
+                // The softest one is a millionth of the largest entry.
+                let allowed = if soft < 10.0 { 1e-2 } else { 1e-4 };
+                assert!(
+                    (log - exact).abs() < allowed,
+                    "{beads} {soft}: {log} {exact}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -193,7 +193,13 @@ pub fn rate_from_well<P: Pes>(
     )?;
     require_morse_index(1, fluct_i.n_negative_kept)?;
     let (diag_r, spring_r) = reactant.dynamical_matrix(pes);
-    let fluct_r = fluctuation(&diag_r, reactant.dof, spring_r, translations_reactant, None)?;
+    let fluct_r = fluctuation(&diag_r, reactant.dof, spring_r, translations_reactant, None)
+        .map_err(|error| match error {
+            GenericPesError::RegularizedPivot(why) => {
+                GenericPesError::RegularizedPivot(format!("the reactant: {why}"))
+            }
+            other => other,
+        })?;
     require_morse_index(0, fluct_r.n_negative_kept)?;
     let n_tot = instanton.beads * instanton.dof;
     let kept_i = n_tot - fluct_i.n_removed;

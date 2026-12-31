@@ -1878,9 +1878,10 @@ fn synthetic_762_by_64_public_path_is_bounded() {
         pes.geometries
     );
     // For the determinants of the instanton and of the reactant, for the
-    // inertia at both ends of the exclusion window, and for the inverse
-    // iterations towards the time mode and the next one.
-    assert!(eliminations <= 6, "{eliminations}");
+    // inertia at both ends of the exclusion window, for the inverse iterations
+    // towards the time mode and the next one, and for the two counts that look
+    // for a direction of the reactant without a restoring force.
+    assert!(eliminations <= 8, "{eliminations}");
     assert_eq!(rate.n_negative_kept, neg_expected);
     assert!(neg_expected >= 1, "the synthetic ring is indefinite");
     assert_eq!(rate.n_removed, 4);

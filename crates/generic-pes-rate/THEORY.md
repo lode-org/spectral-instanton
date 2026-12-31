@@ -236,6 +236,33 @@ formula.
 A diagonal entry the block factorization would replace by ±1 is refused.
 That replacement changes later Schur complements, so it is not reported
 as an exact inertia.
+
+A ring without a time motion, that of a reactant, has to be free of zeros
+altogether.
+The elimination does not see one: its last block is then rounding and is
+compared with its own size.
+So the eigenvalues below `+2w` and below `−2w` are counted first, and the ring
+is refused if the counts differ.
+`w` is how far the elimination can displace an eigenvalue:
+
+`w = 7 (n + 2) ε ‖M‖`, `‖M‖ ≤ max_i ‖D_i‖ + 2 s`
+
+with `n` coordinates, the spring `s = (P/β)²`, the rounding unit
+`ε = 2.2e-16` and `‖D_i‖` the largest row sum of a diagonal block.
+If no bead has a negative curvature, `D_i ≥ 2 s`, every block
+`F_i = D_i − s² F_(i−1)⁻¹` lies between `s` and `D_i`, and nothing grows
+along the ring.
+The seven are three for a block (its eigenvalues, its inverse, the
+difference), two for the closing block and two for the matrix itself (the
+masses and the change of the basis).
+An eigenvalue up to `w` is refused for certain, and one above `3 w` is not
+refused.
+Two assumptions are in it: that the eigenvalues of a block are off by no more
+than `(n + 2) ε ‖D_i‖`, which is the usual rule and not proven for the
+eigensolver, and that no bead has a negative curvature.
+In 2300 random rings of 1 to 30 coordinates and 8 to 2048 beads the
+displacement was at most `0.017 w`.
+
 The time quasimode carries a residual `r = ‖(M − ρ I) v‖`.
 Block inertia of `M − σ I` and `M + σ I` counts eigenvalues in
 `[-σ, σ)`.

@@ -1,0 +1,1 @@
+`generic-pes-rate` takes its rigid motions, root search and matrix products from `rgmin` 2.4 and `rgsafemath` 0.20.6 and the elimination of a ring of beads from `rgsaddle` 4, in place of code of its own. An atom whose three coordinates have different masses is refused. It needs Rust 1.91.1.

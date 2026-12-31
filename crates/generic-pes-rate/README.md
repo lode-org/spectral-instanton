@@ -20,7 +20,7 @@ There are two independent routes to a rate.
 
 ## Building
 
-The crate needs a Rust toolchain (1.89 or newer) and network access on the
+The crate needs a Rust toolchain (1.91.1 or newer) and network access on the
 first build for the dependencies from crates.io. It needs no system LAPACK, no
 C++ compiler and no other checkout: the Boltzmann constant it uses is
 pinned in `src/rate.rs`.
@@ -228,8 +228,8 @@ of the semiclassical approximation nor that of the surface is in it.
 The lower-level pieces of the ring are public: `cosine_warm_start`,
 `refine_index1` and `continue_beta` build and continue a stationary ring,
 `barrier_factor` and `rate_from_well` score it, and the `logdet_*` and
-`dense_logabs` functions evaluate the cyclic block determinants. `block_work`
-counts the arithmetic that a ring costs. `API.md` describes the inputs,
+`dense_logabs` functions evaluate the cyclic block determinants.
+`ring_eliminations` counts the eliminations of a ring that a rate costs. `API.md` describes the inputs,
 outputs and refusals of both routes, and `THEORY.md` the formulas and the
 checks.
 

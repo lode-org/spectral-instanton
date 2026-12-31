@@ -97,7 +97,9 @@ The refinement is an index-1 Newton step on the bead action.
 The phase direction and the translations are projected out of the step.
 The negative curvature stays in the Hessian, so the search does not fall
 into a minimum of the action.
-The linear solve is the cyclic block factorization.
+The step is taken in the coordinates `sqrt(m) x`, where the spring between
+two beads is the same for every mass.
+The linear solve is the cyclic block factorization of `rgsaddle`.
 It has no coordinate cap at 1024.
 
 ## Measure
@@ -257,7 +259,7 @@ On the 2048-bead Eckart ring that count is 1.
 The spectral crate uses it for coefficient steps and for lowering a
 double well.
 A minimum step follows the negative curvature off the instanton.
-This crate leaves `rgmin` unused on the bead saddle.
+For the bead saddle this crate takes only vector products from `rgmin`.
 
 The bead saddle needs a full Cartesian Hessian on every bead.
 For 762 degrees of freedom that block is `762` by `762`.
@@ -271,8 +273,8 @@ The structured scalar-chain spectrum and that dense spectrum differ by
 The block score's kept logarithm agrees with the structured product to
 `2e-9`, with one kept negative and four modes removed.
 The same shape at 64 beads, through
-`refine_index1` and `rate_from_well`, finished in about `840` s with a
-high-water mark of `2.61` GB.
+`refine_index1` and `rate_from_well`, finished in about `300` s with a
+high-water mark of `2.80` GB.
 That public path allocated no dense ring, removed four modes, and kept
 one negative eigenvalue.
 It is not a molecular rate.

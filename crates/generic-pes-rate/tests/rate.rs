@@ -484,18 +484,17 @@ impl Pes for Curved {
 
 /// The ring of beads is a second discretisation of the same rate, with an
 /// error in powers of `P⁻²`. Two extrapolations of three rings leave `P⁻⁶`.
-#[test]
-fn a_curved_orbit_agrees_with_the_ring_of_beads() {
+fn cosines_agree_with_beads(masses: [f64; 2]) {
     let mut pes = Curved {
         spring: 3.0,
         bend: 0.45,
     };
     // At the saddle the sech² has curvature −2 and the bend adds nothing.
-    let omega = 2.0_f64.sqrt();
+    let omega = (2.0 / masses[0]).sqrt();
     let crossover = crossover_temperature(omega);
     let station = |x: f64, y: f64| Station {
         x: vec![x, y],
-        masses: vec![1.0, 1.0],
+        masses: masses.to_vec(),
     };
     let saddle = station(0.0, pes.bend);
     let ratios = [1.6, 2.5];
@@ -510,7 +509,7 @@ fn a_curved_orbit_agrees_with_the_ring_of_beads() {
     .expect("rate");
     for (point, &temperature) in points.iter().zip(&temperatures) {
         let beta = beta_from_kelvin(temperature);
-        let transverse = (2.0 * (0.5 * beta * pes.spring.sqrt()).sinh()).ln();
+        let transverse = (2.0 * (0.5 * beta * (pes.spring / masses[1]).sqrt()).sinh()).ln();
         let mut shift = 0.0_f64;
         let rings: Vec<f64> = [64, 128, 256]
             .into_iter()
@@ -548,6 +547,17 @@ fn a_curved_orbit_agrees_with_the_ring_of_beads() {
         let straight = Barrier::unit(&[]).closed_form(crossover / temperature);
         assert!((value - straight).abs() > 0.01, "{value} {straight}");
     }
+}
+
+#[test]
+fn a_curved_orbit_agrees_with_the_ring_of_beads() {
+    cosines_agree_with_beads([1.0, 1.0]);
+}
+
+/// Each coordinate has the spring of its own mass between two beads.
+#[test]
+fn the_ring_of_beads_takes_a_mass_for_each_coordinate() {
+    cosines_agree_with_beads([1.0, 4.0]);
 }
 
 /// A polynomial in one coordinate of unit mass, with a barrier top at zero and

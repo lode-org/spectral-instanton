@@ -287,6 +287,42 @@ impl Polynomial {
 
 const LARGEST_POWER: i32 = 20;
 
+/// A state that knows its energy and two derivatives.
+pub(crate) trait Surface {
+    fn energy(&self, x: &[f64]) -> f64;
+    fn gradient(&self, x: &[f64]) -> Vec<f64>;
+    /// Row-major.
+    fn hessian(&self, x: &[f64]) -> Vec<f64>;
+    /// Value and two derivatives in one coordinate.
+    fn along(&self, x: f64) -> [f64; 3];
+    /// Degree and leading coefficient in one coordinate, for a surface that is a polynomial.
+    fn leading(&self) -> Option<(i32, f64)> {
+        None
+    }
+}
+
+impl Surface for Polynomial {
+    fn energy(&self, x: &[f64]) -> f64 {
+        self.energy(x)
+    }
+
+    fn gradient(&self, x: &[f64]) -> Vec<f64> {
+        self.gradient(x)
+    }
+
+    fn hessian(&self, x: &[f64]) -> Vec<f64> {
+        self.hessian(x)
+    }
+
+    fn along(&self, x: f64) -> [f64; 3] {
+        self.along(x)
+    }
+
+    fn leading(&self) -> Option<(i32, f64)> {
+        Some(self.leading())
+    }
+}
+
 impl Pes for Polynomial {
     fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
         debug_assert_eq!(xs.len(), n_geom * n_dof);
@@ -300,6 +336,7 @@ impl Pes for Polynomial {
 }
 
 /// Two states and their coupling as a file has them.
+#[derive(Clone)]
 pub(crate) struct DiabaticStates {
     pub coordinates: Vec<String>,
     pub masses_amu: Vec<f64>,

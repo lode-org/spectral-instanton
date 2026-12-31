@@ -106,7 +106,7 @@ impl<S: Surfaces> Start<'_, S> {
         } else {
             0.0
         };
-        let (shape, time) = mended(shape, time)?;
+        let (shape, time) = mended(shape, time, point.as_ref())?;
         Ok(settled(shape, time))
     }
 
@@ -325,7 +325,7 @@ fn settled(shape: Shape, time: f64) -> Reference {
 }
 
 /// The surfaces with a reactant that is stiff enough for a finite weight of the paths.
-fn mended(mut shape: Shape, start: f64) -> Result<(Shape, f64), SiError> {
+fn mended(mut shape: Shape, start: f64, point: ColRef<f64>) -> Result<(Shape, f64), SiError> {
     let pair = shape.states.len() == 2;
     for round in 0..12 {
         let time = if pair {
@@ -338,7 +338,7 @@ fn mended(mut shape: Shape, start: f64) -> Result<(Shape, f64), SiError> {
         }
         let beta = shape.beta;
         for state in &mut shape.states {
-            *state = state.with_squares(|square| {
+            *state = state.with_squares(point, |square| {
                 if round < 4 {
                     square * if square < 0.0 { 0.5 } else { 1.0 }
                 } else {

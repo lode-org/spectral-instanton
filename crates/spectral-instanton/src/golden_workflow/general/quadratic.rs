@@ -424,16 +424,23 @@ impl Quadratic {
         )
     }
 
-    /// The same with other curvatures along its vibrations.
-    pub fn with_squares(&self, squares: impl Fn(f64) -> f64) -> Result<Self, SiError> {
+    /// The same with other curvatures along its vibrations. Its energy and its slope at `point`
+    /// stay.
+    pub fn with_squares(
+        &self,
+        point: ColRef<f64>,
+        squares: impl Fn(f64) -> f64,
+    ) -> Result<Self, SiError> {
         let size = self.squares.len();
         let scaled = Mat::from_fn(size, size, |i, k| {
             self.modes[(i, k)] * squares(self.squares[k])
         });
+        let curvature = scaled * self.modes.transpose();
+        let pull = (&self.curvature - &curvature) * point;
         Self::new(
-            self.energy,
-            self.gradient.clone(),
-            scaled * self.modes.transpose(),
+            self.energy - 0.5 * (point.transpose() * &pull),
+            &self.gradient + &pull,
+            curvature,
         )
     }
 
@@ -513,4 +520,23 @@ impl Quadratic {
 
 pub(super) fn failed(what: &str) -> SiError {
     SiError::Runtime(format!("{what} could not be found"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn other_curvatures_leave_the_energy_and_the_slope_at_a_point() {
+        let curvature = Mat::from_fn(2, 2, |i, j| [[-3.0, 1.0], [1.0, 2.0]][i][j]);
+        let surface = Quadratic::new(0.5, Col::from_fn(2, |k| k as f64 - 0.3), curvature).unwrap();
+        let point = Col::from_fn(2, |k| 4.0 - 7.0 * k as f64);
+        let stiff = surface.with_squares(point.as_ref(), |square| square.max(0.1));
+        let stiff = stiff.unwrap();
+        assert!(stiff.squares.iter().all(|square| *square > 0.09));
+        let at: Vec<f64> = point.iter().copied().collect();
+        assert!((stiff.value(&at) - surface.value(&at)).abs() < 1e-12);
+        let slopes = stiff.slope(point.as_ref()) - surface.slope(point.as_ref());
+        assert!(slopes.norm_l2() < 1e-12);
+    }
 }

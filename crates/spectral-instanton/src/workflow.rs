@@ -2022,7 +2022,7 @@ fn run_surface(
                     energy,
                     &hessian,
                     policy,
-                    |_| {},
+                    crate::gpridge::GprModelConfig::solve_by_cholesky,
                 )?;
                 run_generic_monitored(
                     config,

@@ -202,6 +202,15 @@ pub struct GprModelConfig {
     pub use_hssvd_backend: c_int,
 }
 
+impl GprModelConfig {
+    /// Solve for the posterior by Cholesky. A process that fits all its rows again for
+    /// every new one needs this: the default solver takes about twenty times longer per
+    /// fit for the same Hessian.
+    pub(crate) fn solve_by_cholesky(&mut self) {
+        self.use_hssvd_backend = GPR_HSSVD_BACKEND_CHOLESKY;
+    }
+}
+
 const GPR_MODEL_GP: c_int = 0;
 const GPR_SUCCESS: c_int = 0;
 /// gpr_status_t: feature absent from this build or this posterior.
@@ -1106,6 +1115,17 @@ impl<O: Pes> GpCurvaturePes<O> {
 
     pub fn oracle(&mut self) -> &mut O {
         &mut self.oracle
+    }
+
+    /// Major and minor version of the C ABI, from the library that is loaded.
+    pub fn abi_version(&self) -> Result<(i32, i32), SiError> {
+        let (mut major, mut minor) = (0, 0);
+        unsafe {
+            let version: unsafe extern "C" fn(*mut c_int, *mut c_int) =
+                sym(&self.capi._lib, b"gpr_abi_version\0")?;
+            version(&mut major, &mut minor);
+        }
+        Ok((major, minor))
     }
 
     /// Whether the true surface answers a directional second derivative.

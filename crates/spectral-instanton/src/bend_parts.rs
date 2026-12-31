@@ -30,6 +30,9 @@ const SLOW_MODE: f64 = 150.0 * WAVENUMBER;
 /// between two neighbouring points.
 const KEPT: f64 = 0.8;
 const LEAST_KEPT: f64 = 0.6;
+/// Part of a displaced bend that the two modes taken for the bends have to hold. With less
+/// the change of the other modes along it is that of another pair.
+const STILL_THE_BEND: f64 = 0.5;
 /// Steps that bring the stiff modes to rest, and the energy in `1/β` that may be left.
 const RELAXATIONS: usize = 30;
 const AT_REST: f64 = 1e-3;
@@ -160,6 +163,16 @@ struct Across {
 }
 
 impl Across {
+    /// Refuse where the displacement mixed the bends with other modes.
+    fn still_the_bends(&self) -> Result<(), SiError> {
+        if self.kept > STILL_THE_BEND {
+            return Ok(());
+        }
+        Err(SiError::runtime(
+            "the two bends of the saddle mix with other modes where they are displaced",
+        ))
+    }
+
     fn pair(&self) -> Pair {
         self.bends.map(|k| self.vectors[k].clone())
     }
@@ -375,6 +388,7 @@ impl<P: Pes> AlongOrbit<'_, P> {
                         continue;
                     }
                     let modes = self.across(&there.y, &tangent, &bends)?;
+                    modes.still_the_bends()?;
                     let share = 1.0 / (reach.powi(2) * ways.len() as f64);
                     place.beside[i] += (modes.free_energy(self.beta) - at_rest) * share;
                     let (mut other, mut whole) = (0.0, 0.0);
@@ -812,6 +826,21 @@ mod tests {
         let found = places(|angle| place(angle, -1e-7, 1e-10, 0.0));
         let refusal = parts_of(&found, 1754.0, true).expect_err("no parts");
         assert!(refusal.to_string().contains("unstable"), "{refusal}");
+    }
+
+    #[test]
+    fn a_displaced_bend_that_is_half_another_mode_is_refused() {
+        let of = |kept: f64| Across {
+            values: vec![1.0; 2],
+            vectors: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+            bends: [0, 1],
+            kept,
+        };
+        assert!(of(0.51).still_the_bends().is_ok());
+        for kept in [0.5, 0.39, f64::NAN] {
+            let refusal = of(kept).still_the_bends().expect_err("no bend");
+            assert!(refusal.to_string().contains("displaced"), "{refusal}");
+        }
     }
 
     /// Three atoms on a line with springs between neighbours and a bend that stretches them.

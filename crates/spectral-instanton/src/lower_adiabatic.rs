@@ -50,8 +50,9 @@ const WEAK: f64 = 0.5;
 /// What the limit leaves open in `ln k`, for particles that tunnel far below the crossing, below
 /// which the lower surface needs no orbit of its own. The cusp is then so sharp that the orbit
 /// takes thousands of cosines, and the noise of its determinant is larger than all that it could
-/// tell. In a double well with three times this value both rates were 0.001 apart.
-const SETTLED: f64 = 0.01;
+/// tell. In a double well at 0.03 both rates were 0.001 apart, and 16 other rows below this value
+/// had no orbit. In a bath at 0.044 the two were further apart than the error of the estimate.
+const SETTLED: f64 = 0.04;
 /// The largest anharmonic correction of the barrier that enters the error. A larger one says
 /// that the expansion does not converge, and not how large the error is.
 const LARGEST_ANHARMONIC: f64 = 1.0;

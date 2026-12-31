@@ -96,6 +96,11 @@ const SMALL_UNLISTED: f64 = 0.1;
 /// rate of three coordinates. The lower surface has no barrier of the product, so it cannot be joined
 /// with that one.
 const WEAK: f64 = 0.01;
+/// What the error of a rate from levels does not hold. How far the other rate is depends on how the
+/// well is opened, which the file does not say, so every such row has this.
+const CLOSED_WELL: &str = "the rate is that of the levels of a closed well of the reactant; from \
+    scattering, with a well that is open to reactants, it can be lower than the error says, by 9 to \
+    11 % in a test with a strong coupling";
 /// Parts of the error of `ln k` of this golden rule: over the weight, and over the next order in the
 /// coupling.
 const ERROR_OVER_WEIGHT: f64 = 10.0;
@@ -1125,7 +1130,7 @@ impl JoinedRecord {
                 self.log10_reduced_rate = Some(reduced);
                 self.log10_error = Some(error);
                 self.errors = None;
-                self.warning = None;
+                self.warning = Some(CLOSED_WELL.to_string());
                 self.refusal = None;
             } else {
                 record.refusal = Some(refused(&SiError::value(format!(

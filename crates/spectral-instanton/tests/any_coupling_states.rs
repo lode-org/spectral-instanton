@@ -1011,6 +1011,9 @@ fn a_far_off_path_with_coupled_coordinates_is_marked_as_the_golden_rule_marks_it
     assert!(number(row, "log10_error") > 2.3_f64.log10(), "{row}");
     let warning = row["warning"].as_str().unwrap();
     assert!(!warning.contains("instanton equations alone"), "{warning}");
+    let waves = &row["outgoing_waves"]["refusal"]["reason"];
+    let reason = waves.as_str().unwrap_or_default();
+    assert!(reason.contains("the reactant also has a minimum"), "{row}");
 }
 
 /// Two wells of which the file lists one, and a product that a barrier closes. The exact rate of the
@@ -1478,7 +1481,8 @@ fn away_from(row: &Value, exact: f64) -> [f64; 2] {
 fn assert_has(row: &Value, exact: f64) {
     assert_eq!(row["status"], "ok", "{row}");
     assert_eq!(row["rate_method"], "outgoing-waves", "{row}");
-    assert!(row["warning"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("closed well"), "{warning}");
     let [away, error] = away_from(row, exact);
     assert!(away.abs() < error && error < 0.1, "{away} {row}");
 }

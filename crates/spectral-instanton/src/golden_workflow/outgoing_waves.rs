@@ -186,8 +186,12 @@ impl ByWaves<Vec<AllOrders>> {
     ) -> Self {
         let can =
             |own: &Diabatic| own.masses.len() == 2 && own.has_one_well() && own.can_have_waves();
-        let widths =
-            |waves: &Waves, way: &Way, hottest: f64| waves.all_orders(way, hottest, factors);
+        // The functions for the levels lie around one minimum, so all runs miss levels at another.
+        let lacks = states.flat_minima("the set of levels of the outgoing waves");
+        let widths = |waves: &Waves, way: &Way, hottest: f64| match &lacks {
+            Some(reason) => Err(no_rate(reason)),
+            None => waves.all_orders(way, hottest, factors),
+        };
         Self::when(can, widths, states, temperatures, is_on)
     }
 

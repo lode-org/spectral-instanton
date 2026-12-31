@@ -546,7 +546,7 @@ impl Shape {
         let height = |x: f64| 0.5 * softest * x * x + potential(x).min(potential(-x));
         // Under a steep wall the potential is high long before the wave has died out.
         let (mut end, mut decay) = (0.0, 0.0);
-        for i in 1..=60 {
+        for i in 1..=2000 {
             end = 0.1 * f64::from(i) * range;
             decay += 0.1 * range * (2.0 * height(end).max(0.0)).sqrt();
             if i >= 10 && height(end) >= top && decay >= DECAY {
@@ -1582,6 +1582,31 @@ mod tests {
                 "{beads}: {found:?} {whole}"
             );
         }
+    }
+
+    /// The wave of a stiff motion reaches far beyond places that hold its warm ring.
+    #[test]
+    fn a_stiff_harmonic_motion_has_no_change() {
+        let (n, step, eigenvalue) = (32, BETA / 64.0, 400.0 * SQUARE);
+        let shape = Shape {
+            step,
+            eigenvalue,
+            amplitude: vec![1.0 / (n as f64).sqrt(); n],
+        };
+        let places = [-1.0, -0.5, 0.0, 0.5, 1.0].map(|part| {
+            let z = part * (0.5 / (step * eigenvalue)).sqrt();
+            Place {
+                r: z.abs(),
+                z,
+                action: step * eigenvalue * z * z,
+                slope: 2.0 * step * eigenvalue * z.abs(),
+                ..Place::orbit()
+            }
+        });
+        let places: Vec<&Place> = places.iter().collect();
+        let change = shape.change(&places, false).expect("a sum");
+        let change = change.expect("a change");
+        assert!(change.whole.abs() < 1e-3, "{change:?}");
     }
 
     /// The integrand falls by the determinant alone while the wall is still low.

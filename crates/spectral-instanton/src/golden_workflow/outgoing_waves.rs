@@ -41,13 +41,11 @@ const LARGEST_ERROR: f64 = 0.02;
 /// Least error. Rates of models whose exact rate is known were off by up to 0.0007.
 const LEAST_ERROR: f64 = 1e-3;
 
-/// Levels go up to this many `k_B T` above the pass, and end earlier when the last [`LAST`] of them
-/// have less than [`NO_SHARE`] of the rate.
+/// Levels go up to this many `k_B T` above the pass. The share of the last [`LAST`] of them is in the
+/// error. A small share of some levels says nothing about the next ones: one that meets a level of
+/// the product can have 1000 times their part.
 const TOP: f64 = 15.0;
 const LAST: f64 = 3.0;
-const NO_SHARE: f64 = 1e-5;
-/// How many levels are taken at once.
-const AT_ONCE: usize = 16;
 
 /// Least kinetic energy at the line, in hartree.
 const DEEP: f64 = 0.01;
@@ -627,7 +625,7 @@ impl Waves<'_> {
             if is_main && grid.work() * levels.energies.len() as f64 > MOST_WORK {
                 return Err(no_rate("the outgoing waves take too long for this model"));
             }
-            grid.widths(levels, way.high, hottest)
+            grid.widths(levels)
         };
         Ok(AllWidths {
             runs: [
@@ -1087,28 +1085,19 @@ impl Grid {
         5.0 * real.sum::<f64>() + 30.0 * complex.sum::<f64>()
     }
 
-    fn widths(&self, levels: &ReactantLevels, high: f64, hottest: f64) -> Result<Widths, SiError> {
+    fn widths(&self, levels: &ReactantLevels) -> Result<Widths, SiError> {
         let parts: Vec<Mat<f64>> = (0..self.places.len())
             .into_par_iter()
             .map(|i| self.on_slice(i, levels))
             .collect();
-        let mut found = Widths {
-            levels: levels.energies.clone(),
-            rates: Vec::new(),
-        };
         let numbers: Vec<usize> = (0..levels.energies.len()).collect();
-        for group in numbers.chunks(AT_ONCE) {
-            let rates: Vec<f64> = (group.par_iter())
-                .map(|level| self.width(levels.energies[*level], *level, &parts))
-                .collect::<Result<_, _>>()?;
-            found.rates.extend(rates);
-            let last = levels.energies[found.rates.len() - 1];
-            let is_past = last > high.max(levels.energies[0]) + 2.0 * LAST / hottest;
-            if is_past && found.rate(hottest, LAST / hottest).1 < NO_SHARE {
-                break;
-            }
-        }
-        Ok(found)
+        let rates = (numbers.par_iter())
+            .map(|level| self.width(levels.energies[*level], *level, &parts))
+            .collect::<Result<_, _>>()?;
+        Ok(Widths {
+            levels: levels.energies.clone(),
+            rates,
+        })
     }
 
     /// The levels of the reactant in the vibrations of its slice `i`, with a column for each.

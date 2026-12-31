@@ -1,0 +1,1 @@
+The rate from the outgoing waves counts all levels of the reactant up to 15 k_B T above the pass. It stopped when the last ones had a small share, and could miss a stronger level above them. In 3 of 134 random models this left out 0.04 to 0.1 % of the rate at 300 K.

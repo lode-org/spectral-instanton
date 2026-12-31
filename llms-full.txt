@@ -2741,7 +2741,7 @@ The instanton and the levels have the first pass through the crossing. When the 
 and $k_n$ is the flux of $\psi_n$ through a line that the wave crosses only outwards. This is the exact golden-rule rate of the two coordinates. It is the rate of the row with the =source= =outgoing-waves= and =status= =ok=.
 
 - *Axis.* The first axis points from the reactant to the way out of the product. Nine angles to it are tried, and the one with the smallest grid is taken. Behind the line the axis turns into the complex plane, where outgoing waves die out, so the grid can end.
-- *Levels.* They go up to 15 $k_\mathrm{B} T$ above the pass of the highest temperature, and end earlier when the last ones add nothing.
+- *Levels.* They go up to 15 $k_\mathrm{B} T$ above the pass of the highest temperature.
 - *Error.* There are three runs: one with shorter steps and more vibrations across, and one with the line farther out, a longer end and another angle. $\ln k$ is taken at a step of zero from the first two. =ln_rate_error= is the change with the step, the change with the end and the share of the highest levels, and at least 0.001. Above 0.02 the row has no such rate.
 - *Without a rate.* The rate is missing when the reactant has several wells or is open, when the product is closed or open to more than one side, and when the calculation would take too long. The reason is in =refusal= of =outgoing_waves=, which is null for several wells. The row then has the rate that it would have without this calculation, with its own =status=.
 - *Time.* A file takes mostly between one second and two minutes of one core. =outgoing_waves = false= in =[model]= switches the calculation off. The =warning= then says that nothing has checked what comes back.

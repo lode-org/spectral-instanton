@@ -4,6 +4,8 @@
 //! small chains, `serial` lines timing the one-pass contraction against the
 //! chain length, and `strong` lines timing the chunked contraction at a
 //! fixed length against the thread count.
+use ndarray::Array2;
+use rgsaddle::eigensolve::solve_dense_matrix;
 use spectral_instanton::{ChainNode, GreenTransfer, SignedBorder};
 use std::time::Instant;
 
@@ -82,40 +84,11 @@ fn chain(rng: &mut Lcg, d: usize, n: usize, h: f64) -> Vec<ChainNode> {
         .collect()
 }
 
-/// Gauss–Jordan inverse with partial pivoting, for the small checks.
-fn inverse(mut a: Vec<f64>, n: usize) -> Vec<f64> {
-    let mut inv = vec![0.0; n * n];
-    for i in 0..n {
-        inv[i * n + i] = 1.0;
-    }
-    for col in 0..n {
-        let pivot = (col..n)
-            .max_by(|&x, &y| a[x * n + col].abs().total_cmp(&a[y * n + col].abs()))
-            .unwrap();
-        for k in 0..n {
-            a.swap(col * n + k, pivot * n + k);
-            inv.swap(col * n + k, pivot * n + k);
-        }
-        let p = a[col * n + col];
-        for k in 0..n {
-            a[col * n + k] /= p;
-            inv[col * n + k] /= p;
-        }
-        for row in 0..n {
-            if row == col {
-                continue;
-            }
-            let f = a[row * n + col];
-            if f == 0.0 {
-                continue;
-            }
-            for k in 0..n {
-                a[row * n + k] -= f * a[col * n + k];
-                inv[row * n + k] -= f * inv[col * n + k];
-            }
-        }
-    }
-    inv
+/// The inverse of a small matrix by rows, for the checks.
+fn inverse(a: Vec<f64>, n: usize) -> Vec<f64> {
+    let a = Array2::from_shape_vec((n, n), a).expect("a square matrix by rows");
+    let inverse = solve_dense_matrix(a.view(), Array2::eye(n).view()).expect("a regular matrix");
+    inverse.iter().copied().collect()
 }
 
 fn dense(d: usize, nodes: &[ChainNode], border: &SignedBorder) -> (f64, f64, f64) {

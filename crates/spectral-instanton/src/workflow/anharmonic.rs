@@ -1004,20 +1004,16 @@ fn same(one: f64, other: f64) -> bool {
 }
 
 impl AnharmonicSummary {
-    /// Take the corrected value out of a rate that keeps only energies above the
-    /// lowest level of the reactants. Returns the sizes of the first order and of
+    /// Take the corrected value out of a rate that the first order does not belong
+    /// to, for this reason. Returns the sizes of the first order and of
     /// `stiff_vibrations`.
-    pub(super) fn leave_out(&mut self) -> (Option<f64>, Option<f64>) {
+    pub(super) fn leave_out(&mut self, cut: &str) -> (Option<f64>, Option<f64>) {
         let Some(correction) = self.size else {
             return (None, None);
         };
         self.ln_kappa = None;
         self.ln_kappa_bar = None;
         self.ln_kappa_bar_leaves_out = None;
-        let cut = "the recommended rate keeps only energies from the lowest level of the reactants \
-                   up, and the first order belongs to a rate with the energies below it. So there is \
-                   no corrected rate, and the bar of the recommended one contains the size of the \
-                   correction";
         self.warning = Some(match self.warning.take() {
             Some(other) => format!("{other}. Also, {cut}"),
             None => cut.to_string(),
@@ -1048,7 +1044,7 @@ impl AnharmonicSummary {
 }
 
 /// Make the bar of every recommended rate at least as large as the first order that it
-/// leaves out. This comes after the other steps that widen it.
+/// leaves out. Only a further hill widens it after this step.
 pub(super) fn charge(results: &mut [RateRecord]) {
     for row in results {
         let Some(own) = &mut row.anharmonic else {

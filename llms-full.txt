@@ -880,6 +880,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =[rate_constant]= | table                            | none           | The reactants of an absolute rate constant. See below.                      |
 | =[anharmonic]=    | table                            | none           | First-order anharmonic correction of the rate. See below.                   |
 | =reactant_level_hartree=| number                           | none           | Lowest level of the separate reactants. See below.                          |
+| =well_is_end=    | boolean                          | see below      | Whether the wells beside the barrier are ends of the reaction. See below.   |
 
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
@@ -928,6 +929,16 @@ A row whose =ln_kappa= is integrated over a soft bend or an internal rotation ha
 The energy of the lowest level of the separate reactants, zero-point energy included, on the scale of the surface. Two free reactants have no energies below it. Where both sides of the barrier have a well, orbits below it exist, and the plain rate counts them. With this key the recommended rate has only the energies from there up, see [[file:output.org][=reactant_level=]].
 
 With =[rate_constant]= and two reactants the command finds the level itself, and the key is refused. With one reactant only a product that lies higher changes the rate, because the reactant is bound. Without the key and without =[rate_constant]= the higher side of the barrier is the level wherever the command follows the path to both sides, see [[file:output.org][=reactant_level=]]. That needs a saddle with a degenerate bend and =bend_integral=. The key needs the uniform rate, and =kind = "eckart"= refuses it because that barrier has no wells.
+
+** =well_is_end=
+A rate over the barrier into a well is too high for a reaction that has to go on over another hill. The command looks for such a hill on both sides of the barrier. It recommends the rate over both where the well is only a stop on the way, see [[file:output.org][=further_hill=]]. Without this key it decides like this:
+
+- The well holds the one reactant of =[rate_constant]=: it is an end, and a hill behind it does not count.
+- The reactant is another minimum, or =[rate_constant]= has two separate reactants: the well is a stop on the way.
+- There is no =[rate_constant]=, or the well is close to the reactant and not equal to it: the rate goes over both, and =note= names this key.
+- The cell is periodic: the wells are ends, because the next hill is the next site. Nothing is searched.
+
+=true= makes the wells on both sides ends, and =false= makes neither one. Set =true= where collisions take the energy out of the well before the system leaves it, and where the well is the product that you ask for: no input names a product. The key needs the uniform rate.
 
 ** =kb_convention=
 ="codata2018"= uses =k_B = 3.1668115634556e-6= Hartree per kelvin. ="pre_codata"= uses =3.1668152e-6=, the constant behind the published proton and H + CH4 reference values. With ="pre_codata"= the orbit is solved at the =β= the older constant gives, and the row still reports the nominal temperature you wrote.
@@ -3290,6 +3301,7 @@ It does not include:
 - At and above the crossover the shift comes from the potential of the bend at the saddle. In six such models, from the crossover to 1.17 times its temperature, the uniform rate alone was 0.23 to 0.83 too high, outside its bar in 19 of 24 cases. With the shift it was between 0.09 too low and 0.08 too high, inside the bar every time. Part of this is luck: the uniform rate of the bare barrier is up to about 0.1 too low there, and the shift alone is up to 0.16 too small. *Nothing corrects a soft internal rotation there.*
 - At 500 K, above the crossover, the published exact rate of H + CH4 (1.80e-16 cm³/s) lies *outside* the bar: the uniform rate is 2.72e-16, 0.41 above it in =ln κ=, and the bar is 0.21. Ring-polymer dynamics is 43 % too high there as well.
 - The error of the harmonic reactant partition function is not in =ln κ= and not in this bar.
+- The rate over a further hill (=further_hill=) was tested against quantum scattering on models that were drawn after the rule was fixed, at 0.43 to 0.91 of the crossover temperature. The exact value was the mean over the levels of the well between the two hills. On 40 two-dimensional models it was inside the bar in all 160 rates. On 22 models of a valley that bends and turns in three dimensions it was inside in 87 of 88. The one outside has no loss and is a miss of the plain rate by 0.044 with a bar of 0.037. The rate into the well alone was up to 113 too high in =ln κ= there, and inside its bar in 21. With a loss above 0.05 the largest miss was 0.44, and the bar was 0.10 to 0.94 and once 8.5, because the action of the barrier is not well known far from the energy of the orbit. A valley that leads back to the start took nothing off in any of 22 models. The well must be deep enough to hold levels, and the system must stay in it long enough to lose its phase and not long enough to lose its energy. The search sees only a hill that the floor of the valley runs into. A way out of the well that turns off to the side is not found, and =crossover.further_hill.refusal= says where the floor could not be followed. An end of the valley that lies higher than the energies of the orbit cuts the rate as well. This search does not look at that, see =reactant_level=.
 - A cold rate that is integrated from the reactant level up (=reactant_level=) takes the wave beside the barrier from one channel: the energy along the path plus the zero-point energy of the modes across it. It leaves out how these modes exchange energy with the motion along the path. A mode that loses more than a quarter of its frequency between two points of the path may turn free there, and the wave then follows it only in part. The value leaves the well out that its zero-point energy would dig, and the bar has what half and all of it would change, and 0.4 for how far such a mode is from harmonic on the barrier, of which the rate has only a part. That size comes from models of an atom and a rotor with an exact rate, where the rate was up to 0.31 too high at 60 and 40 K once the bend was integrated. The same rows are its only test. The limit of a quarter was chosen on models with a known rate. This was tested against exact rates on 24 one-dimensional barriers, 22 of them with wells, at 0.12 to 0.45 of the crossover temperature. All 144 rates were inside the bar. They were within 0.02 of the exact =ln κ= where the rate is an integral over the energies, and up to 0.05 too low where the change goes over to zero. The bar there is much wider, 0.15 to 0.42. On twelve models with a bend that turns free, treated as harmonic (=molecule = false=), the rate was 0.08 too low to 0.80 too high at 60 to 100 K, inside the bar of 0.26 to 1.18 in all 36 rows. At 60 K most of them were more than 0.2 too high, so take the bar there.
 - The bar of =rate_constant.plain_instanton= is this bar plus the distance of the plain rate from the recommended one. On H + CH4 the plain rate constant is 2.2 times the exact one at 300 K and 1.4 times at 250 K, inside its bar both times.
 - A rate that exists only as an integral over a soft bend or an internal rotation has no such bar. Its =stopping_bar.total= is the error of the integral.
@@ -3719,6 +3731,29 @@ The formula above belongs to one orbit. It overestimates the rate as the tempera
 with the parabolic barrier $\kappa_{\text{pb}}$, the action gap $\Delta S_n$ between the saddle and the orbit run through $n$ times, and that orbit's factor $\kappa_n$. The poles of $\kappa_{\text{pb}}$ at $\beta=n\beta_c$ cancel those of the second term. Far below $T_c$ the formula becomes the plain rate.
 
 At and above $T_c$, where there is no orbit, the action and the prefactor are continued from four orbits below it. The report gives both rates, an estimated error and a recommendation; see the [[file:output.org][output reference]]. The derivation is in =docs/derivations/uniform-crossover.md=.
+
+* A further hill behind the well
+An orbit knows the barrier between its turning points and nothing beyond. If the well where it turns has another hill behind it, a system that comes over the barrier stays in the well at one of its levels. It leaves over the hill or back over the barrier. With $W_1(E)$ for the action of the barrier in $\hbar$ over there and back, and $W_2(E)$ for that of the hill, the mean of the transmission over the levels is
+
+\[
+N(E) = \frac{1}{1 + e^{W_1} + e^{W_2}} ,
+\]
+
+with one more term for each further hill. The rate over both is the rate into the well times
+
+\[
+e^{-\mathrm{loss}} = \frac{\int N(E)\, e^{-\beta E}\, dE}{\int e^{-\beta E} / (1 + e^{W_1})\, dE} .
+\]
+
+A hill that is lower than the barrier but wider can have the larger action, and then it limits the cold rate. A low or thin hill changes nothing, so the formula needs no limit for the height.
+
+$W_1$ comes from the orbit of the row. $W_2$ is $2\int\sqrt{2(U-E)}\,ds$ over the hill, where $U$ is the potential plus the zero-point energy across the path. Three Hessians on the hill give that energy. Above its top a hill has $W = -2\pi (E - U_\mathrm{top})/\hbar\omega$. The hill is found on the floor of the valley. That path starts where the coldest orbit turns, goes on in the direction of its last step, and relaxes across that direction with forces alone. Where the valley bends sharply on its way down, it relaxes on a sphere about the last point. It ends where the potential is flat or has risen over twice the barrier. A path that climbs the wall of a well and slides back into it looks like one over a hill. So a hill counts only if the energy on the straight line between its two flanks rises to near its top as well. All rows share this path. It takes about 20 to 500 gradients.
+
+Around a bend a particle does not follow the floor. It cuts the corner, and the action there can be 10 or more in $\hbar$ too large. So where a hill takes off at least 0.02, 15 points across the floor are relaxed until $W_2$ is as small as it gets at the mean energy of what passes both barriers in the coldest row. The smaller of the two actions counts, because each path gives an upper limit. A curved path also weakens the modes across it from $\mathbf{W}$ to $\mathbf{W} - 3 p^2 \boldsymbol{\kappa}\boldsymbol{\kappa}^T$, with its curvature $\boldsymbol{\kappa}$ and the momentum $p$ on it, and $W_2$ falls by the zero-point energy that this takes away. Below its energy a path is followed in the first order: the change of the action with the energy is the time that it takes. A warmer row gets a path of its own where that would gain more than 0.05. A path takes about 30 to 130 gradients. A row that feels no further hill needs none.
+
+A path that runs down behind a hill can come back to where the reaction started, as it does around a ring. Then the hill is one more way into the same well, and it takes nothing off. The place where the path comes down and the places on the other side of the barrier are relaxed and compared atom by atom, turned as a whole for a free molecule. Once they are fully relaxed, equal means that no atom is more than 0.01 bohr away, and different means that one is more than 0.1 away. Two atoms of one element that have changed places count as different. Between the two, or where a path was lost, the row says that this is not known.
+
+A rise to the level of two separate species is not a hill, because nothing descends behind it.
 
 * The fluctuation factor
 In mass-weighted coordinates the periodic second variation is the matrix Hill operator
@@ -4412,7 +4447,7 @@ A run writes one report. JSON is the full form; CSV flattens the same fields, wi
 | Status | Meaning                                                                     |
 |--------+-----------------------------------------------------------------------------|
 | 0      | The report was written and at least one row has =status= =ok=.              |
-| 3      | The report was written and no row has =status= =ok=: each is =refused=, =noise-limited=, =bend-unfinished= or =uncertain=. |
+| 3      | The report was written and no row has =status= =ok=: each is =refused=, =noise-limited=, =bend-unfinished=, =uncertain= or =hill-undecided=. |
 | 2      | The configuration could not be read, or the run could not start. No report. An orbit file that cannot be written also gives 2, after the report. |
 
 Progress messages go to standard error. The report goes to standard output or to the file named by =--output= or =[output].path=.
@@ -4481,6 +4516,7 @@ Null for the =orbit= command and with =uniform = false=.
 | =evaluations=   | Gradients (=forces=), Hessian-vector products (=hvps=) and whole Hessians (=hessians=, null without an rgpot engine) for the saddle and these orbits, and for those of =reactant_level=. The rows do not count them. |
 | =wall_seconds=  | Time for all uniform rates of the report.                                                                                              |
 | =path=          | The path from the saddle to the separate species on both sides, see =reactant_level= of a row: =stations= on either side, =evaluations=, which =crossover.evaluations= contains, and =refusal=. Null where no row needed it. |
+| =further_hill=  | The search for a hill behind the wells beside the barrier, see [[*=further_hill=][=further_hill=]]: =stations= on either side, how each path ended (=ends=: =flat=, =wall=, =lost=, or =start= where it came back over a hill to where the reaction starts), =evaluations=, which =crossover.evaluations= contains, and =refusal=, where a side was not searched or not to its end. |
 | =refusal=       | Why there is no crossover temperature, or why these orbits gave no uniform rate. Otherwise null.                                       |
 
 These orbits are searched for with the tolerances of =strictness = "production"= also in a =certified= run. The error that they leave is in =uniform.bar.numerical=, and most of the bar of a uniform rate is the next order of its formula.
@@ -4489,7 +4525,7 @@ These orbits are searched for with the tolerances of =strictness = "production"=
 | Field           | Type           | Meaning                                         |
 |-----------------+----------------+-------------------------------------------------|
 | =temperature_k= | number         | The nominal temperature from the configuration. |
-| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), =bend-unfinished= when the integral over the bend, over another pair of modes that can be the bend, or over the internal rotation was begun and refused, so the bar lacks its effect (see [[*=warning=][below]]), =uncertain= when the run could not measure its error for another reason, when the run recommends no rate, when a first correction that the rate leaves out is large, or when the bar is too wide to say anything about the rate (see [[*=recommended=][=recommended=]]), else =refused=. |
+| =status=        | string         | =ok= when the row has a rate, =noise-limited= when that rate misses =certified= (see [[*=stopping_bar=][below]]), =bend-unfinished= when the integral over the bend, over another pair of modes that can be the bend, or over the internal rotation was begun and refused, so the bar lacks its effect (see [[*=warning=][below]]), =uncertain= when the run could not measure its error for another reason, when the run recommends no rate, when a first correction that the rate leaves out is large, or when the bar is too wide to say anything about the rate (see [[*=recommended=][=recommended=]]), =hill-undecided= when it is not known what a further hill takes off, so the rate over it has no bar (see [[*=further_hill=][below]]), else =refused=. |
 | =recommended=   | object or null | The value to use, and why.                      |
 | =warning=       | string or null | What can make the rate wrong by more than its bar. |
 | =formula=       | string or null | The formula behind =ln_kappa=, see below.       |
@@ -4512,6 +4548,7 @@ These orbits are searched for with the tolerances of =strictness = "production"=
 | =wall_seconds=  | number         | Wall time of this row.                          |
 | =rate_constant= | object         | The rate constants of this row. See below.      |
 | =reactant_level= | object        | The energies of the rate against the lowest level of the reactants. See below. |
+| =further_hill=  | object         | Only where a further hill behind a well takes something off the rate. See below. |
 
 ** =formula=
 | Value             | =ln_kappa= is                                                                                                                        |
@@ -4718,7 +4755,7 @@ The text output names each row that has =whole= and what it took. No key turns =
 ** =recommended=
 | Field      | Meaning                                                                                                                                                                                |
 |------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =formula=  | =uniform=, =plain=, =bend-integrated=, =rotation-integrated=, =uniform-bend-integrated=, =uniform-rotation-integrated=, =direction-integrated=, =uniform-direction-integrated=, =from-reactant-level= or =bend-integrated-from-reactant-level=. |
+| =formula=  | =uniform=, =plain=, =bend-integrated=, =rotation-integrated=, =uniform-bend-integrated=, =uniform-rotation-integrated=, =direction-integrated=, =uniform-direction-integrated=, =from-reactant-level=, =bend-integrated-from-reactant-level= or =over-further-hill=. |
 | =ln_kappa= | The value of that formula, with =[internal_rotation]= moved by =uniform.soft_mode_shift=.                                                                                              |
 | =bar=      | Estimated error of the approximation, in units of =ln κ=. It is not a bound. In an =uncertain= row it is no estimate but reaches to the rate without tunnelling or past it, is above 5, or can miss orders after a large first one, see below. |
 | =reason=   | Why this formula. Where the plain rate is recommended without the integral over the bend, also by how much that would change it.                                                      |
@@ -4745,7 +4782,7 @@ Where the integral moves the rate by no more than that part of the bar, the rate
 
 With =[internal_rotation]= every rate of the row still has the other soft modes harmonic. Their own potential then moves the recommended rate, below and above the crossover, whichever formula it has. =uniform.soft_mode_shift= is that shift, and the =bar= contains its size. The plain bar gets all of it. The bar of a uniform rate has =uniform.bar.soft_modes= for the same, so only the rest is new. The integral over the rotation has it in =internal_rotation.other_soft_modes=. =ln_kappa=, =uniform.ln_kappa= and =internal_rotation.integrated= stay without the shift, and so does the rate that =[anharmonic]= starts from, whose first order has these modes already. A row is =uncertain= where the potential next to the saddle is not known. With =uniform = false= nothing is moved, because such a run recommends no rate.
 
-=from-reactant-level= is the plain or the uniform rate without the energies below the lowest level of the reactants, see =reactant_level= below. =bend-integrated-from-reactant-level= is the same for the rate integrated over the bend.
+=from-reactant-level= is the plain or the uniform rate without the energies below the lowest level of the reactants, see =reactant_level= below. =bend-integrated-from-reactant-level= is the same for the rate integrated over the bend. =over-further-hill= is any of these over a further hill behind the well as well, see =further_hill=.
 
 =direction-integrated= is the plain rate and =uniform-direction-integrated= the uniform one with the integral over a single soft direction, see [[*=soft_direction=][soft_direction]].
 
@@ -4806,6 +4843,26 @@ No rate is changed where =level_bar_hartree= is =kT= or more. Many fitted surfac
 - The path to the separate species is not followed for such a level, and the warnings about wells and soft modes do not appear.
 - An end is a =well= where every mode, that along the path included, has more than 50 cm⁻¹. A reactant that is bound there reacts from single levels, and then no energy has to be left out. A run that does not know its reactants cannot tell. It keeps the rate, puts the change for a normal distribution of the energies into the bar and says so. With =[rate_constant]= it can: one bound reactant keeps its rate, and only a higher product cuts it.
 
+** =further_hill=
+An orbit gives the rate into the well where it turns. If another hill stands behind that well, the system has to leave the well over that hill, or it comes back over the barrier. Averaged over the levels in the well, the rate over both is lower. This object is on a row where the difference is at least 0.001 in =ln κ=.
+
+| Field                     | Meaning                                                                                   |
+|---------------------------+-------------------------------------------------------------------------------------------|
+| =recommended=             | Which rate =recommended= has: =into-well= or =over-further-hill=.                         |
+| =into_well=               | The rate into the well: its =formula=, =ln_kappa= and =bar=. It is the right one where collisions take the energy out before the system leaves the well. |
+| =over_further_hill=       | The rate over the barrier and the hill, with the same fields.                             |
+| =loss=                    | The first =ln_kappa= minus the second.                                                    |
+| =bar.levels=              | What the loss adds to the bar for the single levels in the well, in place of their mean.  |
+| =bar.shape=               | The same for the path over the hill: what its relaxation has left, its number of points, what a path at another energy would gain, and a third of what its curvature does to the modes across. |
+| =bar.zero_point=          | The same for the modes across the path at the hill, and for the heat in them.             |
+| =bar.barrier=             | The same for the action of the barrier at energies away from that of the orbit.           |
+| =hills=                   | Each hill: its =side= (the entry of =orbit.turning_points=), =height_hartree= of its top above the saddle, its =action= in =ħ= at the energy of the orbit on the shortest path that was found, =floor_action= on the floor of the valley, =barrier_action= of the barrier there, and =well_is_end=. |
+| =note=                    | Which rate this is, why, and what the other one is.                                       |
+
+The rate over both is recommended unless the well is an end of the reaction. It is one where =well_is_end= in [[file:config.org][the configuration]] is =true=, or where it holds the one reactant of =[rate_constant]=. In a periodic cell the wells count as ends as well, and no hill is searched for without =well_is_end = false=. A hill that leads back to where the reaction starts takes nothing off. =warning= has the note where the rate over both is recommended.
+
+The =status= is =hill-undecided= and the rate over both has no bar in two cases. Nothing shows whether the hill leads on or back to the start: then the rate into the well is the right one if it leads back. Or the shortest path over the hill is not known, because it did not settle or two paths compete: then the loss can be too large. =note= says which one it is. [[file:method.org][The method page]] has the formula.
+
 ** =uniform=
 | Field               | Meaning                                                                                                                                    |
 |---------------------+--------------------------------------------------------------------------------------------------------------------------------------------|
@@ -4838,7 +4895,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =integrates=, =integrated_mode= | The mode that is integrated (=bend= or =internal-rotation=) and what its integral changes. Zero where =formula= is that integral. At and above the crossover it is the =shift= of =bend_estimate= from the saddle. |
 | =stiff_vibrations= | What the vibrations in which the path never moves add beyond first order, see below. Null below 0.01, next to the crossover, above it and with an internal rotation. |
 | =stiff_first_order= | Their part of =correction=, as far as it acts on the path. |
-| =ln_kappa= | =formula_ln_kappa + integrated_mode + correction + stiff_vibrations=. Null where a size is above its limit, where =reactant_level.shift= changes the recommended rate, and where =straightening.shift= does. |
+| =ln_kappa= | =formula_ln_kappa + integrated_mode + correction + stiff_vibrations=. Null where a size is above its limit, where =reactant_level.shift= or a further hill changes the recommended rate, and where =straightening.shift= does. |
 | =ln_kappa_bar= | The numerical bar of =ln_kappa=: the error of the calculation only. The error to expect is this and =bar.next_order= together, which is usually many times larger. |
 | =ln_kappa_bar_leaves_out= | Says that =ln_kappa_bar= has no part for the higher orders. Null without that bar. |
 | =warning= | Which size is above its limit, or that the row is below 0.6 of the crossover temperature, see below. Null does not mean that the first order is enough. |
@@ -5051,7 +5108,10 @@ reactant_level_bar_first_order, reactant_level_refusal, charge,
 charge_note, bar_energies, force_noise, force_noise_allowed,
 uniform_bar_soft_modes, reactant_level_bar_stiff_modes,
 soft_direction_ratio, soft_direction_shift, soft_direction_bar,
-soft_direction_refusal, bar_soft_direction
+soft_direction_refusal, bar_soft_direction,
+further_hill_recommended, further_hill_loss,
+further_hill_bar, further_hill_into_well_ln_kappa,
+further_hill_ln_kappa, further_hill_note
 #+end_src
 
 With =[rate_constant]= these follow:
@@ -5171,7 +5231,7 @@ Raises:
 - =ValueError= for an unknown =command= or =format=;
 - =RuntimeError= when the configuration cannot be read or the run cannot start, with the message the command would print.
 
-A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows. A row with =status= =noise-limited= has a rate, but not with the accuracy of =certified= that was asked for. One with =bend-unfinished= has a rate whose bar lacks what the bend or another pair of modes does. One with =uncertain= has a rate whose error is not known; its bar reaches to the rate without tunnelling, is above 5, leaves out what follows a large first order, or is absent, as where the run recommends no rate.
+A temperature that is refused does not raise. It appears as a row with =status= =refused= in the returned report, so check the rows. A row with =status= =noise-limited= has a rate, but not with the accuracy of =certified= that was asked for. One with =bend-unfinished= has a rate whose bar lacks what the bend or another pair of modes does. One with =uncertain= has a rate whose error is not known; its bar reaches to the rate without tunnelling, is above 5, leaves out what follows a large first order, or is absent, as where the run recommends no rate. One with =hill-undecided= has a rate over a further hill without a bar.
 
 #+begin_src python
 import json

@@ -471,6 +471,10 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
         self.inner.shorten_a_mixed_step()
     }
 
+    fn product_step(&self) -> Option<f64> {
+        self.inner.product_step()
+    }
+
     fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         self.inner.whole_hessian(x)
     }

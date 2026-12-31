@@ -566,6 +566,18 @@ fn turn_on(
     temperatures: &str,
     options: &str,
 ) -> Vec<serde_json::Value> {
+    let rotation = "[internal_rotation]\naxis = [1, 2]\nrotor = [3]\nframe = [0]";
+    molecule_with_a_turn(surface, command, name, temperatures, options, rotation)
+}
+
+fn molecule_with_a_turn(
+    surface: &str,
+    command: &str,
+    name: &str,
+    temperatures: &str,
+    options: &str,
+    rotation: &str,
+) -> Vec<serde_json::Value> {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("potlibc-{name}"));
     std::fs::create_dir_all(&directory).expect("create the directory of the case");
     let bohr = 0.529177210903;
@@ -594,10 +606,7 @@ fn turn_on(
                 geometry = "saddle.xyz"
                 masses_amu = [1.0, 12.0, 16.0, 1.0]
                 molecule = true
-                [internal_rotation]
-                axis = [1, 2]
-                rotor = [3]
-                frame = [0]
+                {rotation}
                 [pes]
                 kind = "potlibc"
                 surface = "{surface}"
@@ -630,8 +639,10 @@ fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
         let jump = number(&bar["force_jump"]);
         assert!(jump > 1e-3, "{bar}");
         let left = number(&integrated["gaussian"]) - jump - number(&bar["products"]);
+        // The line to the turned orbit crosses the crease as well, so its integral keeps a
+        // small rest.
         assert!(
-            left > 0.0 && left < 2e-4,
+            left > 0.0 && left < 5e-4,
             "{orbit}: {left:e} beside {jump:e}"
         );
         assert_eq!(turn["gaussian"]["bar"], integrated["gaussian"]);
@@ -663,6 +674,65 @@ fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
         + gap.abs();
     let bar = number(&row["recommended"]["bar"]);
     assert!((bar - once).abs() < 1e-6, "{bar} and {once}");
+}
+
+/// The straight line from the saddle to an orbit turned by half a period takes the turning
+/// atom through the axis. The energy is compared on a line around it.
+#[test]
+fn a_step_of_the_energy_on_the_way_to_a_turned_orbit_is_in_the_bar() {
+    let number = |value: &serde_json::Value| value.as_f64().expect("number");
+    let [smooth, stepped] = ["turn", "stepped-turn"].map(|surface| {
+        turn_on(
+            surface,
+            "scan",
+            &format!("step-{surface}"),
+            "90.0, 60.0",
+            "",
+        )
+    });
+    for (smooth, stepped) in smooth.iter().zip(&stepped) {
+        for row in [smooth, stepped] {
+            let gaussian = &row["internal_rotation"]["gaussian"];
+            assert_eq!(gaussian["orbit"], "half-period", "{row}");
+        }
+        let moved = (number(&stepped["ln_kappa"]) - number(&smooth["ln_kappa"])).abs();
+        let bar = |row: &serde_json::Value| number(&row["stopping_bar"]["total"]);
+        assert!(moved > 0.2 && bar(smooth) < 0.02, "{moved} {smooth}");
+        assert!(moved <= bar(stepped), "{moved} {stepped}");
+    }
+}
+
+/// The same without a word about the rotation, where the plain rate is recommended. Its bar
+/// has what the turn and the other vibrations do to each other as well, which is larger. No
+/// force and no Hessian has the step, so that part is the same in both rows, and what the
+/// second bar has more is the part for the step alone.
+#[test]
+fn a_step_of_the_energy_is_in_the_bar_of_a_turned_orbit_without_a_declared_rotation() {
+    let number = |value: &serde_json::Value| value.as_f64().expect("number");
+    let [smooth, stepped] = ["turn", "stepped-turn"].map(|surface| {
+        let name = format!("undeclared-{surface}");
+        molecule_with_a_turn(surface, "rate", &name, "60.0", "", "")[0].clone()
+    });
+    for row in [&smooth, &stepped] {
+        assert_eq!(row["formula"], "gaussian", "{row}");
+        assert_eq!(row["recommended"]["formula"], "plain", "{row}");
+    }
+    assert_eq!(smooth["status"], stepped["status"], "{stepped}");
+    let more = |of: &dyn Fn(&serde_json::Value) -> f64| of(&stepped) - of(&smooth);
+    let coupling = more(&|row| number(&row["path_coupling"]["bar"]));
+    assert!(coupling.abs() < 1e-3, "{coupling}");
+
+    let moved = more(&|row| number(&row["ln_kappa"])).abs();
+    let of_energies =
+        |row: &serde_json::Value| row["stopping_bar"]["energies"].as_f64().unwrap_or(0.0);
+    assert!(moved > 0.4 && of_energies(&smooth) < 1e-3, "{smooth}");
+    let recommended = more(&|row| number(&row["recommended"]["ln_kappa"])).abs();
+    for (moved, part) in [
+        (moved, more(&of_energies)),
+        (recommended, more(&|row| number(&row["recommended"]["bar"]))),
+    ] {
+        assert!((moved..1.2 * moved).contains(&part), "{moved} and {part}");
+    }
 }
 
 /// The integral starts from the orbit of each route, on the chirped one also

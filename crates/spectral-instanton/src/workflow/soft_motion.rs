@@ -31,6 +31,8 @@ pub struct SoftMotionSummary {
     /// Frequency of the motion at the saddle, and of the next vibration.
     pub frequency_cm1: f64,
     pub next_frequency_cm1: Option<f64>,
+    /// Frequency of the two softest vibrations, where they are equal and this is the third.
+    pub pair_frequency_cm1: Option<f64>,
     /// Change of `ln κ` by it, which the recommended rate has and the plain one not.
     pub change: Option<f64>,
     /// Half the difference that free and fixed ends of the way make to it.
@@ -87,7 +89,8 @@ pub(super) fn measure<P: Pes>(
     let Ok(motion @ ExternalMotion::Molecule { linear: false }) = system_motion(system) else {
         return;
     };
-    if curvatures.is_some_and(|values| Soft::of(values).is_none()) {
+    let softest = |values: &[f64]| Soft::of(values).or_else(|| Soft::beside_pair(values));
+    if curvatures.is_some_and(|values| softest(values).is_none()) {
         return;
     }
     let warmest = (report.results.iter().zip(orbits))
@@ -107,7 +110,7 @@ pub(super) fn measure<P: Pes>(
             let rest = surface.place(system.x_ts);
             if saddle.is_none() {
                 let modes = surface.modes(&rest)?;
-                let Some(soft) = Soft::of(&modes.values) else {
+                let Some(soft) = softest(&modes.values) else {
                     return Ok(None);
                 };
                 // The integral over a bend has the pair, also where isotopes split it.
@@ -150,6 +153,7 @@ pub(super) fn measure<P: Pes>(
         let mut summary = SoftMotionSummary {
             frequency_cm1: soft.frequency * HARTREE_TO_WAVENUMBER,
             next_frequency_cm1: soft.next.map(|next| next * HARTREE_TO_WAVENUMBER),
+            pair_frequency_cm1: soft.pair.map(|pair| pair * HARTREE_TO_WAVENUMBER),
             evaluations,
             ..SoftMotionSummary::default()
         };
@@ -270,6 +274,11 @@ fn apply(row: &mut RateRecord) {
         return;
     };
     let name = match summary.next_frequency_cm1 {
+        _ if summary.pair_frequency_cm1.is_some() => format!(
+            "the motion at {:.0} cm^-1, the third beside two equal ones at {:.0} cm^-1",
+            summary.frequency_cm1,
+            summary.pair_frequency_cm1.unwrap_or_default()
+        ),
         Some(next) if summary.change.is_some() => format!(
             "the motion at {:.0} cm^-1, which is much softer than the next one at {next:.0} cm^-1",
             summary.frequency_cm1
@@ -373,6 +382,23 @@ mod tests {
             assert_eq!(row.recommended.expect("a rate").formula, name);
             assert_eq!((row.status, row.warning), ("ok", None));
         }
+    }
+
+    #[test]
+    fn a_third_vibration_beside_a_pair_moves_the_rate_too() {
+        let third = SoftMotionSummary {
+            pair_frequency_cm1: Some(40.0),
+            ..found(2.0, 0.0)
+        };
+        let row = settled(Formula::Plain, third);
+        let rate = row.recommended.expect("a rate");
+        assert_eq!(
+            (rate.ln_kappa, rate.bar, row.status),
+            (7.0, Some(0.4), "ok")
+        );
+        assert!(rate
+            .reason
+            .contains("the third beside two equal ones at 40 cm^-1"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! `golden-rule` for molecules in files whose crossing point is less than 0.2 bohr from its image by
-//! a swap of equal atoms.
+//! `golden-rule` for molecules in files whose crossing point is close to its image by a swap of equal
+//! atoms, or overlaps with it.
 
 use std::path::Path;
 use std::process::Command;
@@ -246,6 +246,35 @@ fn two_close_crossings_count_twice() {
         let warning = row["warning"].as_str().expect("a warning");
         assert!(warning.contains("counts as another one"), "{warning}");
     }
+}
+
+/// A soft stretch reaches an image that is 0.22 bohr away, and both ways interfere. The exact rate
+/// is 1.2 times that of one crossing and not 2 times.
+#[test]
+fn an_overlap_with_a_far_image_is_in_the_error() {
+    let [near, apart] = [("overlap", 2.4), ("no-overlap", 5.5)].map(|(name, widths)| {
+        let oxide = Oxide {
+            vibrations: [200.0, 600.0],
+            temperature: 200.0,
+            widths,
+            other: 3.0,
+            steepness: 1.5,
+        };
+        let row = oxide.row(name, true, 0.0);
+        assert_eq!(row["channels"][0]["equivalent_crossings"], 2, "{row}");
+        assert_eq!(row["status"], "ok", "{row}");
+        row
+    });
+    let off = (number(&near, "ln_rate") - 24.258).abs();
+    let error = number(&near, "ln_rate_error");
+    assert!(off < error && error < off + 0.2, "{near}");
+    let warning = near["warning"].as_str().expect("a warning");
+    assert!(
+        warning.contains("0.22 bohr away") && warning.contains("They overlap"),
+        "{warning}"
+    );
+    let warning = apart["warning"].as_str().unwrap_or_default();
+    assert!(!warning.contains("an image of the"), "{warning}");
 }
 
 /// The same distance from the image is what an optimization leaves that stopped early. The files say

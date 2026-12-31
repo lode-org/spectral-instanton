@@ -850,7 +850,20 @@ For more than two crossings this part grows with the logarithm of their number. 
 - /Check of the count:/ random smooth surfaces of two coordinates that were not used to find the rule. Of 2000 pairs with the crossing point up to 5 % off its place, 84 counted as one without a word, 214 as one with the larger error, and 1702 as two. Of 2000 symmetric crossing points that were 0.01 to 0.14 bohr from their image, 1812 counted as one without a word, 178 as one with the larger error, and 10 as two.
 - /The same through files:/ 300 pairs and 300 symmetric crossing points of O-Hg-O on such surfaces. Of the pairs 11 counted as one without a word, 23 as one with the larger error, and 266 as two. Of the symmetric ones it was 272, 27 and 1.
 - /Check of the rate:/ 15 molecules O-Hg-O in files with 0.6 to 5 widths between the two crossings, against exact rates. All 7 rows that were =ok= had the exact rate inside their error.
-- /Not in it:/ the spin of the nuclei. Equal nuclei allow only some of the rotational levels, and none of these numbers has that. An image that is 0.2 bohr away or more counts as another one, and its distance in widths is not looked at.
+- /Not in it:/ the spin of the nuclei. Equal nuclei allow only some of the rotational levels, and none of these numbers has that.
+
+An image that is 0.2 bohr away or more always counts as another crossing. A light atom can still be at both, and so can a heavier one with a soft vibration. Then the two do not simply add either. The error has the overlap of two packets of the zero-point vibration of the reactant, one at each crossing point. $w$ is their distance in widths of that vibration along the straight way between them:
+
+| Distance $w$                         | Part of the error in $\ln k$                                          |
+|--------------------------------------+-----------------------------------------------------------------------|
+| 5 and more, or no vibration that way | none                                                                  |
+| 1.6 to 5                             | $e^{-w^2/8}$: 0.32 at 3, 0.14 at 4                                    |
+| below 1.6                            | 0.7 or 1.6 as in the table before, and the row is =approximate=       |
+
+The width of the zero-point vibration is the right one here and not that at the temperature, because two crossings of a hot, classical vibration add. A row can become =approximate= from about 2 widths down, where its whole error is more than a factor of 2.
+
+- /Check of the rate:/ 203 molecules H-Hg-H, H-Se-H and D-Hg-D that were not used to find the rule, with 0.2 to 0.5 bohr between the crossings, against exact rates. Without this part of the error 59 of 174 rows that were =ok= did not have the exact rate inside their error, with it 6 of 157. They missed it by up to 0.06. Of the 115 rows that were =ok= and right without it, 6 became =approximate=, 5 of them below 1.6 widths of the vibration at the temperature.
+- /Not in it:/ the direction. The exact rate is most often a little more than the sum, and less where the barrier is low and the two ways cancel. The error is the same for both.
 
 *Wells that share a crossing.* A crossing point can also have a symmetry that the minimum does not have. A chiral reactant can cross in a plane, and a molecule A-B-A with two unequal bonds where they are equal. The minimum then has images around the same crossing point, and all of them send molecules through it. The rate belongs to one well, so each has its share:
 \[
@@ -1028,6 +1041,7 @@ A molecule is no bath, and its instanton can have an error that the bath command
 | The product falls apart next to the lowest levels. | 1.25 quanta, 4 | With engines only, for three and more atoms. The row is =approximate= and has no error, see [[*First levels above an open product][First levels above an open product]]. |
 | The reactant has a narrow feature.           | 0.01 quanta       | With engines only, for three and more atoms. The row is =approximate= and has no error, see [[*A narrow feature next to the minimum][A narrow feature next to the minimum]]. |
 | An image of the crossing point is close.     | below 0.2 bohr    | A rearrangement moves an atom of the crossing point by this distance. The forces say whether the image is another crossing, and the warning says how it counts, see [[*Equivalent crossings][above]]. When they leave it open, the error has the factor by which the rate can be too small, and the row is =approximate=. |
+| An image of the crossing point overlaps with it. | below 5 widths of the zero-point vibration | A rearrangement moves an atom of the crossing point by 0.2 bohr or more, and the image counts as another crossing. The reactant can be at both, so the two do not simply add. The error has their overlap, see [[*Equivalent crossings][above]]. Below 1.6 widths the row is =approximate=. |
 | An image of the crossing point is another one. | 0.1 to 0.2 bohr | A rearrangement that the minimum does not have moves an atom of the crossing point by this distance. The image counts as another crossing. If it is the same one, other wells share it, and the rate is at least twice too large. Closer than four widths of the vibrations the error has this factor, and the row is =approximate=. |
 | Wells may not share a crossing point.        | 3 % or one width  | The swap that makes the wells changes a force by more than 3 %, or its image is more than one width of the vibrations away. The wells count as sharing the crossing. If they do not, the rate is too small by their number. The error has this factor, and the row is =approximate=. |
 | Wells may share a crossing point.            | 10 to 30 %        | A swap changes a force by this much and counts as making no other well. If an error of the forces is the reason, the rate is at least twice too large. The error has this factor, and the row is =approximate=. |

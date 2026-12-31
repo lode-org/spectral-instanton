@@ -4,7 +4,7 @@
 //! than two widths of the vibration between them apart has one to two times that of one, and less
 //! where the two ways cancel. The limits come from exact rates of two coordinates.
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, ln_certified};
+use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 
 use super::reach::mean_square;
 use crate::nonadiabatic_lobatto::RigidSplit;
@@ -20,6 +20,10 @@ const ONE_OR_TWO: f64 = 0.7;
 /// can cancel.
 const CANCELLED: f64 = 1.6;
 
+/// Distance in widths of the zero-point vibration from which a far image has no part in the error.
+/// The overlap is below 0.05 there.
+const NO_OVERLAP: f64 = 5.0;
+
 /// The reactant between a crossing point and its image.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CloseImage {
@@ -31,13 +35,19 @@ pub(super) struct CloseImage {
     curvature: f64,
     /// Energy in the middle above the minimum.
     middle: f64,
+    /// Whether the distance in bohr alone makes the two different crossings.
+    pub(super) is_far: bool,
 }
 
 /// The error that two close crossings add to the logarithm of the rate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Overlap {
     pub(super) ln_error: f64,
-    /// Distance in widths, where it is known.
+    /// [`CloseImage::away`] and [`CloseImage::is_far`] of the image.
+    pub(super) away: f64,
+    pub(super) is_far: bool,
+    /// Distance in widths of the vibration, where it is known: of the zero-point one for a far
+    /// image, and of that at the temperature for the others.
     pub(super) widths: Option<f64>,
     /// Whether it is open how many crossings the rate has.
     pub(super) is_open: bool,
@@ -68,12 +78,26 @@ impl CloseImage {
             square,
             curvature: second / square,
             middle: energy + 0.5 * exact_dot_f64(gradient, step) + 0.125 * second,
+            is_far: false,
         }
     }
 
-    fn overlap(&self, beta: f64) -> Overlap {
-        let widths = (self.curvature > 0.0)
-            .then(|| (self.square / mean_square(self.curvature.sqrt(), beta)).sqrt());
+    /// `None` where the two do not know of each other. That is so for a far image too when the
+    /// straight way to it has no vibration, as between two places of a group that turns.
+    ///
+    /// The error of a far image is the overlap of two packets of the zero-point vibration, one at
+    /// each crossing point. It has no number that was fitted. At a high temperature the thermal
+    /// width would be the wrong one, because two crossings of a classical vibration simply add.
+    fn overlap(&self, beta: f64) -> Option<Overlap> {
+        let widths = (self.curvature > 0.0).then(|| {
+            let frequency = self.curvature.sqrt();
+            let width = if self.is_far {
+                0.5 / frequency
+            } else {
+                mean_square(frequency, beta)
+            };
+            (self.square / width).sqrt()
+        });
         let is_open = widths.is_none_or(|widths| widths < TOGETHER);
         let ln_error = if is_open {
             if widths.is_some() && beta * self.middle >= 1.0 {
@@ -81,23 +105,31 @@ impl CloseImage {
             } else {
                 CANCELLED
             }
+        } else if let (true, Some(widths)) = (self.is_far, widths) {
+            exp_certified(-0.125 * widths * widths)
         } else {
             let below = APART.iter().filter(|(from, _)| widths < Some(*from));
             below.map(|(_, error)| *error).last().unwrap_or(0.0)
         };
-        Overlap {
+        let is_apart = self.is_far && widths.is_none_or(|widths| widths >= NO_OVERLAP);
+        (!is_apart).then_some(Overlap {
             ln_error,
+            away: self.away,
+            is_far: self.is_far,
             widths,
             is_open,
-        }
+        })
     }
 }
 
 /// The overlap of a crossing point with all these images, by the one with the largest error.
 pub(super) fn overlap(images: &[CloseImage], beta: f64) -> Option<Overlap> {
-    let all = images.iter().map(|image| image.overlap(beta));
-    let worst = all.max_by(|a, b| a.ln_error.total_cmp(&b.ln_error))?;
-    let more = ln_certified(1.0 + images.len() as f64) / std::f64::consts::LN_2;
+    let all = images.iter().filter_map(|image| image.overlap(beta));
+    let all: Vec<Overlap> = all.collect();
+    let more = ln_certified(1.0 + all.len() as f64) / std::f64::consts::LN_2;
+    let worst = all
+        .into_iter()
+        .max_by(|a, b| a.ln_error.total_cmp(&b.ln_error))?;
     Some(Overlap {
         ln_error: more * worst.ln_error,
         ..worst
@@ -163,11 +195,48 @@ mod tests {
             square: 1.0,
             curvature: -1.0,
             middle: 1.0,
+            is_far: false,
         };
         assert_eq!(overlap(&[], 1.0), None);
         let two = overlap(&[image], 1.0).unwrap();
         assert_eq!((two.ln_error, two.widths, two.is_open), (1.6, None, true));
         let three = overlap(&[image; 2], 1.0).unwrap().ln_error;
         assert!((three - 1.6 * 3.0_f64.log2()).abs() < 1e-12, "{three}");
+    }
+
+    #[test]
+    fn a_far_image_counts_only_where_the_vibration_reaches_it() {
+        // Two widths of the zero-point vibration are less than one thermal width here.
+        let (frequency, beta) = (0.01_f64, 20.0);
+        let image = |widths: f64, is_far: bool| {
+            let width = if is_far {
+                0.5 / frequency
+            } else {
+                mean_square(frequency, beta)
+            };
+            CloseImage {
+                away: 0.3,
+                square: widths * widths * width,
+                curvature: frequency * frequency,
+                middle: 0.0,
+                is_far,
+            }
+        };
+        for (widths, error, is_open) in [
+            (1.5, CANCELLED, true),
+            (2.0, (-0.5_f64).exp(), false),
+            (4.0, (-2.0_f64).exp(), false),
+        ] {
+            let found = overlap(&[image(widths, true)], beta).unwrap();
+            assert!((found.ln_error - error).abs() < 1e-12, "{widths}");
+            assert_eq!(found.is_open, is_open, "{widths}");
+        }
+        let flat = CloseImage {
+            curvature: -1e-4,
+            ..image(2.0, true)
+        };
+        assert_eq!(overlap(&[image(5.1, true), flat], beta), None);
+        let [near, apart] = [image(3.5, false), image(5.1, true)];
+        assert_eq!(overlap(&[near, apart], beta), overlap(&[near], beta));
     }
 }

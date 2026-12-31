@@ -53,32 +53,16 @@ pub(super) fn later(
     structure: &[f64],
     window: f64,
 ) -> Result<Later, SiError> {
-    let point = frame.coordinates(structure);
-    let expansions = [
-        Expansion::at(frame, surfaces, 0, point.as_ref())?,
-        Expansion::at(frame, surfaces, 1, point.as_ref())?,
-    ];
-    let apart = &expansions[0].gradient - &expansions[1].gradient;
-    let along = &apart * faer::Scale(1.0 / apart.norm_l2());
-    let turned = turned_to(&along, &expansions, reference);
-    let cut = Cut {
-        frame,
-        surfaces,
-        point: &point,
-        along: &along,
-        beta: reference.shape.beta,
-        window,
-        start: reference.time,
-    };
-    for second in [turned.as_ref(), None] {
+    let cut = Cut::at(frame, surfaces, reference, structure, window)?;
+    for second in [cut.second.as_ref(), None] {
         let decay = match second {
-            Some(second) => cut.plane(second),
+            Some(_) => cut.plane(),
             None => cut.line(),
         };
         let Ok(mut decay) = decay else {
             continue;
         };
-        let across = across(reference, &point, &along, second, &decay)?;
+        let across = across(reference, &cut.point, &cut.along, second, &decay)?;
         for (value, across) in decay.values.iter_mut().zip(across) {
             *value *= across;
         }
@@ -91,6 +75,18 @@ pub(super) fn later(
         }
     }
     Err(failed("what comes back to a crossing"))
+}
+
+/// Places on the grid of [`later`] where the energy of a state counts, and those next to them.
+pub(super) fn low_places(
+    frame: &Frame,
+    surfaces: &impl Surfaces,
+    reference: &Reference,
+    structure: &[f64],
+    window: f64,
+) -> Result<[Vec<f64>; 2], SiError> {
+    let cut = Cut::at(frame, surfaces, reference, structure, window)?;
+    Ok(cut.low_places())
 }
 
 /// The direction into which the curvatures turn the forces along `along`.
@@ -161,8 +157,9 @@ fn across(
 struct Cut<'a, S> {
     frame: &'a Frame,
     surfaces: &'a S,
-    point: &'a Col<f64>,
-    along: &'a Col<f64>,
+    point: Col<f64>,
+    along: Col<f64>,
+    second: Option<Col<f64>>,
     beta: f64,
     window: f64,
     start: f64,
@@ -175,6 +172,15 @@ struct Grid {
     energies: [Vec<f64>; 2],
 }
 
+struct Coarse {
+    grid: Grid,
+    /// Energy of the reactant at the crossing, the highest one that counts, and that of the
+    /// product.
+    hop: f64,
+    top: f64,
+    open: f64,
+}
+
 impl Grid {
     fn holds_at_edges(&self, holds: impl Fn(usize) -> bool) -> [bool; 4] {
         let (rows, columns) = (self.x.len(), self.z.len());
@@ -184,7 +190,7 @@ impl Grid {
     }
 }
 
-fn steps(from: f64, to: f64, step: f64) -> Vec<f64> {
+fn steps([from, to]: [f64; 2], step: f64) -> Vec<f64> {
     let count = ((to - from) / step - 1e-9).ceil() as usize + 1;
     (0..count).map(|k| from + k as f64 * step).collect()
 }
@@ -193,16 +199,39 @@ fn least(values: impl Iterator<Item = f64>) -> f64 {
     values.fold(f64::INFINITY, f64::min)
 }
 
-impl<S: Surfaces> Cut<'_, S> {
-    fn grid(&self, x: Vec<f64>, z: Vec<f64>, second: Option<&Col<f64>>) -> Grid {
+impl<'a, S: Surfaces> Cut<'a, S> {
+    fn at(
+        frame: &'a Frame,
+        surfaces: &'a S,
+        reference: &Reference,
+        structure: &[f64],
+        window: f64,
+    ) -> Result<Self, SiError> {
+        let point = frame.coordinates(structure);
+        let expansions = [
+            Expansion::at(frame, surfaces, 0, point.as_ref())?,
+            Expansion::at(frame, surfaces, 1, point.as_ref())?,
+        ];
+        let apart = &expansions[0].gradient - &expansions[1].gradient;
+        let along = &apart * faer::Scale(1.0 / apart.norm_l2());
+        Ok(Self {
+            frame,
+            surfaces,
+            point,
+            second: turned_to(&along, &expansions, reference),
+            along,
+            beta: reference.shape.beta,
+            window,
+            start: reference.time,
+        })
+    }
+
+    fn grid(&self, x: Vec<f64>, z: Vec<f64>) -> Grid {
         let d = self.along.nrows();
         let mut points = Vec::with_capacity(x.len() * z.len() * d);
         for x in &x {
             for z in &z {
-                points.extend((0..d).map(|k| {
-                    let more = second.map_or(0.0, |second| z * second[k]);
-                    self.point[k] + x * self.along[k] + more
-                }));
+                points.extend(self.at_grid(*x, *z));
             }
         }
         let energies = [0, 1].map(|state| {
@@ -218,25 +247,34 @@ impl<S: Surfaces> Cut<'_, S> {
     }
 
     fn on_line(&self, x: Vec<f64>) -> Grid {
-        self.grid(x, vec![0.0], None)
+        self.grid(x, vec![0.0])
     }
 
-    fn plane(&self, second: &Col<f64>) -> Result<Decay, SiError> {
+    /// A grid with wide steps that holds the reactant and the way of the product within the
+    /// window.
+    fn coarse(&self) -> Coarse {
         let heat = 1.0 / self.beta;
         let hop = self.on_line(vec![0.0]).energies[0][0];
         let top = hop + 16.0 * heat + 0.008;
-        let coarse = 0.35 / (hop.max(0.0) + heat).sqrt();
-        let mut reach = [8_i32; 4];
+        let step = 0.35 / (hop.max(0.0) + heat).sqrt();
         let sides = |reach: [i32; 4]| {
             let side = |low: i32, high: i32| -> Vec<f64> {
-                (-low..=high).map(|k| f64::from(k) * coarse).collect()
+                (-low..=high).map(|k| f64::from(k) * step).collect()
             };
-            (side(reach[0], reach[1]), side(reach[2], reach[3]))
+            let z = match self.second {
+                Some(_) => side(reach[2], reach[3]),
+                None => vec![0.0],
+            };
+            (side(reach[0], reach[1]), z)
         };
+        let mut reach = [8_i32; 4];
         for _ in 0..12 {
             let (x, z) = sides(reach);
-            let grid = self.grid(x, z, Some(second));
-            let low = grid.holds_at_edges(|k| grid.energies[0][k] < top);
+            let grid = self.grid(x, z);
+            let mut low = grid.holds_at_edges(|k| grid.energies[0][k] < top);
+            if self.second.is_none() {
+                (low[2], low[3]) = (false, false);
+            }
             if low == [false; 4] {
                 break;
             }
@@ -245,24 +283,63 @@ impl<S: Surfaces> Cut<'_, S> {
             }
         }
         // A molecule that leaves with this energy does not come back within the window.
-        let far = (16.0 * heat).sqrt() * WINDOW_END / self.window / coarse * 0.5;
+        let far = (16.0 * heat).sqrt() * WINDOW_END / self.window / step * 0.5;
         let far = far.clamp(2.0, 60.0).ceil() as i32;
         let (x, z) = sides(reach.map(|reach| reach + far));
-        let ends = [x[0], x[x.len() - 1], z[0], z[z.len() - 1]];
-        let grid = self.grid(x, z, Some(second));
+        Coarse {
+            grid: self.grid(x, z),
+            hop,
+            top,
+            open: hop + 10.0 * heat + 0.004,
+        }
+    }
+
+    fn low_places(&self) -> [Vec<f64>; 2] {
+        let coarse = self.coarse();
+        let grid = &coarse.grid;
+        let (rows, columns) = (grid.x.len(), grid.z.len());
+        [0, 1].map(|state| {
+            let low = |k: usize| {
+                let [reactant, product] = [0, 1].map(|state| grid.energies[state][k]);
+                reactant < coarse.top || (state == 1 && product < coarse.open)
+            };
+            let near = |k: usize| {
+                let (i, j) = (k / columns, k % columns);
+                (i.saturating_sub(2)..=(i + 2).min(rows - 1)).any(|a| {
+                    let left = 2 - i.abs_diff(a);
+                    let across = j.saturating_sub(left)..=(j + left).min(columns - 1);
+                    across.into_iter().any(|b| low(a * columns + b))
+                })
+            };
+            let taken = (0..rows * columns).filter(|k| near(*k));
+            let points: Vec<f64> = taken
+                .flat_map(|k| self.at_grid(grid.x[k / columns], grid.z[k % columns]))
+                .collect();
+            self.frame.places(&points)
+        })
+    }
+
+    fn at_grid(&self, x: f64, z: f64) -> impl Iterator<Item = f64> + '_ {
+        (0..self.along.nrows()).map(move |k| {
+            let more = self.second.as_ref().map_or(0.0, |second| z * second[k]);
+            self.point[k] + x * self.along[k] + more
+        })
+    }
+
+    fn plane(&self) -> Result<Decay, SiError> {
+        let heat = 1.0 / self.beta;
+        let coarse = self.coarse();
+        let (hop, top, open) = (coarse.hop, coarse.top, coarse.open);
+        let grid = coarse.grid;
+        let ends = [&grid.x, &grid.z].map(|side| [side[0], side[side.len() - 1]]);
         let [reactant, product] = &grid.energies;
         let near = reactant.iter().zip(product).filter(|(r, _)| **r < top);
         let low = least(near.map(|(r, p)| r.min(*p)));
 
         let widest = PI / (2.0 * (hop + 9.0 * heat + 0.004 - low)).sqrt();
-        let open = hop + 10.0 * heat + 0.004;
         let mut step = 0.5 * widest;
         let (grid, mut taken) = loop {
-            let grid = self.grid(
-                steps(ends[0], ends[1], step),
-                steps(ends[2], ends[3], step),
-                Some(second),
-            );
+            let grid = self.grid(steps(ends[0], step), steps(ends[1], step));
             let [reactant, product] = &grid.energies;
             let taken: Vec<bool> = reactant
                 .iter()

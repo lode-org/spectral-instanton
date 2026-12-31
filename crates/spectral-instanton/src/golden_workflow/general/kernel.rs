@@ -106,7 +106,8 @@ impl Places {
 
     #[inline(always)]
     fn real_with<const FUSED: bool>(&self, at: &[f64], out: &mut Vec<Sum<f64>>) {
-        out.extend(at.chunks_exact(self.pairs).map(|u| {
+        // A closure would not have the instructions of the caller.
+        for u in at.chunks_exact(self.pairs) {
             let (mut sum, mut nearest) = ([0.0; LANES], [f64::INFINITY; LANES]);
             for block in 0..self.blocks {
                 let data = &self.data[3 * self.pairs * block..][..3 * self.pairs];
@@ -126,16 +127,16 @@ impl Places {
                     nearest[k] = least(nearest[k], far[k]);
                 }
             }
-            Sum {
+            out.push(Sum {
                 value: sum.iter().sum(),
                 nearest: nearest.into_iter().fold(f64::INFINITY, f64::min),
-            }
-        }));
+            });
+        }
     }
 
     #[inline(always)]
     fn complex_with<const FUSED: bool>(&self, at: &[[f64; 2]], out: &mut Vec<Sum<[f64; 2]>>) {
-        out.extend(at.chunks_exact(self.pairs).map(|u| {
+        for u in at.chunks_exact(self.pairs) {
             let mut sum = [[0.0; LANES]; 2];
             let mut nearest = [f64::INFINITY; LANES];
             for block in 0..self.blocks {
@@ -163,11 +164,11 @@ impl Places {
                     nearest[k] = least(nearest[k], far[k]);
                 }
             }
-            Sum {
+            out.push(Sum {
                 value: sum.map(|part| part.iter().sum()),
                 nearest: nearest.into_iter().fold(f64::INFINITY, f64::min),
-            }
-        }));
+            });
+        }
     }
 
     #[cfg(target_arch = "x86_64")]

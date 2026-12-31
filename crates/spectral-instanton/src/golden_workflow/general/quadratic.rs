@@ -182,6 +182,15 @@ impl Frame {
         T::energies(surfaces, state, &self.places(points))
     }
 
+    /// Slope and row-major curvature of an energy over the places of the atoms.
+    pub fn over_places(&self, of: &Expansion) -> (Vec<f64>, Vec<f64>) {
+        let slope = self.to.transpose() * &of.gradient;
+        let curvature = self.to.transpose() * &of.curvature * &self.to;
+        let size = slope.nrows();
+        let entries = (0..size * size).map(|k| curvature[(k / size, k % size)]);
+        (slope.iter().copied().collect(), entries.collect())
+    }
+
     /// Largest way of an atom, in bohr, for a step of the coordinates.
     pub fn farthest(&self, step: ColRef<f64>) -> f64 {
         let place = &self.back * step;

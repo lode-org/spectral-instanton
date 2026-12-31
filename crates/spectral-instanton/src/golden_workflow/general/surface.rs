@@ -115,17 +115,14 @@ impl LearnedSurface {
         self.atoms * (self.atoms - 1) / 2
     }
 
-    pub fn known(&self) -> usize {
-        self.known.len()
-    }
-
     pub fn is_ready(&self) -> bool {
         self.fit.is_some()
     }
 
-    /// The lowest energy that an engine gave.
-    pub fn lowest(&self) -> f64 {
-        self.lowest
+    /// The highest one of the known geometries.
+    pub fn highest(&self) -> f64 {
+        let energies = self.known.iter().map(|known| known.values[0]);
+        energies.fold(f64::NEG_INFINITY, f64::max)
     }
 
     /// One geometry in bohr with its energy and gradient. [`Self::learn`] has to follow.
@@ -461,7 +458,7 @@ fn scale<T>(values: &mut [T], lengths: &[f64], change: impl Fn(&mut T, f64)) {
 }
 
 /// Rise of the surface far from the known geometries, from the square of the distance.
-fn rise(square: f64) -> f64 {
+pub(super) fn rise(square: f64) -> f64 {
     let far = (square.sqrt() / REACH - 1.0).max(0.0);
     STEEP * (far * far).min(MOST_RISE)
 }

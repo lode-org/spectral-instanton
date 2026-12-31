@@ -63,8 +63,6 @@ pub(super) struct Rate {
     pub log: f64,
     /// Error of `log` for 19 in 20, and the parts of it.
     pub error: f64,
-    pub statistical: f64,
-    pub references: f64,
     pub degree: f64,
     pub beads: f64,
     pub returns: f64,
@@ -137,7 +135,9 @@ impl<S: Surfaces> Problem<'_, S> {
         loop {
             let noise = 0.5 * first.1.statistical.hypot(second.1.statistical);
             let more = (noise / GOAL).powi(2);
-            if more <= 1.2 || size >= MOST {
+            // Noise that the most walkers would not bring down far enough needs none of them.
+            let least = noise * (size as f64 / MOST as f64).sqrt();
+            if more <= 1.2 || size >= MOST || least > TOO_NOISY {
                 break;
             }
             size = ((size as f64 * (1.3 * more).max(2.0)) as usize).min(MOST);
@@ -167,8 +167,6 @@ impl<S: Surfaces> Problem<'_, S> {
         Ok(Rate {
             log: mean(|value| value.log),
             error: COVER * statistical.max(references) + degree + beads + returns,
-            statistical,
-            references,
             degree,
             beads,
             returns,
@@ -526,8 +524,8 @@ fn deviation(logs: &[c64]) -> f64 {
     (squares / (count - 1.0)).sqrt()
 }
 
-fn none(what: &str) -> SiError {
-    SiError::Value(format!("the general method gives no rate: {what}"))
+pub(super) fn none(what: &str) -> SiError {
+    SiError::runtime(format!("the general method gives no rate: {what}"))
 }
 
 #[cfg(test)]

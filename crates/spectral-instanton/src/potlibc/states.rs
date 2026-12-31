@@ -175,6 +175,14 @@ impl PotlibcStates {
     /// Opens the surface, and moves the points of the two files to the minimum and to the
     /// crossing.
     pub fn read(masses_amu: &[f64], config: &PotlibcStatesConfig) -> Result<Self, SiError> {
+        let mut states = Self::open(masses_amu, config)?;
+        states.minimum = states.refined_minimum(&states.minimum.clone())?;
+        states.crossing = states.refined_crossing(&states.crossing.clone())?;
+        Ok(states)
+    }
+
+    /// Opens the surface, with the points of the two files as they are.
+    pub fn open(masses_amu: &[f64], config: &PotlibcStatesConfig) -> Result<Self, SiError> {
         let minimum = read_xyz(&config.minimum, Some(masses_amu))?;
         let crossing = read_xyz(&config.crossing, Some(masses_amu))?;
         if minimum.symbols != crossing.symbols {
@@ -207,18 +215,15 @@ impl PotlibcStates {
         };
         let parts = [Part::Reactant, Part::Product, Part::Coupling].map(gate);
         let atoms = masses_amu.iter();
-        let mut states = Self {
+        Ok(Self {
             parts,
             symbols: minimum.symbols,
-            minimum: Vec::new(),
-            crossing: Vec::new(),
+            minimum: minimum.coordinates_bohr,
+            crossing: crossing.coordinates_bohr,
             masses: atoms.flat_map(|mass| [mass * AMU_TO_AU; 3]).collect(),
             charge: opened.charge,
             reader,
-        };
-        states.minimum = states.refined_minimum(&minimum.coordinates_bohr)?;
-        states.crossing = states.refined_crossing(&crossing.coordinates_bohr)?;
-        Ok(states)
+        })
     }
 
     pub fn reader(&self) -> StatesReader {

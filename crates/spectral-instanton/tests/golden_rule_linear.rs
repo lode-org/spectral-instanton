@@ -186,6 +186,29 @@ fn an_atom_next_to_the_line_changes_no_rate() {
     }
 }
 
+/// A copy of the crossing point without its force is no minimum, also when it is turned around.
+#[test]
+fn a_copy_of_the_crossing_point_that_is_turned_around_is_refused() {
+    let _ = run("copied", THERMAL, &|_, x| x);
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("linear-copied");
+    let text = std::fs::read_to_string(folder.join("reactant.json")).unwrap();
+    for side in [1.0, -1.0] {
+        let mut copy: Value = serde_json::from_str(&text).unwrap();
+        for (k, value) in (copy["coordinates_bohr"].as_array_mut().unwrap().iter_mut()).enumerate()
+        {
+            let side = if k % 3 == 0 { 1.0 } else { side };
+            *value = json!(side * value.as_f64().unwrap());
+        }
+        copy["gradient_hartree_bohr"] = json!(vec![0.0; 9]);
+        copy["energy_hartree"] = json!(0.0);
+        std::fs::write(folder.join("minimum.json"), copy.to_string()).unwrap();
+        let output = command(&folder.join("linear.toml"));
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{errors}");
+        assert!(errors.contains("have the same geometry"), "{errors}");
+    }
+}
+
 /// `found` has the rates of `straight` within its errors, and says which structures were moved.
 fn has_the_rates_of_the_line(found: &Value, straight: &Value, moved: [Option<f64>; 2]) {
     assert_eq!(found["modes"], 4);

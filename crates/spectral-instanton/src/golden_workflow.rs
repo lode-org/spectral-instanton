@@ -852,7 +852,8 @@ pub struct KnownRateRecord {
     /// `quadratic-states` for the integral of the correlation function over its first pass, and
     /// `levels` for the average over the levels of a bound product.
     pub source: &'static str,
-    /// The path and the other numbers of the row belong to it.
+    /// The path and the other numbers of the row belong to it. It is refused in a row that has only
+    /// the exact rate.
     pub instanton: InstantonRecord,
 }
 
@@ -905,6 +906,7 @@ impl GoldenRecord {
                 None => "ok",
                 Some(_) => "approximate",
             },
+            refusal: None,
             rate_per_s: Some(rate),
             ln_rate: Some(known.ln_rate),
             ln_rate_error: closed.is_none().then_some(known.error),

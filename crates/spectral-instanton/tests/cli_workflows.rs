@@ -992,11 +992,7 @@ fn h_ch4_has_the_first_order_correction_of_a_second_program() {
     let row = &report["results"][0];
     assert_eq!(row["status"], "uncertain");
     let own = &row["anharmonic"];
-    assert!(own["correction"].is_null(), "{own}");
-    let reactants: f64 = (own["reactants"].as_array().expect("reactants").iter())
-        .map(|term| term["value"].as_f64().expect("a number"))
-        .sum();
-    let correction = own["path"].as_f64().expect("the path") - reactants;
+    let correction = own["correction"].as_f64().expect("a correction");
     assert!((correction - CBE_150K_FIRST_ORDER).abs() < 0.004, "{own}");
     assert!(own["integrates"].is_null());
     std::fs::remove_dir_all(directory).expect("remove temporary directory");

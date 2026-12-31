@@ -1653,6 +1653,7 @@ fn run_surface(
                         1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
                     anharmonic::finish(row, beta, &mut |_| Ok(Vec::new()));
                 }
+                anharmonic::charge(&mut report.results);
             }
             for row in &mut report.results {
                 row.total_evaluations =

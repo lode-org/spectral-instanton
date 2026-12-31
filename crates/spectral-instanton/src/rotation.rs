@@ -57,6 +57,8 @@ use crate::{linalg, spectral, ColdOptions, ColdRate, ColdSystem, KB_DEFAULT};
 
 /// Smallest distance in bohr of a turning atom from the axis.
 const OFF_AXIS: f64 = 0.3;
+/// Intervals of an orbit between which no dihedral may jump.
+const ORBIT_POINTS: usize = 256;
 /// Displacement in bohr of the geometries on which an exchange of atoms is
 /// tested.
 const EXCHANGE_STEP: f64 = 0.05;
@@ -380,6 +382,32 @@ impl Turn {
         sine.atan2(cosine)
     }
 
+    /// The atom that `orbit` takes through the axis, if there is one. Its dihedral jumps
+    /// by half a turn there, so the mean over the beads is no angle of the molecule.
+    fn atom_on_axis(&self, orbit: &Orbit) -> Result<Option<usize>, SiError> {
+        let mut before: Option<Vec<f64>> = None;
+        for k in 0..=ORBIT_POINTS {
+            let x = orbit.at(PI * k as f64 / ORBIT_POINTS as f64)?;
+            let of = |x: &[f64], four: &[usize; 4]| dihedral(&four.map(|i| place(x, i))).0;
+            let jumps = |last: &Vec<f64>, four: &[usize; 4]| {
+                unwrap(of(&x, four) - of(last, four), 0.0).abs() > 0.5 * PI
+            };
+            let jumped = (before.as_ref())
+                .and_then(|last| self.pairs.iter().find(|(four, _)| jumps(last, four)));
+            if let Some((four, _)) = jumped {
+                let away = |atom: usize| azimuth(&x, self.axis, atom).1;
+                let [frame, .., rotor] = *four;
+                return Ok(Some(if away(frame) < away(rotor) {
+                    frame
+                } else {
+                    rotor
+                }));
+            }
+            before = Some(x);
+        }
+        Ok(None)
+    }
+
     /// Turn the rotor of one geometry by `angle` about its axis.
     fn turned(&self, x: &mut [f64], angle: f64) {
         turn_atoms(x, self.axis, self.rotor.iter().copied(), angle);
@@ -592,6 +620,17 @@ struct Circle<'r, 'p, P: Pes> {
     /// Share of each bead in the angle.
     share: Vec<f64>,
     held: Vec<Held>,
+    /// The ways that ended early. A rule with more angles asks for them again.
+    lost: Vec<Lost>,
+}
+
+/// A way from the ring `from` of [`Circle::held`] to an angle that it did not reach.
+struct Lost {
+    from: usize,
+    angle: f64,
+    /// Largest action on the way.
+    highest: f64,
+    why: String,
 }
 
 /// The angle of a ring, its gradient in the distinct beads, and its Hessian,
@@ -625,6 +664,7 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
             turn,
             share,
             held: Vec::new(),
+            lost: Vec::new(),
         };
         let near = turn.direction(&circle.ring.cartesian(&y), circle.ring.d);
         let angle = circle.angle(&y, near).value;
@@ -864,8 +904,14 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
         let options = NaturalOptions::default().with_min_step(1e-2);
         let mut lost = None;
         let mut highest = f64::NEG_INFINITY;
-        for from in order.into_iter().take(4) {
-            let from = self.held[from].clone();
+        for number in order.into_iter().take(4) {
+            let known = |way: &&Lost| way.from == number && way.angle == angle;
+            if let Some(way) = self.lost.iter().find(known) {
+                highest = highest.max(way.highest);
+                lost.get_or_insert_with(|| way.why.clone());
+                continue;
+            }
+            let from = self.held[number].clone();
             let start = from.angle;
             // The parameter is the distance turned, which grows in both
             // senses.
@@ -887,7 +933,8 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
                 }
                 Err(ContinuationError::Branch(error)) => return Err(error),
                 Err(error) => {
-                    highest = highest.max(path.highest);
+                    let top = path.highest;
+                    highest = highest.max(top);
                     let cause = match error {
                         ContinuationError::Stalled { at, cause, .. } => format!(
                             "{cause} near {:.1} degrees",
@@ -895,11 +942,18 @@ impl<'r, 'p, P: Pes> Circle<'r, 'p, P> {
                         ),
                         other => other.to_string(),
                     };
-                    lost.get_or_insert(format!(
+                    let why = format!(
                         "the ring was lost on the turn from {:.1} to {:.1} degrees: {cause}",
                         start.to_degrees(),
                         angle.to_degrees()
-                    ));
+                    );
+                    lost.get_or_insert_with(|| why.clone());
+                    self.lost.push(Lost {
+                        from: number,
+                        angle,
+                        highest: top,
+                        why,
+                    });
                 }
             }
         }
@@ -1187,6 +1241,12 @@ pub(crate) fn integrate_over_rotation<P: Pes>(
     }
     let beta = 1.0 / (KB_DEFAULT * temperature);
     let turn = Turn::new(rotation, pes, system, beta)?;
+    if let Some(atom) = turn.atom_on_axis(orbit)? {
+        return Err(SiError::runtime(format!(
+            "the path takes atom {atom} through the axis of the rotation, where its angle has no \
+             meaning"
+        )));
+    }
     let stiffest = {
         let mut saddle = Ring::new(pes, system, beta, 1);
         let y: Vec<f64> = system
@@ -1359,6 +1419,7 @@ fn inertia<P: Pes>(circle: &Circle<'_, '_, P>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chirp::ChirpMap;
     use crate::pes::PesDeriv;
 
     /// Sum of all squared distances, which no exchange of atoms changes.
@@ -1591,6 +1652,41 @@ mod tests {
                 assert!((hessian[j * 18 + i] - slope).abs() < 1e-8, "{i} {j}");
                 assert!((hessian[j * 18 + i] - hessian[i * 18 + j]).abs() < 1e-12);
             }
+        }
+    }
+
+    #[test]
+    fn an_atom_that_goes_through_the_axis_leaves_no_angle() {
+        let rotation = Rotation {
+            axis: [0, 1],
+            rotor: vec![3],
+            frame: vec![2],
+        };
+        let masses = [22000.0, 29000.0, 1837.0, 1837.0].map(|m| [m; 3]).concat();
+        // Atom `moves` swings by `swing` bohr along x, `beside` the axis.
+        let found = |moves: usize, swing: f64, beside: f64| {
+            let mut rest = vec![0.0, 0.0, 0.0, 0.0, 0.0, 4.0];
+            rest.extend([0.5, 0.0, -0.7, 0.5, 0.0, 4.7]);
+            rest[3 * moves + 1] = beside;
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &rest,
+                e_ts: 0.0,
+                molecule: true,
+                periodic: false,
+            };
+            let turn = Turn::new(&rotation, &mut Pairs, &system, 1e3).expect("turn");
+            let mut coeff = [rest.clone(), vec![0.0; 12]].concat();
+            coeff[12 + 3 * moves] = swing;
+            let map = ChirpMap::plain(0.5 * PI).expect("map");
+            turn.atom_on_axis(&Orbit::new(&coeff, 2, map))
+                .expect("orbit")
+        };
+        for atom in [2, 3] {
+            assert_eq!(found(atom, 1.0, 0.0), Some(atom));
+            assert_eq!(found(atom, 0.4, 0.0), None);
+            // Beside the axis the angle changes by up to half a turn without a jump.
+            assert_eq!(found(atom, 3.0, 0.1), None);
         }
     }
 

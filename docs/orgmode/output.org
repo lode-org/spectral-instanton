@@ -278,6 +278,7 @@ It is looked for between 1/1.22 and one third of the crossover temperature, wher
 | =bar.orbits=    | The largest change when one orbit is left out.                                                                      |
 | =bar.next_order= | The first correction along the path at the top of the barrier, twice.                                              |
 | =bar.join=      | What the rate still leaves out of the way from the uniform integral to its own, see below.                          |
+| =bar.first_order= | Distance between the change of the plain rate and its first order along the path. Null where that first order is 1 or more, see below. |
 | =bar.numerical= | Numerical errors of the orbits and of =across=, and a jump of the force.                                            |
 | =across=        | Part of =ln_kappa= that the modes do across the path by themselves, to first order: =path_coupling.whole= less =path_coupling.first_order=, about the orbit of the row. |
 | =orbits_at=     | The crossover temperature over that of each orbit behind the rate.                                                  |
@@ -288,6 +289,8 @@ It is looked for between 1/1.22 and one third of the crossover temperature, wher
 *The orbits.* The lowered barrier puts a row at a depth that the orbits of the bare barrier only reach when they are colder than the row. So orbits are added to the four at 1.22, 1.36, 1.6 and 2, each 1.25 times colder than the last, until at most 5 % of the rate lies below them. Where the rate changes by more than 0.1 without one of them, it gets a neighbour on either side. At most eight are added.
 
 *The join.* At 1/1.22 of the crossover temperature the rate is the same integral over the four orbits alone, and from 1/1.36 on it is its own. Between them it goes over in proportion to the inverse temperature.
+
+*The first order.* On some barriers the orbit swings far to the side and leaves the top much sooner than the energies near the crossover say. The rate then holds only a part of what the softening mode does. The first order along the path, the one of =path_coupling.first_order=, sees more of it. Where it is below 1, its distance from the change of the plain rate is a part of the bar. The rate itself stays, because the first order is no better than it on other barriers. It is computed for =across= already and takes no call.
 
 *Without this rate.* The row keeps the one that it has:
 - An orbit that was not found makes it =uncertain=, and =warning= names the orbit. The integral never goes over the gap.

@@ -246,10 +246,21 @@ struct Coordinate {
     /// Its value and the lengths of its bonds there.
     start: f64,
     lengths: Vec<f64>,
+    shape: Shape,
+}
+
+/// What a coordinate is as a function of the length or the angle that it measures.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Shape {
+    /// One in which the energy is close to a parabola far from the structure.
+    Softening,
+    /// The length or the angle itself. The curvature along a bond is then the one of the surface,
+    /// also where the state pulls on the bond.
+    Plain,
 }
 
 impl Coordinate {
-    fn new(kind: Kind, x: &[f64]) -> Self {
+    fn new(kind: Kind, x: &[f64], shape: Shape) -> Self {
         let places: Vec<Vector> = kind.atoms().iter().map(|index| atom(x, *index)).collect();
         let bonds = kind.bonds().iter();
         let lengths = bonds.map(|[i, j]| blue_norm2(&sub(places[*i], places[*j])));
@@ -257,16 +268,22 @@ impl Coordinate {
             start: kind.value(&places).0,
             lengths: lengths.collect(),
             kind,
+            shape,
         }
     }
 
-    /// The value with its gradient by the places of its atoms. In it the energy is closer to a
-    /// parabola than in the length or in the angle itself: a bond gets softer as it gets longer,
-    /// and so does an angle between longer bonds.
+    /// The value with its gradient by the places of its atoms. With [`Shape::Softening`] the energy
+    /// is closer to a parabola in it than in the length or in the angle itself: a bond gets softer
+    /// as it gets longer, and so does an angle between longer bonds.
     fn local(&self, places: &[Vector]) -> (f64, Vec<Vector>) {
         let (value, mut gradient) = self.kind.value(places);
         let change = value - self.start;
         match self.kind {
+            Kind::Bond(_) | Kind::Angle(_) | Kind::Bend(..) | Kind::OutOfPlane(_)
+                if self.shape == Shape::Plain =>
+            {
+                (change, gradient)
+            }
             Kind::Bond(_) => {
                 let slope = (-BOND_EXPONENT * change).exp();
                 gradient.iter_mut().for_each(|g| *g = times(*g, slope));
@@ -381,7 +398,7 @@ fn pairs(bound: &[Vec<usize>]) -> impl Iterator<Item = [usize; 3]> + '_ {
 }
 
 /// Bonds, angles, torsions and bends out of a plane, more than the molecule has motions.
-fn coordinates(bound: &[Vec<usize>], x: &[f64]) -> Vec<Coordinate> {
+fn coordinates(bound: &[Vec<usize>], x: &[f64], shape: Shape) -> Vec<Coordinate> {
     let straight = |i: usize, middle: usize, j: usize| {
         angle([atom(x, i), atom(x, j)], atom(x, middle)) >= STRAIGHT.to_radians()
     };
@@ -435,7 +452,7 @@ fn coordinates(bound: &[Vec<usize>], x: &[f64]) -> Vec<Coordinate> {
             }
         }
     }
-    let of_kind = |kind: Kind| Coordinate::new(kind, x);
+    let of_kind = |kind: Kind| Coordinate::new(kind, x, shape);
     kinds.into_iter().map(of_kind).collect()
 }
 
@@ -664,9 +681,10 @@ impl<'a> Model<'a> {
         states: &[State],
         masses: &'a [f64],
         axis: Option<Vector>,
+        shape: Shape,
     ) -> Result<Option<Self>, SiError> {
         let mut model = Self {
-            coordinates: coordinates(bound, x),
+            coordinates: coordinates(bound, x, shape),
             masses,
             spread: Array2::zeros((0, 0)),
             states: Vec::new(),
@@ -904,7 +922,7 @@ pub(super) fn point_behind(
         Some(line) => (&line.x[..], &line.states[..], Some(line.axis)),
         None => (x, states, None),
     };
-    let Some(model) = Model::new(&bound, start, bare, masses, axis)? else {
+    let Some(model) = Model::new(&bound, start, bare, masses, axis, Shape::Softening)? else {
         return Ok(None);
     };
     let Some(found) = model.point(start)? else {
@@ -964,8 +982,9 @@ pub(super) fn curved_hessians(
     x: &[f64],
     states: &[State],
     masses: &[f64],
+    shape: Shape,
 ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
-    let model = Model::new(&neighbours(elements, x), x, states, masses, None)?;
+    let model = Model::new(&neighbours(elements, x), x, states, masses, None, shape)?;
     let stiffness = |state: &Surface| row_major(&state.stiffness);
     Ok(model.map(|model| model.states.iter().map(stiffness).collect()))
 }
@@ -985,7 +1004,15 @@ pub(super) fn vibrations_without_point(
     states: &[State],
     masses: &[f64],
 ) -> Result<Option<Doubted>, SiError> {
-    let Some(model) = Model::new(&neighbours(elements, x), x, states, masses, None)? else {
+    let Some(model) = Model::new(
+        &neighbours(elements, x),
+        x,
+        states,
+        masses,
+        None,
+        Shape::Softening,
+    )?
+    else {
         return Ok(None);
     };
     let place = model.place(x)?;
@@ -1186,7 +1213,7 @@ mod tests {
             (Kind::OutOfPlane([0, 1, 2, 3]), &x[..]),
             (Kind::Bend([0, 1, 2], along), &line[..]),
         ] {
-            let coordinate = Coordinate::new(kind, x);
+            let coordinate = Coordinate::new(kind, x, Shape::Softening);
             assert_eq!(coordinate.at(x).0, 0.0);
             let mut moved = x.to_vec();
             moved
@@ -1253,6 +1280,41 @@ mod tests {
         for (found, expected) in found.vibrations.omegas.iter().zip(&expected) {
             assert!((found / expected - 1.0).abs() < 1e-6, "{found} {expected}");
         }
+    }
+
+    /// A state that falls along its first bond, with a soft angle. The pull on the bond is a part of
+    /// the angle in straight steps, and a part of the bond in a coordinate that softens.
+    #[test]
+    fn a_plain_coordinate_keeps_the_curvatures_of_a_state_that_pulls_on_a_bond() {
+        let masses = coordinate_masses(&[16.0, 2000.0, 35.0]);
+        let x = [0.0, 4.2, 0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0];
+        let energy = |x: &[f64]| {
+            let own = angle([atom(x, 0), atom(x, 2)], atom(x, 1)) - 0.5 * PI;
+            -0.03 * length(x, [0, 1]) + 0.05 * (length(x, [1, 2]) - 5.0).powi(2) + 0.002 * own * own
+        };
+        let (gradient, hessian) = derivatives(energy, &x);
+        let straight = vibrations(&x, &hessian, &masses);
+        let state = State {
+            energy: 0.0,
+            gradient,
+            hessian,
+        };
+        let of = |shape: Shape| {
+            let states = std::slice::from_ref(&state);
+            let found = curved_hessians(&elements("OUF"), &x, states, &masses, shape);
+            let (values, _) = linalg::eigh(&found.unwrap().unwrap()[0], 3).unwrap();
+            let wavenumber = |value: &f64| value.signum() * value.abs().sqrt() / INVERSE_CM;
+            values.iter().map(wavenumber).collect::<Vec<_>>()
+        };
+        let [plain, softening] = [Shape::Plain, Shape::Softening].map(of);
+        // The angle has the moments of both bonds, and the first bond has no curvature.
+        let inertia = |ends: [usize; 2], mass: f64| 1.0 / (mass * length(&x, ends).powi(2));
+        let bend = inertia([0, 1], masses[0]) + inertia([1, 2], masses[6]);
+        let bend = (0.004 * bend).sqrt() / INVERSE_CM;
+        assert!(plain[0].abs() < 1.0, "{plain:?}");
+        assert!((plain[1] / bend - 1.0).abs() < 0.01, "{plain:?} {bend}");
+        assert!(softening[0] < -200.0, "{softening:?}");
+        assert!(straight[0] < -50.0 * INVERSE_CM, "{straight:?}");
     }
 
     /// Carbon dioxide with a bend that the optimization has left.

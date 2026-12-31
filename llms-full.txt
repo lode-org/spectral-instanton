@@ -2280,7 +2280,7 @@ This holds for a row at a temperature under these conditions:
 - The atom that leaves is at one end and has a mass of at most 3.5 u.
 - The minimum and the crossing point are both bent, with an angle of 90 to 140 degrees at the minimum.
 - There is one constant coupling and one crossing point, with slopes of opposite sign.
-- The reactant has one minimum below the highest energy of the levels.
+- The reactant has one minimum up to about 15 kcal/mol above the crossing point, or 20 when the atom at the other end is as light.
 - The product has no minimum that holds the molecule, and comes apart at an energy below the minimum of the reactant.
 
 Otherwise the row keeps the instanton, and is =approximate= when one of its atoms is that light. =rate_per_s=, =ln_rate= and =ln_rate_error= are those of the levels where these have a rate, and =bent_levels= has the instanton beside them. Its fields are those of =straight_levels= with these differences:
@@ -2291,18 +2291,20 @@ Otherwise the row keeps the instanton, and is =approximate= when one of its atom
 | =ln_change_by_degree= | The same with a polynomial of degree six in place of eight.                        |
 | =ln_turn=             | What the rotation adds to $\ln k$, beside the same rotation of the reactant.       |
 
-*The error* is 0.05 plus the three changes and a tenth of =ln_turn=, and plus what noise and files add to every row. When it is above 0.20 the command takes a larger basis once. When it is still above that, or when a state needs more than 5000 functions, the levels give no rate.
+*The error* is 0.05 plus the three changes and a tenth of =ln_turn=, and plus what noise and files add to every row. When it is above 0.20, or when a state needs more than 8000 functions, the levels give no rate. =refusal= says which of both it is.
 
-*How good it is.* For 26 random molecules the rate was compared at 200, 300 and 500 K with one from another program with more functions and without the polynomial. The three rows of a molecule are nearly always off by the same amount, so the molecules count and not the rows:
+*How good it is.* For 14 random molecules, drawn after the command was finished, the rate was compared at 200, 300 and 500 K with one from another program with more functions and without the polynomial. The three rows of a molecule are nearly always off by the same amount, so the molecules count and not the rows:
 
 | Atom that leaves      | Molecules | With a rate from the levels | Outside the error | Mean distance in $\ln k$ | Largest |
 |-----------------------+-----------+-----------------------------+-------------------+--------------------------+---------|
-| Hydrogen or deuterium |        20 |                          18 |                 1 |                    0.018 |   0.097 |
-| Tritium               |         6 |                           4 |                 0 |                    0.034 |   0.079 |
+| Hydrogen or deuterium |        10 |                           9 |                 0 |                    0.006 |   0.024 |
+| Tritium               |         4 |                           3 |                 0 |                    0.002 |   0.011 |
 
-The one outside was 0.09 to 0.10 too low, with errors of 0.09 to 0.11, in two of its three rows. Its basis was too small, and =ln_change_by_basis= showed a third of what was missing. The rate was further away than this change in 4 of the 22 molecules, and most rates are a little too low. Of the four molecules without a rate, two needed too many functions, one had an error of 0.21 to 0.22, and one had a second minimum of the reactant.
+The error is 0.09 in the middle and at most 0.195. Of the two molecules without a rate, one has a second minimum of the reactant and one needs 9747 functions.
 
-*What it takes:* 608 to 622 energies for each molecule, once for all temperatures, beside the calls of the instanton, and about 90 seconds on one core.
+The basis was chosen with 26 earlier random molecules. 25 of them have a rate with it, all inside their error, with a mean distance of 0.006. The largest distance is 0.075, for a molecule with tritium at 500 K where the end of the integral over the time makes 0.035 of the error of 0.11. With a smaller basis one of the 26 was 0.10 too low and outside its error, because =ln_change_by_basis= showed a third of what was missing.
+
+*What it takes:* 608 to 623 energies for each molecule, once for all temperatures, beside the calls of the instanton. The levels take 4 seconds to 6 minutes on one core, 80 seconds in the middle, and up to 2 GB of memory. Heavy atoms take the most.
 
 ** First levels above an open product
 An instanton takes the levels of the reactant as if they were dense. When the product takes the molecule apart at an energy next to the lowest levels of the reactant or above them, a few separate levels have the whole rate. Where they lie decides it, and no path knows that. Two atoms have the [[*Two atoms at a temperature][mean over these levels]]. Three atoms with states from potlibc have the [[*Three atoms: the sum over the quantum states][sum over their quantum states]]. Three atoms with engines have the rate of their levels when the product comes apart below the minimum of the reactant, [[*Three atoms on a line][on a line]] and when they are [[*Three atoms, bent, with a light one that leaves][bent and a light one leaves]]. Another molecule has no such sum here, so the command says when its instanton is one of these. All of this has to hold:

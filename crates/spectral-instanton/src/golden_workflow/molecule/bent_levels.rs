@@ -59,7 +59,7 @@ const WALL: f64 = 0.02;
 const BENDS_ABOVE: f64 = 0.015;
 /// Levels up to this energy above `room` shift with the angular momentum.
 const TURNING_ABOVE: f64 = 0.008;
-/// Most states of one surface. The levels of so many take about 5 minutes on one core.
+/// Most states of one surface. The levels of so many take almost 6 minutes on one core.
 const MOST_STATES: usize = 8000;
 /// Degrees of the polynomial of the rate and of its check, and places it can choose among.
 const DEGREES: [usize; 2] = [8, 6];

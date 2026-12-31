@@ -92,14 +92,17 @@ fn harmonic(beta: f64, curvature: f64, modes: f64) -> f64 {
     modes * (x + (-(-2.0 * x).exp_m1()).ln())
 }
 
-/// Where `energy` is less than [`HIGH`] over its lowest value between `from` and `to`.
+/// Where `energy` is less than [`HIGH`] over its lowest value between `from` and `to`, with
+/// one look more on each side.
 fn range(energy: impl Fn(f64) -> f64, from: f64, to: f64, beta: f64) -> [f64; 2] {
     let at = |i: usize| from + (to - from) * i as f64 / LOOKS as f64;
     let levels: Vec<f64> = (0..=LOOKS).map(|i| energy(at(i))).collect();
     let top = levels.iter().copied().fold(f64::INFINITY, f64::min) + HIGH / beta;
     let first = levels.iter().position(|level| *level <= top);
     let last = levels.iter().rposition(|level| *level <= top);
-    [first.unwrap_or(0), last.unwrap_or(LOOKS)].map(at)
+    let first = first.map_or(0, |i| i.saturating_sub(1));
+    let last = last.map_or(LOOKS, |i| (i + 1).min(LOOKS));
+    [first, last].map(at)
 }
 
 /// `ln` of the sum over the levels between two sides over the harmonic one, with the mean
@@ -628,6 +631,18 @@ mod tests {
             ..HELD
         };
         assert!(matches!(size(&own, &mut pes), Err(Missing::Size(_))));
+        // On one side only, and so steeply that all but its end is far above the lowest.
+        for fall in [0.1, 1.0, 10.0] {
+            let place = |side: usize, r: f64| {
+                let part = [fall, -fall][side] * SOFT / width(BETA, SOFT);
+                Ok((part * r.powi(3), 3.0 * part * r * r))
+            };
+            let error = settle(width(BETA, SOFT), 2, place, |sides| {
+                on_a_line([&sides[0], &sides[1]], BETA, SOFT, |_| 1.0)
+            });
+            let reason = error.expect_err("a size").to_string();
+            assert!(reason.contains("not held within 12 widths"), "{reason}");
+        }
     }
 
     /// More places and more widths change none of these by more than the tolerance.

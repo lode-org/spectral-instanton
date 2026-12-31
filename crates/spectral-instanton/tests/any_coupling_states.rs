@@ -983,10 +983,10 @@ fn a_far_off_path_with_coupled_coordinates_is_marked_as_the_golden_rule_marks_it
     assert!(!warning.contains("instanton equations alone"), "{warning}");
 }
 
-/// The exact rate of the states without the vibration is 1e-88 times that of the path, and a small
-/// term of the vibration does not hide this.
-#[test]
-fn a_small_term_of_a_vibration_does_not_bring_back_a_refused_rate() {
+/// Two wells of which the file lists one, and a product that a barrier closes. The exact rate of the
+/// states without the vibration is 1e-88 times that of the path. `mixed` is the term of the
+/// vibration in `x y^2`, in the `states`.
+fn closed_product(name: &str, mixed: f64, states: &[usize]) -> PathBuf {
     let reactant = [
         0.010_833_236_407_175_189,
         -5.761_467_266_436_633e-6,
@@ -1002,17 +1002,24 @@ fn a_small_term_of_a_vibration_does_not_bring_back_a_refused_rate() {
         0.023_336_994_615_213_02,
         -0.004_484_691_738_547_705,
     ];
-    let config = open_product(
-        "open-with-a-small-term",
-        &reactant,
-        &product,
-        -0.286_709_458_091_585_6,
-    );
-    let states = config.with_file_name("states.json");
-    let file = std::fs::read_to_string(&states).unwrap();
-    let file = file.replace("[[-3.0]]", "[[-0.8143003954458438]]");
-    std::fs::write(&states, file).unwrap();
-    with_vibration(&config, 1e-3);
+    let config = open_product(name, &reactant, &product, -0.286_709_458_091_585_6);
+    with_vibration(&config, 0.0);
+    let path = config.with_file_name("states.json");
+    let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    file["states"][0]["minima_bohr"] = json!([[-0.814_300_395_445_843_8, 0.0]]);
+    for state in states {
+        let term = json!({ "coefficient": mixed, "powers": { "x": 1, "y": 2 } });
+        let terms = file["states"][*state]["energy_hartree"].as_array_mut();
+        terms.unwrap().push(term);
+    }
+    std::fs::write(&path, file.to_string()).unwrap();
+    config
+}
+
+/// A small term of the vibration does not hide how far the rate is from the exact one.
+#[test]
+fn a_small_term_of_a_vibration_does_not_bring_back_a_refused_rate() {
+    let config = closed_product("open-with-a-small-term", 1e-3, &[1]);
     let output = any_coupling(&config, &[]);
     assert_eq!(output.status.code(), Some(3));
     let row = report(&output)["results"][0].clone();
@@ -1020,6 +1027,27 @@ fn a_small_term_of_a_vibration_does_not_bring_back_a_refused_rate() {
     let reason = row["refusal"]["reason"].as_str().unwrap();
     let named = reason.contains("times the exact one of the states without y. The terms of y");
     assert!(named, "{reason}");
+}
+
+/// The barrier leaves the golden rule with the missing well without an error. The rate stays then,
+/// as it does in `golden-rule`.
+#[test]
+fn a_missing_well_without_a_known_error_leaves_the_rate_without_one() {
+    let config = closed_product("closed-with-a-missing-well", 0.03, &[0, 1]);
+    let output = any_coupling(&config, &[]);
+    let row = report(&output)["results"][0].clone();
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(number(&row, "rate_per_s") > 0.0, "{row}");
+    assert!(row["log10_error"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    for part in [
+        "closes the product",
+        "which `minima_bohr` does not have",
+        "the `golden-rule` row with this well, which says how much the well changes the rate, has \
+         no error",
+    ] {
+        assert!(warning.contains(part), "{part}: {warning}");
+    }
 }
 
 /// A well with the quartic terms `x4` and `y4` that crosses `product` at 0.5 bohr on `x`, where the

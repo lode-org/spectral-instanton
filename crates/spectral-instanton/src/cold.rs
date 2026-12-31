@@ -15706,23 +15706,25 @@ fn finish_with_hill<P: Pes>(
     };
     // The saddle is one more measurement with that noise.
     let mut assumed = assumed.unwrap_or(noise_bar);
-    let mut steadied = None;
-    let (det_bar, noise_bar) = match pes.product_noise() {
+    let of_the_saddle = match pes.product_noise() {
         Some(size) => {
             let spread = saddle_spread(&saddle.values, &saddle.vectors, masses, beta)?;
             let of_the_saddle = sector_det::NOISE_ROOM * size * spread;
             assumed = assumed.hypot(of_the_saddle);
             sector_det::within_noise_limit(det_levels, assumed, sector_options.noise_limit())?;
-            // Every decision above has the noise of the products that the search had.
-            if of_the_saddle > tol {
-                steadied = saddle_steps::steadied(pes, system.x_ts, masses, saddle, beta, tol);
-            }
-            let of_the_saddle = (steadied.as_ref()).map_or(of_the_saddle, |found| found.error);
-            let noise = noise_bar.hypot(of_the_saddle);
-            (det_bar + (noise - noise_bar), noise)
+            of_the_saddle
         }
-        None => (det_bar, noise_bar),
+        None => 0.0,
     };
+    // Every decision above has the products that the search had. Forces without noise that the
+    // search, the determinant or the surface knows of are not asked again.
+    let noisy = measured_noise.is_some() || noise_bar.max(of_the_saddle) > tol;
+    let steadied = noisy
+        .then(|| saddle_steps::steadied(pes, system.x_ts, masses, saddle, beta, tol))
+        .flatten();
+    let of_the_saddle = (steadied.as_ref()).map_or(of_the_saddle, |found| found.error);
+    let noise = noise_bar.hypot(of_the_saddle);
+    let (det_bar, noise_bar) = (det_bar + (noise - noise_bar), noise);
     let log_2sinh = log_2sinh + steadied.as_ref().map_or(0.0, |found| found.change);
     let of_the_bend = match rotor.as_ref().and_then(|rotor| rotor.shape) {
         Some(KnownShape::Bent { error }) => error,

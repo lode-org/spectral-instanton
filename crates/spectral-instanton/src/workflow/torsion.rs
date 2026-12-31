@@ -16,8 +16,9 @@ use std::f64::consts::PI;
 
 use super::symmetry::Path;
 use super::Geometry;
+use crate::spectral::best_rotation;
 use crate::step_error::{EvenModes, Orbit};
-use crate::{linalg, ColdSystem, Pes, SiError};
+use crate::{ColdSystem, Pes, SiError};
 
 /// Places of the orbit with a Hessian.
 const PLACES: usize = 16;
@@ -64,42 +65,6 @@ fn about_one_orbit(quartic: f64) -> f64 {
     let reach = (2.0 * FALL).sqrt().min((FALL / quartic).powf(0.25));
     let harmonic = 0.5 * (2.0 * PI).ln();
     excess(|a| 0.5 * a * a + quartic * a.powi(4), reach, harmonic)
-}
-
-/// The rotation, row-major, that lays `from` on `to` best. Both are about their
-/// common centres.
-fn best_rotation(from: &[f64], to: &[f64], masses: &[f64]) -> Result<[f64; 9], SiError> {
-    let mut s = [[0.0; 3]; 3];
-    for ((a, b), mass) in
-        (from.chunks_exact(3).zip(to.chunks_exact(3))).zip(masses.iter().step_by(3).cycle())
-    {
-        for (row, a) in s.iter_mut().zip(a) {
-            for (sum, b) in row.iter_mut().zip(b) {
-                *sum += mass * a * b;
-            }
-        }
-    }
-    let [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]] = s;
-    #[rustfmt::skip]
-    let form = [
-        xx + yy + zz, yz - zy,      zx - xz,      xy - yx,
-        yz - zy,      xx - yy - zz, xy + yx,      zx + xz,
-        zx - xz,      xy + yx,      yy - xx - zz, yz + zy,
-        xy - yx,      zx + xz,      yz + zy,      zz - xx - yy,
-    ];
-    let (_, vectors) = linalg::eigh(&form, 4)?;
-    let [w, x, y, z] = [0, 1, 2, 3].map(|row| vectors[4 * row + 3]);
-    Ok([
-        w * w + x * x - y * y - z * z,
-        2.0 * (x * y - w * z),
-        2.0 * (x * z + w * y),
-        2.0 * (x * y + w * z),
-        w * w - x * x + y * y - z * z,
-        2.0 * (y * z - w * x),
-        2.0 * (x * z - w * y),
-        2.0 * (y * z + w * x),
-        w * w - x * x - y * y + z * z,
-    ])
 }
 
 /// A reflection of the path with an exchange of atoms.

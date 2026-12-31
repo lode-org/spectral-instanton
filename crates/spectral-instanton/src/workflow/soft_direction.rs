@@ -3,7 +3,7 @@
 
 use super::crossover::{self, Formula, Recommendation, UniformCalls};
 use super::{surface_takes_bend, RateRecord, RateRoute, WorkflowConfig, UNCERTAIN};
-use crate::bend::single::{along_softest, Along, Look, SOFT};
+use crate::bend::single::{along_softest, Along, Look, Own, CLOSE};
 use crate::cold::ColdSystem;
 use crate::error::SiError;
 use crate::step_error::Orbit;
@@ -27,8 +27,17 @@ const LARGEST_LEFT_OUT: f64 = 0.5;
 pub struct SoftDirection {
     /// Its eigenvalue over that of the softest vibration of the saddle.
     pub ratio: Option<f64>,
+    /// The same for the next motion that goes across the path in another direction.
+    pub second_ratio: Option<f64>,
+    /// How far the other one of the two directions moves `ln κ`. Only where they are nearly
+    /// as soft. It is not in the rate.
+    pub other_shift: Option<f64>,
+    /// Whether the integral is over the direction of `second_ratio`, because only that one
+    /// needs it.
+    pub integrates_second: bool,
     /// How far the integral over the direction moves `ln κ`. Without
-    /// `integrated` it is an estimate from a few places.
+    /// `integrated` it is an estimate from a few places. With `integrates_second` the
+    /// direction is the one of `second_ratio`.
     pub shift: Option<f64>,
     /// Part of `shift` that the action along the direction has. The rest is that of
     /// the determinant of the other motions.
@@ -44,6 +53,11 @@ pub struct SoftDirection {
     pub evaluations: UniformCalls,
     /// Why there is no integral although the direction may need one.
     pub refusal: Option<String>,
+    /// Gradient at the saddle of the coordinate that the integral is over, Cartesian, in
+    /// the order and the frame of the saddle and of any length. Only with `integrated`. A
+    /// rule for the vibrations of the saddle leaves this one out, or it counts twice.
+    #[serde(skip)]
+    pub integrated_along: Option<Vec<f64>>,
     #[serde(skip)]
     found: Option<Along>,
     /// The key of the input keeps the direction from being integrated.
@@ -87,25 +101,28 @@ pub(super) fn is_settled_without(config: &WorkflowConfig, row: &RateRecord) -> b
     other.status != "ok"
 }
 
-/// Say of a direction that is soft why no place along it was taken.
+/// Say why no place along the direction was taken.
 pub(super) fn withhold(found: &mut Along) {
-    if found.ratio < SOFT {
-        let reason = "the row is uncertain for another reason that the integral does not remove";
-        found.refusal = Some(reason.to_string());
-    }
+    let reason = "the row is uncertain for another reason that the integral does not remove";
+    found.refusal = Some(reason.to_string());
 }
 
-/// Whether the row has the uniform rate and no plain one, below the crossover. The
-/// integral starts from the plain rate, so such a row can only be told that it needs one.
+/// Whether the row has the uniform rate and no plain one, below the crossover. It is
+/// `ok` only where the direction was measured.
 pub(super) fn is_uniform_alone(row: &RateRecord) -> bool {
     let formula = row.recommended.as_ref().map(|best| best.formula);
+    formula == Some(Formula::Uniform) && uniform_was_alone(row)
+}
+
+/// The same with a direction in the rate or without.
+fn uniform_was_alone(row: &RateRecord) -> bool {
     row.ln_kappa.is_none()
-        && formula == Some(Formula::Uniform)
         && (row.uniform.as_ref()).is_some_and(|uniform| uniform.temperature_ratio < 1.0)
 }
 
-/// The direction of a row of [`is_uniform_alone`] on the orbit that its own search found.
-pub(super) fn of_uniform_alone<P: Pes>(
+/// The direction of a row on the orbit that the search of its temperature found.
+pub(super) fn of_row<P: Pes>(
+    (config, row): (&WorkflowConfig, &RateRecord),
     pes: &mut P,
     system: &ColdSystem<'_>,
     beta: f64,
@@ -114,10 +131,21 @@ pub(super) fn of_uniform_alone<P: Pes>(
 ) -> Result<Option<Along>, SiError> {
     let orbit =
         orbit.ok_or_else(|| SiError::runtime("the search found no orbit at this temperature"))?;
-    let mut found = along_softest(pes, system, beta, orbit, saddle, Look::RatioOfRefused)?;
-    if let Some(found) = found.as_mut().filter(|found| found.ratio < SOFT) {
-        let reason = "the plain rate that the integral starts from was refused";
-        found.refusal = Some(reason.to_string());
+    let own = if is_uniform_alone(row) {
+        Own::Refused
+    } else {
+        Own::Rated
+    };
+    let measures = asked(config) == Some(true);
+    let withheld = measures && is_settled_without(config, row);
+    let look = if measures && !withheld {
+        Look::Places
+    } else {
+        Look::Ratio
+    };
+    let mut found = along_softest(pes, system, beta, orbit, saddle, (own, look))?;
+    if let Some(found) = found.as_mut().filter(|_| withheld) {
+        withhold(found);
     }
     Ok(found)
 }
@@ -149,6 +177,11 @@ impl SoftDirection {
         };
         Some(Self {
             ratio: Some(found.ratio),
+            second_ratio: found.second,
+            integrates_second: found.of_next,
+            other_shift: (found.beside.as_ref())
+                .and_then(|beside| beside.shift)
+                .map(|shift| shift.whole),
             shift: found.shift.map(|shift| shift.whole),
             shift_of_action: found.shift.map(|shift| shift.action),
             evaluations,
@@ -166,6 +199,14 @@ pub(super) fn numerical(row: &RateRecord) -> f64 {
     own.and_then(|own| own.found.as_ref()?.error).unwrap_or(0.0)
 }
 
+/// Whether another direction across the path is nearly as soft as the integrated one.
+/// The integral says nothing of it, so the row keeps the checks that it had without.
+pub(super) fn is_beside_another(row: &RateRecord) -> bool {
+    let own = row.soft_direction.as_ref().filter(|own| own.integrated);
+    let ratios = own.and_then(|own| own.ratio.zip(own.second_ratio));
+    ratios.is_some_and(|(ratio, second)| second < CLOSE * ratio)
+}
+
 /// Whether the rate of the row is one that the direction is harmonic in.
 fn is_harmonic(row: &RateRecord) -> bool {
     let formula = row.recommended.as_ref().map(|best| best.formula);
@@ -180,17 +221,17 @@ pub(super) fn apply(row: &mut RateRecord) {
     let Some(mut own) = row.soft_direction.take() else {
         return;
     };
-    own.integrated = false;
+    (own.integrated, own.integrated_along) = (false, None);
     (own.bar, own.back_action) = (None, None);
-    let soft = own.found.clone().filter(|found| found.ratio < SOFT);
-    if let Some(found) = soft.filter(|_| is_harmonic(row)) {
+    if let Some(found) = own.found.clone().filter(|_| is_harmonic(row)) {
         if found.integrated && !crossover::plain_is_wrong(row) {
             integrate(row, &mut own, &found);
         } else {
             leave_out(row, &mut own, &found);
         }
+        put_beside(row, &mut own, &found);
     }
-    if let (None, Some(reason), true) = (&own.found, &own.refusal, is_uniform_alone(row)) {
+    if let (None, Some(reason), true) = (&own.found, &own.refusal, is_harmonic(row)) {
         let text = format!(
             "this rate is uncertain: it takes every motion across the path as harmonic, and the \
              softest one could not be looked at: {reason}"
@@ -210,16 +251,25 @@ fn back_action(row: &RateRecord, over: f64, shift: f64) -> Option<f64> {
     Some(across * across / (4.0 * drop * over)).filter(|size| size.is_finite())
 }
 
+fn which(found: &Along) -> &'static str {
+    if found.of_next {
+        "a direction across the orbit that is nearly as soft as the softest one"
+    } else {
+        "the softest direction across the orbit"
+    }
+}
+
 fn integrate(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
-    let (Some(shift), Some(ln_kappa)) = (found.shift, row.ln_kappa) else {
+    let Some(shift) = found.shift else {
         return;
     };
     let error = found.error.unwrap_or(0.0);
     let mut bar = OF_INTEGRATED * shift.size() + shift.spread + error;
     let mut reason = format!(
-        "the softest direction across the orbit is integrated, because its motion is not harmonic. \
+        "{} is integrated, because its motion is not harmonic. \
          That moves ln kappa by {:.2}: {:.2} for the action along it and {:.2} for the other \
          motions beside it",
+        which(found),
         shift.whole,
         shift.action,
         shift.whole - shift.action
@@ -244,6 +294,9 @@ fn integrate(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
             }
         }
         None => {
+            let Some(ln_kappa) = row.ln_kappa else {
+                return;
+            };
             own.back_action = back_action(row, found.over, shift.whole);
             let back = own.back_action.unwrap_or(0.0);
             bar += back;
@@ -269,6 +322,7 @@ fn integrate(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
     };
     own.bar = Some(bar);
     own.integrated = true;
+    own.integrated_along.clone_from(&found.gradient);
     row.recommended = Some(best);
 }
 
@@ -295,19 +349,24 @@ fn leave_out(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
     } else {
         String::new()
     };
-    let what = if found.ratio > 0.0 {
-        format!(
-            "one direction across the orbit is soft: its eigenvalue is {:.2} of that of the \
-             softest vibration of the saddle",
-            found.ratio
-        )
+    let ratio = found
+        .second
+        .filter(|_| found.of_next)
+        .unwrap_or(found.ratio);
+    let stiffness = if ratio > 0.0 {
+        format!("{ratio:.2} of that of the softest vibration of the saddle")
     } else {
-        "one direction across the orbit is soft: its eigenvalue is not above zero".to_string()
+        "not above zero".to_string()
     };
+    let what = format!(
+        "{} is taken as harmonic. Its eigenvalue is {stiffness}",
+        which(found)
+    );
     let part = own.bar.map_or(String::new(), |bar| {
         format!(". The bar has {bar:.2} for what it does to ln kappa")
     });
-    let uncertain = found.ridge || size.is_none_or(|size| size > allowed);
+    let unfinished = is_uniform_alone(row) && found.refusal.is_some();
+    let uncertain = found.ridge || unfinished || size.is_none_or(|size| size > allowed);
     let text = match (uncertain, why.is_empty()) {
         (true, _) => format!("this rate is uncertain: {what}, and {why}{part}"),
         (false, false) => format!("{what}, and {why}{part}"),
@@ -319,6 +378,52 @@ fn leave_out(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
         }
     };
     warn(row, text, uncertain);
+}
+
+/// The other one of two directions that are nearly as soft, which stays harmonic.
+fn put_beside(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
+    let Some(beside) = &found.beside else {
+        return;
+    };
+    let size = beside.shift.map(|shift| shift.size());
+    let part = size.map(|size| OF_LEFT_OUT * size);
+    let mut allowed = LARGEST_LEFT_OUT;
+    if let Some(bar) = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut()) {
+        allowed = allowed.max(*bar);
+        *bar += part.unwrap_or(0.0);
+    }
+    if let Some(part) = part {
+        own.bar = Some(own.bar.unwrap_or(0.0) + part);
+    }
+    let unfinished = uniform_was_alone(row) && beside.refusal.is_some();
+    let uncertain =
+        beside.both || beside.ridge || unfinished || size.is_none_or(|size| size > allowed);
+    let what = if found.of_next {
+        "the softest direction across the orbit is taken as harmonic, beside the integrated one, \
+         which is nearly as soft"
+    } else {
+        "a second direction across the orbit is nearly as soft as the softest one and is taken as \
+         harmonic"
+    };
+    let why = if beside.both {
+        ", and both need an integral".to_string()
+    } else {
+        let reason = beside.refusal.as_ref();
+        reason.map_or(String::new(), |reason| {
+            format!(", and it is not integrated: {reason}")
+        })
+    };
+    let part = part.map_or(String::new(), |part| {
+        format!(". The bar has {part:.2} for what it does to ln kappa")
+    });
+    if uncertain {
+        let text = format!("this rate is uncertain: {what}{why}{part}");
+        warn(row, text, true);
+    } else if !why.is_empty() {
+        warn(row, format!("{what}{why}{part}"), false);
+    } else if let Some(best) = &mut row.recommended {
+        let _ = write!(best.reason, ". Also, {what}{part}");
+    }
 }
 
 fn warn(row: &mut RateRecord, text: String, uncertain: bool) {
@@ -346,7 +451,7 @@ pub(super) fn charge(row: &mut RateRecord) {
 mod tests {
     use super::super::crossover::tests::row;
     use super::*;
-    use crate::bend::single::Change;
+    use crate::bend::single::{Beside, Change};
 
     const PLAIN: f64 = 12.0;
     const OWN: f64 = 0.01;
@@ -354,6 +459,7 @@ mod tests {
     fn found(integrated: bool, whole: f64, action: f64) -> Along {
         Along {
             ratio: 0.1,
+            second: None,
             over: 2.0,
             shift: Some(Change {
                 whole,
@@ -364,6 +470,9 @@ mod tests {
             integrated,
             refusal: None,
             ridge: false,
+            beside: None,
+            of_next: false,
+            gradient: integrated.then(|| vec![1.0, 0.0, 0.0]),
         }
     }
 
@@ -412,6 +521,7 @@ mod tests {
         assert!(near(Some(best.ln_kappa), PLAIN - 0.2));
         assert!(near(best.bar, OWN + part + back), "{:?}", best.bar);
         assert_eq!((alone.status, alone.ln_kappa), ("ok", Some(PLAIN)));
+        assert_eq!(own.integrated_along, Some(vec![1.0, 0.0, 0.0]));
         assert!(near(alone.stopping_bar.total, OWN));
         let given = crossover::best(&alone).expect("a rate");
         assert!(near(Some(given.ln_kappa), PLAIN - 0.2) && near(given.numerical, OWN + 0.03));
@@ -431,6 +541,8 @@ mod tests {
             let row = with(found(false, whole, action), bar);
             assert_eq!(row.status, status, "{size} {bar:?}");
             assert_eq!(row.warning.is_some(), status == UNCERTAIN);
+            let own = row.soft_direction.as_ref().expect("the direction");
+            assert_eq!((own.integrated, &own.integrated_along), (false, &None));
             let part = 1.5 * size;
             match (&row.recommended, bar) {
                 (Some(best), Some(bar)) => {
@@ -463,14 +575,9 @@ mod tests {
         assert!(!is_settled_without(&config, &row));
         row.stopping_bar.products_failure = Some("no products".to_string());
         assert!(is_settled_without(&config, &row));
-        for (ratio, says) in [(0.29, true), (0.31, false)] {
-            let mut found = Along {
-                ratio,
-                ..found(false, 0.0, 0.0)
-            };
-            withhold(&mut found);
-            assert_eq!(found.refusal.is_some(), says);
-        }
+        let mut found = found(false, 0.0, 0.0);
+        withhold(&mut found);
+        assert!(found.refusal.is_some());
     }
 
     #[test]
@@ -492,8 +599,8 @@ mod tests {
     }
 
     #[test]
-    fn a_direction_of_unknown_size_makes_the_rate_uncertain_only_where_it_is_soft() {
-        for (ratio, status) in [(0.29, UNCERTAIN), (0.31, "ok")] {
+    fn a_direction_of_unknown_size_makes_the_rate_uncertain_at_every_stiffness() {
+        for ratio in [0.1, 0.9, 3.0] {
             let row = with(
                 Along {
                     ratio,
@@ -503,46 +610,100 @@ mod tests {
                 },
                 Some(0.4),
             );
-            assert_eq!(row.status, status);
-            let warned = row
+            assert_eq!(row.status, UNCERTAIN);
+            assert!(row
                 .warning
-                .is_some_and(|text| text.contains("the ring was lost"));
-            assert_eq!(warned, status == UNCERTAIN);
+                .is_some_and(|text| text.contains("the ring was lost")));
         }
     }
 
+    /// The rate of [`with`], where the plain one was refused.
+    fn alone(of_crossover: f64, found: Result<Option<Along>, SiError>) -> RateRecord {
+        let mut row = with(self::found(false, 0.0, 0.0), Some(0.4));
+        row.ln_kappa = None;
+        row.uniform = Some(crossover::UniformSummary {
+            temperature_ratio: of_crossover,
+            ln_kappa: Some(11.5),
+            ..Default::default()
+        });
+        assert_eq!(is_uniform_alone(&row), of_crossover < 1.0);
+        row.soft_direction = SoftDirection::new(found, UniformCalls::default(), true);
+        apply(&mut row);
+        row
+    }
+
     #[test]
-    fn a_uniform_rate_alone_is_uncertain_where_its_direction_is_soft_or_not_known() {
-        let lost = || SiError::runtime("the search found no orbit");
-        let soft = |ratio| {
-            Ok(Some(Along {
-                ratio,
-                shift: None,
-                refusal: Some("the plain rate was refused".to_string()),
-                ..found(false, 0.0, 0.0)
-            }))
+    fn a_uniform_rate_alone_is_ok_only_where_its_direction_was_measured() {
+        let lost = |integrated: bool| Along {
+            refusal: Some("the ring ends".to_string()),
+            ..found(integrated, 0.02, 0.01)
         };
+        let error = || SiError::runtime("the search found no orbit");
         for (of_crossover, found, says) in [
-            (0.6, soft(0.29), Some("the plain rate was refused")),
-            (0.6, soft(0.31), None),
-            (0.6, Err(lost()), Some("the search found no orbit")),
+            (0.6, Ok(Some(found(false, 0.02, 0.01))), None),
+            (0.6, Ok(Some(lost(false))), Some("the ring ends")),
+            (0.6, Err(error()), Some("the search found no orbit")),
             (0.6, Ok(None), None),
-            (1.1, Err(lost()), None),
+            (1.1, Err(error()), None),
         ] {
-            let mut row = with(self::found(false, 0.0, 0.0), Some(0.4));
-            row.ln_kappa = None;
-            row.uniform = Some(crossover::UniformSummary {
-                temperature_ratio: of_crossover,
-                ln_kappa: Some(11.5),
-                ..Default::default()
-            });
-            assert_eq!(is_uniform_alone(&row), of_crossover < 1.0);
-            row.soft_direction = SoftDirection::new(found, UniformCalls::default(), true);
-            apply(&mut row);
+            let row = alone(of_crossover, found);
             assert_eq!(row.status, if says.is_some() { UNCERTAIN } else { "ok" });
             let warning = row.warning.unwrap_or_default();
             assert!(warning.contains(says.unwrap_or("")) && warning.is_empty() == says.is_none());
-            assert!(near(row.recommended.and_then(|best| best.bar), 0.4));
+        }
+        let row = alone(0.6, Ok(Some(found(true, -0.2, -0.5))));
+        let best = row.recommended.expect("a rate");
+        assert_eq!(
+            (row.status, best.formula),
+            ("ok", Formula::UniformDirectionIntegrated)
+        );
+        assert!(near(Some(best.ln_kappa), 11.3));
+        assert!(
+            near(best.bar, 0.4 + 0.25 * 0.8 + 0.02 + 0.03),
+            "{:?}",
+            best.bar
+        );
+    }
+
+    #[test]
+    fn a_second_direction_that_is_nearly_as_soft_is_in_the_bar_or_makes_the_rate_uncertain() {
+        let small = Change {
+            whole: 0.05,
+            action: 0.1,
+            spread: 0.0,
+        };
+        let large = Change {
+            whole: 0.6,
+            ..small
+        };
+        let ended = Some("the ring ends");
+        for (shift, refusal, ridge, both, more, status) in [
+            (Some(small), None, false, false, 1.5 * 0.15, "ok"),
+            (Some(small), ended, false, false, 1.5 * 0.15, "ok"),
+            (Some(small), None, true, false, 1.5 * 0.15, UNCERTAIN),
+            (Some(small), None, false, true, 1.5 * 0.15, UNCERTAIN),
+            (Some(large), ended, false, false, 1.5 * 0.6, "ok"),
+            (None, ended, false, false, 0.0, UNCERTAIN),
+        ] {
+            let row = with(
+                Along {
+                    second: Some(0.12),
+                    beside: Some(Beside {
+                        shift,
+                        refusal: refusal.map(str::to_string),
+                        ridge,
+                        both,
+                    }),
+                    ..found(true, -0.2, -0.5)
+                },
+                Some(0.4),
+            );
+            assert_eq!(row.status, status);
+            assert!(is_beside_another(&row));
+            let bar = 0.4 + 0.25 * 0.8 + 0.02 + 0.03 + more;
+            assert!(near(row.recommended.and_then(|best| best.bar), bar));
+            let own = row.soft_direction.expect("the direction");
+            assert_eq!(own.other_shift, shift.map(|shift| shift.whole));
         }
     }
 }

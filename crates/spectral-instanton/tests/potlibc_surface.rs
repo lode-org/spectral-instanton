@@ -517,11 +517,88 @@ fn a_direction_that_the_ring_is_unstable_against_is_not_passed_over() {
     assert!(warning.contains("unstable against it"), "{warning}");
 }
 
-/// The plain rate is refused below the crossover temperature of 300 K, and above it
-/// there is no orbit.
+/// A direction as stiff on the orbit as at the saddle, with a wall of y^4. The exact rate
+/// is the sum over its levels times the flux over the barrier.
 #[test]
-fn a_uniform_rate_alone_is_uncertain_where_a_direction_is_soft() {
-    for (name, option) in [("on", ""), ("off", "direction_integral = false")] {
+fn a_direction_that_is_not_soft_is_integrated_too_where_it_ends_at_a_wall() {
+    const EXACT: f64 = 1.9597;
+    let of = |surface: &str, name: &str, option: &str| {
+        let options = format!("temperatures = [233.17044168058587]\n{option}");
+        rows(&soft_saddle(surface, name, &options, "")).remove(0)
+    };
+    let number = |row: &serde_json::Value, path: &str| {
+        let value = row.pointer(path).and_then(|value| value.as_f64());
+        value.unwrap_or_else(|| panic!("no {path} in {row}"))
+    };
+    let shift = number(&of("walled", "shift", ""), "/soft_direction/shift");
+    for (surface, option, formula) in [
+        ("walled", "", "uniform-direction-integrated"),
+        ("walled", "uniform = false", "direction-integrated"),
+        ("walled-beside-soft", "", "uniform-direction-integrated"),
+        ("walled-creased", "", "uniform-direction-integrated"),
+    ] {
+        let row = of(surface, formula, option);
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["recommended"]["formula"], formula);
+        let own = &row["soft_direction"];
+        assert!((number(own, "/ratio") - 1.0).abs() < 1e-6, "{own}");
+        assert!((number(own, "/shift") - shift).abs() < 1e-6, "{own}");
+        let beside = surface == "walled-beside-soft";
+        assert_eq!(own["integrates_second"], beside, "{own}");
+        assert_eq!(own["other_shift"].is_null(), !beside, "{own}");
+        let creased = surface == "walled-creased";
+        assert_eq!(row["ln_kappa"].is_null(), creased, "{row}");
+        if !creased {
+            let off = (number(&row, "/recommended/ln_kappa") - EXACT).abs();
+            assert!(off < 0.2 && off < number(&row, "/recommended/bar"), "{row}");
+        }
+    }
+    let left_out = of("walled", "off", "direction_integral = false");
+    assert_eq!(left_out["status"], "uncertain", "{left_out}");
+    let off = number(&left_out, "/recommended/ln_kappa") - EXACT;
+    assert!(off > 0.9 && off > number(&left_out, "/recommended/bar"));
+}
+
+/// A distance along a straight line ends where the atom has gone a quarter of the way round.
+/// The exact rate is the sum over the levels of the rotation times the flux over the barrier.
+#[test]
+fn a_direction_that_turns_like_a_rotation_is_not_integrated_and_is_in_the_bar() {
+    const EXACT: f64 = 2.8305;
+    let row = rows(&soft_saddle(
+        "rotor",
+        "rate",
+        "temperatures = [233.17044168058587]",
+        "",
+    ))
+    .remove(0);
+    assert_eq!(row["status"], "uncertain", "{row}");
+    let own = &row["soft_direction"];
+    assert_eq!(own["integrated"], false, "{own}");
+    let why = own["refusal"].as_str().expect("a refusal");
+    assert!(why.contains("internal rotation"), "{why}");
+    // The change is that of the levels, -0.32, or larger.
+    let shift = own["shift"].as_f64().expect("a size");
+    assert!(shift.abs() > 0.32 && shift.abs() < 3.0, "{own}");
+    let best = &row["recommended"];
+    let off = (best["ln_kappa"].as_f64().expect("a rate") - EXACT).abs();
+    assert!(
+        off < 0.6 && off < best["bar"].as_f64().expect("a bar"),
+        "{row}"
+    );
+}
+
+/// The plain rate is refused below the crossover temperature of 300 K, and above it
+/// there is no orbit. The direction is too soft for the places here.
+#[test]
+fn a_uniform_rate_alone_is_uncertain_where_a_direction_is_not_measured() {
+    for (name, option, why) in [
+        ("on", "", "takes too many calls"),
+        (
+            "off",
+            "direction_integral = false",
+            "direction_integral = false",
+        ),
+    ] {
         let options = format!("temperatures = [200.0, 330.0]\n{option}");
         let rows = rows(&soft_saddle("creased-saddle", name, &options, ""));
         for (row, status) in rows.iter().zip(["uncertain", "ok"]) {
@@ -534,7 +611,7 @@ fn a_uniform_rate_alone_is_uncertain_where_a_direction_is_soft() {
         assert!(ratio > 0.0 && ratio < 0.3, "{ratio}");
         assert_eq!(own["integrated"], false);
         let warning = rows[0]["warning"].as_str().expect("warning");
-        assert!(warning.contains("the plain rate that the integral starts from was refused"));
+        assert!(warning.contains(why), "{warning}");
         assert!(rows[1]["soft_direction"].is_null());
     }
 }

@@ -1010,6 +1010,42 @@ pub(crate) fn eckart_rank_basis(
     Ok((q, log_i, ieval))
 }
 
+/// The rotation, row-major, that lays `from` on `to` best. Both are about their
+/// common centres.
+pub(crate) fn best_rotation(from: &[f64], to: &[f64], masses: &[f64]) -> Result<[f64; 9], SiError> {
+    let mut s = [[0.0; 3]; 3];
+    for ((a, b), mass) in
+        (from.chunks_exact(3).zip(to.chunks_exact(3))).zip(masses.iter().step_by(3).cycle())
+    {
+        for (row, a) in s.iter_mut().zip(a) {
+            for (sum, b) in row.iter_mut().zip(b) {
+                *sum += mass * a * b;
+            }
+        }
+    }
+    let [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]] = s;
+    #[rustfmt::skip]
+    let form = [
+        xx + yy + zz, yz - zy,      zx - xz,      xy - yx,
+        yz - zy,      xx - yy - zz, xy + yx,      zx + xz,
+        zx - xz,      xy + yx,      yy - xx - zz, yz + zy,
+        xy - yx,      zx + xz,      yz + zy,      zz - xx - yy,
+    ];
+    let (_, vectors) = linalg::eigh(&form, 4)?;
+    let [w, x, y, z] = [0, 1, 2, 3].map(|row| vectors[4 * row + 3]);
+    Ok([
+        w * w + x * x - y * y - z * z,
+        2.0 * (x * y - w * z),
+        2.0 * (x * z + w * y),
+        2.0 * (x * y + w * z),
+        w * w - x * x + y * y - z * z,
+        2.0 * (y * z - w * x),
+        2.0 * (x * z - w * y),
+        2.0 * (y * z + w * x),
+        w * w - x * x - y * y + z * z,
+    ])
+}
+
 pub fn eckart_basis(x: &[f64], masses: &[f64]) -> Result<(Vec<f64>, f64, Vec<f64>), SiError> {
     let d = x.len();
     let nat = d / 3;

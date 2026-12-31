@@ -211,13 +211,14 @@ A single direction across the orbit can be soft without a partner of equal curva
 | =shift_of_action= | The part of =shift= from the action along the direction. The rest is from the determinant of the other motions.      |
 | =bar=             | What the bar of the rate has for the direction.                                                                      |
 | =back_action=     | The part of =bar= for what the motion does to the size of the orbit. Only on a row without a uniform rate, because that rate has it already. |
+| =energies=        | The part of =bar= for energies along the direction that do not fit the gradients, beyond what =stopping_bar.energies= has for the orbit. Null where nothing is measured or the misfit is too large, see [[file:config.org][another electronic state]]. |
 | =integrated=      | Whether =recommended= has the =shift=.                                                                               |
 | =evaluations=     | Gradients, products and whole Hessians that it took.                                                                 |
 | =refusal=         | Why there is no integral although the direction may need one.                                                        |
 
-=recommended= then has the plain or the uniform rate moved by =shift=, as =direction-integrated= or =uniform-direction-integrated=. With =uniform = false= it exists only on such a row. =ln_kappa= stays as it is. The bar grows by a quarter of the sizes of both parts of the shift, by their numerical error, and by =back_action=.
+=recommended= then has the plain or the uniform rate moved by =shift=, as =direction-integrated= or =uniform-direction-integrated=. With =uniform = false= it exists only on such a row. =ln_kappa= stays as it is. The bar grows by a quarter of the sizes of both parts of the shift, by their numerical error, by =energies=, and by =back_action=.
 
-Without the integral the rate stays, and one and a half times the sizes of both parts go into its bar: into =recommended.bar=, or into =stopping_bar.soft_direction= on a row that recommends no rate. A row is =uncertain= where these sizes add up to more than 0.5 and to more than the bar without them, or are not known. The same holds where the search for the direction itself fails. =warning= then says why there is no integral.
+Without the integral the rate stays, and one and a half times the sizes of both parts and =energies= go into its bar: into =recommended.bar=, or into =stopping_bar.soft_direction= on a row that recommends no rate. A row is =uncertain= where these sizes add up to more than 0.5 and to more than the bar without them, or are not known. The same holds where the search for the direction itself fails. =warning= then says why there is no integral.
 
 A direction can also turn along the path, as where it bends one bond at one end of the orbit and another bond at the other end. No single coordinate holds it then, and there is no integral. The places still say how far the motion is from harmonic, so its size goes into the bar.
 

@@ -44,6 +44,10 @@ use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
 use crate::spectral::{principal_inertia, ExternalMotion};
 
+mod measured;
+
+pub(crate) use measured::Missing;
+
 /// Least part of the motion of a mode that lies beside an integrated coordinate.
 const ALONG_THE_INTEGRAL: f64 = 1e-9;
 /// Action of a step over `ħ`, `π ω s²`.
@@ -416,6 +420,17 @@ impl LooseModes {
     /// Such a rate is far below the crossover, where the zero-point part of a mode
     /// that is mostly quartic is the larger one. It is in here.
     pub fn size_beside(&self, beta: f64, slope: &[f64], drop: Option<f64>) -> Result<f64, SiError> {
+        self.size_beside_with(beta, slope, drop, &mut |_| finite(f64::NAN))
+    }
+
+    /// The same with the size that `without` gives a mode whose derivatives give none.
+    fn size_beside_with(
+        &self,
+        beta: f64,
+        slope: &[f64],
+        drop: Option<f64>,
+        without: &mut dyn FnMut(&Mode) -> Result<f64, SiError>,
+    ) -> Result<f64, SiError> {
         let moves: Vec<f64> = (self.all.values.iter().zip(&self.all.vectors))
             .map(|(value, vector)| {
                 let parts = vector.iter().zip(slope).zip(&self.root);
@@ -458,7 +473,11 @@ impl LooseModes {
             let taken = share * mode.taken;
             let left = on_path.map_or(left, |path| left.max(path.min(taken)));
             let of_path = self.of_path(left, taken, beta)?;
-            sum += share * mode.quantum_shift(beta).abs() + of_path * mode.classical(beta);
+            let size = match mode.quantum_shift(beta) {
+                size if size.is_finite() => size,
+                _ => without(mode)?,
+            };
+            sum += share * size.abs() + of_path * mode.classical(beta);
         }
         finite(sum)
     }

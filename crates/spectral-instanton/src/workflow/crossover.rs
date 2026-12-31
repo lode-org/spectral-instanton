@@ -1091,7 +1091,7 @@ fn move_beside_rotation(row: &mut RateRecord) {
         let _ = write!(
             best.reason,
             ". The potential of the modes softer than the barrier moves ln kappa by {shift:.2} \
-             beside the internal rotation, which is in this rate, and its size in the bar"
+             beside the internal rotation, which is in this rate, and a bar has its size too"
         );
     }
     if let Some(uniform) = &mut row.uniform {

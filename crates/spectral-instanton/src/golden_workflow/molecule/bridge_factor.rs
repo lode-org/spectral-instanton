@@ -62,6 +62,8 @@ pub(super) struct AtKind {
     pub note: Option<&'static str>,
     /// Why the second step is not known. It has a rough value then, or none.
     pub second_unknown: Option<&'static str>,
+    /// Energy of the hop of each step, for two atoms with engines.
+    pub hops: [Option<f64>; 2],
 }
 
 /// Why there is no first step from a bridge without levels. Its surface has no end below, and
@@ -394,6 +396,36 @@ impl Place<'_, '_> {
         Some(bends + turns).filter(|log| log.is_finite())
     }
 
+    /// Energy of the hop of a step between two atoms: the highest one of those where its path turns
+    /// on each state and of the lowest level of its first state. The path of the least weight can
+    /// have different energies at its two ends. A first step without a path has the levels of the
+    /// bridge, from the lowest one on.
+    fn energy_of_hop(&self, second: bool, path: Option<&StepPath>) -> Option<f64> {
+        let molecule = self.channel.molecule;
+        let outer = (molecule.engines.as_ref()).filter(|_| molecule.modes() == 1)?;
+        let bridge = self.bridge_engine?;
+        let lowest_of_reactant = molecule.lowest_of_bond();
+        let Some(path) = path else {
+            let lowest = lowest_level(&self.internal(self.bridge).ok()?);
+            return (!second).then(|| lowest.max(lowest_of_reactant));
+        };
+        let turning = [path.halves[0].last()?, path.halves[1].last()?];
+        let energy = |engine: &RefCell<EngineGate>, place: &[f64]| {
+            let geometry = self.channel.geometry(place);
+            let (energy, _) = engine.borrow_mut().one(&geometry).ok()?;
+            Some(energy - outer.zero)
+        };
+        let [first, last] = if second {
+            let own = self.of_engine(bridge, turning[0]).ok()?;
+            let first = own.energy.max(lowest_level(&own));
+            [first, energy(&outer.states[1], turning[1])?]
+        } else {
+            let first = energy(&outer.states[0], turning[0])?;
+            [first.max(lowest_of_reactant), energy(bridge, turning[1])?]
+        };
+        Some(first.max(last))
+    }
+
     /// A step from its closed form, with a path that has only its hop and the middle on each state.
     fn from_quadratic(&self, states: [&Local; 2], step: QuadraticStep) -> Step {
         let hop = hop_between(states, self.beta, step.time);
@@ -509,7 +541,7 @@ impl Place<'_, '_> {
             (_, _, None) => Err(NO_LEVELS),
             (_, None, Some(most)) => Ok((most, StepFrom::Levels, None)),
             (_, Some(step), Some(most)) if step.log > most => {
-                Ok((most, StepFrom::LevelsBelowPath, None))
+                Ok((most, StepFrom::LevelsBelowPath, step.path))
             }
             (_, Some(step), Some(_)) => match &step.hop {
                 None => Err(NOT_LEAST),
@@ -528,6 +560,8 @@ impl Place<'_, '_> {
             };
             Some(log + over?)
         });
+        let first_hop =
+            (first.as_ref().ok()).and_then(|(_, _, path)| self.energy_of_hop(false, path.as_ref()));
         let (first_from, no_first) = match first {
             Ok((_, from, _)) => (Some(from), None),
             Err(why) => (None, Some(why)),
@@ -551,6 +585,9 @@ impl Place<'_, '_> {
         };
         let second_unknown =
             second_unknown.or_else(|| self.has_open_bends(true).then_some(SECOND_OPEN_BEND));
+        let second_hop = (second.as_ref())
+            .filter(|_| second_unknown.is_none())
+            .and_then(|step| self.energy_of_hop(true, step.path.as_ref()));
         let second_log = second
             .and_then(|step| Some(step.log + self.log_over_reactant(true, step.path.as_ref())?));
 
@@ -575,6 +612,7 @@ impl Place<'_, '_> {
             limit: first_from.is_some_and(StepFrom::is_limit),
             note: no_first.or_else(|| first_from?.note()),
             second_unknown,
+            hops: [first_hop, second_hop],
         })
     }
 }
@@ -588,6 +626,16 @@ impl BridgeFactor {
             error,
             only_crossing,
         }
+    }
+}
+
+/// Energy of the lowest level of one vibration on the quadratic surface of a place.
+fn lowest_level(own: &Local) -> f64 {
+    let [slope, curvature] = [own.gradient[0], own.hessian[0]];
+    if curvature > 0.0 {
+        own.energy - 0.5 * slope * slope / curvature + 0.5 * curvature.sqrt()
+    } else {
+        f64::NEG_INFINITY
     }
 }
 

@@ -94,6 +94,7 @@ pub(super) fn unknown_interference() -> f64 {
 }
 
 /// Energy and slope at samples of the same distance, with cubic polynomials between them.
+#[derive(Clone)]
 struct Curve {
     start: f64,
     step: f64,

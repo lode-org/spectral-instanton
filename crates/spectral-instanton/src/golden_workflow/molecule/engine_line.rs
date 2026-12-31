@@ -214,6 +214,9 @@ pub(super) struct LineRatio {
     pub log: f64,
     /// Estimated error of the exact rate.
     pub error: f64,
+    /// Whether the product of two atoms holds their bond at the hop, so that the real product has
+    /// no exact rate.
+    pub is_bound: bool,
 }
 
 /// Value and slope of both states and of the coupling at one place. A constant coupling is one.
@@ -401,6 +404,7 @@ impl EngineLine {
         Ok(LineRatio {
             log: path - exact.log_rate,
             error: exact.error,
+            is_bound: false,
         })
     }
 
@@ -551,6 +555,12 @@ impl LineRatio {
         within(if modes == 1 { WRONG } else { WRONG_ON_LINE }, self.log)
     }
 
+    /// Whether the line would raise a rate between bound levels. In 44 rows of such bonds the
+    /// instanton was always closer than the line to the mean over levels with a width.
+    fn raises_a_bound_one(&self) -> bool {
+        self.is_bound && self.log < 0.0
+    }
+
     /// `None` for a ratio close to one, unless it is the `only` number for a row without an error.
     pub(super) fn warning(&self, modes: usize, only: bool) -> Option<String> {
         if within(FAR_FROM_EXACT, self.log) && !only {
@@ -563,6 +573,10 @@ impl LineRatio {
         };
         let rate = match (self.is_good(modes), modes) {
             (true, _) => "",
+            _ if self.raises_a_bound_one() => {
+                ", and the rate is still that of the instanton, because the product holds the bond"
+            }
+            (false, 1) if self.is_bound => ", and the rate is that of this line",
             (false, 1) => ", and the rate is the exact one",
             (false, _) => ", and the rate is still that of the instanton",
         };
@@ -575,7 +589,8 @@ impl LineRatio {
 
 impl Molecule {
     /// What the rate gets by the line. An instanton that stays the rate has its distance from the
-    /// exact rate of the line in the error. A bond further away has its exact rate from the line.
+    /// exact rate of the line in the error. A bond further away has its exact rate from the line,
+    /// but not a higher one where the product holds it.
     ///
     /// With more vibrations the line has one of them, and an instanton that is wrong by more than
     /// [`USELESS_RATE`] there is no rate. The other vibrations can add as much again on the same
@@ -585,7 +600,7 @@ impl Molecule {
         let modes = self.modes();
         if modes == 1 {
             let error = line.error + ROTATION;
-            let [correction, error] = match line.is_good(modes) {
+            let [correction, error] = match line.is_good(modes) || line.raises_a_bound_one() {
                 true => [0.0, line.log.abs() + error],
                 false => [line.log, error],
             };
@@ -653,8 +668,10 @@ impl Molecule {
     ) -> Option<Result<LineRatio, SiError>> {
         let is_normal = is_normal(1.0 - path.orbit.tau() / beta);
         let hop = path.orbit.hop();
+        let is_bound = self.bound_at(path.orbit.energy()).is_some();
         self.on_line_to(hop, &channel.kind.masses, beta, cost, |line| {
-            line.ratio(beta, path.orbit.action(), is_normal)
+            let ratio = line.ratio(beta, path.orbit.action(), is_normal)?;
+            Ok(LineRatio { is_bound, ..ratio })
         })
     }
 

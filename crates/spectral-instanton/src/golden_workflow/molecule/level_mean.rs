@@ -8,11 +8,16 @@
 //! Both sums have the real levels, with the rotation that belongs to each and every fluctuation of
 //! the hop. An instanton has the leading order of the hop time, and harmonic levels in its
 //! partition function.
+//!
+//! A product that holds the bond has separate levels too. A level of the reactant has no rate to
+//! these without a width, and the mean has only what is above the limit of the product. Where the
+//! energy of the hop is below this limit, that is the wrong part, and there is no mean, see
+//! [`Molecule::bound_at_the_hop`]. Where it is above, the error has what the bound levels can add.
 
 use serde::Serialize;
 
 use super::*;
-use crate::golden_workflow::bond::level_rates::{LevelRate, Product};
+use crate::golden_workflow::bond::level_rates::{LevelRate, Product, ProductLimit};
 
 /// The levels go up to this many `k_B T` above the crossing and above the limit of the product.
 const TOP: f64 = 30.0;
@@ -21,7 +26,7 @@ const RAISES: usize = 3;
 /// Share of both sums that ends them.
 const SMALL: f64 = 1e-9;
 const MOST_MOMENTA: u32 = 20_000;
-/// Rates of levels that are left out, over the largest rate of the others.
+/// Rates of levels that are left out, over the largest rate of the others or over their estimate.
 const MARGIN: f64 = 2.0;
 /// Largest factor of an error with which the sum is still better than an instanton.
 const WIDEST: f64 = 10.0;
@@ -75,6 +80,8 @@ enum OverLevels {
     },
     /// The instanton stays, and this is why.
     Unknown(String),
+    /// The instanton stays, because the product has bound levels where the rate comes from.
+    Bound(BoundProduct),
 }
 
 /// The sums while they grow. The flux counts from the lowest level that is open, because its
@@ -300,21 +307,30 @@ impl Molecule {
                 paths,
             );
         }
+        // The instanton says where the hop is. The mean takes many more calls.
+        let checked = self.can_be_bound().then(|| row(true));
+        let paths = checked.as_ref().map(|(_, paths)| paths);
+        let bound = paths.and_then(|paths| self.bound_at_the_hop(beta, paths));
         let mut cost = Cost::default();
-        let found = match self.over_levels(beta, &mut cost) {
-            Ok(found) => found,
-            Err(error) => OverLevels::Unknown(error.refusal().reason),
+        let found = match bound.map(OverLevels::Bound) {
+            Some(bound) => bound,
+            None => (self.over_levels(beta, &mut cost))
+                .unwrap_or_else(|error| OverLevels::Unknown(error.refusal().reason)),
+        };
+        let with_instanton = |of: &dyn Fn(GoldenRecord) -> GoldenRecord| {
+            let (row, paths) = checked.unwrap_or_else(|| row(true));
+            let row = GoldenRecord {
+                engine_calls: self.engine_calls_since(calls_before),
+                ..of(row)
+            };
+            (row, paths)
         };
         let (mean, noise) = match found {
             OverLevels::Rate { mean, noise } => (mean, noise),
             OverLevels::Unknown(reason) => {
-                let (row, paths) = row(true);
-                let row = GoldenRecord {
-                    engine_calls: self.engine_calls_since(calls_before),
-                    ..row.without_levels(&reason)
-                };
-                return (row, paths);
+                return with_instanton(&|row| row.without_levels(&reason));
             }
+            OverLevels::Bound(bound) => return with_instanton(&|row| row.between_levels(&bound)),
         };
         let (row, mut paths) = row(false);
         // The levels of a lower well on the way to the crossing are in the mean.
@@ -378,6 +394,59 @@ impl Molecule {
         (row.with_a_number(), paths)
     }
 
+    /// Energy of the lowest level of two atoms on their quadratic surface.
+    pub(super) fn lowest_of_bond(&self) -> f64 {
+        0.5 * self.frequencies[0]
+    }
+
+    /// Where the product of two atoms on engines lets their bond go. `None` when it is not known.
+    pub(super) fn product_limit(&self) -> Option<ProductLimit> {
+        let engines = self.engines.as_ref()?;
+        let limit = || self.limit_of(&engines.states[1]);
+        *engines.limit.get_or_init(limit)
+    }
+
+    /// The same for the state of this engine.
+    pub(super) fn limit_of(&self, engine: &RefCell<EngineGate>) -> Option<ProductLimit> {
+        let engines = self.engines.as_ref().filter(|_| self.modes() == 1)?;
+        let channels = self.channels(Rotation::Without).ok()?;
+        let channel = channels.first()?;
+        let along = channel.displacement(&[1.0]);
+        let mut state = |distance: f64| {
+            let geometry = channel.geometry(&[distance]);
+            let (value, slope) = engine.borrow_mut().one(&geometry).ok()?;
+            Some([value - engines.zero, exact_dot_f64(&slope, &along)])
+        };
+        ProductLimit::find(&mut state, self.frequencies[0], channel.bond_turning())
+    }
+
+    /// Whether a level of the reactant is below the limit of the product.
+    fn can_be_bound(&self) -> bool {
+        (self.product_limit()).is_some_and(|limit| limit.energy > self.lowest_of_bond())
+    }
+
+    /// Two atoms on engines whose product holds their bond at the energy of the hop. That is the
+    /// energy of the instanton, or of the lowest level where this one is higher. An instanton
+    /// comes back from the product, so it is always above the limit of one that only falls.
+    pub(super) fn bound_at(&self, hop: f64) -> Option<BoundProduct> {
+        let below = self.product_limit()?.energy - hop.max(self.lowest_of_bond());
+        (below > 0.0).then_some(BoundProduct::AtTheHop { below })
+    }
+
+    /// [`Self::bound_at`] for the paths of a row. Without one the hop counts at the lowest level,
+    /// and the product has to have a well.
+    pub(super) fn bound_at_the_hop(
+        &self,
+        beta: f64,
+        paths: &[Crossed<'_>],
+    ) -> Option<BoundProduct> {
+        let limit = self.product_limit()?;
+        let hops = paths.iter().map(|crossed| crossed.path.orbit.energy());
+        let has_well = limit.energy - limit.lowest > 1.0 / beta;
+        let hop = hops.fold(self.lowest_of_bond(), f64::max);
+        self.bound_at(hop).filter(|_| has_well || !paths.is_empty())
+    }
+
     fn over_levels(&self, beta: f64, cost: &mut Cost) -> Result<OverLevels, NoResult> {
         let unknown = |reason: &str| Ok(OverLevels::Unknown(reason.to_string()));
         if self.crossings.kinds.len() != 1 {
@@ -397,9 +466,18 @@ impl Molecule {
                  separate",
             );
         }
-        let Some(mean) = mean_over_levels(&bond, beta) else {
+        let Some(mut mean) = mean_over_levels(&bond, beta) else {
             return unknown("the wave functions of the bond give no rate for any level");
         };
+        if self.can_be_bound() {
+            let opened = bond.without_outer_wall();
+            let all = opened.and_then(|opened| mean_over_levels(&opened, beta));
+            let left_out = all.map_or(0.0, |all| (all.log - mean.log).max(0.0));
+            if left_out > ln_certified(WIDE) {
+                return Ok(OverLevels::Bound(BoundProduct::Mostly));
+            }
+            mean.error += ln_certified(1.0 + MARGIN * left_out.exp_m1());
+        }
         if mean.error.is_nan() || mean.error > ln_certified(WIDEST) {
             return unknown(
                 "the hop is so rare that the overlaps of the wave functions are lost in rounding, \
@@ -502,7 +580,48 @@ impl Channel<'_> {
     }
 }
 
+/// A product of two atoms that holds their bond where the rate comes from.
+pub(super) enum BoundProduct {
+    /// Distance of the energy of the hop to the limit of the product, infinite when no limit is
+    /// known.
+    AtTheHop { below: f64 },
+    /// At most of the energies of the rate, though not at that of the instanton.
+    Mostly,
+}
+
+impl BoundProduct {
+    /// Why such a row is never `ok`.
+    pub fn warning(&self) -> String {
+        let place = match self {
+            Self::AtTheHop { below } if below.is_finite() => format!(
+                "at the energy of the hop, {:.1} kcal/mol below its limit",
+                below / KCAL_MOL
+            ),
+            Self::AtTheHop { .. } => "at the energy of the hop".to_string(),
+            Self::Mostly => "at most of the energies that the rate comes from".to_string(),
+        };
+        format!(
+            "the product holds the bond {place}, so its levels are separate: without a width the \
+             rate between bound levels is not defined, and this one is an average over them"
+        )
+    }
+}
+
 impl GoldenRecord {
+    /// The row with its instanton where the product holds the bond.
+    fn between_levels(self, bound: &BoundProduct) -> Self {
+        if self.refusal.is_some() {
+            return self;
+        }
+        Self {
+            status: "approximate",
+            ln_rate_error: None,
+            target_met: self.target_met.map(|_| false),
+            warning: joined([bound.warning()].into_iter().chain(self.warning)),
+            ..self
+        }
+    }
+
     /// The row with its instanton, which can miss the rate of two atoms by any factor without a
     /// sign. Its error holds that only where the line to the hop has an exact rate. An integral over
     /// real time has an error that is estimated against the exact rate, and keeps it.

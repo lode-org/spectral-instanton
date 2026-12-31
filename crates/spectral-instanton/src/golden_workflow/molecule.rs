@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::spin_boson::log_vibrational_partition;
 
 use super::bend_integral::{BendIntegral, Vibrating};
-use super::bond::level_rates::{AtAnEnergy, Product};
+use super::bond::level_rates::{AtAnEnergy, Product, ProductLimit};
 use super::bond::{unknown_interference, BondStates, Level, Probability};
 use super::correlation::{without_free_bends, Average, Correlation, QuadraticPath, SUM_ERROR, WIDTHS};
 use super::fixed_energy::{
@@ -1448,6 +1448,8 @@ struct Engines {
     /// The way along the bend of the reactant and of the crossing, or why there is none, once a
     /// row needed it.
     bends: [OnceCell<Result<RefCell<BendIntegral>, SiError>>; 2],
+    /// Where the product of two atoms lets their bond go, once a row asked for it.
+    limit: OnceCell<Option<ProductLimit>>,
 }
 
 impl Engines {
@@ -1475,6 +1477,7 @@ impl Engines {
             straight: RefCell::new(None),
             betas: RefCell::new(Vec::new()),
             bends: Default::default(),
+            limit: OnceCell::new(),
         }
     }
 
@@ -3373,7 +3376,8 @@ impl Molecule {
             sum_of(&rates, whole) * exp_certified(-per_second)
         });
         let found = total.as_ref().ok();
-        let opening = found.and_then(|_| self.next_to_the_opening(beta, &mut cost));
+        let opening = (found.filter(|_| self.modes() > 1))
+            .and_then(|_| self.next_to_the_opening(beta, &mut cost));
         let narrow = (found.filter(|_| check))
             .and_then(|_| self.narrow_feature(beta, over_all_angles.is_some(), &mut cost));
         let may_be_far = opening.is_some() || narrow.is_some();
@@ -10118,7 +10122,7 @@ mod tests {
     /// A bond of oxygen with engines. `at` has the energy, the slope and the curvature of the
     /// reactant or the product at a length, and the two lengths are those of the minimum and of the
     /// crossing point.
-    fn bond_with_engines(
+    pub(super) fn bond_with_engines(
         masses: [f64; 2],
         [rest, bond]: [f64; 2],
         at: impl Fn(f64, bool) -> [f64; 3] + Copy + Send + 'static,
@@ -10423,7 +10427,7 @@ mod tests {
             let row = molecule.thermal_row(temperature, 10.0 * INVERSE_CM);
             assert_right(&row, exact);
             assert!((row.action.unwrap() - action).abs() < 0.01, "{row:?}");
-            assert!(row.engine_calls < Some(4_488), "{:?}", row.engine_calls);
+            assert!(row.engine_calls < Some(4_520), "{:?}", row.engine_calls);
         }
     }
 
@@ -10465,7 +10469,7 @@ mod tests {
             warning.contains("above the minimum of the reactant"),
             "{warning}"
         );
-        assert!(row.engine_calls < Some(1000), "{:?}", row.engine_calls);
+        assert!(row.engine_calls < Some(1_100), "{:?}", row.engine_calls);
         // The product has no wall for the levels far up, and the error holds what they can have.
         let row = molecule.thermal_row(1_000.0, 10.0 * INVERSE_CM);
         let [log, error] = [row.ln_rate, row.ln_rate_error].map(Option::unwrap);
@@ -10538,6 +10542,148 @@ mod tests {
         assert!(row.level_mean.is_none() && row.ln_rate.is_some());
         let warning = row.warning.unwrap();
         assert!(warning.contains("its levels are separate"), "{warning}");
+    }
+
+    /// Two Morse curves. The numbers of each are the depth, the range and the length, and those of
+    /// the product start with its lowest energy.
+    fn two_morse_bonds(
+        masses: [f64; 2],
+        bond: f64,
+        reactant: [f64; 3],
+        product: [f64; 4],
+    ) -> Molecule {
+        let morse = |[deep, wide, rest]: [f64; 3], r: f64| {
+            let part = (-wide * (r - rest)).exp();
+            let slope = 2.0 * deep * wide * part * (1.0 - part);
+            let curvature = 2.0 * deep * wide * wide * part * (2.0 * part - 1.0);
+            [deep * (1.0 - part).powi(2), slope, curvature]
+        };
+        let at = move |r: f64, is_product: bool| {
+            let [low, deep, wide, rest] = product;
+            match is_product {
+                false => morse(reactant, r),
+                true => {
+                    let [value, slope, curvature] = morse([deep, wide, rest], r);
+                    [value + low, slope, curvature]
+                }
+            }
+        };
+        bond_with_engines(masses, [reactant[2], bond], at)
+    }
+
+    /// A shallow well 5 kT above the reactant that still holds the bond at the energy of the hop.
+    pub(super) fn bond_with_a_bound_product() -> Molecule {
+        two_morse_bonds(
+            [12.0, 1.007_825_03],
+            2.189_122_381_122,
+            [0.263_017_765_6, 0.907_631_696_1, 1.83],
+            [
+                -0.001_292_001_373,
+                0.013_842_982_33,
+                1.289_940_972,
+                2.817_905_777,
+            ],
+        )
+    }
+
+    /// The levels of the reactant above the limit of the product have 0.02 times the rate. With a
+    /// width of 0.3 to 1 level distances `ln k` is 19.9 to 20.3.
+    #[test]
+    fn a_rate_between_bound_levels_is_never_ok() {
+        let row = bond_with_a_bound_product().thermal_row(300.0, 20.0 * INVERSE_CM);
+        assert_eq!(row.status, "approximate", "{row:?}");
+        assert!(row.level_mean.is_none());
+        assert_eq!((row.ln_rate_error, row.target_met), (None, None));
+        let log = row.ln_rate.unwrap();
+        assert!((log - 22.03).abs() < 0.01, "{log}");
+        let warning = row.warning.unwrap();
+        assert!(
+            warning
+                .contains("kcal/mol below its limit, so its levels are separate: without a width"),
+            "{warning}"
+        );
+    }
+
+    /// The product has a well, and its limit is far below the energy of the hop. The exact number is
+    /// from the decay of each level by the Green's function of the product.
+    #[test]
+    fn a_well_that_is_open_at_the_hop_keeps_the_mean_over_the_levels() {
+        let molecule = two_morse_bonds(
+            [15.994_914_62, 1.007_825_03],
+            2.621_045_451_521,
+            [0.107_042_726_9, 1.468_502_363, 1.83],
+            [
+                0.016_763_373_4,
+                0.002_347_424_038,
+                1.227_365_371,
+                3.897_796_372,
+            ],
+        );
+        let row = molecule.thermal_row(500.0, 20.0 * INVERSE_CM);
+        assert_eq!(row.status, "ok", "{row:?}");
+        assert!(row.level_mean.is_some());
+        let [log, error] = [row.ln_rate, row.ln_rate_error].map(Option::unwrap);
+        assert!(
+            (log - 3.5747).abs() < error + 0.01 && error < 0.01,
+            "{log} {error}"
+        );
+    }
+
+    /// The exact rate of the line is 16 higher in `ln k` than the instanton, because a level of the
+    /// reactant happens to be next to one of the product. With a width the levels have about the rate
+    /// of the instanton.
+    #[test]
+    fn the_line_does_not_raise_a_rate_between_bound_levels() {
+        let molecule = two_morse_bonds(
+            [15.994_914_62, 1.007_825_03],
+            2.574_577_647_866,
+            [0.093_504_013_296, 1.493_231_503_37, 1.83],
+            [
+                0.039_291_799_932_4,
+                0.115_567_771_018_2,
+                1.457_221_915_382_5,
+                2.674_065_476_250_5,
+            ],
+        );
+        let row = molecule.thermal_row(200.0, 20.0 * INVERSE_CM);
+        assert_eq!((row.status, row.ln_rate_error), ("approximate", None));
+        let ratio = row.channels.unwrap()[0]
+            .instanton_over_exact_on_line
+            .unwrap();
+        assert!(ratio < 1e-3, "{ratio}");
+        let log = row.ln_rate.unwrap();
+        assert!((log + 37.4).abs() < 0.5, "{log}");
+        let warning = row.warning.unwrap();
+        assert!(
+            warning.contains("still that of the instanton, because the product holds the bond"),
+            "{warning}"
+        );
+    }
+
+    /// The line has 0.46 times the rate of the instanton.
+    #[test]
+    fn the_line_lowers_a_rate_between_bound_levels() {
+        let molecule = two_morse_bonds(
+            [12.0, 1.007_825_03],
+            2.236_949_560_506,
+            [0.133_930_101_309_1, 1.398_616_701_626_6, 1.83],
+            [
+                0.020_570_284_069_8,
+                0.105_296_661_937_1,
+                1.144_277_380_428_5,
+                2.403_747_764_123_8,
+            ],
+        );
+        let row = molecule.thermal_row(200.0, 20.0 * INVERSE_CM);
+        assert_eq!((row.status, row.ln_rate_error), ("approximate", None));
+        let log = row.ln_rate.unwrap();
+        assert!((log + 5.131).abs() < 0.01, "{log}");
+        let warning = row.warning.unwrap();
+        assert!(
+            warning.contains("and the rate is that of this line"),
+            "{warning}"
+        );
+        assert!(!warning.contains("the exact one"), "{warning}");
     }
 
     #[test]

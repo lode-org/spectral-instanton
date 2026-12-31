@@ -27,7 +27,7 @@ use std::iter;
 use rgsafemath_core::{exact_sum_f64, ln_certified};
 
 use super::super::noise::Signs;
-use super::{BondStates, Curve, Level, Probability, AT_A_LEVEL, FLOOR};
+use super::{BondStates, Curve, Level, Probability, AT_A_LEVEL, FLOOR, STEP};
 
 mod moved_wall;
 
@@ -379,7 +379,8 @@ impl BondStates {
             })
         });
         let far = near.last().map(|last| {
-            let (far, is_cut) = self.far(*last, &mut sample);
+            let length = [self.turning[0], self.turning[1].abs() / self.omega.sqrt()];
+            let (far, is_cut) = far_out(*last, self.curves[1].step, length, &mut sample);
             if is_cut {
                 let mut end = self.end_of(&near);
                 end.extend(&far[1..]);
@@ -396,6 +397,34 @@ impl BondStates {
         });
         self.steps = OnceCell::new();
         Some(())
+    }
+
+    /// The same samples with a product that stays at its lowest energy behind its bottom, so that it
+    /// holds no level. A level then has the rate of its first way out over this bottom. `None` for
+    /// a product whose bottom is before the crossing.
+    pub fn without_outer_wall(&self) -> Option<Self> {
+        let samples = self.samples.as_ref()?;
+        let all = samples.near.iter().chain(&samples.far);
+        let bottom = all.min_by(|a, b| a.states[1][0].total_cmp(&b.states[1][0]))?;
+        let (place, energy) = (bottom.place, bottom.states[1][0]);
+        let opened = |points: &[Point]| {
+            let mut points = points.to_vec();
+            for point in points.iter_mut().filter(|point| point.place >= place) {
+                point.states[1] = [energy, 0.0];
+            }
+            points
+        };
+        (place > 0.0).then(|| Self {
+            curves: self.curves.clone(),
+            samples: Some(RateSamples {
+                near: opened(&samples.near),
+                wall: samples.wall.clone(),
+                far: opened(&samples.far),
+                finer: samples.finer,
+            }),
+            steps: OnceCell::new(),
+            ..*self
+        })
     }
 
     /// The same samples with noise of these standard deviations, on the energies of each state and
@@ -605,34 +634,6 @@ impl BondStates {
         }
         wall.reverse();
         wall
-    }
-
-    /// The product from the `last` common sample on, and whether the surfaces end before its limit.
-    fn far(&self, last: Point, sample: &mut dyn FnMut(f64) -> Option<Point>) -> (Vec<Point>, bool) {
-        let change = self.turning[1].abs() / self.omega.sqrt();
-        let length = |place: f64| self.turning[0] + change * place;
-        let mut far = vec![last];
-        let (mut place, mut step) = (last.place, self.curves[1].step);
-        let mut is_cut = false;
-        while far.len() % 2 == 0 || length(place) < FARTHEST * self.turning[0] {
-            place += step;
-            step *= FARTHER;
-            let Some(mut point) = sample(place) else {
-                is_cut = true;
-                break;
-            };
-            point.coarse = far.len() % 2 == 0;
-            far.push(point);
-            let left = point.states[1][1].abs() * length(place) / change;
-            if left < FLAT && point.coarse {
-                break;
-            }
-        }
-        // The curve with half of the samples has the last one too.
-        if far.len() % 2 == 0 {
-            far.pop();
-        }
-        (far, is_cut)
     }
 
     /// The levels with the square of the angular momentum `square` up to [`Self::highest`], from
@@ -917,6 +918,90 @@ impl Steps {
                 })
                 .collect(),
         }
+    }
+}
+
+/// The product from the `last` common sample on, and whether the surfaces end before its limit.
+fn far_out(
+    last: Point,
+    mut step: f64,
+    [arm, change]: [f64; 2],
+    sample: &mut dyn FnMut(f64) -> Option<Point>,
+) -> (Vec<Point>, bool) {
+    let length = |place: f64| arm + change * place;
+    let mut far = vec![last];
+    let mut place = last.place;
+    let mut is_cut = false;
+    while far.len() % 2 == 0 || length(place) < FARTHEST * arm {
+        place += step;
+        step *= FARTHER;
+        let Some(mut point) = sample(place) else {
+            is_cut = true;
+            break;
+        };
+        point.coarse = far.len() % 2 == 0;
+        far.push(point);
+        let left = point.states[1][1].abs() * length(place) / change;
+        if left < FLAT && point.coarse {
+            break;
+        }
+    }
+    // The curve with half of the samples has the last one too.
+    if far.len() % 2 == 0 {
+        far.pop();
+    }
+    (far, is_cut)
+}
+
+/// Where a product lets the bond go, from its curve behind the crossing alone.
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) struct ProductLimit {
+    /// Infinite when it never does as far as the surface is known, and minus infinity when the
+    /// product goes down for ever.
+    pub energy: f64,
+    /// The lowest energy that was met on the way.
+    pub lowest: f64,
+}
+
+impl ProductLimit {
+    /// `product` has the energy and its slope at a distance from the crossing, or `None` where
+    /// there is none. `omega` gives the first step, and `turning` is as in [`BondStates::new`].
+    /// `None` without a result at the crossing or next to it.
+    pub fn find(
+        product: &mut dyn FnMut(f64) -> Option<[f64; 2]>,
+        omega: f64,
+        turning: [f64; 2],
+    ) -> Option<Self> {
+        let outward = turning[1].signum();
+        let root = omega.sqrt();
+        let mut sample = |place: f64| -> Option<Point> {
+            let [value, slope] = product(outward * place / root)?;
+            let own = [value / omega, outward * slope / (omega * root)];
+            own.iter().all(|part| part.is_finite()).then_some(Point {
+                place,
+                states: [own; 2],
+                coupling: CONSTANT,
+                coarse: true,
+            })
+        };
+        let length = [turning[0], turning[1].abs() / root];
+        let (far, _) = far_out(sample(0.0)?, STEP, length, &mut sample);
+        if far.len() < 2 {
+            return None;
+        }
+        let lowest = (far.iter().map(|point| point.states[1][0])).fold(f64::INFINITY, f64::min);
+        let far = Samples::new(far.iter().map(|point| (point.place, point.states[1])));
+        let energy = match beyond(&far, length) {
+            Beyond::Limit { limit, .. } => limit * omega,
+            Beyond::Tangent if far.slopes.last().is_some_and(|slope| *slope < 0.0) => {
+                f64::NEG_INFINITY
+            }
+            Beyond::Tangent => f64::INFINITY,
+        };
+        Some(Self {
+            energy,
+            lowest: lowest * omega,
+        })
     }
 }
 
@@ -1404,6 +1489,32 @@ mod tests {
         [0.004_151_285_6, 1.899_723_7, 0.184_459_89],
         [0.027_476_135, 3.194_834, 0.274_183_68],
     ];
+
+    /// A Morse curve ends at its limit, a spring never does, and a line falls for ever.
+    #[test]
+    fn the_limit_of_a_product_is_found_from_the_crossing() {
+        let root = MASS.sqrt();
+        let limit = |product: &dyn Fn(f64) -> [f64; 2]| {
+            let mut weighted = |distance: f64| {
+                let [value, slope] = product(CROSSING + distance / root);
+                Some([value, slope / root])
+            };
+            ProductLimit::find(&mut weighted, 0.01, [root * CROSSING, 1.0]).unwrap()
+        };
+        let morse = limit(&|r| {
+            let part = (-1.3 * (r - 2.8)).exp();
+            [
+                0.002 + 0.014 * (1.0 - part).powi(2),
+                0.028 * 1.3 * part * (1.0 - part),
+            ]
+        });
+        assert!((morse.energy - 0.016).abs() < 1e-5, "{morse:?}");
+        assert!((morse.lowest - 0.002).abs() < 1e-3, "{morse:?}");
+        let spring = limit(&|r| [0.2 * (r - 2.8).powi(2), 0.4 * (r - 2.8)]);
+        assert_eq!(spring.energy, f64::INFINITY);
+        assert_eq!(limit(&|r| [-0.01 * r, -0.01]).energy, f64::NEG_INFINITY);
+        assert!(ProductLimit::find(&mut |_| None, 0.01, [root * CROSSING, 1.0]).is_none());
+    }
 
     /// The path of this bond has a rate that is 37 times too large at 300 K.
     #[test]

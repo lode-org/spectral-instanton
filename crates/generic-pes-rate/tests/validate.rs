@@ -1,12 +1,12 @@
 use generic_pes_rate::{
-    assemble_cyclic, barrier_factor, beta_from_kelvin, block_work, bond_difference,
-    collapsed_reactant, continue_beta, cosine_warm_start, crossover_temperature,
-    dense_ring_allocations, fluctuation, global_translations, harmonic_bead_log_q,
-    harmonic_exact_log_q, jacobi_sym, logdet_cyclic_blocks, logdet_cyclic_strict,
-    masses_from_dalton, max_abs, optimize, potential_index1, project_gradient, rate_from_well,
-    reference_spectrum, refine_index1, reset_block_work, reset_dense_ring_allocations,
-    spring_ring_kept_log, time_shift_vector, turning_observable, unstable_mode, BondPair,
-    GenericPesError, Jacobian, Pes, PesOut, RateError, RigidFrame, Ring,
+    assemble_cyclic, barrier_factor, beta_from_kelvin, bond_difference, collapsed_reactant,
+    continue_beta, cosine_warm_start, crossover_temperature, dense_ring_allocations, fluctuation,
+    global_translations, harmonic_bead_log_q, harmonic_exact_log_q, jacobi_sym,
+    logdet_cyclic_blocks, logdet_cyclic_strict, masses_from_dalton, max_abs, optimize,
+    potential_index1, project_gradient, rate_from_well, reference_spectrum, refine_index1,
+    reset_dense_ring_allocations, reset_ring_eliminations, ring_eliminations, spring_ring_kept_log,
+    time_shift_vector, turning_observable, unstable_mode, BondPair, GenericPesError, Jacobian, Pes,
+    PesOut, RateError, RigidFrame, Ring,
 };
 
 struct Eckart {
@@ -1844,7 +1844,7 @@ fn synthetic_762_by_64_public_path_is_bounded() {
         geometries: [0; 3],
     };
     reset_dense_ring_allocations();
-    reset_block_work();
+    reset_ring_eliminations();
     let started = std::time::Instant::now();
     let refined = refine_index1(&mut ring, &mut pes, &projectors, 1e-6).unwrap();
     let rate = rate_from_well(
@@ -1860,9 +1860,9 @@ fn synthetic_762_by_64_public_path_is_bounded() {
     let seconds = started.elapsed().as_secs_f64();
     let hwm = vm_hwm_kb();
     let dense = dense_ring_allocations();
-    let work = block_work();
+    let eliminations = ring_eliminations();
     println!(
-        "public 762x64 seconds {seconds} VmHWM_kB {hwm} dense {dense} {work:?} geometries {:?} negative {} removed {} stationarity {} shift_bound {}",
+        "public 762x64 seconds {seconds} VmHWM_kB {hwm} dense {dense} eliminations {eliminations} geometries {:?} negative {} removed {} stationarity {} shift_bound {}",
         pes.geometries, rate.n_negative_kept, rate.n_removed, refined.stationarity, rate.shift_error_bound
     );
     assert_eq!(dense, 0);
@@ -1877,19 +1877,11 @@ fn synthetic_762_by_64_public_path_is_bounded() {
         "{:?}",
         pes.geometries
     );
-    // The ring is eliminated six times: for the determinants of the instanton
-    // and of the reactant, for the inertia at both ends of the exclusion
-    // window, and for the inverse iterations towards the time mode and the
-    // next one. An elimination solves one eigenproblem per bead to place its
-    // first pivot and one to invert the bead's own.
-    assert!(work.eigenproblems <= 12 * p as u64, "{work:?}");
-    // In units of `P n³` multiply–adds the inverses take 6. To close the ring,
-    // an elimination solves the open chain for the identity at each of its two
-    // ends, by `2P − 3` block products: 4 units, 24 for all six. The changes
-    // of basis of the two rings take 4, and the matrix–vector products of the
-    // inverse iterations less than one. A dense elimination of the ring would
-    // take `P²/3 = 1365`.
-    assert!(work.multiply_adds <= 35 * (p * n.pow(3)) as u64, "{work:?}");
+    // For the determinants of the instanton and of the reactant, for the
+    // inertia at both ends of the exclusion window, for the inverse iterations
+    // towards the time mode and the next one, and for the two counts that look
+    // for a direction of the reactant without a restoring force.
+    assert!(eliminations <= 8, "{eliminations}");
     assert_eq!(rate.n_negative_kept, neg_expected);
     assert!(neg_expected >= 1, "the synthetic ring is indefinite");
     assert_eq!(rate.n_removed, 4);

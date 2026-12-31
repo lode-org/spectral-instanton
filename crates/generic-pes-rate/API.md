@@ -170,7 +170,7 @@ Masses are in atomic units.
 `masses_from_dalton` repeats `dalton * 1822.8885` on each Cartesian
 component, and the dynamical matrix applies that factor once.
 A periodic cell passes three whole-ring translations.
-Rotations stay in the product.
+Rotations stay in the product, see "Directions without a restoring force".
 The reactant geometry goes to `collapsed_reactant`.
 Atom indices and the orthorhombic cell go to the bond callback.
 
@@ -192,6 +192,51 @@ The reciprocal-second rate is
 `beta_from_kelvin` is `1 / (k_B T)` with the constant of CODATA 2018,
 `k_B = 3.1668115634556e-6` hartree per kelvin.
 `crossover_temperature` is `|omega| / (2 pi k_B)`.
+
+## Directions without a restoring force
+
+A direction in which the energy does not change has the eigenvalue zero, and
+a determinant with a zero in it is no rate.
+`rate_from_well`, `logdet_cyclic_blocks` and `logdet_cyclic_strict` refuse
+such a ring with `GenericPesError::RegularizedPivot`, whose text names the
+flat direction as the reason.
+What to do depends on the direction:
+
+- **The whole system moves.** Pass the translations: `global_translations`
+  with `RigidFrame::Periodic` returns the three of them. The orbit and the
+  reactant have an argument each.
+- **The system rotates.** A ring cannot take a rotation out, because the
+  rotation differs from bead to bead, and passing `RigidFrame::Molecule` does
+  not help. For a free molecule use the `spectral-instanton` command, which has
+  the rotational factor.
+- **One part moves freely,** for example a molecule far from a surface. Give
+  it a restoring force, or leave the coordinate out and multiply the rate by
+  the partition function of the free motion.
+
+Refused is what rounding cannot tell from zero, a vibration below about
+
+`1.1e-7 * sqrt(n + 2) * (beads / beta)` hartree
+
+with `n` coordinates. In wavenumbers at 300 K:
+
+| coordinates | 64 beads | 256 beads | 4096 beads |
+|---|---|---|---|
+| 2 | 0.003 | 0.012 | 0.19 |
+| 30 | 0.008 | 0.034 | 0.54 |
+| 300 | 0.026 | 0.10 | 1.7 |
+
+It is proportional to the temperature and to the number of beads. Where the
+springs do not outweigh the stiffest vibration, few beads at a low
+temperature, it is somewhat higher. A soft vibration of 10 cm-1 is far above
+it.
+
+**A free rotation of the reactant is refused only at the exact minimum.** A
+force that is left on the reactant gives the rotation a small eigenvalue. From
+about 1e-10 bohr off the minimum it is larger than rounding, and the reactant
+is accepted although its determinant then depends on that distance. If the
+orbit rotates freely too, its own ring stops the rate. If the orbit is held,
+for example at a surface, nothing does: do not pass a reactant that can
+rotate freely.
 
 ## Refusals
 

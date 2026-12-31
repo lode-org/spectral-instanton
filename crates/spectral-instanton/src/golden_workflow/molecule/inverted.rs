@@ -551,6 +551,7 @@ impl Molecule {
             level_mean: None,
             ln_rate_range: None,
             straight_levels: None,
+            bent_levels: None,
             reach: None,
             state_sum: None,
             level_average: None,

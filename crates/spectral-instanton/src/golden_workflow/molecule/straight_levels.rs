@@ -56,7 +56,7 @@ const LAST_PART: f64 = 1e-4;
 /// Most places of a state. The time grows with their third power, and heavier atoms have more.
 const MOST_PLACES: usize = 700;
 /// Reactant levels up to this many `k_B T`.
-const REACTANT: f64 = 45.0;
+pub(super) const REACTANT: f64 = 45.0;
 /// Width of the bins of the energy gap, in hartree.
 const BIN: f64 = 1e-5;
 /// Steps of the time in one width of the decay, and the widths between which the integral ends.
@@ -77,12 +77,15 @@ const LAGUERRE: [[f64; 2]; 5] = [
 /// Part of the error that is always there: the range of the energies and the constant kinetic
 /// energy.
 const LEAST_ERROR: f64 = 0.05;
+/// Error of the part of the rotation of a bent molecule, over that part.
+const ERROR_OF_TURN: f64 = 0.1;
 /// Largest error of `ln k` with which a rate is given.
-const LARGEST_ERROR: f64 = 0.2;
+pub(super) const LARGEST_ERROR: f64 = 0.2;
 
-/// Energies of the reactant and of the product, from the minimum of the reactant, at the distances
-/// along the axis and the square of the one across it.
-type Ask<'a> = dyn FnMut(usize, [f64; 3]) -> Result<f64, SiError> + 'a;
+/// Energies of the reactant and of the product, from the minimum of the reactant. The place of a
+/// straight molecule has the distances along the axis and the square of the one across it, and that
+/// of a bent one both bonds and the cosine between them.
+pub(super) type Ask<'a> = dyn FnMut(usize, [f64; 3]) -> Result<f64, SiError> + 'a;
 
 /// Three atoms on a line. The first distance is the one that opens.
 #[derive(Clone, Debug)]
@@ -96,21 +99,24 @@ struct Line {
 
 /// The rate at a temperature for a coupling of one hartree, in atomic units.
 #[derive(Clone, Copy, Debug)]
-struct OfLevels {
-    log: f64,
-    /// What fewer levels of the bend, a lower degree and another end of the integral change.
-    parts: [f64; 3],
+pub(super) struct OfLevels {
+    pub log: f64,
+    /// What fewer levels, a lower degree and another end of the integral change.
+    pub parts: [f64; 3],
+    /// What the rotation of a bent molecule has in `log`.
+    pub rotation: Option<f64>,
 }
 
 impl OfLevels {
-    fn error(&self) -> f64 {
-        LEAST_ERROR + self.parts.iter().sum::<f64>()
+    pub fn error(&self) -> f64 {
+        let turn = ERROR_OF_TURN * self.rotation.unwrap_or(0.0).abs();
+        LEAST_ERROR + self.parts.iter().sum::<f64>() + turn
     }
 }
 
 /// The rate from the levels in a row, with the instanton beside it, or why the row has none.
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct StraightLevelsRecord {
+pub struct LevelsRecord {
     /// `ln k` of the instanton and its error.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ln_instanton_rate: Option<f64>,
@@ -126,14 +132,19 @@ pub struct StraightLevelsRecord {
     /// Energies of both states that the levels of all rows are made of.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub energies: Option<usize>,
-    /// Parts of `ln_rate_error`: what fewer levels of the bend, a polynomial of a lower degree and
-    /// another end of the integral change.
+    /// Parts of `ln_rate_error`: what fewer levels of the bend of a straight molecule or a smaller
+    /// basis of a bent one, a polynomial of a lower degree and another end of the integral change.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ln_change_by_bends: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_change_by_basis: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ln_change_by_degree: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ln_change_by_end: Option<f64>,
+    /// What the rotation of a bent molecule has in `ln_rate`. A tenth of it is in the error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_turn: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
 }
@@ -186,7 +197,7 @@ struct Surface2 {
 }
 
 /// Chebyshev polynomials up to `degree`.
-fn chebyshev(x: f64, degree: usize) -> Vec<f64> {
+pub(super) fn chebyshev(x: f64, degree: usize) -> Vec<f64> {
     let mut found = vec![1.0, x];
     for k in 2..=degree {
         found.push(2.0 * x * found[k - 1] - found[k - 2]);
@@ -396,7 +407,7 @@ struct Taken {
 
 /// `ln` of the integral and of the partition function from the energy zero of the surfaces, and how
 /// far the end of the integral moves.
-type Trace = [f64; 3];
+pub(super) type Trace = [f64; 3];
 
 impl Region {
     fn new(line: Line, ask: &mut Ask<'_>) -> Result<Self, SiError> {
@@ -692,6 +703,7 @@ impl Region {
                     (ratio(lower[i]) - ratio(fewer)).abs(),
                     best[i][2],
                 ],
+                rotation: None,
             }
         });
         Ok(rates.collect())
@@ -718,7 +730,7 @@ fn ln_of_turn(places: [f64; 4], values: [f64; 4]) -> f64 {
 
 /// The first decay of the integral is a rate when every level of the reactant can leave the
 /// molecule, so `opening`, the energy of the product apart, is below the minimum of the reactant.
-fn require_opening(opening: f64) -> Result<(), SiError> {
+pub(super) fn require_opening(opening: f64) -> Result<(), SiError> {
     match opening < 0.0 {
         true => Ok(()),
         false => Err(SiError::value(
@@ -750,7 +762,7 @@ fn overlaps(reactant: &Levels, product: &Levels, used: usize) -> Array2<f64> {
 
 /// Weights of the energy gaps between a reactant and a product level.
 #[derive(Clone)]
-struct Gaps {
+pub(super) struct Gaps {
     lowest: f64,
     /// Weight of each bin, and with the gap.
     bins: Vec<[f64; 2]>,
@@ -759,7 +771,7 @@ struct Gaps {
 impl Gaps {
     /// For product levels from `lowest` on and reactant levels up to `highest`, above the ground
     /// level.
-    fn new(lowest: f64, highest: f64) -> Self {
+    pub fn new(lowest: f64, highest: f64) -> Self {
         let first = -(HIGHEST_BEND + highest + 0.2);
         let count = ((highest - lowest - first) / BIN).ceil() as usize + 2;
         Self {
@@ -768,7 +780,7 @@ impl Gaps {
         }
     }
 
-    fn add(&mut self, weight: f64, gap: f64) {
+    pub fn add(&mut self, weight: f64, gap: f64) {
         let place = ((gap - self.lowest) / BIN).max(0.0) as usize;
         let place = place.min(self.bins.len() - 1);
         self.bins[place][0] += weight;
@@ -776,7 +788,7 @@ impl Gaps {
     }
 
     /// `ln` of the integral over the time to its first decay, and how far its end moves.
-    fn integral(&self, beta: f64) -> Result<[f64; 2], SiError> {
+    pub fn integral(&self, beta: f64) -> Result<[f64; 2], SiError> {
         let known = self.bins.iter().filter(|[weight, _]| *weight > 0.0);
         let known: Vec<[f64; 2]> = known
             .map(|[weight, product]| [weight.ln(), product / weight])
@@ -846,25 +858,33 @@ impl Gaps {
 }
 
 /// The rates of one molecule at the temperatures of a run.
-pub(super) struct StraightLevels {
-    rates: Vec<(f64, Result<OfLevels, SiError>)>,
-    energies: usize,
+pub(super) struct LevelRates {
+    pub rates: Vec<(f64, Result<OfLevels, SiError>)>,
+    pub energies: usize,
 }
 
-impl StraightLevels {
-    fn new(line: Line, betas: &[f64], ask: &mut Ask<'_>) -> Result<Self, SiError> {
+/// Inverse temperatures from the warmest on, in groups that share the energies of the rotation.
+pub(super) fn close_together(betas: &[f64]) -> Vec<Vec<f64>> {
+    let mut left = betas.to_vec();
+    left.sort_by(f64::total_cmp);
+    let mut groups = Vec::new();
+    while let Some(warmest) = left.first().copied() {
+        let close = left.iter().take_while(|beta| **beta <= SHARED * warmest);
+        groups.push(left.drain(..close.count()).collect());
+    }
+    groups
+}
+
+impl LevelRates {
+    fn of_a_line(line: Line, betas: &[f64], ask: &mut Ask<'_>) -> Result<Self, SiError> {
         let mut energies = 0;
         let mut counted = |state: usize, place: [f64; 3]| {
             energies += 1;
             ask(state, place)
         };
         let region = Region::new(line, &mut counted)?;
-        let mut left = betas.to_vec();
-        left.sort_by(f64::total_cmp);
         let mut rates = Vec::new();
-        while let Some(warmest) = left.first().copied() {
-            let close = left.iter().take_while(|beta| **beta <= SHARED * warmest);
-            let group: Vec<f64> = left.drain(..close.count()).collect();
+        for group in close_together(betas) {
             match region.rates(&group) {
                 Ok(found) => rates.extend(group.into_iter().zip(found.into_iter().map(Ok))),
                 Err(error) => {
@@ -889,7 +909,10 @@ impl StraightLevels {
 
 /// The axis of three atoms, their order along it and the distances between them. `None` when they
 /// are not on a line.
-fn on_axis(x: &[f64], order: Option<[usize; 3]>) -> Option<([f64; 3], [usize; 3], [f64; 2])> {
+pub(super) fn on_axis(
+    x: &[f64],
+    order: Option<[usize; 3]>,
+) -> Option<([f64; 3], [usize; 3], [f64; 2])> {
     let atom = |i: usize| [0, 1, 2].map(|k| x[3 * i + k]);
     let between = |i: usize, j: usize| -> [f64; 3] {
         let (a, b) = (atom(i), atom(j));
@@ -921,7 +944,7 @@ impl Molecule {
     }
 
     /// `row` with the rate from the levels where they give one.
-    pub(super) fn with_levels_of_a_line(
+    pub(super) fn with_levels(
         &self,
         row: GoldenRecord,
         beta: f64,
@@ -934,7 +957,7 @@ impl Molecule {
         if other.is_some_and(|well| well.counts(beta)) {
             return row;
         }
-        let Some((energies, found)) = self.straight_levels(beta) else {
+        let Some((energies, found)) = self.levels(beta) else {
             return row;
         };
         let known = self.minimum_error(beta);
@@ -949,7 +972,8 @@ impl Molecule {
         GoldenRecord {
             engine_calls: self.engine_calls_since(calls_before),
             wall_seconds: started.elapsed().as_secs_f64(),
-            ..row.with_straight_levels(
+            ..row.with_level_rate(
+                !self.is_straight(),
                 (energies, found),
                 more,
                 joined(warnings.into_iter().flatten()),
@@ -957,9 +981,15 @@ impl Molecule {
         }
     }
 
-    /// The rate from the levels at the temperature of a row. `None` for all but straight molecules
-    /// of three atoms on engines with one coupling, one crossing and the normal regime.
-    pub(super) fn straight_levels(&self, beta: f64) -> Option<(usize, Result<[f64; 4], SiError>)> {
+    /// The rate from the levels at the temperature of a row, for a straight or a bent molecule.
+    pub(super) fn levels(&self, beta: f64) -> Option<(usize, Result<OfLevels, SiError>)> {
+        self.straight_levels(beta)
+            .or_else(|| self.bent_levels(beta))
+    }
+
+    /// The engines of three atoms with one coupling, one crossing and the normal regime. `None` for
+    /// another molecule.
+    pub(super) fn engines_of_three(&self) -> Option<&Engines> {
         let engines = self.engines.as_ref()?;
         let known = self.elements.len() == 3 && engines.coupling.is_none();
         if !known || self.crossings.kinds.len() != 1 {
@@ -968,8 +998,6 @@ impl Molecule {
         if self.crossings.ways(&self.crossings.kinds[0]) != 1.0 || self.shared.is_some() {
             return None;
         }
-        let (axis, order, minimum) = on_axis(&self.minimum, None)?;
-        let (_, _, crossing) = on_axis(&self.crossing, Some(order))?;
         let masses = coordinate_masses(&self.masses_amu);
         let slopes = self.crossed.each_ref().map(|state| {
             let per_mass = state.gradient.iter().zip(&masses);
@@ -977,30 +1005,39 @@ impl Molecule {
                 .map(|(g, mass)| g / mass.sqrt())
                 .collect::<Vec<f64>>()
         });
-        if exact_dot_f64(&slopes[0], &slopes[1]) >= 0.0 {
-            return None;
-        }
-        let mut levels = engines.straight.borrow_mut();
-        let has = |levels: &StraightLevels| levels.rates.iter().any(|(own, _)| *own == beta);
+        (exact_dot_f64(&slopes[0], &slopes[1]) < 0.0).then_some(engines)
+    }
+
+    /// The rate at `beta` among those in `known`, which `make` has for all temperatures of the run.
+    pub(super) fn known_levels(
+        &self,
+        known: &RefCell<Option<Result<LevelRates, SiError>>>,
+        beta: f64,
+        make: impl FnOnce(&[f64]) -> Result<LevelRates, SiError>,
+    ) -> Option<(usize, Result<OfLevels, SiError>)> {
+        let mut levels = known.borrow_mut();
+        let has = |levels: &LevelRates| levels.rates.iter().any(|(own, _)| *own == beta);
         if !matches!(&*levels, Some(Err(_))) && !levels.iter().flatten().any(has) {
+            let engines = self.engines.as_ref()?;
             let mut betas = engines.betas.borrow().clone();
             if !betas.contains(&beta) {
                 betas = vec![beta];
             }
-            let found = self.levels_on(engines, (axis, order), [minimum, crossing], &betas);
-            *levels = Some(found);
+            *levels = Some(make(&betas));
         }
         match levels.as_ref()? {
-            Ok(levels) => {
-                let rate = levels.at(beta)?;
-                let rate = rate.map(|own| {
-                    let [bends, degree, end] = own.parts;
-                    [own.log, bends, degree, end]
-                });
-                Some((levels.energies, rate))
-            }
+            Ok(levels) => Some((levels.energies, levels.at(beta)?)),
             Err(error) => Some((0, Err(error.clone()))),
         }
+    }
+
+    fn straight_levels(&self, beta: f64) -> Option<(usize, Result<OfLevels, SiError>)> {
+        let engines = self.engines_of_three()?;
+        let (axis, order, minimum) = on_axis(&self.minimum, None)?;
+        let (_, _, crossing) = on_axis(&self.crossing, Some(order))?;
+        self.known_levels(&engines.straight, beta, |betas| {
+            self.levels_on(engines, (axis, order), [minimum, crossing], betas)
+        })
     }
 
     /// Whether three atoms are on a line at the minimum and at the crossing point.
@@ -1010,7 +1047,7 @@ impl Molecule {
     }
 
     /// A product with a minimum has separate levels, and the molecule comes back from them.
-    fn require_free_product(&self, engines: &Engines) -> Result<(), SiError> {
+    pub(super) fn require_free_product(&self, engines: &Engines) -> Result<(), SiError> {
         let masses = coordinate_masses(&self.masses_amu);
         match engines.product_holds(&self.crossing, &masses, &mut Cost::default()) {
             true => Err(SiError::value(
@@ -1027,7 +1064,7 @@ impl Molecule {
         (axis, mut order): ([f64; 3], [usize; 3]),
         [mut minimum, mut crossing]: [[f64; 2]; 2],
         betas: &[f64],
-    ) -> Result<StraightLevels, SiError> {
+    ) -> Result<LevelRates, SiError> {
         self.require_free_product(engines)?;
         let mut axis = axis;
         let longer = [0, 1].map(|i| (crossing[i] - minimum[i]).abs());
@@ -1077,59 +1114,75 @@ impl Molecule {
             Ok(energy - engines.zero)
         };
         let _one_thread = BlasThreadScope::new(1);
-        StraightLevels::new(line, betas, &mut ask)
+        LevelRates::of_a_line(line, betas, &mut ask)
     }
 }
 
 impl GoldenRecord {
     /// The row with the rate from the levels in place of the instanton, or with the reason why the
-    /// levels have none. `log` and the parts of the error are those of [`Molecule::straight_levels`],
-    /// and `more` is what the row adds to both.
-    pub(super) fn with_straight_levels(
+    /// levels have none. `more` is what the row adds to `ln k` and to its error.
+    pub(super) fn with_level_rate(
         self,
-        (energies, found): (usize, Result<[f64; 4], SiError>),
+        is_bent: bool,
+        (energies, found): (usize, Result<OfLevels, SiError>),
         more: [f64; 2],
         warning: Option<String>,
     ) -> Self {
-        let [own, bends, degree, end] = match found {
+        let put = |row: Self, levels: LevelsRecord| match is_bent {
+            true => Self {
+                bent_levels: Some(levels),
+                ..row
+            },
+            false => Self {
+                straight_levels: Some(levels),
+                ..row
+            },
+        };
+        let found = match found {
             Ok(found) => found,
             Err(error) => {
-                return Self {
-                    straight_levels: Some(StraightLevelsRecord {
-                        refusal: Some(crate::golden_workflow::refused(&error)),
-                        ..StraightLevelsRecord::default()
-                    }),
-                    ..self
+                let refusal = Some(crate::golden_workflow::refused(&error));
+                let levels = LevelsRecord {
+                    refusal,
+                    ..LevelsRecord::default()
                 };
+                return put(self, levels);
             }
         };
-        let log = own + more[0];
+        let log = found.log + more[0];
         let rate = exp_certified(log);
-        let beside = StraightLevelsRecord {
+        let [fewer, degree, end] = found.parts;
+        let beside = LevelsRecord {
             ln_instanton_rate: self.ln_rate,
             ln_instanton_rate_error: self.ln_rate_error,
             instanton_status: Some(self.status),
             instanton_warning: self.warning,
             instanton_refusal: self.refusal,
             energies: Some(energies),
-            ln_change_by_bends: Some(bends),
+            ln_change_by_bends: (!is_bent).then_some(fewer),
+            ln_change_by_basis: is_bent.then_some(fewer),
             ln_change_by_degree: Some(degree),
             ln_change_by_end: Some(end),
+            ln_turn: found.rotation,
             refusal: None,
         };
-        Self {
+        let row = Self {
             status: "ok",
             rate_per_s: Some(rate),
             ln_rate: Some(log),
-            ln_rate_error: Some(LEAST_ERROR + bends + degree + end + more[1]),
+            ln_rate_error: Some(found.error() + more[1]),
             ln_rate_range: None,
             ratio_to_classical: self.classical_rate_per_s.map(|classical| rate / classical),
             warning,
             refusal: None,
-            straight_levels: Some(beside),
             ..self
-        }
-        .with_a_number()
+        };
+        put(row, beside).with_a_number()
+    }
+
+    /// The levels of a straight or a bent molecule of three atoms.
+    pub(in crate::golden_workflow) fn levels_of_three(&self) -> Option<&LevelsRecord> {
+        self.straight_levels.as_ref().or(self.bent_levels.as_ref())
     }
 }
 

@@ -797,7 +797,7 @@ impl WeakLimit {
         let sum = record.state_sum.as_ref();
         let sum = sum.filter(|sum| sum.refusal.is_none());
         let of_bond = record.level_mean.as_ref();
-        let straight = record.straight_levels.as_ref();
+        let straight = record.levels_of_three();
         let straight = straight.filter(|levels| levels.refusal.is_none());
         let method = match (of_bond.is_some() || straight.is_some(), sum) {
             (true, _) => "levels",

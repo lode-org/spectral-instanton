@@ -36,6 +36,8 @@ const SETTLED: f64 = 3e-3;
 const SETTLED_AT_MOST: f64 = 3e-2;
 /// Number of the coldest temperature.
 const COLDEST: i32 = 12;
+/// Colder temperatures that a search goes on to from an energy below the lowest level.
+const FURTHER: i32 = 4;
 /// Highest temperature of a path in kelvin.
 const HOTTEST: f64 = 3e4;
 /// Part of `F` above the lowest level from which on steepest descent has the rest.
@@ -419,27 +421,18 @@ pub(super) struct LowestLevels {
 
 impl LowestLevels {
     pub fn separate(nodes: &mut ThermalNodes<'_>, rotation: Rotation) -> Result<Self, String> {
-        let Settled {
-            step: coldest,
-            change,
-            nodes: [colder, cold],
-        } = settled(nodes)?;
+        let settled = settled(nodes)?;
+        let (coldest, energy, change) = (settled.step, settled.energy, settled.change);
         let whole_time = (coldest - 2..=coldest)
             .all(|step| nodes.at(step).is_ok_and(|node| node.log_factor.is_some()));
         let factor = |node: &ThermalNode| node.log_factor.filter(|_| whole_time).unwrap_or(0.0);
         let vibrational = |node: &ThermalNode| node.log + factor(node);
-        let (warm_beta, cold_beta) = (nodes.beta(coldest - 1), nodes.beta(coldest));
-        let energy = (vibrational(&cold) - vibrational(&colder)) / (cold_beta - warm_beta);
-        let between = cold_beta - warm_beta;
+        let cold_beta = nodes.beta(coldest);
+        let of_energy = settled.energy_error(nodes.noise_of_zero);
         // An error of the energy from which all paths count is in no weight.
-        let energy_error = |noise_of_zero: f64| {
-            let of_noise = blue_norm2(&[colder.noise, cold.noise]) / between;
-            (colder.error + cold.error) / between
-                + change / warm_beta
-                + noise_bar(&[of_noise, noise_of_zero])
-        };
-        let of_weight = colder.error + energy_error(0.0) * cold_beta + noise_bar(&[colder.noise]);
-        let of_energy = energy_error(nodes.noise_of_zero);
+        let without_zero = settled.energy_error(0.0);
+        let [colder, cold] = settled.nodes;
+        let of_weight = colder.error + without_zero * cold_beta + noise_bar(&[colder.noise]);
         let from_floor = nodes.floor.map_or(0.0, |floor| (energy - floor).abs());
         // The coldest path does not tell a level at this distance from the one found, so the weight
         // is that of both.
@@ -716,35 +709,66 @@ impl LowestLevels {
 struct Settled {
     /// Number of the coldest one.
     step: i32,
+    energy: f64,
     /// What colder paths can still change of the energy, over `k_B T` at the temperature before it.
     change: f64,
     /// At the coldest temperature and at the one before it.
     nodes: [ThermalNode; 2],
+    betas: [f64; 2],
+}
+
+impl Settled {
+    /// Error of the energy by the paths, by what colder ones can still change and by the noise, with
+    /// this standard deviation of the energy from which all paths count.
+    fn energy_error(&self, noise_of_zero: f64) -> f64 {
+        let ([colder, cold], [cold_beta, warm_beta]) = (&self.nodes, self.betas);
+        let between = cold_beta - warm_beta;
+        let of_noise = blue_norm2(&[colder.noise, cold.noise]) / between;
+        (colder.error + cold.error) / between
+            + self.change / warm_beta
+            + noise_bar(&[of_noise, noise_of_zero])
+    }
 }
 
 /// The search ends where the energy no longer changes, or where the noise of the engine hides the
 /// change. The change falls and its noise rises from one temperature to the next, so no colder path
 /// would show it again. What is hidden is at most the change with its noise, and not more than the
 /// last change that was above the noise.
+///
+/// The energy can also stand still where it turns, in a dip of the rate. There it can be below the
+/// lowest level, and the search goes on to [`FURTHER`] colder temperatures. Without a level there,
+/// it ends at the first such place.
 fn settled(nodes: &mut ThermalNodes<'_>) -> Result<Settled, String> {
     let mut seen = f64::INFINITY;
+    let mut below: Option<Settled> = None;
     for step in nodes.start + 2..=COLDEST {
+        if below
+            .as_ref()
+            .is_some_and(|first| step > first.step + FURTHER)
+        {
+            break;
+        }
         let [a, b, c] = [step - 2, step - 1, step].map(|step| nodes.beta(step));
         let [hot, middle, cold] = [step - 2, step - 1, step].map(|step| nodes.at(step).cloned());
-        // The temperatures before number zero only save time.
-        if step < 2 && [&hot, &middle, &cold].iter().any(|node| node.is_err()) {
-            continue;
+        if [&hot, &middle, &cold].iter().any(|node| node.is_err()) {
+            if below.is_some() {
+                break;
+            }
+            // The temperatures before number zero only save time.
+            if step < 2 {
+                continue;
+            }
         }
         let (hot, middle, cold) = (hot?, middle?, cold?);
-        let nodes = [&hot, &middle, &cold];
-        let whole_time = nodes.iter().all(|node| node.log_factor.is_some());
+        let three = [&hot, &middle, &cold];
+        let whole_time = three.iter().all(|node| node.log_factor.is_some());
         let log =
             |node: &ThermalNode| node.log + node.log_factor.filter(|_| whole_time).unwrap_or(0.0);
         let energies = [
             (log(&hot) - log(&middle)) / (b - a),
             (log(&middle) - log(&cold)) / (c - b),
         ];
-        let errors = nodes
+        let errors = three
             .map(|node| node.error)
             .into_iter()
             .filter(|error| error.is_finite());
@@ -758,13 +782,26 @@ fn settled(nodes: &mut ThermalNodes<'_>) -> Result<Settled, String> {
         let hidden = noise.is_finite() && change < noise;
         if change < allowed || hidden {
             let noise = if noise.is_finite() { noise } else { 0.0 };
-            return Ok(Settled {
+            let found = Settled {
                 step,
+                energy: energies[1],
                 change: change.max(seen.min(change + noise)),
                 nodes: [cold, middle],
-            });
+                betas: [c, b],
+            };
+            let under = nodes.floor.map_or(0.0, |floor| floor - found.energy);
+            if under > found.energy_error(nodes.noise_of_zero) {
+                below.get_or_insert(found);
+                seen = f64::INFINITY;
+            } else {
+                return Ok(found);
+            }
+        } else {
+            seen = change;
         }
-        seen = change;
+    }
+    if let Some(first) = below {
+        return Ok(first);
     }
     let kelvin = 1.0 / (KB_HARTREE * nodes.beta(COLDEST));
     Err(format!(
@@ -1030,6 +1067,36 @@ mod tests {
             "{error} {distance}"
         );
         assert_eq!(level.ln_weight_error, None);
+        // No colder path has a higher energy, so the first place where it settled stays.
+        let mut without_floor = self::nodes(ladder);
+        let same = LowestLevels::separate(&mut without_floor, Rotation::Without).unwrap();
+        assert_eq!(same.sharp(1.0)[0].energy_kcal_mol, level.energy_kcal_mol);
+        let more = nodes.solved.len() - without_floor.solved.len();
+        assert_eq!(more, FURTHER as usize);
+    }
+
+    /// The rate can have a dip in which its energy turns below the lowest level. Two pairs of
+    /// temperatures around that place have the same energy.
+    #[test]
+    fn a_search_does_not_end_where_the_energy_turns_below_the_lowest_level() {
+        let depth = 1.2e-3;
+        let mut turned = 0;
+        for part in 0..2000 {
+            let place = FIRST_QUANTA / QUANTA[0] * 2f64.powf(1.0 + part as f64 / 4000.0);
+            let width = 0.4 * place;
+            let log = |beta: f64| {
+                WEIGHT.ln() - beta * LEVEL + depth * width * ((beta - place) / width).tanh()
+            };
+            let mut without_floor = nodes(log);
+            let first = settled(&mut without_floor).unwrap();
+            turned += usize::from(LEVEL - first.energy > 0.5 * depth);
+            let mut nodes = nodes(log).with_floor(LEVEL);
+            let found = settled(&mut nodes).unwrap();
+            let miss = (found.energy - LEVEL).abs();
+            assert!(miss <= found.energy_error(0.0), "{part}: {miss}");
+            assert!(found.step <= first.step + FURTHER);
+        }
+        assert!(turned > 0);
     }
 
     /// The levels at a minimum and those from the paths differ by the rounding of an engine.

@@ -178,6 +178,10 @@ impl FourthOrders {
         beta: f64,
         integrated: bool,
     ) -> Self {
+        // The integral over all angles has every order.
+        if near_line.over_all_angles {
+            return Self::default();
+        }
         let factors = [near_line.reactant, near_line.crossing];
         let mut changes = [None; 2];
         let (mut sum, mut sizes) = (0.0, 0.0);
@@ -232,11 +236,13 @@ pub(super) fn is_doubtful(orders: &[Option<FourthOrder>; 2], beta: f64) -> bool 
     orders.any(|order| order.is_doubtful(beta))
 }
 
-/// What a row says about the bends of its linear structures. `largest` has the largest error.
+/// What a row says about the bends of its linear structures. `largest` has the largest error. The
+/// row `has_error` or has none.
 pub(super) fn warning(
     orders: &[Option<FourthOrder>; 2],
     largest: Option<FourthOrders>,
     beta: f64,
+    has_error: bool,
 ) -> Option<String> {
     let places = || ["reactant", "crossing point"].into_iter().zip(orders);
     let doubtful = places().find_map(|(place, order)| match order {
@@ -271,17 +277,25 @@ pub(super) fn warning(
         } else {
             "lets the energy fall along the bend, so its change of ln k has no value".into()
         };
+        let error = if has_error {
+            "the error does"
+        } else {
+            "the row has no error"
+        };
         Some(format!(
             "energies along the bends of the linear molecule have a fourth order, which {change}. \
-             The rate does not have it, and the error does"
+             The rate does not have it, and {error}"
         ))
     };
     let unknown = || {
         let unknown = |order: &FourthOrder| !matches!(order, FourthOrder::Known(_));
         orders.iter().flatten().any(unknown).then(|| {
-            "the fourth order of the bends of a linear structure is not known, so the error of the \
-             rate can miss its part"
-                .to_string()
+            let misses = if has_error {
+                "the error of the rate can miss its part"
+            } else {
+                "the rate misses its part. The row has no error"
+            };
+            format!("the fourth order of the bends of a linear structure is not known, so {misses}")
         })
     };
     doubtful.or_else(|| joined(known().into_iter().chain(unknown())))
@@ -495,7 +509,8 @@ mod tests {
         assert_eq!(far.log_change(0.25), bends(2e-3).log_change(0.25));
     }
 
-    /// Files leave open what a difference of the curvatures is, and energies do not.
+    /// Files leave open what a difference of the curvatures is, and energies do not. The warning
+    /// speaks of an error only in a row that has one.
     #[test]
     fn a_fourth_order_is_in_the_error_only_where_it_is_known_or_small() {
         let none = NearLine::default();
@@ -504,7 +519,7 @@ mod tests {
             let found = FourthOrders::new(&orders, &none, BETA, false);
             (
                 found,
-                warning(&orders, Some(found), BETA),
+                warning(&orders, Some(found), BETA, found.ln_error.is_finite()),
                 is_doubtful(&orders, BETA),
             )
         };
@@ -529,7 +544,12 @@ mod tests {
         assert!((equal.ln_error / size - 2.0 * UNSURE).abs() < 1e-12);
         assert!(says.unwrap().contains("crossing point"));
         let (falls, says, _) = at(&FourthOrder::Known(vec![bends(-1.0)]));
-        assert!(falls.is_large() && says.unwrap().contains("no value"));
+        assert!(falls.is_large());
+        let says = says.unwrap();
+        assert!(
+            says.contains("no value") && says.ends_with("and the row has no error"),
+            "{says}"
+        );
         let (zero, says, _) = at(&FourthOrder::Known(vec![bends(0.0)]));
         assert!(zero.ln_error == 0.0 && says.is_none());
         let failed = [
@@ -537,10 +557,27 @@ mod tests {
             Some(FourthOrder::Known(vec![bends(3.0)])),
         ];
         let found = FourthOrders::new(&failed, &none, BETA, false);
-        let says = warning(&failed, Some(found), BETA).unwrap();
+        let [with, without] =
+            [true, false].map(|has_error| warning(&failed, Some(found), BETA, has_error).unwrap());
+        for says in [&with, &without] {
+            assert!(
+                !says.contains("reactant") && says.contains("not known"),
+                "{says}"
+            );
+        }
+        for says in ["and the error does", "the error of the rate can miss"] {
+            assert!(with.contains(says), "{with}");
+            assert!(!without.contains(says), "{without}");
+        }
+        assert!(!with.contains("no error"), "{with}");
+        assert_eq!(
+            without.matches("the row has no error").count(),
+            1,
+            "{without}"
+        );
         assert!(
-            !says.contains("reactant") && says.contains("not known"),
-            "{says}"
+            without.contains("misses its part. The row has no error"),
+            "{without}"
         );
     }
 

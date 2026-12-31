@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use libloading::{Library, Symbol};
 
 use crate::error::SiError;
+use crate::gpridge_abi;
 
 /// How a Gaussian process chooses the rows of a refit.
 ///
@@ -86,9 +87,7 @@ pub enum RefitPolicy {
     /// the default model), or a row whose variance or posterior bar cannot be
     /// judged, refits cold on every row. The bar is `sigmas` times the square
     /// root of the variance; a product that is not finite does not accept the
-    /// row. `sigmas` is the caller's: this crate keeps no floor. Needs
-    /// gpridge C ABI 1.13, checked with `gpr_abi_check` when the policy is
-    /// chosen.
+    /// row. `sigmas` is the caller's: this crate keeps no floor.
     Judged { sigmas: f64 },
 }
 
@@ -167,7 +166,7 @@ pub struct GpAtomsSpec {
     pub fixed_tail: Vec<f64>,
 }
 
-/// `gpr_atoms_config_t` of `gpr/capi/gpr_optim_c.h` (ABI 1.12), field for field.
+/// `gpr_atoms_config_t` of `gpr/capi/gpridge_c.h` (ABI 1.12), field for field.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct GprAtomsConfig {
@@ -179,7 +178,7 @@ struct GprAtomsConfig {
     actdist_fro: f64,
 }
 
-/// `gpr_model_config_t` of `gpr/capi/gpr_optim_c.h`, field for field.
+/// `gpr_model_config_t` of `gpr/capi/gpridge_c.h`, field for field.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct GprModelConfig {
@@ -219,14 +218,6 @@ const GPR_ERR_UNSUPPORTED: c_int = -10;
 /// gpr_hssvd_backend_t: 0 keeps the library default (HS-SVD), 1 selects
 /// HS-SVD, 2 selects the Cholesky posterior.
 const GPR_HSSVD_BACKEND_CHOLESKY: c_int = 2;
-const GPR_C_ABI_MAJOR: c_int = 1;
-/// Minimum required ABI minor: `GprModelConfig` includes the trailing
-/// `use_hssvd_backend` field introduced in gpridge C ABI 1.18.
-const GPR_C_ABI_MINOR: c_int = 18;
-const GPRIDGE_REVISION: &str = "6307825d3e56e0e4cb0c5ad55f106f312bbe2808";
-/// The ABI minor that publishes `gpr_model_append_fixed_checked`, the call
-/// [`RefitPolicy::Judged`] appends with (gpridge develop, ABI 1.13).
-const GPR_C_ABI_JUDGE_MINOR: c_int = 13;
 
 fn validate_model_config(cfg: &GprModelConfig) -> Result<(), SiError> {
     let floats = [
@@ -342,8 +333,6 @@ type ModelPredictBatchChecked = unsafe extern "C" fn(
     c_int,
 ) -> c_int;
 type ModelNObservations = unsafe extern "C" fn(*mut c_void) -> c_int;
-type AbiVersion = unsafe extern "C" fn(*mut c_int, *mut c_int);
-type AbiCheck = unsafe extern "C" fn(c_int, c_int) -> c_int;
 type LastError = unsafe extern "C" fn() -> *const c_char;
 type ModelMeanHessianBatchChecked = unsafe extern "C" fn(
     *mut c_void,
@@ -401,7 +390,7 @@ pub struct GprRuntimeInfo {
     pub has_trace_variance: bool,
 }
 
-/// The calls of [`RefitPolicy::Judged`], looked up after the ABI gate.
+/// The calls of [`RefitPolicy::Judged`], looked up when the policy is chosen.
 #[derive(Clone, Copy)]
 struct JudgeApi {
     predict_batch_checked: ModelPredictBatchChecked,
@@ -455,22 +444,9 @@ struct Capi {
 
 impl Capi {
     fn open(path: &Path) -> Result<Self, SiError> {
-        let lib = unsafe { Library::new(path) }
-            .map_err(|e| SiError::runtime(format!("gpridge C API {}: {e}", path.display())))?;
+        let lib = gpridge_abi::open(path, gpridge_abi::Uses::Model)?;
         unsafe {
-            let abi_check: AbiCheck = sym(&lib, b"gpr_abi_check\0")?;
             let last_error: LastError = sym(&lib, b"gpr_last_error\0")?;
-            if abi_check(GPR_C_ABI_MAJOR, GPR_C_ABI_MINOR) != GPR_SUCCESS {
-                let pointer = last_error();
-                let message = if pointer.is_null() {
-                    "gpr_last_error returned null".into()
-                } else {
-                    CStr::from_ptr(pointer).to_string_lossy()
-                };
-                return Err(SiError::runtime(format!(
-                    "gpridge {GPRIDGE_REVISION} C ABI {GPR_C_ABI_MAJOR}.{GPR_C_ABI_MINOR}: {message}"
-                )));
-            }
             Ok(Self {
                 atoms_create: sym(&lib, b"gpr_atoms_create\0").ok(),
                 atoms_create_simple: sym(&lib, b"gpr_atoms_create_simple\0")?,
@@ -523,27 +499,13 @@ impl Capi {
         }
     }
 
-    /// Gate on the loaded library's own ABI, then look up the calls the judged
-    /// policy needs. Nothing is looked up on a library that fails the gate.
+    /// Look up the calls of the judged policy, which every library that `open`
+    /// accepts has.
     fn enable_judging(&mut self) -> Result<(), SiError> {
-        self.enable_judging_from(GPR_C_ABI_MAJOR, GPR_C_ABI_JUDGE_MINOR)
-    }
-
-    fn enable_judging_from(&mut self, major: c_int, minor: c_int) -> Result<(), SiError> {
         if self.judge.is_some() {
             return Ok(());
         }
         unsafe {
-            let abi_check: AbiCheck = sym(&self._lib, b"gpr_abi_check\0")?;
-            if abi_check(major, minor) != GPR_SUCCESS {
-                let abi_version: AbiVersion = sym(&self._lib, b"gpr_abi_version\0")?;
-                let (mut loaded_major, mut loaded_minor) = (0, 0);
-                abi_version(&mut loaded_major, &mut loaded_minor);
-                return Err(SiError::runtime(format!(
-                    "RefitPolicy::Judged needs gpridge C ABI {major}.{minor}; the library is {loaded_major}.{loaded_minor}: {}",
-                    self.error()
-                )));
-            }
             self.judge = Some(JudgeApi {
                 predict_batch_checked: sym(&self._lib, b"gpr_model_predict_batch_checked\0")?,
                 append_fixed_checked: sym(&self._lib, b"gpr_model_append_fixed_checked\0")?,
@@ -1083,7 +1045,7 @@ impl<O: Pes> GpCurvaturePes<O> {
 
     /// Choose how the model follows new rows. [`RefitPolicy::Judged`] is an
     /// error when `sigmas` is not a positive finite number, or when the loaded
-    /// gpridge does not pass the ABI gate for the calls it needs.
+    /// gpridge lacks the calls it needs.
     pub fn with_refit_policy(mut self, policy: RefitPolicy) -> Result<Self, SiError> {
         if let RefitPolicy::Judged { sigmas } = policy {
             if !(sigmas.is_finite() && sigmas > 0.0) {
@@ -3549,7 +3511,7 @@ mod tests {
         )
         .expect("gpridge")
         .with_refit_policy(policy)
-        .expect("the gpridge under test passes the ABI gate");
+        .expect("the gpridge under test has the calls");
         // A judged fit selects the Cholesky factor. The default keeps none.
         if !cholesky {
             let select = pes.capi.model_set_hssvd_backend.expect("symbol");
@@ -3628,48 +3590,10 @@ mod tests {
 
     #[test]
     #[ignore = "needs GPR_CAPI"]
-    fn the_abi_gate_names_both_versions_and_loads_no_call_below_the_required_minor() {
-        let library = library();
-        let mut capi = Capi::open(&library).expect("library");
-        let (mut major, mut minor) = (0, 0);
-        unsafe {
-            let version: AbiVersion = sym(&capi._lib, b"gpr_abi_version\0").expect("symbol");
-            version(&mut major, &mut minor);
-        }
-        assert_eq!(major, GPR_C_ABI_MAJOR);
-        let refused = capi
-            .enable_judging_from(major, minor + 1)
-            .expect_err("a minor above the library's");
-        let message = refused.to_string();
-        assert!(matches!(refused, SiError::Runtime(_)));
-        assert!(
-            message.contains(&format!("{major}.{}", minor + 1)),
-            "{message}"
-        );
-        assert!(message.contains(&format!("{major}.{minor}")), "{message}");
-        assert!(capi.judge.is_none(), "nothing is looked up past the gate");
-        assert!(capi.enable_judging_from(major + 1, 0).is_err());
+    fn the_judged_policy_finds_its_calls_in_the_library() {
+        let mut capi = Capi::open(&library()).expect("library");
         assert!(capi.judge.is_none());
-        capi.enable_judging_from(major, minor)
-            .expect("the library's own version");
-        assert!(capi.judge.is_some());
-    }
-
-    #[test]
-    #[ignore = "needs GPR_CAPI"]
-    fn the_judged_policy_passes_the_gate_on_a_library_that_publishes_the_append() {
-        let library = library();
-        let mut capi = Capi::open(&library).expect("library");
-        let (mut major, mut minor) = (0, 0);
-        unsafe {
-            let version: AbiVersion = sym(&capi._lib, b"gpr_abi_version\0").expect("symbol");
-            version(&mut major, &mut minor);
-        }
-        assert!(
-            minor >= GPR_C_ABI_JUDGE_MINOR,
-            "the library under test is {major}.{minor}, below the {GPR_C_ABI_JUDGE_MINOR} that publishes the append"
-        );
-        capi.enable_judging().expect("gate");
+        capi.enable_judging().expect("calls");
         assert!(capi.judge.is_some());
     }
 

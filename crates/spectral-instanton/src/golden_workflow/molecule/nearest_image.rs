@@ -136,6 +136,46 @@ impl Equal {
     }
 }
 
+/// A structure with other numbers of its equal atoms, in the mirror where `side` is -1.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Image {
+    /// The atom of the structure in each place.
+    order: Vec<usize>,
+    side: f64,
+    /// The image, laid on the hop.
+    pub laid: Vec<f64>,
+}
+
+impl Image {
+    fn sign(&self, k: usize) -> f64 {
+        if k % 3 == 0 {
+            self.side
+        } else {
+            1.0
+        }
+    }
+
+    fn source(&self, k: usize) -> usize {
+        3 * self.order[k / 3] + k % 3
+    }
+
+    /// Coordinates or a gradient of the structure for the image, in the orientation of the
+    /// structure.
+    pub fn of(&self, x: &[f64]) -> Vec<f64> {
+        let places = 0..x.len();
+        places.map(|k| self.sign(k) * x[self.source(k)]).collect()
+    }
+
+    /// The same for a Hessian.
+    pub fn of_hessian(&self, hessian: &[f64]) -> Vec<f64> {
+        let n = 3 * self.order.len();
+        let row = |k: usize| self.of(&hessian[n * self.source(k)..][..n]);
+        (0..n)
+            .flat_map(|k| row(k).into_iter().map(move |h| self.sign(k) * h))
+            .collect()
+    }
+}
+
 /// The image of the structure `x` with the atomic masses `own` that lies nearest to `hop` with the
 /// atomic masses `masses`, by the mass-weighted distance after both are laid on each other. Its
 /// atoms have the order of the hop. `None` when no image is nearer than `x` itself.
@@ -143,7 +183,7 @@ pub(super) fn nearest_image(
     elements: &[String],
     [x, own]: [&[f64]; 2],
     [hop, masses]: [&[f64]; 2],
-) -> Option<Vec<f64>> {
+) -> Option<Image> {
     let atoms = elements.len();
     // Two atoms that trade places are a turned molecule.
     if atoms < 3 {
@@ -187,7 +227,11 @@ pub(super) fn nearest_image(
                     let apart = laid(&mut image);
                     if apart < nearest {
                         nearest = apart;
-                        found = Some(image.clone());
+                        found = Some(Image {
+                            order: order.clone(),
+                            side,
+                            laid: image.clone(),
+                        });
                     }
                     for (place, atom) in order.iter().enumerate() {
                         let laid = point(&image, place);
@@ -287,7 +331,19 @@ mod tests {
                 .fold(f64::INFINITY, f64::min);
             let found = nearest_image(&elements, [&x, &masses], [&hop, &masses]);
             changed += usize::from(found.is_some());
-            let found = apart(found.as_deref().unwrap_or(&x));
+            if let Some(image) = &found {
+                // Only the orientation is another one.
+                assert!((apart(&image.of(&x)) - apart(&image.laid)).abs() < 1e-5 * nearest);
+                let outer: Vec<f64> = x
+                    .iter()
+                    .flat_map(|a| x.iter().map(move |b| a * b))
+                    .collect();
+                let own = image.of(&x);
+                let expected = own.iter().flat_map(|a| own.iter().map(move |b| a * b));
+                let hessian = image.of_hessian(&outer);
+                assert!(hessian.into_iter().eq(expected), "{case}");
+            }
+            let found = apart(found.as_ref().map_or(&x[..], |image| &image.laid[..]));
             assert!(
                 (found - nearest).abs() < 1e-5 * nearest,
                 "{case}: {found} {nearest}"
@@ -318,7 +374,9 @@ mod tests {
         let x = [0.0, 0.0, 0.0, 1.8, 0.0, 0.0, -0.5, 2.6, 0.0];
         let (own, masses) = ([16.0, 1.0, 2.0], [16.0, 2.0, 1.0]);
         let hop = [0.0, 0.0, 0.0, 1.9, 0.0, 0.0, -0.5, 2.5, 0.0];
-        let found = nearest_image(&elements, [&x, &own], [&hop, &masses]).unwrap();
+        let found = nearest_image(&elements, [&x, &own], [&hop, &masses])
+            .unwrap()
+            .laid;
         let bond = |atom: usize| square(point(&found, 0), point(&found, atom)).sqrt();
         assert!((bond(1) - 2.6_f64.hypot(0.5)).abs() < 1e-12, "{}", bond(1));
         assert!((bond(2) - 1.8).abs() < 1e-12, "{}", bond(2));

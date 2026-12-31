@@ -16,8 +16,9 @@ use rgsafemath_core::{exp_certified, ln_certified};
 use super::fixed_energy::NoResult;
 
 /// Most that the logarithm of the ratio and the error of the path lack of the miss. It is chosen
-/// and not derived: in 268 rows of models of three atoms with a known rate it was 0.066.
-const REST: f64 = 0.07;
+/// and not derived: in 268 rows of models of three atoms with a known rate it was 0.066, and at a
+/// fixed energy 0.016 in 232 rows.
+pub(super) const REST: f64 = 0.07;
 /// Factor between the instanton and the integral, in either direction, from which on the instanton
 /// is no rate. On cooling from 80 to 50 K such a one rose by 200 times where the exact rate is flat.
 pub(super) const USELESS: f64 = 10.0;
@@ -36,6 +37,14 @@ impl Miss {
     /// The part of the error of `ln k`.
     pub fn log_error(self) -> f64 {
         REST + self.log_ratio.map_or(0.0, f64::abs)
+    }
+
+    /// Without the part `known` of the ratio, which the rate has from elsewhere.
+    pub fn beside(self, known: f64) -> Self {
+        Self {
+            log_ratio: self.log_ratio.map(|ratio| ratio - known),
+            ..self
+        }
     }
 
     /// Refuses an instanton that is far from the integral.
@@ -77,6 +86,8 @@ mod tests {
         for ratio in [0.5, 2.0] {
             let known = miss(Some(ratio));
             assert!((known.log_error() - 2.0_f64.ln() - REST).abs() < 1e-15);
+            let without = known.beside(ratio.ln() + 0.01).log_error();
+            assert!((without - 0.01 - REST).abs() < 1e-15);
             assert!(known.require_rate().is_ok());
         }
         assert!(miss(None).require_rate().is_ok());

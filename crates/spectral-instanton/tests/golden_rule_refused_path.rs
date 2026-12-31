@@ -1,5 +1,6 @@
-//! `golden-rule` for bent molecules on engines whose path can have an unstable fluctuation. Such
-//! a path is refused, and the search has to go on to other paths without coming back to it.
+//! `golden-rule` for bent molecules whose path can have an unstable fluctuation. Such a path is
+//! refused, and the search has to go on to other paths without coming back to it. Most of these
+//! molecules are on engines, and the last one is from files.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -240,14 +241,18 @@ fn row(molecule: &Bent, temperature: f64) -> Value {
             engine = engine().display(),
         ),
     );
+    row_of(&place.join("config.toml"))
+}
+
+fn row_of(config: &Path) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("golden-rule")
-        .arg(place.join("config.toml"))
+        .arg(config)
         .output()
         .expect("run spectral-instanton");
     let errors = String::from_utf8_lossy(&output.stderr);
     let report: Value = serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|error| panic!("{}: {error}: {errors}", molecule.name));
+        .unwrap_or_else(|error| panic!("{}: {error}: {errors}", config.display()));
     report["results"][0].clone()
 }
 
@@ -297,26 +302,73 @@ fn another_path_still_gives_the_rate_after_a_refused_one() {
     };
     // It took 5 623 calls from the crossing point. The product has a shallow well there, and up to
     // 400 calls show whether it falls apart behind it.
-    assert_rate(&light(1.1), 600.0, 26.494_973_11, 1_480);
+    assert_rate(&light(1.1), 600.0, 26.494_973_11, 1_580);
     // It took 5 793 calls from the crossing point, and has the same shallow well.
-    assert_rate(&light(1.01), 900.0, 26.598_748_50, 1_580);
+    assert_rate(&light(1.01), 900.0, 26.598_748_50, 1_670);
 }
 
 /// The calls include 300 to 550 for the exact rate on the line to the hop.
 #[test]
 fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
     // Up to 24 of the calls look for a narrow feature next to the minimum.
+    // 120 to 330 try an integral over the bend. These rows have none, because along the bend of the
+    // crossing two unequal bonds get a lower energy than two equal ones.
     for (molecule, temperature, ln_rate, calls) in [
-        (M05, 1300.0, 22.869_332_10, 866),
-        (M09, 1000.0, 23.207_994_73, 854),
-        (M10, 1000.0, 24.613_266_61, 996),
-        (M11, 1520.0, 24.673_846_97, 798),
-        (M12, 1300.0, 23.417_442_07, 951),
-        (M13, 1000.0, 23.670_178_02, 900),
+        (M05, 1300.0, 22.869_332_10, 1_030),
+        (M09, 1000.0, 23.207_994_73, 1_010),
+        (M10, 1000.0, 24.613_266_61, 1_130),
+        (M11, 1520.0, 24.673_846_97, 930),
+        (M12, 1300.0, 23.417_442_07, 1_220),
+        (M13, 1000.0, 23.670_178_02, 1_240),
     ] {
         assert_rate(&molecule, temperature, ln_rate, calls);
     }
     // Rounding on the processor decides which geometries this fit of the surfaces takes, and that
     // moves the rate. A much tighter fit gives 22.866.
     assert_rate_within(&SPRINGS, 1000.0, 22.866, 0.03, 80);
+}
+
+/// The hydrogen atoms of H-Hg-H in a well with a second one behind a low barrier, from files. The
+/// search next to the harmonic path finds nothing on any mesh, and the one from the crossing point
+/// always ends on the same path. Up to 16 elements that takes eight times as long.
+#[test]
+fn files_end_at_a_path_that_a_finer_mesh_refuses_again() {
+    let place = Path::new(env!("CARGO_TARGET_TMPDIR")).join("refused-path-light-well");
+    std::fs::create_dir_all(&place).expect("create the directory");
+    let file = |state: &str| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("testdata/light_well_{state}.json"))
+    };
+    let config = place.join("config.toml");
+    let text = format!(
+        r#"
+            schema_version = 1
+            temperatures = [1000.0]
+            [system]
+            name = "light well"
+            [model]
+            kind = "molecule"
+            masses_amu = [1.008, 200.6, 1.008]
+            coupling_cm1 = 22.0
+            [model.surfaces]
+            kind = "quadratic"
+            minimum = {:?}
+            reactant = {:?}
+            product = {:?}
+        "#,
+        file("minimum"),
+        file("reactant"),
+        file("product"),
+    );
+    std::fs::write(&config, text).expect("write");
+    let row = row_of(&config);
+    assert_eq!(row["status"], "refused", "{row:#}");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("no rate on 8 elements, and more of them give the same path: "),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("golden_rule_refusal:orbit_index:even=1:odd=0"),
+        "{reason}"
+    );
 }

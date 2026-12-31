@@ -196,20 +196,25 @@ fn curves(name: &str, kind: &str, couplings: &str, bridge: &str) -> Output {
     curves_at(2.2, name, kind, couplings, bridge)
 }
 
-/// The same with the crossing of the outer states at this bond length.
-fn curves_at(crossing: f64, name: &str, kind: &str, couplings: &str, bridge: &str) -> Output {
-    let folder = folder(name);
-    let library = folder.join("curves.so");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgpot_two_curves.c");
+/// This engine of the fixtures as a library in the folder.
+fn build_engine(folder: &Path, library: &str, source: &str, define: Option<String>) {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
-        .arg(format!("-DCROSSING={crossing}"))
+        .args(define)
         .args(["-shared", "-fPIC", "-O1", "-o"])
-        .arg(&library)
-        .arg(&source)
+        .arg(folder.join(library))
+        .arg(fixtures.join(source))
         .arg("-lm")
         .status()
         .expect("run the C compiler");
     assert!(built.success());
+}
+
+/// The same with the crossing of the outer states at this bond length.
+fn curves_at(crossing: f64, name: &str, kind: &str, couplings: &str, bridge: &str) -> Output {
+    let folder = folder(name);
+    let define = format!("-DCROSSING={crossing}");
+    build_engine(&folder, "curves.so", "rgpot_two_curves.c", Some(define));
     for (file, bond) in [("minimum.xyz", 1.83), ("crossing.xyz", crossing)] {
         let [x, y, z] = [0.48, 0.6, 0.64].map(|part| part * bond * 0.529_177_210_903);
         std::fs::write(folder.join(file), format!("2\n\nO 0 0 0\nH {x} {y} {z}\n")).unwrap();
@@ -319,21 +324,288 @@ fn a_bridge_below_the_crossing_has_the_reactant_along_the_path() {
     }
 }
 
-/// The crossing is past the inflection of the Morse curve and the path stays on it for most of the
-/// time, so the quadratic surfaces of the crossing point have no closed path with these times.
+/// The crossing is past the inflection of the Morse curve. The search for a path from there runs away
+/// from the minimum, and the quadratic surfaces of the crossing point have a path that is far too
+/// fast.
 #[test]
 fn a_first_step_next_to_a_crossing_where_the_reactant_bends_down_is_known() {
     let bridge = "[model.bridge]\nengine = \"curves.so\"\nconfig = \"deep-bridge.txt\"";
-    let output = curves_at(2.9, "bends-down", "bridge", LEVELS, bridge);
-    // From the trace over both curves on a grid, by steepest descent over the real time.
-    let exact = [0.1167, 0.1167, 0.1222];
-    let through = report(&output);
-    for (row, exact) in through["results"].as_array().unwrap().iter().zip(exact) {
-        let first = number(row, "first_step_rate_per_s");
-        assert!((first / exact).ln().abs() < 0.1, "{first} {exact} {row:#}");
-        let warning = row["warning"].as_str().unwrap();
-        assert!(!warning.contains("first step to the bridge"), "{warning}");
+    // From the trace over both curves on a grid and over all rotations, by steepest descent over
+    // the real time.
+    for (crossing, exact) in [
+        (2.7, [1028.2, 1099.0, 1299.0]),
+        (2.9, [0.13724, 0.15037, 0.19493]),
+    ] {
+        let name = format!("bends-down-{crossing}");
+        let through = report(&curves_at(crossing, &name, "bridge", LEVELS, bridge));
+        for (row, exact) in through["results"].as_array().unwrap().iter().zip(exact) {
+            let first = number(row, "first_step_rate_per_s");
+            assert!((first / exact).ln().abs() < 0.1, "{first} {exact} {row:#}");
+            let warning = row["warning"].as_str().unwrap();
+            assert!(!warning.contains("first step to the bridge"), "{warning}");
+        }
     }
+}
+
+/// The path of the inverted first step and that of the second one leave the surfaces of the crossing
+/// point, and the reactant bends down there.
+#[test]
+fn both_steps_of_a_molecule_have_a_path_on_the_surfaces_of_their_engines() {
+    let bridge = "[model.bridge]\nengine = \"curves.so\"\nconfig = \"low-bridge.txt\"";
+    let through = report(&curves_at(2.5, "both-steps", "bridge", LEVELS, bridge));
+    // As above, with the trace of the first step continued past the end of the times.
+    let exact = [
+        (2.4718e-21, 1.9792e-21),
+        (2.4057e-10, 1.9221e-10),
+        (0.148_51, 0.118_40),
+    ];
+    for (row, exact) in through["results"].as_array().unwrap().iter().zip(exact) {
+        let first = number(row, "first_step_rate_per_s") / exact.0;
+        let both = number(row, "two_step_rate_per_s") / exact.1;
+        assert!(first.ln().abs() < 0.3, "{first} {row:#}");
+        assert!(both.ln().abs() < 0.3, "{both} {row:#}");
+        let warning = row["warning"].as_str().unwrap_or_default();
+        for text in [
+            "upper limit",
+            "step to the bridge is",
+            "step from the bridge is",
+        ] {
+            assert!(!warning.contains(text), "{warning}");
+        }
+    }
+}
+
+/// A carbon between a hydrogen and an oxygen with these masses, on engines of springs. The
+/// minimum and the crossing have the places of the hydrogen and of the oxygen in Angstrom.
+fn three_atoms(
+    name: &str,
+    [temperature, first_coupling, second_coupling]: [f64; 3],
+    masses: [f64; 3],
+    states: [(&str, &str); 3],
+    places: [(&str, &str, f64); 2],
+) -> Value {
+    let folder = folder(name);
+    build_engine(&folder, "springs.so", "rgpot_springs.c", None);
+    for (state, terms) in states {
+        std::fs::write(folder.join(format!("{state}.txt")), terms).unwrap();
+    }
+    for (file, hydrogen, oxygen) in places {
+        let text = format!("3\n\nH {hydrogen}\nC 0 0 0\nO 0 0 {oxygen}\n");
+        std::fs::write(folder.join(format!("{file}.xyz")), text).unwrap();
+    }
+    let config = folder.join("config.toml");
+    let text = format!(
+        "schema_version = 1\ntemperatures = [{temperature:?}]\n[system]\nname = \"three\"\n\
+         [model]\nkind = \"bridge\"\nmasses_amu = {masses:?}\n\
+         reactant_bridge_coupling_cm1 = {first_coupling}\n\
+         bridge_product_coupling_cm1 = {second_coupling}\n\
+         [model.surfaces]\nkind = \"rgpot\"\n\
+         minimum = \"minimum.xyz\"\ncrossing = \"crossing.xyz\"\n\
+         reactant = {{ engine = \"springs.so\", config = \"reactant.txt\" }}\n\
+         product = {{ engine = \"springs.so\", config = \"product.txt\" }}\n\
+         [model.bridge]\nengine = \"springs.so\"\nconfig = \"bridge.txt\"\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    report(&golden_rule(&config, &[]))["results"][0].clone()
+}
+
+/// The reactant is bent and the crossing point is straight. The second derivatives leave the bend
+/// of the crossing of the reactant and the bridge open, and that of the bridge is stiff.
+#[test]
+fn the_levels_of_a_straight_bridge_have_its_own_bend_in_their_upper_limit() {
+    let states = [
+        (
+            "reactant",
+            "morse 0 1 0.08759935311904214 1.3249355269083352 2.1\n\
+             morse 1 2 0.1491367016426918 1.2659317923532296 2.3\n\
+             cosine 0 1 2 0 0.20605384370343915 -0.6944939267844126\n",
+        ),
+        (
+            "bridge",
+            "energy 0.021559179986464158\n\
+             morse 0 1 0.09435676485982018 1.297344658862931 2.315729226309043\n\
+             morse 1 2 0.12697596066388683 1.2979503818425349 2.375016437045827\n\
+             cosine 0 1 2 0.035100094392710265 0.055155139401113384 -1\n",
+        ),
+        (
+            "product",
+            "energy 0.012883817299308223\n\
+             morse 0 1 0.2245016962459776 1.0876474914625807 2.291635793515813\n\
+             morse 1 2 0.17880415160769916 0.9555299711542441 2.381566529672065\n\
+             cosine 0 1 2 0.05982840077100468 0.036757069870018 -1\n",
+        ),
+    ];
+    let places = [
+        (
+            "minimum",
+            "0.7995587126191 0 -0.77177175424618",
+            1.2171075850769,
+        ),
+        ("crossing", "0 0 -1.19559478217113", 1.24337329831238),
+    ];
+    let row = three_atoms(
+        "limit-from-levels",
+        [2000.0, 7.717728404734452, 21.577686281983585],
+        [4000.0, 3000.0, 6400.0],
+        states,
+        places,
+    );
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("is an upper limit of it"), "{warning}");
+    // The classical rate over the two surfaces, which is exact for masses this large.
+    let over = number(&row, "first_step_rate_per_s") / 8.37e7;
+    assert!((1.0..100.0).contains(&over), "{over} {row:#}");
+}
+
+/// The straight reactant and the bridge meet only in a bent molecule. The path between them stays
+/// straight, and its hop goes out a little more with each Hessian: the changes of `ln k` fall below
+/// the bar while as much is still to come. The rate was 20 times above the classical one.
+#[test]
+fn a_first_step_whose_path_drifts_on_has_no_rate() {
+    let states = [
+        (
+            "reactant",
+            "morse 0 1 0.1914722588382301 1.1936561363037443 2.1\n\
+             morse 1 2 0.15425933749085433 1.1391871075265985 2.3\n\
+             cosine 0 1 2 0.07821220104878268 0.02522784152959137 -1\n",
+        ),
+        (
+            "bridge",
+            "energy 0.09516044157187695\n\
+             pull 0 1 -0.031869477709052074 2.8702645361361485\n\
+             spring 0 1 0.52918688553925 2.8702645361361485\n\
+             pull 1 2 -0.008821358546678818 2.381660285596168\n\
+             spring 1 2 0.4411595984149391 2.381660285596168\n\
+             cosine 0 1 2 0.04047899018068203 0.049552052861680594 -1\n",
+        ),
+        (
+            "product",
+            "energy 0.07043571098669545\n\
+             pull 0 1 -0.06253642149779073 2.8702645361361485\n\
+             spring 0 1 0.4811808307158493 2.8702645361361485\n\
+             pull 1 2 -0.016233100748960835 2.381660285596168\n\
+             spring 1 2 0.347517936122415 2.381660285596168\n\
+             cosine 0 1 2 0.07806087138826878 0.07025284437427082 -1\n",
+        ),
+    ];
+    let row = three_atoms(
+        "drifting-path",
+        [500.0, 12.594438217212298, 34.63406984952587],
+        [400.0, 4800.0, 6400.0],
+        states,
+        [
+            ("minimum", "0 0 -1.1112721428963", 1.2171075850769),
+            ("crossing", "0 0 -1.51887858178632", 1.26032034725022),
+        ],
+    );
+    assert!(row["first_step_rate_per_s"].is_null(), "{row:#}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("its rate still changes with each Hessian"),
+        "{warning}"
+    );
+}
+
+/// The bridge and the product slope the same way where they cross, and the quadratic surfaces there
+/// do not hold along the path of the second step.
+#[test]
+fn an_inverted_second_step_next_to_a_morse_curve_has_the_surfaces_of_its_engines() {
+    let folder = folder("inverted-on-engines");
+    build_engine(&folder, "curves.so", "rgpot_two_curves.c", None);
+    for (state, curve) in [
+        (
+            "reactant",
+            "own-morse 0 0.16134381784679333 1.1151638100880923 1.83",
+        ),
+        (
+            "product",
+            "own-parabola 0.009596433245503301 2.080687022928701 -0.06594669699314301 \
+             0.4807629747122259",
+        ),
+        (
+            "bridge",
+            "own-morse 0.0010205863797544822 0.14580451369198655 1.060548986336105 \
+             2.18769140940364",
+        ),
+    ] {
+        std::fs::write(folder.join(format!("{state}.txt")), curve).unwrap();
+    }
+    for (file, bond) in [("minimum", 1.83), ("crossing", 2.080_687_022_928_701)] {
+        let [x, y, z] = [0.48, 0.6, 0.64].map(|part| part * bond * 0.529_177_210_903);
+        let text = format!("2\n\nO 0 0 0\nH {x} {y} {z}\n");
+        std::fs::write(folder.join(format!("{file}.xyz")), text).unwrap();
+    }
+    let config = folder.join("config.toml");
+    let text = format!(
+        "schema_version = 1\ntemperatures = [800.0]\n[system]\nname = \"inverted\"\n\
+         [model]\nkind = \"bridge\"\nmasses_amu = {MASSES}\n\
+         reactant_bridge_coupling_cm1 = 54.05940364708068\n\
+         bridge_product_coupling_cm1 = 5.193910517957953\n\
+         [model.surfaces]\nkind = \"rgpot\"\n\
+         minimum = \"minimum.xyz\"\ncrossing = \"crossing.xyz\"\n\
+         reactant = {{ engine = \"curves.so\", config = \"reactant.txt\" }}\n\
+         product = {{ engine = \"curves.so\", config = \"product.txt\" }}\n\
+         [model.bridge]\nengine = \"curves.so\"\nconfig = \"bridge.txt\"\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    let row = report(&golden_rule(&config, &[]))["results"][0].clone();
+    // From the traces over the curves on a grid and over all rotations, by steepest descent over
+    // the real time, that of the second step continued to a negative time.
+    let both = number(&row, "two_step_rate_per_s") / 3.2485e8;
+    assert!(both.ln().abs() < 0.3, "{both} {row:#}");
+}
+
+/// The path moves away from the crossing point until `ln k` changes by 0.07 only, and is too far
+/// there. The next ones come back to just inside the limit, where the rate was 11 000 times below
+/// the classical one.
+#[test]
+fn a_first_step_that_is_too_far_stays_out_where_a_later_path_is_near_enough() {
+    let states = [
+        (
+            "reactant",
+            "morse 0 1 0.2777415880581941 0.946729474869839 2.1\n\
+             morse 1 2 0.1326341157333649 1.315369870595917 2.3\n\
+             cosine 0 1 2 0 0.23527075169466063 -0.8793407367198004\n",
+        ),
+        (
+            "bridge",
+            "energy 0.03542829605914383\n\
+             morse 0 1 0.08360884542195915 1.3892856481108253 2.387054177787823\n\
+             morse 1 2 0.2575300221192792 0.9669451654272827 2.4315882106696005\n\
+             cosine 0 1 2 0.010296349238261606 0.039196835710970523 -0.95\n",
+        ),
+        (
+            "product",
+            "energy 0.004265440819490983\n\
+             morse 0 1 0.23089446092843893 0.9475008313222453 2.3701323181937703\n\
+             morse 1 2 0.15464287182451775 1.1140186517474682 2.454259221564451\n\
+             cosine 0 1 2 0.013537292661211635 0.099064820692145 -0.95\n",
+        ),
+    ];
+    let row = three_atoms(
+        "path-too-far",
+        [500.0, 25.148928620640625, 26.932293182865823],
+        [1500.0, 4800.0, 3000.0],
+        states,
+        [
+            (
+                "minimum",
+                "0.52918012696985 0 -0.97718686483062",
+                1.2171075850769,
+            ),
+            (
+                "crossing",
+                "0.3737762121982 0 -1.13718980111556",
+                1.26421786446278,
+            ),
+        ],
+    );
+    assert!(row["first_step_rate_per_s"].is_null(), "{row:#}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("the first step to the bridge is not known: its path changes the state"),
+        "{warning}"
+    );
 }
 
 /// A molecule of two atoms of this length with quadratic surfaces along its bond, at its minimum

@@ -1329,6 +1329,10 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         self.surface.shorten_a_mixed_step()
     }
 
+    fn product_step(&self) -> Option<f64> {
+        self.surface.product_step()
+    }
+
     fn try_evaluate(
         &mut self,
         xs: &[f64],

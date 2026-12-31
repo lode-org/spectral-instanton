@@ -294,7 +294,11 @@ impl Molecule {
         // The quadratic surfaces of files have the exact rate of their own beside the instanton.
         if self.modes() != 1 || self.engines.is_none() {
             let (row, paths) = row(self.modes() != 1);
-            return (row.with_state_sum(self.state_sum(beta), started), paths);
+            let row = row.with_state_sum(self.state_sum(beta), self.straight_and_light(), started);
+            return (
+                self.with_levels_of_a_line(row, beta, coupling, calls_before, started),
+                paths,
+            );
         }
         let mut cost = Cost::default();
         let found = match self.over_levels(beta, &mut cost) {

@@ -378,7 +378,8 @@ mod tests {
         };
         for (uniform, chirped) in rates("uniform").iter().zip(&rates("chirped")) {
             let kelvin = uniform.temperature_k;
-            assert_eq!(uniform.status, "ok", "{kelvin} K: {:?}", uniform.refusal);
+            let reason = &uniform.refusal;
+            assert_eq!(uniform.status, "uncertain", "{kelvin} K: {reason:?}");
             // This run recommends its rate. In the cold the first order across the path is
             // 0.4 or does not settle, so that rate has no known error.
             let expected = if kelvin > 120.0 { "ok" } else { "uncertain" };

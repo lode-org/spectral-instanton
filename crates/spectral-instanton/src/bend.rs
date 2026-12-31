@@ -85,6 +85,9 @@ const SHORT_OF_END: f64 = 0.95;
 /// Largest share of the integral over the bend that may lie beyond its end. The bar
 /// holds all of it.
 const LARGEST_REST: f64 = 0.1;
+/// Share of the integral that may lie beyond a narrow turn of the ring without the rays
+/// going through it. The bar holds all of it.
+const NEGLECTED: f64 = 1e-3;
 /// Share of the integral that two choices of the bend coordinate may leave out where
 /// they are compared. No bar holds it.
 const NOT_COMPARED: f64 = 0.02;
@@ -94,6 +97,8 @@ const OVER_FOLD: [f64; 7] = [0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64];
 /// A ring farther from the one expected than this, over the step along the bend, can
 /// be another one.
 const UNEXPECTED: f64 = 0.25;
+/// How well a ray knows the bend at which its ring ends, over that bend.
+const END_WITHIN: f64 = 1e-5;
 /// How often the rays may be shortened. Once is enough where every ray and both
 /// rings end at about the same bend.
 const ATTEMPTS: usize = 10;
@@ -657,6 +662,11 @@ pub(crate) struct Ring<'p, P: Pes> {
     pub(crate) unsettled: Option<Unsettled>,
     /// Largest change of the logarithm of a weight by a last step.
     pub(crate) noise: f64,
+    /// Whether the rays go through a narrow turn of the ring, in short steps.
+    through: bool,
+    /// Where the last ray needed its shortest step for that, and how long this was. Both
+    /// over the root of the number of beads.
+    turn: Option<[f64; 2]>,
 }
 
 /// What a ring keeps to save calls of the surface.
@@ -775,6 +785,8 @@ impl<'p, P: Pes> Ring<'p, P> {
             at_rest: Vec::new(),
             unsettled: None,
             noise: 0.0,
+            through: false,
+            turn: None,
         }
     }
 
@@ -1416,7 +1428,7 @@ impl Pair {
     /// The share of `plane` in this pair, from 0 to 1.
     fn share(&self, plane: &[f64], width: usize) -> Result<f64, SiError> {
         let own = self.spread(plane.len() / width)?;
-        Ok(0.5 * gram(&own, 2, plane, 2).iter().map(|v| v * v).sum::<f64>())
+        Ok(shared(&own, 2, plane))
     }
 
     /// Whether both are the same modes. No two other pairs have more than half of
@@ -1494,6 +1506,70 @@ fn bends_of(sector: &Sector, root: &[f64]) -> Result<Vec<(f64, Vec<f64>)>, SiErr
         None => pairs.push(lowest),
     }
     Ok(pairs)
+}
+
+/// Another mode that vibrates along the orbit, and its size against that mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Vibration {
+    /// Place of the softer mode among the pairs.
+    pub of: usize,
+    /// Shift of `ln κ` over that of the softer mode, for a potential of fourth order.
+    pub ratio: f64,
+}
+
+/// Which of the `pairs` of [`bends_of`] on `beads` beads `step` apart are softer ones
+/// that vibrate along the orbit.
+///
+/// A bend `w` of the molecule comes back on the ring at about `sqrt(w² + (mν)²)`, with
+/// `ν` the frequency of a free ring that vibrates once and `m` a whole number. Its
+/// vectors are those of `w` times `cos(mφ)`, where `φ` goes from 0 to `π` over the
+/// half orbit. A second bend has nothing of that in it, because it moves in another
+/// direction at every bead.
+fn vibrations(
+    pairs: &[(f64, Vec<f64>)],
+    beads: usize,
+    step: f64,
+) -> Result<Vec<Option<Vibration>>, SiError> {
+    let phase = |bead: usize| PI * (bead as f64 + 0.5) / beads as f64;
+    let free = 2.0 / step * (0.5 * PI / beads as f64).sin();
+    let mut found: Vec<Option<Vibration>> = Vec::with_capacity(pairs.len());
+    for (value, plane) in pairs {
+        let mut softer = Vec::new();
+        for (of, (low, vectors)) in pairs[..found.len()].iter().enumerate() {
+            let times = ((value - low).max(0.0).sqrt() / free).round();
+            if found[of].is_some() || times < 1.0 {
+                continue;
+            }
+            let width = vectors.len() / beads;
+            let turned: Vec<f64> = (vectors.chunks_exact(width).enumerate())
+                .flat_map(|(j, bead)| bead.iter().map(move |v| v * (times * phase(j)).cos()))
+                .collect();
+            let own = orthonormal(&turned, 2)?;
+            softer.push((shared(&own, 2, plane), of, turned));
+        }
+        let columns = 2 * softer.len();
+        let share = if columns == 0 {
+            0.0
+        } else {
+            let all: Vec<f64> = (0..plane.len() / 2)
+                .flat_map(|row| {
+                    (softer.iter()).flat_map(move |(.., v)| [v[2 * row], v[2 * row + 1]])
+                })
+                .collect();
+            shared(&orthonormal(&all, columns)?, columns, plane)
+        };
+        let most = softer.iter().max_by(|a, b| a.0.total_cmp(&b.0));
+        found.push(most.filter(|_| share > 0.5).map(|&(_, of, _)| Vibration {
+            of,
+            ratio: 1.5 * (pairs[of].0 / value).powi(2),
+        }));
+    }
+    Ok(found)
+}
+
+/// The share of the orthonormal pair `plane` in the `columns` of `space`, from 0 to 1.
+fn shared(space: &[f64], columns: usize, plane: &[f64]) -> f64 {
+    0.5 * (gram(space, columns, plane, 2).iter().map(|v| v * v)).sum::<f64>()
 }
 
 /// The pairs of equal positive eigenvalues of `sector` among the `width` modes
@@ -1710,11 +1786,16 @@ impl Held {
 enum Stop {
     /// The relaxed ring ends at a finite bend: its unstable mode goes to zero
     /// there, and it merges with a minimum. Beyond it a search finds no ring or
-    /// that minimum, whose index is 0. `at` is where this was seen.
+    /// that minimum, whose index is 0. `at` is where this was seen. With `turn` a long
+    /// step has ended on the minimum, and the ring may only turn next to it.
     Lost {
         at: f64,
+        turn: bool,
         error: SiError,
     },
+    /// The rays did not go through a narrow turn of the ring, and more than
+    /// [`NEGLECTED`] of the integral can lie beyond it.
+    Left(SiError),
     Error(SiError),
 }
 
@@ -1727,7 +1808,7 @@ impl From<SiError> for Stop {
 impl From<Stop> for SiError {
     fn from(stop: Stop) -> Self {
         match stop {
-            Stop::Lost { error, .. } | Stop::Error(error) => error,
+            Stop::Lost { error, .. } | Stop::Left(error) | Stop::Error(error) => error,
         }
     }
 }
@@ -1736,8 +1817,9 @@ impl Stop {
     /// The same stop with its amplitude on a ring of another number of beads.
     fn scaled(self, scale: f64) -> Self {
         match self {
-            Self::Lost { at, error } => Self::Lost {
+            Self::Lost { at, turn, error } => Self::Lost {
                 at: at * scale,
+                turn,
                 error,
             },
             stop => stop,
@@ -1748,26 +1830,36 @@ impl Stop {
     fn begun(self) -> Self {
         match self {
             Self::Error(error) => Self::Error(SiError::runtime(format!("{UNFINISHED}: {error}"))),
-            lost => lost,
+            stop => stop,
         }
     }
 
     /// The last stop of all attempts.
     fn unfinished(self) -> Self {
         match self {
-            Self::Lost { error, .. } => Self::Error(error).begun(),
+            Self::Lost { error, .. } | Self::Left(error) => Self::Error(error).begun(),
             error => error,
         }
     }
 }
 
 /// `attempt` with the largest bend that its rays may reach. Where a ring ends
-/// before that, the next attempt stops short of its end.
-fn within_reach<T>(mut attempt: impl FnMut(f64) -> Result<T, Stop>) -> Result<T, SiError> {
-    let mut reach = f64::INFINITY;
-    for _ in 0..ATTEMPTS {
-        match attempt(reach) {
-            Err(Stop::Lost { at, .. }) if at > 0.0 && at <= reach => reach = SHORT_OF_END * at,
+/// before that, the next attempt stops short of its end. Where it may only turn and too
+/// much lies beyond, the rays go through what looked like the end.
+fn within_reach<T>(mut attempt: impl FnMut(f64, bool) -> Result<T, Stop>) -> Result<T, SiError> {
+    let (mut reach, mut through) = (f64::INFINITY, false);
+    let mut left = ATTEMPTS;
+    while left > 0 {
+        left -= 1;
+        match attempt(reach, through) {
+            Err(Stop::Lost { at, turn, .. }) if at > 0.0 && at <= reach => {
+                // There is nothing to go through where the ring itself stops.
+                through |= !turn && reach.is_infinite();
+                reach = SHORT_OF_END * at;
+            }
+            Err(Stop::Left(_)) if !through => {
+                (reach, through, left) = (f64::INFINITY, true, ATTEMPTS);
+            }
             other => return other.map_err(|stop| stop.unfinished().into()),
         }
     }
@@ -1830,6 +1922,7 @@ impl<P: Pes> Ray<'_, '_, P> {
                 };
                 Err(Stop::Lost {
                     at: last,
+                    turn: false,
                     error: SiError::runtime(format!(
                         "the bend was lost at amplitude {at:.3}: {error}"
                     )),
@@ -1844,20 +1937,112 @@ impl<P: Pes> Ray<'_, '_, P> {
     /// A long step can miss the fold and end on the other ring. Without this the last
     /// digits decide whether one does.
     fn go(&mut self, from: Held, r: f64) -> Result<(Held, Weight), Stop> {
+        // A long step across a known turn would be wasted.
+        if self.turn_before(&from, r).is_some() {
+            if let (held, Some(weight), _) = self.walk(from.clone(), r)? {
+                return Ok((held, weight));
+            }
+        }
         let stop = match self.follow(from.clone(), r).and_then(|to| self.weighed(to)) {
             Err(stop @ (Stop::Lost { .. } | Stop::Error(SiError::Index { .. }))) => stop,
             other => return other,
         };
         // Next to the fold a step can end at `r` on the ring that merges there.
-        let (near, end) = match stop {
+        let (near, end, stop) = match stop {
             Stop::Lost { at, .. } if at < r => match self.follow(from, at) {
-                Ok(near) => (near, at),
+                Ok(near) => (near, at, stop),
                 Err(Stop::Lost { .. }) => return Err(stop),
                 Err(error) => return Err(error),
             },
-            _ => (from, r),
+            stop if self.ring.through => {
+                let (near, weight, at) = self.walk(from.clone(), r)?;
+                if let Some(weight) = weight {
+                    return Ok((near, weight));
+                }
+                match stop {
+                    Stop::Lost { error, .. } => {
+                        let turn = false;
+                        (near, at, Stop::Lost { at, turn, error })
+                    }
+                    stop => (from, r, stop),
+                }
+            }
+            Stop::Error(error) => (from, r, Stop::Left(error)),
+            stop => (from, r, stop),
         };
         self.beyond_fold(&near, end, r)?.ok_or(stop)
+    }
+
+    /// The ring of index 1 at `r` with its weight, where a step from `from` has ended on
+    /// another one. If the ring ends before, the last one without a weight, and the
+    /// smallest bend at which the way did not go on.
+    ///
+    /// Where the ring and a minimum come close and part again, the ring turns within a
+    /// short stretch. A step across it ends on the minimum, so the steps are halved
+    /// there, and doubled beyond it.
+    fn walk(&mut self, from: Held, r: f64) -> Result<(Held, Option<Weight>, f64), Stop> {
+        // Only the ring at `r` can stand in the integral.
+        let noise = self.ring.noise;
+        let turn = self.turn_before(&from, r);
+        let mut near = from;
+        let mut step = 0.5 * (r - near.radius());
+        let mut shortest = [0.0, f64::INFINITY];
+        // What the last ray needed only says where to begin with short steps.
+        if let Some([before, short]) = turn {
+            if let Some((held, _)) = self.try_step(&near, before)? {
+                (near, step) = (held, short);
+                // Without a shorter step the known turn stays where it is.
+                shortest = [before + 2.0 * short, short];
+            }
+        }
+        let mut failed = false;
+        while step > END_WITHIN * r {
+            let at = near.radius();
+            let to = if at + step < r { at + step } else { r };
+            match self.try_step(&near, to)? {
+                Some((held, weight)) => {
+                    if to < r && step < shortest[1] {
+                        shortest = [at, step];
+                    }
+                    if to == r {
+                        let longer = (self.ring.n as f64).sqrt();
+                        self.ring.turn = Some(shortest.map(|v| v / longer));
+                        return Ok((held, Some(weight), r));
+                    }
+                    self.ring.noise = noise;
+                    near = held;
+                    if !failed {
+                        step *= 2.0;
+                    }
+                    failed = false;
+                }
+                None => {
+                    step = 0.5 * (to - at);
+                    failed = true;
+                }
+            }
+        }
+        let end = near.radius() + 2.0 * step;
+        Ok((near, None, end))
+    }
+
+    /// The bend shortly before the turn that the last ray has met, and the length of its
+    /// shortest step there, if this lies between `from` and `r`.
+    fn turn_before(&self, from: &Held, r: f64) -> Option<[f64; 2]> {
+        let longer = (self.ring.n as f64).sqrt();
+        let [at, short] = self.ring.turn?.map(|v| v * longer);
+        let before = at - 2.0 * short;
+        (from.radius() < before && at < r).then_some([before, short])
+    }
+
+    /// The ring of index 1 at `r` and its weight, or nothing where the step from `near`
+    /// ends on another one.
+    fn try_step(&mut self, near: &Held, r: f64) -> Result<Option<(Held, Weight)>, Stop> {
+        match self.follow(near.clone(), r).and_then(|to| self.weighed(to)) {
+            Ok(found) => Ok(Some(found)),
+            Err(Stop::Lost { .. } | Stop::Error(SiError::Index { .. })) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// The ring at `r` that goes on beyond a fold at about `end`, where the one of
@@ -1943,6 +2128,7 @@ impl<P: Pes> Ray<'_, '_, P> {
         Err(match weight.index {
             (0, 0) => Stop::Lost {
                 at: held.radius(),
+                turn: true,
                 error,
             },
             _ => error.into(),
@@ -1958,7 +2144,7 @@ impl<P: Pes> Ray<'_, '_, P> {
     ) -> Result<[f64; N], Stop> {
         let (sums, stop) = self.sums_at_nodes(radius, orders)?;
         match stop {
-            Some(stop) => Err(stop),
+            Some(stop) => Err(stop.begun()),
             None => Ok(sums.map(|sums| sums[sums.len() - 1])),
         }
     }
@@ -2038,7 +2224,7 @@ impl<P: Pes> Ray<'_, '_, P> {
                     sums[which] += w * weight.over(&self.frame.centre).exp();
                     at_nodes[which].push(sums[which].ln());
                 }
-                Err(stop) => return Ok((at_nodes, Some(stop.begun()))),
+                Err(stop) => return Ok((at_nodes, Some(stop))),
             }
         }
         Ok((at_nodes, None))
@@ -2059,10 +2245,13 @@ impl<P: Pes> Ray<'_, '_, P> {
         // These rings are not in the integral, so what noise does to them belongs to
         // the estimate of what lies beyond.
         let noise = std::mem::take(&mut self.ring.noise);
-        let end = end_of(Held::start(self.frame), unit, fall, reach, |from, r| {
+        let through = self.ring.through;
+        let start = Held::start(self.frame);
+        let end = end_of(start, unit, fall, reach, through, |from, r| {
             let (held, weight) = self.go(from.clone(), r)?;
             let here = r.ln() + weight.over(&self.frame.centre);
-            Ok((held, here))
+            let decay = held.slope - 1.0 / r;
+            Ok((held, [here, decay]))
         });
         let far = std::mem::replace(&mut self.ring.noise, noise);
         end.map_err(Stop::begun).map(|end| End {
@@ -2078,20 +2267,29 @@ struct End {
     radius: f64,
     /// Logarithm of the integral beyond the radius.
     beyond: f64,
+    /// Whether the integrand has not fallen as far as it was to.
+    cut: bool,
 }
 
 impl End {
-    /// Refuses an `integral`, as a logarithm, that leaves too much beyond the end.
-    fn require_small(&self, integral: f64) -> Result<(), SiError> {
+    /// Refuses an `integral`, as a logarithm, that leaves too much beyond the end. With
+    /// `through` the rays have gone through what looked like the end before.
+    fn require_small(&self, integral: f64, through: bool) -> Result<(), Stop> {
         let share = (self.beyond - integral).exp();
-        if share <= LARGEST_REST {
+        let early = self.cut && !through;
+        if share <= if early { NEGLECTED } else { LARGEST_REST } {
             return Ok(());
         }
-        Err(SiError::runtime(format!(
+        let error = SiError::runtime(format!(
             "{UNFINISHED}: the relaxed ring ends at amplitude {:.1}, and up to {share:.2} of the integral \
              lies beyond",
             self.radius
-        )))
+        ));
+        Err(if early {
+            Stop::Left(error)
+        } else {
+            error.into()
+        })
     }
 
     /// The larger of the two radii, with a tail that covers both rays. The
@@ -2100,6 +2298,7 @@ impl End {
         Self {
             radius: self.radius.max(other.radius),
             beyond: self.beyond.max(other.beyond),
+            cut: self.cut || other.cut,
         }
     }
 }
@@ -2108,46 +2307,68 @@ impl End {
 /// one, in natural logarithms.
 ///
 /// `value` gives the logarithm of the integrand at a radius, starting from the
-/// state at a smaller one. The first steps are `unit` long.
+/// state at a smaller one, and how fast it falls there without the prefactor. The first
+/// steps are `unit` long.
 ///
 /// The integral stops at `reach` where the integrand has not fallen so far.
 /// Shortly beyond, the ring merges with a minimum. The highest pass between
 /// reactants and products can't vanish in this way, so another ring is that pass
 /// from there on, with an action that is not below. What is left out is then
-/// below the integrand at `reach` over its decay there. That is the mean decay
-/// from the top or the one of the last step, whichever is slower: where the
-/// orbit has shrunk to a small one, the logarithm falls more slowly than before.
-/// It counts twice: the prefactor rises once more where the unstable mode goes to
-/// zero, as the fourth root of the distance.
+/// below the integrand at `reach` over its decay there, see [`left_beyond`].
+///
+/// Without `through`, a ring that is lost may only turn there. The error then says
+/// whether that can leave out more than [`NEGLECTED`].
 fn end_of<S>(
     start: S,
     unit: f64,
     fall: f64,
     reach: f64,
-    mut value: impl FnMut(&S, f64) -> Result<(S, f64), Stop>,
+    through: bool,
+    mut value: impl FnMut(&S, f64) -> Result<(S, [f64; 2]), Stop>,
 ) -> Result<End, Stop> {
     let mut step = unit;
-    let mut top = f64::NEG_INFINITY;
-    let mut top_at = 0.0;
-    // The last radius inside, and the first one found outside.
-    let mut inside = (0.0, f64::NEG_INFINITY, start);
-    let mut outside = None;
+    let mut top = [0.0, f64::NEG_INFINITY];
+    // The last radius inside with its decay, and the first one found outside.
+    let mut inside = ([0.0, f64::NEG_INFINITY], None, start);
+    let mut outside: Option<f64> = None;
     for _ in 0..200 {
-        let next = outside.map_or((inside.0 + step).min(reach), |outside: f64| {
-            0.5 * (inside.0 + outside)
-        });
-        let (state, here) = value(&inside.2, next)?;
-        if here > top {
-            (top, top_at) = (here, next);
+        let [last, before] = inside.0;
+        let next = match outside {
+            Some(outside) => 0.5 * (last + outside),
+            None if last > 0.0 && reach - (last + step) < unit => {
+                // The slope over a short last step says little.
+                if reach - last < 2.0 * unit {
+                    reach
+                } else {
+                    reach - unit
+                }
+            }
+            None => (last + step).min(reach),
+        };
+        let (state, [here, alone]) = match value(&inside.2, next) {
+            Err(Stop::Lost {
+                error, turn: true, ..
+            }) if !through
+                && !inside.1.is_some_and(|decay: f64| {
+                    // The square of the radius at the top is about the whole integral.
+                    left_beyond(before, decay) <= NEGLECTED.ln() + top[1] + top[0].ln()
+                }) =>
+            {
+                return Err(Stop::Left(error));
+            }
+            other => other?,
+        };
+        if here > top[1] {
+            top = [next, here];
         }
-        let beyond = top - fall - here;
+        let beyond = top[1] - fall - here;
         if beyond > 0.0 {
             outside = Some(next);
         }
-        if outside.is_some() && inside.0 > 0.0 && beyond.abs() < 1.0 {
+        if outside.is_some() && last > 0.0 && beyond.abs() < 1.0 {
             // The integrand falls ever faster, so this slope is too small and
             // the tail too large.
-            let decay = (inside.1 - here) / (next - inside.0);
+            let decay = (before - here) / (next - last);
             if !(decay > 0.0) {
                 return Err(SiError::runtime(
                     "the integrand rises again where it should have fallen",
@@ -2157,30 +2378,56 @@ fn end_of<S>(
             return Ok(End {
                 radius: next,
                 beyond: here - decay.ln(),
-            });
-        }
-        if beyond <= 0.0 && next == reach {
-            let mean = (top - here) / (reach - top_at);
-            let last = (inside.1 - here) / (reach - inside.0);
-            let decay = mean.min(last);
-            if !(decay > 0.0) {
-                return Err(SiError::runtime(format!(
-                    "the relaxed ring ends at amplitude {reach:.1}, \
-                     where the integrand does not fall"
-                ))
-                .into());
-            }
-            return Ok(End {
-                radius: reach,
-                beyond: here + (2.0 / decay).ln(),
+                cut: false,
             });
         }
         if beyond <= 0.0 {
-            inside = (next, here, state);
+            let decay = slowest([last, before], top, [next, here], alone);
+            if next == reach {
+                let Some(decay) = decay else {
+                    let error = SiError::runtime(format!(
+                        "the relaxed ring ends at amplitude {reach:.1}, \
+                         where the integrand does not fall"
+                    ));
+                    return Err(if through {
+                        error.into()
+                    } else {
+                        Stop::Left(error)
+                    });
+                };
+                return Ok(End {
+                    radius: reach,
+                    beyond: left_beyond(here, decay),
+                    cut: true,
+                });
+            }
+            inside = ([next, here], decay, state);
             step = (1.3 * step).min(2.0 * unit);
         }
     }
     Err(SiError::runtime("the action does not confine the bend").into())
+}
+
+/// The slowest of three decays of an integrand at `here`, if it falls: the mean one from
+/// its `top`, the one of the last step, and the one without the prefactor, `alone`.
+///
+/// Where the orbit has shrunk to a small one, the logarithm falls more slowly than
+/// before. Close behind a turn of the ring it is the other way round: there the prefactor
+/// comes down from a peak, and the integrand falls faster than it does farther out. The
+/// action knows nothing of that peak, and its slope grows with the bend.
+fn slowest(last: [f64; 2], top: [f64; 2], here: [f64; 2], alone: f64) -> Option<f64> {
+    let from = |a: [f64; 2]| (a[1] - here[1]) / (here[0] - a[0]);
+    // At the top itself nothing has fallen yet.
+    let decay = if here[0] > top[0] { from(top) } else { 0.0 };
+    let decay = decay.min(from(last)).min(alone);
+    (decay > 0.0).then_some(decay)
+}
+
+/// Logarithm of what an integrand leaves beyond a point, from its logarithm `here` and its
+/// `decay`. It counts twice: the prefactor rises once more where the unstable mode goes to
+/// zero, as the fourth root of the distance.
+fn left_beyond(here: f64, decay: f64) -> f64 {
+    here + (2.0 / decay).ln()
 }
 
 /// Bend directions with respect to the threefold axis: `3φ = angle + offset`.
@@ -2308,6 +2555,8 @@ pub(crate) struct Candidate {
     pub eigenvalue: f64,
     /// The change and its error.
     pub shift: Result<(f64, f64), SiError>,
+    /// Set where the pair is no bend of its own.
+    pub vibration: Option<Vibration>,
 }
 
 /// The pairs of modes that can be the bend and that a rate has harmonic, because the
@@ -2339,11 +2588,24 @@ impl OtherPairs {
 
     /// All `candidates` but the one at `chosen`, and `None` where that is the only
     /// one.
+    ///
+    /// One that vibrates along the orbit needs no integral. Where the softer mode has
+    /// a size, so has it. Where that was refused, the refusal says so already.
     pub(crate) fn beside(candidates: &[Candidate], chosen: usize) -> Option<Self> {
         let left = || candidates.iter().enumerate().filter(|(i, _)| *i != chosen);
         left().next()?;
         let mut others = Self::default();
-        left().for_each(|(_, other)| others.add(other));
+        for (_, other) in left() {
+            let own = other.shift.as_ref().ok().map(|v| v.0.abs() + v.1);
+            match other.vibration {
+                Some(Vibration { of, ratio }) => {
+                    let softer = candidates[of].shift.as_ref().ok();
+                    let softer = softer.map(|v| ratio * (v.0.abs() + v.1));
+                    others.shift += own.unwrap_or(0.0).max(softer.unwrap_or(0.0));
+                }
+                None => others.add(other),
+            }
+        }
         Some(others)
     }
 }
@@ -2351,7 +2613,10 @@ impl OtherPairs {
 /// The candidate that the integral moves the rate by most. A lowest pair without an
 /// estimate can move it by any amount.
 pub(crate) fn softest_candidate(candidates: &[Candidate]) -> usize {
-    let size = |i: usize| candidates[i].shift.as_ref().map_or(0.0, |v| v.0.abs());
+    let size = |i: usize| match (&candidates[i].shift, candidates[i].vibration) {
+        (Ok((shift, _)), None) => shift.abs(),
+        _ => 0.0,
+    };
     if candidates.first().is_some_and(|first| first.shift.is_err()) {
         return 0;
     }
@@ -2753,6 +3018,7 @@ pub(crate) fn estimated_shifts<P: Pes>(
     if pairs.len() == 1 && !lone {
         return Ok(Vec::new());
     }
+    let vibrations = vibrations(&pairs, n, fine.ring.step)?;
     let mut found = Vec::with_capacity(pairs.len());
     for (eigenvalue, plane) in pairs {
         let pair = Pair {
@@ -2768,7 +3034,7 @@ pub(crate) fn estimated_shifts<P: Pes>(
         Unbent::new(thrifty_ring(pes, system, beta, m, free), orbit)
     });
     let mut candidates = Vec::with_capacity(found.len());
-    for (pair, eigenvalue, swing) in found {
+    for ((pair, eigenvalue, swing), vibration) in found.into_iter().zip(vibrations) {
         let shift = match (swing, &mut coarse) {
             (Err(error), _) => Err(error),
             (Ok(_), Some(Err(error))) => Err(error.clone()),
@@ -2781,6 +3047,7 @@ pub(crate) fn estimated_shifts<P: Pes>(
             pair,
             eigenvalue,
             shift,
+            vibration,
         });
     }
     Ok(candidates)
@@ -2856,6 +3123,7 @@ pub(crate) fn shift_at_rest<P: Pes>(
             pair,
             eigenvalue,
             shift,
+            vibration: None,
         });
     }
     let chosen = softest_candidate(&candidates);
@@ -3047,13 +3315,15 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
     };
     let mut fold = 0.0;
     let mut integrate = |pair: Option<&Pair>| {
-        let found = within_reach(|reach| {
+        let found = within_reach(|reach, through| {
             let mut ring = Ring::new(pes, system, beta, n);
+            ring.through = through;
             let sums = coarse_sums(&mut ring, &straight, settings, reach, pair);
             spent = [spent[0] + ring.forces, spent[1] + ring.hvps];
-            let noise = ring.noise;
+            let (noise, turn) = (ring.noise, ring.turn);
             let sums = sums?;
             let mut ring = Ring::new(pes, system, beta, 2 * n);
+            (ring.through, ring.turn) = (through, turn);
             let fine = fine_sums(&mut ring, &straight, settings, &sums);
             spent = [spent[0] + ring.forces, spent[1] + ring.hvps];
             let noise = noise + ring.noise;
@@ -3159,7 +3429,8 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
 /// [`CLOSE`] of the largest one that has an integral, given the errors of both, and
 /// every pair without an estimate, unless further modes are unstable along it already
 /// where the estimate looks. The integral goes farther out. The lowest pair is
-/// integrated then too, to say so.
+/// integrated then too, to say so. A pair that is another one vibrating along the
+/// orbit is no candidate.
 ///
 /// A pair whose integral was refused has no size. The few points of the estimate can
 /// step over the place where the ring becomes unstable.
@@ -3170,11 +3441,11 @@ fn softest_of<S>(
     let mut sizes: Vec<_> = (candidates.iter())
         .map(|candidate| {
             let (shift, error) = candidate.shift.as_ref().ok()?;
-            Some((shift.abs(), *error))
+            candidate.vibration.is_none().then(|| (shift.abs(), *error))
         })
         .collect();
     let mut best: Option<(usize, f64, S)> = None;
-    let mut done = vec![false; sizes.len()];
+    let mut done: Vec<_> = candidates.iter().map(|c| c.vibration.is_some()).collect();
     loop {
         let largest =
             (sizes.iter().flatten()).fold(0.0, |most, (size, error)| f64::max(most, size - error));
@@ -3297,7 +3568,7 @@ fn coarse_sums<P: Pes>(
     }
     let coarse = sum.ln();
     let fold = (other / sum).ln_1p().abs();
-    end.require_small(coarse)?;
+    end.require_small(coarse, ring.through)?;
     // The rule of order one has its node at a right angle.
     let middle = direction(0.5 * PI, offset);
     let ([low_at, high_at], stop) = Ray {
@@ -3307,7 +3578,7 @@ fn coarse_sums<P: Pes>(
     }
     .sums_at_nodes(radius, settings.radial)?;
     if let Some(stop) = stop {
-        return Err(stop);
+        return Err(stop.begun());
     }
     let (low, high) = (low_at[low_at.len() - 1], high_at[high_at.len() - 1]);
     let coordinate = other_coordinates(ring, &frame, middle, radius, &low_at)?;
@@ -3341,7 +3612,8 @@ fn coarse_sums<P: Pes>(
 ///
 /// Each of the two counts the bend more at one end of the orbit and less at the
 /// other. Which end comes first is arbitrary, so both are taken. The ring can end
-/// on them where it goes on along the bend itself. They are then compared up to
+/// on them, or get a second unstable mode, where neither happens along the bend
+/// itself. They are then compared up to
 /// their last node, and one of them has to hold nearly the whole integral.
 fn other_coordinates<P: Pes>(
     ring: &mut Ring<'_, P>,
@@ -3376,12 +3648,14 @@ fn other_coordinates<P: Pes>(
             compared |= *sum >= enough;
         }
         match stop {
-            Some(Stop::Error(error)) => return Err(error.into()),
+            Some(stop @ Stop::Error(_)) if !matches!(stop, Stop::Error(SiError::Index { .. })) => {
+                return Err(stop.begun())
+            }
             stop => ended = ended.or(stop),
         }
     }
     match ended {
-        Some(stop) if !compared => Err(stop),
+        Some(stop) if !compared => Err(stop.begun()),
         _ => Ok(largest),
     }
 }
@@ -3467,7 +3741,8 @@ pub(crate) fn straight_orbit_over_bend<P: Pes>(
     let mut ring = Ring::new(pes, system, beta, straight.beads(beta, settings));
     let (y, eigenvalue, plane) = straight_ring(&mut ring, &straight.orbit, pair)?;
     let frame = ring.frame(y, plane)?;
-    let (offset, radius, integral, left) = within_reach(|reach| {
+    let (offset, radius, integral, left) = within_reach(|reach, through| {
+        ring.through = through;
         let end = Ray {
             ring: &mut ring,
             frame: &frame,
@@ -3482,9 +3757,9 @@ pub(crate) fn straight_orbit_over_bend<P: Pes>(
         };
         let end = end.slower(middle.end(settings.fall, reach)?);
         let [integral] = middle.integrate(end.radius, [settings.radial[0]])?;
-        end.require_small(integral)?;
+        end.require_small(integral, through)?;
         // An integral that ends as it should has no bar here for what it leaves.
-        let left = if end.radius == reach {
+        let left = if end.cut {
             (end.beyond - integral).exp()
         } else {
             0.0
@@ -4109,14 +4384,20 @@ mod tests {
         let log = |r: f64| r.ln() - r.powi(8);
         let top = log(0.125_f64.powf(0.125));
         for unit in [0.01, 0.3, 0.45, 0.8] {
-            let end = end_of((), unit, 10.0, f64::INFINITY, |(), r| Ok(((), log(r))))
-                .expect("the integrand ends");
+            let end = end_of((), unit, 10.0, f64::INFINITY, true, |(), r| {
+                Ok(((), [log(r), f64::INFINITY]))
+            })
+            .expect("the integrand ends");
             let fall = top - log(end.radius);
             assert!((8.9..=11.1).contains(&fall), "{unit}: {fall}");
             let excess = end.beyond - log_integral(log, end.radius);
             assert!((0.0..10.0_f64.ln()).contains(&excess), "{unit}: {excess}");
         }
-        assert!(end_of((), 0.3, 10.0, f64::INFINITY, |(), r| Ok(((), r.ln()))).is_err());
+        assert!(end_of((), 0.3, 10.0, f64::INFINITY, true, |(), r| Ok((
+            (),
+            [r.ln(), f64::INFINITY]
+        )))
+        .is_err());
     }
 
     /// A ring that ends before the integrand has fallen: the bar holds what is left,
@@ -4126,13 +4407,14 @@ mod tests {
         for (last, wall) in [(1.45, 0.3), (1.2, 0.3), (1.0, 3.0)] {
             let log = |r: f64| r.ln() - wall * r.powi(8);
             let edge = |r: f64| log(r) - 0.25 * (1.0 - r / last).ln();
-            let end = within_reach(|reach| {
-                end_of((), 0.2, 30.0, reach, |(), r| {
+            let end = within_reach(|reach, through| {
+                end_of((), 0.2, 30.0, reach, through, |(), r| {
                     if r < last {
-                        return Ok(((), log(r)));
+                        return Ok(((), [log(r), f64::INFINITY]));
                     }
                     Err(Stop::Lost {
                         at: r,
+                        turn: true,
                         error: SiError::runtime("no ring"),
                     })
                 })
@@ -4148,12 +4430,66 @@ mod tests {
         }
     }
 
+    /// Next to a minimum the ring turns, and the prefactor has a narrow peak there. The rays
+    /// stop before it only where the bar can hold what lies beyond.
+    #[test]
+    fn the_rays_go_through_a_turn_unless_little_lies_beyond() {
+        let steepness = 0.1;
+        for (turn, passed) in [(4.0, true), (6.0, true), (11.5, false), (13.5, false)] {
+            let log = |r: f64| {
+                let peak = 3.0 / (1.0 + ((r - turn) / 0.05).powi(2)).sqrt();
+                r.ln() - steepness * r * r + peak
+            };
+            let mut crossed = false;
+            let end = within_reach(|reach, through| {
+                crossed = through;
+                let end = end_of(0.0, 0.5, 20.0, reach, through, |&from: &f64, r| {
+                    if !through && from < turn && r > turn {
+                        return Err(Stop::Lost {
+                            at: r,
+                            turn: true,
+                            error: SiError::runtime("a minimum"),
+                        });
+                    }
+                    Ok((r, [log(r), 2.0 * steepness * r - 1.0 / r]))
+                })?;
+                end.require_small((0.5 / steepness).ln(), through)?;
+                Ok(end)
+            })
+            .expect("an end");
+            assert_eq!(crossed, passed, "{turn}: {end:?}");
+            assert_eq!(end.radius > turn, passed, "{turn}: {end:?}");
+            assert_eq!(end.cut, !passed, "{turn}: {end:?}");
+            let rest: f64 = (0..200_000)
+                .map(|i| 1e-4 * log(end.radius + 1e-4 * (f64::from(i) + 0.5)).exp())
+                .sum();
+            assert!(end.beyond > rest.ln(), "{turn}: {end:?} {rest}");
+        }
+    }
+
+    /// Close behind a turn the prefactor comes down from its peak, and the last step falls
+    /// faster than the integrand does farther out.
+    #[test]
+    fn the_action_bounds_the_fall_behind_a_turn() {
+        let top = [2.0, 0.0];
+        let (last, here) = ([5.0, -1.0], [5.1, -2.0]);
+        assert_eq!(slowest(last, top, here, 0.3), Some(0.3));
+        let mean = slowest(last, top, here, 5.0).expect("a fall");
+        assert!((mean - 2.0 / 3.1).abs() < 1e-12);
+        assert_eq!(slowest(last, top, here, -0.1), None);
+        assert_eq!(slowest(last, [5.1, -2.0], here, 0.3), None);
+        assert!((left_beyond(-2.0, 0.5) - (-2.0 + 4.0_f64.ln())).abs() < 1e-12);
+    }
+
     /// The integrand can fall more slowly once the orbit has shrunk to a small one.
     #[test]
     fn the_slower_fall_at_the_end_of_a_ring_bounds_the_rest() {
         let end = |fall: f64| {
             let log = move |r: f64| -20.0 * r.min(0.5) - fall * (r - 0.5).max(0.0);
-            end_of((), 0.1, 30.0, 2.0, |(), r| Ok(((), log(r)))).map(|end| (end, log(2.0)))
+            end_of((), 0.1, 30.0, 2.0, true, |(), r| {
+                Ok(((), [log(r), f64::INFINITY]))
+            })
+            .map(|end| (end, log(2.0)))
         };
         let (found, here) = end(5.0).expect("an end");
         assert_eq!(found.radius, 2.0);
@@ -4165,24 +4501,45 @@ mod tests {
         assert!(error.contains("does not fall"), "{error}");
     }
 
+    /// Where the search for the end arrives must not decide how fast the integrand falls.
+    #[test]
+    fn a_short_last_step_does_not_give_the_slope_at_the_end_of_a_ring() {
+        let slope = |reach: f64| {
+            let last = std::cell::Cell::new((0.0, 0.0));
+            end_of((), 1.0, 10.0, reach, true, |(), r| {
+                last.set((last.get().1, r));
+                Ok(((), [-r, 1.0]))
+            })
+            .expect("an end");
+            let (before, end) = last.get();
+            assert_eq!(end, reach);
+            end - before
+        };
+        for i in 0..40 {
+            let step = slope(6.0 + 0.05 * f64::from(i));
+            assert!((1.0..2.0 + 1e-9).contains(&step), "{i}: {step}");
+        }
+    }
+
     /// The bar can't hold a large rest, and a flat integrand gives no bound.
     #[test]
     fn a_ring_that_ends_too_early_leaves_the_integral_refused() {
         let lost = |at: f64| Stop::Lost {
             at,
+            turn: false,
             error: SiError::runtime("no ring"),
         };
         let found = |last: f64, log: fn(f64) -> f64| {
-            within_reach(|reach| {
-                let end = end_of((), 0.05, 10.0, reach, |(), r| {
+            within_reach(|reach, through| {
+                let end = end_of((), 0.05, 10.0, reach, through, |(), r| {
                     if r < last {
-                        Ok(((), log(r)))
+                        Ok(((), [log(r), f64::INFINITY]))
                     } else {
                         Err(lost(r))
                     }
                 })
                 .map_err(Stop::begun)?;
-                Ok(end.require_small(0.0)?)
+                end.require_small(0.0, through)
             })
         };
         for (last, log) in [
@@ -4192,7 +4549,7 @@ mod tests {
             let error = found(last, log).expect_err("too much is left").to_string();
             assert!(error.starts_with(UNFINISHED), "{error}");
         }
-        let error = within_reach(|_| Err::<(), _>(lost(0.0))).expect_err("no ring at all");
+        let error = within_reach(|_, _| Err::<(), _>(lost(0.0))).expect_err("no ring at all");
         assert!(error.to_string().contains("no ring"), "{error}");
     }
 
@@ -4205,8 +4562,10 @@ mod tests {
             r if r < 3.5 => -9.2,
             _ => -50.0,
         };
-        let error =
-            end_of((), 1.0, 10.0, f64::INFINITY, |(), r| Ok(((), log(r)))).expect_err("no tail");
+        let error = end_of((), 1.0, 10.0, f64::INFINITY, true, |(), r| {
+            Ok(((), [log(r), f64::INFINITY]))
+        })
+        .expect_err("no tail");
         let error = SiError::from(error);
         assert!(error.to_string().contains("rises again"), "{error}");
     }
@@ -4217,8 +4576,10 @@ mod tests {
         let ray = |wall: f64| move |r: f64| r.ln() - wall * r.powi(8);
         let ends = [3.0, 0.3].map(|wall| {
             let log = ray(wall);
-            end_of((), 0.2, 10.0, f64::INFINITY, |(), r| Ok(((), log(r))))
-                .expect("the integrand ends")
+            end_of((), 0.2, 10.0, f64::INFINITY, true, |(), r| {
+                Ok(((), [log(r), f64::INFINITY]))
+            })
+            .expect("the integrand ends")
         });
         assert!(ends[0].radius < 0.8 * ends[1].radius);
         for end in [ends[0].slower(ends[1]), ends[1].slower(ends[0])] {
@@ -4504,7 +4865,7 @@ mod tests {
             match ray.follow(held.clone(), r) {
                 Ok(next) => held = next,
                 Err(Stop::Lost { .. }) => return true,
-                Err(Stop::Error(error)) => panic!("{error}"),
+                Err(stop) => panic!("{}", SiError::from(stop)),
             }
             false
         });
@@ -4523,6 +4884,19 @@ mod tests {
             (value.exp() + change).ln()
         });
         assert!((both[0] - both[1]).abs() < 1.0e-3, "{both:?}");
+        // A known turn only moves the short steps.
+        let (_, straight_there) = ray.go(Held::start(&frame), 60.0).expect("a ring");
+        for turn in [None, Some([5.0, 0.2]), Some([7.0, 0.2]), Some([20.0, 0.2])] {
+            ray.ring.turn = turn;
+            let (_, weight, _) = ray.walk(Held::start(&frame), 60.0).expect("a ring");
+            let weight = weight.expect("the ring goes on");
+            let off = weight.over(&straight_there);
+            assert!(off.abs() < 1.0e-6, "{turn:?}: {off}");
+        }
+        // The first ring does not go on beyond the fold.
+        ray.ring.turn = None;
+        let (last, weight, end) = ray.walk(held.clone(), held.radius() + 0.5).expect("an end");
+        assert!(weight.is_none() || last.slope < 0.9 * held.slope, "{end}");
     }
 
     /// Modes without a border or a coupling, one for each value.
@@ -4663,6 +5037,88 @@ mod tests {
         assert!(!Pair::default().is(&pair(16, 0)));
     }
 
+    /// A bend that vibrates once along the orbit is told from a second bend at the same
+    /// wavenumber by its shape.
+    #[test]
+    fn a_bend_that_vibrates_along_the_orbit_is_no_second_bend() {
+        let (beads, step) = (16, 20.0);
+        let free = 2.0 / step * (0.5 * PI / beads as f64).sin();
+        let bend = |atom: usize, times: f64, w: f64| {
+            let mut plane = vec![0.0; beads * 6 * 2];
+            for j in 0..beads {
+                let along = (times * PI * (j as f64 + 0.5) / beads as f64).cos();
+                for column in 0..2 {
+                    plane[(j * 6 + 3 * atom + column) * 2 + column] = along;
+                }
+            }
+            let value = w * w + (times * free).powi(2);
+            (value, orthonormal(&plane, 2).expect("plane"))
+        };
+        let w = 1.2 * free;
+        let second = bend(1, 0.0, (w * w + free * free).sqrt());
+        let pairs = [
+            bend(0, 0.0, w),
+            bend(0, 1.0, w),
+            second,
+            bend(0, 2.0, w),
+            bend(1, 1.0, (w * w + free * free).sqrt()),
+        ];
+        let found = vibrations(&pairs, beads, step).expect("vibrations");
+        let of: Vec<_> = found.iter().map(|v| v.map(|v| v.of)).collect();
+        assert_eq!(of, [None, Some(0), None, Some(0), Some(2)]);
+        let ratio = found[1].expect("a vibration").ratio;
+        assert!((ratio - 1.5 * (1.44_f64 / 2.44).powi(2)).abs() < 1.0e-12);
+        // The same shape at the wavenumber of the softer pair has not vibrated.
+        let still = [bend(0, 0.0, w), (1.1 * w * w, pairs[1].1.clone())];
+        let found = vibrations(&still, beads, step).expect("vibrations");
+        assert_eq!(found, [None, None]);
+    }
+
+    /// A pair that is another one vibrating along the orbit is not integrated, and the
+    /// bar has its size also where its estimate was refused.
+    #[test]
+    fn a_vibration_along_the_orbit_is_in_the_bar_without_an_integral() {
+        let run = |shifts: [Result<(f64, f64), SiError>; 3], first: Option<f64>| {
+            let candidates = shifts.into_iter().enumerate();
+            let candidates = candidates.map(|(beads, shift)| Candidate {
+                pair: Pair {
+                    beads,
+                    plane: Vec::new(),
+                },
+                eigenvalue: 1.0e-5,
+                shift,
+                vibration: (beads == 2).then_some(Vibration { of: 1, ratio: 0.5 }),
+            });
+            let candidates: Vec<_> = candidates.collect();
+            let chosen = softest_candidate(&candidates);
+            let mut made = Vec::new();
+            let found = softest_of(candidates, |pair| {
+                made.push(pair.beads);
+                let second = first.ok_or_else(|| SiError::index(1, 2));
+                let shift = [Ok(0.9), second, Ok(9.0)][pair.beads].clone()?;
+                Ok(((shift, 0.1), pair.beads))
+            });
+            let (taken, others) = found.expect("an integral");
+            (chosen, made, taken, others.expect("others"))
+        };
+        let refused = || Err(SiError::index(1, 3));
+        for (own, size) in [
+            (refused(), 0.4),
+            (Ok((-0.1, 0.1)), 0.4),
+            (Ok((5.0, 1.0)), 6.0),
+        ] {
+            let (chosen, made, taken, others) =
+                run([Ok((0.9, 0.0)), Ok((0.8, 0.1)), own], Some(0.7));
+            assert_eq!((chosen, made, taken), (0, vec![0, 1], 0));
+            assert!((others.shift - 0.8 - size).abs() < 1.0e-12, "{others:?}");
+            assert_eq!(others.refusal, None);
+        }
+        // The refusal of the softer pair is said once.
+        let (_, _, _, others) = run([Ok((0.9, 0.0)), Ok((0.8, 0.1)), refused()], None);
+        let refusal = others.refusal.expect("a refusal");
+        assert_eq!(refusal.matches("cm-1").count(), 1, "{refusal}");
+    }
+
     /// The largest integral counts, a refused one has no size, and the pairs beside it
     /// are added up.
     #[test]
@@ -4677,6 +5133,7 @@ mod tests {
                     },
                     eigenvalue: 1.0e-5,
                     shift: shift.map(|shift| (shift, 0.0)).ok_or_else(unstable),
+                    vibration: None,
                 })
                 .collect();
             let mut made = Vec::new();
@@ -4714,6 +5171,7 @@ mod tests {
                 },
                 eigenvalue: 1.0e-5,
                 shift: Ok(shift),
+                vibration: None,
             });
             let mut made = Vec::new();
             let found = softest_of(candidates.collect(), |pair| {
@@ -4744,6 +5202,7 @@ mod tests {
                 },
                 eigenvalue: 1.0e-5,
                 shift,
+                vibration: None,
             });
             let mut made = Vec::new();
             let found = softest_of(candidates.collect(), |pair| {
@@ -4761,6 +5220,7 @@ mod tests {
             },
             eigenvalue: 1.0e-5,
             shift: Ok((0.3, 0.1)),
+            vibration: None,
         };
         let (beads, others) =
             softest_of(vec![alone], |pair| Ok(((0.4, 0.0), pair.beads))).expect("an integral");

@@ -975,9 +975,10 @@ fn a_surface_that_ends_beside_the_bend_keeps_its_integral() {
 }
 
 /// The row has the rate of the sum, and the instanton stands beside it as it is without the sum.
-/// The logarithm of the rate is from another program, with its own grid and a larger basis. With
-/// heavy atoms the sum is too large, and the row keeps the instanton. Only with atoms as light as
-/// deuterium the row is approximate, and it keeps its error.
+/// The product is bound. With atoms of 2 u what has passed comes back, and the row has the size of
+/// the first pass. With 6 u it stays at 0.71 of the first pass, and this is the rate. The logarithms
+/// of both are from the levels of another program. With heavy atoms the sum is too large, and the row
+/// keeps the instanton.
 #[test]
 fn three_atoms_have_the_sum_over_their_quantum_states() {
     let row = |mass, keys| {
@@ -1001,24 +1002,35 @@ fn three_atoms_have_the_sum_over_their_quantum_states() {
     for field in ["ln_rate", "ln_rate_error"] {
         assert_eq!(both[field], sum[field], "{field}");
     }
-    let error = number(&both["ln_rate"]) - 13.8735;
+    let error = number(&both["ln_rate"]) - 15.137;
     assert!(error.abs() < 0.05, "{error}");
+    assert_eq!(both["ln_rate"], sum["first_pass"]["ln_rate"]);
+    assert_eq!(sum["first_pass"]["settles"], false);
     assert!((number(&both["rate_per_s"]).ln() - number(&both["ln_rate"])).abs() < 1e-12);
-    assert!(number(&both["ln_rate_error"]) < 0.3);
+    assert!(both["ln_rate_error"].is_null());
     let ratio = number(&both["rate_per_s"]) / number(&both["classical_rate_per_s"]);
     assert!((ratio / number(&both["ratio_to_classical"]) - 1.0).abs() < 1e-12);
     assert_eq!(both["status"], "approximate");
     let warning = both["warning"].as_str().expect("a warning");
-    assert!(
-        warning.starts_with("the molecule is straight and has three atoms"),
-        "{warning}"
-    );
+    for part in ["no sharp rate is defined", "the size of this first pass"] {
+        assert!(warning.contains(part), "{warning}");
+    }
+    assert_eq!(sum["reactant_levels"], true);
+    assert!(!warning.contains("hydrogen"), "{warning}");
 
-    let tritium = row(3.0, "");
-    assert!(tritium["state_sum"]["ln_rate"].is_f64(), "{tritium:#}");
+    let settled = row(6.0, "");
     assert!(
-        tritium["status"] == "ok" && tritium["warning"].is_null(),
-        "{tritium:#}"
+        settled["status"] == "ok" && settled["warning"].is_null(),
+        "{settled:#}"
+    );
+    let error = number(&settled["ln_rate"]) - 12.460;
+    assert!(error.abs() < 0.05, "{error}");
+    let pass = &settled["state_sum"]["first_pass"];
+    assert_eq!(pass["settles"], true);
+    let words = pass["rate_is"].as_str().expect("words");
+    assert!(
+        words.starts_with("what has passed and stays about the same"),
+        "{words}"
     );
 
     let heavy = row(60.0, "");
@@ -1055,7 +1067,9 @@ fn a_wide_bend_of_the_reactant_is_in_the_sum_over_quantum_states_too() {
         assert!(reason.contains("bend S-O-C is flat"), "{reason}");
     }
     let soft = row("soft-reactant");
-    assert!(soft["rate_per_s"].is_f64() && soft["ln_rate_error"].is_f64());
+    // The product is bound and the row has the first pass, here from the levels of another program.
+    let error = soft["ln_rate"].as_f64().expect("a number") - 13.434;
+    assert!(error.abs() < 0.05, "{error}");
     assert_eq!(soft["ln_rate"], soft["state_sum"]["ln_rate"]);
     assert_eq!(soft["state_sum"]["reactant_levels"], true);
     let wide = |warning: &serde_json::Value| warning.to_string().contains("harmonic bend S-O-C is");
@@ -1065,24 +1079,24 @@ fn a_wide_bend_of_the_reactant_is_in_the_sum_over_quantum_states_too() {
 
 /// The harmonic bend and the turn of a reactant 8 degrees off its line have 2.58 times its
 /// partition function, which a path integral on the same surface has given. The sum is over the
-/// levels of the reactant and has no factor for this. The other rate is the one over the harmonic
-/// partition function.
+/// levels of the reactant and has no factor for this. The product is bound, and the row has the
+/// first pass. The other value is from the levels of another program.
 #[test]
 fn a_reactant_that_is_almost_straight_has_its_own_partition_function_in_the_sum() {
     let atoms = ["C", "O", "S"];
     let output = golden_rule_with(&libraries()[1], "almost-straight", &atoms, [1, 2], 2.0, "");
     let row = &rows(&output)[0];
     let number = |value: &serde_json::Value| value.as_f64().expect("a number");
-    let expected = 401_826.42_f64.ln() + 0.946;
-    let distance = (number(&row["ln_rate"]) - expected).abs();
-    assert!(distance < number(&row["ln_rate_error"]), "{row:#}");
+    let error = number(&row["ln_rate"]) - 14.676;
+    assert!(error.abs() < 0.05, "{row:#}");
     assert!(row["state_sum"]["reactant"].is_null());
     assert_eq!(row["state_sum"]["reactant_levels"], true);
     assert_eq!(row["ln_rate"], row["state_sum"]["ln_rate"]);
 }
 
 /// The way from the crossing goes down to a well 0.0309 hartree below the minimum of the file.
-/// Without the sum the instanton counts from this minimum too.
+/// Without the sum the instanton counts from this minimum too. A reactant with two wells has the
+/// harmonic partition function, and the row of a light molecule says that its error is not sure.
 #[test]
 fn a_lower_well_on_the_way_to_the_crossing_leaves_the_error_open() {
     let atoms = ["C", "O", "S"];
@@ -1094,6 +1108,10 @@ fn a_lower_well_on_the_way_to_the_crossing_leaves_the_error_open() {
         let warning = row["warning"].as_str().expect("a warning");
         for part in ["lower well", "19.40 kcal/mol (16.3 k_B T)", "C 1 and O 2"] {
             assert!(warning.contains(part), "{warning}");
+        }
+        if keys.is_empty() {
+            assert_eq!(row["state_sum"]["reactant_levels"], false, "{row:#}");
+            assert!(warning.contains("hydrogen or deuterium"), "{warning}");
         }
     }
     let output = golden_rule_with(&libraries()[1], "two-wells", &atoms, [1, 2], 2.0, "");

@@ -84,7 +84,7 @@ pub use on_line::{MovedOntoLine, OntoLine};
 pub use reach::{CouplingChange, Departure, FreeBend, ReachRecord};
 use molecule::Molecule;
 pub use real_time::TimeIntegralRecord;
-pub use three_atoms::{StateSum, StateSumError};
+pub use three_atoms::{PassRecord, StateSum, StateSumError};
 
 /// Hartree per kcal/mol, with the thermochemical calorie and CODATA 2018.
 const KCAL_MOL: f64 = 1.0 / 627.509_474_063_1;
@@ -842,7 +842,8 @@ pub struct InstantonRecord {
 impl GoldenRecord {
     /// Puts the sum over quantum states in the place of the instanton. A sum without a rate
     /// leaves the row as it is. A rate with the warning of a wide bend of the reactant has no
-    /// error. One of `light` atoms keeps it.
+    /// error. One of `light` atoms over the harmonic partition function of the reactant is not sure
+    /// and keeps its error.
     fn with_state_sum(
         self,
         sum: Option<Result<(StateSum, Option<String>), SiError>>,
@@ -870,21 +871,14 @@ impl GoldenRecord {
             }
         };
         let rate = exp_certified(sum.ln_rate);
-        let error = (!sum.is_sure()).then(|| {
-            format!(
-                "the sum over quantum states has an error of {:.2} in ln k",
-                sum.ln_rate_error
-            )
-        });
         let harmonic = self.reach.as_ref().filter(|_| !sum.reactant_levels);
         let warning = joined(
-            error
-                .into_iter()
+            (sum.warning().into_iter())
                 .chain(bend.clone())
-                .chain(light)
+                .chain(light.filter(|_| !sum.reactant_levels))
                 .chain(harmonic.and_then(harmonic_reactant)),
         );
-        let ln_rate_error = Some(sum.ln_rate_error).filter(|_| bend.is_none());
+        let ln_rate_error = sum.ln_rate_error.filter(|_| bend.is_none());
         Self {
             status: if warning.is_none() {
                 "ok"

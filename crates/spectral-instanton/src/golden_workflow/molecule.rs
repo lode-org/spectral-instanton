@@ -6457,14 +6457,33 @@ impl<'a> Channel<'a> {
     }
 
     /// Why quadratic surfaces have no instanton. Those of an engine are only a model of the
-    /// molecule.
+    /// molecule, but they say when its search cannot stay at the crossing point.
     fn missing_path(&self, beta: f64) -> Option<SiError> {
         if self.molecule.engines.is_some() {
-            return None;
+            return self.lost_crossing(beta);
         }
         let correlation = self.correlation(beta);
         let path = correlation.and_then(|correlation| self.harmonic_path(&correlation));
         path.err()
+    }
+
+    /// Why no search on engines ends at an inverted crossing point, see
+    /// [`Correlation::behind_the_trace`]. In the normal regime such a path goes over the top of a
+    /// barrier and has a rate. A bond has the exact rate along it in place of that of any path.
+    fn lost_crossing(&self, beta: f64) -> Option<SiError> {
+        let [reactant, product] = self.normal().1;
+        let share = 1.0 - product / (product - reactant);
+        if is_normal(share) || self.molecule.modes() == 1 {
+            return None;
+        }
+        let behind = self.correlation(beta).ok()?.behind_the_trace(share)?;
+        let [time, end] = [behind.time, behind.end].map(|time| time / beta);
+        Some(SiError::runtime(format!(
+            "the crossing point has no instanton at this temperature. On its harmonic surfaces the \
+             path has a product time of {time:.3} thermal times, and the correlation function has a \
+             branch point before it, at {end:.3}. A search on the engines would end at another \
+             crossing or not at all. The classical rate of the row does not need the path"
+        )))
     }
 
     /// The refusal of a row at an energy, whose paths have many temperatures. When one of these is a
@@ -10626,6 +10645,39 @@ mod tests {
         let warning = row.warning.unwrap_or_default();
         assert!(!warning.contains("over real time"), "{warning}");
         assert!(row.rate_per_s.is_some() || row.refusal.is_some());
+    }
+
+    /// The bonds are softer on the product, which pulls along them with `1 / ratio` of the force of
+    /// the reactant. With 4 the path of the crossing is behind a branch point, where a search leaves
+    /// the crossing. With 5 it is in front of it.
+    #[test]
+    fn an_inverted_crossing_behind_a_branch_point_is_refused_before_a_search() {
+        let molecule = |ratio: f64| {
+            let (soft, apart) = (0.2, 3.1 - 0.2 / ratio);
+            let pull = 0.3 / ratio;
+            let own = 0.0912 - pull.powi(2) / soft - 0.03 * (3.1 - apart).powi(2);
+            springs_between(
+                ("O", 15.994_915),
+                [
+                    [1.0, 2.1, 0.06, 2.9],
+                    [soft, 2.4 - pull / soft, 0.06, apart],
+                ],
+                [own, 0.2, 0.0],
+                [2.4, 3.1],
+            )
+        };
+        let behind = molecule(4.0);
+        let before = behind.engine_calls().unwrap();
+        let row = behind.thermal_row(1_000.0, 1e-4);
+        assert!(row.rate_per_s.is_none() && row.classical_rate_per_s.is_some());
+        let Refusal { kind, reason } = row.refusal.unwrap();
+        assert_eq!(kind, "no-rate");
+        assert!(reason.contains("branch point"), "{reason}");
+        let calls = behind.engine_calls().unwrap() - before;
+        assert!(calls < 10, "{calls}");
+
+        let row = molecule(5.0).thermal_row(1_000.0, 1e-4);
+        assert!(row.rate_per_s.is_some(), "{:?}", row.refusal);
     }
 
     /// The product is held beyond one bend without a force and has a second one with a force. No

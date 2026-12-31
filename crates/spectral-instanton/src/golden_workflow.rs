@@ -22,6 +22,7 @@ mod effective;
 mod fitted_surfaces;
 mod fixed_energy;
 mod fourth_order;
+mod general;
 mod harmonic_orders;
 mod input_range;
 mod line_check;

@@ -73,7 +73,7 @@ impl BridgedMolecule {
                 let hessians = Some(HvpMethod::FourCall);
                 let step = Some(FOUR_CALL_STEP_BOHR);
                 let (gate, engine, _): (EngineGate, _, _) =
-                    engine_gate(engine, config, hessians, step, false, None, &crossing)?;
+                    engine_gate(engine, config, hessians, step, 0.0, false, None, &crossing)?;
                 let gate = RefCell::new(gate);
                 let mut state = State::of_engine(&gate, &molecule.crossing)?;
                 let engines = molecule.engines.as_mut();

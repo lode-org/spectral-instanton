@@ -57,6 +57,8 @@ All rows are refused where there is no saddle within 0.26 angstrom of the file, 
 
 Noise in the forces ends the search before it is at the saddle. Six steps that come no closer then show how far away it can be. Products from four force calls take a longer step first, see [[file:config.org][=hvp_step_bohr=]], and the search goes on with them. Twice the largest change of =ln κ= along one of the last six steps is in =stopping_bar.products=, in =uniform.bar.numerical= and in the =numerical_bar= of the harmonic rate constant. It has no limit, so read the bar. A golden-rule rate is refused when it is above 0.05. This is an estimate from a few samples of the noise and not a bound.
 
+With =surrogate.gradient_noise= the noise is known, and the search doesn't have to sample it. Each new set of modes then costs the whole Hessian, which shows its own noise. The search ends where no slope along a mode is above three standard deviations. Two more forces along each mode show how fast the curvatures change there. The error is what the last step would change, plus two standard deviations of what the noise adds. Forces that scatter more than declared end the search by the six steps.
+
 | Field                       | Meaning                                                             |
 |-----------------------------+---------------------------------------------------------------------|
 | =moved_angstrom=            | Largest distance of an atom from its place in the file.             |
@@ -474,7 +476,7 @@ In a symmetric exchange, such as H + H_2 or OH + H_2O, the orbit is its own mirr
 | =orbit=       | The tolerance allocated to the orbit solve, or the error that the distance from the orbit leaves in =ln κ= where that is larger. With =orbit = "direct"= the error is measured with the last correction of the orbit, unless the orbit is so close that it cannot matter. Where the cosines that the search left out can move =ln κ= by more than a tenth of the tolerance, the orbit takes a correction with twice the cosines, and the error is what that correction leaves. It is an estimate, not a bound. With =orbit = "interpolated"= the field is the tolerance alone, except beside a corner of the curvature: there the forces at more points correct the orbit in both modes, and the error is measured with what these points can still have wrong. Noise of the forces also keeps fewer and more points apart. The orbit then takes no more points, and an error up to 0.01 widens the bar instead of refusing the rate. With =route = "uniform"= it also contains what the remaining residual of the orbit does to the rate. |
 | =roundoff=    | Nominal floating-point and eigenvalue rounding terms of the orbit solve. Null with =route = "uniform"=, where it is part of =determinant=. |
 | =symmetry=    | What reflecting one half of the propagation in the place of the other does to =ln κ=, as described above. Zero where both halves are propagated. Null with =route = "uniform"=. |
-| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Noise in the Hessians is not in it but in =determinant=. Only present with =determinant = "interpolated"=, and absent where the direct determinant took its place, see [[file:config.org][the configuration]]. |
+| =interpolation= | The part of =determinant= that comes from interpolated Hessians: the change of =ln κ= when the points were last doubled. Noise in the Hessians is not in it but in =determinant=. With =[surrogate]= it is the error estimate of the last of =surrogate_steps=. Only present with =determinant = "interpolated"= or =[surrogate]=, and absent where the direct determinant took its place, see [[file:config.org][the configuration]]. |
 | =products= | Estimate: what the step of differenced Hessian-vector products of an rgpot engine does to =ln κ=. Zero with exact products, null with =gpridge=, where it is not known. With whole Hessians in the determinant only the products at the saddle count. It also has what noisy forces leave of the distance to the [[*=saddle=][saddle]]. |
 | =energies= | Estimate: what energies along the orbit, or between it and the saddle, that do not quite fit the gradients do to the action, see [[file:config.org][another electronic state]]. Only present where it is more than one hundredth of the other parts. |
 | =products_failure= | Why =products= is not known although the engine has a way to measure it. Only present then, see below. |
@@ -510,7 +512,23 @@ The determinant is computed on finer and finer time steps and extrapolated to st
 | =determinant_fallback= | Why the determinant of a run with =determinant = "interpolated"= was taken directly from the surface. =determinant_hvps= and =interpolation_nodes= then also count the points that were measured before. Absent when that did not happen, see [[file:config.org][the configuration]]. |
 | =gpridge=                                       | Null, or the Gaussian-process counters: =true_energy_calls=, =true_gradient_calls=, =true_hessian_calls=, =gp_hessians=, =gp_predictions=, =fits=, =observations=. |
 
+| =surrogate_steps= | With =[surrogate]= every value of =ln κ= on the way, the accepted one last. Absent otherwise. |
+
 Where the plain rate was refused every field in this object is null.
+
+With =[surrogate]= the counts are those of the true surface: =forces= are energies with gradients, and =hvps= are the products that make the whole Hessians, that of the saddle point included. The first accepted row also counts what was asked at the geometry of the file before the route starts: the energy, and the gradient that shows whether the file is the saddle. An rgpot engine is asked twice for each. The search for another saddle is counted in [[*=saddle=][saddle]] and in no row. A Hessian costs one product for each internal coordinate: the translations and rotations follow from the gradient. A step of =surrogate_steps= has these fields:
+
+| Field            | Meaning                                                                                                                  |
+|------------------+--------------------------------------------------------------------------------------------------------------------------|
+| =ln_kappa=       | The value after this step.                                                                                               |
+| =hessian_change= | What the last Hessians changed in it, or one eighth of the parts of this change along the orbit added by size, when that is larger. Null in the first step.                                                            |
+| =force_change=   | What the forces between them changed.                                                                                    |
+| =product_error=  | What the step of differenced products does to =ln κ=, and the noise of the forces in them, see [[file:config.org][the configuration]]. Zero with exact products, null when it was not needed. It is not part of the sum below and has its own entry =products= in =stopping_bar=. |
+| =carry_change=   | What changes when the measured Hessians are used as they are, and not carried over to the final orbit by the process. With =gradient_noise= the Hessians that the process learnt at the same places stand in for the measured ones, because the noise counts elsewhere. Null when the other two were above the target already. |
+| =nodes=          | Points of the orbit with a true Hessian.                                                                                 |
+| =forces=, =hessians= | True forces and Hessians so far, that of the saddle point included. A Hessian that was measured again elsewhere counts twice.                                                  |
+
+The error estimate is the sum of the three changes. When only =carry_change= is too large, the Hessians that lie farthest from the orbit are measured again on it, and the next step has the same =nodes=.
 
 ** =total_evaluations=
 The sum of the =evaluations= of the plain rate, =uniform=, =bend=, =bend_estimate=, =straightening=, =soft_direction=, =internal_rotation=, =resonance= and =path_coupling=. It leaves out =crossover.evaluations=, which the rows share, =anharmonic.evaluations=, and the calls of a search that ended in a refusal. Null on a refused row.

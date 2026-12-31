@@ -52,10 +52,11 @@ pub struct SoftDirection {
 }
 
 /// `None` where the direction is not looked at, and else whether it may be
-/// integrated.
+/// integrated. With `[surrogate]` the look would ask the true surface.
 pub(super) fn asked(config: &WorkflowConfig) -> Option<bool> {
     let default = config.route == RateRoute::Chirped
         && config.internal_rotation.is_none()
+        && config.surrogate.is_none()
         && config.anharmonic.is_none();
     let asked = config.direction_integral;
     let looks = surface_takes_bend(&config.pes) && (default || asked == Some(true));
@@ -365,6 +366,20 @@ mod tests {
             refusal: None,
             ridge: false,
         }
+    }
+
+    #[test]
+    fn a_learned_run_does_not_look_at_the_direction() {
+        let config = |table: &str| -> WorkflowConfig {
+            toml::from_str(&format!(
+                "temperatures = [300.0]\n[system]\nname = \"h\"\nmolecule = true\n\
+                 [pes]\nkind = \"cbe\"\nlibrary = \"libcbe.so\"\n{table}"
+            ))
+            .expect("config")
+        };
+        assert_eq!(asked(&config("")), Some(true));
+        let learned = config("[surrogate]\nlibrary = \"libgpridge.so\"");
+        assert_eq!(asked(&learned), None);
     }
 
     fn with(found: Along, recommended: Option<f64>) -> RateRecord {

@@ -573,7 +573,7 @@ impl Diabatic {
         if row.coupled_levels.is_some_and(|own| own.refusal.is_none()) {
             return Ok(Doubts {
                 away: 0.0,
-                least: Some(0.0),
+                least: row.ln_rate_error.map(|_| 0.0),
                 levels: row
                     .ln_rate
                     .map(|log_rate| log_rate + ln_certified(AU_TIME_S)),
@@ -659,25 +659,27 @@ impl Diabatic {
 
     /// What the wells that the file does not list can change in `ln k` of the first well. They
     /// have a part of the population, and their own paths add to the rate. `alone` is the
-    /// instanton of the first well, which the row with all wells is compared with.
-    pub(super) fn change_by_unlisted(&self, alone: f64, beta: f64) -> Result<f64, SiError> {
+    /// instanton of the first well, which the row with all wells is compared with. That row can have
+    /// a rate without an error. The change is then the least one, and the second value is `false`.
+    pub(super) fn change_by_unlisted(&self, alone: f64, beta: f64) -> Result<(f64, bool), SiError> {
         if self.unlisted == 0 {
-            return Ok(0.0);
+            return Ok((0.0, true));
         }
         let population = -self.log_share_of_first(beta)?;
         let row = self.thermal_row(1.0 / (KB_HARTREE * beta));
-        let Some((rate, error)) = row.ln_rate.zip(row.ln_rate_error) else {
-            let reason = row
-                .refusal
-                .map_or_else(|| "it has no error".to_string(), |refusal| refusal.reason);
+        let Some(rate) = row.ln_rate else {
+            let reason = row.refusal.map(|refusal| refusal.reason);
             return Err(SiError::value(format!(
                 "the reactant has a well that `minima_bohr` does not have, and the golden rule with \
-                 it, which says how much it changes, is missing: {reason}"
+                 it, which says how much it changes, is missing: {}",
+                reason.unwrap_or_default()
             )));
         };
         let change = rate + ln_certified(AU_TIME_S) - alone;
         // The distance is known, so the error of the other rate comes on top of it.
-        Ok(population.max(change.abs() + error))
+        let error = row.ln_rate_error;
+        let change = change.abs() + error.unwrap_or(0.0);
+        Ok((population.max(change), error.is_some()))
     }
 
     pub(super) fn of_states(model: DiabaticStates) -> Result<Self, SiError> {
@@ -1895,6 +1897,19 @@ impl Diabatic {
             true => (closed, None),
             false => (None, closed),
         };
+        // The check of an instanton on its line lets the product go on falling.
+        let closed_to_path = found
+            .filter(|_| exact.is_err() && !(is_inverted || from_time))
+            .and_then(|total| {
+                let own = paths.iter().filter(|path| counts(path) && !path.repeats);
+                let own = own.filter_map(|path| Some((path.well, path.solved()?)));
+                self.closed_to_paths(own.filter(|(_, path)| {
+                    let share = path.log_rate_times_zr - total.log_partition - total.log;
+                    exp_certified(share) > SMALL_SHARE
+                }))
+            });
+        let is_open = closed_to_path.is_none();
+        let closed = closed.or(closed_to_path);
         let refuses = refuses.or_else(|| {
             let error = error.filter(|error| several && *error > ln_certified(USELESS_WELLS))?;
             let factor = exp_certified(error);
@@ -1965,7 +1980,7 @@ impl Diabatic {
             exact_rate_per_s: exact_rate,
             classical_rate_per_s: classical_rate,
             ln_rate: log_rate,
-            ln_rate_error: error,
+            ln_rate_error: error.filter(|_| is_open),
             target_met: from_time
                 .then(|| error.is_some_and(|error| error <= ln_certified(APPROXIMATE))),
             noise_bar: None,
@@ -1981,10 +1996,10 @@ impl Diabatic {
                     unclear,
                     below,
                     doubtful,
-                    wide,
+                    wide.filter(|_| is_open),
                     far,
                     compared,
-                    about_error,
+                    about_error.filter(|_| is_open),
                     checked.warning,
                     rests.then(|| RESTS_IN_PRODUCT.to_string()),
                     closed.clone(),
@@ -2032,6 +2047,10 @@ impl Diabatic {
         let record = match self.rate_from_levels(beta) {
             Some(Ok(rate)) => {
                 let record = with_levels(record, &rate, closed, classical_rate);
+                let record = GoldenRecord {
+                    ln_rate_error: record.ln_rate_error.filter(|_| is_open),
+                    ..record
+                };
                 match self.far_without_spectators(rate.log, beta) {
                     Some(reason) => record.without_rate(refused(&SiError::runtime(reason))),
                     None => record,
@@ -2305,7 +2324,7 @@ impl Diabatic {
         let ways = inverted.flat_map(|point| self.minima().map(move |well| (well, point)));
         let barriers = ways.filter_map(|(well, point)| {
             let line = Line::new(self, well, point).ok()?;
-            line.closing_barrier()
+            line.closing_barrier(f64::NEG_INFINITY)
         });
         let highest = barriers.max_by(f64::total_cmp)?;
         (highest * beta > 1.0).then(|| {
@@ -2316,6 +2335,27 @@ impl Diabatic {
                 highest / KCAL_MOL
             )
         })
+    }
+
+    /// Why an instanton is not the rate into a product that a barrier closes at the energy of the
+    /// path. The lines go from the wells to the hops.
+    fn closed_to_paths<'a>(
+        &self,
+        paths: impl Iterator<Item = (usize, &'a LobattoGoldenRate)>,
+    ) -> Option<String> {
+        let barriers = paths.filter_map(|(well, path)| {
+            let energy = self.states[0].energy(path.orbit.turning_reactant());
+            let line = Line::new(self, self.minimum(well), path.orbit.hop()).ok()?;
+            line.closing_barrier(energy)
+        });
+        let highest = barriers.max_by(f64::total_cmp)?;
+        Some(format!(
+            "on the line from the minimum through the crossing, a barrier of {:.1} kcal/mol above \
+             the energy of the path closes the product. The rate is that of the first pass and \
+             leaves out what comes back from the barrier, so it can be too high by many powers of \
+             ten",
+            highest / KCAL_MOL
+        ))
     }
 
     /// How far a crossing that the file does not have is below its lowest one, and the warning for

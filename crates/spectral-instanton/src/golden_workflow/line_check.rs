@@ -141,15 +141,16 @@ impl Line {
         kept_product(reactant, product, self.hop)
     }
 
-    /// Height above the lowest level of the reactant of the barrier that closes the product at that
-    /// level, or `None` for a product that is open there or that rises on both sides for good.
+    /// Height of the barrier that closes the product, above the lowest level of the reactant or above
+    /// `energy` when that is higher. `None` for a product that is open there or that rises on both
+    /// sides for good.
     ///
     /// The integral over real time ends before the system comes back, and the instanton has only the
     /// first pass, so both take such a product for an open one.
-    pub fn closing_barrier(&self) -> Option<f64> {
+    pub fn closing_barrier(&self, energy: f64) -> Option<f64> {
         let [reactant, product] = &self.model.states;
         let [bottom, _, curvature] = reactant.along(0.0);
-        let level = bottom + 0.5 * curvature.max(0.0).sqrt();
+        let level = energy.max(bottom + 0.5 * curvature.max(0.0).sqrt());
         let falling = -product.along(self.hop)[1].signum();
         let ways = [falling, -falling].map(|sign| self.top_before_way_out(sign, level));
         let lowest = ways.into_iter().flatten().fold(f64::INFINITY, f64::min);
@@ -384,19 +385,26 @@ mod tests {
     /// 0.09686 at -3.25, and goes down behind it. The lowest level is at 0.0041.
     #[test]
     fn a_product_is_closed_only_by_a_barrier_before_its_way_out() {
-        let barrier = |name: &str, level: f64, parts: [f64; 3]| {
+        let above = |energy: f64, name: &str, level: f64, parts: [f64; 3]| {
             let reactant = vec![term(0.0618, "x", 2)];
             let product = (1..).zip(parts);
             let product = product
                 .map(|(power, part)| term(part, "x", power))
                 .collect();
             let own = line(name, reactant, level, product, 1.008, &[1.0]).unwrap();
-            own.closing_barrier()
+            own.closing_barrier(energy)
         };
+        let barrier = |name: &str, level: f64, parts| above(f64::NEG_INFINITY, name, level, parts);
         assert!(barrier("falling", -0.1382, [0.2, 0.0, 0.0]).is_none());
         assert!(barrier("holding", -0.0382, [0.0, 0.1, 0.0]).is_none());
         let closed = barrier("closed", -0.0502, [0.036, 0.064, 0.012]).unwrap();
         assert!((closed - (0.09686 - 0.0041)).abs() < 1e-5, "{closed}");
+        // A path that is higher than the lowest level sees less of the barrier, or nothing.
+        let from = |energy: f64| above(energy, "path", -0.0502, [0.036, 0.064, 0.012]);
+        assert_eq!(from(0.002), Some(closed));
+        let lower = from(0.05).unwrap();
+        assert!((lower - (0.09686 - 0.05)).abs() < 1e-5, "{lower}");
+        assert!(from(0.1).is_none());
     }
 
     #[test]

@@ -44,6 +44,10 @@ const LARGEST_STIFF: f64 = 0.5;
 /// the safe side. On models with an exact rate it missed at most 0.12 of a term above 0.02,
 /// but for one of 0.03 with 0.30.
 const MISSED_OF_STIFF: f64 = 0.25;
+/// How many times the correction the bar of a rate without it is at least. The orders after
+/// the first belong to what that rate leaves out too. On models with an exact rate it left
+/// out up to 1.1 times the first order, and the rest is a rounded guess on the safe side.
+const BAR_OF_FIRST_ORDER: f64 = 1.25;
 /// Largest numerical error with which `ln_kappa` is still given.
 const LARGEST_NUMERICAL: f64 = 0.1;
 /// Temperature over the crossover temperature below which the correction is not
@@ -259,8 +263,9 @@ pub struct AnharmonicBar {
     /// large part means that the path is another one. Next to the crossover it is
     /// what is left at a fixed energy. Absent for a turn.
     pub zero_point_push: Option<f64>,
-    /// What the first order adds to `recommended.bar`, which is at least as large as
-    /// the correction and as the first order of the reactants.
+    /// What the first order adds to `recommended.bar`, which is at least
+    /// [`BAR_OF_FIRST_ORDER`] times the correction and at least the first order of the
+    /// reactants.
     pub recommended: Option<f64>,
     /// A quarter of `stiff_vibrations`, for what that term leaves out. It is in
     /// `next_order`.
@@ -1015,15 +1020,18 @@ impl AnharmonicSummary {
         self.size.is_some()
     }
 
-    /// The larger one of the correction and of the first order of the reactants. The
-    /// two orders cancel in part, and a rate over harmonic reactants can miss as much
-    /// as either. Without a correction the first order of the path itself takes its place.
+    /// The larger one of [`BAR_OF_FIRST_ORDER`] times the correction and of the first
+    /// order of the reactants. The two orders cancel in part, and a rate over harmonic
+    /// reactants can miss as much as either. Without a correction the first order of the
+    /// path itself takes its place. Every form of the correction gets its factor here.
     fn floor(&self) -> Option<f64> {
         let reactants = (!self.reactants.is_empty())
             .then(|| self.reactants.iter().map(|term| term.value).sum::<f64>());
         let stiff = self.stiff_vibrations.unwrap_or(0.0);
         let whole = self.size.map(|first| first + stiff);
-        (whole.or(self.nearest).into_iter().chain(reactants))
+        let missing = whole.or(self.nearest);
+        (missing.map(|first| BAR_OF_FIRST_ORDER * first).into_iter())
+            .chain(reactants)
             .map(f64::abs)
             .reduce(f64::max)
     }
@@ -2005,12 +2013,12 @@ mod tests {
             (row.recommended.expect("rate").bar, own.bar.recommended)
         };
         assert_eq!(
-            charged(Some(0.5), Some(-0.25), Some(2.0), &[0.25]),
-            (Some(0.5), Some(0.0))
+            charged(Some(0.3125), Some(-0.25), Some(2.0), &[0.25]),
+            (Some(0.3125), Some(0.0))
         );
         assert_eq!(
-            charged(Some(0.125), Some(-0.25), Some(2.0), &[0.125]),
-            (Some(0.25), Some(0.125))
+            charged(Some(0.125), Some(-0.25), Some(2.0), &[0.25]),
+            (Some(0.3125), Some(0.1875))
         );
         assert_eq!(
             charged(Some(0.125), Some(0.0), None, &[-0.25, -0.25]),
@@ -2018,7 +2026,7 @@ mod tests {
         );
         assert_eq!(
             charged(Some(0.125), None, Some(-1.0), &[0.25]),
-            (Some(1.0), Some(0.875))
+            (Some(1.25), Some(1.125))
         );
         assert_eq!(charged(Some(0.125), None, None, &[]), (Some(0.125), None));
         assert_eq!(charged(None, Some(0.25), None, &[]), (None, None));
@@ -2044,7 +2052,7 @@ mod tests {
             finish(row, 1.0, &mut |_| Err("no minimum".to_string()));
             let own = row.anharmonic.as_ref().unwrap();
             assert!(own.refusal.is_some() && own.size.is_none(), "{own:?}");
-            assert_eq!(own.floor(), Some(gamma.abs()));
+            assert_eq!(own.floor(), Some(BAR_OF_FIRST_ORDER * gamma.abs()));
         }
     }
 

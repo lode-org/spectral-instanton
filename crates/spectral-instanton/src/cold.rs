@@ -73,8 +73,8 @@ mod second_variation;
 
 use checkpoint::{
     checkpoint_path_ready, curvature_tag, determinant_from_tag, determinant_tag, fluctuation_tag,
-    grid_from_tag, grid_tag, open_ladder as open_sealed, replace_file, require_finite_stored,
-    route_from_tag, route_tag, seal_version,
+    grid_from_tag, grid_tag, may_lack_unstable_bar, open_ladder as open_sealed, replace_file,
+    require_finite_stored, require_stored_opt, route_from_tag, route_tag, seal_version,
 };
 #[cfg(test)]
 use checkpoint::{crc32, version_crc};
@@ -1093,13 +1093,12 @@ pub struct ColdRate {
     pub product_change: Option<Result<f64, String>>,
     /// What the orbit's own unstable mode adds to the error that the time steps of the
     /// determinant leave. `bar` contains it, `det_bar` does not, and the target does not
-    /// limit it. `None` where the mode responds no more than the others, and on a rate
-    /// read from a checkpoint.
+    /// limit it. `None` where the mode responds no more than the others.
     pub unstable_bar: Option<f64>,
     /// Estimate of what energies along the orbit that do not fit its gradients
     /// do to the action. `bar` contains it, and the target does not limit it.
     /// `None` where it is below one hundredth of the rest of `bar`, and on a
-    /// rate read from a checkpoint.
+    /// rate read from a checkpoint older than the field.
     pub energy_bar: Option<f64>,
     /// The noise of the forces that kept the orbit from the target, and the larger
     /// one that `orbit_bar` holds for it. `None` where the target stands, and on
@@ -16410,6 +16409,10 @@ pub fn cold_ladder_checkpoint<P: Pes>(
 /// Newton trace when the row is a rate. Later stations are solved by
 /// `route`, and the file is replaced after each new station. A stored or
 /// new refusal does not stop the ladder.
+///
+/// The bars of a file from before version 18 leave out [`ColdRate::unstable_bar`]. Where
+/// its rates come from [`ColdFluctuation::Shooting`], the stations from the first rate on
+/// are solved again, and the file is replaced as if they had not been stored.
 pub fn cold_ladder_resume<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -16422,7 +16425,12 @@ pub fn cold_ladder_resume<P: Pes>(
     checkpoint_path_ready(path)?;
     let bytes = fs::read(path)
         .map_err(|err| SiError::runtime(format!("read {}: {err}", path.display())))?;
-    let saved = decode_ladder(&bytes, model_digest, system, &options, route, betas)?;
+    let mut saved = decode_ladder(&bytes, model_digest, system, &options, route, betas)?;
+    let (version, _) = open_sealed(&bytes)?;
+    if version < LADDER_VERSION_UNSTABLE && may_lack_unstable_bar(&options) {
+        let first = saved.iter().position(Result::is_ok);
+        saved.truncate(first.unwrap_or(saved.len()));
+    }
     let done = saved.len();
     let mut out = Vec::with_capacity(betas.len());
     let mut previous: Option<(ColdRate, f64)> = None;
@@ -16814,24 +16822,30 @@ fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
 const LADDER_VERSION_CONTINUUM: u32 = 14;
 /// Ladder files whose rates carry [`ColdRate::linear`] too.
 const LADDER_VERSION_LINEAR: u32 = 16;
+/// Ladder files whose rates carry [`ColdRate::unstable_bar`] and [`ColdRate::energy_bar`]
+/// too. Every rate from [`ColdFluctuation::Shooting`] has a continuum estimate and is in
+/// such a file, so its bar in an older one is known to leave the first of them out.
+const LADDER_VERSION_UNSTABLE: u32 = 18;
 
 /// Version 10 adds the time map and the amplitude, and version 12 the bounds and
 /// residuals of a Dirichlet-to-Neumann record. A ladder that needs neither keeps
 /// version 9. Version 14 stores what version 12 stores and, after each rate,
-/// its continuum estimate, and version 16 also whether its orbit is straight.
-/// Versions 11, 13 and 15 are the prefix checkpoint of the `checkpoint` module.
+/// its continuum estimate, version 16 also whether its orbit is straight, and version
+/// 18 the parts of the bar that the target does not limit. A rate with an estimate needs
+/// version 18, and version 14 is only read.
+/// Versions 11, 13, 15 and 17 are the prefix checkpoint of the `checkpoint` module.
 fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
+    let itemised = |rate: &ColdRate| {
+        rate.continuum_estimate.is_some() || rate.unstable_bar.is_some() || rate.energy_bar.is_some()
+    };
+    if rows.iter().flatten().any(itemised) {
+        return LADDER_VERSION_UNSTABLE;
+    }
     if rows
         .iter()
         .any(|row| matches!(row, Ok(rate) if rate.linear.is_some()))
     {
         return LADDER_VERSION_LINEAR;
-    }
-    if rows
-        .iter()
-        .any(|row| matches!(row, Ok(rate) if rate.continuum_estimate.is_some()))
-    {
-        return LADDER_VERSION_CONTINUUM;
     }
     let panels = rows
         .iter()
@@ -21261,6 +21275,10 @@ fn encode_ladder(
                 if version >= LADDER_VERSION_LINEAR {
                     out.opt_flag(rate.linear);
                 }
+                if version >= LADDER_VERSION_UNSTABLE {
+                    out.opt_f64(rate.unstable_bar);
+                    out.opt_f64(rate.energy_bar);
+                }
             }
             Err(err) => {
                 out.u8(1);
@@ -21416,6 +21434,12 @@ fn decode_ladder(
                 }
                 if version >= LADDER_VERSION_LINEAR {
                     rate.linear = inp.opt_flag()?;
+                }
+                if version >= LADDER_VERSION_UNSTABLE {
+                    rate.unstable_bar = inp.opt_f64()?;
+                    require_stored_opt(rate.unstable_bar)?;
+                    rate.energy_bar = inp.opt_f64()?;
+                    require_stored_opt(rate.energy_bar)?;
                 }
                 rows.push(Ok(rate));
             }
@@ -23655,6 +23679,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`blank_rate`] with the estimate that every rate by shooting has.
+    fn blank_shooting_rate() -> ColdRate {
+        ColdRate {
+            continuum_estimate: Some(1e-9),
+            ..blank_rate()
+        }
+    }
+
     fn blank_rate() -> ColdRate {
         ColdRate {
             log_kappa: 1.25,
@@ -24126,27 +24158,41 @@ pub(crate) mod tests {
             [Ok(rate)] => assert_eq!(rate.dtn.as_ref(), Some(&expected)),
             other => panic!("{other:?}"),
         }
-        // A continuum estimate needs version 14, which keeps the panel record.
+        // A continuum estimate needs version 18, which keeps the panel record. The
+        // older versions lack its last fields.
         let mut separated = blank_rate();
         separated.continuum_estimate = Some(7.0e-9);
         separated.dtn = Some(panel_record());
         let bytes = sealed(separated)?;
-        assert_eq!(open_sealed(&bytes)?.0, 14);
-        match decode(&bytes)?.as_slice() {
-            [Ok(rate)] => {
-                assert_eq!(rate.continuum_estimate, Some(7.0e-9));
-                assert_eq!(rate.dtn, Some(panel_record()));
+        let (version, payload) = open_sealed(&bytes)?;
+        assert_eq!(version, 18);
+        for (version, missing) in [(18, 0), (16, 2), (14, 3)] {
+            let bytes = seal_version(version, &payload[..payload.len() - missing]);
+            match decode(&bytes)?.as_slice() {
+                [Ok(rate)] => {
+                    assert_eq!(rate.continuum_estimate, Some(7.0e-9));
+                    assert_eq!(rate.dtn, Some(panel_record()));
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
+        }
+        // It also keeps the parts of the bar that the target does not limit.
+        for (unstable_bar, energy_bar) in [(Some(3.0e-7), None), (None, Some(2.0e-7))] {
+            let mut itemised = blank_rate();
+            itemised.unstable_bar = unstable_bar;
+            itemised.energy_bar = energy_bar;
+            let bytes = sealed(itemised.clone())?;
+            assert_eq!(open_sealed(&bytes)?.0, 18);
+            assert!(same_rows(&decode(&bytes)?, &[Ok(itemised)]));
         }
         // Version 16 says whether the orbit is straight, and keeps the fields
         // before it.
-        for (linear, estimate) in [(true, None), (false, Some(7.0e-9))] {
+        for (linear, estimate, version) in [(true, None, 16), (false, Some(7.0e-9), 18)] {
             let mut turning = blank_rate();
             turning.linear = Some(linear);
             turning.continuum_estimate = estimate;
             let bytes = sealed(turning)?;
-            assert_eq!(open_sealed(&bytes)?.0, 16);
+            assert_eq!(open_sealed(&bytes)?.0, version);
             match decode(&bytes)?.as_slice() {
                 [Ok(rate)] => {
                     assert_eq!(rate.linear, Some(linear));
@@ -24255,7 +24301,7 @@ pub(crate) mod tests {
             ..ColdOptions::default()
         };
         let betas = [1.0];
-        let rows = vec![Ok(blank_rate())];
+        let rows = vec![Ok(blank_shooting_rate())];
         let sealed = seal_encoded(encode_ladder(
             b"det",
             &system,
@@ -24265,7 +24311,7 @@ pub(crate) mod tests {
             &rows,
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != 18 {
             return Err(SiError::runtime(format!(
                 "a determinant checkpoint was sealed as version {version}"
             )));
@@ -25764,7 +25810,7 @@ pub(crate) mod tests {
         };
         let mut options = ColdOptions::default();
         let betas = [0.01, 0.02, 0.03];
-        let mut stored = blank_rate();
+        let mut stored = blank_shooting_rate();
         stored.k_count = 0;
         stored.coeff.clear();
         for route in [ColdLadderRoute::BetaRecycled, ColdLadderRoute::BetaTangent] {
@@ -26435,9 +26481,9 @@ pub(crate) mod tests {
         let mut options = ColdOptions::default();
         let betas = [1.0, 2.0, 3.0];
         let rows = vec![
-            Ok(blank_rate()),
+            Ok(blank_shooting_rate()),
             Err(SiError::runtime("the middle rung is refused")),
-            Ok(blank_rate()),
+            Ok(blank_shooting_rate()),
         ];
         let path = std::env::temp_dir().join(format!("sicd-keep-{}", std::process::id()));
         let payload = encode_ladder(
@@ -26492,6 +26538,57 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The bars of a file from before version 18 leave out the orbit's own unstable mode.
+    /// Its rates by shooting are solved again, and those by panels never had that part.
+    #[test]
+    fn resume_solves_the_rates_of_an_older_file_again() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let mut pes = CoupledWell::new(1.0);
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let betas = [beta_at_pre_codata(150.0), beta_at_pre_codata(100.0)];
+        let route = ColdLadderRoute::Independent;
+        let path = std::env::temp_dir().join(format!("sicd-older-{}", std::process::id()));
+        let mut resumed = |options: ColdOptions<'_>, rate: ColdRate, version: u32| {
+            let rows = [Err(SiError::runtime("the stored refusal")), Ok(rate)];
+            let (payload, _) = encode_ladder(b"older", &system, &options, route, &betas, &rows)?;
+            let missing = if version == 16 { 2 } else { 0 };
+            replace_file(
+                &path,
+                &seal_version(version, &payload[..payload.len() - missing]),
+            )?;
+            let resumed =
+                cold_ladder_resume(&mut pes, &system, options, &betas, route, &path, b"older")?;
+            let bytes = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
+            let _ = fs::remove_file(&path);
+            Ok::<_, SiError>((resumed, open_sealed(&bytes)?.0))
+        };
+        let mut old = blank_shooting_rate();
+        old.linear = Some(false);
+        let (rows, version) = resumed(ColdOptions::default(), old, 16)?;
+        let fresh = cold_ln_kappa(&mut CoupledWell::new(1.0), &system, betas[1])?;
+        assert!(fresh.unstable_bar.is_some());
+        let refused = Err(SiError::runtime("the stored refusal"));
+        assert!(same_rows(&rows, &[refused.clone(), Ok(fresh)]), "{rows:?}");
+        assert_eq!(version, 18);
+
+        let panels = ColdOptions {
+            fluctuation: ColdFluctuation::DtnPanels,
+            ..ColdOptions::default()
+        };
+        let (rows, version) = resumed(panels, blank_rate(), 9)?;
+        assert!(same_rows(&rows, &[refused, Ok(blank_rate())]), "{rows:?}");
+        assert_eq!(version, 9);
+        Ok(())
+    }
+
     /// A new refusal is written before the next station is solved.
     #[test]
     fn resume_rewrites_the_checkpoint_after_a_refused_rung() -> Result<(), SiError> {
@@ -26509,7 +26606,7 @@ pub(crate) mod tests {
         let mut options = ColdOptions::default();
         let betas = [1.0, f64::NAN, f64::NAN];
         let path = std::env::temp_dir().join(format!("sicd-rewrite-{}", std::process::id()));
-        let first = vec![Ok(blank_rate())];
+        let first = vec![Ok(blank_shooting_rate())];
         let payload = encode_ladder(
             b"rewrite",
             &system,

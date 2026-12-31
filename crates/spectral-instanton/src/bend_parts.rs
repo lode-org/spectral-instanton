@@ -585,7 +585,11 @@ fn along(force: &[f64], to: &[f64], from: &[f64]) -> f64 {
 
 /// Orthonormal rigid motions at the mass-weighted `y`: the `rank` that move the atoms
 /// most, or all that move them.
-fn rigid_motions(y: &[f64], roots: &[f64], rank: Option<usize>) -> Result<Vec<Vec<f64>>, SiError> {
+pub(crate) fn rigid_motions(
+    y: &[f64],
+    roots: &[f64],
+    rank: Option<usize>,
+) -> Result<Vec<Vec<f64>>, SiError> {
     let [motions, _] = rigid_motions_of(y, roots, y, rank)?;
     Ok(motions)
 }

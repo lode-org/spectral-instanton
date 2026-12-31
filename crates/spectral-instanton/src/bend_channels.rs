@@ -12,6 +12,7 @@
 //! of the orbit. It shows how much of the rate one resonance carries.
 
 use crate::bend::{dot, is_pair};
+use crate::bend_parts::rigid_motions;
 use crate::bend_states::{left_out_beside, states_left_out, Slice, HALF};
 use crate::cbe;
 use crate::cold::{system_motion, ColdSystem};
@@ -61,6 +62,12 @@ const RELAXATIONS: usize = 20;
 const AT_REST: f64 = 0.01;
 /// Part of the bend that the two modes taken for it have to hold where it is displaced.
 const STILL_THE_BEND: f64 = 0.5;
+/// Part of the lowest pair of equal vibrations that moves the two reactants against each
+/// other, below which it belongs to one reactant alone, and the part that makes a stiffer
+/// pair the bend. The lowest pair has 0.000 where it deforms the ring of a rotor. Of the
+/// pairs that are a bend the one of Mu + CH₄ has the least, 0.26.
+const INSIDE_ONE: f64 = 0.1;
+const BETWEEN_BOTH: f64 = 0.5;
 /// Difference between the two sides of a path that is taken as symmetric.
 const MIRRORED: f64 = WAVENUMBER;
 /// Least quartic term that holds a bend with a negative force constant. One that is
@@ -297,9 +304,50 @@ impl SaddleBend {
     }
 }
 
-/// The first of the two equal bends among the ascending `values` of a saddle.
-pub(crate) fn softest_pair(values: &[f64]) -> Option<usize> {
-    (1..values.len()).find(|&i| values[i] > 0.0 && is_pair(values, i))
+/// The first of the two equal bends among the modes of a saddle, whose curvatures `values`
+/// ascend. That is the lowest pair, unless it lies within one of the two `reactants` and a
+/// stiffer one moves them against each other.
+pub(crate) fn bend_pair<'a>(
+    system: &ColdSystem<'_>,
+    reactants: Option<[&[usize]; 2]>,
+    values: &[f64],
+    mode: impl Fn(usize) -> &'a [f64],
+) -> Option<usize> {
+    let mut pairs = (1..values.len()).filter(|&i| values[i] > 0.0 && is_pair(values, i));
+    let lowest = pairs.next();
+    let (Some(first), Some(reactants)) = (lowest, reactants) else {
+        return lowest;
+    };
+    let mut rigid = Vec::new();
+    for atoms in reactants {
+        let places: Vec<usize> = (atoms.iter())
+            .flat_map(|atom| 3 * atom..3 * atom + 3)
+            .collect();
+        let roots: Vec<f64> = places.iter().map(|&i| system.masses[i].sqrt()).collect();
+        let y: Vec<f64> = (places.iter().zip(&roots))
+            .map(|(&i, root)| system.x_ts[i] * root)
+            .collect();
+        let Ok(motions) = rigid_motions(&y, &roots, None) else {
+            return lowest;
+        };
+        rigid.extend(motions.into_iter().map(|motion| (places.clone(), motion)));
+    }
+    // The motion of the whole molecule is in `rigid` too, but in no vibration.
+    let part = |first: usize| -> f64 {
+        let of_one = |(places, motion): &(Vec<usize>, Vec<f64>), mode: &[f64]| {
+            let along: f64 = places.iter().zip(motion).map(|(&i, m)| mode[i] * m).sum();
+            along * along
+        };
+        let both =
+            [first, first + 1].map(|k| rigid.iter().map(|r| of_one(r, mode(k))).sum::<f64>());
+        0.5 * (both[0] + both[1])
+    };
+    if part(first) >= INSIDE_ONE {
+        return lowest;
+    }
+    pairs
+        .find(|&stiffer| part(stiffer) >= BETWEEN_BOTH)
+        .or(lowest)
 }
 
 /// `None` where the saddle has no degenerate bend or `beta` is not below the
@@ -307,6 +355,7 @@ pub(crate) fn softest_pair(values: &[f64]) -> Option<usize> {
 pub(crate) fn bend_path<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
+    reactants: Option<[&[usize]; 2]>,
     beta: f64,
 ) -> Result<Option<BendPath>, NoPath> {
     let motion = system_motion(system)?;
@@ -315,7 +364,8 @@ pub(crate) fn bend_path<P: Pes>(
     order.sort_by(|&a, &b| saddle.values[a].total_cmp(&saddle.values[b]));
     let values: Vec<f64> = order.iter().map(|&i| saddle.values[i]).collect();
     let vector = |i: usize| saddle.vectors[order[i]].clone();
-    let Some(first) = softest_pair(&values) else {
+    let mode = |i: usize| &saddle.vectors[order[i]][..];
+    let Some(first) = bend_pair(system, reactants, &values, mode) else {
         return Ok(None);
     };
     if !(values[0] < 0.0) {
@@ -2142,6 +2192,50 @@ mod tests {
     }
 
     #[test]
+    fn a_pair_within_one_reactant_is_not_the_bend() {
+        // An atom above a ring of three. One pair deforms the ring, the other tilts it.
+        let mut x = vec![0.0, 0.0, 3.0];
+        let (mut deformed, mut tilted) = (
+            [vec![0.0; 12], vec![0.0; 12]],
+            [vec![0.0; 12], vec![0.0; 12]],
+        );
+        for atom in 1..4 {
+            let (sin, cos) = (2.0 * PI * atom as f64 / 3.0).sin_cos();
+            x.extend([cos, sin, 0.0]);
+            deformed[0][3 * atom..3 * atom + 2].copy_from_slice(&[cos, -sin]);
+            deformed[1][3 * atom..3 * atom + 2].copy_from_slice(&[sin, cos]);
+            tilted[0][3 * atom + 2] = cos;
+            tilted[1][3 * atom + 2] = sin;
+        }
+        let system = ColdSystem {
+            masses: &[1_836.0; 12],
+            x_ts: &x,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        // The part of the tilt in the lower and in the stiffer pair.
+        let found = |parts: [f64; 2], reactants: Option<[&[usize]; 2]>| {
+            let mut modes = vec![vec![0.0; 12]];
+            for part in parts {
+                for (a, b) in deformed.iter().zip(&tilted) {
+                    let unit = |v: &[f64], of: f64| (of / dot(v, v)).sqrt();
+                    let (of_a, of_b) = (unit(a, 1.0 - part), unit(b, part));
+                    modes.push(a.iter().zip(b).map(|(a, b)| of_a * a + of_b * b).collect());
+                }
+            }
+            bend_pair(&system, reactants, &[-1.0, 1.0, 1.0, 2.0, 2.0], |k| {
+                &modes[k]
+            })
+        };
+        let named: Option<[&[usize]; 2]> = Some([&[0], &[1, 2, 3]]);
+        assert_eq!(found([0.0, 1.0], named), Some(3));
+        assert_eq!(found([0.0, 1.0], None), Some(1));
+        assert_eq!(found([0.26, 0.74], named), Some(1));
+        assert_eq!(found([0.0, 0.4], named), Some(1));
+    }
+
+    #[test]
     fn a_stiff_mode_keeps_its_zero_point_where_a_curved_path_is_level() -> Result<(), SiError> {
         let system = ColdSystem {
             masses: &[1.0; 4],
@@ -2151,7 +2245,7 @@ mod tests {
             periodic: false,
         };
         let beta = 1.0 / (KELVIN * 100.0);
-        let path = bend_path(&mut CurvedValley, &system, beta)?.expect("a path");
+        let path = bend_path(&mut CurvedValley, &system, None, beta)?.expect("a path");
         for station in &path.stations {
             let bent = station.others / (0.5 * CurvedValley::STIFF);
             assert!((0.99..1.06).contains(&bent), "{bent} at {}", station.s);
@@ -2231,7 +2325,7 @@ mod tests {
         };
         let beta = 1.0 / (KELVIN * 150.0);
         let part = |stiffer: f64| -> Result<f64, SiError> {
-            let path = bend_path(&mut BondAlongTheBend { stiffer }, &system, beta)?;
+            let path = bend_path(&mut BondAlongTheBend { stiffer }, &system, None, beta)?;
             let path = path.expect("a path");
             // Half the change of the frequency is the energy of a cold bond, which also
             // turns with the bend.

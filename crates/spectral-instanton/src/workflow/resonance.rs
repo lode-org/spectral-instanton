@@ -13,7 +13,7 @@ use super::{
 };
 use crate::bend_parts::{bend_parts, Bends};
 use crate::bend_channels::{
-    bend_path, channel_rates, softest_pair, ChannelRate, NoPath, PathEnd, StatesLeftOut, WINDOW,
+    bend_pair, bend_path, channel_rates, ChannelRate, NoPath, PathEnd, StatesLeftOut, WINDOW,
 };
 use crate::cold::system_motion;
 use crate::spectral::ExternalMotion;
@@ -164,7 +164,9 @@ pub(super) fn look_for_bend<P: Pes>(
     let mut order: Vec<usize> = (0..modes.values.len()).collect();
     order.sort_by(|&a, &b| modes.values[a].total_cmp(&modes.values[b]));
     let values: Vec<f64> = order.iter().map(|&k| modes.values[k]).collect();
-    let (reason, first) = if let Some(pair) = softest_pair(&values) {
+    let mode = |k: usize| &modes.vectors[order[k]][..];
+    let pair = bend_pair(system, two_reactants(config), &values, mode);
+    let (reason, first) = if let Some(pair) = pair {
         if known {
             return;
         }
@@ -238,7 +240,7 @@ pub(super) fn check<P: Pes>(
     let coldest = report.results.iter().map(beta).fold(0.0, f64::max);
     let mut saddle = None;
     let (path, evaluations) = counted(pes, monitor, |pes| {
-        bend_path(pes, system, coldest).map_err(|lost: NoPath| {
+        bend_path(pes, system, two_reactants(config), coldest).map_err(|lost: NoPath| {
             saddle = lost.saddle;
             lost.error
         })
@@ -284,21 +286,27 @@ pub(super) fn check<P: Pes>(
     }
 }
 
+/// The atoms of the two reactants, where the input names two.
+fn two_reactants(config: &WorkflowConfig) -> Option<[&[usize]; 2]> {
+    match config.rate_constant.as_ref()?.reactants.as_slice() {
+        [one, other] => Some([&one.atoms, &other.atoms]),
+        _ => None,
+    }
+}
+
 /// The end where the two reactants are farther apart. A reaction makes a bond between
 /// them, so their closest atoms are near each other on the side of the products.
 pub(super) fn reactant_end(config: &WorkflowConfig, shapes: &[Vec<f64>; 2]) -> Option<usize> {
-    let [one, other] = config.rate_constant.as_ref()?.reactants.as_slice() else {
-        return None;
-    };
+    let [one, other] = two_reactants(config)?;
     let gaps = shapes.each_ref().map(|x| {
         let place = |atom: &usize| x.chunks_exact(3).nth(*atom);
         let from = |a: &[f64]| {
-            let others = other.atoms.iter().filter_map(place);
+            let others = other.iter().filter_map(place);
             others
                 .map(|b| a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum::<f64>())
                 .fold(f64::INFINITY, f64::min)
         };
-        (one.atoms.iter().filter_map(place).map(from))
+        (one.iter().filter_map(place).map(from))
             .fold(f64::INFINITY, f64::min)
             .sqrt()
     });

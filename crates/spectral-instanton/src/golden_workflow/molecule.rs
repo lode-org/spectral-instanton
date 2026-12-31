@@ -95,6 +95,7 @@ mod level_mean;
 mod lower_well;
 mod narrow;
 mod nearest_image;
+mod other_places;
 mod own_path;
 mod real_well;
 mod straight_levels;
@@ -106,6 +107,8 @@ use lower_well::LowerWell;
 use real_well::{RealWell, Shell};
 pub use inverted::SurfaceFitRecord;
 pub use level_mean::LevelMeanRecord;
+use other_places::{OwnBend, PassedAngles};
+pub use other_places::OtherPlacesRecord;
 use own_path::{OwnPath, WithoutIntegral};
 use straight_levels::StraightLevels;
 pub use straight_levels::StraightLevelsRecord;
@@ -3062,6 +3065,10 @@ impl Molecule {
     ) -> (GoldenRecord, Vec<Crossed<'_>>) {
         let beta = 1.0 / (KB_HARTREE * temperature);
         let (record, mut crossed) = self.from_the_minimum(temperature, coupling, check);
+        let record = match check {
+            true => self.with_places(record, &mut crossed, beta),
+            false => record,
+        };
         // Known from the calls of this row.
         let Some(well) =
             (self.lower.get().and_then(Option::as_ref)).filter(|well| well.counts(beta))
@@ -3075,7 +3082,65 @@ impl Molecule {
         (record.above_a_well(warning), crossed)
     }
 
-    /// [`Self::row_of_paths`] without a look at other wells of the reactant.
+    /// What the rate of a row has for the bend of the crossing point in place of the harmonic one.
+    fn bend_of_the_row(&self, record: &GoldenRecord) -> OwnBend {
+        let channel = record.channels.iter().flatten().next();
+        let near_line = channel.and_then(|channel| channel.near_line);
+        let way = (self.engines.as_ref())
+            .filter(|_| near_line.is_some_and(|own| own.over_all_angles))
+            .and_then(|engines| engines.bends[1].get()?.as_ref().ok());
+        OwnBend {
+            ln_factor: near_line
+                .and_then(|own| own.crossing)
+                .map_or(0.0, |own| own.ln_factor),
+            passed: way.map(|way| {
+                let (atoms, range) = way.borrow().angles();
+                PassedAngles { atoms, range }
+            }),
+        }
+    }
+
+    /// The row with the other places where the states cross, and the calls that they took. The
+    /// levels of a straight molecule have every place of their region.
+    fn with_places(
+        &self,
+        record: GoldenRecord,
+        crossed: &mut [Crossed<'_>],
+        beta: f64,
+    ) -> GoldenRecord {
+        let has_levels = matches!(self.straight_levels(beta), Some((_, Ok(_))));
+        if record.rate_per_s.is_none() || has_levels {
+            return record;
+        }
+        let started = Instant::now();
+        let before = self.engine_calls();
+        let places = self.other_places(beta, &self.bend_of_the_row(&record));
+        let calls = self.engine_calls_since(before);
+        let record = match places {
+            Ok(Some(places)) => record.with_other_places(places),
+            Ok(None) => record,
+            Err(error) => {
+                crossed.iter_mut().for_each(|one| one.is_open = true);
+                record.without_places(&error)
+            }
+        };
+        let places = record.other_places.as_ref();
+        if let Some(factor) = places.and_then(|places| places.ln_factor) {
+            crossed.iter_mut().for_each(|one| one.log_rate += factor);
+        }
+        if record.ln_rate_error.is_none() && places.is_some_and(|places| !places.places.is_empty())
+        {
+            crossed.iter_mut().for_each(|one| one.is_open = true);
+        }
+        GoldenRecord {
+            engine_calls: record.engine_calls.zip(calls).map(|(a, b)| a + b),
+            wall_seconds: record.wall_seconds + started.elapsed().as_secs_f64(),
+            ..record
+        }
+    }
+
+    /// [`Self::row_of_paths`] without a look at other wells of the reactant or at other places of
+    /// the crossing.
     fn from_the_minimum(
         &self,
         temperature: f64,
@@ -3506,6 +3571,7 @@ impl Molecule {
             reach,
             state_sum: None,
             level_average: None,
+            other_places: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
         let record = GoldenRecord {
@@ -4737,7 +4803,7 @@ impl Molecule {
             warnings.push(format!(
                 "the harmonic surfaces have a second crossing, where an atom is {:.2} bohr away \
                  and the energy is {:.1} kcal/mol {}. The integral over the time belongs to it and \
-                 is 10^{:.1} times {}, and this rate does not contain it{}",
+                 is 10^{:.1} times {}, and the path of this row does not go through it{}",
                 crossing.distance,
                 energy.abs(),
                 if energy < 0.0 { "lower" } else { "higher" },
@@ -9239,18 +9305,6 @@ mod tests {
         );
     }
 
-    /// How a warning has the ratio to a second crossing that is in this error at a temperature.
-    fn ratio_of_an_error(error: f64) -> String {
-        let of_path = Miss {
-            log_ratio: None,
-            of_first_pass: true,
-        };
-        format!(
-            "10^{:.1} times",
-            (error - of_path.log_error()) / 10.0_f64.ln()
-        )
-    }
-
     /// The product falls so steeply at a curvature of 1.6 that it meets the reactant again close
     /// to its minimum. The integral over the time belongs to that crossing and is ten times as
     /// large. The rate of the crossing in the file hardly changes. At a curvature of 1.3 no
@@ -9277,8 +9331,12 @@ mod tests {
         let warning = twice.warning.unwrap();
         assert_eq!(twice.status, "approximate", "{warning}");
         assert!(warning.contains("have a second crossing"), "{warning}");
-        let printed = ratio_of_an_error(twice.ln_rate_error.unwrap());
-        assert!(warning.contains(&printed), "{printed}: {warning}");
+        // The files cannot tell whether the molecule has it, and its rate would be the larger one.
+        assert_eq!(twice.ln_rate_error, None);
+        assert!(
+            warning.contains("the quadratic surfaces cross again"),
+            "{warning}"
+        );
     }
 
     /// The ratio of the row is 0.70 at a curvature of 1.24 and 0.62 at 1.26. At 1.3 the harmonic
@@ -9540,7 +9598,8 @@ mod tests {
     fn a_rate_that_was_not_compared_has_a_warning() {
         let mut molecule = pyramid([LIGHT; 3], true);
         molecule.crossed = without_instanton();
-        let row = molecule.thermal_row(300.0, 1e-4);
+        // These surfaces do not belong to the engines, so the places of the crossing have no rates.
+        let (row, _) = molecule.from_the_minimum(300.0, 1e-4, true);
         assert_eq!(row.status, "ok", "{:?}", row.refusal);
         assert_eq!(row.harmonic_ratio_to_exact, None);
         let warning = row.warning.unwrap();
@@ -10919,7 +10978,7 @@ mod tests {
             ];
             set_noisy_energies(&mut molecule, states, size, seed);
             (
-                [100.0, 300.0].map(|kelvin| molecule.thermal_row(kelvin, 1e-4)),
+                [100.0, 300.0].map(|kelvin| molecule.from_the_minimum(kelvin, 1e-4, true).0),
                 molecule.energy_row(12.0, None, 1e-4),
             )
         };
@@ -11609,7 +11668,9 @@ mod tests {
         let orders = "the minimum of the product is 2.76 kcal/mol above that of the reactant, and \
                       its lowest level is 2.27 kcal/mol below that of the reactant";
         let soft = in_opposite_orders();
-        let row = soft.thermal_row(2_000.0, 1e-4);
+        // The crossing point of the files is not on the crossing of these surfaces, so the error of
+        // the row without its width is taken.
+        let (row, _) = soft.from_the_minimum(2_000.0, 1e-4, true);
         assert_eq!(
             (row.status, row.ln_rate_error),
             ("ok", Some(CHOICE_OF_PATH))
@@ -11685,7 +11746,7 @@ mod tests {
             let channel = &molecule.channels(Rotation::Without).unwrap()[0];
             assert!(channel.zero_point_shift().is_some(), "{new}");
             let found = channel.opposite_orders(&path, beta, CHOICE_OF_PATH);
-            (found, molecule.thermal_row(2_000.0, 1e-4))
+            (found, molecule.from_the_minimum(2_000.0, 1e-4, true).0)
         };
         for shift in [1e-16, -1e-16] {
             let (found, row) = with_shift(shift);
@@ -11878,7 +11939,8 @@ mod tests {
         // and on one side twice the distance on the line.
         assert_eq!(open.status, "approximate", "{:?}", open.refusal);
         let on_line = open.channels.as_ref().unwrap()[0].instanton_over_exact_on_line;
-        let error = open.ln_rate_error.unwrap();
+        let of_width = open.other_places.as_ref().unwrap().ln_error.unwrap();
+        let error = open.ln_rate_error.unwrap() - of_width;
         let of_line = on_line.unwrap().ln().abs();
         assert!(
             (error - 2.0 * of_line - 0.81).abs() < 0.02,
@@ -11886,8 +11948,9 @@ mod tests {
         );
         let [low, high] = open.ln_rate_range.unwrap();
         let log = open.ln_rate.unwrap();
-        assert!((log - low - error).abs() < 1e-12);
-        assert!((high - log + of_line - error).abs() < 1e-12);
+        let whole = error + of_width;
+        assert!((log - low - whole).abs() < 1e-12);
+        assert!((high - log + of_line - whole).abs() < 1e-12);
         assert!(open
             .correlation_return
             .is_none_or(|share| share < DOUBTFUL_RETURN));
@@ -12293,21 +12356,23 @@ mod tests {
             assert_eq!(row.correlation_return, None);
         }
         let [quadratic, second, only] = rows;
-        // The line to the hop has no exact rate for an engine with a second crossing on it.
-        for (row, without_line) in [(&quadratic, 0.0), (&second, 0.3)] {
+        // The rate of the engines has the place, which is 9.6 kcal/mol lower. The files cannot tell.
+        let factor = second.other_places.as_ref().unwrap().ln_factor.unwrap();
+        assert!(factor > 7.0 && second.ln_rate_error.is_some(), "{second:?}");
+        assert!(quadratic.ln_rate_error.unwrap() > 7.0);
+        for row in [&quadratic, &second] {
             let warning = row.warning.as_ref().unwrap();
             assert!(warning.contains("have a second crossing"), "{warning}");
             assert!(warning.contains("kcal/mol lower"), "{warning}");
             assert!(!warning.contains("was not checked whether"), "{warning}");
-            let printed = ratio_of_an_error(row.ln_rate_error.unwrap() - without_line);
-            assert!(warning.contains(&printed), "{printed}: {warning}");
+            assert!(!warning.contains("does not contain it"), "{warning}");
         }
         assert_eq!(only.ln_rate_error, None);
         let warning = only.warning.unwrap();
         assert!(warning.contains("engines do not have"), "{warning}");
         assert!(!warning.contains("10^"), "{warning}");
         let [second, only] = [second.ln_rate, only.ln_rate].map(Option::unwrap);
-        assert!((second - only).abs() < 1e-3, "{second} {only}");
+        assert!((second - factor - only).abs() < 1e-3, "{second} {only}");
 
         let [quadratic, _, only] = molecules.map(|own| own.energy_row(5.0, None, 1e-4));
         assert_eq!([quadratic.status, only.status], ["approximate"; 2]);

@@ -749,6 +749,15 @@ impl BendIntegral {
         Ok(exact_sum_f64(&ends.map(behind).collect::<Vec<_>>()))
     }
 
+    /// The atoms with that of the angle in the middle, and the smallest and the largest angle in
+    /// radians that the integral has.
+    pub fn angles(&self) -> ([usize; 3], [f64; 2]) {
+        let [first, middle, last] = self.order;
+        let angle = |place: Option<&Place>| place.map_or(PI, |place| place.cosine.acos());
+        let range = [angle(self.places.last()), angle(self.places.first())];
+        ([first, middle, last], range)
+    }
+
     /// Energy of the line above the structure where the way reaches it.
     fn barrier(&self) -> f64 {
         let first = &self.places[0];

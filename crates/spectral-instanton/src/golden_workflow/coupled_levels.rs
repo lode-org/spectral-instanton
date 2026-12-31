@@ -17,6 +17,8 @@
 
 use std::f64::consts::PI;
 
+use faer::linalg::matmul::matmul;
+use faer::{Accum, Mat, Par};
 use ndarray::{Array1, Array2, Axis};
 use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified};
 use serde::Serialize;
@@ -63,6 +65,8 @@ const MOST_TIMES: usize = 1_200;
 const NO_WEIGHT: [f64; 2] = [1e-17, 1e-19];
 /// Largest share of `beta` that is searched for the smallest `C`.
 const LAST_SHARE: f64 = 0.997;
+const BELOW_THE_MINIMUM: &str =
+    "the reactant goes below the minimum of the file, so it has other levels";
 
 /// Terms `c q_1^a q_2^b ...` of a polynomial in the vibrations of the reactant.
 type Terms = Vec<(Vec<usize>, f64)>;
@@ -374,24 +378,39 @@ impl Vibrations {
         found.into_iter().map(|(quanta, _)| quanta).collect()
     }
 
+    /// The energies of a state and, in the rows, its levels in the `functions`.
+    fn of_state(
+        &self,
+        state: &Terms,
+        functions: &[Vec<usize>],
+    ) -> Result<(Array1<f64>, Array2<f64>), SiError> {
+        let place = Places::new(&self.frequencies, functions, self.degree());
+        self.in_places(&place, state, functions)
+    }
+
+    fn in_places(
+        &self,
+        place: &Places,
+        state: &Terms,
+        functions: &[Vec<usize>],
+    ) -> Result<(Array1<f64>, Array2<f64>), SiError> {
+        let mut matrix = place.matrix(functions, state);
+        for (k, quanta) in functions.iter().enumerate() {
+            let parts = quanta.iter().zip(&self.frequencies);
+            let parts: Vec<f64> = parts.map(|(n, w)| w * (*n as f64 + 0.5)).collect();
+            matrix[[k, k]] += exact_sum_f64(&parts);
+        }
+        lapack_symmetric_eigen(matrix)
+    }
+
     fn levels(&self, functions: &[Vec<usize>]) -> Result<Levels, SiError> {
         let place = Places::new(&self.frequencies, functions, self.degree());
-        let solve = |terms: &Terms| -> Result<(Array1<f64>, Array2<f64>), SiError> {
-            let mut matrix = place.matrix(functions, terms);
-            for (k, quanta) in functions.iter().enumerate() {
-                let parts = quanta.iter().zip(&self.frequencies);
-                let parts: Vec<f64> = parts.map(|(n, w)| w * (*n as f64 + 0.5)).collect();
-                matrix[[k, k]] += exact_sum_f64(&parts);
-            }
-            lapack_symmetric_eigen(matrix)
-        };
+        let solve = |state: &Terms| self.in_places(&place, state, functions);
         let (reactant, own) = solve(&self.states[0])?;
         let lowest = reactant[0];
         // No level is below the lowest energy of its surface.
         if lowest.is_nan() || lowest <= 0.0 {
-            return Err(SiError::value(
-                "the reactant goes below the minimum of the file, so it has other levels",
-            ));
+            return Err(SiError::value(BELOW_THE_MINIMUM));
         }
         let (product, other) = solve(&self.states[1])?;
         let constant = self
@@ -529,6 +548,118 @@ impl Places {
         }
         matrix
     }
+}
+
+/// The levels of a reactant in two coordinates with their functions.
+pub(super) struct ReactantLevels {
+    /// Above the minimum, in ascending order and below `top`.
+    pub energies: Vec<f64>,
+    pub top: f64,
+    frequencies: Vec<f64>,
+    /// Row-major, with a column for each vibration.
+    directions: Vec<f64>,
+    functions: Vec<Vec<usize>>,
+    /// The levels in the functions, with a column for each level.
+    vectors: Mat<f64>,
+}
+
+impl ReactantLevels {
+    /// The levels below `top` in about `most` functions.
+    pub fn new(
+        reactant: &Polynomial,
+        masses: &[f64],
+        minimum: &[f64],
+        top: f64,
+        most: usize,
+    ) -> Result<Self, SiError> {
+        let hessian = row_major(&mass_weighted(&reactant.hessian(minimum), masses)?);
+        let (_, directions) = linalg::eigh(&hessian, masses.len())?;
+        let own = Vibrations::new([reactant, reactant], reactant, masses, minimum)?;
+        let area: f64 = own.frequencies.iter().product();
+        let mut limit = (2.0 * most as f64 * area).sqrt();
+        let mut functions = own.functions(limit, most);
+        while functions.len() > most {
+            limit *= 0.98;
+            functions = own.functions(limit, most);
+        }
+        let (energies, vectors) = own.of_state(&own.states[0], &functions)?;
+        if energies.is_empty() || energies[0].is_nan() || energies[0] <= 0.0 {
+            return Err(SiError::value(BELOW_THE_MINIMUM));
+        }
+        let energies: Vec<f64> = energies.into_iter().take_while(|own| *own < top).collect();
+        Ok(Self {
+            vectors: Mat::from_fn(functions.len(), energies.len(), |k, n| vectors[[n, k]]),
+            energies,
+            top,
+            frequencies: own.frequencies,
+            directions,
+            functions,
+        })
+    }
+
+    /// The functions of the levels at `places`, in mass-weighted coordinates from the minimum. A
+    /// column for each level.
+    pub fn at(&self, places: &[[f64; 2]]) -> Mat<f64> {
+        let d = self.frequencies.len();
+        let most = |i: usize| self.functions.iter().map(|own| own[i]).max().unwrap_or(0);
+        let own: Vec<Vec<f64>> = (0..d)
+            .map(|i| {
+                let along = |place: &[f64; 2]| {
+                    let parts = place.iter().enumerate();
+                    parts.map(|(j, x)| x * self.directions[j * d + i]).sum()
+                };
+                let values = places.iter().map(along);
+                values
+                    .flat_map(|q: f64| hermite_functions(q, self.frequencies[i], most(i)))
+                    .collect()
+            })
+            .collect();
+        let lengths: Vec<usize> = (0..d).map(|i| most(i) + 1).collect();
+        let values = Mat::from_fn(places.len(), self.functions.len(), |j, k| {
+            let quanta = self.functions[k].iter().enumerate();
+            quanta
+                .map(|(i, n)| own[i][j * lengths[i] + n])
+                .product::<f64>()
+        });
+        let mut levels = Mat::zeros(places.len(), self.energies.len());
+        let (values, vectors) = (values.as_ref(), self.vectors.as_ref());
+        matmul(
+            levels.as_mut(),
+            Accum::Replace,
+            values,
+            vectors,
+            1.0,
+            Par::Seq,
+        );
+        levels
+    }
+}
+
+/// The functions of a vibration with 0 to `most` quanta at `q`.
+fn hermite_functions(q: f64, frequency: f64, most: usize) -> Vec<f64> {
+    let x = frequency.sqrt() * q;
+    // The exponential comes last, because it can be zero where a high function is not.
+    let mut own = vec![(frequency / PI).powf(0.25)];
+    let mut logs = vec![0.0];
+    let mut below = 0.0;
+    let mut log = 0.0;
+    for n in 1..=most {
+        let step = 2.0 / n as f64;
+        let mut next = step.sqrt() * x * own[n - 1] - (1.0 - 0.5 * step).sqrt() * below;
+        below = own[n - 1];
+        if next.abs() > 1e100 {
+            next *= 1e-100;
+            below *= 1e-100;
+            log += 100.0 * std::f64::consts::LN_10;
+        }
+        own.push(next);
+        logs.push(log);
+    }
+    let decay = 0.5 * x * x;
+    own.iter()
+        .zip(logs)
+        .map(|(own, log)| own * exp_certified(log - decay))
+        .collect()
 }
 
 impl Levels {

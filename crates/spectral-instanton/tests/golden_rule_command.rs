@@ -1163,6 +1163,48 @@ fn a_crossing_that_is_not_above_the_minimum_is_an_error_that_names_the_key() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("is -19.18 kcal/mol above"));
 }
 
+/// Five heavy atoms with soft vibrations that turn the molecule. The exact rates are path integrals
+/// in all coordinates, for the path and for the reactant, with errors of 0.03 and 0.02 in `ln k`.
+#[test]
+fn the_error_of_a_molecule_has_what_the_turn_does_to_its_reactant() {
+    let config = molecule(
+        "turning-reactant",
+        &[
+            ("model_pyramid", "model_five_atoms"),
+            (
+                "[14.003074, 1.00782503, 1.00782503, 1.00782503]",
+                "[12.0, 13.0, 14.0, 16.0, 19.0]",
+            ),
+            ("= 10.0", "= 5.0"),
+            (
+                "kind = \"quadratic\"",
+                "kind = \"quadratic\"\ncrossing_height_kcal_mol = 8.599530327518334",
+            ),
+            ("[600.0]", "[75.0, 100.0, 500.0]"),
+        ],
+    );
+    let rows = &report(&golden_rule(&config, &[]))["results"];
+    // The exact rate, the error without this part and this part as a closed form, from a program
+    // of its own.
+    let cold = [(5.5125, 0.0726, 0.6083), (6.8077, 0.0848, 0.4028)];
+    for (row, (exact, rest, turn)) in rows.as_array().unwrap().iter().zip(cold) {
+        let (rate, error) = (number(row, "ln_rate"), number(row, "ln_rate_error"));
+        assert!((rate - exact).abs() > 3.0 * rest, "{row}");
+        assert!((rate - exact).abs() < error, "{row}");
+        assert!((error - rest - turn).abs() < 5e-3, "{row}");
+        assert_eq!(row["status"], "approximate", "{row}");
+        let warning = row["warning"].as_str().unwrap();
+        let factor = format!("a factor of {:.1} to first order", turn.exp());
+        assert!(warning.contains(&factor), "{warning}");
+    }
+    let hot = &rows[2];
+    assert_eq!(hot["status"], "ok", "{hot}");
+    assert!(
+        (number(hot, "ln_rate_error") - 0.1658).abs() < 5e-3,
+        "{hot}"
+    );
+}
+
 /// The crossing point with the energy of the minimum and no force, which looks like a minimum. Its
 /// place and its axes in space do not matter, and neither do the last decimals.
 #[test]

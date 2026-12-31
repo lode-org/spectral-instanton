@@ -23,8 +23,10 @@ use crate::{Pes, SiError, KB_DEFAULT};
 /// not heavy. In collinear models every rate outside its bar for this reason was
 /// below it, and all with a light end were at 37 or more.
 const LARGEST_ANGLE: f64 = 33.0;
-/// Share of the trajectories without a return below which the rate has no known error.
-/// The waves can then cancel or add up by far more than the share says.
+/// Share of the trajectories without a return below which a rate on a line has no known
+/// error. The waves can then cancel or add up by far more than the share says. Chosen on
+/// collinear models with an exact rate. It has no use in space: Cl + HCl and Cl + DCl have
+/// more returns than that, and their rates agree with the exact ones within the bar.
 const SMALLEST_SHARE: f64 = 0.9;
 /// Starts on either way.
 const STARTS: usize = 32;
@@ -115,7 +117,7 @@ pub struct Returns {
     pub reacting_to_foot: Option<f64>,
     /// The first over the second: the share that does not come back from the far end.
     pub share: Option<f64>,
-    /// What it adds to the bar of `recommended`.
+    /// What it adds to the bar of `recommended`. Only on a line, see `SMALLEST_SHARE`.
     pub bar: Option<f64>,
     /// Gradients. Rows at and below the crossover temperature share one set, and the
     /// first of them has its count.
@@ -136,8 +138,9 @@ struct Hop {
     modes: Vec<(f64, Vec<f64>)>,
 }
 
-/// Mark the rows with a light atom between two heavy ends, or widen their bars by what
-/// trajectories say about its returns. Only the trajectories call the surface.
+/// Mark the rows with a light atom between two heavy ends on a line, or widen their bars
+/// by what trajectories say about its returns. In space the row is only warned about. Only
+/// the trajectories call the surface.
 pub(super) fn charge<P: Pes>(
     config: &WorkflowConfig,
     geometry: &Geometry,
@@ -171,7 +174,7 @@ pub(super) fn charge<P: Pes>(
                 Some(reason) => Err(SiError::runtime(reason)),
                 None => shares,
             };
-            let returns = Returns::new(shares, forces);
+            let returns = Returns::new(shares, forces, hop.on_a_line);
             row.wall_seconds += started.elapsed().as_secs_f64();
             known.push((beta, returns.clone()));
             returns
@@ -198,16 +201,22 @@ pub(super) fn charge<P: Pes>(
     }
 }
 
-/// Put the returns into the bar where trajectories tell how many there are, and say what
-/// is missing elsewhere.
+/// On a line, put the returns into the bar where trajectories tell that there are few. Say
+/// what is missing elsewhere.
 fn judge(row: &mut RateRecord, hop: &str, on_a_line: bool, returns: Option<&Returns>) {
     let missing = "It can come back from the far end before the two part, and neither this rate \
                    nor its bar has that";
-    let why = match returns.and_then(|returns| returns.refusal.as_ref()) {
-        Some(reason) => format!("The trajectories that count this were refused: {reason}"),
-        None => "returns_by_trajectories = true counts it".to_string(),
+    let share = returns.and_then(|returns| returns.share);
+    let came_back = |share: f64| 100.0 * (1.0 - share).max(0.0);
+    let why = match (returns.and_then(|returns| returns.refusal.as_ref()), share) {
+        (Some(reason), _) => format!("The trajectories that count this were refused: {reason}"),
+        (None, Some(share)) => format!(
+            "Here {:.0} of 100 came back, which does not say how far off this rate is",
+            came_back(share)
+        ),
+        (None, None) => "returns_by_trajectories = true counts it".to_string(),
     };
-    let text = match returns.and_then(|returns| returns.share) {
+    let text = match share.filter(|_| on_a_line) {
         Some(share) if share >= SMALLEST_SHARE => {
             let bar = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut());
             if let Some((bar, more)) = bar.zip(returns.and_then(|returns| returns.bar)) {
@@ -219,7 +228,7 @@ fn judge(row: &mut RateRecord, hop: &str, on_a_line: bool, returns: Option<&Retu
             "this rate is uncertain: {hop}. {missing}. Of 100 trajectories {:.0} came back, and \
              above {:.0} the waves of these returns can change the rate by far more than their \
              number",
-            100.0 * (1.0 - share),
+            came_back(share),
             100.0 * (1.0 - SMALLEST_SHARE),
         ),
         None if on_a_line => format!(
@@ -242,7 +251,7 @@ fn judge(row: &mut RateRecord, hop: &str, on_a_line: bool, returns: Option<&Retu
 }
 
 impl Returns {
-    fn new(shares: Result<[f64; 2], SiError>, forces: u64) -> Self {
+    fn new(shares: Result<[f64; 2], SiError>, forces: u64, on_a_line: bool) -> Self {
         /// A share below this is one of too few trajectories to divide by.
         const FEW: f64 = 0.02;
         match shares {
@@ -252,7 +261,7 @@ impl Returns {
                     reacting: Some(reacting),
                     reacting_to_foot: Some(to_foot),
                     share: Some(share),
-                    bar: (share >= SMALLEST_SHARE).then(|| (-share.ln()).max(0.0)),
+                    bar: (on_a_line && share >= SMALLEST_SHARE).then(|| (-share.ln()).max(0.0)),
                     forces,
                     refusal: None,
                 }
@@ -1008,6 +1017,28 @@ mod tests {
         assert!(warning.contains("two heavy ends, N0 and O2"), "{warning}");
         assert!(warning.contains("OH + CH4"), "{warning}");
         assert!(!warning.contains("uncertain: the light"), "{warning}");
+    }
+
+    #[test]
+    fn many_returns_in_space_are_reported_and_change_nothing() {
+        let (plain, _) = MANY_RETURNS.rows(false, &[530.705], "");
+        let (counted, _) = MANY_RETURNS.rows(false, &[530.705], "returns_by_trajectories = true");
+        let returns = counted[0]
+            .heavy_ends
+            .clone()
+            .and_then(|ends| ends.returns)
+            .expect("counted");
+        assert!(
+            returns.share.expect("share") < SMALLEST_SHARE,
+            "{returns:?}"
+        );
+        assert!(returns.bar.is_none());
+        assert_eq!(plain[0].status, "ok", "{:?}", plain[0].warning);
+        assert_eq!(counted[0].status, "ok", "{:?}", counted[0].warning);
+        let bars = [&plain, &counted].map(|rows| rows[0].recommended.as_ref().expect("rate").bar);
+        assert_eq!(bars[0], bars[1]);
+        let warning = counted[0].warning.as_deref().expect("a warning");
+        assert!(warning.contains("of 100 came back, which"), "{warning}");
     }
 
     #[test]

@@ -66,11 +66,11 @@ The default is =true= with =route = "chirped"= and =false= with =route = "unifor
 A row whose =ln_kappa= is integrated over a soft bend or an internal rotation has no such rate, because the formula is Gaussian in every mode.
 
 ** =returns_by_trajectories=
-Where a light atom hops between two heavy ends, it can come back from the far end before the two part. No orbit has that, see [[file:output.org][=heavy_ends=]]. With =true=, a run with such a saddle follows classical trajectories from it, 32 starts on either way, and counts how many come back. Where that is more than 10 of 100, the row is =uncertain=. Else what they take from the rate goes into its =bar=, and the row can be =ok= on a line too.
+Where a light atom hops between two heavy ends, it can come back from the far end before the two part. No orbit has that, see [[file:output.org][=heavy_ends=]]. With =true=, a run with such a saddle follows classical trajectories from it, 32 starts on either way, and counts how many come back. Where the light atom moves on a line with the ends and more than 10 of 100 come back, the row is =uncertain=. With fewer, what they take from the rate goes into its =bar=, and the row can be =ok=. The 10 of 100 was chosen on collinear models with an exact rate. In space the key only reports how many come back, in =heavy_ends.returns= and in the =warning=. The =status= and the =bar= stay.
 
 The trajectories take gradients, which are counted in =heavy_ends.returns.forces= and in =total_evaluations=. Three atoms on a line took 5,700 to 18,000 for each temperature above the crossover, 9,000 in the middle. OH + CH4 in space took 15,000 to 20,000. All rows at and below the crossover temperature share one set, which counts in the first of them. A saddle without two heavy ends takes none.
 
-In space 32 starts leave an error of about 0.05 in the share that comes back, so a row with a share near the limit can fall on either side of it. The key needs a surface of kind =cbe=, =rgpot= or =potlibc= and a run with the uniform rate.
+The 32 starts leave an error of 0.05 to 0.08 in the share that comes back, so a row on a line with a share near the limit can fall on either side of it. The key needs a surface of kind =cbe=, =rgpot= or =potlibc= and a run with the uniform rate.
 
 ** =reactant_level_hartree=
 The energy of the lowest level of the separate reactants, zero-point energy included, on the scale of the surface. Two free reactants have no energies below it. Where both sides of the barrier have a well, orbits below it exist, and the plain rate counts them. With this key the recommended rate has only the energies from there up, see [[file:output.org][=reactant_level=]].

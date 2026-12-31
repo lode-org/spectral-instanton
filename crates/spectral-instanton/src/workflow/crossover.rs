@@ -2181,6 +2181,8 @@ pub(super) mod tests {
                         ..best(start, 8.0)
                     });
                     settle(&config, &mut row);
+                    // A turn is integrated also where that does not move the rate.
+                    let first = if turns { INTEGRAL - NUMERICAL } else { first };
                     let bar = |row: &RateRecord| row.recommended.as_ref().expect("rate").bar;
                     assert_eq!(bar(&row), Some(START + first), "{start:?}, {integrated}");
 

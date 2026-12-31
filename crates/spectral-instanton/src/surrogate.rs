@@ -768,22 +768,20 @@ impl Pes for Learnt {
                 .find(|point| point.x == x)
                 .and_then(|point| point.hessian.clone());
             let hessian = match known {
+                // A measured Hessian needs no carry.
                 Some(hessian) => hessian,
                 None => {
                     let want = Want {
                         hessian: true,
                         ..Want::default()
                     };
-                    self.process.predict(x, x.len(), want)?.hessian
+                    let mut hessian = self.process.predict(x, x.len(), want)?.hessian;
+                    if let Some((path, carries)) = &self.uncarried {
+                        let carry = carries.at(path.nearest(x).unwrap_or(0.0));
+                        hessian.iter_mut().zip(&carry).for_each(|(a, b)| *a += b);
+                    }
+                    hessian
                 }
-            };
-            let hessian = match &self.uncarried {
-                Some((path, carries)) => {
-                    let place = path.nearest(x).unwrap_or(0.0);
-                    let carry = carries.at(place);
-                    hessian.iter().zip(&carry).map(|(a, b)| a + b).collect()
-                }
-                None => hessian,
             };
             self.hessians.insert(key.clone(), hessian);
         }
@@ -1423,5 +1421,99 @@ mod tests {
         for (h, allowed) in hessian.iter().zip(&allowed) {
             assert!((h - allowed).abs() < 1e-14);
         }
+    }
+
+    /// A process that predicts nothing but zeros.
+    #[cfg(unix)]
+    fn flat() -> Process {
+        unsafe extern "C" fn silent() -> *const c_char {
+            std::ptr::null()
+        }
+        unsafe extern "C" fn create(_: *const c_int, _: usize) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn destroy(_: *mut c_void) {}
+        unsafe extern "C" fn observe(
+            _: *mut c_void,
+            _: *const f64,
+            _: usize,
+            _: *const f64,
+            _: usize,
+            _: *const f64,
+            _: usize,
+            _: *const f64,
+            _: usize,
+            _: c_int,
+            _: c_int,
+            _: f64,
+            _: f64,
+            _: f64,
+        ) -> c_int {
+            SUCCESS
+        }
+        unsafe extern "C" fn fit(_: *mut c_void, _: c_int, _: *mut f64) -> c_int {
+            SUCCESS
+        }
+        unsafe extern "C" fn predict(
+            _: *mut c_void,
+            _: *const f64,
+            _: usize,
+            _: c_int,
+            _: c_int,
+            _: *mut f64,
+            _: usize,
+            _: *mut f64,
+            _: usize,
+            _: *mut f64,
+            _: usize,
+            _: *mut f64,
+            _: usize,
+        ) -> c_int {
+            SUCCESS
+        }
+        Process {
+            handle: std::ptr::null_mut(),
+            create,
+            destroy,
+            observe,
+            fit,
+            predict,
+            last_error: silent,
+            atom_types: vec![1],
+            _library: libloading::os::unix::Library::this().into(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_measured_hessian_gets_no_carry() {
+        let roots = vec![1.0; 3];
+        let mut coeff = vec![0.0; 3 * 24];
+        coeff[3] = 0.1;
+        let map = crate::chirp::ChirpMap::plain(0.5 * PI).expect("map");
+        let path = Path::of_orbit(&roots, &coeff, 24, map).expect("path");
+        let carries = ScatteredTable::new(vec![(-1.0, vec![0.5; 9]), (1.0, vec![0.5; 9])]);
+        let (saddle, beside) = ([0.0, 0.02, 0.0], [0.0, 0.03, 0.0]);
+        let mut learnt = Learnt {
+            process: flat(),
+            points: vec![Point {
+                x: saddle.to_vec(),
+                energy: 0.0,
+                gradient: vec![0.0; 3],
+                hessian: Some(vec![2.0; 9]),
+            }],
+            noise: Noise::default(),
+            roots,
+            phase: Phase::Saddle,
+            nodes: Vec::new(),
+            hessians: HashMap::new(),
+            uncarried: Some((path, carries.expect("carries"))),
+            forces: 0,
+            products: 0,
+            measured: 1,
+        };
+        let along = [1.0, 0.0, 0.0];
+        assert_eq!(learnt.product(&saddle, &along).expect("measured"), [2.0; 3]);
+        assert_eq!(learnt.product(&beside, &along).expect("learnt"), [0.5; 3]);
     }
 }

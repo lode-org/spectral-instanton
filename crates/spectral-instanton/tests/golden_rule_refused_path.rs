@@ -1,5 +1,6 @@
-//! `golden-rule` for bent molecules on engines whose path can have an unstable fluctuation. Such
-//! a path is refused, and the search has to go on to other paths without coming back to it.
+//! `golden-rule` for bent molecules whose path can have an unstable fluctuation. Such a path is
+//! refused, and the search has to go on to other paths without coming back to it. Most of these
+//! molecules are on engines, and the last one is from files.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -240,14 +241,18 @@ fn row(molecule: &Bent, temperature: f64) -> Value {
             engine = engine().display(),
         ),
     );
+    row_of(&place.join("config.toml"))
+}
+
+fn row_of(config: &Path) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("golden-rule")
-        .arg(place.join("config.toml"))
+        .arg(config)
         .output()
         .expect("run spectral-instanton");
     let errors = String::from_utf8_lossy(&output.stderr);
     let report: Value = serde_json::from_slice(&output.stdout)
-        .unwrap_or_else(|error| panic!("{}: {error}: {errors}", molecule.name));
+        .unwrap_or_else(|error| panic!("{}: {error}: {errors}", config.display()));
     report["results"][0].clone()
 }
 
@@ -321,4 +326,49 @@ fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
     // Rounding on the processor decides which geometries this fit of the surfaces takes, and that
     // moves the rate. A much tighter fit gives 22.866.
     assert_rate_within(&SPRINGS, 1000.0, 22.866, 0.03, 80);
+}
+
+/// The hydrogen atoms of H-Hg-H in a well with a second one behind a low barrier, from files. The
+/// search next to the harmonic path finds nothing on any mesh, and the one from the crossing point
+/// always ends on the same path. Up to 16 elements that takes eight times as long.
+#[test]
+fn files_end_at_a_path_that_a_finer_mesh_refuses_again() {
+    let place = Path::new(env!("CARGO_TARGET_TMPDIR")).join("refused-path-light-well");
+    std::fs::create_dir_all(&place).expect("create the directory");
+    let file = |state: &str| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("testdata/light_well_{state}.json"))
+    };
+    let config = place.join("config.toml");
+    let text = format!(
+        r#"
+            schema_version = 1
+            temperatures = [1000.0]
+            [system]
+            name = "light well"
+            [model]
+            kind = "molecule"
+            masses_amu = [1.008, 200.6, 1.008]
+            coupling_cm1 = 22.0
+            [model.surfaces]
+            kind = "quadratic"
+            minimum = {:?}
+            reactant = {:?}
+            product = {:?}
+        "#,
+        file("minimum"),
+        file("reactant"),
+        file("product"),
+    );
+    std::fs::write(&config, text).expect("write");
+    let row = row_of(&config);
+    assert_eq!(row["status"], "refused", "{row:#}");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("no rate on 8 elements, and more of them give the same path: "),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("golden_rule_refusal:orbit_index:even=1:odd=0"),
+        "{reason}"
+    );
 }

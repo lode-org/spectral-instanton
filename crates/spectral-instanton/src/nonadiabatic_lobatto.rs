@@ -86,7 +86,7 @@ pub use branch_point::BranchCrossing;
 pub use broken::lobatto_golden_rule_broken_orbit;
 pub use dtn::{dtn_scaling_stability_probe, DtnStabilityRow, DtnTwoPanelResult};
 pub(crate) use dense::{mass_weighted, row_major};
-pub(crate) use guided::{lobatto_golden_rule_guided_rate, Guide};
+pub(crate) use guided::{lobatto_golden_rule_guided_rate, lobatto_golden_rule_recorded_rate, Guide};
 pub(crate) use mesh::PanelSamples;
 pub(crate) use partition::{
     harmonic_minimum, height_of_minimum, largest_component, log_extra_turn, log_rigid_factor,

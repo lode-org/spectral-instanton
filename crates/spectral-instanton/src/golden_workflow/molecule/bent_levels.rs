@@ -913,3 +913,87 @@ impl Molecule {
         LevelRates::of_a_bent_molecule(triangle, betas, &mut ask)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn water() -> Triangle {
+        Triangle {
+            masses: [1.008, 15.995, 2.014].map(|mass| mass * AMU_TO_AU),
+            minimum: [1.8, 1.9, -0.25],
+            crossing: [2.4, 1.9, -0.2],
+            soft: [0.007, 0.016],
+            bends: [0.5, 0.5],
+        }
+    }
+
+    #[test]
+    fn a_polynomial_of_two_bonds_and_the_angle_has_its_own_values_between_the_places() {
+        let of = |[x, y, z]: [f64; 3]| {
+            let (x, y, z) = (x - 2.0, y - 2.1, z - 1.8);
+            0.3 + x * y * z - 0.2 * x.powi(8) + y.powi(3) * z.powi(5) + z.powi(2)
+        };
+        let grid = |along: i32| -> Vec<[f64; 3]> {
+            let pairs = (0..12).flat_map(|i| (0..10).map(move |j| [i, j]));
+            pairs
+                .flat_map(|[i, j]| (0..along).map(move |k| [i, j, k].map(f64::from)))
+                .map(|[i, j, k]| [1.1 + 0.2 * i, 1.7 + 0.1 * j, 1.2 + 0.12 * k])
+                .collect()
+        };
+        let places = grid(11);
+        let inside: Vec<usize> = (0..places.len()).collect();
+        let mut asked = 0;
+        let found = polynomial(&places, &inside, DEGREES[0], |place| {
+            asked += 1;
+            Ok(of(place))
+        });
+        assert_eq!(asked, 165);
+        for (place, own) in places.iter().zip(found.unwrap()) {
+            let exact = of(*place);
+            assert!((own - exact).abs() < 1e-8, "{place:?}: {own} {exact}");
+        }
+        // Four angles have no fourth power.
+        let places = grid(4);
+        let inside: Vec<usize> = (0..places.len()).collect();
+        let low = |[x, y, z]: [f64; 3]| x.powi(2) * y - z.powi(3);
+        let found = polynomial(&places, &inside, DEGREES[0], |place| Ok(low(place)));
+        for (place, own) in places.iter().zip(found.unwrap()) {
+            assert!((own - low(*place)).abs() < 1e-8, "{place:?}: {own}");
+        }
+    }
+
+    #[test]
+    fn the_bonds_have_the_distance_from_the_centre_of_the_pair() {
+        let triangle = water();
+        let [apart, away, cosine] = [2.2, 1.7, -0.4];
+        let [a, b, c] = triangle.places(triangle.bonds([apart, away, cosine]));
+        let [first, second, _] = triangle.masses;
+        let centre = [0, 1].map(|k| (first * a[k] + second * b[k]) / (first + second));
+        let to = |x: [f64; 2], y: [f64; 2]| [x[0] - y[0], x[1] - y[1]];
+        let (along, across) = (to(a, b), to(c, centre));
+        let [bond, found] = [along, across].map(|[x, y]| x.hypot(y));
+        assert!((bond - apart).abs() < 1e-12 && (found - away).abs() < 1e-12);
+        let share = (along[0] * across[0] + along[1] * across[1]) / (bond * found);
+        assert!((share - cosine).abs() < 1e-12, "{share}");
+    }
+
+    /// Main axes add their energies, and a longer bond turns with less.
+    #[test]
+    fn the_angular_momenta_have_their_energy_at_the_minimum() {
+        let triangle = water();
+        let energy = 1e-3;
+        let momenta = triangle.momenta(energy);
+        let at = |bonds: [f64; 3]| {
+            let m = triangle.inverse_inertia(bonds);
+            momenta.map(|[x, y, z]| {
+                0.5 * (m[0] * x * x + 2.0 * m[1] * x * y + m[2] * y * y + m[3] * z * z)
+            })
+        };
+        let found = at(triangle.minimum);
+        for (own, times) in found.into_iter().zip([1.0, 1.0, 1.0, 2.0]) {
+            assert!((own - times * energy).abs() < 1e-12, "{found:?}");
+        }
+        assert!(at(triangle.crossing)[2] < energy);
+    }
+}

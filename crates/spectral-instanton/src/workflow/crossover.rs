@@ -1208,6 +1208,9 @@ fn name_unknown_pairs(row: &mut RateRecord) {
 /// Where the row has the orbit for it, the first correction in `ħ` along the path
 /// is added: shallow wells make that the largest error.
 ///
+/// Far below the crossover temperature most of the rate is tunnelling, and that range
+/// says nothing. Above [`WIDEST_BAR`] the rate has no bar, and the warning says why.
+///
 /// Where the integral over a soft mode was begun and has no end, that is the cause.
 /// The status then names it, and the warning has both.
 fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
@@ -1238,12 +1241,19 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
         (Some(best), Some(Ok(part))) => {
             let moved = harmonic.map_or(0.0, |harmonic| (harmonic - best.ln_kappa).abs());
             let tunnelling = (best.ln_kappa - shift).abs();
-            best.bar = Some(tunnelling.max(moved) + part + along);
-            (!forgotten).then(|| {
-                "The bar is no error estimate: it reaches to the rate without tunnelling, or past \
-                 it"
-                .to_string()
-            })
+            let reach = tunnelling.max(moved) + part + along;
+            best.bar = Some(reach).filter(|reach| *reach <= WIDEST_BAR);
+            let text = match best.bar {
+                Some(_) => {
+                    "The bar is no error estimate: it reaches to the rate without tunnelling, or \
+                     past it"
+                }
+                None => {
+                    "It has no error bar: all that is known is how far the rate without tunnelling \
+                     is away, and that says nothing about this one"
+                }
+            };
+            (!forgotten).then(|| text.to_string())
         }
         (_, Some(Err(reason))) => Some(format!("It has no bar either: {reason}")),
         (_, None) => Some("It has no bar either".to_string()),
@@ -2840,6 +2850,16 @@ pub(super) mod tests {
         });
         settle(&config, &mut moved);
         assert_eq!(seen(&moved), (UNCERTAIN, 1.0, Some(4.25)));
+
+        // A range over a factor of more than 100 is no bar.
+        for (ln_kappa, bar) in [(4.75, Some(5.0)), (4.875, None), (88.75, None)] {
+            let mut cold = alone(ln_kappa, &shape, Ok(0.25));
+            settle(&config, &mut cold);
+            assert_eq!(seen(&cold), (UNCERTAIN, ln_kappa, bar));
+            let warning = cold.warning.expect("a warning");
+            assert_eq!(warning.contains("no error bar"), bar.is_none(), "{warning}");
+            assert_eq!(warning.contains("reaches to"), bar.is_some(), "{warning}");
+        }
 
         let mut blind = alone(4.5, "no orbits", Err("not finite".to_string()));
         settle(&config, &mut blind);

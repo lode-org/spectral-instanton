@@ -677,6 +677,10 @@ fn apply(
         };
     }
     let part = energies.rest.threshold;
+    let held = match best.bar {
+        Some(_) => "which the bar contains",
+        None => "and this rate has no bar for it",
+    };
     if summary.from_path {
         if energies.shift.abs() >= VISIBLE {
             warn(
@@ -685,7 +689,7 @@ fn apply(
                     "part of this rate came from energies below the lowest level of the higher \
                      side of the barrier, where nothing can react. They are left out, which moves \
                      ln kappa by {:.2}. The wave at that level can raise or lower it by up to \
-                     {part:.2}, which the bar contains",
+                     {part:.2}, {held}",
                     energies.shift
                 ),
             );
@@ -710,7 +714,7 @@ fn apply(
         )),
         (true, false) => Some(format!(
             "{below}. A level of a well close to it can still raise or lower ln kappa by up to \
-             {part:.2}, which the bar contains"
+             {part:.2}, {held}"
         )),
         (false, false) if wide => Some(format!(
             "much of this rate comes from energies close to the lowest level of the reactants. The \

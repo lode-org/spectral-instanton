@@ -187,6 +187,8 @@ The command displaces each bend at four places of the orbit, by the width of its
 
 Name the two reactants in =[[rate_constant.reactants]]=, because a reactant can have two equal vibrations of its own below the bend: with their atoms the command takes the lowest pair that moves the reactants against each other, and without them the lowest pair, which can make this bar and the parts in =resonance= far too wide.
 
+The command then checks the four places against the rate itself. It takes the second derivatives at 5, 9, 17 and at most 129 evenly spaced places of the half orbit and takes the determinant of the rate apart into the motions around the orbit. Two of them are the bends. The places are enough when each bend, and the two together, change by less than 0.1 in =ln κ= from one set to the next. There is no estimate where the bends have more harmonic states in the rate than at the four places, by more than 1.0 in =ln κ= for one bend or for the two together. The estimate has the bends as motions of their own. Where they turn against the whole molecule on the way, it can be too small for this reason. With fewer harmonic states in the rate it is too large, and it stays in the bar.
+
 Both are added to =recommended.bar= where =recommended.formula= is =plain=, =uniform= or =from-reactant-level=. =recommended.reason= has them, and names the keys that calculate the effect where there are any. With another formula, without an estimate and with =[internal_rotation]= the bar stays and the row is =uncertain=. The rate never changes. The bars become wide by this, see [[file:limitations.org][Limitations]].
 
 ** =bend_estimate=

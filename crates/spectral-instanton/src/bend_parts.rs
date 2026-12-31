@@ -11,9 +11,11 @@ use crate::cbe::SaddleModes;
 use crate::cold::ColdSystem;
 use crate::error::SiError;
 use crate::linalg::{eigh, orthonormal_complement};
+use crate::orbit_motions::{Curvature, Motion};
 use crate::pes::Pes;
 use crate::step_error::Orbit;
 use rayon::prelude::*;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::f64::consts::PI;
 
 /// Hartree per cm⁻¹.
@@ -30,6 +32,9 @@ const SLOW_MODE: f64 = 150.0 * WAVENUMBER;
 /// between two neighbouring points.
 const KEPT: f64 = 0.8;
 const LEAST_KEPT: f64 = 0.6;
+/// Part of a displaced bend that the two modes taken for the bends have to hold. With less
+/// the change of the other modes along it is that of another pair.
+const STILL_THE_BEND: f64 = 0.5;
 /// Steps that bring the stiff modes to rest, and the energy in `1/β` that may be left.
 const RELAXATIONS: usize = 30;
 const AT_REST: f64 = 1e-3;
@@ -39,8 +44,19 @@ const LEVELS: usize = 20;
 /// A negative quartic term does not hold the bend. This part of it, with the other sign,
 /// gives its first order.
 const FIRST_ORDER: f64 = 0.05;
-/// Time slices of the period in the test whether the orbit is stable against the bends.
+/// Time slices of the period for the harmonic states of a bend.
 const TURNS: usize = 400;
+/// Most in `ln κ` that the bends may have in the determinant of the rate beyond their
+/// harmonic states from the places above. With more of them the parts here are too small.
+/// With fewer they are too large, which a bar may be.
+const MISSED: f64 = 1.0;
+/// Most and fewest intervals of the half orbit between the second derivatives that take
+/// this determinant apart. They double until the bends stay to within [`SETTLED`] in
+/// `ln κ`. The whole determinant needs more of them in the cold, for the motion along the
+/// orbit.
+const FINEST: usize = 128;
+const COARSEST: usize = 4;
+const SETTLED: f64 = 0.1;
 
 /// Sizes in `ln κ`.
 #[derive(Clone, Copy, Debug)]
@@ -61,7 +77,9 @@ pub(crate) struct Bends {
 
 /// The parts of the two bends for the rate of `orbit`. An error where the bends cannot be
 /// followed along the orbit, and where the orbit is unstable against one of them: the
-/// harmonic rate then has no states that these could be compared with.
+/// harmonic rate then has no states that these could be compared with. The same holds where
+/// the bends have more harmonic states in the rate than here, as where they turn against the
+/// whole molecule on the way.
 pub(crate) fn bend_parts<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -99,7 +117,7 @@ pub(crate) fn bend_parts<P: Pes>(
     let (first, middle) = (every[nearest(&every)], nearest(&at));
     let pair = bends.modes.map(|k| saddle.vectors[k].clone());
     let (near, bends_near) = along.measure(first, at[middle], &pair)?;
-    let mut places = vec![near];
+    let mut places = vec![(near, bends_near.clone())];
     for way in [
         at[middle + 1..].to_vec(),
         at[..middle].iter().rev().copied().collect(),
@@ -108,12 +126,27 @@ pub(crate) fn bend_parts<P: Pes>(
         for to in way {
             let place;
             (place, pair) = along.measure(from, to, &pair)?;
-            places.push(place);
+            places.push((place, pair.clone()));
             from = to;
         }
     }
-    places.sort_by(|a, b| a.angle.total_cmp(&b.angle));
-    parts_of(&places, beta, bends.equal)
+    places.sort_by(|a, b| a.0.angle.total_cmp(&b.0.angle));
+    let (places, pairs): (Vec<Place>, Vec<Pair>) = places.into_iter().unzip();
+    let here = harmonic_states(&places, beta)?;
+    let parts = parts_of(&places, beta, bends.equal)?;
+    let rate = along.states_in_the_rate(orbit, [&pairs[0], &pairs[PLACES - 1]])?;
+    let missed = most_above(rate, here);
+    eprintln!(
+        "bends around the orbit: {:.4} and {:.4} from {PLACES} places, {:.4} and {:.4} in the rate, {missed:.4} missed",
+        here[0], here[1], rate[0], rate[1],
+    );
+    if missed <= MISSED {
+        return Ok(parts);
+    }
+    Err(SiError::runtime(format!(
+        "the bends have more harmonic states in the rate than where they were measured, by \
+         {missed:.1} in ln kappa"
+    )))
 }
 
 fn distance(a: &[f64], b: &[f64]) -> f64 {
@@ -160,6 +193,16 @@ struct Across {
 }
 
 impl Across {
+    /// Refuse where the displacement mixed the bends with other modes.
+    fn still_the_bends(&self) -> Result<(), SiError> {
+        if self.kept > STILL_THE_BEND {
+            return Ok(());
+        }
+        Err(SiError::runtime(
+            "the two bends of the saddle mix with other modes where they are displaced",
+        ))
+    }
+
     fn pair(&self) -> Pair {
         self.bends.map(|k| self.vectors[k].clone())
     }
@@ -205,6 +248,158 @@ impl<P: Pes> AlongOrbit<'_, P> {
         after.iter().zip(before).map(|(a, b)| a - b).collect()
     }
 
+    /// Second derivatives at `y` among the directions `free`.
+    fn among(&mut self, y: &[f64], free: &[Vec<f64>]) -> Result<Vec<f64>, SiError> {
+        let n = free.len();
+        let x = self.plain(y);
+        let whole = self.pes.whole_hessian(&x)?;
+        let mut inner = vec![0.0; n * n];
+        for (k, v) in free.iter().enumerate() {
+            let v = self.plain(v);
+            let product = match &whole {
+                Some(whole) => (whole.chunks_exact(x.len()).map(|row| dot(row, &v))).collect(),
+                None => self.pes.product(&x, &v)?,
+            };
+            let product = self.plain(&product);
+            for (i, u) in free.iter().enumerate() {
+                let half = 0.5 * dot(u, &product);
+                inner[i * n + k] += half;
+                inner[k * n + i] += half;
+            }
+        }
+        Ok(inner)
+    }
+
+    /// All second derivatives at `y`. Those along the rigid motions follow from the force.
+    fn curvature(&mut self, y: &[f64]) -> Result<Vec<f64>, SiError> {
+        let d = y.len();
+        let (_, gradient) = self.force(y)?;
+        let [rigid, turned] = rigid_motions_of(y, &self.roots, &gradient, Some(self.rank))?;
+        let columns: Vec<f64> = (0..d)
+            .flat_map(|i| rigid.iter().map(move |q| q[i]))
+            .collect();
+        let rest = orthonormal_complement(&columns, d, rigid.len())?;
+        let n = d - rigid.len();
+        let free: Vec<Vec<f64>> = (0..n)
+            .map(|k| rest.iter().skip(k).step_by(n).copied().collect())
+            .collect();
+        let inner = self.among(y, &free)?;
+        let mut out = vec![0.0; d * d];
+        let mut add = |size: f64, a: &[f64], b: &[f64]| {
+            for (row, a) in out.chunks_exact_mut(d).zip(a) {
+                row.iter_mut()
+                    .zip(b)
+                    .for_each(|(out, b)| *out += size * a * b);
+            }
+        };
+        for (i, u) in free.iter().enumerate() {
+            for (k, v) in free.iter().enumerate() {
+                add(inner[i * n + k], u, v);
+            }
+        }
+        for (i, q) in rigid.iter().enumerate() {
+            add(1.0, q, &turned[i]);
+            add(1.0, &turned[i], q);
+            for (k, other) in rigid.iter().enumerate() {
+                add(
+                    -0.5 * (dot(q, &turned[k]) + dot(other, &turned[i])),
+                    q,
+                    other,
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// What both bends add to `ln κ` in the determinant of the rate. `pairs` are the bends
+    /// near the two turning points of `orbit`.
+    fn states_in_the_rate(
+        &mut self,
+        orbit: &Orbit,
+        pairs: [&Pair; 2],
+    ) -> Result<[f64; 2], SiError> {
+        let mut known: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+        let place = |j: usize, roots: &[f64]| -> Result<Vec<f64>, SiError> {
+            let x = orbit.at(PI * j as f64 / FINEST as f64)?;
+            Ok(x.iter().zip(roots).map(|(x, r)| x * r).collect())
+        };
+        let ends = [place(0, &self.roots)?, place(FINEST, &self.roots)?];
+        let mut before: Option<Result<[f64; 2], SiError>> = None;
+        let mut intervals = COARSEST;
+        while intervals <= FINEST {
+            for j in (0..=FINEST).step_by(FINEST / intervals) {
+                if let Entry::Vacant(new) = known.entry(j) {
+                    new.insert(self.curvature(&place(j, &self.roots)?)?);
+                }
+            }
+            let places: Vec<&[f64]> = known.values().map(|place| &place[..]).collect();
+            let curvature = Curvature::through(&places, self.roots.len(), self.beta);
+            let now = self.states_around(&curvature.motions()?, &ends, pairs);
+            if let (Some(Ok(before)), Ok(now)) = (&before, &now) {
+                if most_apart(*before, *now) <= SETTLED {
+                    return Ok(*now);
+                }
+            }
+            before = Some(now);
+            intervals *= 2;
+        }
+        if let Some(Err(refusal)) = before {
+            return Err(refusal);
+        }
+        Err(SiError::runtime(format!(
+            "second derivatives at {} places of the orbit do not settle the harmonic states of \
+             the bends in the rate",
+            FINEST + 1
+        )))
+    }
+
+    /// What the two of `motions` that are the bends `pairs` at both `ends` add to `ln κ`.
+    fn states_around(
+        &self,
+        motions: &[Motion],
+        ends: &[Vec<f64>; 2],
+        pairs: [&Pair; 2],
+    ) -> Result<[f64; 2], SiError> {
+        let mut found = [[0; 2]; 2];
+        for end in 0..2 {
+            let rigid = rigid_motions(&ends[end], &self.roots, Some(self.rank))?;
+            let held = |motion: &Motion| {
+                let mut x = motion.ends[end].clone();
+                let whole = dot(&x, &x);
+                for q in &rigid {
+                    let part = dot(q, &x);
+                    x.iter_mut().zip(q).for_each(|(x, q)| *x -= part * q);
+                }
+                let left = dot(&x, &x);
+                if left > 1e-6 * whole {
+                    pairs[end].iter().map(|b| dot(b, &x).powi(2)).sum::<f64>() / left
+                } else {
+                    0.0
+                }
+            };
+            let mut order: Vec<(f64, usize)> = (motions.iter().enumerate())
+                .map(|(k, motion)| (held(motion), k))
+                .collect();
+            order.sort_by(|a, b| b.0.total_cmp(&a.0));
+            if order[0].0 + order[1].0 <= 2.0 * STILL_THE_BEND {
+                return Err(SiError::runtime(
+                    "no two motions around the orbit are the bends of the saddle",
+                ));
+            }
+            found[end] = [order[0].1.min(order[1].1), order[0].1.max(order[1].1)];
+        }
+        if found[0] != found[1] {
+            return Err(SiError::runtime(
+                "the bends of the saddle are other motions at the two ends of the orbit",
+            ));
+        }
+        let traces = found[0].map(|k| motions[k].half_trace);
+        if traces.iter().any(|trace| trace[0] <= 1.0) {
+            return Err(unstable());
+        }
+        Ok(traces.map(|[re, im]| states_of(re, im)))
+    }
+
     /// The modes at `y` without the rigid motions and `tangent`. The bends are the two
     /// that hold most of `held`.
     fn across(&mut self, y: &[f64], tangent: &[f64], held: &Pair) -> Result<Across, SiError> {
@@ -220,23 +415,7 @@ impl<P: Pes> AlongOrbit<'_, P> {
         let free: Vec<Vec<f64>> = (0..n)
             .map(|k| rest.iter().skip(k).step_by(n).copied().collect())
             .collect();
-        let x = self.plain(y);
-        let whole = self.pes.whole_hessian(&x)?;
-        let mut inner = vec![0.0; n * n];
-        for (k, v) in free.iter().enumerate() {
-            let v = self.plain(v);
-            let product = match &whole {
-                Some(whole) => whole.chunks_exact(d).map(|row| dot(row, &v)).collect(),
-                None => self.pes.product(&x, &v)?,
-            };
-            let product = self.plain(&product);
-            for (i, u) in free.iter().enumerate() {
-                let half = 0.5 * dot(u, &product);
-                inner[i * n + k] += half;
-                inner[k * n + i] += half;
-            }
-        }
-        let (values, inside) = eigh(&inner, n)?;
+        let (values, inside) = eigh(&self.among(y, &free)?, n)?;
         let vectors: Vec<Vec<f64>> = (0..n)
             .map(|k| {
                 (0..d)
@@ -375,6 +554,7 @@ impl<P: Pes> AlongOrbit<'_, P> {
                         continue;
                     }
                     let modes = self.across(&there.y, &tangent, &bends)?;
+                    modes.still_the_bends()?;
                     let share = 1.0 / (reach.powi(2) * ways.len() as f64);
                     place.beside[i] += (modes.free_energy(self.beta) - at_rest) * share;
                     let (mut other, mut whole) = (0.0, 0.0);
@@ -410,6 +590,18 @@ pub(crate) fn rigid_motions(
     roots: &[f64],
     rank: Option<usize>,
 ) -> Result<Vec<Vec<f64>>, SiError> {
+    let [motions, _] = rigid_motions_of(y, roots, y, rank)?;
+    Ok(motions)
+}
+
+/// [`rigid_motions`], and what each of them does to the mass-weighted `gradient`: it turns
+/// with the molecule and stays on a shift.
+fn rigid_motions_of(
+    y: &[f64],
+    roots: &[f64],
+    gradient: &[f64],
+    rank: Option<usize>,
+) -> Result<[Vec<Vec<f64>>; 2], SiError> {
     let whole: f64 = roots.iter().step_by(3).map(|r| r * r).sum();
     let middle = [0, 1, 2].map(|k| {
         let sum: f64 = (y.iter().zip(roots).skip(k).step_by(3))
@@ -419,28 +611,37 @@ pub(crate) fn rigid_motions(
     });
     let d = y.len();
     let mut motions = vec![vec![0.0; d]; 6];
+    let mut turned = motions.clone();
     for i in 0..d {
         let (atom, k) = (i / 3, i % 3);
         let at = [0, 1, 2].map(|k| y[3 * atom + k] - middle[k] * roots[3 * atom + k]);
         motions[k][i] = roots[i];
-        motions[3 + (k + 2) % 3][i] = at[(k + 1) % 3];
-        motions[3 + (k + 1) % 3][i] = -at[(k + 2) % 3];
+        for (motions, at) in [
+            (&mut motions, &at[..]),
+            (&mut turned, &gradient[3 * atom..]),
+        ] {
+            motions[3 + (k + 2) % 3][i] = at[(k + 1) % 3];
+            motions[3 + (k + 1) % 3][i] = -at[(k + 2) % 3];
+        }
     }
     let gram: Vec<f64> = (0..36)
         .map(|at| dot(&motions[at / 6], &motions[at % 6]))
         .collect();
     let (values, vectors) = eigh(&gram, 6)?;
     let rank = rank.unwrap_or_else(|| values.iter().filter(|v| **v > 1e-8 * values[5]).count());
-    Ok((6 - rank..6)
-        .map(|k| {
-            (0..d)
-                .map(|i| {
-                    let sum: f64 = (0..6).map(|m| vectors[m * 6 + k] * motions[m][i]).sum();
-                    sum / values[k].sqrt()
-                })
-                .collect()
-        })
-        .collect())
+    let combined = |of: &[Vec<f64>]| -> Vec<Vec<f64>> {
+        (6 - rank..6)
+            .map(|k| {
+                (0..d)
+                    .map(|i| {
+                        let sum: f64 = (0..6).map(|m| vectors[m * 6 + k] * of[m][i]).sum();
+                        sum / values[k].sqrt()
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    Ok([combined(&motions), combined(&turned)])
 }
 
 /// The even series in the angle through one value for each of `angles`.
@@ -495,14 +696,6 @@ fn parts_of(places: &[Place], beta: f64, equal: bool) -> Result<BendParts, SiErr
         Series::through(&angles, &places.iter().map(of).collect::<Vec<f64>>())
     };
     let squares = [series(&|p| p.square[0])?, series(&|p| p.square[1])?];
-    for square in &squares {
-        if !is_stable(square, beta) {
-            return Err(SiError::runtime(
-                "the orbit is unstable against the bends, so nothing harmonic is there to \
-                 compare their states with",
-            ));
-        }
-    }
     let beside = [series(&|p| p.beside[0])?, series(&|p| p.beside[1])?];
     let middles: Vec<f64> = (0..HALF)
         .map(|i| PI * (i as f64 + 0.5) / HALF as f64)
@@ -570,8 +763,50 @@ fn parts_of(places: &[Place], beta: f64, equal: bool) -> Result<BendParts, SiErr
     Ok(most)
 }
 
-/// Whether a harmonic bend of this squared frequency has a trace along the closed orbit.
-fn is_stable(square: &Series, beta: f64) -> bool {
+fn unstable() -> SiError {
+    SiError::runtime(
+        "the orbit is unstable against the bends, so nothing harmonic is there to compare their \
+         states with",
+    )
+}
+
+/// Largest difference between two pairs of bends: of the two together, and of each one in the
+/// order of size, so that no two differences cancel.
+fn most_apart(a: [f64; 2], b: [f64; 2]) -> f64 {
+    most_above(a, b).max(most_above(b, a))
+}
+
+/// Most by which `a` is above `b`, for one bend or for the two together.
+fn most_above(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let order = |[a, b]: [f64; 2]| [a.min(b), a.max(b)];
+    let (a, b) = (order(a), order(b));
+    let (one, other) = (a[0] - b[0], a[1] - b[1]);
+    one.max(other).max(one + other)
+}
+
+/// What a harmonic motion with this half trace, real and imaginary part, adds to `ln κ`.
+fn states_of(re: f64, im: f64) -> f64 {
+    -0.5 * (2.0 * (re - 1.0)).hypot(2.0 * im).ln()
+}
+
+/// What the harmonic states of both bends add to `ln κ`, with their frequencies at `places`.
+fn harmonic_states(places: &[Place], beta: f64) -> Result<[f64; 2], SiError> {
+    let angles: Vec<f64> = places.iter().map(|place| place.angle).collect();
+    let mut states = [0.0; 2];
+    for (i, states) in states.iter_mut().enumerate() {
+        let squares: Vec<f64> = places.iter().map(|place| place.square[i]).collect();
+        let trace = half_trace(&Series::through(&angles, &squares)?, beta);
+        if trace <= 1.0 {
+            return Err(unstable());
+        }
+        *states = states_of(trace, 0.0);
+    }
+    Ok(states)
+}
+
+/// Half the trace of what a harmonic bend of this squared frequency does in one turn of the
+/// closed orbit. Above 1 the orbit is stable against it.
+fn half_trace(square: &Series, beta: f64) -> f64 {
     let dt = beta / TURNS as f64;
     let mut whole = [1.0, 0.0, 0.0, 1.0];
     for i in 0..TURNS {
@@ -594,7 +829,7 @@ fn is_stable(square: &Series, beta: f64) -> bool {
             long * whole[1] + even * whole[3],
         ];
     }
-    whole[0] + whole[3] > 2.0
+    0.5 * (whole[0] + whole[3])
 }
 
 /// Matrices of one bend among the functions of one parity, in the units of `scale`.
@@ -812,10 +1047,42 @@ mod tests {
     #[test]
     fn an_orbit_that_is_unstable_against_a_bend_has_no_parts() {
         let found = places(|angle| place(angle, 1e-7, 1e-10, 0.0));
-        assert!(parts_of(&found, 1754.0, true).is_ok());
+        assert!(harmonic_states(&found, 1754.0).is_ok());
         let found = places(|angle| place(angle, -1e-7, 1e-10, 0.0));
-        let refusal = parts_of(&found, 1754.0, true).expect_err("no parts");
+        let refusal = harmonic_states(&found, 1754.0).expect_err("no states");
         assert!(refusal.to_string().contains("unstable"), "{refusal}");
+    }
+
+    #[test]
+    fn differences_between_two_pairs_of_bends_do_not_cancel() {
+        let apart = |a, b| (1e3 * most_apart(a, b)).round() / 1e3;
+        assert_eq!(apart([-1.31, -1.31], [-0.1, -0.1]), 2.42);
+        assert_eq!(apart([-1.0, -2.0], [-2.0, -1.0]), 0.0);
+        assert_eq!(apart([-1.5, -1.5], [-2.3, -0.7]), 0.8);
+        assert_eq!(apart([-1.0, -2.0], [-1.7, -2.6]), 1.3);
+    }
+
+    #[test]
+    fn only_states_that_the_places_miss_count() {
+        let missed = |rate, here| (1e3 * most_above(rate, here)).round() / 1e3;
+        assert_eq!(missed([-0.1, -0.1], [-1.31, -1.31]), 2.42);
+        assert!(missed([-3.3, -3.3], [-0.94, -0.94]) < 0.0);
+        assert_eq!(missed([-2.3, -0.7], [-1.5, -1.5]), 0.8);
+    }
+
+    #[test]
+    fn a_displaced_bend_that_is_half_another_mode_is_refused() {
+        let of = |kept: f64| Across {
+            values: vec![1.0; 2],
+            vectors: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+            bends: [0, 1],
+            kept,
+        };
+        assert!(of(0.51).still_the_bends().is_ok());
+        for kept in [0.5, 0.39, f64::NAN] {
+            let refusal = of(kept).still_the_bends().expect_err("no bend");
+            assert!(refusal.to_string().contains("displaced"), "{refusal}");
+        }
     }
 
     /// Three atoms on a line with springs between neighbours and a bend that stretches them.
@@ -830,6 +1097,7 @@ mod tests {
             0.1 * (r - 2.0).powi(2)
                 + 0.1 * (s - 2.0).powi(2)
                 + bend * (0.02 - 0.02 * (r + s - 4.0))
+                + 0.05 * bend * ((r - 2.0).powi(2) + (s - 2.0).powi(2))
                 + 0.05 * bend * bend
         }
     }
@@ -899,7 +1167,7 @@ mod tests {
                 modes: [order[0], order[1]],
                 equal,
             };
-            let coeff = [x_ts.clone(), along([0.3, 0.0, 0.3])].concat();
+            let coeff = [x_ts.clone(), along([0.0; 3])].concat();
             let orbit = Orbit::new(&coeff, 2, ChirpMap::plain(1.0).expect("map"));
             bend_parts(&mut Springs, &system, 1500.0, &orbit, &saddle, &bends).expect("the parts")
         };

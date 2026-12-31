@@ -716,13 +716,15 @@ mod tests {
         ] {
             let (off, _) = soft_bend_report(&temperatures[1..], settings);
             let status = off.results.iter().map(|row| row.status);
-            assert_eq!(
-                status.collect::<Vec<_>>(),
-                ["uncertain", "ok"],
-                "{settings}"
-            );
-            let warning = off.results[0].warning.as_ref().expect("no path");
-            assert!(warning.contains("two equal bends"), "{warning}");
+            assert_eq!(status.collect::<Vec<_>>(), ["ok", "ok"], "{settings}");
+            // The bar has what the bends can change, and it reaches the integral.
+            let row = &off.results[0];
+            let parts = row.bend_parts.as_ref().expect("the parts of the bends");
+            assert!(parts.anharmonic.is_some() && parts.other_modes.is_some());
+            let (_, without, bar) = value(row);
+            let missed = (without - value(uniform).1).abs();
+            assert!(missed < bar.expect("a bar"), "{settings}: {missed} {bar:?}");
+            assert!(off.results[1].bend_parts.is_none());
         }
         // Above the crossover the saddle takes the place of the orbit. A separate
         // program gave -0.5782 for the shift.

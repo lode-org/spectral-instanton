@@ -301,6 +301,14 @@ $\kappa_G$ is the Gaussian rate of one orbit and $\int_G$ the Gaussian approxima
 
 $\kappa_G$ comes from the cosine solver, and the ratio of the integrals from one ring polymer and one of twice the beads. The turned rings are found by continuation. The angles form a periodic trapezoidal rule that is doubled until =ln κ= settles, and the new angles of each doubling are the nodes of a Gauss--Chebyshev rule in $\cos\sigma\varphi$.
 
+*The other soft modes.* Every other mode is Gaussian in this integral, as in the plain and the uniform rate. A mode that is softer than the barrier has a potential of its own over its thermal width. The recommended rate is moved by
+
+\[
+\sum_k \left(1 - s_k\right) \ln\frac{\int e^{-\beta V_k^{\mathrm{eff}}(q)}\,dq}{\int e^{-\beta \lambda_k^{\mathrm{eff}} q^2/2}\,dq} ,
+\]
+
+with the third and fourth derivative of the potential along each mode at the saddle and the others relaxed. The effective potential has the zero-point motion in it. $s_k$ is the share of the mode in the thermal motion of the angle, which the integral over the turn has already. The size of the sum is in the bar.
+
 *Which value the command returns.* When the orbit continued from the saddle has index 1, =ln_kappa= is its Gaussian rate and the integrated one is printed beside it. When that orbit is unstable against the turn (index 2) =ln_kappa= is the integrated rate and =formula= is =rotation-integrated=. $\kappa_G$ then belongs to the orbit turned by half a period. Where that one is unstable too, as between two planar orbits, it belongs to the stable orbit of lowest action at another angle.
 
 *Angles without an orbit.* The barrier can be flatter at one angle than at another, so each angle has a crossover of its own. At a temperature between them the ring shrinks to a point on part of the turn. That part has no instanton rate, and the integral is refused with the angle where it begins.

@@ -9,7 +9,9 @@
 //!
 //! The files leave open where on the way the second derivatives across it change. This surface
 //! changes them with a smooth step and a second one linearly, and the distance of both rates is a
-//! part of the error. The bends of a straight molecule whose bond breaks are such a case.
+//! part of the error. The bends of a straight molecule whose bond breaks are such a case. The
+//! free energy of such vibrations also changes along the way and pulls on it, which steepest
+//! descent does not see. An estimate of this is in the error too.
 //!
 //! Nothing in the files says how the well goes on behind the minimum. The levels of a direction are
 //! those of a well that is its own mirror image, and of one that has the opposite change behind the
@@ -443,7 +445,15 @@ impl Ends {
         let of_mean = scaled(&form(&sum, &self.way), 0.5);
         let third =
             beta * blue_norm2(&difference(&self.slope, &of_mean)) * blue_norm2(&self.way);
-        let error = apart + SHARE_OF_LEVELS * of_levels.abs() + SHARE_OF_SLOPE * third;
+        // The free energy of the vibrations that change without a way of their own is a force on
+        // the way. This is the second order of a constant one in a harmonic well, an estimate and
+        // no bound.
+        let changed: Vec<f64> = minimum.iter().zip(&rest.hessian).map(|(a, b)| a + b).collect();
+        let free = [linalg::eigvalsh(&changed, n)?, curvatures.clone()];
+        let [changed, own] = free.map(|curvatures| free_energy(&curvatures, beta));
+        let pull = (changed - own).powi(2) / (4.0 * beta * harmonic).max(f64::MIN_POSITIVE);
+        let error =
+            apart + SHARE_OF_LEVELS * of_levels.abs() + SHARE_OF_SLOPE * third + pull;
         Ok(Some(Compared {
             wells,
             rest,
@@ -686,7 +696,17 @@ impl Between {
     }
 }
 
-/// The same for levels that are close to each other: the classical integrals with the first
+/// `ln` of the partition function of the vibrations with these squared frequencies, with its sign
+/// changed and without `ln 2` for each.
+fn free_energy(curvatures: &[f64], beta: f64) -> f64 {
+    let parts = curvatures.iter().map(|curvature| {
+        let half = 0.5 * beta * curvature.max(1e-12).sqrt();
+        half + ln_certified(1.0 - exp_certified(-2.0 * half))
+    });
+    exact_sum_f64(&parts.collect::<Vec<_>>())
+}
+
+/// [`log_over_harmonic`] for levels that are close to each other: the classical integrals with the first
 /// quantum term, which is the second derivative times `beta^2 / 24` in the exponent.
 fn close_levels(
     energy: &dyn Fn(f64) -> f64,
@@ -822,6 +842,28 @@ mod tests {
                 let found = surface.at(&[t * way, 0.0], true).2[3];
                 assert!((found - own - share(t) * change).abs() < 1e-15, "{t}: {found}");
             }
+        }
+    }
+
+    /// The numbers are for one vibration across the way, by hand: `(ln(sinh b / sinh a))^2 / 4 h`.
+    #[test]
+    fn a_vibration_that_changes_on_the_way_pulls_on_it() {
+        let (way, first) = (30.0_f64, 1e-5);
+        let height = 0.5 * BETA * first * way * way;
+        let error = |own: f64, crossing: f64| {
+            let ends = Ends {
+                way: vec![way, 0.0],
+                energy: 0.5 * first * way * way,
+                slope: vec![first * way, 0.0],
+                hessians: [vec![first, 0.0, 0.0, own], vec![first, 0.0, 0.0, crossing]],
+            };
+            ends.compare(BETA).unwrap().unwrap().error(0.0)
+        };
+        for (own, crossing) in [(4e-6, 2.5e-5), (2.5e-5, 4e-6), (4e-6, 4e-6)] {
+            let half = |curvature: f64| (0.5 * BETA * curvature.sqrt()).sinh().ln();
+            let known = (half(crossing) - half(own)).powi(2) / (4.0 * height);
+            let found = error(own, crossing);
+            assert!((found - known).abs() < 1e-9, "{own} {crossing}: {found} {known}");
         }
     }
 

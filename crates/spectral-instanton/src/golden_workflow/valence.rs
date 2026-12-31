@@ -1799,8 +1799,9 @@ mod tests {
         let at = |oo: f64| peroxide([1.83, oo, 1.83], [1.75, 1.75], turn);
         let off = |oo: f64| peroxide([1.824, oo, 1.825], [1.753, 1.746], turn + 0.04);
         let tight = rate("tight", &at(2.74), &at(CROSSED.0));
-        // The instanton is 0.94 times the integral over the time, and nearly all of the error is that.
-        assert!(tight.ln_rate_error.unwrap() < 0.14, "{tight:?}");
+        // The instanton is 0.94 times the integral over the time. This is 0.13 of the error, and a
+        // second crossing of the quadratic surfaces with 2 % of the rate the rest.
+        assert!(tight.ln_rate_error.unwrap() < 0.16, "{tight:?}");
         for (name, minimum, crossing) in [
             ("minimum", off(2.735), at(CROSSED.0)),
             ("crossing", at(2.74), off(CROSSED.0)),

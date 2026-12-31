@@ -35,6 +35,7 @@ mod miss;
 mod molecule;
 mod near_line;
 mod on_line;
+mod outgoing_waves;
 mod noise;
 mod reach;
 mod real_time;
@@ -69,6 +70,7 @@ pub use crate::diabatic_states::bridged::BridgedStatesConfig;
 pub use crate::diabatic_states::StatesConfig;
 pub use bound_to_bound::LevelAverage;
 pub use coupled_levels::CoupledLevelsRecord;
+pub use outgoing_waves::OutgoingWavesRecord;
 pub use bridge::{BridgeConfig, BridgeErrors, BridgeRecord, BridgeSummary, BridgeSurfaceConfig};
 use bridge::Bridged;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
@@ -79,6 +81,7 @@ pub use fixed_energy::EnergyRecord;
 pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
 use known_rate::KnownRate;
+use outgoing_waves::ByWaves;
 pub use molecule::{
     ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource, SurfaceFitRecord,
     SurfacesConfig,
@@ -179,6 +182,10 @@ pub enum ModelConfig {
         /// a potlibc surface.
         masses_amu: Vec<f64>,
         states: StatesConfig,
+        /// Whether `golden-rule` looks for the exact rate of states from a file in two coupled
+        /// coordinates. It does without this key.
+        #[serde(default)]
+        outgoing_waves: Option<bool>,
     },
     /// Two states without a coupling of their own, and a third one that both couple to.
     Bridge(BridgeConfig),
@@ -384,13 +391,20 @@ impl ModelConfig {
             Self::Diabatic {
                 ref masses_amu,
                 states: StatesConfig::Potlibc(ref states),
+                outgoing_waves,
             } => {
+                if outgoing_waves.is_some() {
+                    return Err(SiError::value(
+                        "outgoing_waves is for states from a file, not for a potlibc surface",
+                    ));
+                }
                 let (molecule, coupling) = Molecule::of_states(masses_amu, states)?;
                 return Ok((Model::Molecule(Box::new(molecule)), coupling));
             }
             Self::Diabatic {
                 ref masses_amu,
                 ref states,
+                ..
             } => {
                 let model = Diabatic::read(masses_amu, states)?;
                 return Ok((Model::Diabatic(Box::new(model)), 1.0));
@@ -781,6 +795,10 @@ pub struct GoldenRecord {
     /// has no refusal, that is the rate of the row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coupled_levels: Option<CoupledLevelsRecord>,
+    /// For states in two coupled coordinates with a product that is open, how the exact rate from
+    /// the outgoing waves was found, or why there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_waves: Option<OutgoingWavesRecord>,
     pub wall_seconds: f64,
 }
 
@@ -825,6 +843,7 @@ impl GoldenRecord {
 #[derive(Clone, Debug, Serialize)]
 pub struct KnownRateRecord {
     /// `one-coordinate` for the exact rate in the only coordinate that differs between the states,
+    /// `outgoing-waves` for the exact rate of two coupled coordinates into an open product,
     /// `quadratic-states` for the integral of the correlation function over its first pass, and
     /// `levels` for the average over the levels of a bound product.
     pub source: &'static str,
@@ -1260,6 +1279,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         known_rate: None,
         level_average: None,
         coupled_levels: None,
+        outgoing_waves: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
     .with_a_number()
@@ -1269,6 +1289,7 @@ fn thermal_rows(
     model: &Model,
     temperatures: &[f64],
     coupling: f64,
+    with_waves: bool,
 ) -> Result<GoldenResults, SiError> {
     let kelvin = temperatures.iter().copied();
     Ok(match model {
@@ -1286,7 +1307,8 @@ fn thermal_rows(
                 .collect(),
         ),
         Model::Diabatic(model) => {
-            GoldenResults::Temperatures(kelvin.map(|at| model.thermal_row(at)).collect())
+            let waves = ByWaves::new(model, temperatures, with_waves);
+            GoldenResults::Temperatures(kelvin.map(|at| model.thermal_row(at, &waves)).collect())
         }
         Model::Bridge(model) => {
             GoldenResults::BridgeTemperatures(kelvin.map(|at| model.thermal_row(at)).collect())
@@ -1337,9 +1359,16 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
         .energies
         .map(|energies| energy_rows(&model, config.at_energies(energies), coupling))
         .transpose()?;
+    let with_waves = !matches!(
+        config.model,
+        ModelConfig::Diabatic {
+            outgoing_waves: Some(false),
+            ..
+        }
+    );
     let thermal = scales
         .temperatures
-        .map(|temperatures| thermal_rows(&model, temperatures, coupling))
+        .map(|temperatures| thermal_rows(&model, temperatures, coupling, with_waves))
         .transpose()?;
     let energy_reference = at_energies.as_ref().map(|_| model.energy_reference());
     let (results, averages) = match (at_energies, thermal) {

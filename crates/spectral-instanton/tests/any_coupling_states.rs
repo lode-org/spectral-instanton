@@ -1202,10 +1202,14 @@ fn a_resting_path_without_an_error_is_refused_for_a_part_that_is_known() {
     assert_eq!(lost["status"], "refused", "{lost}");
 }
 
-/// The distance of the instanton from the levels is in the error once.
+/// The distance of the instanton from the levels is in the error once. `golden-rule` has the rate
+/// from the outgoing waves next to it, which `any-coupling` does not take.
 #[test]
 fn the_golden_rule_of_two_coupled_coordinates_is_the_rate_from_the_levels() {
     let config = well_and_product("levels", [0.05, 0.0], [-0.15, 0.0], 0.03, 300.0);
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text.replace("[model.states]", "outgoing_waves = false\n[model.states]");
+    std::fs::write(&config, text).unwrap();
     let golden = golden_rule_row(&config);
     assert_eq!(golden["status"], "ok", "{golden}");
     let row = first_row(&any_coupling(&config, &[]));

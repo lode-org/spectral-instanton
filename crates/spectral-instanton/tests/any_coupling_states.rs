@@ -655,7 +655,44 @@ fn a_crossing_beside_a_barrier_has_its_exact_rate_inside_the_error_bar() {
         let warning = row["warning"].as_str().unwrap_or_default();
         let merging = warning.contains("paths merge");
         assert_eq!(merging, status == "approximate", "{row}");
+        // The file does not list the higher well, which has no part of the population.
+        assert!(warning.contains("also has a well at [1.93"), "{row}");
     }
+}
+
+/// The further well is lower than the listed one and has 58 % of the population. The exact rate is
+/// from the transmission through the lower surface over the levels of both wells.
+#[test]
+fn a_lower_well_that_the_file_does_not_list_is_in_the_error() {
+    let config = beside_barrier("lower-well", -5e-5, json!([[-2.0]]), 200.0);
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("also has a well at [2.00"), "{warning}");
+    let distance = (number(row, "log10_reduced_rate") + 19.168).abs();
+    let error = number(row, "log10_error");
+    assert!(distance < error && error < 0.5, "{row}");
+    assert!(number(&row["errors"], "reactant") > 0.3, "{row}");
+}
+
+/// It has nearly all of the population, so nothing is left of the rate of the listed one.
+#[test]
+fn a_much_lower_well_that_the_file_does_not_list_leaves_no_rate() {
+    let config = beside_barrier("much-lower-well", -0.005, json!([[-2.0]]), 200.0);
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let report = report(&output);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "refused");
+    assert!(row["rate_per_s"].is_null());
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("a well that the file does not list"),
+        "{reason}"
+    );
 }
 
 /// Only one coordinate has an exact golden rule to put in place of the one of the paths.

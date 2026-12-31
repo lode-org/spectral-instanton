@@ -5,8 +5,10 @@
 //! and in each rate body. Version 11 stores the time map, the amplitude mode,
 //! and its coefficient in both places. Version 13 adds
 //! [`ColdRate::continuum_estimate`] to each row, and version 15
-//! [`ColdRate::linear`]. Versions 3 through 10, 12, 14 and 16 are the ladder codec
-//! in `cold`.
+//! [`ColdRate::linear`].
+//! Bit 1 of the Jacobi-flow flag is [`CertifyOptions::feast_hill`].
+//! A byte of 0 or 1 resumes on the dense Hill default.
+//! Versions 3 through 10, 12, 14 and 16 are the ladder codec in `cold`.
 //!
 //! The file is little-endian. Twelve header bytes are the magic `SICD`, the
 //! version `u32`, and the ISO-HDLC CRC-32 of those version bytes followed by
@@ -607,11 +609,15 @@ fn fluctuation_from_tag(tag: u8) -> Result<ColdFluctuation, SiError> {
     }
 }
 
-pub(super) fn curvature_tag(curvature: ColdCurvature) -> u8 {
+pub(super) fn curvature_tag(curvature: ColdCurvature) -> Result<u8, SiError> {
     match curvature {
-        ColdCurvature::Surface => 0,
-        ColdCurvature::Carried => 1,
-        ColdCurvature::Interpolated => 2,
+        ColdCurvature::Surface => Ok(0),
+        ColdCurvature::Carried => Ok(1),
+        ColdCurvature::Interpolated => Ok(2),
+        ColdCurvature::Products => Ok(3),
+        ColdCurvature::Secant(_) => Err(SiError::value(
+            "the secant curvature schedule is cold_ln_kappa_with_curvature",
+        )),
     }
 }
 
@@ -620,6 +626,7 @@ fn curvature_from_tag(tag: u8) -> Result<ColdCurvature, SiError> {
         0 => Ok(ColdCurvature::Surface),
         1 => Ok(ColdCurvature::Carried),
         2 => Ok(ColdCurvature::Interpolated),
+        3 => Ok(ColdCurvature::Products),
         _ => Err(SiError::runtime("cold checkpoint curvature tag is unknown")),
     }
 }
@@ -686,11 +693,17 @@ fn write_identity(
     out.flag(options.slope_rung);
     out.u8(determinant_tag(options.determinant));
     out.flag(options.certify.strict);
-    out.flag(options.certify.jacobi_flow);
+    // Bit 0 is the Jacobi-flow gate. Bit 1 is `feast_hill`. Older files
+    // stored a 0 or 1 flag, which keeps the dense Hill default.
+    let mut certify_gate = u8::from(options.certify.jacobi_flow);
+    if options.certify.feast_hill {
+        certify_gate |= 2;
+    }
+    out.u8(certify_gate);
     out.u8(fluctuation_tag(options.fluctuation));
     out.flag(options.estimate.fairgrieve_jepson);
     out.flag(options.principal_axes);
-    out.u8(curvature_tag(options.curvature));
+    out.u8(curvature_tag(options.curvature)?);
     if representation {
         write_representation(
             out,
@@ -1101,6 +1114,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         map,
         amplitude_mode,
         amplitude,
+        at_nodes: Default::default(),
     };
     require_stored_rate(&rate)?;
     Ok(rate)
@@ -1156,7 +1170,16 @@ fn decode(
     let slope_rung = inp.flag()?;
     let determinant = determinant_from_tag(inp.u8()?)?;
     let strict = inp.flag()?;
-    let jacobi_flow = inp.flag()?;
+    // Bit 0 is the Jacobi-flow gate. Bit 1 is `feast_hill`. A 0 or 1 byte
+    // from versions 2, 11, 13 and 15 keeps the dense Hill default.
+    let certify_gate = inp.u8()?;
+    if certify_gate & !0b11 != 0 {
+        return Err(SiError::runtime(
+            "cold checkpoint certify gate was not 0, 1, 2, or 3",
+        ));
+    }
+    let jacobi_flow = certify_gate & 1 != 0;
+    let feast_hill = certify_gate & 2 != 0;
     let fluctuation = fluctuation_from_tag(inp.u8()?)?;
     let fairgrieve_jepson = inp.flag()?;
     let principal_axes = inp.flag()?;
@@ -1174,6 +1197,7 @@ fn decode(
         certify: CertifyOptions {
             strict,
             jacobi_flow,
+            feast_hill,
         },
         fluctuation,
         estimate: EstimatorOptions { fairgrieve_jepson },
@@ -1441,6 +1465,7 @@ mod tests {
             map: ColdMap::Plain,
             amplitude_mode: AmplitudeMode::Envelope,
             amplitude: 0.25,
+            at_nodes: Default::default(),
         }
     }
 
@@ -1453,6 +1478,7 @@ mod tests {
             certify: CertifyOptions {
                 strict: true,
                 jacobi_flow: true,
+                feast_hill: false,
             },
             fluctuation: ColdFluctuation::DtnPanels,
             estimate: EstimatorOptions {
@@ -1669,6 +1695,114 @@ mod tests {
         }
         let _ = fs::remove_file(&path);
         Ok(())
+    }
+
+    /// Bit 1 of the Jacobi-flow flag is the FEAST Hill window.
+    /// A resume that asks for the dense spectrum is a system mismatch.
+    /// The displayed refusal is the checkpoint system check.
+    #[test]
+    fn a_feast_hill_prefix_keeps_the_gate() -> Result<(), SiError> {
+        let masses = [1.0];
+        let x_ts = [0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut feast = ColdOptions {
+            certify: CertifyOptions {
+                strict: false,
+                jacobi_flow: false,
+                feast_hill: true,
+            },
+            ..ColdOptions::default()
+        };
+        let rate = sample_rate(Vec::new());
+        let path = path("feast-hill");
+        write_cold_ladder_checkpoint(
+            &system,
+            &[1.0],
+            ColdLadderRoute::Independent,
+            std::slice::from_ref(&rate),
+            &ColdCheckpoint {
+                path: &path,
+                model_digest: b"feast",
+                options: feast.reborrow(false),
+            },
+        )?;
+        let stored = match read_cold_ladder_checkpoint(
+            &system,
+            &[1.0],
+            ColdLadderRoute::Independent,
+            &ColdCheckpoint {
+                path: &path,
+                model_digest: b"feast",
+                options: feast.reborrow(false),
+            },
+        ) {
+            Ok(stored) => stored,
+            Err(err) => {
+                let _ = fs::remove_file(&path);
+                return Err(SiError::runtime(format!(
+                    "a feast_hill prefix did not round-trip: {err}"
+                )));
+            }
+        };
+        if !(stored.len() == 1 && same_rate(&stored[0], &rate)) {
+            let _ = fs::remove_file(&path);
+            return Err(SiError::runtime(
+                "a feast_hill prefix changed the stored rate",
+            ));
+        }
+        match read_cold_ladder_checkpoint(
+            &system,
+            &[1.0],
+            ColdLadderRoute::Independent,
+            &ColdCheckpoint {
+                path: &path,
+                model_digest: b"feast",
+                options: ColdOptions::default(),
+            },
+        ) {
+            Err(err @ SiError::Checkpoint(CheckpointRefusal::System))
+                if err.to_string() == "cold checkpoint is for a different system" => {}
+            other => {
+                let _ = fs::remove_file(&path);
+                return Err(SiError::runtime(format!(
+                    "a feast_hill prefix accepted a dense resume, got {other:?}"
+                )));
+            }
+        }
+        let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// Version 15 keeps `feast_hill` in bit 1.
+    /// A byte of 0 or 1 still resumes on the dense Hill default.
+    #[test]
+    fn the_prefix_module_note_keeps_a_feast_byte_on_version_15() {
+        let header = include_str!("checkpoint.rs")
+            .split("use std::fs::{self, File, OpenOptions};")
+            .next()
+            .expect("checkpoint.rs keeps its import");
+        if header.contains("Version 13 stays.")
+            || header.contains(
+                "A byte of 0 or 1 from versions 2, 11 and 13 resumes on the dense Hill default.",
+            )
+        {
+            panic!("the prefix module note repeats the version 13 feast sentence");
+        }
+        if !header.contains("A byte of 0 or 1 resumes on the dense Hill default.") {
+            panic!("the prefix module note dropped the 0 or 1 dense resume");
+        }
+        if !header.contains("Bit 1 of the Jacobi-flow flag is [`CertifyOptions::feast_hill`].") {
+            panic!("the prefix module note dropped the version 15 feast bit");
+        }
+        if !header.contains("[`ColdRate::linear`].") {
+            panic!("the prefix module note dropped version 15");
+        }
     }
 
     /// A version 13 file is a version 15 file without the last field of each row,

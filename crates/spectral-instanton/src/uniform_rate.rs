@@ -1171,6 +1171,7 @@ impl CrossoverFamily {
                     certify: CertifyOptions {
                         strict: true,
                         jacobi_flow: false,
+                        feast_hill: false,
                     },
                     // The interpolated one cannot be certified.
                     curvature: ColdCurvature::Surface,

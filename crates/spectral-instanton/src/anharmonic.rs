@@ -219,6 +219,10 @@ pub(crate) struct PathSettings {
     pub largest: usize,
     /// Accepted change of the extrapolated value at a doubling.
     pub settled: f64,
+    /// Accepted change at the finest ring, for a sum of which only the size counts.
+    /// The value is then taken with that error, and an orbit whose first ring has a
+    /// wrong number of negative modes gets more beads. `None` refuses both.
+    pub at_finest: Option<f64>,
 }
 
 impl Default for PathSettings {
@@ -228,6 +232,7 @@ impl Default for PathSettings {
             minimum_beads: 16,
             largest: 4700,
             settled: 2e-3,
+            at_finest: None,
         }
     }
 }
@@ -279,6 +284,31 @@ pub(crate) fn path_sum<P: Pes>(
     )
 }
 
+/// The part of `Γ` of an orbit by the motion along it: of the third and fourth
+/// derivatives it has only those with a leg along the path. What the vibrations
+/// across the path have by themselves is not in it, and reactants have much the same
+/// of that. It has no `largest_mode` and no `push`, and takes no more than Hessians
+/// on the path.
+pub(crate) fn coupling_sum<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    stiffest: f64,
+    motions: &[Generator],
+    orbit: &Orbit,
+    settings: &PathSettings,
+) -> Result<PathSum, SiError> {
+    let root = system.masses.iter().map(|m| m.sqrt()).collect();
+    let mut along = PathDerivatives::along(orbit, root, motions).coupling_only();
+    let path = Path::Orbit {
+        orbit,
+        held: Held::Nothing,
+    };
+    path_sum_with(
+        pes, system, beta, stiffest, motions, &path, settings, &mut along,
+    )
+}
+
 /// [`path_sum`] with the derivatives in `along`, which takes those that are
 /// missing. At rest they are the same at every temperature.
 #[allow(clippy::too_many_arguments)]
@@ -299,6 +329,8 @@ pub(crate) fn path_sum_with<P: Pes>(
     }
     let mut last: Option<(Diagrams, f64, bool)> = None;
     let mut previous: Option<f64> = None;
+    // `out.beads_bar` where two extrapolated values are there to compare.
+    let mut compared: Option<f64> = None;
     let mut of_times = 0.0;
     let mut out = PathSum::default();
     let mut step_of_flux = 0.0;
@@ -306,17 +338,24 @@ pub(crate) fn path_sum_with<P: Pes>(
     let saddle = matches!(path, Path::Saddle(..));
     loop {
         if n * d > settings.largest {
-            return Err(SiError::coarse(format!(
-                "the anharmonic correction still changes by {:.1e} at {n} beads",
-                out.beads_bar
-            )));
+            let rough = settings.at_finest.zip(compared);
+            if rough.is_some_and(|(most, change)| change <= most) {
+                return Ok(out);
+            }
+            return Err(SiError::coarse(match compared {
+                None => format!("the anharmonic correction needs more than {} beads", n / 2),
+                _ => format!(
+                    "the anharmonic correction still changes by {:.1e} at {n} beads",
+                    out.beads_bar
+                ),
+            }));
         }
         let (mut ring, (now, coarse, tensors)) = if last.is_none() {
             resolved(
                 pes,
                 system,
                 beta,
-                n,
+                &mut n,
                 motions,
                 path,
                 along,
@@ -341,7 +380,7 @@ pub(crate) fn path_sum_with<P: Pes>(
                 out.noise = ring.noise(along, now.total() + out.flux, |along| {
                     ring.frequency_shift(beta, along, &modes, REDRAWN)
                 })?;
-            } else {
+            } else if !along.has_coupling_only() {
                 // Every ring takes the same derivatives, so their noise is not in
                 // the change with the beads.
                 out.noise = ring.noise(along, now.total(), |_| Ok(0.0))?;
@@ -367,6 +406,7 @@ pub(crate) fn path_sum_with<P: Pes>(
             if let Some(previous) = previous {
                 let change = (value - previous).abs();
                 out.beads_bar = change + of_times;
+                compared = Some(out.beads_bar);
                 if change <= settings.settled {
                     return Ok(out);
                 }
@@ -376,6 +416,20 @@ pub(crate) fn path_sum_with<P: Pes>(
         last = Some((now, now.total(), ring.at_rest));
         n *= 2;
     }
+}
+
+/// The distinct beads of the ring at rest along `path`, and the products for them.
+pub(crate) fn placed_beads<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    n: usize,
+    motions: &[Generator],
+    path: &Path<'_>,
+    along: &mut PathDerivatives<'_>,
+) -> Result<(Vec<f64>, u64), SiError> {
+    let ring = Loop::new(pes, system, beta, n, motions, path, along)?;
+    Ok((ring.placed.y, ring.ring.hvps))
 }
 
 /// The diagrams, `Γ` with the shorter difference step alone, and the derivatives.
@@ -391,7 +445,7 @@ fn resolved<'m, 'p, P: Pes>(
     pes: &'p mut P,
     system: &ColdSystem<'_>,
     beta: f64,
-    n: usize,
+    beads: &mut usize,
     motions: &'m [Generator],
     path: &'m Path<'_>,
     along: &mut PathDerivatives<'_>,
@@ -400,10 +454,19 @@ fn resolved<'m, 'p, P: Pes>(
     of_times: &mut f64,
 ) -> Result<(Loop<'m, 'p, P>, Sums), SiError> {
     let mut last: Option<f64> = None;
+    let finer = settings.at_finest.is_some() && matches!(path, Path::Orbit { .. });
     loop {
+        let n = *beads;
         let mut ring = Loop::new(&mut *pes, system, beta, n, motions, path, along)?;
         let sums = ring.sum(along);
         *hvps += ring.ring.hvps;
+        // An error needs three rings, this one and the next two.
+        let room = 8 * n * system.masses.len() <= settings.largest;
+        if finer && room && matches!(sums, Err(SiError::Index { .. })) {
+            *beads *= 2;
+            last = None;
+            continue;
+        }
         let settled = match sums {
             Ok((ref now, shorter, _)) => {
                 let before = last.replace(now.total());
@@ -1426,7 +1489,7 @@ fn rigid_border(y: &[f64], d: usize, motions: &[Generator]) -> Result<(Vec<f64>,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::node_hessians::random_sign;
     use crate::path_derivatives::STEP;
@@ -1491,6 +1554,167 @@ mod tests {
                 *o += random_sign(&mut self.random, self.noise);
             }
             Ok(out)
+        }
+    }
+
+    /// One atom in a tube of constant bend, `V = U(s) + ½ k(s) (across)²`. The spring
+    /// is the only force across the path, and it is harmonic.
+    pub(crate) struct BentTube {
+        pub barrier: f64,
+        pub width: f64,
+        pub radius: f64,
+        pub spring: f64,
+        /// Relative change of the spring at the top.
+        pub swell: f64,
+    }
+
+    impl BentTube {
+        pub(crate) fn top(&self) -> [f64; 3] {
+            [self.radius, 0.0, 0.0]
+        }
+
+        /// The unit vectors out of the bend and along it, and what the derivatives of
+        /// the energy by `r`, `s` and `z` are made of.
+        fn at(&self, x: &[f64]) -> Place {
+            let r = x[0].hypot(x[1]);
+            let u = self.radius * x[1].atan2(x[0]) / self.width;
+            let top = u.cosh().powi(-2);
+            let across = [r - self.radius, x[2]];
+            let square = 0.5 * (across[0].powi(2) + across[1].powi(2));
+            let swell = self.spring * self.swell;
+            Place {
+                r,
+                turn: self.radius / r,
+                out: [x[0] / r, x[1] / r],
+                across,
+                spring: self.spring + swell * top,
+                change: -2.0 * swell * top * u.tanh() / self.width,
+                height: self.barrier * top + (self.spring + swell * top) * square,
+                slope: -2.0 * (self.barrier + swell * square) * top * u.tanh() / self.width,
+                bend: (self.barrier + swell * square) * top * (4.0 - 6.0 * top)
+                    / self.width.powi(2),
+            }
+        }
+    }
+
+    struct Place {
+        r: f64,
+        /// `∂s` over the step along the bend.
+        turn: f64,
+        out: [f64; 2],
+        across: [f64; 2],
+        spring: f64,
+        /// Of the spring with `s`.
+        change: f64,
+        height: f64,
+        slope: f64,
+        bend: f64,
+    }
+
+    impl Place {
+        fn split(&self, v: &[f64]) -> [f64; 3] {
+            let [c, s] = self.out;
+            [c * v[0] + s * v[1], c * v[1] - s * v[0], v[2]]
+        }
+
+        fn joined(&self, [out, along, up]: [f64; 3]) -> Vec<f64> {
+            let [c, s] = self.out;
+            vec![c * out - s * along, s * out + c * along, up]
+        }
+    }
+
+    impl Pes for BentTube {
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, _: u8) -> PesDeriv {
+            let places: Vec<Place> = xs.chunks_exact(d).map(|x| self.at(x)).collect();
+            let gradient = |p: &Place| {
+                let [out, up] = p.across.map(|q| p.spring * q);
+                p.joined([out, p.slope * p.turn, up])
+            };
+            PesDeriv {
+                energy: places.iter().map(|p| p.height).collect(),
+                gradient: Some(places.iter().flat_map(gradient).collect()),
+                hessian: None,
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let p = self.at(x);
+            let [out, along, up] = p.split(v);
+            let mixed = p.turn * (p.change * p.across[0] - p.slope / p.r);
+            let lifted = p.turn * p.change * p.across[1];
+            let own = p.bend * p.turn.powi(2) + p.spring * p.across[0] / p.r;
+            Ok(DirectionalProduct {
+                value: p.joined([
+                    p.spring * out + mixed * along,
+                    mixed * out + own * along + lifted * up,
+                    lifted * along + p.spring * up,
+                ]),
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 64,
+                scale: 1.0,
+            })
+        }
+    }
+
+    pub(crate) fn orbit_of<P: Pes>(
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+    ) -> (f64, Orbit) {
+        let mut orbit = None;
+        let rate = crate::cold::cold_ln_kappa_with_orbit(
+            pes,
+            system,
+            beta,
+            crate::ColdOptions::default(),
+            |coeff, k_count, map| {
+                orbit = Some(Orbit::new(coeff, k_count, map));
+                Ok(())
+            },
+        )
+        .expect("rate");
+        (rate.log_kappa, orbit.expect("orbit"))
+    }
+
+    /// The tube is as good as straight, and its spring changes along it. Nothing
+    /// across the path is anharmonic by itself, so the part with a leg along the path
+    /// is all of `Γ`.
+    #[test]
+    fn the_hessians_along_a_straight_tube_give_its_whole_first_order() {
+        let mut tube = BentTube {
+            barrier: 0.02,
+            width: 0.9,
+            radius: 1e5,
+            spring: 0.05,
+            swell: 0.6,
+        };
+        let masses = [20.0 * 1_822.888_486_209; 3];
+        let x_ts = tube.top();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: tube.barrier,
+            molecule: false,
+            periodic: false,
+        };
+        let stiffest = (tube.spring * 1.6 / masses[0]).sqrt();
+        let settings = PathSettings::default();
+        for kelvin in [42.0, 30.0] {
+            let beta = 1.0 / (crate::KB_DEFAULT * kelvin);
+            let orbit = orbit_of(&mut tube, &system, beta).1;
+            let path = Path::Orbit {
+                orbit: &orbit,
+                held: Held::Nothing,
+            };
+            let all = path_sum(&mut tube, &system, beta, stiffest, &[], &path, &settings)
+                .expect("the whole sum");
+            let part = coupling_sum(&mut tube, &system, beta, stiffest, &[], &orbit, &settings)
+                .expect("the part along the path");
+            println!("{kelvin} {} {}", all.gamma, part.gamma);
+            assert!((all.gamma - part.gamma).abs() < 2e-3);
+            assert!(part.gamma.abs() > 0.02);
+            assert!(4 * part.hvps < all.hvps);
         }
     }
 
@@ -1878,6 +2102,39 @@ mod tests {
         let settings = PathSettings::default();
         let sum = path_sum(&mut valley, &system, beta, stiffest, &[], &path, &settings);
         assert!((sum.expect("sum").gamma - limit).abs() < 1e-3);
+
+        // Rings that end too early give a value only where its size is all that counts.
+        let mut at_most = |largest, at_finest| {
+            let settings = PathSettings {
+                largest,
+                at_finest,
+                settled: 1e-7,
+                ..PathSettings::default()
+            };
+            path_sum(&mut valley, &system, beta, stiffest, &[], &path, &settings)
+        };
+        let refusal = at_most(512, None).expect_err("not settled").to_string();
+        assert!(refusal.contains("still changes by"), "{refusal}");
+        assert!(at_most(512, Some(1e-7)).is_err());
+        let rough = at_most(512, Some(0.1)).expect("a rough sum");
+        println!("{} {:.1e}", rough.gamma, rough.beads_bar);
+        assert!(rough.beads_bar > 1e-7 && rough.beads_bar < 0.1);
+        assert!((rough.gamma - limit).abs() < rough.beads_bar);
+
+        // Four beads do not have the one negative mode of the path.
+        let mut from_four = |at_finest| {
+            let settings = PathSettings {
+                minimum_beads: 4,
+                stiffest_step: 1e3,
+                at_finest,
+                ..PathSettings::default()
+            };
+            path_sum(&mut valley, &system, beta, stiffest, &[], &path, &settings)
+        };
+        assert!(matches!(from_four(None), Err(SiError::Index { .. })));
+        let more = from_four(Some(0.1)).expect("a sum");
+        println!("{} {:.1e} {}", more.gamma, more.beads_bar, more.beads);
+        assert!((more.gamma - limit).abs() < 1e-3 + more.beads_bar);
     }
 
     /// A ring that is no orbit: every atom of a chain goes its own way and back.

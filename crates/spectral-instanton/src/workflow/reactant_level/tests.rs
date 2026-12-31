@@ -146,6 +146,30 @@ fn a_cut_rate_has_no_first_order_but_its_size_in_the_bar() {
     assert!((bar - 0.36).abs() < 1.0e-15);
 }
 
+/// The parts of the bar for the bend of the path subtract `first_order`, so it holds
+/// nothing of the stiff modes.
+#[test]
+fn a_cut_rate_has_the_stiff_modes_beside_the_first_order_in_the_bar() {
+    let mut row = row(0.2);
+    let mut corrected = anharmonic::AnharmonicSummary::default();
+    corrected.correction = Some(-0.15);
+    corrected.stiff_vibrations = Some(0.3);
+    corrected.ln_kappa = Some(80.15);
+    row.anharmonic = Some(corrected);
+    let mut summary = LevelSummary::default();
+    apply(
+        &mut row,
+        &mut summary,
+        energies(-0.5, 0.0, false),
+        0.0,
+        true,
+    );
+    assert_eq!(summary.bar.first_order, Some(0.15));
+    assert_eq!(summary.bar.stiff_modes, Some(0.3));
+    let bar = row.recommended.expect("rate").bar.expect("bar");
+    assert!((bar - 0.66).abs() < 1.0e-15);
+}
+
 #[test]
 fn a_rate_that_keeps_the_energies_below_the_level_says_so() {
     let cold = |ratio: f64, plain: Option<[f64; 2]>| {

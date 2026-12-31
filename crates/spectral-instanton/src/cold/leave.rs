@@ -1039,6 +1039,7 @@ fn machine<'s, P: Pes>(
         last_system_norm: 0.0,
         last_krylov_solver: None,
         solve_guess: None,
+        secant: None,
         linear: Linear {
             solver: BorderedSolver::default(),
             ..Linear::default()

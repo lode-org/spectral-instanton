@@ -7,7 +7,8 @@ use faer::c64;
 use rgsafemath_core::{exp_certified, expm1_certified};
 
 use super::decay::{
-    level_error, overlap, DecayWidthRate, Level, Mesh, Pair, ThermalSum, MOST_LEVELS, STEPS, TAIL,
+    follow, level_error, overlap, DecayWidthRate, Followed, Level, Mesh, ThermalSum, FIRST_STEP,
+    LEAST_OVERLAP, MOST_LEVELS, SMALLEST_STEP, STEPS, TAIL,
 };
 use super::flux_side::LARGEST_DRIFT;
 use super::model::{GeneralizedNaModel, Reduced};
@@ -29,24 +30,8 @@ const BEHIND_WALL: f64 = 1.0;
 const SEARCH_STEP: f64 = 0.1;
 const MOST_POSITIONS: usize = 5000;
 
-/// First and largest step of the coupling, and the smallest one before a level counts as lost.
-const FIRST_STEP: f64 = 0.01;
+/// Largest step of the coupling. The start of the wide levels is read between two steps.
 const LARGEST_STEP: f64 = 0.05;
-const SMALLEST_STEP: f64 = 1e-5;
-
-/// Least overlap of a level with itself at the last coupling or on the last mesh.
-const LEAST_OVERLAP: f64 = 0.95;
-
-/// Width above which the imaginary part of the energy has no visible rounding error.
-const RESOLVED_WIDTH: f64 = 1e-6;
-
-/// A level that is followed.
-#[derive(Clone)]
-struct Followed {
-    level: Level,
-    energy: c64,
-    wave: Vec<Pair>,
-}
 
 /// The levels at a coupling on the way to that of the rate.
 struct Stage {
@@ -86,7 +71,12 @@ impl Bond<'_> {
                 }
             }
             let one = [c64::new(1.0, 0.0), c64::new(0.0, 0.0)];
-            follow(&mesh, c64::new(high, 0.0), vec![one; mesh.from_well.len()])
+            follow(
+                &mesh,
+                c64::new(high, 0.0),
+                vec![one; mesh.from_well.len()],
+                1.0,
+            )
         };
         (0..count).map(level).collect()
     }
@@ -111,7 +101,7 @@ impl Bond<'_> {
                     moved.push(old.clone());
                     continue;
                 }
-                let new = follow(&mesh, old.energy, old.wave.clone());
+                let new = follow(&mesh, old.energy, old.wave.clone(), 1.0);
                 if !(new.level.converged && overlap(&new.wave, &old.wave) > LEAST_OVERLAP) {
                     break;
                 }
@@ -137,21 +127,8 @@ impl Bond<'_> {
     }
 }
 
-fn follow(mesh: &Mesh, start: c64, wave: Vec<Pair>) -> Followed {
-    let (mut level, energy, wave) = mesh.converge(start, wave);
-    // A wide level has a complex wave number at the end, which its flux leaves out.
-    if -2.0 * energy.im > RESOLVED_WIDTH {
-        level.width = -2.0 * energy.im;
-    }
-    Followed {
-        level,
-        energy,
-        wave,
-    }
-}
-
 /// Give each level the mean distance to its neighbours.
-fn spaced(mut levels: Vec<Level>) -> Vec<Level> {
+pub(super) fn spaced(mut levels: Vec<Level>) -> Vec<Level> {
     let energies: Vec<f64> = levels.iter().map(|level| level.energy).collect();
     let last = energies.len().saturating_sub(1);
     for (i, level) in levels.iter_mut().enumerate().filter(|_| last > 0) {
@@ -249,17 +226,8 @@ pub fn predissociation_width_rate(
     }
     let (followed, stages) = bond.stages(delta, end);
     let start = bond.mesh(delta, end, STEPS[0]);
-    let open = |to: f64, step: f64| {
-        let mesh = bond.mesh(delta, to, step);
-        let level = |old: &Followed| {
-            let guess = start.interpolate(&old.wave, &mesh);
-            let new = follow(&mesh, old.energy, guess.clone());
-            let mut level = new.level;
-            level.converged &= old.level.converged && overlap(&new.wave, &guess) > LEAST_OVERLAP;
-            level
-        };
-        spaced(followed.iter().map(level).collect())
-    };
+    let open =
+        |to: f64, step: f64| spaced(start.refined(&followed, &bond.mesh(delta, to, step), 1.0));
     let sum = ThermalSum::new(scaled, end, open);
     let crossed = |level: &Level| -expm1_certified(-2.0 * PI * level.width / level.spacing);
     let most = stages.last().map_or(0.0, |last| {

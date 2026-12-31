@@ -20,7 +20,9 @@ use crate::error::SiError;
 use crate::fast_modes::{lowest_crossing, minimum_of, Surface};
 use crate::golden::DiabaticPair;
 use crate::linalg::{self, factor_spd, solve_spd_columns};
-use crate::lower_adiabatic::{log_of_sinhs, Local, LowerSurface, TwoStates};
+use crate::lower_adiabatic::{
+    log_of_sinhs, rounding_at, Local, LowerSurface, TwoStates, LARGEST_ROUNDING,
+};
 use crate::nonadiabatic_lobatto::{
     lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
     ReactantCheck,
@@ -40,7 +42,7 @@ const LENGTH: f64 = 1.0;
 /// Mean square of the noise of an energy, a gradient and a Hessian over that of the function, in
 /// units of the length.
 const NOISE: [f64; 3] = [1e-10, 1e-8, 1e-6];
-/// Accepted gradient of the action of a path on these states. They are sums of many terms.
+/// Gradient of the action to which the search for a path on these states goes on while it can.
 const PATH_TOLERANCE: f64 = 1e-9;
 /// The coupling next to the states 0 and 1.
 const COUPLING: usize = 2;
@@ -681,17 +683,23 @@ impl TwoStates for Effective {
         }
     }
 
-    fn path_tolerance(&self) -> f64 {
-        PATH_TOLERANCE
+    /// The states are sums of large terms that cancel. A path cannot be better than the rounding
+    /// that this leaves in their energies at the hop.
+    fn path_tolerance(&self, beta: f64) -> (f64, Option<f64>) {
+        let rounding = beta * rounding_at(self, &self.crossing);
+        let tolerance = rounding.clamp(PATH_TOLERANCE, LARGEST_ROUNDING);
+        (tolerance, Some(PATH_TOLERANCE))
     }
 }
 
 impl ThermalPaths for Effective {
-    fn options(&self, _beta: f64) -> LobattoGoldenOptions {
+    fn options(&self, beta: f64) -> LobattoGoldenOptions {
+        let (newton_tolerance, newton_goal) = self.path_tolerance(beta);
         LobattoGoldenOptions {
             reactant_check: ReactantCheck::NoReactant,
             hop_held: true,
-            newton_tolerance: self.path_tolerance(),
+            newton_tolerance,
+            newton_goal,
             ..LobattoGoldenOptions::default()
         }
     }

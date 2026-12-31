@@ -512,13 +512,22 @@ impl Molecule {
         // The integral over real time has no factor for the bends of a geometry near a line.
         let almost_linear = self.almost_linear(&Ok(Vec::new()));
         let beta = 1.0 / (KB_HARTREE * temperature);
-        let is_open = self.wells_error(beta) > ln_certified(DOUBTFUL_FACTOR);
+        let is_open = self.sharing_error(beta) > ln_certified(DOUBTFUL_FACTOR);
         let wells = is_open.then(|| self.wells_warning(beta));
         let light = self.bent_and_light();
         let is_doubtful = [&found.doubt, &wide, &wells, &light]
             .iter()
             .any(|reason| reason.is_some());
-        let warnings = [found.doubt, wide, wells, light, almost_linear];
+        let is_doubtful = is_doubtful || self.wells_may_meet(beta);
+        let warnings = [
+            found.doubt,
+            wide,
+            wells,
+            light,
+            self.meeting_warning(beta),
+            self.other_wells_warning(beta),
+            almost_linear,
+        ];
         let warning = joined(warnings.into_iter().flatten());
         GoldenRecord {
             temperature_k: temperature,

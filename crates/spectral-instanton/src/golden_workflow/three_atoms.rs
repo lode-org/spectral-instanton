@@ -8,15 +8,17 @@
 //!
 //! The projections `K` of the angular momentum on `R` are coupled where the levels of all of them
 //! fit into one matrix. In a larger molecule or at a higher temperature `K` is kept, and a factor
-//! at each geometry puts the classical average of the coupling in. The partition function of a
-//! reactant with one well is that of its own levels. Any other reactant has the harmonic one, as
-//! for the instanton, and the error has the difference.
+//! at each geometry puts the classical average of the coupling in. The partition function of the
+//! reactant is that of its own levels where all its minima are the given one and its images by
+//! swaps of equal atoms. Any other reactant has the harmonic one, as for the instanton, and the
+//! error has the difference.
 
 use ndarray::{s, Array2, Axis};
 use rayon::prelude::*;
 use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified, log_sum_exp_certified};
 use serde::Serialize;
 
+use super::molecule::DOUBTFUL_FACTOR;
 use super::near_line::AlmostStraight;
 use crate::dft::AU_TIME_S;
 use crate::linalg;
@@ -996,8 +998,9 @@ struct Pair {
     open: [bool; 2],
     /// Whether the product is above the cutoff at both ends.
     bound: bool,
-    /// Whether the reactant has one minimum below the cutoff and ends above it on every side.
-    one_well: bool,
+    /// Minima of the reactant below the cutoff. `None` where it does not end above it on every
+    /// side.
+    minima: Option<usize>,
 }
 
 /// The levels of both surfaces for one projection `K` at `J = K`, as the basis of all `J`.
@@ -1156,7 +1159,7 @@ impl Pair {
             lowest: self.lowest,
             open: self.open,
             bound: self.bound,
-            one_well: self.one_well,
+            minima: self.minima,
         }
     }
 }
@@ -2262,7 +2265,8 @@ impl ThreeAtoms<'_> {
         let couplings = [coupling(true), coupling(false)];
         let hops = hops(&grid, 1.0 / beta);
         let rests = rests(&grid, 1.0 / beta);
-        let one_well = grid.open(&[0], cutoff) == [false; 2] && grid.minima(cutoff) == 1;
+        let ends = grid.open(&[0], cutoff) == [false; 2];
+        let minima = ends.then(|| grid.minima(cutoff));
         Ok(Pair {
             surfaces,
             couplings,
@@ -2273,7 +2277,7 @@ impl ThreeAtoms<'_> {
             lowest: grid.lowest(jacobi),
             open: grid.open(&[0, 1], cutoff),
             bound: grid.open(&[1], cutoff) == [false; 2],
-            one_well,
+            minima,
             cosines: grid.cosines,
             weights: grid.weights,
         })
@@ -2315,8 +2319,10 @@ impl ThreeAtoms<'_> {
         })
     }
 
-    /// `ln` of the partition function of the reactant: from its levels where it has one well, and
-    /// else the harmonic one with the factor of a reactant that is almost `straight`.
+    /// `ln` of the partition function of the reactant. It is from the levels where the reactant has
+    /// no more minima than the images of the given one. Images that are close together are fewer
+    /// minima, and the harmonic one would count each. With another isomer it is the harmonic one
+    /// with the factor of a reactant that is almost `straight`.
     fn partition(
         &self,
         [fine, coarse]: &[Pair; 2],
@@ -2328,12 +2334,16 @@ impl ThreeAtoms<'_> {
         let harmonic = self.log_partition(beta)? + ln_certified(wells as f64) + own.ln_factor;
         let [levels, other] =
             [fine, coarse].map(|pair| pair.reactant_levels()?.log_partition(beta));
+        // The grid does not see a low barrier between two minima, so the lowest energy counts too.
+        let is_lowest = -beta * fine.lowest.0 <= ln_certified(DOUBTFUL_FACTOR);
+        let has_no_isomer =
+            is_lowest && (fine.minima).is_some_and(|count| (1..=wells).contains(&count));
         let from_levels = levels?.zip(other?).map(|((log, above), (other, _))| {
             let error = (log - other).abs() + TAIL_ERROR * above;
             (log, error)
         });
         Ok(match from_levels {
-            Some((log, error)) if wells == 1 && fine.one_well => Partition {
+            Some((log, error)) if has_no_isomer => Partition {
                 log,
                 error,
                 of_levels: true,
@@ -2621,7 +2631,7 @@ mod tests {
             };
             let region = molecule.region(beta, [0.0; 2]).unwrap();
             let pairs = [(); 2].map(|()| molecule.pair(&region, beta, &COARSE).unwrap());
-            assert!(!pairs[0].one_well);
+            assert_eq!(pairs[0].minima, Some(2));
             let found = molecule.partition(&pairs, beta, None).unwrap();
             assert!(!found.of_levels);
             assert_eq!(found.log, molecule.log_partition(beta).unwrap());
@@ -2630,6 +2640,49 @@ mod tests {
             let distance = (levels - found.log).abs();
             assert!(distance > 0.01 && found.error >= distance, "{distance}");
         });
+    }
+
+    /// The bonds are equal but for two shallow wells in their difference, which are images.
+    fn meeting_wells(x: &[[f64; 9]]) -> Result<Vec<[f64; 3]>, SiError> {
+        let at = |x: &[f64; 9]| {
+            let [a, b, z] = internal(x);
+            let (mean, apart) = (0.5 * (a + b), a - b);
+            let bend = 0.04 * (z + 0.3).powi(2);
+            let rest = 1.49_f64.sqrt() * 0.05;
+            let well = (apart * apart + 0.035_f64.powi(2)).sqrt() - rest;
+            [
+                0.15 * (mean - 2.4).powi(2) + 0.0745 * well * well + bend,
+                0.003 + 0.15 * (mean - 2.8).powi(2) + 0.075 * apart * apart + bend,
+                2e-4,
+            ]
+        };
+        Ok(x.iter().map(at).collect())
+    }
+
+    /// The barrier between the two wells is 0.05 k_BT, and two harmonic wells have 1.6 times the
+    /// partition function of the levels. The other value is from the levels at `J = 0` of a separate
+    /// program in other coordinates, times the classical rotation.
+    #[test]
+    fn wells_that_have_met_are_not_counted_twice() {
+        let elements = ["O", "S", "O"].map(String::from);
+        let beta = 1.0 / (KELVIN * 300.0);
+        let molecule = ThreeAtoms {
+            elements: &elements,
+            masses: [2.0, 7.0, 2.0].map(|mass| mass * AMU),
+            minimum: &place(2.425, 2.375),
+            crossing: &place(2.65, 2.6),
+            frequencies: &[657.940, 1_550.321, 1_903.355].map(|own| own * 4.556_335_252_912e-6),
+            zero: 0.0,
+            states: &meeting_wells,
+        };
+        assert_eq!(molecule.wells().unwrap(), 2);
+        let region = molecule.region(beta, [0.0; 2]).unwrap();
+        let pairs = [FINE, COARSE].map(|own| molecule.pair(&region, beta, &own).unwrap());
+        let found = molecule.partition(&pairs, beta, None).unwrap();
+        assert!(found.of_levels, "{:?}", pairs[0].minima);
+        let harmonic = molecule.log_partition(beta).unwrap() + std::f64::consts::LN_2;
+        assert!((found.log + 3.503).abs() < 0.02, "{}", found.log);
+        assert!(harmonic - found.log > 0.45, "{harmonic}");
     }
 
     /// Two straight molecules of which the second one comes apart.

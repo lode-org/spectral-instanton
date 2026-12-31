@@ -3,9 +3,13 @@
 //! Atoms of one element trade places, and the structure may be reflected as well. The masses
 //! do not count, so the isotopes of an element are equal here.
 
-use rgsafemath_core::{blue_norm2, exact_dot_f64};
+use std::collections::HashMap;
 
+use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
+
+use crate::dft::AMU_TO_AU;
 use crate::error::SiError;
+use crate::linalg;
 
 /// Largest distance of an atom from the place that a rearrangement gives it, in bohr.
 /// Optimized structures are this far from exact.
@@ -36,7 +40,7 @@ const CERTAINLY_OTHER_FORCE: f64 = 0.3;
 const STEEPEST: f64 = 20.0;
 
 /// Atoms on the places of others, in the mirror image or not.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Rearrangement {
     /// The atom whose place each atom takes.
     pub places: Vec<usize>,
@@ -130,24 +134,226 @@ fn rearrangements_within(
         .collect()
 }
 
-/// The rearrangements that take a minimum to itself, each with the energy of the image on the
-/// harmonic surface of the minimum. `hessian` is row-major.
-fn rearrangements_of_well(
-    elements: &[String],
-    minimum: &[f64],
-    hessian: &[f64],
-) -> Vec<(Rearrangement, f64)> {
-    let energy = |image: Vec<f64>| {
-        let step: Vec<f64> = image.iter().zip(minimum).map(|(a, b)| a - b).collect();
-        let rows = hessian.chunks_exact(step.len());
-        let force: Vec<f64> = rows.map(|row| exact_dot_f64(row, &step)).collect();
-        0.5 * exact_dot_f64(&force, &step)
+/// An image of a minimum on the harmonic surface of the minimum.
+#[derive(Clone, Copy, Debug)]
+struct Image {
+    /// Infinite when it is not known.
+    energy: f64,
+    /// Frequency of the way to the image. Where this way has several vibrations, each one counts
+    /// with its share of the energy, and two wells have at most the levels of this one.
+    frequency: f64,
+}
+
+impl Image {
+    const UNKNOWN: Self = Self {
+        energy: f64::INFINITY,
+        frequency: 0.0,
     };
-    rearrangements_within(NEAR_PLACE, elements, None, minimum)
-        .into_iter()
-        .map(|(operation, image)| (operation, energy(image)))
-        .filter(|(_, energy)| *energy < SAME_WELL)
-        .collect()
+
+    /// `ln` of the partition function of the two wells over that of one of them.
+    ///
+    /// The surface is the lower one of both at each place. Its levels in the coordinate between
+    /// the wells are those of `omega^2 (|y| - a)^2 / 2`, with the energy `2 omega^2 a^2` of the
+    /// image. Every other vibration is the same for one well and for two.
+    fn ln_of_both(&self, beta: f64) -> f64 {
+        let (height, quantum) = (beta * self.energy, beta * self.frequency);
+        // From here on the classical value differs by at most 0.001.
+        if quantum < 0.3 || height <= 0.0 || height.is_infinite() {
+            return ln_certified(1.0 + libm::erf(0.5 * height.max(0.0).sqrt()));
+        }
+        let Ok(levels) = levels_of_both(height, quantum) else {
+            return f64::INFINITY;
+        };
+        let lowest = levels.iter().copied().fold(f64::INFINITY, f64::min);
+        let terms: Vec<f64> = (levels.iter())
+            .map(|level| exp_certified(quantum * (lowest - level)))
+            .collect();
+        let one = 1.0 - exp_certified(-quantum);
+        ln_certified(exact_sum_f64(&terms) * one) + quantum * (0.5 - lowest)
+    }
+}
+
+/// Levels of `(|y| - a)^2 / 2` in units of `omega`, for an image at `height` and a vibration of
+/// `quantum`, both over `k_B T`. The even and the odd ones are in cosines and sines on one side, up
+/// to 6.5 thermal widths behind the well and 9 widths of the momentum.
+fn levels_of_both(height: f64, quantum: f64) -> Result<Vec<f64>, SiError> {
+    let width = (0.5 / (0.5 * quantum).tanh()).sqrt();
+    // Farther apart the two wells do not meet.
+    let a = (0.5 * height / quantum).sqrt().min(8.0 * width);
+    let end = a + 6.5 * width;
+    let count = (end * 9.0 * width / std::f64::consts::PI).ceil() as usize;
+    let wave = |k: usize| std::f64::consts::PI * k as f64 / end;
+    // Integral of the surface times the cosine of each wave.
+    let surface: Vec<f64> = (0..=2 * count)
+        .map(|k| match k {
+            0 => ((end - a).powi(3) + a.powi(3)) / 6.0,
+            _ if k % 2 == 0 => end / wave(k).powi(2),
+            _ => (2.0 * a - end) / wave(k).powi(2),
+        })
+        .collect();
+    let mut levels = Vec::with_capacity(2 * count);
+    for (first, sign) in [(0, 1.0), (1, -1.0)] {
+        let size = |k: usize| if k == 0 { 0.5_f64.sqrt() } else { 1.0 };
+        let matrix: Vec<f64> = (first..first + count)
+            .flat_map(|m| (first..first + count).map(move |n| (m, n)))
+            .map(|(m, n)| {
+                let both = surface[m.abs_diff(n)] + sign * surface[m + n];
+                let kinetic = if m == n { 0.5 * wave(m).powi(2) } else { 0.0 };
+                size(m) * size(n) * both / end + kinetic
+            })
+            .collect();
+        levels.extend(linalg::eigvalsh(&matrix, count)?);
+    }
+    Ok(levels)
+}
+
+/// The minimum of a harmonic surface with a row-major Hessian. The masses are in amu.
+#[derive(Clone, Copy)]
+struct Well<'a> {
+    minimum: &'a [f64],
+    hessian: &'a [f64],
+    masses: &'a [f64],
+}
+
+impl Well<'_> {
+    fn image(&self, place: &[f64]) -> Image {
+        let step: Vec<f64> = (place.iter().zip(self.minimum))
+            .map(|(a, b)| a - b)
+            .collect();
+        let rows = self.hessian.chunks_exact(step.len());
+        let force: Vec<f64> = rows.map(|row| exact_dot_f64(row, &step)).collect();
+        let energy = 0.5 * exact_dot_f64(&force, &step);
+        if energy <= 0.0 {
+            return Image {
+                energy,
+                frequency: 0.0,
+            };
+        }
+        let pushed: Vec<f64> = (force.chunks_exact(3).zip(self.masses))
+            .map(|(force, mass)| blue_norm2(force).powi(2) / (mass * AMU_TO_AU))
+            .collect();
+        Image {
+            energy,
+            frequency: (0.5 * exact_sum_f64(&pushed) / energy).sqrt(),
+        }
+    }
+
+    /// The rearrangements that leave the minimum near its place, each with the image.
+    fn near(&self, elements: &[String]) -> Vec<(Rearrangement, Image)> {
+        rearrangements_within(NEAR_PLACE, elements, None, self.minimum)
+            .into_iter()
+            .map(|(operation, place)| (operation, self.image(&place)))
+            .collect()
+    }
+}
+
+/// The rearrangements that count as those of the reactant, see [`equivalent_crossings`], and those
+/// that take it to another well close to it. The energy is not known for one that keeps only
+/// `structure` and not the minimum of its harmonic surface.
+fn kept_by_reactant(
+    elements: &[String],
+    structure: &[f64],
+    well: &Well<'_>,
+) -> [Vec<(Rearrangement, Image)>; 2] {
+    let is_kept = |(_, image): &(Rearrangement, Image)| image.energy < SAME_WELL;
+    let (mut kept, mut other): (Vec<_>, Vec<_>) =
+        well.near(elements).into_iter().partition(is_kept);
+    if structure != well.minimum {
+        let there = Well {
+            minimum: structure,
+            ..*well
+        };
+        for (operation, _) in there.near(elements).into_iter().filter(is_kept) {
+            if kept.iter().all(|(own, _)| *own != operation) {
+                other.retain(|(own, _)| *own != operation);
+                kept.push((operation, Image::UNKNOWN));
+            }
+        }
+    }
+    [kept, other]
+}
+
+/// The way between each minimum that counts as the one of the reactant and its nearest one, so
+/// there is one less than there are rearrangements. The second list has the same for the wells
+/// that do not count as it, each with the nearest one of all that are there already.
+///
+/// The surface of a molecule does not change when equal atoms swap or in a mirror. A minimum that
+/// is not symmetric then has images, which are wells too. An energy is that of one of them on the
+/// harmonic surface of the other, the larger one of both ways. It is zero for two that are the
+/// same and infinite when it is not known. The energies do not depend on the order of the atoms.
+fn links_between(
+    [kept, other]: &[Vec<(Rearrangement, Image)>; 2],
+    well: &Well<'_>,
+) -> [Vec<Image>; 2] {
+    let known = kept.iter().filter(|(_, image)| image.energy.is_finite());
+    let mut images: HashMap<Rearrangement, Image> = known.cloned().collect();
+    // The surface around an image is that of the minimum with the atoms in the order of the image.
+    let between = |images: &mut HashMap<_, _>, one: &Rearrangement, other: &Rearrangement| {
+        let ways = [other.after_reverse_of(one), one.after_reverse_of(other)];
+        if !ways.iter().any(|way| images.contains_key(way)) {
+            return Image::UNKNOWN;
+        }
+        let [there, back]: [Image; 2] = ways.map(|way| {
+            *(images.entry(way.clone()))
+                .or_insert_with(|| well.image(&way.apply(well.minimum, None)))
+        });
+        Image {
+            energy: there.energy.max(back.energy).max(0.0),
+            frequency: there.frequency.max(back.frequency),
+        }
+    };
+    let mut linked = Vec::new();
+    let own =
+        |wells: &'_ [(Rearrangement, Image)]| wells.iter().map(|(own, _)| own.clone()).collect();
+    let mut first = join(&mut linked, own(kept), |a, b| between(&mut images, a, b));
+    // The first well has none before it.
+    if !first.is_empty() {
+        first.remove(0);
+    }
+    images.extend(other.iter().cloned());
+    let mut second = join(&mut linked, own(other), |a, b| between(&mut images, a, b));
+    // Two other wells that count as one have the same way between them as two of the kept ones.
+    second.retain(|image| image.energy >= SAME_WELL);
+    [first, second]
+}
+
+/// Moves each open well to the `linked` ones, always the one with the lowest way next, and gives
+/// these ways.
+fn join(
+    linked: &mut Vec<Rearrangement>,
+    open: Vec<Rearrangement>,
+    mut between: impl FnMut(&Rearrangement, &Rearrangement) -> Image,
+) -> Vec<Image> {
+    let nearer = |a: Image, b: Image| if b.energy < a.energy { b } else { a };
+    let mut open: Vec<(Rearrangement, Image)> = (open.into_iter())
+        .map(|own| {
+            let ways = linked.iter().map(|last| between(last, &own));
+            let least = ways.fold(Image::UNKNOWN, nearer);
+            (own, least)
+        })
+        .collect();
+    let mut links = Vec::with_capacity(open.len());
+    while !open.is_empty() {
+        let next = (0..open.len())
+            .min_by(|&a, &b| open[a].1.energy.total_cmp(&open[b].1.energy))
+            .expect("an open well");
+        let (last, image) = open.swap_remove(next);
+        links.push(image);
+        for (own, least) in &mut open {
+            *least = nearer(*least, between(&last, own));
+        }
+        linked.push(last);
+    }
+    links
+}
+
+/// Logarithm of the most by which wells with these [links](links_between) have a larger partition
+/// function together than one of them. It is exact for two wells with the same vibrations and one
+/// coordinate between them. Each further one adds what it would add to a single one.
+fn ln_of_wells(links: &[Image], beta: f64) -> f64 {
+    let own = |image: &Image| exp_certified(image.ln_of_both(beta)) - 1.0;
+    let more: Vec<f64> = links.iter().map(own).collect();
+    ln_certified(1.0 + exact_sum_f64(&more))
 }
 
 /// Atoms in another order with the same elements and nearly the same distances.
@@ -195,6 +401,9 @@ pub struct Crossings {
     /// energy of an image that adds a crossing, on the harmonic surface of the minimum, in
     /// hartree. Infinite when only the structure beside the minimum has the symmetry.
     pub undecided_minimum: Option<f64>,
+    /// The ways between the minima behind these crossings, and those to other wells near them, see
+    /// [`links_between`].
+    links: [Vec<Image>; 2],
     /// Minima of the same shape that share one of these crossing points, with the one of the
     /// reactant.
     pub wells: usize,
@@ -228,7 +437,34 @@ impl Crossings {
         kind.count as f64 / self.wells as f64
     }
 
-    /// The same for the certain rearrangements of the minimum.
+    /// The largest energy between two neighbors of the minima that count as one.
+    pub fn largest_link(&self) -> f64 {
+        let energies = self.links[0].iter().map(|image| image.energy);
+        energies.fold(0.0, f64::max)
+    }
+
+    /// Logarithm of the most by which the crossings of all these minima make the rate too large,
+    /// when the partition function has only the one of the reactant.
+    pub fn ln_of_wells(&self, beta: f64) -> f64 {
+        ln_of_wells(&self.links[0], beta)
+    }
+
+    /// Error of the logarithm of the rate from the wells near the reactant that do not count as
+    /// it, with the energy of the one that adds most. The rate takes them as separate, so that two
+    /// have twice the partition function of one. They have more with a stiff vibration between
+    /// them, which lowers their levels, and less where they run into each other.
+    pub fn ln_of_other_wells(&self, beta: f64) -> (f64, f64) {
+        let more = self.links[1].iter().map(|image| {
+            let more = (image.ln_of_both(beta) - std::f64::consts::LN_2).abs();
+            (more, image.energy)
+        });
+        let all: Vec<(f64, f64)> = more.collect();
+        let sum = exact_sum_f64(&all.iter().map(|(more, _)| *more).collect::<Vec<_>>());
+        let largest = all.iter().max_by(|(a, _), (b, _)| a.total_cmp(b));
+        (sum, largest.map_or(0.0, |(_, energy)| *energy))
+    }
+
+    /// The same as [`Self::ways`] for the certain rearrangements of the minimum.
     pub fn certain_ways(&self, kind: &EquivalentCrossings) -> f64 {
         kind.certain as f64 / self.certain_wells as f64
     }
@@ -359,15 +595,14 @@ impl<'a> Turned<'a> {
 ///
 /// A rearrangement that keeps the minimum takes the crossing point to one that the same well
 /// reaches as well. It is another one unless it also keeps the crossing point. Isotopes can sit
-/// on different places of it, and those crossing points are listed apart. `hessian` is that of
-/// the reactant, row-major, at `structure`, and `minimum` is the minimum of its harmonic surface.
-/// That can be far away along a soft turn, where the surface is not harmonic. So a rearrangement
-/// that keeps only `structure` counts too, but it is not certain. `states` are those at the
-/// crossing point.
+/// on different places of it, and those crossing points are listed apart. `well` has the structure
+/// of the reactant, the minimum of its harmonic surface and the row-major Hessian. That minimum can
+/// be far away along a soft turn, where the surface is not harmonic. So a rearrangement that keeps
+/// only the structure counts too, but it is not certain. `states` are those at the crossing point.
 pub fn equivalent_crossings(
     elements: &[String],
     masses: &[f64],
-    (structure, minimum, hessian): (&[f64], &[f64], &[f64]),
+    well: (&[f64], &[f64], &[f64]),
     crossing: &[f64],
     states: CrossingStates<'_>,
 ) -> Result<Crossings, SiError> {
@@ -375,14 +610,16 @@ pub fn equivalent_crossings(
     let mut images: Vec<(Vec<f64>, f64, usize)> = Vec::new();
     let mut found: Vec<EquivalentCrossings> = Vec::new();
     let mut undecided_image: Option<f64> = None;
-    let mut kept = rearrangements_of_well(elements, minimum, hessian);
-    if structure != minimum {
-        for (operation, _) in rearrangements_of_well(elements, structure, hessian) {
-            if kept.iter().all(|(other, _)| *other != operation) {
-                kept.push((operation, f64::INFINITY));
-            }
-        }
-    }
+    let (structure, minimum, hessian) = well;
+    let well = Well {
+        minimum,
+        hessian,
+        masses,
+    };
+    let near = kept_by_reactant(elements, structure, &well);
+    let kept: Vec<(&Rearrangement, f64)> = (near[0].iter())
+        .map(|(operation, image)| (operation, image.energy))
+        .collect();
     for (operation, energy) in &kept {
         let image = operation.apply(crossing, None);
         let away = distance(&image, crossing);
@@ -428,7 +665,7 @@ pub fn equivalent_crossings(
     {
         found[*kind].certain += 1;
     }
-    let is_kept = |operation: &Rearrangement| kept.iter().any(|(own, _)| own == operation);
+    let is_kept = |operation: &Rearrangement| kept.iter().any(|(own, _)| *own == operation);
     let mut same: Vec<Rearrangement> = Vec::new();
     let mut shared: Option<SharedImage> = None;
     let mut sharing: Option<(f64, Vec<f64>)> = None;
@@ -467,8 +704,9 @@ pub fn equivalent_crossings(
         kinds: found,
         undecided_image,
         undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(energy),
-        wells: wells(&same, kept.iter().map(|(operation, _)| operation)),
-        certain_wells: wells(&same, certain.map(|(operation, _)| operation)),
+        links: links_between(&near, &well),
+        wells: wells(&same, kept.iter().map(|(operation, _)| *operation)),
+        certain_wells: wells(&same, certain.map(|(operation, _)| *operation)),
         shared,
         undecided_sharing: sharing,
         undecided_force: unlike,
@@ -526,6 +764,148 @@ mod tests {
             .collect()
     }
 
+    /// Wells of the spring constant one on a circle in a plane, against the integral over the lowest
+    /// of them.
+    #[test]
+    fn wells_on_a_circle_hold_no_more_than_the_sum_of_their_parts() {
+        for (count, slack) in [(2, 1e-3), (3, 0.08), (6, 0.4)] {
+            for radius in [0.02, 0.2, 0.5, 1.0, 2.0, 4.0] {
+                let wells: Vec<[f64; 2]> = (0..count)
+                    .map(|k| 2.0 * std::f64::consts::PI * k as f64 / count as f64)
+                    .map(|angle| [radius * angle.cos(), radius * angle.sin()])
+                    .collect();
+                let energy =
+                    |[a, b]: [f64; 2], [x, y]: [f64; 2]| 0.5 * ((a - x).powi(2) + (b - y).powi(2));
+                let (reach, points) = (radius + 6.0, 1200);
+                let place = |k: i32| reach * (2.0 * (f64::from(k) + 0.5) / f64::from(points) - 1.0);
+                let lowest = |at| {
+                    let all = wells.iter().map(|well| energy(*well, at));
+                    all.fold(f64::INFINITY, f64::min)
+                };
+                let sum: f64 = (0..points)
+                    .flat_map(|j| (0..points).map(move |k| (j, k)))
+                    .map(|(j, k)| (-lowest([place(j), place(k)])).exp())
+                    .sum();
+                let part = (2.0 * reach / f64::from(points)).powi(2) / (2.0 * std::f64::consts::PI);
+                let known = (sum * part).ln();
+                let link = Image {
+                    energy: energy(wells[0], wells[1]),
+                    frequency: 0.0,
+                };
+                let found = ln_of_wells(&vec![link; count - 1], 1.0);
+                let all = format!("{count} wells at {radius}: {found} {known}");
+                assert!(found > known - 1e-3 && found < known + slack, "{all}");
+                assert!(found <= (count as f64).ln() + 1e-12, "{all}");
+            }
+        }
+        assert_eq!(ln_of_wells(&[Image::UNKNOWN], 1.0), 2.0_f64.ln());
+    }
+
+    /// The other values are from second differences on 6001 points.
+    #[test]
+    fn two_stiff_wells_have_the_levels_of_another_program() {
+        for (quantum, height, expected) in [
+            (0.5, 1.0, 0.4223),
+            (1.0, 0.5, 0.3356),
+            (3.0, 3.0, 0.7304),
+            (8.0, 0.05, 0.2420),
+            (8.0, 0.5, 0.6956),
+            (8.0, 15.0, 1.5809),
+            (20.0, 3.0, 2.4786),
+            (60.0, 15.0, 8.9308),
+        ] {
+            let image = Image {
+                energy: height,
+                frequency: quantum,
+            };
+            let found = image.ln_of_both(1.0);
+            assert!(
+                (found - expected).abs() < 5e-4,
+                "{quantum} {height} {found}"
+            );
+        }
+        // The classical value takes over without a step, and far wells are two.
+        let at = |quantum: f64, height: f64| {
+            let image = Image {
+                energy: height,
+                frequency: quantum,
+            };
+            image.ln_of_both(1.0)
+        };
+        assert!((at(0.299_999, 1.0) - at(0.300_001, 1.0)).abs() < 1.2e-3);
+        assert!((at(2.0, 1e4) - 2.0_f64.ln()).abs() < 1e-3);
+        assert!(at(4000.0, 1e-3).is_finite());
+    }
+
+    /// Two wells in two coordinates, with a stiff and a soft vibration on the way between them. The
+    /// other values are from the levels on a grid in both coordinates.
+    #[test]
+    fn a_way_with_two_vibrations_has_no_more_than_the_levels_of_its_frequency() {
+        for (share, expected) in [(0.1, 0.484), (0.5, 0.697), (0.9, 0.880)] {
+            // Quanta of one and eight, and an image one `k_B T` higher.
+            let quanta = [1.0_f64, 8.0];
+            let minimum = [0.0; 3];
+            let mut place = [0.0; 3];
+            let mut hessian = [0.0; 9];
+            for (axis, (part, quantum)) in [1.0 - share, share].into_iter().zip(quanta).enumerate()
+            {
+                place[axis] = (2.0_f64 * part).sqrt() / quantum;
+                hessian[4 * axis] = quantum * quantum;
+            }
+            let well = Well {
+                minimum: &minimum,
+                hessian: &hessian,
+                masses: &[1.0 / AMU_TO_AU],
+            };
+            let image = well.image(&place);
+            assert!((image.energy - 1.0).abs() < 1e-12);
+            let found = image.ln_of_both(1.0);
+            assert!(
+                found > expected && found < expected + 0.07,
+                "{share} {found}"
+            );
+        }
+    }
+
+    /// Triangles of three equal atoms with one spring for each coordinate. Three different sides make
+    /// six wells.
+    #[test]
+    fn the_links_between_wells_do_not_depend_on_the_order_of_the_atoms() {
+        let elements = ["O"; 3].map(String::from);
+        let mut hessian = vec![0.0; 81];
+        hessian.iter_mut().step_by(10).for_each(|own| *own = 0.12);
+        let triangle = |[a, b, c]: [f64; 3]| {
+            let cosine = (a * a + b * b - c * c) / (2.0 * a * b);
+            let sine = (1.0 - cosine * cosine).sqrt();
+            vec![0.0, 0.0, 0.0, a, 0.0, 0.0, b * cosine, b * sine, 0.0]
+        };
+        let energies = |sides: [f64; 3]| {
+            let minimum = triangle(sides);
+            let well = Well {
+                minimum: &minimum,
+                hessian: &hessian,
+                masses: &[LIGHT; 3],
+            };
+            let [links, _] = links_between(&kept_by_reactant(&elements, &minimum, &well), &well);
+            let mut energies: Vec<f64> = links.iter().map(|image| image.energy).collect();
+            // With the mirror image of each, which is the same one.
+            assert_eq!(energies.len(), 11);
+            energies.sort_by(|a, b| b.total_cmp(a));
+            energies
+        };
+        let (a, b, c) = (3.15, 3.1, 3.12);
+        let first = energies([a, b, c]);
+        assert!(first[4] > 1e-6 && first[5] < 1e-12, "{first:?}");
+        for sides in [[a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]] {
+            for (own, other) in first.iter().zip(energies(sides)) {
+                assert!((own - other).abs() < 1e-10, "{own} {other}");
+            }
+        }
+        // Two equal sides leave three wells.
+        let isosceles = energies([a, b, b]);
+        assert!(isosceles[1] > 1e-6 && isosceles[2] < 1e-12, "{isosceles:?}");
+    }
+
     #[test]
     fn isotopes_split_the_three_crossings_of_a_methyl_group() {
         // One hydrogen atom stays and two leave, with a mirror plane between them.
@@ -580,6 +960,33 @@ mod tests {
         let (counts, energy) = count(0.03, 0.8);
         assert_eq!(counts, (6, 2));
         assert!((DOUBTFUL_WELL..SAME_WELL).contains(&energy.unwrap()));
+    }
+
+    /// One hydrogen atom is higher than the two others, so there are two more wells, each with a
+    /// mirror image that is the same. Together they have more than twice the partition function of
+    /// one when the way between them is stiff, and less when it is soft.
+    #[test]
+    fn a_well_that_does_not_count_as_the_minimum_has_an_error() {
+        let minimum = methoxy([(-0.6, 0.0), (-0.7, 120.0), (-0.7, 240.0)]);
+        let masses = [12.0, 16.0, LIGHT, LIGHT, LIGHT];
+        let found = around(&minimum, 0.3, &masses, &minimum);
+        assert_eq!(found.links[1].len(), 2);
+        let image = found.links[1][0];
+        assert!(image.energy > SAME_WELL && image.energy < 2.0 * SAME_WELL);
+        // The springs hold each atom at its place, so a turn of the molecule moves the heavy ones too.
+        let ratio = image.frequency / (0.3 / AMU_TO_AU).sqrt();
+        assert!(ratio > 0.8 && ratio < 1.0, "{ratio}");
+        let (error, energy) = found.ln_of_other_wells(12.0 / image.frequency);
+        assert!(error > 1.0, "{error}");
+        assert!((energy / image.energy - 1.0).abs() < 1e-9);
+        let same = found.ln_of_wells(12.0 / image.frequency);
+        assert!(same < 1e-5, "{same}");
+
+        // Heavy atoms at a high temperature are classical.
+        let found = around(&minimum, 0.3, &[1e6; 5], &minimum);
+        let (error, _) = found.ln_of_other_wells(1.0 / image.energy);
+        let known = 2.0 * (2.0 / (1.0 + libm::erf(0.5))).ln();
+        assert!((error - known).abs() < 1e-3, "{error} {known}");
     }
 
     /// Molecules along `z`, each atom with its height, its distance from the axis and its angle.

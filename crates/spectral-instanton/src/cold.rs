@@ -57,7 +57,7 @@ use crate::newton::{
 };
 use crate::nonadiabatic_lobatto::CurvatureLevel;
 use crate::pes::{unit_directions, Pes, Phase};
-use crate::sector_det::{self, SectorModes, SectorProblem};
+use crate::sector_det::{self, FirstGrid, SectorModes, SectorProblem};
 use crate::sector_dtn::{self, DtnDet, DtnModes, DtnProblem};
 use crate::spectral::{self, PI};
 use crate::trace::{SolverEvent, SolverTraceSink};
@@ -14737,6 +14737,53 @@ fn better_determinant(
     })
 }
 
+/// How many times more panels the first grid has after a refusal, one after the
+/// other.
+const SHORTER_STEPS: [usize; 2] = [2, 4];
+
+/// The determinant that `from` finds on finer first grids than the one with
+/// `refusal`, or else that refusal.
+///
+/// The levels of a table need a step that resolves the narrowest change of the
+/// curvature, and the largest frequency does not tell its width. On a coarser grid
+/// their differences neither fall nor show a jump beside it. `closest` is the
+/// smallest of them so far. Where a shorter step does not lower it, the products are
+/// too noisy or the surface is too rough, and no further one is tried. Nor is one
+/// where the bar is below [`PRODUCT_NOISE_LIMIT`](sector_det::PRODUCT_NOISE_LIMIT).
+///
+/// `from` returns the determinant of one grid with what belongs to it. Its own error
+/// ends the search at once.
+fn with_shorter_steps<T>(
+    refusal: SiError,
+    mut closest: f64,
+    mut from: impl FnMut(&mut FirstGrid) -> Result<(Result<sector_det::SectorDet, SiError>, T), SiError>,
+) -> Result<(sector_det::SectorDet, T), SiError> {
+    let mut best: Option<(sector_det::SectorDet, T)> = None;
+    eprintln!("sector determinant: {refusal}");
+    for finer in SHORTER_STEPS {
+        eprintln!("sector determinant: starting again with 1/{finer} of the step");
+        let mut grid = FirstGrid::finer(finer);
+        match from(&mut grid)? {
+            (Ok(det), with) => {
+                if best.as_ref().is_none_or(|(old, _)| det.bar < old.bar) {
+                    best = Some((det, with));
+                }
+            }
+            (Err(SiError::Sector(_)), _) => {}
+            (Err(error), _) if best.is_none() => return Err(error),
+            (Err(_), _) => break,
+        }
+        let done =
+            |(det, _): &(sector_det::SectorDet, T)| det.bar <= sector_det::PRODUCT_NOISE_LIMIT;
+        let closer = grid.closest < closest;
+        if best.as_ref().is_some_and(done) || !closer {
+            break;
+        }
+        closest = grid.closest;
+    }
+    best.ok_or(refusal)
+}
+
 /// Error of `ln κ` that an accepted orbit leaves.
 ///
 /// The corrector knows its distance from the orbit but not what that does to
@@ -15458,7 +15505,7 @@ fn finish_with_hill<P: Pes>(
         })
     };
     // A corner of the curvature at which the determinant was matched.
-    let mut corner = None;
+    let corner = Cell::new(None);
     let panel_determinant = |pes: &mut NodeHessians<'_, dyn Pes>,
                              coeff: &[f64],
                              dirichlet: &SectorModes,
@@ -15536,9 +15583,16 @@ fn finish_with_hill<P: Pes>(
             let det = match determinant {
                 ColdDeterminant::UniformStormer => {
                     let asked = pes.products;
-                    let at_corner = |pes: &mut NodeHessians<'_, dyn Pes>, options, tau: f64| {
-                        sector_det::sector_ratio_at_corner(&matched_at(tau)?, pes, tol, options)
-                    };
+                    // Another search follows a refusal elsewhere, or a sum over orbits
+                    // that has a rate without this one.
+                    let shorter_steps = sector_options.last_try
+                        && !sector_options.behind_a_fit
+                        && !pes.curvature_without_surface_calls();
+                    let at_corner =
+                        |pes: &mut NodeHessians<'_, dyn Pes>, options, tau: f64, grid: &mut _| {
+                            let problem = matched_at(tau)?;
+                            sector_det::sector_ratio_at_corner(&problem, pes, tol, options, grid)
+                        };
                     // Products with different steps leave a table without a series,
                     // or pass for noise. A row without a determinant then starts
                     // again, and nothing measured before that counts.
@@ -15565,16 +15619,17 @@ fn finish_with_hill<P: Pes>(
                                 _ => Ok(()),
                             }
                         };
-                    let mut reflected = reflection.as_deref();
+                    let reflected = Cell::new(reflection.as_deref());
+                    let searched = Cell::new(false);
                     // The certificate of the Lobatto route and the reflection
                     // are those of the uniform mesh.
-                    let mut ratio = |options| {
-                        if let Some(tau) = corner {
-                            return at_corner(&mut *pes, options, tau);
+                    let mut ratio = |options, grid: &mut FirstGrid| {
+                        if let Some(tau) = corner.get() {
+                            return at_corner(&mut *pes, options, tau, grid);
                         }
-                        if let Some(matrix) = reflected {
+                        if let Some(matrix) = reflected.get() {
                             let found = sector_det::sector_ratio_with_reflection(
-                                &problem, &mut *pes, tol, options, matrix,
+                                &problem, &mut *pes, tol, options, matrix, grid,
                             );
                             let allowed = reflection::ERROR_SHARE * tol;
                             match &found {
@@ -15595,12 +15650,14 @@ fn finish_with_hill<P: Pes>(
                                     );
                                 }
                             }
-                            reflected = None;
+                            reflected.set(None);
                         }
                         let found = if quarter {
-                            sector_det::sector_ratio_at_middle(&problem, &mut *pes, tol, options)
+                            sector_det::sector_ratio_at_middle(
+                                &problem, &mut *pes, tol, options, grid,
+                            )
                         } else {
-                            sector_det::sector_ratio_with_options(&problem, &mut *pes, tol, options)
+                            sector_det::sector_ratio_from(&problem, &mut *pes, tol, options, grid)
                         };
                         // A corner of the curvature between two nodes leaves a
                         // table without a series in h².
@@ -15613,27 +15670,58 @@ fn finish_with_hill<P: Pes>(
                                 }
                             }
                         }
-                        if !(without_series && matches!(hill, HillHessian::SectorProducts)) {
+                        // The search has a grid of its own, and a shorter step finds no more.
+                        let known = grid.finer > 1 && searched.get();
+                        if known || !(without_series && matches!(hill, HillHessian::SectorProducts))
+                        {
                             return found;
                         }
-                        corner = sector_det::curvature_corner(&problem, &mut *pes, options)?;
-                        let Some(tau) = corner else {
+                        searched.set(true);
+                        corner.set(sector_det::curvature_corner(&problem, &mut *pes, options)?);
+                        let Some(tau) = corner.get() else {
                             return found;
                         };
                         eprintln!(
                             "sector determinant: the curvature has a corner at {:.6} of the half period, matching there",
                             tau / half
                         );
-                        at_corner(&mut *pes, options, tau)
+                        at_corner(&mut *pes, options, tau, grid)
                     };
-                    let removed = ratio(sector_options);
-                    has_one.set(removed.is_ok());
-                    let limited = !starts_again.get() && expanded_may_help(&removed, tol, strict);
-                    let mut det = if limited && !sector_options.fairgrieve_jepson {
-                        let expanded = ratio(sector_options.with_fairgrieve_jepson(true));
-                        better_determinant(removed, expanded)?
-                    } else {
-                        removed?
+                    let mut from = |grid: &mut FirstGrid| {
+                        let removed = ratio(sector_options, grid);
+                        has_one.set(has_one.get() || removed.is_ok());
+                        let limited =
+                            !starts_again.get() && expanded_may_help(&removed, tol, strict);
+                        if limited && !sector_options.fairgrieve_jepson {
+                            let expanded = ratio(sector_options.with_fairgrieve_jepson(true), grid);
+                            better_determinant(removed, expanded)
+                        } else {
+                            removed
+                        }
+                    };
+                    let mut grid = FirstGrid::finer(1);
+                    let first = from(&mut grid);
+                    let may_help = shorter_steps && corner.get().is_none() && !starts_again.get();
+                    let mut det = match first {
+                        Err(refusal) if may_help && refusal.may_come_from_the_step() => {
+                            with_shorter_steps(refusal, grid.closest, |grid| {
+                                reflected.set(reflection.as_deref());
+                                let before = corner.get();
+                                let found = from(grid);
+                                if starts_again.get() {
+                                    return Err(found.map_or_else(
+                                        |error| error,
+                                        |_| SiError::runtime("a step of the products changed"),
+                                    ));
+                                }
+                                Ok((found, corner.replace(before)))
+                            })
+                            .map(|(det, found)| {
+                                corner.set(found);
+                                det
+                            })?
+                        }
+                        first => first?,
                     };
                     det.products = pes.products - asked;
                     product_change = det.product_change.clone();
@@ -15753,7 +15841,7 @@ fn finish_with_hill<P: Pes>(
         let path = chirp::grid_series(other, k_count, d, grid, 0)?;
         // The corner of the other path is a little beside this one. Matched
         // here too, it changes the measured error by a share of order h.
-        let match_at = corner.unwrap_or(tau_star);
+        let match_at = corner.get().unwrap_or(tau_star);
         let (dirichlet, neumann) = zero_modes(other, &path, match_at)?;
         let kinetic = dirichlet.norm[0] / problem.dirichlet.norm[0];
         let log_rot_there = match rotor {
@@ -34216,9 +34304,8 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn better_determinant_keeps_the_smaller_bar_and_refuses_a_contradiction() {
-        let det = |raw: f64, bar: f64| sector_det::SectorDet {
+    fn det(raw: f64, bar: f64) -> sector_det::SectorDet {
+        sector_det::SectorDet {
             raw,
             bar,
             continuum_estimate: 0.0,
@@ -34233,7 +34320,60 @@ pub(crate) mod tests {
             product_change: None,
             reflection_error: 0.0,
             kink_schur_abs: None,
+        }
+    }
+
+    /// A quarter of the first step follows half of it only where the table came
+    /// closer and has no narrow bar yet. A refusal is that of the first step.
+    #[test]
+    fn a_shorter_step_follows_only_where_the_last_one_helped() {
+        let refused = |gap: f64| {
+            SiError::sector(SectorRefusal::UnboundedGap {
+                level: 7,
+                gap,
+                floor: 0.0,
+            })
         };
+        // The bar of each grid, or none, and its smallest gap. Then the bar that is
+        // kept and how many grids were tried.
+        let (wide, narrow) = (Some(0.5), Some(1.0e-3));
+        for (grids, kept, tried) in [
+            ([(narrow, 0.1), (narrow, 0.0)], narrow, 1),
+            ([(wide, 0.1), (narrow, 0.0)], narrow, 2),
+            ([(Some(0.1), 0.1), (wide, 0.0)], Some(0.1), 2),
+            ([(wide, 2.0), (narrow, 0.0)], wide, 1),
+            ([(wide, 0.1), (None, 0.0)], wide, 2),
+            ([(None, 0.1), (narrow, 0.0)], narrow, 2),
+            ([(None, 2.0), (narrow, 0.0)], None, 1),
+            ([(None, 0.1), (None, 0.0)], None, 2),
+        ] {
+            let mut finer = vec![];
+            let found = with_shorter_steps(refused(1.0), 1.0, |grid| {
+                let (bar, closest) = grids[finer.len()];
+                finer.push(grid.finer);
+                grid.closest = closest;
+                Ok((bar.map(|bar| det(1.0, bar)).ok_or(refused(2.0)), grid.finer))
+            });
+            assert_eq!(finer, SHORTER_STEPS[..tried]);
+            match (found, kept) {
+                (Ok((det, with)), Some(bar)) => {
+                    assert_eq!(det.bar, bar);
+                    let at = finer.iter().position(|&finer| finer == with);
+                    assert_eq!(at.and_then(|at| grids[at].0), Some(bar));
+                }
+                (Err(error), None) => assert_eq!(error.to_string(), refused(1.0).to_string()),
+                (found, _) => panic!("{grids:?}: {found:?}"),
+            }
+        }
+        // An error that is no refusal of the table ends the search.
+        let found = with_shorter_steps(refused(1.0), 1.0, |_| {
+            Ok((Err(SiError::runtime("the surface failed")), ()))
+        });
+        assert!(matches!(found, Err(error) if error.to_string().contains("the surface failed")));
+    }
+
+    #[test]
+    fn better_determinant_keeps_the_smaller_bar_and_refuses_a_contradiction() {
         let refused = || Err(SiError::runtime("refused"));
         let kept = better_determinant(Ok(det(1.0, 1.0e-6)), Ok(det(1.0 + 5.0e-7, 1.0e-9)))
             .expect("the bars overlap");

@@ -34,7 +34,7 @@ use crate::pes::{Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{
     curvature_corner, sector_ratio_at_corner, sector_ratio_change, sector_ratio_with_options,
-    sector_ratio_with_reflection, SectorDet, SectorModes, SectorOptions, SectorProblem,
+    sector_ratio_with_reflection, FirstGrid, SectorDet, SectorModes, SectorOptions, SectorProblem,
 };
 use crate::sector_dtn::{dtn_ratio, DtnDet, DtnModes, DtnProblem};
 
@@ -531,7 +531,8 @@ impl Problem {
             // coordinates, and the determinant prices what that image leaves.
             let reflection = Array2::eye(problem.dim).into_raw_vec_and_offset().0;
             let options = SectorOptions::default();
-            sector_ratio_with_reflection(problem, pes, tol, options, &reflection)
+            let grid = &mut FirstGrid::finer(1);
+            sector_ratio_with_reflection(problem, pes, tol, options, &reflection, grid)
         })
     }
 
@@ -544,7 +545,7 @@ impl Problem {
         })?;
         let corner = found.ok_or_else(|| SiError::runtime("no corner"))?;
         let det = self.propagated(panels, corner, |problem, pes| {
-            sector_ratio_at_corner(problem, pes, tol, options)
+            sector_ratio_at_corner(problem, pes, tol, options, &mut FirstGrid::finer(1))
         })?;
         Ok((corner, det))
     }

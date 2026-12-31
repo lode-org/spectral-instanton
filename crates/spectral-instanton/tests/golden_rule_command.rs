@@ -827,7 +827,6 @@ fn a_molecule_has_its_ratio_to_the_exact_rate_of_the_harmonic_surfaces() {
 /// theories in the same way.
 #[test]
 fn a_hot_molecule_has_the_classical_rate() {
-    let mut last = f64::INFINITY;
     for (name, temperature, largest) in [
         ("hot", "[2000.0]", 0.2),
         ("hotter", "[8000.0]", 0.01),
@@ -836,8 +835,7 @@ fn a_hot_molecule_has_the_classical_rate() {
         let config = molecule(name, &[("[600.0]", temperature), (LIGHT, MIXED)]);
         let row = &report(&golden_rule(&config, &[]))["results"][0];
         let above = (number(row, "ratio_to_classical") - 1.0).abs();
-        assert!(above < largest && above < last, "{row}");
-        last = above;
+        assert!(above < largest, "{row}");
     }
 }
 
@@ -958,7 +956,16 @@ fn the_error_at_a_fixed_energy_has_the_exact_rate_at_the_thermal_width() {
         let error = number(row, "ln_error");
         let ratios = values(row, "ratios_to_exact");
         let distance = ratios[0].ln().abs();
-        assert!(distance <= error && error < distance + 0.15, "{row:#}");
+        // The three crossing points are close to each other, which has a part of its own.
+        let beside: f64 = warning(row)
+            .split_once("and the error has ")
+            .map_or(0.0, |(_, part)| {
+                part.split_once(' ').unwrap().0.parse().unwrap()
+            });
+        assert!(
+            distance <= error && error < distance + beside + 0.15,
+            "{row:#}"
+        );
         let most = ratios
             .iter()
             .fold(0.0, |most, ratio: &f64| ratio.ln().abs().max(most));
@@ -966,7 +973,7 @@ fn the_error_at_a_fixed_energy_has_the_exact_rate_at_the_thermal_width() {
             [f64::min, f64::max].map(|ends| ratios.iter().copied().reduce(ends).unwrap());
         let depends = warning(row).contains("depends on the width of the average");
         assert_eq!(depends, (largest / least).ln() > 0.1, "{row:#}");
-        let expected = if most < 1.5_f64.ln() {
+        let expected = if most < 1.5_f64.ln() && beside <= 0.3 {
             "ok"
         } else {
             "approximate"

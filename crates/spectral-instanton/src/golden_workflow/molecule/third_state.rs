@@ -154,8 +154,13 @@ impl BridgedMolecule {
             channels.map(|channel| (channel, None)).collect()
         };
         let crossings = &self.molecule.crossings;
-        let ways: f64 = (crossings.kinds.iter())
-            .map(|kind| crossings.ways(kind))
+        let ways: f64 = (crossings.kinds.iter().enumerate())
+            .map(|(index, kind)| {
+                // Without its path a crossing point beside its image counts whole.
+                let path = crossed.get(index).filter(|_| with_paths);
+                let each = path.map_or(0.0, |own| own.ln_each_beside);
+                crossings.ways(kind) * exp_certified(each)
+            })
             .sum();
         let partition = log_partition(&self.molecule.frequencies, beta);
         let bends = channels

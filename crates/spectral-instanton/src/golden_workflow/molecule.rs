@@ -3504,6 +3504,7 @@ impl Molecule {
             reach,
             state_sum: None,
             level_average: None,
+            coupled_levels: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
         let record = GoldenRecord {

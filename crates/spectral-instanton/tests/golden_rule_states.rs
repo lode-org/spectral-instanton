@@ -603,7 +603,8 @@ fn a_branch_point_next_to_a_barrier_has_a_warning() {
     }
 }
 
-/// Another vibration that is the same in both states takes no part.
+/// Another vibration that is the same in both states takes no part. The instanton is the same, and
+/// the levels of both coordinates give the exact rate of the one.
 #[test]
 fn a_second_coordinate_that_does_not_change_leaves_the_rate() {
     let one = Model::shipped();
@@ -618,12 +619,16 @@ fn a_second_coordinate_that_does_not_change_leaves_the_rate() {
     assert_eq!(both["modes"], 2);
     for row in 0..2 {
         let (own, both) = (&own["results"][row], &both["results"][row]);
-        for key in ["ln_rate", "classical_rate_per_s"] {
-            assert!(
-                (number(own, key) / number(both, key) - 1.0).abs() < 1e-11,
-                "{key}"
-            );
-        }
+        let same = |a: f64, b: f64| assert!((a / b - 1.0).abs() < 1e-11, "{both}");
+        let beside = &both["coupled_levels"];
+        same(number(own, "ln_rate"), number(beside, "ln_instanton_rate"));
+        same(
+            number(own, "classical_rate_per_s"),
+            number(both, "classical_rate_per_s"),
+        );
+        let away = number(both, "ln_rate") - number(own, "exact_rate_per_s").ln();
+        assert!(away.abs() < number(both, "ln_rate_error"), "{both}");
+        assert!(number(both, "ln_rate_error") < 0.02, "{both}");
         assert_eq!(both["exact_refusal"]["kind"], "no-exact-result");
     }
 }
@@ -1878,10 +1883,9 @@ fn plane(terms: &[(f64, i32, i32)]) -> Vec<Value> {
 
 /// Two carbon masses in a well whose two vibrations are coupled by cubic and quartic terms. The
 /// exact rates are from the levels of both states and the integral over real time to its first
-/// decay. Without an estimate the error was below 1e-12, and the rate is 0.74 times the exact one.
-#[test]
-fn the_error_of_coupled_vibrations_holds_the_exact_rate() {
-    let model = Model {
+/// decay.
+fn coupled_vibrations() -> Model {
+    Model {
         coordinates: json!(["u", "v"]),
         reactant: plane(&[
             (0.05924, 2, 0),
@@ -1917,13 +1921,26 @@ fn the_error_of_coupled_vibrations_holds_the_exact_rate() {
         coupling: vec![constant(1e-5)],
         minima: json!([[0.0, 0.0]]),
         crossings: json!([[-0.295, 0.044]]),
-    };
-    let report = model.run("coupled", &[12.0; 2], &[385.8, 231.5]);
+    }
+}
+
+/// The instanton is 0.74 times the exact rate, and its error was below 1e-12 without an estimate.
+#[test]
+fn coupled_vibrations_have_the_rate_of_their_levels() {
+    let report = coupled_vibrations().run("coupled", &[12.0; 2], &[385.8, 231.5]);
     let rows = report["results"].as_array().unwrap();
     for (row, exact) in rows.iter().zip([16.937, 15.796]) {
-        let away = (number(row, "ln_rate") - exact).abs();
-        assert!(number(row, "ln_rate_error") > away, "{row}");
-        let warning = row["warning"].as_str().unwrap();
+        let away = |row: &Value, key: &str| (number(row, key) - exact).abs();
+        let error = number(row, "ln_rate_error");
+        assert!(away(row, "ln_rate") < error && error < 0.02, "{row}");
+        assert_eq!(row["status"], "ok", "{row}");
+        let beside = &row["coupled_levels"];
+        assert!(
+            number(beside, "ln_instanton_rate_error") > away(beside, "ln_instanton_rate"),
+            "{row}"
+        );
+        assert!(away(beside, "ln_instanton_rate") > 0.2, "{row}");
+        let warning = beside["instanton_warning"].as_str().unwrap();
         assert!(
             is_estimate(warning) && !only_numerical(warning),
             "{warning}"
@@ -1931,6 +1948,189 @@ fn the_error_of_coupled_vibrations_holds_the_exact_rate() {
         let largest = "the anharmonic part of the reactant beside the straight line to the hop";
         assert!(warning.contains(largest), "{warning}");
     }
+}
+
+/// Two hydrogen masses and a harmonic product. The exact rate is that of the first decay with the
+/// levels of another program in two bases with other centres and frequencies. The return is that of
+/// a wave packet on a grid, 0.65 of the start after 19.1 fs.
+#[test]
+fn a_correlation_function_that_comes_back_later_is_named() {
+    let model = Model {
+        coordinates: json!(["u", "v"]),
+        reactant: plane(&[
+            (0.04936, 2, 0),
+            (0.08459, 0, 2),
+            (0.02378, 1, 1),
+            (0.00893, 3, 0),
+            (0.00971, 2, 1),
+            (0.03989, 4, 0),
+            (0.04557, 2, 2),
+            (0.02278, 0, 4),
+        ]),
+        product: plane(&[
+            (0.06824, 0, 0),
+            (-0.10897, 1, 0),
+            (0.05031, 2, 0),
+            (0.01281, 0, 1),
+            (0.08475, 0, 2),
+            (-0.00871, 1, 1),
+        ]),
+        coupling: vec![constant(4e-4)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[0.577, -0.061]]),
+    };
+    let row = &model.run("coupled-return", &[1.00782503; 2], &[1000.0])["results"][0];
+    let away = (number(row, "ln_rate") - 20.98682).abs();
+    assert!(away < number(row, "ln_rate_error"), "{row}");
+    assert_eq!(row["status"], "ok", "{row}");
+    let beside = &row["coupled_levels"];
+    assert!(
+        (number(beside, "return_time_fs") - 19.0).abs() < 0.3,
+        "{row}"
+    );
+    assert!((number(beside, "return_size") - 0.65).abs() < 0.02, "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    let named = warning.contains("comes back to 0.6") && warning.contains("after 19 fs");
+    assert!(
+        named && warning.contains("the first pass only"),
+        "{warning}"
+    );
+}
+
+/// The product holds the system, so the correlation function of a cold reactant comes back before
+/// it has died out. The row keeps the instanton and says why.
+#[test]
+fn a_correlation_function_that_does_not_die_out_leaves_the_instanton() {
+    let report = coupled_vibrations().run("coupled-cold", &[12.0; 2], &[80.0]);
+    let row = &report["results"][0];
+    let beside = &row["coupled_levels"];
+    assert!(beside["refusal"]["reason"].is_string(), "{row}");
+    assert!(beside["ln_instanton_rate"].is_null(), "{row}");
+    assert!(row["warning"].as_str().is_some_and(is_estimate), "{row}");
+}
+
+/// A light mass and two heavier ones, all three coupled. The exact rate is that of the levels of
+/// another program in two bases with other centres and frequencies, which agree within 1e-5.
+#[test]
+fn three_coupled_vibrations_have_the_rate_of_their_levels() {
+    let terms = |terms: &[(f64, i32, i32, i32)]| -> Vec<Value> {
+        let own = |(own, u, v, w): &(f64, i32, i32, i32)| json!({"coefficient": own, "powers": {"u": u, "v": v, "w": w}});
+        terms.iter().map(own).collect()
+    };
+    let model = Model {
+        coordinates: json!(["u", "v", "w"]),
+        reactant: terms(&[
+            (0.08121, 2, 0, 0),
+            (0.12691, 1, 1, 0),
+            (-0.01315, 1, 0, 1),
+            (0.49265, 0, 2, 0),
+            (0.34321, 0, 1, 1),
+            (0.11707, 0, 0, 2),
+            (0.254, 4, 0, 0),
+            (0.79385, 3, 1, 0),
+            (-0.08226, 3, 0, 1),
+            (3.70185, 2, 2, 0),
+            (2.01827, 2, 1, 1),
+            (0.73896, 2, 0, 2),
+            (4.8155, 1, 3, 0),
+            (2.85577, 1, 2, 1),
+            (0.7967, 1, 1, 2),
+            (-0.11858, 1, 0, 3),
+            (9.34649, 0, 4, 0),
+            (13.02267, 0, 3, 1),
+            (8.97831, 0, 2, 2),
+            (3.09465, 0, 1, 3),
+            (0.5278, 0, 0, 4),
+            (-0.04727, 3, 0, 0),
+            (0.4599, 2, 1, 0),
+            (0.28484, 2, 0, 1),
+            (1.60812, 1, 2, 0),
+            (0.76627, 1, 1, 1),
+            (-0.10486, 1, 0, 2),
+            (1.88869, 0, 3, 0),
+            (1.9631, 0, 2, 1),
+            (1.0185, 0, 1, 2),
+            (0.25213, 0, 0, 3),
+        ]),
+        product: terms(&[
+            (0.04469, 0, 0, 0),
+            (0.01407, 1, 0, 0),
+            (-0.1076, 0, 1, 0),
+            (0.04066, 0, 0, 1),
+            (0.05813, 2, 0, 0),
+            (0.36674, 1, 1, 0),
+            (0.09123, 1, 0, 1),
+            (0.65321, 0, 2, 0),
+            (0.35764, 0, 1, 1),
+            (0.05211, 0, 0, 2),
+        ]),
+        coupling: terms(&[
+            (1e-05, 0, 0, 0),
+            (-4.054e-06, 1, 0, 0),
+            (-6.221e-06, 0, 1, 0),
+            (4.48e-07, 0, 0, 1),
+        ]),
+        minima: json!([[0.0, 0.0, 0.0]]),
+        crossings: json!([[-0.187, 0.171, -0.356]]),
+    };
+    let row = &model.run("three-coupled", &[1.0078, 12.0, 2.0141], &[402.0])["results"][0];
+    let away = |row: &Value, key: &str| (number(row, key) - 15.34067).abs();
+    let error = number(row, "ln_rate_error");
+    assert!(away(row, "ln_rate") < error && error < 0.02, "{row}");
+    let beside = &row["coupled_levels"];
+    assert!(
+        (away(beside, "ln_instanton_rate") - 0.299).abs() < 0.002,
+        "{row}"
+    );
+}
+
+/// An inverted crossing of two coupled coordinates. The reference is from the same two bases.
+#[test]
+fn an_inverted_rate_of_coupled_vibrations_is_that_of_their_levels() {
+    let model = Model {
+        coordinates: json!(["u", "v"]),
+        reactant: plane(&[
+            (0.11606, 2, 0),
+            (0.08191, 1, 1),
+            (0.07812, 0, 2),
+            (1.01865, 4, 0),
+            (1.43785, 3, 1),
+            (1.87868, 2, 2),
+            (0.9678, 1, 3),
+            (0.4615, 0, 4),
+            (-0.36697, 3, 0),
+            (-0.55775, 2, 1),
+            (-0.28751, 1, 2),
+            (-0.08918, 0, 3),
+        ]),
+        product: plane(&[
+            (-0.02754, 0, 0),
+            (0.08641, 1, 0),
+            (0.14194, 0, 1),
+            (0.21636, 2, 0),
+            (-0.27102, 1, 1),
+            (0.08487, 0, 2),
+            (0.45336, 4, 0),
+            (0.63992, 3, 1),
+            (0.83611, 2, 2),
+            (0.43072, 1, 3),
+            (0.20539, 0, 4),
+            (-0.16019, 3, 0),
+            (-0.1889, 2, 1),
+            (0.04649, 1, 2),
+            (0.0182, 0, 3),
+        ]),
+        coupling: plane(&[(1e-05, 0, 0), (1.4754e-05, 1, 0), (-1.4367e-05, 0, 1)]),
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[-0.055, 0.196]]),
+    };
+    let row = &model.run("two-inverted", &[12.0, 15.999], &[743.5])["results"][0];
+    let away = (number(row, "ln_rate") - 19.43165).abs();
+    let error = number(row, "ln_rate_error");
+    assert!(away < error && error < 0.02, "{row}");
+    let integral = number(&row["time_integral"], "rate_per_s").ln();
+    let beside = number(&row["coupled_levels"], "ln_instanton_rate");
+    assert!((beside - integral).abs() < 1e-9, "{row}");
 }
 
 /// The correlation function of the quadratic surfaces at the hop does not die out, so one part of
@@ -1966,10 +2166,10 @@ fn a_row_without_a_part_of_the_estimate_has_no_error() {
         crossings: json!([[-0.263, -0.345]]),
     };
     let row = &model.run("no-estimate", &[2.0141; 2], &[702.5])["results"][0];
-    assert_eq!(row["status"], "approximate", "{row}");
-    assert!(row["ln_rate_error"].is_null(), "{row}");
-    assert!(number(row, "rate_per_s") > 0.0, "{row}");
-    let warning = row["warning"].as_str().unwrap();
+    let beside = &row["coupled_levels"];
+    assert_eq!(beside["instanton_status"], "approximate", "{row}");
+    assert!(beside["ln_instanton_rate_error"].is_null(), "{row}");
+    let warning = beside["instanton_warning"].as_str().unwrap();
     assert!(
         !only_numerical(warning) && !is_estimate(warning),
         "{warning}"
@@ -2118,9 +2318,10 @@ fn a_crossing_below_that_of_the_file_is_named() {
     }
 }
 
-/// Rounding leaves a coupling of 0 or of 1e-26 at the hop, and neither is a rate.
+/// Rounding leaves a coupling of 0 or of 1e-26 at the hop, and neither is a rate. The levels have
+/// the coupling at every place.
 #[test]
-fn a_coupling_that_vanishes_at_the_crossing_is_refused() {
+fn a_coupling_that_vanishes_at_the_crossing_has_the_rate_of_the_levels() {
     for power in [1, 2] {
         let mut model = Model::shipped();
         model.coordinates = json!(["x", "y"]);
@@ -2132,21 +2333,62 @@ fn a_coupling_that_vanishes_at_the_crossing_is_refused() {
         let name = format!("vanishing-{power}");
         let config = states(&name, &model.file(), &[12.0, 1.0], &[600.0]);
         let output = golden_rule(&config, &[]);
-        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.status.code(), Some(0));
         let row = &report(&output)["results"][0];
-        assert!(row["rate_per_s"].is_null(), "{row}");
-        let reason = row["refusal"]["reason"].as_str().unwrap();
-        assert!(
-            reason.contains("over the width of the reactant"),
-            "{reason}"
-        );
+        assert!(row["refusal"].is_null(), "{row}");
+        has_no_coupling_at_the_hop(row);
+        if power == 1 {
+            let exact = exact_rate_beside_a_line(0.1, 1.0, 600.0);
+            let away = number(row, "ln_rate") - exact.ln();
+            assert!(away.abs() < number(row, "ln_rate_error"), "{exact}: {row}");
+        }
     }
 }
 
+fn has_no_coupling_at_the_hop(row: &Value) {
+    let beside = &row["coupled_levels"];
+    assert!(beside["ln_instanton_rate"].is_null(), "{row}");
+    names_the_width(&beside["instanton_refusal"]);
+}
+
+fn names_the_width(refusal: &Value) {
+    let reason = refusal["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("over the width of the reactant"),
+        "{reason}"
+    );
+}
+
+/// The exact rate with the coupling `1e-3 y` and an energy `stiffness y^2` in both states, from
+/// one coordinate. A quantum `w` of `y` goes in or out: the rate is `1e-6 / (2 m w)` times the sum
+/// of `n + 1` times the rate to a product `w` higher and `n` times that to one `w` lower, with the
+/// mean `n` of the quanta.
+fn exact_rate_beside_a_line(stiffness: f64, mass: f64, temperature: f64) -> f64 {
+    const AMU: f64 = 1_822.888_486;
+    const HARTREE_IN_KELVIN: f64 = 315_775.024_8;
+    let quantum = (2.0 * stiffness / (mass * AMU)).sqrt();
+    let mean = 1.0 / (quantum * HARTREE_IN_KELVIN / temperature).exp_m1();
+    let rate = |change: f64| {
+        let mut model = Model::shipped();
+        model.reactant = vec![term(0.1, "x", 2)];
+        model.product = vec![constant(0.06 + change), term(-0.04, "x", 1)];
+        model.coupling = vec![constant(1.0)];
+        model.minima = json!([[0.0]]);
+        model.crossings = json!([[-0.2 + (0.04 + 10.0 * (0.06 + change)).sqrt()]]);
+        let name = format!("one-quantum-{change}-{temperature}");
+        let report = model.run(&name, &[12.0], &[temperature]);
+        number(&report["results"][0], "exact_rate_per_s")
+    };
+    1e-6 / (2.0 * mass * AMU * quantum) * ((mean + 1.0) * rate(quantum) + mean * rate(-quantum))
+}
+
 /// The coupling is zero in a plane that is tilted against the coordinates. Rounding then leaves
-/// exactly zero on one mesh and 1e-19 on another one, which is no change of the path.
+/// exactly zero on one mesh and 1e-19 on another one, which is no change of the path. The colder
+/// row has the rate of the levels, and the other one keeps the refusal, as its correlation function
+/// comes back.
 #[test]
 fn a_coupling_that_vanishes_in_a_tilted_plane_is_refused_for_the_coupling() {
+    let exact = exact_rate_beside_a_line(0.13, 12.0, 300.0).ln();
     let mixed = |coefficient: f64| json!({"coefficient": coefficient, "powers": {"x": 1, "y": 1}});
     for tilt in [0.0457_f64, 0.0971, 0.2513, 0.3027] {
         let (sin, cos) = tilt.sin_cos();
@@ -2191,13 +2433,15 @@ fn a_coupling_that_vanishes_in_a_tilted_plane_is_refused_for_the_coupling() {
             &[600.0, 300.0],
         );
         let report = report(&golden_rule(&config, &[]));
-        for row in report["results"].as_array().unwrap() {
-            let reason = row["refusal"]["reason"].as_str().unwrap();
-            assert!(
-                reason.contains("over the width of the reactant"),
-                "{tilt}: {reason}"
-            );
-        }
+        let [warm, cold] = [0, 1].map(|row| &report["results"][row]);
+        assert!(warm["ln_rate"].is_null(), "{warm}");
+        names_the_width(&warm["refusal"]);
+        has_no_coupling_at_the_hop(cold);
+        let away = number(cold, "ln_rate") - exact;
+        assert!(
+            away.abs() < number(cold, "ln_rate_error"),
+            "{exact}: {cold}"
+        );
     }
 }
 

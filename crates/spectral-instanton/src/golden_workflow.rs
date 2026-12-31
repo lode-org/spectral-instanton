@@ -17,6 +17,7 @@ mod bound_to_bound;
 mod bound_to_free;
 mod bridge;
 mod correlation;
+mod coupled_levels;
 mod crossing_point;
 mod diabatic;
 mod effective;
@@ -67,6 +68,7 @@ use crate::workflow::{
 pub use crate::diabatic_states::bridged::BridgedStatesConfig;
 pub use crate::diabatic_states::StatesConfig;
 pub use bound_to_bound::LevelAverage;
+pub use coupled_levels::CoupledLevelsRecord;
 pub use bridge::{BridgeConfig, BridgeErrors, BridgeRecord, BridgeSummary, BridgeSurfaceConfig};
 use bridge::Bridged;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
@@ -794,6 +796,10 @@ pub struct GoldenRecord {
     /// levels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level_average: Option<LevelAverage>,
+    /// For states in two or three coupled coordinates, the rate from the levels of both. Where it
+    /// has no refusal, that is the rate of the row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coupled_levels: Option<CoupledLevelsRecord>,
     pub wall_seconds: f64,
 }
 
@@ -1226,6 +1232,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         reach: None,
         state_sum: None,
         level_average: None,
+        coupled_levels: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
     .with_a_number()
@@ -1439,10 +1446,15 @@ impl Table {
         };
         let mut table = Self { columns, rows };
         if let GoldenResults::Temperatures(records) = results {
-            let beside = |row: &GoldenRecord| match (&row.level_mean, &row.straight_levels) {
-                (Some(mean), _) => Some(mean.ln_instanton_rate),
-                (_, Some(levels)) if levels.refusal.is_none() => Some(levels.ln_instanton_rate),
-                _ => None,
+            let beside = |row: &GoldenRecord| {
+                let coupled = row.coupled_levels.as_ref();
+                match (&row.level_mean, coupled, &row.straight_levels) {
+                    (Some(mean), _, _) => Some(mean.ln_instanton_rate),
+                    (_, Some(own), _) if own.refusal.is_some() => Some(row.ln_rate),
+                    (_, Some(own), _) => Some(own.ln_instanton_rate),
+                    (_, _, Some(own)) if own.refusal.is_none() => Some(own.ln_instanton_rate),
+                    _ => None,
+                }
             };
             if records.iter().any(|row| beside(row).is_some()) {
                 table.columns.push("ln_instanton_rate");

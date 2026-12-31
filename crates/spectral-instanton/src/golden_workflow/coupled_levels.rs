@@ -331,9 +331,21 @@ impl Vibrations {
         masses: &[f64],
         minimum: &[f64],
     ) -> Result<Self, SiError> {
-        let d = masses.len();
         let hessian = row_major(&mass_weighted(&states[0].hessian(minimum), masses)?);
-        let (squares, vectors) = linalg::eigh(&hessian, d)?;
+        Self::around(states, coupling, masses, minimum, &hessian)
+    }
+
+    /// The vibrations of a quadratic surface with this mass-weighted `hessian` around a `place`. The
+    /// energies are above that of the reactant there.
+    fn around(
+        states: [&Polynomial; 2],
+        coupling: &Polynomial,
+        masses: &[f64],
+        place: &[f64],
+        hessian: &[f64],
+    ) -> Result<Self, SiError> {
+        let d = masses.len();
+        let (squares, vectors) = linalg::eigh(hessian, d)?;
         if !squares.iter().all(|square| *square > 0.0) {
             return Err(SiError::value(
                 "the minimum of the reactant is flat along a vibration",
@@ -341,9 +353,9 @@ impl Vibrations {
         }
         let entry = |cell: usize| vectors[cell] / masses[cell / d].sqrt();
         let directions: Vec<f64> = (0..d * d).map(entry).collect();
-        let bottom = states[0].energy(minimum);
+        let bottom = states[0].energy(place);
         let state = |state: &Polynomial| {
-            let mut terms = state.turned(minimum, &directions);
+            let mut terms = state.turned(place, &directions);
             terms.push((vec![0; d], -bottom));
             for (i, square) in squares.iter().enumerate() {
                 let powers = (0..d).map(|j| if j == i { 2 } else { 0 });
@@ -353,7 +365,7 @@ impl Vibrations {
         };
         Ok(Self {
             states: states.map(state),
-            coupling: coupling.turned(minimum, &directions),
+            coupling: coupling.turned(place, &directions),
             frequencies: squares.iter().map(|square| square.sqrt()).collect(),
         })
     }
@@ -550,11 +562,21 @@ impl Places {
     }
 }
 
+/// The quadratic surface whose vibrations are the functions for the levels of a reactant.
+pub(super) struct Center {
+    /// From the minimum of the reactant, mass-weighted.
+    pub place: Vec<f64>,
+    /// Row-major and mass-weighted.
+    pub hessian: Vec<f64>,
+}
+
 /// The levels of a reactant in two or three coordinates with their functions.
 pub(super) struct ReactantLevels {
     /// Above the minimum, in ascending order and below `top`.
     pub energies: Vec<f64>,
     pub top: f64,
+    /// Where the functions have their middle, from the minimum of the reactant and mass-weighted.
+    middle: Vec<f64>,
     frequencies: Vec<f64>,
     /// Row-major, with a column for each vibration.
     directions: Vec<f64>,
@@ -565,18 +587,28 @@ pub(super) struct ReactantLevels {
 
 impl ReactantLevels {
     /// The levels below `top` in the functions up to `limit` above the lowest one, but in at most
-    /// `most` of them.
+    /// `most` of them. The functions are the vibrations of `center`, or those of the reactant at its
+    /// `minimum`.
     pub fn new(
         reactant: &Polynomial,
         masses: &[f64],
         minimum: &[f64],
+        center: Option<&Center>,
         top: f64,
         limit: Option<f64>,
         most: usize,
     ) -> Result<Self, SiError> {
-        let hessian = row_major(&mass_weighted(&reactant.hessian(minimum), masses)?);
+        let (middle, hessian) = match center {
+            Some(center) => (center.place.clone(), center.hessian.clone()),
+            None => {
+                let hessian = row_major(&mass_weighted(&reactant.hessian(minimum), masses)?);
+                (vec![0.0; masses.len()], hessian)
+            }
+        };
         let (_, directions) = linalg::eigh(&hessian, masses.len())?;
-        let own = Vibrations::new([reactant, reactant], reactant, masses, minimum)?;
+        let place = middle.iter().zip(masses).zip(minimum);
+        let place: Vec<f64> = place.map(|((q, mass), x)| x + q / mass.sqrt()).collect();
+        let own = Vibrations::around([reactant; 2], reactant, masses, &place, &hessian)?;
         let volume: f64 = own.frequencies.iter().product();
         let largest = match masses.len() {
             2 => (2.0 * most as f64 * volume).sqrt(),
@@ -589,6 +621,8 @@ impl ReactantLevels {
             functions = own.functions(limit, most);
         }
         let (energies, vectors) = own.of_state(&own.states[0], &functions)?;
+        let above = reactant.energy(&place) - reactant.energy(minimum);
+        let energies: Vec<f64> = energies.iter().map(|own| own + above).collect();
         if energies.is_empty() || energies[0].is_nan() || energies[0] <= 0.0 {
             return Err(SiError::value(BELOW_THE_MINIMUM));
         }
@@ -597,6 +631,7 @@ impl ReactantLevels {
             vectors: Mat::from_fn(functions.len(), energies.len(), |k, n| vectors[[n, k]]),
             energies,
             top,
+            middle,
             frequencies: own.frequencies,
             directions,
             functions,
@@ -612,7 +647,9 @@ impl ReactantLevels {
             .map(|i| {
                 let along = |place: &[f64; 3]| {
                     let parts = place.iter().take(d).enumerate();
-                    parts.map(|(j, x)| x * self.directions[j * d + i]).sum()
+                    parts
+                        .map(|(j, x)| (x - self.middle[j]) * self.directions[j * d + i])
+                        .sum()
                 };
                 let values = places.iter().map(along);
                 values

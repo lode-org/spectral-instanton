@@ -1661,7 +1661,7 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     let with_waves = config.model.has_waves();
     let waves = match &model {
         Model::Diabatic(states) => {
-            let of = |states| ByWaves::new(states, &config.temperatures, with_waves);
+            let of = |states| ByWaves::of_one_well(states, &config.temperatures, with_waves);
             [Some(of(states)), moving.as_ref().map(of)]
         }
         _ => [None, None],

@@ -96,13 +96,13 @@ const RADII: [f64; 86] = [
     1.50, 1.50,
 ];
 
-type Vector = [f64; 3];
+pub(super) type Vector = [f64; 3];
 
-fn sub(a: Vector, b: Vector) -> Vector {
+pub(super) fn sub(a: Vector, b: Vector) -> Vector {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn add(a: Vector, b: Vector) -> Vector {
+pub(super) fn add(a: Vector, b: Vector) -> Vector {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
@@ -110,11 +110,11 @@ fn times(a: Vector, factor: f64) -> Vector {
     a.map(|value| value * factor)
 }
 
-fn dot(a: Vector, b: Vector) -> f64 {
+pub(super) fn dot(a: Vector, b: Vector) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn cross(a: Vector, b: Vector) -> Vector {
+pub(super) fn cross(a: Vector, b: Vector) -> Vector {
     [
         a[1] * b[2] - a[2] * b[1],
         a[2] * b[0] - a[0] * b[2],
@@ -123,13 +123,13 @@ fn cross(a: Vector, b: Vector) -> Vector {
 }
 
 /// The direction of a vector and its length.
-fn unit(a: Vector) -> (Vector, f64) {
+pub(super) fn unit(a: Vector) -> (Vector, f64) {
     let length = blue_norm2(&a);
     (times(a, 1.0 / length), length)
 }
 
 /// Two directions across `axis`.
-fn across(axis: Vector) -> [Vector; 2] {
+pub(super) fn across(axis: Vector) -> [Vector; 2] {
     let smallest = (0..3).min_by(|a, b| axis[*a].abs().total_cmp(&axis[*b].abs()));
     let mut other = [0.0; 3];
     other[smallest.unwrap_or(0)] = 1.0;
@@ -137,11 +137,11 @@ fn across(axis: Vector) -> [Vector; 2] {
     [first, cross(axis, first)]
 }
 
-fn atom(x: &[f64], index: usize) -> Vector {
+pub(super) fn atom(x: &[f64], index: usize) -> Vector {
     [x[3 * index], x[3 * index + 1], x[3 * index + 2]]
 }
 
-fn angle(ends: [Vector; 2], middle: Vector) -> f64 {
+pub(super) fn angle(ends: [Vector; 2], middle: Vector) -> f64 {
     let [(a, _), (b, _)] = ends.map(|end| unit(sub(end, middle)));
     blue_norm2(&cross(a, b)).atan2(dot(a, b))
 }
@@ -411,7 +411,7 @@ pub(super) fn neighbours(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
 }
 
 /// Pairs of neighbours of every atom.
-fn pairs(bound: &[Vec<usize>]) -> impl Iterator<Item = [usize; 3]> + '_ {
+pub(super) fn pairs(bound: &[Vec<usize>]) -> impl Iterator<Item = [usize; 3]> + '_ {
     bound.iter().enumerate().flat_map(|(middle, ends)| {
         let pairs = ends.iter().enumerate();
         pairs.flat_map(move |(k, i)| ends[k + 1..].iter().map(move |j| [*i, middle, *j]))

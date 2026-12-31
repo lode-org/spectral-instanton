@@ -1759,6 +1759,7 @@ impl Diabatic {
             reach: None,
             state_sum: None,
             level_average: checked.levels.map(|(levels, _)| levels),
+            other_places: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
         match refuses.filter(|_| found.is_some()) {

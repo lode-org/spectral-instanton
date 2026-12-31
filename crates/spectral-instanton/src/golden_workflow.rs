@@ -77,7 +77,7 @@ pub use fixed_energy::EnergyRecord;
 pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
 pub use molecule::{
-    ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource,
+    ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, OtherPlacesRecord, StatesSource,
     StraightLevelsRecord, SurfaceFitRecord, SurfacesConfig,
 };
 pub use fourth_order::FourthOrders;
@@ -794,6 +794,9 @@ pub struct GoldenRecord {
     /// levels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level_average: Option<LevelAverage>,
+    /// Where the states of a molecule cross with other bonds or angles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_places: Option<OtherPlacesRecord>,
     pub wall_seconds: f64,
 }
 
@@ -1226,6 +1229,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         reach: None,
         state_sum: None,
         level_average: None,
+        other_places: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
     .with_a_number()

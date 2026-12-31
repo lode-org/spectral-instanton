@@ -95,6 +95,7 @@ mod level_mean;
 mod lower_well;
 mod narrow;
 mod nearest_image;
+mod other_places;
 mod own_path;
 mod real_well;
 mod straight_levels;
@@ -106,6 +107,8 @@ use lower_well::LowerWell;
 use real_well::{RealWell, Shell};
 pub use inverted::SurfaceFitRecord;
 pub use level_mean::LevelMeanRecord;
+use other_places::PassedAngles;
+pub use other_places::OtherPlacesRecord;
 use own_path::{OwnPath, WithoutIntegral};
 use straight_levels::StraightLevels;
 pub use straight_levels::StraightLevelsRecord;
@@ -3060,6 +3063,10 @@ impl Molecule {
     ) -> (GoldenRecord, Vec<Crossed<'_>>) {
         let beta = 1.0 / (KB_HARTREE * temperature);
         let (record, mut crossed) = self.from_the_minimum(temperature, coupling, check);
+        let record = match check {
+            true => self.with_places(record, &mut crossed, beta),
+            false => record,
+        };
         // Known from the calls of this row.
         let Some(well) =
             (self.lower.get().and_then(Option::as_ref)).filter(|well| well.counts(beta))
@@ -3073,7 +3080,44 @@ impl Molecule {
         (record.above_a_well(warning), crossed)
     }
 
-    /// [`Self::row_of_paths`] without a look at other wells of the reactant.
+    /// The row with the other places where the states cross, and the calls that they took.
+    fn with_places(
+        &self,
+        record: GoldenRecord,
+        crossed: &mut [Crossed<'_>],
+        beta: f64,
+    ) -> GoldenRecord {
+        if record.rate_per_s.is_none() {
+            return record;
+        }
+        let started = Instant::now();
+        let before = self.engine_calls();
+        // No integral of this row goes along a bend of the crossing, so none has passed a place.
+        let passed: &[PassedAngles] = &[];
+        let places = self.other_places(beta, passed);
+        let calls = self.engine_calls_since(before);
+        let record = match places {
+            Ok(Some(places)) => record.with_other_places(places),
+            Ok(None) => record,
+            Err(error) => record.without_places(&error),
+        };
+        let places = record.other_places.as_ref();
+        if let Some(factor) = places.and_then(|places| places.ln_factor) {
+            crossed.iter_mut().for_each(|one| one.log_rate += factor);
+        }
+        if record.ln_rate_error.is_none() && places.is_some_and(|places| !places.places.is_empty())
+        {
+            crossed.iter_mut().for_each(|one| one.is_open = true);
+        }
+        GoldenRecord {
+            engine_calls: record.engine_calls.zip(calls).map(|(a, b)| a + b),
+            wall_seconds: record.wall_seconds + started.elapsed().as_secs_f64(),
+            ..record
+        }
+    }
+
+    /// [`Self::row_of_paths`] without a look at other wells of the reactant or at other places of
+    /// the crossing.
     fn from_the_minimum(
         &self,
         temperature: f64,
@@ -3504,6 +3548,7 @@ impl Molecule {
             reach,
             state_sum: None,
             level_average: None,
+            other_places: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
         let record = GoldenRecord {

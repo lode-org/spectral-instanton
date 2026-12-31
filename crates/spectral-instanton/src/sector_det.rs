@@ -248,6 +248,9 @@ pub struct SectorOptions {
     /// shows, so a table may scatter by more before it is refused, and the noise
     /// may take more of `ln κ`. The bar holds what it shows.
     pub noisy_forces: bool,
+    /// Take an orbit with three negative modes as well as one with one. The caller
+    /// checks that the two extra ones are a pair that it integrates over.
+    pub unstable_pair: bool,
     /// The orbit is one of several behind a fit, such as
     /// [`crate::CrossoverFamily`]. Noise of the products may then take up to 0.1
     /// of `ln κ` and not 0.01, because the fit changes by more without the orbit.

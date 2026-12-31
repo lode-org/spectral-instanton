@@ -11033,7 +11033,10 @@ mod tests {
             force_noise_allowed: Some(1.0e-6),
             ..StoppingBar::default()
         };
-        for (of_others, reason) in [(false, "jumps from one geometry"), (true, "differences of")] {
+        for (of_others, reason) in [
+            (false, "jumps from one geometry"),
+            (true, "not quite the derivatives"),
+        ] {
             let mut bar = StoppingBar {
                 noise_of_neighbours: of_others,
                 ..noisy.clone()
@@ -11319,7 +11322,10 @@ mod tests {
         let (bar, text) = shown(RateFormula::Gaussian, 3e-4);
         let reason = bar.above_target.expect("a reason");
         assert_eq!(bar.target_met, Some(false));
-        assert!(reason.contains("differences of forces"), "{reason}");
+        assert!(
+            reason.contains("not quite the derivatives of the forces"),
+            "{reason}"
+        );
         assert!(text.contains("3.5e-4 (above the target)"), "{text}");
         assert!(text.contains(&format!("150 K: {reason}")), "{text}");
 

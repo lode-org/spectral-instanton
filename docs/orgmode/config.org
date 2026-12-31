@@ -63,7 +63,7 @@ For a surface from an electronic-structure program, where only the number of for
 
 | Key              | Type   | Default  | Meaning                                                                                        |
 |------------------+--------+----------+------------------------------------------------------------------------------------------------|
-| =library=        | path   | required | The gpridge C library, with C ABI 1.30 or newer.                                               |
+| =library=        | path   | required | The C library of gpridge 2.0.0 to 2.2.0. Another version is refused before the first force.    |
 | =gradient_noise= | number | 0        | Standard deviation of the noise in each component of a gradient, in hartree/bohr.              |
 | =energy_noise=   | number | 0        | Standard deviation of the noise in an energy, in hartree. It can stay out when it is not known. |
 
@@ -354,7 +354,7 @@ Gaussian-process curvature over a true energy and force surface. Needs the crate
 
 | Key              | Type    | Default  | Meaning                                                                                                          |
 |------------------+---------+----------+------------------------------------------------------------------------------------------------------------------|
-| =capi=           | path    | required | The gpridge C API shared library.                                                                                |
+| =capi=           | path    | required | The C library of gpridge 1.0.0 to 2.2.0. Another version is refused before the first force.                      |
 | =saddle_hessian= | path    | required | The saddle-point Hessian as raw little-endian 64-bit floats, with both triangles.                                |
 | =hill_true=      | boolean | =false=  | Ask for true-surface curvature in the fluctuation determinant. Read [[file:limitations.org][limitations]] first. |
 | =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with its keys above.                        |

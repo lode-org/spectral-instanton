@@ -20,6 +20,7 @@ use rgpot_core::engine::{
 use serde::{Deserialize, Serialize};
 
 use crate::bend::{softest_candidate, Candidate, OtherPairs, Pair, NEAR_SPLIT};
+use crate::gpridge_abi;
 use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::line;
 use crate::pes::unit_directions;
@@ -224,7 +225,7 @@ pub struct WorkflowConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurrogateConfig {
-    /// The gpridge C library, with C ABI 1.30 or newer.
+    /// The gpridge C library, with C ABI 2.0 or 1.30.
     pub library: PathBuf,
     /// Standard deviation of the energies, in hartree.
     #[serde(default)]
@@ -1591,6 +1592,7 @@ pub fn execute(
     }
     let geometry = read_geometry(&config.system)?;
     check_geometry(config, command, geometry.as_ref())?;
+    let _library = open_gpridge(config)?;
     let provenance = provenance();
     let mut report = WorkflowReport {
         schema_version: 1,
@@ -1626,6 +1628,21 @@ pub fn execute(
     crossover::mark_without_recommendation(config, command, &mut report.results);
     Remedies::of(config, report.hvp).add_to_report(&mut report);
     Ok(report)
+}
+
+/// The gpridge library of the run, opened before a surface so that a refused
+/// one costs no call. The process opens it again, and this one keeps it loaded.
+fn open_gpridge(config: &WorkflowConfig) -> Result<Option<libloading::Library>, SiError> {
+    if let Some(surrogate) = &config.surrogate {
+        return gpridge_abi::open(&surrogate.library, gpridge_abi::Uses::Hessians).map(Some);
+    }
+    match &config.pes {
+        #[cfg(feature = "gpridge")]
+        PesConfig::Gpridge { capi, .. } => {
+            gpridge_abi::open(capi, gpridge_abi::Uses::Model).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 fn run_surface(

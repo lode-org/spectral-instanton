@@ -39,6 +39,7 @@ use libloading::Library;
 use crate::carried::invariant_hessian;
 use crate::cold::{cold_ln_kappa_with_orbit, ColdOptions, ColdRate, ColdSystem};
 use crate::error::SiError;
+use crate::gpridge_abi;
 use crate::interpolated::{chebyshev_lobatto, ScatteredTable, Path};
 use crate::linalg::eigh;
 use crate::line::MolecularLine;
@@ -119,10 +120,6 @@ const SADDLE: usize = 0;
 /// `GPR_SUCCESS`.
 const SUCCESS: c_int = 0;
 
-/// The C ABI that has `gpr_hgp_t`.
-const ABI: (c_int, c_int) = (1, 30);
-
-type Check = unsafe extern "C" fn(c_int, c_int) -> c_int;
 type LastError = unsafe extern "C" fn() -> *const c_char;
 type Create = unsafe extern "C" fn(*const c_int, usize) -> *mut c_void;
 type Destroy = unsafe extern "C" fn(*mut c_void);
@@ -184,22 +181,13 @@ impl Process {
         let named = |error: libloading::Error| {
             SiError::runtime(format!("gpridge C API {}: {error}", path.display()))
         };
-        // SAFETY: the signatures are those of gpr/capi/gpridge_c.h, and the ABI
-        // check comes before every other call.
+        let library = gpridge_abi::open(path, gpridge_abi::Uses::Hessians)?;
+        // SAFETY: the signatures are those of gpr/capi/gpridge_c.h in the
+        // versions that `open` accepts.
         unsafe {
-            let library = Library::new(path).map_err(named)?;
             let last_error = *library
                 .get::<LastError>(b"gpr_last_error\0")
                 .map_err(named)?;
-            let check = *library.get::<Check>(b"gpr_abi_check\0").map_err(named)?;
-            if check(ABI.0, ABI.1) != SUCCESS {
-                return Err(SiError::runtime(format!(
-                    "the surrogate learns Hessians, which needs gpridge C ABI {}.{}: {}",
-                    ABI.0,
-                    ABI.1,
-                    message(last_error)
-                )));
-            }
             let create = *library.get::<Create>(b"gpr_hgp_create\0").map_err(named)?;
             let mut process = Self {
                 handle: std::ptr::null_mut(),
@@ -833,7 +821,7 @@ impl Pes for Learnt {
 /// Options of [`surrogate_ln_kappa`].
 #[derive(Clone, Copy, Debug)]
 pub struct SurrogateOptions<'a> {
-    /// The gpridge C library, with C ABI 1.30 or newer.
+    /// The gpridge C library, with C ABI 2.0 or 1.30.
     pub library: &'a FilePath,
     /// One label for each atom. Atoms of one element have the same.
     pub atom_types: &'a [i32],

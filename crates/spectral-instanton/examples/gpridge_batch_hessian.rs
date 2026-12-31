@@ -1,4 +1,4 @@
-//! Benchmark and verify TheochemUI/gpridge C ABI 1.18–1.26 integration:
+//! Benchmark and verify TheochemUI/gpridge C ABI integration:
 //! - `GprModelConfig::use_hssvd_backend` (trailing ABI 1.18+ field)
 //! - `GpCurvaturePes::hessian_batch` (`gpr_model_mean_hessian_batch_checked`, 11 args)
 //! - `GpCurvaturePes::hessian_trace_variance` (`gpr_model_hessian_trace_variance_checked`, 11 args)

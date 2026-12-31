@@ -256,6 +256,7 @@ mod dual;
 mod gp_local;
 #[cfg(feature = "gpridge")]
 mod gpridge;
+mod gpridge_abi;
 mod hill;
 mod hill_band;
 mod prefactor_cert;

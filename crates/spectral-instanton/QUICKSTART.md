@@ -414,12 +414,13 @@ replace xtb by changing only `pes.engine` and `pes.config`.
 
 ## Optional: a rate from few forces and Hessians
 
-**Needs:** the crate built with `--features gpridge`, the gpridge C library
-with C ABI 1.30 or newer, and the H + CH4 surface of the section above. Set
+**Needs:** the C library of [gpridge](https://github.com/TheochemUI/gpridge)
+2.0.0 to 2.2.0, and the H + CH4 surface of the section above. Set
 `surrogate.library` in the configuration to the path of the gpridge library.
+It is loaded when the run starts, so the crate needs no feature.
 
 ```sh
-cargo run --release --features gpridge --bin spectral-instanton -- \
+cargo run --release --bin spectral-instanton -- \
   rate examples/config/h-ch4-cbe-surrogate.toml
 ```
 
@@ -433,8 +434,8 @@ both settings.
 ## Optional: gpridge curvature
 
 **Needs:** the crate built with `--features gpridge`, and the gpridge C API
-shared library (`libgpr_optim.so`), which is a separate project and is not
-built or fetched by this repository.
+shared library (`libgpridge.so`) of version 1.0.0 to 2.2.0, which is a
+separate project and is not built or fetched by this repository.
 
 ```sh
 cargo build --release --bin spectral-instanton --features gpridge

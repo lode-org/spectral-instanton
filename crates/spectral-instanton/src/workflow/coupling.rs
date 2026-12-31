@@ -19,7 +19,7 @@ use serde::Serialize;
 use super::anharmonic::Rigid;
 use super::crossover::{self, counted, Formula, UniformCalls};
 use super::{
-    effective_temperature, row_is_refused, RateRecord, SurfaceSnapshot, WorkflowConfig,
+    effective_temperature, row_is_refused, vibrations, RateRecord, SurfaceSnapshot, WorkflowConfig,
     WorkflowReport, UNCERTAIN,
 };
 use crate::anharmonic::{noise_bar, PathSum};
@@ -59,17 +59,19 @@ pub struct CouplingSummary {
 }
 
 impl CouplingSummary {
-    /// The smaller of the two first orders, with its numerical error.
-    fn smaller(&self) -> Option<(f64, f64)> {
+    /// The smaller of the two first orders, with its numerical error. `held` is the part
+    /// of the whole that the rate has.
+    fn smaller(&self, held: f64) -> Option<(f64, f64)> {
         let along = (self.first_order?, self.numerical.unwrap_or(0.0));
-        Some(self.smaller_whole().unwrap_or(along))
+        Some(self.smaller_whole(held).unwrap_or(along))
     }
 
-    /// The whole first order where it is the smaller one.
-    fn smaller_whole(&self) -> Option<(f64, f64)> {
+    /// The whole first order without `held` where it is the smaller one.
+    fn smaller_whole(&self, held: f64) -> Option<(f64, f64)> {
         let along = (self.first_order?, self.numerical.unwrap_or(0.0));
         let whole = self.whole.zip(self.whole_numerical);
-        whole.filter(|whole| size(*whole) < size(along))
+        (whole.map(|(whole, error)| (whole - held, error)))
+            .filter(|whole| size(*whole) < size(along))
     }
 }
 
@@ -217,14 +219,16 @@ fn widen(row: &mut RateRecord) {
     let Some(summary) = &row.path_coupling else {
         return;
     };
-    let Some(smaller) = summary.smaller() else {
+    let held = vibrations::first_order_held(row);
+    let Some(smaller) = summary.smaller(held.unwrap_or(0.0)) else {
         return;
     };
     // The whole has the bend and the modes beside a rotation with their own potential,
-    // and what that does is in the bar already.
-    let known = [row.bend_left_out, crossover::soft_mode_shift(row)];
-    let known = known.into_iter().flatten();
-    let known = (summary.smaller_whole()).map_or(0.0, |_| known.map(f64::abs).sum());
+    // and what that does is in the bar already. `held` has the shift of these modes.
+    let shift = crossover::soft_mode_shift(row).filter(|_| held.is_none());
+    let known = [row.bend_left_out, shift].into_iter().flatten();
+    let known =
+        (summary.smaller_whole(held.unwrap_or(0.0))).map_or(0.0, |_| known.map(f64::abs).sum());
     let part = (new_part(row, size(smaller)) - known).max(0.0);
     if let Some(summary) = &mut row.path_coupling {
         summary.bar = Some(part);
@@ -241,7 +245,8 @@ fn mark(row: &mut RateRecord) {
         return;
     };
     let what = "what the motion along the path and the one across it do to each other";
-    let text = match summary.smaller() {
+    let held = vibrations::first_order_held(row).unwrap_or(0.0);
+    let text = match summary.smaller(held) {
         Some(change) if size(change) <= LARGEST => return,
         Some((change, _)) => format!(
             "this rate is uncertain: it leaves out {what}. To first order that changes ln kappa by \

@@ -8,9 +8,9 @@ use serde::Serialize;
 use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
-    surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
-    SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
-    FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
+    surface_takes_bend, vibrations, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal,
+    SurfaceSnapshot, SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport,
+    BEND_UNFINISHED, FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
 use crate::bend::{OtherPairs, HARTREE_TO_WAVENUMBER, NEAR_SPLIT, UNFINISHED};
 use crate::cold::{CountedPes, OTHER_ROTORS};
@@ -58,6 +58,10 @@ pub struct CrossoverSummary {
     /// The path from the saddle out to the separate species. `null` where every
     /// row is too warm for it, or without a level of the reactants.
     pub path: Option<PathSummary>,
+    /// The vibrations of the saddle, with the integrals over the ones softer than the
+    /// barrier.
+    #[serde(skip)]
+    pub(super) loose: Option<Result<LooseModes, String>>,
 }
 
 /// The path that gives the wave beside the barrier. Its calls are among
@@ -467,8 +471,9 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         }
         _ => (row.ln_kappa?, row.stopping_bar.total),
     };
-    let moved = soft_mode_shift(row);
+    let moved = soft_mode_shift(row).or(vibrations::shift(row));
     let best = row.recommended.as_ref();
+    let numerical = numerical.map(|bar| bar + vibrations::numerical(row));
     Some(Estimate {
         ln_kappa: match (moved, best) {
             (Some(_), Some(best)) => best.ln_kappa,
@@ -834,6 +839,7 @@ pub(super) fn add_uniform<P: Pes>(
                     .and_then(LooseModes::turn);
             }
         }
+        summary.loose = Some(loose.map_err(|error| error.to_string()));
     }
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);
@@ -1035,6 +1041,11 @@ fn borrowed(size: &Result<f64, String>) -> Result<f64, &str> {
     size.as_ref().map(|size| *size).map_err(String::as_str)
 }
 
+/// Whether the bar of the recommended rate has what every soft mode does at the saddle.
+pub(super) fn bar_has_soft_modes(row: &RateRecord) -> bool {
+    rests_on_uniform(row) && matches!(needed_part(row), Some(Ok(_)))
+}
+
 /// Whether the row recommends a rate whose bar has the part of the soft modes.
 fn rests_on_uniform(row: &RateRecord) -> bool {
     let best = row.recommended.as_ref();
@@ -1088,7 +1099,7 @@ fn own_potential(row: &RateRecord) -> Option<Result<[f64; 2], &str>> {
         OwnPotential::Beside(found) => found,
         OwnPotential::All { every, single } => {
             let estimate = row.bend_estimate.as_ref();
-            let looked = row.straightening.is_some() || row.bend.is_some() || estimate.is_some();
+            let looked = has_looked_for_bend(row);
             let measured = row.straightening.is_some()
                 || over_soft_mode(row).is_some()
                 || estimate.is_some_and(|bend| bend.shift.is_some());
@@ -1104,8 +1115,14 @@ fn own_potential(row: &RateRecord) -> Option<Result<[f64; 2], &str>> {
     (!still).then(|| found.as_ref().copied().map_err(String::as_str))
 }
 
+/// Whether another part of the row has the degenerate pairs, so that they are not in
+/// [`own_potential`].
+pub(super) fn has_looked_for_bend(row: &RateRecord) -> bool {
+    row.straightening.is_some() || row.bend.is_some() || row.bend_estimate.is_some()
+}
+
 /// Whether the configuration names a rotation, and the potential is that beside it.
-fn names_rotation(row: &RateRecord) -> bool {
+pub(super) fn names_rotation(row: &RateRecord) -> bool {
     let found = row
         .uniform
         .as_ref()
@@ -1184,7 +1201,7 @@ fn move_with_soft_modes(row: &mut RateRecord) {
 }
 
 /// The pairs of modes that can be the bend and that the rate of the row has harmonic.
-fn other_pairs(row: &RateRecord) -> Option<&OtherPairs> {
+pub(super) fn other_pairs(row: &RateRecord) -> Option<&OtherPairs> {
     let made = (row.bend.as_ref()).and_then(|bend| bend.other_pairs.as_ref());
     made.or_else(|| row.bend_estimate.as_ref()?.other_pairs.as_ref())
 }
@@ -1364,8 +1381,11 @@ pub(super) fn mark_wide_bars(rows: &mut [RateRecord]) {
         let Some(bar) = best.bar else {
             continue;
         };
-        // The other soft modes move the rate without tunnelling by the same.
-        let moved = soft_mode_shift(row);
+        // The vibrations move the rate without tunnelling by the same.
+        let moved = match (soft_mode_shift(row), vibrations::shift(row)) {
+            (None, None) => None,
+            (soft, all) => Some(soft.unwrap_or(0.0) + all.unwrap_or(0.0)),
+        };
         let tunnelling = best.ln_kappa - moved.unwrap_or(0.0);
         let why = if bar > tunnelling.abs().max(1.0) {
             match moved {

@@ -306,6 +306,7 @@ pub mod golden_workflow;
 mod fast_modes;
 mod degenerate_pair;
 mod loose_modes;
+mod vibration_shift;
 mod lower_adiabatic;
 mod mean_field;
 pub mod spin_boson;

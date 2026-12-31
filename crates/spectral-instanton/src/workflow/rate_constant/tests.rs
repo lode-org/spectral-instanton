@@ -1312,7 +1312,7 @@ fn the_rate_constants_count_the_orbits_of_each_saddle() {
 mod cbe {
     use super::*;
     use crate::cbe::{cbe_test_guard, locate_cbe_library};
-    use crate::workflow::{execute, PesConfig};
+    use crate::workflow::{execute, Formula, PesConfig};
 
     /// Table V of `doi:10.1063/1.4996339` lists the instanton rate constants;
     /// the harmonic ones are from a separate program on the same surface.
@@ -1343,11 +1343,14 @@ mod cbe {
             assert!((k.harmonic_tst.value / harmonic - 1.0).abs() < 0.005);
             let plain = k.plain_instanton.expect("plain instanton");
             assert!((plain.value / instanton - 1.0).abs() < 0.05);
-            // The modes softer than the barrier move only the recommended rate.
+            // The vibrations of the saddle and of methane move only the recommended rate.
             let uniform = row.uniform.as_ref().expect("uniform rate");
             let shift = uniform.soft_mode_shift.expect("shift");
             assert!((0.0..0.1).contains(&shift), "{shift}");
-            let unmoved = k.recommended.expect("recommended").value * (-shift).exp();
+            let of_all = (row.vibration_shift.as_ref()).and_then(|own| own.shift);
+            let of_all = of_all.expect("shift of all vibrations");
+            assert!(of_all.abs() < 0.05, "{of_all}");
+            let unmoved = k.recommended.expect("recommended").value * (-shift - of_all).exp();
             assert!(unmoved <= plain.value * (1.0 + 1.0e-9));
         }
         // Quantum dynamics on the same surface, `doi:10.1021/jp911880u`.
@@ -1381,5 +1384,35 @@ mod cbe {
         assert!((reaction.barrier_kcal_mol - 15.01).abs() < 0.01);
         assert_eq!(reaction.symmetry_factor, 4.0);
         assert_eq!(reaction.left_out.len(), 3);
+    }
+
+    /// In the plane of the reaction and the stretch of 1833 cm-1 the exact rate is 0.27 to
+    /// 0.37 below the harmonic one in `ln k`, and the first order has at most 0.16 of that.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_bar_of_h_ch4_above_600_k_holds_the_exact_rate_in_a_plane() {
+        let _serial = cbe_test_guard();
+        let example = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples/config/h-ch4-cbe-rate-constant.toml");
+        let mut config = WorkflowConfig::from_path(&example).expect("example configuration");
+        config.pes = PesConfig::Cbe {
+            library: locate_cbe_library().expect("libcbe"),
+        };
+        config.temperatures = vec![700.0, 850.0, 1000.0, 1300.0];
+        let report = execute(&config, WorkflowCommand::Rate).expect("rates");
+        for (row, expected) in report.results.iter().zip([-0.029, -0.021, -0.011, 0.012]) {
+            let own = row.vibration_shift.as_ref().expect("a shift");
+            let shift = own.shift.expect("a shift");
+            let best = row.recommended.as_ref().unwrap();
+            // The integral over the bend has a part of it already.
+            if best.formula == Formula::Uniform {
+                assert!((shift - expected).abs() < 3.0e-3, "{shift} {expected}");
+            }
+            let bar = best.bar.unwrap();
+            assert!(bar > 0.37 + shift.abs(), "{bar}");
+        }
     }
 }

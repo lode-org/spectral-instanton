@@ -43,6 +43,7 @@ use crate::error::SiError;
 use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
 use crate::spectral::{principal_inertia, ExternalMotion};
+use crate::vibration_shift::{own_first_order, pair_first_order};
 
 /// Action of a step over `ħ`, `π ω s²`.
 const STEP: f64 = 0.25;
@@ -120,6 +121,18 @@ pub(crate) struct LooseModes {
     /// The same with the derivatives of one short step, where the others come from
     /// several.
     short: Option<Box<LooseModes>>,
+}
+
+/// One mode softer than the barrier, or a degenerate pair, with its own integral.
+#[derive(Clone, Debug)]
+pub(crate) struct Held {
+    /// Places among [`LooseModes::vibrations`].
+    pub at: Vec<usize>,
+    pub curvature: f64,
+    /// Change of `ln κ` by the integral.
+    pub shift: f64,
+    /// First order of the derivatives behind it.
+    pub first_order: f64,
 }
 
 /// The modes beside a coordinate that a rate is integrated over.
@@ -559,6 +572,48 @@ impl LooseModes {
     /// Whether a degenerate pair is among the modes.
     pub fn has_pair(&self) -> bool {
         self.modes.iter().any(|mode| mode.plane.is_some())
+    }
+
+    pub fn barrier_frequency(&self) -> f64 {
+        self.omega
+    }
+
+    /// Curvature and mass-weighted direction of every mode, the unstable one among them.
+    pub fn vibrations(&self) -> &Paired {
+        &self.all
+    }
+
+    /// Every mode with its integral at `beta`, from the set of derivatives that
+    /// [`Self::shift_alone`] takes.
+    pub fn held(&self, beta: f64) -> Result<Vec<Held>, SiError> {
+        let of = |set: &Self| -> Result<Vec<Held>, SiError> {
+            (set.modes.iter())
+                .map(|mode| {
+                    let omega = mode.curvature.sqrt();
+                    let first_order = match mode.plane {
+                        Some(_) => pair_first_order(omega, mode.cubic, mode.quartic, beta),
+                        None => own_first_order(omega, mode.cubic, mode.quartic, beta),
+                    };
+                    Ok(Held {
+                        at: mode.at.iter().flatten().copied().collect(),
+                        curvature: mode.curvature,
+                        shift: finite(mode.quantum_shift(beta))?,
+                        first_order: finite(first_order)?,
+                    })
+                })
+                .collect()
+        };
+        let own = of(self)?;
+        let Some(short) = &self.short else {
+            return Ok(own);
+        };
+        let short = of(short)?;
+        let size = |all: &[Held]| all.iter().map(|one| one.shift.abs()).sum::<f64>();
+        Ok(if size(&short) > size(&own) {
+            short
+        } else {
+            own
+        })
     }
 
     /// Of two sets of derivatives it is the larger one, and the size then holds the

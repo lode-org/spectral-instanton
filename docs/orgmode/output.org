@@ -436,8 +436,8 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =stiff_vibrations= | What the vibrations in which the path never moves add beyond first order, see below. Null below 0.01, next to the crossover, above it and with an internal rotation. |
 | =stiff_first_order= | Their part of =correction=, as far as it acts on the path. |
 | =ln_kappa= | =formula_ln_kappa + integrated_mode + correction + stiff_vibrations=. Null where a size is above its limit, where =reactant_level.shift= changes the recommended rate, and where =straightening.shift= does. |
-| =ln_kappa_bar= | The numerical bar of =ln_kappa=: the error of the calculation only. The error to expect is this and =bar.next_order= together, which is usually many times larger. |
-| =ln_kappa_bar_leaves_out= | Says that =ln_kappa_bar= has no part for the higher orders. Null without that bar. |
+| =ln_kappa_bar= | The error of =ln_kappa=: =ln_kappa_numerical_bar= and =bar.next_order= together. It is an estimate and no bound, see [[file:limitations.org][the limitations]] for how often it is too small. Null where the numerical error is not known, where the stiff vibrations beyond first order could not be calculated, and where =resonance= is present without its =curvature=. =warning= names the last two. |
+| =ln_kappa_numerical_bar= | The error of the calculation of =ln_kappa= only. It is usually many times smaller than what the higher orders add. |
 | =warning= | Which size is above its limit, or that the row is below 0.6 of the crossover temperature, see below. Null does not mean that the first order is enough. |
 | =path=, =path_of_integrated_mode=, =reactants= | First order of the orbit, the first order of what is integrated, which is taken off, and that of each reactant at the temperature of the row. Next to the crossover the reactants are taken off at the temperature of each orbit and barrier top. There =path= and =saddle= are null if the integral has no value before the reactants are taken off. |
 | =saddle=, =crossover_shape= | Only at =β/β_c= up to 1.5: what the barrier top adds, and how much of =correction= replaces the shape of the orbits that the uniform formula continues past the crossover. |
@@ -453,7 +453,7 @@ Present with the table =[anharmonic]=, null otherwise. The correction stands her
 | =beads= | Change at the last doubling of the beads, and at the last doubling of the times along the path at which the surface is differentiated. |
 | =step= | Error of the correction by the difference step of the third and fourth derivatives: its change with the shorter of the two steps alone, or with twice both steps at the barrier top and in the reactants, whichever is larger. Next to the crossover it goes through the integral over the energy like the noise, so each row has its own. Zero where the surface gives these derivatives itself. See below for surfaces without fourth derivatives. |
 | =noise= | What noise in the forces leaves open where the Hessian-vector products are differences of forces: four times its typical effect on the correction. The noise is measured at every time along the path. Zero where the surface gives its third and fourth derivatives itself. |
-| =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction, and =resonance.curvature= and =bar.stiff_vibrations= on top of it. |
+| =next_order= | An estimate of what the higher orders add: the size of the largest part of the correction, and =resonance.curvature= and =bar.stiff_vibrations= on top of it. Without an integral over the bend there is no =resonance.curvature=, and with an internal rotation neither =zero_point_push= nor =stiff_vibrations= is in it. |
 | =stiff_vibrations= | A quarter of =stiff_vibrations=, for what that term leaves out. It is in =next_order=. |
 | =resummation= | Next to the crossover, what =e^g= differs from =1 + g=. |
 | =zero_point_push= | How much of the first order is the push of the zero-point energy across the path on the path. |
@@ -694,7 +694,7 @@ anharmonic_formula, anharmonic_formula_ln_kappa,
 anharmonic_integrates, anharmonic_integrated_mode, anharmonic_crossover_shape,
 anharmonic_path, anharmonic_path_of_integrated_mode, anharmonic_saddle,
 anharmonic_reactants, anharmonic_largest_mode,
-anharmonic_ln_kappa, anharmonic_ln_kappa_bar,
+anharmonic_ln_kappa, anharmonic_ln_kappa_bar, anharmonic_ln_kappa_numerical_bar,
 anharmonic_warning, anharmonic_refusal
 #+end_src
 

@@ -262,6 +262,7 @@ fn first_order(out: &mut String, rows: &[(f64, &AnharmonicSummary)]) {
         "numerical error",
         "estimate of the next order",
         "corrected ln kappa",
+        "its error",
     ];
     if stiff {
         heads.insert(AFTER_CORRECTION, "stiff vibrations");
@@ -293,6 +294,7 @@ fn first_order(out: &mut String, rows: &[(f64, &AnharmonicSummary)]) {
             size(own.bar.numerical),
             size(own.bar.next_order),
             signed(own.ln_kappa),
+            size(own.ln_kappa_bar),
         ];
         if stiff {
             cells.insert(AFTER_CORRECTION, signed(own.stiff_vibrations));
@@ -316,7 +318,8 @@ fn first_order(out: &mut String, rows: &[(f64, &AnharmonicSummary)]) {
             out,
             "The estimate of the next order is the size of the largest part of the first one, and on \
              a curved path what the orbit can miss of its corners on top. It is not a bound. The \
-             numerical error is that of the calculation only and says nothing about the higher orders.",
+             error of the corrected ln kappa holds it and the numerical error, and there is none \
+             where a part of the estimate is not known.",
         );
         line(out, "The correction is the sum of:");
         aligned(out, &parts);
@@ -437,6 +440,7 @@ mod tests {
             own.correction = Some(0.25);
             own.stiff_vibrations = stiff_vibrations;
             own.ln_kappa = Some(ln_kappa);
+            own.ln_kappa_bar = Some(0.375);
             own
         };
         let table = |rows: &[&AnharmonicSummary]| {
@@ -457,7 +461,7 @@ mod tests {
         let with = table(&[&moved, &quiet]);
         assert_eq!(with[0][4..6], ["correction", "stiff vibrations"]);
         assert_eq!(with[1][4..6], ["+0.2500", "+0.3000"]);
-        assert_eq!(with[1].last().expect("a cell"), "+12.9500");
+        assert!(with[1].ends_with(&["+12.9500".to_string(), "0.3750".to_string()]));
         assert_eq!(with[2][4..6], ["+0.2500", "-"]);
         let without = table(&[&quiet]);
         assert_eq!(without[0].len(), with[0].len() - 1);

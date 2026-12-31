@@ -393,6 +393,27 @@ fn a_lowered_barrier_has_the_push_in_its_rate() {
     );
 }
 
+#[test]
+fn only_a_large_fall_that_grows_is_fast() {
+    // `c` of the Eckart barrier is steady.
+    for (size, growth, is_fast) in [
+        (40.0, 1.0, false),
+        (40.0, 1.2, true),
+        (20.0, 1.2, false),
+        (31.0, 1.09, false),
+    ] {
+        let mut orbits = eckart(12.0, 0.4);
+        for orbit in &mut orbits {
+            let grown = if orbit.ratio > 1.3 { growth } else { 1.0 };
+            orbit.action_gap = size * grown * (orbit.ratio - 1.0).powi(2) / orbit.ratio;
+        }
+        assert_eq!(family_of(orbits).falls_fast(), is_fast, "{size} {growth}");
+    }
+    let mut lost = eckart(40.0, 0.4);
+    lost.remove(1);
+    assert!(!family_of(lost).falls_fast());
+}
+
 fn family_of(orbits: Vec<OwnOrbit>) -> CrossoverFamily {
     let system = ColdSystem {
         masses: &[1.0; 3],

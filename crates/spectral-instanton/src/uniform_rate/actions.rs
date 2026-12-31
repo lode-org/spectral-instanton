@@ -33,6 +33,12 @@ const LARGEST_BAR: f64 = 3.0;
 /// Multiple of its distance from the rate over the energies that the bar of a rate
 /// from the fit gets.
 const DISTANCE_MARGIN: f64 = 2.0;
+/// The action of the orbits falls below the barrier by `c (ρ-1)²/ρ`, with a steady `c`
+/// on a barrier of the usual shape. Above this `c` at the first orbit, together with
+/// this growth of it down to the second, the integral over a lowered barrier was 0.4 to
+/// 0.5 too low, on both of two barriers. One of 1739 random ones is beyond the two.
+const FAST_FALL: f64 = 30.0;
+const FAST_GROWTH: f64 = 1.1;
 const NODES: usize = 16;
 /// Exponent below the largest one at which the integral ends.
 const NEGLIGIBLE: f64 = 45.0;
@@ -349,6 +355,21 @@ impl CrossoverFamily {
             zero_point_push: 0.0,
             neighbours_plain: None,
         })
+    }
+}
+
+impl CrossoverFamily {
+    /// Whether the orbits fall away from the top of the barrier much faster than its
+    /// shape there says, see [`FAST_FALL`].
+    pub(crate) fn falls_fast(&self) -> bool {
+        let fall = |from: f64| {
+            let orbit = self.orbits.iter().find(|orbit| orbit.is_at(1.0 + from))?;
+            Some(orbit.action_gap * orbit.ratio / (orbit.ratio - 1.0).powi(2))
+        };
+        match (fall(FAMILY[0]), fall(FAMILY[1])) {
+            (Some(first), Some(second)) => first > FAST_FALL && second > FAST_GROWTH * first,
+            _ => false,
+        }
     }
 }
 

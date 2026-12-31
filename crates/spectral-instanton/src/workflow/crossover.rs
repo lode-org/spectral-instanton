@@ -211,6 +211,10 @@ pub struct UniformSummary {
     /// orbit of the row alone.
     #[serde(skip)]
     pub shared: bool,
+    /// Whether the integral over the energies is left out for
+    /// [`CrossoverFamily::falls_fast`].
+    #[serde(skip)]
+    pub falls_fast: bool,
     /// The part of the bar for the soft modes, until [`settle`] puts it into the
     /// bars. No formula is chosen by it either.
     #[serde(skip)]
@@ -726,6 +730,7 @@ pub(super) fn add_uniform<P: Pes>(
             ..UniformCalls::default()
         };
         let mut own = None;
+        let mut falls_fast = false;
         let mut off_closer = false;
         let mut shared = true;
         let mut over = None;
@@ -829,12 +834,13 @@ pub(super) fn add_uniform<P: Pes>(
                 .and_then(|family| {
                     let read = of_family(family, CrossoverFamily::over_energies).ok()?;
                     let is_lowered = family.softens().ok()?;
+                    falls_fast = is_lowered && family.falls_fast() && !read.0.is_narrow();
                     (rate.is_ok() || read.0.is_narrow()).then_some((read, is_lowered))
                 });
             if let Some(((other, products, noise), is_lowered)) = of_energies {
                 let (held, taken) = match rate {
                     Ok((found, own_products, own_noise)) => {
-                        let (held, taken) = found.beside(other, is_lowered);
+                        let (held, taken) = found.beside(other, is_lowered && !falls_fast);
                         let rest = if taken {
                             (products, noise)
                         } else {
@@ -893,6 +899,7 @@ pub(super) fn add_uniform<P: Pes>(
         if let Some(uniform) = &mut row.uniform {
             uniform.own = own;
             uniform.shared = shared;
+            uniform.falls_fast = falls_fast;
             uniform.force_jump = force_jump;
             uniform.across_lost = across_lost.filter(|_| source.0 == UniformSource::Orbits);
         }
@@ -1255,7 +1262,11 @@ impl Step {
         let colder = own.uniform().ok()?;
         let of_energies = family.and_then(|family| {
             let rate = family.over_energies(HOTTER * family.beta_c).ok()?;
-            Some((rate, family.softens().ok()?))
+            let is_lowered = family.softens().ok()?;
+            Some((
+                rate,
+                is_lowered && !(family.falls_fast() && !rate.is_narrow()),
+            ))
         });
         let hotter = hotter.unwrap_or(colder);
         let hotter = of_energies.map_or(hotter, |(other, is_lowered)| {
@@ -1755,7 +1766,22 @@ pub(super) fn mark_wide_bars(rows: &mut [RateRecord]) {
         });
         row.status = UNCERTAIN;
     }
+    let left_out = |row: &&mut RateRecord| {
+        row.status == UNCERTAIN && row.uniform.as_ref().is_some_and(|own| own.falls_fast)
+    };
+    for row in rows.iter_mut().filter(left_out) {
+        row.warning = Some(match row.warning.take() {
+            Some(other) => format!("{other}. {FALLS_FAST}"),
+            None => FALLS_FAST.to_string(),
+        });
+    }
 }
+
+/// Why a row with [`UniformSummary::falls_fast`] has the wide bar.
+const FALLS_FAST: &str = "The action of the orbits falls much faster below the crossover \
+                          temperature than the top of the barrier says. On two model barriers \
+                          like that the integral over the energies was 0.4 to 0.5 too low in ln \
+                          kappa with too small a bar, so this row does not have it";
 
 /// Why the rate of a row that is integrated in place of the plain one has no error
 /// for the path. The bar of the integral is `stopping_bar.total`.
@@ -2560,6 +2586,28 @@ pub(super) mod tests {
                 close(best.bar.expect("a bar"), moved.bar.total() + apart);
                 assert_eq!((moved.bar.continuation, moved.bar.numerical), (0.0, 0.25));
             }
+        }
+    }
+
+    #[test]
+    fn an_uncertain_row_names_the_fast_fall_of_the_orbits() {
+        for (bar, falls_fast, is_named) in
+            [(5.5, true, true), (5.5, false, false), (1.0, true, false)]
+        {
+            let mut own = row(22.0, 0.0);
+            own.recommended = Some(Recommendation {
+                bar: Some(bar),
+                ..best(Formula::Plain, 22.0)
+            });
+            own.uniform = Some(UniformSummary {
+                falls_fast,
+                ..UniformSummary::default()
+            });
+            mark_wide_bars(std::slice::from_mut(&mut own));
+            let named = own
+                .warning
+                .is_some_and(|warning| warning.contains(FALLS_FAST));
+            assert_eq!(named, is_named, "{bar} {falls_fast}");
         }
     }
 

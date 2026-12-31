@@ -10943,7 +10943,14 @@ mod tests {
         assert_eq!(count, 3);
         assert!(warning.contains("an image of the minimum is"), "{warning}");
         assert!(warning.contains("up to 3 times too large"), "{warning}");
-        assert_eq!(row(0.1), (1, None));
+        let (count, warning) = row(0.1);
+        let warning = warning.unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            warning.contains("takes the minimum to another well"),
+            "{warning}"
+        );
+        assert!(!warning.contains("times too large"), "{warning}");
     }
 
     /// The deuterium atom is on the long bond, so only the crossing where it leaves is certain. The

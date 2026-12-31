@@ -801,8 +801,7 @@ mod tests {
         assert_eq!(ln_of_wells(&[Image::UNKNOWN], 1.0), 2.0_f64.ln());
     }
 
-    /// The other values are from second differences on 1501 points and, for a quantum of 60, from a
-    /// basis with twice the points and the momentum.
+    /// The other values are from second differences on 6001 points.
     #[test]
     fn two_stiff_wells_have_the_levels_of_another_program() {
         for (quantum, height, expected) in [
@@ -961,6 +960,30 @@ mod tests {
         let (counts, energy) = count(0.03, 0.8);
         assert_eq!(counts, (6, 2));
         assert!((DOUBTFUL_WELL..SAME_WELL).contains(&energy.unwrap()));
+    }
+
+    /// One hydrogen atom is higher than the two others, so there are two more wells, each with a
+    /// mirror image that is the same. Together they have more than twice the partition function of
+    /// one when the way between them is stiff, and less when it is soft.
+    #[test]
+    fn a_well_that_does_not_count_as_the_minimum_has_an_error() {
+        let minimum = methoxy([(-0.6, 0.0), (-0.7, 120.0), (-0.7, 240.0)]);
+        let masses = [12.0, 16.0, LIGHT, LIGHT, LIGHT];
+        let found = around(&minimum, 0.3, &masses, &minimum);
+        assert_eq!(found.links[1].len(), 2);
+        let image = found.links[1][0];
+        assert!(image.energy > SAME_WELL && image.energy < 2.0 * SAME_WELL);
+        assert!((image.frequency / (0.3 / AMU_TO_AU).sqrt() - 1.0).abs() < 1e-9);
+        let (error, energy) = found.ln_of_other_wells(1.0 / image.energy);
+        assert!(error > 1.0, "{error}");
+        assert!((energy / image.energy - 1.0).abs() < 1e-9);
+        assert!(found.ln_of_wells(1.0 / image.energy) < 1e-9);
+
+        // Heavy atoms at a high temperature are classical.
+        let found = around(&minimum, 0.3, &[1e6; 5], &minimum);
+        let (error, _) = found.ln_of_other_wells(1.0 / image.energy);
+        let known = 2.0 * (2.0 / (1.0 + libm::erf(0.5))).ln();
+        assert!((error - known).abs() < 1e-3, "{error} {known}");
     }
 
     /// Molecules along `z`, each atom with its height, its distance from the axis and its angle.

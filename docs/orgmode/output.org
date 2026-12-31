@@ -452,7 +452,7 @@ The object is null when the crossover temperature was not found. =crossover.refu
 [[file:limitations.org][Limitations]] says what this bar covers and what it does not.
 
 ** =anharmonic=
-Present with the table =[anharmonic]=, null otherwise. The correction stands here only: neither =ln_kappa= of the row nor =recommended= nor a rate constant contains it. =recommended.bar= is at least as large as the correction, and as the first order of the reactants alone: the two cancel in part, and each is as large as what a rate without them can miss. Where the orbits give no correction, the first order of the path at the orbit nearest in temperature takes its place. The bars of the rate constants follow it.
+Present with the table =[anharmonic]=, null otherwise. The correction stands here only: neither =ln_kappa= of the row nor =recommended= nor a rate constant contains it. =recommended.bar= is at least 1.25 times the correction, because the rate leaves out the orders after the first too. It is also at least as large as the first order of the reactants alone: the two cancel in part, and each is as large as what a rate without them can miss. Where the orbits give no correction, the first order of the path at the orbit nearest in temperature takes its place. The bars of the rate constants follow it.
 
 | Field | Meaning |
 |-------+---------|

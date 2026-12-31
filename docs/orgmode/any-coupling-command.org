@@ -79,6 +79,8 @@ For two or three coordinates with higher powers and one well the golden rule is 
 
 For all other states with higher powers the rate stays the instanton. Its error is 10 % and twice what the instanton leaves out for the quadratic surfaces at the hop. These surfaces have the size of that part, but not its value. When they have no integral for this path, the error has a factor of 2 in its place, and =warning= says so.
 
+*Two coupled coordinates with an open product* have the rate from the [[file:golden-rule-command.org::*Two coordinates from their outgoing waves][outgoing waves]], see [[*What comes back from an open product][below]].
+
 What the [[file:golden-rule-command.org][golden-rule command]] finds out about the same path counts here as well. The distance of the instanton from the exact rate on the line of the path, or from the levels of a bound product, is in the error, and the error is at least that of the row there. Where that is an [[file:golden-rule-command.org::*Estimate without an exact rate][estimate]], it has the ratio on the line already, so the larger one of the two counts and not their sum. A row that is =approximate= there is =approximate= here, with the same =warning=, and one that is refused there has no rate here. What comes from there can make the whole error larger than 0.5. The row is =approximate= then and keeps its rate, as it does in the golden-rule command.
 
 A [[file:golden-rule-command.org::*Check of a rate without an exact one][path that rests in the product]] has no error there when the levels give no rate, and none here. The row is =approximate= with null for =log10_error=, and =warning= says how far such rates were off in known cases: from 6.4 times too low to 4.3 times too high. The other parts of =errors= stay. What is known about the error can still refuse the rate.
@@ -95,6 +97,25 @@ Two sets of wells drawn after the program was finished are the test. They have h
 The bar of the instanton was 0.04, and its largest distance was 0.17 in the first set and 0.26 in the second. The integral of the second set depends on its end: with a sharp end at half a period, 7 of the 162 rates are outside.
 
 In 56 wells with powers up to the fourth in one coordinate, the exact levels give the function. Where it falls below a tenth within half a period, 1 of 43 rates is outside its error bar. *Where it does not, 3 of 13 are outside, by up to 0.54 with a bar of 0.14.* Such rows have the warning, and their rate is no more than a guide.
+
+** What comes back from an open product
+The product can have a well behind the crossing, and a part of the system then comes back from the pass out of it. The instanton and the levels leave this out, and the formula above goes on from them. In a random model with two coordinates at 200 K they give 15 times the exact rate, with an error of a factor of 1.2. The [[file:golden-rule-command.org::*Two coordinates from their outgoing waves][outgoing waves]] of the golden-rule command have this part. They have it to the lowest order in the coupling, and $k_\mathrm{BO}$ does not have it at all. So the =adiabatic_weight= $w$ decides:
+
+- *Up to $w$ = 0.01* the row has the rate from the outgoing waves times the square of the coupling factor. =golden_rule_method= is =outgoing-waves=. The error in $\ln k$ is that of these waves, twice the next order in the coupling and 10 $w$, and it is all in =golden_rule= of =errors=.
+- *The next order* is =next_order_in_coupling=. The coupling shifts the levels of the reactant, changes their widths and mixes them, and the sizes of all these parts are added. A level of the reactant next to a narrow one of the product makes it large at a coupling that is small otherwise. Above 0.1 the row keeps the rate and the error, but it is =approximate= with a =warning=.
+- *Above $w$ = 0.01* the row has the rate of the formula and is =approximate=. The =warning= has the factor between the exact golden rule and that of the row. When this factor is larger than the error of the row's own golden rule, =log10_error= is null.
+- *Without these waves* the row is as before. With =outgoing_waves = false= in =[model]= the =warning= says that nothing has checked what comes back.
+
+*Test.* The exact rate at any coupling comes from a separate program: the levels of the reactant that decay into the waves of the product and are coupled to each other through them, to all orders. The rule was fixed before 22 random models at 300, 200 and 150 K were drawn, with couplings of 1e-5 to 3e-3 hartree and eight models with a narrow level of the product next to one of the reactant.
+
+| =adiabatic_weight= | Rows | =ok= and inside the error | =ok= and outside | =approximate= | Refused |
+|--------------------+------+---------------------------+------------------+---------------+---------|
+| up to 0.01         | 38   | 32                        | 0                | 6             | 0       |
+| above 0.01         | 28   | 0                         | 0                | 24            | 4       |
+
+- *What the formula had:* without the outgoing waves 6 rows up to 0.01 were =ok=, all right, and all of them stay =ok=. Five of the =approximate= rows there have a next order above 0.1. Their rates are 1.6 to 8 times too high, and the error holds the exact one.
+- *The price:* above 0.01 seven rows were =ok= and right, and they are =approximate= now.
+- *Not tested:* models whose exact rate takes too long. In the draw these were 43.
 
 ** Fast modes
 The lower adiabatic surface holds for modes that are slower than the electron. A faster one follows each state for itself, and only makes the coupling smaller by the overlap of its two wells. A Debye bath, or one with a strong friction, has a tail of such modes. With them in the surface the rate is too large: for a Debye bath with a reorganization energy of 40 $k_B T$ and a frequency of 1 $k_B T / \hbar$ it was 3.6 times too large at a coupling of 3.16 $k_B T$, and it grew with the number of modes.
@@ -393,12 +414,13 @@ The exit status and the first fields are those of the other models below, and =s
 | Field                                        | Meaning                                                                                        |
 |----------------------------------------------+------------------------------------------------------------------------------------------------|
 | =temperature_k=, =coupling_factor=           | The row.                                                                                       |
-| =status=                                     | =ok=, =refused=, or =approximate= for a rate over a low barrier with an error above 0.5, where the count of [[*The error of the rate][wide levels]] decides, where [[*A crossing next to a barrier][paths merge]] or a well that the file does not list can change the rate by more than a tenth, and when the golden rule of a molecule or of a file with several coordinates is. |
+| =status=                                     | =ok=, =refused=, or =approximate= for a rate over a low barrier with an error above 0.5, where the count of [[*The error of the rate][wide levels]] decides, where [[*A crossing next to a barrier][paths merge]] or a well that the file does not list can change the rate by more than a tenth, when the golden rule of a molecule or of a file with several coordinates is, and when [[*What comes back from an open product][a part comes back]] at a coupling that is not weak. |
 | =coupling_cm1=, =coupling_over_kt=           | The coupling where the golden-rule path changes the state.                                     |
 | =rate_per_s=                                 | Joined rate in s⁻¹.                                                                            |
 | =log10_reduced_rate=, =log10_error=          | $\log_{10}(k \beta \hbar)$ and its estimated error. The error is null when the golden rule has none. |
-| =log10_golden_rule=, =golden_rule_method=    | The same for $k_\mathrm{GR}$, which is =exact=, from the =time-integral=, from the =instanton=, from the =levels= of two atoms or of coupled coordinates, or from the =state-sum= of three. |
+| =log10_golden_rule=, =golden_rule_method=    | The same for $k_\mathrm{GR}$, which is =exact=, from the =time-integral=, from the =instanton=, from the =levels= of two atoms or of coupled coordinates, from the =outgoing-waves= of two, or from the =state-sum= of three atoms. |
 | =correlation_return=                         | The part of the correlation function of the harmonic surfaces that comes back, for states from a file. |
+| =next_order_in_coupling=                     | The [[*What comes back from an open product][next order in the coupling]] over the rate. Only in a row from the outgoing waves, and not in CSV. |
 | =log10_lower_surface=                        | The same for $k_\mathrm{BO}(\Delta)$.                                                          |
 | =lower_surface_method=                       | =uniform-instanton=, =instanton= for the orbit alone, =barrier-top= for the integral over the unstable mode, =from-limit= for $k_\mathrm{BO}(0)$ and its change with the coupling, or =low-barrier= for a barrier below 2 $k_B T$. |
 | =log10_lower_surface_limit=                  | The same for $k_\mathrm{BO}(0)$.                                                               |

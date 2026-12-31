@@ -3983,6 +3983,8 @@ Two equal bends at the saddle, or two that only the isotopes of hydrogen set apa
 
 The command displaces each bend at four places of the orbit, by the width of its lowest state and by half of that, and lets the stiff modes come to rest. The forces and energies there give the quartic term $c$, and the second derivatives give the change $a$ of the free energy of all other modes with the squared amplitude. Between the places $c$ and $a$ follow a series of cosines in imaginary time. The sum over the states of the two bends along the orbit, with and without $c$ and $a$, gives the two sizes. Positive and negative values are summed apart, so nothing cancels.
 
+Name the two reactants in =[[rate_constant.reactants]]=, because a reactant can have two equal vibrations of its own below the bend: with their atoms the command takes the lowest pair that moves the reactants against each other, and without them the lowest pair, which can make this bar and the parts in =resonance= far too wide.
+
 Both are added to =recommended.bar= where =recommended.formula= is =plain=, =uniform= or =from-reactant-level=. =recommended.reason= has them, and names the keys that calculate the effect where there are any. With another formula, without an estimate and with =[internal_rotation]= the bar stays and the row is =uncertain=. The rate never changes. The bars become wide by this, see [[file:limitations.org][Limitations]].
 
 ** =bend_estimate=

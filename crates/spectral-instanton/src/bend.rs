@@ -61,6 +61,7 @@ use crate::cold::{
     cold_ln_kappa_from_uniform, cold_ln_kappa_with_orbit, system_motion, ColdOptions, ColdRate,
 };
 use crate::error::SiError;
+use crate::held_action::{self, Place, Slopes};
 use crate::node_hessians::{rigid_motions_are_free, NodeHessians};
 use crate::pes::{
     BernsteinOrbit, DirectionalProduct, EnclosedProduct, Pes, PesDeriv, Phase, TaylorRefusal,
@@ -206,7 +207,8 @@ pub enum GaussianOrbit {
 
 /// Parts of the error bar of [`BendRate::log_kappa`].
 ///
-/// `gaussian` is the stopping bar of [`BendRate::gaussian`]. Every
+/// `gaussian` is the stopping bar of [`BendRate::gaussian`], without a jump of the energy
+/// between the saddle and a bent orbit, which `energies` has. Every
 /// other part is an estimate from a change of one numerical setting, not a
 /// bound.
 #[derive(Clone, Copy, Debug)]
@@ -226,12 +228,21 @@ pub struct BendBar {
     /// exact integral does not depend on that choice. This one does, because it
     /// keeps the other modes Gaussian.
     pub coordinate: f64,
+    /// Change when the action along the bend comes from the forces and not from
+    /// the energies. A surface whose energy jumps at some bend has a large one.
+    pub energies: f64,
 }
 
 impl BendBar {
     /// Sum of the parts.
     pub fn total(&self) -> f64 {
-        self.gaussian + self.beads + self.radial + self.angular + self.cut + self.coordinate
+        self.gaussian
+            + self.beads
+            + self.radial
+            + self.angular
+            + self.cut
+            + self.coordinate
+            + self.energies
     }
 }
 
@@ -657,6 +668,9 @@ pub(crate) struct Ring<'p, P: Pes> {
     pub(crate) unsettled: Option<Unsettled>,
     /// Largest change of the logarithm of a weight by a last step.
     pub(crate) noise: f64,
+    /// By how much each integral over a ray moves when the action comes from its
+    /// slope.
+    misfits: Vec<f64>,
 }
 
 /// What a ring keeps to save calls of the surface.
@@ -791,6 +805,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             at_rest: Vec::new(),
             unsettled: None,
             noise: 0.0,
+            misfits: Vec::new(),
         }
     }
 
@@ -1117,6 +1132,12 @@ impl<'p, P: Pes> Ring<'p, P> {
             self.kept = kept;
         }
         Ok(weight)
+    }
+
+    /// Largest change of a rate when the actions along the rays come from their
+    /// slopes, see [`held_action::largest`].
+    fn largest_misfit(&self, reference: f64) -> f64 {
+        held_action::largest(&self.misfits, reference)
     }
 
     fn weight_of(&mut self, y: &[f64], frame: &Frame, held: bool) -> Result<Weight, SiError> {
@@ -1935,9 +1956,13 @@ impl<P: Pes> Ray<'_, '_, P> {
     /// Logarithm of the integrand over its value at the straight ring,
     /// without the factor `r`.
     fn log_weight(&mut self, held: &Held) -> Result<f64, Stop> {
+        Ok(self.weight(held)?.over(&self.frame.centre))
+    }
+
+    fn weight(&mut self, held: &Held) -> Result<Weight, Stop> {
         let weight = self.ring.weight(held.ring(), self.frame, true)?;
         match weight.require_index_one() {
-            Ok(()) => Ok(weight.over(&self.frame.centre)),
+            Ok(()) => Ok(weight),
             Err(error) if weight.index == (0, 0) => Err(Stop::Lost {
                 at: held.trail[held.trail.len() - 1].0,
                 error,
@@ -1974,21 +1999,44 @@ impl<P: Pes> Ray<'_, '_, P> {
         let mut held = Held::start(self.frame);
         let mut sums = [0.0; N];
         let mut at_nodes = [(); N].map(|()| Vec::new());
+        let mut slopes = vec![Place::default()];
+        // Radius, logarithm of the term and action of the nodes of the last rule.
+        let mut terms = Vec::new();
+        let mut last = f64::NEG_INFINITY;
+        let mut stop = None;
         for (r, w, which) in nodes {
             let next = self.follow(held, r).and_then(|next| {
-                let weight = self.log_weight(&next)?;
+                let weight = self.weight(&next)?;
                 Ok((next, weight))
             });
             match next {
                 Ok((next, weight)) => {
+                    let action = weight.action - self.frame.centre.action;
+                    slopes.push(Place {
+                        at: r,
+                        action,
+                        slope: next.slope,
+                    });
                     held = next;
-                    sums[which] += w * weight.exp();
+                    let log = weight.over(&self.frame.centre);
+                    sums[which] += w * log.exp();
                     at_nodes[which].push(sums[which].ln());
+                    if which + 1 == N {
+                        terms.push((r, w.ln() + log, action));
+                        last = log;
+                    }
                 }
-                Err(stop) => return Ok((at_nodes, Some(stop.begun()))),
+                Err(error) => {
+                    stop = Some(error.begun());
+                    break;
+                }
             }
         }
-        Ok((at_nodes, None))
+        if !terms.is_empty() {
+            let change = change_by_energies(slopes, terms, last)?;
+            self.ring.misfits.push(change);
+        }
+        Ok((at_nodes, stop))
     }
 
     /// The nodes of each radial rule in the order of their radius: the radius, the
@@ -2028,11 +2076,15 @@ impl<P: Pes> Ray<'_, '_, P> {
         Ok(())
     }
 
-    /// [`Self::log_weight`] of a molecule at rest, and the frequency over the
-    /// barrier over that at the saddle.
-    fn log_weight_at_rest(&mut self, held: &Held) -> Result<(f64, f64), SiError> {
+    /// [`Self::log_weight`] of a molecule at rest, the frequency over the barrier
+    /// over that at the saddle, and the action over that of the straight molecule.
+    fn log_weight_at_rest(&mut self, held: &Held) -> Result<(f64, f64, f64), SiError> {
         let weight = self.ring.weight(held.ring(), self.frame, true)?;
-        Ok((weight.over(&self.frame.centre), self.faster(&weight)?))
+        Ok((
+            weight.over(&self.frame.centre),
+            self.faster(&weight)?,
+            weight.action - self.frame.centre.action,
+        ))
     }
 
     /// Frequency over the barrier of a molecule at rest over that at the saddle.
@@ -2076,6 +2128,30 @@ impl<P: Pes> Ray<'_, '_, P> {
         })
         .map_err(Stop::begun)
     }
+}
+
+/// What the integral on a ray changes by when the action comes from its slope. `slopes`
+/// are at every node, `terms` the radius, the logarithm of the term and the action at
+/// those of one rule, and `last` is the logarithm of the last integrand without the
+/// factor `r`.
+fn change_by_energies(
+    slopes: Vec<Place>,
+    mut terms: Vec<(f64, f64, f64)>,
+    last: f64,
+) -> Result<f64, SiError> {
+    if let Some(&(r, _, action)) = terms.last() {
+        // Where a rise of the energy ends the ray, the part beyond the end belongs
+        // to the integral that the slopes give. The integrand falls at least as
+        // fast there as the exponential of its slope.
+        let decay = slopes[slopes.len() - 1].slope.max(1.0 / r);
+        terms.push((r, r.ln() + last - decay.ln(), action));
+    }
+    let slopes = Slopes::new(slopes, &[])?;
+    let (logs, misfits): (Vec<f64>, Vec<f64>) = terms
+        .into_iter()
+        .map(|(r, log, rise)| (log, rise - slopes.work(r)))
+        .unzip();
+    Ok(held_action::change(&logs, &misfits))
 }
 
 /// Where the integral ends on one ray, or on the slowest of several.
@@ -2268,14 +2344,15 @@ pub(crate) fn cosines_of<P: Pes>(ring: &Ring<'_, P>, y: &[f64]) -> (Vec<f64>, us
 }
 
 /// Bent orbit on the ray `along`, where the straight orbit has the eigenvalue
-/// `soft < 0`. In the slice of `frame`.
+/// `soft < 0`. In the slice of `frame`. The second value is its action less the one
+/// that the slope along the ray gives.
 fn bent_ring<P: Pes>(
     ring: &mut Ring<'_, P>,
     frame: &Frame,
     along: [f64; 2],
     radius: f64,
     soft: f64,
-) -> Result<Vec<f64>, Stop> {
+) -> Result<(Vec<f64>, f64), Stop> {
     let mut ray = Ray {
         ring,
         frame,
@@ -2285,9 +2362,16 @@ fn bent_ring<P: Pes>(
     let mut held = Held::start(frame);
     let curvature = 2.0 * ray.ring.step * soft;
     let steps = 24;
+    let mut slopes = vec![Place::default()];
     for i in 1..=steps {
         let before = held.clone();
-        held = ray.follow(held, radius * f64::from(i) / f64::from(steps))?;
+        let r = radius * f64::from(i) / f64::from(steps);
+        held = ray.follow(held, r)?;
+        slopes.push(Place {
+            at: r,
+            action: f64::NAN,
+            slope: held.slope,
+        });
         if held.slope > 0.0 {
             let (a, b) = (
                 before.trail[before.trail.len() - 1].0,
@@ -2302,12 +2386,14 @@ fn bent_ring<P: Pes>(
             };
             let start = held.predict(root);
             let bent = ring.release(frame, start)?;
-            if !(ring.gradient(&bent)?.0 < frame.centre.action) {
+            let rise = ring.gradient(&bent)?.0 - frame.centre.action;
+            if !(rise < 0.0) {
                 return Err(
                     SiError::runtime("the bent orbit does not lie below the straight one").into(),
                 );
             }
-            return Ok(bent);
+            let misfit = rise - Slopes::new(slopes, &[])?.work(root);
+            return Ok((bent, misfit));
         }
     }
     Err(SiError::runtime("the straight orbit has index 3 but no bent orbit was found").into())
@@ -2913,7 +2999,7 @@ pub(crate) fn shift_at_rest<P: Pes>(
             plane: bend.1.clone(),
         };
         let eigenvalue = bend.0;
-        let shift = pair_at_rest(&mut ring, y.clone(), bend);
+        let shift = pair_at_rest(&mut ring, y.clone(), bend, beta);
         if i == 0 {
             shift.clone()?;
         }
@@ -2946,7 +3032,7 @@ pub(crate) fn others_at_rest<P: Pes>(
     let mut others: Option<OtherPairs> = None;
     for bend in pairs.into_iter().skip(1) {
         let eigenvalue = bend.0;
-        let shift = pair_at_rest(&mut ring, y.clone(), bend);
+        let shift = pair_at_rest(&mut ring, y.clone(), bend, beta);
         others.get_or_insert_with(Default::default).add(&Candidate {
             pair: Pair::default(),
             eigenvalue,
@@ -2961,8 +3047,10 @@ fn pair_at_rest<P: Pes>(
     ring: &mut Ring<'_, P>,
     y: Vec<f64>,
     bend: (f64, Vec<f64>),
+    beta: f64,
 ) -> Result<(f64, f64), SiError> {
     ring.noise = 0.0;
+    ring.misfits.clear();
     let (frame, curvature) = rest_frame(ring, y, bend)?;
     let [mut coarse, mut sum, mut beyond] = [0.0; 3];
     for direction in REST_RAYS {
@@ -2980,7 +3068,8 @@ fn pair_at_rest<P: Pes>(
     }
     // A harmonic bend gives `1/curvature` on every ray.
     let shift = (curvature * sum / REST_RAYS.len() as f64).ln();
-    let error = (coarse / sum).ln().abs() + beyond / sum + 2.0 * ring.noise;
+    let energies = held_action::within_limit(ring.largest_misfit(0.0), beta)?;
+    let error = (coarse / sum).ln().abs() + beyond / sum + 2.0 * ring.noise + energies;
     if !(shift + error).is_finite() {
         return Err(SiError::NonFinite {
             quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),
@@ -3380,12 +3469,15 @@ pub(crate) struct RestIntegral {
     beyond: f64,
     /// Largest noise of the action where a molecule stopped in it.
     noise: f64,
+    /// Largest change of the integral when the action comes from its slope.
+    energies: f64,
 }
 
 impl RestIntegral {
     /// `ln_factor` is the logarithm of the part of the rate that depends on the
     /// barrier, by the bend and the frequency over the barrier over that at the saddle.
-    /// It decides where the integral ends.
+    /// It decides where the integral ends. Refuses energies that do not belong to the
+    /// forces.
     pub(crate) fn new<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
@@ -3399,6 +3491,7 @@ impl RestIntegral {
         let (frame, curvature) = rest_frame(&mut ring, y, pairs.swap_remove(0))?;
         let mut nodes = Vec::new();
         let mut beyond = 0.0;
+        let mut changes = Vec::with_capacity(REST_RAYS.len());
         for direction in REST_RAYS {
             let mut ray = Ray {
                 ring: &mut ring,
@@ -3407,32 +3500,48 @@ impl RestIntegral {
                 pace: None,
             };
             let end = ray.end_with(REST_FALL, f64::INFINITY, |ray, held| {
-                let (ln_density, faster) = ray.log_weight_at_rest(held)?;
+                let (ln_density, faster, _) = ray.log_weight_at_rest(held)?;
                 Ok(ln_density + ln_factor(held.radius(), faster)? - straight)
             })?;
             beyond += end.beyond.exp();
+            let mut slopes = vec![Place::default()];
+            let mut terms = Vec::new();
+            let mut last = f64::NEG_INFINITY;
             ray.at_nodes(end.radius, REST_ORDERS, |ray, held, weight, rule| {
-                let (ln_density, faster) = ray.log_weight_at_rest(held)?;
+                let (ln_density, faster, action) = ray.log_weight_at_rest(held)?;
+                let bend = held.radius();
+                slopes.push(Place {
+                    at: bend,
+                    action,
+                    slope: held.slope,
+                });
+                if rule + 1 == REST_ORDERS.len() {
+                    last = ln_density + ln_factor(bend, faster)? - straight;
+                    terms.push((bend, weight.ln() + last, action));
+                }
                 nodes.push(RestNode {
                     weight,
                     rule,
                     ln_density,
-                    bend: held.radius(),
+                    bend,
                     faster,
                 });
                 Ok(())
             })?;
+            changes.push(change_by_energies(slopes, terms, last)?);
         }
+        let energies = held_action::within_limit(held_action::largest(&changes, 0.0), beta)?;
         Ok(Self {
             nodes,
             harmonic: REST_RAYS.len() as f64 / curvature,
             beyond,
             noise: ring.noise,
+            energies,
         })
     }
 
     /// Logarithm of the mean of the factor over the bend, over a harmonic bend. The
-    /// second number is the error of the quadrature and of the noise.
+    /// second number is the error of the quadrature, of the noise and of the energies.
     pub(crate) fn ln_mean(
         &self,
         ln_factor: impl Fn(f64, f64) -> Result<f64, SiError>,
@@ -3445,7 +3554,8 @@ impl RestIntegral {
         }
         let [coarse, fine] = sums;
         let mean = largest + (fine / self.harmonic).ln();
-        let error = (coarse / fine).ln().abs() + self.beyond / fine + 2.0 * self.noise;
+        let error =
+            (coarse / fine).ln().abs() + self.beyond / fine + 2.0 * self.noise + self.energies;
         if !(mean + error).is_finite() {
             return Err(SiError::NonFinite {
                 quantity: std::borrow::Cow::Borrowed("bend integral at the saddle"),
@@ -3538,17 +3648,20 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
             let noise = noise + ring.noise;
             Ok((sums, FineSums { noise, ..fine? }))
         })
+        .and_then(|(sums, fine)| {
+            let bar = numerical_bar(&sums, &fine, beta)?;
+            Ok((sums, fine, bar))
+        })
     };
-    let ((sums, fine), others) = if candidates.is_empty() {
+    let ((sums, fine, bar), others) = if candidates.is_empty() {
         (integrate(None)?, missing)
     } else {
         softest_of(candidates, |pair| {
-            let (sums, fine) = integrate(Some(pair))?;
+            let (sums, fine, bar) = integrate(Some(pair))?;
             let shift = sums.coarse - sums.gaussian + (1.0 + RICHARDSON) * doubling(&sums, &fine);
-            Ok(((shift, numerical_bar(&sums, &fine).total()), (sums, fine)))
+            Ok(((shift, bar.total()), (sums, fine, bar)))
         })?
     };
-    let bar = numerical_bar(&sums, &fine);
     let doubling = doubling(&sums, &fine);
     let CoarseSums {
         coarse,
@@ -3556,6 +3669,8 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         gaussian: coarse_gaussian,
         seed,
         frame,
+        misfits,
+        reference,
         ..
     } = sums;
     let soft_eigenvalue = fine.soft_eigenvalue;
@@ -3587,9 +3702,25 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
         _ => return Err(SiError::runtime("no orbit of index 1 was found")),
     };
     let log_kappa = gaussian.log_kappa + coarse - coarse_gaussian + (1.0 + RICHARDSON) * doubling;
-    let bar = BendBar {
-        gaussian: gaussian.bar,
-        ..bar
+    let bar = match gaussian_orbit {
+        GaussianOrbit::Straight => BendBar {
+            gaussian: gaussian.bar,
+            ..bar
+        },
+        GaussianOrbit::Bent => {
+            let [own, energies] = held_action::beside_orbit(
+                gaussian.bar,
+                gaussian.from_saddle,
+                &misfits,
+                reference,
+                beta,
+            )?;
+            BendBar {
+                gaussian: own,
+                energies,
+                ..bar
+            }
+        }
     };
     if !(log_kappa.is_finite() && bar.total().is_finite()) {
         return Err(SiError::NonFinite {
@@ -3687,9 +3818,10 @@ fn softest_of<S>(
     Ok((sums, OtherPairs::beside(&candidates, chosen)))
 }
 
-/// The bar of an integral without that of the Gaussian rate.
-fn numerical_bar(sums: &CoarseSums, fine: &FineSums) -> BendBar {
-    BendBar {
+/// The bar of an integral without that of the Gaussian rate, and an error where the
+/// energies do not belong to the forces.
+fn numerical_bar(sums: &CoarseSums, fine: &FineSums, beta: f64) -> Result<BendBar, SiError> {
+    Ok(BendBar {
         gaussian: 0.0,
         // Two weights of each ring count, each at most `1 + RICHARDSON` times.
         beads: doubling(sums, fine).abs() + 2.0 * (1.0 + RICHARDSON) * fine.noise,
@@ -3697,7 +3829,8 @@ fn numerical_bar(sums: &CoarseSums, fine: &FineSums) -> BendBar {
         angular: (sums.coarse - sums.high).abs(),
         cut: (sums.end.beyond - sums.coarse).exp(),
         coordinate: sums.coordinate,
-    }
+        energies: held_action::within_limit(held_action::largest(&sums.misfits, 0.0), beta)?,
+    })
 }
 
 /// Change of the integral over its Gaussian under a doubling of the beads.
@@ -3723,6 +3856,10 @@ struct CoarseSums {
     bent: Option<Vec<f64>>,
     seed: Option<(Vec<f64>, usize)>,
     gaussian: f64,
+    /// Changes of the integral when the action comes from its slope, and what the bent
+    /// orbit misses.
+    misfits: Vec<f64>,
+    reference: f64,
 }
 
 /// The rays end at the bend `reach` at most.
@@ -3785,15 +3922,21 @@ fn coarse_sums<P: Pes>(
         return Err(stop);
     }
     let (low, high) = (low_at[low_at.len() - 1], high_at[high_at.len() - 1]);
+    let rays = ring.misfits.len();
     let coordinate = other_coordinates(ring, &frame, middle, radius, &low_at)?;
+    // Those rays have too few rings for the slope between them.
+    ring.misfits.truncate(rays);
 
     // The orbit of index 1 on the coarse ring.
-    let bent = if straight.index() == 1 {
-        None
+    let (bent, reference) = if straight.index() == 1 {
+        (None, 0.0)
     } else {
         let along = direction(PI, offset);
-        Some(bent_ring(ring, &frame, along, radius, eigenvalue).map_err(Stop::begun)?)
+        let (bent, misfit) =
+            bent_ring(ring, &frame, along, radius, eigenvalue).map_err(Stop::begun)?;
+        (Some(bent), misfit)
     };
+    let misfits = ring.misfits.clone();
     let gaussian = ring.gaussian_integral(&frame, bent.as_deref().unwrap_or(&frame.y))?;
     let seed = bent.as_ref().map(|y| cosines_of(ring, y));
     Ok(CoarseSums {
@@ -3807,6 +3950,8 @@ fn coarse_sums<P: Pes>(
         bent,
         seed,
         gaussian,
+        misfits,
+        reference,
     })
 }
 
@@ -3969,14 +4114,15 @@ pub(crate) fn straight_orbit_over_bend<P: Pes>(
         };
         Ok((offset, end.radius, integral, left))
     })?;
-    let (gaussian, bar) = match straight.rate {
+    let (gaussian, bar, energies) = match straight.rate {
         Ok(rate) => {
             let about = ring.gaussian_integral(&frame, &frame.y)?;
-            (rate.log_kappa - about, rate.bar)
+            (rate.log_kappa - about, rate.bar, ring.largest_misfit(0.0))
         }
         Err(_) => {
             let along = direction(PI, offset);
-            let bent = bent_ring(&mut ring, &frame, along, radius, eigenvalue)?;
+            let (bent, misfit) = bent_ring(&mut ring, &frame, along, radius, eigenvalue)?;
+            let misfits = ring.misfits.clone();
             let about = ring.gaussian_integral(&frame, &bent)?;
             let (coeff, k) = cosines_of(&ring, &bent);
             let options = ColdOptions::default();
@@ -3989,7 +4135,9 @@ pub(crate) fn straight_orbit_over_bend<P: Pes>(
                 k,
                 |_, _, _| Ok(()),
             )?;
-            (rate.log_kappa - about, rate.bar)
+            let [bar, energies] =
+                held_action::beside_orbit(rate.bar, rate.from_saddle, &misfits, misfit, beta)?;
+            (rate.log_kappa - about, bar, energies)
         }
     };
     OwnOrbit::with_rate(
@@ -3997,7 +4145,10 @@ pub(crate) fn straight_orbit_over_bend<P: Pes>(
         system,
         [beta, straight.beta_c],
         &straight.orbit,
-        [gaussian + integral, bar + left],
+        [
+            gaussian + integral,
+            bar + left + held_action::within_limit(energies, beta)?,
+        ],
     )
 }
 
@@ -4325,6 +4476,83 @@ mod tests {
             assert!(rate.bar.total() < 0.012, "{place}");
             assert!(rate.bar.cut < 1e-3, "{place}");
         }
+    }
+
+    /// [`Umbrella`] with `jump` added to the energy where one of the three atoms has
+    /// come closer to the far end than at the saddle by more than 0.4 bohr.
+    struct SteppedUmbrella {
+        jump: f64,
+    }
+
+    impl Pes for SteppedUmbrella {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let saddle = Umbrella::saddle();
+            let length = |x: &[f64], k: usize| {
+                let gap = Umbrella::gap(x, (0, k, 1.0));
+                dot(&gap, &gap).sqrt()
+            };
+            let mut out = Umbrella::ending().evaluate(xs, n, d, deriv);
+            for (energy, x) in out.energy.iter_mut().zip(xs.chunks_exact(d)) {
+                if (3..6).any(|k| length(x, k) < length(&saddle, k) - 0.4) {
+                    *energy += self.jump;
+                }
+            }
+            out
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            Umbrella::ending().product(x, v)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_jump_of_the_energy_at_some_bend_is_in_the_bar() {
+        let masses: Vec<f64> = [
+            24.899_474, 3.682_443, 6.244_021, 4.846_192, 4.846_192, 4.846_192,
+        ]
+        .iter()
+        .flat_map(|mass| [mass * 1_822.888_486; 3])
+        .collect();
+        let x_ts = Umbrella::saddle();
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let rate = |jump: f64| {
+            let settings = BendSettings::default();
+            bend_integrated_rate(
+                &mut SteppedUmbrella { jump },
+                &system,
+                65.178_273,
+                &settings,
+            )
+        };
+        let smooth = rate(0.0).expect("smooth rate");
+        assert!(
+            smooth.bar.energies < 0.2 * smooth.bar.total(),
+            "{:?}",
+            smooth.bar
+        );
+        for jump in [4e-5, -4e-5] {
+            let jumped = rate(jump).expect("rate");
+            assert_eq!(jumped.gaussian.log_kappa, smooth.gaussian.log_kappa);
+            let miss = (jumped.log_kappa - smooth.log_kappa).abs();
+            let rest = jumped.bar.total() - jumped.bar.energies;
+            assert!(
+                miss > 1.5 * rest && miss < jumped.bar.total(),
+                "{miss} {:?}",
+                jumped.bar
+            );
+        }
+        let reason = rate(-1e-3).expect_err("a rate over a jump").to_string();
+        assert!(reason.contains("do not fit its gradients"), "{reason}");
     }
 
     /// With heavier masses and energies as much lower, the straight orbit is the
@@ -4793,6 +5021,7 @@ mod tests {
             harmonic: 1.0,
             beyond: 0.01,
             noise: 0.0,
+            energies: 0.0,
         };
         let error = |factor: &dyn Fn(f64) -> f64| {
             let mean = rest.ln_mean(|bend, _| Ok(factor(bend)));
@@ -4800,9 +5029,13 @@ mod tests {
         };
         assert!((error(&|_| 0.0) - 0.01).abs() < 1.0e-12);
         assert!(error(&|bend| 0.4 * (20.0 * bend).sin()) > 0.2);
-        let noisy = RestIntegral { noise: 0.1, ..rest };
+        let noisy = RestIntegral {
+            noise: 0.1,
+            energies: 0.02,
+            ..rest
+        };
         let (_, error) = noisy.ln_mean(|_, _| Ok(0.0)).expect("a mean");
-        assert!((error - 0.21).abs() < 1.0e-12, "{error}");
+        assert!((error - 0.23).abs() < 1.0e-12, "{error}");
     }
 
     /// In the harmonic limit the mean over the bend of what the barrier frequency
@@ -4828,6 +5061,7 @@ mod tests {
             harmonic: 1.0,
             beyond: 0.0,
             noise: 0.0,
+            energies: 0.0,
         };
         for slope in [-8.0, 0.0, 8.0_f64] {
             let (mean, error) = rest

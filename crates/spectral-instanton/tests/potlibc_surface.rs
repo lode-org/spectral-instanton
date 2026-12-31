@@ -639,13 +639,20 @@ fn a_jump_of_the_force_is_in_the_bar_of_a_rotation_once() {
         let jump = number(&bar["force_jump"]);
         assert!(jump > 1e-3, "{bar}");
         let left = number(&integrated["gaussian"]) - jump - number(&bar["products"]);
-        // The line to the turned orbit crosses the crease as well, so its integral keeps a
-        // small rest.
         assert!(
             left > 0.0 && left < 5e-4,
             "{orbit}: {left:e} beside {jump:e}"
         );
-        assert_eq!(turn["gaussian"]["bar"], integrated["gaussian"]);
+        // The line to the turned orbit crosses the crease as well, so its integral keeps a
+        // small rest. The way of the integral around has it too, so it counts there.
+        let rest = number(&turn["gaussian"]["bar"]) - number(&integrated["gaussian"]);
+        if orbit == "saddle" {
+            assert_eq!(rest, 0.0);
+        } else {
+            let energies = number(&integrated["energies"]);
+            assert!(rest > 1e-4, "{rest:e}");
+            assert!((rest - energies).abs() < 0.02 * rest, "{energies:e}");
+        }
         let sum: f64 = (integrated.as_object().expect("a bar").iter())
             .filter(|(name, _)| *name != "total")
             .map(|(_, part)| number(part))

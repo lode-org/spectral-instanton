@@ -1946,7 +1946,7 @@ fn uniform_rate_on_orbit<P: Pes>(
         gradient,
         energy_fit::SMALLEST_SHARE * tol / beta,
     )?;
-    let mismatch = on_orbit + from_saddle;
+    let mismatch = on_orbit + from_saddle.abs();
     counter.add(link_forces as usize, 0);
     let mut sum = 0.0;
     for energy in &energies.energy {

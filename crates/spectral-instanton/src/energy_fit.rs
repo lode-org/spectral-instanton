@@ -73,8 +73,8 @@ pub(crate) fn along(energy: &[f64], gradient: &[f64], velocity: &[f64]) -> Resul
 }
 
 /// How far the energy of the saddle is from what the gradients between it and the
-/// orbit say, in hartree, and the number of gradients that this took. Refused above
-/// [`LARGEST_ENERGY_JUMP`].
+/// orbit say, in hartree, and the number of gradients that this took. Positive where the
+/// orbit is too high. Refused above [`LARGEST_ENERGY_JUMP`].
 ///
 /// The gradient of the saddle is zero. Its energy and that of the nearest point of
 /// the orbit are compared with the trapezoid of their gradients, which takes no
@@ -123,7 +123,8 @@ pub(crate) fn from_saddle<P: Pes>(
         );
     let mut row = vec![trapezoid];
     let mut taken = 0_usize;
-    let mut misfit = (rise - trapezoid).abs();
+    let mut left = rise - trapezoid;
+    let mut misfit = left.abs();
     let mut known = true;
     for level in 1..=LINE_LEVELS {
         if misfit <= enough {
@@ -158,6 +159,7 @@ pub(crate) fn from_saddle<P: Pes>(
             // A model of the surface that ends before the saddle.
             break;
         }
+        left = rise - next[level];
         row = next;
         misfit = miss + change;
         known = misfit <= enough || change <= SMALLEST_CHANGE * miss;
@@ -172,7 +174,8 @@ pub(crate) fn from_saddle<P: Pes>(
         }
     }
     let fits = model || misfit <= enough || !(apart || known);
-    Ok((if fits { 0.0 } else { misfit }, taken as u64))
+    let signed = if fits { 0.0 } else { misfit.copysign(left) };
+    Ok((signed, taken as u64))
 }
 
 /// The point at `s` of the line: `x_ts + s line`, and with a bow
@@ -578,6 +581,8 @@ mod tests {
         assert_eq!(taken, pes.gradients as u64);
         let (misfit, _) = far(&mut pes, e_ts + 2e-5, 1e-9).expect("a small jump");
         // Both energies are near one hartree and have its rounding.
+        assert!((misfit + 2e-5).abs() < 1e-12, "{misfit:e}");
+        let (misfit, _) = far(&mut pes, e_ts - 2e-5, 1e-9).expect("a small jump");
         assert!((misfit - 2e-5).abs() < 1e-12, "{misfit:e}");
         pes.model = true;
         let (misfit, _) = far(&mut pes, e_ts + 2e-5, 1e-9).expect("a model");

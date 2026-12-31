@@ -1253,7 +1253,8 @@ impl FittedSurfaces {
                 Some(known) => self.paths(Some(known), beta, coupling).ok().flatten(),
                 None => None,
             };
-            if paths.is_none() {
+            let is_new = paths.is_none();
+            if is_new {
                 match self.paths(None, beta, coupling) {
                     Ok(found) => (paths, failure) = (found, None),
                     Err(error) => failure = Some(error),
@@ -1298,10 +1299,13 @@ impl FittedSurfaces {
                 if last || (own.spread() < SPREAD && own.lost() == 0) {
                     // The contour is chosen again on the last surfaces, and the stop picks a small
                     // spread, so the error takes new draws.
-                    let new = match self.paths(None, beta, coupling) {
-                        Ok(Some(new)) => new,
-                        Err(error) if last => return Err(error),
-                        Ok(None) if last => {
+                    let chosen = (!is_new).then(|| self.paths(None, beta, coupling));
+                    let new = match chosen {
+                        // This round has chosen it on the same surfaces.
+                        None => None,
+                        Some(Ok(Some(new))) => Some(new),
+                        Some(Err(error)) if last => return Err(error),
+                        Some(Ok(None)) if last => {
                             let reason =
                                 "the integral over real time has no contour on the last surfaces";
                             return Err(SiError::runtime(reason).into());
@@ -1312,9 +1316,11 @@ impl FittedSurfaces {
                             continue;
                         }
                     };
-                    let same = (new.integral.followed).is_followed_like(&paths.integral.followed)
-                        && (new.log() - paths.log()).abs() < SAME_CONTOUR;
-                    paths = new;
+                    let same = new.as_ref().is_none_or(|new| {
+                        (new.integral.followed).is_followed_like(&paths.integral.followed)
+                            && (new.log() - paths.log()).abs() < SAME_CONTOUR
+                    });
+                    paths = new.unwrap_or(paths);
                     followed = Some(paths.integral.followed.clone());
                     // They take most of the time, so they wait until this round can be the last one.
                     let can_end = same && (held.is_none() || self.miss() < MISS);

@@ -11,7 +11,8 @@
 //! `β_c`, and each orbit gives its value and, as the slope, the period `β`. The rate
 //! is the integral of `e^{βε} / (1 + e^{W(ε) - t(ε)})`, with `t` the logarithm of
 //! what the modes across the path make of the orbit there. Far above the top it goes
-//! to one with any `t`.
+//! to one with any `t`. A positive `t`, of modes that are softer along the orbits, moves
+//! the barrier under the energies instead, see [`lowered`].
 
 use super::{CrossoverBar, CrossoverFamily, CrossoverRate, OwnOrbit};
 use super::{FAMILY, NEXT_ORDER_MARGIN, TAKEN_LIMIT};
@@ -19,6 +20,9 @@ use crate::error::SiError;
 use crate::linalg::solve;
 use crate::quad::{gauss_legendre_rule, QuadratureRule};
 use crate::spectral::PI;
+use lowered::Lowered;
+
+mod lowered;
 
 /// Largest bar of a rate. A barrier-top rate with a larger one is refused too.
 const LARGEST_BAR: f64 = 3.0;
@@ -41,6 +45,13 @@ struct Knot {
     across: f64,
 }
 
+impl Knot {
+    /// The part of `t` from modes that are softer than at the saddle.
+    fn softened(&self) -> f64 {
+        self.across.max(0.0)
+    }
+}
+
 /// The action through the top, which is the first knot, and the orbits.
 #[derive(Clone, Debug)]
 struct Actions {
@@ -48,6 +59,8 @@ struct Actions {
     /// Coefficients of `ε^{3/2}` and `ε²` down to the first orbit, in place of the
     /// cubic. A jump of the third derivative at the top gives such an action.
     tip: Option<[f64; 2]>,
+    /// Whether `t` is positive at an orbit.
+    softens: bool,
 }
 
 impl Actions {
@@ -85,7 +98,12 @@ impl Actions {
                 - 0.5 * (2.0 * PI / curvature).ln();
             curvatures.push(curvature);
         }
-        Ok((Self { knots, tip: None }, curvatures))
+        let actions = Self {
+            softens: knots.iter().any(|knot| knot.across > 0.0),
+            knots,
+            tip: None,
+        };
+        Ok((actions, curvatures))
     }
 
     fn with_a_kink(&self) -> Self {
@@ -145,15 +163,35 @@ impl Actions {
         action - across
     }
 
+    /// The part of `t` from modes that are stiffer than at the saddle.
+    fn stiffened(&self, depth: f64, next: usize) -> f64 {
+        let part = |knot: &Knot| knot.across.min(0.0);
+        let above = &self.knots[next - 1];
+        let Some(below) = self.knots.get(next) else {
+            return part(above);
+        };
+        let s = (depth - above.depth) / (below.depth - above.depth);
+        part(above) + s * (part(below) - part(above))
+    }
+
+    /// Slope of the exponent at the top, and above it too.
+    fn opens(&self) -> Result<f64, SiError> {
+        let growth = self.growth();
+        if self.softens && growth > 0.0 {
+            return Ok((1.0 + 2.0 * growth).sqrt().recip());
+        }
+        if growth < 1.0 {
+            return Ok(1.0 - growth);
+        }
+        Err(SiError::runtime(
+            "the modes across the path change faster with the energy than the action",
+        ))
+    }
+
     /// `ln κ` at `β/β_c = ratio`.
     fn ln_kappa(&self, ratio: f64, rule: &QuadratureRule) -> Result<f64, SiError> {
-        let opens = 1.0 - self.growth();
-        if !(opens > 0.0) {
-            return Err(SiError::runtime(
-                "the modes across the path change faster with the energy than the action",
-            ));
-        }
-        let mut terms: Vec<f64> = vec![above_the_top(ratio, opens, rule).ln()];
+        let mut terms: Vec<f64> = vec![above_the_top(ratio, self.opens()?, rule).ln()];
+        let mut lowered = self.softens.then(|| Lowered::new(self));
         let mut lead = terms[0];
         let (mut depth, mut next) = (0.0_f64, 1);
         for _ in 0..MOST_PANELS {
@@ -161,11 +199,17 @@ impl Actions {
             let knot = self.knots.get(next).map(|knot| knot.depth);
             let ends_at_knot = knot.is_some_and(|knot| end >= knot);
             end = knot.filter(|_| ends_at_knot).unwrap_or(end);
+            if let Some(lowered) = &mut lowered {
+                lowered.reach(end)?;
+            }
             let half = 0.5 * (end - depth);
             let mut largest = f64::NEG_INFINITY;
             for (node, weight) in rule.nodes.iter().zip(&rule.weights) {
                 let at = depth + half * (1.0 + node);
-                let action = self.at(at, next);
+                let action = match &lowered {
+                    Some(lowered) => lowered.action(at) - self.stiffened(at, next),
+                    None => self.at(at, next),
+                };
                 let blocked = action.max(0.0) + (-action.abs()).exp().ln_1p();
                 let term = ratio * at - blocked + (weight * half).ln();
                 largest = largest.max(term);

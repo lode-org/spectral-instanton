@@ -291,26 +291,27 @@ it is larger than without the correction. A size limit does not help: the larges
 
 **A real surface.** Collinear D + D\(_2\) on the CCI surface has an exact quantum
 rate that uses no orbit: scattering in hyperspherical coordinates, then the
-Boltzmann integral. The crossover is at 243.2 K. \(\ln\kappa\) less the exact value,
-without the correction for the recommended rate:
+Boltzmann integral. The crossover is at 243.2 K. The correction has \(\Gamma\) of D\(_2\), so
+the exact rate is taken over the real D\(_2\) and not over the harmonic one. The two differ
+by 0.033 in \(\ln\kappa\) at 500 K and by 0.081 at 200 K. \(\ln\kappa\) less the exact
+value, without the correction for the recommended rate, which has a harmonic D\(_2\):
 
 | \(T\) (K) | without the correction | with it | bar |
 |---|---|---|---|
-| 500 | +0.250 | −0.009 | 0.29 |
-| 256 | +0.124 | +0.005 | 0.24 |
-| 228 | −0.006 | +0.004 | 0.24 |
-| 200 | −0.254 | +0.028 | 0.34 |
-| 185 | −0.009 | +0.062 | 0.48 |
-| 170 | −0.097 | +0.112 | 0.47 |
-| 120 | −0.161 | −0.282 | 0.49 |
-| 100 | −0.108 | −0.253 | 0.36 |
+| 500 | +0.278 | +0.019 | 0.28 |
+| 256 | +0.187 | +0.068 | 0.23 |
+| 228 | +0.109 | +0.076 | 0.23 |
+| 200 | −0.030 | +0.109 | 0.32 |
+| 120 | −0.026 | −0.147 | 0.48 |
+| 100 | +0.054 | −0.091 | 0.35 |
 
-At 21 of 33 temperatures no part is above the limits, and the exact value is inside
-the bar at all 21. From 120 K down the recommended rate holds \(s\), and the
-correction, which takes its place, is no better: at 100 K the other first-order terms
-are negative and take the rate further from the exact one. It is no test of a bend or a rotation, which a reaction on a
-line does not have. From 164 to 125 K a part is above the limit: the part of the
-mode that softens there is up to 1.2.
+At 22 of 41 temperatures no part is above the limits, and the exact value is inside
+the bar at all 22. The corrected rate is too high at all 17 from 500 to 200 K, and from 210 K
+down it is further off than the recommended one. From 120 K down the recommended rate holds
+\(s\), and the correction, which takes its place, makes it worse: the other first-order terms
+are negative there. It is no test of a bend or a rotation, which a reaction on a
+line does not have. From 198 to 125 K the correction or a part of it is above the limit: the
+part of the mode that softens there is up to 1.3.
 
 The change of the orbit with its energy is not looked at as a soft mode, and the
 others are measured with it held. Next to \(T_c\) it is the softest mode, and the

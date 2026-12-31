@@ -356,7 +356,7 @@ const REFUSED: (&str, &str) = ("modes = 12", "modes = 6");
 #[test]
 fn a_refused_row_has_no_instanton_rate_and_keeps_the_exact_one() {
     let change = [("[300.0]", "[300.0, 1.0]"), REFUSED];
-    let config = bath("mixed", &change);
+    let config = bath("refused-in-part", &change);
     let output = golden_rule(&config, &[]);
     assert_eq!(output.status.code(), Some(0));
     let report = report(&output);

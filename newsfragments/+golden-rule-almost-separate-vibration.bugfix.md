@@ -1,0 +1,1 @@
+`spectral-instanton golden-rule` and `any-coupling` compare a rate of states from a file with the exact one also when the file has a vibration that takes almost no part. A term of 0.001 `x y^2` was enough to switch this comparison off, and a rate 88 powers of ten too high was `ok`.

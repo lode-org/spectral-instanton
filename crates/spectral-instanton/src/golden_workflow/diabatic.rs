@@ -16,6 +16,7 @@ use std::time::Instant;
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 use serde::Serialize;
 
+use super::any_coupling::LARGEST_ERROR;
 use super::bound_to_bound::{BoundToBound, LevelAverage};
 use super::bound_to_free::{BoundToFree, ExactRate};
 use super::correlation::Correlation;
@@ -138,6 +139,9 @@ const TWO_LOOP_ERROR: f64 = 0.15;
 
 /// Points between two minima for the top of the barrier.
 const SAMPLES: usize = 2_000;
+/// Adiabatic limit of a path over its golden rule at a weak coupling. The joined rate is then a
+/// tenth below the golden rule.
+const WEAK: f64 = 10.0;
 
 /// What the file of the states was read as.
 #[derive(Clone, Debug, Serialize)]
@@ -230,8 +234,30 @@ pub(super) struct Diabatic {
     pub(super) frequencies: Vec<Vec<f64>>,
     /// How many of the last wells the file does not list.
     unlisted: usize,
+    /// Whether this is only a part of the reactant, see [`Self::as_listed`].
+    lacks_wells: bool,
     /// Its minima without a level of their own that the file does not list.
     flat: Vec<Vec<f64>>,
+}
+
+/// What is known about an instanton that has no ratio on its line because it rests in the product:
+/// 36 rows of three random draws with two or three coordinates that have an exact rate, from a grid
+/// or from the levels. 27 of them are within a factor of 2.
+const RESTS_IN_PRODUCT: &str =
+    "the rate has no error bar: in 36 known cases with two or three coordinates the instanton of \
+     such a path was up to 6.4 times too low and up to 4.3 times too high";
+
+/// What the golden rule knows about the instanton of states that have no exact rate.
+pub(super) struct Doubts {
+    /// Largest distance of `ln k` from a rate that it is compared with.
+    pub away: f64,
+    /// Error of the row, or `None` where nothing says how far the instanton is off.
+    pub least: Option<f64>,
+    /// `ln k` from the levels of both states in atomic units, where the row has this rate. It takes
+    /// the place of the instanton, and `away` and `least` are not about it.
+    pub levels: Option<f64>,
+    pub is_ok: bool,
+    pub warning: Option<String>,
 }
 
 /// The path from one well through one crossing, by their places in the lists.
@@ -416,7 +442,11 @@ fn least_coupling(coupling: &Polynomial, hop: &[f64]) -> f64 {
 
 impl Diabatic {
     pub fn read(masses_amu: &[f64], states: &StatesConfig) -> Result<Self, SiError> {
-        let mut states = DiabaticStates::read(masses_amu, states)?;
+        Self::with_further_wells(DiabaticStates::read(masses_amu, states)?)
+    }
+
+    /// The model with the wells that the file does not list.
+    fn with_further_wells(mut states: DiabaticStates) -> Result<Self, SiError> {
         let unlisted = unlisted_wells(&states);
         let count = unlisted.wells.len();
         states.other_minima.extend(unlisted.wells);
@@ -427,28 +457,214 @@ impl Diabatic {
         })
     }
 
-    /// This model without the wells that the file does not list.
-    pub(super) fn as_listed(&self) -> Result<Self, SiError> {
+    fn listed_states(&self) -> DiabaticStates {
         let mut model = self.model.clone();
         model
             .other_minima
             .truncate(self.other_minima.len() - self.unlisted);
-        Self::of_states(model)
+        model
+    }
+
+    /// This model without the wells that the file does not list.
+    pub(super) fn as_listed(&self) -> Result<Self, SiError> {
+        Ok(Self {
+            flat: self.flat.clone(),
+            lacks_wells: self.unlisted > 0,
+            ..Self::of_states(self.listed_states())?
+        })
+    }
+
+    /// This model without the coordinates that cancel in the rate at every coupling, see
+    /// [`DiabaticStates::without_spectators`].
+    pub(super) fn without_spectators(&self) -> Result<Option<Self>, SiError> {
+        let own = self.listed_states().without_spectators();
+        own.map(Self::with_further_wells).transpose()
+    }
+
+    /// Why there is no rate when the model without the coordinates that take no part, or almost
+    /// none, has an exact one far from `log_rate`. The limits are those of the row without these
+    /// coordinates, so a vibration that takes no part does not decide whether a row has a rate.
+    fn far_without_spectators(&self, log_rate: f64, beta: f64) -> Option<String> {
+        // A well that the file does not list does not decide which coordinates take part.
+        let listed = self.listed_states();
+        let (cancelled, small): (Vec<usize>, Vec<usize>) = (0..self.masses.len())
+            .filter(|k| listed.cancels(*k) || listed.takes_almost_no_part(*k, beta))
+            .partition(|k| listed.cancels(*k));
+        let out = [cancelled, small.clone()].concat();
+        let held = |at: &[f64]| {
+            let own = Self::with_further_wells(listed.held(&out, at).ok()??).ok()?;
+            Some((own.exact(beta).ok()?.log_rate, own.other_minima.len()))
+        };
+        let (exact, others) = held(&self.minimum)?;
+        let log_ratio = log_rate - exact;
+        let largest = if others == 0 {
+            USELESS_RATE
+        } else {
+            USELESS_WELLS
+        };
+        if within(largest, log_ratio) {
+            return None;
+        }
+        let names = |own: &[usize]| {
+            let names = own.iter().map(|k| self.coordinates[*k].as_str());
+            names.collect::<Vec<_>>().join(" and ")
+        };
+        let text = format!(
+            "the rate is {:.1e} times the exact one of the states without {}",
+            exp_certified(log_ratio),
+            names(&out)
+        );
+        if small.is_empty() {
+            return Some(format!(
+                "{text}, which is the same in both states and cancels in the rate"
+            ));
+        }
+        // How far each of them moves the exact rate one thermal width from the minimum.
+        let moved = |k: usize| {
+            let changes = [-1.0, 1.0].map(|side| {
+                let mut at = self.minimum.clone();
+                at[k] += side * self.width(k, beta);
+                held(&at).map(|(moved, _)| (moved - exact).abs())
+            });
+            Some(changes[0]?.max(changes[1]?))
+        };
+        let effect: Option<f64> = small.iter().map(|k| moved(*k)).sum();
+        let beyond = (log_ratio.abs() - effect.unwrap_or(0.0)).max(0.0);
+        (!within(largest, beyond)).then(|| {
+            let part = effect.map(|effect| {
+                let factor = exp_certified(effect);
+                format!(", and that exact rate by a factor of at most {factor:.1}")
+            });
+            format!(
+                "{text}. The terms of {} change the states by less than k_B T{}",
+                names(&small),
+                part.unwrap_or_default()
+            )
+        })
+    }
+
+    /// Whether the listed well has a path only in the model with the coordinates that cancel,
+    /// `whole`. A well that the file does not list can lie between it and the crossing, and one
+    /// coordinate alone has no path past that well. The rate of the path in `whole` must then be
+    /// within the largest error of the exact golden rule, where there is one.
+    pub(super) fn has_a_path_only_next_to(&self, whole: &Self, beta: f64) -> Result<bool, SiError> {
+        if self.unlisted == 0 || self.as_listed()?.only_path(beta).is_ok() {
+            return Ok(false);
+        }
+        let whole = whole.as_listed()?;
+        let Ok((path, _)) = whole.only_path(beta) else {
+            return Ok(false);
+        };
+        let alone = path.log_rate_times_zr - whole.log_partitions(beta)?[0];
+        Ok(self.exact(beta).map_or(true, |exact| {
+            (exact.log_rate - alone).abs() < LARGEST_ERROR * std::f64::consts::LN_10
+        }))
+    }
+
+    /// What the row of the golden rule knows about the instanton of the only well.
+    pub(super) fn doubts(&self, beta: f64) -> Result<Doubts, SiError> {
+        let row = self.thermal_row(1.0 / (KB_HARTREE * beta));
+        if let Some(refusal) = row.refusal {
+            return Err(SiError::value(format!(
+                "the golden rule of these states is refused: {}",
+                refusal.reason
+            )));
+        }
+        if row.coupled_levels.is_some_and(|own| own.refusal.is_none()) {
+            return Ok(Doubts {
+                away: 0.0,
+                least: Some(0.0),
+                levels: row
+                    .ln_rate
+                    .map(|log_rate| log_rate + ln_certified(AU_TIME_S)),
+                is_ok: row.status == "ok",
+                warning: row.warning,
+            });
+        }
+        let paths = row.paths.iter().flatten();
+        let on_lines = paths.filter_map(|path| path.instanton_over_exact_on_line);
+        let levels = row.level_average.filter(LevelAverage::measures);
+        let away = on_lines
+            .map(ln_certified)
+            .chain(levels.map(|levels| levels.farthest()))
+            .chain(row.harmonic_ratio_to_exact.map(ln_certified));
+        let reasons = row.warning.as_deref().unwrap_or_default().split("; ");
+        // Both are about the error of that row alone.
+        let is_about_error = |own: &str| own == NUMERICAL_ALONE || Estimate::is_warning(own);
+        let reasons = reasons.filter(|own| !own.is_empty() && !is_about_error(own));
+        Ok(Doubts {
+            away: away.map(f64::abs).fold(0.0, f64::max),
+            least: row.ln_rate_error,
+            levels: None,
+            is_ok: row.status == "ok",
+            warning: joined(reasons.map(str::to_string)),
+        })
+    }
+
+    /// `ln` of the largest coupling, as a factor of the one of the file, up to which the `exact`
+    /// golden rule of this reactant, an `ln k`, is its rate. The rate from the first well to the
+    /// others is then [`WEAK`] times as large, and so is the adiabatic limit of each path with a
+    /// part of the rate. `limit` gives it over the golden rule of a path, as `ln`. Particles that
+    /// cross by heat have no path, and their limit is that of the mean thermal speed.
+    pub(super) fn ln_weak_factor(
+        &self,
+        exact: f64,
+        beta: f64,
+        limit: impl Fn(&LobattoGoldenRate) -> Result<f64, SiError>,
+    ) -> Result<f64, SiError> {
+        let crossing = &self.crossings[0];
+        let slopes = [0, 1].map(|which| self.states[which].local(crossing).gradient);
+        let gap: Vec<f64> = (slopes[1].iter().zip(&slopes[0]))
+            .map(|(b, a)| b - a)
+            .collect();
+        let slope = blue_norm2(&per_root_mass(&gap, &self.masses));
+        let speed = slope * (4.0 / (std::f64::consts::TAU * beta)).sqrt();
+        let coupling = ln_certified(self.coupling.energy(crossing).abs());
+        let thermal = ln_certified(speed) - ln_certified(std::f64::consts::TAU) - 2.0 * coupling;
+        let mut lowest = thermal.min(self.ln_way_to_unlisted(beta)? - exact);
+        let log_partition = self.log_partitions(beta)?[1];
+        let paths = self.paths_through(0, &self.lines(0), beta);
+        for path in paths.iter().filter(|path| !path.repeats) {
+            let Some(path) = path.solved() else { continue };
+            let log_rate = path.log_rate_times_zr - log_partition;
+            if exp_certified(log_rate - exact) > SMALL_SHARE {
+                lowest = lowest.min(limit(path)?);
+            }
+        }
+        Ok(0.5 * (lowest - ln_certified(WEAK)))
+    }
+
+    /// `ln` of the classical rate from the first well over the barrier to a well that the file does
+    /// not list, for the one that is reached most easily.
+    pub(super) fn ln_way_to_unlisted(&self, beta: f64) -> Result<f64, SiError> {
+        let reactant = &self.states[0];
+        let base = reactant.energy(&self.minimum);
+        let barriers = self.other_minima[self.other_minima.len() - self.unlisted..]
+            .iter()
+            .map(|well| {
+                let (barrier, _) = self.between(&self.minimum, well);
+                barrier + reactant.energy(well).max(base)
+            });
+        let lowest = barriers.fold(f64::INFINITY, f64::min);
+        Ok(-beta * lowest
+            - ln_certified(std::f64::consts::TAU * beta)
+            - self.log_partitions(beta)?[0])
+    }
+
+    /// `ln` of the part of the first well in the population of all.
+    pub(super) fn log_share_of_first(&self, beta: f64) -> Result<f64, SiError> {
+        let [own, all] = self.log_partitions(beta)?;
+        Ok(own - all)
     }
 
     /// What the wells that the file does not list can change in `ln k` of the first well. They
     /// have a part of the population, and their own paths add to the rate. `alone` is the
-    /// instanton of the first well, which the row with all wells is compared with, and `None`
-    /// where the rate has all wells.
-    pub(super) fn change_by_unlisted(&self, alone: Option<f64>, beta: f64) -> Result<f64, SiError> {
+    /// instanton of the first well, which the row with all wells is compared with.
+    pub(super) fn change_by_unlisted(&self, alone: f64, beta: f64) -> Result<f64, SiError> {
         if self.unlisted == 0 {
             return Ok(0.0);
         }
-        let [own, all] = self.log_partitions(beta)?;
-        let population = all - own;
-        let Some(alone) = alone else {
-            return Ok(population);
-        };
+        let population = -self.log_share_of_first(beta)?;
         let row = self.thermal_row(1.0 / (KB_HARTREE * beta));
         let Some((rate, error)) = row.ln_rate.zip(row.ln_rate_error) else {
             let reason = row
@@ -469,6 +685,7 @@ impl Diabatic {
             model,
             frequencies: Vec::new(),
             unlisted: 0,
+            lacks_wells: false,
             flat: Vec::new(),
         };
         // The frequencies do not depend on the temperature.
@@ -1235,20 +1452,31 @@ impl Diabatic {
             && exact_dot_f64(&slopes.collect::<Vec<_>>(), &along) < 0.0
     }
 
-    /// `ln k` through the first crossing, without the integral over the energy.
+    /// `ln k` through the first crossing, without the integral over the energy, and where its paths
+    /// turn in the product.
     ///
     /// The line check compares this instanton with the exact rate on that line. Inverted crossings
     /// stay in the sum: this is not the row, which can replace them by the integral over real time.
-    pub(super) fn log_rate_of_paths(&self, beta: f64) -> Result<f64, SiError> {
+    pub(super) fn paths_on_line(&self, beta: f64) -> Result<(f64, Vec<f64>), SiError> {
         let paths = self.paths_through(0, &self.lines(0), beta);
         let direct = [false];
-        Ok(Total::of(&paths, &direct, None, self.log_partitions(beta)?[1])?.log)
+        let total = Total::of(&paths, &direct, None, self.log_partitions(beta)?[1])?;
+        let own = paths.iter().filter(|path| !path.repeats);
+        let own = own.filter_map(Found::solved);
+        let own = own
+            .filter(|path| exp_certified(path.log_rate_times_zr - total.log_times_z) > SMALL_SHARE);
+        let turns = own.map(|path| path.orbit.turning_product()[0]).collect();
+        Ok((total.log, turns))
+    }
+
+    /// Where the wells are that the file does not list.
+    pub(super) fn unlisted_places(&self) -> Option<String> {
+        self.places(&self.other_minima[self.other_minima.len() - self.unlisted..])
     }
 
     /// The note on the wells that the file does not list, with what the `rate` does with them.
     pub(super) fn wells_not_in_the_file(&self, rate: &str) -> Option<String> {
-        let first = self.other_minima.len() - self.unlisted;
-        let wells = self.places(&self.other_minima[first..])?;
+        let wells = self.unlisted_places()?;
         Some(format!(
             "the reactant also has a well at {wells}, which `minima_bohr` does not have, and {rate}"
         ))
@@ -1256,11 +1484,11 @@ impl Diabatic {
 
     /// The warning for a minimum that is too flat for a level. The rate through a crossing next to
     /// it is larger than that of the paths.
-    pub(super) fn flat_minima(&self) -> Option<String> {
+    pub(super) fn flat_minima(&self, rate: &str) -> Option<String> {
         let minima = self.places(&self.flat)?;
         Some(format!(
             "the reactant also has a minimum at {minima}, which has no level below the barrier \
-             around it, and the rate does not have its effect"
+             around it, and {rate} does not have its effect"
         ))
     }
 
@@ -1578,6 +1806,7 @@ impl Diabatic {
         let lacks = estimate.as_ref().and_then(|own| own.as_ref().err());
         let estimated_away = estimate.as_ref().and_then(|own| own.as_ref().ok());
         let away = away.or(estimated_away.map(Estimate::log_error));
+        let rests = lacks.is_some() && checked.past_product;
         // The numerical error alone would say that the rate is right.
         let error = error
             .filter(|_| lacks.is_none())
@@ -1586,6 +1815,14 @@ impl Diabatic {
                 (Some(away), false) => error_from_exact(error, away),
                 (None, _) => error,
             });
+        let about_error = match &estimate {
+            _ if !alone => None,
+            Some(Ok(estimate)) => Some(estimate.warning()),
+            // This path has a warning of its own.
+            Some(Err(_)) if rests => None,
+            Some(Err(reason)) => Some(format!("{NO_ESTIMATE}: {reason}")),
+            None => Some(NUMERICAL_ALONE.to_string()),
+        };
         let compared = compared.then(|| {
             "the error bar is the distance to the exact rate, and no estimate of the formula"
                 .to_string()
@@ -1673,6 +1910,10 @@ impl Diabatic {
             let ratio = exp_certified(far?);
             Some(format!("the rate is {ratio:.1e} times the exact one"))
         });
+        let refuses = refuses.or_else(|| {
+            let total = found.filter(|_| exact.is_err())?;
+            self.far_without_spectators(total.log + correction, beta)
+        });
         let close = match log_ratio {
             Some(log_ratio) => within(WRONG, log_ratio),
             None => checked.good && lower.is_none() && closed.is_none(),
@@ -1686,7 +1927,7 @@ impl Diabatic {
             _ => None,
         };
         let flat = match (found, &exact) {
-            (Some(_), Err(_)) => self.flat_minima(),
+            (Some(_), Err(_)) => self.flat_minima("the rate"),
             _ => None,
         };
         let far_off = one_well.as_ref().is_some_and(|(_, far)| *far);
@@ -1700,23 +1941,20 @@ impl Diabatic {
             let some = found.filter(|_| !(any_inverted && solved.is_empty()));
             some.map(|_| solved.iter().map(|path| of(path)).sum::<usize>())
         };
+        let doubts = [&warning, &unclear, &wide, &doubtful];
+        let is_good = missed.is_none()
+            && lacks.is_none()
+            && close
+            && !far_off
+            && flat.is_none()
+            && doubts.into_iter().all(Option::is_none);
+        let is_good = is_good && !checked.past_product;
         let record = GoldenRecord {
             temperature_k: temperature,
             status: match found {
                 None => "refused",
-                Some(_) => {
-                    let doubts = [&warning, &unclear, &wide, &doubtful];
-                    match missed.is_none()
-                        && lacks.is_none()
-                        && close
-                        && !far_off
-                        && flat.is_none()
-                        && doubts.into_iter().all(Option::is_none)
-                    {
-                        true => "ok",
-                        false => "approximate",
-                    }
-                }
+                Some(_) if is_good => "ok",
+                Some(_) => "approximate",
             },
             integral_over_leading: ratio,
             correlation_return: None,
@@ -1746,12 +1984,9 @@ impl Diabatic {
                     wide,
                     far,
                     compared,
-                    alone.then(|| match &estimate {
-                        Some(Ok(estimate)) => estimate.warning(),
-                        Some(Err(reason)) => format!("{NO_ESTIMATE}: {reason}"),
-                        None => NUMERICAL_ALONE.to_string(),
-                    }),
+                    about_error,
                     checked.warning,
+                    rests.then(|| RESTS_IN_PRODUCT.to_string()),
                     closed.clone(),
                     lower,
                     one_well,
@@ -1782,7 +2017,8 @@ impl Diabatic {
             coupled_levels: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
-        let record = match refuses.filter(|_| found.is_some()) {
+        let refuses = refuses.filter(|_| found.is_some());
+        let record = match refuses {
             Some(reason) => {
                 let refusal = refused(&SiError::runtime(reason));
                 let mut record = record.without_rate(refusal.clone());
@@ -1794,11 +2030,20 @@ impl Diabatic {
             None => record.with_a_number(),
         };
         let record = match self.rate_from_levels(beta) {
-            Some(Ok(rate)) => with_levels(record, &rate, closed, classical_rate),
-            Some(Err(error)) => GoldenRecord {
-                coupled_levels: Some(CoupledLevelsRecord::refused(&error)),
-                ..record
-            },
+            Some(Ok(rate)) => {
+                let record = with_levels(record, &rate, closed, classical_rate);
+                match self.far_without_spectators(rate.log, beta) {
+                    Some(reason) => record.without_rate(refused(&SiError::runtime(reason))),
+                    None => record,
+                }
+            }
+            Some(Err(error)) => {
+                let coupled_levels = Some(CoupledLevelsRecord::refused(&error));
+                GoldenRecord {
+                    coupled_levels,
+                    ..record
+                }
+            }
             None => record,
         };
         GoldenRecord {
@@ -1816,7 +2061,11 @@ impl Diabatic {
             return None;
         };
         let known = (2..=3).contains(&self.masses.len()) && !self.is_harmonic();
-        if !known || !self.other_minima.is_empty() || self.lower_crossing().is_some() {
+        if !known
+            || self.lacks_wells
+            || !self.other_minima.is_empty()
+            || self.lower_crossing().is_some()
+        {
             return None;
         }
         let [reactant, product] = &self.states;
@@ -1991,15 +2240,20 @@ impl Diabatic {
             let line = Line::new(self, self.minimum(path.well), hop);
             let quanta = line.as_ref().map_or(0.0, Line::quanta_to_hop);
             match line.and_then(|line| line.log_ratio(beta)) {
-                Ok(log_ratio) => {
+                Ok(Some(log_ratio)) => {
                     parts.push(share * exp_certified(-log_ratio));
                     highest.push(share * log_ratio.abs().exp_m1());
                     check.on_line[place] = Some(exp_certified(log_ratio));
                 }
                 Err(_) if normal && quanta >= HIGH_CROSSING => parts.push(share),
-                Err(_) if unchecked + share <= SMALL_SHARE => {
+                Ok(None) | Err(_) if unchecked + share <= SMALL_SHARE => {
                     unchecked += share;
                     parts.push(share);
+                }
+                Ok(None) => {
+                    check.past_product = true;
+                    parts.push(share);
+                    highest.push(share * (APPROXIMATE - 1.0));
                 }
                 Err(error) => {
                     let whose = match normal {
@@ -2023,7 +2277,7 @@ impl Diabatic {
         let log_ratio = -ln_certified(exact_sum_f64(&parts));
         check.error = exact_sum_f64(&highest).ln_1p();
         check.good = within(WRONG_ON_LINE, log_ratio);
-        check.warning = (!within(FAR_FROM_EXACT, log_ratio)).then(|| {
+        let far = (!within(FAR_FROM_EXACT, log_ratio)).then(|| {
             let ratio = exp_certified(log_ratio);
             let start = match all_normal {
                 true => "",
@@ -2034,6 +2288,12 @@ impl Diabatic {
                  instanton rate is {ratio:.2} times the exact one"
             )
         });
+        let past = check.past_product.then(|| {
+            "on the straight line from the minimum of the reactant to the hop the product turns up \
+             again next to the path, so there is no exact rate to compare the instanton with"
+                .to_string()
+        });
+        check.warning = joined(far.into_iter().chain(past));
         check
     }
 
@@ -2126,6 +2386,9 @@ struct PathCheck {
     /// the distance to the exact rate, and in the error bar of every rate.
     error: f64,
     good: bool,
+    /// Whether a path has no ratio on its line because it runs to where the product turns up, see
+    /// [`Line::log_ratio`].
+    past_product: bool,
     warning: Option<String>,
     /// Rate over exact rate when the states are quadratic.
     harmonic: Option<f64>,
@@ -2140,6 +2403,7 @@ impl Default for PathCheck {
         Self {
             error: 0.0,
             good: true,
+            past_product: false,
             warning: None,
             harmonic: None,
             on_line: Vec::new(),

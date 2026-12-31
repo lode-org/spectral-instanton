@@ -17,6 +17,7 @@ use crate::golden_workflow::correlation::Correlation;
 use crate::golden_workflow::line_check::Line;
 use crate::nonadiabatic_lobatto::{mass_weighted, per_root_mass, row_major};
 
+const ESTIMATED: &str = "no exact rate is known, so the error bar is an estimate";
 const NO_LINE: &str = "the straight line to the hop has no exact rate to compare with";
 
 /// The parts of the error, each with what it comes from.
@@ -28,13 +29,17 @@ impl Estimate {
         self.0.iter().map(|(part, _)| part.abs()).sum()
     }
 
+    /// Whether `reason` is the [`Self::warning`] of an estimate.
+    pub fn is_warning(reason: &str) -> bool {
+        reason.starts_with(ESTIMATED)
+    }
+
     pub fn warning(&self) -> String {
         let size = |part: &(f64, &str)| part.0.abs();
         let largest = self.0.iter().max_by(|a, b| size(a).total_cmp(&size(b)));
         let (part, origin) = largest.expect("an estimate has three parts");
         format!(
-            "no exact rate is known, so the error bar is an estimate and can be too small. Its \
-             largest part, a factor of {:.2}, is {origin}",
+            "{ESTIMATED} and can be too small. Its largest part, a factor of {:.2}, is {origin}",
             exp_certified(part.abs())
         )
     }

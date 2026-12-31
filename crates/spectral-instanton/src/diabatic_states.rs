@@ -18,7 +18,7 @@ use serde::Deserialize;
 use crate::dft::AMU_TO_AU;
 use crate::error::SiError;
 use crate::linalg;
-use crate::lower_adiabatic::Local;
+use crate::lower_adiabatic::{width_squared, Local};
 use crate::pes::{Pes, PesDeriv};
 use crate::potlibc::PotlibcStatesConfig;
 use crate::rearrangements::distance;
@@ -28,8 +28,18 @@ use crate::workflow::resolve_path;
 const REFINING_STEPS: usize = 100;
 /// Size of the last step, relative to the coordinates or to one bohr.
 const REFINED: f64 = 1e-12;
+/// Largest difference of two coefficients that are one, relative to their size.
+const SAME_COEFFICIENT: f64 = 1e-12;
 /// Distance of two points of the file that are one, in bohr.
 const SAME_POINT: f64 = 1e-6;
+/// Largest change of a state, over `k_B T`, and of the logarithm of the coupling by the terms of a
+/// coordinate that takes almost no part, see [`DiabaticStates::takes_almost_no_part`].
+///
+/// These terms were at least 0.65 in 800 rows of random models with coupled coordinates, and 0.01 to
+/// 0.02 for a vibration whose small term switched the comparison with the exact rate off.
+const ALMOST_NO_PART: f64 = 0.3;
+/// Parts of the line from a well to a crossing between which these terms are taken.
+const LINE_PARTS: usize = 20;
 /// Where the states come from.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
@@ -108,6 +118,10 @@ struct Term {
 }
 
 impl Term {
+    fn has(&self, coordinate: usize) -> bool {
+        self.powers.iter().any(|(own, _)| *own == coordinate)
+    }
+
     /// Folds the factors of the derivative by the coordinates in `by`, each with its coordinate
     /// and power. `None` for a derivative that is zero.
     fn fold<T>(
@@ -314,6 +328,66 @@ impl Polynomial {
         sums.filter(|(_, sum)| *sum != 0.0).collect()
     }
 
+    /// Whether `coordinate` is in no term together with another one.
+    fn is_apart(&self, coordinate: usize) -> bool {
+        let mut mixed = self.terms.iter().filter(|term| term.powers.len() > 1);
+        !mixed.any(|term| term.coefficient != 0.0 && term.has(coordinate))
+    }
+
+    /// Coefficients of the powers of `coordinate` alone, from the first one on.
+    fn part_of(&self, coordinate: usize) -> Vec<f64> {
+        let of_power = |power: i32| {
+            let own = self
+                .terms
+                .iter()
+                .filter(|term| term.powers == [(coordinate, power)]);
+            exact_sum_f64(&own.map(|term| term.coefficient).collect::<Vec<_>>())
+        };
+        (1..=LARGEST_POWER).map(of_power).collect()
+    }
+
+    /// The terms that have only the coordinates in `kept`, which get the places 0, 1, ...
+    fn only_with(&self, kept: &[usize]) -> Self {
+        let moved = |term: &Term| {
+            let place = |own: usize| kept.iter().position(|k| *k == own);
+            let powers = term
+                .powers
+                .iter()
+                .map(|(own, power)| Some((place(*own)?, *power)));
+            Some(Term {
+                coefficient: term.coefficient,
+                powers: powers.collect::<Option<_>>()?,
+            })
+        };
+        Self {
+            terms: self.terms.iter().filter_map(moved).collect(),
+        }
+    }
+
+    /// The polynomial in the coordinates in `kept`, which get the places 0, 1, ... The others have
+    /// their values in `at`.
+    fn held(&self, kept: &[usize], at: &[f64]) -> Self {
+        let mut sums: BTreeMap<Vec<(usize, i32)>, Vec<f64>> = BTreeMap::new();
+        for term in &self.terms {
+            let mut coefficient = term.coefficient;
+            let mut powers = Vec::new();
+            for (own, power) in &term.powers {
+                match kept.iter().position(|k| k == own) {
+                    Some(place) => powers.push((place, *power)),
+                    None => coefficient *= at[*own].powi(*power),
+                }
+            }
+            sums.entry(powers).or_default().push(coefficient);
+        }
+        let terms = sums.into_iter().map(|(powers, parts)| Term {
+            coefficient: exact_sum_f64(&parts),
+            powers,
+        });
+        Self {
+            terms: terms.filter(|term| term.coefficient != 0.0).collect(),
+        }
+    }
+
     /// Degree and leading coefficient in one coordinate.
     pub fn leading(&self) -> (i32, f64) {
         let degree = |term: &Term| term.powers.first().map_or(0, |(_, power)| *power);
@@ -400,6 +474,135 @@ pub(crate) struct DiabaticStates {
 }
 
 impl DiabaticStates {
+    /// The states without the coordinates that cancel in the rate at every coupling, see
+    /// [`Self::cancels`]. `None` when no coordinate is like that.
+    pub fn without_spectators(&self) -> Option<Self> {
+        let out: Vec<usize> = (0..self.masses.len())
+            .filter(|k| self.cancels(*k))
+            .collect();
+        self.without(&out, Polynomial::only_with)
+    }
+
+    /// Whether `coordinate` cancels in the rate at every coupling. It then has the same energy in
+    /// both states, no term together with another coordinate, and no part in the coupling.
+    pub fn cancels(&self, coordinate: usize) -> bool {
+        let [reactant, product] = self.states.each_ref().map(|own| own.part_of(coordinate));
+        let same = |(a, b): (f64, f64)| (a - b).abs() <= SAME_COEFFICIENT * a.abs().max(b.abs());
+        let states = self.states.iter().all(|own| own.is_apart(coordinate));
+        states && reactant.into_iter().zip(product).all(same) && !self.moves_coupling(coordinate)
+    }
+
+    fn moves_coupling(&self, coordinate: usize) -> bool {
+        let mut terms = self.coupling.terms.iter();
+        terms.any(|term| term.coefficient != 0.0 && term.has(coordinate))
+    }
+
+    /// Thermal width of `coordinate` at the minimum of the reactant, in bohr.
+    pub fn width(&self, coordinate: usize, beta: f64) -> f64 {
+        let curvature = self.states[0].sum(&self.minimum, &[coordinate; 2]);
+        let mass = self.masses[coordinate];
+        (width_squared(curvature / mass, beta) / mass).sqrt()
+    }
+
+    /// Whether the states and the coupling hardly change with `coordinate`, apart from its own
+    /// energy in the reactant. It is one thermal width to either side of the minimum here, between
+    /// each well of the reactant and each crossing, which have to be within this width.
+    pub fn takes_almost_no_part(&self, coordinate: usize, beta: f64) -> bool {
+        let center = self.minimum[coordinate];
+        let width = self.width(coordinate, beta);
+        let near = |point: &Vec<f64>| (point[coordinate] - center).abs() <= width;
+        let wells = || std::iter::once(&self.minimum).chain(&self.other_minima);
+        if !wells().chain(&self.crossings).all(near) {
+            return false;
+        }
+        let at = |point: &[f64], value: f64| {
+            let mut point = point.to_vec();
+            point[coordinate] = value;
+            point
+        };
+        let moves_coupling = self.moves_coupling(coordinate);
+        [-width, width].into_iter().all(|step| {
+            let change = |state: &Polynomial, point: &[f64]| {
+                state.energy(&at(point, center + step)) - state.energy(&at(point, center))
+            };
+            let own = change(&self.states[0], &self.minimum);
+            let hardly = |point: &[f64]| {
+                let of_state = |state| beta * (change(state, point) - own).abs() <= ALMOST_NO_PART;
+                let [here, there] =
+                    [center, center + step].map(|value| self.coupling.energy(&at(point, value)));
+                self.states.iter().all(of_state)
+                    && (!moves_coupling || (there / here).ln().abs() <= ALMOST_NO_PART)
+            };
+            wells().all(|well| {
+                self.crossings.iter().all(|crossing| {
+                    (0..=LINE_PARTS).all(|part| {
+                        let part = part as f64 / LINE_PARTS as f64;
+                        let ends = well.iter().zip(crossing);
+                        let point = ends.map(|(a, b)| a + part * (b - a));
+                        hardly(&point.collect::<Vec<_>>())
+                    })
+                })
+            })
+        })
+    }
+
+    /// The states with each coordinate in `out` at its value in `at`. `None` when no coordinate is
+    /// in `out`, or all of them.
+    pub fn held(&self, out: &[usize], at: &[f64]) -> Result<Option<Self>, SiError> {
+        let Some(mut own) = self.without(out, |state, kept| state.held(kept, at)) else {
+            return Ok(None);
+        };
+        let minima = std::iter::once(&mut own.minimum).chain(&mut own.other_minima);
+        for minimum in minima {
+            *minimum = refined_minimum(&own.states[0], minimum)?;
+        }
+        take_energies_from(&mut own.states, &own.minimum);
+        let [reactant, product] = &own.states;
+        for crossing in &mut own.crossings {
+            *crossing = refined_crossing([reactant, product], crossing, &own.masses)?;
+        }
+        Ok(Some(own))
+    }
+
+    /// These states without the coordinates in `out`, where `of` makes a polynomial of those that
+    /// are kept.
+    fn without(
+        &self,
+        out: &[usize],
+        of: impl Fn(&Polynomial, &[usize]) -> Polynomial,
+    ) -> Option<Self> {
+        let kept = (0..self.masses.len()).filter(|k| !out.contains(k));
+        let kept: Vec<usize> = kept.collect();
+        if out.is_empty() || kept.is_empty() {
+            return None;
+        }
+        let at = |values: &[f64]| -> Vec<f64> { kept.iter().map(|k| values[*k]).collect() };
+        let mut minima = vec![at(&self.minimum)];
+        let mut crossings = Vec::new();
+        let places = [
+            (&mut minima, &self.other_minima),
+            (&mut crossings, &self.crossings),
+        ];
+        for (own, points) in places {
+            for point in points.iter().map(|point| at(point)) {
+                if own.iter().all(|other| distance(other, &point) > SAME_POINT) {
+                    own.push(point);
+                }
+            }
+        }
+        Some(Self {
+            coordinates: kept.iter().map(|k| self.coordinates[*k].clone()).collect(),
+            masses_amu: at(&self.masses_amu),
+            masses: at(&self.masses),
+            names: self.names.clone(),
+            states: self.states.each_ref().map(|own| of(own, &kept)),
+            coupling: of(&self.coupling, &kept),
+            minimum: minima.remove(0),
+            other_minima: minima,
+            crossings,
+        })
+    }
+
     /// Reads the file, and moves its points to the minimum and to the crossings.
     pub fn read(masses_amu: &[f64], states: &StatesConfig) -> Result<Self, SiError> {
         let StatesConfig::Polynomial {
@@ -473,8 +676,8 @@ impl DiabaticStates {
                 Polynomial::read(&entry.energy_hartree, coordinates, &what)?,
             ))
         };
-        let (own, mut reactant) = state(names[0])?;
-        let (_, mut product) = state(names[1])?;
+        let (own, reactant) = state(names[0])?;
+        let (_, product) = state(names[1])?;
         if own.minima_bohr.is_empty() {
             return Err(SiError::value(format!(
                 "the state `{}` reacts and needs an entry in `minima_bohr`",
@@ -504,13 +707,9 @@ impl DiabaticStates {
         require_different(&minima, "`minima_bohr` lead to the one minimum")?;
         let other_minima = minima.split_off(1);
         let minimum = minima.remove(0);
-        let zero = reactant.energy(&minimum);
-        for state in [&mut reactant, &mut product] {
-            state.terms.push(Term {
-                coefficient: -zero,
-                powers: vec![],
-            });
-        }
+        let mut states = [reactant, product];
+        take_energies_from(&mut states, &minimum);
+        let [reactant, product] = states;
         let masses: Vec<f64> = masses_amu.iter().map(|mass| mass * AMU_TO_AU).collect();
         let crossings: Result<Vec<_>, _> = entry
             .crossings_bohr
@@ -535,6 +734,17 @@ impl DiabaticStates {
             other_minima,
             crossings,
         })
+    }
+}
+
+/// Moves the zero of both states to the energy of the reactant at `minimum`.
+fn take_energies_from(states: &mut [Polynomial; 2], minimum: &[f64]) {
+    let zero = states[0].energy(minimum);
+    for state in states {
+        state.terms.push(Term {
+            coefficient: -zero,
+            powers: vec![],
+        });
     }
 }
 
@@ -671,6 +881,88 @@ mod tests {
                 (sum.complex(&[x, y], by) - expected).norm() < 1e-13,
                 "{by:?}"
             );
+        }
+    }
+
+    fn sum(terms: &[(f64, &[(usize, i32)])]) -> Polynomial {
+        let term = |(coefficient, powers): &(f64, &[(usize, i32)])| Term {
+            coefficient: *coefficient,
+            powers: powers.to_vec(),
+        };
+        Polynomial {
+            terms: terms.iter().map(term).collect(),
+        }
+    }
+
+    /// Two states in `x` and `y`, where `y` has the energy `0.3 y^2` in the reactant.
+    fn in_two(product: Polynomial, coupling: Polynomial) -> DiabaticStates {
+        DiabaticStates {
+            coordinates: vec!["x".to_string(), "y".to_string()],
+            masses_amu: vec![1.0, 2.0],
+            masses: vec![1836.0, 3672.0],
+            names: ["a".to_string(), "b".to_string()],
+            states: [sum(&[(0.1, &[(0, 2)]), (0.3, &[(1, 2)])]), product],
+            coupling,
+            minimum: vec![0.0, 0.0],
+            other_minima: Vec::new(),
+            crossings: vec![vec![0.4, 0.0], vec![0.4, 0.5]],
+        }
+    }
+
+    /// The width of `y` is 0.29 bohr at 1000 K.
+    #[test]
+    fn a_small_term_or_a_near_crossing_leaves_a_coordinate_almost_without_a_part() {
+        let beta = 315.775;
+        let line: &[(usize, i32)] = &[(0, 1)];
+        let side: &[(usize, i32)] = &[(1, 2)];
+        let mixed: &[(usize, i32)] = &[(0, 1), (1, 2)];
+        let states = |mixed_by: f64, coupling: &[(f64, &[(usize, i32)])], crossing: f64| {
+            let product = sum(&[(-0.2, line), (0.02, side), (mixed_by, mixed)]);
+            DiabaticStates {
+                states: [sum(&[(0.1, &[(0, 2)]), (0.02, side)]), product],
+                crossings: vec![vec![-1.9, crossing]],
+                ..in_two(sum(&[]), sum(coupling))
+            }
+        };
+        let constant: &[(f64, &[(usize, i32)])] = &[(1e-4, &[])];
+        let own = states(0.001, constant, 0.0);
+        assert!((own.width(1, beta) - 0.29).abs() < 0.01);
+        assert!(own.takes_almost_no_part(1, beta) && !own.cancels(1));
+        assert!(!own.takes_almost_no_part(0, beta));
+        assert!(!states(0.2, constant, 0.0).takes_almost_no_part(1, beta));
+        assert!(!states(0.001, constant, 0.5).takes_almost_no_part(1, beta));
+        let changing = |slope: f64| states(0.0, &[(1e-4, &[]), (slope, &[(1, 1)])], 0.0);
+        assert!(changing(5e-5).takes_almost_no_part(1, beta));
+        assert!(!changing(5e-4).takes_almost_no_part(1, beta));
+
+        let at = own.held(&[1], &[0.0, 0.5]).unwrap().unwrap();
+        assert_eq!(at.coordinates, ["x"]);
+        let slope = 0.2 - 0.001 * 0.25;
+        assert!((at.states[1].energy(&[0.3]) + slope * 0.3).abs() < 1e-15);
+        assert!((at.crossings[0][0] + slope / 0.1).abs() < 1e-9);
+        assert!(own.held(&[0, 1], &[0.0; 2]).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_coordinate_that_is_the_same_in_both_states_is_left_out() {
+        let line: &[(usize, i32)] = &[(0, 1)];
+        let side: &[(usize, i32)] = &[(1, 2)];
+        let constant = || sum(&[(1e-4, &[])]);
+        let own = in_two(sum(&[(-0.2, line), (0.3, side), (0.01, &[])]), constant());
+        let one = own.without_spectators().unwrap();
+        assert_eq!(one.masses, [1836.0]);
+        assert_eq!(one.crossings, [[0.4]]);
+        assert_eq!(one.states[0].energy(&[0.5]), 0.1 * 0.25);
+        assert!((one.states[1].energy(&[0.5]) + 0.09).abs() < 1e-15);
+        for (product, coupling) in [
+            (sum(&[(-0.2, line), (0.31, side)]), constant()),
+            (
+                sum(&[(-0.2, line), (0.3, side), (0.1, &[(0, 1), (1, 1)])]),
+                constant(),
+            ),
+            (sum(&[(-0.2, line), (0.3, side)]), sum(&[(1e-4, &[(1, 1)])])),
+        ] {
+            assert!(in_two(product, coupling).without_spectators().is_none());
         }
     }
 }

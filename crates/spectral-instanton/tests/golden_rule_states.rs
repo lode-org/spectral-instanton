@@ -1585,6 +1585,91 @@ fn a_normal_rate_far_from_the_exact_one_is_refused() {
     assert!(reason.contains("times the exact one"), "{reason}");
 }
 
+/// A deuterium atom whose product has a well behind the crossing and is open only behind a far barrier.
+/// The exact rate is 1e-88 times that of the path. The second well of the reactant is not listed.
+#[test]
+fn a_vibration_that_takes_no_part_does_not_bring_back_a_refused_rate() {
+    let model = Model {
+        reactant: vec![
+            constant(0.010_833_236_407_175_189),
+            term(-5.761_467_266_436_633e-6, "x", 1),
+            term(-0.032_657_560_506_266_14, "x", 2),
+            term(0.024_622_798_153_279_84, "x", 4),
+        ],
+        product: vec![
+            constant(-0.003_403_896_321_994_719),
+            term(-0.049_662_765_543_574_38, "x", 1),
+            term(-0.032_657_560_506_266_14, "x", 2),
+            term(0.023_336_994_615_213_02, "x", 4),
+            term(-0.004_484_691_738_547_705, "x", 5),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[-0.814_300_395_445_843_8]]),
+        crossings: json!([[-0.286_709_458_091_585_6]]),
+        ..Model::shipped()
+    };
+    let refused = |name: &str, model: &Model, masses: &[f64]| {
+        let config = states(name, &model.file(), masses, &[1000.0]);
+        let output = golden_rule(&config, &[]);
+        assert_eq!(output.status.code(), Some(3));
+        let row = report(&output)["results"][0].clone();
+        assert_eq!(row["status"], "refused", "{row}");
+        assert!(row["rate_per_s"].is_null(), "{row}");
+        row["refusal"]["reason"].as_str().unwrap().to_string()
+    };
+    refused("open-behind-a-far-barrier", &model, &[2.0]);
+    let mut both = with_a_vibration(model, None);
+    let reason = refused("open-with-a-vibration", &both, &[2.0, 2.0]);
+    let named = reason.contains("times the exact one of the states without y, which is the same");
+    assert!(named, "{reason}");
+    both.product
+        .push(json!({ "coefficient": 0.001, "powers": { "x": 1, "y": 2 } }));
+    let reason = refused("open-with-a-small-term", &both, &[2.0, 2.0]);
+    let named = reason.contains("times the exact one of the states without y. The terms of y");
+    assert!(named, "{reason}");
+}
+
+/// The same product next to a harmonic reactant with one well, where the levels of both states have a
+/// rate as well: that of the first pass.
+#[test]
+fn a_rate_from_the_levels_is_compared_with_the_states_without_a_vibration_too() {
+    let place = -0.8;
+    let model = Model {
+        reactant: vec![
+            constant(0.05 * place * place),
+            term(-0.1 * place, "x", 1),
+            term(0.05, "x", 2),
+        ],
+        product: vec![
+            constant(-0.003_403_896_321_994_719),
+            term(-0.049_662_765_543_574_38, "x", 1),
+            term(-0.032_657_560_506_266_14, "x", 2),
+            term(0.023_336_994_615_213_02, "x", 4),
+            term(-0.004_484_691_738_547_705, "x", 5),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[place]]),
+        crossings: json!([[-0.347035563496]]),
+        ..Model::shipped()
+    };
+    let both = with_a_vibration(model, None);
+    let config = states(
+        "levels-with-a-vibration",
+        &both.file(),
+        &[2.0, 2.0],
+        &[1000.0],
+    );
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let row = report(&output)["results"][0].clone();
+    assert!(row["coupled_levels"]["functions"].is_u64(), "{row}");
+    assert_eq!(row["status"], "refused", "{row}");
+    assert!(row["rate_per_s"].is_null(), "{row}");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    let named = reason.contains("times the exact one of the states without y");
+    assert!(named, "{reason}");
+}
+
 fn deep_neighbour() -> Model {
     let mut model = one_barrier_more(
         [
@@ -1675,6 +1760,36 @@ fn the_check_on_the_line_has_the_path_of_a_listed_well_without_a_level() {
     let ratios = on_the_line(row);
     assert_eq!(ratios.len(), 3, "{row}");
     assert!(ratios.iter().all(|ratio| ratio.ln().abs() < 0.3), "{row}");
+}
+
+/// The lowest point of the product at 0.7 bohr is above the reactant, and the cold path runs down to
+/// it. The exact rate on the line has a product that falls on, and its rate is 3e5 times larger.
+#[test]
+fn a_path_that_rests_in_the_product_has_no_ratio_on_the_line() {
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![term(0.1, "x", 2), term(0.05, "y", 2)],
+        product: vec![
+            constant(0.25),
+            term(-0.7, "x", 1),
+            term(0.5, "x", 2),
+            term(0.05, "y", 2),
+            json!({"coefficient": 0.01, "powers": {"x": 1, "y": 2}}),
+        ],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[0.5, 0.0]]),
+        coupling: vec![constant(1e-6)],
+    };
+    let report = model.run("rests-in-the-product", &[1.007_192_7; 2], &[200.0, 1500.0]);
+    let [cold, warm] = [0, 1].map(|row| &report["results"][row]);
+    assert_eq!(cold["status"], "approximate", "{cold}");
+    assert!(cold["rate_per_s"].is_f64(), "{cold}");
+    assert!(on_the_line(cold).is_empty(), "{cold}");
+    let warning = cold["warning"].as_str().unwrap();
+    assert!(warning.contains("the product turns up again"), "{warning}");
+    assert!(cold["ln_rate_error"].is_null(), "{cold}");
+    assert_eq!(warm["status"], "ok", "{warm}");
+    assert!((on_the_line(warm)[0] - 0.94).abs() < 0.01, "{warm}");
 }
 
 /// The third minimum has no level of its own. The rate is 1.35 times the exact one, which shows it.

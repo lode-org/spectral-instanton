@@ -1,0 +1,1 @@
+`any-coupling` refuses a row when the reaction goes over a low barrier to wells that the file does not list, and names them. The rate on the lower surface has the path from the listed well alone, and a row could be 5.6 powers of ten too low. The refusal points to `golden-rule` when the coupling is weak enough for its rate.

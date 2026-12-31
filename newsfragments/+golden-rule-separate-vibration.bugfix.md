@@ -1,0 +1,1 @@
+`spectral-instanton golden-rule` refuses a rate of states from a file that is far from the exact one also when the file has a vibration that takes no part. With such a vibration the row had no exact rate to compare with, and a rate 88 powers of ten too high was `ok`.

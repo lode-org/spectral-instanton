@@ -843,4 +843,21 @@ mod tests {
             assert_eq!(own.other_shift, shift.map(|shift| shift.whole));
         }
     }
+
+    #[test]
+    fn a_plain_rate_whose_look_failed_is_uncertain() {
+        for (found, status) in [
+            (Err(SiError::runtime("the ring was lost")), UNCERTAIN),
+            (Ok(None), "ok"),
+        ] {
+            let mut row = with(self::found(false, 0.0, 0.0), None);
+            row.soft_direction = SoftDirection::new(found, UniformCalls::default(), true);
+            apply(&mut row);
+            assert_eq!(row.status, status);
+            let warned = row
+                .warning
+                .is_some_and(|text| text.contains("the ring was lost"));
+            assert_eq!(warned, status == UNCERTAIN);
+        }
+    }
 }

@@ -75,6 +75,7 @@ static const surface surfaces[] = {
     {"rotor", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
+    {"stepped-turn", 4, {1, 6, 8, 1}},
     {"noisy", 1, {1}},
     {"noisier", 1, {1}},
     {"ripples", 1, {1}},
@@ -90,6 +91,10 @@ static const double across = 0.05;
  * 4.6 bohr long, just past the turning points of its orbits. */
 static const double slope_jump = 3e-3;
 
+/* The energy of "stepped-turn", and not its force, falls by this much, in hartree, where the
+ * hydrogens are less than a quarter turn from each other. */
+static const double energy_step = 9e-5;
+
 static int is(const surface *s, const char *id)
 {
     return strcmp(s->id, id) == 0;
@@ -97,7 +102,7 @@ static int is(const surface *s, const char *id)
 
 static int turns(const surface *s)
 {
-    return is(s, "turn") || is(s, "creased-turn");
+    return is(s, "turn") || is(s, "creased-turn") || is(s, "stepped-turn");
 }
 
 /* Three atoms in a row with two states. "short-bend" is "tight-bend" without energies where the
@@ -327,7 +332,7 @@ static double complex apart(const double complex *x, int i, int j)
 /* Two atoms with one hydrogen each and a barrier along their distance. The turn
  * about it is hindered by 1e-3 hartree at the saddle and has its minimum on the
  * other side where the distance has changed. */
-static double complex turn_energy(const double complex *x)
+static double complex turn_energy(const double complex *x, double step)
 {
     static const int pair[4][2] = {{0, 1}, {2, 3}, {0, 2}, {1, 3}};
     static const double rest[4] = {1.9, 1.8, 0.0, 0.0}, spring[4] = {0.3, 0.3, 0.05, 0.05};
@@ -353,11 +358,12 @@ static double complex turn_energy(const double complex *x)
     double complex cosine = (pq - pg * qg / gg) /
                             csqrt((pp - pg * pg / gg) * (qq - qg * qg / gg));
     double complex s = (csqrt(gg) - 4.0) / 0.4, fall = 1.0 / (1.0 + s * s);
+    energy -= creal(cosine) > 0.0 ? step : 0.0;
     return energy + 0.02 * fall * fall + 0.5e-3 * (1.0 - 3.0 * s * s * fall) * (1.0 + cosine);
 }
 
 /* Forces by a complex step, which leaves no error of its own. */
-static double turn(const double *x, double slope, double *force)
+static double turn(const double *x, double slope, double step, double *force)
 {
     double complex z[12];
     for (int i = 0; i < 12; ++i) {
@@ -365,10 +371,10 @@ static double turn(const double *x, double slope, double *force)
     }
     for (int i = 0; i < 12; ++i) {
         z[i] = x[i] + 1e-30 * I;
-        force[i] = -cimag(turn_energy(z) + slope * (apart(z, 1, 2) - 4.6)) / 1e-30;
+        force[i] = -cimag(turn_energy(z, step) + slope * (apart(z, 1, 2) - 4.6)) / 1e-30;
         z[i] = x[i];
     }
-    return creal(turn_energy(z) + slope * (apart(z, 1, 2) - 4.6));
+    return creal(turn_energy(z, step) + slope * (apart(z, 1, 2) - 4.6));
 }
 
 /* The slope that the crease of "creased-turn" adds on the side of x. */
@@ -379,6 +385,11 @@ static double crease(const surface *s, const double *x)
         axis += (x[6 + k] - x[3 + k]) * (x[6 + k] - x[3 + k]);
     }
     return is(s, "creased-turn") && sqrt(axis) > 4.6 ? -slope_jump : 0.0;
+}
+
+static double stepped(const surface *s)
+{
+    return is(s, "stepped-turn") ? energy_step : 0.0;
 }
 
 /* "stiff-saddle": a sech^2 barrier of opacity 18 at its crossover of 300 K. The mode along y is
@@ -506,7 +517,7 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
     double sech = 1.0 / cosh(x[0] / width());
     (void)count;
     if (turns(s)) {
-        *energy = turn(x, crease(s, x), force);
+        *energy = turn(x, crease(s, x), stepped(s), force);
         return SUCCESS;
     }
     if (is(s, "stiff-saddle") || is(s, "creased-saddle") || is(s, "second-valley")) {
@@ -581,7 +592,7 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
             for (int i = 0; i < 12; ++i) {
                 at[i] = x[i] + (side ? -step : step) * v[i];
             }
-            turn(at, crease(s, x), side ? behind : ahead);
+            turn(at, crease(s, x), stepped(s), side ? behind : ahead);
         }
         for (int i = 0; i < 12; ++i) {
             product[i] = (behind[i] - ahead[i]) / (2.0 * step);

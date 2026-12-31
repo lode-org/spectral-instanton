@@ -1134,6 +1134,9 @@ pub struct ColdRate {
     /// Dirichlet-to-Neumann and the secant route, and on a rate read from a
     /// checkpoint before version 17 (prefix) or 18 (ladder).
     pub meeting: Option<f64>,
+    /// Where the determinant found a jump of the curvature along the orbit, in
+    /// shares of half the period. Empty on a rate read from a checkpoint.
+    pub curvature_jumps: Vec<f64>,
     /// Unprojected mass-weighted residual `‖M^{-1/2} R‖_∞`.
     ///
     /// The Newton iteration removes the molecular rigid generators before it
@@ -14463,6 +14466,7 @@ fn finish_hill_rate(
         b_int,
         // The Hill determinant forms no second variation of the orbit.
         meeting: None,
+        curvature_jumps: Vec::new(),
         residual_norm: orbit.residual_norm,
         contraction_diagnostic: orbit.contraction_diagnostic,
         index_one_count: ratio.n_negative_kept,
@@ -15203,6 +15207,7 @@ fn finish_with_hill<P: Pes>(
     }
     let omega_max = onset::grid_frequency(&saddle.values, beta, highest.sqrt());
     let mut product_change = None;
+    let mut curvature_jumps = Vec::new();
     let mut symmetry_bar = 0.0;
     let mut coarse = (omega_max * half).ceil() as usize;
     if (quarter || sector_options.integrator != sector_det::SymplecticIntegrator::StormerTwoStep)
@@ -15556,6 +15561,7 @@ fn finish_with_hill<P: Pes>(
                     };
                     det.products = pes.products - asked;
                     product_change = det.product_change.clone();
+                    curvature_jumps.clone_from(&det.jumps);
                     symmetry_bar = det.reflection_error;
                     det
                 }
@@ -15855,6 +15861,7 @@ fn finish_with_hill<P: Pes>(
         log_2sinh,
         b_int,
         meeting,
+        curvature_jumps,
         residual_norm,
         contraction_diagnostic,
         index_one_count,
@@ -17434,6 +17441,7 @@ fn read_rate(
         log_2sinh,
         b_int,
         meeting: None,
+        curvature_jumps: Vec::new(),
         residual_norm,
         contraction_diagnostic,
         index_one_count,
@@ -23750,6 +23758,7 @@ pub(crate) mod tests {
             log_2sinh: 0.7,
             b_int: 0.8,
             meeting: None,
+            curvature_jumps: Vec::new(),
             residual_norm: 1e-9,
             contraction_diagnostic: 1e-9,
             index_one_count: 1,
@@ -27293,6 +27302,7 @@ pub(crate) mod tests {
             log_2sinh: 0.0,
             b_int: 0.0,
             meeting: None,
+            curvature_jumps: Vec::new(),
             residual_norm: 0.0,
             contraction_diagnostic: 0.0,
             index_one_count: 0,
@@ -30797,6 +30807,7 @@ pub(crate) mod tests {
                 log_2sinh,
                 b_int,
                 meeting,
+                curvature_jumps: _,
                 residual_norm,
                 contraction_diagnostic,
                 index_one_count: _,
@@ -33925,6 +33936,7 @@ pub(crate) mod tests {
             neumann_cond: None,
             product_change: None,
             reflection_error: 0.0,
+            jumps: Vec::new(),
             kink_schur_abs: None,
         };
         let refused = || Err(SiError::runtime("refused"));
@@ -33983,6 +33995,7 @@ pub(crate) mod tests {
                 neumann_cond: None,
                 product_change: None,
                 reflection_error: 0.0,
+                jumps: Vec::new(),
                 kink_schur_abs: None,
             })
         };
@@ -34791,6 +34804,7 @@ pub(crate) mod tests {
             log_2sinh: 0.0,
             b_int: 0.0,
             meeting: None,
+            curvature_jumps: Vec::new(),
             residual_norm: 0.0,
             contraction_diagnostic: 0.0,
             index_one_count: 0,

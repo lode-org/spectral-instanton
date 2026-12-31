@@ -10888,18 +10888,20 @@ mod tests {
             [(falling, false), (falling, true), (closed, true)].map(|(bond, engines)| {
                 pyramid_with([LIGHT; 3], bond, engines).thermal_row(600.0, 1e-4)
             });
-        for row in [&quadratic, &second] {
-            assert_eq!(row.status, "ok", "{:?}", row.refusal);
+        // The reactant of the engines turns inside out over a barrier of about k_B T.
+        for (row, status) in [(&quadratic, "ok"), (&second, "approximate")] {
+            assert_eq!(row.status, status, "{:?}", row.refusal);
             let warning = row.warning.as_ref().unwrap();
             assert!(warning.contains("have a second crossing"), "{warning}");
             assert!(warning.contains("kcal/mol lower"), "{warning}");
             assert!(warning.contains("10^"), "{warning}");
             assert_eq!(row.harmonic_ratio_to_exact, None);
         }
-        assert_eq!(only.status, "ok", "{:?}", only.refusal);
+        assert_eq!(only.status, "approximate", "{:?}", only.refusal);
         assert_eq!(only.harmonic_ratio_to_exact, None);
         assert_eq!(only.correlation_return, None);
         let warning = only.warning.unwrap();
+        assert!(warning.contains("not harmonic"), "{warning}");
         assert!(warning.contains("engines do not have"), "{warning}");
         let [second, only] = [second.ln_rate, only.ln_rate].map(Option::unwrap);
         assert!((second - only).abs() < 1e-3, "{second} {only}");

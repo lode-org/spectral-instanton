@@ -102,7 +102,7 @@ const ONE_LEVEL: f64 = 1e-6;
 /// Pairs up to this many times as stiff as the softest one can be the bend.
 const STIFFEST_PAIR: f64 = 3.0;
 /// `cm⁻¹` in a hartree.
-const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_2;
+pub(crate) const HARTREE_TO_WAVENUMBER: f64 = 219_474.631_363_2;
 /// The integral takes every pair whose estimate is at least this share of the
 /// largest one.
 const CLOSE: f64 = 0.5;

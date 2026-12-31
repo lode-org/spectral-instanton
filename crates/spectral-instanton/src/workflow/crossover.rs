@@ -12,7 +12,7 @@ use super::{
     SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
-use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
+use crate::bend::{OtherPairs, HARTREE_TO_WAVENUMBER, NEAR_SPLIT, UNFINISHED};
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
@@ -138,7 +138,7 @@ pub struct UniformSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_jump: Option<f64>,
     /// How far `recommended` is moved for the potential of the modes softer than the
-    /// barrier, beside the rotation that the configuration names.
+    /// barrier that no integral of the row has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub soft_mode_shift: Option<f64>,
     /// Temperature over the crossover temperature.
@@ -172,14 +172,30 @@ pub struct UniformSummary {
     /// The same without the mode of the internal rotation of the configuration.
     #[serde(skip)]
     pub beside_rotation: Option<Result<f64, String>>,
-    /// How far the potential of the other soft modes moves a rate that has them
-    /// harmonic, and its size, where the configuration names a rotation.
+    /// How far the potential of the soft modes moves a rate that has them harmonic.
     #[serde(skip)]
-    pub own_potential: Option<Result<[f64; 2], String>>,
+    pub own_potential: Option<OwnPotential>,
+    /// Frequency of a soft mode that turns two groups of the molecule against each
+    /// other, where the configuration names no rotation.
+    #[serde(skip)]
+    pub turn: Option<f64>,
     /// The part of [`Self::soft_modes`] that a rate without tunnelling has, where
     /// that rate is all there is to compare with.
     #[serde(skip)]
     pub at_saddle: Option<Result<f64, String>>,
+}
+
+/// How far the potential of the modes softer than the barrier moves `ln κ`, and the size
+/// of that.
+#[derive(Clone, Debug)]
+pub enum OwnPotential {
+    /// Of the modes beside the rotation that the configuration names.
+    Beside(Result<[f64; 2], String>),
+    /// Of every mode, and of the single ones where there is a degenerate pair.
+    All {
+        every: Result<[f64; 2], String>,
+        single: Option<Result<[f64; 2], String>>,
+    },
 }
 
 /// An estimate, not a bound. Of the anharmonicity of the modes across the path
@@ -798,10 +814,24 @@ pub(super) fn add_uniform<P: Pes>(
                 }
                 uniform.beside_rotation = (slope.as_ref())
                     .map(|slope| read(&|loose| loose.size_beside(beta, slope, drop)));
-                uniform.own_potential = slope.as_ref().map(|slope| {
+                let shift = |of: &dyn Fn(&LooseModes) -> Result<[f64; 2], SiError>| {
                     let loose = loose.as_ref().map_err(|error| error.to_string())?;
-                    (loose.shift_beside(beta, slope)).map_err(|error| error.to_string())
-                });
+                    of(loose).map_err(|error| error.to_string())
+                };
+                uniform.own_potential = if turn.is_some() {
+                    (slope.as_ref())
+                        .map(|slope| shift(&|loose| loose.shift_beside(beta, slope)))
+                        .map(OwnPotential::Beside)
+                } else {
+                    let pair = loose.as_ref().is_ok_and(LooseModes::has_pair);
+                    Some(OwnPotential::All {
+                        every: shift(&|loose| loose.shift_alone(beta, true)),
+                        single: pair.then(|| shift(&|loose| loose.shift_alone(beta, false))),
+                    })
+                };
+                uniform.turn = (loose.as_ref().ok())
+                    .filter(|_| turn.is_none() && surface_takes_bend(&config.pes))
+                    .and_then(LooseModes::turn);
             }
         }
     }
@@ -949,7 +979,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     let warnings: Vec<String> = warnings.into_iter().flatten().collect();
     row.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
     charge_soft_modes(row);
-    move_beside_rotation(row);
+    move_with_soft_modes(row);
     mark_uncertain(config, row);
     let uniform = row.uniform.as_ref();
     let products = uniform.map_or(0.0, |uniform| uniform.products + uniform.charged);
@@ -959,6 +989,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     forget_bar(row);
     charge_harmonic_modes(row, counts);
     name_unknown_pairs(row);
+    name_turn(row);
     if row.status == "ok" {
         if unfinished(config, row).is_some() {
             row.status = BEND_UNFINISHED;
@@ -1047,11 +1078,61 @@ fn charge_soft_modes(row: &mut RateRecord) {
     }
 }
 
-/// How far the potential of the other soft modes moves the rate of a row with a named
-/// rotation, and its size.
+/// How far the potential of the soft modes moves the rate of a row, and its size. What
+/// another integral of the row has is not in it. The integral over a bend, its estimate
+/// and the straightening of the orbit have the degenerate pairs, and where they are
+/// refused they say so themselves. About a saddle without a pair the bend is one of the
+/// single modes, and nothing says which, so none is left there.
 fn own_potential(row: &RateRecord) -> Option<Result<[f64; 2], &str>> {
-    let found = row.uniform.as_ref()?.own_potential.as_ref()?;
-    Some(found.as_ref().copied().map_err(String::as_str))
+    let found = match row.uniform.as_ref()?.own_potential.as_ref()? {
+        OwnPotential::Beside(found) => found,
+        OwnPotential::All { every, single } => {
+            let estimate = row.bend_estimate.as_ref();
+            let looked = row.straightening.is_some() || row.bend.is_some() || estimate.is_some();
+            let measured = row.straightening.is_some()
+                || over_soft_mode(row).is_some()
+                || estimate.is_some_and(|bend| bend.shift.is_some());
+            match single {
+                Some(single) if looked => single,
+                None if measured => return None,
+                _ => every,
+            }
+        }
+    };
+    // A rate that nothing moves stays as it is.
+    let still = matches!(found, Ok([_, size]) if *size == 0.0) && !names_rotation(row);
+    (!still).then(|| found.as_ref().copied().map_err(String::as_str))
+}
+
+/// Whether the configuration names a rotation, and the potential is that beside it.
+fn names_rotation(row: &RateRecord) -> bool {
+    let found = row
+        .uniform
+        .as_ref()
+        .and_then(|own| own.own_potential.as_ref());
+    matches!(found, Some(OwnPotential::Beside(_)))
+}
+
+/// Say of a soft mode that is a turn of two groups that the rate has only its well at
+/// the saddle.
+fn name_turn(row: &mut RateRecord) {
+    let Some(frequency) = row.uniform.as_ref().and_then(|own| own.turn) else {
+        return;
+    };
+    if best(row).is_none() {
+        return;
+    }
+    let wavenumber = frequency * HARTREE_TO_WAVENUMBER;
+    let text = format!(
+        "a vibration of the saddle at {wavenumber:.0} cm-1 turns two groups of the molecule \
+         against each other. This rate has only the well of the saddle for it. Where the turn has \
+         other wells the rate is too low, and the bar does not contain that. [internal_rotation] \
+         integrates over the whole turn"
+    );
+    row.warning = Some(match row.warning.take() {
+        Some(other) => format!("{other}. {text}"),
+        None => text,
+    });
 }
 
 /// How far the recommended rate is moved for [`own_potential`].
@@ -1059,18 +1140,19 @@ pub(super) fn soft_mode_shift(row: &RateRecord) -> Option<f64> {
     row.uniform.as_ref()?.soft_mode_shift
 }
 
-/// Move the rate by what the potential of the soft modes beside a named rotation does,
-/// which every rate of such a row has harmonic. On models with an exact rate it was up
+/// Move the rate by what the potential of the soft modes does that every rate of the row
+/// has harmonic, see [`own_potential`]. On models with an exact rate it was up
 /// to 8 too high without that. The bar gets the size: the potential is that of the
 /// saddle to fourth order. The bar of the integral over the rotation on top of the plain
 /// rate has it already, and that of a uniform rate the same at a lower order, so there
 /// only the rest is new.
-fn move_beside_rotation(row: &mut RateRecord) {
+fn move_with_soft_modes(row: &mut RateRecord) {
     let Some(Ok([shift, size])) = own_potential(row) else {
         return;
     };
     let held = soft_part(row).filter(|_| rests_on_uniform(row));
     let held = held.and_then(Result::ok).unwrap_or(0.0);
+    let named = names_rotation(row);
     let Some(best) = &mut row.recommended else {
         return;
     };
@@ -1078,15 +1160,22 @@ fn move_beside_rotation(row: &mut RateRecord) {
         Formula::Plain => size,
         Formula::Uniform | Formula::UniformRotationIntegrated => (size - held).max(0.0),
         Formula::RotationIntegrated => 0.0,
+        Formula::BendIntegrated if !named => size,
+        Formula::UniformBendIntegrated if !named => (size - held).max(0.0),
         _ => return,
     };
     best.ln_kappa += shift;
     best.bar = best.bar.map(|bar| bar + new);
     if size > 0.0 {
+        let place = if named {
+            "beside the internal rotation"
+        } else {
+            "at the saddle"
+        };
         let _ = write!(
             best.reason,
             ". The potential of the modes softer than the barrier moves ln kappa by {shift:.2} \
-             beside the internal rotation, which is in this rate, and its size in the bar"
+             {place}, which is in this rate, and its size in the bar"
         );
     }
     if let Some(uniform) = &mut row.uniform {
@@ -1581,7 +1670,13 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
         }
         None => "is not available on this surface".to_string(),
     };
+    let single = matches!(own_potential(row), Some(Ok(_)));
     Some(match soft_part(row) {
+        Some(Ok(size)) if single => format!(
+            "a mode across the path is soft at the saddle. This rate has its own potential there, \
+             and the bar contains {size:.2} for it. The integral over the potential of a bend at \
+             the saddle {missing}"
+        ),
         Some(Ok(size)) => format!(
             "a mode across the path is soft at the saddle, and this rate has it harmonic. Its own \
              potential changes ln kappa by up to about {size:.2}, which the bar contains. The \
@@ -3159,7 +3254,7 @@ pub(super) mod tests {
                 temperature_ratio: 0.5,
                 soft_modes: Some(Ok(0.7)),
                 beside_rotation: Some(Ok(1.1)),
-                own_potential: own,
+                own_potential: own.map(OwnPotential::Beside),
                 ..UniformSummary::default()
             });
             row.recommended = Some(best(formula, 2.0));
@@ -3211,6 +3306,105 @@ pub(super) mod tests {
             assert_eq!(super::best(&row).expect("a rate").ln_kappa, 2.0);
             assert!(row.warning.expect("a reason").contains("no gradient"));
         }
+    }
+
+    /// Without a named rotation the soft modes move the rate too, but for those that
+    /// another integral of the row has.
+    #[test]
+    fn a_rate_without_a_named_rotation_moves_with_its_soft_modes() {
+        let config = turning();
+        let every: Result<[f64; 2], String> = Ok([-0.8, 0.9]);
+        let single: Result<[f64; 2], String> = Ok([-0.3, 0.4]);
+        let settled = |formula, pair: bool, change: &dyn Fn(&mut RateRecord)| {
+            let mut row = row(2.0, 2.0);
+            row.bend = None;
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(2.0),
+                temperature_ratio: 0.5,
+                soft_modes: Some(Ok(0.7)),
+                own_potential: Some(OwnPotential::All {
+                    every: every.clone(),
+                    single: pair.then(|| single.clone()),
+                }),
+                turn: Some(1e-3),
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(best(formula, 2.0));
+            change(&mut row);
+            settle(&config, &mut row);
+            row
+        };
+        let found = |row: &RateRecord| {
+            let best = super::best(row).expect("a rate");
+            (best.ln_kappa, best.bar.expect("a bar"))
+        };
+        let close = |row: &RateRecord, expected: (f64, f64)| {
+            let found = found(row);
+            let off = (found.0 - expected.0).abs() + (found.1 - expected.1).abs();
+            assert!(off < 1e-12, "{found:?} {expected:?}");
+        };
+        let nothing = |_: &mut RateRecord| {};
+        for pair in [false, true] {
+            close(&settled(Formula::Plain, pair, &nothing), (1.2, 1.0));
+            // The bar of the uniform rate has 0.7 for the modes at the saddle already.
+            close(&settled(Formula::Uniform, pair, &nothing), (1.2, 1.0));
+        }
+
+        let estimate = |shift: Option<f64>| {
+            move |row: &mut RateRecord| {
+                row.bend_estimate = Some(BendEstimate {
+                    shift,
+                    bar: shift.map(|_| 0.01),
+                    refusal: shift.is_none().then(|| "no axis".to_string()),
+                    ..BendEstimate::default()
+                });
+            }
+        };
+        // The estimate has the pair and its bar, and the single modes are left.
+        close(
+            &settled(Formula::Plain, true, &estimate(Some(0.02))),
+            (1.7, 0.53),
+        );
+        let refused = settled(Formula::Plain, true, &estimate(None));
+        assert_eq!(soft_mode_shift(&refused), Some(-0.3));
+        // About a saddle without a pair the bend can be any of the single modes.
+        close(
+            &settled(Formula::Plain, false, &estimate(Some(0.02))),
+            (2.0, 0.13),
+        );
+        let refused = settled(Formula::Plain, false, &estimate(None));
+        assert_eq!(soft_mode_shift(&refused), Some(-0.8));
+
+        // A rate that is integrated over the bend has the other modes harmonic.
+        let bent = |row: &mut RateRecord| row.bend = super::tests::row(2.0, 3.0).bend;
+        for (formula, integrated) in [
+            (Formula::Plain, Formula::BendIntegrated),
+            (Formula::Uniform, Formula::UniformBendIntegrated),
+        ] {
+            let row = settled(formula, true, &bent);
+            let best = row.recommended.as_ref().expect("a rate");
+            assert_eq!((best.formula, row.status), (integrated, "ok"));
+            assert!((best.ln_kappa - 2.7).abs() < 1e-12, "{best:?}");
+        }
+
+        let named = |row: &RateRecord| {
+            let warning = row.warning.as_deref().unwrap_or("");
+            warning.contains("219 cm-1") && warning.contains("[internal_rotation]")
+        };
+        assert!(named(&settled(Formula::Plain, false, &nothing)));
+        let none = |row: &mut RateRecord| row.uniform.as_mut().expect("a summary").turn = None;
+        assert!(!named(&settled(Formula::Plain, false, &none)));
+
+        let unknown = |row: &mut RateRecord| {
+            let uniform = row.uniform.as_mut().expect("a summary");
+            uniform.own_potential = Some(OwnPotential::All {
+                every: Err("no gradient".to_string()),
+                single: None,
+            });
+        };
+        let row = settled(Formula::Plain, false, &unknown);
+        assert_eq!((row.status, soft_mode_shift(&row)), (UNCERTAIN, None));
+        assert!(row.warning.expect("a reason").contains("no gradient"));
     }
 
     #[test]

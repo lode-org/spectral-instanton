@@ -65,6 +65,15 @@ const NEXT_TO_CROSSOVER: f64 = 1.0 - 1e-6;
 const ROUNDS: usize = 40;
 /// A ring in a potential that bends down falls apart at `x = π`.
 const LAST_TURN: f64 = 0.9;
+/// Part of the kinetic energy of a mode that is the turn of two rigid groups, from
+/// which it counts as one.
+const TURN: f64 = 0.5;
+/// Distance in bohr from an axis within which an atom does not turn about it.
+const ON_AXIS: f64 = 0.3;
+/// Most gradients that relax the other modes at one step, and the change of the force
+/// along the mode, over that of its parabola, at which they are relaxed.
+const RELAXATIONS: usize = 12;
+const RELAXED: f64 = 1e-3;
 /// Largest `1/A` that is the rounding of a mode that does not follow the path.
 const UNCOUPLED: f64 = 1e-6;
 
@@ -106,6 +115,8 @@ pub(crate) struct LooseModes {
     /// Every vibration.
     all: Paired,
     root: Vec<f64>,
+    /// Frequency of the softest single mode that turns two groups against each other.
+    turn: Option<f64>,
     /// The same with the derivatives of one short step, where the others come from
     /// several.
     short: Option<Box<LooseModes>>,
@@ -193,6 +204,52 @@ fn volumes(
     Ok(vectors.iter().map(along).collect())
 }
 
+/// Largest part of the kinetic energy of the mass-weighted `mode` that two rigid groups
+/// have which turn in opposite directions about an axis through two atoms. The atoms on
+/// each side of zero are one group.
+fn turning_part(x: &[f64], root: &[f64], mode: &[f64]) -> f64 {
+    let atoms = x.len() / 3;
+    let at = |a: usize| [0, 1, 2].map(|c| x[3 * a + c]);
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let whole: f64 = mode.iter().map(|v| v * v).sum();
+    let about = |a: usize, b: usize| -> f64 {
+        let (from, to) = (at(a), at(b));
+        let axis = [0, 1, 2].map(|c| to[c] - from[c]);
+        let length = dot(axis, axis).sqrt();
+        if length < ON_AXIS {
+            return 0.0;
+        }
+        let axis = axis.map(|part| part / length);
+        // Angular momentum and moment of inertia of the group on each side.
+        let mut groups = [[0.0; 2]; 2];
+        for atom in 0..atoms {
+            let place = at(atom);
+            let arm = [0, 1, 2].map(|c| place[c] - from[c]);
+            let across = [0, 1, 2].map(|c| {
+                axis[(c + 1) % 3] * arm[(c + 2) % 3] - axis[(c + 2) % 3] * arm[(c + 1) % 3]
+            });
+            let square = dot(across, across);
+            if square < ON_AXIS * ON_AXIS {
+                continue;
+            }
+            let root = root[3 * atom];
+            let momentum = root * dot(across, [0, 1, 2].map(|c| mode[3 * atom + c]));
+            let group = &mut groups[usize::from(momentum < 0.0)];
+            group[0] += momentum;
+            group[1] += root * root * square;
+        }
+        if groups.iter().any(|group| group[1] == 0.0) {
+            return 0.0;
+        }
+        groups
+            .iter()
+            .map(|[momentum, inertia]| momentum * momentum / inertia)
+            .sum()
+    };
+    let pairs = (0..atoms).flat_map(|a| (0..a).map(move |b| (b, a)));
+    pairs.map(|(a, b)| about(a, b)).fold(0.0, f64::max) / whole
+}
+
 impl LooseModes {
     /// Derivatives along the `modes` at the saddle. It takes two gradients for each
     /// mode softer than the barrier and two along the path, and none where every
@@ -223,6 +280,7 @@ impl LooseModes {
             modes: Vec::new(),
             all: modes.clone(),
             root: root.clone(),
+            turn: None,
             short: None,
         };
         let mut loose: Vec<usize> = (0..values.len())
@@ -232,6 +290,13 @@ impl LooseModes {
             return Ok(out);
         }
         loose.sort_by(|&i, &j| values[i].total_cmp(&values[j]));
+        if matches!(motion, ExternalMotion::Molecule { .. }) {
+            let turns = |k: &&usize| {
+                modes.partner(**k).is_none()
+                    && turning_part(system.x_ts, &root, &modes.vectors[**k]) >= TURN
+            };
+            out.turn = loose.iter().find(turns).map(|&k| values[k].sqrt());
+        }
         let ahead: Vec<f64> = (modes.vectors[unstable].iter().zip(&root))
             .map(|(v, root)| v / root)
             .collect();
@@ -289,6 +354,14 @@ impl LooseModes {
         };
         let volumes = volumes(system, motion, &modes.vectors)?;
         let mut found = out.clone().with(unstable, &loose, &volumes, along)?;
+        let bent: Vec<Option<[[f64; 2]; 2]>> = (found.modes.iter())
+            .map(|mode| {
+                let (Some(k), None) = (mode.at[0], &mode.plane) else {
+                    return None;
+                };
+                valley(pes, system.x_ts, &root, &modes, k, noisy).ok()
+            })
+            .collect();
         if noisy {
             // The directions are the same and come in the same order.
             let mut short = short.into_iter();
@@ -296,9 +369,20 @@ impl LooseModes {
                 (short.next()).ok_or_else(|| SiError::runtime("a direction has no short step"))
             };
             out = out.with(unstable, &loose, &volumes, next)?;
+            out.follow(bent.iter().map(|own| own.map(|[_, short]| short)));
             found.short = Some(Box::new(out));
         }
+        found.follow(bent.iter().map(|own| own.map(|[long, _]| long)));
         Ok(found)
+    }
+
+    /// Take the third and fourth derivatives that [`valley`] found.
+    fn follow(&mut self, found: impl Iterator<Item = Option<[f64; 2]>>) {
+        for (mode, found) in self.modes.iter_mut().zip(found) {
+            if let Some([cubic, quartic]) = found {
+                (mode.cubic, mode.quartic) = (cubic, quartic);
+            }
+        }
     }
 
     /// Fill in the modes `loose` from the derivatives `along` each direction that they
@@ -448,12 +532,50 @@ impl LooseModes {
 
     /// How far the potential of the modes themselves moves `ln κ`, each with the same
     /// part of its thermal motion as in [`Self::size_beside`], and the sum of the sizes.
+    pub fn shift_beside(&self, beta: f64, slope: &[f64]) -> Result<[f64; 2], SiError> {
+        self.shift_with(beta, |set| Ok(set.beside(slope)?.shares))
+    }
+
+    /// The same with every mode, or without the degenerate pairs.
+    pub fn shift_alone(&self, beta: f64, pairs: bool) -> Result<[f64; 2], SiError> {
+        self.shift_with(beta, |set| {
+            let share = |mode: &Mode| {
+                if pairs || mode.plane.is_none() {
+                    1.0
+                } else {
+                    0.0
+                }
+            };
+            Ok(set.modes.iter().map(share).collect())
+        })
+    }
+
+    /// Frequency of the softest single mode that turns two groups of the molecule
+    /// against each other. Such a turn can have other wells than that of the saddle.
+    pub fn turn(&self) -> Option<f64> {
+        self.turn
+    }
+
+    /// Whether a degenerate pair is among the modes.
+    pub fn has_pair(&self) -> bool {
+        self.modes.iter().any(|mode| mode.plane.is_some())
+    }
+
     /// Of two sets of derivatives it is the larger one, and the size then holds the
     /// other one too where it has the opposite sign.
-    pub fn shift_beside(&self, beta: f64, slope: &[f64]) -> Result<[f64; 2], SiError> {
+    fn shift_with(
+        &self,
+        beta: f64,
+        shares: impl Fn(&Self) -> Result<Vec<f64>, SiError>,
+    ) -> Result<[f64; 2], SiError> {
         let of = |set: &Self| -> Result<[f64; 2], SiError> {
-            let shares = set.beside(slope)?.shares;
-            let shifts = (set.modes.iter().zip(shares)).map(|(mode, share)| {
+            let shares = shares(set)?;
+            let held = set
+                .modes
+                .iter()
+                .zip(shares)
+                .filter(|(_, share)| *share != 0.0);
+            let shifts = held.map(|(mode, share)| {
                 let shift = share * mode.quantum_shift(beta);
                 [shift, shift.abs()]
             });
@@ -551,6 +673,103 @@ type Derivatives = (Vec<f64>, f64);
 fn split(mut changes: Vec<f64>) -> Derivatives {
     let fourth = 6.0 * changes.pop().unwrap_or(f64::NAN);
     (changes, fourth)
+}
+
+/// Third and fourth derivative of the potential along the single mode `k` with every
+/// stiffer mode relaxed, from the longer steps and from the short one.
+///
+/// A softer mode stays where it is. Its own integral has this one relaxed, so what they
+/// do to each other is there already. Relaxed here as well, a bend of 216 cm-1 gave the
+/// stretch at 1608 cm-1 a potential that fell at once.
+///
+/// The path stays too. The rate has what it and the mode do to each other, and it does
+/// not follow a mode that is nearly as fast. In D + CH4 a stretch at 1377 cm-1 beside a
+/// barrier of 1487 cm-1 gave -0.4 in `ln κ` with the path relaxed and 0.1 without, and
+/// the first order of all modes together is 0.06.
+///
+/// A turn takes the atoms along an arc, and the straight mode stretches the bonds. The
+/// fourth derivative along it is then that of the bonds, and what the other modes take
+/// off it leaves a small rest of two large numbers. For a rotation by a barrier of a
+/// tenth of `kT` that rest was wrong by orders of magnitude. So these modes are
+/// relaxed at each step here, by Newton steps with the curvatures of the saddle.
+///
+/// The derivatives are along the arc. The other modes move by `w q²` at a place `q` of
+/// the straight one, so the arc is `q (1 + 2w²q²/3)` long, and the fourth derivative
+/// along it is smaller by `16 w² λ`. A cosine gets its own fourth order that way.
+fn valley<P: Pes>(
+    pes: &mut P,
+    saddle: &[f64],
+    root: &[f64],
+    modes: &Paired,
+    k: usize,
+    noisy: bool,
+) -> Result<[[f64; 2]; 2], SiError> {
+    let curvature = modes.values[k];
+    let stiffer: Vec<usize> = (0..modes.values.len())
+        .filter(|&mode| modes.values[mode] > curvature)
+        .collect();
+    // The force along the mode, and the square of how far the other ones moved.
+    let mut force = |step: f64| -> Result<[f64; 2], SiError> {
+        let mut moved = saddle.to_vec();
+        let shift = |moved: &mut [f64], mode: usize, by: f64| {
+            for ((x, v), root) in moved.iter_mut().zip(&modes.vectors[mode]).zip(root) {
+                *x += by * v / root;
+            }
+        };
+        shift(&mut moved, k, step);
+        let mut last = f64::INFINITY;
+        let mut aside = vec![0.0; modes.values.len()];
+        for _ in 0..RELAXATIONS {
+            let (_, slope) = pes.settled(&moved)?;
+            let along = |mode: usize| -> f64 {
+                let terms = modes.vectors[mode].iter().zip(&slope).zip(root);
+                terms.map(|((v, g), root)| v * g / root).sum()
+            };
+            let own = along(k);
+            if (own - last).abs() <= RELAXED * curvature * step.abs() {
+                return Ok([own, aside.iter().map(|by| by * by).sum()]);
+            }
+            last = own;
+            for &mode in &stiffer {
+                let by = -along(mode) / modes.values[mode];
+                shift(&mut moved, mode, by);
+                aside[mode] += by;
+            }
+        }
+        Err(SiError::runtime(
+            "the modes across a soft mode do not relax",
+        ))
+    };
+    let mut both = |action: f64| -> Result<(f64, Vec<f64>), SiError> {
+        let step = (action / (PI * curvature.sqrt())).sqrt();
+        let ([plus, there], [minus, here]) = (force(step)?, force(-step)?);
+        let square = step * step;
+        let aside = 0.5 * (there + here) / square;
+        Ok((
+            square,
+            vec![plus + minus, (plus - minus) / (2.0 * step), aside],
+        ))
+    };
+    let of = |third: f64, bent: f64, aside: f64| [third, 6.0 * bent - 16.0 * aside * curvature];
+    let short = |square: f64, sums: &[f64]| {
+        let bent = sums[1] - curvature;
+        of(sums[0] / square, bent / square, sums[2] / square)
+    };
+    if !noisy {
+        let (square, sums) = both(STEP)?;
+        return Ok([short(square, &sums); 2]);
+    }
+    let mut levels = Vec::with_capacity(LADDER.len());
+    for (level, action) in LADDER.into_iter().enumerate() {
+        match both(action) {
+            Ok(found) => levels.push(found),
+            Err(error) if level < FEWEST => return Err(error),
+            Err(_) => break,
+        }
+    }
+    let long = settled(&levels);
+    let (square, sums) = &levels[SHORT];
+    Ok([of(long[0], long[1], long[2]), short(*square, sums)])
 }
 
 /// How each entry of `levels` grows with the square of the step, which comes first.
@@ -1115,7 +1334,7 @@ mod tests {
             // The integral ends at `TOP` and has finite steps.
             assert!(own.size(ratio * own.beta_c).unwrap() < 2e-6);
         }
-        assert_eq!(pes.gradients, 4);
+        assert_eq!(pes.gradients, 8);
         let mut stiff = Plane {
             lambda: 1e-4,
             c: 1e-6,
@@ -1124,6 +1343,192 @@ mod tests {
         let own = modes(&mut stiff);
         assert_eq!(own.size(own.beta_c).unwrap(), 0.0);
         assert_eq!(stiff.gradients, 0);
+    }
+
+    /// A bond of length `BOND` about an axis, `K (r - BOND)²/2 + H (1 - cos φ)/2`, and a
+    /// barrier.
+    struct Turn {
+        gradients: usize,
+    }
+    const BOND: f64 = 100.0;
+    const HEIGHT: f64 = 2e-4;
+    const STIFF: f64 = 3e-4;
+
+    impl Turn {
+        fn slope(&mut self, x: &[f64]) -> Vec<f64> {
+            let r = x[0].hypot(x[1]);
+            let (radial, angular) = (STIFF * (r - BOND), 0.5 * HEIGHT * x[1] / r);
+            vec![
+                radial * x[0] / r - angular * x[1] / (r * r),
+                radial * x[1] / r + angular * x[0] / (r * r),
+                -PLANE.omega.powi(2) * x[2] + PLANE.q * x[2].powi(3) / 6.0,
+            ]
+        }
+    }
+
+    impl Pes for Turn {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
+            self.gradients += usize::from(deriv == 1);
+            let r = xs[0].hypot(xs[1]);
+            PesDeriv {
+                energy: vec![
+                    0.5 * STIFF * (r - BOND).powi(2) + 0.5 * HEIGHT * (1.0 - xs[0] / r)
+                        - 0.5 * (PLANE.omega * xs[2]).powi(2)
+                        + PLANE.q * xs[2].powi(4) / 24.0,
+                ],
+                gradient: Some(self.slope(xs)),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let mut at = |step: f64| {
+                let moved: Vec<f64> = x.iter().zip(v).map(|(x, v)| x + step * v).collect();
+                self.slope(&moved)
+            };
+            let (plus, minus) = (at(1e-3), at(-1e-3));
+            Ok((plus.iter().zip(&minus))
+                .map(|(a, b)| (a - b) / 2e-3)
+                .collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The straight mode stretches the bond, and what that does to its fourth order is a
+    /// thousand times the cosine. Along the arc the cosine is left.
+    #[test]
+    fn a_turn_has_the_potential_along_its_arc() {
+        let mut pes = Turn { gradients: 0 };
+        let system = ColdSystem {
+            masses: &[1.0; 3],
+            x_ts: &[BOND, 0.0, 0.0],
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let motion = ExternalMotion::None;
+        let modes = saddle_modes(&mut pes, system.x_ts, system.masses, motion).expect("modes");
+        pes.gradients = 0;
+        let own = LooseModes::new(&mut pes, &system, &modes).expect("derivatives");
+        assert!(pes.gradients <= 4 + 2 * RELAXATIONS, "{}", pes.gradients);
+        let [mode] = &own.modes[..] else {
+            panic!("{:?}", own.modes)
+        };
+        let expected = -0.5 * HEIGHT / BOND.powi(4);
+        assert!(
+            (mode.quartic / expected - 1.0).abs() < 0.1,
+            "{mode:?} {expected}"
+        );
+        assert!(mode.cubic.abs() * BOND < 1e-3 * mode.curvature, "{mode:?}");
+        // A turn that is all but free has the whole circle in place of the parabola.
+        let beta = 0.5 / HEIGHT;
+        let circle: f64 = (0..3600)
+            .map(|i| (-0.5 * beta * HEIGHT * (1.0 - (PI * f64::from(i) / 1800.0).cos())).exp())
+            .sum();
+        let exact = circle * PI / 1800.0 * (0.5 * beta * HEIGHT / (2.0 * PI)).sqrt();
+        let [shift, size] = own.shift_alone(beta, true).expect("a shift");
+        assert!((shift - exact.ln()).abs() < 0.3, "{shift} {}", exact.ln());
+        assert_eq!(size, shift.abs());
+    }
+
+    /// `(-Ω²x² + λ y² + μ z² + a y z² + b x z²)/2 + q x⁴/24` with `λ < μ < Ω²`.
+    struct Beside;
+    const SOFT: f64 = 1e-6;
+    const STIFFER: f64 = 2e-5;
+    const TOGETHER: f64 = 3e-8;
+    const WITH_PATH: f64 = 2e-7;
+
+    impl Beside {
+        fn slope(x: &[f64]) -> Vec<f64> {
+            let half = 0.5 * x[2] * x[2];
+            vec![
+                -PLANE.omega.powi(2) * x[0] + PLANE.q * x[0].powi(3) / 6.0 + WITH_PATH * half,
+                SOFT * x[1] + TOGETHER * half,
+                (STIFFER + TOGETHER * x[1] + WITH_PATH * x[0]) * x[2],
+            ]
+        }
+    }
+
+    impl Pes for Beside {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            let own = SOFT * xs[1] * xs[1] - (PLANE.omega * xs[0]).powi(2);
+            let across = STIFFER + TOGETHER * xs[1] + WITH_PATH * xs[0];
+            PesDeriv {
+                energy: vec![0.5 * (own + across * xs[2] * xs[2]) + PLANE.q * xs[0].powi(4) / 24.0],
+                gradient: Some(Self::slope(xs)),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let at = |step: f64| -> Vec<f64> {
+                Self::slope(
+                    &x.iter()
+                        .zip(v)
+                        .map(|(x, v)| x + step * v)
+                        .collect::<Vec<_>>(),
+                )
+            };
+            Ok((at(1e-3).iter().zip(&at(-1e-3)))
+                .map(|(a, b)| (a - b) / 2e-3)
+                .collect())
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// A mode relaxes the stiffer ones. The softer one has the coupling in its own
+    /// integral, and the rate has that to the path.
+    #[test]
+    fn a_softer_mode_and_the_path_stay_where_they_are() {
+        let system = ColdSystem {
+            masses: &[1.0; 3],
+            x_ts: &[0.0; 3],
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let modes = saddle_modes(
+            &mut Beside,
+            system.x_ts,
+            system.masses,
+            ExternalMotion::None,
+        )
+        .expect("modes");
+        let own = LooseModes::new(&mut Beside, &system, &modes).expect("derivatives");
+        let [soft, stiff] = &own.modes[..] else {
+            panic!("{:?}", own.modes)
+        };
+        assert!(soft.curvature < stiff.curvature);
+        let relaxed = 3.0 * TOGETHER.powi(2) / SOFT;
+        assert!(stiff.quartic.abs() < 1e-3 * relaxed, "{stiff:?} {relaxed}");
+    }
+
+    /// The two ends of hydrogen peroxide against each other, and a stretch and a bend.
+    #[test]
+    fn a_turn_of_two_groups_is_told_from_other_vibrations() {
+        let root: Vec<f64> = [1.0, 16.0, 16.0, 1.0]
+            .iter()
+            .flat_map(|mass: &f64| [mass.sqrt(); 3])
+            .collect();
+        let bent = [1.8, 0.0, -0.4, 0.0, 0.0, 0.0, 0.0, 0.0, 2.7, 0.7, 1.7, 3.1];
+        let part = |x: &[f64], moves: [f64; 12]| {
+            let mode: Vec<f64> = moves.iter().zip(&root).map(|(v, root)| v * root).collect();
+            turning_part(x, &root, &mode)
+        };
+        let twist = [
+            0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.92, -0.38, 0.0,
+        ];
+        assert!(part(&bent, twist) > 0.95, "{}", part(&bent, twist));
+        let stretch = [0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+        assert!(part(&bent, stretch) < TURN, "{}", part(&bent, stretch));
+        let bend = [0.2, 0.0, 1.0, 0.0, 0.0, -0.06, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert!(part(&bent, bend) < TURN, "{}", part(&bent, bend));
     }
 
     #[test]

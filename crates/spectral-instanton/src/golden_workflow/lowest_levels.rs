@@ -78,6 +78,17 @@ pub struct SharpLevel {
     pub time_integral_factor: Option<f64>,
 }
 
+impl SharpLevel {
+    /// Adds what the energy, in hartree, and the logarithm of the weight miss beside their errors.
+    /// `None` where that is not known.
+    pub(super) fn widen(&mut self, by: Option<[f64; 2]>) {
+        let wider = |error: Option<f64>, by: Option<f64>| Some(error? + by?);
+        let energy = by.map(|[energy, _]| energy / KCAL_MOL);
+        self.energy_error_kcal_mol = wider(self.energy_error_kcal_mol, energy);
+        self.ln_weight_error = wider(self.ln_weight_error, by.map(|[_, weight]| weight));
+    }
+}
+
 /// `N(E)` of all levels but the [`SharpLevel`]s.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct SmoothPart {
@@ -154,6 +165,11 @@ impl<'a> ThermalNodes<'a> {
         let steps = ln_certified(stiffer * self.first / FIRST_QUANTA) / STEP;
         self.start = -(steps.max(0.0).floor() as i32);
         self
+    }
+
+    /// Whether the lowest level is that of the product, whose lowest level is then the higher one.
+    pub fn rests_in_the_product(&self) -> bool {
+        self.floor.is_some_and(|floor| floor > 0.0)
     }
 
     fn beta(&self, step: i32) -> f64 {
@@ -412,6 +428,9 @@ pub(super) struct LowestLevels {
     whole_time: bool,
     rest: Result<Rest, String>,
     change_of_shape: f64,
+    /// The hottest one at which the lowest level has almost all of the rate. The rate over the
+    /// partition function is the weight of the level there.
+    pub beta: f64,
     /// The largest one from the coldest temperature to about three times the one where the rest
     /// begins.
     pub misfit: Option<Misfit>,
@@ -567,6 +586,9 @@ impl LowestLevels {
                 }
             }
         }
+        let alone = rest
+            .as_ref()
+            .map_or(coldest, |rest| coldest.min(rest.end + 1));
         Ok(Self {
             turning,
             rotation,
@@ -578,6 +600,7 @@ impl LowestLevels {
             } else {
                 colder.change_of_shape.abs()
             },
+            beta: nodes.beta(alone),
             misfit,
         })
     }

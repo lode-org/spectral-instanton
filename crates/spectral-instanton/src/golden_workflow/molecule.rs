@@ -797,6 +797,12 @@ fn is_confirmed(distances: &[Average]) -> bool {
         && averages.all(|one| one.steady().is_none() || one.own().is_some_and(is_right))
 }
 
+fn unknown_vibrations(error: &SiError) -> String {
+    format!(
+        "how far the vibrations are from harmonic is not known, so the rate has no error: {error}"
+    )
+}
+
 /// The error of a row. A distance that is measured on the harmonic surfaces takes the place of the
 /// estimate of it. On other surfaces it is an estimate too, and the larger one of both counts.
 fn with_measured(estimate: Option<f64>, measured: Option<f64>, harmonic: bool) -> Option<f64> {
@@ -2930,7 +2936,7 @@ impl Molecule {
             });
         }
         let anharmonic = (total.as_ref().ok().filter(|_| check))
-            .and_then(|_| self.anharmonic_share(beta, &mut cost));
+            .and_then(|_| self.anharmonic_share([beta; 2], &mut cost));
         let anharmonic_error = match &anharmonic {
             None => 0.0,
             Some(Ok(share)) => share.log_error,
@@ -3001,10 +3007,7 @@ impl Molecule {
             .filter(|_| !has_unknown_error(&solved));
         let not_harmonic = anharmonic.and_then(|share| match share {
             Ok(share) => share.warning(known_error.is_some()),
-            Err(error) => Some(format!(
-                "how far the vibrations are from harmonic is not known, so the rate has no error: \
-                 {error}"
-            )),
+            Err(error) => Some(unknown_vibrations(&error)),
         });
         let single = self.single(&solved);
         let rate = found.map(|total| exp_certified(total.log));
@@ -3434,6 +3437,38 @@ impl Molecule {
         });
         let total = self.total(&solved);
         let found = total.as_ref().ok();
+        let anharmonic = found.zip(filled).and_then(|(_, of_reactant)| {
+            let paths = (solved.iter().flatten().flatten()).map(|one| one.beta);
+            let shares = paths.map(|of_path| {
+                self.anharmonic_share([of_reactant, of_path], &mut cost)
+                    .transpose()
+            });
+            let shares: Result<Vec<_>, _> = shares.filter_map(Result::transpose).collect();
+            let larger =
+                |a: &AnharmonicShare, b: &AnharmonicShare| a.log_error.total_cmp(&b.log_error);
+            shares
+                .map(|shares| shares.into_iter().max_by(larger))
+                .transpose()
+        });
+        let anharmonic_error = match &anharmonic {
+            None => 0.0,
+            Some(Ok(share)) => share.log_error,
+            Some(Err(_)) => f64::INFINITY,
+        };
+        let is_harmonic = anharmonic
+            .as_ref()
+            .is_none_or(|share| share.as_ref().is_ok_and(AnharmonicShare::is_small));
+        let smooth = separate.as_mut().and_then(|own| own.smooth.as_mut());
+        if let Some((error, of_reactant)) = smooth.and_then(|own| own.ln_error.as_mut()).zip(filled)
+        {
+            // A row without a path has the temperature of the density of states.
+            let paths = (solved.iter().flatten().flatten()).map(|one| one.beta);
+            let coldest = paths.fold(of_reactant, f64::max);
+            *error += match self.anharmonic_path(coldest, &mut cost) {
+                None => 0.0,
+                Some(open) => open.unwrap_or(f64::INFINITY),
+            };
+        }
         let well = found.zip(filled).and_then(|(_, beta)| {
             let well = self.lower_well(beta, &mut cost)?;
             Some(well.warning(&self.elements, beta))
@@ -3490,11 +3525,17 @@ impl Molecule {
                         }),
                 };
                 [estimate, error].map(|error| {
-                    let error = error.map(|error| (error + density.error).max(total.least_error));
+                    let error = error.map(|error| {
+                        (error + density.error + anharmonic_error).max(total.least_error)
+                    });
                     error.filter(|error| error.is_finite())
                 })
             });
         let [estimate, ln_error] = errors.unwrap_or_default();
+        let not_harmonic = anharmonic.and_then(|share| match share {
+            Ok(share) => share.warning(ln_error.is_some() && well.is_none()),
+            Err(error) => Some(unknown_vibrations(&error)),
+        });
         let unmeasured = (solved.iter().flatten().flatten())
             .find_map(|one| one.measured.as_ref()?.as_ref().err())
             .map(|reason| {
@@ -3547,6 +3588,7 @@ impl Molecule {
                         && !self.any_wells_may_meet(&solved)
                         && !rests_above(&solved)
                         && !is_unconfirmed(&solved)
+                        && is_harmonic
                         && (total.measured.as_ref()).is_none_or(|sum| is_confirmed(&sum.rate))
                         && descends(reactant_next_order)
                         && orders().all(|next| descends(Some(next))) =>
@@ -3638,6 +3680,7 @@ impl Molecule {
                     .into_iter())
                 .chain(separate.as_ref().and_then(|own| own.warning.clone()))
                 .chain(narrow)
+                .chain(not_harmonic)
                 .chain(self.almost_linear(&solved)),
             ),
             refusal: total.as_ref().err().cloned(),
@@ -4803,7 +4846,7 @@ impl<'a> SeparateLevels<'a> {
             return bond.separate(energy, zero_point);
         }
         self.prepare(molecule, coupling);
-        let found = self.find(molecule, energy, rotation);
+        let found = self.find(molecule, energy, rotation, cost);
         self.pay(cost);
         found.unwrap_or_else(|reason| Separate::failed(&reason))
     }
@@ -4928,6 +4971,7 @@ impl<'a> SeparateLevels<'a> {
         molecule: &Molecule,
         energy: f64,
         rotation: Rotation,
+        cost: &mut Cost,
     ) -> Result<Separate, String> {
         self.apart(rotation)?;
         let own = self
@@ -4947,9 +4991,21 @@ impl<'a> SeparateLevels<'a> {
         let mut whole_time = true;
         let mut too_close = None;
         let mut warnings = Vec::new();
-        for ((channel, count), nodes) in channels.iter_mut().zip(counts).zip(&mut self.nodes) {
+        let kinds = channels.iter_mut().zip(counts).zip(&mut self.nodes);
+        for (kind, ((channel, count), nodes)) in kinds.enumerate() {
             let (nodes, _) = nodes.as_mut().map_err(|reason| reason.clone())?;
-            levels.extend(channel.sharp(count));
+            let mut own = channel.sharp(count);
+            if !own.is_empty() {
+                let higher = nodes.rests_in_the_product();
+                let open = molecule.anharmonic_level(kind, higher, channel.beta, cost);
+                if let Some(open) = open {
+                    let open = open.ok();
+                    for level in &mut own {
+                        level.widen(open.map(|open| [open.energy, open.log_weight]));
+                    }
+                }
+            }
+            levels.extend(own);
             whole_time &= channel.has_whole_time();
             too_close = too_close.or(channel.too_close(energy));
             let own = channel.smooth_part(nodes, energy);
@@ -10512,7 +10568,7 @@ mod tests {
         let molecule = molecule(0.0, true);
         let open = row(&molecule);
         let beta = 1.0 / (KB_HARTREE * 600.0);
-        let share = molecule.anharmonic_share(beta, &mut Cost::default());
+        let share = molecule.anharmonic_share([beta; 2], &mut Cost::default());
         let share = share.unwrap().unwrap().log_error;
         // On its harmonic surfaces the instanton is 2.1 times the integral, and the error has that,
         // the distance on the line and what the vibrations change.

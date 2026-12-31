@@ -1091,8 +1091,8 @@ pub struct ColdRate {
     /// and on a rate read from a checkpoint. The error says why the measurement
     /// failed: `bar` then leaves out an error of unknown size.
     pub product_change: Option<Result<f64, String>>,
-    /// Estimate of what energies along the orbit that do not fit its gradients
-    /// do to the action. `bar` contains it, and the target does not limit it.
+    /// Estimate of what energies along the orbit, or between it and the saddle,
+    /// that do not fit the gradients do to the action. `bar` contains it, and the target does not limit it.
     /// `None` where it is below one hundredth of the rest of `bar`, and on a
     /// rate read from a checkpoint.
     pub energy_bar: Option<f64>,
@@ -13546,7 +13546,9 @@ fn cold_orbit_with_linear<'s, P: Pes>(
 /// one-sided curvature gaps and the eigenvalue-resolution term, each positive
 /// piece widened and each inexact addition rounded upward, then the orbit
 /// allowance and the same floating-point roundoff the default path reports.
-/// A sum above the target of `ln κ` is refused. Noise in the forces lifts
+/// A sum above the target of `ln κ` is refused. Energies that do not fit the
+/// gradients are added after that or refused, as on the default path
+/// ([`ColdRate::energy_bar`]). Noise in the forces lifts
 /// that target and the orbit allowance, as on the default path. It also
 /// moves the removed Hill modes, and the larger resolution term that
 /// follows still counts against the target. The nodal
@@ -13597,7 +13599,16 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
     // certificate has to use that target, or a noisy orbit is judged against
     // the share the search was allowed to miss.
     let accuracy = options.accuracy()?.beside(orbit.force_noise);
-    let mut rate = finish_hill(
+    let (mismatch, link_forces) = energy_misfit(
+        pes,
+        system,
+        &orbit.point,
+        &orbit.local,
+        beta,
+        accuracy.target,
+        options.certify.strict,
+    )?;
+    let mut found = finish_hill(
         pes,
         system,
         &orbit,
@@ -13606,9 +13617,16 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
         accuracy.target,
         options.certify,
     )?;
-    rate.secant_applied = applied;
-    rate.secant_skipped = skipped;
-    Ok(rate)
+    found.secant_applied = applied;
+    found.secant_skipped = skipped;
+    let rate = &mut found.rate;
+    rate.forces = (rate.forces.checked_add(link_forces))
+        .ok_or_else(|| SiError::runtime("the force count overflowed"))?;
+    rate.energy_bar = energy_fit::charge(beta * mismatch, rate.bar);
+    if let Some(charge) = rate.energy_bar {
+        rate.bar = crate::bound::add_bar(rate.bar, charge);
+    }
+    Ok(found)
 }
 
 /// Highest cosine whose kinetic weight is above `tol`.
@@ -13699,6 +13717,39 @@ fn uniform_cosines_at(
         });
     }
     Ok(uniform)
+}
+
+/// How far the energies along a finished orbit, and that of the saddle, miss the
+/// gradients, in hartree, and the number of gradients that this took. Refused where
+/// one of the two is above [`crate::forcegate::LARGEST_ENERGY_JUMP`].
+fn energy_misfit<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    point: &Point,
+    local: &Local,
+    beta: f64,
+    limit: f64,
+    strict: bool,
+) -> Result<(f64, u64), SiError> {
+    let d = system.masses.len();
+    let velocity = chirp::grid_series(&point.coeff, point.k_count, d, &local.grid, 1)?;
+    let on_orbit = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
+    // The limit is the same with and without `strict`, and the bar with it lies far
+    // below the limit.
+    let asked = if strict {
+        limit.min(crate::hill::LN_KAPPA_TARGET)
+    } else {
+        limit
+    };
+    let (from_saddle, forces) = energy_fit::from_saddle(
+        pes,
+        (system.x_ts, system.e_ts),
+        &local.eval.path,
+        &local.eval.energy,
+        &local.eval.gradient,
+        energy_fit::SMALLEST_SHARE * asked / beta,
+    )?;
+    Ok((on_orbit + from_saddle, forces))
 }
 
 /// One curvature pass on a uniform grid and the bordered Hill determinant.
@@ -14688,24 +14739,7 @@ fn finish_with_hill<P: Pes>(
             return Err(SiError::dtn(DtnRefusal::ShootingControls));
         }
     }
-    let velocity = chirp::grid_series(&point.coeff, point.k_count, masses.len(), &local.grid, 1)?;
-    let on_orbit = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
-    // The limit is the same for both routes, and the bar of the strict one lies far
-    // below it.
-    let asked = if strict {
-        limit.min(crate::hill::LN_KAPPA_TARGET)
-    } else {
-        limit
-    };
-    let (from_saddle, link_forces) = energy_fit::from_saddle(
-        pes,
-        (system.x_ts, system.e_ts),
-        &local.eval.path,
-        &local.eval.energy,
-        &local.eval.gradient,
-        energy_fit::SMALLEST_SHARE * asked / beta,
-    )?;
-    let mismatch = on_orbit + from_saddle;
+    let (mismatch, link_forces) = energy_misfit(pes, system, point, local, beta, limit, strict)?;
     let mut nodal: Option<(NodalCurvature, Vec<f64>)> = None;
     let mut index_margin: Option<(f64, f64)> = None;
     let mut spectrum_bar = 0.0;
@@ -45639,6 +45673,24 @@ pub(crate) mod tests {
             ColdOptions::default(),
             curvature,
         )
+    }
+
+    /// The parts add up to the digits of the rate and its bar, so the comparison of the
+    /// energies leaves both alone where these fit.
+    #[test]
+    fn energies_that_fit_leave_the_digits_of_a_secant_rate() -> Result<(), SiError> {
+        for update in [NodalUpdate::Powell, NodalUpdate::Bofill] {
+            for (temperature, _) in PROTON_PINS.iter().take(2) {
+                let rate = proton_with_curvature(*temperature, ColdCurvature::Secant(update))?.rate;
+                assert_eq!(rate.energy_bar, None);
+                let bar = rate.det_bar + rate.orbit_bar + rate.roundoff_bar + rate.symmetry_bar;
+                assert_eq!(rate.bar.to_bits(), bar.to_bits(), "{update:?} {rate:?}");
+                let log_kappa =
+                    rate.log_det + rate.phase + rate.log_rot + rate.log_2sinh - rate.action;
+                assert_eq!(rate.log_kappa.to_bits(), log_kappa.to_bits());
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 `cold_ln_kappa_with_curvature(.., ColdCurvature::Secant(update))` runs the cold continuation with one mass-weighted `d x d` secant curvature block per chirped node in place of surface Hessian products.
 It then takes the surface curvature once on a uniform grid and evaluates one bordered Hill determinant.
+Energies that do not fit the gradients, along the orbit or between it and the saddle, are added to its bar or refused, as on the default path.
 `ColdCurvature::Products` is the default path.
 The default Hill spectrum is the dense eigensolver.
 The 150 K and 100 K proton secant rows and the nodal model rows were measured on one thread of reference BLAS 3.12.0 and reference LAPACK 3.12.0 (`libblas3` and `liblapack3` 3.12.0-3build1.1).

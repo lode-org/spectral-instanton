@@ -23,6 +23,7 @@ use crate::held::{changes_of_the_gradient, FreeCoordinates, FreeSurface};
 use crate::line;
 use crate::pes::unit_directions;
 use crate::pbc::{con_cell, con_periodic_axes, has_length, repeats_atoms, translation, Translation};
+use crate::product_error::{ln_kappa_product_error, Answers};
 use crate::step_error::{
     extrapolation, ln_kappa_step_error, product_noise, saddle_step_error, step_error_products,
     Orbit, Row,
@@ -762,8 +763,8 @@ fn above_target(
              The bar of this row holds the error, and a smaller target does not change it"
         ),
         Some(RateFormula::Gaussian) if products > 0.0 => format!(
-            "products that are differences of forces, or noise of the forces at the saddle, leave \
-             an estimated error of {products:.1e}, which is added after the target was checked{}",
+            "products that are not quite the derivatives of the forces, or noise of the forces at \
+             the saddle, leave an estimated error of {products:.1e}, which is added after the target was checked{}",
             if products < bar - products {
                 format!(". The rest of it is {:.1e}", bar - products)
             } else {
@@ -1111,7 +1112,7 @@ pub struct StoppingBar {
     /// with the direct determinant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpolation: Option<f64>,
-    /// Estimated error of `ln κ` from products that are differences of forces,
+    /// Estimated error of `ln κ` from products that are not the derivatives of the forces,
     /// and from what noisy forces leave of the distance to the saddle. `None`
     /// where it is not estimated.
     pub products: Option<f64>,
@@ -1776,7 +1777,8 @@ fn run_surface(
                 report,
                 |gate| engine_stats(gate, &stats),
                 |system, beta, products, calls, free| {
-                    engine_step_error(&stats, source, system, beta, products, calls, free)
+                    let target = target(config);
+                    engine_step_error(&stats, source, system, beta, products, calls, target, free)
                 },
             );
         }
@@ -2351,6 +2353,15 @@ fn calls_between(before: &SurfaceSnapshot, after: &SurfaceSnapshot) -> u64 {
         .map_or(0, |(before, after)| after - before)
 }
 
+/// Exact products between two snapshots. The comparison of products and forces takes them, and
+/// no count of the rate has them.
+fn exact_between(before: &SurfaceSnapshot, after: &SurfaceSnapshot) -> u64 {
+    before
+        .exact_hvps
+        .zip(after.exact_hvps)
+        .map_or(0, |(before, after)| after - before)
+}
+
 #[derive(Clone, Debug, Default)]
 struct SurfaceSnapshot {
     force_calls: Option<u64>,
@@ -2912,12 +2923,14 @@ fn run_rows<P: Pes>(
         let mut jump = Jump::default();
         let result = match (result, &orbit) {
             (Ok(mut row), Some(orbit)) if current.failure.is_none() => {
-                let calls = calls_between(&previous, &current);
+                let calls = calls_between(&previous, &current) + exact_between(&previous, &current);
                 // The interpolated determinant takes whole Hessians where the
                 // surface makes them. The integrals below never do.
                 let differenced = if current.hessians > previous.hessians {
                     Differenced::Saddle {
+                        orbit,
                         noise: solved.as_ref().and_then(|rate| rate.force_noise),
+                        measured: solved.as_ref().and_then(|rate| rate.measured_noise),
                     }
                 } else {
                     Differenced::of(solved.as_ref(), orbit)
@@ -2930,9 +2943,12 @@ fn run_rows<P: Pes>(
                         (_, error) => error,
                     };
                 });
-                current = monitor(pes);
+                let before = std::mem::replace(&mut current, monitor(pes));
+                let calls = (row.evaluations.forces, row.evaluations.hvps);
+                let compared = exact_between(&before, &current);
+                row.evaluations.hvps += compared;
+                row.evaluations.determinant_hvps += compared;
                 if failure.is_ok() && current.failure.is_none() {
-                    let calls = (row.evaluations.forces, row.evaluations.hvps);
                     (jump, current) = jump_of_the_force(
                         pes,
                         &system,
@@ -3144,7 +3160,7 @@ fn run_rows<P: Pes>(
             if let (Ok(turn), Some(before)) = (&mut rate, &before_turned) {
                 let after = monitor(pes);
                 turn_failure = after.failure.clone();
-                let calls = calls_between(before, &after);
+                let calls = calls_between(before, &after) + exact_between(before, &after);
                 match turn.turned_orbit().map(|orbit| {
                     let orbit = orbit?;
                     turned_points = turning(Some(&orbit));
@@ -3159,6 +3175,8 @@ fn run_rows<P: Pes>(
                 }) {
                     Some(Ok((error, orbit))) => {
                         products = error;
+                        let compared = monitor(pes);
+                        turn_failure = turn_failure.or(compared.failure.clone());
                         let cold = turn.turned.as_mut();
                         let calls = cold
                             .as_ref()
@@ -3175,6 +3193,9 @@ fn run_rows<P: Pes>(
                         );
                         if let Some(rate) = cold {
                             count_jump(rate, &found);
+                            let compared = exact_between(&after, &compared);
+                            rate.hvps += compared;
+                            rate.det_hvps += compared;
                         }
                         found.add_to_turn(&products, turn);
                         turned_jump = found;
@@ -3512,13 +3533,15 @@ fn integrate_bend<P: Pes>(
     if let (Ok(bend), Some(before)) = (&mut rate, &before_bent) {
         let after = monitor(pes);
         bend_failure = after.failure.clone();
-        let calls = calls_between(before, &after);
+        let calls = calls_between(before, &after) + exact_between(before, &after);
         let bent = Some(&bend.gaussian).filter(|_| bend.gaussian_orbit == GaussianOrbit::Bent);
         match (bend.bent_orbit.as_ref())
             .map(|orbit| step_error(Differenced::of(bent, orbit), calls))
         {
             Some(Ok(error)) => {
                 products = error;
+                let compared = monitor(pes);
+                bend_failure = bend_failure.or(compared.failure.clone());
                 if let Some(orbit) = &bend.bent_orbit {
                     let beta = 1.0 / (KB_DEFAULT * kelvin);
                     let calls = (bend.gaussian.forces, bend.gaussian.hvps);
@@ -3533,8 +3556,11 @@ fn integrate_bend<P: Pes>(
                         monitor,
                     );
                     count_jump(&mut bend.gaussian, &jump);
+                    let compared = exact_between(&after, &compared);
+                    bend.gaussian.hvps += compared;
+                    bend.gaussian.det_hvps += compared;
                     bend.forces += jump.forces;
-                    bend.hvps += jump.products;
+                    bend.hvps += jump.products + compared;
                 }
             }
             Some(Err(error)) => rate = Err(error),
@@ -5904,9 +5930,15 @@ enum Differenced<'a> {
         /// [`ColdRate::product_change`].
         change: Option<&'a Result<f64, String>>,
         noise: Option<ForceNoise>,
+        /// The noise of the forces, also where the target has room for it.
+        measured: Option<ForceNoise>,
     },
-    /// At the saddle only. The determinant had whole Hessians.
-    Saddle { noise: Option<ForceNoise> },
+    /// At the saddle only. The determinant along this orbit had whole Hessians.
+    Saddle {
+        orbit: &'a Orbit,
+        noise: Option<ForceNoise>,
+        measured: Option<ForceNoise>,
+    },
     /// The determinant did not settle with them, and some had another step.
     Scattered,
     /// Their error keeps the determinant along this orbit from `certified`, with this shorter
@@ -5931,13 +5963,14 @@ impl<'a> Differenced<'a> {
             orbit,
             change,
             noise: rate.and_then(|rate| rate.force_noise),
+            measured: rate.and_then(|rate| rate.measured_noise),
         }
     }
 
     /// Error of one component of a force, where it kept the orbit from the target.
     fn noise(self) -> f64 {
         match self {
-            Self::Along { noise, .. } | Self::Saddle { noise } => {
+            Self::Along { noise, .. } | Self::Saddle { noise, .. } => {
                 noise.map_or(0.0, |noise| noise.size)
             }
             _ => 0.0,
@@ -5945,12 +5978,14 @@ impl<'a> Differenced<'a> {
     }
 }
 
-/// Error of `ln κ` from the step of differenced products. Zero with exact
-/// products. `calls` is what the rate took.
+/// Error of `ln κ` from the step of differenced products, or from exact products that are not
+/// the derivatives of the forces. `calls` are the forces and the exact products that the rate took,
+/// and `target` is what was asked for.
 ///
 /// The rate stands without this error, so a call that fails here leaves it unknown. An
 /// `Err` is what the comparison finds about the surface: no rate holds where it jumps, or
 /// where the step is too long for it.
+#[allow(clippy::too_many_arguments)]
 fn engine_step_error(
     handle: &EngineHandle,
     source: HvpSource,
@@ -5958,6 +5993,7 @@ fn engine_step_error(
     beta: f64,
     products: Differenced<'_>,
     calls: u64,
+    target: f64,
     free: Option<&FreeCoordinates>,
 ) -> Result<ProductError, SiError> {
     if let (Some(_), Differenced::Along { orbit, .. }) = (source.step_bohr, &products) {
@@ -5976,11 +6012,63 @@ fn engine_step_error(
             }
         }
     }
-    match compared_step_error(handle, source, system, beta, products, calls, free) {
+    let error = if source.method == HvpMethod::Exact {
+        wrong_product_error(handle, system, beta, products, calls, target, free)
+    } else {
+        compared_step_error(handle, source, system, beta, products, calls, free)
+    };
+    match error {
         Ok(error) => Ok(ProductError::Estimate(Some(error))),
         Err(error) if lock_engine(handle)?.is_misfit(&error) => Err(error),
         Err(error) => Ok(ProductError::Unknown(error.to_string())),
     }
+}
+
+/// See [`ln_kappa_product_error`]. The products of an engine and its forces are two answers
+/// that nothing else compares.
+fn wrong_product_error(
+    handle: &EngineHandle,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    products: Differenced<'_>,
+    calls: u64,
+    target: f64,
+    free: Option<&FreeCoordinates>,
+) -> Result<f64, SiError> {
+    let (Differenced::Along {
+        orbit, measured, ..
+    }
+    | Differenced::Saddle {
+        orbit, measured, ..
+    }) = products
+    else {
+        return Ok(0.0);
+    };
+    let whole = |x: &Vec<f64>| free.map_or_else(|| x.clone(), |free| free.point(x));
+    let of_free = |all: Vec<f64>| free.map_or_else(|| all.clone(), |free| free.gradient(&all));
+    let answers = Answers {
+        products: &mut |rows| {
+            let rows: Vec<Row> = (rows.iter())
+                .map(|(x, v)| {
+                    let v = free.map_or_else(|| v.clone(), |free| free.direction(v));
+                    (whole(x), v)
+                })
+                .collect();
+            let products = lock_engine(handle)?.exact_products(&rows)?;
+            Ok(products.into_iter().map(of_free).collect())
+        },
+        gradients: &mut |places| {
+            let places: Vec<Vec<f64>> = places.iter().map(whole).collect();
+            let answers = lock_engine(handle)?.many(&places)?;
+            Ok(answers.into_iter().map(|(_, g)| of_free(g)).collect())
+        },
+    };
+    let noise = measured.map(|noise| noise.size);
+    ln_kappa_product_error(system, beta, orbit, noise, target, calls, answers).map_err(|error| {
+        SiError::runtime(format!(
+            "the comparison of the products with the forces failed: {error}"
+        ))
+    })
 }
 
 fn compared_step_error(
@@ -7393,24 +7481,29 @@ mod tests {
             molecule: false,
             periodic: false,
         };
+        let mut coeff = vec![0.0; 3 * 8];
+        coeff[..3].copy_from_slice(system.x_ts);
+        coeff[3] = 0.1;
+        let orbit = Orbit::new(&coeff, 8, crate::chirp::ChirpMap::plain(1.0).expect("map"));
         let error = |method| {
             let source = HvpSource::new(method, None).expect("source");
-            let error = engine_step_error(
-                &handle,
-                source,
-                &system,
-                1000.0,
-                Differenced::Saddle { noise: None },
-                1_000_000,
-                None,
-            );
+            let saddle = Differenced::Saddle {
+                orbit: &orbit,
+                noise: None,
+                measured: None,
+            };
+            let calls = 1_000_000;
+            let error =
+                engine_step_error(&handle, source, &system, 1000.0, saddle, calls, 1e-3, None);
             size(error.expect("step error"))
         };
         // Six calls for each coordinate, however many the rate took.
         assert!(error(HvpMethod::FourCall) < 1e-6);
         assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
+        // Exact products are compared with the forces at the saddle and at six places of the
+        // orbit: at each two looks of four forces, and the force between them.
         assert_eq!(error(HvpMethod::Exact), 0.0);
-        assert_eq!(lock_engine(&handle).expect("engine").calls, 18);
+        assert_eq!(lock_engine(&handle).expect("engine").calls, 18 + 7 * 9);
     }
 
     fn size(error: ProductError) -> f64 {
@@ -7466,8 +7559,9 @@ mod tests {
                 orbit: &orbit,
                 change: change.as_ref(),
                 noise: None,
+                measured: None,
             };
-            engine_step_error(&handle, source, &system, 1000.0, along, 1000, None)
+            engine_step_error(&handle, source, &system, 1000.0, along, 1000, 1e-3, None)
         };
         let error = |change: Option<f64>| size(ask(change.map(Ok)).expect("step error"));
         let sampled = error(None);
@@ -7774,7 +7868,8 @@ mod tests {
                 stats
             },
             |system, beta, products, calls, free| {
-                engine_step_error(&handle, source, system, beta, products, calls, free)
+                let target = target(config);
+                engine_step_error(&handle, source, system, beta, products, calls, target, free)
             },
         );
         let calls = lock_engine(&handle).expect("engine").calls;

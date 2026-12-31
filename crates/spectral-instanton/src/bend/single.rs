@@ -80,6 +80,8 @@ const HESSIANS: usize = 400;
 const PARTS: usize = 6;
 /// Points of the grid that the particle moves on.
 const GRID: usize = 121;
+/// Fall of the logarithm of the lowest wave at the end of the grid.
+const DECAY: f64 = 10.0;
 
 /// A direction softer than [`SOFT`] or not, and what it changes.
 #[derive(Clone, Debug)]
@@ -418,10 +420,15 @@ impl Shape {
             .fold(0.0_f64, |most, part| most.max(part.widest()));
         let potential = |x: f64| potential.iter().map(|part| part.at(x)).sum::<f64>();
         let top = 30.0 / beta + 3.0 * stiffest.sqrt();
-        let mut end = range;
         let height = |x: f64| 0.5 * softest * x * x + potential(x).min(potential(-x));
-        while end < 6.0 * range && height(end) < top {
-            end += 0.1 * range;
+        // Under a steep wall the potential is high long before the wave has died out.
+        let (mut end, mut decay) = (0.0, 0.0);
+        for i in 1..=60 {
+            end = 0.1 * f64::from(i) * range;
+            decay += 0.1 * range * (2.0 * height(end).max(0.0)).sqrt();
+            if i >= 10 && height(end) >= top && decay >= DECAY {
+                break;
+            }
         }
         let spacing = 2.0 * end / (GRID - 1) as f64;
         let grid: Vec<f64> = (0..GRID).map(|i| -end + spacing * i as f64).collect();
@@ -1138,7 +1145,7 @@ mod tests {
 
     /// The change for a particle that feels the same at every bead, with the wall
     /// `held x⁴` and with a determinant of the others that adds `extra x²`.
-    fn change(held: f64, extra: f64, beads: usize) -> Change {
+    fn change(held: f64, extra: f64, beads: usize, apart: f64) -> Change {
         let n = beads / 2;
         let step = BETA / beads as f64;
         let shape = Shape {
@@ -1152,7 +1159,7 @@ mod tests {
         };
         let places: Vec<Place> = (-6..=6)
             .map(|i| {
-                let x = 0.8 * f64::from(i);
+                let x = apart * f64::from(i);
                 let z = x * (n as f64).sqrt();
                 let slope = BETA * (SQUARE * x + 4.0 * held * x.powi(3)) / (n as f64).sqrt();
                 Place {
@@ -1179,11 +1186,31 @@ mod tests {
             let own = |x: f64| 0.5 * SQUARE * x * x + held * x.powi(4);
             let whole = levels(|x| own(x) + extra * x * x) - harmonic;
             let action = levels(own) - harmonic;
-            let found = change(held, extra, 64);
+            let found = change(held, extra, 64, 0.8);
             assert!((found.whole - whole).abs() < 0.01, "{found:?} {whole}");
             assert!((found.action - action).abs() < 0.01, "{found:?} {action}");
             assert!(found.spread < 1e-6, "{found:?}");
         }
+    }
+
+    /// The places end at 0.9, where the integrand has fallen by 13. The wave goes further.
+    #[test]
+    fn the_grid_holds_the_wave_under_a_steep_wall() {
+        let held = 1.0;
+        let walled = |x: f64| {
+            let beyond = (x.abs() - 0.9).max(0.0);
+            let end = x.abs().min(0.9);
+            0.5 * SQUARE * x * x
+                + held * end.powi(4)
+                + 4.0 * held * end.powi(3) * beyond
+                + 6.0 * held * (end * beyond).powi(2)
+        };
+        let whole = levels(walled) - levels(|x| 0.5 * SQUARE * x * x);
+        let found = change(held, 0.0, 256, 0.15);
+        assert!(
+            (found.whole - whole).abs() < 0.02 * whole.abs(),
+            "{found:?} {whole}"
+        );
     }
 
     #[test]

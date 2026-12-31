@@ -39,12 +39,12 @@ use crate::chirp::{self, ChirpEval, ChirpGrid, ChirpMap};
 use crate::counter::CallCounter;
 use crate::energy_fit;
 use crate::error::{
-    Acc1xRefusal, BudgetRefusal, CheckpointRefusal, CollectiveGenerator, ContinuationFailure,
-    CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal, GoldenRefusal, InertiaStage,
-    KrylovRefusal, MorseIndexRefusal, NextOrderRefusal, NodalRefusal, NumericRefusal,
-    PathCurvatureRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal,
-    ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal, TwoLoopRefusal, Uncertified,
-    MissingBound, CertifiedQuantity,
+    ABOVE_THE_BAR, Acc1xRefusal, BudgetRefusal, CheckpointRefusal, CollectiveGenerator,
+    ContinuationFailure, CoupledRefusal, DtnRefusal, DtnStage, FdJetRefusal, Gamma2Refusal,
+    GoldenRefusal, InertiaStage, KrylovRefusal, MorseIndexRefusal, NextOrderRefusal, NodalRefusal,
+    NumericRefusal, PathCurvatureRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal,
+    SectorRefusal, ShapeContext, ShapeRefusal, SiError, SpdRefusal, SymmetryRefusal,
+    TwoLoopRefusal, Uncertified, MissingBound, CertifiedQuantity,
 };
 use crate::hvp_cheb::HillHessian;
 use crate::mpfr_error::{MpfrChebError, MpfrSectorError, SectorKind};
@@ -8564,14 +8564,7 @@ pub(crate) fn orbit_rate<P: Pes>(
     sector_options: sector_det::SectorOptions,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
-    // Atoms that change places say where the reflection is. A model has none.
-    let shoots = options.fluctuation == ColdFluctuation::Shooting
-        && options.determinant == ColdDeterminant::UniformStormer;
-    let symmetry = if system.molecule && shoots {
-        QuarterSymmetry::Auto
-    } else {
-        QuarterSymmetry::HalfPeriod
-    };
+    let symmetry = symmetry_of(system, options);
     observed_rate(
         pes,
         system,
@@ -8587,6 +8580,17 @@ pub(crate) fn orbit_rate<P: Pes>(
         observe,
     )
     .map(|(rate, _)| rate)
+}
+
+/// Atoms that change places say where the reflection is. A model has none.
+fn symmetry_of(system: &ColdSystem<'_>, options: &ColdOptions<'_>) -> QuarterSymmetry {
+    let shoots = options.fluctuation == ColdFluctuation::Shooting
+        && options.determinant == ColdDeterminant::UniformStormer;
+    if system.molecule && shoots {
+        QuarterSymmetry::Auto
+    } else {
+        QuarterSymmetry::HalfPeriod
+    }
 }
 
 /// Forwards every call to `inner` and counts gradients and Hessian-vector
@@ -14780,10 +14784,8 @@ fn finish_with_hill<P: Pes>(
     let mut spectrum_bar = 0.0;
     let mut flow_index = None;
     let mut flow_hvps = None;
-    // The index and the determinant read one Hessian for each geometry. The
-    // strict route keeps a product of its own for every column.
-    let reads_nodes = !strict
-        && fluctuation == ColdFluctuation::Shooting
+    // The index and the determinant read one Hessian for each geometry.
+    let reads_nodes = fluctuation == ColdFluctuation::Shooting
         && determinant == ColdDeterminant::UniformStormer
         && curvature != ColdCurvature::Carried
         && NodeHessians::pays(pes);
@@ -15665,7 +15667,7 @@ fn finish_with_hill<P: Pes>(
     } else {
         det_hvps
     };
-    let node_gradients = pes.gradients;
+    let asked = pes.products;
     let measured = local
         .correction
         .as_ref()
@@ -15739,6 +15741,12 @@ fn finish_with_hill<P: Pes>(
             }
             (orbit_error(change, correction.left)?, products)
         }
+    };
+    let node_gradients = pes.gradients;
+    let error_products = if reads_nodes {
+        pes.products - asked
+    } else {
+        error_products
     };
     let det_hvps = det_hvps
         .checked_add(error_products)
@@ -16251,7 +16259,7 @@ fn certify_cold_bar(
     let refuse_total = |total: f64| -> Result<(), SiError> {
         if !total.is_finite() || exceeds_share || total - noise_bar > limit {
             Err(SiError::runtime(format!(
-                "cold ln kappa bar {total:.6e} exceeds certification bar {limit:.6e}"
+                "cold ln kappa bar {total:.6e} {ABOVE_THE_BAR} {limit:.6e}"
             )))
         } else {
             Ok(())
@@ -16314,7 +16322,7 @@ fn summed_certification_bar(
     let bar = crate::bound::add_bar(validated, crate::bound::widen_bar(spectrum_bar));
     if bar - noise_bar > limit {
         return Err(SiError::runtime(format!(
-            "cold ln kappa bar {bar:.6e} exceeds certification bar {limit:.6e}"
+            "cold ln kappa bar {bar:.6e} {ABOVE_THE_BAR} {limit:.6e}"
         )));
     }
     Ok(bar)
@@ -32778,6 +32786,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_rate_reports_the_products_that_the_surface_was_asked_for() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let e_ts = CoupledWell::new(1.0).evaluate(&[0.0, 0.0], 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        for temperature in [150.0, 250.0, 350.0] {
+            for strict in [false, true] {
+                let mut well = CoupledWell::new(1.0);
+                let mut counted = CountedPes::new(&mut well);
+                let options = ColdOptions {
+                    certify: CertifyOptions {
+                        strict,
+                        jacobi_flow: false,
+                        feast_hill: false,
+                    },
+                    ..ColdOptions::default()
+                };
+                let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
+                let rate = cold_ln_kappa_with_options(&mut counted, &system, beta, options)?;
+                assert_eq!(
+                    rate.saddle_hvps + rate.orbit_hvps + rate.det_hvps,
+                    counted.counter.hessian,
+                    "{temperature} K, strict {strict}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn default_proton_rates_reach_the_independent_ones() -> Result<(), SiError> {
         // Pure-mpmath rates of docs/measurements/hill-oracle.md, 2014 k_B.
         for (temperature, referee) in [
@@ -36021,13 +36064,15 @@ pub(crate) mod tests {
         assert_referee(&rate, 2.273_406_797_500_543, 1);
         assert_eq!(rate.k_count, 24);
         assert_eq!(rate.newton_steps, 17);
-        assert_eq!(rate.forces, 1_169);
+        // One gradient at each new geometry of the determinant gives the products of the
+        // rotations. The last digits decide whether two geometries are one.
+        assert!(rate.forces.abs_diff(1_264) <= 3, "{} forces", rate.forces);
         // A Newton step ends its Krylov solve at a relative residual, and the
         // last digits decide whether one more iteration of `2k + 1` products
         // runs.
         let iteration = 2 * rate.k_count as u64 + 1;
         assert!(
-            rate.hvps.abs_diff(9_003) <= rate.newton_steps as u64 * iteration,
+            rate.hvps.abs_diff(4_606) <= rate.newton_steps as u64 * iteration,
             "{} products",
             rate.hvps
         );
@@ -44631,7 +44676,13 @@ pub(crate) mod tests {
         let strict = cbe_rate_at(335.55)?;
         // The strict rate on 192 cosines, whose residual is 6e-16.
         assert_referee(&strict, 2.272_732_913_092_209_4, 1);
-        assert_eq!(strict.forces, 1_273);
+        // One gradient at each new geometry of the determinant gives the products of the
+        // rotations. The last digits decide whether two geometries are one.
+        assert!(
+            strict.forces.abs_diff(1_405) <= 3,
+            "{} forces",
+            strict.forces
+        );
         assert_eq!(strict.newton_steps, 17);
         assert_eq!(strict.k_count, 24);
         let default = cbe_rate_at_with_options(335.55, false)?;

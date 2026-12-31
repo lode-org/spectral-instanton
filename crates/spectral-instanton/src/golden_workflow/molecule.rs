@@ -174,6 +174,11 @@ const LARGEST_EXCESS: f64 = 2.0;
 const MEAN_ENERGY_STEP: f64 = 0.01;
 /// Largest distance between the crossing points of two quadratic surfaces, in bohr.
 const SAME_POINT: f64 = 1e-6;
+/// Largest distance in bohr between the atoms of a minimum and of a crossing point with one
+/// geometry. Files with four decimals in ångström are this close.
+const SAME_GEOMETRY: f64 = 2e-4;
+/// Largest difference in hartree/bohr of the forces of one state in two files with one geometry.
+const SAME_FORCE: f64 = 1e-5;
 /// Temperatures from one path to the next one, on the way to a path that the crossing point
 /// does not lead to.
 const COOLING: f64 = 1.25;
@@ -334,6 +339,54 @@ impl SurfacePoint {
             })?;
         Ok(point)
     }
+}
+
+/// Refuses a minimum with the geometry of the crossing point where the reactant has another force
+/// there. Its vibrations and moments of inertia are then those of the crossing point, and the rate
+/// can be wrong by any factor.
+fn require_own_minimum(
+    minimum: &SurfacePoint,
+    crossing: &SurfacePoint,
+    masses: &[f64],
+) -> Result<(), SiError> {
+    if minimum.elements != crossing.elements {
+        return Ok(());
+    }
+    let split = RigidSplit::new(&crossing.coordinates_bohr, masses, true)?;
+    let frame = Frame::new(&crossing.coordinates_bohr, masses, split.modes)?;
+    let Some((rotation, moved)) = frame.onto(&minimum.coordinates_bohr) else {
+        return Ok(());
+    };
+    if largest_component([&moved[..]]) > SAME_GEOMETRY {
+        return Ok(());
+    }
+    // A net force or torque has a warning of its own.
+    let inner = |gradient: &[f64]| -> Vec<f64> {
+        let weighted = per_root_mass(gradient, masses);
+        let columns = split.internal.columns().into_iter();
+        let along: Vec<f64> = columns
+            .map(|column| exact_dot_f64(&column.to_vec(), &weighted))
+            .collect();
+        let atoms = split.internal.rows().into_iter().zip(masses);
+        atoms
+            .map(|(row, mass)| exact_dot_f64(&row.to_vec(), &along) * mass.sqrt())
+            .collect()
+    };
+    let of_minimum = inner(&turned_vector(&rotation, &minimum.gradient_hartree_bohr));
+    let of_crossing = inner(&crossing.gradient_hartree_bohr);
+    let pairs = of_minimum.iter().zip(&of_crossing);
+    let apart: Vec<f64> = pairs.map(|(a, b)| a - b).collect();
+    if largest_component([&apart[..]]) <= SAME_FORCE {
+        return Ok(());
+    }
+    let [of_minimum, of_crossing] = [of_minimum, of_crossing].map(|g| largest_component([&g[..]]));
+    Err(SiError::value(format!(
+        "the files model.surfaces.minimum and model.surfaces.reactant have the same geometry, but \
+         the largest force on the reactant is {of_minimum:.1e} hartree/bohr in the first and \
+         {of_crossing:.1e} in the second. A crossing point where the reactant has a force is not \
+         its minimum. Optimize the geometry of the reactant, and put the energy, gradient and \
+         Hessian from there into the file of the minimum"
+    )))
 }
 
 /// Quadratic surface around the origin.
@@ -1682,6 +1735,7 @@ impl Molecule {
                     return Err(mass_count());
                 }
                 let masses = coordinate_masses(masses_amu);
+                require_own_minimum(&minimum, &reactant, &masses)?;
                 let mut well = [State::of_point(minimum.clone())];
                 let mut crossed = [reactant.clone(), product].map(State::of_point);
                 let crossing = &mut reactant.coordinates_bohr;

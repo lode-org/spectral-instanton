@@ -281,15 +281,13 @@ pub(super) fn part_of_others(row: &RateRecord) -> Option<f64> {
 }
 
 /// Measure what the vibrations of the saddle beside an integrated direction do, for the
-/// bar of the rate. A uniform rate has the part for all of them from the derivatives at
-/// the saddle, so there the size without the direction comes from them too.
+/// bar of the rate.
 pub(super) fn measure_others<P: Pes>(
     row: &mut RateRecord,
     loose: Option<&Result<LooseModes, String>>,
     (pes, system): (&mut P, &ColdSystem<'_>),
     beta: f64,
 ) {
-    let uniform = (row.recommended.as_ref()).is_some_and(|best| best.formula == Formula::Uniform);
     let drop = row.components.action.map(|action| -action);
     let Some(own) = &mut row.soft_direction else {
         return;
@@ -298,11 +296,6 @@ pub(super) fn measure_others<P: Pes>(
     let slope = found.and_then(|found| found.gradient.as_ref());
     own.others = loose.zip(slope).map(|(loose, slope)| {
         let loose = loose.as_ref().map_err(String::clone)?;
-        if uniform {
-            return loose
-                .larger(&|loose| loose.size_beside(beta, slope, drop))
-                .map_err(|error| error.to_string());
-        }
         let found = loose.measured_beside(pes, system, beta, slope, drop);
         own.unheld = matches!(found, Err(Missing::Size(_)));
         found.map_err(|(Missing::Size(why) | Missing::Other(why))| why)
@@ -419,7 +412,7 @@ fn integrate(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
                         ". It has {part:.2} more for the other soft vibrations of the saddle"
                     );
                 }
-                (Some(Err(why)), formula) if formula != Formula::Uniform && own.unheld => {
+                (Some(Err(why)), _) if own.unheld => {
                     let text = format!(
                         "this rate is uncertain: its bar does not contain what another soft \
                          vibration beside the integrated direction does, because {why}"
@@ -741,6 +734,7 @@ mod tests {
             (Formula::Plain, None, false, all, None),
             (Formula::Uniform, Some(Ok(0.7)), false, less, Some(0.7)),
             (Formula::Uniform, none(), false, all, None),
+            (Formula::Uniform, none(), true, all, None),
         ] {
             let mut row = with(found(false, 0.0, 0.0), Some(0.4));
             row.recommended.as_mut().expect("a rate").formula = formula;
@@ -755,7 +749,7 @@ mod tests {
             let best = row.recommended.as_ref().expect("a rate");
             assert!(near(best.bar, 0.4 + own_bar));
             let says = |text: &String| text.contains("falls without end");
-            let silent = others != none() || formula == Formula::Uniform;
+            let silent = others != none() || (formula == Formula::Uniform && !unheld);
             assert_eq!(row.warning.as_ref().is_some_and(says), !silent);
             assert_eq!(row.status, if unheld { UNCERTAIN } else { "ok" });
         }

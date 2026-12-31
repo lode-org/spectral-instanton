@@ -604,6 +604,37 @@ fn a_direction_that_is_not_soft_is_integrated_too_where_it_ends_at_a_wall() {
     assert!(off > 0.9 && off > number(&left_out, "/recommended/bar"));
 }
 
+/// The mode along z gives way away from the saddle, where the derivatives there say little
+/// about it. It is apart from the others, so the exact rate has the sum over its levels as a
+/// factor. Where nothing holds it there is no exact rate.
+#[test]
+fn a_uniform_rate_has_the_size_of_another_vibration_from_its_levels() {
+    const FACTOR: f64 = 0.6798;
+    const EXACT: f64 = 1.9597 + FACTOR;
+    let of = |surface: &str| {
+        let options = "temperatures = [233.17044168058587]";
+        rows(&soft_saddle(surface, "uniform", options, "")).remove(0)
+    };
+    let held = of("walled-beside-loose");
+    let number = |path: &str| {
+        let value = held.pointer(path).and_then(|value| value.as_f64());
+        value.unwrap_or_else(|| panic!("no {path} in {held}"))
+    };
+    let formula = "uniform-direction-integrated";
+    assert_eq!(held["recommended"]["formula"], formula, "{held}");
+    let size = number("/soft_direction/other_vibrations");
+    assert!((size - FACTOR).abs() < 0.02, "{size}");
+    let off = (number("/recommended/ln_kappa") - EXACT).abs();
+    assert!(off < number("/recommended/bar"), "{held}");
+
+    let falling = of("walled-beside-falling");
+    assert_eq!(falling["recommended"]["formula"], formula, "{falling}");
+    assert_eq!(falling["status"], "uncertain", "{falling}");
+    assert!(falling["soft_direction"]["other_vibrations"].is_null());
+    let warning = falling["warning"].as_str().expect("a warning");
+    assert!(warning.contains("it is not held within"), "{warning}");
+}
+
 /// A distance along a straight line ends where the atom has gone a quarter of the way round.
 /// The exact rate is the sum over the levels of the rotation times the flux over the barrier.
 #[test]

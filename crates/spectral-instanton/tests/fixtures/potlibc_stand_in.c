@@ -73,6 +73,8 @@ static const surface surfaces[] = {
     {"walled", 1, {1}},
     {"walled-beside-soft", 1, {1}},
     {"walled-creased", 1, {1}},
+    {"walled-beside-loose", 1, {1}},
+    {"walled-beside-falling", 1, {1}},
     {"rotor", 1, {1}},
     {"stepped-saddle", 1, {1}},
     {"dropped-saddle", 1, {1}},
@@ -484,7 +486,9 @@ static void softens_product(const double *x, const double *v, double *product)
  * the saddle as on every orbit. In "walled-beside-soft" the mode along z is softer still, and
  * harmonic, so the exact rate over the harmonic saddle is the same. In "walled-creased" the
  * stiffness of the mode along z has two corners on one side, and the determinant does not
- * converge there. */
+ * converge there. In "walled-beside-loose" the mode along z is three times as stiff at the
+ * saddle as the one along y and gives way away from it until z^6 holds it. In
+ * "walled-beside-falling" nothing holds it. */
 static const double soft = 0.008200134287403255;
 
 static double fence(const surface *s)
@@ -492,11 +496,26 @@ static double fence(const surface *s)
     return strncmp(s->id, "walled", 6) == 0 ? 0.05 : 0.0;
 }
 
+static int gives_way(const surface *s)
+{
+    return is(s, "walled-beside-loose") || is(s, "walled-beside-falling");
+}
+
+/* -0.05 z^4, and 0.07 z^6 where it is held, with the first two derivatives. */
+static double giving_way(const surface *s, double z, double *slope, double *curvature)
+{
+    double fall = gives_way(s) ? 0.05 : 0.0, hold = is(s, "walled-beside-loose") ? 0.07 : 0.0;
+    double z2 = z * z;
+    *slope = z2 * z * (6.0 * hold * z2 - 4.0 * fall);
+    *curvature = z2 * (30.0 * hold * z2 - 12.0 * fall);
+    return z2 * z2 * (hold * z2 - fall);
+}
+
 static double stiffness_along_z(const surface *s, double x, double *slope)
 {
     *slope = 0.0;
     if (!is(s, "walled-creased")) {
-        return is(s, "walled-beside-soft") ? 0.7 * soft : across;
+        return is(s, "walled-beside-soft") ? 0.7 * soft : gives_way(s) ? 3.0 * soft : across;
     }
     *slope = x > 0.1 && x < 0.3 ? -0.05 : 0.0;
     return across - 0.05 * fmin(fmax(x - 0.1, 0.0), 0.2);
@@ -582,20 +601,21 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
             return NONFINITE_RESULT;
         }
     }
+    double by_z, along_z;
     *energy = height() * sech * sech + 0.5 * (stiff_y * y2 + stiff_z * x[2] * x[2])
-              + fence(s) * y2 * y2;
+              + fence(s) * y2 * y2 + giving_way(s, x[2], &by_z, &along_z);
     if (is(s, "no-energy")) {
         *energy = 0.0;
     }
     force[0] = 2.0 * height() / width() * sech * sech * tanh(x[0] / width())
                - 0.5 * (slope * y2 + bends_z * x[2] * x[2]);
     force[1] = -stiff_y * x[1] - 4.0 * fence(s) * y2 * x[1];
-    force[2] = -stiff_z * x[2];
+    force[2] = -stiff_z * x[2] - by_z;
     if (is(s, "rotor")) {
-        double complex by_z;
+        double complex pull_z;
         *energy = height() * sech * sech + round_energy(x[1], x[2]);
-        force[1] = -creal(round_gradient(x[1], x[2], &by_z));
-        force[2] = -creal(by_z);
+        force[1] = -creal(round_gradient(x[1], x[2], &pull_z));
+        force[2] = -creal(pull_z);
     }
     return SUCCESS;
 }
@@ -658,12 +678,14 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
     product[0] = (curvature + 0.5 * bent * y2) * v[0] + slope * x[1] * v[1]
                  + bends_z * x[2] * v[2];
     product[1] = slope * x[1] * v[0] + (stiff_y + 12.0 * fence(s) * y2) * v[1];
-    product[2] = bends_z * x[2] * v[0] + stiff_z * v[2];
+    double by_z, along_z;
+    giving_way(s, x[2], &by_z, &along_z);
+    product[2] = bends_z * x[2] * v[0] + (stiff_z + along_z) * v[2];
     if (is(s, "rotor")) {
-        double complex y = x[1] + 1e-30 * I * v[1], z = x[2] + 1e-30 * I * v[2], by_z;
-        double complex by_y = round_gradient(y, z, &by_z);
-        product[1] = cimag(by_y) / 1e-30;
-        product[2] = cimag(by_z) / 1e-30;
+        double complex y = x[1] + 1e-30 * I * v[1], z = x[2] + 1e-30 * I * v[2], pull_z;
+        double complex pull_y = round_gradient(y, z, &pull_z);
+        product[1] = cimag(pull_y) / 1e-30;
+        product[2] = cimag(pull_z) / 1e-30;
     }
     return SUCCESS;
 }

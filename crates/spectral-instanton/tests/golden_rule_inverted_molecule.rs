@@ -25,18 +25,22 @@ const LINE: [f64; 2] = [-0.006_247_765_947_821_499, -0.020_129_786_225_802_78];
 const CROSSING: f64 = -1.052_306_537_629_97;
 /// A bond with a normal crossing above a shoulder of the well.
 struct Curves {
+    /// Length of the bond at the minimum, in bohr.
+    rest: f64,
     well: &'static [f64],
     line: [f64; 2],
     crossing: f64,
 }
 
 const INVERTED: Curves = Curves {
+    rest: REST,
     well: &WELL,
     line: LINE,
     crossing: CROSSING,
 };
 /// At 221 K a second path has most of the rate, and the instanton 0.11 times the exact one.
 const SHOULDER: Curves = Curves {
+    rest: REST,
     well: &[
         0.040_864_931_262_869_84,
         -0.034_971_236_469_380_364,
@@ -47,6 +51,7 @@ const SHOULDER: Curves = Curves {
 };
 /// Below 100 K the exact rate of the bond is lost in rounding errors.
 const DEEP: Curves = Curves {
+    rest: REST,
     well: &[
         0.038_424_934_510_315_645,
         -0.053_421_619_626_620_204,
@@ -54,6 +59,31 @@ const DEEP: Curves = Curves {
     ],
     line: [0.069_663_900_585_817_58, 0.045_221_288_516_002_24],
     crossing: -0.677_656_410_400_206_6,
+};
+/// The rotation changes the rate of this bond by a factor of 1.6, and the instanton has 1.8.
+const SHORT: Curves = Curves {
+    rest: 2.708_297_687_325_451_6,
+    well: &[
+        0.031_872_072_675_655_56,
+        -0.040_797_583_261_755_71,
+        0.019_039_507_876_165_398,
+    ],
+    line: [0.122_880_539_387_573_46, -0.109_893_156_377_140_34],
+    crossing: 1.022_456_533_338_239_2,
+};
+/// A bond with a second well between this minimum and the crossing, 0.0171 hartree below.
+const TWO_WELLS: Curves = Curves {
+    rest: 2.5,
+    well: &[0.24, -2.2 / 3.0, 0.5],
+    line: [0.17 / 3.0, -0.05],
+    crossing: 1.0,
+};
+/// The same bond from its lower minimum.
+const FROM_THE_LOWER: Curves = Curves {
+    rest: 3.3,
+    well: &[0.4, 2.6 / 3.0, 0.5],
+    line: [0.1012 / 3.0, -0.05],
+    crossing: 0.2,
 };
 /// Hartree.
 const COUPLING: f64 = 4e-4;
@@ -97,8 +127,8 @@ fn molecule(name: &str, curves: &Curves, largest: f64, temperatures: &[f64]) -> 
     assert!(built.success());
     let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
     for (file, bond) in [
-        ("minimum.xyz", REST),
-        ("crossing.xyz", REST + curves.crossing),
+        ("minimum.xyz", curves.rest),
+        ("crossing.xyz", curves.rest + curves.crossing),
     ] {
         write(file, format!("2\n\nH 0 0 0\nD 0 0 {}\n", bond * BOHR));
     }
@@ -111,11 +141,11 @@ fn molecule(name: &str, curves: &Curves, largest: f64, temperatures: &[f64]) -> 
     };
     write(
         "reactant.txt",
-        format!("{REST} 100 0 0 {}", text(curves.well)),
+        format!("{} 100 0 0 {}", curves.rest, text(curves.well)),
     );
     write(
         "product.txt",
-        format!("{REST} {largest} {}", text(&curves.line)),
+        format!("{} {largest} {}", curves.rest, text(&curves.line)),
     );
     write(
         "config.toml",
@@ -285,6 +315,19 @@ fn away(row: &Value, exact: &Value) -> f64 {
     (number(row, "rate_per_s") / number(exact, "exact_rate_per_s")).ln()
 }
 
+/// The sum over the vibrations and rotations of the bond, with the energy of the rotation in both
+/// states.
+const EXACT_OF_SHORT: f64 = 7.427_534_98e9;
+
+#[test]
+fn a_short_bond_has_the_rate_with_its_rotation() {
+    let found = molecule("short", &SHORT, 1000.0, &[569.652_593_686_728_8]);
+    let row = &found["results"][0];
+    assert_eq!(row["status"], "ok", "{row:#}");
+    let off = (number(row, "rate_per_s") / EXACT_OF_SHORT).ln();
+    assert!(off.abs() < 1e-3, "{off}: {row:#}");
+}
+
 #[test]
 fn a_bond_whose_second_path_has_the_rate_gets_the_exact_one() {
     let temperatures = [393.0, 221.0];
@@ -386,6 +429,12 @@ fn a_bond_in_the_cold_has_the_ratio_of_warmer_temperatures() {
         assert!((on_line - 1.33).abs() < 0.005, "{on_line}: {row:#}");
         let warning = row["warning"].as_str().unwrap();
         assert!(warning.contains("1.33 times the exact rate"), "{warning}");
+        // The levels have no rate here, and the line has the bond without its rotation.
+        assert_eq!(row["status"], "approximate", "{row:#}");
+        assert!(
+            number(row, "ln_rate_error") > on_line.ln() + 0.15,
+            "{row:#}"
+        );
     }
 }
 
@@ -401,7 +450,7 @@ const METHYL: &str = "spring 0 2 0.35 2.071834935510070\n\
     spring 2 4 0.05 3.377499074759310\n\
     spring 3 4 0.05 3.377499074759310\n";
 
-/// The row of a methyl group whose minimum has its hydrogens in this order.
+/// The rows of a methyl group whose minimum has its hydrogens in this order.
 fn methyl(name: &str, order: [usize; 3]) -> Value {
     let place = directory(name);
     let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
@@ -438,7 +487,7 @@ fn methyl(name: &str, order: [usize; 3]) -> Value {
         "config.toml",
         r#"
             schema_version = 1
-            temperatures = [120.0]
+            temperatures = [120.0, 200.0]
             [system]
             name = "methyl group"
             [model]
@@ -454,7 +503,34 @@ fn methyl(name: &str, order: [usize; 3]) -> Value {
         "#
         .to_string(),
     );
-    golden_rule(&place.join("config.toml"))["results"][0].clone()
+    golden_rule(&place.join("config.toml"))["results"].clone()
+}
+
+/// The mean has the levels of both wells, so the rate is the same from either minimum. The
+/// instanton counts from the given one, 3.6 k_BT above the other at 1500 K.
+#[test]
+fn two_atoms_have_the_levels_of_a_lower_well_in_their_rate() {
+    let temperatures = [600.0, 1500.0];
+    let [upper, lower] = [("upper-well", TWO_WELLS), ("lower-well", FROM_THE_LOWER)]
+        .map(|(name, curves)| molecule(name, &curves, 100.0, &temperatures)["results"].clone());
+    for place in [0, 1] {
+        let [upper, lower] = [&upper[place], &lower[place]];
+        for row in [upper, lower] {
+            assert_eq!(row["status"], "ok", "{row:#}");
+            assert!(row["warning"].is_null(), "{row:#}");
+        }
+        let apart = number(upper, "ln_rate") - number(lower, "ln_rate");
+        assert!(apart.abs() < 1e-4, "{apart}");
+        assert!(apart.abs() < number(upper, "ln_rate_error"), "{apart}");
+    }
+    let instanton = &upper[1]["level_mean"];
+    assert_eq!(instanton["instanton_status"], "approximate");
+    assert!(instanton["ln_instanton_rate_error"].is_null());
+    let warning = instanton["instanton_warning"].as_str().unwrap();
+    assert!(
+        warning.contains("the reactant has a lower well"),
+        "{warning}"
+    );
 }
 
 /// The hydrogens of a methyl group have their numbers by chance. In the other order two of them
@@ -464,9 +540,14 @@ fn the_order_of_equal_atoms_does_not_change_the_check_on_the_line() {
     let [same, other] = [("methyl", [0, 1, 2]), ("methyl-exchanged", [0, 2, 1])]
         .map(|(name, order)| methyl(name, order));
     let ratio = |row: &Value| number(&row["channels"][0], "instanton_over_exact_on_line");
-    assert!((ratio(&same) - 1.47).abs() < 0.02, "{same}");
-    assert!((ratio(&other) / ratio(&same) - 1.0).abs() < 1e-6, "{other}");
-    for row in [&same, &other] {
-        assert_eq!(row["status"], "approximate", "{row}");
+    for (place, expected, status) in [(0, 1.47, "approximate"), (1, 1.32, "ok")] {
+        let [same, other] = [&same[place], &other[place]];
+        assert!((ratio(same) - expected).abs() < 0.02, "{same}");
+        assert!((ratio(other) / ratio(same) - 1.0).abs() < 1e-6, "{other}");
+        for row in [same, other] {
+            assert_eq!(row["status"], status, "{row}");
+            // The distance on the line is in the error, also of a row that is ok.
+            assert!(number(row, "ln_rate_error") >= ratio(row).ln(), "{row}");
+        }
     }
 }

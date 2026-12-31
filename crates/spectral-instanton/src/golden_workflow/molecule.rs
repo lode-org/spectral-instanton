@@ -2597,7 +2597,18 @@ impl Molecule {
         }
         let crossing = (&self.crossing[..], &self.crossed);
         let minimum = (&self.minimum[..], &self.reactant.hessian[..]);
-        match valence::bent(&self.elements, crossing, minimum, masses)? {
+        let frame = Frame::new(&self.crossing, masses, 6)?;
+        let mut turning = Turning {
+            frame: &frame,
+            energy: self.crossed[0].energy,
+            gradient: &self.crossed[0].gradient,
+            hessian: &self.crossed[0].hessian,
+        };
+        let found = turning.evaluate(&self.minimum, 1, self.minimum.len(), 2);
+        let surface = (!frame.was_lost()).then_some(found);
+        let surface = (surface.as_ref())
+            .and_then(|found| Some((found.gradient.as_deref()?, found.hessian.as_deref()?)));
+        match valence::bent(&self.elements, crossing, minimum, surface, masses)? {
             Some(bent) => FlatSeam::new(bent),
             None => Ok(None),
         }

@@ -1029,6 +1029,9 @@ pub(super) struct Bent {
     /// changes on it.
     pub way: Array1<f64>,
     pub change: Array2<f64>,
+    /// How much of the curvature at the minimum the surface of the rate does not have. `None` where
+    /// that surface has no value at the minimum.
+    pub beyond: Option<Array2<f64>>,
     /// Derivatives of the coordinates, one per row, and the changes that each can have.
     pub coordinates: Array2<f64>,
     pub limits: Vec<[f64; 2]>,
@@ -1037,11 +1040,13 @@ pub(super) struct Bent {
 }
 
 /// `None` where three bound atoms are on a line in one of the two structures, or where the
-/// coordinates do not describe all motions of both.
+/// coordinates do not describe all motions of both. `surface` has the gradient and the Hessian of
+/// the surface of the rate at the minimum.
 pub(super) fn bent(
     elements: &[String],
     (crossing, crossed): (&[f64], &[State; 2]),
     (minimum, hessian): (&[f64], &[f64]),
+    surface: Option<(&[f64], &[f64])>,
     masses: &[f64],
 ) -> Result<Option<Bent>, SiError> {
     let bound = neighbours(elements, crossing);
@@ -1074,23 +1079,34 @@ pub(super) fn bent(
     }
     // A step at the minimum in the directions of the crossing point.
     let back = here.along.t().dot(&model.spread);
-    let own = here.split.reduce(&mass_weighted(hessian, masses)?);
-    let half = linalg::solve_columns(&row_major(&back), n, &row_major(&own), n);
-    let own = half.and_then(|half| {
-        let half = dense(n, n, half)?;
-        linalg::solve_columns(&row_major(&back), n, &row_major(&half.t().to_owned()), n)
-    });
-    let Ok(own) = own else {
+    let curvature = |hessian: &[f64]| {
+        let own = here.split.reduce(&mass_weighted(hessian, masses)?);
+        let half = linalg::solve_columns(&row_major(&back), n, &row_major(&own), n)?;
+        let half = dense(n, n, half)?.t().to_owned();
+        let own = linalg::solve_columns(&row_major(&back), n, &row_major(&half), n)?;
+        let own = dense(n, n, own)?;
+        Ok::<_, SiError>((&own + &own.t()) * 0.5)
+    };
+    let Ok(own) = curvature(hessian) else {
         return Ok(None);
     };
-    let own = dense(n, n, own)?;
+    let beyond = surface.and_then(|(gradient, hessian)| {
+        let force = Array1::from(per_root_mass(gradient, masses));
+        let force = here.split.internal.t().dot(&force);
+        let slope = linalg::solve(&row_major(&back), n, &force.to_vec()).ok()?;
+        let slope = model.spread.dot(&Array1::from(slope));
+        let rest = dense(minimum.len(), minimum.len(), hessian.to_vec()).ok()?;
+        let rest = rest - model.bends(minimum, &slope);
+        Some(curvature(&row_major(&rest)).ok()? - &own)
+    });
     let slope = |state: &Surface| there.along.t().dot(&state.slope);
     let [reactant, product] = &model.states[..] else {
         return Ok(None);
     };
     Ok(Some(Bent {
         slopes: [slope(reactant), slope(product)],
-        change: &reactant.stiffness - &((&own + &own.t()) * 0.5),
+        change: &reactant.stiffness - &own,
+        beyond,
         way: -model.spread.t().dot(&here.values),
         curvatures: [reactant.stiffness.clone(), product.stiffness.clone()],
         limits: model.coordinates.iter().map(Coordinate::limits).collect(),
@@ -1199,7 +1215,9 @@ mod tests {
     use super::*;
     use crate::dft::AMU_TO_AU;
     use crate::golden_workflow::molecule::{Molecule, SurfacesConfig};
+    use crate::golden_workflow::turning::{Frame, Turning};
     use crate::golden_workflow::{GoldenRecord, KCAL_MOL};
+    use crate::pes::Pes;
     use crate::units::KB_HARTREE;
 
     fn elements(symbols: &str) -> Vec<String> {
@@ -1633,6 +1651,63 @@ mod tests {
         assert!((hot.ln_rate_error.unwrap() - 0.31).abs() < 0.01, "{hot:?}");
         let warning = hot.warning.unwrap();
         assert!(warning.contains("swings far along the seam"), "{warning}");
+    }
+
+    /// The reactant is quadratic in the places of the atoms and turns with the molecule. The files of
+    /// its two structures then show no third order, although the angle has one.
+    #[test]
+    fn a_minimum_on_the_surface_of_the_rate_shows_no_third_order() {
+        let names = elements("HCO");
+        let masses = coordinate_masses(&[1.0, 12.0, 16.0]);
+        let crossing = [1.9, 0.0, -0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 2.2];
+        let energy = |x: &[f64], start: [f64; 3]| {
+            let bend = angle([atom(x, 0), atom(x, 2)], atom(x, 1)).cos() - start[2];
+            0.2 * (length(x, [0, 1]) - start[0]).powi(2)
+                + 0.3 * (length(x, [1, 2]) - start[1]).powi(2)
+                + 0.03 * bend * bend
+        };
+        let state = |start| {
+            let (gradient, hessian) = derivatives(|x| energy(x, start), &crossing);
+            State {
+                energy: 0.0,
+                gradient,
+                hessian,
+            }
+        };
+        let states = [[1.98, 2.25, -0.65], [2.2, 2.1, -0.1]].map(state);
+        let split = RigidSplit::new(&crossing, &masses, true).unwrap();
+        let n = split.internal.ncols();
+        let curvature = split.reduce(&mass_weighted(&states[0].hessian, &masses).unwrap());
+        let force = Array1::from(per_root_mass(&states[0].gradient, &masses));
+        let force = split.internal.t().dot(&force);
+        let way = linalg::solve(&row_major(&curvature), n, &force.to_vec()).unwrap();
+        let way = split.internal.dot(&Array1::from(way)).to_vec();
+        let way = per_root_mass(&way, &masses);
+        let minimum: Vec<f64> = crossing
+            .iter()
+            .zip(&way)
+            .map(|(x, step)| x - step)
+            .collect();
+        let frame = Frame::new(&crossing, &masses, 6).unwrap();
+        let mut surface = Turning {
+            frame: &frame,
+            energy: 0.0,
+            gradient: &states[0].gradient,
+            hessian: &states[0].hessian,
+        };
+        let found = surface.evaluate(&minimum, 1, 9, 2);
+        let (gradient, hessian) = (found.gradient.unwrap(), found.hessian.unwrap());
+        assert!(
+            gradient.iter().all(|force| force.abs() < 1e-6),
+            "{gradient:?}"
+        );
+        let given = (&minimum[..], &hessian[..]);
+        let surface = Some((&gradient[..], &hessian[..]));
+        let bent = bent(&names, (&crossing, &states), given, surface, &masses);
+        let bent = bent.unwrap().unwrap();
+        let largest = |change: &Array2<f64>| change.iter().fold(0.0_f64, |a, b| a.max(b.abs()));
+        let known = largest(&bent.change);
+        assert!(largest(&bent.beyond.unwrap()) < 1e-4 * known, "{known}");
     }
 
     #[test]

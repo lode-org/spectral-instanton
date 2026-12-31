@@ -58,6 +58,9 @@ pub struct CrossoverSummary {
     /// The path from the saddle out to the separate species. `null` where every
     /// row is too warm for it, or without a level of the reactants.
     pub path: Option<PathSummary>,
+    /// The vibrations of the saddle that are softer than the barrier.
+    #[serde(skip)]
+    pub loose: Option<Result<LooseModes, String>>,
 }
 
 /// The path that gives the wave beside the barrier. Its calls are among
@@ -808,6 +811,7 @@ pub(super) fn add_uniform<P: Pes>(
                     .map(|slope| read(&|loose| loose.size_beside(beta, slope, drop)));
             }
         }
+        summary.loose = Some(loose.map_err(|error| error.to_string()));
     }
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);

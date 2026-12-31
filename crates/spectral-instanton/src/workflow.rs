@@ -3336,6 +3336,7 @@ fn run_rows<P: Pes>(
         report,
         &mut monitor,
     );
+    let loose = (report.crossover.as_mut()).and_then(|summary| summary.loose.take());
     for (((((row, orbit), soft), across), noisy), orbit_noise) in report
         .results
         .iter_mut()
@@ -3429,6 +3430,7 @@ fn run_rows<P: Pes>(
                 soft_direction::of_row((config, row), pes, &system, beta, orbit, saddle)
             });
             row.soft_direction = SoftDirection::new(found, evaluations, measures);
+            soft_direction::measure_others(row, loose.as_ref(), beta);
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
         crossover::settle(config, row);

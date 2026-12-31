@@ -6,6 +6,7 @@ use super::{surface_takes_bend, RateRecord, RateRoute, WorkflowConfig, UNCERTAIN
 use crate::bend::single::{along_softest, Along, Look, Own, CLOSE};
 use crate::cold::ColdSystem;
 use crate::error::SiError;
+use crate::loose_modes::LooseModes;
 use crate::step_error::Orbit;
 use crate::Pes;
 
@@ -54,6 +55,9 @@ pub struct SoftDirection {
     /// it this is only what the integral adds beyond a quarter of the shift.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub back_action: Option<f64>,
+    /// Part of `bar` for what the other soft vibrations of the saddle do to a plain rate.
+    /// The bar of the uniform rate has them already. `null` also where they have no size.
+    pub other_vibrations: Option<f64>,
     /// Whether `recommended` holds the integral.
     pub integrated: bool,
     pub evaluations: UniformCalls,
@@ -66,6 +70,9 @@ pub struct SoftDirection {
     pub integrated_along: Option<Vec<f64>>,
     #[serde(skip)]
     found: Option<Along>,
+    /// The size of the other soft vibrations of the saddle beside the integral.
+    #[serde(skip)]
+    others: Option<Result<f64, String>>,
     /// The key of the input keeps the direction from being integrated.
     #[serde(skip)]
     switched_off: bool,
@@ -223,6 +230,27 @@ fn is_harmonic(row: &RateRecord) -> bool {
     crossover::over_soft_mode(row).is_none() && (plain || is_uniform_alone(row))
 }
 
+/// Measure what the vibrations of the saddle beside an integrated direction do, for the
+/// bar of a plain rate.
+pub(super) fn measure_others(
+    row: &mut RateRecord,
+    loose: Option<&Result<LooseModes, String>>,
+    beta: f64,
+) {
+    let drop = row.components.action.map(|action| -action);
+    let Some(own) = &mut row.soft_direction else {
+        return;
+    };
+    let found = own.found.as_ref().filter(|found| found.integrated);
+    let slope = found.and_then(|found| found.gradient.as_ref());
+    own.others = loose.zip(slope).map(|(loose, slope)| {
+        let loose = loose.as_ref().map_err(String::clone)?;
+        loose
+            .larger(&|loose| loose.size_beside(beta, slope, drop))
+            .map_err(|error| error.to_string())
+    });
+}
+
 /// Put the direction into the recommendation of a row that is settled otherwise.
 /// A plain rate alone has its bar in `stopping_bar`, see [`charge`].
 pub(super) fn apply(row: &mut RateRecord) {
@@ -230,7 +258,7 @@ pub(super) fn apply(row: &mut RateRecord) {
         return;
     };
     (own.integrated, own.integrated_along) = (false, None);
-    (own.bar, own.back_action) = (None, None);
+    (own.bar, own.back_action, own.other_vibrations) = (None, None, None);
     if let Some(found) = own.found.clone().filter(|_| is_harmonic(row)) {
         if found.integrated && !crossover::plain_is_wrong(row) {
             integrate(row, &mut own, &found);
@@ -308,6 +336,27 @@ fn integrate(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
                     reason,
                     ". Of this, {back:.2} is for what the motion does to the size of the orbit"
                 );
+            }
+            if best.formula != Formula::Uniform {
+                match &own.others {
+                    Some(Ok(part)) => {
+                        own.other_vibrations = Some(*part);
+                        bar += part;
+                        let _ = write!(
+                            reason,
+                            ". It has {part:.2} more for the other soft vibrations of the saddle"
+                        );
+                    }
+                    Some(Err(why)) => {
+                        let text = format!(
+                            "another soft vibration beside the integrated direction is too \
+                             anharmonic for its part of the bar, and the bar does not contain it: \
+                             {why}"
+                        );
+                        warn(row, text, false);
+                    }
+                    None => {}
+                }
             }
             let _ = write!(reason, ". The rate that it moves: {}", best.reason);
             Recommendation {
@@ -584,6 +633,32 @@ mod tests {
             assert!(near(best.bar, 0.4 + part), "{:?}", best.bar);
             assert_eq!(best.reason.contains("size of the orbit"), added.is_some());
             assert_eq!(row.status, status, "{shift}");
+        }
+    }
+
+    #[test]
+    fn a_plain_rate_with_the_integral_has_the_other_soft_vibrations_in_its_bar() {
+        let part = 0.25 * (0.5 + 0.3) + 0.02 + 0.03;
+        let none = || Some(Err("a mode falls without end".to_string()));
+        for (formula, others, added) in [
+            (Formula::Plain, Some(Ok(0.7)), Some(0.7)),
+            (Formula::Plain, none(), None),
+            (Formula::Uniform, Some(Ok(0.7)), None),
+        ] {
+            let mut row = with(found(false, 0.0, 0.0), Some(0.4));
+            row.recommended.as_mut().expect("a rate").formula = formula;
+            let found = found(true, -0.2, -0.5);
+            row.soft_direction = SoftDirection::new(Ok(Some(found)), UniformCalls::default(), true);
+            row.soft_direction.as_mut().expect("the direction").others = others.clone();
+            apply(&mut row);
+            let own = row.soft_direction.as_ref().expect("the direction");
+            assert_eq!(own.other_vibrations, added);
+            assert!(near(own.bar, part + added.unwrap_or(0.0)));
+            let best = row.recommended.as_ref().expect("a rate");
+            assert!(near(best.bar, 0.4 + part + added.unwrap_or(0.0)));
+            let says = |text: &String| text.contains("falls without end");
+            assert_eq!(row.warning.as_ref().is_some_and(says), others == none());
+            assert_eq!(row.status, "ok");
         }
     }
 

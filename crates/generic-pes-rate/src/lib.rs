@@ -17,6 +17,7 @@ use gauss_jacobi_quad::SpectralError;
 #[path = "rate.rs"]
 mod bead_rate;
 mod block_score;
+mod free_turn;
 mod hill;
 mod instanton;
 mod logdet;

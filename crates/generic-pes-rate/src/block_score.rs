@@ -433,7 +433,10 @@ fn local_rayleigh(block: &[f64], u: &[f64], spring: f64) -> Result<f64, GenericP
     Ok(image.dot2(&ArrayView1::from(u)) - 2.0 * spring)
 }
 
-fn local_basis(projectors: &[Vec<f64>], n: usize) -> Result<Vec<Vec<f64>>, GenericPesError> {
+pub(crate) fn local_basis(
+    projectors: &[Vec<f64>],
+    n: usize,
+) -> Result<Vec<Vec<f64>>, GenericPesError> {
     let mut locals = Vec::new();
     for q in projectors {
         if q.len() % n != 0 {

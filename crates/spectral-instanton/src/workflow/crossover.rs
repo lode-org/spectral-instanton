@@ -1386,9 +1386,11 @@ fn rests_on_rotation(row: &RateRecord) -> bool {
     best.is_some_and(|best| best.formula == Formula::RotationIntegrated)
 }
 
-/// What the soft modes at the saddle add to the bar of a uniform rate.
+/// What the soft modes at the saddle add to the bar of a uniform rate. The integral over
+/// a direction across the orbit holds the share of that direction.
 fn soft_part(row: &RateRecord) -> Option<Result<f64, &str>> {
-    row.uniform.as_ref()?.soft_modes.as_ref().map(borrowed)
+    let whole = row.uniform.as_ref()?.soft_modes.as_ref().map(borrowed)?;
+    Some(whole.map(|whole| soft_direction::part_of_others(row).unwrap_or(whole)))
 }
 
 fn borrowed(size: &Result<f64, String>) -> Result<f64, &str> {

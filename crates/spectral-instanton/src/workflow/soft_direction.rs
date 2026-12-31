@@ -17,6 +17,9 @@ use std::fmt::Write as _;
 /// Part of the change that the bar of an integrated rate gets. On models with an
 /// exact rate the integral was off by less than that.
 const OF_INTEGRATED: f64 = 0.25;
+/// Size of the change from which it gets all of that part. The error of the integral falls
+/// faster than the size.
+const ALL_FROM: f64 = 4.0;
 /// Multiple of the change that the bar gets where the rate goes without it.
 const OF_LEFT_OUT: f64 = 1.5;
 /// Largest change that a rate without the integral is `ok` with.
@@ -55,8 +58,9 @@ pub struct SoftDirection {
     /// it this is only what the integral adds beyond a quarter of the shift.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub back_action: Option<f64>,
-    /// Part of `bar` for what the other soft vibrations of the saddle do to a plain rate.
-    /// The bar of the uniform rate has them already. `null` also where they have no size.
+    /// What the other soft vibrations of the saddle do. It is a part of `bar` beside a plain
+    /// rate. Beside the uniform rate `recommended.bar` has it in place of
+    /// `uniform.bar.soft_modes`. `null` also where they have no size.
     pub other_vibrations: Option<f64>,
     /// Part of `bar` for energies along the direction that do not fit the gradients.
     pub energies: Option<f64>,
@@ -252,17 +256,40 @@ fn is_harmonic(row: &RateRecord) -> bool {
     crossover::over_soft_mode(row).is_none() && (plain || is_uniform_alone(row))
 }
 
+/// Whether the integral over the direction goes into the rate of the row.
+fn takes_integral(row: &RateRecord, found: &Along) -> bool {
+    found.integrated && !crossover::plain_is_wrong(row)
+}
+
+/// What the soft vibrations of the saddle do beside the direction that is or will be
+/// integrated on top of the uniform rate. `None` where nothing says so.
+pub(super) fn part_of_others(row: &RateRecord) -> Option<f64> {
+    let own = row.soft_direction.as_ref()?;
+    let formula = row.recommended.as_ref()?.formula;
+    let found = own.found.as_ref()?;
+    let taken = match formula {
+        Formula::Uniform => is_harmonic(row) && takes_integral(row, found),
+        Formula::UniformDirectionIntegrated => true,
+        _ => false,
+    };
+    own.others
+        .as_ref()?
+        .as_ref()
+        .ok()
+        .filter(|_| taken)
+        .copied()
+}
+
 /// Measure what the vibrations of the saddle beside an integrated direction do, for the
-/// bar of a plain rate. A uniform rate has its own part for them.
+/// bar of the rate. A uniform rate has the part for all of them from the derivatives at
+/// the saddle, so there the size without the direction comes from them too.
 pub(super) fn measure_others<P: Pes>(
     row: &mut RateRecord,
     loose: Option<&Result<LooseModes, String>>,
     (pes, system): (&mut P, &ColdSystem<'_>),
     beta: f64,
 ) {
-    if (row.recommended.as_ref()).is_some_and(|best| best.formula == Formula::Uniform) {
-        return;
-    }
+    let uniform = (row.recommended.as_ref()).is_some_and(|best| best.formula == Formula::Uniform);
     let drop = row.components.action.map(|action| -action);
     let Some(own) = &mut row.soft_direction else {
         return;
@@ -271,6 +298,11 @@ pub(super) fn measure_others<P: Pes>(
     let slope = found.and_then(|found| found.gradient.as_ref());
     own.others = loose.zip(slope).map(|(loose, slope)| {
         let loose = loose.as_ref().map_err(String::clone)?;
+        if uniform {
+            return loose
+                .larger(&|loose| loose.size_beside(beta, slope, drop))
+                .map_err(|error| error.to_string());
+        }
         let found = loose.measured_beside(pes, system, beta, slope, drop);
         own.unheld = matches!(found, Err(Missing::Size(_)));
         found.map_err(|(Missing::Size(why) | Missing::Other(why))| why)
@@ -286,7 +318,7 @@ pub(super) fn apply(row: &mut RateRecord) {
     (own.integrated, own.integrated_along) = (false, None);
     (own.bar, own.back_action, own.other_vibrations) = (None, None, None);
     if let Some(found) = own.found.clone().filter(|_| is_harmonic(row)) {
-        if found.integrated && !crossover::plain_is_wrong(row) {
+        if takes_integral(row, &found) {
             integrate(row, &mut own, &found);
         } else {
             leave_out(row, &mut own, &found);
@@ -341,7 +373,15 @@ fn integrate(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
         return;
     };
     let error = found.error.unwrap_or(0.0) + found.energies;
-    let mut bar = OF_INTEGRATED * shift.size() + shift.spread + error;
+    let quarter = OF_INTEGRATED * shift.size();
+    // Without the size of the other vibrations the whole quarter stands for them too.
+    let knows_others = row.recommended.is_some() && matches!(own.others, Some(Ok(_)));
+    let share = if knows_others {
+        (shift.size() / ALL_FROM).min(1.0)
+    } else {
+        1.0
+    };
+    let mut bar = share * quarter + shift.spread + error;
     let mut reason = format!(
         "{} is integrated, because its motion is not harmonic. \
          That moves ln kappa by {:.2}: {:.2} for the action along it and {:.2} for the other \
@@ -353,8 +393,7 @@ fn integrate(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
     );
     let best = match row.recommended.take() {
         Some(best) => {
-            own.back_action =
-                grown_push(row, found.over, shift.whole, OF_INTEGRATED * shift.size());
+            own.back_action = grown_push(row, found.over, shift.whole, quarter);
             bar += own.back_action.unwrap_or(0.0);
             let _ = write!(reason, ". The bar has {bar:.2} for that");
             if let Some(back) = own.back_action {
@@ -363,33 +402,39 @@ fn integrate(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
                     ". Of this, {back:.2} is for what the motion does to the size of the orbit"
                 );
             }
-            if best.formula != Formula::Uniform {
-                match &own.others {
-                    Some(Ok(part)) => {
-                        own.other_vibrations = Some(*part);
-                        bar += part;
-                        let _ = write!(
-                            reason,
-                            ". It has {part:.2} more for the other soft vibrations of the saddle"
-                        );
-                    }
-                    Some(Err(why)) if own.unheld => {
-                        let text = format!(
-                            "this rate is uncertain: its bar does not contain what another soft \
-                             vibration beside the integrated direction does, because {why}"
-                        );
-                        warn(row, text, true);
-                    }
-                    Some(Err(why)) => {
-                        let text = format!(
-                            "another soft vibration beside the integrated direction is too \
-                             anharmonic for its part of the bar, and the bar does not contain it: \
-                             {why}"
-                        );
-                        warn(row, text, false);
-                    }
-                    None => {}
+            match (&own.others, best.formula) {
+                (Some(Ok(part)), Formula::Uniform) => {
+                    own.other_vibrations = Some(*part);
+                    let _ = write!(
+                        reason,
+                        ". For the soft vibrations of the saddle it has {part:.2}, without the \
+                         share of the integrated direction"
+                    );
                 }
+                (Some(Ok(part)), _) => {
+                    own.other_vibrations = Some(*part);
+                    bar += part;
+                    let _ = write!(
+                        reason,
+                        ". It has {part:.2} more for the other soft vibrations of the saddle"
+                    );
+                }
+                (Some(Err(why)), formula) if formula != Formula::Uniform && own.unheld => {
+                    let text = format!(
+                        "this rate is uncertain: its bar does not contain what another soft \
+                         vibration beside the integrated direction does, because {why}"
+                    );
+                    warn(row, text, true);
+                }
+                (Some(Err(why)), formula) if formula != Formula::Uniform => {
+                    let text = format!(
+                        "another soft vibration beside the integrated direction is too \
+                         anharmonic for its part of the bar, and the bar does not contain it: \
+                         {why}"
+                    );
+                    warn(row, text, false);
+                }
+                _ => {}
             }
             let _ = write!(reason, ". The rate that it moves: {}", best.reason);
             Recommendation {
@@ -686,13 +731,16 @@ mod tests {
 
     #[test]
     fn a_plain_rate_with_the_integral_has_the_other_soft_vibrations_in_its_bar() {
-        let part = 0.25 * (0.5 + 0.3) + 0.02 + 0.03;
+        // The size of 0.8 is a fifth of the one that gets the whole quarter.
+        let (all, less) = (0.25 * 0.8 + 0.02 + 0.03, 0.05 * 0.8 + 0.02 + 0.03);
         let none = || Some(Err("a mode falls without end".to_string()));
-        for (formula, others, unheld, added) in [
-            (Formula::Plain, Some(Ok(0.7)), false, Some(0.7)),
-            (Formula::Plain, none(), false, None),
-            (Formula::Plain, none(), true, None),
-            (Formula::Uniform, Some(Ok(0.7)), false, None),
+        for (formula, others, unheld, own_bar, known) in [
+            (Formula::Plain, Some(Ok(0.7)), false, less + 0.7, Some(0.7)),
+            (Formula::Plain, none(), false, all, None),
+            (Formula::Plain, none(), true, all, None),
+            (Formula::Plain, None, false, all, None),
+            (Formula::Uniform, Some(Ok(0.7)), false, less, Some(0.7)),
+            (Formula::Uniform, none(), false, all, None),
         ] {
             let mut row = with(found(false, 0.0, 0.0), Some(0.4));
             row.recommended.as_mut().expect("a rate").formula = formula;
@@ -702,13 +750,62 @@ mod tests {
             (own.others, own.unheld) = (others.clone(), unheld);
             apply(&mut row);
             let own = row.soft_direction.as_ref().expect("the direction");
-            assert_eq!(own.other_vibrations, added);
-            assert!(near(own.bar, part + added.unwrap_or(0.0)));
+            assert_eq!(own.other_vibrations, known);
+            assert!(near(own.bar, own_bar), "{:?} {own_bar}", own.bar);
             let best = row.recommended.as_ref().expect("a rate");
-            assert!(near(best.bar, 0.4 + part + added.unwrap_or(0.0)));
+            assert!(near(best.bar, 0.4 + own_bar));
             let says = |text: &String| text.contains("falls without end");
-            assert_eq!(row.warning.as_ref().is_some_and(says), others == none());
+            let silent = others != none() || formula == Formula::Uniform;
+            assert_eq!(row.warning.as_ref().is_some_and(says), !silent);
             assert_eq!(row.status, if unheld { UNCERTAIN } else { "ok" });
+        }
+    }
+
+    #[test]
+    fn a_uniform_rate_with_the_integral_has_the_soft_vibrations_without_the_direction() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [200.0]
+                [system]
+                name = "one direction"
+                [pes]
+                kind = "potlibc"
+                surface = "any-size"
+                library = "none.so"
+            "#,
+        )
+        .expect("config");
+        let lost = || Some(Err("a mode falls without end".to_string()));
+        for (whole, others, bar) in [
+            (-0.8, Some(Ok(0.1)), 0.1 + 0.05 * 0.8),
+            (-0.8, lost(), 0.7 + 0.25 * 0.8),
+            (-0.8, None, 0.7 + 0.25 * 0.8),
+            (-2.0, Some(Ok(0.1)), 0.1 + 0.125 * 2.0),
+            (-6.0, Some(Ok(0.1)), 0.1 + 0.25 * 6.0),
+        ] {
+            let mut row = with(found(false, 0.0, 0.0), Some(0.4));
+            row.uniform = Some(crossover::UniformSummary {
+                temperature_ratio: 0.5,
+                ln_kappa: Some(11.5),
+                bar: crossover::UniformBar {
+                    total: Some(0.4),
+                    ..Default::default()
+                },
+                soft_modes: Some(Ok(0.7)),
+                // An orbit so large that the shift does not change its size.
+                orbit: Some([1.0, 1e9]),
+                ..Default::default()
+            });
+            let found = found(true, whole, whole);
+            row.soft_direction = SoftDirection::new(Ok(Some(found)), UniformCalls::default(), true);
+            row.soft_direction.as_mut().expect("the direction").others = others;
+            crossover::settle(&config, &mut row);
+            let best = row.recommended.as_ref().expect("a rate");
+            assert_eq!(best.formula, Formula::UniformDirectionIntegrated);
+            assert!(near(best.bar, 0.4 + 0.02 + 0.03 + bar), "{:?}", best.bar);
+            // The uniform rate alone has the direction harmonic, so its own bar keeps it.
+            let uniform = &row.uniform.as_ref().expect("the uniform rate").bar;
+            assert!(near(uniform.soft_modes, 0.7) && near(uniform.total, 1.1));
         }
     }
 

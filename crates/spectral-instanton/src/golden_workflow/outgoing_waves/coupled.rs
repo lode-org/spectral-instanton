@@ -146,6 +146,10 @@ struct Pass {
 struct Combined {
     energies: Vec<c64>,
     parts: Mat<c64>,
+    /// `<solution|solution>`, which is one only for a real wave.
+    sizes: Vec<f64>,
+    /// `|<wave|solution>|^2` over the sizes of both, with a row for each wave. It is at most one.
+    likeness: Mat<f64>,
 }
 
 impl<'a> Both<'a> {
@@ -239,12 +243,16 @@ impl<'a> Both<'a> {
         -2.0 * energy.im < self.crossings
     }
 
+    fn is_solution(&self, own: &Decaying) -> bool {
+        own.apart <= DONE * self.crossings
+    }
+
     /// The levels that were found, and for the others those of the reactant without the coupling that
     /// are least in them. What is still no solution after all passes is no level.
     fn with_dissolved(&self, start: &Start) -> Vec<Decaying> {
-        let is_solution = |own: Decaying| own.apart <= DONE * self.crossings;
         let is_found = |k: &usize| {
-            self.is_level(start.energies[*k]) && start.found[*k].is_some_and(is_solution)
+            let is_solution = start.found[*k].is_some_and(|own| self.is_solution(&own));
+            self.is_level(start.energies[*k]) && is_solution
         };
         let shares = self.products(&self.levels, &start.waves);
         let found = of_the_reactant(&shares, (0..self.bare.len()).filter(is_found).collect());
@@ -314,41 +322,42 @@ impl<'a> Both<'a> {
         let overlaps = self.products(&waves, &waves);
         let combined = combine(&waves, &overlaps, &pass.energies(start, &overlaps))?;
         let shares = self.products(&self.levels, &waves) * &combined.parts;
-        // Two solutions that share a level have both 1/2 of it, or one has more than all of it and
-        // the other one a negative part.
-        let share = |k: usize| {
-            let own = shares.col(k).iter().map(|own| own * own);
-            own.sum::<c64>().re
+        let is_wave = |j: usize| j >= m || !pass.levels.contains(&j);
+        let wave_of = mostly(&combined.likeness, is_wave);
+        let found = |k: usize| wave_of[k].map(|j| (j, pass.found(start, &overlaps, j)));
+        let is_level = |k: &usize| self.is_level(combined.energies[*k]);
+        let is_known = |k: &usize| {
+            is_level(k) && found(*k).is_some_and(|(_, (_, own))| self.is_solution(&own))
         };
-        let mut order: Vec<(bool, f64, usize)> = (0..combined.energies.len())
-            .map(|k| (self.is_level(combined.energies[k]), share(k), k))
+        // A level that was found keeps its place, and one that shares it with a level of the product
+        // takes no second one. The other places are for what is most in the reactant for its size. A
+        // combination that solves nothing can have a large share too, but it is larger still.
+        let all = 0..combined.energies.len();
+        let mut kept = of_the_reactant(&shares, all.clone().filter(is_known).collect());
+        let within = |k: usize| {
+            let own = shares.col(k).iter().map(|own| own.norm_sqr());
+            own.sum::<f64>() / combined.sizes[k]
+        };
+        let mut others: Vec<(bool, f64, usize)> = all
+            .filter(|k| !kept.contains(k))
+            .map(|k| (is_level(&k), within(k), k))
             .collect();
-        order.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
-        if order.len() < m {
+        others.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
+        let left = m.saturating_sub(kept.len());
+        kept.extend(others.iter().take(left).map(|own| own.2));
+        if kept.len() < m {
             return Err(no_rate("the levels with the coupling are not independent"));
         }
-        let parts = Mat::from_fn(waves.ncols(), m, |j, k| combined.parts[(j, order[k].2)]);
+        let parts = Mat::from_fn(waves.ncols(), m, |j, k| combined.parts[(j, kept[k])]);
         let mut next = Start {
-            energies: order[..m]
-                .iter()
-                .map(|own| combined.energies[own.2])
-                .collect(),
+            energies: kept.iter().map(|k| combined.energies[*k]).collect(),
             waves: &waves * &parts,
             found: vec![None; m],
         };
-        let likeness = &overlaps * &parts;
-        let mut is_used = vec![false; waves.ncols()];
-        for k in 0..m {
-            // The wave of this pass, or one that was done, that this solution mostly is.
-            let alike = |j: &usize| (likeness[(*j, k)].norm_sqr() / overlaps[(*j, *j)].norm());
-            let nearest = (0..waves.ncols())
-                .filter(|j| *j >= m || !pass.levels.contains(j))
-                .max_by(|a, b| alike(a).total_cmp(&alike(b)));
-            let Some(nearest) = nearest.filter(|j| !is_used[*j]) else {
+        for (k, own) in kept.iter().enumerate() {
+            let Some((nearest, (energy, found))) = found(*own) else {
                 continue;
             };
-            is_used[nearest] = true;
-            let (energy, found) = pass.found(start, &overlaps, nearest);
             next.found[k] = Some(found);
             if found.is_done() {
                 let scale = c64::new(1.0, 0.0) / overlaps[(nearest, nearest)].sqrt();
@@ -565,10 +574,37 @@ fn combine(
         let scale = c64::new(1.0, 0.0) / (own.transpose() * (&overlaps * own)).sqrt();
         parts.col_mut(k).iter_mut().for_each(|own| *own *= scale);
     }
+    let across = waves.adjoint() * (waves * &parts);
+    let size = |k: usize| {
+        let own = parts.col(k).iter().zip(across.col(k).iter());
+        own.map(|(part, own)| (part.conj() * own).re).sum::<f64>()
+    };
+    let sizes: Vec<f64> = (0..parts.ncols()).map(size).collect();
+    let likeness = Mat::from_fn(n, parts.ncols(), |j, k| {
+        across[(j, k)].norm_sqr() * scale[j].powi(2) / sizes[k]
+    });
     Ok(Combined {
         energies: found.S().column_vector().iter().copied().collect(),
         parts,
+        sizes,
+        likeness,
     })
+}
+
+/// For each solution the wave that it mostly is, of those that count. No wave is taken twice.
+fn mostly(likeness: &Mat<f64>, is_wave: impl Fn(usize) -> bool) -> Vec<Option<usize>> {
+    let mut wave_of = vec![None; likeness.ncols()];
+    for j in (0..likeness.nrows()).filter(|j| is_wave(*j)) {
+        let alike = |k: &usize| likeness[(j, *k)];
+        let most = (0..likeness.ncols()).max_by(|a, b| alike(a).total_cmp(&alike(b)));
+        let Some(most) = most.filter(|k| alike(k) > 0.5) else {
+            continue;
+        };
+        if wave_of[most].is_none_or(|own: usize| likeness[(own, most)] < alike(&most)) {
+            wave_of[most] = Some(j);
+        }
+    }
+    wave_of
 }
 
 /// A matrix or, from one column, a diagonal times a vector.
@@ -673,5 +709,14 @@ mod tests {
         ];
         let shares = Mat::from_fn(2, 4, |n, k| shares[n][k]);
         assert_eq!(of_the_reactant(&shares, vec![0, 1, 2, 3]), [0, 1]);
+    }
+
+    /// The first solution is the first wave, and a combination that solves nothing is like none.
+    #[test]
+    fn a_solution_is_the_wave_that_it_mostly_is() {
+        let likeness = [[1.0, 0.4, 0.2], [0.1, 0.3, 0.9], [0.7, 0.4, 0.95]];
+        let likeness = Mat::from_fn(3, 3, |j, k| likeness[j][k]);
+        assert_eq!(mostly(&likeness, |_| true), [Some(0), None, Some(2)]);
+        assert_eq!(mostly(&likeness, |j| j < 2), [Some(0), None, Some(1)]);
     }
 }

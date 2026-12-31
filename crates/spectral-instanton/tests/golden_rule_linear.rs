@@ -1,7 +1,7 @@
 //! The `golden-rule` command for a linear molecule with atoms next to its line.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde_json::{json, Value};
 
@@ -35,6 +35,15 @@ fn state(
     product: Option<Product>,
     place: &dyn Fn(usize, [f64; 3]) -> [f64; 3],
 ) -> Value {
+    state_with(stretch, product, BEND, place)
+}
+
+fn state_with(
+    stretch: f64,
+    product: Option<Product>,
+    bend: f64,
+    place: &dyn Fn(usize, [f64; 3]) -> [f64; 3],
+) -> Value {
     let [first, second] = [BONDS[0], BONDS[1] + stretch];
     let [k1, k2] = [
         STRETCHES[0],
@@ -54,8 +63,8 @@ fn state(
             );
             // A stretched bond also holds its atoms on the line.
             let pull = slope / second * along[1][i] * along[1][j];
-            set(0, BEND * across[i] * across[j] + pull);
-            set(1, BEND * across[i] * across[j] + pull);
+            set(0, bend * across[i] * across[j] + pull);
+            set(1, bend * across[i] * across[j] + pull);
         }
     }
     let mut gradient = [0.0; 9];
@@ -87,6 +96,17 @@ fn run_with(
     product: Product,
     place: &dyn Fn(usize, [f64; 3]) -> [f64; 3],
 ) -> Value {
+    report(&output_of(name, rows, product, [BEND; 2], place))
+}
+
+/// `bends` are those of the reactant and the product.
+fn output_of(
+    name: &str,
+    rows: &str,
+    product: Product,
+    bends: [f64; 2],
+    place: &dyn Fn(usize, [f64; 3]) -> [f64; 3],
+) -> Output {
     let folder: PathBuf = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("linear-{name}"));
     std::fs::create_dir_all(&folder).unwrap();
     let Product {
@@ -101,7 +121,8 @@ fn run_with(
         ("reactant", crossing, None),
         ("product", crossing, Some(product)),
     ] {
-        let text = state(stretch, product, place).to_string();
+        let bend = bends[usize::from(product.is_some())];
+        let text = state_with(stretch, product, bend, place).to_string();
         std::fs::write(folder.join(format!("{file}.json")), text).unwrap();
     }
     let config = folder.join("linear.toml");
@@ -112,11 +133,18 @@ fn run_with(
          product = \"product.json\"\n"
     );
     std::fs::write(&config, text).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+    command(&config)
+}
+
+fn command(config: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
         .arg("golden-rule")
-        .arg(&config)
+        .arg(config)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+fn report(output: &Output) -> Value {
     let errors = String::from_utf8_lossy(&output.stderr);
     serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {errors}"))
 }
@@ -125,6 +153,9 @@ fn first(report: &Value) -> &Value {
     &report["results"][0]
 }
 
+/// What every row from files says about a linear structure.
+const NOT_KNOWN: &str = "the fourth order of the bends of a linear structure is not known, so the \
+                         error of the rate can miss its part";
 const THERMAL: &str = "temperatures = [1000.0]";
 
 #[test]
@@ -147,7 +178,7 @@ fn an_atom_next_to_the_line_changes_no_rate() {
                 assert_eq!(rotation(&found), Some(4), "{moved} {far}");
                 let row = first(&found);
                 assert_eq!(row["status"], first(&straight)["status"], "{row}");
-                assert!(row["warning"].is_null(), "{row}");
+                assert_eq!(row["warning"].as_str(), Some(NOT_KNOWN), "{row}");
                 let near = row["rate_per_s"].as_f64().unwrap();
                 assert!((near / rate - 1.0).abs() < 1e-5, "{near} {rate}");
             }
@@ -172,8 +203,10 @@ fn has_the_rates_of_the_line(found: &Value, straight: &Value, moved: [Option<f64
         // The product is flat along its bond, and 1e-3 bohr off the line give it 0.01 per cm there,
         // which is too slow to follow until it comes back.
         let said = row["warning"].as_str();
-        let said =
-            said.filter(|text| !text.starts_with("the integral over the time on the harmonic"));
+        let said = said.map(|text| {
+            text.split_once("; the integral over the time on the harmonic")
+                .map_or(text, |(rest, _)| rest)
+        });
         assert_eq!(said, expected["warning"].as_str());
         assert!(expected["channels"][0]["moved_onto_line"].is_null());
         for (name, distance) in ["reactant", "crossing"].into_iter().zip(moved) {
@@ -246,4 +279,188 @@ fn the_cold_rate_comes_from_the_state_with_the_higher_lowest_level() {
     let row = &rows("higher-energy", "energies_kcal_mol = [60.0]")[0];
     let level = row["lowest_levels"][0]["energy_kcal_mol"].as_f64().unwrap();
     assert!((level - 0.1710).abs() < 1e-3, "{level}");
+}
+
+/// Boltzmann's constant in hartree per kelvin.
+const KB: f64 = 3.166_811_563e-6;
+
+/// `rows` of a molecule whose reactant and product have bends of these force constants, in units
+/// of `k_B T` at 1000 K.
+fn soft(name: &str, rows: &str, bends: [f64; 2]) -> Output {
+    let bends = bends.map(|bend| bend * KB * 1000.0);
+    output_of(name, rows, STRAIGHT, bends, &|_, x| x)
+}
+
+const STIFF: f64 = 30.0;
+
+/// The curvature is zero, so no temperature has a rate.
+#[test]
+fn a_reactant_with_a_flat_bend_is_refused_by_name() {
+    for bend in [0.0, 1e-6, -1e-6] {
+        let output = soft("flat", THERMAL, [bend, STIFF]);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{bend}: {errors}");
+        for part in ["minimum of the reactant is straight", "bend O-C-S is flat"] {
+            assert!(errors.contains(part), "{bend}: {errors}");
+        }
+    }
+}
+
+/// The harmonic bend is as wide as the sphere at half of `k_B T`. Just inside of it there is a
+/// rate whose error is not known, and the same bend is narrow enough in the cold.
+#[test]
+fn a_bend_wider_than_the_sphere_has_no_rate() {
+    let rows = |name: &str, bend: f64| {
+        let temperatures = "temperatures = [1000.0, 300.0, 100.0]";
+        let found = report(&soft(name, temperatures, [bend, STIFF]));
+        found["results"].as_array().unwrap().clone()
+    };
+    let wide = rows("wider", 0.49);
+    assert_eq!(wide[0]["status"], "refused", "{}", wide[0]);
+    assert!(wide[0]["rate_per_s"].is_null() && wide[0]["classical_rate_per_s"].is_null());
+    let reason = wide[0]["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("bend O-C-S is flat") && reason.contains("sphere"),
+        "{reason}"
+    );
+    for rows in [wide, rows("inside", 0.51)] {
+        for row in &rows[..2] {
+            if row["status"] == "refused" {
+                continue;
+            }
+            assert_eq!(row["status"], "approximate", "{row}");
+            assert!(
+                row["rate_per_s"].is_number() && row["ln_rate_error"].is_null(),
+                "{row}"
+            );
+            let warning = row["warning"].as_str().unwrap();
+            assert!(warning.contains("harmonic bend O-C-S is"), "{warning}");
+        }
+        assert_ne!(rows[1]["status"], "refused");
+        assert_eq!(rows[2]["status"], "ok", "{}", rows[2]);
+        assert!(rows[2]["ln_rate_error"].is_number());
+    }
+}
+
+/// The density of states at an energy has the same harmonic bend.
+#[test]
+fn a_flat_bend_has_no_rate_at_an_energy() {
+    let status = |name: &str, bend: f64| {
+        let found = report(&soft(name, "energies_kcal_mol = [40.0]", [bend, STIFF]));
+        first(&found)["status"].as_str().unwrap().to_string()
+    };
+    assert_eq!(status("flat-energy", 0.01), "refused");
+    assert_eq!(status("stiff-energy", STIFF), "ok");
+}
+
+/// The product falls along its bend, which leaves the crossing flat while the reactant is held.
+#[test]
+fn a_flat_bend_in_the_crossing_has_no_rate() {
+    let row = |name: &str, bends: [f64; 2]| first(&report(&soft(name, THERMAL, bends))).clone();
+    let flat = row("flat-crossing", [3.0, -1.5]);
+    assert_eq!(flat["status"], "refused", "{flat}");
+    let reason = flat["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("crossing point is straight and its bend O-C-S is flat"),
+        "{reason}"
+    );
+    assert_eq!(row("held-crossing", [STIFF; 2])["status"], "ok");
+}
+
+/// Just next to the line, bends that differ by 2 % have a very large fourth order or noise.
+#[test]
+fn a_difference_of_the_bends_in_a_file_is_noise_and_the_row_says_so() {
+    let place = |atom: usize, [x, y, z]: [f64; 3]| [x + if atom == 1 { 1e-3 } else { 0.0 }, y, z];
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("linear-unequal");
+    run("unequal", THERMAL, &place);
+    for file in ["reactant.json", "product.json"] {
+        let path = folder.join(file);
+        let mut point: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for i in 0..3 {
+            for j in 0..3 {
+                let value = &mut point["hessian_hartree_bohr2"][9 * (3 * i + 1) + 3 * j + 1];
+                *value = json!(0.98 * value.as_f64().unwrap());
+            }
+        }
+        std::fs::write(path, point.to_string()).unwrap();
+    }
+    let row = first(&report(&command(&folder.join("linear.toml")))).clone();
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(row["rate_per_s"].as_f64().unwrap() > 0.0);
+    assert!(row["warning"].as_str().unwrap().contains("taken for noise"));
+}
+
+/// The bonds of the crossing point and the terms of the two states below.
+const SPRINGS_CROSSING: [f64; 2] = [2.251_020_403_429_506_7, 4.475_510_188_828_411];
+const SPRINGS_STATES: [&str; 2] = [
+    "spring 0 1 0.5 2.08\nspring 1 2 0.45 2.2777777777777777\npull 0 2 -0.01 0.0\n",
+    "energy -0.01\nspring 0 1 0.5 2.48\nspring 1 2 0.45 2.077777777777778\npull 0 2 -0.01 0.0\n",
+];
+
+/// Three heavy atoms on springs. The product has one between its outer atoms that is as long as
+/// they are apart at the crossing, so it changes the fourth order of the bend and no force there.
+/// The classical integral over the bonds and the angle has the rate `exp(change)` times the
+/// harmonic one.
+#[test]
+fn engines_have_the_fourth_order_of_the_bends_in_the_error() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("linear-engines");
+    std::fs::create_dir_all(&folder).unwrap();
+    let library = folder.join("springs.so");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgpot_springs.c");
+    let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-shared", "-fPIC", "-O2", "-o"])
+        .args([&library, &source])
+        .arg("-lm")
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let write = |name: &str, text: String| std::fs::write(folder.join(name), text).unwrap();
+    let states = SPRINGS_STATES;
+    write("reactant.txt", states[0].into());
+    let angstrom = |bohr: f64| 0.529_177_210_903 * bohr;
+    let shape = |first: f64, both: f64| {
+        let [first, both] = [first, both].map(angstrom);
+        format!("3\n\nO 0 0 0\nC 0 0 {first:.12}\nS 0 0 {both:.12}\n")
+    };
+    write("minimum.xyz", shape(2.1, 4.4));
+    write(
+        "crossing.xyz",
+        shape(SPRINGS_CROSSING[0], SPRINGS_CROSSING[1]),
+    );
+    write(
+        "engines.toml",
+        format!(
+            "schema_version = 1\ntemperatures = [500.0, 300.0]\n[system]\nname = \"springs\"\n\
+             [model]\nkind = \"molecule\"\nmasses_amu = [1599.49, 1200.0, 3197.207]\n\
+             coupling_cm1 = 10.0\n[model.surfaces]\nkind = \"rgpot\"\nminimum = \"minimum.xyz\"\n\
+             crossing = \"crossing.xyz\"\n\
+             reactant = {{ engine = {library:?}, config = \"reactant.txt\" }}\n\
+             product = {{ engine = {library:?}, config = \"product.txt\" }}\n"
+        ),
+    );
+    for (between, changes) in [(0.1, [-0.277, -0.198]), (0.0, [0.0; 2])] {
+        let spring = format!("spring 0 2 {between} {}\n", SPRINGS_CROSSING[1]);
+        write("product.txt", format!("{}{spring}", states[1]));
+        let report = report(&command(&folder.join("engines.toml")));
+        for (row, change) in report["results"].as_array().unwrap().iter().zip(changes) {
+            let error = row["ln_rate_error"].as_f64().unwrap();
+            // The error also has what the instanton misses on the harmonic surfaces.
+            let miss = row["harmonic_ratio_to_exact"].as_f64().unwrap().ln().abs() + 0.07;
+            let least = f64::abs(change) + miss;
+            assert!(error >= least && error < least + 0.1, "{row}");
+            let is_large = error > std::f64::consts::LN_2;
+            let status = if is_large { "approximate" } else { "ok" };
+            assert_eq!(row["status"], status, "{row}");
+            let found = &row["channels"][0]["fourth_order_of_bends"];
+            let sum = ["reactant", "crossing"].map(|place| found[place].as_f64().unwrap());
+            assert!((sum[0] + sum[1] - change).abs() < 0.04, "{change}: {found}");
+            let says = row["warning"].as_str().unwrap_or_default();
+            assert_eq!(
+                says.contains("energies along the bends"),
+                change != 0.0,
+                "{says}"
+            );
+        }
+    }
 }

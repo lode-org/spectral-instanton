@@ -35,7 +35,8 @@ pub struct SurfaceFitRecord {
     /// Error of a component of a force that the fit counts with, from its roughness and from its
     /// distance to the slope of the energies of the engine.
     pub force_error_hartree_per_bohr: f64,
-    /// Standard deviation of `ln k` by what the fit leaves open.
+    /// Standard deviation of the leading order of `ln k` by what the fit leaves open, on the contour
+    /// of the best fit. A change of the next order or of the contour is not in it.
     pub ln_deviation: f64,
     /// Distance of the last gradients from what the fit had predicted, over its expected size.
     pub miss: f64,
@@ -284,17 +285,38 @@ impl InvertedRate {
         }
         self
     }
+
+    /// The rate of a molecule close to a line. The next order of the integral has a part of the
+    /// change by the bends, and which one is not known, so all of it is in the error.
+    pub(super) fn with_bends(mut self, near_line: NearLine) -> Self {
+        let open = near_line.ln_factor().abs() + near_line.ln_error();
+        self.error = self.error.map(|error| error + open);
+        if open > ln_certified(DOUBTFUL_FACTOR) {
+            let bends = format!(
+                "the reactant or the crossing point is almost straight. The integral over real \
+                 time has their bends to the next order in hbar only, and can be wrong by a factor \
+                 of {:.1} for them",
+                exp_certified(open)
+            );
+            self.doubt = joined(self.doubt.into_iter().chain([bends]));
+        }
+        self
+    }
 }
 
 impl Molecule {
     /// Whether the rate comes from an integral over real time: every crossing is inverted and the
     /// only one of its kind, and the surfaces are engines with a constant coupling and few enough
-    /// vibrations. A product that bends down at the crossing point and is held further out has its
-    /// rate from the instanton, see [`Channel::is_held_beyond_a_bend`].
+    /// vibrations. The surfaces are fitted to the vibrations of the minimum, which are not those of
+    /// the crossing point when only one of the two is linear. A product that bends down at the
+    /// crossing point and is held further out has its rate from the instanton, see
+    /// [`Channel::is_held_beyond_a_bend`].
     pub(super) fn has_time_integral(&self, channels: &[Channel<'_>], cost: &mut Cost) -> bool {
         let engines = self.engines.as_ref();
         let inverted = |channel: &Channel<'_>| {
-            channel.kind.count == 1 && start_share(channel.normal().1) > 1.0
+            channel.kind.count == 1
+                && channel.log_extra_turn() == 0.0
+                && start_share(channel.normal().1) > 1.0
         };
         engines.is_some_and(|engines| engines.coupling.is_none())
             && self.modes() <= MOST_MODES
@@ -304,7 +326,8 @@ impl Molecule {
     }
 
     /// The integral over real time on fitted surfaces. `None` where it is not the way to the rate,
-    /// or where no contour lets the correlation function decay, as for a product that is bound.
+    /// where no contour lets the correlation function decay, as for a product that is bound, or where
+    /// the bends close to a line leave no rate.
     pub(super) fn inverted_rate(
         &self,
         channels: &[Channel<'_>],
@@ -316,7 +339,26 @@ impl Molecule {
         if !self.has_time_integral(channels, cost) {
             return None;
         }
-        self.fitted_rate(engines, beta, coupling).transpose()
+        let near_line = channels[0].near_line(beta, false).ok()?;
+        let found = self.fitted_rate(engines, beta, coupling).transpose()?;
+        Some(found.and_then(|found| Ok(self.with_wide_bend(found.with_bends(near_line), beta)?)))
+    }
+
+    /// With no error where a straight reactant has a bend that is too wide for the harmonic
+    /// vibration. The integral over real time has the bends of the crossing on its contour, also
+    /// where the lowest crossing falls along them.
+    fn with_wide_bend(&self, found: InvertedRate, beta: f64) -> Result<InvertedRate, SiError> {
+        let bends = NearLine::default().with_bends([self.reactant_bend(beta)?, None]);
+        bends.require_bends(&self.elements)?;
+        if !bends.has_wide_bend() {
+            return Ok(found);
+        }
+        let warning = bends.warning(&self.elements);
+        Ok(InvertedRate {
+            error: None,
+            doubt: joined(found.doubt.into_iter().chain([warning])),
+            ..found
+        })
     }
 
     fn fitted_rate(
@@ -336,7 +378,8 @@ impl Molecule {
             minimum: &self.minimum,
             widths: &fit.widths,
         };
-        let per_second = ln_certified(AU_TIME_S);
+        // The rate is the share of one well in what goes through the crossing point.
+        let per_second = ln_certified(AU_TIME_S * self.crossings.wells as f64);
         let found = fit.surfaces.rate(&mut displaced_engines, beta, coupling);
         let Some(found) = found.map_err(|unsure| unsure.less(per_second))? else {
             return Ok(None);
@@ -361,7 +404,7 @@ impl Molecule {
         // An instanton on the engines would take many thousand calls, so none checks the rate.
         let taken = integral.next_to(None);
         // The errors of the fit have the noise of the energies too, also that of the minimum.
-        let more = found.fit_error() + left + self.minimum_error(beta)?;
+        let more = found.fit_error() + left + self.minimum_error(beta)? + self.wells_error(beta);
         let unit = log_partition + per_second - turned;
         let record = TimeIntegralRecord {
             hop_bohr: Some(hop),
@@ -406,9 +449,11 @@ impl Molecule {
         let left = (self.minimum_error(beta).ok())
             .zip(self.turned(&self.crossing, &masses).ok())
             .map(|(left, turned)| {
-                left + turned.abs() + noise_bar(&[beta * self.energy_noise()[0]])
+                left + turned.abs()
+                    + self.wells_error(beta)
+                    + noise_bar(&[beta * self.energy_noise()[0]])
             });
-        Some(InvertedRate {
+        let found = InvertedRate {
             log: best.log,
             error: best.error.zip(left).map(|(error, left)| error + left),
             doubt: Some(format!(
@@ -418,7 +463,30 @@ impl Molecule {
             comes_back: false,
             returned: None,
             record: TimeIntegralRecord::new(&Err(unsure.clone()), None, beta),
-        })
+        };
+        self.with_wide_bend(found, beta).ok()
+    }
+
+    /// The exact rate of two atoms and its error where there is no instanton and the integral is in
+    /// doubt.
+    pub(super) fn without_an_instanton(
+        &self,
+        unsure: &Unsure,
+        [log, error]: [f64; 2],
+        beta: f64,
+    ) -> InvertedRate {
+        InvertedRate {
+            log: log - ln_certified(AU_TIME_S),
+            error: self.minimum_error(beta).ok().map(|left| error + left),
+            doubt: Some(format!(
+                "the rate is the exact one of the engines along the bond, because there is no \
+                 instanton and the integral over real time is not certain: {}",
+                unsure.reason
+            )),
+            comes_back: false,
+            returned: None,
+            record: TimeIntegralRecord::new(&Err(unsure.clone()), None, beta),
+        }
     }
 
     /// The row of a rate by [`Self::inverted_rate`].
@@ -441,11 +509,14 @@ impl Molecule {
             }),
         };
         let target_met = wide.is_none() && !found.comes_back;
-        let is_doubtful = found.doubt.is_some() || wide.is_some();
         // The integral over real time has no factor for the bends of a geometry near a line.
         let almost_linear = self.almost_linear(&Ok(Vec::new()));
-        let of_minimum = self.minimum_warning(1.0 / (KB_HARTREE * temperature));
-        let warnings = [found.doubt, wide, of_minimum, almost_linear];
+        let beta = 1.0 / (KB_HARTREE * temperature);
+        let is_open = self.wells_error(beta) > ln_certified(DOUBTFUL_FACTOR);
+        let wells = is_open.then(|| self.wells_warning(beta));
+        let is_doubtful = found.doubt.is_some() || wide.is_some() || wells.is_some();
+        let of_minimum = self.minimum_warning(beta);
+        let warnings = [found.doubt, wide, wells, of_minimum, almost_linear];
         let warning = joined(warnings.into_iter().flatten());
         GoldenRecord {
             temperature_k: temperature,
@@ -475,15 +546,17 @@ impl Molecule {
             channels: None,
             paths: None,
             time_integral: Some(found.record),
+            level_mean: None,
             reach: None,
             state_sum: None,
+            level_average: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
         .with_a_number()
     }
 
     /// Logarithm of the partition function of the rotation at the hop over that at the minimum.
-    fn turned(&self, hop: &[f64], masses: &[f64]) -> Result<f64, SiError> {
+    pub(super) fn turned(&self, hop: &[f64], masses: &[f64]) -> Result<f64, SiError> {
         let [hop, minimum] = [hop, &self.minimum[..]].map(|x| RigidSplit::new(x, masses, true));
         let (hop, minimum) = (hop?, minimum?);
         Ok(match hop.modes == minimum.modes {

@@ -12,8 +12,8 @@ use rgsafemath_core::{exp_certified, ln_certified};
 use super::bridge_factor::{AtKind, Place};
 use super::{
     coordinate_masses, distance, engine_gate, force_calls, read_xyz, Channel, EngineGate,
-    HvpMethod, LobattoGoldenRate, Molecule, Rotation, State, SurfacePoint, SurfacesConfig,
-    SAME_POINT,
+    HvpMethod, LobattoGoldenRate, Molecule, OppositeOrders, Rotation, State, SurfacePoint,
+    SurfacesConfig, CHOICE_OF_PATH, SAME_POINT,
 };
 use crate::bridge_state::path::log_partition;
 use crate::dft::AU_TIME_S;
@@ -24,6 +24,7 @@ use crate::golden_workflow::bridge::{
 };
 use crate::golden_workflow::{INVERSE_CM, KCAL_MOL};
 use crate::units::KB_HARTREE;
+use crate::workflow::FOUR_CALL_STEP_BOHR;
 
 /// Largest error of the rate through the bridge in a row that is `ok`.
 const LARGEST_ERROR: f64 = 0.7;
@@ -68,8 +69,9 @@ impl BridgedMolecule {
             (SurfacesConfig::Rgpot { crossing, .. }, Some(engine), Some(config), None) => {
                 let crossing = read_xyz(crossing, Some(masses_amu))?;
                 let hessians = Some(HvpMethod::FourCall);
+                let step = Some(FOUR_CALL_STEP_BOHR);
                 let (gate, engine, _): (EngineGate, _, _) =
-                    engine_gate(engine, config, hessians, None, false, None, &crossing)?;
+                    engine_gate(engine, config, hessians, step, false, None, &crossing)?;
                 let mut state = State::of_engine(&RefCell::new(gate), &molecule.crossing)?;
                 let engines = molecule.engines.as_mut();
                 let engines =
@@ -137,9 +139,9 @@ impl BridgedMolecule {
         let over_gap = 1.0 / gap.abs().max(1.0 / beta);
         // The two states alone, with the coupling of a bridge that is far away.
         let calls_before = self.molecule.engine_calls();
-        let (row, crossed) = self
-            .molecule
-            .thermal(temperature, first * second * over_gap);
+        let (row, crossed) =
+            self.molecule
+                .row_of_paths(temperature, first * second * over_gap, true);
         let per_second = ln_certified(AU_TIME_S);
         let channels = self.molecule.channels(Rotation::Without);
         let with_paths = crossed.len() == self.molecule.crossings.kinds.len();
@@ -151,8 +153,9 @@ impl BridgedMolecule {
             let channels = channels.iter().flatten();
             channels.map(|channel| (channel, None)).collect()
         };
-        let count: usize = (self.molecule.crossings.kinds.iter())
-            .map(|kind| kind.count)
+        let crossings = &self.molecule.crossings;
+        let ways: f64 = (crossings.kinds.iter())
+            .map(|kind| crossings.ways(kind))
             .sum();
         let partition = log_partition(&self.molecule.frequencies, beta);
         let bends = channels
@@ -162,12 +165,17 @@ impl BridgedMolecule {
             .map_or(0.0, |channel| channel.log_bends_over_reactant(beta));
         // What `ln(k Z)` of a step at a coupling of 1 lacks to be the logarithm of its rate.
         let of_step = |which: usize| {
-            2.0 * ln_certified(self.couplings[which]) + ln_certified(count as f64) + bends
+            2.0 * ln_certified(self.couplings[which]) + ln_certified(ways) + bends
                 - partition
                 - per_second
         };
         let over_first_step =
             (row.ln_rate).map(|log| log - 2.0 * ln_certified(over_gap) - of_step(0));
+        // The warning of a row that is not `ok` is among the reasons below.
+        let choice = (places.iter())
+            .filter(|_| row.status == "ok")
+            .filter_map(|(channel, path)| channel.opposite_orders((*path)?, beta, CHOICE_OF_PATH));
+        let choice = OppositeOrders::worst(choice);
         let all: Vec<AtKind> = (places.into_iter())
             .filter_map(|(channel, path)| {
                 let place = Place {
@@ -180,7 +188,11 @@ impl BridgedMolecule {
                 place.find().ok()
             })
             .collect();
+        let flat = self.molecule.require_reactant_bend(beta).is_err();
         let step = |which: usize| {
+            if flat {
+                return None;
+            }
             let log = all.first()?.steps[which]?;
             Some(log + of_step(which)).filter(|log| log.is_finite())
         };
@@ -195,7 +207,9 @@ impl BridgedMolecule {
             (None, Some(rate)) if rate > 0.0 => (Some(ln_certified(rate)), None),
             _ => (None, None),
         };
-        if let Some(refusal) = &row.refusal {
+        if let Some(refusal) = row.refusal.as_ref().filter(|_| alone.is_none()) {
+            reasons.push(refusal.reason.clone());
+        } else if let Some(refusal) = &row.refusal {
             reasons.push(format!(
                 "the reactant and the product have no path between them, so the rate is the \
                  classical one: {}",
@@ -264,7 +278,10 @@ impl BridgedMolecule {
             left: main.map_or(f64::NEG_INFINITY, |found| found.left),
             has_path: main.is_some(),
             reasons,
-            notes: all.first().and_then(|one| one.note).into_iter().collect(),
+            notes: (all.first().and_then(|one| one.note).into_iter())
+                .map(String::from)
+                .chain(choice.map(|orders| orders.warning()))
+                .collect(),
             above: ABOVE_MOLECULE,
             gap: Some(gap),
             effective_coupling: Some(first * second * exp_certified(0.5 * factor)),
@@ -277,7 +294,7 @@ impl BridgedMolecule {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{lose_the_noise, pyramid, LIGHT};
+    use super::super::tests::{in_opposite_orders, lose_the_noise, pyramid, LIGHT};
     use super::*;
     use crate::golden_workflow::bridge::csv_cells;
 
@@ -290,6 +307,19 @@ mod tests {
             bridge,
             couplings: [1e-3, 1e-3],
         }
+    }
+
+    #[test]
+    fn a_bridge_has_the_error_for_the_choice_of_the_path_too() {
+        let row = bridged(in_opposite_orders()).thermal_row(2_000.0);
+        assert_eq!(row.error_parts.unwrap().numerical, Some(CHOICE_OF_PATH));
+        assert!(row.ln_rate_error.unwrap() >= CHOICE_OF_PATH);
+        let warning = row.warning.unwrap();
+        assert_eq!(
+            warning.matches("have opposite orders").count(),
+            1,
+            "{warning}"
+        );
     }
 
     #[test]

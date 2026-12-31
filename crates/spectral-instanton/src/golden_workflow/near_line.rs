@@ -48,7 +48,8 @@ use ndarray::Array2;
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 use serde::Serialize;
 
-use super::on_line::{log_change_along_path, log_change_of_pair};
+use super::on_line::{log_change_along_path, log_change_of_pair, Pair};
+use super::wide_bend::Bend;
 use super::INVERSE_CM;
 use crate::error::SiError;
 use crate::linalg;
@@ -74,7 +75,7 @@ const CLASSICAL: f64 = 0.5;
 /// The same for a straight crossing point, whose fourth order has an error of its own.
 const SEAM_ERROR: f64 = 0.1;
 /// Relative difference of the two curvatures of a straight molecule a little off its line.
-const SAME: f64 = 0.01;
+const SAME: f64 = 0.03;
 /// Relative step of a curvature for the slope of a factor. The partition function has rounding
 /// and the end of its basis, which a smaller step would bring out.
 const SMALL: f64 = 1e-3;
@@ -122,6 +123,10 @@ pub struct NearLine {
     /// other one has no value.
     #[serde(skip)]
     left_out: bool,
+    /// The bends of straight structures that are too wide for the harmonic vibration, where the
+    /// rate has no factor for them.
+    #[serde(skip)]
+    wide: [Option<Bend>; 2],
 }
 
 impl NearLine {
@@ -188,7 +193,7 @@ impl NearLine {
                 reactant: Some((*reactant).into()),
                 crossing: Some((*crossing).into()),
                 error: both.open + both.wide,
-                left_out: false,
+                ..Self::default()
             });
         }
         for (place, own) in found.iter_mut().enumerate() {
@@ -204,7 +209,7 @@ impl NearLine {
             reactant: found[0].map(AlmostStraight::from),
             crossing: found[1].map(AlmostStraight::from),
             error: found.iter().flatten().map(|own| own.open + own.wide).sum(),
-            left_out: false,
+            ..Self::default()
         })
     }
 
@@ -213,8 +218,34 @@ impl NearLine {
         Self {
             crossing: None,
             error: self.reactant.map_or(0.0, |own| own.ln_error),
+            wide: [self.wide[0], None],
             ..self
         }
+    }
+
+    /// With the harmonic `bends` of the structures that are straight. A bend with a factor has its
+    /// fourth order in it.
+    pub(super) fn with_bends(self, bends: [Option<Bend>; 2]) -> Self {
+        let [reactant, crossing] = bends.map(|bend| bend.filter(Bend::is_wide));
+        Self {
+            wide: [
+                reactant.filter(|_| self.reactant.is_none()),
+                crossing.filter(|_| self.crossing.is_none()),
+            ],
+            ..self
+        }
+    }
+
+    pub(super) fn has_wide_bend(&self) -> bool {
+        self.wide.iter().any(Option::is_some)
+    }
+
+    /// Refuses a harmonic bend that is wider than the sphere.
+    pub(super) fn require_bends(&self, elements: &[String]) -> Result<(), SiError> {
+        let bends = self.wide.iter().enumerate();
+        bends
+            .filter_map(|(place, bend)| Some(bend.as_ref()?.require(place, elements)))
+            .collect()
     }
 
     /// With the error of the bend of the crossing `plane` along a path with these times on the
@@ -234,8 +265,12 @@ impl NearLine {
         of(self.crossing) - of(self.reactant)
     }
 
+    /// Infinite with a bend whose width is open.
     pub(super) fn ln_error(&self) -> f64 {
-        self.error
+        match self.has_wide_bend() {
+            true => f64::INFINITY,
+            false => self.error,
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -243,7 +278,13 @@ impl NearLine {
     }
 
     /// What a row says about an error from here that is large.
-    pub(super) fn warning(&self) -> String {
+    pub(super) fn warning(&self, elements: &[String]) -> String {
+        if self.has_wide_bend() {
+            let bends = self.wide.iter().enumerate();
+            let bends =
+                bends.filter_map(|(place, bend)| Some(bend.as_ref()?.warning(place, elements)));
+            return bends.collect::<Vec<_>>().join("; ");
+        }
         let by = exp_certified(self.error);
         if self.left_out {
             return format!(
@@ -568,13 +609,19 @@ impl BendPlane {
         matches!(self, Self::Straight { .. })
     }
 
-    /// The two curvatures of a straight molecule a little off its line. A molecule that is bent,
-    /// however little, has next to none for the turn about its axis.
-    pub fn off_line(&self) -> Option<[f64; 2]> {
+    /// The two bends of a straight molecule a little off its line. A molecule that is bent,
+    /// however little, has next to no curvature for the turn about its axis.
+    pub fn off_line(&self) -> Option<Pair> {
         match self {
-            Self::Bent { along, across, .. } if (along - across).abs() <= SAME * along => {
-                Some([*along, *across])
-            }
+            Self::Bent {
+                square,
+                along,
+                across,
+                ..
+            } if (along - across).abs() <= SAME * along => Some(Pair {
+                curvatures: [*along, *across],
+                fourth_order: (along - across) / (8.0 * square),
+            }),
             _ => None,
         }
     }
@@ -644,6 +691,19 @@ impl BendPlane {
             Ok(found) => found.map_or(0.0, |found| found.ln_factor),
             Err(_) => f64::NAN,
         }
+    }
+
+    /// The factor of the reactant in a rate that has no harmonic bend at the crossing. `None`
+    /// where the turn and the harmonic bend are enough.
+    pub(super) fn alone(
+        &self,
+        crossing: Option<&Self>,
+        beta: f64,
+    ) -> Result<Option<AlmostStraight>, SiError> {
+        if self.is_higher_than(HIGH, beta) {
+            return Ok(None);
+        }
+        Ok(self.correction(crossing, beta)?.map(AlmostStraight::from))
     }
 
     /// Refuses a factor that is too uncertain at the reactant (0) or the crossing (1).
@@ -842,6 +902,21 @@ impl PairOfBends {
     }
 }
 
+/// Logarithm of the partition function of a pair of bends with the curvature `softest` and the
+/// energy `quartic r^4`, over the one without this energy. Infinite where it has no value.
+pub(super) fn log_ratio_by_fourth_order(softest: f64, quartic: f64, beta: f64) -> f64 {
+    let pair = PairOfBends {
+        softest,
+        inertia: f64::INFINITY,
+        seam: None,
+    };
+    let [with, without] = [quartic, 0.0].map(|quartic| pair.log_partition(quartic, beta));
+    match (with, without) {
+        (Ok(with), Ok(without)) if (with - without).is_finite() => with - without,
+        _ => f64::INFINITY,
+    }
+}
+
 fn require_narrow(wide: f64, place: &str) -> Result<(), SiError> {
     if wide <= LARGEST_OPEN {
         return Ok(());
@@ -863,7 +938,7 @@ fn require_known(open: f64, what: impl FnOnce() -> String) -> Result<(), SiError
     )))
 }
 
-fn axis_of(x: &[f64]) -> Result<[f64; 3], SiError> {
+pub(super) fn axis_of(x: &[f64]) -> Result<[f64; 3], SiError> {
     let count = (x.len() / 3) as f64;
     let centre = [0, 1, 2].map(|k| {
         let sum: f64 = x.iter().skip(k).step_by(3).sum();
@@ -1129,7 +1204,7 @@ mod tests {
             let found = of_rate(planes).unwrap();
             assert!(found.is_empty());
             assert_eq!((found.ln_factor(), found.ln_error()), (0.0, size));
-            assert!(found.warning().contains("one of them only"));
+            assert!(found.warning(&[]).contains("one of them only"));
         }
         let far = of_rate([Some(&bent(1.0, 5.1)), None]).unwrap();
         assert_eq!(far.ln_error(), 0.0);
@@ -1215,8 +1290,10 @@ mod tests {
             inertia: LARGE,
             states: None,
         };
-        assert_eq!(straight(0.995).off_line(), Some([1.0, 0.995]));
-        assert!(straight(0.985).off_line().is_none());
+        let pair = straight(0.975).off_line().unwrap();
+        assert_eq!(pair.curvatures, [1.0, 0.975]);
+        assert!((pair.fourth_order - 0.025 / 8e-4).abs() < 1e-9);
+        assert!(straight(0.965).off_line().is_none());
     }
 
     /// Between a straight and a bent molecule the crossing has the part of its bend along the

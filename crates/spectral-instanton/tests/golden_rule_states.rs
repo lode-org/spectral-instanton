@@ -2975,6 +2975,23 @@ fn an_open_product_that_sends_a_part_back_has_the_exact_rate() {
     assert!(row["outgoing_waves"]["refusal"].is_null(), "{row}");
 }
 
+/// A third vibration that is the same in both states changes nothing.
+#[test]
+fn a_vibration_of_its_own_leaves_the_rate_of_the_outgoing_waves() {
+    let mut model = open_behind_a_well();
+    model.coordinates = json!(["x", "y", "z"]);
+    for state in [&mut model.reactant, &mut model.product] {
+        state.push(term(0.02, "z", 2));
+    }
+    model.minima = json!([[0.0, 0.0, 0.0]]);
+    model.crossings = json!([[0.0730704679105127, 0.0, 0.0]]);
+    let [x, y] = MASSES_BEHIND_A_WELL;
+    let report = model.run("waves-beside", &[x, y, 2.0], &[300.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["known_rate"]["source"], "outgoing-waves", "{row}");
+    assert!((number(row, "ln_rate") - 18.8321).abs() < 1e-3, "{row}");
+}
+
 fn without_outgoing_waves(config: &Path) {
     let text = std::fs::read_to_string(config).unwrap();
     let text = text.replace("[model.states]", "outgoing_waves = false\n[model.states]");
@@ -3044,12 +3061,10 @@ fn turned_states_have_the_exact_rate_of_their_one_coordinate() {
     }
 }
 
-/// Three coordinates have no rate from outgoing waves. The rate of the first pass is 1.33 times the one
-/// of a separate program here, and the row says that a part of the system comes back.
-#[test]
-fn an_open_product_in_three_coordinates_that_turns_up_again_is_marked() {
+/// Three coupled coordinates whose product turns up again behind the crossing. It has a way out.
+fn three_that_turn_up_again() -> Model {
     let mixed = |coefficient: f64, own: [&str; 2], powers: [i32; 2]| json!({"coefficient": coefficient, "powers": {own[0]: powers[0], own[1]: powers[1]}});
-    let mut model = Model {
+    Model {
         coordinates: json!(["x", "y", "z"]),
         reactant: vec![
             term(0.030100793924321915, "x", 2),
@@ -3077,10 +3092,37 @@ fn an_open_product_in_three_coordinates_that_turns_up_again_is_marked() {
         coupling: vec![constant(1e-05)],
         minima: json!([[0.0, 0.0, 0.0]]),
         crossings: json!([[0.8395890065163981, 0.0, 0.0]]),
-    };
-    let masses = [3.036992351229932, 3.0271683583421933, 1.3145298606513802];
-    let report = model.run("three-come-back", &masses, &[300.0]);
+    }
+}
+
+const MASSES_OF_THREE: [f64; 3] = [3.036992351229932, 3.0271683583421933, 1.3145298606513802];
+
+/// The exact rate is that of a separate program on a grid. The one of the first pass is 1.33 times it.
+#[test]
+fn three_coordinates_that_send_a_part_back_have_the_exact_rate() {
+    let model = three_that_turn_up_again();
+    let report = model.run("three-waves", &MASSES_OF_THREE, &[300.0]);
     let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["known_rate"]["source"], "outgoing-waves", "{row}");
+    assert!((number(row, "ln_rate") - 2.3759).abs() < 1e-3, "{row}");
+    assert!(
+        (1e-3..0.01).contains(&number(row, "ln_rate_error")),
+        "{row}"
+    );
+}
+
+/// Without the outgoing waves nothing shows how far the rate is off, and the row says that a part of
+/// the system comes back.
+#[test]
+fn an_open_product_in_three_coordinates_that_turns_up_again_is_marked() {
+    let first_pass = |name: &str, model: &Model| {
+        let config = states(name, &model.file(), &MASSES_OF_THREE, &[300.0]);
+        without_outgoing_waves(&config);
+        report(&golden_rule(&config, &[]))["results"][0].clone()
+    };
+    let mut model = three_that_turn_up_again();
+    let row = &first_pass("three-come-back", &model);
     assert_eq!(row["status"], "approximate", "{row}");
     assert!(row["ln_rate_error"].is_null(), "{row}");
     assert!((number(row, "ln_rate") - 2.3759) > 0.2, "{row}");
@@ -3094,8 +3136,7 @@ fn an_open_product_in_three_coordinates_that_turns_up_again_is_marked() {
     let falls =
         |own: &Value| !["{\"x\":2}", "{\"x\":3}"].contains(&own["powers"].to_string().as_str());
     model.product.retain(falls);
-    let report = model.run("three-fall", &masses, &[300.0]);
-    let warning = &report["results"][0]["warning"];
+    let warning = &first_pass("three-fall", &model)["warning"];
     let warning = warning.as_str().unwrap_or_default();
     assert!(!warning.contains("turns up again behind"), "{warning}");
 }

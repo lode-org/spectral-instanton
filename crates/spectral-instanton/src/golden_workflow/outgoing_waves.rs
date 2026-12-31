@@ -1,4 +1,4 @@
-//! Exact golden-rule rate of two coupled coordinates into a product that is open.
+//! Exact golden-rule rate of two or three coupled coordinates into a product that is open.
 //!
 //! Each level `n` of the reactant feeds a wave in the product,
 //! ```text
@@ -23,13 +23,13 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
 use std::f64::consts::PI;
-use std::ops::Range;
+use std::ops::{Add, Mul, Range};
 
 use faer::linalg::matmul::matmul;
 use faer::linalg::solvers::SolveCore;
 use faer::{c64, Accum, Conj, Mat, MatRef, Par, Side};
 use rayon::prelude::*;
-use rgsafemath_core::{exp_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exp_certified, ln_certified};
 use serde::Serialize;
 
 use super::coupled_levels::ReactantLevels;
@@ -44,11 +44,14 @@ use crate::workflow::Refusal;
 const LARGEST_ERROR: f64 = 0.02;
 /// Least error. Rates of models whose exact rate is known were off by up to 0.0007.
 const LEAST_ERROR: f64 = 1e-3;
+/// How often the change with the second run and the share of the highest levels are in the error of a
+/// rate that is that of the second run. What this run leaves out was up to as much as the change, and
+/// so were the levels above the highest one to their share.
+const OFTEN: f64 = 2.0;
 
-/// Levels go up to this many `k_B T` above the pass. The share of the last [`LAST`] of them is in the
-/// error. A small share of some levels says nothing about the next ones: one that meets a level of
-/// the product can have 1000 times their part.
-const TOP: f64 = 15.0;
+/// The share of the levels in the last this many `k_B T` is in the error. A small share of some levels
+/// says nothing about the next ones: one that meets a level of the product can have 1000 times their
+/// part.
 const LAST: f64 = 3.0;
 
 /// Least kinetic energy at the line, in hartree.
@@ -60,19 +63,15 @@ const THETA: f64 = 0.5;
 /// Decay of the wave until the grid ends, as an exponent.
 const DECAY: f64 = 9.0;
 
-/// Steps along and across the axis, in the shortest wave length over `2 pi`.
-const STEP_ALONG: f64 = 0.28;
-const STEP_ACROSS: f64 = 2.2;
-/// How much shorter the steps of the second run are. The error of `ln k` goes with the fourth power of
-/// the step along the axis.
-const FINER: f64 = 1.22;
 /// Energies above the levels at which a slice ends, and at which it is cut off.
 const CEILING: f64 = 0.25;
 const LID: f64 = 0.2;
-/// What lies beyond the region that the levels reach, in mass-weighted bohr.
-const MARGIN: f64 = 25.0;
+/// What a vibration along the third axis can have above the vibrations of its slice, in hartree.
+const ABOVE_LINE: f64 = 0.02;
 /// Least vibrations of a slice of the reactant.
 const LEAST_OF_REACTANT: usize = 16;
+/// Decay of a level behind which it is less than its rounding error, as an exponent.
+const NOTHING: f64 = 25.0;
 /// Part of the largest value of a level below which its tail comes from the equation itself.
 const TAIL: f64 = 1e-5;
 
@@ -83,15 +82,20 @@ const LEAST_APART: f64 = 1e-9;
 const GONE: f64 = 12.0;
 /// Angles between the axis and the way out that are tried.
 const TURNS: [f64; 9] = [0.0, 0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0];
+/// The same with three coordinates, and the sides to which the axis turns.
+const ANGLES: [f64; 3] = [0.3, 0.6, 0.9];
+const SIDES: u32 = 6;
 /// Sizes of the box for the region that the levels reach.
 const BOXES: [f64; 3] = [1.0, 1.7, 3.0];
 
-/// Cells to each side of the grid of the search for the way out.
-const HALF: usize = 80;
+/// Cells to each side of the grid of the search for the way out, for two and for three coordinates.
+const HALF: [usize; 2] = [80, 40];
 const MOST_BOXES: usize = 24;
-/// Most levels, and most multiplications of the first run.
+/// More levels take too long.
 const MOST_LEVELS: usize = 500;
-const MOST_WORK: f64 = 2e11;
+
+/// One in this many slices shows how much work a run is.
+const SOME: usize = 16;
 
 /// Largest part of a temperature without widths at which they are tried again.
 const COLDER: f64 = 0.8;
@@ -111,6 +115,9 @@ impl ByWaves {
         "outgoing_waves is off, so nothing has checked what comes back from the product";
 
     pub fn new(states: &Diabatic, temperatures: &[f64], is_on: bool) -> Self {
+        // A coordinate that takes no part cancels in the rate.
+        let without = states.without_spectators().ok().flatten();
+        let states = without.as_ref().unwrap_or(states);
         if !states.can_have_waves() {
             return Self::NotThese;
         }
@@ -168,9 +175,33 @@ impl WaveRate {
     }
 }
 
+/// How the waves are calculated for one number of coordinates.
+#[derive(Debug)]
+struct Method {
+    /// Levels go up to this many `k_B T` above the pass.
+    top: f64,
+    /// Whether the pass has the zero-point energy of the vibrations across it.
+    has_zero_point: bool,
+    /// Steps along and across the axis, in the shortest wave length over `2 pi`.
+    along: f64,
+    across: f64,
+    /// Energy above the levels up to which a slice has points, in hartree.
+    inside: f64,
+    /// How far they go on beyond, in mass-weighted bohr.
+    margin: f64,
+    /// Whether the rate is that at a step of zero. Else it is that of the second run.
+    is_continued: bool,
+    /// Most multiplications of the first run.
+    most_work: f64,
+    runs: [Settings; 3],
+}
+
 /// One of the three runs.
+#[derive(Debug)]
 struct Settings {
-    finer: f64,
+    /// How much shorter the steps along and across the axis are. The error of `ln k` goes with the
+    /// fourth power of the step along it.
+    finer: [f64; 2],
     /// Energy above the levels up to which the vibrations of a slice are taken, in hartree.
     cut: f64,
     least: usize,
@@ -179,36 +210,86 @@ struct Settings {
     farther: f64,
     /// By how much the axis misses the way out.
     turn: f64,
+    /// Energy above the levels up to which the functions of the reactant are taken, in hartree.
+    functions: f64,
     most_functions: usize,
 }
 
+const FINER: f64 = 1.22;
+
 const MAIN: Settings = Settings {
-    finer: 1.0,
+    finer: [1.0; 2],
     cut: 0.07,
     least: 24,
     later: 0.15,
     farther: 1.0,
     turn: 0.0,
+    functions: f64::INFINITY,
     most_functions: 900,
 };
-const RUNS: [Settings; 3] = [
-    MAIN,
-    Settings {
-        finer: FINER,
-        cut: 0.09,
-        least: 30,
-        most_functions: 700,
-        ..MAIN
-    },
-    Settings {
-        later: 0.3,
-        farther: 1.3,
-        turn: 0.07,
-        ..MAIN
-    },
-];
+const TWO: Method = Method {
+    top: 15.0,
+    has_zero_point: false,
+    along: 0.28,
+    across: 2.2,
+    inside: 0.9 * CEILING,
+    margin: 25.0,
+    is_continued: true,
+    most_work: 2e11,
+    runs: [
+        MAIN,
+        Settings {
+            finer: [FINER; 2],
+            cut: 0.09,
+            least: 30,
+            most_functions: 700,
+            ..MAIN
+        },
+        Settings {
+            later: 0.3,
+            farther: 1.3,
+            turn: 0.07,
+            ..MAIN
+        },
+    ],
+};
 
-/// The states, with two masses in atomic units and the minimum of the reactant.
+const MAIN_OF_THREE: Settings = Settings {
+    cut: 0.04,
+    functions: 0.03,
+    most_functions: 1_500,
+    ..MAIN
+};
+/// The slices have two vibrations, so they are the most work, and the first run is less exact.
+const THREE: Method = Method {
+    top: 12.0,
+    has_zero_point: true,
+    along: 0.38,
+    across: 2.5,
+    inside: 0.06,
+    margin: 6.0,
+    is_continued: false,
+    most_work: 1e12,
+    runs: [
+        MAIN_OF_THREE,
+        Settings {
+            finer: [FINER, 1.1],
+            cut: 0.055,
+            least: 30,
+            functions: 0.045,
+            most_functions: 2_000,
+            ..MAIN_OF_THREE
+        },
+        Settings {
+            later: 0.3,
+            farther: 1.3,
+            turn: 0.07,
+            ..MAIN_OF_THREE
+        },
+    ],
+};
+
+/// The states, with two or three masses in atomic units and the minimum of the reactant.
 #[derive(Clone, Copy)]
 pub(super) struct Waves<'a> {
     pub reactant: &'a Polynomial,
@@ -240,7 +321,8 @@ impl WaveRate {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct OutgoingWavesRecord {
     /// Parts of `ln_rate_error`: the change with a shorter step and more vibrations, the one with
-    /// another end, and the share of the highest levels.
+    /// another end, and the share of the highest levels. With three coordinates the first and the last
+    /// one are twice as large.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ln_step_change: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -294,6 +376,7 @@ struct NextOrder {
 #[derive(Clone, Debug)]
 pub(super) struct AllWidths {
     runs: [Widths; 3],
+    is_continued: bool,
     hottest: f64,
 }
 
@@ -349,13 +432,15 @@ impl AllWidths {
     pub fn rate(&self, beta: f64) -> Result<WaveRate, SiError> {
         let [main, step, end] =
             (self.runs.each_ref()).map(|run| run.rate(beta, LAST / self.hottest));
-        // The rate at a step of zero.
-        let change = (step.0 - main.0) / (1.0 - FINER.powi(-4));
+        let (change, often) = match self.is_continued {
+            true => ((step.0 - main.0) / (1.0 - FINER.powi(-4)), 1.0),
+            false => (step.0 - main.0, OFTEN),
+        };
         let rate = WaveRate {
             log: main.0 + change,
-            step: change.abs(),
+            step: often * change.abs(),
             end: (end.0 - main.0).abs(),
-            top: main.1,
+            top: often * main.1,
             next_order: (self.runs.iter())
                 .map(|run| run.next_order(beta))
                 .fold(0.0, f64::max),
@@ -372,60 +457,147 @@ impl AllWidths {
     }
 }
 
-/// A polynomial in two coordinates, by the power of the second one and then that of the first.
-struct Turned(Vec<Vec<f64>>);
+/// Place from the minimum of the reactant, mass-weighted. Two coordinates leave the third one zero.
+type Point = [f64; 3];
+
+/// The unit vectors of the first axis and of the two across it.
+#[derive(Clone, Copy, Debug)]
+struct Axes([Point; 3]);
+
+impl Axes {
+    const OWN: Self = Self([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+
+    /// The first axis turned by `angle` towards a direction across it, which `side` turns from the
+    /// second axis to the third one.
+    fn turned(&self, angle: f64, side: f64) -> Self {
+        let ((sin, cos), (up, along)) = (angle.sin_cos(), side.sin_cos());
+        let [u, v, w] = self.0;
+        let mix = |a: f64, x: Point, b: f64, y: Point| [0, 1, 2].map(|i| a * x[i] + b * y[i]);
+        let (towards, beside) = (mix(along, v, up, w), mix(-up, v, along, w));
+        let moved = mix(-sin, u, cos, towards);
+        Self([
+            mix(cos, u, sin, towards),
+            mix(along, moved, -up, beside),
+            mix(up, moved, along, beside),
+        ])
+    }
+
+    /// The axes with the first one to `exit`.
+    fn to(exit: Point) -> Self {
+        let across = exit[1].hypot(exit[2]);
+        let side = exit[2].atan2(exit[1]);
+        match exit[2] == 0.0 {
+            true => Self::OWN.turned(exit[1].atan2(exit[0]), 0.0),
+            false => Self::OWN.turned(across.atan2(exit[0]), side),
+        }
+    }
+
+    /// The two axes across the first one, turned by `angle`.
+    fn turned_across(&self, angle: f64) -> Self {
+        let (sin, cos) = angle.sin_cos();
+        let [u, v, w] = self.0;
+        let mix = |a: f64, b: f64| [0, 1, 2].map(|i| a * v[i] + b * w[i]);
+        Self([u, mix(cos, sin), mix(-sin, cos)])
+    }
+
+    fn place(&self, parts: Point) -> Point {
+        [0, 1, 2].map(|i| (0..3).map(|k| parts[k] * self.0[k][i]).sum())
+    }
+
+    fn parts(&self, place: Point) -> Point {
+        self.0.map(|axis| (0..3).map(|i| axis[i] * place[i]).sum())
+    }
+}
+
+/// A polynomial along the axes, by the power of the third one, then of the second and of the first.
+struct Turned(Vec<Vec<Vec<f64>>>);
 
 impl Turned {
-    fn new(of: &Polynomial, waves: &Waves, angle: f64, bottom: f64) -> Self {
-        let (sin, cos) = angle.sin_cos();
-        let scale = [waves.masses[0].sqrt(), waves.masses[1].sqrt()];
-        let directions = [
-            cos / scale[0],
-            -sin / scale[0],
-            sin / scale[1],
-            cos / scale[1],
-        ];
-        let mut own = vec![vec![0.0]];
+    fn new(of: &Polynomial, waves: &Waves, axes: &Axes, bottom: f64) -> Self {
+        let d = waves.masses.len();
+        let entry = |cell: usize| axes.0[cell % d][cell / d] / waves.masses[cell / d].sqrt();
+        let directions: Vec<f64> = (0..d * d).map(entry).collect();
+        let mut own = vec![vec![vec![0.0]]];
         for (powers, coefficient) in of.turned(waves.minimum, &directions) {
             let (i, j) = (powers[0], powers[1]);
-            if own.len() <= j {
-                own.resize(j + 1, vec![0.0]);
+            let k = powers.get(2).copied().unwrap_or(0);
+            if own.len() <= k {
+                own.resize(k + 1, vec![vec![0.0]]);
             }
-            if own[j].len() <= i {
-                own[j].resize(i + 1, 0.0);
+            if own[k].len() <= j {
+                own[k].resize(j + 1, vec![0.0]);
             }
-            own[j][i] += coefficient;
+            if own[k][j].len() <= i {
+                own[k][j].resize(i + 1, 0.0);
+            }
+            own[k][j][i] += coefficient;
         }
-        own[0][0] -= bottom;
+        own[0][0][0] -= bottom;
         Self(own)
     }
 
-    /// The coefficients of the polynomial in the second coordinate.
-    fn across(&self, u: f64) -> Vec<f64> {
-        self.0.iter().map(|own| value(own, u)).collect()
+    fn across(&self, u: f64) -> Across<f64> {
+        self.with(|own| value(own, u))
     }
 
-    fn across_complex(&self, u: c64) -> Vec<c64> {
-        let own = self.0.iter();
-        own.map(|own| {
+    fn across_complex(&self, u: c64) -> Across<c64> {
+        self.with(|own| {
             let start = c64::new(0.0, 0.0);
             own.iter().rev().fold(start, |sum, c| sum * u + c)
         })
-        .collect()
     }
 
-    fn at(&self, [u, v]: [f64; 2]) -> f64 {
-        value(&self.across(u), v)
+    fn with<T>(&self, value: impl Fn(&Vec<f64>) -> T) -> Across<T> {
+        let rows = self.0.iter();
+        Across(rows.map(|own| own.iter().map(&value).collect()).collect())
+    }
+
+    fn at(&self, [u, v, w]: Point) -> f64 {
+        self.across(u).at([v, w])
     }
 }
 
-fn value(coefficients: &[f64], x: f64) -> f64 {
-    coefficients.iter().rev().fold(0.0, |sum, c| sum * x + c)
+/// A polynomial across the first axis, by the power of the third axis and then of the second one.
+struct Across<T>(Vec<Vec<T>>);
+
+impl<T: Copy + Default + Mul<f64, Output = T> + Add<Output = T>> Across<T> {
+    /// The coefficients along the third axis.
+    fn along(&self, v: f64) -> Vec<T> {
+        self.0.iter().map(|own| value(own, v)).collect()
+    }
+
+    fn at(&self, [v, w]: [f64; 2]) -> T {
+        value(&self.along(v), w)
+    }
+
+    /// The values on a grid, row by row.
+    fn on(&self, [rows, columns]: &[Vec<f64>; 2]) -> Vec<T> {
+        let rows = rows.iter().map(|v| self.along(*v));
+        rows.flat_map(|own| columns.iter().map(move |w| value(&own, *w)))
+            .collect()
+    }
+
+    /// The place on the grid with the lowest value.
+    fn lowest(&self, grid: &[Vec<f64>; 2], size: impl Fn(T) -> f64) -> ([f64; 2], f64) {
+        let mut lowest = ([grid[0][0], grid[1][0]], f64::INFINITY);
+        for v in &grid[0] {
+            let own = self.along(*v);
+            for w in &grid[1] {
+                let energy = size(value(&own, *w));
+                if energy < lowest.1 {
+                    lowest = ([*v, *w], energy);
+                }
+            }
+        }
+        lowest
+    }
 }
 
-fn value_complex(coefficients: &[c64], x: f64) -> c64 {
-    let start = c64::new(0.0, 0.0);
-    coefficients.iter().rev().fold(start, |sum, c| sum * x + c)
+fn value<T: Copy + Default + Mul<f64, Output = T> + Add<Output = T>>(
+    coefficients: &[T],
+    x: f64,
+) -> T {
+    (coefficients.iter().rev()).fold(T::default(), |sum, c| sum * x + *c)
 }
 
 /// Where the wave leaves.
@@ -434,7 +606,7 @@ pub(super) struct Way {
     /// Highest energy on the way.
     high: f64,
     /// A place behind all wells and barriers, from the minimum of the reactant, mass-weighted.
-    exit: [f64; 2],
+    exit: Point,
     /// Energy of the product below which the line lies.
     below: f64,
 }
@@ -467,21 +639,25 @@ impl Ord for Step {
 }
 
 /// The well that the way down from `start` ends in, or `None` when it falls below `stop`.
-fn downhill(product: &Turned, start: [f64; 2], stop: f64) -> Option<f64> {
+fn downhill(product: &Turned, start: Point, stop: f64) -> Option<f64> {
     const NEAR: f64 = 0.05;
     let mut q = start;
     let mut energy = product.at(q);
     let mut length: f64 = 2.0;
     for _ in 0..20_000 {
-        let slope = [[NEAR, 0.0], [0.0, NEAR]].map(|[a, b]| {
-            let sides = [[q[0] + a, q[1] + b], [q[0] - a, q[1] - b]].map(|q| product.at(q));
+        let slope = [0, 1, 2].map(|i| {
+            let sides = [NEAR, -NEAR].map(|step| {
+                let mut beside = q;
+                beside[i] += step;
+                product.at(beside)
+            });
             (sides[0] - sides[1]) / (2.0 * NEAR)
         });
-        let size = slope[0].hypot(slope[1]);
+        let size = blue_norm2(&slope);
         if size < 1e-9 || length < 1e-3 {
             return Some(energy);
         }
-        let next = [0, 1].map(|i| q[i] - length * slope[i] / size);
+        let next = [0, 1, 2].map(|i| q[i] - length * slope[i] / size);
         let below = product.at(next);
         if below < energy {
             (q, energy) = (next, below);
@@ -496,40 +672,130 @@ fn downhill(product: &Turned, start: [f64; 2], stop: f64) -> Option<f64> {
     Some(energy)
 }
 
-const AROUND: [(isize, isize); 8] = [
-    (-1, -1),
-    (-1, 0),
-    (-1, 1),
-    (0, -1),
-    (0, 1),
-    (1, -1),
-    (1, 0),
-    (1, 1),
-];
+/// The cells of a box around the minimum of the reactant.
+struct Cells {
+    /// Cells to each side of the middle, along each coordinate.
+    half: [usize; 3],
+    around: Vec<([isize; 3], f64)>,
+}
+
+impl Cells {
+    fn new(coordinates: usize) -> Self {
+        let half = match coordinates {
+            2 => [HALF[0], HALF[0], 0],
+            _ => [HALF[1]; 3],
+        };
+        let steps = (0..27).map(|k| [k / 9 - 1, k / 3 % 3 - 1, k % 3 - 1]);
+        let is_step = |step: &[isize; 3]| {
+            let inside = step.iter().zip(&half).all(|(s, half)| *s == 0 || *half > 0);
+            inside && *step != [0; 3]
+        };
+        let length = |step: &[isize; 3]| blue_norm2(&step.map(|own| own as f64));
+        Self {
+            half,
+            around: (steps.filter(is_step))
+                .map(|step| (step, length(&step)))
+                .collect(),
+        }
+    }
+
+    fn side(&self, i: usize) -> usize {
+        2 * self.half[i] + 1
+    }
+
+    fn len(&self) -> usize {
+        (0..3).map(|i| self.side(i)).product()
+    }
+
+    fn number(&self, [i, j, k]: [usize; 3]) -> usize {
+        (i * self.side(1) + j) * self.side(2) + k
+    }
+
+    fn cell(&self, number: usize) -> [usize; 3] {
+        let (rest, k) = (number / self.side(2), number % self.side(2));
+        [rest / self.side(1), rest % self.side(1), k]
+    }
+
+    /// The cells next to one, with their distances.
+    fn next(&self, number: usize) -> impl Iterator<Item = Option<(usize, f64)>> + '_ {
+        let cell = self.cell(number);
+        self.around.iter().map(move |(step, length)| {
+            let mut other = [0; 3];
+            for i in 0..3 {
+                let own = cell[i].checked_add_signed(step[i])?;
+                other[i] = (own < self.side(i)).then_some(own)?;
+            }
+            Some((self.number(other), *length))
+        })
+    }
+
+    fn points(&self, i: usize, cell: f64) -> Vec<f64> {
+        let half = self.half[i] as f64;
+        (0..self.side(i))
+            .map(|k| (k as f64 - half) * cell)
+            .collect()
+    }
+
+    /// Whether a cell is well inside the box.
+    fn is_inside(&self, number: usize) -> bool {
+        let cell = self.cell(number);
+        (0..3).all(|i| 40 * cell[i].abs_diff(self.half[i]) < 31 * self.half[i].max(1))
+    }
+}
+
+/// Directions in which the reactant is looked at.
+fn directions(coordinates: usize) -> Vec<Point> {
+    let turn = |k: u32, count: u32| 2.0 * PI * f64::from(k) / f64::from(count);
+    if coordinates == 2 {
+        let around = (0..72).map(|k| turn(k, 72));
+        return around.map(|a| [a.cos(), a.sin(), 0.0]).collect();
+    }
+    let around = (0..=18).flat_map(|i| (0..36).map(move |k| (turn(i, 36), turn(k, 36))));
+    around
+        .map(|(a, b)| [a.cos(), a.sin() * b.cos(), a.sin() * b.sin()])
+        .collect()
+}
 
 impl Waves<'_> {
+    fn method(&self) -> &'static Method {
+        match self.masses.len() {
+            2 => &TWO,
+            _ => &THREE,
+        }
+    }
+
     fn bottom(&self) -> f64 {
         self.reactant.energy(self.minimum)
     }
 
-    fn surfaces(&self, angle: f64) -> [Turned; 2] {
-        [self.reactant, self.product].map(|own| Turned::new(own, self, angle, self.bottom()))
+    fn surfaces(&self, axes: &Axes) -> [Turned; 2] {
+        [self.reactant, self.product].map(|own| Turned::new(own, self, axes, self.bottom()))
+    }
+
+    /// By how much the vibrations of the reactant across the first axis are turned.
+    fn angle_across(&self, axes: &Axes) -> f64 {
+        let own = Turned::new(self.reactant, self, axes, self.bottom())
+            .across(0.0)
+            .0;
+        let of = |k: usize, j: usize| own.get(k).and_then(|own| own.get(j)).copied();
+        let of = |k: usize, j: usize| of(k, j).unwrap_or(0.0);
+        0.5 * of(1, 1).atan2(of(0, 2) - of(2, 0))
     }
 
     /// The way of least action, on the lower one of both states, from the reactant to a place where
     /// the product lies below all of its wells and goes on falling.
     pub fn way_out(&self, frequencies: &[f64]) -> Result<Way, SiError> {
-        const SIDE: usize = 2 * HALF + 1;
         let zero_point = 0.5 * frequencies.iter().sum::<f64>();
-        let across = 0.5 * frequencies.iter().copied().fold(0.0, f64::max);
-        let [reactant, product] = self.surfaces(0.0);
+        let across = zero_point - 0.5 * frequencies.iter().copied().fold(f64::INFINITY, f64::min);
+        let [reactant, product] = self.surfaces(&Axes::OWN);
         let reached = zero_point + REACHED;
 
         let mut box_: f64 = 20.0;
+        let directions = directions(self.masses.len());
         let around = |radius: f64| {
-            let angles = (0..72).map(|k| 2.0 * PI * f64::from(k) / 72.0);
-            let own = angles.map(|a| reactant.at([radius * a.cos(), radius * a.sin()]));
-            own.fold(f64::INFINITY, f64::min)
+            let own = directions.iter();
+            own.map(|way| reactant.at(way.map(|part| radius * part)))
+                .fold(f64::INFINITY, f64::min)
         };
         while around(box_) < reached {
             box_ *= 1.15;
@@ -537,32 +803,28 @@ impl Waves<'_> {
                 return Err(no_rate("the reactant is open"));
             }
         }
+        let cells = Cells::new(self.masses.len());
         let mut met = f64::INFINITY;
         for _ in 0..MOST_BOXES {
-            let cell = box_ / HALF as f64;
-            let at = |i: usize| (i as f64 - HALF as f64) * cell;
+            let cell = box_ / cells.half[0] as f64;
+            let points = [0, 1, 2].map(|i| cells.points(i, cell));
+            let at = |number: usize| {
+                let own = cells.cell(number);
+                [0, 1, 2].map(|i| points[i][own[i]])
+            };
+            let plane = [points[1].clone(), points[2].clone()];
             let grid = |of: &Turned| -> Vec<f64> {
-                let rows = (0..SIDE).map(|i| of.across(at(i)));
-                rows.flat_map(|row| (0..SIDE).map(move |j| value(&row, at(j))))
+                (points[0].iter())
+                    .flat_map(|u| of.across(*u).on(&plane))
                     .collect()
             };
             let (a, b) = (grid(&reactant), grid(&product));
-            let next = |place: usize, (di, dj): (isize, isize)| {
-                let i = (place / SIDE)
-                    .checked_add_signed(di)
-                    .filter(|i| *i < SIDE)?;
-                let j = (place % SIDE)
-                    .checked_add_signed(dj)
-                    .filter(|j| *j < SIDE)?;
-                Some(i * SIDE + j)
-            };
             let is_well = |place: usize| {
+                let mut around = cells.next(place);
                 b[place] < reached
-                    && AROUND
-                        .iter()
-                        .all(|step| next(place, *step).is_some_and(|other| b[place] <= b[other]))
+                    && around.all(|next| next.is_some_and(|(other, _)| b[place] <= b[other]))
             };
-            let wells = (0..SIDE * SIDE).filter(|place| is_well(*place));
+            let wells = (0..cells.len()).filter(|place| is_well(*place));
             let well = wells.map(|place| b[place]).fold(met, f64::min);
             let below =
                 (well - 0.1 * (zero_point - well).max(0.0) - 0.003).min(zero_point - DEEP - across);
@@ -574,9 +836,9 @@ impl Waves<'_> {
                 .map(|(a, b)| (a.min(*b) - zero_point).max(0.0))
                 .collect();
             let slow = |place: usize| (2.0 * under[place]).sqrt() + 0.01;
-            let start = HALF * SIDE + HALF;
-            let mut best = vec![f64::INFINITY; SIDE * SIDE];
-            let mut before = vec![start; SIDE * SIDE];
+            let start = cells.number(cells.half);
+            let mut best = vec![f64::INFINITY; cells.len()];
+            let mut before = vec![start; cells.len()];
             best[start] = 0.0;
             let mut heap = BinaryHeap::from([Step {
                 cost: 0.0,
@@ -591,12 +853,8 @@ impl Waves<'_> {
                     hit = Some(place);
                     break;
                 }
-                for step in AROUND {
-                    let Some(other) = next(place, step) else {
-                        continue;
-                    };
-                    let length = cell * (step.0 as f64).hypot(step.1 as f64);
-                    let cost = cost + 0.5 * (slow(place) + slow(other)) * length;
+                for (other, length) in cells.next(place).flatten() {
+                    let cost = cost + 0.5 * (slow(place) + slow(other)) * cell * length;
                     if cost < best[other] {
                         best[other] = cost;
                         before[other] = place;
@@ -612,13 +870,8 @@ impl Waves<'_> {
             while let Some(last) = way.last().copied().filter(|last| *last != start) {
                 way.push(before[last]);
             }
-            let far = |place: &usize| {
-                (place / SIDE)
-                    .abs_diff(HALF)
-                    .max((place % SIDE).abs_diff(HALF))
-            };
-            let is_inside = way.iter().map(far).max().unwrap_or(0) < 62;
-            let exit = [at(hit / SIDE), at(hit % SIDE)];
+            let is_inside = way.iter().all(|place| cells.is_inside(*place));
+            let exit = at(hit);
             // A place in a well of the product that this box does not show yet is no way out.
             let end = match is_inside {
                 true => downhill(&product, exit, below - 0.1),
@@ -645,44 +898,44 @@ impl Waves<'_> {
         frequencies: &[f64],
         hottest: f64,
     ) -> Result<AllWidths, SiError> {
+        let method = self.method();
         let zero_point = 0.5 * frequencies.iter().sum::<f64>();
-        let top = way.high.max(zero_point) + TOP / hottest;
-        let levels =
-            |most: usize| ReactantLevels::new(self.reactant, self.masses, self.minimum, top, most);
-        let [main, step] = [
-            levels(RUNS[0].most_functions)?,
-            levels(RUNS[1].most_functions)?,
-        ];
+        let least = 0.5 * frequencies.iter().copied().fold(f64::INFINITY, f64::min);
+        let across = f64::from(u8::from(method.has_zero_point)) * (zero_point - least);
+        let top = way.high.max(zero_point) + across + method.top / hottest;
+        let levels = |run: &Settings| {
+            let limit = run.functions + top - zero_point;
+            let limit = limit.is_finite().then_some(limit);
+            let most = run.most_functions;
+            ReactantLevels::new(self.reactant, self.masses, self.minimum, top, limit, most)
+        };
+        let runs = &method.runs;
+        let (main, step) = (levels(&runs[0])?, levels(&runs[1])?);
         if main.energies.len() > MOST_LEVELS {
             return Err(no_rate(
                 "the reactant has too many levels for the outgoing waves",
             ));
         }
-        // The energy along the axis when the other vibration keeps the most of it.
-        let along = 0.5 * frequencies.iter().copied().fold(f64::INFINITY, f64::min);
-        let (angle, first) = Frame::smallest(self, way, along, top)?;
+        // `least` is the energy along the axis when the other vibrations keep the most of it.
+        let first = Frame::smallest(self, way, least, top)?;
         let run = |settings: &Settings, levels: &ReactantLevels| -> Result<Widths, SiError> {
             let own = match settings.turn == 0.0 {
                 true => None,
                 false => {
-                    let angle = angle + settings.turn;
-                    Some(Frame::new(self, way, along, top, settings, angle)?)
+                    let axes = first.axes.turned(settings.turn, 0.0);
+                    Some(Frame::new(self, way, least, top, settings, axes)?)
                 }
             };
             let frame = own.as_ref().unwrap_or(&first);
-            let grid = Grid::new(self, frame, frequencies, top, settings)?;
-            let is_main = std::ptr::eq(settings, &RUNS[0]);
-            if is_main && grid.work() * levels.energies.len() as f64 > MOST_WORK {
-                return Err(no_rate("the outgoing waves take too long for this model"));
-            }
-            grid.widths(levels)
+            Grid::new(self, frame, zero_point, settings, levels)?.widths(levels)
         };
         Ok(AllWidths {
             runs: [
-                run(&RUNS[0], &main)?,
-                run(&RUNS[1], &step)?,
-                run(&RUNS[2], &main)?,
+                run(&runs[0], &main)?,
+                run(&runs[1], &step)?,
+                run(&runs[2], &main)?,
             ],
+            is_continued: method.is_continued,
             hottest,
         })
     }
@@ -717,39 +970,91 @@ impl Contour {
     }
 }
 
+/// A rectangle of points across the axis.
+#[derive(Clone, Debug)]
+struct Window {
+    rows: Range<usize>,
+    columns: Range<usize>,
+    /// Columns of the whole grid.
+    stride: usize,
+}
+
+impl Window {
+    fn len(&self) -> usize {
+        self.rows.len() * self.columns.len()
+    }
+
+    fn common(&self, other: &Self) -> Self {
+        let both = |a: &Range<usize>, b: &Range<usize>| {
+            let start = a.start.max(b.start);
+            start..a.end.min(b.end).max(start)
+        };
+        Self {
+            rows: both(&self.rows, &other.rows),
+            columns: both(&self.columns, &other.columns),
+            stride: self.stride,
+        }
+    }
+
+    /// The places of its points on the whole grid, row by row.
+    fn places(&self) -> impl Iterator<Item = usize> + '_ {
+        let rows = self.rows.clone();
+        rows.flat_map(move |row| self.columns.clone().map(move |k| row * self.stride + k))
+    }
+}
+
 /// The lowest vibrations across the axis at one of its points.
 struct Slice {
-    /// Points of the second axis on which they are.
-    points: Range<usize>,
+    /// Points across the axis on which they are.
+    window: Window,
     energies: Vec<f64>,
     /// A column for each vibration.
     vectors: Mat<f64>,
+    /// Size of the matrix that gave them, where that takes time.
+    size: usize,
 }
 
 impl Slice {
+    /// Multiplications for the slice and for all levels, with `each` for three vibrations.
+    fn work(&self, each: f64) -> f64 {
+        10.0 * (self.size as f64).powi(3) + each * (self.len() as f64).powi(3)
+    }
+
     fn len(&self) -> usize {
         self.energies.len()
     }
 
+    /// The vibrations on a part of their points.
+    fn within(&self, part: &Window) -> Mat<f64> {
+        let own = &self.window;
+        let columns = part.columns.len().max(1);
+        let first = [
+            part.rows.start - own.rows.start,
+            part.columns.start - own.columns.start,
+        ];
+        Mat::from_fn(part.len(), self.len(), |i, k| {
+            let (row, column) = (first[0] + i / columns, first[1] + i % columns);
+            self.vectors[(row * own.columns.len() + column, k)]
+        })
+    }
+
     /// `<own| weight |other>`.
     fn overlap(&self, other: &Self, weight: Option<&[f64]>) -> Mat<f64> {
-        let first = self.points.start.max(other.points.start);
-        let end = self.points.end.min(other.points.end).max(first);
-        let part = |of: &Self| {
-            let start = (first - of.points.start).min(of.vectors.nrows());
-            (start, end - first)
-        };
+        let common = self.window.common(&other.window);
         let mut overlap = Mat::zeros(self.len(), other.len());
-        if end == first {
+        if common.len() == 0 {
             return overlap;
         }
-        let ((a, n), (b, _)) = (part(self), part(other));
-        let left = self.vectors.as_ref().subrows(a, n);
-        let right = other.vectors.as_ref().subrows(b, n);
-        let weighted = weight
-            .map(|weight| Mat::from_fn(n, other.len(), |i, k| weight[first + i] * right[(i, k)]));
-        let right = weighted.as_ref().map_or(right, |own| own.as_ref());
-        multiply(&mut overlap, Accum::Replace, left.transpose(), right, 1.0);
+        let (left, mut right) = (self.within(&common), other.within(&common));
+        if let Some(weight) = weight {
+            let weight: Vec<f64> = common.places().map(|place| weight[place]).collect();
+            for k in 0..other.len() {
+                let column = right.col_mut(k).iter_mut();
+                column.zip(&weight).for_each(|(own, weight)| *own *= weight);
+            }
+        }
+        let left = left.transpose();
+        multiply(&mut overlap, Accum::Replace, left, right.as_ref(), 1.0);
         overlap
     }
 }
@@ -775,41 +1080,50 @@ struct Behind {
 
 /// The axes, the line and the region of one run.
 struct Frame {
-    angle: f64,
+    axes: Axes,
     states: [Turned; 2],
     contour: Contour,
     end: f64,
     /// Energy of the lowest point of the product on the axis.
     lowest: f64,
-    /// First and last place of the region along and across the axis.
-    reached: [f64; 4],
+    /// First and last place of the region along each axis.
+    reached: [[f64; 2]; 3],
+}
+
+/// Points with the distance `step` to both sides of a place across the axis.
+fn beside(place: [f64; 2], count: [i32; 2], step: f64) -> [Vec<f64>; 2] {
+    [0, 1].map(|i| {
+        let own = -count[i]..=count[i];
+        own.map(|k| place[i] + step * f64::from(k)).collect()
+    })
 }
 
 impl Frame {
-    /// The axis at `angle` to the way out. The line comes behind the way out and behind the last
-    /// place that a level of the reactant below `top` has a part in.
+    /// The line comes behind the way out and behind the last place that a level of the reactant
+    /// below `top` has a part in.
     fn new(
         waves: &Waves,
         way: &Way,
         along: f64,
         top: f64,
         settings: &Settings,
-        angle: f64,
+        axes: Axes,
     ) -> Result<Self, SiError> {
-        let exit = way.exit;
-        let angle = exit[1].atan2(exit[0]) + angle;
-        let (sin, cos) = angle.sin_cos();
-        let states = waves.surfaces(angle);
+        let is_flat = waves.masses.len() == 2;
+        let states = waves.surfaces(&axes);
         let [a, b] = &states;
-        let at_exit = exit[0] * cos + exit[1] * sin;
-        let least = exit[0].hypot(exit[1]).max(60.0);
+        let [at_exit, v, w] = axes.parts(way.exit);
+        let distance = blue_norm2(&way.exit);
+        let least = distance.max(60.0);
+        let plane = match is_flat {
+            true => beside([0.0; 2], [300, 0], 0.01 * least),
+            false => beside([0.0; 2], [60, 60], 0.05 * least),
+        };
 
         let mut decay = 0.0;
         let mut reactant_ends = 0.0;
         while decay < GONE {
-            let own = a.across(reactant_ends);
-            let rows = (-300..=300).map(|j| value(&own, 0.01 * least * f64::from(j)));
-            let above = rows.fold(f64::INFINITY, f64::min) - top;
+            let above = a.across(reactant_ends).lowest(&plane, |own| own).1 - top;
             decay = match above > 0.0 {
                 true => decay + (2.0 * above).sqrt(),
                 false => 0.0,
@@ -820,20 +1134,22 @@ impl Frame {
             }
         }
 
-        // The valley of the product near `v`.
-        let valley = |u: f64, v: f64| {
-            let own = b.across(u);
-            let near = (-40..=40).map(|k| v + f64::from(k));
-            near.min_by(|v, w| value(&own, *v).total_cmp(&value(&own, *w)))
-                .unwrap_or(v)
+        let near = match is_flat {
+            true => ([40, 0], 1.0),
+            false => ([10, 10], 2.0),
         };
-        let mut v = exit[1] * cos - exit[0] * sin;
+        // The valley of the product near a place across the axis.
+        let valley = |u: f64, place: [f64; 2]| {
+            let points = beside(place, near.0, near.1);
+            b.across(u).lowest(&points, |own| own).0
+        };
+        let mut place = [v, w];
         let mut first = at_exit;
         while first < reactant_ends {
             first += 1.0;
-            v = valley(first, v);
+            place = valley(first, place);
         }
-        let kinetic = along - b.at([first, v]);
+        let kinetic = along - b.at([first, place[0], place[1]]);
         if kinetic.is_nan() || kinetic < 0.5 * DEEP {
             return Err(no_rate("the product rises again behind the way out"));
         }
@@ -851,8 +1167,8 @@ impl Frame {
         let mut end = None;
         for k in 0..200 {
             let u = line + f64::from(k) * part;
-            v = valley(z.re, v);
-            let own = value_complex(&b.across_complex(z), v);
+            place = valley(z.re, place);
+            let own = b.across_complex(z).at(place);
             lowest = f64::min(lowest, own.re);
             let wave = ((c64::new(along, 0.0) - own) * 2.0).sqrt() * contour.slope(u).0;
             decay += wave.im * part;
@@ -864,15 +1180,16 @@ impl Frame {
         }
         let end = end.ok_or_else(|| no_rate("the outgoing wave does not die out on the grid"))?;
         let last = line + 0.3 * (end - line);
-        let size = (exit[0].hypot(exit[1]) + end - line).max(60.0).max(line);
-        let reached = BOXES
-            .iter()
-            .find_map(|larger| region([a, b], [last, end], larger * size, top + REACHED));
+        let size = (distance + end - line).max(60.0).max(line);
+        let reached = BOXES.iter().find_map(|larger| {
+            let region = Region::new(waves.masses.len(), larger * size, end);
+            region.reached([a, b], last, top + REACHED)
+        });
         let reached = reached.ok_or_else(|| {
             no_rate("the region that the levels reach is open to more than one side, or too large")
         })?;
         Ok(Self {
-            angle,
+            axes,
             states,
             contour,
             end,
@@ -882,17 +1199,30 @@ impl Frame {
     }
 
     /// The smallest one of the frames that turn the axis away from the way out.
-    fn smallest(waves: &Waves, way: &Way, along: f64, top: f64) -> Result<(f64, Self), SiError> {
-        let mut found: Option<(f64, Self)> = None;
+    fn smallest(waves: &Waves, way: &Way, along: f64, top: f64) -> Result<Self, SiError> {
+        let axes = Axes::to(way.exit);
+        let tried: Vec<Axes> = match waves.masses.len() {
+            2 => TURNS.iter().map(|turn| axes.turned(*turn, 0.0)).collect(),
+            _ => {
+                let axes = axes.turned_across(waves.angle_across(&axes));
+                let sides = |angle: f64| {
+                    (0..SIDES).map(move |k| {
+                        axes.turned(angle, 2.0 * PI * f64::from(k) / f64::from(SIDES))
+                    })
+                };
+                let away = ANGLES.into_iter().flat_map(sides);
+                std::iter::once(axes).chain(away).collect()
+            }
+        };
+        let frames: Vec<Result<Self, SiError>> = (tried.into_par_iter())
+            .map(|axes| Self::new(waves, way, along, top, &waves.method().runs[0], axes))
+            .collect();
+        let mut found: Option<Self> = None;
         let mut refusal = None;
-        for turn in TURNS {
-            match Self::new(waves, way, along, top, &MAIN, turn) {
-                Ok(frame)
-                    if found
-                        .as_ref()
-                        .is_none_or(|(_, own)| frame.size() < own.size()) =>
-                {
-                    found = Some((turn, frame));
+        for frame in frames {
+            match frame {
+                Ok(frame) if found.as_ref().is_none_or(|own| frame.size() < own.size()) => {
+                    found = Some(frame);
                 }
                 Ok(_) => {}
                 Err(error) => refusal = refusal.or(Some(error)),
@@ -903,30 +1233,81 @@ impl Frame {
 
     /// Grows like the time that the frame takes.
     fn size(&self) -> f64 {
-        let [first, _, low, high] = self.reached;
-        let points = (self.end - first) * (2.0 * -self.lowest).max(DEEP).sqrt();
-        points * (high - low).powi(2)
+        let [along, second, third] = self.reached;
+        let points = (self.end - along[0]) * (2.0 * -self.lowest).max(DEEP).sqrt();
+        let across = (second[1] - second[0]) * (third[1] - third[0]).max(1.0);
+        points * across.powi(2)
     }
 }
 
-/// First and last place, along and across the axis, that a level below `top` reaches from the
-/// minimum of the reactant. `None` when they are not all inside a box with this `size`. The product
-/// ends at the first one of `ends`, and the box at the second one.
-fn region(states: [&Turned; 2], ends: [f64; 2], size: f64, top: f64) -> Option<[f64; 4]> {
-    let cell = 0.01 * size;
-    let columns = (0..301).map(|i| f64::from(i - 150) * cell);
-    let columns: Vec<f64> = columns.take_while(|u| *u < ends[1]).collect();
-    let rows: Vec<f64> = (0..601).map(|j| f64::from(j - 300) * cell).collect();
-    let is_reached = |u: &f64| -> Vec<bool> {
-        let [a, b] = states.map(|own| own.across(*u));
-        let is_open = *u <= ends[0];
-        let reached = |v: &f64| value(&a, *v) < top || (is_open && value(&b, *v) < top);
-        rows.iter().map(reached).collect()
-    };
-    let reached: Vec<Vec<bool>> = columns.iter().map(is_reached).collect();
-    let [first, last, low, high] = extent(&reached, [150, 300])?;
-    let is_inside = first > 0 && low > 0 && high + 1 < rows.len();
-    is_inside.then(|| [columns[first], columns[last], rows[low], rows[high]])
+/// The cells in which the region that the levels reach is looked for.
+struct Region {
+    /// Places along each axis.
+    points: [Vec<f64>; 3],
+    /// The cell of the minimum of the reactant.
+    middle: [usize; 3],
+}
+
+impl Region {
+    /// A box with this `size`, which ends at `end` along the axis.
+    fn new(coordinates: usize, size: f64, end: f64) -> Self {
+        let (middle, cell) = match coordinates {
+            2 => ([150, 300, 0], 0.01),
+            _ => ([75, 150, 150], 0.02),
+        };
+        let points = [0, 1, 2].map(|i| {
+            let own = (0..=2 * middle[i]).map(|k| (k as f64 - middle[i] as f64) * cell * size);
+            own.take_while(|x| i > 0 || *x < end).collect()
+        });
+        Self { points, middle }
+    }
+
+    /// First and last place, along each axis, that a level below `top` reaches from the minimum of
+    /// the reactant. `None` when they are not all inside the box. The product ends at `last`.
+    fn reached(&self, [a, b]: [&Turned; 2], last: f64, top: f64) -> Option<[[f64; 2]; 3]> {
+        let of = |state: &Turned| -> Vec<Across<f64>> {
+            self.points[0].iter().map(|u| state.across(*u)).collect()
+        };
+        let (a, b) = (of(a), of(b));
+        let is_reached = |[i, j, k]: [usize; 3]| {
+            let place = [self.points[1][j], self.points[2][k]];
+            a[i].at(place) < top || (self.points[0][i] <= last && b[i].at(place) < top)
+        };
+        if !is_reached(self.middle) {
+            return None;
+        }
+        let sides = [0, 1, 2].map(|i| self.points[i].len());
+        let number = |[i, j, k]: [usize; 3]| (i * sides[1] + j) * sides[2] + k;
+        let mut seen = vec![false; sides.iter().product()];
+        seen[number(self.middle)] = true;
+        let mut open = VecDeque::from([self.middle]);
+        let mut extent = self.middle.map(|own| [own, own]);
+        while let Some(cell) = open.pop_front() {
+            for i in 0..3 {
+                extent[i] = [extent[i][0].min(cell[i]), extent[i][1].max(cell[i])];
+                for step in [-1, 1] {
+                    let mut next = cell;
+                    next[i] = match cell[i].checked_add_signed(step) {
+                        Some(own) if own < sides[i] => own,
+                        _ => continue,
+                    };
+                    if !seen[number(next)] {
+                        seen[number(next)] = true;
+                        if is_reached(next) {
+                            open.push_back(next);
+                        }
+                    }
+                }
+            }
+        }
+        let is_inside = |i: usize| {
+            let is_end_open = i == 0 || extent[i][1] + 1 < sides[i];
+            sides[i] == 1 || (extent[i][0] > 0 && is_end_open)
+        };
+        (0..3)
+            .all(is_inside)
+            .then(|| [0, 1, 2].map(|i| extent[i].map(|k| self.points[i][k])))
+    }
 }
 
 struct Grid {
@@ -935,10 +1316,11 @@ struct Grid {
     step: f64,
     /// Points of the first axis up to the last one in front of the line.
     places: Vec<f64>,
-    across: Vec<f64>,
-    /// Square root of the step across the axis.
+    /// Points along the second and the third axis.
+    across: [Vec<f64>; 2],
+    /// Square root of the length or the area across the axis that belongs to a point.
     root: f64,
-    angle: f64,
+    axes: Axes,
     reactant: Vec<Slice>,
     product: Vec<Slice>,
     /// Overlaps of each slice with the next one.
@@ -964,12 +1346,21 @@ struct Limits {
     top: f64,
     zero_point: f64,
     step: f64,
+    /// Rows and columns of the grid across the axis.
+    grid: [usize; 2],
+    /// Energy above the levels up to which a slice has points, and how many it has beyond.
+    inside: f64,
+    margin: usize,
 }
 
 impl Limits {
+    /// Highest energy that the vibrations of a slice with the lowest energy `lowest` need.
+    fn in_slice(top: f64, zero_point: f64, lowest: f64) -> f64 {
+        lowest + top - zero_point + 0.01 + 0.06 * (top - lowest).max(0.0)
+    }
+
     /// The vibrations of a slice with the energies `surface`, which are cut off high above the levels.
     fn slice(&self, surface: &mut [f64], cut: f64, least: usize) -> Result<Slice, SiError> {
-        let n = surface.len();
         let lowest = surface.iter().copied().fold(f64::INFINITY, f64::min);
         let down = (lowest - self.top - LID).max(0.0);
         let lowest = lowest - down;
@@ -977,44 +1368,153 @@ impl Limits {
         for own in surface.iter_mut() {
             *own = (*own - down).min(ceiling + CEILING);
         }
-        let inside = |own: &f64| *own < ceiling + 0.9 * CEILING;
-        let outside = || no_rate("a slice of the product has no energies that are numbers");
-        let first = surface.iter().position(inside).ok_or_else(outside)?;
-        let last = surface.iter().rposition(inside).ok_or_else(outside)?;
-        let margin = (MARGIN / self.step).ceil() as usize;
-        let mut points = first.saturating_sub(margin)..(last + margin + 1).min(n);
-        let needed = (least + 4).min(n);
-        if points.len() < needed {
-            let start = points
-                .start
-                .saturating_sub((needed - points.len()).div_ceil(2));
-            let start = start.min(n - needed);
-            points = start..start + needed;
-        }
-        let matrix = Mat::from_fn(points.len(), points.len(), |i, k| {
-            let own = kinetic(self.step, i, k);
-            if i == k {
-                own + surface[points.start + i]
-            } else {
-                own
-            }
-        });
-        let found = matrix
-            .self_adjoint_eigen(Side::Lower)
+        let window = self.window(surface, ceiling + self.inside, least)?;
+        let lines = self.lines(surface, &window, ceiling + cut + ABOVE_LINE)?;
+        let found = (lines.matrix(self.step).self_adjoint_eigen(Side::Lower))
             .map_err(|_| no_rate("the vibrations of a slice were not found"))?;
         let energies = found.S().column_vector();
         let lowest = energies[0];
-        let above = (self.top - lowest).max(0.0);
-        let limit = (self.top.max(lowest))
-            .min(lowest + self.top - self.zero_point + 0.01 + 0.06 * above)
-            + cut;
+        let limit = (self.top.max(lowest)).min(Self::in_slice(self.top, self.zero_point, lowest));
+        let limit = limit + cut;
         let count = energies.iter().filter(|own| **own < limit).count();
-        let count = count.max(least).min(points.len());
+        let count = count.max(least).min(lines.energies.len());
         Ok(Slice {
             energies: energies.iter().take(count).copied().collect(),
-            vectors: found.U().subcols(0, count).to_owned(),
-            points,
+            vectors: lines.on_points(found.U().subcols(0, count)),
+            size: match self.grid[1] {
+                1 => 0,
+                _ => lines.energies.len(),
+            },
+            window,
         })
+    }
+
+    /// The points on which the `surface` is lower than `limit`, with a margin.
+    fn window(&self, surface: &[f64], limit: f64, least: usize) -> Result<Window, SiError> {
+        let [n, stride] = self.grid;
+        let mut inside = [n..0, stride..0];
+        for (place, _) in surface.iter().enumerate().filter(|(_, own)| **own < limit) {
+            for (range, k) in inside.iter_mut().zip([place / stride, place % stride]) {
+                *range = range.start.min(k)..range.end.max(k + 1);
+            }
+        }
+        let [rows, columns] = inside;
+        if rows.is_empty() {
+            return Err(no_rate(
+                "a slice of the product has no energies that are numbers",
+            ));
+        }
+        let margin = self.margin;
+        let wider = |own: Range<usize>, n: usize| {
+            own.start.saturating_sub(margin)..(own.end + margin).min(n)
+        };
+        let columns = wider(columns, stride);
+        let mut rows = wider(rows, n);
+        let needed = (least + 4).div_ceil(columns.len()).min(n);
+        if rows.len() < needed {
+            let start = rows.start;
+            let start = start.saturating_sub((needed - rows.len()).div_ceil(2));
+            let start = start.min(n - needed);
+            rows = start..start + needed;
+        }
+        Ok(Window {
+            rows,
+            columns,
+            stride,
+        })
+    }
+
+    /// The vibrations along the third axis on each row of the window, up to `limit`.
+    fn lines(&self, surface: &[f64], window: &Window, limit: f64) -> Result<Lines, SiError> {
+        let points = window.columns.clone();
+        let n = points.len();
+        let mut lines = Lines {
+            starts: vec![0],
+            energies: Vec::new(),
+            functions: Mat::zeros(n, 0),
+        };
+        if n == 1 {
+            let rows = window.places();
+            lines.energies = rows.map(|place| surface[place]).collect();
+            lines.starts = (0..=lines.energies.len()).collect();
+            lines.functions = Mat::from_fn(1, lines.energies.len(), |_, _| 1.0);
+            return Ok(lines);
+        }
+        let mut columns: Vec<f64> = Vec::new();
+        for row in window.rows.clone() {
+            let own = &surface[row * window.stride..][points.clone()];
+            let matrix = Mat::from_fn(n, n, |i, k| match i == k {
+                true => kinetic(self.step, i, k) + own[i],
+                false => kinetic(self.step, i, k),
+            });
+            let found = (matrix.self_adjoint_eigen(Side::Lower))
+                .map_err(|_| no_rate("the vibrations of a slice were not found"))?;
+            let energies = found.S().column_vector();
+            let count = energies.iter().filter(|own| **own < limit).count().max(1);
+            lines.energies.extend(energies.iter().take(count));
+            for k in 0..count {
+                columns.extend(found.U().col(k).iter());
+            }
+            lines.starts.push(lines.energies.len());
+        }
+        lines.functions = Mat::from_fn(n, lines.energies.len(), |i, k| columns[k * n + i]);
+        Ok(lines)
+    }
+}
+
+/// Vibrations along the third axis on each row of a window. In them a slice has a much smaller
+/// matrix than on its points.
+struct Lines {
+    /// The first vibration of each row, and their number at the end.
+    starts: Vec<usize>,
+    energies: Vec<f64>,
+    /// On the points of its row, with a column for each vibration.
+    functions: Mat<f64>,
+}
+
+impl Lines {
+    /// The energy across the axis, on rows with the distance `step`.
+    fn matrix(&self, step: f64) -> Mat<f64> {
+        let n = self.energies.len();
+        let mut matrix = Mat::zeros(n, n);
+        let own = self.functions.as_ref();
+        multiply(&mut matrix, Accum::Replace, own.transpose(), own, 1.0);
+        for (i, rows) in self.starts.windows(2).enumerate() {
+            for (k, columns) in self.starts.windows(2).enumerate() {
+                let between = kinetic(step, i, k);
+                for column in columns[0]..columns[1] {
+                    for row in rows[0]..rows[1] {
+                        let own = match i == k {
+                            true => f64::from(u8::from(row == column)),
+                            false => matrix[(row, column)],
+                        };
+                        matrix[(row, column)] = between * own;
+                    }
+                }
+            }
+        }
+        for (k, energy) in self.energies.iter().enumerate() {
+            matrix[(k, k)] += energy;
+        }
+        matrix
+    }
+
+    /// `vectors` in these vibrations, on the points of the window.
+    fn on_points(&self, vectors: MatRef<f64>) -> Mat<f64> {
+        let n = self.functions.nrows();
+        let mut points = Mat::zeros(n * (self.starts.len() - 1), vectors.ncols());
+        for (row, own) in self.starts.windows(2).enumerate() {
+            let (first, count) = (own[0], own[1] - own[0]);
+            matmul(
+                points.as_mut().subrows_mut(row * n, n),
+                Accum::Replace,
+                self.functions.as_ref().subcols(first, count),
+                vectors.subrows(first, count),
+                1.0,
+                Par::Seq,
+            );
+        }
+        points
     }
 }
 
@@ -1022,35 +1522,49 @@ impl Grid {
     fn new(
         waves: &Waves,
         frame: &Frame,
-        frequencies: &[f64],
-        top: f64,
+        zero_point: f64,
         settings: &Settings,
+        levels: &ReactantLevels,
     ) -> Result<Self, SiError> {
-        let zero_point = 0.5 * frequencies.iter().sum::<f64>();
-        let coupling = Turned::new(waves.coupling, waves, frame.angle, 0.0);
+        let method = waves.method();
+        let top = levels.top;
+        let coupling = Turned::new(waves.coupling, waves, &frame.axes, 0.0);
         let Frame {
-            angle,
+            axes,
             ref states,
             ref contour,
             end,
             lowest,
-            reached: [first, _, low, high],
+            reached: [[first, _], second, third],
         } = *frame;
         let [a, b] = states;
         let line = contour.start;
         let margin = 5.0 / 0.06_f64.sqrt();
         let start = first - margin;
-        let sides = [low - margin, high + margin];
 
-        let shortest = (2.0 * (top - lowest)).sqrt() * settings.finer;
-        let step = STEP_ALONG / shortest;
-        let step_across = STEP_ACROSS / shortest;
+        let is_flat = waves.masses.len() == 2;
+        let shortest = (2.0 * (top - lowest)).sqrt();
+        let step = method.along / (shortest * settings.finer[0]);
+        let shortest = match is_flat {
+            true => shortest,
+            false => {
+                let limits = Limits::in_slice(top, zero_point, lowest);
+                (2.0 * (limits - lowest + settings.cut)).sqrt()
+            }
+        };
+        let step_across = method.across / (shortest * settings.finer[1]);
         let count = ((end - start) / step).ceil() as usize + 1;
         let all: Vec<f64> = (0..count).map(|i| start + i as f64 * step).collect();
-        let count = ((sides[1] - sides[0]) / step_across).ceil() as usize + 1;
-        let across: Vec<f64> = (0..count)
-            .map(|j| sides[0] + j as f64 * step_across)
-            .collect();
+        let across = |[low, high]: [f64; 2]| -> Vec<f64> {
+            let count = ((high - low + 2.0 * margin) / step_across).ceil() as usize + 1;
+            (0..count)
+                .map(|j| low - margin + j as f64 * step_across)
+                .collect()
+        };
+        let across = match is_flat {
+            true => [across(second), vec![0.0]],
+            false => [across(second), across(third)],
+        };
         let places: Vec<f64> = all.iter().copied().take_while(|u| *u <= line).collect();
         if places.len() < 3 || all.len() < places.len() + 3 {
             return Err(no_rate("the grid of the outgoing waves is too short"));
@@ -1060,40 +1574,49 @@ impl Grid {
             top,
             zero_point,
             step: step_across,
+            grid: across.each_ref().map(Vec::len),
+            inside: method.inside,
+            margin: (method.margin / step_across).ceil() as usize,
         };
-        let on_grid = |of: &Turned, u: f64| -> Vec<f64> {
-            let own = of.across(u);
-            across.iter().map(|v| value(&own, *v)).collect()
-        };
-        let reactant: Vec<Slice> = (places.par_iter())
-            .map(|u| limits.slice(&mut on_grid(a, *u), settings.cut, LEAST_OF_REACTANT))
-            .collect::<Result<_, _>>()?;
-        let mut product: Vec<Slice> = (places.par_iter())
-            .map(|u| limits.slice(&mut on_grid(b, *u), settings.cut, settings.least))
-            .collect::<Result<_, _>>()?;
-
-        let turned = &all[places.len()..];
+        let on_grid = |of: &Turned, u: f64| of.across(u).on(&across);
         let mut from = c64::new(line, 0.0);
         let mut last = line;
-        let turned: Vec<(f64, c64)> = (turned.iter())
+        let turned: Vec<(f64, c64)> = (all[places.len()..].iter())
             .map(|u| {
                 from += contour.step(last, *u);
                 last = *u;
                 (*u, from)
             })
             .collect();
-        let behind: Vec<(Slice, Behind)> = (turned.par_iter())
-            .map(|(u, z)| {
-                let own = b.across_complex(*z);
-                let own: Vec<c64> = across.iter().map(|v| value_complex(&own, *v)).collect();
-                let mut real: Vec<f64> = own.iter().map(|own| own.re).collect();
-                let slice = limits.slice(&mut real, settings.cut, settings.least)?;
-                let (slope, extra) = contour.slope(*u);
-                let rest = |j: usize| own[j] - real[j];
-                Ok((Behind::new(&slice, rest, slope * slope, extra), slice))
-            })
-            .map(|found: Result<_, SiError>| found.map(|(behind, slice)| (slice, behind)))
-            .collect::<Result<_, _>>()?;
+        let of_reactant =
+            |u: &f64| limits.slice(&mut on_grid(a, *u), settings.cut, LEAST_OF_REACTANT);
+        let of_product = |u: &f64| limits.slice(&mut on_grid(b, *u), settings.cut, settings.least);
+        let of_behind = |(u, z): &(f64, c64)| -> Result<(Slice, Behind), SiError> {
+            let own = b.across_complex(*z).on(&across);
+            let mut real: Vec<f64> = own.iter().map(|own| own.re).collect();
+            let slice = limits.slice(&mut real, settings.cut, settings.least)?;
+            let (slope, extra) = contour.slope(*u);
+            let rest = |j: usize| own[j] - real[j];
+            let behind = Behind::new(&slice, rest, slope * slope, extra);
+            Ok((slice, behind))
+        };
+        if std::ptr::eq(settings, &method.runs[0]) {
+            let count = levels.energies.len() as f64;
+            let front = (places.par_iter().step_by(SOME))
+                .map(|u| Ok(of_reactant(u)?.work(5.0 * count) + of_product(u)?.work(5.0 * count)));
+            let behind = (turned.par_iter().step_by(SOME))
+                .map(|place| Ok(of_behind(place)?.0.work(35.0 * count)));
+            let parts: Vec<f64> = front.chain(behind).collect::<Result<_, SiError>>()?;
+            if SOME as f64 * parts.iter().sum::<f64>() > method.most_work {
+                return Err(no_rate("the outgoing waves take too long for this model"));
+            }
+        }
+        let reactant: Vec<Slice> =
+            (places.par_iter().map(of_reactant)).collect::<Result<_, _>>()?;
+        let mut product: Vec<Slice> =
+            (places.par_iter().map(of_product)).collect::<Result<_, _>>()?;
+        let behind: Vec<(Slice, Behind)> =
+            (turned.par_iter().map(of_behind)).collect::<Result<_, _>>()?;
         let (slices, behind): (Vec<Slice>, Vec<Behind>) = behind.into_iter().unzip();
         product.extend(slices);
 
@@ -1115,9 +1638,12 @@ impl Grid {
             twelfth: step * step / 12.0,
             step,
             places,
-            root: step_across.sqrt(),
+            root: match is_flat {
+                true => step_across.sqrt(),
+                false => step_across,
+            },
             across,
-            angle,
+            axes,
             reactant,
             product,
             of_reactant,
@@ -1127,18 +1653,14 @@ impl Grid {
         })
     }
 
-    /// Number of multiplications for one level.
-    fn work(&self) -> f64 {
-        let cube = |own: &Slice| (own.len() as f64).powi(3);
-        let real = self.reactant.iter().chain(&self.product).map(cube);
-        let complex = self.product[self.places.len()..].iter().map(cube);
-        5.0 * real.sum::<f64>() + 30.0 * complex.sum::<f64>()
-    }
-
     fn widths(&self, levels: &ReactantLevels) -> Result<Widths, SiError> {
+        let within = self.within(levels.top);
         let parts: Vec<Mat<f64>> = (0..self.places.len())
             .into_par_iter()
-            .map(|i| self.on_slice(i, levels))
+            .map(|i| match within.contains(&i) {
+                true => self.on_slice(i, levels),
+                false => Mat::zeros(self.reactant[i].len(), levels.energies.len()),
+            })
             .collect();
         let numbers: Vec<usize> = (0..levels.energies.len()).collect();
         let sources: Vec<Result<Vec<Vec<f64>>, SiError>> = (numbers.par_iter())
@@ -1155,19 +1677,39 @@ impl Grid {
         })
     }
 
+    /// The slices in which the levels below `top` have more than the rounding error.
+    fn within(&self, top: f64) -> Range<usize> {
+        let own = |slice: &Slice| self.step * (2.0 * (slice.energies[0] - top).max(0.0)).sqrt();
+        let is_out = |decay: &mut f64, slice: &Slice| {
+            *decay += own(slice);
+            *decay > NOTHING
+        };
+        let lowest = |i: &usize| self.reactant[*i].energies[0];
+        let middle = (0..self.places.len())
+            .min_by(|i, k| lowest(i).total_cmp(&lowest(k)))
+            .unwrap_or(0);
+        let (mut right, mut left) = (0.0, 0.0);
+        let mut after = self.reactant[middle..].iter();
+        let after = after.position(|slice| is_out(&mut right, slice));
+        let mut before = self.reactant[..middle].iter();
+        let before = before.rposition(|slice| is_out(&mut left, slice));
+        let end = after.map_or(self.places.len(), |own| middle + own);
+        before.map_or(0, |own| own + 1)..end
+    }
+
     /// The levels of the reactant in the vibrations of its slice `i`, with a column for each.
     fn on_slice(&self, i: usize, levels: &ReactantLevels) -> Mat<f64> {
         let slice = &self.reactant[i];
         let mut parts = Mat::zeros(slice.len(), levels.energies.len());
-        if slice.energies[0] > levels.top + 2.0 * LID {
-            return parts;
-        }
-        let (sin, cos) = self.angle.sin_cos();
-        let places = self.across[slice.points.clone()].iter();
-        let places: Vec<[f64; 2]> = places
-            .map(|v| {
-                let u = self.places[i];
-                [u * cos - v * sin, u * sin + v * cos]
+        let columns = self.across[1].len();
+        let places = slice.window.places();
+        let places: Vec<Point> = places
+            .map(|place| {
+                let across = [
+                    self.across[0][place / columns],
+                    self.across[1][place % columns],
+                ];
+                self.axes.place([self.places[i], across[0], across[1]])
             })
             .collect();
         let values = levels.at(&places);
@@ -1457,9 +1999,10 @@ fn square_behind(inverse: &Mat<c64>, variable: &[c64]) -> c64 {
 impl Behind {
     fn new(slice: &Slice, rest: impl Fn(usize) -> c64, square: c64, extra: c64) -> Self {
         let n = slice.len();
+        let rest: Vec<c64> = slice.window.places().map(rest).collect();
         let of = |part: fn(c64) -> f64| {
             let weighted = Mat::from_fn(slice.vectors.nrows(), n, |j, k| {
-                part(rest(slice.points.start + j)) * slice.vectors[(j, k)]
+                part(rest[j]) * slice.vectors[(j, k)]
             });
             let mut product = Mat::zeros(n, n);
             let left = slice.vectors.transpose();
@@ -1497,38 +2040,4 @@ impl Behind {
         }
         matrix
     }
-}
-
-/// First and last column and row of the part of a map that hangs together with `from`.
-fn extent(map: &[Vec<bool>], from: [usize; 2]) -> Option<[usize; 4]> {
-    let inside = |[i, j]: [usize; 2]| map.get(i).and_then(|row| row.get(j)) == Some(&true);
-    if !inside(from) {
-        return None;
-    }
-    let mut seen: Vec<Vec<bool>> = map.iter().map(|row| vec![false; row.len()]).collect();
-    seen[from[0]][from[1]] = true;
-    let mut open = VecDeque::from([from]);
-    let mut extent = [from[0], from[0], from[1], from[1]];
-    while let Some([i, j]) = open.pop_front() {
-        extent = [
-            extent[0].min(i),
-            extent[1].max(i),
-            extent[2].min(j),
-            extent[3].max(j),
-        ];
-        let next = [
-            [i.wrapping_sub(1), j],
-            [i + 1, j],
-            [i, j.wrapping_sub(1)],
-            [i, j + 1],
-        ];
-        for place in next.into_iter().filter(|place| inside(*place)) {
-            let seen = &mut seen[place[0]][place[1]];
-            if !*seen {
-                *seen = true;
-                open.push_back(place);
-            }
-        }
-    }
-    Some(extent)
 }

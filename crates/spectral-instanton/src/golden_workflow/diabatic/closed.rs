@@ -16,7 +16,8 @@ use crate::nonadiabatic_lobatto::{mass_weighted, row_major, LobattoGoldenRate};
 /// higher one only the straight line through the hop is left.
 const HIGHEST: f64 = 0.2;
 
-/// For three or more coordinates, whose rate has nothing that shows what comes back.
+/// For three coordinates without a rate from the outgoing waves, and for more. Nothing shows what
+/// comes back there.
 const SENDS_BACK: &str = "the product turns up again behind the crossing, so a part of the system \
     comes back. The rate is that of the first pass, and nothing says how far it is from the exact \
     one. In known cases it was up to 1.33 times too high and up to 25 % too low";

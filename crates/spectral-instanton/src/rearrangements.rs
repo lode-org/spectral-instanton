@@ -3,6 +3,7 @@
 //! Atoms of one element trade places, and the structure may be reflected as well. The masses
 //! do not count, so the isotopes of an element are equal here.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use rgsafemath_core::{blue_norm2, exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
@@ -11,12 +12,24 @@ use crate::dft::AMU_TO_AU;
 use crate::error::SiError;
 use crate::linalg;
 
+mod beside;
+pub use beside::{Along, CountBeside, ImageBeside};
+
 /// Largest distance of an atom from the place that a rearrangement gives it, in bohr.
 /// Optimized structures are this far from exact.
 const SAME_PLACE: f64 = 0.1;
-/// The same distance for a minimum, where the energy decides, see [`SAME_WELL`]. A loose
+/// The same distance where the surfaces decide, see [`SAME_WELL`] and [`SAME_CROSSING`]. A loose
 /// optimization leaves a methyl group turned by up to 0.33 bohr.
 const NEAR_PLACE: f64 = 0.4;
+/// Largest change of the force of a state between a crossing point and its image where the two are
+/// one, in hartree/bohr. In 24 planar crossing points with the noise of real programs it was at most
+/// 1e-4 below 0.1 bohr. Two crossing points 0.02 bohr apart change the force by 1.6e-3 or more when
+/// the vibrations tell them apart.
+const SAME_CROSSING: f64 = 1.5e-3;
+/// Largest change of the Hessian by a rearrangement that takes a minimum to itself, over the
+/// Hessian. The second number is for each bohr that the rearrangement moves an atom. In 730 images of
+/// twelve symmetric molecules after a loose optimization the change was at most 0.73 of the sum.
+const SAME_HESSIAN: [f64; 2] = [0.03, 1.0];
 /// Largest energy of the image of a minimum on the harmonic surface of the minimum where the
 /// two are one, in hartree: 1 kcal/mol. A distance cannot tell a soft turn that an optimization
 /// has left from bonds of different length. The energy can: symmetric molecules after a loose
@@ -142,13 +155,32 @@ struct Image {
     /// Frequency of the way to the image. Where this way has several vibrations, each one counts
     /// with its share of the energy, and two wells have at most the levels of this one.
     frequency: f64,
+    /// Whether the image has another Hessian, so that it is another well whatever its energy is.
+    is_other: bool,
 }
 
 impl Image {
     const UNKNOWN: Self = Self {
         energy: f64::INFINITY,
         frequency: 0.0,
+        is_other: false,
     };
+
+    /// How far it is to the image, as the order in which wells are joined. A well with the same
+    /// Hessian is nearer than each one with another Hessian.
+    fn way(&self) -> [f64; 2] {
+        let same = if self.is_other {
+            f64::INFINITY
+        } else {
+            self.energy
+        };
+        [same, self.energy]
+    }
+
+    fn compare_way(&self, other: &Self) -> Ordering {
+        let [own, others] = [self.way(), other.way()];
+        (own[0].total_cmp(&others[0])).then(own[1].total_cmp(&others[1]))
+    }
 
     /// `ln` of the partition function of the two wells over that of one of them.
     ///
@@ -226,7 +258,7 @@ impl Well<'_> {
         if energy <= 0.0 {
             return Image {
                 energy,
-                frequency: 0.0,
+                ..Image::UNKNOWN
             };
         }
         let pushed: Vec<f64> = (force.chunks_exact(3).zip(self.masses))
@@ -235,6 +267,7 @@ impl Well<'_> {
         Image {
             energy,
             frequency: (0.5 * exact_sum_f64(&pushed) / energy).sqrt(),
+            is_other: false,
         }
     }
 
@@ -281,8 +314,11 @@ fn kept_by_reactant(
 /// is not symmetric then has images, which are wells too. An energy is that of one of them on the
 /// harmonic surface of the other, the larger one of both ways. It is zero for two that are the
 /// same and infinite when it is not known. The energies do not depend on the order of the atoms.
+/// Two in the first list can be different wells with nearly the same energy. Their Hessians show it,
+/// which are those of the `structure`.
 fn links_between(
     [kept, other]: &[Vec<(Rearrangement, Image)>; 2],
+    structure: &[f64],
     well: &Well<'_>,
 ) -> [Vec<Image>; 2] {
     let known = kept.iter().filter(|(_, image)| image.energy.is_finite());
@@ -300,12 +336,21 @@ fn links_between(
         Image {
             energy: there.energy.max(back.energy).max(0.0),
             frequency: there.frequency.max(back.frequency),
+            is_other: false,
         }
+    };
+    let mut same: HashMap<Rearrangement, bool> = HashMap::new();
+    let mut is_same = |one: &Rearrangement, other: &Rearrangement| {
+        let way = other.after_reverse_of(one);
+        *(same.entry(way)).or_insert_with_key(|way| has_same_hessian(way, structure, well.hessian))
     };
     let mut linked = Vec::new();
     let own =
         |wells: &'_ [(Rearrangement, Image)]| wells.iter().map(|(own, _)| own.clone()).collect();
-    let mut first = join(&mut linked, own(kept), |a, b| between(&mut images, a, b));
+    let mut first = join(&mut linked, own(kept), |a, b| Image {
+        is_other: !is_same(a, b),
+        ..between(&mut images, a, b)
+    });
     // The first well has none before it.
     if !first.is_empty() {
         first.remove(0);
@@ -324,7 +369,7 @@ fn join(
     open: Vec<Rearrangement>,
     mut between: impl FnMut(&Rearrangement, &Rearrangement) -> Image,
 ) -> Vec<Image> {
-    let nearer = |a: Image, b: Image| if b.energy < a.energy { b } else { a };
+    let nearer = |a: Image, b: Image| if b.compare_way(&a).is_lt() { b } else { a };
     let mut open: Vec<(Rearrangement, Image)> = (open.into_iter())
         .map(|own| {
             let ways = linked.iter().map(|last| between(last, &own));
@@ -335,7 +380,7 @@ fn join(
     let mut links = Vec::with_capacity(open.len());
     while !open.is_empty() {
         let next = (0..open.len())
-            .min_by(|&a, &b| open[a].1.energy.total_cmp(&open[b].1.energy))
+            .min_by(|&a, &b| open[a].1.compare_way(&open[b].1))
             .expect("an open well");
         let (last, image) = open.swap_remove(next);
         links.push(image);
@@ -347,11 +392,30 @@ fn join(
     links
 }
 
+/// Whether the Hessian stays the same in a rearrangement, as far as the distance of the image lets
+/// it. The distance is that of the structure and not of the minimum behind it: the Hessian belongs to
+/// the structure, and a loose optimization of a symmetric molecule changes both.
+fn has_same_hessian(operation: &Rearrangement, structure: &[f64], hessian: &[f64]) -> bool {
+    let turned = Turned::new(operation, structure);
+    let away = turned.step.chunks_exact(3).map(blue_norm2);
+    let [least, for_each_bohr] = SAME_HESSIAN;
+    let accepted = least + for_each_bohr * away.fold(0.0, f64::max);
+    turned.change_of_hessian(hessian) <= accepted * blue_norm2(hessian)
+}
+
 /// Logarithm of the most by which wells with these [links](links_between) have a larger partition
 /// function together than one of them. It is exact for two wells with the same vibrations and one
-/// coordinate between them. Each further one adds what it would add to a single one.
+/// coordinate between them. Each further one adds what it would add to a single one. A well with
+/// another Hessian adds at least itself.
 fn ln_of_wells(links: &[Image], beta: f64) -> f64 {
-    let own = |image: &Image| exp_certified(image.ln_of_both(beta)) - 1.0;
+    let own = |image: &Image| {
+        let more = exp_certified(image.ln_of_both(beta)) - 1.0;
+        if image.is_other {
+            more.max(1.0)
+        } else {
+            more
+        }
+    };
     let more: Vec<f64> = links.iter().map(own).collect();
     ln_certified(1.0 + exact_sum_f64(&more))
 }
@@ -387,16 +451,22 @@ pub struct EquivalentCrossings {
     pub count: usize,
     /// Those of them that the minimum has for certain. See [`Crossings::undecided_minimum`].
     pub certain: usize,
+    /// The others of the `count` that are so close to one of them that the vibrations reach both.
+    pub beside: Vec<ImageBeside>,
+}
+
+impl EquivalentCrossings {
+    /// What each of the crossing points counts in a rate, when the path is on the product for the
+    /// share `on_product` of the thermal time.
+    pub fn count_beside(&self, beta: f64, on_product: f64, along: Along) -> CountBeside {
+        beside::count_beside(&self.beside, beta, on_product, along)
+    }
 }
 
 /// The crossing points around one minimum.
 #[derive(Clone, Debug)]
 pub struct Crossings {
     pub kinds: Vec<EquivalentCrossings>,
-    /// Distance of the crossing point from the nearest image that counts as the same one although
-    /// [`rearrangements`] does not take it for it. Between these two limits it is open whether
-    /// there are two.
-    pub undecided_image: Option<f64>,
     /// Set when the minimum may be one without the symmetry that the count is for: the largest
     /// energy of an image that adds a crossing, on the harmonic surface of the minimum, in
     /// hartree. Infinite when only the structure beside the minimum has the symmetry.
@@ -437,9 +507,16 @@ impl Crossings {
         kind.count as f64 / self.wells as f64
     }
 
-    /// The largest energy between two neighbors of the minima that count as one.
+    /// For a test whose surfaces break the symmetry of the equal atoms.
+    #[cfg(test)]
+    pub(crate) fn forget_other_wells(&mut self) {
+        self.links = Default::default();
+    }
+
+    /// The largest energy between two neighbors of the minima that count as one. Infinite when one
+    /// of them is another well for certain.
     pub fn largest_link(&self) -> f64 {
-        let energies = self.links[0].iter().map(|image| image.energy);
+        let energies = self.links[0].iter().map(|image| image.way()[0]);
         energies.fold(0.0, f64::max)
     }
 
@@ -566,6 +643,29 @@ impl<'a> Turned<'a> {
         blue_norm2(&left)
     }
 
+    /// The largest change of the force of a state between the structure and its image, against the
+    /// same state in both.
+    fn change_of_forces(&self, states: &CrossingStates<'_>) -> f64 {
+        let [reactant, product] = [0, 1].map(|state| self.change_of_slope(states, state, state));
+        reactant.max(product)
+    }
+
+    /// Size of the difference between a row-major Hessian of the structure and its image.
+    fn change_of_hessian(&self, hessian: &[f64]) -> f64 {
+        let n = self.step.len();
+        let transposed = |matrix: &[f64]| -> Vec<f64> {
+            (0..n * n).map(|k| matrix[k % n * n + k / n]).collect()
+        };
+        let rows = |matrix: &[f64]| -> Vec<f64> {
+            (matrix.chunks_exact(n))
+                .flat_map(|row| self.there(row))
+                .collect()
+        };
+        let image = transposed(&rows(&transposed(&rows(hessian))));
+        let change: Vec<f64> = image.iter().zip(hessian).map(|(a, b)| a - b).collect();
+        blue_norm2(&change)
+    }
+
     /// Whether the rearrangement counts as one that keeps both states, and the largest change of
     /// the force of a state over this force. `None` when it makes other states without a doubt. It
     /// can also exchange the reactant with the product, as in a transfer between two equal halves.
@@ -591,6 +691,33 @@ impl<'a> Turned<'a> {
     }
 }
 
+/// How an image of a crossing point differs from it.
+enum OtherPlace {
+    Same,
+    Beside(ImageBeside),
+    Far,
+}
+
+impl OtherPlace {
+    /// `masses` are those of the atoms of the crossing point.
+    fn new(
+        operation: &Rearrangement,
+        crossing: &[f64],
+        masses: &[f64],
+        states: &CrossingStates<'_>,
+    ) -> Self {
+        let away = distance(&operation.apply(crossing, None), crossing);
+        if away >= NEAR_PLACE {
+            return Self::Far;
+        }
+        if Turned::new(operation, crossing).change_of_forces(states) < SAME_CROSSING {
+            return Self::Same;
+        }
+        let image = ImageBeside::new(operation, away, crossing, masses, states);
+        image.map_or(Self::Same, Self::Beside)
+    }
+}
+
 /// The crossing points around one minimum that are rearrangements of the one at `crossing`.
 ///
 /// A rearrangement that keeps the minimum takes the crossing point to one that the same well
@@ -607,9 +734,8 @@ pub fn equivalent_crossings(
     states: CrossingStates<'_>,
 ) -> Result<Crossings, SiError> {
     let own = rearrangements(elements, None, crossing);
-    let mut images: Vec<(Vec<f64>, f64, usize)> = Vec::new();
+    let mut images: Vec<(&Rearrangement, f64, usize)> = Vec::new();
     let mut found: Vec<EquivalentCrossings> = Vec::new();
-    let mut undecided_image: Option<f64> = None;
     let (structure, minimum, hessian) = well;
     let well = Well {
         minimum,
@@ -621,15 +747,10 @@ pub fn equivalent_crossings(
         .map(|(operation, image)| (operation, image.energy))
         .collect();
     for (operation, energy) in &kept {
-        let image = operation.apply(crossing, None);
-        let away = distance(&image, crossing);
-        if (SAME_PLACE..2.0 * SAME_PLACE).contains(&away) {
-            undecided_image = Some(undecided_image.map_or(away, |nearest| nearest.min(away)));
-        }
-        let known = images.iter_mut().find(|(other, ..)| {
-            let mut turned = image.clone();
-            rgmin::align_rigid(&mut turned, other, None, [false; 3]);
-            distance(&turned, other) < 2.0 * SAME_PLACE
+        let known = images.iter_mut().find(|(other, _, kind)| {
+            let between = operation.after_reverse_of(other);
+            let place = OtherPlace::new(&between, crossing, &found[*kind].masses, &states);
+            matches!(place, OtherPlace::Same)
         });
         if let Some((_, least, _)) = known {
             *least = least.min(*energy);
@@ -651,10 +772,25 @@ pub fn equivalent_crossings(
                 masses: there,
                 count: 0,
                 certain: 0,
+                beside: Vec::new(),
             });
         }
         found[kind].count += 1;
-        images.push((image, *energy, kind));
+        images.push((operation, *energy, kind));
+    }
+    for (kind, own) in found.iter_mut().enumerate() {
+        let first = images.iter().find(|(_, _, other)| *other == kind);
+        let Some((first, ..)) = first else { continue };
+        let others = images.iter().filter(|(other, ..)| other != first);
+        let places = others.map(|(other, ..)| {
+            let between = other.after_reverse_of(first);
+            OtherPlace::new(&between, crossing, &own.masses, &states)
+        });
+        let beside = places.filter_map(|place| match place {
+            OtherPlace::Beside(image) => Some(image),
+            _ => None,
+        });
+        own.beside = beside.collect();
     }
     if found.is_empty() {
         return Err(SiError::value("the structures have no atoms"));
@@ -702,9 +838,8 @@ pub fn equivalent_crossings(
     let energy = energy.fold(0.0, f64::max);
     Ok(Crossings {
         kinds: found,
-        undecided_image,
         undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(energy),
-        links: links_between(&near, &well),
+        links: links_between(&near, structure, &well),
         wells: wells(&same, kept.iter().map(|(operation, _)| *operation)),
         certain_wells: wells(&same, certain.map(|(operation, _)| *operation)),
         shared,
@@ -790,7 +925,7 @@ mod tests {
                 let known = (sum * part).ln();
                 let link = Image {
                     energy: energy(wells[0], wells[1]),
-                    frequency: 0.0,
+                    ..Image::UNKNOWN
                 };
                 let found = ln_of_wells(&vec![link; count - 1], 1.0);
                 let all = format!("{count} wells at {radius}: {found} {known}");
@@ -799,6 +934,44 @@ mod tests {
             }
         }
         assert_eq!(ln_of_wells(&[Image::UNKNOWN], 1.0), 2.0_f64.ln());
+    }
+
+    /// The place is symmetric, but one hydrogen atom is on another spring than the two others.
+    #[test]
+    fn a_well_with_another_hessian_counts_whole() {
+        let minimum = methoxy([(-0.7, 0.0), (-0.7, 120.0), (-0.7, 240.0)]);
+        let elements = elements();
+        let found = |spring: f64| {
+            let springs = [0.3, 0.3, spring, 0.3, 0.3];
+            let mut hessian = vec![0.0; 15 * 15];
+            for k in 0..15 {
+                hessian[16 * k] = springs[k / 3];
+            }
+            let well = Well {
+                minimum: &minimum,
+                hessian: &hessian,
+                masses: &[12.0, 16.0, LIGHT, LIGHT, LIGHT],
+            };
+            let kept = kept_by_reactant(&elements, &minimum, &well);
+            let [links, _] = links_between(&kept, &minimum, &well);
+            assert_eq!(links.len(), 5);
+            ln_of_wells(&links, 1000.0)
+        };
+        // Three wells, each with a mirror image that is the same.
+        assert!((found(0.4) - 3.0_f64.ln()).abs() < 1e-6);
+        assert!(found(0.301) < 1e-6);
+
+        // Stiff wells have more than one each.
+        let stiff = Image {
+            energy: 3.0,
+            frequency: 20.0,
+            is_other: false,
+        };
+        let other = Image {
+            is_other: true,
+            ..stiff
+        };
+        assert_eq!(ln_of_wells(&[other], 1.0), ln_of_wells(&[stiff], 1.0));
     }
 
     /// The other values are from second differences on 6001 points.
@@ -817,6 +990,7 @@ mod tests {
             let image = Image {
                 energy: height,
                 frequency: quantum,
+                is_other: false,
             };
             let found = image.ln_of_both(1.0);
             assert!(
@@ -829,6 +1003,7 @@ mod tests {
             let image = Image {
                 energy: height,
                 frequency: quantum,
+                is_other: false,
             };
             image.ln_of_both(1.0)
         };
@@ -886,7 +1061,11 @@ mod tests {
                 hessian: &hessian,
                 masses: &[LIGHT; 3],
             };
-            let [links, _] = links_between(&kept_by_reactant(&elements, &minimum, &well), &well);
+            let [links, _] = links_between(
+                &kept_by_reactant(&elements, &minimum, &well),
+                &minimum,
+                &well,
+            );
             let mut energies: Vec<f64> = links.iter().map(|image| image.energy).collect();
             // With the mirror image of each, which is the same one.
             assert_eq!(energies.len(), 11);
@@ -929,17 +1108,13 @@ mod tests {
     }
 
     #[test]
-    fn an_image_between_the_two_limits_is_undecided() {
-        let undecided = |height: f64| {
+    fn an_image_with_the_same_forces_is_the_same_crossing() {
+        let count = |height: f64| {
             let crossing = methoxy([(0.3, 0.0), (-0.9 - height, 150.0), (-0.9 + height, 210.0)]);
             let found = all_around([LIGHT; 3], &crossing);
-            (found.undecided_image, found.kinds[0].count)
+            found.kinds[0].count
         };
-        assert_eq!(undecided(0.0), (None, 3));
-        let (image, count) = undecided(0.08);
-        assert!((0.1..0.2).contains(&image.unwrap()), "{image:?}");
-        assert_eq!(count, 3);
-        assert_eq!(undecided(0.3), (None, 6));
+        assert_eq!([0.0, 0.08, 0.3].map(count), [3, 3, 6]);
     }
 
     /// The first hydrogen atom of the minimum is higher than the others, so only the mirror

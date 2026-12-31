@@ -73,7 +73,8 @@ use crate::nonadiabatic_lobatto::{
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
-    distance, equivalent_crossings, rearrangements, CrossingStates, Crossings, EquivalentCrossings,
+    distance, equivalent_crossings, rearrangements, Along, CountBeside, CrossingStates, Crossings,
+    EquivalentCrossings, Rearrangement,
 };
 use crate::potlibc::states::{Part, PotlibcStates, SecondOrder, StatesReader};
 use crate::potlibc::{PotlibcStatesConfig, SurfaceCharge};
@@ -596,6 +597,10 @@ pub struct ChannelRecord {
     pub masses_amu: Vec<f64>,
     /// Number of these crossing points around the minimum.
     pub equivalent_crossings: usize,
+    /// What they count in the rate, where some of them are so close together that the vibrations
+    /// reach more than one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crossings_in_rate: Option<f64>,
     /// Number of equal wells, with the one of the minimum, that share one of these crossing
     /// points. The rate has this share of what goes through it.
     pub wells_at_a_crossing: usize,
@@ -656,6 +661,8 @@ struct Solved {
     near_line: NearLine,
     /// Only `error` has it.
     fourth_orders: FourthOrders,
+    /// Both `log` and `error` have it.
+    beside: CountBeside,
     path: LobattoGoldenRate,
     /// `None` where the harmonic surfaces say nothing about the rate, and for a fixed energy.
     miss: Option<Miss>,
@@ -2450,7 +2457,10 @@ impl Molecule {
         coupling: f64,
     ) -> Result<f64, SiError> {
         let rate = self.classical(channel, beta, coupling)?;
-        Ok(rate.na_tst_rate * self.crossings.ways(channel.kind))
+        let on_product = 1.0 - start_share(channel.normal().1);
+        let beside = (channel.kind).count_beside(beta, on_product, Along::Classical);
+        let ways = self.crossings.ways(channel.kind) * exp_certified(beside.ln_each);
+        Ok(rate.na_tst_rate * ways)
     }
 
     /// Error of the logarithm of a rate for the parabolas around the wells that share a crossing
@@ -2867,6 +2877,7 @@ impl Molecule {
                     let miss = channel.miss(&checked);
                     let open = miss.map_or(0.0, Miss::log_error);
                     let errors = partition.rounding + left + noise.unwrap_or(0.0);
+                    let beside = channel.count_beside(&path, beta);
                     let line = check
                         .then(|| self.line_ratio(channel, &path, beta, &mut cost))
                         .flatten();
@@ -2877,7 +2888,8 @@ impl Molecule {
                     Ok(Solved {
                         log: path.log_rate_times_zr - partition.log - per_second + extra_turn
                             - of_bend.ln_factor
-                            - correction,
+                            - correction
+                            + beside.ln_each,
                         error: path
                             .error
                             .total()
@@ -2896,6 +2908,7 @@ impl Molecule {
                         passages: Passages::Averaged,
                         near_line,
                         fourth_orders: FourthOrders::default(),
+                        beside,
                         miss,
                         check: checked,
                         excess,
@@ -2957,7 +2970,7 @@ impl Molecule {
             solved.fourth_orders =
                 FourthOrders::new(&self.fourth_orders, &solved.near_line, beta, bend.is_some());
             let error = error + solved.near_line.ln_error() + solved.fourth_orders.ln_error;
-            let error = error + self.wells_error(beta);
+            let error = error + self.wells_error(beta) + solved.beside.ln_error;
             solved.error = (solved.error.map(|known| known + error)).filter(|sum| sum.is_finite());
             // The error of a rate whose molecule comes back stays unknown.
             if let Some(reach) = reach.as_ref().filter(|_| !solved.comes_back()) {
@@ -3019,6 +3032,7 @@ impl Molecule {
                 Some(_) if open_bends(&solved).is_some() || may_be_far => "approximate",
                 Some(_) if self.open_wells(&solved).is_some() => "approximate",
                 Some(_) if self.any_wells_may_meet(&solved) => "approximate",
+                Some(_) if open_beside(&solved) > WELLS_THAT_MEET => "approximate",
                 Some(_) if has_unknown_error(&solved) => "approximate",
                 Some(_) if misses(&solved, error) || self.is_far_from_integral(&solved) => {
                     "approximate"
@@ -3096,6 +3110,7 @@ impl Molecule {
                         log_internal: channel.log_internal_flux(&solved.path, beta)
                             - channel.log_bends(1, beta),
                         log_ratio_to_exact: solved.log_ratio_to_exact(),
+                        ln_each_beside: solved.beside.ln_each,
                         is_open: solved.near_line.has_wide_bend(),
                         path: solved.path,
                         channel,
@@ -3363,13 +3378,15 @@ impl Molecule {
                 });
                 let at_minimum = (flux.at.beta * self.zero_point_noise()).abs();
                 let loose = [at_minimum, left, noise.unwrap_or(0.0)];
+                let beside = channel.count_beside(&flux.path, flux.at.beta);
                 let rest = exact_sum_f64(&loose)
                     + near_line.ln_error()
                     + fourth_orders.ln_error
-                    + self.wells_error(flux.at.beta);
+                    + self.wells_error(flux.at.beta)
+                    + beside.ln_error;
                 let check = channel.check(&flux.path, flux.at.beta, &mut cost);
                 let mut solved = Solved {
-                    log: flux.at.log + ln_certified(2.0 * PI),
+                    log: flux.at.log + ln_certified(2.0 * PI) + beside.ln_each,
                     error: (flux.error())
                         .map(|error| error + rest)
                         .filter(|error| error.is_finite()),
@@ -3385,6 +3402,7 @@ impl Molecule {
                     passages: Passages::Averaged,
                     near_line,
                     fourth_orders,
+                    beside,
                     miss: None,
                     check,
                     excess,
@@ -3540,6 +3558,7 @@ impl Molecule {
                         && !large_bends(&solved)
                         && self.open_wells(&solved).is_none()
                         && !self.any_wells_may_meet(&solved)
+                        && open_beside(&solved) <= WELLS_THAT_MEET
                         && !rests_above(&solved)
                         && !is_unconfirmed(&solved)
                         && (total.measured.as_ref()).is_none_or(|sum| is_confirmed(&sum.rate))
@@ -4343,18 +4362,13 @@ impl Molecule {
             ));
         }
         let path = checks().map(|check| check.image).fold(0.0, f64::max);
-        let images = [
-            ("crossing point", self.crossings.undecided_image),
-            ("path", Some(path).filter(|image| *image > DOUBTFUL_PATHS)),
-        ];
-        for (what, image) in images {
-            if let Some(image) = image {
-                warnings.push(format!(
-                    "an image of the {what} is {image:.2} bohr away and counts as the same one: if \
-                     it is another one, the rate is up to twice as large"
-                ));
-            }
+        if path > DOUBTFUL_PATHS {
+            warnings.push(format!(
+                "an image of the path is {path:.2} bohr away and counts as the same one: if it is \
+                 another one, the rate is up to twice as large"
+            ));
         }
+        warnings.extend(self.beside_warning(solved));
         let nearest = self.crossings.undecided_sharing.as_ref();
         // Close to it in widths the image has its warning from the error of the wells.
         let is_far = |beta: f64| {
@@ -4395,6 +4409,37 @@ impl Molecule {
         warnings.extend(self.meeting_warning(coldest));
         warnings.extend(self.other_wells_warning(coldest));
         joined(warnings)
+    }
+
+    /// What a row says about a crossing point beside its own image.
+    fn beside_warning(
+        &self,
+        solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
+    ) -> Option<String> {
+        let kinds = solved.iter().flatten().zip(&self.crossings.kinds);
+        let known = kinds.filter_map(|(own, kind)| Some((own.as_ref().ok()?.beside, kind)));
+        let (beside, kind) = known.max_by(|(a, _), (b, _)| a.ln_error.total_cmp(&b.ln_error))?;
+        if beside.ln_error <= WELLS_THAT_ADD {
+            return None;
+        }
+        let away = (kind.beside.iter())
+            .map(|image| image.away)
+            .fold(f64::INFINITY, f64::min);
+        let all = 1 + kind.beside.len();
+        Some(match beside.counts {
+            Some([kink, smooth]) => format!(
+                "an image of the crossing point is only {away:.2} bohr away, and the vibrations reach \
+                 both. The {all} crossing points count as {kink:.2} in the rate when the surface of \
+                 the product has a kink between them, and as {smooth:.2} when it is smooth. The input \
+                 does not say which one is right: the rate has the first number, and the error has \
+                 {:.2} in ln k for the other one",
+                beside.ln_error
+            ),
+            None => format!(
+                "an image of the crossing point is only {away:.2} bohr away, and what both count \
+                 together is not known. The rate has {all} crossings and is up to {all} times too large"
+            ),
+        })
     }
 
     /// The rate takes the rigid motions out of the gradients. Without a word a net force would
@@ -4441,6 +4486,9 @@ impl Molecule {
             ChannelRecord {
                 masses_amu: kind.masses.clone(),
                 equivalent_crossings: kind.count,
+                crossings_in_rate: found
+                    .filter(|_| !kind.beside.is_empty())
+                    .map(|solved| kind.count as f64 * exp_certified(solved.beside.ln_each)),
                 wells_at_a_crossing: self.crossings.wells,
                 rate_per_s: found
                     .map(|solved| exp_certified(log_rate(solved)) * self.crossings.ways(kind))
@@ -4505,6 +4553,12 @@ fn open_bends(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> Optio
 fn large_bends(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
     let mut solved = solved.iter().flatten().flatten();
     solved.any(|own| own.fourth_orders.is_large())
+}
+
+/// The largest error of a rate for a crossing point beside its own image.
+fn open_beside(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> f64 {
+    let solved = solved.iter().flatten().flatten();
+    solved.map(|own| own.beside.ln_error).fold(0.0, f64::max)
 }
 
 /// Whether so much comes back in one of the channels that the first pass is no rate.
@@ -5023,7 +5077,9 @@ fn cold_paths<'a>(
                 .map_or(f64::NAN, |log| log(beta))
         };
         Ok(ThermalNode {
-            log: channel.log_internal_flux(&path, beta) + beta * zero_point,
+            log: channel.log_internal_flux(&path, beta)
+                + beta * zero_point
+                + channel.count_beside(&path, beta).ln_each,
             log_factor: channel.log_time_factor(&path, beta, coupling),
             error: path.error.total().unwrap_or(f64::INFINITY),
             noise: molecule.deviation_by_path(&path).unwrap_or(0.0),
@@ -5051,6 +5107,8 @@ pub(super) struct Crossed<'a> {
     pub log_internal: f64,
     /// `ln` of the instanton over the exact rate on the harmonic surfaces.
     pub log_ratio_to_exact: Option<f64>,
+    /// See [`CountBeside::ln_each`]. `log_rate` has it.
+    pub ln_each_beside: f64,
     /// Whether the error is not known, for a harmonic bend that is too wide or a lower well.
     pub is_open: bool,
 }
@@ -6892,8 +6950,12 @@ impl<'a> Channel<'a> {
     }
 
     /// Largest distance of an atom of the path from its place in an image of the path. The
-    /// images are those that leave the crossing point as it is.
-    fn farthest_image(&self, path: &LobattoGoldenRate) -> f64 {
+    /// images are those of the rearrangements that leave the crossing point as it is and `count`.
+    fn farthest_image(
+        &self,
+        path: &LobattoGoldenRate,
+        count: impl Fn(&Rearrangement) -> bool,
+    ) -> f64 {
         let orbit = &path.orbit;
         let points = [
             orbit.hop(),
@@ -6911,14 +6973,21 @@ impl<'a> Channel<'a> {
                 let mut places = operation.places.iter().zip(masses);
                 places.all(|(place, mass)| masses[*place] == *mass)
             })
+            .filter(|operation| count(operation))
             .map(|operation| distance(&operation.apply(&points, Some(masses)), &points))
             .fold(0.0, f64::max)
+    }
+
+    /// What each crossing point of the kind counts for a path.
+    fn count_beside(&self, path: &LobattoGoldenRate, beta: f64) -> CountBeside {
+        let on_product = 1.0 - path.orbit.tau() / beta;
+        self.kind.count_beside(beta, on_product, Along::Levels)
     }
 
     /// Refuses a path that is not as symmetric as its crossing point. It has an image with
     /// the same rate, which is not counted.
     fn require_symmetry(&self, path: &LobattoGoldenRate) -> Result<(), SiError> {
-        let image = self.farthest_image(path);
+        let image = self.farthest_image(path, |_| true);
         if image > TWO_PATHS {
             return Err(SiError::value(format!(
                 "the path has left the symmetry of the crossing point: an atom is {image:.2} bohr \
@@ -7225,7 +7294,13 @@ impl<'a> Channel<'a> {
         Check {
             held,
             quadratic,
-            image: self.farthest_image(path),
+            // The rate has the images beside the crossing point.
+            image: self.farthest_image(path, |own| {
+                self.kind
+                    .beside
+                    .iter()
+                    .all(|beside| beside.operation != *own)
+            }),
             elsewhere: self.elsewhere(path, beta),
             second: self.second_of(path, beta),
         }
@@ -9511,6 +9586,8 @@ mod tests {
     #[test]
     fn a_failed_measurement_of_the_noise_leaves_the_rate_unconfirmed() {
         let mut molecule = pyramid([LIGHT; 3], true);
+        // At this temperature the three crossing points meet, and that alone leaves a rate `approximate`.
+        molecule.crossings.kinds[0].beside.clear();
         let expected = molecule.thermal_row(4_000.0, 1e-4);
         let at_energy = molecule.energy_row(9.0, None, 1e-4);
         assert!(expected.noise_bar.is_none() && expected.ln_rate_error.is_some());
@@ -10213,7 +10290,7 @@ mod tests {
         well.energy = 0.0;
         let molecule = turning_engines(molecule);
         let elements = || molecule.elements.clone();
-        Molecule::new(
+        let mut molecule = Molecule::new(
             &molecule.masses_amu,
             (elements(), minimum, well),
             (
@@ -10223,7 +10300,11 @@ mod tests {
             ),
             molecule.engines,
         )
-        .unwrap()
+        .unwrap();
+        // These surfaces turn with the frame of one crossing point. A swap of two hydrogens changes
+        // the Hessian of their minimum by 18 %, and each image would count as another well.
+        molecule.crossings.forget_other_wells();
+        molecule
     }
 
     pub(super) fn in_opposite_orders() -> Molecule {
@@ -10254,7 +10335,9 @@ mod tests {
         assert!(warning.contains(orders), "{warning}");
         assert!(warning.contains("is at least 0.5"), "{warning}");
 
-        for molecule in [soft_product(), engines_of(|| pyramid([LIGHT; 3], false))] {
+        for mut molecule in [soft_product(), engines_of(|| pyramid([LIGHT; 3], false))] {
+            // The vibrations reach all three crossing points here, which has an error of its own.
+            molecule.crossings.kinds[0].beside.clear();
             let row = molecule.thermal_row(4_000.0, 1e-4);
             assert!(
                 row.ln_rate_error.unwrap() < CHOICE_OF_PATH,
@@ -10906,19 +10989,6 @@ mod tests {
     }
 
     #[test]
-    fn an_image_that_can_be_a_second_crossing_has_a_warning() {
-        let mut molecule = pyramid([LIGHT; 3], false);
-        assert_eq!(molecule.crossings.undecided_image, None);
-        molecule.crossings.undecided_image = Some(0.15);
-        let warning = molecule.thermal_row(8_000.0, 1e-4).warning.unwrap();
-        assert!(warning.contains("crossing point is 0.15 bohr"), "{warning}");
-        assert!(warning.contains("twice"), "{warning}");
-        let both = molecule.thermal_row(600.0, 1e-4).warning.unwrap();
-        assert!(both.contains("comes back"), "{both}");
-        assert!(both.contains("; an image of the crossing point"), "{both}");
-    }
-
-    #[test]
     fn a_minimum_that_may_not_be_symmetric_has_a_warning() {
         let row = |stretch: f64| {
             let mut minimum = shipped("minimum");
@@ -11049,6 +11119,7 @@ mod tests {
             passages: Passages::Averaged,
             near_line: NearLine::default(),
             fourth_orders: FourthOrders::default(),
+            beside: CountBeside::default(),
             miss: None,
             check: channel.check(&path, beta, &mut Cost::default()),
             excess: Excess::Small(0.0),
@@ -11285,7 +11356,9 @@ mod tests {
     fn the_rows_with_the_rotation_average_to_the_thermal_rate() {
         let temperature = 1500.0;
         let beta = 1.0 / (KB_HARTREE * temperature);
-        let molecule = pyramid([LIGHT, HEAVY, HEAVY], false).rotating(true);
+        // Three isotopes, so that no two crossing points beside each other share a count. It changes with
+        // the energy, and its mean is 1 % below the count at the temperature.
+        let molecule = pyramid([LIGHT, HEAVY, 3.016_049_28], false).rotating(true);
         let step = 4.0;
         let (mut flux, mut states) = (0.0, 0.0);
         for j in 0..30 {

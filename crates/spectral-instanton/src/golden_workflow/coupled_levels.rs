@@ -550,7 +550,7 @@ impl Places {
     }
 }
 
-/// The levels of a reactant in two coordinates with their functions.
+/// The levels of a reactant in two or three coordinates with their functions.
 pub(super) struct ReactantLevels {
     /// Above the minimum, in ascending order and below `top`.
     pub energies: Vec<f64>,
@@ -564,19 +564,25 @@ pub(super) struct ReactantLevels {
 }
 
 impl ReactantLevels {
-    /// The levels below `top` in about `most` functions.
+    /// The levels below `top` in the functions up to `limit` above the lowest one, but in at most
+    /// `most` of them.
     pub fn new(
         reactant: &Polynomial,
         masses: &[f64],
         minimum: &[f64],
         top: f64,
+        limit: Option<f64>,
         most: usize,
     ) -> Result<Self, SiError> {
         let hessian = row_major(&mass_weighted(&reactant.hessian(minimum), masses)?);
         let (_, directions) = linalg::eigh(&hessian, masses.len())?;
         let own = Vibrations::new([reactant, reactant], reactant, masses, minimum)?;
-        let area: f64 = own.frequencies.iter().product();
-        let mut limit = (2.0 * most as f64 * area).sqrt();
+        let volume: f64 = own.frequencies.iter().product();
+        let largest = match masses.len() {
+            2 => (2.0 * most as f64 * volume).sqrt(),
+            _ => (6.0 * most as f64 * volume).cbrt(),
+        };
+        let mut limit = limit.map_or(largest, |limit| limit.min(largest));
         let mut functions = own.functions(limit, most);
         while functions.len() > most {
             limit *= 0.98;
@@ -598,14 +604,14 @@ impl ReactantLevels {
     }
 
     /// The functions of the levels at `places`, in mass-weighted coordinates from the minimum. A
-    /// column for each level.
-    pub fn at(&self, places: &[[f64; 2]]) -> Mat<f64> {
+    /// column for each level. Two coordinates leave the third one zero.
+    pub fn at(&self, places: &[[f64; 3]]) -> Mat<f64> {
         let d = self.frequencies.len();
         let most = |i: usize| self.functions.iter().map(|own| own[i]).max().unwrap_or(0);
         let own: Vec<Vec<f64>> = (0..d)
             .map(|i| {
-                let along = |place: &[f64; 2]| {
-                    let parts = place.iter().enumerate();
+                let along = |place: &[f64; 3]| {
+                    let parts = place.iter().take(d).enumerate();
                     parts.map(|(j, x)| x * self.directions[j * d + i]).sum()
                 };
                 let values = places.iter().map(along);

@@ -37,13 +37,10 @@ impl Diabatic {
         (own.masses.len() == 1).then_some(own)
     }
 
-    /// Whether the outgoing waves can give the rate: two coordinates that both differ between the
-    /// states, one well of the reactant and no closed form.
+    /// Whether the outgoing waves can give the rate, when all coordinates differ between the states:
+    /// two or three of them, one well of the reactant and no closed form.
     pub(super) fn can_have_waves(&self) -> bool {
-        self.masses.len() == 2
-            && self.has_one_well()
-            && !self.is_harmonic()
-            && self.in_one_coordinate().is_none()
+        matches!(self.masses.len(), 2 | 3) && self.has_one_well() && !self.is_harmonic()
     }
 
     pub(super) fn waves(&self) -> Waves<'_> {

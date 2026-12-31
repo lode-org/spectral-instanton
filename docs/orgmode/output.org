@@ -210,7 +210,7 @@ A single direction across the orbit can be soft without a partner of equal curva
 
 =recommended= then has the plain or the uniform rate moved by =shift=, as =direction-integrated= or =uniform-direction-integrated=. With =uniform = false= it exists only on such a row. =ln_kappa= stays as it is. The bar grows by a quarter of the sizes of both parts of the shift, by their numerical error, and by =back_action=.
 
-Without the integral the rate stays, and one and a half times the sizes of both parts go into its bar: into =recommended.bar=, or into =stopping_bar.soft_direction= on a row that recommends no rate. A row is =uncertain= where these sizes add up to more than 0.5 and to more than the bar without them, or are not known. =warning= then says why there is no integral.
+Without the integral the rate stays, and one and a half times the sizes of both parts go into its bar: into =recommended.bar=, or into =stopping_bar.soft_direction= on a row that recommends no rate. A row is =uncertain= where these sizes add up to more than 0.5 and to more than the bar without them, or are not known. The same holds where the search for the direction itself fails. =warning= then says why there is no integral.
 
 A direction can also turn along the path, as where it bends one bond at one end of the orbit and another bond at the other end. No single coordinate holds it then, and there is no integral. The places still say how far the motion is from harmonic, so its size goes into the bar.
 

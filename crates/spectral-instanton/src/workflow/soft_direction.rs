@@ -190,7 +190,7 @@ pub(super) fn apply(row: &mut RateRecord) {
             leave_out(row, &mut own, &found);
         }
     }
-    if let (None, Some(reason), true) = (&own.found, &own.refusal, is_uniform_alone(row)) {
+    if let (None, Some(reason), true) = (&own.found, &own.refusal, is_harmonic(row)) {
         let text = format!(
             "this rate is uncertain: it takes every motion across the path as harmonic, and the \
              softest one could not be looked at: {reason}"
@@ -543,6 +543,23 @@ mod tests {
             let warning = row.warning.unwrap_or_default();
             assert!(warning.contains(says.unwrap_or("")) && warning.is_empty() == says.is_none());
             assert!(near(row.recommended.and_then(|best| best.bar), 0.4));
+        }
+    }
+
+    #[test]
+    fn a_plain_rate_whose_look_failed_is_uncertain() {
+        for (found, status) in [
+            (Err(SiError::runtime("the ring was lost")), UNCERTAIN),
+            (Ok(None), "ok"),
+        ] {
+            let mut row = with(self::found(false, 0.0, 0.0), None);
+            row.soft_direction = SoftDirection::new(found, UniformCalls::default(), true);
+            apply(&mut row);
+            assert_eq!(row.status, status);
+            let warned = row
+                .warning
+                .is_some_and(|text| text.contains("the ring was lost"));
+            assert_eq!(warned, status == UNCERTAIN);
         }
     }
 }

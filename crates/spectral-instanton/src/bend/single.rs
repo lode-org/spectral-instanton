@@ -1067,6 +1067,13 @@ fn measure<P: Pes>(
     Ok(())
 }
 
+/// The place beside the nearest one that shows the error of the number of beads. A side
+/// that lost every ring between the orbit and a first place far out has none.
+fn farther(places: &[Place]) -> Option<&Place> {
+    let far = places.iter().position(|place| place.fall() > 2.0)?;
+    places.get(far.max(1))
+}
+
 /// What a smaller ring says about the error of the number of beads. It goes to the
 /// nearest and to one farther place on each side.
 fn error_of_beads<P: Pes>(
@@ -1092,10 +1099,10 @@ fn error_of_beads<P: Pes>(
     let mut coarse = Valley::new(Bent::new(&mut ring, y, value, mode)?, value);
     let mut fine: Vec<Place> = Vec::new();
     for (way, places) in looks.iter().enumerate() {
-        let Some(far) = places.iter().position(|place| place.fall() > 2.0) else {
+        let Some(far) = farther(places) else {
             return Ok(None);
         };
-        for place in [&places[0], &places[far.max(1)]] {
+        for place in [&places[0], far] {
             let guess = coarse.bent.copied(&place.moved);
             // The same place has a length that goes with the root of the beads.
             coarse.go(way, place.r / finer.sqrt(), Some(guess))?;
@@ -1232,6 +1239,22 @@ mod tests {
         let places: Vec<&Place> = places.iter().collect();
         assert_eq!(shape.change(&places, true).expect("a sum"), None);
         assert!(shape.change(&places, false).expect("a sum").is_some());
+    }
+
+    #[test]
+    fn a_side_with_one_place_has_no_farther_one() {
+        let place = |action: f64| Place {
+            action,
+            ..Place::orbit()
+        };
+        let seen = |falls: &[f64]| {
+            let places: Vec<Place> = falls.iter().map(|fall| place(*fall)).collect();
+            farther(&places).map(Place::fall)
+        };
+        assert_eq!(seen(&[12.0]), None);
+        assert_eq!(seen(&[12.0, 14.0]), Some(14.0));
+        assert_eq!(seen(&[0.5, 1.5, 3.0, 5.0]), Some(3.0));
+        assert_eq!(seen(&[0.5, 1.5]), None);
     }
 
     #[test]

@@ -1665,7 +1665,7 @@ k = \frac{1}{Z_R} \int_0^\infty\!\! d\tau' \int_0^\infty\!\! d\tau''\, W(\tau', 
 W = \frac{\sqrt{2 \pi}\, |\Delta_{RB} \Delta_{BP}|^2\, e^{-S}}{\sqrt{-S_{\tau\tau} \det(M - 1)}},
 \qquad \hbar = 1 .
 \]
-$S$ is the action of the path with these two times and $M$ its stability matrix. The paper takes the integral by steepest descent for a low bridge, from the exponent to first order around $\tau' = \tau'' = 0$ for a high one, and to second order for a formula that holds in both cases. The command finds the path at each node of a quadrature instead, 16 over the sum of the two times and 4 over their difference. The next order in $\hbar$ is in the rate too, for states from a file in the times and the positions, and for a molecule only in the time between the reactant and the product. The quadrature, the next order and the errors are not in the paper.
+$S$ is the action of the path with these two times and $M$ its stability matrix. The paper takes the integral by steepest descent for a low bridge, from the exponent to first order around $\tau' = \tau'' = 0$ for a high one, and to second order for a formula that holds in both cases. The command finds the path at each node of a quadrature instead, 16 over the sum of the two times and 4 over their difference. The next order in $\hbar$ is in the rate too, for states from a file in the times and the positions, and for a molecule of two atoms only in the time between the reactant and the product. A larger molecule has =harmonic_ratio_to_exact= of its outer two states in the error and not in the rate, for the reason given under [[*What an instanton misses][what an instanton misses]]. The quadrature, the next order and the errors are not in the paper.
 
 ** Where the formula ends
 The formula holds only as long as heat does not populate the bridge. The paper says so, and expects a mechanism of two steps at high temperature, with a rate from two ordinary golden rules and chemical kinetics. Then the paths stay on the bridge for as long as they can, and the integral over the time has no end of its own.
@@ -1763,7 +1763,7 @@ The limits were set on 4800 random molecules and checked on 2400 others: three h
 | =bridge_gap_kcal_mol=                   | Energy of the bridge over that of the hop of the path between the outer states.            |
 | =effective_coupling_cm1=                | The direct coupling of the outer states that has the same rate.                            |
 | =mean_bridge_time_fs=                   | Mean of $\tau' + \tau''$.                                                                  |
-| =error_parts=                           | =numerical=, =next_order=, =coupling= for the orders after the second one, =coupling_change= along the path, =quadratic_surfaces= of a molecule, =other_crossings= and =two_steps=. |
+| =error_parts=                           | =numerical=, =next_order=, =coupling= for the orders after the second one, =coupling_change= along the path, =quadratic_surfaces= of a molecule, =other_crossings= and =two_steps=. For a molecule of three or more atoms =numerical= has the ratio of the harmonic surfaces, and =next_order= is 0. With one linear structure and one bent one =next_order= has it. |
 | =engine_calls=                          | For a molecule with engines, the calls of this row.                                        |
 | =warning=, =refusal=, =wall_seconds=    | As in the other models.                                                                    |
 

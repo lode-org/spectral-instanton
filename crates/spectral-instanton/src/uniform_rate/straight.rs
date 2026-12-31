@@ -94,6 +94,7 @@ fn straight_orbit<P: Pes>(
             certify: CertifyOptions {
                 strict: true,
                 jacobi_flow: false,
+                feast_hill: false,
             },
             curvature: ColdCurvature::Surface,
             ..options()

@@ -66,7 +66,7 @@ use crate::pes::{
 use crate::quad::gauss_jacobi_rule;
 use crate::rigid::RigidSymmetry;
 use crate::step_error::Orbit;
-use crate::uniform_rate::{known_saddle, OwnOrbit};
+use crate::uniform_rate::{crossover_beta_of, known_saddle, OwnOrbit};
 use crate::{linalg, spectral, ColdSystem, KB_DEFAULT};
 
 /// Start of every refusal of an integral over a soft mode next to the
@@ -402,6 +402,10 @@ impl Pes for Counted<'_> {
         self.pes.check_orbit(at)
     }
 
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.pes.lengthen_steps(x, v)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.pes.shorten_a_mixed_step()
     }
@@ -556,15 +560,23 @@ const NOISE_STEPS: usize = 3;
 /// to no more than one, and they do not shrink. The steps of a ring that still
 /// moves add up, also where they shrink slowly or not at all for a while. Steps
 /// of an old factor can have changing signs, but shrink fast.
+///
+/// The first step of a new factor takes back what steps of an old one left. It
+/// corrects them, and nothing is noisy. Only the step after it, also of a new
+/// factor, tells whether the ring still moves.
 #[derive(Default)]
 pub(crate) struct Steps {
     taken: Vec<Vec<f64>>,
+    /// How many of the last steps came from a factor of their own.
+    fresh: usize,
 }
 
 impl Steps {
     /// Whether noise ends the search with `step`, of which `largest` is the
-    /// largest component in bohr.
-    pub(crate) fn end_in_noise(&mut self, step: Vec<f64>, largest: f64) -> bool {
+    /// largest component in bohr. `fresh` says that its factor is the one of the
+    /// ring that it starts from.
+    pub(crate) fn end_in_noise(&mut self, step: Vec<f64>, largest: f64, fresh: bool) -> bool {
+        self.fresh = if fresh { self.fresh + 1 } else { 0 };
         if !(largest < NOISE) {
             self.taken.clear();
             return false;
@@ -580,7 +592,10 @@ impl Steps {
             longest = longest.max(dot(step, step));
             sum.iter_mut().zip(step).for_each(|(s, v)| *s += v);
         }
-        self.taken.len() == NOISE_STEPS && dot(&sum, &sum) <= longest && 4.0 * length > longest
+        self.fresh >= 2
+            && self.taken.len() == NOISE_STEPS
+            && dot(&sum, &sum) <= longest
+            && 4.0 * length > longest
     }
 
     /// `ring`, where the search ended, as it was before its last step. That step
@@ -985,6 +1000,7 @@ impl<'p, P: Pes> Ring<'p, P> {
                 let (step, _) = sector.solve(&factor, &rhs, &[0.0; RIGID]);
                 (self.largest(&step) < SHRINKS * before).then_some((sector, factor, step))
             });
+            let fresh = again.is_none();
             let (sector, factor, step) = match again {
                 Some(again) => again,
                 None => {
@@ -1004,7 +1020,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             if largest < settled {
                 return Ok(y);
             }
-            if steps.end_in_noise(step, largest) {
+            if steps.end_in_noise(step, largest, fresh) {
                 self.at_rest.push(steps.unsettled(&y, 0.0));
                 return Ok(y);
             }
@@ -1049,10 +1065,13 @@ impl<'p, P: Pes> Ring<'p, P> {
     /// modes otherwise.
     ///
     /// Where noise ended the search for `y`, `noise` takes in what its last step
-    /// changed.
+    /// changed. A ring that is no first-order saddle only shows where the integral
+    /// ends. Its weight is in no rate, so its noise is not either.
     fn weight(&mut self, y: &[f64], frame: &Frame, held: bool) -> Result<Weight, SiError> {
         let weight = self.weight_of(y, frame, held)?;
-        if let Some((before, _)) = self.before_last_step(y) {
+        let counts = weight.require_index_one().is_ok();
+        let unsettled = self.before_last_step(y).filter(|_| counts);
+        if let Some((before, _)) = unsettled {
             let kept = self.kept.take();
             let change = self.weight_of(&before, frame, held)?.over(&weight).abs();
             self.noise = self.noise.max(change);
@@ -1210,7 +1229,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             if largest < STATIONARY {
                 return Ok(y);
             }
-            if steps.end_in_noise(step, largest) {
+            if steps.end_in_noise(step, largest, true) {
                 self.at_rest.push(steps.unsettled(&y, 0.0));
                 return Ok(y);
             }
@@ -1273,7 +1292,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             for (v, s) in y.iter_mut().zip(&step) {
                 *v += s;
             }
-            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest);
+            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest, fresh);
             if largest < 1e-7 || noisy {
                 if noisy {
                     self.unsettled = Some(steps.unsettled(&y, 0.0));
@@ -1369,6 +1388,33 @@ impl Pair {
         !self.plane.is_empty()
             && width > 0
             && (self.share(&other.plane, width)).is_ok_and(|share| share > 0.5)
+    }
+
+    /// The pair that moves all of three beads along two of the `width` coordinates.
+    #[cfg(test)]
+    pub(crate) fn along(width: usize, axes: [usize; 2]) -> Self {
+        let beads = 3;
+        let mut plane = vec![0.0; beads * width * 2];
+        for bead in plane.chunks_exact_mut(width * 2) {
+            for (column, axis) in axes.into_iter().enumerate() {
+                bead[2 * axis + column] = (beads as f64).sqrt().recip();
+            }
+        }
+        Self { beads, plane }
+    }
+
+    /// The share of the mass-weighted `mode` of one geometry that lies in this pair at
+    /// every bead, from 0 to 1.
+    pub(crate) fn holds(&self, mode: &[f64]) -> f64 {
+        let length = mode.iter().map(|v| v * v).sum::<f64>();
+        let beads = self.plane.chunks_exact(2 * mode.len().max(1));
+        let shares = beads.flat_map(|bead| {
+            [0, 1].map(|column| {
+                let along = bead.iter().skip(column).step_by(2);
+                along.zip(mode).map(|(a, b)| a * b).sum::<f64>().powi(2)
+            })
+        });
+        shares.sum::<f64>() / length
     }
 
     /// The eigenvalue and the vectors of this pair on the ring of `sector`. `root` has
@@ -2029,12 +2075,43 @@ fn direction(angle: f64, offset: f64) -> [f64; 2] {
 
 /// Straight ring of `n` beads from the cosines of the orbit.
 fn straight_beads<P: Pes>(ring: &mut Ring<'_, P>, orbit: &Orbit) -> Result<Vec<f64>, SiError> {
+    let start = beads_on(ring, orbit)?;
+    ring.relax(start)
+}
+
+/// The beads of a ring on `orbit`.
+fn beads_on<P: Pes>(ring: &Ring<'_, P>, orbit: &Orbit) -> Result<Vec<f64>, SiError> {
     let mut start = Vec::with_capacity(ring.n * ring.d);
     for j in 0..ring.n {
         let x = orbit.at(PI * (j as f64 + 0.5) / ring.n as f64)?;
         start.extend(x.iter().zip(&ring.root).map(|(x, r)| x * r));
     }
-    ring.relax(start)
+    Ok(start)
+}
+
+/// By how much the orbit of a ring of `n` beads swings wider than the true one at
+/// `ratio = β/β_c`, close to the crossover. Such a ring crosses over at a higher
+/// temperature, where `β_c` is smaller by `sin(x)/x` with `x = π/2n`, and the swing of
+/// an orbit grows as `√(β/β_c - 1)`. Newton's steps from a start that is far too narrow
+/// end in the saddle, or on the same orbit half a period later, where rings of two
+/// sizes no longer match.
+fn widening(n: usize, ratio: f64) -> f64 {
+    if !(ratio > 1.0) {
+        return 1.0;
+    }
+    let x = PI / (2 * n) as f64;
+    ((ratio * x / x.sin() - 1.0) / (ratio - 1.0)).sqrt()
+}
+
+/// Moves the beads of `y` away from their mean by the factor `scale`.
+fn widen(y: &mut [f64], d: usize, scale: f64) {
+    let n = (y.len() / d) as f64;
+    for a in 0..d {
+        let mean = y.iter().skip(a).step_by(d).sum::<f64>() / n;
+        for v in y.iter_mut().skip(a).step_by(d) {
+            *v = mean + scale * (*v - mean);
+        }
+    }
 }
 
 /// [`straight_beads`] with the eigenvalue and the vectors of `pair`, or of the
@@ -2447,8 +2524,11 @@ struct Unbent<'p, P: Pes> {
 }
 
 impl<'p, P: Pes> Unbent<'p, P> {
-    fn new(mut ring: Ring<'p, P>, orbit: &Orbit) -> Result<Self, SiError> {
-        let y = straight_beads(&mut ring, orbit)?;
+    /// `ratio` is `β/β_c` of `orbit`.
+    fn new(mut ring: Ring<'p, P>, orbit: &Orbit, ratio: f64) -> Result<Self, SiError> {
+        let mut start = beads_on(&ring, orbit)?;
+        widen(&mut start, ring.d, widening(ring.n, ratio));
+        let y = ring.relax(start)?;
         let rigid = orthonormal(&ring.generators(&y), RIGID)?;
         let blocks = ring.blocks(&y)?;
         Ok(Self {
@@ -2572,6 +2652,7 @@ pub(crate) fn estimated_shifts<P: Pes>(
 ) -> Result<Vec<Candidate>, SiError> {
     require_molecule(system)?;
     let saddle = known_saddle(pes, system, saddle)?;
+    let ratio = beta / crossover_beta_of(&saddle)?;
     let free = turns_freely(pes, system, &saddle)?;
     let mut stiffest = saddle.values.iter().fold(0.0_f64, |a, v| a.max(*v));
     for end in [0.0, PI] {
@@ -2586,7 +2667,7 @@ pub(crate) fn estimated_shifts<P: Pes>(
     let n = (0.5 * beta * stiffest.sqrt() / ESTIMATE_STEP)
         .ceil()
         .max(8.0) as usize;
-    let mut fine = Unbent::new(thrifty_ring(pes, system, beta, n, free), orbit)?;
+    let mut fine = Unbent::new(thrifty_ring(pes, system, beta, n, free), orbit, ratio)?;
     let pairs = bends_of(&fine.sector, &fine.ring.root)?;
     if pairs.len() == 1 && !lone {
         return Ok(Vec::new());
@@ -2603,7 +2684,7 @@ pub(crate) fn estimated_shifts<P: Pes>(
 
     let mut coarse = found.iter().any(|(.., swing)| swing.is_ok()).then(|| {
         let m = (ESTIMATE_COARSE * n as f64).ceil() as usize;
-        Unbent::new(thrifty_ring(pes, system, beta, m, free), orbit)
+        Unbent::new(thrifty_ring(pes, system, beta, m, free), orbit, ratio)
     });
     let mut candidates = Vec::with_capacity(found.len());
     for (pair, eigenvalue, swing) in found {
@@ -4156,9 +4237,22 @@ mod tests {
             let mut steps = Steps::default();
             for k in 0..12 {
                 let step = 5e-6 * ratio.powi(k);
-                assert!(!steps.end_in_noise(vec![step], step.abs()), "{ratio} {k}");
+                assert!(
+                    !steps.end_in_noise(vec![step], step.abs(), true),
+                    "{ratio} {k}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn a_new_factor_that_corrects_an_old_one_is_no_noise() {
+        let mut steps = Steps::default();
+        for (step, fresh) in [(4e-3, false), (1.5e-3, false), (-5e-3, true)] {
+            assert!(!steps.end_in_noise(vec![step], step.abs(), fresh), "{step}");
+        }
+        // The next step of a new factor is as long again: that is noise.
+        assert!(steps.end_in_noise(vec![4e-3], 4e-3, true));
     }
 
     #[test]
@@ -4182,9 +4276,13 @@ mod tests {
         assert!(stretch_at_rest(&mut surface, 0.01).is_err());
     }
 
+    /// Force and curvature of a first spring that makes the triangle a saddle.
+    const UNSTABLE: fn(f64) -> [f64; 2] = |u| [-0.1 * u, -0.1];
+
     /// The noise that each of two weights counts, of the ring of a noisy search
-    /// or of one that was found before it without noise.
-    fn noise_of_two_weights(of_the_noisy_ring: bool) -> [f64; 2] {
+    /// or of one that was found before it without noise. The noisy search has the
+    /// first spring of `last`.
+    fn noise_of_two_weights(of_the_noisy_ring: bool, last: fn(f64) -> [f64; 2]) -> [f64; 2] {
         let x = [
             [0.0; 3],
             [SIDE, 0.0, 0.0],
@@ -4199,9 +4297,8 @@ mod tests {
             molecule: true,
             periodic: false,
         };
-        // A saddle, unstable along the first spring.
         let mut surface = Triangle {
-            slope: |u| [-0.1 * u, -0.1],
+            slope: UNSTABLE,
             noise: 0.0,
             calls: 0,
         };
@@ -4218,7 +4315,8 @@ mod tests {
         let frame = ring.frame(quiet.clone(), plane).expect("frame");
 
         ring.surface().noise = 1e-7;
-        let noisy = ring.relax(start).expect("a saddle");
+        ring.surface().slope = last;
+        let noisy = ring.relax(start).expect("a ring at rest");
         let y = if of_the_noisy_ring { noisy } else { quiet };
         [true, false].map(|held| {
             ring.noise = 0.0;
@@ -4229,13 +4327,18 @@ mod tests {
 
     #[test]
     fn the_last_step_of_a_noisy_search_counts_in_every_weight_of_its_ring() {
-        let noise = noise_of_two_weights(true);
+        let noise = noise_of_two_weights(true, UNSTABLE);
         assert!(noise.iter().all(|noise| *noise > 1e-12), "{noise:?}");
     }
 
     #[test]
     fn the_last_step_of_a_noisy_search_does_not_count_for_another_ring() {
-        assert_eq!(noise_of_two_weights(false), [0.0; 2]);
+        assert_eq!(noise_of_two_weights(false, UNSTABLE), [0.0; 2]);
+    }
+
+    #[test]
+    fn a_minimum_that_ends_the_integral_adds_no_noise() {
+        assert_eq!(noise_of_two_weights(true, |u| [0.1 * u, 0.1]), [0.0; 2]);
     }
 
     #[test]
@@ -4844,6 +4947,57 @@ mod tests {
             .chunks_exact(8)
             .map(|b| f64::from_le_bytes(b.try_into().expect("eight bytes")))
             .collect()
+    }
+
+    /// The swings are those of the rings of H + CH4 at 0.3 % below the crossover, by that
+    /// of the true orbit.
+    #[test]
+    fn a_small_ring_swings_wider_than_the_true_orbit() {
+        for (n, swing) in [(9, 1.664), (7, 1.996)] {
+            let wider = widening(n, 1.0 / 0.997);
+            assert!((wider / swing - 1.0).abs() < 0.03, "{n}: {wider}");
+        }
+        assert!((widening(128, 1.2) - 1.0).abs() < 1e-3);
+        let mut beads = [1.0, 5.0, 3.0, 5.0];
+        widen(&mut beads, 2, 1.5);
+        assert_eq!(beads, [0.5, 5.0, 3.5, 5.0]);
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_bend_is_estimated_right_up_to_the_crossover() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let mut pes = CbePes::open_located().expect("libcbe");
+        let x_ts = saddle_of_cbe();
+        let masses = masses();
+        let e_ts = pes.evaluate(&x_ts, 1, 18, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        let mut saddle = None;
+        let modes = known_saddle(&mut pes, &system, &mut saddle).expect("saddle");
+        let beta_c = crossover_beta_of(&modes).expect("crossover");
+        for below in [3e-3, 1e-3, 1e-4] {
+            let beta = beta_c / (1.0 - below);
+            let straight = Straight::solve(&mut pes, &system, beta).expect("straight orbit");
+            let found =
+                estimated_shifts(&mut pes, &system, beta, &straight.orbit, &mut saddle, true)
+                    .expect("the pairs");
+            let [only] = &found[..] else {
+                panic!("{below}: {} pairs", found.len());
+            };
+            let (shift, error) = only.shift.clone().expect("an estimate");
+            // The whole integral gives -0.0926 at 0.3 %.
+            assert!((shift + 0.083).abs() < 0.001, "{below}: {shift}");
+            assert!((shift + 0.0926).abs() < error, "{below}: {error}");
+        }
     }
 
     /// At 45 K the bend of T + CH4 has `λ = -3.4e-7` and another pair 3.2e-7.

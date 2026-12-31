@@ -170,6 +170,15 @@ added to it. The path that goes round twice has its pole at \(\rho=2\). It is
 only in \(\pi\rho/\sin\pi\rho\), and from \(\rho=1.5\) on the correction is
 \(\Gamma\) of the orbit itself on the uniform rate.
 
+*The reactants are taken off at the temperature of each orbit.* \(g\) and
+\(\Gamma_\mathrm{top}\) are those of the path less \(\Gamma\) of the reactants at the
+same \(\beta\). At one energy the first order belongs to the orbit of that energy, and
+its period is \(\beta\) of that orbit and not of the row. A vibration that the path and
+the reactants share then cancels at every energy, and does not change the rate.
+Taken off once, at \(\beta\) of the row, it leaves its change between the two
+temperatures. On a barrier with eight stretches of 3000 cm⁻¹ beside it, that take no part,
+this made \(\ln\kappa\) up to 0.08 too high at 600 K.
+
 *The push of the zero-point energy counts once.* \(\Gamma\) contains the push of the
 orbit to another energy, \(h'^2/2W''\). The uniform rate can hold the same term as
 \(s=\tilde h^2/4A\) ([derivation](uniform-crossover.md)), where a mode across the path
@@ -187,6 +196,32 @@ changes with temperature, which the symmetric barrier does not test.
 | 12, 0.5 | −0.10 to −0.27 | 0.027 | 0.021 |
 | 7, −1 | −0.08 to −0.23 | 0.021 | 0.018 |
 | 30, 0.3 | −0.04 to −0.09 | 0.004 | 0.003 |
+
+## Stiff vibrations across the path
+
+Let \(X\) be the vibrations in which the path never moves, by symmetry those that are not
+totally symmetric. They enter through their determinant alone, whose change along the path
+is a force \(f_X=\tfrac12S^{(3)}G_X\) on it. With \(X\) integrated for every path, the
+effective action \(S+\tfrac12\ln\det S''_{XX}\) is stationary on another path \(q^*\).
+There \(\nabla S+f_X=0\), and the curvature is \(S''+D\) with
+\(D=\tfrac12S^{(4)}G_X-\tfrac12S^{(3)}G_XG_XS^{(3)}\).
+
+The first order has \(f_X\) and \(D\) once. For stiff vibrations that change much along the
+path its terms are large and cancel. `anharmonic.stiff_vibrations` is the rest,
+
+\[
+B=\bigl[W_D(q^*)-W(q_0)\bigr]
+-\bigl[\tfrac12f_XGf_X+f_XG(f-f_X)-\tfrac12\operatorname{Tr}GD\bigr],
+\]
+
+with the orbit \(q_0\), the plain rate \(W\) about a path, the whole force \(f\) of first
+order, and the second bracket as `stiff_first_order`. \(B\) has no first order, so nothing
+counts twice. Without such vibrations it is absent, and it is dropped below 0.01.
+
+\(q^*\) is found by turning the force on in steps. Where that does not end in a path of the
+same index there is no corrected rate. The bar takes a quarter of \(|B|\) for what the term
+leaves out: the change of \(f_X\) beyond \(D\), and the products of \(X\) with the other
+modes. That quarter is a rounded guess.
 
 ## When it does not hold
 
@@ -223,8 +258,12 @@ is not recommended:
 The values are \(\ln k\) less the exact one. The correction makes six of the seven
 better. The push is below 0.1 on both models and does not tell them apart. On
 H + CH\(_4\) at 100 K a path integral on the same surface is 0.97 ± 0.3 below the
-first order. There the size of the correction, 0.90, is above the limit. None of the
-second-order terms that were calculated explains these gaps.
+first order. There the size of the correction, 0.90, is above the limit.
+
+The table is without \(B\) of the section on stiff vibrations. With it the first model is
+−0.05, +0.01 and +0.07 from the exact value at 150, 125 and 100 K, and at 100 K \(B\) is
+above the limit of 0.5, so there is no corrected rate. The gaps of the second model stay,
+and nothing that was calculated explains them.
 
 **A soft bend in the cold.** Four more models, from 150 to 60 K with \(T_c=341\) K, tested
 this with a rule that was fixed beforehand. The correction failed. On the model with the
@@ -240,14 +279,14 @@ without the correction for the recommended rate:
 
 | \(T\) (K) | without the correction | with it | bar |
 |---|---|---|---|
-| 500 | +0.250 | −0.008 | 0.32 |
-| 256 | +0.124 | −0.006 | 0.26 |
-| 228 | −0.006 | −0.011 | 0.26 |
-| 200 | −0.254 | +0.008 | 0.36 |
-| 185 | −0.009 | +0.038 | 0.49 |
-| 170 | −0.097 | +0.085 | 0.49 |
-| 120 | −0.462 | −0.458 | 0.50 |
-| 100 | −0.110 | −0.256 | 0.37 |
+| 500 | +0.250 | −0.009 | 0.29 |
+| 256 | +0.124 | +0.005 | 0.24 |
+| 228 | −0.006 | +0.004 | 0.24 |
+| 200 | −0.254 | +0.028 | 0.34 |
+| 185 | −0.009 | +0.062 | 0.48 |
+| 170 | −0.097 | +0.112 | 0.47 |
+| 120 | −0.161 | −0.282 | 0.49 |
+| 100 | −0.108 | −0.253 | 0.36 |
 
 At 21 of 33 temperatures no part is above the limits, and the exact value is inside
 the bar at all 21. From 120 K down the recommended rate holds \(s\), and the

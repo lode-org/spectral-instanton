@@ -111,8 +111,9 @@ pub(super) fn highest(known: Option<Level>, rows: &[RateRecord]) -> Option<Level
 }
 
 /// Say on every row below the crossover that nobody looked at the other side of the
-/// barrier or at the curvature of the path, which both take the same walk. `known` is
-/// whether the level of the reactants is.
+/// barrier or at the curvature of the path, which both take the same walk. A row with
+/// `path_coupling` has the curvature in its bar. `known` is whether the level of the
+/// reactants is.
 pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut [RateRecord]) {
     // Both sides of that barrier lie at zero.
     if config.pes.kind() == "eckart" {
@@ -138,8 +139,10 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
         }
         let check = row.resonance.as_ref();
         let refusal = check.and_then(|check| check.refusal.clone());
+        // Where it was refused the row says so itself.
+        let curved = row.path_coupling.is_some();
         if check.is_some_and(|check| check.ends.is_some()) {
-            if let Some(refusal) = refusal {
+            if let Some(refusal) = refusal.filter(|_| !curved) {
                 row.warn(&format!(
                     "how strongly the path over the barrier is curved was not looked at. Where it \
                      is, this rate can be too low, and the bar does not contain that. The rate \
@@ -151,11 +154,16 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
         let how = refusal.map_or(how.to_string(), |refusal| {
             format!("The path to both sides was refused: {refusal}")
         });
+        let curvature = if curved {
+            ""
+        } else {
+            "How strongly the path is curved was not looked at either. Where it is, this rate can \
+             be too low, and the bar does not contain that. "
+        };
         row.warn(&format!(
             "the lowest level on both sides of the barrier was not looked at. Where {than}, this \
              rate has energies at which nothing can react and is too high, and the bar does not \
-             contain that. How strongly the path is curved was not looked at either. Where it \
-             is, this rate can be too low, and the bar does not contain that. {how}"
+             contain that. {curvature}{how}"
         ));
     }
 }
@@ -193,8 +201,11 @@ pub struct LevelBar {
     pub orbits: Option<f64>,
     /// What the bar of the level itself changes.
     pub level: Option<f64>,
-    /// Size of the first order of `[anharmonic]`, which this rate leaves out.
+    /// Size of the first order of `[anharmonic]`, which this rate leaves out. It is
+    /// `anharmonic.correction` alone, because other parts of the bar are held against it.
     pub first_order: Option<f64>,
+    /// Size of `anharmonic.stiff_vibrations`, which this rate leaves out too.
+    pub stiff_modes: Option<f64>,
 }
 
 pub(super) const CSV_COLUMNS: [&str; 10] = [
@@ -450,8 +461,11 @@ fn orbit_of(row: &RateRecord) -> (Option<OwnOrbit>, Result<Reach, &'static str>)
     }
     let own = row.uniform.as_ref().and_then(|uniform| uniform.own);
     let gaussian = row.formula == Some(RateFormula::Gaussian);
+    // The bar of that rate has the whole of what the bend moves it by.
+    let same_shape = (row.straightening.as_ref()).is_some_and(|bend| bend.same_shape);
     let whole = match formula {
         Some(Formula::Plain | Formula::Uniform) if gaussian => Ok(Reach::Gaussian),
+        Some(Formula::BendIntegrated) if gaussian && same_shape => Ok(Reach::Gaussian),
         Some(Formula::Plain | Formula::Uniform) => Err("the plain rate was refused"),
         _ => Err(
             "the rate is integrated over a mode across the orbit, and the energies of the \
@@ -627,27 +641,28 @@ fn apply(
         orbits: Some(energies.rest.orbits),
         level: Some(moved),
         first_order: None,
+        stiff_modes: None,
     };
     if energies.shift != 0.0 {
-        summary.bar.first_order = row
-            .anharmonic
-            .as_mut()
-            .and_then(anharmonic::AnharmonicSummary::leave_out);
+        (summary.bar.first_order, summary.bar.stiff_modes) = (row.anharmonic.as_mut())
+            .map_or((None, None), anharmonic::AnharmonicSummary::leave_out);
     }
     summary.orbits_at = energies.orbits_at;
     summary.refusal = energies.refusal;
     let Some(best) = &mut row.recommended else {
         return;
     };
+    let left_out = summary.bar.first_order.unwrap_or(0.0) + summary.bar.stiff_modes.unwrap_or(0.0);
     best.bar = best
         .bar
-        .map(|bar| bar + energies.rest.total() + moved + summary.bar.first_order.unwrap_or(0.0));
+        .map(|bar| bar + energies.rest.total() + moved + left_out);
     if energies.shift != 0.0 {
         best.ln_kappa += energies.shift;
         if energies.shift.abs() >= VISIBLE {
             best.reason = format!(
-                "only energies from {} up count here, which moves the {} rate by {:.2}. That one \
-                 was the choice because {}",
+                "only energies from {} up count here, each with the factor that its wave has \
+                 beside the barrier. Together this moves the {} rate by {:.2}. That one was the \
+                 choice because {}",
                 name(summary.from_path),
                 best.formula.name(),
                 energies.shift,

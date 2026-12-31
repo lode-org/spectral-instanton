@@ -1,11 +1,14 @@
-//! Sealed cold-ladder checkpoint, SICD version 13.
+//! Sealed cold-ladder checkpoint, SICD version 15.
 //!
-//! This file is the prefix checkpoint for versions 2, 11 and 13.
+//! This file is the prefix checkpoint for versions 2, 11, 13 and 15.
 //! Version 2 resumes on Chirp with a zero amplitude, in the ladder header
 //! and in each rate body. Version 11 stores the time map, the amplitude mode,
 //! and its coefficient in both places. Version 13 adds
-//! [`ColdRate::continuum_estimate`] to each row. Versions 3 through 10, 12 and 14 are
-//! the ladder codec in `cold`.
+//! [`ColdRate::continuum_estimate`] to each row, and version 15
+//! [`ColdRate::linear`].
+//! Bit 1 of the Jacobi-flow flag is [`CertifyOptions::feast_hill`].
+//! A byte of 0 or 1 resumes on the dense Hill default.
+//! Versions 3 through 10, 12, 14 and 16 are the ladder codec in `cold`.
 //!
 //! The file is little-endian. Twelve header bytes are the magic `SICD`, the
 //! version `u32`, and the ISO-HDLC CRC-32 of those version bytes followed by
@@ -33,7 +36,9 @@ use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::newton::{KrylovSolver, LinearResidual, NewtonIterate, StepMetric};
 
 const SICD_MAGIC: &[u8; 4] = b"SICD";
-const SICD_VERSION: u32 = 13;
+const SICD_VERSION: u32 = 15;
+/// Files with the continuum estimate that don't say whether the orbit is straight.
+const SICD_VERSION_CONTINUUM: u32 = 13;
 /// Files with the time map and the amplitude, without the continuum estimate.
 const SICD_VERSION_REPRESENTATION: u32 = 11;
 /// Develop files. They carry Chirp, no amplitude byte, and a zero coefficient.
@@ -109,7 +114,7 @@ pub fn write_cold_ladder_checkpoint(
 /// Read a sealed ladder and refuse a file that does not match the caller.
 ///
 /// The result is the stored prefix. Stations that were not written are not
-/// solved here. A truncated file, a wrong magic, a version besides 2, 11 or 13, or
+/// solved here. A truncated file, a wrong magic, a version besides 2, 11, 13 or 15, or
 /// a checksum off the version word and the payload is
 /// [`SiError::Runtime`]. A different digest is [`CheckpointRefusal::Model`].
 /// A different system or option value is [`CheckpointRefusal::System`].
@@ -287,6 +292,15 @@ impl Put {
             }
         }
     }
+    fn opt_flag(&mut self, value: Option<bool>) {
+        match value {
+            None => self.u8(0),
+            Some(value) => {
+                self.u8(1);
+                self.flag(value);
+            }
+        }
+    }
     fn bytes(&mut self, value: &[u8]) -> Result<(), SiError> {
         let n = u64::try_from(value.len())
             .map_err(|_| SiError::runtime("a checkpoint byte string does not fit"))?;
@@ -343,6 +357,13 @@ impl<'a> Get<'a> {
         match self.u8()? {
             0 => Ok(None),
             1 => Ok(Some(self.f64()?)),
+            _ => Err(SiError::runtime("cold checkpoint optional was not 0 or 1")),
+        }
+    }
+    fn opt_flag(&mut self) -> Result<Option<bool>, SiError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.flag()?)),
             _ => Err(SiError::runtime("cold checkpoint optional was not 0 or 1")),
         }
     }
@@ -449,21 +470,24 @@ fn open_sealed(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
     let (version, payload) = framed(bytes)?;
     if !matches!(
         version,
-        SICD_VERSION_HISTORICAL | SICD_VERSION_REPRESENTATION | SICD_VERSION
+        SICD_VERSION_HISTORICAL
+            | SICD_VERSION_REPRESENTATION
+            | SICD_VERSION_CONTINUUM
+            | SICD_VERSION
     ) {
-        return Err(refuse_version(version, "2, 11, or 13"));
+        return Err(refuse_version(version, "2, 11, 13, or 15"));
     }
     Ok((version, payload))
 }
 
-/// Ladder files use versions 3 through 10, 12 and 14. Versions 2, 11 and 13
-/// are this module's prefix layout, so a ladder reader refuses them.
+/// Ladder files use versions 3 through 10, 12, 14 and 16. Versions 2, 11, 13 and
+/// 15 are this module's prefix layout, so a ladder reader refuses them.
 pub(super) fn open_ladder(bytes: &[u8]) -> Result<(u32, &[u8]), SiError> {
     let (version, payload) = framed(bytes)?;
-    if !matches!(version, 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 14) {
+    if !matches!(version, 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 12 | 14 | 16) {
         return Err(refuse_version(
             version,
-            "3, 4, 5, 6, 7, 8, 9, 10, 12, or 14",
+            "3, 4, 5, 6, 7, 8, 9, 10, 12, 14, or 16",
         ));
     }
     Ok((version, payload))
@@ -585,11 +609,15 @@ fn fluctuation_from_tag(tag: u8) -> Result<ColdFluctuation, SiError> {
     }
 }
 
-pub(super) fn curvature_tag(curvature: ColdCurvature) -> u8 {
+pub(super) fn curvature_tag(curvature: ColdCurvature) -> Result<u8, SiError> {
     match curvature {
-        ColdCurvature::Surface => 0,
-        ColdCurvature::Carried => 1,
-        ColdCurvature::Interpolated => 2,
+        ColdCurvature::Surface => Ok(0),
+        ColdCurvature::Carried => Ok(1),
+        ColdCurvature::Interpolated => Ok(2),
+        ColdCurvature::Products => Ok(3),
+        ColdCurvature::Secant(_) => Err(SiError::value(
+            "the secant curvature schedule is cold_ln_kappa_with_curvature",
+        )),
     }
 }
 
@@ -598,6 +626,7 @@ fn curvature_from_tag(tag: u8) -> Result<ColdCurvature, SiError> {
         0 => Ok(ColdCurvature::Surface),
         1 => Ok(ColdCurvature::Carried),
         2 => Ok(ColdCurvature::Interpolated),
+        3 => Ok(ColdCurvature::Products),
         _ => Err(SiError::runtime("cold checkpoint curvature tag is unknown")),
     }
 }
@@ -664,11 +693,17 @@ fn write_identity(
     out.flag(options.slope_rung);
     out.u8(determinant_tag(options.determinant));
     out.flag(options.certify.strict);
-    out.flag(options.certify.jacobi_flow);
+    // Bit 0 is the Jacobi-flow gate. Bit 1 is `feast_hill`. Older files
+    // stored a 0 or 1 flag, which keeps the dense Hill default.
+    let mut certify_gate = u8::from(options.certify.jacobi_flow);
+    if options.certify.feast_hill {
+        certify_gate |= 2;
+    }
+    out.u8(certify_gate);
     out.u8(fluctuation_tag(options.fluctuation));
     out.flag(options.estimate.fairgrieve_jepson);
     out.flag(options.principal_axes);
-    out.u8(curvature_tag(options.curvature));
+    out.u8(curvature_tag(options.curvature)?);
     if representation {
         write_representation(
             out,
@@ -1040,6 +1075,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         log_det,
         phase,
         log_rot,
+        linear: None,
         log_2sinh,
         b_int,
         residual_norm,
@@ -1077,6 +1113,7 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         map,
         amplitude_mode,
         amplitude,
+        at_nodes: Default::default(),
     };
     require_stored_rate(&rate)?;
     Ok(rate)
@@ -1097,6 +1134,7 @@ fn encode_unchecked(
         out.u8(0);
         write_rate_body(&mut out, rate, true)?;
         out.opt_f64(rate.continuum_estimate);
+        out.opt_flag(rate.linear);
     }
     Ok(out.bytes)
 }
@@ -1131,7 +1169,16 @@ fn decode(
     let slope_rung = inp.flag()?;
     let determinant = determinant_from_tag(inp.u8()?)?;
     let strict = inp.flag()?;
-    let jacobi_flow = inp.flag()?;
+    // Bit 0 is the Jacobi-flow gate. Bit 1 is `feast_hill`. A 0 or 1 byte
+    // from versions 2, 11, 13 and 15 keeps the dense Hill default.
+    let certify_gate = inp.u8()?;
+    if certify_gate & !0b11 != 0 {
+        return Err(SiError::runtime(
+            "cold checkpoint certify gate was not 0, 1, 2, or 3",
+        ));
+    }
+    let jacobi_flow = certify_gate & 1 != 0;
+    let feast_hill = certify_gate & 2 != 0;
     let fluctuation = fluctuation_from_tag(inp.u8()?)?;
     let fairgrieve_jepson = inp.flag()?;
     let principal_axes = inp.flag()?;
@@ -1149,6 +1196,7 @@ fn decode(
         certify: CertifyOptions {
             strict,
             jacobi_flow,
+            feast_hill,
         },
         fluctuation,
         estimate: EstimatorOptions { fairgrieve_jepson },
@@ -1197,9 +1245,12 @@ fn decode(
         match inp.u8()? {
             0 => {
                 let mut rate = read_rate(&mut inp, version)?;
-                if version >= SICD_VERSION {
+                if version >= SICD_VERSION_CONTINUUM {
                     rate.continuum_estimate = inp.opt_f64()?;
                     require_stored_opt(rate.continuum_estimate)?;
+                }
+                if version >= SICD_VERSION {
+                    rate.linear = inp.opt_flag()?;
                 }
                 rows.push(rate);
             }
@@ -1256,6 +1307,7 @@ mod tests {
             && bits(left.det_bar, right.det_bar)
             && left.continuum_estimate.map(f64::to_bits)
                 == right.continuum_estimate.map(f64::to_bits)
+            && left.linear == right.linear
             && bits(left.orbit_bar, right.orbit_bar)
             && bits(left.roundoff_bar, right.roundoff_bar)
             && bits(left.symmetry_bar, right.symmetry_bar)
@@ -1369,6 +1421,7 @@ mod tests {
             log_det: -1.5,
             phase: 0.25,
             log_rot: -0.75,
+            linear: Some(true),
             log_2sinh: 0.5,
             b_int: 1.75,
             residual_norm: 1e-9,
@@ -1410,6 +1463,7 @@ mod tests {
             map: ColdMap::Plain,
             amplitude_mode: AmplitudeMode::Envelope,
             amplitude: 0.25,
+            at_nodes: Default::default(),
         }
     }
 
@@ -1422,6 +1476,7 @@ mod tests {
             certify: CertifyOptions {
                 strict: true,
                 jacobi_flow: true,
+                feast_hill: false,
             },
             fluctuation: ColdFluctuation::DtnPanels,
             estimate: EstimatorOptions {
@@ -1633,28 +1688,143 @@ mod tests {
             },
         ) {
             Err(SiError::Runtime(text))
-                if text == "cold checkpoint version 9 is not 2, 11, or 13" => {}
+                if text == "cold checkpoint version 9 is not 2, 11, 13, or 15" => {}
             other => return Err(SiError::runtime(format!("version returned {other:?}"))),
         }
         let _ = fs::remove_file(&path);
         Ok(())
     }
 
-    /// A version 11 file is a version 13 file without the last field of each
-    /// row. Its rate says that the estimate is not known.
+    /// Bit 1 of the Jacobi-flow flag is the FEAST Hill window.
+    /// A resume that asks for the dense spectrum is a system mismatch.
+    /// The displayed refusal is the checkpoint system check.
     #[test]
-    fn a_version_11_file_reads_without_the_continuum_estimate() -> Result<(), SiError> {
+    fn a_feast_hill_prefix_keeps_the_gate() -> Result<(), SiError> {
+        let masses = [1.0];
+        let x_ts = [0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let mut feast = ColdOptions {
+            certify: CertifyOptions {
+                strict: false,
+                jacobi_flow: false,
+                feast_hill: true,
+            },
+            ..ColdOptions::default()
+        };
+        let rate = sample_rate(Vec::new());
+        let path = path("feast-hill");
+        write_cold_ladder_checkpoint(
+            &system,
+            &[1.0],
+            ColdLadderRoute::Independent,
+            std::slice::from_ref(&rate),
+            &ColdCheckpoint {
+                path: &path,
+                model_digest: b"feast",
+                options: feast.reborrow(false),
+            },
+        )?;
+        let stored = match read_cold_ladder_checkpoint(
+            &system,
+            &[1.0],
+            ColdLadderRoute::Independent,
+            &ColdCheckpoint {
+                path: &path,
+                model_digest: b"feast",
+                options: feast.reborrow(false),
+            },
+        ) {
+            Ok(stored) => stored,
+            Err(err) => {
+                let _ = fs::remove_file(&path);
+                return Err(SiError::runtime(format!(
+                    "a feast_hill prefix did not round-trip: {err}"
+                )));
+            }
+        };
+        if !(stored.len() == 1 && same_rate(&stored[0], &rate)) {
+            let _ = fs::remove_file(&path);
+            return Err(SiError::runtime(
+                "a feast_hill prefix changed the stored rate",
+            ));
+        }
+        match read_cold_ladder_checkpoint(
+            &system,
+            &[1.0],
+            ColdLadderRoute::Independent,
+            &ColdCheckpoint {
+                path: &path,
+                model_digest: b"feast",
+                options: ColdOptions::default(),
+            },
+        ) {
+            Err(err @ SiError::Checkpoint(CheckpointRefusal::System))
+                if err.to_string() == "cold checkpoint is for a different system" => {}
+            other => {
+                let _ = fs::remove_file(&path);
+                return Err(SiError::runtime(format!(
+                    "a feast_hill prefix accepted a dense resume, got {other:?}"
+                )));
+            }
+        }
+        let _ = fs::remove_file(&path);
+        Ok(())
+    }
+
+    /// Version 15 keeps `feast_hill` in bit 1.
+    /// A byte of 0 or 1 still resumes on the dense Hill default.
+    #[test]
+    fn the_prefix_module_note_keeps_a_feast_byte_on_version_15() {
+        let header = include_str!("checkpoint.rs")
+            .split("use std::fs::{self, File, OpenOptions};")
+            .next()
+            .expect("checkpoint.rs keeps its import");
+        if header.contains("Version 13 stays.")
+            || header.contains(
+                "A byte of 0 or 1 from versions 2, 11 and 13 resumes on the dense Hill default.",
+            )
+        {
+            panic!("the prefix module note repeats the version 13 feast sentence");
+        }
+        if !header.contains("A byte of 0 or 1 resumes on the dense Hill default.") {
+            panic!("the prefix module note dropped the 0 or 1 dense resume");
+        }
+        if !header.contains("Bit 1 of the Jacobi-flow flag is [`CertifyOptions::feast_hill`].") {
+            panic!("the prefix module note dropped the version 15 feast bit");
+        }
+        if !header.contains("[`ColdRate::linear`].") {
+            panic!("the prefix module note dropped version 15");
+        }
+    }
+
+    /// A version 13 file is a version 15 file without the last field of each row,
+    /// and a version 11 file lacks the field before it too. Their rates say that
+    /// what is missing is not known.
+    #[test]
+    fn an_older_file_reads_without_the_fields_that_it_lacks() -> Result<(), SiError> {
         let mut rate = sample_rate(vec![sample_iterate(true)]);
         rate.continuum_estimate = None;
+        rate.linear = None;
         let path = path("v11");
         write_sample(&path, std::slice::from_ref(&rate))?;
         let bytes = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
         let (version, payload) = open_sealed(&bytes)?;
-        assert_eq!((version, payload.last()), (13, Some(&0)));
-        let older = seal_version(11, &payload[..payload.len() - 1]);
-        fs::write(&path, older).map_err(|err| SiError::runtime(format!("write: {err}")))?;
-        let stored = read_sample(&path)?;
-        assert!(stored.len() == 1 && same_rate(&stored[0], &rate));
+        assert_eq!((version, &payload[payload.len() - 2..]), (15, &[0, 0][..]));
+        for (version, missing) in [(13, 1), (11, 2)] {
+            let older = seal_version(version, &payload[..payload.len() - missing]);
+            fs::write(&path, older).map_err(|err| SiError::runtime(format!("write: {err}")))?;
+            let stored = read_sample(&path)?;
+            assert!(
+                stored.len() == 1 && same_rate(&stored[0], &rate),
+                "{version}"
+            );
+        }
         let _ = fs::remove_file(&path);
         Ok(())
     }
@@ -2152,6 +2322,7 @@ mod tests {
         let mut options = ColdOptions::default();
         let mut rate = sample_rate(Vec::new());
         rate.continuum_estimate = None;
+        rate.linear = None;
         let payload = encode_unchecked(
             b"model",
             &system,
@@ -2160,8 +2331,9 @@ mod tests {
             &[1.0],
             &[rate],
         )?;
-        // The tag of the absent continuum estimate follows the trace.
-        let trace = payload.len() - 9..payload.len() - 1;
+        // Two tags follow the trace: neither the continuum estimate nor whether
+        // the orbit is straight is known.
+        let trace = payload.len() - 10..payload.len() - 2;
         assert_eq!(&payload[trace.clone()], &0u64.to_le_bytes());
         let mut overflow = payload.clone();
         overflow[trace.clone()].copy_from_slice(&u64::MAX.to_le_bytes());

@@ -5,6 +5,7 @@
 //! minimum often reaches several crossing points that are rearrangements of the one in the
 //! file. The rate is the sum over them, and isotopes can make some of them different.
 
+mod bond_from_files;
 mod bridge_factor;
 mod engine_line;
 pub(super) mod third_state;
@@ -878,9 +879,22 @@ fn square_of(momentum: u32) -> f64 {
     f64::from(momentum) * (f64::from(momentum) + 1.0)
 }
 
-/// Refusal of an energy at which two atoms have no level, or their product no wave.
-fn no_state(state: &str) -> NoResult {
-    let reason = format!("the {state} has no state at this energy");
+/// Refusal of an energy at which the reactant of two atoms has no level.
+fn no_level() -> NoResult {
+    NoResult::new("no-rate", "the reactant has no state at this energy").closed()
+}
+
+/// Refusal of an energy at which the product of two atoms does not let their bond go. Its limit is
+/// `below` higher, or infinite where it was not reached.
+fn below_the_limit(below: f64) -> NoResult {
+    let limit = match below.is_finite() {
+        true => format!("{:.2} kcal/mol above this energy", below / KCAL_MOL),
+        false => "above every energy that was looked at".to_string(),
+    };
+    let reason = format!(
+        "the limit of the product, where its atoms are apart, is {limit}. Below it a product has \
+         separate levels or none, so there is no rate without a width"
+    );
     NoResult::new("no-rate", reason).closed()
 }
 
@@ -3063,6 +3077,7 @@ impl Molecule {
     ) -> (GoldenRecord, Vec<Crossed<'_>>) {
         let beta = 1.0 / (KB_HARTREE * temperature);
         let (record, mut crossed) = self.from_the_minimum(temperature, coupling, check);
+        let record = record.of_parabolas(self.only_parabolas());
         // Known from the calls of this row.
         let Some(well) =
             (self.lower.get().and_then(Option::as_ref)).filter(|well| well.counts(beta))
@@ -3553,9 +3568,27 @@ impl Molecule {
         rows.remove(0)
     }
 
-    /// The rows of these energies and angular momenta. The thermal paths of their lowest levels
-    /// belong to all of them, and the first row that needs one has its calls.
+    #[cfg(test)]
+    fn energy_row_on_the_surfaces(&self, energy_kcal_mol: f64, coupling: f64) -> EnergyRecord {
+        self.rows_on_the_surfaces([(energy_kcal_mol, None)], coupling)
+            .remove(0)
+    }
+
     pub fn energy_rows(
+        &self,
+        energies: impl IntoIterator<Item = (f64, Option<u32>)>,
+        coupling: f64,
+    ) -> Vec<EnergyRecord> {
+        let parabolas = self.only_parabolas();
+        (self.rows_on_the_surfaces(energies, coupling).into_iter())
+            .map(|row| row.of_parabolas(parabolas.clone()))
+            .collect()
+    }
+
+    /// The rows of these energies and angular momenta, with an error that holds for the surfaces of
+    /// the molecule. The thermal paths of their lowest levels belong to all of them, and the first
+    /// row that needs one has its calls.
+    fn rows_on_the_surfaces(
         &self,
         energies: impl IntoIterator<Item = (f64, Option<u32>)>,
         coupling: f64,
@@ -4175,8 +4208,10 @@ impl Molecule {
         };
         let (decay, log_density) = match at(bond, energy) {
             AtAnEnergy::Open(decay, log_density) => (decay, log_density),
-            AtAnEnergy::Closed { .. } => return Some(Err(no_state("product"))),
-            AtAnEnergy::BelowTheLevels(_) => return Some(Err(no_state("reactant"))),
+            AtAnEnergy::Closed { limit } => {
+                return Some(Err(below_the_limit(limit - energy - zero_point)));
+            }
+            AtAnEnergy::BelowTheLevels(_) => return Some(Err(no_level())),
             AtAnEnergy::Failed => return None,
         };
         let log_density = match log_density {
@@ -9701,7 +9736,7 @@ mod tests {
     /// Two atoms with a harmonic bond, and a product with a slope of the bond and a curvature
     /// that lets it fall apart. Lengths, slopes and curvatures count in the units of the
     /// oscillator with the quantum `omega`.
-    fn two_atoms(omega: f64, crossing: f64, slope: f64, curvature: f64) -> Molecule {
+    pub(super) fn two_atoms(omega: f64, crossing: f64, slope: f64, curvature: f64) -> Molecule {
         let masses = [LIGHT, 78.918_337_6];
         let reduced = masses[0] * masses[1] / (masses[0] + masses[1]) * AMU_TO_AU;
         let length = 1.0 / (reduced * omega).sqrt();
@@ -9750,7 +9785,8 @@ mod tests {
         let molecule = two_atoms(omega, 3.5, 2.0, -0.3);
         let mut instantons = 0;
         for (level, exact) in (1..).zip(exact) {
-            let row = molecule.energy_row(level as f64 * omega / KCAL_MOL, None, 1e-3 * omega);
+            let energy = level as f64 * omega / KCAL_MOL;
+            let row = molecule.energy_row_on_the_surfaces(energy, 1e-3 * omega);
             assert_eq!(row.status, "ok", "{row:?}");
             let exact = exact * 1e-6 * omega / AU_TIME_S;
             let distance = (exact / row.rate_per_s.unwrap()).ln();
@@ -9789,7 +9825,9 @@ mod tests {
     fn a_bond_above_its_crossing_has_the_interference() {
         let omega = 2000.0 * INVERSE_CM;
         let molecule = two_atoms(omega, 2.2, 1.2, 0.0);
-        let row = |quanta: f64| molecule.energy_row(quanta * omega / KCAL_MOL, None, 1e-3 * omega);
+        let row = |quanta: f64| {
+            molecule.energy_row_on_the_surfaces(quanta * omega / KCAL_MOL, 1e-3 * omega)
+        };
         let mut misses = Vec::new();
         for (level, exact) in (2..).zip([1.105_4, 1.314_9, 1.065_1, 0.143_9, -0.077_2]) {
             let row = row(f64::from(level));
@@ -10222,6 +10260,23 @@ mod tests {
             1.492_694_9,
             0.011_710_963,
         ])
+    }
+
+    /// The limit of the product is 19.10 kcal/mol above the minimum of the reactant.
+    #[test]
+    fn an_energy_below_the_limit_of_a_product_has_the_distance_to_it() {
+        let shape @ [deep, wide, bond, height, ..] =
+            [0.190_245, 1.331_23, 2.410_67, 0.024_706, 0.246_33, 0.0];
+        let molecule = falling_bond(shape);
+        let row = molecule.energy_row(5.0, None, 10.0 * INVERSE_CM);
+        let refusal = row.refusal.unwrap();
+        assert_eq!((row.status, refusal.kind.as_str()), ("refused", "no-rate"));
+        let start = "the limit of the product, where its atoms are apart, is ";
+        let below = refusal.reason.strip_prefix(start).unwrap();
+        let below: f64 = below.split(' ').next().unwrap().parse().unwrap();
+        let limit = deep * (1.0 - (-wide * (bond - 1.83)).exp()).powi(2) - height;
+        let expected = (limit - molecule.lowest_of_bond()) / KCAL_MOL - 5.0;
+        assert!((below - expected).abs() < 0.1, "{below} {expected}");
     }
 
     /// Two atoms with a Morse curve and a product that falls by an exponential, each with a bump of

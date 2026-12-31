@@ -161,10 +161,7 @@ fn mean_weight(levels: &[TurningLevel]) -> Option<Probability> {
 }
 
 /// What the bond has at an energy.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only the tests read the levels and the limit")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "only the tests read the level"))]
 pub(in super::super) enum AtAnEnergy {
     /// No level: this is the lowest one, and it is higher.
     BelowTheLevels(Level),

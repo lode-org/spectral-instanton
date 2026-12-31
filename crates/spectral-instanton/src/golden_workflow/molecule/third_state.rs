@@ -277,6 +277,9 @@ impl BridgedMolecule {
         let bound = self.molecule.bound_at_the_hop(beta, &crossed);
         let bound = bound.filter(|_| alone.is_some());
         reasons.extend(bound.iter().map(BoundProduct::warning));
+        // A row with a rate has this in its own warning.
+        let parabolas = self.molecule.only_parabolas().filter(|_| alone.is_some());
+        reasons.extend(parabolas.iter().filter(|_| row.refusal.is_some()).cloned());
         // With more atoms this is in the warning of the row.
         if self.molecule.modes() == 1 && bound.is_none() && row.ln_rate.is_some() {
             let mut cost = Cost::default();
@@ -301,7 +304,7 @@ impl BridgedMolecule {
             next_order,
             ..BridgeErrors::default()
         };
-        if row.refusal.is_some() && bound.is_none() {
+        if row.refusal.is_some() && bound.is_none() && parabolas.is_none() {
             errors.numerical = Some(WITHOUT_INTEGRAL);
         }
         let factor = match main {

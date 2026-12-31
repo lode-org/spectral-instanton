@@ -54,7 +54,7 @@ pub(crate) fn cbe_test_guard() -> std::sync::MutexGuard<'static, ()> {
     CBE_TEST_LOCK.lock().expect("CBE test lock")
 }
 
-// Pending rgpot #190/#192: DALTON_IN_ELECTRON_MASSES is not exported by rgpot 3.8.0.
+// Pending rgpot #190/#192: DALTON_IN_ELECTRON_MASSES is not exported by rgpot 4.1.1.
 pub const AMU: f64 = 1822.8885;
 pub const HESS_STEP: f64 = 1e-5;
 

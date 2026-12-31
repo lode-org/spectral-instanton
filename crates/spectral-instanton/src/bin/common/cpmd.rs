@@ -22,7 +22,7 @@ use spectral_instanton::{box_cell, con_box, SiError};
 
 pub const BOHR_PER_ANGSTROM: f64 = spectral_instanton::units::ANGSTROM_TO_BOHR;
 pub const HARTREE_PER_EV: f64 = spectral_instanton::units::EV_TO_HARTREE;
-// Pending rgpot #190/#192: DALTON_IN_ELECTRON_MASSES and ATOMIC_UNIT_OF_TIME_S are not exported by rgpot 3.8.0.
+// Pending rgpot #190/#192: DALTON_IN_ELECTRON_MASSES and ATOMIC_UNIT_OF_TIME_S are not exported by rgpot 4.1.1.
 pub const AMU_TO_AU: f64 = 1822.8885;
 pub const AU_TIME_S: f64 = 2.4188843265857e-17;
 const ORACLE_ATTEMPTS: usize = 3;
@@ -195,10 +195,11 @@ pub fn read_con_frames(path: &Path) -> Result<Vec<Con>, ConError> {
 
 /// One frame in the order `ConFrameWriter` emits.
 ///
-/// Component order is first-seen symbol order. Atom ids stay the indices of
-/// `con`. A later parse groups by that order and keeps the ids, masses, and
-/// per-axis masks. Two atoms of one symbol whose masses disagree are
-/// `ParseError::MassMismatch`, because a CON type has one mass.
+/// Component order is first-seen order of symbol and mass. Atom ids stay the
+/// indices of `con`. A later parse groups by that order and keeps the ids,
+/// masses, and per-axis masks. Isotopes of one symbol are types of their own. A
+/// mass of zero next to another mass of that symbol is
+/// `ParseError::MassMismatch`.
 fn con_frame(con: &Con, header: &str) -> Result<ConFrame, ConError> {
     let mut builder = ConFrameBuilder::new(con.box_a, con.angles_deg);
     builder.prebox_header(header);
@@ -1178,15 +1179,21 @@ mod tests {
     }
 
     #[test]
-    fn disagreeing_type_masses_are_a_typed_refusal() {
+    fn isotopes_keep_their_masses_and_a_missing_mass_is_a_typed_refusal() -> Result<(), ConError> {
         let mut con = grouped();
         con.symbols.push("H".into());
         con.positions_a.extend_from_slice(&[0.0, 0.0, 0.0]);
         con.fixed.push([false; 3]);
         con.masses_amu.push(2.0);
+        let dir = Scratch::new("isotopes");
+        let path = dir.0.join("isotopes.con");
+        write_con(&path, &con, "masses")?;
+        assert_host_match(&read_con(&path)?, &con);
+        *con.masses_amu.last_mut().unwrap() = 0.0;
         assert!(matches!(
-            write_con(Path::new("unused.con"), &con, "masses"),
+            write_con(&path, &con, "masses"),
             Err(ConError::Parse(ParseError::MassMismatch { .. }))
         ));
+        Ok(())
     }
 }

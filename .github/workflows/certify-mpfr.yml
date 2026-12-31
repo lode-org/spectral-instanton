@@ -86,10 +86,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y liblapack-dev libopenblas-dev cmake m4
-      - name: Install Rust 1.89.0
+      - name: Install Rust 1.91.1
         run: |
-          rustup toolchain install 1.89.0 --profile minimal --component clippy
-          rustup override set 1.89.0
+          rustup toolchain install 1.91.1 --profile minimal --component clippy
+          rustup override set 1.91.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: crates/spectral-instanton

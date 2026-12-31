@@ -251,7 +251,7 @@ def run_profile(
 ) -> subprocess.CompletedProcess[str]:
     command = [
         "cargo",
-        "+1.89.0",
+        "+1.91.1",
         "run",
         "--release",
         "--quiet",

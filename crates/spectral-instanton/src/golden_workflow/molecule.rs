@@ -2571,15 +2571,15 @@ impl Molecule {
         ))
     }
 
-    /// What a row says about other wells that a stiff vibration joins with the reactant.
-    fn tunneling_warning(&self, beta: f64) -> Option<String> {
+    /// What a row says about images of the minimum that count as other wells.
+    fn other_wells_warning(&self, beta: f64) -> Option<String> {
         let (error, energy) = self.crossings.ln_of_other_wells(beta);
         (error > WELLS_THAT_ADD).then(|| {
             format!(
                 "a swap of equal atoms or a reflection takes the minimum to another well, {:.1} \
-                 kcal/mol higher on its harmonic surface. A stiff vibration leads there, so both \
-                 wells together can have lower levels than one of them, and the rate is up to \
-                 {:.2} times too large. The error has {error:.2} in ln k for it",
+                 kcal/mol higher on its harmonic surface. The rate takes the two as separate, but \
+                 they are so close that it can be wrong by a factor of up to {:.2}. The error has \
+                 {error:.2} in ln k for it",
                 energy / KCAL_MOL,
                 exp_certified(error)
             )
@@ -4393,7 +4393,7 @@ impl Molecule {
             warnings.push(format!("{doubt} not symmetric, {error}"));
         }
         warnings.extend(self.meeting_warning(coldest));
-        warnings.extend(self.tunneling_warning(coldest));
+        warnings.extend(self.other_wells_warning(coldest));
         joined(warnings)
     }
 

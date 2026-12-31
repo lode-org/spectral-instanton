@@ -447,12 +447,13 @@ impl Crossings {
         ln_of_wells(&self.links[0], beta)
     }
 
-    /// The same for the wells near the reactant that do not count as it, with the energy of the one
-    /// that adds most. Two wells that do not know of each other have twice the partition function
-    /// of one and twice its crossings. A stiff vibration between them lowers their levels.
+    /// Error of the logarithm of the rate from the wells near the reactant that do not count as
+    /// it, with the energy of the one that adds most. The rate takes them as separate, so that two
+    /// have twice the partition function of one. They have more with a stiff vibration between
+    /// them, which lowers their levels, and less where they run into each other.
     pub fn ln_of_other_wells(&self, beta: f64) -> (f64, f64) {
         let more = self.links[1].iter().map(|image| {
-            let more = (image.ln_of_both(beta) - std::f64::consts::LN_2).max(0.0);
+            let more = (image.ln_of_both(beta) - std::f64::consts::LN_2).abs();
             (more, image.energy)
         });
         let all: Vec<(f64, f64)> = more.collect();

@@ -413,35 +413,59 @@ impl LooseModes {
     ///
     /// Such a rate is far below the crossover, where the zero-point part of a mode
     /// that is mostly quartic is the larger one. It is in here.
-    pub fn size_beside(&self, beta: f64, slope: &[f64], drop: Option<f64>) -> Result<f64, SiError> {
-        let moves: Vec<f64> = (self.all.values.iter().zip(&self.all.vectors))
-            .map(|(value, vector)| {
-                let parts = vector.iter().zip(slope).zip(&self.root);
-                if *value > 0.0 {
-                    parts.map(|((v, slope), root)| v * slope / root).sum()
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        let spreads: Vec<f64> = (moves.iter().zip(&self.all.values))
-            .map(|(along, value)| along * along / value.abs())
-            .collect();
-        let whole: f64 = spreads.iter().sum();
-        if !(whole > 0.0) {
-            return Err(SiError::runtime(
-                "no vibration moves the integrated coordinate",
-            ));
+    ///
+    /// With more than one slope in `slopes` the integral holds each of these coordinates.
+    pub fn size_beside(
+        &self,
+        beta: f64,
+        slopes: &[Vec<f64>],
+        drop: Option<f64>,
+    ) -> Result<f64, SiError> {
+        // What each coordinate has of its own beside the ones before it, in the thermal
+        // motion, so that their parts add up.
+        let mut held: Vec<Vec<f64>> = Vec::new();
+        for slope in slopes {
+            let mut moves: Vec<f64> = (self.all.values.iter().zip(&self.all.vectors))
+                .map(|(value, vector)| {
+                    let parts = vector.iter().zip(slope).zip(&self.root);
+                    if *value > 0.0 {
+                        parts.map(|((v, slope), root)| v * slope / root).sum()
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            for before in &held {
+                let part = self.together(&moves, before) / self.together(before, before);
+                moves
+                    .iter_mut()
+                    .zip(before)
+                    .for_each(|(v, b)| *v -= part * b);
+            }
+            if !(self.together(&moves, &moves) > 0.0) {
+                return Err(SiError::runtime(
+                    "no vibration moves the integrated coordinate",
+                ));
+            }
+            held.push(moves);
         }
         let share = |mode: &Mode| {
             let own = mode.at.iter().flatten();
             let modes = own.clone().count() as f64;
-            1.0 - own.map(|&k| spreads[k]).sum::<f64>() / whole / modes
+            let spread = |moves: &[f64], k: usize| moves[k] * moves[k] / self.all.values[k].abs();
+            let taken = held.iter().map(|moves| {
+                let whole = self.together(moves, moves);
+                own.clone().map(|&k| spread(moves, k)).sum::<f64>() / whole / modes
+            });
+            1.0 - taken.sum::<f64>()
         };
-        let shift: f64 = (moves.iter().zip(&self.pull).zip(&self.all.values))
-            .map(|((along, pull), value)| along * pull / value)
-            .sum();
-        let left = self.quartic + 2.0 * shift * shift / whole;
+        let shifts = held.iter().map(|moves| {
+            let shift: f64 = (moves.iter().zip(&self.pull).zip(&self.all.values))
+                .map(|((along, pull), value)| along * pull / value)
+                .sum();
+            2.0 * shift * shift / self.together(moves, moves)
+        });
+        let left = self.quartic + shifts.sum::<f64>();
         let ratio = beta / self.beta_c;
         let on_path = drop
             .filter(|drop| *drop > 0.0 && ratio > 1.0)
@@ -455,6 +479,13 @@ impl LooseModes {
             sum += share * mode.quantum_shift(beta).abs() + of_path * mode.classical(beta);
         }
         finite(sum)
+    }
+
+    /// Thermal motion of two coordinates together, over `k_B T`.
+    fn together(&self, a: &[f64], b: &[f64]) -> f64 {
+        (a.iter().zip(b).zip(&self.all.values))
+            .map(|((a, b), value)| a * b / value.abs())
+            .sum()
     }
 
     /// Size 1 alone: what the potential of the modes and the rotations along them do
@@ -870,16 +901,24 @@ mod tests {
         let beta = 0.8 * own.beta_c;
         let size = own.size(beta).expect("a size");
         assert!(size > 1e-3);
-        let beside = |slope: [f64; 2]| own.size_beside(beta, &slope, None);
+        let beside = |slope: [f64; 2]| own.size_beside(beta, &[slope.to_vec()], None);
         assert!(beside([0.3, 1.0]).expect("a size") < 1e-9 * size);
         assert!(beside([1.0, 0.0]).is_err());
 
         // The other mode moves the coordinate as much and is four times as soft.
         let mut two = own.clone();
         two.all.values = vec![0.25 * own.modes[0].curvature, own.modes[0].curvature];
-        let left = two.size_beside(beta, &[1.0, 1.0], None).expect("a size");
+        let left = two
+            .size_beside(beta, &[vec![1.0, 1.0]], None)
+            .expect("a size");
         let whole = own.modes[0].quantum_shift(beta).abs();
         assert!((left - 0.8 * whole).abs() < 1e-9 * whole, "{left} {whole}");
+        // Two coordinates that hold both modes leave nothing of either, in any order.
+        for slopes in [[[1.0, 1.0], [1.0, 0.3]], [[1.0, 0.3], [1.0, 1.0]]] {
+            let slopes = slopes.map(|slope| slope.to_vec());
+            let left = two.size_beside(beta, &slopes, None).expect("a size");
+            assert!(left.abs() < 1e-9 * whole, "{left} {whole}");
+        }
     }
 
     /// The integral holds the mean of its coordinate. What a mode takes off the quartic
@@ -896,7 +935,7 @@ mod tests {
         });
         let beta = 0.8 * own.beta_c;
         assert!(own.quartic < 0.0 && own.size(beta).is_err());
-        let alone = own.size_beside(beta, &[0.0, 1.0], None);
+        let alone = own.size_beside(beta, &[vec![0.0, 1.0]], None);
         assert_eq!(alone.expect("a size"), 0.0);
 
         // A second mode that follows the path as well has its part of the barrier that is
@@ -916,7 +955,10 @@ mod tests {
             mode.quantum_shift(beta).abs() + of_path.expect("a part") * mode.classical(beta)
         };
         let close = |own: &LooseModes, slope: [f64; 2], back: f64| {
-            let (size, part) = (own.size_beside(beta, &slope, None), part(own, back));
+            let (size, part) = (
+                own.size_beside(beta, &[slope.to_vec()], None),
+                part(own, back),
+            );
             let size = size.expect("a size");
             assert!((size - part).abs() < 1e-5 * part, "{size} {part}");
         };
@@ -946,14 +988,14 @@ mod tests {
         // An orbit gives the quartic part of its path instead, up to what the mode takes.
         let of_orbit = |own: &LooseModes, ratio: f64, path: f64| {
             let drop = (ratio - 1.0).powi(2) / ratio * own.quartic_scale() / path;
-            own.size_beside(ratio * own.beta_c, &[0.0, 1.0], Some(drop))
+            own.size_beside(ratio * own.beta_c, &[vec![0.0, 1.0]], Some(drop))
         };
-        let alone = own.size_beside(1.5 * own.beta_c, &[0.0, 1.0], None);
+        let alone = own.size_beside(1.5 * own.beta_c, &[vec![0.0, 1.0]], None);
         let beside = of_orbit(&own, 1.5, 5.0 * PLANE.q).expect("a size");
         assert_eq!(beside, alone.expect("a size"));
         own.quartic -= PLANE.q;
         own.modes[1].taken += PLANE.q;
-        assert!(own.size_beside(beta, &[0.0, 1.0], None).is_err());
+        assert!(own.size_beside(beta, &[vec![0.0, 1.0]], None).is_err());
         assert!(of_orbit(&own, 0.8, PLANE.q).is_err());
         for (path, left) in [(0.5, 0.5), (5.0, 1.1)] {
             let (beta, mode) = (1.5 * own.beta_c, &own.modes[1]);

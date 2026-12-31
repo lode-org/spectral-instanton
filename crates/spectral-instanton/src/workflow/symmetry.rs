@@ -388,7 +388,21 @@ impl Path {
     /// The same for the rate integrated over an internal rotation. One period
     /// of it holds the mirror image of a saddle that only the turn makes
     /// unlike its image, so the two share the integral.
-    pub(super) fn turns(&self, rotation: &Rotation) -> Option<f64> {
+    ///
+    /// Over several turns the integral holds the image too where one of them reaches it.
+    /// Whether they reach it only together is not known here.
+    pub(super) fn turns(&self, rotations: &[&Rotation]) -> Option<f64> {
+        let each = (rotations.iter())
+            .map(|rotation| self.over_one_turn(rotation))
+            .collect::<Option<Vec<_>>>()?;
+        let known = each.len() == 1 || !self.is_chiral();
+        match each.iter().any(|count| *count < 1.0) {
+            true => Some(0.5),
+            false => (known && !each.is_empty()).then_some(1.0),
+        }
+    }
+
+    fn over_one_turn(&self, rotation: &Rotation) -> Option<f64> {
         let all = self.operations(&[], SAME)?;
         let atoms = |of: &dyn Fn(usize) -> bool| -> Vec<usize> {
             let others = (0..self.rows.len()).filter(|a| !rotation.axis.contains(a) && of(*a));
@@ -449,8 +463,11 @@ mod tests {
         assert_eq!(twisted.orbits(&twisted), Some(1.0));
         assert_eq!(twisted.orbits(&planar), Some(0.5));
         assert_eq!(planar.orbits(&twisted), Some(2.0));
-        assert_eq!(twisted.turns(&turn()), Some(0.5));
-        assert_eq!(planar.turns(&turn()), Some(1.0));
+        assert_eq!(twisted.turns(&[&turn()]), Some(0.5));
+        assert_eq!(twisted.turns(&[&turn(), &turn()]), Some(0.5));
+        assert_eq!(planar.turns(&[&turn(), &turn()]), Some(1.0));
+        assert_eq!(planar.turns(&[]), None);
+        assert_eq!(planar.turns(&[&turn()]), Some(1.0));
     }
 
     /// An orbit on which a second atom comes near the point that fixes the turn.
@@ -499,7 +516,9 @@ mod tests {
         };
         let saddle = path(&symbols, &[&atoms(1.5), &atoms(2.6)]);
         assert_eq!(saddle.number(), 0.5);
-        assert_eq!(saddle.turns(&turn()), Some(1.0));
+        assert_eq!(saddle.turns(&[&turn()]), Some(1.0));
+        // Whether two turns reach it together is not known.
+        assert_eq!(saddle.turns(&[&turn(), &turn()]), None);
     }
 
     #[test]

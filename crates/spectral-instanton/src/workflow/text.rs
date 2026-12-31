@@ -6,6 +6,7 @@ use std::fmt::Write;
 use super::coupling;
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
+use super::turn;
 use super::{
     above_target, crossover, Formula, RateFormula, RateRecord, WorkflowReport, BEND_UNFINISHED,
     NOISE_LIMITED, UNCERTAIN,
@@ -150,6 +151,12 @@ pub(super) fn render(report: &WorkflowReport) -> String {
         table.push(cells);
     }
     aligned(&mut out, &table);
+    if let Some(turn) = &report.soft_turn {
+        notes.push(turn::note(turn));
+    }
+    if let Some(note) = turn::note_of_all(&report.soft_turns) {
+        notes.push(note);
+    }
     let warned = warnings
         .into_iter()
         .map(|(kelvin, text)| format!("{kelvin} K {text}"));

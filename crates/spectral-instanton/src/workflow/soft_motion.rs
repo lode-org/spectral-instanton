@@ -11,8 +11,8 @@ use serde::Serialize;
 use super::crossover::{counted, Formula, UniformCalls};
 use super::rate_constant::{relaxed_reactants, HARTREE_TO_WAVENUMBER};
 use super::{
-    anharmonic, effective_temperature, row_is_refused, Geometry, PesConfig, RateRecord,
-    SurfaceSnapshot, TotalEvaluations, WorkflowConfig, WorkflowReport, UNCERTAIN,
+    anharmonic, effective_temperature, row_is_refused, Geometry, PesConfig, RateFormula,
+    RateRecord, SurfaceSnapshot, TotalEvaluations, WorkflowConfig, WorkflowReport, UNCERTAIN,
 };
 use crate::cold::system_motion;
 use crate::soft_valley::{Modes, Quartic, Soft, Valley, Weighted};
@@ -72,6 +72,7 @@ fn is_open(row: &RateRecord) -> bool {
     let turn = (row.internal_rotation.as_ref()).and_then(|turn| turn.integrated.ln_kappa);
     !row_is_refused(row.status, row.refusal.is_some())
         && turn.is_none()
+        && row.formula == Some(RateFormula::Gaussian)
         && (row.recommended.as_ref())
             .is_some_and(|best| best.formula == Formula::Plain && best.bar.is_some())
 }
@@ -281,7 +282,7 @@ fn takes(row: &RateRecord) -> bool {
         .is_some_and(|best| matches!(best.formula, Formula::Plain | Formula::FromReactantLevel))
 }
 
-fn apply(row: &mut RateRecord) {
+pub(super) fn apply(row: &mut RateRecord) {
     if !takes(row) {
         return;
     }

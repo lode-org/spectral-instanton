@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use super::crossover::{self, counted, UniformCalls};
 use super::{
-    effective_temperature, integrates_bend, row_is_refused, RateRecord, SurfaceSnapshot,
+    effective_temperature, asks_for_bend, row_is_refused, RateRecord, SurfaceSnapshot,
     WorkflowConfig, WorkflowReport,
 };
 use crate::bend_channels::{rates_along_path, ChannelRate, PathEnd, WINDOW};
@@ -65,7 +65,7 @@ pub(super) fn check<P: Pes>(
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
 ) {
-    if !system.molecule || config.internal_rotation.is_some() || !integrates_bend(config) {
+    if !system.molecule || config.named_turn().is_some() || !asks_for_bend(config) {
         return;
     }
     if report.results.is_empty() || monitor(pes).failure.is_some() {

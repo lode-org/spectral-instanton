@@ -36,6 +36,9 @@
 //! The angle is nonlinear in the coordinates. At fixed `φ` the ring is
 //! stationary for `S − μ φ`, so the determinant is that of `S″ − μ φ″`.
 
+pub(crate) mod find;
+pub(crate) mod pair;
+
 use std::f64::consts::PI;
 
 use rgmin::continuation::{
@@ -83,7 +86,7 @@ const TILT: f64 = 0.5;
 ///
 /// Atoms on the axis, such as a hydrogen that is passed along it, belong to
 /// neither group.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Rotation {
     pub axis: [usize; 2],

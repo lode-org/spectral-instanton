@@ -376,23 +376,26 @@ pub(super) fn of_path<P: Pes>(
 ) -> Option<AnharmonicSummary> {
     config.anharmonic.as_ref()?;
     let bend = (row.bend.as_ref()).and_then(|bend| bend.pair.as_ref());
-    let turn = (row.internal_rotation.as_ref())
-        .is_some_and(|turn| turn.integrated.ln_kappa.is_some())
-        .then_some(config.internal_rotation.as_ref())
-        .flatten();
+    let over_turns =
+        (row.internal_rotation.as_ref()).is_some_and(|turn| turn.integrated.ln_kappa.is_some());
+    let turns = if over_turns {
+        super::turn::held(config, row)
+    } else {
+        Vec::new()
+    };
     let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
     let mut sum = || -> Result<AnharmonicSummary, SiError> {
-        let angle = turn
+        let angles = (turns.iter())
             .map(|turn| Turn::new(turn, pes, system, beta))
-            .transpose()?;
+            .collect::<Result<Vec<_>, SiError>>()?;
         let rigid = Rigid::of(pes, system)?;
         let mut summary = AnharmonicSummary {
             ratio: Some(beta / rigid.beta_c),
             ..AnharmonicSummary::default()
         };
-        let held = match (&angle, bend) {
-            (Some(angle), _) => Some(Held::Turn(angle)),
-            (None, bend) => bend.map(Held::Bend),
+        let held = match angles.is_empty() {
+            false => Some(Held::Turns(&angles)),
+            true => bend.map(Held::Bend),
         };
         let ratio = beta / rigid.beta_c;
         let near = ratio <= COLDEST;
@@ -430,7 +433,7 @@ pub(super) fn of_path<P: Pes>(
         summary.largest_mode = own.map(|sum| sum.largest_mode);
         summary.bar.zero_point_push = own.and_then(|sum| sum.push);
         summary.integrates = match held {
-            Some(Held::Turn(_)) => Some("internal-rotation"),
+            Some(Held::Turns(_)) => Some("internal-rotation"),
             Some(Held::Bend(_)) => Some("bend"),
             _ => None,
         };
@@ -473,12 +476,23 @@ impl Rigid {
         system: &ColdSystem<'_>,
         beta: f64,
         orbit: &'m Orbit,
+        held: Held<'_>,
     ) -> Result<Option<(PathSum, PathDerivatives<'m>)>, SiError> {
         if system.masses.len() <= self.motions.len() + 1 {
             return Ok(None);
         }
         let (stiffest, motions) = (self.stiffest, &self.motions);
-        coupling_sum(pes, system, beta, stiffest, motions, orbit, &OF_THE_BAR).map(Some)
+        coupling_sum(
+            pes,
+            system,
+            beta,
+            stiffest,
+            motions,
+            orbit,
+            held,
+            &OF_THE_BAR,
+        )
+        .map(Some)
     }
 
     /// [`coupling_with_temperature`] of the values of [`Rigid::coupling`].
@@ -488,9 +502,10 @@ impl Rigid {
         system: &ColdSystem<'_>,
         beta: f64,
         orbit: &Orbit,
+        held: Held<'_>,
         (sum, along): (&PathSum, &mut PathDerivatives<'_>),
     ) -> Result<(f64, f64), SiError> {
-        coupling_with_temperature(pes, system, beta, &self.motions, orbit, sum, along)
+        coupling_with_temperature(pes, system, beta, &self.motions, orbit, held, sum, along)
     }
 
     /// The whole first order of an orbit, as well as the bar of a rate needs it.
@@ -500,11 +515,9 @@ impl Rigid {
         system: &ColdSystem<'_>,
         beta: f64,
         orbit: &Orbit,
+        held: Held<'_>,
     ) -> Result<PathSum, SiError> {
-        let path = Path::Orbit {
-            orbit,
-            held: Held::Nothing,
-        };
+        let path = Path::Orbit { orbit, held };
         let (stiffest, motions) = (self.stiffest, &self.motions);
         path_sum(pes, system, beta, stiffest, motions, &path, &OF_THE_BAR)
     }

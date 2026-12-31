@@ -1,0 +1,1 @@
+A row of `rate` whose level of free reactants or products lies above the saddle, or less than one quantum of the crossover below it, is `uncertain` only where half of its rate or more comes from energies below the level. Where less does, it keeps its status, and the bar has that part. Right rates on barriers with high products no longer lose their `ok`.

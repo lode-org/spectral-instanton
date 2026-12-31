@@ -12,9 +12,9 @@ use crate::golden_workflow::both_ends::{Between, Compared, Ends, LARGEST_BETWEEN
 use crate::golden_workflow::turning::InFrame;
 
 /// Points of one surface through both files after which the search for its instanton ends. A usual
-/// one takes 100 to 1000 points of both surfaces, and the longest one with a rate among 1108
-/// molecules took 10500. Without an end some of those without a rate go on for a quarter of an
-/// hour.
+/// one takes 100 to 1000 points of both surfaces, and the longest of twelve that were counted took
+/// 10500. One of 1108 molecules reaches the limit, and no other one has another row by it. Without
+/// an end some of those without a rate go on for a quarter of an hour.
 const MOST_POINTS: usize = 20_000;
 
 /// A reactant that has other second derivatives at its minimum than at the crossing point.
@@ -330,7 +330,7 @@ impl<'a> Channel<'a> {
             Ok::<_, SiError>(path)
         };
         let paths = on(ends.by_directions(&compared)).and_then(|path| {
-            let other = on(ends.by_line())?;
+            let other = on(ends.by_line(&compared))?;
             Ok((path, other))
         });
         let errors = solved.error.zip(solved.path.error.total());

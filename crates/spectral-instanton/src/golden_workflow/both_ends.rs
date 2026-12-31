@@ -7,6 +7,10 @@
 //! the minimum with one polynomial of the fifth order along each direction in which the second
 //! derivatives of the ends differ, and a term for what these leave.
 //!
+//! The files leave open where on the way the second derivatives across it change. This surface
+//! changes them with a smooth step and a second one linearly, and the distance of both rates is a
+//! part of the error. The bends of a straight molecule whose bond breaks are such a case.
+//!
 //! Nothing in the files says how the well goes on behind the minimum. The levels of a direction are
 //! those of a well that is its own mirror image, and of one that has the opposite change behind the
 //! minimum, as a Morse well has. The mean of both corrects the partition function, and half of
@@ -49,6 +53,8 @@ const STEP_OF_LINE: f64 = 0.005;
 const DOWNWARDS: f64 = 0.8;
 /// Largest curvature that the opposite change takes away behind the minimum.
 const TURNED: f64 = 0.75;
+/// Way behind each end, over that between them, on which a linear change comes to its end.
+const FADES: f64 = 0.1;
 /// Points for the levels of a well, for a grid of [`GRID`] widths to either side, and most of them.
 const POINTS: f64 = 150.0;
 const GRID: f64 = 9.0;
@@ -297,6 +303,8 @@ pub(super) struct Compared {
     pub of_levels: f64,
     /// The part of the error that comes without the second surface.
     error: f64,
+    /// See [`Between`].
+    normal: Vec<f64>,
 }
 
 /// Slope and second derivatives at the crossing point that no polynomial has.
@@ -331,15 +339,23 @@ impl Compared {
 }
 
 impl Ends {
-    fn normal(&self) -> Vec<f64> {
+    /// The gradient of the part of the way that is gone. It is that of the change of the second
+    /// derivatives when this is near the way. A change that is worth less than [`SAME`] along the
+    /// way has only a share of it, because the direction of a vanishing one means nothing.
+    fn normal(&self, beta: f64) -> Vec<f64> {
         let change = difference(&self.hessians[1], &self.hessians[0]);
         let pulled = form(&change, &self.way);
         let along = exact_dot_f64(&pulled, &self.way);
+        let of_way = scaled(&self.way, 1.0 / exact_dot_f64(&self.way, &self.way));
         let sizes = blue_norm2(&pulled).max(1e-30) * blue_norm2(&self.way);
-        match (along / sizes).abs() > 0.5 {
-            true => scaled(&pulled, 1.0 / along),
-            false => scaled(&self.way, 1.0 / exact_dot_f64(&self.way, &self.way)),
+        if (along / sizes).abs() <= 0.5 {
+            return of_way;
         }
+        let share = (0.5 * beta * along.abs() / SAME).min(1.0);
+        let parts = pulled.iter().zip(&of_way);
+        parts
+            .map(|(pulled, way)| share * pulled / along + (1.0 - share) * way)
+            .collect()
     }
 
     /// `None` where the minimum has no harmonic surface in these coordinates.
@@ -435,6 +451,7 @@ impl Ends {
             steeper,
             of_levels,
             error,
+            normal: self.normal(beta),
         }))
     }
 
@@ -442,7 +459,7 @@ impl Ends {
     pub fn by_directions(&self, compared: &Compared) -> Between {
         Between {
             way: self.way.clone(),
-            normal: self.normal(),
+            normal: compared.normal.clone(),
             hessian: self.hessians[0].clone(),
             kind: Kind::Directions {
                 wells: compared.wells.clone(),
@@ -452,9 +469,9 @@ impl Ends {
     }
 
     /// Another surface through both ends: one polynomial along the straight way between them, with
-    /// the slopes and second derivatives across it blended. What it gives for a rate differs from
-    /// the other one by what the ends leave open.
-    pub fn by_line(&self) -> Between {
+    /// the slopes across it blended and a linear change of the second derivatives across it. What it
+    /// gives for a rate differs from the other one by what the ends leave open.
+    pub fn by_line(&self, compared: &Compared) -> Between {
         let [minimum, crossing] = &self.hessians;
         let (first, second) = (form(minimum, &self.way), form(crossing, &self.way));
         let [own, other] = [&first, &second].map(|pull| exact_dot_f64(pull, &self.way));
@@ -501,7 +518,7 @@ impl Ends {
             .collect();
         Between {
             way: self.way.clone(),
-            normal: self.normal(),
+            normal: compared.normal.clone(),
             hessian: minimum.clone(),
             kind: Kind::Line {
                 line,
@@ -550,13 +567,30 @@ fn blend(t: f64) -> [f64; 3] {
     }
 }
 
+/// `t` between 0 and 1 with its derivatives. Behind each end a parabola goes on to a constant, so
+/// that the slope has no step.
+fn linear(t: f64) -> [f64; 3] {
+    let behind = |far: f64| match far < FADES {
+        true => [far - 0.5 * far * far / FADES, 1.0 - far / FADES, -1.0 / FADES],
+        false => [0.5 * FADES, 0.0, 0.0],
+    };
+    if t < 0.0 {
+        let [value, slope, bend] = behind(-t);
+        [-value, slope, -bend]
+    } else if t > 1.0 {
+        let [value, slope, bend] = behind(t - 1.0);
+        [1.0 + value, slope, bend]
+    } else {
+        [t, 1.0, 0.0]
+    }
+}
+
 impl Between {
     /// Energy, gradient and, if `second`, the row-major Hessian at a displacement from the minimum.
     pub fn at(&self, x: &[f64], second: bool) -> (f64, Vec<f64>, Vec<f64>) {
         let n = x.len();
         let part = exact_dot_f64(&self.normal, x);
         let beside: Vec<f64> = x.iter().zip(&self.way).map(|(x, d)| x - part * d).collect();
-        let [share, rate, bend] = blend(part);
         // A slope for the displacement beside the way as one for the whole displacement.
         let without_way = |slope: &[f64]| -> Vec<f64> {
             let along = exact_dot_f64(slope, &self.way);
@@ -595,6 +629,7 @@ impl Between {
         };
         match &self.kind {
             Kind::Directions { wells, rest } => {
+                let [share, rate, bend] = blend(part);
                 let pull = form(&self.hessian, x);
                 let bends = form(&rest.hessian, &beside);
                 let open: Vec<f64> = bends.iter().zip(&rest.slope).map(|(h, g)| h + g).collect();
@@ -625,6 +660,7 @@ impl Between {
                 across,
                 change,
             } => {
+                let [share, rate, bend] = linear(part);
                 let [energy, along, twice] = line.at(part);
                 let slopes: Vec<[f64; 3]> = across.iter().map(|own| own.at(part)).collect();
                 let of_order = |k: usize| -> Vec<f64> { slopes.iter().map(|own| own[k]).collect() };
@@ -710,7 +746,7 @@ mod tests {
 
     fn surfaces(ends: &Ends) -> [Between; 2] {
         let compared = ends.compare(BETA).unwrap().unwrap();
-        [ends.by_directions(&compared), ends.by_line()]
+        [ends.by_directions(&compared), ends.by_line(&compared)]
     }
 
     #[test]
@@ -764,6 +800,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A way along the first coordinate only, and a second one that gets steeper on it. The ends
+    /// do not say where, so the surfaces differ between them.
+    #[test]
+    fn the_surfaces_change_what_is_across_the_way_in_two_forms() {
+        let (way, first, own, change) = (40.0, 2e-5, 9e-6, 6e-6);
+        let ends = Ends {
+            way: vec![way, 0.0],
+            energy: 0.5 * first * way * way,
+            slope: vec![first * way, 0.0],
+            hessians: [
+                vec![first, 0.0, 0.0, own],
+                vec![first, 0.0, 0.0, own + change],
+            ],
+        };
+        let known: [fn(f64) -> f64; 2] = [|t| t * t * (3.0 - 2.0 * t), |t| t];
+        for (surface, share) in surfaces(&ends).iter().zip(known) {
+            for t in [0.0, 0.2, 0.5, 0.9, 1.0] {
+                let found = surface.at(&[t * way, 0.0], true).2[3];
+                assert!((found - own - share(t) * change).abs() < 1e-15, "{t}: {found}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_linear_share_has_no_step() {
+        for end in [-FADES, 0.0, 1.0, 1.0 + FADES] {
+            let [low, high] = [-1e-9, 1e-9].map(|off| linear(end + off));
+            assert!((high[0] - low[0]).abs() < 1e-8 && (high[1] - low[1]).abs() < 1e-7, "{end}");
+        }
+        for t in [-0.5, -0.03, 0.4, 1.06, 1.5] {
+            let [low, high] = [-1e-5, 1e-5].map(|off| linear(t + off));
+            let [_, slope, bend] = linear(t);
+            for (k, known) in [slope, bend].into_iter().enumerate() {
+                assert!(((high[k] - low[k]) / 2e-5 - known).abs() < 1e-6, "{t} {known}");
+            }
+        }
+    }
+
+    /// The change of the second derivatives is in a direction of its own, 37 degrees off the way.
+    #[test]
+    fn a_vanishing_change_along_the_way_turns_no_surface() {
+        let normal = |size: f64| {
+            let way = vec![40.0, 0.0];
+            let first = [2e-5, 0.0, 0.0, 9e-6];
+            // In units of k_B T along the way.
+            let unit = 2.0 * size / (BETA * way[0] * way[0]);
+            let change = [unit, 0.75 * unit, 0.75 * unit, 0.0];
+            let crossing = first.iter().zip(change).map(|(a, b)| a + b).collect();
+            let slope = form(&first, &way);
+            let energy = 0.5 * exact_dot_f64(&slope, &way);
+            let ends = Ends {
+                way,
+                energy,
+                slope,
+                hessians: [first.to_vec(), crossing],
+            };
+            ends.normal(BETA)
+        };
+        let turned = |size: f64| normal(size)[1] / normal(size)[0];
+        let known = [(0.0, 0.0), (1e-9, 0.75e-7), (1e-3, 0.075), (0.02, 0.75), (1.0, 0.75)];
+        for (size, known) in known {
+            let found = turned(size);
+            assert!((found - known).abs() < 1e-5 * known.max(1e-3), "{size}: {found} {known}");
+        }
+        assert!((turned(0.009_999) - turned(0.010_001)).abs() < 1e-3);
     }
 
     #[test]

@@ -52,6 +52,7 @@ mod anharmonic;
 mod coupling;
 mod crossover;
 mod line_noise;
+mod meeting;
 mod rate_constant;
 mod reactant_level;
 pub(crate) mod remedy;
@@ -1369,6 +1370,8 @@ pub struct OrbitSummary {
     pub newton_steps: Option<usize>,
     pub residual_norm: Option<f64>,
     pub morse_index: Option<usize>,
+    /// [`ColdRate::meeting`]: above 1 where the orbit is about to meet another one.
+    pub meeting: Option<f64>,
     /// Positions of all atoms in Angstrom where the orbit turns round, one row
     /// per atom. `None` for a surface that is not one of atoms.
     pub turning_points: Option<[Vec<[f64; 3]>; 2]>,
@@ -2469,6 +2472,7 @@ fn run_generic_monitored<P: Pes + Send>(
     reactant_level::name_unknown_side(config, known.is_some(), &mut report.results);
     resonance::charge(report);
     coupling::charge(report);
+    meeting::mark(&mut report.results);
     anharmonic::charge(&mut report.results);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
@@ -3669,6 +3673,7 @@ fn apply_bend(record: &mut RateRecord, rate: Result<BendRate, SiError>) {
             record.orbit = OrbitSummary {
                 cosines: Some(gaussian.k_count),
                 morse_index: Some(1),
+                meeting: gaussian.meeting,
                 ..OrbitSummary::default()
             };
         }
@@ -3887,6 +3892,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             newton_steps: Some(rate.newton_steps),
             residual_norm: Some(rate.residual_norm),
             morse_index: Some(rate.index_one_count),
+            meeting: rate.meeting,
             turning_points: None,
             course: None,
         },
@@ -9410,7 +9416,7 @@ mod tests {
         assert_eq!(Some(best.ln_kappa), row.ln_kappa);
     }
 
-    fn measurement_row(status: &'static str, refusal: Option<Refusal>) -> RateRecord {
+    pub(super) fn measurement_row(status: &'static str, refusal: Option<Refusal>) -> RateRecord {
         RateRecord {
             temperature_k: if status == "ok" && refusal.is_none() {
                 150.0
@@ -9473,6 +9479,7 @@ mod tests {
                 newton_steps: Some(9),
                 residual_norm: Some(0.25),
                 morse_index: Some(1),
+                meeting: Some(0.25),
                 turning_points: None,
                 course: None,
             },
@@ -9639,7 +9646,7 @@ mod tests {
         }
     }
 
-    fn report_of(row: RateRecord) -> WorkflowReport {
+    pub(super) fn report_of(row: RateRecord) -> WorkflowReport {
         WorkflowReport {
             schema_version: 1,
             command: WorkflowCommand::Rate,
@@ -10405,7 +10412,7 @@ mod tests {
         assert_ne!(total, determinant + orbit + roundoff);
     }
 
-    fn proton(settings: &str) -> WorkflowConfig {
+    pub(super) fn proton(settings: &str) -> WorkflowConfig {
         toml::from_str(&format!(
             "temperatures = [150.0]\nkb_convention = \"pre_codata\"\nuniform = false\n{settings}\n\
              [system]\nname = \"toy\"\n[pes]\nkind = \"proton\"\n"

@@ -181,6 +181,9 @@ pub struct WorkflowConfig {
     /// The turn that the run found at the saddle.
     #[serde(skip)]
     pub(crate) soft_turn: Option<SoftTurn>,
+    /// All turns of the saddle, where there are two or more.
+    #[serde(skip)]
+    pub(crate) soft_turns: Vec<SoftTurn>,
     #[serde(default)]
     pub output: Option<OutputConfig>,
     /// Reactants of an absolute rate constant.
@@ -434,6 +437,10 @@ pub struct WorkflowReport {
     /// where the run finds none or did not look.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub soft_turn: Option<SoftTurn>,
+    /// All turns of the saddle that do not follow from each other. Absent where there are
+    /// fewer than two.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub soft_turns: Vec<SoftTurn>,
     pub results: Vec<RateRecord>,
     /// What no bar of `recommended`, `uniform` or a rate constant has a part for.
     /// Absent where nothing is across the path.
@@ -1529,6 +1536,7 @@ pub fn execute(
         provenance,
         crossover: None,
         soft_turn: None,
+        soft_turns: Vec::new(),
         results: Vec::new(),
         bar_leaves_out: None,
         rate_constant: None,
@@ -2494,6 +2502,7 @@ fn run_generic_monitored<P: Pes + Send>(
     resonance::charge(report);
     soft_motion::settle(config, geometry, pes, report, &mut monitor);
     coupling::charge(report);
+    turn::charge(report);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
             monitor(pes).failure
@@ -9574,6 +9583,7 @@ mod tests {
                 thread_policy: "serial".to_string(),
             },
             soft_turn: None,
+            soft_turns: Vec::new(),
             crossover: None,
             results: vec![row],
             bar_leaves_out: None,

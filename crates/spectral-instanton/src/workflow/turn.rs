@@ -12,9 +12,12 @@ use std::fmt;
 use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::crossover::{counted, UniformCalls};
-use super::{surface_takes_bend, SurfaceSnapshot, WorkflowCommand, WorkflowConfig, WorkflowReport};
-use crate::rotation::find::find;
+use super::crossover::{counted, Formula, UniformCalls};
+use super::{
+    row_is_refused, surface_takes_bend, RateRecord, SurfaceSnapshot, WorkflowCommand,
+    WorkflowConfig, WorkflowReport, RateFormula, UNCERTAIN,
+};
+use crate::rotation::find::{find, find_all, FoundTurn};
 use crate::rotation::Rotation;
 use crate::{ColdSystem, Pes};
 
@@ -48,12 +51,13 @@ impl<'de> Deserialize<'de> for InternalRotation {
     }
 }
 
-/// A mode of the saddle that is a turn.
+/// A mode of the saddle that is a turn, or one of several turns that share their modes.
 #[derive(Clone, Debug, Serialize)]
 pub struct SoftTurn {
     #[serde(flatten)]
     pub rotation: Rotation,
-    /// Square of the overlap of the mode with the rigid turn.
+    /// Square of the overlap of the mode with the rigid turn. Among several turns that of
+    /// all modes softer than the barrier together.
     pub overlap_squared: f64,
     pub wavenumber_cm1: f64,
     /// Whether the run integrates over it below the crossover temperature.
@@ -95,7 +99,6 @@ pub(super) fn look<P: Pes>(
         && system.molecule
         && !system.periodic
         && surface_takes_bend(&config.pes)
-        && config.named_turn().is_none()
         && monitor(pes).failure.is_none();
     if !looks {
         return None;
@@ -103,26 +106,104 @@ pub(super) fn look<P: Pes>(
     let (found, evaluations) = counted(pes, monitor, |pes| {
         let motion = crate::cold::system_motion(system)?;
         let modes = crate::cbe::saddle_modes(pes, system.x_ts, system.masses, motion)?;
-        find(system.x_ts, system.masses, &modes)
+        let one = match config.named_turn() {
+            Some(_) => None,
+            None => find(system.x_ts, system.masses, &modes)?,
+        };
+        let first = config
+            .named_turn()
+            .or(one.as_ref().map(|one| &one.rotation));
+        let all = find_all(system.x_ts, system.masses, &modes, first)?;
+        Ok((one, all))
     });
-    let found = found.unwrap_or_else(|error| {
+    let (one, all) = found.unwrap_or_else(|error| {
         eprintln!("spectral-instanton: no turn was looked for at the saddle: {error}");
-        None
-    })?;
+        (None, Vec::new())
+    });
     // A bend that is asked for by name is integrated in place of the turn.
     let off = config.internal_rotation == Some(InternalRotation::Found(false));
-    let turn = SoftTurn {
+    let integrates = !off && config.bend_integral != Some(true);
+    let of = |found: FoundTurn, integrated: bool| SoftTurn {
         rotation: found.rotation,
         overlap_squared: found.overlap,
         wavenumber_cm1: found.curvature.sqrt() * AU_TO_CM1,
-        integrated: !off && config.bend_integral != Some(true),
+        integrated,
         evaluations,
     };
-    report.soft_turn = Some(turn.clone());
+    let one = one.map(|one| of(one, integrates));
+    let named = config.named_turn();
+    let chosen = named.or(one
+        .as_ref()
+        .filter(|one| one.integrated)
+        .map(|one| &one.rotation));
+    let all: Vec<SoftTurn> = (all.into_iter())
+        .map(|turn| {
+            let integrated = Some(&turn.rotation) == chosen;
+            of(turn, integrated)
+        })
+        .collect();
+    // One turn is that of `one`, or the run has no name for it.
+    let all = if all.len() > 1 { all } else { Vec::new() };
+    if one.is_none() && all.is_empty() {
+        return None;
+    }
+    report.soft_turn = one.clone();
+    report.soft_turns = all.clone();
     Some(WorkflowConfig {
-        soft_turn: Some(turn),
+        soft_turn: one,
+        soft_turns: all,
         ..config.clone()
     })
+}
+
+/// Take the `ok` from the rates that have one of several turns as a harmonic vibration.
+pub(super) fn charge(report: &mut WorkflowReport) {
+    if report.soft_turns.is_empty() {
+        return;
+    }
+    for row in &mut report.results {
+        if row_is_refused(row.status, row.refusal.is_some()) {
+            continue;
+        }
+        let Some(text) = left_harmonic(&report.soft_turns, row) else {
+            continue;
+        };
+        row.warn(&text);
+        if row.status == "ok" {
+            row.status = UNCERTAIN;
+        }
+    }
+}
+
+/// Which of the turns the rate of the row has as harmonic vibrations.
+fn left_harmonic(turns: &[SoftTurn], row: &RateRecord) -> Option<String> {
+    let over_turn = match &row.recommended {
+        Some(best) => matches!(
+            best.formula,
+            Formula::RotationIntegrated | Formula::UniformRotationIntegrated
+        ),
+        None => row.formula == Some(RateFormula::RotationIntegrated),
+    };
+    let (held, left): (Vec<_>, Vec<_>) =
+        (turns.iter()).partition(|turn| over_turn && turn.integrated);
+    if left.is_empty() {
+        return None;
+    }
+    let names = |turns: &[&SoftTurn]| {
+        let names: Vec<_> = turns.iter().map(|turn| name(&turn.rotation)).collect();
+        names.join(", and ")
+    };
+    let held = match held.is_empty() {
+        true => String::new(),
+        false => format!(". It is integrated over {}", names(&held)),
+    };
+    Some(format!(
+        "this rate is uncertain: the saddle has {} soft turns, and it has {} as harmonic. As a \
+         harmonic vibration a turn is wrong by an unknown amount, which the bar does not \
+         contain{held}",
+        turns.len(),
+        names(&left)
+    ))
 }
 
 /// Which atoms turn, counted from zero as in the configuration.
@@ -162,6 +243,21 @@ pub(super) fn note(turn: &SoftTurn) -> String {
         turn.wavenumber_cm1,
         name(&turn.rotation)
     )
+}
+
+/// The line of the text report about several turns.
+pub(super) fn note_of_all(turns: &[SoftTurn]) -> Option<String> {
+    let names: Vec<_> = (turns.iter())
+        .map(|turn| format!("{} ({:.0} cm-1)", name(&turn.rotation), turn.wavenumber_cm1))
+        .collect();
+    (!names.is_empty()).then(|| {
+        format!(
+            "The saddle has {} soft turns: {}. A rate that is not integrated over all of them is \
+             uncertain.",
+            names.len(),
+            names.join(", and ")
+        )
+    })
 }
 
 #[cfg(test)]
@@ -223,5 +319,39 @@ mod tests {
         let off = with_found("internal_rotation = false", false);
         assert!(off.turn().is_none() && super::super::integrates_bend(&off));
         assert_eq!(off.any_turn(), Some(&rotation()));
+    }
+
+    #[test]
+    fn a_rate_with_one_of_two_turns_as_a_vibration_is_not_ok() {
+        let turn = |rotor: usize, integrated: bool| SoftTurn {
+            rotation: Rotation {
+                axis: [0, rotor - 3],
+                rotor: vec![rotor],
+                frame: vec![2, 3],
+            },
+            overlap_squared: 1.0,
+            wavenumber_cm1: 120.0,
+            integrated,
+            evaluations: UniformCalls::default(),
+        };
+        let mut row = RateRecord {
+            formula: Some(RateFormula::Gaussian),
+            ..RateRecord::default()
+        };
+        let turns = [turn(4, true), turn(5, false)];
+        let text = left_harmonic(&turns, &row).expect("both are left");
+        assert!(
+            text.contains("2 soft turns") && !text.contains("integrated over"),
+            "{text}"
+        );
+        assert!(text.contains(&name(&turns[0].rotation)), "{text}");
+        assert!(text.contains(&name(&turns[1].rotation)), "{text}");
+
+        row.formula = Some(RateFormula::RotationIntegrated);
+        let text = left_harmonic(&turns, &row).expect("one is left");
+        let (left, held) = text.split_once("integrated over").expect("both are named");
+        assert!(left.contains(&name(&turns[1].rotation)), "{text}");
+        assert!(held.contains(&name(&turns[0].rotation)), "{text}");
+        assert!(left_harmonic(&[turn(4, true), turn(5, true)], &row).is_none());
     }
 }

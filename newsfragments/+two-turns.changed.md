@@ -1,0 +1,1 @@
+A rate that has one of several soft turns of the saddle as a harmonic vibration is now `uncertain`, and `warning` names the turns. The run looks for turns that share their modes, as two equal groups do, and lists them in the new field `soft_turns`. Such a rate was `ok` before and could be outside its bar.

@@ -154,6 +154,9 @@ pub(super) fn render(report: &WorkflowReport) -> String {
     if let Some(turn) = &report.soft_turn {
         notes.push(turn::note(turn));
     }
+    if let Some(note) = turn::note_of_all(&report.soft_turns) {
+        notes.push(note);
+    }
     let warned = warnings
         .into_iter()
         .map(|(kelvin, text)| format!("{kelvin} K {text}"));

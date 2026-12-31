@@ -15,16 +15,19 @@ use crate::spectral::{eckart_basis, molecule_is_linear};
 
 /// Least square of the overlap of a mode with a rigid turn that makes it one.
 const TURN: f64 = 0.9;
+/// Least square of what one of several turns has of its own, beside the others. Two links
+/// on one axis give the same turn.
+const OWN: f64 = 0.17;
 /// Step in radians of the difference that gives the direction of a rigid turn.
 const STEP: f64 = 1e-4;
 
-/// A soft mode that is a turn.
+/// A soft mode that is a turn, or a turn that lies in several soft modes.
 #[derive(Clone, Debug)]
 pub(crate) struct FoundTurn {
     pub rotation: Rotation,
-    /// Square of the overlap of the mode with the rigid turn.
+    /// Square of the overlap of the mode, or of all soft modes, with the rigid turn.
     pub overlap: f64,
-    /// Mass-weighted curvature of the mode.
+    /// Mass-weighted curvature of the mode, or along the turn.
     pub curvature: f64,
 }
 
@@ -38,13 +41,8 @@ pub(crate) fn find(
     if x.len() < 12 || molecule_is_linear(x, masses)? {
         return Ok(None);
     }
-    let lowest = modes.values.iter().copied().fold(f64::INFINITY, f64::min);
-    let mut soft: Vec<usize> = (0..modes.values.len())
-        .filter(|&k| modes.values[k] > 0.0 && modes.values[k] < -lowest)
-        .collect();
-    soft.sort_by(|&i, &j| modes.values[i].total_cmp(&modes.values[j]));
     let turns = turns(x, masses)?;
-    for k in soft {
+    for k in soft(modes) {
         let best = (turns.iter())
             .map(|(rotation, turn)| (rotation, dot(turn, &modes.vectors[k]).powi(2)))
             .max_by(|a, b| a.1.total_cmp(&b.1));
@@ -59,11 +57,98 @@ pub(crate) fn find(
     Ok(None)
 }
 
+/// The turns that do not follow from each other and lie in the modes that are softer than
+/// the barrier, taken together. Two equal turns share both of their modes, so that neither
+/// mode is a turn. The turn of `first` comes first, where it is one of them.
+///
+/// A turn that moves only the atom that crosses the barrier against the rest is a bend.
+pub(crate) fn find_all(
+    x: &[f64],
+    masses: &[f64],
+    modes: &SaddleModes,
+    first: Option<&Rotation>,
+) -> Result<Vec<FoundTurn>, SiError> {
+    if x.len() < 12 || molecule_is_linear(x, masses)? {
+        return Ok(Vec::new());
+    }
+    let steepest =
+        (0..modes.values.len()).min_by(|&a, &b| modes.values[a].total_cmp(&modes.values[b]));
+    let Some(path) = steepest.map(|k| &modes.vectors[k]) else {
+        return Ok(Vec::new());
+    };
+    let weight = |atom: usize| dot(&path[3 * atom..3 * atom + 3], &path[3 * atom..3 * atom + 3]);
+    let crossing = (0..x.len() / 3).max_by(|&a, &b| weight(a).total_cmp(&weight(b)));
+    let moves_more = |group: &[usize]| group.iter().any(|&atom| Some(atom) != crossing);
+    let soft = soft(modes);
+    let mut found = Vec::new();
+    for (rotation, turn) in turns(x, masses)? {
+        if !moves_more(&rotation.rotor) || !moves_more(&rotation.frame) {
+            continue;
+        }
+        let shares: Vec<f64> = (soft.iter())
+            .map(|&k| dot(&turn, &modes.vectors[k]).powi(2))
+            .collect();
+        let overlap: f64 = shares.iter().sum();
+        if overlap >= TURN {
+            let along = shares.iter().zip(&soft).map(|(s, &k)| s * modes.values[k]);
+            let curvature = along.sum::<f64>() / overlap;
+            let own = FoundTurn {
+                rotation,
+                overlap,
+                curvature,
+            };
+            found.push((own, turn));
+        }
+    }
+    let first = first.and_then(|rotation| Some((rotation, rigid_turn(x, masses, rotation).ok()?)));
+    if let Some((rotation, named)) = &first {
+        for (own, turn) in &mut found {
+            if dot(turn, named).powi(2) > 1.0 - OWN {
+                own.rotation = (*rotation).clone();
+            }
+        }
+    }
+    let is_first = |own: &FoundTurn| {
+        first
+            .as_ref()
+            .is_some_and(|(named, _)| own.rotation == **named)
+    };
+    found.sort_by(|(a, _), (b, _)| {
+        (is_first(b).cmp(&is_first(a))).then(a.curvature.total_cmp(&b.curvature))
+    });
+    let mut kept: Vec<Vec<f64>> = Vec::new();
+    let mut out = Vec::new();
+    for (own, mut turn) in found {
+        for other in &kept {
+            let along = dot(&turn, other);
+            turn.iter_mut()
+                .zip(other)
+                .for_each(|(v, o)| *v -= along * o);
+        }
+        let left = dot(&turn, &turn);
+        if left >= OWN {
+            turn.iter_mut().for_each(|v| *v /= left.sqrt());
+            kept.push(turn);
+            out.push(own);
+        }
+    }
+    Ok(out)
+}
+
+/// The modes that are softer than the barrier, the softest first.
+fn soft(modes: &SaddleModes) -> Vec<usize> {
+    let lowest = modes.values.iter().copied().fold(f64::INFINITY, f64::min);
+    let mut soft: Vec<usize> = (0..modes.values.len())
+        .filter(|&k| modes.values[k] > 0.0 && modes.values[k] < -lowest)
+        .collect();
+    soft.sort_by(|&i, &j| modes.values[i].total_cmp(&modes.values[j]));
+    soft
+}
+
 /// The turn about every link with an atom off its axis on either side, and its
 /// mass-weighted unit vector without the motion of the molecule as a whole.
 fn turns(x: &[f64], masses: &[f64]) -> Result<Vec<(Rotation, Vec<f64>)>, SiError> {
-    let (outer, ..) = eckart_basis(x, masses)?;
-    let (d, links) = (x.len(), links(x));
+    let links = links(x);
     let mut out = Vec::new();
     for (i, link) in links.iter().enumerate() {
         let others: Vec<[usize; 2]> = (links.iter().enumerate())
@@ -73,22 +158,39 @@ fn turns(x: &[f64], masses: &[f64]) -> Result<Vec<(Rotation, Vec<f64>)>, SiError
         let Some(rotation) = about(x, masses, *link, &others) else {
             continue;
         };
-        let mut moved = x.to_vec();
-        turn_atoms(
-            &mut moved,
-            rotation.axis,
-            rotation.rotor.iter().copied(),
-            STEP,
-        );
-        let mut turn: Vec<f64> = (moved.iter().zip(x).zip(masses))
-            .map(|((to, from), mass)| (to - from) / STEP * mass.sqrt())
-            .collect();
-        project_out(&outer, d, outer.len() / d, &mut turn);
-        let norm = dot(&turn, &turn).sqrt();
-        turn.iter_mut().for_each(|v| *v /= norm);
+        let turn = rigid_turn(x, masses, &rotation)?;
         out.push((rotation, turn));
     }
     Ok(out)
+}
+
+/// The mass-weighted unit vector of a turn, without the motion of the molecule as a whole.
+fn rigid_turn(x: &[f64], masses: &[f64], rotation: &Rotation) -> Result<Vec<f64>, SiError> {
+    let d = x.len();
+    let atoms = (rotation.axis.iter()).chain(&rotation.rotor);
+    if atoms.copied().any(|atom| 3 * atom >= d) {
+        return Err(SiError::value(
+            "the rotation names an atom beyond the molecule",
+        ));
+    }
+    let (outer, ..) = eckart_basis(x, masses)?;
+    let mut moved = x.to_vec();
+    turn_atoms(
+        &mut moved,
+        rotation.axis,
+        rotation.rotor.iter().copied(),
+        STEP,
+    );
+    let mut turn: Vec<f64> = (moved.iter().zip(x).zip(masses))
+        .map(|((to, from), mass)| (to - from) / STEP * mass.sqrt())
+        .collect();
+    project_out(&outer, d, outer.len() / d, &mut turn);
+    let norm = dot(&turn, &turn).sqrt();
+    if !(norm > 0.0) {
+        return Err(SiError::value("the rotation moves no atom"));
+    }
+    turn.iter_mut().for_each(|v| *v /= norm);
+    Ok(turn)
 }
 
 /// The two sides of a link. Atoms next to its axis belong to neither, and the axis
@@ -233,5 +335,91 @@ mod tests {
         let (mut x, masses) = (x[..18].to_vec(), &masses[..18]);
         x[3] = 0.0;
         assert!(turns(&x, masses).expect("the links").is_empty());
+    }
+
+    /// A frame of four heavy atoms with a light atom on an arc on either side, and the
+    /// atom that crosses the barrier in the middle.
+    fn two_arms() -> (Vec<f64>, Vec<f64>) {
+        let r = 3.0_f64.sqrt();
+        let x = vec![
+            0.0, 0.0, -2.0, r, 0.0, -3.0, -r, 0.0, -3.0, 0.0, 1.6, -3.0, 3.83, 0.0, -1.37, -3.83,
+            0.0, -1.37, 0.0, 0.0, 0.0,
+        ];
+        let atoms = [1.0e3, 1.0e3, 1.0e3, 1.0e3, 1.008, 1.008, 1.008];
+        let masses = atoms.iter().flat_map(|mass| [mass * AMU; 3]).collect();
+        (x, masses)
+    }
+
+    fn sum(a: &[f64], b: &[f64], of_a: f64, of_b: f64) -> Vec<f64> {
+        a.iter().zip(b).map(|(a, b)| of_a * a + of_b * b).collect()
+    }
+
+    #[test]
+    fn two_equal_turns_are_found_where_both_modes_hold_half_of_each() {
+        let (x, masses) = two_arms();
+        let turns = turns(&x, &masses).expect("turns");
+        let of = |atom: usize| {
+            let turn = turns.iter().find(|(turn, _)| turn.rotor == [atom]);
+            turn.expect("a turn").clone()
+        };
+        let ((one, a), (two, b)) = (of(4), of(5));
+        let mut path = vec![0.0; x.len()];
+        path[20] = 1.0;
+        let half = 0.5_f64.sqrt();
+        let (even, odd) = (sum(&a, &b, half, half), sum(&a, &b, half, -half));
+        let both = modes(
+            &[-4.0, 0.01, 0.03],
+            vec![path.clone(), even.clone(), odd.clone()],
+        );
+        assert!(find(&x, &masses, &both).expect("a search").is_none());
+        let found = find_all(&x, &masses, &both, None).expect("a search");
+        assert_eq!(found.len(), 2, "{found:?}");
+        for turn in &found {
+            assert!(turn.overlap > 0.99, "{turn:?}");
+            assert!((turn.curvature - 0.02).abs() < 1.0e-3, "{turn:?}");
+        }
+        // The one that the run has already stands first, with its own names for the atoms.
+        let other_way = Rotation {
+            axis: [two.axis[1], two.axis[0]],
+            rotor: two.frame.clone(),
+            frame: two.rotor.clone(),
+        };
+        let found = find_all(&x, &masses, &both, Some(&other_way)).expect("a search");
+        assert_eq!(found[0].rotation, other_way);
+        assert_eq!(found[1].rotation, one);
+
+        // With one of the two modes stiff neither turn is soft as a whole.
+        let half_stiff = modes(&[-4.0, 0.01, 4.1], vec![path, even, odd]);
+        assert!(find_all(&x, &masses, &half_stiff, None)
+            .expect("a search")
+            .is_empty());
+    }
+
+    #[test]
+    fn the_atom_that_crosses_turns_nothing() {
+        let (x, masses) = two_arms();
+        let turns = turns(&x, &masses).expect("turns");
+        let (_, turn) = (turns.iter())
+            .find(|(turn, _)| turn.rotor == [4])
+            .expect("a turn");
+        let mut path = vec![0.0; x.len()];
+        path[14] = 1.0;
+        let all = modes(&[-4.0, 0.01], vec![path, turn.clone()]);
+        assert!(find_all(&x, &masses, &all, None)
+            .expect("a search")
+            .is_empty());
+    }
+
+    #[test]
+    fn two_links_on_one_axis_give_one_turn() {
+        let (x, masses) = hydroxyl_and_methyl();
+        let turn = mode(&x, &masses, &[6], 0.0);
+        let mut path = vec![0.0; x.len()];
+        path[5] = 1.0;
+        let all = modes(&[-4.0, 0.01], vec![path, turn]);
+        assert_eq!(
+            find_all(&x, &masses, &all, None).expect("a search").len(),
+            1
+        );
     }
 }

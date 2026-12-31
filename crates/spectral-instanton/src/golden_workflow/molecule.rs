@@ -6761,7 +6761,8 @@ impl<'a> Channel<'a> {
         let time = self.compared_path(&correlation).map_err(text)?.time;
         let logs = self.harmonic_flux(&flux.at, &flux.path).map(|(log, _)| log);
         // The row itself is the instanton of the quadratic surfaces where these come from files. The
-        // molecule turns on its path, which moves the row a little from the one of `logs`.
+        // molecule turns on its path, which can move the row from the one of `logs` by several
+        // tenths.
         let of_row = flux.at.log - 2.0 * ln_certified(coupling.abs());
         let own = || self.molecule.engines.is_none().then_some(of_row);
         let instanton = (flux.at.of(logs).map(|found| found.log))
@@ -11744,17 +11745,24 @@ mod tests {
                 seam,
                 ..solved_with_rate_one(channel, beta)
             };
-            molecule.records(&Ok(vec![Ok(solved)]), |own| own.log)[0].ln_error
+            let solved = Ok(vec![Ok(solved)]);
+            let error = molecule.records(&solved, |own| own.log)[0].ln_error;
+            let total = molecule.total(&solved).unwrap();
+            let warning = molecule.warning(&solved, &total, error.is_some());
+            (error, warning.unwrap_or_default())
         });
-        assert!(errors[0].is_some(), "{errors:?}");
-        assert_eq!(errors[1], None);
-
-        let row = two_crossings().thermal_row(100.0, 1e-4);
-        assert!(row.rate_per_s.is_some(), "{:?}", row.refusal);
-        assert_eq!(row.ln_rate_error, None);
-        let warning = row.warning.unwrap();
+        let [(known, _), (unknown, warning)] = errors;
+        assert!(known.is_some());
+        assert_eq!(unknown, None);
         assert!(warning.contains("and the row has no error"), "{warning}");
         assert!(!warning.contains("its error"), "{warning}");
+
+        let row = two_crossings().thermal_row(500.0, 1e-4);
+        assert!(row.ln_rate_error.is_some(), "{:?}", row.refusal);
+        let warning = row.warning.unwrap();
+        assert!(warning.contains("swings far along the seam"), "{warning}");
+        assert!(warning.contains("off by more than its error"), "{warning}");
+        assert!(!warning.contains("the row has no error"), "{warning}");
         let ended = WithoutIntegral::Ended {
             raised: 2.0,
             quantum: 1.0,

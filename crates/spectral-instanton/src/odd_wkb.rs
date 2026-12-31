@@ -1575,7 +1575,7 @@ pub fn weber_ground_shift(
     let mut previous = f64::INFINITY;
     loop {
         let (log_gamma, log_gamma_magnitude) = ln_gamma_one_plus(-x).map_err(OddRefusal::Shape)?;
-        let base = (-sigma * x - log_gamma).exp();
+        let base = rgsafemath_core::exp_certified(-sigma * x - log_gamma);
         let value = x * base - target;
         let noise = f64::EPSILON
             * (((sigma * x).norm() + log_gamma_magnitude + 2.0) * (x * base).norm()
@@ -1655,7 +1655,7 @@ fn interval_reciprocal(d: &[Interval]) -> Vec<Interval> {
 
 fn interval_exp(u: &[Interval]) -> Vec<Interval> {
     let mut out = vec![Interval::ZERO; u.len()];
-    out[0] = u[0].exp();
+    out[0] = rgsafemath_core::exp_certified(u[0]);
     for k in 1..u.len() {
         let mut sum = Interval::ZERO;
         for j in 1..=k {

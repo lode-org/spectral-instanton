@@ -1,0 +1,1 @@
+The command reads the `pbc` metadata of a `.con` file. It ignored it, so an rgpot engine repeated the atoms along an axis that the file leaves open. The engine interface has no field for this, so such a file is refused with a message that names the axis.

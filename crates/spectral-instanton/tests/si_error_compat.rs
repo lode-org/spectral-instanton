@@ -5,7 +5,7 @@
 
 use spectral_instanton::{
     Acc1xRefusal, BudgetRefusal, CertifiedQuantity, CheckpointRefusal, DtnRefusal, KrylovRefusal,
-    NumericRefusal, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal,
+    NumericRefusal, Pes, PreconditionerRefusal, PrefactorRefusal, RpiPcRefusal, SectorRefusal,
     ShapeContext, ShapeRefusal, SiError, SpdRefusal, Uncertified,
 };
 
@@ -83,11 +83,15 @@ fn known(e: &SiError) -> &'static str {
         | SiError::InconsistentTsProduct { .. }
         | SiError::KinkTail { .. }
         | SiError::CosineLimit { .. }
+        | SiError::ForceNoise { .. }
+        | SiError::OrbitFloor { .. }
         | SiError::UnstableReactant { .. }
         | SiError::InconsistentCurvature { .. }
         | SiError::Budget(_)
         | SiError::UnpricedColumnRoundoff { .. }
-        | SiError::Uncertified(_) => "known",
+        | SiError::Uncertified(_)
+        | SiError::UnresolvedHillMode { .. }
+        | SiError::UncertifiedNodalModel { .. } => "known",
         #[cfg(feature = "thimble")]
         SiError::Thimble(_) => "known",
         _ => "later",
@@ -196,6 +200,16 @@ fn variants_on_this_enum_are_not_filed_as_later() {
         SiError::InconsistentTsProduct { shift: 1.0e-4 },
         SiError::kink_tail(0.5, 0.5, -1.0),
         SiError::cosine_limit(8192),
+        SiError::ForceNoise {
+            noise: 1.0e-4,
+            allowed: 1.0e-7,
+            target: 0.2,
+        },
+        SiError::OrbitFloor {
+            size: 5.0e-7,
+            target: 5.0e-9,
+            corrections: 7,
+        },
         SiError::unstable_reactant(-0.5, 1.5e-8),
         SiError::InconsistentCurvature {
             gap: 1.0e-6,
@@ -222,6 +236,16 @@ fn variants_on_this_enum_are_not_filed_as_later() {
         }),
         SiError::uncertified(Uncertified::Invalid(CertifiedQuantity::BernsteinEllipse)),
         SiError::orbit_search(1.25e-6, 0),
+        SiError::UnresolvedHillMode {
+            smallest: 1.0e-8,
+            floor: 1.0e-6,
+        },
+        SiError::UncertifiedNodalModel {
+            model_bar: 2.0e-3,
+            block: 1.9e-3,
+            jacobian: 1.0e-4,
+            limit: 1.0e-4,
+        },
     ];
     for error in &current {
         assert_eq!(known(error), "known", "{error}");
@@ -234,4 +258,36 @@ fn a_thimble_refusal_is_not_filed_as_later() {
     let error = SiError::Thimble(spectral_instanton::ThimbleRefusal::Grid);
     assert_eq!(known(&error), "known");
     assert_eq!(error.to_string(), "thimble_refusal:grid");
+}
+
+/// 30 K on the coupled well keeps a Hill eigenvalue inside the removed-mode
+/// floor. That is the refusal `SiError::UnresolvedHillMode`.
+#[test]
+fn a_kept_hill_mode_inside_the_floor_is_unresolved() {
+    let masses = spectral_instanton::coupled_masses();
+    let mut pes = spectral_instanton::CoupledWell::new(1.0);
+    let x_ts = [0.0, 0.0];
+    let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+    let system = spectral_instanton::ColdSystem {
+        masses: &masses,
+        x_ts: &x_ts,
+        e_ts,
+        molecule: false,
+        periodic: false,
+    };
+    let beta = 1.0 / (spectral_instanton::KB_DEFAULT * spectral_instanton::pre_codata_kelvin(30.0));
+    let err = spectral_instanton::cold_ln_kappa_with_curvature(
+        &mut pes,
+        &system,
+        beta,
+        spectral_instanton::ColdOptions::default(),
+        spectral_instanton::ColdCurvature::Secant(spectral_instanton::NodalUpdate::Powell),
+    )
+    .expect_err("30 K keeps a Hill mode inside the floor");
+    match err {
+        SiError::UnresolvedHillMode { smallest, floor } => {
+            assert!(smallest <= floor, "{smallest} {floor}");
+        }
+        other => panic!("expected UnresolvedHillMode, got {other:?}"),
+    }
 }

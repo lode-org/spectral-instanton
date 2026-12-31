@@ -57,7 +57,7 @@ use gauss_jacobi_quad::MapPoint;
 use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
-use crate::pes::Pes;
+use crate::pes::{rows, Pes};
 use crate::spectral::{self, PI};
 
 /// Basis family used to represent and adapt the cold instanton orbit.
@@ -675,6 +675,7 @@ pub fn evaluate<P: Pes>(
         b_int,
         path,
         gradient,
+        energy: got.energy,
         action_width,
     })
 }
@@ -702,6 +703,7 @@ pub fn jacobian_matvec<P: Pes>(
     let dx = dct::cc_synthesize(v, k_count, d, grid.m)?;
     require_finite(&dx, "the pulse Jacobian displacement")?;
     let mut hv = zeroed(path_extent, "pulse Jacobian")?;
+    pes.expect_products(&mut rows(path, &dx, d));
     for t in 0..nodes {
         let product = pes.product(&path[t * d..(t + 1) * d], &dx[t * d..(t + 1) * d])?;
         if product.len() != d {
@@ -725,25 +727,25 @@ pub fn gram_matrices(k_count: usize, grid: &PulseGrid) -> Result<(Vec<f64>, Vec<
     let n = checked_product(k_count, k_count, "pulse Gram")?;
     let mut kin = zeroed(n, "pulse Gram")?;
     let mut pot = zeroed(n, "pulse Gram")?;
-    for t in 0..grid.nodes() {
-        let w = 2.0 * grid.weights[t];
-        let p = grid.phi[t];
-        for k in 0..k_count {
-            let sk = k as f64 * rgsafemath_core::sin_certified(k as f64 * p);
-            let ck = rgsafemath_core::cos_certified(k as f64 * p);
-            for l in 0..k_count {
-                let sl = l as f64 * rgsafemath_core::sin_certified(l as f64 * p);
-                let cl = rgsafemath_core::cos_certified(l as f64 * p);
-                kin[k * k_count + l] += w * sk * sl * grid.rate[t];
-                if !is_positive_finite(grid.rate[t]) {
-                    return Err(SiError::runtime(
-                        "the pulse grid phase rate is not positive and finite",
-                    ));
-                }
-                pot[k * k_count + l] += w * ck * cl / grid.rate[t];
+    chirp::sum_gram_nodes(
+        &mut kin,
+        &mut pot,
+        k_count,
+        grid.nodes(),
+        |t, slopes, values| {
+            if !is_positive_finite(grid.rate[t]) {
+                return Err(SiError::runtime(
+                    "the pulse grid phase rate is not positive and finite",
+                ));
             }
-        }
-    }
+            let p = grid.phi[t];
+            for k in 0..k_count {
+                slopes[k] = k as f64 * rgsafemath_core::sin_certified(k as f64 * p);
+                values[k] = rgsafemath_core::cos_certified(k as f64 * p);
+            }
+            Ok((2.0 * grid.weights[t], grid.rate[t]))
+        },
+    )?;
     require_finite(&kin, "the pulse kinetic Gram matrix")?;
     require_finite(&pot, "the pulse potential Gram matrix")?;
     Ok((kin, pot))
@@ -1600,6 +1602,7 @@ mod tests {
             b_int: 4.0,
             path: vec![0.0; coarse_grid.nodes()],
             gradient: vec![0.0; coarse_grid.nodes()],
+            energy: Vec::new(),
             action_width: 0.0,
         };
         let fine_eval = chirp::ChirpEval {
@@ -1609,6 +1612,7 @@ mod tests {
             b_int: 4.0 + 2.0e-7,
             path: vec![0.0; 4 * k + 1],
             gradient: vec![0.0; 4 * k + 1],
+            energy: Vec::new(),
             action_width: 0.0,
         };
         let mut fine_rq = vec![0.0; 2 * k];
@@ -2004,6 +2008,7 @@ mod tests {
             b_int: 1.0,
             path: vec![0.0; 1],
             gradient: vec![0.0; 1],
+            energy: Vec::new(),
             action_width: 0.0,
         };
         assert_value(

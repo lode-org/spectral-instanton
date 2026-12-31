@@ -1,0 +1,1 @@
+A kink of the surface no longer passes for noise of the forces while the determinant is still coarse. Rows on a narrow barrier with a small kink were refused for noise that their surface does not have.

@@ -1,0 +1,1 @@
+The correction of `[anharmonic]` and the integrals over a bend and an internal rotation no longer lose their digits, or refuse with a wrong Morse index, because of the unit of the border next to a small curvature.

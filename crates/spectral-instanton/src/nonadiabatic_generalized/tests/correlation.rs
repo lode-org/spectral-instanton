@@ -31,7 +31,9 @@ struct Exact {
 
 impl Exact {
     fn new(model: &ZarotiadisDoubleHarmonic, delta: f64, x_alpha: f64) -> Self {
-        let grid = Grid::new(&Channels::new(model, delta), x_alpha, 7.0, 1.0).unwrap();
+        let channels = Channels::new(model, delta);
+        let corners = [-7.0, -model.x0, model.x0, 7.0];
+        let grid = Grid::new(&channels, x_alpha, &corners, 1.0).unwrap();
         let (energies, states) = linalg::eigh(&grid.hamiltonian, grid.size).unwrap();
         Self {
             size: grid.size,

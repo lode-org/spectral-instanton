@@ -1,0 +1,1 @@
+`spectral-instanton golden-rule` for a molecule with quadratic surfaces no longer takes tiny steps on a cold path along which the molecule turns. A rate at an energy close to the lowest level could take more than twenty minutes. Rates that were found before stay the same within their errors.

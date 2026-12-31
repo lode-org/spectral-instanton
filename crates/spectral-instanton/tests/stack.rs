@@ -22,6 +22,60 @@ fn ortho_displacement_keeps_the_negative_half() {
     assert!((half[0] + 5.0).abs() <= rounding(edge), "{half:?}");
 }
 
+/// Shortest `q + S - p` over the images of a skewed cell, by exhaustion.
+fn nearest_by_search(h: [[f64; 3]; 3], p: [f64; 3], q: [f64; 3]) -> f64 {
+    let mut best = f64::INFINITY;
+    for a in -4..=4 {
+        for b in -4..=4 {
+            for c in -4..=4 {
+                let d: f64 = (0..3)
+                    .map(|k| {
+                        let s = f64::from(a) * h[0][k] + f64::from(b) * h[1][k];
+                        (q[k] + s + f64::from(c) * h[2][k] - p[k]).powi(2)
+                    })
+                    .sum();
+                best = best.min(d.sqrt());
+            }
+        }
+    }
+    best
+}
+
+#[test]
+fn a_skewed_cell_gives_the_nearest_image_and_every_neighbour() {
+    let hexagonal = Cell::from_con_box([10.0, 10.0, 12.0], [90.0, 90.0, 60.0]).unwrap();
+    let primitive = Cell::from_vectors([0.0, 5.0, 5.0], [5.0, 0.0, 5.0], [5.0, 5.0, 0.0], [0.0; 3]);
+    for raw in [hexagonal, primitive.unwrap()] {
+        let cell = prepare_cell(raw).unwrap();
+        let xyz: Vec<[f64; 3]> = [
+            [0.0, 0.0, 0.0],
+            [0.4, 0.4, 0.1],
+            [0.49, 0.45, 0.48],
+            [0.9, 0.2, 0.6],
+        ]
+        .iter()
+        .map(|s| raw.cartesian(*s))
+        .collect();
+        let cutoff = 6.0;
+        let rows = shifted_pairs(&cell, &xyz, cutoff).unwrap();
+        for i in 0..xyz.len() {
+            for j in i + 1..xyz.len() {
+                let nearest = nearest_by_search(raw.h(), xyz[i], xyz[j]);
+                let d = displacement(&cell, xyz[i], xyz[j]);
+                let length = d.iter().map(|v| v * v).sum::<f64>().sqrt();
+                assert!((length - nearest).abs() < 1e-12, "{length} {nearest}");
+                let row = rows
+                    .iter()
+                    .filter(|row| (row.i.min(row.j), row.i.max(row.j)) == (i, j))
+                    .map(|row| row.dist2.sqrt())
+                    .fold(f64::INFINITY, f64::min);
+                assert_eq!(row.is_finite(), nearest < cutoff);
+                assert!(!row.is_finite() || (row - nearest).abs() < 1e-12);
+            }
+        }
+    }
+}
+
 #[test]
 fn linkcell_row_is_not_wrapped_twice() {
     let cell = prepare_cell(Cell::ortho(10.0, 10.0, 10.0).unwrap()).unwrap();

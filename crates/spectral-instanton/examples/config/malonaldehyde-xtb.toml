@@ -1,6 +1,8 @@
 schema_version = 1
 temperatures = [100.0]
-strictness = "certified"
+# GFN2-xTB does not reach "certified": its forces are not precise enough for it.
+# With target = 1e-5 the error bar is 7.4e-6.
+strictness = "production"
 
 [system]
 name = "malonaldehyde GFN2-xTB"
@@ -11,7 +13,9 @@ molecule = true
 kind = "rgpot"
 # Point this at the generic engine shared library built by rgpot's xtb engine.
 engine = "../../../../build/librgpot_xtb_engine.so"
-config = "../../testdata/malonaldehyde_xtb.capnp"
+# The engine reads an encoded message, not text. See the quickstart for the command that
+# encodes testdata/malonaldehyde_xtb.capnp.
+config = "../../../../build/malonaldehyde_xtb.bin"
 
 [output]
 format = "json"

@@ -410,18 +410,19 @@ fn norm(vector: &[f64]) -> f64 {
     dot(vector, vector).sqrt()
 }
 
-fn orthonormalize(candidate: &mut [f64], columns: &[Vec<f64>]) -> bool {
+/// Smallest part of a coordinate axis outside the columns that adds a column. A
+/// smaller one is mostly their rounding. The largest is above `1/√d`.
+const SMALLEST_PART: f64 = 1e-3;
+
+fn orthonormalize(candidate: &mut [f64], columns: &[Vec<f64>], least: f64) -> bool {
     for column in columns {
         let overlap = dot(candidate, column);
         for (value, basis) in candidate.iter_mut().zip(column) {
             *value -= overlap * basis;
         }
     }
-    // A vector below its accumulated floating-point orthogonalization error
-    // is numerically in the existing span.
     let length = norm(candidate);
-    let roundoff = f64::EPSILON * candidate.len() as f64;
-    if !(length.is_finite() && length > roundoff) {
+    if !(length.is_finite() && length > least) {
         return false;
     }
     for value in candidate {
@@ -466,12 +467,13 @@ fn internal_basis(
         *value /= total_mass;
     }
     let mut rigid = Vec::<Vec<f64>>::new();
+    let roundoff = f64::EPSILON * d as f64;
     for axis in 0..modes.translations {
         let mut translation = vec![0.0; d];
         for atom in 0..atoms {
             translation[3 * atom + axis] = masses[3 * atom + axis].sqrt();
         }
-        if orthonormalize(&mut translation, &rigid) {
+        if orthonormalize(&mut translation, &rigid, roundoff) {
             rigid.push(translation);
         }
     }
@@ -495,7 +497,7 @@ fn internal_basis(
                     masses[3 * atom + component].sqrt() * cross[component];
             }
         }
-        if orthonormalize(&mut rotation, &rigid) {
+        if orthonormalize(&mut rotation, &rigid, roundoff) {
             rigid.push(rotation);
         }
     }
@@ -509,7 +511,7 @@ fn internal_basis(
                 *value -= overlap * basis;
             }
         }
-        if orthonormalize(&mut candidate, &internal) {
+        if orthonormalize(&mut candidate, &internal, SMALLEST_PART) {
             internal.push(candidate);
         }
     }
@@ -951,13 +953,13 @@ fn hessian_spline(
 
 #[cfg(test)]
 fn eq6_ring_product(eigenvalues: &[f64], replicas: usize, zero: usize) -> f64 {
-    (replicas as f64).ln()
+    rgsafemath_core::ln_certified(replicas as f64)
         - 0.5
             * eigenvalues
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| *index != zero)
-                .map(|(_, value)| value.abs().ln())
+                .map(|(_, value)| rgsafemath_core::ln_certified(value.abs()))
                 .sum::<f64>()
 }
 

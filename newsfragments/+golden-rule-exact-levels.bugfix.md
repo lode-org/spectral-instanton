@@ -1,0 +1,1 @@
+The exact rate of `golden-rule` for states from a file has all levels that count. The sum over the levels of the reactant ended 40 kT above the crossing. Where the product is closed by a high barrier, higher levels can carry the rate, and `exact_rate_per_s` was then 1.5 to 1e121 times too small.

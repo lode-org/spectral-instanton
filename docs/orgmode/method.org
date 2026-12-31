@@ -24,7 +24,7 @@ x(\tau) = \sum_{k=0}^{K-1} c_k \cos\!\left(\frac{2\pi k \tau}{\beta}\right).
 
 Every integral below covers the full period =β=. Reflection reconstructs the second half of a retracing orbit.
 
-The coefficients solve the Galerkin projection of =M ẍ = ∇V(x)=. Oversampling the nonlinear term on a Clenshaw--Curtis grid reduces aliasing of its projection. Newton's method solves for the coefficients; the number of cosines doubles until the action stops changing within the orbit's share of the tolerance. Colder temperatures are reached by continuation in =β= from an orbit just below the crossover,
+The coefficients solve the Galerkin projection of =M ẍ = ∇V(x)=. Oversampling the nonlinear term on a Clenshaw--Curtis grid reduces aliasing of its projection. Newton's method solves for the coefficients; the number of cosines doubles until the action stops changing within the orbit's share of the tolerance. Where the curvature along the path has a corner, as on a surface made of splines, the integral of the force is worse than the cosines. The command compares it with the integral on every second point, which takes no call of the surface. Where the two differ by enough to matter, it takes the forces at two and four times the points on the same path and corrects the orbit for the difference. Colder temperatures are reached by continuation in =β= from an orbit just below the crossover,
 
 \[
 \beta_c = \frac{2\pi}{\omega_b},
@@ -61,7 +61,47 @@ For bound reactants with common external factors, the vibrational contribution t
 k_{\text{HQTST}} = \frac{1}{2\pi\beta}\; \frac{\prod_{j \in r} 2\sinh(\beta\omega^{r}_j/2)}{\prod_{j \in \text{TS}} 2\sinh(\beta\omega_j/2)}\; e^{-\beta\,\Delta V},
 \]
 
-where $\Delta V$ is the saddle energy minus the reactant minimum. Absolute rate calculations require consistent rotational, translational and symmetry factors. The rate is $k=\kappa\,k_{\text{HQTST}}$. The action referenced to the reactant is the output =action= plus $\beta\,\Delta V$.
+where $\Delta V$ is the saddle energy minus the reactant minimum. The rate is $k=\kappa\,k_{\text{HQTST}}$. The action referenced to the reactant is the output =action= plus $\beta\,\Delta V$.
+
+** Absolute rate constants
+With =[rate_constant]= in the configuration the command also reports $k$ and $k_{\text{HQTST}}$ themselves, with all factors of the reactants:
+
+\[
+k_{\text{HQTST}} = \frac{\prod_r\sigma_r}{\sigma^{\ddagger}}\,\frac{g^{\ddagger}}{\prod_r g_r}\;
+\frac{1}{2\pi\beta}\;\frac{q^{\ddagger}_{\text{vib}}\,q^{\ddagger}_{\text{rot}}}{\prod_r q^r_{\text{vib}}\,q^r_{\text{rot}}}\;
+\left(\frac{2\pi\beta}{\mu}\right)^{3/2} e^{-\beta\,\Delta V}.
+\]
+
+The factor with the reduced mass $\mu$ of the relative motion is there for two reactants only. The vibrational factors are $\prod_j [2\sinh(\beta\omega_j/2)]^{-1}$. The rotational ones are $\sqrt{\pi\prod_i 2I_i/\beta}$, or $2I/\beta$ for a linear molecule, and 1 for an atom.
+
+$\Delta V$ takes the energy of two reactants from one geometry with both of them far apart, so a surface that takes a fixed number of atoms is enough. The $1/r$ tail between two charged ones is extrapolated to infinity.
+
+The command prints $k$ with the recommended $\kappa$ of the row and with the plain one of the single orbit, each under its own name. The energy, the vibrations and the rotation of the saddle cancel in $k$, and only the symmetry number and the degeneracy of the saddle remain.
+
+*Orbits for each saddle.* $\kappa$ is the rate of one orbit over the harmonic rate of one saddle, and the symmetry number counts the saddles. The orbits can be fewer or more. A twisted saddle, such as that of an H-O-O-H group, has a mirror image. Far below the crossover its orbit can be planar, and then both saddles share this one orbit. Half the symmetry number makes the harmonic rate twice that of one saddle, which is right, but it would count the planar orbit twice. A planar saddle whose orbit leaves the plane has two orbits. So both instanton rate constants are
+
+\[
+k = n\,\kappa\,k_\mathrm{TST}, \qquad n = \frac{\text{symmetry operations of the saddle}}{\text{symmetry operations of the orbit}},
+\]
+
+with rotations and reflections counted, and without those that swap reactants and products. The command finds $n$ from the positions of the atoms along the path, to 0.01 bohr. It is 1 for most reactions, 1/2 for the first case and 2 for the second. =ln_kappa= does not contain it. A rate that is integrated over an internal rotation holds both mirror images of a saddle that only this rotation makes different from its image. $k_\mathrm{TST}$ with half the symmetry number holds both as well, so $n = 1/2$ there and each counts once. The command multiplies by $n$ only when the symmetry number of the saddle in the configuration is that of its geometry. Another number can contain the count already: a twisted saddle with the number 1 and a planar orbit needs no factor.
+
+*Where the count changes.* A twisted orbit becomes planar at some temperature. The mode that takes the orbit to its mirror image has no curvature there. The harmonic rate of one orbit diverges on both sides, and next to that temperature it is wrong because the two images are not separate. The command estimates this error. It takes the action along this mode as $B(a^2-1)^2$ between two images and as $\tfrac12 s a^2 + c a^4$ about an orbit that is its own image. $B$ comes from the fluctuations of the orbit and from half the way to the image, $s$ from the fluctuations and $c$ from the energies of a displaced orbit. The logarithm of the harmonic value over the integral is =soft_mirror_mode=. From 0.1 on its size is added to the bars of the two rate constants. It is an error and no correction, because the other modes follow this one and the estimate leaves that out. The integral over an internal rotation is the right number there. The estimate costs 16 Hessians for each temperature, and nothing for fewer than four atoms, for images that are far apart, or for an orbit with a mirror plane when neither the saddle is twisted nor the orbit planar.
+
+A model of one torsion and the reaction coordinate, solved exactly, gives the count for a twisted saddle with a planar orbit. The exact rate over that of one orbit is 0.97 to 1.07 at 2 and 2.5 times the inverse crossover temperature on three surfaces, and goes to 1 as $\hbar$ becomes smaller. It would go to 2 if each saddle had an orbit of its own. For a planar saddle with two orbits the ratio is 2.6 and still falls at the smallest $\hbar$ of the test, which excludes one orbit and agrees with two.
+
+* Through the crossover temperature
+The formula above belongs to one orbit. It overestimates the rate as the temperature approaches $T_c = 1/(k_B\beta_c)$ from below, and at $T_c$ the orbit is gone. The =rate= command therefore also evaluates the uniform formula of Lawrence ([[https://doi.org/10.1063/5.0237368][doi:10.1063/5.0237368]], Eq. 51). It joins the orbit and the saddle through a complementary error function,
+
+\[
+\kappa = \kappa_{\text{pb}} + \sum_{n\ge1}(-1)^{n+1}\left[
+\operatorname{sgn}(\beta-n\beta_c)\,\frac{\kappa_n e^{-\Delta S_n}}{\sqrt{4\pi\Delta S_n}}
++ \tfrac12\kappa_n\operatorname{erfc}\!\left(\operatorname{sgn}(n\beta_c-\beta)\sqrt{\Delta S_n}\right)\right],
+\]
+
+with the parabolic barrier $\kappa_{\text{pb}}$, the action gap $\Delta S_n$ between the saddle and the orbit run through $n$ times, and that orbit's factor $\kappa_n$. The poles of $\kappa_{\text{pb}}$ at $\beta=n\beta_c$ cancel those of the second term. Far below $T_c$ the formula becomes the plain rate.
+
+At and above $T_c$, where there is no orbit, the action and the prefactor are continued from four orbits below it. The report gives both rates, an estimated error and a recommendation; see the [[file:output.org][output reference]]. The derivation is in =docs/derivations/uniform-crossover.md=.
 
 * The fluctuation factor
 In mass-weighted coordinates the periodic second variation is the matrix Hill operator
@@ -80,7 +120,7 @@ The corresponding free operator contains the derivative term alone. Normalize bo
 For each time-averaged curvature eigenvalue the analytic Matsubara product supplies only the part outside the retained window. The explicitly factored low frequencies must be subtracted from the full logarithmic product. Off-diagonal couplings require separate tail corrections.
 
 - *The negative mode.* The orbit is a saddle of the action with exactly one negative direction. The code takes $\ln|\det|$ and counts the negative eigenvalues separately. A rate is returned only when that count is one on the routes that count it; the =orbit.morse_index= field carries the count.
-- *Zero modes.* Time translation always gives one. A free nonlinear molecule has six more independent rigid motions. A linear configuration requires a rank check.
+- *Zero modes.* Time translation always gives one. A free nonlinear molecule has six more independent rigid motions. A linear one has five, and one vibration more. [[file:limitations.org][The limitations]] say when a molecule counts as linear.
 - *Elimination in a band.* The Fourier coefficients of $\Lambda$ along the orbit fall off exponentially, so a mode couples to its near neighbours only. The bordered determinant eliminates the high modes in a band by a Cholesky factorization, which also shows that they are positive definite. The Schur complement on the lowest modes and the zero-mode border stays a dense matrix, and its negative directions are those of the whole (Haynsworth). An orbit released from rest is even in time: its cosines and sines decouple and are factored one after the other. A coupling is dropped only within a bound on the change of $\ln|\det|$ that follows from norms of the blocks of the inverse, at most a tenth of the tolerance of the determinant, and the bound is added to the error estimate of the determinant. The widths follow from the tolerance. Where a band saves nothing, as for one or two coordinates, the matrix is factored whole. =HillRatio.sectors= holds the rows, the rows eliminated, the widest coupling kept, the operations and the bound of each part. With the environment variable =SI_PROFILE_HILL= set the uniform route prints them.
 - *Exterior Matsubara sums.* Nonzero-lag negative-negative pair sums use a range-reduced divided-difference =sinpi= and =sinc= form so removable lag coincidences ($a + b = |n|$ or $|a - b| = |n|$) stay finite while true integer Matsubara poles remain refused. The exterior pair matrix evaluates the wing-reflected Laurent and Hurwitz-zeta series directly instead of subtracting an interior window from the full closed sum, avoiding cancellation at large cutoffs.
 - *Translation-free exterior tail.* A border with rigid motions beside the phase mode states that the potential is invariant under total translations. =hill_log_ratio_bordered= then applies an atom-space Householder reflector tensored with the three Cartesian axes to strip the three kinetic-only translation channels from the exterior Fourier harmonics alone, leaving the finite bordered determinant and the free normalization unchanged. The cutoff follows from the remaining channels. The mean curvature of a translation is rounding noise of either sign, and at zero curvature the constant harmonic of the free propagator diverges, so a translation priced like a vibration would put an infinite charge on every omitted harmonic that couples to it.
@@ -94,6 +134,22 @@ For each time-averaged curvature eigenvalue the analytic Matsubara product suppl
 \]
 
   The brackets are the mean over the period, $g(\tau)$ is the Green's function of $\Lambda$ without its kernel at equal times, and $\bar I$ is the mean inertia tensor. This is the residual weighted by the adjoint solution (Becker and Rannacher; Pierce and Giles). $\delta W$ is a difference of Hessians next to the orbit. A product of norms shows first whether the term can matter, and where it cannot no Hessian is measured. The uniform rates (=uniform_ln_kappa=, =cbe_ln_kappa=, =spectral_kappa_seeded=) add the size of the term to their bar and leave =ln κ= as it is; =orbit_response= holds its parts. At low temperature one eigenvalue, that of the distance between two kinks, is exponentially small. A first-order term $r$ then stands for $-\tfrac12\ln(1-2r)$, and the difference is part of the bar. From $|r|=\tfrac12$ on the residual leaves the sign of this eigenvalue open and the rate is refused.
+
+*Where the force jumps.* Some surfaces are put together from pieces that meet with the same energy and another gradient. The CBE surface has such a crease where the methyl group is planar. The orbit and its action come from the forces and are right there. The Hessians are smooth on both sides, so the determinant does not see the crease. With the jump $J$ of the gradient, the distance $s(\tau)$ of the orbit from the crease and the width $\sigma(\tau)$ of the fluctuations across it, the missing part is, at first order in $J$,
+
+\[
+\Delta\ln\kappa = -\frac{J}{\hbar}\int_0^{\beta\hbar}\! d\tau\, \Big[\sigma\,\varphi(s/\sigma) - |s|\,\Phi(-|s|/\sigma)\Big] ,
+\]
+
+with the normal density $\varphi$ and its integral $\Phi$. It is as large when the orbit turns round within about $\sigma$ of the crease as when it crosses it. Where the gradient falls across the crease, the next order in $J$ has the same sign and is added. The =rate= command looks for a jump and puts 1.5 times this size into the bar, as =stopping_bar.force_jump=. The rate keeps its value. Without a jump nothing is added. A row without a plain rate, as above the crossover or where that rate was refused, has no orbit of its own to search. There the orbits that the uniform rate was read from are searched, and =uniform.force_jump= has the part.
+
+For $\sigma$ the fluctuation along the velocity is held at zero once in each half of the period. For fluctuations that shift both crossings of the barrier alike this fixes the time. For those that change the time between the crossings it takes out the unstable mode, and only a place where they answer a push along the velocity against its direction can do that. On a barrier with unlike sides the time of the mean kinetic energy need not be such a place. So the first kind is held at that time, and the second where its answer is strongest. An unstable mode that stays, as beside a soft bend, is left out, and $\sigma$ is then at least that of the saddle with its unstable direction, which has the variance $\beta\hbar^2/8$ of a free particle.
+
+Along the orbit the search is free of calls, because the second derivative of the orbit is the force, and a jump shows in it. Beside each turning point it shows on straight lines, 1.5 widths to both sides, in the sixth difference of 9 or 17 gradients. On a line every vibration moves at once, and the lines differ in the signs of the vibrations. The signs are the rows of a Hadamard matrix, so with as many lines as vibrations, rounded up to a power of two, no crease within the width of the fluctuations is missed. The search takes as many of these lines as 3 % of the products of the row pay for, but at least two, and at most two more at each end once a crease is found. A suspect interval is halved until the change of the gradient stays, which is a jump, or halves too, which is none. On H + CH4 this takes about 60 gradients at 300 K, 160 at 200 K and 210 at 150 K, or 1 to 3 % of the row. One Hessian at the saddle is made in a run.
+
+The jump changes along a crease, and the place where the orbit meets it can be the one where it is smallest. So a crease that was found is followed at eight times of the half period. At each of them the jump is the mean of three places on the crease, the one closest to the orbit and two that the vibrations reach. A place where none is found does not count. This and the Hessians that give $\sigma(\tau)$, at 4 to 16 points of the orbit, are made only when there is a jump. They cost some 200 to 300 gradients and up to 400 products. A surface from =gpridge= is smooth and is not searched.
+
+The formula was compared with exact rates of one atom of 20 u on a barrier with a bent path, at half of its crossover temperature. The creases lay at twelve places with one jump each, of 3 to 19 % of the largest gradient on the path, and at five places with a jump that changes along the crease. Without the part, =ln κ= was off by up to 1.1. The bar with it held the exact rate in every case that had a rate except one, where the jump grows by five times its size within 1 bohr: 0.50 off with a bar of 0.47. The first order itself was up to 24 % too small where the jump is the same everywhere. On two straight barriers whose product side lies one and two barrier heights above the reactant side, at 0.41 of the crossover temperature and with a jump of 6e-4 hartree/bohr at eight places, the bar held 29 of 30 rates. The last one was 0.12 off with a bar of 0.10.
 
 * The Dirichlet-to-Neumann determinant of a cold orbit
 The cold route integrates the fluctuation operator over the half period $T=\beta/2$ by default. With =ColdFluctuation::DtnPanels= it reads the same determinant and the Morse index from boundary operators instead. An even orbit splits the periodic operator into a Dirichlet and a Neumann sector on $[0,T]$. The half period is cut at a time $\tau^*$ inside the kink, and each side is a chain of Lobatto spectral elements. The interior of every element is eliminated first, and the vertices are then eliminated from the outer end inwards, for a Dirichlet and a Neumann outer end at once (Burghelea, Friedlander and Kappeler, doi:10.1016/0022-1236(92)90099-5). At $\tau^*$ the two sides meet as
@@ -153,8 +209,137 @@ The module also carries the checks that go with a surrogate for those coefficien
 
 The =si-cbe-doublet= binary (feature =cbe-surface=) finds the pair on the H + CH4 ring, measures $\gamma$ and $\kappa$ by gradient differences, and integrates the eliminated action with its determinant and gauge factors over a disk by Newton continuation on the surface. Its result multiplies the Gaussian factor of that finite ring only; see [[file:limitations.org][limitations]].
 
+* A rate integrated over the bend
+On the Corchado 2009 (CBE) surface of H + CH4 the =rate= command integrates over the pair where the recommended rate needs it, and everywhere with =bend_integral = true= (=bend_integrated_rate= in the library). On that surface $\lambda$ falls through zero on cooling, at 57.52 K. This is the split temperature. Below it the straight orbit has Morse index 3, and three equivalent bent orbits of index 1 lie around it.
+
+*The split and the bent orbits belong to the CBE surface, not to H + CH4 itself.* CCSD(T) energies give a positive $\lambda$ at 55 K, so the straight orbit is stable there. A neural-network fit to UCCSD(T)-F12a/AVTZ energies agrees: on it the straight orbit is stable at every temperature solved from 150 to 29.5 K, where the values below 40 K are not checked for convergence in beads. The CBE surface is wrong where the H$_2$ product leaves: turning H$_2$ sideways lowers its energy, and in CCSD(T) that raises it. CCSD(T) itself was not tested far below 50 K.
+
+On the CBE surface, down to 40 K, the bent orbits lie less than $0.1\,\hbar$ below the straight one, so none of them has a neighbourhood of its own: the Gaussian factor of any one orbit is too large by one or two orders of magnitude, and multiplying it by three makes it worse.
+
+The pair of equal modes is the one that moves the rate most, of those of the straight orbit up to three times as stiff as the lowest one, and not the one nearest zero. The lowest one can be a vibration inside a reactant. On cooling another pair can come nearer to zero than the bend: on the CBE surface below about 46 K for T + CH4, 38 K for D + CH4 and 20 K for H + CH4.
+
+With $z$ the amplitude of the pair and every other mode relaxed and Gaussian at fixed $z$,
+
+\[
+\ln\kappa = \ln\kappa_G + \ln\!\int\! d^2z\, e^{-\Delta S(z)} P(z) - \ln\!\int_G .
+\]
+
+$\kappa_G$ is the Gaussian rate of the orbit of index 1: the straight one above the split and *one* bent orbit below it. $\int_G$ is the Gaussian approximation of the same integral about that orbit, so its choice cancels. $P(z)$ is the determinant of the other modes times the Jacobians of the rigid motions and of the imaginary-time phase, on one fixed gauge slice. The plane contains the straight orbit and all three bent ones, which is why nothing is multiplied by three.
+
+$\kappa_G$ comes from the same solver as every other rate of the command. The two integrals are taken on one ring polymer, on which most of the bead error cancels between them, and once more with twice the beads. The radius ends where the integrand has fallen by $e^{10}$ from its largest value, to within a factor of $e$, in the direction where it falls most slowly. It uses a Gauss--Jacobi rule with the weight $r$ and the angle a Gauss--Chebyshev rule in $\cos 3\varphi$. The relaxed rings are followed outwards by continuation. A ring that is lost, or whose other modes do not have exactly one negative direction, refuses the integral.
+
+*Noise in the forces.* A relaxed ring is stationary to $10^{-9}$ bohr, and one that is held at a bend or an angle to $10^{-7}$. Noise in the forces can keep the Newton steps longer than that. The search then ends when three steps in a row are shorter than $10^{-5}$ bohr and add up to no more than the longest of them, and the last one is longer than half of that. Steps that only follow the noise do not shrink and get nowhere. Those of a ring that still moves add up, however slowly they shrink. The logarithm of the weight is taken before and after the last of these steps. The largest change on each ring, times $8/3$ for the two weights in the extrapolation of the beads, is part of =integrated.bar.beads=. Rings whose steps stay longer than $10^{-5}$ bohr refuse the integral. The integral over an internal rotation below does the same.
+
+*Which value the command returns.* Above the split =ln_kappa= is the Gaussian rate, as before, and the integrated rate is printed beside it. Below the split =ln_kappa= is the integrated rate, and the Gaussian rate of one bent orbit is printed beside it. The field =formula= names the choice. The returned value jumps at the split. On the CBE surface at 60 K the Gaussian =ln κ= is 71.11 and the integrated one 67.63.
+
+The condition for bent stationary points, $9\gamma^2 \ge 16\kappa\lambda$, and the plane integral of the quartic form are those of the soft-doublet section of [[https://arxiv.org/abs/2612.20344][arXiv:2612.20344]].
+
+* A single soft direction across the orbit
+The rate of an orbit is Gaussian in every fluctuation. Where one direction across the path is soft, the ring moves far along it and the action there is no parabola. The =rate= command then integrates over this direction. It is the softest one that does not move the ring along its own path, and it has no partner of equal curvature, which would make it a bend.
+
+Rings are held at places $z$ along the direction with every other motion relaxed. Each gives the rise of the action $\Delta S(z)$ and the determinant $D(z)$ of the other motions. One integral over $z$ is not enough, because a soft direction still has fluctuations along the path when the orbit is long. So the direction becomes a particle that moves in imaginary time on the beads of the ring. With $\lambda$ the eigenvalue of the direction, $a_j$ its amplitude at bead $j$ and $h$ the time step, its own equation gives the curvature that the particle feels there:
+
+\[
+k_j = \lambda + \frac{a_{j+1} - 2a_j + a_{j-1}}{h^2 a_j} .
+\]
+
+What $\Delta S(z)$ has beyond the parabola, and $\tfrac12 \ln D(z)$ without the part of the particle itself, become a potential that is the same at every bead. With $V$ this potential and $V_0$ the harmonic one, the change of the rate is
+
+\[
+\Delta \ln\kappa = \ln \operatorname{Tr} \prod_j e^{-hT} e^{-hV_j} - \ln \operatorname{Tr} \prod_j e^{-hT} e^{-hV_{0,j}} .
+\]
+
+The first trace is taken on a grid and the second one is known. The grid goes on until the lowest wave has fallen by $e^{10}$, which under a steep wall is beyond the last place. Neither calls the surface. For a direction with the same amplitude at every bead they are the quantum partition functions of $V$ and $V_0$.
+
+The first two places on each side decide whether the integral is needed. For the integral, places are added until the integrand has fallen by $e^{10}$ on both sides and no two neighbours are far apart. A ring that is lost on the way is tried again at half the way. The integral needs a fall of at least $e^{5}$ where the way ends. It is made once more on three quarters of the beads, and the difference is an error in the bar.
+
+*What the bar has.* The potential is assigned to the beads by one rule, the same at every bead. That is an approximation, and a quarter of the change goes into the bar for it. The potential of the determinant can be spread over the beads by the square of the amplitude or by its fourth power, and the difference is in the bar too.
+
+*What the motion does to the orbit.* A direction whose motion takes energy from the barrier makes the orbit give way. The uniform rate has this to second order. The plain rate and the integral do not, so with =uniform = false= its size is in the bar and not in the rate.
+
+*Where there is no integral.* A direction that leads over a ridge to another orbit is left out, because its integral would hold part of the rate of that other orbit. The ridge shows when the action falls again by more than 0.05 behind its largest value. Every place is checked for that, also those that are added between two others.
+
+* An orbit that straightens
+A bent molecule has three rotations and a straight one has two, with one vibration more. Where the orbit has another shape than the saddle, each has its own rotations and vibrations in the rate, and the ratio of the rotational partition functions keeps a factor $\sqrt{2\pi/\beta}$ or its inverse.
+
+At the temperature where the orbit straightens, the harmonic rate is infinite from both sides: the bend has no curvature there. The integral over the bend is finite. With the amplitude $r$ of the bend in its two directions and all else relaxed, the action is $S_0 + a r^2/2 + b r^4$, and with $D = a^2/(16 b)$ the integral adds to $\ln\kappa$
+
+\[
+\ln\frac{1 + \operatorname{erf}\sqrt{D}}{2} \quad (a < 0,\ \text{bent orbit}), \qquad
+\ln\!\left[\sqrt{\pi D}\, e^{D} \operatorname{erfc}\sqrt{D}\right] \quad (a > 0,\ \text{straight orbit}).
+\]
+
+For a bent orbit $D$ is the action that the bend saves, an eighth of the curvature along the bend times the squared amplitude. For a straight one $b$ comes from the force on a path that is held at the bend where the action has risen by one.
+
+The excess of the harmonic rate does not depend on the shape of the saddle, so an orbit that is as straight, or as bent, as its saddle has the same shift. Its bend is read from the Hessians that the rate has already. For a bent orbit that is all. For a straight one the forces on one to three bent paths show whether the shift can matter, and only then are the bent paths searched.
+
+The shift is too small where the bend is almost free, because the action is then quartic for small bends only. For three-atom molecules whose energy rises by 0.15 to 2.3 $k_BT$ up to a right angle it was in one case 0.4 where 1.1 to 1.5 were needed. The rate and its bar then stay as they were without the shift, and the bar held the path-integral value in all of these rows.
+
+The uniform rate between the crossover and 1.22 times below it comes from orbits farther below. The plain rate of the row itself lies above the one that these orbits give for it by a gap $g \ge 0$, which is the part of the excess that they do not have. The uniform rate moves by the rest, the shift plus $g$, and not at all where $g$ is larger than the shift. Farther below the crossover it has the orbit of the row and moves by the whole shift. For five rows of three random molecules, next to the temperature where the orbit straightens, path integrals give 1.0 to 2.1. The uniform rate moved by the whole shift lies 1.4 to 4.2 below them, and the one moved by the rest within 0.42 of them.
+
+This leaves out how the determinant of the other modes changes along the bend, so the recommended rate adds the size of the shift to its bar. For twelve such pairs of random three-atom molecules it was compared with an integral on a ring of 64 beads that has the determinant at every bend. The harmonic rates are up to 6.1 above that integral, and the moved ones lie within 0.33 of it. Where a second bend is almost as soft as the first the error can be larger than the shift: on a model surface the moved rate was 1.1 too low, with a shift of $-0.3$. A bend whose action falls below the harmonic one ($b < 0$) by more than a first order of 0.3 has no such integral and is refused.
+
+*A resonance of the bend.* A bend that is soft at the barrier and stiff on both sides of it makes two barriers with a well between them in the energy of its states. A level in that well lets the reaction pass at one energy, and no orbit shows it. The =rate= command therefore solves the scattering along the steepest-descent path once. The potential is the one on the path with half the frequency of every other mode, the bend is quadratic plus quartic at each point, and its lowest states of each angular momentum are the channels. The Hessian across the path is measured at every third point, and between them it takes the change of the force (Bofill, 1994). A point is measured as well where that change or the other points show that they do not predict it, and every point is where 2 cm^{-1} hold 3 % of the rate or more. The channels are coupled by their overlaps from one point to the next, and states are added until $\ln\kappa$ changes by less than 0.05. A path on which the quartic term is negative is refused. Where 2 cm^{-1} hold more than a tenth of the rate over the channels, a resonance carries it. The bar of the recommended rate then grows by
+
+\[
+|\ln\kappa - \ln\kappa_\mathrm{channels}| + \delta ,
+\]
+
+with $\delta$ the change by the last channel. The recommended rate has none of the resonance and the rate over the channels all of it, so the distance holds what the orbit misses. The channels leave out the curvature of the path, which the distance then holds too. So it widens the bar and does not correct the rate.
+
+*A strongly curved path.* Without a resonance the distance $D = \ln\kappa - \ln\kappa_\mathrm{channels}$ is mostly what the orbit gains by cutting the corners of the path. Steepest descent takes too little of a large gain, so the bar gets $\min(0.02 D^2, 0.12 D)$ for a positive $D$. Both numbers come from models with an exact rate. The rate itself stays. The channels have the quartic term of the bend and the orbit has not, so $D$ also has what the integral over the bend would change. Where the bar has the estimate of that already, the part of it in $D$, or in the distance above, is not added again.
+
+*The bend of any other path.* Where the channels of the bend were not solved, the bar of the plain rate gets the first order in $\hbar$ of what the motion along the path and across it do to each other. That is the sum of =[anharmonic]=, but of the third and fourth derivatives it has only those with a leg along the path. With the unit vector $e$ along the path and the length $s$ on it these are
+
+\[
+V'''(e,a,b) = \frac{d}{ds} V''(a,b), \qquad V''''(e,a,b,c) = \frac{d}{ds} V'''(a,b,c) ,
+\]
+
+so Hessians on the path are enough. Everything purely across the path is taken as zero. On a straight path whose spring changes along it and is harmonic, this is the whole first order. On a strongly bent one it is most of it: the orbit cuts the corner, and what is harmonic across the valley is then not quite harmonic across the orbit.
+
+A real vibration across the path is anharmonic by itself, often with the other sign. Where the part above is large, the bar therefore gets the whole sum if that is smaller. Towards the crossover the orbit shrinks to the saddle and the mode along it turns soft, so the sum about it grows without limit while the rate stays finite. There the integral over the energy of [[*Through the crossover temperature][the rate through the crossover]] takes its place. Each orbit in it gets the first order of its own fluctuations with the period held, and the difference to the plain rate is the whole first order.
+
+*The higher side of the barrier.* The path has two ends, and nothing reacts at an energy below the lowest level $E_0$ of the higher one. The orbits do not know this: a cold orbit can lie below $E_0$, and the rate over it is then too high. The recommended rate is therefore the integral over the energies from $E_0$ up. A rotation counts with the part $1 - I_\mathrm{saddle}/I_\mathrm{end}$ of its $k_B T / 2$, because its angular momentum stays and the rest of its energy never leaves the rotation.
+
+At $E_0$ the wave does what no orbit shows. It is reflected by the potential beside the barrier or held by a well there, and the states of the bend exchange energy. The channels above have all of this. The same channels as separate barriers with the transmission $1/(1 + e^{2S(E)})$, each from the higher of its own ends up, have none of it. The size of
+
+\[
+\ln \Phi = \ln\kappa_\mathrm{channels} - \ln\kappa_\mathrm{separate} ,
+\]
+
+and at least 0.45, goes into the bar. Adding $\ln\Phi$ to the rate does not make it better: in 78 of 187 rows of known models it is farther from the exact rate with it.
+
+* A rate integrated over an internal rotation
+In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.
+
+With =[internal_rotation]= in the configuration the =rate= command integrates over the turn (=rotation_integrated_rate= in the library). With $\varphi$ the mean over the orbit of the dihedral angle between the two groups, and every other mode relaxed and Gaussian at fixed $\varphi$,
+
+\[
+\ln\kappa = \ln\kappa_G + \ln\!\int_0^{2\pi/\sigma}\! d\varphi\, e^{-\Delta S(\varphi)} P(\varphi) - \ln\!\int_G .
+\]
+
+$\kappa_G$ is the Gaussian rate of one orbit and $\int_G$ the Gaussian approximation of the integral about that orbit. $P(\varphi)$ is the determinant of the other modes at fixed angle, with the curvature of the angle itself, times the Jacobians of the angle, of the rigid motions and of the imaginary-time phase.
+
+*The period and the symmetry number.* $\sigma$ is the number of equivalent positions in a full turn that differ only by an exchange of identical atoms: 3 for a hydroxyl against a methyl group. The integral covers one period, $2\pi/\sigma$, which holds *one* orbit of the kind that $\kappa_G$ counts. So the integrated =κ= multiplies the same transition-state rate, with the same symmetry number, as the Gaussian one. Do not multiply it by $\sigma$ and do not change the symmetry number of the saddle. Two atoms count as identical when they have the same mass and the surface does not tell them apart. It is asked for the energy before and after their exchange, at three angles of the turn. A change below $10^{-3}\,k_\mathrm{B}T$ counts as none. A larger one is asked for again on eight geometries close to each other, and counts only if it has the same sign on all and nearly the same size: noise in the energies has not. When no exchange is found, $\sigma = 1$ and the integral covers the full circle with every orbit on it. A chiral saddle has its mirror image in the same period, so the integral already holds both. Give half the symmetry number for such a saddle all the same, because the harmonic rate needs it: =[rate_constant]= counts the integral once.
+
+*Limits.* For a stiff turn the integral equals its Gaussian approximation and the Gaussian rate comes back. For a free turn the integral is the classical partition function of the rotor over one period. Both limits, and a hindered turn between them, are tested on a model molecule against the integral of a separable rotor, to 0.3 %.
+
+$\kappa_G$ comes from the cosine solver, and the ratio of the integrals from one ring polymer and one of twice the beads. The turned rings are found by continuation. The angles form a periodic trapezoidal rule that is doubled until =ln κ= settles, and the new angles of each doubling are the nodes of a Gauss--Chebyshev rule in $\cos\sigma\varphi$.
+
+*The other soft modes.* Every other mode is Gaussian in this integral, as in the plain and the uniform rate. A mode that is softer than the barrier has a potential of its own over its thermal width. The recommended rate is moved by
+
+\[
+\sum_k \left(1 - s_k\right) \ln\frac{\int e^{-\beta V_k^{\mathrm{eff}}(q)}\,dq}{\int e^{-\beta \lambda_k^{\mathrm{eff}} q^2/2}\,dq} ,
+\]
+
+with the third and fourth derivative of the potential along each mode at the saddle and the others relaxed. The effective potential has the zero-point motion in it. $s_k$ is the share of the mode in the thermal motion of the angle, which the integral over the turn has already. The size of the sum is in the bar.
+
+*Which value the command returns.* When the orbit continued from the saddle has index 1, =ln_kappa= is its Gaussian rate and the integrated one is printed beside it. When that orbit is unstable against the turn (index 2) =ln_kappa= is the integrated rate and =formula= is =rotation-integrated=. $\kappa_G$ then belongs to the orbit turned by half a period. Where that one is unstable too, as between two planar orbits, it belongs to the stable orbit of lowest action at another angle.
+
+*Angles without an orbit.* The barrier can be flatter at one angle than at another, so each angle has a crossover of its own. At a temperature between them the ring shrinks to a point on part of the turn. That part has no instanton rate, and the integral is refused with the angle where it begins.
+
 * Stopping
-The default target for the adaptive spectral calculation is =1e-7= in =ln κ=. The orbit receives half of it. The determinant has a separate convergence estimate. Neither estimate bounds model error or the semiclassical approximation. The =stopping_bar= fields of the output record what each part reached. The [[file:limitations.org][limitations]] page says what those numbers do and do not cover.
+The default target for the adaptive spectral calculation is =1e-7= in =ln κ=. The orbit receives half of it. The determinant has a separate convergence estimate, reported as =stopping_bar.continuum_estimate=. Neither estimate bounds model error or the semiclassical approximation. The =stopping_bar= fields of the output record what each part reached. The [[file:limitations.org][limitations]] page says what those numbers do and do not cover.
 
 * The companion crate
 =generic-pes-rate= computes the same factor for a potential in model coordinates, by two routes that share no code with this crate.

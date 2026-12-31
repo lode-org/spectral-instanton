@@ -3,7 +3,8 @@
 
 use ndarray::{concatenate, Array1, Array2, Axis};
 use rgsafemath_core::{
-    blue_norm2, exact_dot_f64, exact_sum_f64, gamma, log_sinh_positive, ndarray_ext::gemm_dot2_nd,
+    blue_norm2, exact_dot_f64, exact_sum_f64, gamma, ln_certified, log_sinh_positive,
+    ndarray_ext::gemm_dot2_nd,
 };
 
 use super::dense::{from_row_major, mass_weighted, row_major, symmetrize};
@@ -14,8 +15,11 @@ use super::{LobattoGoldenOptions, LobattoGoldenSeed};
 use crate::error::{Gamma2Refusal, SiError};
 use crate::golden::DiabaticPair;
 use crate::linalg;
+use crate::line::different_rigid_motions;
 use crate::pes::Pes;
-use crate::ward::ward_rigid_basis;
+use crate::rigid::cartesian_rigid_symmetry;
+use crate::spectral::{cross, inertia_tensor};
+use crate::ward::{mass_center, ward_project_hessian, ward_rigid_basis};
 
 const PI: f64 = std::f64::consts::PI;
 const LN_2: f64 = std::f64::consts::LN_2;
@@ -32,15 +36,17 @@ const REACTANT_OFFSET: f64 = 0.01;
 /// 22 atoms and B3LYP, lie 9e-8 to 1.9e-6 hartree above the minimum. This is at
 /// most 0.002 of `k_B T` at 300 K and 0.012 at 50 K.
 const CROSSING_OFFSET: f64 = 0.05;
+/// Smallest moment about a line over those across it that is more than rounding.
+const NO_MOMENT: f64 = 1e-12;
 /// Largest rigid part of the gradients of a free molecule over their largest component.
 ///
 /// The integration grid of an electronic-structure method leaves a net torque. At four
 /// crossing points with 13 and 22 atoms and B3LYP the rigid part is 0.00007 to 0.0013 of
 /// the largest component.
-const RIGID_FORCE: f64 = 0.01;
+pub(crate) const RIGID_FORCE: f64 = 0.01;
 
 /// Rigid and internal directions of one geometry in mass-weighted coordinates.
-pub(super) struct RigidSplit {
+pub(crate) struct RigidSplit {
     /// Number `r` of rigid motions.
     pub modes: usize,
     /// `ln det G` of the Gram matrix of the mass-weighted rigid motions.
@@ -77,6 +83,12 @@ impl RigidSplit {
         })
     }
 
+    /// `-(r/2) ln(beta hbar) + 1/2 ln det G`, what the rigid motions give to a partition
+    /// function.
+    pub fn log_factor(&self, period: f64) -> f64 {
+        log_rigid_factor(self.modes, self.log_det, period)
+    }
+
     /// The block of `a` between internal directions.
     pub fn reduce(&self, a: &Array2<f64>) -> Array2<f64> {
         if self.modes == 0 {
@@ -84,6 +96,27 @@ impl RigidSplit {
         } else {
             congruence(a, &self.internal)
         }
+    }
+}
+
+/// [`RigidSplit::log_factor`] from its parts.
+pub(crate) fn log_rigid_factor(modes: usize, log_det: f64, period: f64) -> f64 {
+    0.5 * log_det - 0.5 * modes as f64 * ln_certified(period)
+}
+
+/// Logarithm of what the rigid motions leave in a rate beside [`log_rigid_factor`], for a hop and
+/// a reactant with these numbers of them. `None` when the two cannot belong together.
+///
+/// A bent molecule turns in the volume `8 pi^2` and a linear one in `4 pi`, and every motion has
+/// the factor `(2 pi)^(-1/2)`. With one more turn at the hop this leaves `(2 pi)^(1/2)`. The
+/// vibration that a linear molecule has more is one of its two equal bends, and all bent
+/// structures that differ by a turn about its axis are in this volume.
+pub(crate) fn log_extra_turn(hop: usize, reactant: usize) -> Option<f64> {
+    let turn = || 0.5 * ln_certified(2.0 * PI);
+    match (hop, reactant) {
+        (6, 5) => Some(turn()),
+        (5, 6) => Some(-turn()),
+        _ => (hop == reactant).then_some(0.0),
     }
 }
 
@@ -150,11 +183,11 @@ pub struct NaTstWcRate {
     pub reactant_frequencies: Vec<f64>,
 }
 
-struct HarmonicPartition {
-    log: f64,
+pub(crate) struct HarmonicPartition {
+    pub log: f64,
     /// Bound of the rounding error of `log` from the curvatures, to first order.
-    rounding: f64,
-    frequencies: Vec<f64>,
+    pub rounding: f64,
+    pub frequencies: Vec<f64>,
 }
 
 /// `-(r/2) ln(beta hbar) + 1/2 ln det G - sum_j ln(2 sinh(beta hbar omega_j / 2))`.
@@ -210,7 +243,7 @@ fn positive(value: f64) -> bool {
 
 /// `ln Z_R = ln g_R - beta V_R` plus [`harmonic_partition`], and the number of
 /// rigid motions of the reactant.
-fn reactant_partition(
+pub(crate) fn reactant_partition(
     well: &ReactantWell<'_>,
     masses: &[f64],
     period: f64,
@@ -243,8 +276,32 @@ fn reactant_partition(
     Ok((partition, split.modes))
 }
 
+/// The Hessian of a free molecule with every curvature raised by the noise that the Hessian
+/// shows itself.
+///
+/// The gradient fixes the rigid rows and columns, so what is wrong in them is the noise of
+/// the elements.
+pub(crate) fn raised_by_noise(
+    x: &[f64],
+    gradient: &[f64],
+    hessian: &[f64],
+    masses: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let d = masses.len();
+    let exact = ward_project_hessian(x, gradient, masses, hessian)?;
+    let wrong: Vec<f64> = hessian.iter().zip(&exact).map(|(a, b)| a - b).collect();
+    let internal = d - 3 - cartesian_rigid_symmetry(x, masses, 3)?.rotations;
+    let noise = blue_norm2(&wrong) / ((d * d - internal * internal) as f64).sqrt();
+    let mut raised = hessian.to_vec();
+    raised
+        .iter_mut()
+        .step_by(d + 1)
+        .for_each(|value| *value += noise);
+    Ok(raised)
+}
+
 /// `M^-1/2 g`, the gradient by mass-weighted coordinates.
-fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
+pub(crate) fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
     gradient
         .iter()
         .zip(masses)
@@ -252,31 +309,92 @@ fn per_root_mass(gradient: &[f64], masses: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Largest component of the rigid part of the gradients of a free molecule over the
-/// largest component of the gradients, or the refusal of one above [`RIGID_FORCE`].
+/// Largest component of the rigid part of the gradients of a free molecule, one row of
+/// `points` and `gradients` per point.
 ///
-/// `surfaces` has the points and the gradients of both surfaces, one row per point. With
-/// the orthonormal rigid motions `U` of a point in mass-weighted coordinates, the rigid
+/// With the orthonormal rigid motions `U` of a point in mass-weighted coordinates, the rigid
 /// part of its gradient is `M^1/2 U U^T M^-1/2 g`. It is what the net force and the net
 /// torque leave.
-pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Result<f64, SiError> {
+pub(crate) fn rigid_part(
+    points: &[f64],
+    gradients: &[f64],
+    masses: &[f64],
+) -> Result<f64, SiError> {
     let d = masses.len();
-    let (mut rigid, mut largest) = (0.0_f64, 0.0_f64);
-    for (points, gradients) in surfaces {
-        for (x, gradient) in points.chunks_exact(d).zip(gradients.chunks_exact(d)) {
-            let mut motions = path_rigid_generators(x, masses, &[(0, true)], d)?;
-            for (mut row, mass) in motions.rows_mut().into_iter().zip(masses) {
-                row *= mass.sqrt();
-            }
-            let motions = orthonormal_columns(&motions)?;
-            let force = Array1::from(per_root_mass(gradient, masses));
-            let part = motions.dot(&motions.t().dot(&force));
-            for ((part, mass), value) in part.iter().zip(masses).zip(gradient) {
-                rigid = rigid.max((part * mass.sqrt()).abs());
-                largest = largest.max(value.abs());
-            }
+    let mut rigid = 0.0_f64;
+    for (x, gradient) in points.chunks_exact(d).zip(gradients.chunks_exact(d)) {
+        let mut motions = path_rigid_generators(x, masses, &[(0, true)], d)?;
+        for (mut row, mass) in motions.rows_mut().into_iter().zip(masses) {
+            row *= mass.sqrt();
+        }
+        let motions = orthonormal_columns(&motions)?;
+        let force = Array1::from(per_root_mass(gradient, masses));
+        let part = motions.dot(&motions.t().dot(&force));
+        rigid = part.iter().zip(masses).fold(rigid, |most, (part, mass)| {
+            most.max((part * mass.sqrt()).abs())
+        });
+    }
+    Ok(rigid)
+}
+
+/// The part of the `velocity` of a free molecule at `x` that changes its shape: neither the
+/// motion of its centre of mass nor its turn with the same angular momentum.
+pub(super) fn internal_velocity(
+    x: &[f64],
+    velocity: &[f64],
+    masses: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let (center, drift) = (mass_center(x, masses)?, mass_center(velocity, masses)?);
+    let from = |v: &[f64], origin: [f64; 3]| [0, 1, 2].map(|k| v[k] - origin[k]);
+    let atoms = || {
+        let atoms = x.chunks_exact(3).zip(velocity.chunks_exact(3));
+        atoms.map(|(r, v)| (from(r, center), from(v, drift)))
+    };
+    let mut momentum = [0.0; 3];
+    for ((r, v), mass) in atoms().zip(masses.iter().step_by(3)) {
+        for (sum, part) in momentum.iter_mut().zip(cross(r, v)) {
+            *sum += mass * part;
         }
     }
+    let per_atom: Vec<f64> = masses.iter().copied().step_by(3).collect();
+    let turn = turn_with(&inertia_tensor(x, &per_atom), momentum);
+    Ok(atoms()
+        .flat_map(|(r, v)| from(&v, cross(turn, r)))
+        .collect())
+}
+
+/// Angular velocity of a molecule with this moment of `inertia` and angular `momentum`. It has
+/// no part along the line of a straight molecule, and a single atom has none.
+fn turn_with(inertia: &[f64; 9], momentum: [f64; 3]) -> [f64; 3] {
+    let [a, b, c] = [0, 3, 6].map(|row| [inertia[row], inertia[row + 1], inertia[row + 2]]);
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // The two moments across the line of a straight molecule, and more than that of a bent one.
+    let across = 0.5 * (a[0] + b[1] + c[2]);
+    if across == 0.0 {
+        return [0.0; 3];
+    }
+    let columns = [cross(b, c), cross(c, a), cross(a, b)];
+    let determinant = dot(a, columns[0]);
+    if determinant <= NO_MOMENT * across.powi(3) {
+        return momentum.map(|component| component / across);
+    }
+    [0, 1, 2].map(|k| (0..3).map(|i| columns[i][k] * momentum[i]).sum::<f64>() / determinant)
+}
+
+/// Largest component of the gradients.
+pub(crate) fn largest_component<'a>(gradients: impl IntoIterator<Item = &'a [f64]>) -> f64 {
+    let components = gradients.into_iter().flatten();
+    components.fold(0.0, |most, value| most.max(value.abs()))
+}
+
+/// [`rigid_part`] of both surfaces over the largest component of their gradients, or the refusal
+/// of one above [`RIGID_FORCE`].
+pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Result<f64, SiError> {
+    let mut rigid = 0.0_f64;
+    for (points, gradients) in surfaces {
+        rigid = rigid.max(rigid_part(points, gradients, masses)?);
+    }
+    let largest = largest_component(surfaces.map(|(_, gradients)| gradients));
     let fraction = if rigid > 0.0 { rigid / largest } else { 0.0 };
     if fraction <= RIGID_FORCE {
         return Ok(fraction);
@@ -285,6 +403,21 @@ pub(super) fn rigid_force(surfaces: [(&[f64], &[f64]); 2], masses: &[f64]) -> Re
         "the surfaces of a free molecule have no net force and no torque, but the rigid part of these \
          gradients is {fraction:.3e} of their largest component, and at most {RIGID_FORCE} is accepted"
     )))
+}
+
+/// The gradient `g` in the span of `basis`, and `W^-1 g`, the way from the harmonic minimum
+/// there. `vibrations` is `W` between the columns of `basis`.
+fn way_from_minimum(
+    gradient: &[f64],
+    basis: &Array2<f64>,
+    vibrations: &Array2<f64>,
+) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let force: Vec<f64> = basis
+        .axis_iter(Axis(1))
+        .map(|direction| exact_dot_f64(&direction.to_vec(), gradient))
+        .collect();
+    let shift = linalg::solve(&row_major(vibrations), force.len(), &force)?;
+    Ok((force, shift))
 }
 
 /// `beta / 2 g^T W^-1 g` in the span of `basis`, the energy of a geometry above the
@@ -296,30 +429,22 @@ fn height_above_minimum(
     vibrations: &Array2<f64>,
     beta: f64,
 ) -> Result<(f64, f64), SiError> {
-    let force: Vec<f64> = basis
-        .axis_iter(Axis(1))
-        .map(|direction| exact_dot_f64(&direction.to_vec(), gradient))
-        .collect();
-    let shift = linalg::solve(&row_major(vibrations), force.len(), &force)?;
+    let (force, shift) = way_from_minimum(gradient, basis, vibrations)?;
     Ok((
         0.5 * beta * exact_dot_f64(&force, &shift),
         blue_norm2(&force),
     ))
 }
 
-/// Energy of a reactant geometry above the harmonic minimum over `k_B T`, or the
-/// refusal of one that is not the minimum.
-///
-/// The minimum of the harmonic surface lies `1/2 g^T W^-1 g` below the
-/// geometry, which changes `ln Z_R` by that energy times `beta`.
-fn minimum_offset(
+/// Energy of a reactant geometry above the harmonic minimum, and the norm of the internal
+/// part of its mass-weighted gradient.
+pub(crate) fn height_of_minimum(
     x: &[f64],
     gradient: &[f64],
     hessian: &[f64],
     masses: &[f64],
-    beta: f64,
     free: bool,
-) -> Result<f64, SiError> {
+) -> Result<(f64, f64), SiError> {
     if !all_finite(gradient, masses.len()) {
         return Err(SiError::value(
             "the gradient at the reactant minimum needs a finite number for every coordinate",
@@ -328,8 +453,43 @@ fn minimum_offset(
     let split = RigidSplit::new(x, masses, free)?;
     let weighted = per_root_mass(gradient, masses);
     let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
-    let (height, size) = height_above_minimum(&weighted, &split.internal, &vibrations, beta)?;
-    let offset = height.abs();
+    height_above_minimum(&weighted, &split.internal, &vibrations, 1.0)
+}
+
+/// Minimum of the harmonic surface about a geometry `x` of a free molecule, without a
+/// translation or a rotation between the two.
+pub(crate) fn harmonic_minimum(
+    x: &[f64],
+    gradient: &[f64],
+    hessian: &[f64],
+    masses: &[f64],
+) -> Result<Vec<f64>, SiError> {
+    let split = RigidSplit::new(x, masses, true)?;
+    let weighted = per_root_mass(gradient, masses);
+    let vibrations = split.reduce(&mass_weighted(hessian, masses)?);
+    let (_, shift) = way_from_minimum(&weighted, &split.internal, &vibrations)?;
+    let step = split.internal.dot(&Array1::from(shift));
+    let moved = x.iter().zip(&step).zip(masses);
+    Ok(moved
+        .map(|((x, step), mass)| x - step / mass.sqrt())
+        .collect())
+}
+
+/// Energy of a reactant geometry above the harmonic minimum over `k_B T`, or the
+/// refusal of one that is not the minimum.
+///
+/// The minimum of the harmonic surface lies `1/2 g^T W^-1 g` below the
+/// geometry, which changes `ln Z_R` by that energy times `beta`.
+pub(crate) fn minimum_offset(
+    x: &[f64],
+    gradient: &[f64],
+    hessian: &[f64],
+    masses: &[f64],
+    beta: f64,
+    free: bool,
+) -> Result<f64, SiError> {
+    let (height, size) = height_of_minimum(x, gradient, hessian, masses, free)?;
+    let offset = beta * height.abs();
     if offset <= REACTANT_OFFSET {
         return Ok(offset);
     }
@@ -355,6 +515,10 @@ pub enum ReactantCheck {
     /// Nothing is checked, because the energy and the Hessian belong to another surface
     /// than the one of the pair. The caller has to give both.
     OtherSurface,
+    /// The pair has no bound reactant, or its partition function is not wanted. `ln Z_R` is
+    /// zero, so that [`LobattoGoldenRate::rate`](super::LobattoGoldenRate::rate) is
+    /// `k Z_R`. The reactant of the seed is not used.
+    NoReactant,
 }
 
 /// What the reactant of a seed contributes to the rate.
@@ -364,10 +528,21 @@ pub(super) struct ReactantFactor {
     pub log_partition: f64,
     /// Bound of its rounding error.
     pub rounding: f64,
-    /// Number of rigid motions.
-    pub modes: usize,
+    /// Number of rigid motions, where there is a reactant.
+    pub modes: Option<usize>,
     /// Energy of the geometry above the minimum over `k_B T`, where it is checked.
     pub offset: Option<f64>,
+    /// Change of `ln Z_R` by the noise of the Hessian of a free molecule.
+    pub noise: f64,
+}
+
+impl ReactantFactor {
+    /// [`log_extra_turn`] of a hop with `modes` rigid motions, or the refusal of one that cannot
+    /// belong to this reactant.
+    pub fn log_extra_turn(&self, modes: usize) -> Result<f64, SiError> {
+        let own = self.modes.unwrap_or(modes);
+        log_extra_turn(modes, own).ok_or_else(|| different_rigid_motions("the hop"))
+    }
 }
 
 /// Partition function at the reactant geometry of a seed, which has to be the minimum,
@@ -378,6 +553,15 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
     options: &LobattoGoldenOptions,
     calls: &mut SurfaceCalls,
 ) -> Result<ReactantFactor, SiError> {
+    if options.reactant_check == ReactantCheck::NoReactant {
+        return Ok(ReactantFactor {
+            log_partition: 0.0,
+            rounding: 0.0,
+            modes: None,
+            offset: Some(0.0),
+            noise: 0.0,
+        });
+    }
     let d = pair.masses.len();
     let x = &seed.reactant;
     let free = options.free_cartesian;
@@ -421,14 +605,28 @@ pub(super) fn reactant_factor<R: Pes, P: Pes>(
     };
     let (partition, modes) = reactant_partition(&well, &pair.masses, pair.period, pair.hbar, free)?;
     let beta = pair.period / pair.hbar;
+    let noise = match &gradient {
+        Some(gradient) if free => {
+            let raised = raised_by_noise(x, gradient, &hessian, &pair.masses)?;
+            let raised = ReactantWell {
+                hessian: &raised,
+                ..well
+            };
+            let (other, _) =
+                reactant_partition(&raised, &pair.masses, pair.period, pair.hbar, free)?;
+            (other.log - partition.log).abs()
+        }
+        _ => 0.0,
+    };
     let offset = gradient
         .map(|gradient| minimum_offset(x, &gradient, &hessian, &pair.masses, beta, free))
         .transpose()?;
     Ok(ReactantFactor {
         log_partition: partition.log,
         rounding: partition.rounding,
-        modes,
+        modes: Some(modes),
         offset,
+        noise,
     })
 }
 
@@ -446,7 +644,7 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
     Ok(exact_sum_f64(&[
         0.5 * rgsafemath_core::ln_certified(2.0 * PI * pair.hbar),
         2.0 * rgsafemath_core::ln_certified(coupling.abs() / pair.hbar),
-        -0.5 * rgsafemath_core::ln_certified(-tau_curvature),
+        -0.5 * rgsafemath_core::ln_certified(tau_curvature.abs()),
         log_fluctuation,
         -action / pair.hbar,
     ]))
@@ -466,6 +664,10 @@ pub(super) fn log_unnormalized_rate<R: Pes, P: Pes>(
 /// multiplier `lambda` that makes the crossing point stationary. A point whose
 /// gradient along the seam does not vanish is no such point. It is refused when
 /// the harmonic minimum of the seam lies more than `0.05 k_B T` lower.
+///
+/// When only one of the two structures is linear, one of its equal bends is the turn about the
+/// long axis of the other one, see [`log_extra_turn`]. The bent structure has a harmonic bend and
+/// a rigid rotation, which is too much for one that is almost linear.
 ///
 /// With `free_cartesian` the surfaces must not change under translations and rotations.
 /// Gradients with a rigid part above 0.01 of their largest component are refused.
@@ -527,11 +729,8 @@ pub fn na_tst_and_wc_rate(
     let lambda = -slope_p / (slope_r - slope_p);
 
     let split = RigidSplit::new(crossing.coordinates, masses, free_cartesian)?;
-    if split.modes != reactant_modes {
-        return Err(SiError::value(
-            "the crossing point and the reactant minimum have different rigid motions",
-        ));
-    }
+    let extra_turn = log_extra_turn(split.modes, reactant_modes)
+        .ok_or_else(|| different_rigid_motions("the crossing point"))?;
     let excluded = concatenate(
         Axis(1),
         &[split.rigid.view(), from_row_major(d, 1, normal)?.view()],
@@ -568,6 +767,7 @@ pub fn na_tst_and_wc_rate(
         -rgsafemath_core::ln_certified(hbar),
         -rgsafemath_core::ln_certified(delta_grad_mw),
         crossing_part.log,
+        extra_turn,
         -reactant_part.log,
         -beta * crossing.energy,
     ]);
@@ -622,6 +822,33 @@ mod tests {
                 }
                 Err(refused) => assert!(power > 13, "{soft:e}: {refused}"),
             }
+        }
+    }
+
+    /// What is left has no momentum and no angular momentum, and it is the whole velocity of a
+    /// motion that has none.
+    #[test]
+    fn an_internal_velocity_neither_moves_nor_turns() {
+        let bent = [0.1, 0.0, 0.2, 1.7, 0.3, -0.1, -0.4, 1.6, 0.5];
+        let straight = [0.0, 0.0, 0.0, 0.6, 0.6, 0.6, -0.9, -0.9, -0.9];
+        let masses = [16.0, 1.0, 2.0].map(|mass| [mass; 3]).concat();
+        let velocity = [0.3, -0.2, 0.5, 0.1, 0.9, -0.4, -0.7, 0.2, 0.6];
+        for (x, atoms) in [(bent, 3), (straight, 3), (bent, 2), (bent, 1)] {
+            let (x, masses) = (&x[..3 * atoms], &masses[..3 * atoms]);
+            let internal = internal_velocity(x, &velocity[..3 * atoms], masses).unwrap();
+            let mut sums = [0.0; 6];
+            for (atom, mass) in masses.iter().step_by(3).enumerate() {
+                let [r, v] = [x, &internal].map(|v| [0, 1, 2].map(|k| v[3 * atom + k]));
+                let parts = v.into_iter().chain(cross(r, v));
+                sums.iter_mut()
+                    .zip(parts)
+                    .for_each(|(sum, part)| *sum += mass * part);
+            }
+            assert!(sums.iter().all(|sum| sum.abs() < 1e-12), "{sums:?}");
+            let again = internal_velocity(x, &internal, masses).unwrap();
+            let apart = again.iter().zip(&internal).map(|(a, b)| (a - b).abs());
+            assert!(apart.fold(0.0, f64::max) < 1e-13);
+            assert_eq!(blue_norm2(&internal) > 1e-3, atoms > 1);
         }
     }
 }

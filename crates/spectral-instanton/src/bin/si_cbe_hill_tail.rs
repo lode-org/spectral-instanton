@@ -1,5 +1,8 @@
 //! Fixed-grid CBE Hill tail and an independent stable-shooting score.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;

@@ -152,7 +152,15 @@ fn a_coarse_path_has_a_large_error_or_is_refused() {
         assert_eq!(reasons, expected, "{error} and {curvature_change}");
     }
     let (finer, exact) = well_rate([1.0, 0.0, 42.0], 4);
-    let [_, error] = covered("four elements", &finer.unwrap(), exact.log_rate);
+    let finer = finer.unwrap();
+    let error = finer.error.total().unwrap();
+    // The curvature `S''` is so small here that rounding moves the rate and its error by up to 1e-9.
+    assert_close(
+        "four elements",
+        finer.log_rate,
+        exact.log_rate,
+        error + 1e-8,
+    );
     assert!(error < 1e-4, "{error}");
 }
 

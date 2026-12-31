@@ -1,0 +1,1 @@
+The search for an orbit just below the crossover no longer ends with `step_below_branch_resolution` where the masses are large. The first point of the search was taken as found while its temperature was still off, because the limit of the residual had a unit.

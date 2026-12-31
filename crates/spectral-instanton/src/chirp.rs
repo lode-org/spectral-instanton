@@ -20,8 +20,12 @@
 use crate::counter::CallCounter;
 use crate::dct;
 use crate::error::SiError;
-use crate::pes::Pes;
+use crate::linalg;
+use crate::pes::{rows, Pes};
 use crate::spectral::PI;
+
+/// Refusal of a path that does not move.
+pub(crate) const PATH_AT_REST: &str = "the orbit has no kinetic density to place the chirp";
 
 pub use gauss_jacobi_quad::MapPoint;
 
@@ -495,7 +499,7 @@ pub fn kinetic_gradient(
 }
 
 /// `2 Σ_t w_t cos(kφ_t) f_t / φ̇_t`.
-fn potential_projection(
+pub(crate) fn potential_projection(
     samples: &[f64],
     k_count: usize,
     d: usize,
@@ -536,6 +540,8 @@ pub struct ChirpEval {
     pub path: Vec<f64>,
     /// `∇V` at every node of `path`, `nodes × d`.
     pub gradient: Vec<f64>,
+    /// `V` at every node of `path`.
+    pub energy: Vec<f64>,
     /// Absolute error of reporting `action`, from the one chirp boundary.
     pub action_width: f64,
 }
@@ -602,6 +608,7 @@ pub fn evaluate<P: Pes>(
         b_int,
         path,
         gradient,
+        energy: got.energy,
         action_width,
     })
 }
@@ -620,6 +627,7 @@ pub fn jacobian_matvec<P: Pes>(
     let nodes = grid.nodes();
     let dx = on_grid(v, k_count, d, grid, 0)?;
     let mut hv = vec![0.0; nodes * d];
+    pes.expect_products(&mut rows(path, &dx, d));
     for t in 0..nodes {
         let product = pes.product(&path[t * d..(t + 1) * d], &dx[t * d..(t + 1) * d])?;
         if product.len() != d {
@@ -636,7 +644,10 @@ pub fn jacobian_matvec<P: Pes>(
     Ok(out)
 }
 
-/// `J v` with the nodal products `H(x_t) δx_t` supplied by `product(t, δx_t)`.
+/// [`jacobian_matvec`] with the curvature at node `t` supplied by
+/// `product(t, δx_t)` in place of the surface. The kinetic part is the same.
+/// A product of the wrong length is [`SiError::value`]. A non-finite product,
+/// mass, direction, or image is [`SiError::NonFinite`].
 pub fn jacobian_matvec_nodal<F>(
     k_count: usize,
     masses: &[f64],
@@ -647,6 +658,11 @@ pub fn jacobian_matvec_nodal<F>(
 where
     F: FnMut(usize, &[f64]) -> Result<Vec<f64>, SiError>,
 {
+    if masses.iter().any(|mass| !mass.is_finite()) || v.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("a nodal Jacobian input"),
+        });
+    }
     let d = masses.len();
     let nodes = grid.nodes();
     let dx = on_grid(v, k_count, d, grid, 0)?;
@@ -656,12 +672,22 @@ where
         if image.len() != d {
             return Err(SiError::value("directional product length"));
         }
+        if image.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal curvature product"),
+            });
+        }
         hv[t * d..(t + 1) * d].copy_from_slice(&image);
     }
     let mut out = potential_projection(&hv, k_count, d, grid)?;
     let kin = kinetic_gradient(v, k_count, masses, grid)?;
     for i in 0..out.len() {
         out[i] += kin[i];
+    }
+    if out.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("a nodal Jacobian image"),
+        });
     }
     Ok(out)
 }
@@ -682,39 +708,82 @@ pub fn gram_matrices(k_count: usize, grid: &ChirpGrid) -> Result<(Vec<f64>, Vec<
         .ok_or_else(|| SiError::value("the Gram dimension overflowed"))?;
     let mut kin = vec![0.0; n];
     let mut pot = vec![0.0; n];
-    for t in 0..grid.nodes() {
-        let w = 2.0 * grid.weights[t];
-        let p = grid.phi[t];
-        let measure = grid.map.amplitude.measure(p);
-        for k in 0..k_count {
-            let (sk, ck) = if grid.map.amplitude.mode() == AmplitudeMode::None {
-                (
-                    k as f64 * rgsafemath_core::sin_certified(k as f64 * p),
-                    rgsafemath_core::cos_certified(k as f64 * p),
-                )
-            } else {
-                (-basis_value(grid, k, p, 1), basis_value(grid, k, p, 0))
-            };
-            for l in 0..k_count {
-                let (sl, cl) = if grid.map.amplitude.mode() == AmplitudeMode::None {
+    let plain = grid.map.amplitude.mode() == AmplitudeMode::None;
+    sum_gram_nodes(
+        &mut kin,
+        &mut pot,
+        k_count,
+        grid.nodes(),
+        |t, slopes, values| {
+            let p = grid.phi[t];
+            for k in 0..k_count {
+                (slopes[k], values[k]) = if plain {
                     (
-                        l as f64 * rgsafemath_core::sin_certified(l as f64 * p),
-                        rgsafemath_core::cos_certified(l as f64 * p),
+                        k as f64 * rgsafemath_core::sin_certified(k as f64 * p),
+                        rgsafemath_core::cos_certified(k as f64 * p),
                     )
                 } else {
-                    (-basis_value(grid, l, p, 1), basis_value(grid, l, p, 0))
+                    (-basis_value(grid, k, p, 1), basis_value(grid, k, p, 0))
                 };
-                if grid.map.amplitude.mode() == AmplitudeMode::None {
-                    kin[k * k_count + l] += w * sk * sl * grid.rate[t];
-                    pot[k * k_count + l] += w * ck * cl / grid.rate[t];
-                } else {
-                    kin[k * k_count + l] += w * measure * sk * sl * grid.rate[t];
-                    pot[k * k_count + l] += w * measure * ck * cl / grid.rate[t];
-                }
             }
-        }
-    }
+            let mut weight = 2.0 * grid.weights[t];
+            if !plain {
+                weight *= grid.map.amplitude.measure(p);
+            }
+            Ok((weight, grid.rate[t]))
+        },
+    )?;
     Ok((kin, pot))
+}
+
+/// Nodes whose terms [`sum_gram_nodes`] adds in one matrix product. The basis at
+/// that many nodes is small beside the matrices once they are larger than the cache.
+const GRAM_NODE_BLOCK: usize = 128;
+
+/// Add the terms of `nodes` nodes to the lower halves of the zero `k_count` by
+/// `k_count` Gram matrices `kin` and `pot`, and mirror them.
+///
+/// `node(t, slopes, values)` writes the slopes and the values of the basis at
+/// node `t` and returns the weight and the phase rate there. It is called once
+/// per node, because at several hundred functions the evaluations would
+/// otherwise cost more than the rest of the orbit search. Both matrices are
+/// symmetric to the last bit.
+pub(crate) fn sum_gram_nodes<F>(
+    kin: &mut [f64],
+    pot: &mut [f64],
+    k_count: usize,
+    nodes: usize,
+    mut node: F,
+) -> Result<(), SiError>
+where
+    F: FnMut(usize, &mut [f64], &mut [f64]) -> Result<(f64, f64), SiError>,
+{
+    if k_count == 0 {
+        return Ok(());
+    }
+    let block = GRAM_NODE_BLOCK.min(nodes);
+    let mut slopes = vec![0.0; block * k_count];
+    let mut values = vec![0.0; block * k_count];
+    let mut kinetic = Vec::with_capacity(block);
+    let mut potential = Vec::with_capacity(block);
+    for start in (0..nodes).step_by(GRAM_NODE_BLOCK) {
+        kinetic.clear();
+        potential.clear();
+        for ((t, slope), value) in (start..nodes)
+            .zip(slopes.chunks_exact_mut(k_count))
+            .zip(values.chunks_exact_mut(k_count))
+        {
+            let (weight, rate) = node(t, slope, value)?;
+            kinetic.push(weight * rate);
+            potential.push(weight / rate);
+        }
+        let filled = kinetic.len() * k_count;
+        linalg::add_weighted_rows(kin, &slopes[..filled], &kinetic, k_count);
+        linalg::add_weighted_rows(pot, &values[..filled], &potential, k_count);
+    }
+    linalg::mirror_lower(kin, k_count);
+    linalg::mirror_lower(pot, k_count);
+    Ok(())
 }
 
 /// `(∫ρ τ dτ / ∫ρ dτ, (∫ρ dτ)² / ∫ρ² dτ)` for the kinetic density
@@ -743,12 +812,13 @@ pub fn kink_moments(
         first += rho * grid.tau[t] * dtau;
         second += rho * rho * dtau;
     }
-    if !(zeroth > 0.0 && second > 0.0) {
-        return Err(SiError::runtime(
-            "the orbit has no kinetic density to place the chirp",
-        ));
+    // A path that fell back to the saddle can leave a density whose square is
+    // below the smallest number.
+    let square = zeroth * zeroth;
+    if !(square > 0.0 && second > 0.0) {
+        return Err(SiError::runtime(PATH_AT_REST));
     }
-    Ok((first / zeroth, zeroth * zeroth / second))
+    Ok((first / zeroth, square / second))
 }
 
 /// The map whose band `|u − u*| ≤ σ` is the kink of `coeff`:
@@ -1759,6 +1829,74 @@ mod tests {
     }
 
     #[test]
+    fn gram_matrices_are_the_symmetric_sums_over_the_nodes() {
+        // 400 nodes are more than one block.
+        for k_count in [24usize, 200] {
+            for mode in [
+                AmplitudeMode::None,
+                AmplitudeMode::Envelope,
+                AmplitudeMode::WeightedGram,
+            ] {
+                let map = ChirpMap::new(0.8, 5.0e-2)
+                    .unwrap()
+                    .with_amplitude(mode, 0.3)
+                    .unwrap();
+                let grid = ChirpGrid::new(map, 7.0, 2 * k_count).unwrap();
+                let nodes: Vec<(f64, f64, Vec<[f64; 2]>)> = (0..grid.nodes())
+                    .map(|t| {
+                        let p = grid.phi[t];
+                        let mut w = 2.0 * grid.weights[t];
+                        if mode != AmplitudeMode::None {
+                            w *= grid.map.amplitude.measure(p);
+                        }
+                        let basis = (0..k_count)
+                            .map(|k| {
+                                if mode == AmplitudeMode::None {
+                                    [k as f64 * (k as f64 * p).sin(), (k as f64 * p).cos()]
+                                } else {
+                                    [-basis_value(&grid, k, p, 1), basis_value(&grid, k, p, 0)]
+                                }
+                            })
+                            .collect();
+                        (w * grid.rate[t], w / grid.rate[t], basis)
+                    })
+                    .collect();
+                let (kin, pot) = gram_matrices(k_count, &grid).expect("gram");
+                // Twice the bound of one sum with the four roundings of each term.
+                let gamma = 2.0 * crate::cbe::rounding_gamma(grid.nodes() + 4).unwrap();
+                for k in 0..k_count {
+                    for l in 0..k_count {
+                        let (mut sum, mut moduli) = ([0.0; 2], [0.0; 2]);
+                        for (kinetic, potential, basis) in &nodes {
+                            for (i, weight) in [kinetic, potential].into_iter().enumerate() {
+                                let term = weight * basis[k][i] * basis[l][i];
+                                sum[i] += term;
+                                moduli[i] += term.abs();
+                            }
+                        }
+                        let at = k * k_count + l;
+                        for (i, matrix) in [&kin, &pot].into_iter().enumerate() {
+                            assert!(
+                                (matrix[at] - sum[i]).abs() <= gamma * moduli[i],
+                                "{mode:?} {k} {l}: {} beside {}",
+                                matrix[at],
+                                sum[i]
+                            );
+                            assert_eq!(
+                                matrix[at].to_bits(),
+                                matrix[l * k_count + k].to_bits(),
+                                "{mode:?} {k} {l}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 7.0, 4).unwrap();
+        assert_eq!(gram_matrices(0, &grid).unwrap(), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
     fn quadratic_surface_gives_the_gram_operator() {
         // On V = ½ xᵀAx every Galerkin quantity is the constant-curvature
         // operator L = K ⊗ m + M ⊗ A: R = L c, J v = L v, S = ½ cᵀ L c.
@@ -1827,6 +1965,105 @@ mod tests {
         );
         assert_eq!(counter.gradient, grid.nodes() as u64);
         assert_eq!(counter.hessian, grid.nodes() as u64);
+    }
+
+    #[test]
+    fn nodal_matvec_with_exact_blocks_is_the_product_matvec() {
+        let d = 2usize;
+        let k_count = 12usize;
+        let masses = vec![3.0, 0.5];
+        let a = vec![-0.4, 0.1, 0.1, 0.9];
+        let mut pes = Quadratic { a: a.clone(), d };
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 7.0, 2 * k_count).unwrap();
+        let coeff: Vec<f64> = (0..k_count * d)
+            .map(|i| ((i * 7 + 3) % 11) as f64 / 11.0 - 0.5)
+            .collect();
+        let v: Vec<f64> = (0..k_count * d)
+            .map(|i| ((i * 5 + 1) % 13) as f64 / 13.0 - 0.5)
+            .collect();
+        let mut counter = CallCounter::default();
+        let eval = evaluate(&coeff, k_count, &masses, &grid, 0.0, &mut pes, &mut counter).unwrap();
+        assert_eq!(eval.gradient.len(), grid.nodes() * d);
+        for t in 0..grid.nodes() {
+            let x = &eval.path[t * d..(t + 1) * d];
+            assert_eq!(&eval.gradient[t * d..(t + 1) * d], pes.apply(x).as_slice());
+        }
+        let jv = jacobian_matvec(
+            &eval.path,
+            k_count,
+            &masses,
+            &grid,
+            &v,
+            &mut pes,
+            &mut counter,
+        )
+        .unwrap();
+        let before = counter;
+        let mut visited = vec![false; grid.nodes()];
+        let nodal = jacobian_matvec_nodal(k_count, &masses, &grid, &v, |t, dx| {
+            visited[t] = true;
+            Ok(pes.apply(dx))
+        })
+        .unwrap();
+        assert!(visited.iter().all(|seen| *seen));
+        assert_eq!(counter, before);
+        assert_eq!(nodal, jv);
+    }
+
+    #[test]
+    fn nodal_matvec_refuses_a_non_finite_product() {
+        let masses = [1.0, 1.0];
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 4.0, 8).unwrap();
+        let v = vec![0.1; 4];
+        let refused =
+            jacobian_matvec_nodal(2, &masses, &grid, &v, |_t, _dx| Ok(vec![f64::NAN, 0.0]));
+        assert!(matches!(
+            refused,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal curvature product"),
+            })
+        ));
+        let infinite = jacobian_matvec_nodal(2, &masses, &grid, &v, |_t, _dx| {
+            Ok(vec![f64::INFINITY, 0.0])
+        });
+        assert!(matches!(
+            infinite,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal curvature product"),
+            })
+        ));
+    }
+
+    #[test]
+    fn nodal_matvec_refuses_a_non_finite_mass_or_image() {
+        let grid = ChirpGrid::new(ChirpMap::new(0.8, 5.0e-2).unwrap(), 4.0, 8).unwrap();
+        let v = vec![0.1; 4];
+        fn finite(_t: usize, _dx: &[f64]) -> Result<Vec<f64>, SiError> {
+            Ok(vec![0.0, 0.0])
+        }
+        let nan_mass = jacobian_matvec_nodal(2, &[f64::NAN, 1.0], &grid, &v, finite);
+        assert!(matches!(
+            nan_mass,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal Jacobian input"),
+            })
+        ));
+        let infinite_mass = jacobian_matvec_nodal(2, &[f64::INFINITY, 1.0], &grid, &v, finite);
+        assert!(matches!(
+            infinite_mass,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal Jacobian input"),
+            })
+        ));
+        let overflow = jacobian_matvec_nodal(2, &[1.0, 1.0], &grid, &v, |_t, _dx| {
+            Ok(vec![1.0e308, -1.0e308])
+        });
+        assert!(matches!(
+            overflow,
+            Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a nodal Jacobian image"),
+            })
+        ));
     }
 
     /// Trapezoid sums on `[0, π]` of integrands even about both ends, doubled

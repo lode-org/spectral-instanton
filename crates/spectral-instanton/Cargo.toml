@@ -36,9 +36,9 @@ readcon-core = { version = "0.27.3", default-features = false }
 maryada = "=0.2.1"
 ndarray = "0.17"
 rgmin = { version = "2", default-features = false }
-rgsaddle = { version = "3", default-features = false, features = ["faer"] }
+rgsaddle = { version = "3.3", default-features = false, features = ["faer"] }
 # Fixed-energy line instanton, which rgsaddle does not carry.
-rginstanton = { version = "0.8", default-features = false }
+rginstanton = { version = "0.9", default-features = false }
 rgpot-core = { version = "3.8.0", default-features = false, features = ["engine"] }
 rustfft = "6.2"
 twofloat = "0.8.4"
@@ -48,6 +48,7 @@ sha2 = { version = "0.10", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "1.2.1"
+strsim = "0.11"
 csv = "1.4.0"
 pyo3 = { version = "0.30.1", features = ["extension-module"], optional = true }
 # LGPL-3.0-or-later through GMP and MPFR. The `default = []` build uses
@@ -218,6 +219,12 @@ required-features = ["gpridge"]
 
 [[example]]
 name = "surface_rates"
+test = true
+crate-type = ["cdylib"]
+
+# The command-line tests load this one through the rgpot engine interface.
+[[example]]
+name = "pair_lattice_engine"
 test = true
 crate-type = ["cdylib"]
 

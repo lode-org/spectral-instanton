@@ -1,0 +1,1 @@
+The two-panel golden-rule solver finds its path far in the inverted regime. The search along the time on the reactant no longer ends at the first time without a path. The `golden-rule` command gives a rate for soft baths with a driving force above the reorganization energy, such as a cutoff of 20 cm⁻¹ at 300 K, and for the example bath at 40 K up to 120 kcal/mol.

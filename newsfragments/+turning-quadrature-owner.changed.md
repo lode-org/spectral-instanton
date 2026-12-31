@@ -1,0 +1,1 @@
+`chirped_hill::desingularized_turning_quadrature` takes its sums from the function of the same name in rginstanton, and the copy in this crate is gone. The signature and the errors stay the same. The sums are now exact before the last rounding, so the last digits of the moments can change.

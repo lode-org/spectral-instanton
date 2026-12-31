@@ -24,11 +24,11 @@
 
 use crate::cbe::saddle_modes;
 use crate::chirp::ChirpMap;
-use crate::cold::{cold_path, ColdPath, ColdSystem};
+use crate::cold::{cold_path, ColdSystem};
 use crate::error::SiError;
 use crate::golden::gauss_legendre;
 use crate::log_domain::softplus;
-use crate::pes::Pes;
+use crate::pes::{CallTally, Pes};
 use crate::spectral::PI;
 use rgmin::laplace_quad::{integrate_laplace_1d, LaplaceQuadEstimate, LaplaceQuadOptions};
 use rgsafemath_core::log_sum_exp_certified;
@@ -87,7 +87,9 @@ pub struct DunhamFamily {
     /// A known lower bound on `E - V‡` (a reactant asymptote or well
     /// bottom); it bounds the width of the omitted low-energy range.
     pub energy_floor: Option<f64>,
+    /// Gradient evaluations, those of the skipped orbits too.
     pub forces: u64,
+    /// Hessian-vector products, those of the skipped orbits too.
     pub hvps: u64,
 }
 
@@ -141,10 +143,87 @@ pub struct DunhamFactor {
     pub w0_consistency: f64,
 }
 
-struct Moments {
+pub(crate) struct Moments {
     f: f64,
-    h: f64,
+    pub h: f64,
     spread: f64,
+    /// Phase in the half period and `V_ss` there, in ascending order.
+    along: Vec<(f64, f64)>,
+}
+
+/// Phases at which the end points of a higher path are looked for.
+const RAISED_SCAN: usize = 256;
+
+/// `∮ V_ss dτ` of the motion along the path of the orbit at an energy higher
+/// by `rise`, from the `V_ss` that `moments` holds and without a call to the
+/// surface. `None` where the path does not have one stretch above that energy.
+pub(crate) fn raised_curvature(
+    moments: &Moments,
+    masses: &[f64],
+    (coeff, k_count, map): (&[f64], usize, ChirpMap),
+    beta: f64,
+    rise: f64,
+) -> Result<Option<f64>, SiError> {
+    let d = masses.len();
+    let omega = 2.0 * PI / beta;
+    // `dφ/dτ` and the squared speed above that of the higher motion.
+    let motion = |phi: f64| -> Result<(f64, f64), SiError> {
+        let rate = omega / map.inverse(phi)?.g;
+        let mut speed2 = 0.0;
+        for (a, mass) in masses.iter().enumerate() {
+            let slope: f64 = (1..k_count)
+                .map(|k| {
+                    k as f64 * coeff[k * d + a] * rgsafemath_core::sin_certified(k as f64 * phi)
+                })
+                .sum();
+            speed2 += mass * (slope * rate).powi(2);
+        }
+        Ok((rate, speed2 - 2.0 * rise))
+    };
+    let mut ends = vec![];
+    let step = PI / RAISED_SCAN as f64;
+    let mut above = false;
+    for i in 1..=RAISED_SCAN {
+        let (mut low, mut high) = (step * (i - 1) as f64, step * i as f64);
+        let now = i < RAISED_SCAN && motion(high)?.1 > 0.0;
+        if now == above {
+            continue;
+        }
+        for _ in 0..60 {
+            let middle = 0.5 * (low + high);
+            if (motion(middle)?.1 > 0.0) == above {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        ends.push(if now { high } else { low });
+        above = now;
+    }
+    let &[from, to] = ends.as_slice() else {
+        return Ok(None);
+    };
+    let vss = |phi: f64| {
+        let after = moments.along.partition_point(|(at, _)| *at < phi);
+        let after = after.clamp(1, moments.along.len() - 1);
+        let ((x0, y0), (x1, y1)) = (moments.along[after - 1], moments.along[after]);
+        y0 + (y1 - y0) * (phi - x0) / (x1 - x0)
+    };
+    let quad = gauss_legendre(moments.along.len())?;
+    let mut sum = 0.0;
+    for (at, weight) in quad.phi.iter().zip(&quad.weight) {
+        // The inverse square roots at both ends go into the sine.
+        let angle = PI * (at - 0.5);
+        let phi = 0.5 * (from + to) + 0.5 * (to - from) * rgsafemath_core::sin_certified(angle);
+        let (rate, left) = motion(phi)?;
+        if left > 0.0 {
+            let slowed = ((left + 2.0 * rise) / left).sqrt();
+            sum += weight * PI * rgsafemath_core::cos_certified(angle) * (to - from) / rate
+                * vss(phi)
+                * slowed;
+        }
+    }
+    finite(sum, "the curvature moment of a higher path").map(Some)
 }
 
 fn finite(value: f64, what: &str) -> Result<f64, SiError> {
@@ -156,23 +235,21 @@ fn finite(value: f64, what: &str) -> Result<f64, SiError> {
 }
 
 /// `∮ V_s² dτ` and `∮ V_ss dτ` on Gauss–Legendre nodes in the chirp phase.
-fn orbit_moments<P: Pes>(
+pub(crate) fn orbit_moments<P: Pes>(
     pes: &mut P,
     masses: &[f64],
-    rate: &ColdPath,
+    (coeff, k_count, map): (&[f64], usize, ChirpMap),
     beta: f64,
     e_ts: f64,
     nodes: usize,
     hvps: &mut u64,
 ) -> Result<Moments, SiError> {
     let d = masses.len();
-    let k_count = rate.k_count;
-    if d == 0 || k_count == 0 || rate.coeff.len() != k_count * d {
+    if d == 0 || k_count == 0 || coeff.len() != k_count * d {
         return Err(SiError::value(
             "cold orbit coefficients do not match the masses",
         ));
     }
-    let map = ChirpMap::new(rate.theta_star, rate.sigma)?;
     let quad = gauss_legendre(nodes)?;
     let omega = 2.0 * PI / beta;
     let root: Vec<f64> = masses.iter().map(|m| m.sqrt()).collect();
@@ -190,7 +267,7 @@ fn orbit_moments<P: Pes>(
             let kf = k as f64;
             let (s, c) = rgsafemath_core::sincos_certified(kf * phi);
             for a in 0..d {
-                let ck = rate.coeff[k * d + a];
+                let ck = coeff[k * d + a];
                 xs[i * d + a] += ck * c;
                 qd[i * d + a] -= kf * ck * s;
                 qdd[i * d + a] -= kf * kf * ck * c;
@@ -213,22 +290,35 @@ fn orbit_moments<P: Pes>(
         ));
     }
     let directional = pes.has_directional_second_derivative();
+    let tangent = |i: usize, speed: f64| -> Vec<f64> {
+        let v = &qd[i * d..(i + 1) * d];
+        v.iter().map(|x| x / speed).collect()
+    };
+    let displacement = |t: &[f64]| -> Vec<f64> { (0..d).map(|a| t[a] / root[a]).collect() };
+    let speed2 = |i: usize| -> f64 { qd[i * d..(i + 1) * d].iter().map(|x| x * x).sum() };
+    if !directional {
+        // A speed that is zero is refused below.
+        pes.expect_products(&mut (0..nodes).map(|i| {
+            let t = tangent(i, speed2(i).sqrt());
+            (xs[i * d..(i + 1) * d].to_vec(), displacement(&t))
+        }));
+    }
     let mut f = 0.0;
     let mut h = 0.0;
     let mut energies = Vec::with_capacity(nodes);
+    let mut along_path = Vec::with_capacity(nodes);
     for i in 0..nodes {
-        let v = &qd[i * d..(i + 1) * d];
-        let speed2: f64 = v.iter().map(|x| x * x).sum();
+        let speed2 = speed2(i);
         if !(speed2 > 0.0 && speed2.is_finite()) {
             return Err(SiError::runtime(
                 "the orbit speed vanishes inside the half period",
             ));
         }
         let speed = speed2.sqrt();
-        let t: Vec<f64> = v.iter().map(|x| x / speed).collect();
+        let t = tangent(i, speed);
         let grad_q: Vec<f64> = (0..d).map(|a| gradient[i * d + a] / root[a]).collect();
         let vs: f64 = (0..d).map(|a| grad_q[a] * t[a]).sum();
-        let direction: Vec<f64> = (0..d).map(|a| t[a] / root[a]).collect();
+        let direction = displacement(&t);
         let x = &xs[i * d..(i + 1) * d];
         let hv = if directional {
             pes.directional(x, &direction)?.value
@@ -249,6 +339,7 @@ fn orbit_moments<P: Pes>(
         let vss = tht + bend;
         f += dtau[i] * vs * vs;
         h += dtau[i] * vss;
+        along_path.push((PI * quad.phi[i], vss));
         energies.push(got.energy[i] - e_ts - 0.5 * speed2);
     }
     let mean = energies.iter().sum::<f64>() / nodes as f64;
@@ -259,14 +350,15 @@ fn orbit_moments<P: Pes>(
         f: finite(f, "the orbit slope moment")?,
         h: finite(h, "the orbit curvature moment")?,
         spread,
+        along: along_path,
     })
 }
 
 /// Build the orbit family on `intervals + 1` Lobatto nodes in `ln β`.
 ///
 /// The second variation of an orbit just below `β_c` has the bifurcating
-/// eigenvalue next to zero, and the cold solver refuses those orbits with an
-/// index error. Such refusals are skipped only in the contiguous run of
+/// eigenvalue next to zero, and the cold solver can refuse those orbits with
+/// an index error. Such refusals are skipped only in the contiguous run of
 /// nodes adjacent to `β_c` and are listed in [`DunhamFamily::skipped`]; any
 /// other refusal is returned.
 pub fn dunham_family<P: Pes>(
@@ -321,12 +413,15 @@ pub fn dunham_family<P: Pes>(
             mid + half * rgsafemath_core::cos_certified(PI * j as f64 / intervals as f64)
         };
         let beta = rgsafemath_core::exp_certified(lam);
-        let rate = match cold_path(pes, system, beta) {
+        let mut calls = CallTally::<dyn Pes>::new(pes);
+        let rate = match cold_path(&mut calls, system, beta) {
             Ok(rate) => {
                 window = false;
                 rate
             }
             Err(SiError::Index { .. }) if window => {
+                forces += calls.geometries;
+                hvps += calls.products;
                 skipped.push(beta);
                 continue;
             }
@@ -334,11 +429,12 @@ pub fn dunham_family<P: Pes>(
         };
         forces += rate.forces;
         hvps += rate.hvps;
+        let map = ChirpMap::new(rate.theta_star, rate.sigma)?;
         let nodes = 2 * rate.k_count + 16;
         let fine = orbit_moments(
             pes,
             system.masses,
-            &rate,
+            (&rate.coeff, rate.k_count, map),
             beta,
             system.e_ts,
             nodes,
@@ -347,7 +443,7 @@ pub fn dunham_family<P: Pes>(
         let coarse = orbit_moments(
             pes,
             system.masses,
-            &rate,
+            (&rate.coeff, rate.k_count, map),
             beta,
             system.e_ts,
             nodes / 2,
@@ -923,6 +1019,103 @@ mod tests {
             "{factor:?}"
         );
         assert!(factor.log_g.is_some());
+    }
+
+    /// A Gaussian barrier along `x` with a mode across it that is unstable
+    /// at the saddle and stable on the wider orbits.
+    struct Pinched;
+
+    /// One of the orbits below `β_c` is still unstable across.
+    const PINCH: f64 = 3e-3;
+
+    impl Pes for Pinched {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            deriv: u8,
+        ) -> crate::pes::PesDeriv {
+            assert_eq!((xs.len(), n_dof), (2 * n_geom, 2));
+            let at = |r: &[f64]| (r[0], r[1], (-r[0] * r[0]).exp());
+            crate::pes::PesDeriv {
+                energy: xs
+                    .chunks_exact(2)
+                    .map(at)
+                    .map(|(x, y, e)| e + 0.5 * y * y * (x * x - PINCH))
+                    .collect(),
+                gradient: (deriv >= 1).then(|| {
+                    xs.chunks_exact(2)
+                        .map(at)
+                        .flat_map(|(x, y, e)| [x * y * y - 2.0 * x * e, y * (x * x - PINCH)])
+                        .collect()
+                }),
+                hessian: None,
+            }
+        }
+
+        fn directional(
+            &mut self,
+            r: &[f64],
+            v: &[f64],
+        ) -> Result<crate::pes::DirectionalProduct, SiError> {
+            let (x, y) = (r[0], r[1]);
+            let e = (-x * x).exp();
+            let xx = (4.0 * x * x - 2.0) * e + y * y;
+            let xy = 2.0 * x * y;
+            let yy = x * x - PINCH;
+            Ok(crate::pes::DirectionalProduct {
+                value: vec![xx * v[0] + xy * v[1], xy * v[0] + yy * v[1]],
+                cubic: vec![
+                    (12.0 * x - 8.0 * x * x * x) * e * v[0] * v[0]
+                        + 4.0 * y * v[0] * v[1]
+                        + 2.0 * x * v[1] * v[1],
+                    2.0 * y * v[0] * v[0] + 4.0 * x * v[0] * v[1],
+                ],
+                quartic: vec![
+                    (16.0 * x * x * x * x - 48.0 * x * x + 12.0) * e * v[0] * v[0] * v[0]
+                        + 6.0 * v[0] * v[1] * v[1],
+                    6.0 * v[0] * v[0] * v[1],
+                ],
+                ops: 40,
+                scale: 12.0,
+            })
+        }
+    }
+
+    fn family_counts_every_call(
+        mut surface: impl Pes,
+        system: &ColdSystem<'_>,
+        beta_max: f64,
+        intervals: usize,
+        skipped: usize,
+    ) {
+        let beta_c = 2.0 * PI / 2.0_f64.sqrt();
+        let mut calls = CallTally::new(&mut surface);
+        let family =
+            dunham_family(&mut calls, system, beta_max * beta_c, intervals).expect("family");
+        assert_eq!(family.skipped.len(), skipped);
+        assert_eq!(family.forces, calls.geometries);
+        assert_eq!(family.hvps, calls.products);
+    }
+
+    #[test]
+    fn the_family_counts_every_call_with_and_without_skipped_orbits() {
+        let system = ColdSystem {
+            masses: &[1.0],
+            x_ts: &[0.0],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let two = ColdSystem {
+            masses: &[1.0, 1.0],
+            x_ts: &[0.0, 0.0],
+            ..system
+        };
+        family_counts_every_call(Gaussian, &system, 3.0, 12, 0);
+        family_counts_every_call(Gaussian, &system, 1.2, 24, 0);
+        family_counts_every_call(Pinched, &two, 1.2, 24, 1);
     }
 
     #[test]

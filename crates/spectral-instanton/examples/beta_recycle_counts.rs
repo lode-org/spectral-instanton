@@ -36,6 +36,8 @@ fn kind(error: &SiError) -> &'static str {
         SiError::Resumed(_) => "Resumed",
         SiError::Sector(_) => "Sector",
         SiError::Acc1x(_) => "Acc1x",
+        SiError::UnresolvedHillMode { .. } => "UnresolvedHillMode",
+        SiError::UncertifiedNodalModel { .. } => "UncertifiedNodalModel",
         SiError::UnresolvedSpectrum { .. } => "UnresolvedSpectrum",
         SiError::AmbiguousCrossing { .. } => "AmbiguousCrossing",
         SiError::InstantonCertificate { .. } => "InstantonCertificate",
@@ -166,6 +168,9 @@ fn controls(options: &ColdOptions<'_>) -> ColdOptions<'static> {
         map: options.map,
         amplitude: options.amplitude,
         amplitude_coefficient: options.amplitude_coefficient,
+        ln_kappa_target: options.ln_kappa_target,
+        rotors: options.rotors,
+        noisy_forces: options.noisy_forces,
     }
 }
 

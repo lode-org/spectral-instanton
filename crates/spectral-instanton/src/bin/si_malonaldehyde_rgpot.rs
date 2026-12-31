@@ -15,9 +15,9 @@ use cpmd::{atomic_number, load_f64, read_con, Con, AMU_TO_AU};
 use rgpot_core::engine::{EnginePotential, EngineRequest};
 use spectral_instanton::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
 use spectral_instanton::{
-    cold_ln_kappa, cold_ln_kappa_with_preconditioner, cold_ln_kappa_with_symmetry, ColdOptions,
-    ColdPreconditioner, ColdSystem, LN_KAPPA_CERTIFICATION_BAR, QuarterSymmetry, RgpotGate,
-    SiError, KB_DEFAULT,
+    cold_ln_kappa, cold_ln_kappa_with_curvature, cold_ln_kappa_with_preconditioner,
+    cold_ln_kappa_with_symmetry, ColdCurvature, ColdOptions, ColdPreconditioner, ColdSystem,
+    LN_KAPPA_CERTIFICATION_BAR, NodalUpdate, QuarterSymmetry, RgpotGate, SiError, KB_DEFAULT,
 };
 
 const ARCHIVE_KAPPA_100K: f64 = 726.298_992_530_546;
@@ -477,6 +477,7 @@ struct Arguments {
     route: String,
     temperature: f64,
     preconditioner: ColdPreconditioner,
+    schedule: Option<NodalUpdate>,
 }
 
 fn parse_arguments() -> Result<Arguments, SiError> {
@@ -486,11 +487,12 @@ fn parse_arguments() -> Result<Arguments, SiError> {
 fn parse_arguments_from(mut args: impl Iterator<Item = String>) -> Result<Arguments, SiError> {
     const USAGE: &str = "usage: si-malonaldehyde-rgpot ENGINE CONFIG [ARCHIVE_ROOT|-] \
          [half|auto|both|transfer] [TEMPERATURE_K] [--temperature KELVIN] \
-         [--preconditioner saddle|nodal]";
+         [--preconditioner saddle|nodal] [--schedule products|powell|bofill]";
     let mut positional = Vec::new();
     let mut temperature = ARCHIVE_TEMPERATURE_K;
     let mut temperature_flag = false;
     let mut preconditioner = ColdPreconditioner::Saddle;
+    let mut schedule: Option<NodalUpdate> = None;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--temperature" => {
@@ -506,6 +508,15 @@ fn parse_arguments_from(mut args: impl Iterator<Item = String>) -> Result<Argume
                     _ => return Err(SiError::value("--preconditioner is saddle or nodal")),
                 };
             }
+            "--schedule" => {
+                let value = args.next().ok_or_else(|| SiError::value(USAGE))?;
+                schedule = match value.as_str() {
+                    "products" => None,
+                    "powell" => Some(NodalUpdate::Powell),
+                    "bofill" => Some(NodalUpdate::Bofill),
+                    _ => return Err(SiError::value("--schedule is products, powell, or bofill")),
+                };
+            }
             _ => positional.push(argument),
         }
     }
@@ -515,9 +526,9 @@ fn parse_arguments_from(mut args: impl Iterator<Item = String>) -> Result<Argume
         .next()
         .ok_or_else(|| SiError::value("missing rgpot engine config"))?;
     let archive = positional.next().filter(|argument| argument != "-");
-    let route = match positional.next() {
-        Some(route) => route,
-        None => "both".to_owned(),
+    let (mut route, route_given) = match positional.next() {
+        Some(route) => (route, true),
+        None => ("both".to_owned(), false),
     };
     if !matches!(route.as_str(), "half" | "auto" | "both" | "transfer") {
         return Err(SiError::value(
@@ -526,6 +537,18 @@ fn parse_arguments_from(mut args: impl Iterator<Item = String>) -> Result<Argume
     }
     if route == "transfer" && temperature_flag {
         return Err(SiError::value("transfer uses 250 K, 200 K and 150 K"));
+    }
+    if schedule.is_some() {
+        if !route_given {
+            route = "half".to_owned();
+        } else if route != "half" {
+            return Err(SiError::value("a secant schedule has only the half route"));
+        }
+        if preconditioner != ColdPreconditioner::Saddle {
+            return Err(SiError::value(
+                "a secant schedule uses the saddle preconditioner",
+            ));
+        }
     }
     if preconditioner != ColdPreconditioner::Saddle && route != "half" {
         return Err(SiError::value(
@@ -553,12 +576,13 @@ fn parse_arguments_from(mut args: impl Iterator<Item = String>) -> Result<Argume
         route,
         temperature,
         preconditioner,
+        schedule,
     })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     spectral_instanton::flags::check_or_exit(spectral_instanton::flags::Accepted {
-        valued: &["--preconditioner", "--temperature"],
+        valued: &["--preconditioner", "--temperature", "--schedule"],
         switches: &[],
         positional: true,
     });
@@ -569,6 +593,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         route,
         temperature,
         preconditioner,
+        schedule,
     } = parse_arguments()?;
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let minimum = station(&read_con(
@@ -851,6 +876,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let beta = 1.0 / (KB_DEFAULT * temperature);
+    if let Some(update) = schedule {
+        let before = {
+            let guard = host
+                .lock()
+                .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
+            (guard.force_calls, guard.hvps)
+        };
+        let rate = cold_ln_kappa_with_curvature(
+            &mut gate,
+            &system,
+            beta,
+            ColdOptions::default(),
+            ColdCurvature::Secant(update),
+        );
+        let after = host
+            .lock()
+            .map_err(|_| SiError::runtime("rgpot count lock poisoned"))?;
+        println!(
+            "cold_force_calls={} cold_hvps={}",
+            after.force_calls - before.0,
+            after.hvps - before.1
+        );
+        match rate {
+            Ok(secant) => {
+                let rate = &secant.rate;
+                println!(
+                    "temperature_k={temperature} schedule={update:?} status=ok ln_kappa={:.15} \
+                     bar={:.9e} hill_tail={:.3e} curvature_spread={:.3e} hill_resolution={:.3e} \
+                     index={} newton_steps={} hill_nq={} hill_modes={} secant_applied={} \
+                     secant_skipped={}",
+                    rate.log_kappa,
+                    rate.bar,
+                    secant.hill_tail,
+                    secant.curvature_spread,
+                    secant.hill_resolution,
+                    rate.index_one_count,
+                    rate.newton_steps,
+                    rate.det_panels,
+                    rate.det_levels,
+                    secant.secant_applied,
+                    secant.secant_skipped
+                );
+                if at_archive_temperature(temperature) {
+                    println!(
+                        "archive_ln_kappa={ARCHIVE_LN_KAPPA_100K:.15} archive_gap={:.9e}",
+                        (rate.log_kappa - ARCHIVE_LN_KAPPA_100K).abs()
+                    );
+                }
+            }
+            Err(error) => println!(
+                "temperature_k={temperature} schedule={update:?} status=refused error={}",
+                error.to_string().replace(' ', "_")
+            ),
+        }
+        return Ok(());
+    }
     if matches!(route.as_str(), "half" | "both") {
         let before = {
             let guard = host
@@ -963,7 +1044,7 @@ mod tests {
         rotate_to_engine, ARCHIVE_LN_KAPPA_100K, ARCHIVE_TEMPERATURE_K, GENERIC_ROTATION,
     };
     use spectral_instanton::units::{ANGSTROM_TO_BOHR, EV_TO_HARTREE};
-    use spectral_instanton::ColdPreconditioner;
+    use spectral_instanton::{ColdPreconditioner, NodalUpdate};
 
     fn parsed(line: &str) -> Result<super::Arguments, SiError> {
         parse_arguments_from(line.split_whitespace().map(str::to_owned))
@@ -1131,13 +1212,79 @@ mod tests {
         assert_eq!(nodal.preconditioner, ColdPreconditioner::NodalHessian);
         let saddle = parsed("engine config - auto --preconditioner saddle").unwrap();
         assert_eq!(saddle.preconditioner, ColdPreconditioner::Saddle);
-        for line in [
-            "engine config - auto --preconditioner nodal",
-            "engine config - both --preconditioner nodal",
-            "engine config - half --preconditioner jacobi",
-            "engine config - half --preconditioner",
+        for (line, sentence) in [
+            (
+                "engine config - auto --preconditioner nodal",
+                "a preconditioner other than saddle applies to the half route only",
+            ),
+            (
+                "engine config - both --preconditioner nodal",
+                "a preconditioner other than saddle applies to the half route only",
+            ),
+            (
+                "engine config - half --preconditioner jacobi",
+                "--preconditioner is saddle or nodal",
+            ),
+            (
+                "engine config - half --preconditioner",
+                "usage: si-malonaldehyde-rgpot ENGINE CONFIG [ARCHIVE_ROOT|-] \
+         [half|auto|both|transfer] [TEMPERATURE_K] [--temperature KELVIN] \
+         [--preconditioner saddle|nodal] [--schedule products|powell|bofill]",
+            ),
         ] {
-            assert!(matches!(parsed(line), Err(SiError::Value(_))), "{line}");
+            match parsed(line) {
+                Err(SiError::Value(message)) => assert_eq!(message, sentence, "{line}"),
+                other => panic!("{line} returned {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_driver_note_names_the_schedule_flag() {
+        let note = include_str!("../../../../docs/measurements/malonaldehyde-rgpot.md");
+        assert!(
+            note.contains("`--schedule products|powell|bofill`"),
+            "malonaldehyde-rgpot.md does not document --schedule products|powell|bofill"
+        );
+    }
+
+    #[test]
+    fn the_secant_schedule_is_accepted_on_the_half_route_only() {
+        let powell = parsed("engine config - half --schedule powell").unwrap();
+        assert_eq!(powell.schedule, Some(NodalUpdate::Powell));
+        let bofill = parsed("--schedule bofill engine config -").unwrap();
+        assert_eq!(bofill.route, "half");
+        assert_eq!(bofill.schedule, Some(NodalUpdate::Bofill));
+        let products = parsed("engine config - half --schedule products").unwrap();
+        assert!(products.schedule.is_none());
+        for (line, sentence) in [
+            (
+                "engine config - auto --schedule powell",
+                "a secant schedule has only the half route",
+            ),
+            (
+                "engine config - both --schedule bofill",
+                "a secant schedule has only the half route",
+            ),
+            (
+                "engine config - half --schedule sr1",
+                "--schedule is products, powell, or bofill",
+            ),
+            (
+                "engine config - half --schedule",
+                "usage: si-malonaldehyde-rgpot ENGINE CONFIG [ARCHIVE_ROOT|-] \
+         [half|auto|both|transfer] [TEMPERATURE_K] [--temperature KELVIN] \
+         [--preconditioner saddle|nodal] [--schedule products|powell|bofill]",
+            ),
+            (
+                "engine config - half --schedule powell --preconditioner nodal",
+                "a secant schedule uses the saddle preconditioner",
+            ),
+        ] {
+            match parsed(line) {
+                Err(SiError::Value(message)) => assert_eq!(message, sentence, "{line}"),
+                other => panic!("{line} returned {other:?}"),
+            }
         }
     }
 

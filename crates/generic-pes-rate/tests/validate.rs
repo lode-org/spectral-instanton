@@ -6,7 +6,7 @@ use generic_pes_rate::{
     masses_from_dalton, max_abs, optimize, potential_index1, project_gradient, rate_from_well,
     reference_spectrum, refine_index1, reset_block_work, reset_dense_ring_allocations,
     spring_ring_kept_log, time_shift_vector, turning_observable, unstable_mode, BondPair,
-    GenericPesError, Jacobian, OrthoCell, Pes, PesOut, RateError, RigidFrame, Ring,
+    GenericPesError, Jacobian, Pes, PesOut, RateError, RigidFrame, Ring,
 };
 
 struct Eckart {
@@ -696,9 +696,7 @@ fn one_d_well(beads: usize, beta: f64) -> f64 {
 
 #[test]
 fn turning_point_uses_the_callers_indices_and_minimum_image() {
-    let cell = OrthoCell {
-        lengths: [10.0, 10.0, 10.0],
-    };
+    let cell = minimage::Cell::ortho(10.0, 10.0, 10.0).unwrap();
     let oh = BondPair {
         donor: 0,
         hydrogen: 1,
@@ -712,16 +710,30 @@ fn turning_point_uses_the_callers_indices_and_minimum_image() {
     coords[3] = 1.2;
     coords[6] = 9.7;
     coords[7] = 0.0;
-    let d = bond_difference(&cell, &coords, oh, nh);
+    let d = bond_difference(Some(&cell), &coords, oh, nh);
     let d_oh = 1.0;
-    let d_nh = cell.distance([9.7, 0.0, 0.0], [1.2, 0.0, 0.0]);
+    let d_nh = 1.5;
     assert!((d - (d_nh - d_oh)).abs() < 1e-12);
     let mut beads = Vec::new();
     beads.extend_from_slice(&coords);
     beads.extend_from_slice(&coords);
     beads[9] += 0.4;
-    let obs = turning_observable(&cell, &beads, 3, oh, nh);
+    let obs = turning_observable(Some(&cell), &beads, 3, oh, nh);
     assert!(obs.is_finite());
+
+    // The nearest image across the long diagonal of a hexagonal cell is not
+    // the one that the wrap in fractional coordinates gives.
+    let hexagonal = minimage::Cell::from_con_box([10.0, 10.0, 20.0], [90.0, 90.0, 60.0]).unwrap();
+    coords[3..6].copy_from_slice(&hexagonal.cartesian([0.4, 0.4, 0.0]));
+    coords[..3].copy_from_slice(&[0.0; 3]);
+    coords[6..].copy_from_slice(&[0.0; 3]);
+    coords[8] = 3.0;
+    let nearest = (28.0_f64).sqrt();
+    let d = bond_difference(Some(&hexagonal), &coords, oh, nh);
+    assert!((d - ((nearest * nearest + 9.0).sqrt() - nearest)).abs() < 1e-12);
+    let far = 0.4 * 300.0_f64.sqrt();
+    let d = bond_difference(None, &coords, oh, nh);
+    assert!((d - ((far * far + 9.0).sqrt() - far)).abs() < 1e-12);
 }
 
 struct OneWell;

@@ -671,9 +671,13 @@ fn logistic(x: f64) -> f64 {
 /// `ln |1 + e^z|`.
 fn log_abs_one_plus_exp(z: Complex64) -> f64 {
     if z.re > 0.0 {
-        z.re + rgsafemath_core::ln_certified((Complex64::new(1.0, 0.0) + (-z).exp()).norm())
+        z.re + rgsafemath_core::ln_certified(
+            (Complex64::new(1.0, 0.0) + rgsafemath_core::exp_certified(-z)).norm(),
+        )
     } else {
-        rgsafemath_core::ln_certified((Complex64::new(1.0, 0.0) + z.exp()).norm())
+        rgsafemath_core::ln_certified(
+            (Complex64::new(1.0, 0.0) + rgsafemath_core::exp_certified(z)).norm(),
+        )
     }
 }
 

@@ -1,0 +1,1 @@
+`biased_decay_width_rate` gives the exact rate of two harmonic wells with a bias and an open product, from the decay widths of the levels of the reactant. The command `spectral-instanton any-coupling` has it for the model `biased-harmonic` as `projected_rate_zr`, with `ratio_to_projected`, `projected_error` and `product_end`.

@@ -1,0 +1,1 @@
+With `strictness = "certified"` the search for a shorter step of the Hessian-vector products no longer ends where its own comparison finds a step too long for the surface. It goes on with the next shorter step. The row came to that step before as well, but only after more determinants that failed.

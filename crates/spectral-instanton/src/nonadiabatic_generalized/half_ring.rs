@@ -194,8 +194,11 @@ impl HalfRing {
                 let mut energy = 0.0;
                 for i in 0..n {
                     let row = &element.stiffness[i * n..(i + 1) * n];
-                    let force = 2.0 / time.length * dot_slices(row, q);
-                    energy += 0.5 * q[i] * force;
+                    // The rows of the stiffness add up to zero. With differences of the path,
+                    // the terms do not grow with the mesh and with the distance from the origin.
+                    let terms = row.iter().zip(q).map(|(k, x)| k * (x - q[i]));
+                    let force = 2.0 / time.length * terms.sum::<f64>();
+                    energy += 0.5 * (q[i] - q[0]) * force;
                     self.gradient[first + i] += force;
                     self.time_gradient[first + i] -= time.rate * force;
                     if first + i == steps {
@@ -361,8 +364,4 @@ impl HalfRing {
         }
         Ok(())
     }
-}
-
-fn dot_slices(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
 }

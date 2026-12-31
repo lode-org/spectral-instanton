@@ -1,0 +1,1 @@
+The noise estimate of stored Hessians no longer takes a corner of the curvature for noise. The rate of H + H2 on the BKMP2 surface at 200 K was refused for it. A wrong Hessian at one geometry still counts as noise.

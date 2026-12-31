@@ -1,0 +1,1 @@
+The command `spectral-instanton any-coupling` has the model `biased-harmonic`, two harmonic wells of which the product is lower by `bias`, with its golden rule from the new function `biased_golden_rule_rate_zr`. The field `position_error` is new in the report.

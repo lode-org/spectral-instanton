@@ -108,7 +108,10 @@ pub enum CoupledRefusal {
     },
 }
 
-/// Why a requested quarter-orbit reduction was not admitted.
+/// Why an earlier version did not admit a requested quarter-orbit reduction.
+///
+/// No rate is refused for this any more: without a reflection the whole half
+/// period is propagated. A checkpoint of an earlier version may hold one.
 #[derive(Debug, Clone)]
 pub enum SymmetryRefusal {
     KinkCentre {
@@ -266,6 +269,7 @@ pub enum GoldenRefusal {
     SeedLength { expected: usize, found: usize },
     /// `newton_tolerance` is not a positive finite number, or it is above 0.1 for
     /// a path on two Lobatto panels or on beads.
+    /// Or `newton_goal` is not a positive finite number.
     NewtonTolerance,
     /// An orbit sample is not a finite point, so the monodromy is not built.
     NonFiniteOrbit,
@@ -333,6 +337,12 @@ pub enum PathCurvatureRefusal {
     },
 }
 
+/// How the text of [`SectorRefusal::Stalled`] begins.
+pub(crate) const DETERMINANT_STALLED: &str = "sector_refusal:stalled:";
+
+/// How the text of [`SectorRefusal::ProductNoise`] begins.
+pub(crate) const PRODUCT_NOISE: &str = "sector_refusal:product_noise:";
+
 /// The sector-determinant extrapolation refused to certify a gap.
 ///
 /// [`SiError::Sector`] carries this type, so it is re-exported at the crate root.
@@ -371,6 +381,28 @@ pub enum SectorRefusal {
         roundoff: Option<f64>,
         tol: f64,
     },
+    /// Two forms of one determinant are `apart`, more than their error bars
+    /// `removed` and `expanded` allow, so one of the bars is wrong.
+    FormsApart {
+        apart: f64,
+        removed: f64,
+        expanded: f64,
+    },
+    /// The curvature along the orbit has no expansion in the square of the
+    /// time step: it jumps, has a cusp, or changes within less than a step.
+    ///
+    /// `defect` estimates what this does to the logarithm of the ratio, from
+    /// the sums of the curvature over the nodes of the levels up to `level`.
+    CurvatureUnresolved { level: usize, defect: f64, tol: f64 },
+    /// The Hessian-vector products carry noise that leaves the logarithm of
+    /// the ratio uncertain by up to `bar`, more than a rate may carry.
+    ProductNoise { level: usize, bar: f64, limit: f64 },
+    /// The gaps still ask for another level at `level`, the last one that is
+    /// taken.
+    ///
+    /// They fall too slowly to come inside `tol`, or one of them is small by
+    /// chance every few levels and has the levels after it judged anew.
+    LevelLimit { level: usize, gap: f64, tol: f64 },
     /// `dgesdd` did not certify a singular value strictly above the column defect.
     ///
     /// `lower` is the singular value after the backward-error allowance is
@@ -570,18 +602,23 @@ impl fmt::Display for TwoLoopRefusal {
     }
 }
 
-/// The cold pseudo-arclength predictor no longer moves a coefficient or
-/// `ln β` by more than that value's own rounding. The cold route does not
-/// restart: it returns this at once.
+/// The cold pseudo-arclength continuation no longer gets closer to `ln β`. The
+/// cold route does not restart: it returns this at once.
 #[derive(Debug, Clone)]
 pub enum ContinuationFailure {
-    /// The predictor changed neither a coefficient nor `ln β` by more than
-    /// that value's own rounding.
+    /// The step is far shorter than the accuracy of the orbit it starts from,
+    /// or changes neither a coefficient nor `ln β` by more than that value's own
+    /// rounding.
     StepBelowBranchResolution {
         step: f64,
         beta: f64,
         cosines: usize,
     },
+    /// The branch came to rest a second time, at the inverse temperature
+    /// `beta`. From there on it is its own mirror image.
+    AtRestAgain { beta: f64 },
+    /// The branch had not reached its target after `steps` steps.
+    TooManySteps { steps: usize, beta: f64 },
 }
 
 /// Why a finite-difference jet surface declines a Hessian, a product or a
@@ -1210,6 +1247,13 @@ pub enum SiError {
         spent: u64,
         limit: u64,
     },
+    /// `what` needs more memory than the system has left. Both sizes are in bytes, and
+    /// nothing of it was allocated.
+    Memory {
+        what: Cow<'static, str>,
+        needed: usize,
+        available: usize,
+    },
     /// The true engine, started at the orbit a surrogate settled on, did not
     /// agree with the surrogate's rate to within `bar` in `passes` validation
     /// passes. `validated` is the last pass's rate, `None` if it refused.
@@ -1282,6 +1326,25 @@ pub enum SiError {
         flow: usize,
         projected_hvps: u64,
         flow_hvps: u64,
+    },
+    /// The lower bound `smallest` on a kept Hill eigenvalue is not above the
+    /// bound `floor` on the zero modes and the round-off floor, so its sign
+    /// and its logarithm are unresolved.
+    UnresolvedHillMode {
+        smallest: f64,
+        floor: f64,
+    },
+    /// [`crate::accept_nodal_model_bar`] returns this variant when the upward
+    /// sum of the nodal secant block discrepancy and the Jacobian discrepancy
+    /// is above the ln κ certification limit. `model_bar` is that upward sum.
+    /// An exact sum, including a zero term, stays unchanged. The Hill rate
+    /// from [`crate::cold_ln_kappa_with_curvature`] is a different bar. The
+    /// fields record the measurement.
+    UncertifiedNodalModel {
+        model_bar: f64,
+        block: f64,
+        jacobian: f64,
+        limit: f64,
     },
     /// A free geometry is coincident in a dimension that has a rotation.
     Degenerate,
@@ -1364,6 +1427,24 @@ pub enum SiError {
     /// The next cosine count would pass [`crate::orbit::COSINE_LIMIT`].
     CosineLimit {
         count: usize,
+    },
+    /// The forces carry an error of about `noise` hartree/bohr that jumps from
+    /// one geometry to the next. The smallest target of `ln κ` that it allows is
+    /// `target`, and that is not acceptable. With `allowed` or less the target
+    /// that was asked for can be reached.
+    ForceNoise {
+        noise: f64,
+        allowed: f64,
+        target: f64,
+    },
+    /// The last corrections of a strict orbit stop getting smaller at `size`,
+    /// above `target`. `size` is the root mean square of the last
+    /// `corrections`. The error of the forces moves the orbit by that much
+    /// along the softest direction of its Jacobian.
+    OrbitFloor {
+        size: f64,
+        target: f64,
+        corrections: usize,
     },
     /// A kink-tail reactant is not a minimum.
     ///
@@ -1589,7 +1670,55 @@ impl fmt::Display for RpiPcRefusal {
     }
 }
 
+/// In the refusal of a rate whose bar is too wide.
+pub(crate) const ABOVE_THE_BAR: &str = "exceeds certification bar";
+
 impl SiError {
+    /// Whether the table of a determinant has no series in the time step. The
+    /// cause then lies in the curvature along the orbit. Noise of the products
+    /// that is measured has a refusal of its own and is no such cause.
+    pub(crate) fn has_no_series(&self) -> bool {
+        matches!(
+            self,
+            Self::Sector(
+                SectorRefusal::Stalled { .. }
+                    | SectorRefusal::UnboundedGap { .. }
+                    | SectorRefusal::LevelLimit { .. }
+                    | SectorRefusal::CurvatureUnresolved { .. }
+            )
+        )
+    }
+
+    /// Whether a rate was refused because its bar is above the largest one.
+    pub(crate) fn is_above_the_bar(&self) -> bool {
+        matches!(self, Self::Runtime(reason) if reason.contains(ABOVE_THE_BAR))
+    }
+
+    /// Whether a determinant was refused for noise of its products.
+    pub(crate) fn is_product_noise(&self) -> bool {
+        matches!(self, Self::Sector(SectorRefusal::ProductNoise { .. }))
+    }
+
+    /// Whether a tighter orbit is refused for the same cause. It has the same
+    /// curvature, the same forces and the same products.
+    pub(crate) fn stays_on_a_tighter_orbit(&self) -> bool {
+        self.has_no_series()
+            || self.is_product_noise()
+            || matches!(self, Self::ForceNoise { .. } | Self::OrbitFloor { .. })
+    }
+
+    /// Whether noise of the forces can end a calculation this way.
+    pub(crate) fn can_be_noise(&self) -> bool {
+        matches!(
+            self,
+            Self::ColdContinuation(ContinuationFailure::StepBelowBranchResolution { .. })
+                | Self::Continuation(_)
+                | Self::ForceNoise { .. }
+                | Self::OrbitFloor { .. }
+                | Self::Sector(SectorRefusal::ProductNoise { .. })
+        )
+    }
+
     pub fn value(msg: impl Into<String>) -> Self {
         SiError::Value(msg.into())
     }
@@ -1976,7 +2105,17 @@ impl fmt::Display for ContinuationFailure {
                 cosines,
             } => write!(
                 f,
-                "continuation_failure:step_below_branch_resolution:step={step:.8e}:beta={beta:.8e}:cosines={cosines}"
+                "continuation_failure:step_below_branch_resolution:step={step:.8e}:beta={beta:.8e}:cosines={cosines}: \
+                 the search for the orbit stopped short of this temperature, because its steps became \
+                 shorter than the accuracy of the orbits that it goes through"
+            ),
+            ContinuationFailure::AtRestAgain { beta } => write!(
+                f,
+                "continuation_failure:at_rest_again:beta={beta:.8e}: the orbits that start at the saddle shrink to a point again before they reach this temperature, so none of them belongs to it"
+            ),
+            ContinuationFailure::TooManySteps { steps, beta } => write!(
+                f,
+                "continuation_failure:too_many_steps:steps={steps}:beta={beta:.8e}: the orbits that start at the saddle did not reach this temperature"
             ),
         }
     }
@@ -2114,8 +2253,28 @@ impl fmt::Display for SectorRefusal {
                 tol,
             } => write!(
                 f,
-                "sector_refusal:stalled:level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}",
+                "{DETERMINANT_STALLED}level={level}:gap={gap:.6e}:previous={previous:.6e}:roundoff={}:tol={tol:.6e}: the determinant does not converge with the time step. A corner in the curvature along the orbit can do that, and noise of the forces can hide one from the search",
                 fmt_optional_tolerance(*roundoff)
+            ),
+            SectorRefusal::FormsApart {
+                apart,
+                removed,
+                expanded,
+            } => write!(
+                f,
+                "sector_refusal:forms_apart:apart={apart:.6e}:removed={removed:.6e}:expanded={expanded:.6e}: two forms of the kink-removed determinant are further apart than their error bars allow"
+            ),
+            SectorRefusal::CurvatureUnresolved { level, defect, tol } => write!(
+                f,
+                "sector_refusal:curvature_unresolved:level={level}:defect={defect:.6e}:tol={tol:.6e}"
+            ),
+            SectorRefusal::ProductNoise { level, bar, limit } => write!(
+                f,
+                "{PRODUCT_NOISE}level={level}:bar={bar:.6e}:limit={limit:.6e}: the noise of the forces in the Hessian-vector products leaves ln kappa uncertain by up to {bar:.1e}"
+            ),
+            SectorRefusal::LevelLimit { level, gap, tol } => write!(
+                f,
+                "sector_refusal:level_limit:level={level}:gap={gap:.6e}:tol={tol:.6e}"
             ),
             SectorRefusal::Uncertified { injected, lower } => write!(
                 f,
@@ -2465,6 +2624,16 @@ impl fmt::Display for SiError {
             SiError::BudgetExhausted { what, spent, limit } => {
                 write!(f, "budget_exhausted:{what}:spent={spent}:limit={limit}")
             }
+            SiError::Memory {
+                what,
+                needed,
+                available,
+            } => write!(
+                f,
+                "{what} needs {:.1} GB of memory, and {:.1} GB are free",
+                *needed as f64 / 1e9,
+                *available as f64 / 1e9
+            ),
             SiError::ValidationRefused {
                 passes,
                 hybrid,
@@ -2569,6 +2738,19 @@ impl fmt::Display for SiError {
                 f,
                 "projected Morse index {projected} disagrees with Jacobi flow {flow} (projected HVPs {projected_hvps}, flow HVPs {flow_hvps}); Hu-Wu-Yang arXiv:1805.02018 (1.16) gives μ⁻(z) − m⁻(x) = n − i(Gr(I_{{2n}}), Λ₀, Λ_D), so the integers can differ, and these counters are not the two sides of that identity"
             ),
+            SiError::UnresolvedHillMode { smallest, floor } => write!(
+                f,
+                "hill_unresolved_mode:smallest={smallest:.3e}:floor={floor:.3e}"
+            ),
+            SiError::UncertifiedNodalModel {
+                model_bar,
+                block,
+                jacobian,
+                limit,
+            } => write!(
+                f,
+                "uncertified_nodal_model:model_bar={model_bar:.6e}:block={block:.6e}:jacobian={jacobian:.6e}:limit={limit:.1e}"
+            ),
             SiError::Degenerate => f.write_str("the free geometry is coincident"),
             SiError::FrameMismatch {
                 molecule,
@@ -2635,6 +2817,22 @@ impl fmt::Display for SiError {
                 "kink_tail:overlap={overlap:.8e}:runner_up={runner_up:.8e}:eigenvalue={eigenvalue:.8e}"
             ),
             SiError::CosineLimit { count } => write!(f, "cosine_limit:count={count}"),
+            SiError::ForceNoise {
+                noise,
+                allowed,
+                target,
+            } => write!(
+                f,
+                "force_noise:noise={noise:.1e}:allowed={allowed:.1e}:target={target:.1e}"
+            ),
+            SiError::OrbitFloor {
+                size,
+                target,
+                corrections,
+            } => write!(
+                f,
+                "the fixed-beta corrections of the orbit stop falling at {size:.3e}, the root mean square of the last {corrections}, above the target {target:.3e}: the error of the forces over the softest eigenvalue of the Jacobian"
+            ),
             SiError::UnstableReactant { eigenvalue, cutoff } => write!(
                 f,
                 "unstable_reactant:eigenvalue={eigenvalue:.8e}:cutoff={cutoff:.8e}"
@@ -3014,6 +3212,13 @@ mod tests {
         assert!(matches!(SiError::from(detail), SiError::Spectral(error) if error == detail));
     }
 
+    /// The solver does not know which surface it has.
+    fn assert_names_no_setting(text: &str) {
+        for setting in ["hvp_step_bohr", "self-consistent", "engine"] {
+            assert!(!text.contains(setting), "{text}");
+        }
+    }
+
     #[test]
     fn sector_refusals_keep_their_log_keys() {
         let non_finite = SiError::sector(SectorRefusal::NonFiniteGap { level: 4 });
@@ -3040,13 +3245,44 @@ mod tests {
             })
             .to_string()
         };
+        for (roundoff, printed) in [(Some(2.5e-9), "2.50000000e-9"), (None, "absent")] {
+            let text = stalled(roundoff);
+            let key = format!(
+                "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff={printed}:tol=5.000000e-5: "
+            );
+            assert!(text.starts_with(&key), "{text}");
+            assert!(text.contains("corner"), "{text}");
+            assert_names_no_setting(&text);
+        }
+        let unresolved = SiError::sector(SectorRefusal::CurvatureUnresolved {
+            level: 5,
+            defect: 2.5e-3,
+            tol: 5.0e-5,
+        });
         assert_eq!(
-            stalled(Some(2.5e-9)),
-            "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=2.50000000e-9:tol=5.000000e-5"
+            unresolved.to_string(),
+            "sector_refusal:curvature_unresolved:level=5:defect=2.500000e-3:tol=5.000000e-5"
         );
+        let noise = SiError::sector(SectorRefusal::ProductNoise {
+            level: 4,
+            bar: 0.025,
+            limit: 0.01,
+        });
+        assert!(!noise.has_no_series() && noise.stays_on_a_tighter_orbit());
+        let noise = noise.to_string();
+        assert!(noise.starts_with(
+            "sector_refusal:product_noise:level=4:bar=2.500000e-2:limit=1.000000e-2: "
+        ));
+        assert_names_no_setting(&noise);
+        let limit = SiError::sector(SectorRefusal::LevelLimit {
+            level: 24,
+            gap: 2.5e-5,
+            tol: 5.0e-5,
+        });
+        assert!(limit.has_no_series() && limit.stays_on_a_tighter_orbit());
         assert_eq!(
-            stalled(None),
-            "sector_refusal:stalled:level=4:gap=1.600000e0:previous=1.250000e0:roundoff=absent:tol=5.000000e-5"
+            limit.to_string(),
+            "sector_refusal:level_limit:level=24:gap=2.500000e-5:tol=5.000000e-5"
         );
         let uncertified = SiError::sector(SectorRefusal::Uncertified {
             injected: 1.25,
@@ -3071,17 +3307,25 @@ mod tests {
                 beta: 1.0e3,
                 cosines: 96,
             },
+            ContinuationFailure::AtRestAgain { beta: 701.5 },
+            ContinuationFailure::TooManySteps {
+                steps: 1000,
+                beta: 701.5,
+            },
         ];
         let fields = [
             ["step=1.25000000e-19", "beta=7.01500000e2", "cosines=12"],
             ["step=3.50000000e-21", "beta=1.00000000e3", "cosines=96"],
+            [
+                "at_rest_again",
+                "beta=7.01500000e2",
+                "shrink to a point again",
+            ],
+            ["too_many_steps", "steps=1000", "beta=7.01500000e2"],
         ];
         for (failure, fields) in failures.into_iter().zip(fields) {
             let text = failure.to_string();
-            assert!(
-                text.starts_with("continuation_failure:step_below_branch_resolution:"),
-                "{text}"
-            );
+            assert!(text.starts_with("continuation_failure:"), "{text}");
             for field in fields {
                 assert!(text.contains(field), "`{field}` is missing from `{text}`");
             }
@@ -3352,6 +3596,19 @@ mod tests {
         assert_eq!(
             sigma.to_string(),
             format!("acc1x_refusal:non_finite_sigma:sigma={:.8e}", 0.25)
+        );
+    }
+
+    #[test]
+    fn force_noise_displays_every_field() {
+        let error = SiError::ForceNoise {
+            noise: 3.1e-4,
+            allowed: 2.4e-7,
+            target: 0.13,
+        };
+        assert_eq!(
+            error.to_string(),
+            "force_noise:noise=3.1e-4:allowed=2.4e-7:target=1.3e-1"
         );
     }
 

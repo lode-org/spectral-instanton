@@ -1,0 +1,1 @@
+The command refuses an rgpot engine that misses periodic images in a cell shorter than twice its cutoff, as the classical potentials of rgpot 3.8.0 do. It compares the energy per cell and the forces with those of a doubled cell. `check_periodic_images = false` beside `engine` turns this off for an engine whose energy is meant to depend on the cell.

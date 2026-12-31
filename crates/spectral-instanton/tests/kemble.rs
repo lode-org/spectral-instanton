@@ -124,6 +124,63 @@ fn an_index_two_saddle_is_refused() {
     }
 }
 
+/// Independent coordinates: -3, -0.05, then 0.1 to 60 in equal ratios.
+struct SoftIndexTwo;
+
+fn soft_curvature(index: usize, n: usize) -> f64 {
+    match index {
+        0 => -3.0,
+        1 => -0.05,
+        k => 0.1 * 600f64.powf((k - 2) as f64 / (n - 3) as f64),
+    }
+}
+
+impl Pes for SoftIndexTwo {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, _deriv: u8) -> PesDeriv {
+        let mut energy = Vec::with_capacity(n_geom);
+        let mut gradient = Vec::with_capacity(n_geom * n_dof);
+        for x in xs.chunks(n_dof) {
+            let force: Vec<f64> = (0..n_dof)
+                .map(|i| soft_curvature(i, n_dof) * x[i])
+                .collect();
+            energy.push(1.0 + 0.5 * x.iter().zip(&force).map(|(x, g)| x * g).sum::<f64>());
+            gradient.extend(force);
+        }
+        PesDeriv {
+            energy,
+            gradient: Some(gradient),
+            hessian: None,
+        }
+    }
+}
+
+#[test]
+fn a_soft_second_negative_mode_is_refused_in_a_large_system() {
+    let err = kemble_ln_kappa(
+        SoftIndexTwo,
+        KembleQuery {
+            coordinate: &[0.0; 480],
+            masses: &[1.0; 480],
+            temperature: 300.0,
+            boltzmann: KB_DEFAULT,
+            hbar: 1.0,
+            reactant_energy: 0.0,
+        },
+    )
+    .expect_err("index");
+    assert!(
+        matches!(
+            err,
+            SiError::Index {
+                expected: 1,
+                found: 2,
+                ..
+            }
+        ),
+        "{err}"
+    );
+}
+
 #[test]
 fn bad_scalars_are_refused() {
     let barrier = Eckart {
@@ -624,6 +681,63 @@ fn a_double_well_surface_contains_the_mpmath_value() {
     )
     .expect("double well");
     // f64 of 2.304163248241420485545765377188225600302
+    contains_reference(&rate, 2.304_163_248_241_420_3);
+}
+
+/// Two atoms on a line in the double well above, with nothing that holds them
+/// in place. An error of 1e-7 in the gradient changes its sign with their
+/// centre, so a difference of gradients sees them fall as they move together.
+struct NoisyPair {
+    declared: bool,
+}
+
+impl Pes for NoisyPair {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, _deriv: u8) -> PesDeriv {
+        let mut energy = Vec::with_capacity(n_geom);
+        let mut gradient = Vec::with_capacity(n_geom * n_dof);
+        for x in xs.chunks(n_dof) {
+            let s = x[1] - x[0];
+            let slope = 4.0 * s / 25.0 * (s * s / 25.0 - 1.0);
+            energy.push((s * s / 25.0 - 1.0).powi(2));
+            let error = -1e-7 * (x[0] + x[1] - 3.0).signum();
+            gradient.extend([error - slope, error + slope]);
+        }
+        PesDeriv {
+            energy,
+            gradient: Some(gradient),
+            hessian: None,
+        }
+    }
+
+    fn directional(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+    ) -> Result<spectral_instanton::DirectionalProduct, SiError> {
+        let (s, step) = (x[1] - x[0], v[1] - v[0]);
+        let pair = |slope: f64| vec![-slope, slope];
+        Ok(spectral_instanton::DirectionalProduct {
+            value: pair((12.0 * s * s / 625.0 - 0.16) * step),
+            cubic: pair(24.0 * s / 625.0 * step.powi(2)),
+            quartic: pair(24.0 / 625.0 * step.powi(3)),
+            ops: 8,
+            scale: 1.0,
+        })
+    }
+
+    fn spatial_dimension(&self) -> Option<usize> {
+        self.declared.then_some(1)
+    }
+}
+
+#[test]
+fn a_declared_free_pair_has_a_rate_with_noisy_forces() {
+    let temperature = 0.4 / (2.0 * std::f64::consts::PI);
+    let query = interior_query(&[1.5, 1.5], &[2.0, 2.0], temperature, 1.0, 0.0);
+    let rate = kemble_ln_kappa(NoisyPair { declared: true }, query).expect("free pair");
+    contains_reference(&rate, 2.304_163_248_241_420_3);
+    // A longer step shows that the pair does not fall as it moves together.
+    let rate = kemble_ln_kappa(NoisyPair { declared: false }, query).expect("held pair");
     contains_reference(&rate, 2.304_163_248_241_420_3);
 }
 

@@ -8,7 +8,7 @@ use crate::counter::CallCounter;
 use crate::error::{KrylovRefusal, ShapeContext, ShapeRefusal, SiError};
 use crate::linalg::{self, orthonormal_span};
 use crate::newton::{LinearResidual, NewtonIterate, StepMetric};
-use crate::pes::Pes;
+use crate::pes::{axes_along, rows, Pes};
 use crate::spectral::{self, PI};
 #[cfg(test)]
 use crate::trace::{SolverEvent, SolverTraceSink};
@@ -17,6 +17,15 @@ pub const HALVING: f64 = 0.5;
 
 /// Iterations `newton_cc` takes before it gives up.
 pub const ORBIT_STEPS: usize = 200;
+
+/// Contraction of a step above which a measured Jacobian is replaced.
+///
+/// A step costs one gradient at each node and a Jacobian costs `n_dof`
+/// products there, each worth about two gradients. A Jacobian that would not
+/// halve the residual in that many steps is worth less than its successor.
+fn stale_contraction(n_dof: usize) -> f64 {
+    rgsafemath_core::pow_certified(HALVING, 1.0 / (2.0 * n_dof as f64))
+}
 
 pub fn dealias_m(k_count: usize) -> usize {
     2 * k_count
@@ -1517,6 +1526,7 @@ pub fn product_jacobian_matvec<P: Pes>(
         }
     }
     let mut y = vec![0.0; nodes * d];
+    pes.expect_products(&mut rows(&x, &dx, d));
     for t in 0..nodes {
         let hv = pes.product(&x[t * d..(t + 1) * d], &dx[t * d..(t + 1) * d])?;
         if hv.len() != d {
@@ -1524,7 +1534,7 @@ pub fn product_jacobian_matvec<P: Pes>(
         }
         y[t * d..(t + 1) * d].copy_from_slice(&hv);
     }
-    counter.add(nodes, 2);
+    counter.add_products(nodes);
     let mut out = vec![0.0; k_count * d];
     for t in 0..nodes {
         for k in 0..k_count {
@@ -1636,7 +1646,7 @@ pub fn certify_cosine_galerkin_index_whole_space<P: Pes>(
         };
         weights.push(weight);
         for mode in 0..k_count {
-            cosines.push((theta * exact_integer(mode)?).cos());
+            cosines.push(rgsafemath_core::cos_certified(theta * exact_integer(mode)?));
         }
     }
     let mut x = vec![Interval::ZERO; nodes * d];
@@ -1656,7 +1666,7 @@ pub fn certify_cosine_galerkin_index_whole_space<P: Pes>(
             let mut direction = vec![Interval::ZERO; d];
             direction[direction_axis] = Interval::ONE;
             let image = pes.enclosed_product(&x[node * d..(node + 1) * d], &direction)?;
-            counter.add(1, 2);
+            counter.add_products(1);
             if image.value.len() != d || image.enclosure.len() != d {
                 let actual = if image.value.len() != d {
                     image.value.len()
@@ -1883,6 +1893,7 @@ fn bordered_matrix<P: Pes>(
     let nodes = theta.len();
     let x = crate::dct::cc_synthesize(coeff, k_count, d, m)?;
     let mut columns = vec![0.0; nodes * d * d];
+    pes.expect_products(&mut axes_along(&x, d));
     for b in 0..d {
         for t in 0..nodes {
             let mut direction = vec![0.0; d];
@@ -1891,7 +1902,7 @@ fn bordered_matrix<P: Pes>(
             if hv.len() != d {
                 return Err(SiError::value("orbit Jacobian product length"));
             }
-            counter.add(1, 2);
+            counter.add_products(1);
             for a in 0..d {
                 columns[(t * d + a) * d + b] = hv[a];
             }
@@ -2426,7 +2437,8 @@ pub fn newton_cc<P: Pes>(
     let mut options = ChordOptions::default()
         .with_tolerance(tol)
         .with_max_steps(ORBIT_STEPS)
-        .with_slow_contraction(HALVING);
+        .with_slow_contraction(HALVING)
+        .with_refresh_above(Some(stale_contraction(masses.len())));
     options.floor = floor;
     options.secant = secant.then_some(SecantKind::Bofill);
     let solved = chord_newton(&mut problem, coeff_in.to_vec(), initial, &options).map_err(

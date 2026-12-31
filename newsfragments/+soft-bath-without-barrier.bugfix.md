@@ -1,0 +1,1 @@
+The `golden-rule` command gives a rate for a soft bath whose driving force is equal to the reorganization energy, such as a cutoff of 20 cm⁻¹ at 300 K. The path at rest was too close to a surface without time to be resolved there. The solver takes a path a little farther away, and the reported error contains the difference.

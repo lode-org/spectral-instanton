@@ -18,6 +18,7 @@ use readcon_core::iterators::ConFrameIterator;
 use readcon_core::storage_dtype::ElementKind;
 use readcon_core::types::{ConFrame, ConFrameBuilder};
 use readcon_core::writer::{write_frames_to_vec, WriteError};
+use spectral_instanton::{box_cell, con_box, SiError};
 
 pub const BOHR_PER_ANGSTROM: f64 = spectral_instanton::units::ANGSTROM_TO_BOHR;
 pub const HARTREE_PER_EV: f64 = spectral_instanton::units::EV_TO_HARTREE;
@@ -51,6 +52,7 @@ pub enum ConError {
     },
     MissingNitrogen,
     Cell(minimage::Error),
+    CellVectors(SiError),
 }
 
 impl fmt::Display for ConError {
@@ -75,6 +77,7 @@ impl fmt::Display for ConError {
             Self::MissingAtom { symbol } => write!(f, "reaction coordinate requires {symbol}"),
             Self::MissingNitrogen => write!(f, "reaction coordinate requires nitrogen"),
             Self::Cell(source) => write!(f, "invalid CON cell: {source}"),
+            Self::CellVectors(source) => write!(f, "{source}"),
         }
     }
 }
@@ -149,9 +152,11 @@ fn frame_to_con(frame: ConFrame) -> Result<Con, ConError> {
     let masses_amu = (0..frame.atom_data.len())
         .map(|atom| frame.masses.get_f64(atom))
         .collect();
+    let (box_a, angles_deg) = con_box(&frame.header).map_err(ConError::CellVectors)?;
+    box_cell(box_a, angles_deg).map_err(ConError::CellVectors)?;
     Ok(Con {
-        box_a: frame.header.boxl,
-        angles_deg: frame.header.angles,
+        box_a,
+        angles_deg,
         symbols,
         positions_a,
         fixed,
@@ -269,7 +274,7 @@ pub fn reaction_coordinate(f: &Con) -> Result<f64, ConError> {
             f.positions_a[3 * a + 1],
             f.positions_a[3 * a + 2],
         ];
-        cell.dist2(p, q).sqrt()
+        cell.dist2_euclidean(p, q).sqrt()
     };
     let mut best = f64::INFINITY;
     for (i, s) in f.symbols.iter().enumerate() {
@@ -349,12 +354,12 @@ impl CpmdEngine {
         }
     }
 
-    /// Energy (eV) and forces (eV/Angstrom, 3N) of one full frame.
-    pub fn force(&mut self, frame: &Con) -> (f64, Vec<f64>) {
+    /// Energy (eV) and forces (eV/Angstrom, 3N) of one full frame. A cell that
+    /// is none is refused before the engine is called.
+    pub fn force(&mut self, frame: &Con) -> Result<(f64, Vec<f64>), ConError> {
         let n = frame.symbols.len();
         let atomic_nrs: Vec<c_int> = frame.symbols.iter().map(|s| atomic_number(s)).collect();
-        let b = frame.box_a;
-        let box9 = [b[0], 0.0, 0.0, 0.0, b[1], 0.0, 0.0, 0.0, b[2]];
+        let box9 = box_cell(frame.box_a, frame.angles_deg).map_err(ConError::CellVectors)?;
         let mut forces = vec![0.0; 3 * n];
         let mut energy = 0.0;
         let rc = unsafe {
@@ -378,7 +383,7 @@ impl CpmdEngine {
             );
         }
         self.calls += 1;
-        (energy, forces)
+        Ok((energy, forces))
     }
 }
 
@@ -431,12 +436,14 @@ pub enum Oracle {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OracleError {
+    Frame(String),
     MissingResults { batch: u64, tasks: Vec<usize> },
 }
 
 impl fmt::Display for OracleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Frame(error) => write!(f, "{error}"),
             Self::MissingResults { batch, tasks } => {
                 write!(
                     f,
@@ -630,7 +637,11 @@ impl SlurmBatch {
 impl Oracle {
     pub fn evaluate(&mut self, frames: &[Con]) -> Result<Vec<(f64, Vec<f64>)>, OracleError> {
         match self {
-            Oracle::InProcess(e) => Ok(frames.iter().map(|f| e.force(f)).collect()),
+            Oracle::InProcess(e) => frames
+                .iter()
+                .map(|f| e.force(f))
+                .collect::<Result<_, _>>()
+                .map_err(|error| OracleError::Frame(error.to_string())),
             Oracle::Slurm(s) => s.evaluate(frames),
             #[cfg(test)]
             Oracle::Test { calls } => {
@@ -762,6 +773,24 @@ mod tests {
         let value = reaction_coordinate(&con)?;
         assert!((value + 3.0).abs() <= 32.0 * f64::EPSILON, "{value}");
         Ok(())
+    }
+
+    #[test]
+    fn a_cell_that_is_none_is_refused_where_the_file_is_read() {
+        for (cell, named) in [
+            ("10 11 12\n90 90 200", "10, 11, 12 and angles 90, 90, 200"),
+            ("10 11 12\n60 60 120", "10, 11, 12 and angles 60, 60, 120"),
+            ("10 -11 12\n90 90 90", "10, -11, 12 and angles 90, 90, 90"),
+        ] {
+            let text = SPEC1.replace("10 11 12\n90 90 90", cell);
+            let Err(error) = parse_con_frames(&text) else {
+                panic!("{cell:?} was read");
+            };
+            assert!(error.to_string().contains(named), "{error}");
+        }
+        // An axis of length zero does not repeat.
+        let open = SPEC1.replace("10 11 12", "10 11 0");
+        assert!(parse_con_frames(&open).is_ok());
     }
 
     #[test]

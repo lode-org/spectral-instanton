@@ -28,7 +28,13 @@
 
 mod acc1x;
 mod action;
+mod anharmonic;
+mod bead_times;
+mod bend;
+mod bend_channels;
+mod rotation;
 mod bound;
+mod outer_path;
 mod outward;
 mod cartesian;
 mod cbe;
@@ -36,8 +42,13 @@ pub mod cbe_ring;
 pub mod flags;
 mod certified_math;
 mod climb;
+mod crossover_orbits;
+mod force_jump;
 mod forcegate;
 mod index;
+mod interpolated;
+mod node_hessians;
+mod orbit_hessians;
 mod jet;
 mod kink_nufft;
 mod morse_index;
@@ -74,9 +85,12 @@ pub use pulse::{
     NonlinearChirpMap, PulseBasis, PulseGrid, SpectralTailJet, TruncationBar, TruncationInput,
 };
 pub use cold::cold_ln_kappa_from_orbit;
+pub use interpolated::{cold_ln_kappa_interpolated, DeterminantRoute, InterpolatedRate};
+pub use orbit_hessians::OrbitRoute;
 mod counter;
 mod dct;
 mod fft;
+mod saddle_noise;
 mod sector_det;
 mod transverse_gy;
 pub use bordered::{
@@ -88,15 +102,16 @@ mod sector_dtn;
 pub use cold::{
     cold_asymptotic_ladder, cold_ladder, cold_ladder_checkpoint, cold_ladder_resume,
     cold_ladder_with_options, cold_ln_kappa, cold_ln_kappa_from_uniform,
-    cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_jacobi, cold_ln_kappa_step_pair,
-    cold_ln_kappa_with_observer, cold_ln_kappa_with_options, cold_ln_kappa_with_orbit,
-    cold_ln_kappa_with_preconditioner, cold_ln_kappa_with_sector_options,
-    cold_ln_kappa_with_solver, cold_ln_kappa_with_symmetry, cold_ln_kappa_hill,
+    cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_hill, cold_ln_kappa_jacobi,
+    cold_ln_kappa_step_pair, cold_ln_kappa_with_curvature, cold_ln_kappa_with_observer,
+    cold_ln_kappa_with_options, cold_ln_kappa_with_orbit, cold_ln_kappa_with_preconditioner,
+    cold_ln_kappa_with_sector_options, cold_ln_kappa_with_solver, cold_ln_kappa_with_symmetry,
     cold_orbit_from_uniform, jacobi_orbit, read_cold_ladder_checkpoint,
     write_cold_ladder_checkpoint, AmplitudeMode, CarriedFallback, CertifyOptions, ChirpedOrbit,
     ColdCheckpoint, LadderCheckpoint, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap,
-    ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdSystem,
-    EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer, QuarterSymmetry, StepPairRate,
+    accept_nodal_model_bar, ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner,
+    ColdRate, ColdRotors, ColdSecantRate, ColdSystem, EstimatorOptions, ForceNoise, JacobiOrbit,
+    JacobiRate, NodalUpdate, PeriodTransfer, QuarterSymmetry, StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
 mod trace;
@@ -106,6 +121,7 @@ pub use rgmin::EisenstatWalker;
 mod detprime;
 pub mod dft;
 mod doublewell;
+mod energy_fit;
 mod error;
 #[cfg(feature = "certify_mpfr")]
 pub mod mpfr_cheb;
@@ -120,6 +136,7 @@ mod lobatto_cert;
 mod mpfr_sector;
 mod hvp_jet;
 mod next_order;
+mod held;
 mod pinned_flux;
 mod reaction_measure;
 mod green_transfer;
@@ -186,6 +203,8 @@ pub use pinned_flux::{
     assemble_gamma1, eckart_appendix_c, eckart_pinned_correction, eckart_pinned_extrapolated,
     reactant_correction_1d_scattering, EckartAppendix, ExtrapolatedPinned, PinnedEckart,
 };
+mod diabatic_states;
+mod bridge_state;
 mod golden;
 pub mod quad;
 pub mod nonadiabatic_lobatto;
@@ -207,18 +226,19 @@ pub use nonadiabatic_lobatto::{
     dtn_scaling_stability_probe, lobatto_golden_rule_broken_orbit, lobatto_golden_rule_orbit,
     lobatto_golden_rule_path_rate, lobatto_golden_rule_prefactor, lobatto_golden_rule_rate,
     lobatto_golden_rule_surrogate_orbit, lobatto_golden_rule_surrogate_rate, na_tst_and_wc_rate,
-    rpi_golden_rule_rate, CrossingPoint, Curvature, CurvatureLevel, CurvatureSample,
-    DtnStabilityRow, DtnTwoPanelResult, HessianSource, LobattoGoldenOptions, LobattoGoldenOrbit,
-    LobattoGoldenRate, LobattoGoldenSeed, LobattoSurrogateOptions, LogRateError, NaTstWcRate,
-    OrbitCurvature, PathCurvatureOptions, PathCurvatureRate, PathHessians, PathPoint,
-    ReactantCheck, ReactantWell, RpiGoldenRate, SurfaceCalls,
+    rpi_golden_rule_rate, BranchCrossing, BranchPart, CrossingPoint, Curvature, CurvatureLevel,
+    CurvatureSample, DtnStabilityRow, DtnTwoPanelResult, HessianSource, LobattoGoldenOptions,
+    LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed, LobattoSurrogateOptions,
+    LogRateError, NaTstWcRate, OrbitCurvature, PathCurvatureOptions, PathCurvatureRate,
+    PathHessians, PathPoint, ReactantCheck, ReactantWell, RpiGoldenRate, SurfaceCalls,
 };
 pub use nonadiabatic_generalized::{
-    bo_instanton_1d, bo_instanton_1d_rate_zr, exact_two_channel_flux_side_rate,
-    exact_two_channel_scattering_rate, eyring_tst_rate_zr, golden_rule_analytic_rate_zr,
-    lobatto_generalized_na_rate, marcus_rate_zr, rpi_generalized_na_rate, ExactFluxSideOptions,
-    ExactFluxSideRate, ExactScatteringOptions, GeneralizedLobattoOptions, GeneralizedNaModel,
-    GeneralizedNaRate, GeneralizedNaRefusal, ZarotiadisDoubleHarmonic,
+    any_coupling_na_rate, bo_instanton_1d, bo_instanton_1d_rate_zr,
+    exact_two_channel_flux_side_rate, exact_two_channel_scattering_rate, eyring_tst_rate_zr,
+    golden_rule_analytic_rate_zr, lobatto_generalized_na_rate, marcus_rate_zr,
+    rpi_generalized_na_rate, ExactFluxSideOptions, ExactFluxSideRate, ExactScatteringOptions,
+    GeneralizedLobattoOptions, GeneralizedNaModel, GeneralizedNaRate, GeneralizedNaRefusal,
+    RateWay, ZarotiadisDoubleHarmonic,
 };
 pub use quad::{
     gauss_jacobi_rule, gauss_legendre_rule, gauss_lobatto_rule, legendre_p_and_deriv,
@@ -233,16 +253,20 @@ pub use gamma2::{
     quartic_relative, quartic_relative_second, quartic_two_loop, CumulantCorrection,
     Gamma2Estimate, Gamma2System,
 };
+mod diffusion;
 mod dual;
 #[cfg(feature = "gpridge")]
 mod gp_local;
 #[cfg(feature = "gpridge")]
 mod gpridge;
+mod gpridge_abi;
 mod hill;
 mod hill_band;
 mod prefactor_cert;
 mod inertia;
 mod linalg;
+mod line;
+mod memory;
 pub use linalg::solve as dense_solve;
 mod log_domain;
 mod two_word;
@@ -251,7 +275,11 @@ mod metrics;
 mod net_saddle;
 mod odd_wkb;
 mod orbit;
+mod orbit_energy;
+mod orbit_file;
+pub use orbit_file::{write_orbit_file, OrbitFile};
 mod orbit_response;
+mod path_derivatives;
 mod pbc;
 mod pes;
 mod preconditioner;
@@ -264,15 +292,34 @@ mod rigid;
 mod rpipc;
 mod shooting;
 mod spectral;
+mod step_error;
+mod stiff_modes;
 mod surface;
+mod surrogate;
+pub use surrogate::{surrogate_ln_kappa, Noise, SurrogateOptions, SurrogateRate, SurrogateStep};
 mod twoloop;
 #[cfg(feature = "thimble")]
 mod thimble;
 mod uniform_crossover;
+mod uniform_rate;
 mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;
+mod potlibc;
+pub use potlibc::{PotlibcConfig, PotlibcStatesConfig, SurfaceCharge};
 pub mod workflow;
+pub mod any_coupling_workflow;
+pub mod golden_workflow;
+mod fast_modes;
+mod degenerate_pair;
+mod loose_modes;
+mod lower_adiabatic;
+mod mean_field;
+pub mod spin_boson;
+pub mod crossed_lines;
+mod state_count;
+pub mod laplace_inversion;
+pub mod rearrangements;
 #[cfg(feature = "conf")]
 pub mod conf;
 
@@ -290,6 +337,10 @@ pub use acc1x::{
 };
 pub use action::{action_solver_step, choose_action_stepper, ActionStepper};
 pub use cartesian::{cartesian_lbfgs_steps, PesObjective};
+pub use bend::{bend_integrated_rate, BendBar, BendRate, BendSettings, GaussianOrbit, OtherPairs};
+pub use rotation::{
+    rotation_integrated_rate, Rotation, RotationBar, RotationOrbit, RotationRate, RotationSettings,
+};
 pub use cbe::{
     cbe_hill_grid, cbe_ln_kappa, hill_grid, uniform_ln_kappa, uniform_ln_kappa_with_orbit,
     uniform_ln_kappa_refined, uniform_ln_kappa_refined_with, masses as cbe_masses, spectral_kappa,
@@ -336,12 +387,13 @@ pub use forcegate::RgpotGate;
 pub use galerkin::ORBIT_STEPS;
 pub use hill_band::HillSectorWork;
 pub use hill::{
-    action_tolerance, hill_bordered_core_perturbation_bound, hill_log_ratio,
-    hill_log_ratio_bordered, hill_log_ratio_bordered_translation_tail,
-    hill_log_ratio_harmonic_tail, hill_log_ratio_local_harmonic, hill_log_ratio_tol,
-    hill_low_rank_audit, hill_matrix_audit, logdet_tolerance, ln_kappa_target, HillOptions,
-    HarmonicTailHillRatio, HillAudit, HillLowRankAudit, HillOrbit, HillRatio,
-    SignedCorePerturbationBound, LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
+    action_tolerance, hill_bordered_core_perturbation_bound, hill_eigenvalues,
+    hill_eigenvalues_feast, hill_log_ratio, hill_round_off_floor, hill_log_ratio_bordered,
+    hill_log_ratio_bordered_translation_tail, hill_log_ratio_harmonic_tail,
+    hill_log_ratio_local_harmonic, hill_log_ratio_tol, hill_low_rank_audit, hill_matrix_audit,
+    logdet_tolerance, ln_kappa_target, HillOptions, HarmonicTailHillRatio, HillAudit,
+    HillLowRankAudit, HillOrbit, HillRatio, HillWindow, SignedCorePerturbationBound,
+    LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
 };
 pub use ward::{
     ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_project_hessian,
@@ -391,7 +443,10 @@ pub use orbit::{
     INTERMEDIATE_RUNG_FACTOR,
 };
 pub use orbit_response::OrbitResponse;
-pub use pbc::{displacement, prepare_cell, ring_neighbours, shifted_pairs, ShiftedPair, VerletSkin};
+pub use pbc::{
+    box_cell, con_box, con_cell, displacement, prepare_cell, ring_neighbours, shifted_pairs,
+    ShiftedPair, VerletSkin,
+};
 pub use pes::{
     dense_hessian, cartesian_rigid_symmetry, CallbackPes, CurvatureBudget, DirectionalProduct,
     BernsteinOrbit, EnclosedProduct, FreeCartesian, Pes, PesDeriv, Phase, RigidSymmetry,
@@ -408,6 +463,7 @@ pub use quantum_rate::{
     AsymmetricEckart, ColdEckartRate, Eckart, ErrorFunctionTruncation, ExactQuantumRate,
     ShootingRate,
 };
+pub use uniform_rate::{CrossoverBar, CrossoverFamily, CrossoverRate, OwnOrbit};
 pub use uniform_crossover::{opening_from_jet, CrossoverRow, EckartFamily, UniformRefusal};
 pub use resurgence::{
     median_borel_pade, BorelBracket, BorelEnclosure, Bracket, Convergent, Enclosure, Hypothesis,
@@ -421,11 +477,11 @@ pub use rpipc::{
 pub use sector_dtn::{DtnDet, DtnGauge, DtnInertia};
 pub use spectral::{
     cartesian_atoms, cell_motion, cosine_path, cosine_velocity, eckart_basis, external_motion,
-    fluctuation_samples, fluctuation_samples_at, frame_atoms, imaginary_mode, inertia_is_linear,
-    initial_coefficients, kinetic_integrals, log_abs_det3, log_two_sinh, molecule_is_linear,
-    moment_floor, pre_codata_kelvin, principal_axes, principal_inertia, projection_basis,
-    rigid_modes, rotation_axes, thermal_phase, ts_terms, ExternalMotion, PrincipalInertia,
-    RigidModes, KB_DEFAULT,
+    fluctuation_samples, fluctuation_samples_at, frame_atoms, imaginary_mode, initial_coefficients,
+    kinetic_integrals, log_abs_det3, log_two_sinh, molecule_is_linear, moment_floor,
+    pre_codata_kelvin, principal_axes, principal_inertia, projection_basis, rigid_modes,
+    rotation_axes, thermal_phase, ts_terms, ExternalMotion, PrincipalInertia, RigidModes,
+    KB_DEFAULT,
 };
 pub use surface::{adjacency_from_shifts, hessian_on_pairs, PesBand, PesPoint, RgpotForcePes};
 pub use twoloop::{

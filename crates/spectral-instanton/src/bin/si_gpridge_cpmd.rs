@@ -789,33 +789,17 @@ fn ladder_prefactor<P: Pes>(
     production_prefactor_with_limit(coeff, k_count, beta, masses, &mut *surface, n_remove, limit)
 }
 
-/// Rigid motion of the host frame, and the `--nq-max` node ceiling.
+/// Rigid motion of the host frame, the `--nq-max` node ceiling, and the rungs.
 struct LadderSettings {
     motion: spectral_instanton::ExternalMotion,
     limit: PrefactorLimit,
+    samples: usize,
+    /// Kelvin, in the order of the climb.
+    temperatures: Vec<f64>,
 }
 
-/// CPMD temperature ladder. Curvature is `Pes::directional` on the surrogate.
-///
-/// `GpCurvaturePes` takes that derivative from `gpridge_directional`. This
-/// function calls the trait, so that module is the one line in the impl.
-fn surrogate_ladder<P: Pes + 'static>(
-    mut pes: P,
-    x_ts: &[f64],
-    masses: &[f64],
-    energy: f64,
-    mode: &[f64],
-    out: &Path,
-    settings: LadderSettings,
-    options: &OrbitOptions,
-) -> Result<(), SiError> {
-    use spectral_instanton::{
-        action_tolerance, bracket_amplitude, initial_coefficients, OrbitMethod, RgpotGate,
-        TemperatureClimb, COSINE_LIMIT, KB_DEFAULT,
-    };
-    use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Mutex};
-    let LadderSettings { motion, limit } = settings;
+/// `--samples` and `--temperatures`.
+fn ladder_rungs() -> Result<(usize, Vec<f64>), SiError> {
     let samples: usize = match arg("--samples") {
         Some(text) => text
             .parse()
@@ -846,6 +830,57 @@ fn surrogate_ladder<P: Pes + 'static>(
         }
         None => return Err(SiError::runtime("--temperatures is required")),
     };
+    Ok((samples, temperatures))
+}
+
+/// Names the temperature of a rung that was refused. The error itself is
+/// returned unchanged, because the caller decides on the exit by its type.
+fn at_rung<T>(temperature: f64, rung: Result<T, SiError>) -> Result<T, SiError> {
+    rung.inspect_err(|err| eprintln!("stopped at {temperature} K: {err}"))
+}
+
+/// A refused index is an answer about the orbit and not a fault of the program.
+fn exit_on_index<T>(result: Result<T, SiError>) -> Result<T, SiError> {
+    if matches!(result, Err(SiError::Index { .. })) {
+        std::process::exit(2);
+    }
+    result
+}
+
+fn write_ladder(out: &Path, rows: &[String]) -> Result<(), SiError> {
+    fs::write(
+        out.join("ladder.json"),
+        format!("[\n{}\n]\n", rows.join(",\n")),
+    )
+    .map_err(|err| SiError::runtime(format!("write ladder: {err}")))
+}
+
+/// CPMD temperature ladder. Curvature is `Pes::directional` on the surrogate.
+///
+/// `GpCurvaturePes` takes that derivative from `gpridge_directional`. This
+/// function calls the trait, so that module is the one line in the impl.
+fn surrogate_ladder<P: Pes + 'static>(
+    mut pes: P,
+    x_ts: &[f64],
+    masses: &[f64],
+    energy: f64,
+    mode: &[f64],
+    out: &Path,
+    settings: LadderSettings,
+    options: &OrbitOptions,
+) -> Result<(), SiError> {
+    use spectral_instanton::{
+        action_tolerance, bracket_amplitude, initial_coefficients, OrbitMethod, RgpotGate,
+        TemperatureClimb, COSINE_LIMIT, KB_DEFAULT,
+    };
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+    let LadderSettings {
+        motion,
+        limit,
+        samples,
+        temperatures,
+    } = settings;
     if mode.len() != x_ts.len() || mode.is_empty() {
         return Err(SiError::runtime(
             "the saddle mode does not match the saddle",
@@ -863,10 +898,11 @@ fn surrogate_ladder<P: Pes + 'static>(
     }
     let shared = Arc::new(Mutex::new(SerialSurface(pes)));
     let started = std::time::Instant::now();
-    let mut rows = String::from("[\n");
+    let mut rows: Vec<String> = Vec::new();
+    // The file of an earlier run in this directory is not of this ladder.
+    write_ladder(out, &rows)?;
     // The phase mode is bordered explicitly.
     let n_remove = 1usize;
-    let mut row_n = 0usize;
     for sample in 0..samples {
         let eval = Arc::clone(&shared);
         let mut gate = RgpotGate::new(move |x: &[f64]| {
@@ -957,12 +993,8 @@ fn surrogate_ladder<P: Pes + 'static>(
                           label: f64|
          -> Result<(), SiError> {
             let produced = settle(climb, beta, label)?;
-            if row_n > 0 {
-                rows.push_str(",\n");
-            }
-            row_n += 1;
             let hvp = climb.product_calls()?;
-            rows.push_str(&format!(
+            rows.push(format!(
                 "{{\"sample\":{sample},\"temperature_K\":{label},\"ln_det\":{:.8e},\"bar\":{:.8e},\"products\":{},\"nodes\":{},\"wall_s\":{:.6},\"forces\":{},\"hvp\":{hvp}}}",
                 produced.log_det,
                 produced.bar,
@@ -971,30 +1003,27 @@ fn surrogate_ladder<P: Pes + 'static>(
                 started.elapsed().as_secs_f64(),
                 climb.calls()
             ));
+            // After every rung, so that a later refusal keeps the earlier ones.
+            write_ladder(out, &rows)?;
             eprintln!(
                 "{label} K ln det {:.8e} bar {:.3e} products {} nodes {}",
                 produced.log_det, produced.bar, produced.products, produced.nodes
             );
             Ok(())
         };
-        scored(&mut climb, beta0, temperatures[0])?;
-        if temperatures.len() > 1 {
-            climb.restore(&at_four);
-            let beta = 1.0 / (KB_DEFAULT * temperatures[1]);
-            climb.continue_beta(beta)?;
-            climb.at_beta(beta)?;
-            scored(&mut climb, beta, temperatures[1])?;
-        }
-        for temperature in temperatures.iter().skip(2) {
+        at_rung(temperatures[0], scored(&mut climb, beta0, temperatures[0]))?;
+        for (rung, &temperature) in temperatures.iter().enumerate().skip(1) {
+            if rung == 1 {
+                climb.restore(&at_four);
+            }
             let beta = 1.0 / (KB_DEFAULT * temperature);
-            climb.continue_beta(beta)?;
-            climb.at_beta(beta)?;
-            scored(&mut climb, beta, *temperature)?;
+            let done = climb
+                .continue_beta(beta)
+                .and_then(|_| climb.at_beta(beta))
+                .and_then(|_| scored(&mut climb, beta, temperature));
+            at_rung(temperature, done)?;
         }
     }
-    rows.push_str("\n]\n");
-    fs::write(out.join("ladder.json"), rows)
-        .map_err(|err| SiError::runtime(format!("write ladder: {err}")))?;
     eprintln!(
         "host wall_s {:.3} samples {samples}",
         started.elapsed().as_secs_f64()
@@ -1066,6 +1095,17 @@ fn shared_cbe_climb(
     });
     let (gate, mode, _) = lowest_mode(gate, &x_ts)?;
     let (mut gate, index) = saddle_index(gate, &x_ts)?;
+    if index.unresolved > 0 {
+        eprintln!(
+            "warning: the saddle has {} negative modes and {} modes whose sign the noise of the forces leaves open",
+            index.negative, index.unresolved
+        );
+    } else if !index.is_first_order() {
+        eprintln!(
+            "warning: the saddle has {} negative modes, not 1",
+            index.negative
+        );
+    }
     let rayleigh = match index.values.first() {
         Some(value) => *value,
         None => return Err(SiError::runtime("the saddle Lanczos spectrum is empty")),
@@ -1147,16 +1187,16 @@ fn shared_cbe_climb(
             climb.double_and_polish(beta)?;
         }
     };
-    report(&mut climb, beta_150, "150 K")?;
+    at_rung(150.0, report(&mut climb, beta_150, "150 K"))?;
     climb.restore(&at_four);
-    let beta_100 = 1.0 / (KB_DEFAULT * 100.0);
-    climb.continue_beta(beta_100)?;
-    climb.at_beta(beta_100)?;
-    report(&mut climb, beta_100, "100 K")?;
-    let beta_75 = 1.0 / (KB_DEFAULT * 75.0);
-    climb.continue_beta(beta_75)?;
-    climb.at_beta(beta_75)?;
-    report(&mut climb, beta_75, "75 K")?;
+    for temperature in [100.0, 75.0] {
+        let beta = 1.0 / (KB_DEFAULT * temperature);
+        let done = climb
+            .continue_beta(beta)
+            .and_then(|_| climb.at_beta(beta))
+            .and_then(|_| report(&mut climb, beta, &format!("{temperature} K")));
+        at_rung(temperature, done)?;
+    }
     let hvp = climb.product_calls()?;
     eprintln!(
         "host wall_s {:.3} forces {} hvp {}",
@@ -1901,6 +1941,8 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             },
         )?;
         pes.set_full_gradient_hook(|oracle, x| oracle.full_gradient_for(x));
+        let (major, minor) = pes.abi_version()?;
+        let gpridge_abi = format!("{major}.{minor}");
 
         let mut init_full_g = Vec::with_capacity(5 * layout.n_total_dof());
         for i in 0..5 {
@@ -2025,7 +2067,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 }
                 row_count += 1;
                 rows_json.push_str(&format!(
-                    "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"1.12\",\"temperature_K\":{temp},\"regime\":\"qtst\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"ln_k_qtst_s\":{ln_k_s:.9},\"ln_kappa\":0.0,\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0}}",
+                    "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"regime\":\"qtst\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"ln_k_qtst_s\":{ln_k_s:.9},\"ln_kappa\":0.0,\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0}}",
                     barrier_ha / HARTREE_PER_EV,
                     t_start.elapsed().as_secs_f64(),
                     started.elapsed().as_secs_f64(),
@@ -2264,7 +2306,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             }
             row_count += 1;
             rows_json.push_str(&format!(
-                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"1.12\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"empirical_non_increasing_cooling\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
+                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"empirical_non_increasing_cooling\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
                 barrier_ha / HARTREE_PER_EV,
                 ratio.modes,
                 ratio.n_negative_kept,
@@ -2590,14 +2632,14 @@ fn main() -> Result<(), SiError> {
     }
     if let Some(cbe) = arg("--cbe") {
         let saddle = arg("--saddle").expect("--saddle is required");
-        match shared_cbe_climb(
+        match exit_on_index(shared_cbe_climb(
             Path::new(&cbe),
             Path::new(&saddle),
             PrefactorLimit {
                 nodes_ceiling: hill_nodes_ceiling,
                 ..PrefactorLimit::default()
             },
-        ) {
+        )) {
             Ok(()) => return Ok(()),
             Err(err @ SiError::GridCeiling { .. }) => {
                 eprintln!("{err}");
@@ -2885,14 +2927,18 @@ fn main() -> Result<(), SiError> {
     orbit_options.rigid_generators = std::env::args().any(|a| a == "--rigid-generators");
     let motion = cell_frame(&frame).unwrap_or_else(|err| panic!("cpmd frame: {err}"));
     if std::env::args().any(|flag| flag == "--ladder") {
+        let (samples, temperatures) =
+            ladder_rungs().unwrap_or_else(|err| panic!("cpmd ladder: {err}"));
         let settings = LadderSettings {
             motion,
             limit: PrefactorLimit {
                 nodes_ceiling: hill_nodes_ceiling,
                 ..PrefactorLimit::default()
             },
+            samples,
+            temperatures,
         };
-        if let Err(err) = surrogate_ladder(
+        if let Err(err) = exit_on_index(surrogate_ladder(
             pes,
             &x_ts,
             &masses,
@@ -2901,7 +2947,7 @@ fn main() -> Result<(), SiError> {
             &out,
             settings,
             &orbit_options,
-        ) {
+        )) {
             panic!("cpmd ladder: {err}");
         }
         return Ok(());
@@ -3278,8 +3324,106 @@ fn main() -> Result<(), SiError> {
 #[cfg(test)]
 mod ladder_ceiling_tests {
     use super::*;
-    use spectral_instanton::solved_coupled_orbit;
+    use spectral_instanton::{solved_coupled_orbit, DirectionalProduct, PesDeriv};
     use std::sync::Mutex;
+
+    /// `v (1 - x²)² + (rest - bend x²) y² / 2`. The saddle has one unstable
+    /// mode, and an orbit that spends its time at a large `x` has two.
+    struct Widening {
+        v: f64,
+        rest: f64,
+        bend: f64,
+    }
+
+    impl Widening {
+        fn hessian(&self, q: &[f64]) -> [f64; 4] {
+            let (x, y) = (q[0], q[1]);
+            let mixed = -2.0 * self.bend * x * y;
+            [
+                self.v * (12.0 * x * x - 4.0) - self.bend * y * y,
+                mixed,
+                mixed,
+                self.rest - self.bend * x * x,
+            ]
+        }
+    }
+
+    impl Pes for Widening {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, _: u8) -> PesDeriv {
+            let (mut energy, mut gradient, mut hessian) = (vec![], vec![], vec![]);
+            for q in xs.chunks_exact(d).take(n) {
+                let (x, y) = (q[0], q[1]);
+                let gap = 1.0 - x * x;
+                let across = self.rest - self.bend * x * x;
+                energy.push(self.v * gap * gap + 0.5 * across * y * y);
+                gradient.extend([-4.0 * self.v * x * gap - self.bend * x * y * y, across * y]);
+                hessian.extend(self.hessian(q));
+            }
+            PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: Some(hessian),
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let h = self.hessian(x);
+            let value = vec![h[0] * v[0] + h[1] * v[1], h[2] * v[0] + h[3] * v[1]];
+            let scale = h.iter().fold(0.0f64, |most, item| most.max(item.abs()));
+            Ok(DirectionalProduct::quadratic(value, 8, scale))
+        }
+    }
+
+    #[test]
+    fn a_rung_with_a_second_unstable_mode_is_refused_and_the_rungs_before_it_stay() {
+        let mass = 1836.0;
+        let crossover = 1.0 / (KB_DEFAULT * 200.0);
+        let barrier = 2.0 * std::f64::consts::PI / crossover;
+        let v = mass * barrier * barrier / 4.0;
+        let rest = 0.02 * mass * barrier * barrier;
+        let surface = Widening {
+            v,
+            rest,
+            bend: 3.0 * rest,
+        };
+        let out = std::env::temp_dir().join(format!("ladder-rungs-{}", std::process::id()));
+        fs::create_dir_all(&out).expect("output directory");
+        fs::write(out.join("ladder.json"), "an earlier run").expect("stale file");
+        let refused = surrogate_ladder(
+            surface,
+            &[0.0; 2],
+            &[mass; 2],
+            v,
+            &[1.0, 0.0],
+            &out,
+            LadderSettings {
+                motion: spectral_instanton::ExternalMotion::None,
+                limit: PrefactorLimit::default(),
+                samples: 1,
+                temperatures: vec![180.0, 80.0],
+            },
+            &OrbitOptions::default(),
+        );
+        let text = fs::read_to_string(out.join("ladder.json")).expect("ladder.json");
+        fs::remove_dir_all(&out).expect("remove the directory");
+        assert!(
+            matches!(
+                refused,
+                Err(SiError::Index {
+                    expected: 1,
+                    found: 2,
+                    ..
+                })
+            ),
+            "{refused:?}\n{text}"
+        );
+        assert!(text.contains("\"temperature_K\":180"), "{text}");
+        assert!(!text.contains("\"temperature_K\":80"), "{text}");
+        assert!(
+            text.starts_with("[\n{") && text.ends_with("}\n]\n"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn ladder_prefactor_honours_the_nq_max_ceiling() {
@@ -3371,12 +3515,16 @@ mod nq_max_parse_tests {
 mod shared_cbe_tests {
     use super::*;
 
+    /// A process holds one handle on the surface at a time.
+    static CBE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
     fn cbe_shared_continuation_survives_the_prefactor() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         shared_cbe_climb(
             &spectral_instanton::locate_cbe_library().expect("libcbe"),
@@ -3392,6 +3540,7 @@ mod shared_cbe_tests {
         ignore = "needs the H + CH4 surface: build with --features cbe-surface"
     )]
     fn cbe_nq_max_one_is_the_typed_ceiling_refusal() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let cbe = spectral_instanton::locate_cbe_library().expect("libcbe");
         let saddle = root.join("testdata/cbe_saddle_x.f64");

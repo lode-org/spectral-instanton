@@ -1,0 +1,1 @@
+`ln_error` of a `golden-rule` row at a fixed energy is now an estimate of the whole distance to the exact golden-rule rate over smooth densities of states. It left out the next order of the integral over the time of the hop, without which the rate of a molecule is too low. The new `time_integral_factor` of the row has this order: multiply the rate by it.

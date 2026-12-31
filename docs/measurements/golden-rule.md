@@ -106,7 +106,7 @@ the summed numerical bars and the relative semiclassical error is
 \(10^{-3}\). Reactant times are 1.06038 and 3.18183, and the hops are
 2.98977 and \(-0.79573\).
 
-## Published numbers that this run does not reproduce
+## Published numbers that this run does not contain
 
 These are locators, not acceptance thresholds.
 
@@ -115,7 +115,8 @@ These are locators, not acceptance thresholds.
   semiclassical rate is \(36.3\,k_{\mathrm{cl}}\) and the quantum golden-rule
   integral is \(36.6\,k_{\mathrm{cl}}\). Richardson, J. Chem. Phys. **143**,
   134116 (2015), doi:10.1063/1.4932362, Sec. VI after Eq. (42), and Table 1,
-  row \(\infty\).
+  row \(\infty\). The command `spectral-instanton golden-rule` reproduces both
+  numbers with its shipped example.
 - Predissociation scan: maximum relative error 0.1% between the instanton and
   the exact golden-rule rate. Heller and Richardson, J. Chem. Phys. **152**,
   034106 (2020), doi:10.1063/1.5137823, Sec. V.2, Fig. 7. Fig. 8 of that

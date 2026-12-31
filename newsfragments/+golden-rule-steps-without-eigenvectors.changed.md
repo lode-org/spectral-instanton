@@ -1,0 +1,1 @@
+`spectral-instanton golden-rule` needs less time for a molecule with quadratic surfaces, most of all at an energy close to the lowest level. Its paths, and the finer paths that give their error, no longer compute the eigenvectors of the second derivatives. Rates and errors stay the same within their rounding.

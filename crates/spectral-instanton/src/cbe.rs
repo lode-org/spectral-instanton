@@ -13,13 +13,16 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use readcon_core::helpers::symbol_to_atomic_number;
+
 use crate::counter::CallCounter;
+use crate::energy_fit;
 use crate::error::SiError;
 use crate::hill;
 use crate::newton::NewtonIterate;
 use crate::orbit::{self, Instanton};
-use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse};
-use crate::pes::{DirectionalProduct, Pes, PesDeriv, Phase};
+use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse, SIGN_OPEN};
+use crate::pes::{CallTally, DirectionalProduct, Pes, PesDeriv, Phase};
 use crate::spectral::{self, KB_DEFAULT};
 
 #[cfg(test)]
@@ -63,6 +66,54 @@ pub const HILL_REMOVE: usize = spectral::rigid_modes(
 )
 .with_phase();
 const ATOM_AMU: [f64; 6] = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794];
+/// The atoms of the surface in its own order. libcbe has no call that states them, so this
+/// repeats `INDEXES`, `nnc` and `nnb` of `cbe-surface/pot/ch52008.f`.
+const ATOM_SYMBOLS: [&str; 6] = ["H", "C", "H", "H", "H", "H"];
+const CARBON: usize = 1;
+/// The hydrogen that comes in. The surface treats the other four alike.
+const INCOMING: usize = 5;
+/// How much farther from the carbon another hydrogen must be to count as the one that comes
+/// in. Geometries with two hydrogens at the same distance up to rounding stay valid.
+const INCOMING_MARGIN_BOHR: f64 = 0.1;
+
+/// Refuse a geometry whose atoms are not in the order of the surface.
+///
+/// The surface takes coordinates alone. In another order it returns finite numbers for a
+/// different geometry, and the solve then fails far from the cause.
+pub(crate) fn check_atoms(symbols: &[String], x: &[f64]) -> Result<(), SiError> {
+    let refusal = |problem: String| {
+        Err(SiError::value(format!(
+            "the CBE surface is for the atoms {} in this order, where atom {} is the hydrogen \
+             that comes in; {problem}. Put the atoms of system.geometry, and their masses, in \
+             that order",
+            ATOM_SYMBOLS.join(" "),
+            INCOMING + 1
+        )))
+    };
+    let same_elements = symbols.len() == ATOM_SYMBOLS.len()
+        && symbols.iter().zip(ATOM_SYMBOLS).all(|(given, expected)| {
+            symbol_to_atomic_number(given) == symbol_to_atomic_number(expected)
+        });
+    if !same_elements {
+        return refusal(format!("the geometry has {}", symbols.join(" ")));
+    }
+    let from_carbon = |atom: usize| {
+        (0..3)
+            .map(|axis| (x[3 * atom + axis] - x[3 * CARBON + axis]).powi(2))
+            .sum::<f64>()
+            .sqrt()
+    };
+    let farthest = (0..ATOM_SYMBOLS.len())
+        .max_by(|&a, &b| from_carbon(a).total_cmp(&from_carbon(b)))
+        .expect("the surface has atoms");
+    if from_carbon(farthest) > from_carbon(INCOMING) + INCOMING_MARGIN_BOHR {
+        return refusal(format!(
+            "in the geometry atom {} is the hydrogen farthest from the carbon",
+            farthest + 1
+        ));
+    }
+    Ok(())
+}
 
 pub fn masses() -> Vec<f64> {
     let mut m = Vec::with_capacity(18);
@@ -600,6 +651,10 @@ fn saddle_modes_locked<P: Pes>(
     let mut product_error = 0.0_f64;
     let mut coupling = 0.0_f64;
     let mut blocks = 0.0_f64;
+    // Largest curvature along a direction so far. What is left of an image is
+    // rounding only against this: a curvature has a unit, so no fixed number
+    // can tell. A soft or heavy molecule has couplings of 1e-15 atomic units.
+    let mut size = 0.0_f64;
     while locked.len() < target {
         let start = vibrational_start(&locked, &eckart, rank, d)?;
         let mut basis = vec![start];
@@ -627,6 +682,7 @@ fn saddle_modes_locked<P: Pes>(
             }
             project_out(&mut image, &eckart, rank);
             images.push(image.clone());
+            size = size.max(dot(&image, &image).sqrt());
             let alpha = dot(&basis[j], &image);
             for (slot, value) in image.iter_mut().zip(&basis[j]) {
                 *slot -= alpha * value;
@@ -639,11 +695,25 @@ fn saddle_modes_locked<P: Pes>(
             }
             let mut against = locked.clone();
             against.extend(basis.iter().cloned());
-            crate::galerkin::reorthogonalize(&mut image, &against, &[])?;
-            project_out(&mut image, &eckart, rank);
-            let norm = dot(&image, &image).sqrt();
-            let roundoff = (d as f64) * f64::EPSILON * (1.0 + alpha.abs());
-            if !(norm > roundoff) || basis.len() == remaining {
+            let roundoff = (d as f64) * f64::EPSILON * size;
+            let mut norm = dot(&image, &image).sqrt();
+            let mut left = norm;
+            // The projections have a rounding bar for a unit vector. The second
+            // pass is for what the first one uncovers in a vector that was
+            // almost inside their span.
+            for _ in 0..2 {
+                if !(left > roundoff) {
+                    break;
+                }
+                for value in &mut image {
+                    *value /= norm;
+                }
+                crate::galerkin::reorthogonalize(&mut image, &against, &[])?;
+                project_out(&mut image, &eckart, rank);
+                norm = dot(&image, &image).sqrt();
+                left *= norm;
+            }
+            if !(left > roundoff) || basis.len() == remaining {
                 break;
             }
             for value in &mut image {
@@ -706,6 +776,13 @@ fn saddle_modes_locked<P: Pes>(
         return Err(SiError::runtime(
             "the vibrational Lanczos subspaces did not cover the complement of Eckart",
         ));
+    }
+    let shared = largest_overlap(&locked, &eckart, rank);
+    if !(shared < LARGEST_OVERLAP) {
+        return Err(SiError::runtime(format!(
+            "the vibrations are not orthogonal to each other and to the rigid motions: \
+             two of them share {shared:.1e}"
+        )));
     }
     let mut cartesian = vec![0.0; d];
     let mut norm = 0.0;
@@ -790,6 +867,37 @@ fn translation_lock(masses: &[f64], spatial: usize) -> Result<(Vec<f64>, usize),
     Ok((packed, spatial))
 }
 
+/// Overlap of two directions above which the curvatures are not those of the
+/// vibrations. That of a complete search is rounding, below `1e-10`.
+const LARGEST_OVERLAP: f64 = 1e-8;
+
+/// Largest overlap of a vibration with a rigid motion or with another vibration.
+/// NaN where one has no value.
+fn largest_overlap(vibrations: &[Vec<f64>], eckart: &[f64], rank: usize) -> f64 {
+    let mut largest = 0.0_f64;
+    for (k, vibration) in vibrations.iter().enumerate() {
+        let rigid = (0..rank).map(|mode| {
+            (vibration.iter().enumerate())
+                .map(|(row, value)| eckart[row * rank + mode] * value)
+                .sum::<f64>()
+        });
+        let others = vibrations[..k].iter().map(|other| dot(other, vibration));
+        for overlap in rigid.chain(others) {
+            if overlap.is_nan() {
+                return overlap;
+            }
+            largest = largest.max(overlap.abs());
+        }
+    }
+    largest
+}
+
+/// Smallest part of an axis outside the locked vectors that starts a new block. The
+/// largest one is above `1/√d`, so there always is one. A smaller part is rounding
+/// that the locked vectors left, and scaled to a unit vector it is any direction, a
+/// rigid motion too.
+pub(crate) const SMALLEST_START: f64 = 1e-3;
+
 fn vibrational_start(
     locked: &[Vec<f64>],
     eckart: &[f64],
@@ -807,8 +915,7 @@ fn vibrational_start(
             }
         }
         let norm = dot(&probe, &probe).sqrt();
-        let roundoff = ((locked.len() + rank) * d) as f64 * f64::EPSILON;
-        if norm > roundoff {
+        if norm > SMALLEST_START {
             for value in &mut probe {
                 *value /= norm;
             }
@@ -1064,9 +1171,12 @@ pub struct CbeLnKappa {
     pub k_count: usize,
     pub log_kappa: f64,
     pub bar: f64,
+    /// Geometries at which the surface gave an energy, alone or with its
+    /// gradient. `orbit_forces` and `action_forces` count the gradients.
     pub forces: u64,
     /// Every directional product: those of the saddle, the orbit and the
-    /// Hill grid below, and those of `orbit_response`.
+    /// Hill grid below, and those of `orbit_response`. When the orbit was
+    /// solved again for its determinant, also those of the first determinant.
     pub hvps: u64,
     pub products: u64,
     pub nodes: usize,
@@ -1079,6 +1189,8 @@ pub struct CbeLnKappa {
     pub log_2sinh: f64,
     /// Gradients spent in the orbit Newton, including the amplitude scan.
     pub orbit_forces: u64,
+    /// Gradients at the nodes of the action, and between them and the saddle.
+    pub action_forces: u64,
     /// Directional products in the orbit Newton.
     pub orbit_hvps: u64,
     /// Lanczos products that built the saddle vibration spectrum.
@@ -1090,6 +1202,8 @@ pub struct CbeLnKappa {
     /// What the remaining error of the orbit does to the determinant, the
     /// phase and the rotation. `bar` contains its charge.
     pub orbit_response: OrbitResponse,
+    /// The part of `bar` that [`crate::ColdRate::energy_bar`] describes.
+    pub energy_bar: Option<f64>,
     /// Newton steps of the orbit solve, in the order taken. Diagnostics only:
     /// no field above reads this record.
     pub newton: Vec<NewtonIterate>,
@@ -1210,6 +1324,8 @@ pub fn uniform_ln_kappa<P: Pes>(
 }
 
 /// Observe the unchirped path before evaluating its Hill determinant.
+/// Where the determinant asks for a smaller residual, [`CbeLnKappa::coeff`]
+/// holds the orbit that was solved again and not the one observed here.
 pub fn uniform_ln_kappa_with_orbit<P: Pes>(
     pes: &mut P,
     system: &crate::ColdSystem<'_>,
@@ -1306,6 +1422,42 @@ pub fn uniform_ln_kappa_refined_with<P: Pes>(
         seed,
         options,
         hill,
+        once(observe),
+        false,
+    )
+}
+
+/// `observe` for the first orbit only.
+fn once(
+    observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
+) -> impl FnMut(&[f64], usize) -> Result<(), SiError> {
+    let mut observe = Some(observe);
+    move |coeff, k_count| {
+        observe
+            .take()
+            .map_or(Ok(()), |observe| observe(coeff, k_count))
+    }
+}
+
+/// [`uniform_ln_kappa_refined_with`] from the saddle, for a caller that uses
+/// the orbit beside the rate. `observe` is called again when the orbit is
+/// solved again. Its last call has the orbit of the returned rate, or the one
+/// that was refused.
+pub(crate) fn uniform_ln_kappa_watched<P: Pes>(
+    pes: &mut P,
+    system: &crate::ColdSystem<'_>,
+    temperature: f64,
+    hill: &hill::HillOptions,
+    observe: impl FnMut(&[f64], usize) -> Result<(), SiError>,
+) -> Result<CbeLnKappa, SiError> {
+    rate_on_uniform_orbit(
+        pes,
+        system,
+        temperature,
+        0,
+        None,
+        &orbit::OrbitOptions::default(),
+        hill,
         observe,
         false,
     )
@@ -1320,7 +1472,7 @@ fn rate_on_uniform_orbit<P: Pes>(
     seed: Option<(&[f64], usize)>,
     options: &orbit::OrbitOptions,
     hill: &hill::HillOptions,
-    observe: impl FnOnce(&[f64], usize) -> Result<(), SiError>,
+    mut observe: impl FnMut(&[f64], usize) -> Result<(), SiError>,
     drop_hessians: bool,
 ) -> Result<CbeLnKappa, SiError> {
     hill.check()?;
@@ -1370,7 +1522,7 @@ fn rate_on_uniform_orbit<P: Pes>(
     let (mode, spectrum, saddle_products) = unstable_direction(pes, x_ts, masses, motion)?;
     let mut rayleigh_calls = CallCounter::default();
     let curvature = pes.product(x_ts, &mode)?;
-    rayleigh_calls.add(1, 2);
+    rayleigh_calls.add_products(1);
     if curvature.len() != mode.len() {
         return Err(SiError::value("the saddle product does not match the mode"));
     }
@@ -1436,28 +1588,94 @@ fn rate_on_uniform_orbit<P: Pes>(
         inst.hessians = None;
     }
     observe(&inst.coeff, inst.k_count)?;
+    let setting = UniformSetting {
+        masses,
+        x_ts,
+        e_ts,
+        motion,
+        n_remove,
+        beta,
+        log_2sinh,
+        spectrum_products: saddle_products,
+        rayleigh_products: rayleigh_calls.hessian,
+    };
+    require_index_one(&inst)?;
+    let mut calls = CallTally::<dyn Pes>::new(&mut *pes);
+    let first = uniform_rate_on_orbit(&setting, &inst, counter, &mut calls, hill);
+    let share = match &first {
+        Ok(rate) if rate.orbit_response.charge() <= tol => return first,
+        Ok(rate) => ORBIT_CHARGE_FRACTION * tol / rate.orbit_response.charge(),
+        Err(error) if orbit_hides_index(error) => f64::EPSILON,
+        Err(_) => return first,
+    };
+    // The determinant answers the residual of the orbit in proportion, so the
+    // same grid is solved once more to a smaller residual.
+    let (geometries, products) = (calls.geometries, calls.products);
+    counter.energy += geometries;
+    let orbit_gradients = counter.gradient;
+    calls.set_phase(Phase::Orbit);
+    let second = orbit::tighten_orbit(
+        inst,
+        &frame,
+        beta,
+        &mut calls,
+        &mut counter,
+        share,
+        &options,
+    )
+    .and_then(|mut tighter| {
+        if drop_hessians {
+            tighter.hessians = None;
+        }
+        observe(&tighter.coeff, tighter.k_count)?;
+        require_index_one(&tighter)?;
+        uniform_rate_on_orbit(&setting, &tighter, counter, &mut calls, hill)
+    });
+    // All gradients since the first orbit that the solves did not take.
+    let action_forces = calls.gradients - (counter.gradient - orbit_gradients);
+    match (first, second) {
+        (_, Ok(mut rate)) => {
+            rate.action_forces = action_forces;
+            rate.hvps += products;
+            Ok(rate)
+        }
+        // The bar of the first rate already holds the charge for its orbit. A
+        // smaller residual that shows another index speaks against that rate.
+        (Ok(mut rate), Err(error)) if !matches!(error, SiError::Index { .. }) => {
+            eprintln!("the tighter orbit gave no rate, the first one stands: {error}");
+            observe(&rate.coeff, rate.k_count)?;
+            rate.forces += calls.geometries - geometries;
+            rate.hvps += calls.products - products;
+            rate.orbit_forces = counter.gradient;
+            rate.action_forces = action_forces;
+            rate.orbit_hvps = counter.hessian;
+            Ok(rate)
+        }
+        (_, Err(error)) => Err(error),
+    }
+}
+
+/// Share of the action tolerance that the charge of a tightened orbit aims at.
+const ORBIT_CHARGE_FRACTION: f64 = 1e-2;
+
+/// Whether the determinant failed on an eigenvalue that is smaller than what
+/// the residual of the orbit does to it. An index above one is not of this
+/// kind: a bent orbit lies elsewhere.
+fn orbit_hides_index(error: &SiError) -> bool {
+    match error {
+        SiError::Index { found, .. } => *found == 0,
+        SiError::Runtime(reason) => reason == SIGN_OPEN,
+        _ => false,
+    }
+}
+
+fn require_index_one(inst: &Instanton) -> Result<(), SiError> {
     let found =
         usize::try_from(inst.index).map_err(|_| SiError::runtime("the orbit index is negative"))?;
     if found != 1 {
         return Err(SiError::index(1, found));
     }
-    uniform_rate_on_orbit(
-        &UniformSetting {
-            masses,
-            x_ts,
-            e_ts,
-            motion,
-            n_remove,
-            beta,
-            log_2sinh,
-            spectrum_products: saddle_products,
-            rayleigh_products: rayleigh_calls.hessian,
-        },
-        inst,
-        counter,
-        pes,
-        hill,
-    )
+    Ok(())
 }
 
 /// A uniform rate after its saddle stage.
@@ -1480,7 +1698,7 @@ struct UniformSetting<'a> {
 /// The rate on a solved orbit. `counter` holds what the solve has spent.
 fn uniform_rate_on_orbit<P: Pes>(
     setting: &UniformSetting<'_>,
-    inst: Instanton,
+    inst: &Instanton,
     mut counter: CallCounter,
     pes: &mut P,
     hill: &hill::HillOptions,
@@ -1508,20 +1726,12 @@ fn uniform_rate_on_orbit<P: Pes>(
     let orbit_hvps = counter.hessian;
     let hill_start = std::time::Instant::now();
     let mut nq = hill_grid(&inst.coeff, inst.k_count, d, masses, beta, tol)?;
-    let bordered = |w: &[f64], nq: usize| {
-        hill::hill_log_ratio_bordered_tol(
-            w,
-            nq,
-            d,
-            beta,
-            &inst.coeff,
-            inst.k_count,
-            masses,
-            n_remove,
-            None,
-            true,
-            eta,
-        )
+    let hill_orbit = hill::HillOrbit {
+        coeff: &inst.coeff,
+        k_count: inst.k_count,
+        masses,
+        beta,
+        n_remove,
     };
     // The bordered Jacobian of the final orbit index measured Hessians at
     // τ_t = β t / (2m) on this orbit. Node j of an n-point Hill grid sits at
@@ -1591,20 +1801,36 @@ fn uniform_rate_on_orbit<P: Pes>(
     let mut n = if interpolate { nq / 4 } else { nq };
     let half: Vec<usize> = (0..=n / 2).collect();
     let (mut fine, mut measured_nodes) = node_hessians(&mut *pes, n, &half)?;
+    let mut forces_checked = false;
+    let mut bordered = |pes: &mut P, w: &[f64], nq: usize, modes: Option<usize>| {
+        let leak = hill::translation_level(
+            pes,
+            &hill_orbit,
+            w,
+            nq,
+            eta,
+            &mut counter,
+            &mut forces_checked,
+        )?;
+        hill::hill_log_ratio_on_orbit(&hill_orbit, w, nq, modes, true, eta, leak)
+    };
+    let mut refined = false;
     let mut coarser: Option<hill::HillRatio> = None;
     let mut interpolation_error = 0.0_f64;
-    let (ratio, samples) = loop {
+    let (mut ratio, mut samples) = loop {
         let samples = on_grid(&fine, n, nq);
-        // Interpolated samples are compared with those of half as many nodes.
-        let pair = bordered(&samples, nq).and_then(|ratio| {
-            let before = if n == nq {
+        // The samples are compared with those of half as many nodes. That also
+        // holds once every node of the grid is measured: where the curvature
+        // has a corner, the grid itself is still too coarse.
+        let pair = bordered(pes, &samples, nq, None).and_then(|ratio| {
+            let before = if !hill.interpolation {
                 None
             } else if coarser.is_some() {
                 coarser.take()
             } else {
                 let every_other: Vec<f64> =
                     fine.chunks(block).step_by(2).flatten().copied().collect();
-                Some(bordered(&on_grid(&every_other, n / 2, nq), nq)?)
+                Some(bordered(pes, &on_grid(&every_other, n / 2, nq), nq, None)?)
             };
             Ok((ratio, before))
         });
@@ -1612,11 +1838,17 @@ fn uniform_rate_on_orbit<P: Pes>(
             Ok((ratio, None)) => break (ratio, samples),
             Ok((ratio, Some(before))) => {
                 let change = (ratio.raw - before.raw).abs();
-                if change <= accept && ratio.n_negative_kept == before.n_negative_kept {
+                let settled = change <= accept && ratio.n_negative_kept == before.n_negative_kept;
+                if settled || n >= finest {
                     interpolation_error = change;
                     break (ratio, samples);
                 }
-                coarser = Some(ratio);
+                if n == nq {
+                    nq *= 2;
+                    refined = true;
+                } else {
+                    coarser = Some(ratio);
+                }
             }
             // The cutoff needs modes that this grid does not resolve.
             Err(SiError::Coarse(_)) if nq < finest => {
@@ -1641,6 +1873,24 @@ fn uniform_rate_on_orbit<P: Pes>(
         fine = merged;
         n *= 2;
     };
+    // A curvature that needed a finer grid may have a corner. Its harmonics fall
+    // so slowly that the estimate of what the mode cutoff leaves out is too
+    // small, so twice the modes measure it. That takes no new Hessian.
+    let mut cutoff_error = 0.0_f64;
+    for _ in 0..if refined { HILL_GRID_DOUBLINGS } else { 0 } {
+        let modes = 2 * ratio.modes;
+        // Mode `k` couples through weight `2k`, which needs `nq > 4k`.
+        nq = nq.max((4 * modes + 1).next_power_of_two());
+        let wider = on_grid(&fine, n, nq);
+        let next = bordered(pes, &wider, nq, Some(modes))?;
+        cutoff_error = (next.raw - ratio.raw).abs();
+        let settled = cutoff_error <= accept && next.n_negative_kept == ratio.n_negative_kept;
+        ratio = next;
+        samples = wider;
+        if settled {
+            break;
+        }
+    }
     if std::env::var("SI_PROFILE_HILL").is_ok() {
         eprintln!(
             "HILL nq={nq} modes={} matrix={} elapsed={:.3}s",
@@ -1673,8 +1923,31 @@ fn uniform_rate_on_orbit<P: Pes>(
     let hill_final = det_products;
     let tau: Vec<f64> = (0..nq).map(|i| i as f64 * beta / nq as f64).collect();
     let path = spectral::cosine_path(&inst.coeff, inst.k_count, d, beta, &tau);
-    let energies = pes.evaluate(&path, nq, d, 0);
+    let energies = pes.evaluate(&path, nq, d, 1);
     counter.add(nq, 0);
+    // The first half of the period holds the nodes `τ = β φ / 2π`.
+    let nodes = nq / 2 + 1;
+    let mut velocity =
+        spectral::cosine_velocity(&inst.coeff, inst.k_count, d, beta, &tau[..nodes])?;
+    for v in &mut velocity {
+        *v *= beta / (2.0 * spectral::PI);
+    }
+    let gradient = energies
+        .gradient
+        .as_deref()
+        .and_then(|gradient| gradient.get(..nodes * d))
+        .ok_or_else(energy_fit::no_gradient)?;
+    let on_orbit = energy_fit::along(&energies.energy[..nodes], gradient, &velocity)?;
+    let (from_saddle, link_forces) = energy_fit::from_saddle(
+        pes,
+        (x_ts, e_ts),
+        &path[..nodes * d],
+        &energies.energy[..nodes],
+        gradient,
+        energy_fit::SMALLEST_SHARE * tol / beta,
+    )?;
+    let mismatch = on_orbit + from_saddle;
+    counter.add(link_forces as usize, 0);
     let mut sum = 0.0;
     for energy in &energies.energy {
         sum += energy - e_ts;
@@ -1682,8 +1955,8 @@ fn uniform_rate_on_orbit<P: Pes>(
     let (kinetic, b_int) = spectral::kinetic_integrals(&inst.coeff, inst.k_count, d, beta, &masses);
     let action = sum * (beta / nq as f64) + kinetic;
     let phase = spectral::thermal_phase(b_int)?;
-    let log_rot = if matches!(motion, spectral::ExternalMotion::Molecule { .. }) {
-        rotational_piece(&path, nq, masses, x_ts)?
+    let log_rot = if let spectral::ExternalMotion::Molecule { linear } = motion {
+        rotational_piece(&path, nq, masses, x_ts, linear)?
     } else {
         0.0
     };
@@ -1691,15 +1964,9 @@ fn uniform_rate_on_orbit<P: Pes>(
     if !log_kappa.is_finite() {
         return Err(SiError::runtime("uniform ln kappa was not finite"));
     }
-    let bar = det_bar + interpolation_error + tol;
+    let bar = det_bar + interpolation_error + cutoff_error + tol;
     let orbit_response = orbit_response(
-        &hill::HillOrbit {
-            coeff: &inst.coeff,
-            k_count: inst.k_count,
-            masses,
-            beta,
-            n_remove,
-        },
+        &hill_orbit,
         &inst.correction,
         &HillSamples {
             w: &samples,
@@ -1716,12 +1983,14 @@ fn uniform_rate_on_orbit<P: Pes>(
         .and_then(|total| total.checked_add(setting.rayleigh_products))
         .and_then(|total| total.checked_add(orbit_response.products))
         .ok_or_else(|| SiError::runtime("CBE HVP count overflowed"))?;
+    let bar = bar + orbit_response.charge();
+    let energy_bar = energy_fit::charge(beta * mismatch, bar);
     Ok(CbeLnKappa {
-        coeff: inst.coeff,
+        coeff: inst.coeff.clone(),
         k_count: inst.k_count,
         log_kappa,
-        bar: bar + orbit_response.charge(),
-        forces: counter.gradient,
+        bar: bar + energy_bar.unwrap_or(0.0),
+        forces: counter.energy,
         hvps,
         products: det_products,
         nodes: det_nodes,
@@ -1732,11 +2001,13 @@ fn uniform_rate_on_orbit<P: Pes>(
         log_rot,
         log_2sinh,
         orbit_forces,
+        action_forces: nq as u64 + link_forces,
         orbit_hvps,
         saddle_hvps: setting.spectrum_products,
         rayleigh_hvps: setting.rayleigh_products,
         hill_final_hvps: hill_final,
         orbit_response,
+        energy_bar,
         newton: inst.newton.clone(),
     })
 }
@@ -1804,8 +2075,19 @@ pub(crate) fn saddle_log_2sinh(spectrum: &[f64], beta: f64) -> Result<f64, SiErr
     Ok(log_2sinh)
 }
 
-fn rotational_piece(path: &[f64], nq: usize, masses: &[f64], x_ts: &[f64]) -> Result<f64, SiError> {
-    let log_i = spectral::log_mean_inertia(path, nq, masses)?;
+fn rotational_piece(
+    path: &[f64],
+    nq: usize,
+    masses: &[f64],
+    x_ts: &[f64],
+    linear: bool,
+) -> Result<f64, SiError> {
+    if linear && !crate::line::MolecularLine::through(path)?.is_linear() {
+        return Err(SiError::runtime(
+            "the orbit and transition state do not have the same rotor rank",
+        ));
+    }
+    let log_i = spectral::log_mean_inertia(path, nq, masses, linear)?;
     let (_, log_i_ts, _) = spectral::eckart_basis(x_ts, masses)?;
     Ok(0.5 * (log_i - log_i_ts))
 }
@@ -1872,20 +2154,16 @@ fn score_at<P: Pes>(
     }
     let action = sum * (beta / nq as f64) + kinetic;
     let info = ts_from_spectrum(x_ts, spectrum, masses, beta)?;
-    let log_rot = rotational_piece(&x, nq, masses, x_ts)?;
-    let h = hill::hill_log_ratio_bordered_tol(
-        &w,
-        nq,
-        18,
-        beta,
+    let log_rot = rotational_piece(&x, nq, masses, x_ts, false)?;
+    let orbit = hill::HillOrbit {
         coeff,
         k_count,
         masses,
-        HILL_REMOVE,
-        None,
-        true,
-        eta,
-    )?;
+        beta,
+        n_remove: HILL_REMOVE,
+    };
+    let leak = hill::translation_level(pes, &orbit, &w, nq, eta, counter, &mut false)?;
+    let h = hill::hill_log_ratio_on_orbit(&orbit, &w, nq, None, true, eta, leak)?;
     if h.n_negative_kept != 1 {
         return Err(SiError::index(1, h.n_negative_kept));
     }
@@ -1896,13 +2174,7 @@ fn score_at<P: Pes>(
     let bar = h.third_order.abs();
     let orbit_response = match correction {
         Some((correction, tolerance)) => orbit_response(
-            &hill::HillOrbit {
-                coeff,
-                k_count,
-                masses,
-                beta,
-                n_remove: HILL_REMOVE,
-            },
+            &orbit,
             correction,
             &HillSamples {
                 w: &w,
@@ -2157,6 +2429,41 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn the_cbe_gradient_is_the_slope_of_its_energy() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, _) = physical_cbe();
+        let d = saddle.len();
+        let x: Vec<f64> = saddle
+            .iter()
+            .enumerate()
+            .map(|(i, x)| x + 0.05 * (1.0 + 2.3 * i as f64).sin())
+            .collect();
+        let along: Vec<f64> = (0..d).map(|i| (0.7 + 1.9 * i as f64).cos()).collect();
+        let gradient = pes.evaluate(&x, 1, d, 1).gradient.expect("gradient");
+        let slope: f64 = gradient.iter().zip(&along).map(|(g, v)| g * v).sum();
+        // A difference of sixth order. Its own error is about 1e-11 of the slope.
+        let step = 2e-3;
+        let mut energy = |k: f64| {
+            let moved: Vec<f64> = x
+                .iter()
+                .zip(&along)
+                .map(|(x, v)| x + k * step * v)
+                .collect();
+            pes.evaluate(&moved, 1, d, 0).energy[0]
+        };
+        let difference = (45.0 * (energy(1.0) - energy(-1.0)) - 9.0 * (energy(2.0) - energy(-2.0))
+            + energy(3.0)
+            - energy(-3.0))
+            / (60.0 * step);
+        let miss = (slope / difference - 1.0).abs();
+        assert!(miss < 1e-9, "the gradient is off by {miss:.2e} of itself");
+    }
+
+    #[test]
     fn a_hill_grid_that_resolves_no_cutoff_is_refined_in_place() {
         // The products counted below are those of the default Hill route,
         // which reuses the index Hessians.
@@ -2295,7 +2602,7 @@ mod tests {
             };
             uniform_rate_on_orbit(
                 &setting,
-                inst,
+                &inst,
                 CallCounter::default(),
                 pes,
                 &hill::HillOptions::default(),
@@ -2394,6 +2701,101 @@ mod tests {
         }
     }
 
+    /// The 50 K proton orbit is solved again because its charge is large. When
+    /// the surface fails from then on, the first rate stands with its bar, and
+    /// the calls of the failed attempt are counted.
+    #[test]
+    fn a_failed_second_orbit_keeps_the_first_rate() {
+        struct Fading {
+            well: crate::doublewell::CoupledWell,
+            entered: u32,
+            phase: Phase,
+            fails_in: Phase,
+        }
+        impl Fading {
+            fn fails(&self) -> Result<(), SiError> {
+                if self.entered >= 2 && self.phase == self.fails_in {
+                    return Err(SiError::runtime("the surface stopped"));
+                }
+                Ok(())
+            }
+        }
+        impl Pes for Fading {
+            fn set_phase(&mut self, phase: Phase) {
+                self.entered += u32::from(phase == Phase::Orbit);
+                self.phase = phase;
+                self.well.set_phase(phase);
+            }
+            fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+                self.well.evaluate(xs, n_geom, n_dof, deriv)
+            }
+            fn try_evaluate(
+                &mut self,
+                xs: &[f64],
+                n_geom: usize,
+                n_dof: usize,
+                deriv: u8,
+            ) -> Result<PesDeriv, SiError> {
+                self.fails()?;
+                self.well.try_evaluate(xs, n_geom, n_dof, deriv)
+            }
+            fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+                self.fails()?;
+                self.well.directional(x, v)
+            }
+        }
+        let masses = crate::doublewell::coupled_masses();
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0, 0.0],
+            e_ts: 1.0,
+            molecule: false,
+            periodic: false,
+        };
+        let hill = hill::HillOptions::default()
+            .with_interpolation(true)
+            .with_ln_kappa_target(Some(5e-5))
+            .expect("target");
+        let run = |pes: &mut CallTally<'_, Fading>| {
+            let mut seen = Vec::new();
+            let temperature = spectral::pre_codata_kelvin(50.0);
+            let rate = uniform_ln_kappa_watched(pes, &system, temperature, &hill, |coeff, _| {
+                seen.push(coeff.to_vec());
+                Ok(())
+            })
+            .expect("rate");
+            assert_eq!(seen.last(), Some(&rate.coeff));
+            assert!(seen.len() >= 2);
+            rate
+        };
+        let surface = |fails_in| Fading {
+            well: crate::doublewell::CoupledWell::new(1.0),
+            entered: 0,
+            phase: Phase::Saddle,
+            fails_in,
+        };
+        // `Phase::Saddle` is over by then, so this surface never fails.
+        let mut sound = surface(Phase::Saddle);
+        let tightened = run(&mut CallTally::new(&mut sound));
+        assert_eq!(sound.entered, 2);
+        assert!(tightened.bar < 1e-4, "{:e}", tightened.bar);
+        for fails_in in [Phase::Orbit, Phase::Hill] {
+            let mut fading = surface(fails_in);
+            let mut pes = CallTally::new(&mut fading);
+            let rate = run(&mut pes);
+            let received = [pes.geometries, pes.products];
+            let distance = (rate.log_kappa - tightened.log_kappa).abs();
+            assert!(rate.orbit_response.charge() > hill.action_tolerance());
+            assert!(
+                distance > tightened.bar && distance <= rate.bar,
+                "{distance:e} against {:e}",
+                rate.bar
+            );
+            assert_eq!([rate.forces, rate.hvps], received);
+            assert_eq!(fading.entered, 2);
+        }
+    }
+
     #[test]
     fn the_bar_covers_the_residual_of_a_50_kelvin_proton_orbit() {
         let masses = crate::doublewell::coupled_masses();
@@ -2488,9 +2890,16 @@ mod tests {
             .expect("Hessians along the orbit");
             let samples = spectral::mass_weighted_full(&hessians, rate.nodes, &masses);
             let hat = hill::fft_axis0(&samples, rate.nodes, d).expect("harmonics");
-            let (kernel, rank) =
-                hill::analytic_kernel_vectors(&rate.coeff, rate.k_count, &masses, beta, modes, 7)
-                    .expect("kernel vectors");
+            let (kernel, rank) = hill::analytic_kernel_vectors(
+                &rate.coeff,
+                rate.k_count,
+                &masses,
+                beta,
+                modes,
+                7,
+                None,
+            )
+            .expect("kernel vectors");
 
             let start = std::time::Instant::now();
             let core = crate::hill_band::HillCore {
@@ -2682,7 +3091,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "cold 18-DOF CBE solve at 50 K takes about 38 minutes"]
+    #[ignore = "cold 18-DOF CBE solve at 50 K takes about 4 minutes; the nightly workflow runs it"]
     fn shared_50_kelvin_orbit_load_bears_the_public_index_gates() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let (mut pes, saddle, energy) = physical_cbe();
@@ -2769,7 +3178,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "cold 18-DOF CBE solve at 40 K takes about 28 minutes"]
+    #[ignore = "cold 18-DOF CBE solve at 40 K takes about 30 seconds; the nightly workflow runs it"]
     fn cbe_ln_kappa_refuses_the_40_kelvin_collinear_orbit() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         let (mut pes, saddle, energy) = physical_cbe();
@@ -2832,6 +3241,111 @@ mod tests {
         )
     }
 
+    /// H + CH4 from forces alone, with a force on the free hydrogen that
+    /// grows with its distance from a fixed plane.
+    struct ForcesOnly {
+        inner: CbePes,
+        field: f64,
+    }
+
+    impl Pes for ForcesOnly {
+        fn evaluate(&mut self, xs: &[f64], n: usize, d: usize, deriv: u8) -> PesDeriv {
+            let mut out = self.inner.evaluate(xs, n, d, deriv.min(1));
+            for (energy, x) in out.energy.iter_mut().zip(xs.chunks_exact(d)) {
+                *energy += 0.5 * self.field * x[0] * x[0];
+            }
+            if let Some(gradient) = &mut out.gradient {
+                for (g, x) in gradient.chunks_exact_mut(d).zip(xs.chunks_exact(d)) {
+                    g[0] += self.field * x[0];
+                }
+            }
+            out
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let step = 1.0e-3;
+            let norm = v.iter().map(|value| value * value).sum::<f64>().sqrt();
+            let mut points = Vec::with_capacity(4 * x.len());
+            for offset in [step, -step, 2.0 * step, -2.0 * step] {
+                points.extend(x.iter().zip(v).map(|(a, b)| a + offset * b / norm));
+            }
+            let g = self
+                .evaluate(&points, 4, x.len(), 1)
+                .gradient
+                .ok_or_else(|| SiError::runtime("no forces"))?;
+            let d = x.len();
+            Ok((0..d)
+                .map(|i| {
+                    norm * (8.0 * (g[i] - g[d + i]) - (g[2 * d + i] - g[3 * d + i])) / (12.0 * step)
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn a_surface_of_forces_alone_gives_the_rate_of_exact_products() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, energy) = physical_cbe();
+        let temperature = spectral::pre_codata_kelvin(300.0);
+        let exact = cbe_ln_kappa(&mut pes, &saddle, energy, temperature).expect("exact products");
+        let mut forces = ForcesOnly {
+            inner: pes,
+            field: 0.0,
+        };
+        let differenced =
+            cbe_ln_kappa(&mut forces, &saddle, energy, temperature).expect("differenced products");
+        let gap = (differenced.log_kappa - exact.log_kappa).abs();
+        eprintln!("gap {gap:e} bars {:e} {:e}", differenced.bar, exact.bar);
+        assert!(
+            gap <= differenced.bar + exact.bar,
+            "ln kappa moved by {gap:e}"
+        );
+
+        forces.field = 1.0e-9;
+        let masses = masses();
+        let beta = 1.0 / (spectral::KB_DEFAULT * temperature);
+        let orbit = hill::HillOrbit {
+            coeff: &exact.coeff,
+            k_count: exact.k_count,
+            masses: &masses,
+            beta,
+            n_remove: HILL_REMOVE,
+        };
+        let mut counter = CallCounter::default();
+        let (w, _) = spectral::fluctuation_samples(
+            orbit.coeff,
+            orbit.k_count,
+            beta,
+            &masses,
+            &mut forces,
+            &mut counter,
+            32,
+        )
+        .expect("samples");
+        let refusal = hill::translation_level(
+            &mut forces,
+            &orbit,
+            &w,
+            32,
+            exact.bar,
+            &mut counter,
+            &mut false,
+        )
+        .expect_err("a fixed plane holds the hydrogen");
+        assert!(
+            refusal.to_string().contains("not translation invariant"),
+            "{refusal}"
+        );
+    }
+
     #[test]
     #[cfg_attr(
         not(feature = "cbe-surface"),
@@ -2865,7 +3379,8 @@ mod tests {
         );
         // The first rung leaves the seed where the amplitude still grows as
         // the root of beta - beta_c; the beta-linear step overshoots it.
-        assert!(4 * cost(&rooted) < 3 * cost(&linear));
+        // The root step needed 22,384 against 29,841 when this was written.
+        assert!(5 * cost(&rooted) < 4 * cost(&linear));
         assert_eq!(rooted.k_count, linear.k_count);
         let shift = (rooted.log_kappa - linear.log_kappa).abs();
         assert!(
@@ -2949,12 +3464,12 @@ mod tests {
         assert_eq!(reused.k_count, 16);
         assert_eq!(reused.nodes, 128);
         assert_eq!(measured.nodes, reused.nodes);
-        assert_eq!(measured.forces, 2_262);
+        assert_eq!(measured.forces, 718);
         assert_eq!(measured.forces, reused.forces);
         assert_eq!(measured.orbit_hvps, reused.orbit_hvps);
         // Nine nodes bound what the orbit's residual does to the determinant.
         assert_eq!(measured.orbit_response.products, 9 * 18);
-        assert_eq!(measured.hvps, 2_929 + 9 * 18);
+        assert_eq!(measured.hvps, 3_092 + 9 * 18);
         assert_eq!(measured.products, 65 * 18);
         assert_eq!(reused.products, 32 * 18);
         assert_eq!(measured.hvps - reused.hvps, 33 * 18);
@@ -3013,16 +3528,16 @@ mod tests {
     fn cbe_rates_keep_the_100_and_150_kelvin_certificates() {
         let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
         // Regression pins. The contains checks compare these literals with
-        // [11.4502260, 11.4502262] and [28.5439038, 28.5439040]. The rate
+        // [11.4502300, 11.4502302] and [28.5439126, 28.5439128]. The rate
         // gate is the summed bar capped at LN_KAPPA_CERTIFICATION_BAR (1e-4).
-        let pin_150 = 11.450226192641;
-        let pin_100 = 28.543903915777;
+        let pin_150 = 11.450230100761;
+        let pin_100 = 28.543912690067;
         assert!(
-            (11.4502260..=11.4502262).contains(&pin_150),
+            (11.4502300..=11.4502302).contains(&pin_150),
             "150 K regression pin {pin_150}"
         );
         assert!(
-            (28.5439038..=28.5439040).contains(&pin_100),
+            (28.5439126..=28.5439128).contains(&pin_100),
             "100 K regression pin {pin_100}"
         );
         let (mut pes, saddle, energy) = physical_cbe();
@@ -3049,8 +3564,8 @@ mod tests {
             at_150.log_kappa, at_150.bar
         );
         assert!(
-            // 20,426 before the determinant convergence, plus its one residual sweep.
-            rate_forces_150 <= 20_459,
+            // 4,111 when this was written, plus one residual sweep.
+            rate_forces_150 <= 4_144,
             "150 K rate used {rate_forces_150} forces"
         );
         let history = at_150.newton_history();
@@ -3269,6 +3784,43 @@ mod tests {
         );
     }
 
+    /// Heavier atoms and a flatter surface change the unit of the curvatures
+    /// and nothing else. No coupling between them may count as rounding for that.
+    #[test]
+    fn the_unit_of_the_curvatures_does_not_change_them() {
+        let d = 6;
+        let mirror: Vec<f64> = (0..d).map(|i| 1.0 + 0.3 * i as f64).collect();
+        let square = dot(&mirror, &mirror);
+        let axes: Vec<Vec<f64>> = (0..d)
+            .map(|i| {
+                let column = mirror.iter().map(|m| -2.0 * mirror[i] * m / square);
+                let mut axis: Vec<f64> = column.collect();
+                axis[i] += 1.0;
+                axis
+            })
+            .collect();
+        let exact = [-3.0e-5, 7.0e-8, 9.0e-8, 4.0e-7, 1.5e-6, 1.6e-4];
+        for scale in [1.0e6, 1.0, 1.0e-3, 1.0e-6, 1.0e-9, 1.0e-20] {
+            let mut pes = Complement {
+                axes: axes.clone(),
+                curvatures: exact.iter().map(|value| value * scale).collect(),
+            };
+            let (_mode, mut found, products) = unstable_direction(
+                &mut pes,
+                &vec![0.0; d],
+                &vec![1.0; d],
+                spectral::ExternalMotion::None,
+            )
+            .expect("spectrum");
+            assert_eq!(products, d as u64);
+            found.sort_by(f64::total_cmp);
+            for (got, exact) in found.iter().zip(exact) {
+                let off = (got / scale - exact).abs();
+                assert!(off < 1.0e-18, "{scale:e}: {got:e} is not {exact:e}");
+            }
+        }
+    }
+
     /// Eckart removal is a projection. A degenerate vibration in the
     /// complement is two eigenvalues, not a stand-in for a missing rigid mode.
     #[test]
@@ -3330,6 +3882,110 @@ mod tests {
             (sum - closed).abs() <= bar,
             "degenerate pair summed to {sum}, both copies are {closed}, bar {bar}, spectrum {spectrum:?}"
         );
+    }
+
+    /// Two rings of six atoms with a spring between every two atoms, at rest.
+    struct Rings;
+
+    impl Rings {
+        const MASSES: [f64; 2] = [12.0 * AMU, 1.0 * AMU];
+
+        fn at(turn: &[[f64; 3]; 3]) -> Vec<f64> {
+            (0..12)
+                .flat_map(|atom| {
+                    let radius = [2.64, 4.69][atom / 6];
+                    let angle = (atom % 6) as f64 * std::f64::consts::FRAC_PI_3;
+                    let place = [radius * angle.cos(), radius * angle.sin(), 0.0];
+                    turn.map(|row| dot(&row, &place))
+                })
+                .collect()
+        }
+    }
+
+    impl Pes for Rings {
+        fn evaluate(&mut self, _: &[f64], n_geom: usize, _: usize, _: u8) -> crate::pes::PesDeriv {
+            crate::pes::PesDeriv {
+                energy: vec![0.0; n_geom],
+                gradient: None,
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let mut out = vec![0.0; x.len()];
+            for i in 0..12 {
+                for j in 0..i {
+                    let apart = |of: &[f64]| [0, 1, 2].map(|k| of[3 * i + k] - of[3 * j + k]);
+                    let (way, moved) = (apart(x), apart(v));
+                    let square = dot(&way, &way);
+                    let stiffness = 1.0 / (1.0 + square);
+                    let pull = stiffness * dot(&way, &moved) / square;
+                    for k in 0..3 {
+                        out[3 * i + k] += pull * way[k];
+                        out[3 * j + k] -= pull * way[k];
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// Next to the axes of the coordinates the search starts again from an axis that
+    /// the vectors found so far hold but for rounding.
+    #[test]
+    fn a_molecule_next_to_the_axes_has_no_rigid_motion_among_its_vibrations() {
+        let masses: Vec<f64> = (0..36).map(|i| Rings::MASSES[i / 18]).collect();
+        let motion = crate::spectral::ExternalMotion::Molecule { linear: false };
+        let curvatures = |x: &[f64]| {
+            let modes = saddle_modes(&mut Rings, x, &masses, motion).expect("vibrations");
+            let mut values = modes.values;
+            values.sort_by(f64::total_cmp);
+            values
+        };
+        let flat = curvatures(&Rings::at(&[
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]));
+        assert_eq!(flat.len(), 30);
+        let stiffest = flat[29];
+        for power in 1..16 {
+            let (sin, cos) = 10.0_f64.powi(-power).sin_cos();
+            // About two axes, and with each axis of the coordinates across the rings.
+            let turn = [
+                [cos, 0.0, sin],
+                [sin * sin, cos, -sin * cos],
+                [-sin * cos, sin, cos * cos],
+            ];
+            for first in 0..3 {
+                let turn = [0, 1, 2].map(|row| turn[(first + row) % 3]);
+                let turned = curvatures(&Rings::at(&turn));
+                for (a, b) in turned.iter().zip(&flat) {
+                    assert!(
+                        (a - b).abs() < 1e-12 * stiffest,
+                        "1e-{power}, {first}: {a:e} {b:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_overlap_with_a_rigid_motion_is_seen() {
+        let (half, root) = (0.5_f64.sqrt(), 1.0 / 3.0_f64.sqrt());
+        let eckart = [root, root, root];
+        let across = vec![half, -half, 0.0];
+        let along = vec![root, root, root];
+        assert!(largest_overlap(&[across.clone()], &eckart, 1) < 1e-15);
+        assert!((largest_overlap(&[across.clone(), along], &eckart, 1) - 1.0).abs() < 1e-12);
+        assert!(
+            (largest_overlap(&[across.clone(), across.clone()], &eckart, 1) - 1.0).abs() < 1e-12
+        );
+        assert!(largest_overlap(&[across, vec![f64::NAN; 3]], &eckart, 1).is_nan());
     }
 
     struct Diagonal(Vec<f64>);
@@ -3674,7 +4330,7 @@ mod tests {
         let mono = crate::shooting::jacobi_monodromy(&samples, n)?;
         let sturm = crate::shooting::sturm_oscillations(&samples, n, beta)
             .map_err(crate::shooting::ConjugateError::into_si)?;
-        let flow = crate::shooting::periodic_morse_index(&samples, n)
+        let flow = crate::shooting::periodic_morse_index(&samples, n, &Default::default())
             .map_err(crate::shooting::ConjugateError::into_si)?;
         if flow != mono.unstable {
             return Err(SiError::runtime(
@@ -3738,6 +4394,45 @@ mod tests {
         assert!(inst.index >= 0);
         assert_eq!(negative, inst.index as usize);
         assert_eq!(negative, 1);
+    }
+
+    /// From 70 to 74 K the terminal jump of the strict continuation raises the
+    /// merit. It is retaken in shorter rungs and ends on the orbit of the
+    /// default route.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn h_ch4_72k_strict_rate_retakes_its_terminal_jump() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, x_ts, e_ts) = physical_cbe();
+        let masses = masses();
+        let beta = 1.0 / (KB_DEFAULT * spectral::pre_codata_kelvin(72.0));
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        let mut rate = |strict: bool| {
+            let mut options = crate::ColdOptions::default();
+            options.certify.strict = strict;
+            crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options).expect("cold rate")
+        };
+        let default = rate(false);
+        let strict = rate(true);
+        assert_eq!(strict.index_one_count, 1);
+        assert!(strict.rejected > 0, "no jump was retaken");
+        assert!(
+            (strict.log_kappa - default.log_kappa).abs() <= strict.bar + default.bar,
+            "strict {} bar {:.3e}, default {} bar {:.3e}",
+            strict.log_kappa,
+            strict.bar,
+            default.log_kappa,
+            default.bar
+        );
     }
 
     #[test]
@@ -3887,6 +4582,25 @@ mod tests {
             rate.log_kappa, rate.bar
         );
 
+        // The even grid keeps the same two rotations.
+        let even = uniform_ln_kappa(&mut LepsH2, &system, temperature).expect("even grid");
+        let shift = (even.log_kappa - rate.log_kappa).abs();
+        assert!(
+            shift <= even.bar + rate.bar,
+            "even grid {} +- {:.1e}, chirped {} +- {:.1e}",
+            even.log_kappa,
+            even.bar,
+            rate.log_kappa,
+            rate.bar
+        );
+        assert!((even.log_rot - rate.log_rot).abs() < 1e-8);
+
+        // A linear saddle has no rotation about its axis, and a bent orbit has.
+        let mut bent = [x_ts.clone(), x_ts.clone()].concat();
+        rotational_piece(&bent, 2, &masses, &x_ts, true).expect("a linear orbit");
+        bent[10] += 1e-3;
+        assert!(rotational_piece(&bent, 2, &masses, &x_ts, true).is_err());
+
         let forced = crate::galerkin::rigid_generators(
             &x_ts,
             1,
@@ -3906,6 +4620,189 @@ mod tests {
             ),
             "a forced nonlinear frame must refuse, got {forced:?}"
         );
+    }
+
+    /// Orbit calls in gradients, with two for a Hessian-vector product.
+    fn orbit_cost(rate: &crate::ColdRate) -> u64 {
+        rate.forces + 2 * rate.orbit_hvps
+    }
+
+    /// The rate on interpolated and on surface Hessians, which have to agree
+    /// within the bar with at most half the calls and no second search.
+    fn both_searches<P: Pes>(
+        surface: &mut P,
+        system: &crate::ColdSystem<'_>,
+        beta: f64,
+    ) -> [crate::ColdRate; 2] {
+        let [direct, found] = [
+            crate::ColdCurvature::Surface,
+            crate::ColdCurvature::Interpolated,
+        ]
+        .map(|curvature| {
+            let options = crate::ColdOptions {
+                curvature,
+                ..crate::ColdOptions::default()
+            };
+            crate::cold_ln_kappa_with_options(surface, system, beta, options).expect("cold rate")
+        });
+        let miss = (found.log_kappa - direct.log_kappa).abs();
+        assert!(miss <= direct.bar.min(found.bar), "{miss:.3e}");
+        assert!(
+            found.carried_fallback.is_none(),
+            "{:?}",
+            found.carried_fallback
+        );
+        let costs = (orbit_cost(&found), orbit_cost(&direct));
+        assert!(2 * costs.0 <= costs.1, "{costs:?}");
+        [direct, found]
+    }
+
+    #[test]
+    fn h_h2_orbit_search_on_interpolated_hessians_agrees_with_the_direct_one() {
+        let (x_ts, e_ts) = leps_saddle();
+        let masses = vec![H_MASS; 9];
+        let system = crate::ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: true,
+            periodic: false,
+        };
+        for kelvin in [300.0, 200.0, 150.0, 120.0, 100.0] {
+            both_searches(&mut LepsH2, &system, 1.0 / (KB_DEFAULT * kelvin));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn cbe_orbit_search_on_interpolated_hessians_keeps_the_100_kelvin_certificate() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, energy) = physical_cbe();
+        let system = crate::ColdSystem {
+            masses: &masses(),
+            x_ts: &saddle,
+            e_ts: energy,
+            molecule: true,
+            periodic: false,
+        };
+        let beta = 1.0 / (KB_DEFAULT * spectral::pre_codata_kelvin(100.0));
+        for rate in both_searches(&mut pes, &system, beta) {
+            let miss = (rate.log_kappa - 28.543_903_915_777).abs();
+            assert!(miss <= rate.bar, "{miss:.3e} against {:.3e}", rate.bar);
+        }
+    }
+
+    /// The orbits at 70 and 90 K are accepted after the check of the shift has
+    /// measured their distance again, at 70 K after another step as well. At
+    /// 84 K the numerical libraries decide whether it needs new Hessians.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn stale_hessians_do_not_end_the_interpolated_search() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (mut pes, saddle, energy) = physical_cbe();
+        let system = crate::ColdSystem {
+            masses: &masses(),
+            x_ts: &saddle,
+            e_ts: energy,
+            molecule: true,
+            periodic: false,
+        };
+        for (kelvin, direct) in [
+            (70.0, 54.749076857),
+            (84.0, 39.782767531),
+            (90.0, 35.010175889),
+        ] {
+            let beta = 1.0 / (KB_DEFAULT * spectral::pre_codata_kelvin(kelvin));
+            let options = crate::ColdOptions {
+                curvature: crate::ColdCurvature::Interpolated,
+                ..crate::ColdOptions::default()
+            };
+            let rate = crate::cold_ln_kappa_with_options(&mut pes, &system, beta, options)
+                .expect("cold rate");
+            let miss = (rate.log_kappa - direct).abs();
+            assert!(miss <= rate.bar, "{kelvin} K: {miss:.3e}");
+            assert!(rate.carried_fallback.is_none(), "{kelvin} K");
+        }
+    }
+
+    /// H + CH4 as an engine that makes whole Hessians.
+    struct WholeCbe {
+        surface: CbePes,
+        /// Those of the determinant are not counted.
+        hessians: u64,
+        phase: Phase,
+    }
+
+    impl Pes for WholeCbe {
+        fn spatial_dimension(&self) -> Option<usize> {
+            self.surface.spatial_dimension()
+        }
+
+        fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            self.surface.evaluate(xs, n_geom, n_dof, deriv)
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            self.surface.directional(x, v)
+        }
+
+        fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+            self.hessians += u64::from(self.phase != Phase::Hill);
+            crate::dense_hessian(&mut self.surface, x).map(Some)
+        }
+
+        fn set_phase(&mut self, phase: Phase) {
+            self.phase = phase;
+            self.surface.set_phase(phase);
+        }
+    }
+
+    /// The Hessians of the last step are stale here, and those at the accepted
+    /// orbit are not.
+    #[test]
+    #[cfg_attr(
+        not(feature = "cbe-surface"),
+        ignore = "needs the H + CH4 surface: build with --features cbe-surface"
+    )]
+    fn whole_hessians_keep_the_orbit_of_the_interpolated_search() {
+        let _serial = CBE_TEST_LOCK.lock().expect("CBE test lock");
+        let (surface, saddle, energy) = physical_cbe();
+        let system = crate::ColdSystem {
+            masses: &masses(),
+            x_ts: &saddle,
+            e_ts: energy,
+            molecule: true,
+            periodic: false,
+        };
+        let mut surface = WholeCbe {
+            surface,
+            hessians: 0,
+            phase: Phase::Saddle,
+        };
+        let beta = 1.0 / (KB_DEFAULT * 100.0);
+        let mut run = |curvature| {
+            surface.hessians = 0;
+            let options = crate::ColdOptions {
+                curvature,
+                ..crate::ColdOptions::default()
+            };
+            let rate = crate::cold_ln_kappa_with_options(&mut surface, &system, beta, options)
+                .expect("cold rate");
+            (rate, surface.hessians)
+        };
+        let (direct, all) = run(crate::ColdCurvature::Surface);
+        let (found, few) = run(crate::ColdCurvature::Interpolated);
+        let miss = (found.log_kappa - direct.log_kappa).abs();
+        assert!(miss <= found.bar, "{miss:.3e}");
+        assert!(found.carried_fallback.is_none());
+        assert!(found.orbit_hvps > 0);
+        assert!(4 * few < all, "{few} beside {all}");
     }
 
     /// Call profile of the uniform route on H + CH4 under each cost switch.

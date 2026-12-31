@@ -1,0 +1,1 @@
+`spectral-instanton golden-rule` gives a molecule a rate at a fixed energy when the product of one kind of crossing has no state there. That kind adds nothing to the sum. Before, it refused the whole row, also when the other crossings were open.

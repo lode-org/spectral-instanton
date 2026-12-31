@@ -1,0 +1,1 @@
+The command `spectral-instanton any-coupling` has the model `predissociation`, a bound state that crosses a repulsive one, with an exact flux-side rate beside the instanton. The report has the new fields `energy_ratio` and `warning`: a row has a warning when the energy of the path is below 1.8 times the zero-point energy of the reactant, where the rate is often too small.

@@ -1,0 +1,1 @@
+A geometry file that goes on after the atoms of its header is refused. The extra atoms were dropped without a word, so a wrong count or a trajectory gave the rate of another system or of the first frame.

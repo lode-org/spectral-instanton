@@ -4,9 +4,11 @@
 use ndarray::{s, Array2};
 use rgsafemath_core::{exact_dot_f64, exact_sum_f64};
 
-use super::dense::{combination, from_row_major, row_major, symmetrize};
+use super::dense::{combination, from_row_major, row_major};
+use super::element_hessian::ElementHessian;
 use super::newton::{ActionGradient, DiscreteAction};
 use super::path_curvature::{orbit_hessians, Curvature};
+use super::path_hessian::{self, Entries, PathHessian, SeparateHessian, ShapePair, Whole};
 use super::{set_phase, LobattoGoldenSeed};
 use crate::error::{GoldenRefusal, SiError};
 use crate::golden::DiabaticPair;
@@ -231,24 +233,34 @@ impl PanelLayout {
     }
 }
 
+/// Lengths of the elements of a panel as parts of its duration, from the hop outward.
+pub(super) type Shares = Vec<f64>;
+
+/// `elements` of one length on each panel.
+pub(super) fn equal_shares(elements: [usize; 2]) -> [Shares; 2] {
+    elements.map(|count| vec![(count as f64).recip(); count])
+}
+
 /// Elements of both folded panels, from the hop to the turning points.
 #[derive(Debug, Clone)]
 pub(super) struct PanelMesh {
     pub layout: PanelLayout,
     pub element: ReferenceElement,
+    pub shares: [Shares; 2],
 }
 
 impl PanelMesh {
     pub fn new(
         dim: usize,
-        elements: [usize; 2],
+        shares: [Shares; 2],
         degree: usize,
         extra_nodes: usize,
     ) -> Result<Self, SiError> {
         let element = ReferenceElement::new(degree, degree.saturating_add(1 + extra_nodes))?;
         Ok(Self {
-            layout: PanelLayout::new(dim, elements, degree)?,
+            layout: PanelLayout::new(dim, [shares[0].len(), shares[1].len()], degree)?,
             element,
+            shares,
         })
     }
 
@@ -258,11 +270,17 @@ impl PanelMesh {
         [0.5 * tau, 0.5 * (period - tau)]
     }
 
-    /// Signed length of one element of a panel, and its derivative by `tau`.
-    pub fn element_length(&self, z: &[f64], period: f64, alpha: usize) -> (f64, f64) {
-        let count = self.layout.elements[alpha] as f64;
+    /// Signed length of an element of a panel, and its derivative by `tau`.
+    pub fn element_length(
+        &self,
+        z: &[f64],
+        period: f64,
+        alpha: usize,
+        element: usize,
+    ) -> (f64, f64) {
+        let share = self.shares[alpha][element];
         let rate = if alpha == 0 { 0.5 } else { -0.5 };
-        (self.half_durations(z, period)[alpha] / count, rate / count)
+        (self.half_durations(z, period)[alpha] * share, rate * share)
     }
 
     /// `sum_i c_i z_i` over the vertices and bubbles of one element.
@@ -335,10 +353,10 @@ impl PanelMesh {
         let mut z = vec![0.0; self.layout.n_coord + 1];
         z[..d].copy_from_slice(&seed.hop);
         for (alpha, end) in turning.into_iter().enumerate() {
-            let count = self.layout.elements[alpha];
-            for vertex in 1..=count {
-                let fraction = vertex as f64 / count as f64;
-                let offset = self.layout.vertex_offset(alpha, vertex);
+            let mut fraction = 0.0;
+            for (element, share) in self.shares[alpha].iter().enumerate() {
+                fraction += share;
+                let offset = self.layout.vertex_offset(alpha, element + 1);
                 for a in 0..d {
                     z[offset + a] = seed.hop[a] + fraction * (end[a] - seed.hop[a]);
                 }
@@ -350,11 +368,19 @@ impl PanelMesh {
 
     /// Panel times of [`Self::nodes`], from zero at the hop.
     pub fn times(&self, z: &[f64], period: f64, alpha: usize) -> Vec<f64> {
-        let (h, _) = self.element_length(z, period, alpha);
-        self.nodes(alpha)
-            .into_iter()
-            .map(|(element, xi)| h * (element as f64 + 0.5 * (xi + 1.0)))
-            .collect()
+        let mut start = 0.0;
+        let mut times = Vec::with_capacity(self.shares[alpha].len() * self.element.nodes.len());
+        for element in 0..self.shares[alpha].len() {
+            let (h, _) = self.element_length(z, period, alpha, element);
+            times.extend(
+                self.element
+                    .nodes
+                    .iter()
+                    .map(|xi| start + h * 0.5 * (xi + 1.0)),
+            );
+            start += h;
+        }
+        times
     }
 
     /// Orthonormal rigid motions of the path of a free molecule.
@@ -437,8 +463,8 @@ pub(super) fn assemble_gradient(
     let (mut action, mut tau_terms) = (Vec::new(), Vec::new());
     let mut tau_magnitude = 0.0;
     for (alpha, panel) in samples.iter().enumerate() {
-        let (h, dh) = mesh.element_length(z, period, alpha);
         for e in 0..mesh.layout.elements[alpha] {
+            let (h, dh) = mesh.element_length(z, period, alpha, e);
             let offsets = mesh.layout.element_offsets(alpha, e);
             let (mut kinetic, mut potential) = (0.0, 0.0);
             for (q, shape) in mesh.element.shapes.iter().enumerate() {
@@ -471,6 +497,8 @@ pub(super) fn assemble_gradient(
 
 /// Second derivatives of the action by the path coordinates and `tau`.
 /// `curvatures[alpha][point]` is the Cartesian Hessian at a sampled point.
+///
+/// Refused with [`SiError::Memory`] when the system has not enough memory for the matrix.
 pub(super) fn assemble_hessian(
     masses: &[f64],
     period: f64,
@@ -478,15 +506,48 @@ pub(super) fn assemble_hessian(
     z: &[f64],
     samples: &OrbitSamples,
     curvatures: &[Vec<Vec<f64>>; 2],
-) -> Array2<f64> {
+    free: bool,
+) -> Result<PathHessian, SiError> {
+    let (d, n) = (mesh.layout.dim, mesh.layout.n_coord);
+    let large = path_hessian::is_large(n);
+    let durations = mesh.half_durations(z, period);
+    let long = |alpha: usize| path_hessian::is_long(&curvatures[alpha], masses, durations[alpha]);
+    if (large || long(0) || long(1)) && !free && path_hessian::all_diagonal(curvatures, d) {
+        let separate = SeparateHessian::new(d, n);
+        return Ok(assemble(
+            separate, masses, period, mesh, z, samples, curvatures,
+        ));
+    }
+    let elements = mesh.layout.elements.iter().sum();
+    if large {
+        path_hessian::require_elements(d, (mesh.layout.degree - 1) * d, elements)?;
+        let blocks = ElementHessian::new(&mesh.layout);
+        return Ok(assemble(
+            blocks, masses, period, mesh, z, samples, curvatures,
+        ));
+    }
+    path_hessian::require_memory(d, n, elements)?;
+    let whole = Whole::new(n);
+    Ok(assemble(
+        whole, masses, period, mesh, z, samples, curvatures,
+    ))
+}
+
+pub(super) fn assemble<E: Entries>(
+    mut hessian: E,
+    masses: &[f64],
+    period: f64,
+    mesh: &PanelMesh,
+    z: &[f64],
+    samples: &OrbitSamples,
+    curvatures: &[Vec<Vec<f64>>; 2],
+) -> PathHessian {
     let d = mesh.layout.dim;
-    let n = mesh.layout.n_coord;
     let quadrature = mesh.element.nodes.len();
-    let mut hessian = Array2::<f64>::zeros((n + 1, n + 1));
     let mut tau_terms = Vec::new();
     for (alpha, panel) in samples.iter().enumerate() {
-        let (h, dh) = mesh.element_length(z, period, alpha);
         for e in 0..mesh.layout.elements[alpha] {
+            let (h, dh) = mesh.element_length(z, period, alpha, e);
             let offsets = mesh.layout.element_offsets(alpha, e);
             let mut kinetic = 0.0;
             for (q, shape) in mesh.element.shapes.iter().enumerate() {
@@ -499,29 +560,26 @@ pub(super) fn assemble_hessian(
                 for (i, &row) in offsets.iter().enumerate() {
                     let (value, slope) = (shape.values[i], shape.derivatives[i]);
                     for a in 0..d {
-                        hessian[[row + a, n]] += w
-                            * dh
-                            * (value * gradient[a] - 4.0 / (h * h) * slope * masses[a] * dx[a]);
+                        let change =
+                            value * gradient[a] - 4.0 / (h * h) * slope * masses[a] * dx[a];
+                        hessian.add_time(row + a, w * dh * change);
                     }
                     for (j, &column) in offsets.iter().enumerate() {
                         let stiffness = 4.0 * w / h * slope * shape.derivatives[j];
                         let load = w * h * value * shape.values[j];
-                        for a in 0..d {
-                            hessian[[row + a, column + a]] += stiffness * masses[a];
-                            for b in 0..d {
-                                hessian[[row + a, column + b]] += load * curvature[a * d + b];
-                            }
-                        }
+                        let at = ShapePair {
+                            element: alpha * mesh.layout.elements[0] + e,
+                            shapes: [i, j],
+                            offsets: [row, column],
+                        };
+                        hessian.add_shapes(&at, stiffness, masses, load, curvature);
                     }
                 }
             }
             tau_terms.push(2.0 * (dh / h).powi(2) * kinetic);
         }
     }
-    let coupling = hessian.slice(s![..n, n]).to_owned();
-    hessian.slice_mut(s![n, ..n]).assign(&coupling);
-    hessian[[n, n]] = exact_sum_f64(&tau_terms);
-    symmetrize(&hessian)
+    hessian.finish(exact_sum_f64(&tau_terms))
 }
 
 /// Rigid translations and rotations of a whole path, one column per motion.
@@ -588,9 +646,43 @@ pub(super) fn orthonormal_columns(a: &Array2<f64>) -> Result<Array2<f64>, SiErro
 /// The orthonormal rigid motions of a free molecule border the system, so the
 /// relaxation has no rigid part. The action has to be a maximum in `tau`.
 pub(super) fn total_time_curvature(
-    hessian: &Array2<f64>,
+    hessian: &PathHessian,
     rigid: Option<&Array2<f64>>,
 ) -> Result<f64, SiError> {
+    Ok(time_relaxation(hessian, rigid)?.0)
+}
+
+/// First and second derivative by `tau` of the action with the path relaxed, from its
+/// `gradient` close to the relaxed path. What is left of the gradient by the coordinates
+/// enters to first order.
+pub(super) fn total_time_derivatives(
+    gradient: &[f64],
+    hessian: &PathHessian,
+    rigid: Option<&Array2<f64>>,
+) -> Result<[f64; 2], SiError> {
+    let (curvature, relaxation) = time_relaxation(hessian, rigid)?;
+    let n = relaxation.len();
+    let slope = gradient[n] - exact_dot_f64(&gradient[..n], &relaxation);
+    Ok([slope, curvature])
+}
+
+/// [`total_time_curvature`], and the change `H_cc^-1 h_ct` of the relaxed coordinates with
+/// a shorter `tau`.
+fn time_relaxation(
+    hessian: &PathHessian,
+    rigid: Option<&Array2<f64>>,
+) -> Result<(f64, Vec<f64>), SiError> {
+    let hessian = match hessian {
+        PathHessian::Whole(whole) => whole,
+        PathHessian::Separate(separate) => {
+            let (curvature, relaxation) = separate.relaxation()?;
+            return Ok((maximum(curvature)?, relaxation));
+        }
+        PathHessian::Elements(elements) => {
+            let (curvature, relaxation) = elements.relaxation(rigid)?;
+            return Ok((maximum(curvature)?, relaxation));
+        }
+    };
     let n = hessian.nrows() - 1;
     let size = n + rigid.map_or(0, Array2::ncols);
     let block = hessian.slice(s![..n, ..n]);
@@ -605,8 +697,14 @@ pub(super) fn total_time_curvature(
     let coupling = hessian.slice(s![..n, n]).to_vec();
     let mut load = coupling.clone();
     load.resize(size, 0.0);
-    let relaxation = linalg::solve(&row_major(&system), size, &load)?;
-    let curvature = hessian[[n, n]] - exact_dot_f64(&coupling, &relaxation[..n]);
+    let mut relaxation = linalg::solve(&linalg::into_row_major(system), size, &load)?;
+    relaxation.truncate(n);
+    let curvature = hessian[[n, n]] - exact_dot_f64(&coupling, &relaxation);
+    Ok((maximum(curvature)?, relaxation))
+}
+
+/// The second derivative by `tau` of an action that is a maximum in it.
+fn maximum(curvature: f64) -> Result<f64, SiError> {
     if curvature.is_finite() && curvature < 0.0 {
         Ok(curvature)
     } else {
@@ -616,8 +714,86 @@ pub(super) fn total_time_curvature(
     }
 }
 
-/// [`total_time_curvature`] of a sampled path. `curvatures[alpha][point]` is the
-/// Cartesian Hessian at a sampled point.
+/// Second derivative of the action by `tau`, and what it leaves for the determinant.
+///
+/// With the block `A` of the hop and `c`, `s` for its coupling to `tau` and for `tau`
+/// itself, both with the rest of the path relaxed,
+/// ```text
+/// det [A c; c^T s] = det(A) (s - c^T A^-1 c) = s det(A - c c^T / s).
+/// ```
+/// The first form has the hop relaxed and the second one has it held. `A` is singular
+/// when both surfaces are flat or straight along one direction, such as two lines that
+/// cross, and only the second form exists there.
+#[derive(Debug, Clone)]
+pub(crate) struct TimeCurvature {
+    /// `S''` with the hop relaxed, or `s`.
+    pub value: f64,
+    /// `c` by the Cartesian coordinates of the hop, when the hop is held.
+    pub hop_coupling: Option<Vec<f64>>,
+}
+
+impl From<f64> for TimeCurvature {
+    fn from(value: f64) -> Self {
+        Self {
+            value,
+            hop_coupling: None,
+        }
+    }
+}
+
+impl TimeCurvature {
+    /// The hop held, from the second derivatives of the action.
+    pub(super) fn with_hop_held(hessian: &PathHessian, d: usize) -> Result<Self, SiError> {
+        let (value, hop_coupling) = match hessian {
+            PathHessian::Separate(separate) => separate.at_held_hop()?,
+            PathHessian::Elements(elements) => elements.at_held_hop()?,
+            PathHessian::Whole(hessian) => {
+                let n = hessian.nrows() - 1;
+                let rest = hessian.slice(s![d..n, d..n]).to_owned();
+                let load = hessian.slice(s![d..n, n]).to_vec();
+                let relaxation = linalg::solve(&linalg::into_row_major(rest), n - d, &load)?;
+                let value = hessian[[n, n]] - exact_dot_f64(&load, &relaxation);
+                let hop_coupling = (0..d)
+                    .map(|a| {
+                        let row = hessian.slice(s![a, d..n]).to_vec();
+                        hessian[[a, n]] - exact_dot_f64(&row, &relaxation)
+                    })
+                    .collect();
+                (value, hop_coupling)
+            }
+        };
+        // `sweep_path` has the number of unstable fluctuations that belongs to either sign.
+        if value.is_finite() && value != 0.0 {
+            Ok(Self {
+                value,
+                hop_coupling: Some(hop_coupling),
+            })
+        } else {
+            Err(SiError::golden(GoldenRefusal::NonMaximumCurvature {
+                curvature: value,
+            }))
+        }
+    }
+
+    /// `-M^-1/2 c c^T M^-1/2 / 2 s`, what a held hop adds to `S_+`. The boundary
+    /// operators belong to half of the action.
+    pub fn on_hop(&self, masses: &[f64]) -> Option<Array2<f64>> {
+        let coupling = self.hop_coupling.as_ref()?;
+        let weighted: Vec<f64> = coupling
+            .iter()
+            .zip(masses)
+            .map(|(c, m)| c / m.sqrt())
+            .collect();
+        let d = masses.len();
+        Some(Array2::from_shape_fn((d, d), |(a, b)| {
+            -weighted[a] * weighted[b] / (2.0 * self.value)
+        }))
+    }
+}
+
+/// [`TimeCurvature`] of a sampled path. `curvatures[alpha][point]` is the Cartesian
+/// Hessian at a sampled point.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn path_time_curvature(
     masses: &[f64],
     period: f64,
@@ -626,10 +802,14 @@ pub(super) fn path_time_curvature(
     samples: &OrbitSamples,
     curvatures: &[Vec<Vec<f64>>; 2],
     free: bool,
-) -> Result<f64, SiError> {
+    hop_held: bool,
+) -> Result<TimeCurvature, SiError> {
+    let hessian = assemble_hessian(masses, period, mesh, z, samples, curvatures, free)?;
+    if hop_held {
+        return TimeCurvature::with_hop_held(&hessian, mesh.layout.dim);
+    }
     let rigid = free.then(|| mesh.rigid_basis(z, masses)).transpose()?;
-    let hessian = assemble_hessian(masses, period, mesh, z, samples, curvatures);
-    total_time_curvature(&hessian, rigid.as_ref())
+    Ok(total_time_curvature(&hessian, rigid.as_ref())?.into())
 }
 
 /// Full-period action of a two-panel Lobatto path.
@@ -676,7 +856,7 @@ impl<R: Pes, P: Pes> DiscreteAction for LobattoAction<'_, R, P> {
         assemble_gradient(&self.pair.masses, self.pair.period, self.mesh, z, samples)
     }
 
-    fn hessian(&mut self, z: &[f64], samples: &OrbitSamples) -> Result<Array2<f64>, SiError> {
+    fn hessian(&mut self, z: &[f64], samples: &OrbitSamples) -> Result<PathHessian, SiError> {
         // The surface's own Hessian is the exact Jacobian and stays as it is.
         let complete = self.free_cartesian && !matches!(self.curvature, Curvature::Surface);
         let curvatures = orbit_hessians(
@@ -692,19 +872,24 @@ impl<R: Pes, P: Pes> DiscreteAction for LobattoAction<'_, R, P> {
             // The next samples are true gradients of the path.
             set_phase(self.pair, Phase::Orbit);
         }
-        Ok(assemble_hessian(
+        assemble_hessian(
             &self.pair.masses,
             self.pair.period,
             self.mesh,
             z,
             samples,
             &curvatures,
-        ))
+            self.free_cartesian,
+        )
     }
 
     fn rigid_basis(&self, z: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
         self.free_cartesian
             .then(|| self.mesh.rigid_basis(z, &self.pair.masses))
             .transpose()
+    }
+
+    fn has_exact_hessian(&self) -> bool {
+        matches!(self.curvature, Curvature::Surface)
     }
 }

@@ -442,13 +442,20 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
     /// [`Machine::correct_energy`] followed by the cold path's cosine test:
     /// the doubled basis must move neither the residual nor `∂W/∂λ` by more
     /// than the target, or Newton resumes on it at the tightened `tol/√N`.
+    /// Where the force jumps, the doubled basis must hardly move the orbit
+    /// instead: see [`Machine::doubling_moves_orbit`]. `shift_before` is the
+    /// shift of the last rejected doubling, with the basis that it led to. A
+    /// later solve that starts with that basis takes it over, or it would double
+    /// once more to learn that the force jumps.
     fn solve_energy(
         &mut self,
         start: Point,
         start_local: Local,
         energy: f64,
-        tol: f64,
+        accuracy: Accuracy,
+        shift_before: &mut (usize, f64),
     ) -> Result<EnergySolve, SiError> {
+        let tol = accuracy.share();
         let d = self.d();
         let mut target = tol / (start.coeff.len() as f64).sqrt();
         let mut corrected = match self.correct_energy(start, start_local, energy, target)? {
@@ -486,6 +493,19 @@ impl<'s, 'l, 't, P: Pes> Machine<'s, 'l, 't, P> {
             if shift <= target && gap_shift <= target {
                 return Ok(EnergySolve::Solved(corrected, doublings));
             }
+            let limit = rough_step_limit(tol);
+            let before = match *shift_before {
+                (basis, before) if basis == k_count => before,
+                _ => f64::INFINITY,
+            };
+            if !accuracy.strict
+                && gap_shift <= tol
+                && self.rough_doubling_holds(&fine, &coarse, shift, before, limit)?
+            {
+                return Ok(EnergySolve::Solved(corrected, doublings));
+            }
+            *shift_before = (k_new, shift);
+            refuse_basis_without_comparison(k_new)?;
             doublings += 1;
             target = tol / (lifted.coeff.len() as f64).sqrt();
             corrected = match self.correct_energy(lifted, fine, energy, target)? {
@@ -611,14 +631,6 @@ fn check_system(system: &ColdSystem<'_>) -> Result<usize, SiError> {
     Ok(d)
 }
 
-fn orbit_tolerance(options: &ColdOptions<'_>) -> f64 {
-    if options.certify.strict {
-        crate::hill::action_tolerance()
-    } else {
-        cold_budget_half()
-    }
-}
-
 /// The predictor `point + step · tangent` and its local evaluation.
 fn predict<P: Pes>(
     machine: &mut Machine<'_, '_, '_, P>,
@@ -726,6 +738,16 @@ fn curve_point<P: Pes>(
     })
 }
 
+/// The fixed-energy corrector was not tried on interpolated Hessians.
+fn refuse_interpolated(options: &ColdOptions<'_>) -> Result<(), SiError> {
+    if options.curvature == super::ColdCurvature::Interpolated {
+        return Err(SiError::value(
+            "a fixed-energy orbit needs surface or carried curvature",
+        ));
+    }
+    Ok(())
+}
+
 /// The periodic orbit of energy `energy` (relative to `V‡`) on the cold
 /// branch, with its period solved for.
 ///
@@ -744,6 +766,12 @@ pub fn jacobi_orbit<P: Pes>(
 ) -> Result<JacobiOrbit, SiError> {
     if options.fluctuation == ColdFluctuation::DtnPanels {
         return Err(SiError::dtn(DtnRefusal::JacobiCurve));
+    }
+    refuse_interpolated(&options)?;
+    if matches!(options.curvature, ColdCurvature::Secant(_)) {
+        return Err(SiError::value(
+            "the secant curvature schedule is cold_ln_kappa_with_curvature",
+        ));
     }
     let d = check_system(system)?;
     if !(energy.is_finite() && energy < 0.0) {
@@ -770,7 +798,7 @@ pub fn jacobi_orbit<P: Pes>(
         )));
     }
     pes.set_phase(Phase::Orbit);
-    let tol = orbit_tolerance(&options);
+    let tol = options.accuracy()?.share();
     let mut machine = Machine {
         system,
         saddle: &saddle,
@@ -786,6 +814,7 @@ pub fn jacobi_orbit<P: Pes>(
         last_system_norm: 0.0,
         last_krylov_solver: None,
         solve_guess: None,
+        secant: None,
         linear: super::Linear::default(),
         principal_axes: options.principal_axes,
         carry: options.curvature == super::ColdCurvature::Carried,
@@ -796,9 +825,13 @@ pub fn jacobi_orbit<P: Pes>(
                 system.masses,
                 system.molecule,
             ),
-            super::ColdCurvature::Surface => None,
+            super::ColdCurvature::Surface
+            | super::ColdCurvature::Products
+            | super::ColdCurvature::Secant(_)
+            | super::ColdCurvature::Interpolated => None,
         },
         stale: false,
+        interpolation: None,
         shorten_overshoot: false,
         trace: None,
     };
@@ -813,6 +846,7 @@ pub fn jacobi_orbit<P: Pes>(
     let mut quadratic: Option<f64> = None;
     let mut rungs = 0usize;
     let mut doublings = 0usize;
+    let mut shift_before = (0, f64::INFINITY);
     // The crossover orbit is the saddle, of energy zero.
     let (mut point, mut tangent, mut previous) = (point, tangent, 0.0);
     // A crossing the fixed-energy corrector rejects goes back to the branch
@@ -822,8 +856,9 @@ pub fn jacobi_orbit<P: Pes>(
             lam_target: lam_max,
             grid_map: options.grid_map,
             slope_rung: options.slope_rung,
-            strict: options.certify.strict,
+            accuracy: options.accuracy()?,
             stop: MarchStop::Energy { energy, previous },
+            residual_cap: f64::INFINITY,
         };
         let handoff = match march_to(&mut machine, point, tangent, radius, quadratic, plan)? {
             MarchEnd::Handoff(handoff) => handoff,
@@ -841,7 +876,7 @@ pub fn jacobi_orbit<P: Pes>(
             )));
         }
         let (pred, local) = predict(&mut machine, &handoff, lam_max)?;
-        match machine.solve_energy(pred, local, energy, tol)? {
+        match machine.solve_energy(pred, local, energy, plan.accuracy, &mut shift_before)? {
             EnergySolve::Solved(corrected, more) => {
                 doublings += more;
                 break *corrected;
@@ -897,6 +932,12 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
     if options.fluctuation == ColdFluctuation::DtnPanels {
         return Err(SiError::dtn(DtnRefusal::JacobiCurve));
     }
+    refuse_interpolated(&options)?;
+    if matches!(options.curvature, ColdCurvature::Secant(_)) {
+        return Err(SiError::value(
+            "the secant curvature schedule is cold_ln_kappa_with_curvature",
+        ));
+    }
     let d = check_system(system)?;
     if !(beta.is_finite() && beta > 0.0) {
         return Err(SiError::value("beta must be finite and positive"));
@@ -917,7 +958,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
         )));
     }
     pes.set_phase(Phase::Orbit);
-    let tol = orbit_tolerance(&options);
+    let tol = options.accuracy()?.share();
     let (
         curve,
         handoff_lams,
@@ -946,6 +987,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             last_system_norm: 0.0,
             last_krylov_solver: None,
             solve_guess: None,
+            secant: None,
             linear: super::Linear::default(),
             principal_axes: options.principal_axes,
             carry: options.curvature == super::ColdCurvature::Carried,
@@ -956,9 +998,13 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
                     system.masses,
                     system.molecule,
                 ),
-                super::ColdCurvature::Surface => None,
+                super::ColdCurvature::Surface
+                | super::ColdCurvature::Products
+                | super::ColdCurvature::Secant(_)
+                | super::ColdCurvature::Interpolated => None,
             },
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -973,14 +1019,16 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             lam_target,
             grid_map: options.grid_map,
             slope_rung: options.slope_rung,
-            strict: options.certify.strict,
+            accuracy: options.accuracy()?,
             stop: MarchStop::BeforeTerminal,
+            residual_cap: f64::INFINITY,
         };
         let mut radius = RtrRadius::new(lam_target - lam_c);
         let mut quadratic: Option<f64> = None;
         let mut march_rungs = 0usize;
         let mut march_rejected = 0usize;
         let mut doublings_total = 0usize;
+        let mut shift_before = (0, f64::INFINITY);
         let mut march_lams: Vec<f64> = Vec::new();
         // A terminal jump the fixed-energy corrector rejects goes back to the
         // continuation with the radius updated, as a rejected fixed-β
@@ -1000,7 +1048,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             march_lams.extend_from_slice(&handoff.rung_lams);
             let energy = branch_energy(&mut machine, &handoff)?;
             let (pred, local) = predict(&mut machine, &handoff, lam_target)?;
-            match machine.solve_energy(pred, local, energy, tol)? {
+            match machine.solve_energy(pred, local, energy, plan.accuracy, &mut shift_before)? {
                 EnergySolve::Solved(corrected, doublings) => {
                     doublings_total += doublings;
                     break *corrected;
@@ -1050,11 +1098,16 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             start.lam = lam_target;
             let start_local = machine.local(&start)?;
             let next_energy = curve.orbit.energy + delta_e;
-            let (corrected, doublings) =
-                match machine.solve_energy(start, start_local, next_energy, tol)? {
-                    EnergySolve::Solved(corrected, doublings) => (*corrected, doublings),
-                    EnergySolve::Rejected { .. } => break,
-                };
+            let (corrected, doublings) = match machine.solve_energy(
+                start,
+                start_local,
+                next_energy,
+                plan.accuracy,
+                &mut shift_before,
+            )? {
+                EnergySolve::Solved(corrected, doublings) => (*corrected, doublings),
+                EnergySolve::Rejected { .. } => break,
+            };
             energy_updates += 1;
             let next_mismatch = (lam_target - corrected.point.lam).abs();
             if next_mismatch.partial_cmp(&mismatch.abs()) != Some(Ordering::Less) {
@@ -1110,6 +1163,8 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
         newton_steps: steps,
         newton,
         rung_lams,
+        force_noise: None,
+        measured_noise: None,
     };
     let at_orbit = finish(
         pes,
@@ -1119,6 +1174,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             beta: beta_orbit,
             tol,
             strict: options.certify.strict,
+            limit: options.ln_kappa_target,
             principal_axes: options.principal_axes,
             sector_options: sector_det::SectorOptions::default(),
             symmetry: QuarterSymmetry::HalfPeriod,
@@ -1236,11 +1292,13 @@ mod tests {
             last_system_norm: 0.0,
             last_krylov_solver: None,
             solve_guess: None,
+            secant: None,
             linear: super::Linear::default(),
             principal_axes: false,
             carry: false,
             reference: None,
             stale: false,
+            interpolation: None,
             shorten_overshoot: false,
             trace: None,
         };
@@ -1274,5 +1332,38 @@ mod tests {
         assert_eq!(machine.last_krylov_solver, None);
         assert_eq!(machine.last_krylov.iterations, 0);
         Ok(())
+    }
+
+    /// Secant curvature is the cold schedule. The test builds that schedule
+    /// beside the Jacobi march.
+    #[test]
+    fn jacobi_routes_refuse_the_secant_curvature_schedule() {
+        let masses = [1.0, 1.0];
+        let x_ts = [0.0, 0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let message = "the secant curvature schedule is cold_ln_kappa_with_curvature";
+        let mut well = CoupledWell::new(1.0);
+        let orbit_options = ColdOptions {
+            curvature: ColdCurvature::Secant(NodalUpdate::Powell),
+            ..ColdOptions::default()
+        };
+        match jacobi_orbit(&mut well, &system, -0.1, 10.0, orbit_options) {
+            Err(SiError::Value(text)) => assert_eq!(text, message),
+            other => panic!("jacobi_orbit accepted the secant schedule: {other:?}"),
+        }
+        let rate_options = ColdOptions {
+            curvature: ColdCurvature::Secant(NodalUpdate::Powell),
+            ..ColdOptions::default()
+        };
+        match cold_ln_kappa_jacobi(&mut well, &system, 10.0, rate_options) {
+            Err(SiError::Value(text)) => assert_eq!(text, message),
+            other => panic!("cold_ln_kappa_jacobi accepted the secant schedule: {other:?}"),
+        }
     }
 }

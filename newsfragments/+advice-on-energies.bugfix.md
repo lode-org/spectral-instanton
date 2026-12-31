@@ -1,0 +1,1 @@
+The output of `rate` and the manual no longer say that tighter convergence of the engine makes the error smaller that energies leave which do not fit their gradients. For formaldehyde on AM1 at 350 K it did not. The bar holds that error as before.

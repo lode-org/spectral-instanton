@@ -1401,7 +1401,7 @@ fn coarse_jacobian(
             if hv.len() != d {
                 return Err(SiError::value("coarse Jacobian product length"));
             }
-            counter.add(1, 2);
+            counter.add_products(1);
             for a in 0..d {
                 columns[(t * d + a) * d + b] = hv[a];
             }
@@ -2114,10 +2114,10 @@ mod tests {
                 1_114.397_094_521_986,
                 8_181_u64,
                 13_813_u64,
-                9_090_u64,
+                909_u64,
             ),
-            (100.0, 2_150.621_843_544_566, 15_087, 20_719, 16_356),
-            (50.0, 5_274.948_415_490_536, 71_135, 82_399, 74_258),
+            (100.0, 2_150.621_843_544_566, 15_087, 20_719, 1_269),
+            (50.0, 5_274.948_415_490_536, 71_135, 82_399, 3_123),
         ];
         for (temperature, referee, expected_orbit_hvps, expected_total_hvps, expected_forces) in
             cases
@@ -2233,8 +2233,9 @@ mod tests {
             .first()
             .expect("saddle energy");
         let temp_pre_codata = crate::spectral::pre_codata_kelvin(300.0);
-        // Pre-CODATA referee 2.27340607912810677 (nearest f64: 2.2734060791281068).
-        let referee_ln_kappa = 2.273_406_079_128_106_8_f64;
+        // Pre-CODATA referee 2.27340607912810677, found on the surface with
+        // the rounded unit of its forces. The exact unit moves it by -6.441e-7.
+        let referee_ln_kappa = 2.273_405_435_0_f64;
         let got = crate::cbe::spectral_kappa(&mut pes, &x_ts, e_ts, temp_pre_codata)
             .expect("CBE 300 K spectral_kappa");
         let full = crate::cbe::cbe_ln_kappa(&mut pes, &x_ts, e_ts, temp_pre_codata)
@@ -2297,15 +2298,15 @@ mod tests {
         assert_eq!(got.nq, 128);
         // The determinant step uses the residual of the lifted 16-cosine orbit.
         assert_eq!(got.instanton.index, 1);
-        assert_eq!(got.calls.gradient, 2_262);
-        assert_eq!(got.calls.hessian, 1_746);
-        assert_eq!(full.forces, 2_262);
-        assert_eq!(full.orbit_hvps, 1_746);
+        assert_eq!(got.calls.gradient, 552);
+        assert_eq!(got.calls.hessian, 1_909);
+        assert_eq!(full.forces, 718);
+        assert_eq!(full.orbit_hvps, 1_909);
         // The orbit residual is charged from one Hessian at each of 9 nodes of
         // the half period, every eighth of the 128-node Hill grid.
         assert_eq!(full.orbit_response.products, 9 * 18);
-        assert_eq!(full.hvps, 2_335 + 9 * 18);
-        assert_eq!(full.forces + 2 * full.hvps, 6_932 + 2 * 9 * 18);
+        assert_eq!(full.hvps, 2_498 + 9 * 18);
+        assert_eq!(full.forces + 2 * full.hvps, 5_714 + 2 * 9 * 18);
         assert_eq!(active, 270);
     }
 

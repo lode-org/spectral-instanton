@@ -156,14 +156,14 @@ impl OrbitFunction {
 
 /// A cubic spline with not-a-knot ends.
 #[derive(Debug, Clone)]
-struct Spline {
+pub(crate) struct Spline {
     x: Vec<f64>,
     y: Vec<f64>,
     m: Vec<f64>,
 }
 
 impl Spline {
-    fn new(x: Vec<f64>, y: Vec<f64>) -> Result<Self, SiError> {
+    pub(crate) fn new(x: Vec<f64>, y: Vec<f64>) -> Result<Self, SiError> {
         let n = x.len();
         if n < 4 || y.len() != n {
             return Err(SiError::value("a spline needs four or more nodes"));
@@ -240,7 +240,7 @@ impl Spline {
     }
 
     /// Value, first and second derivative; the end cubic extends past the ends.
-    fn eval(&self, x: f64) -> (f64, f64, f64) {
+    pub(crate) fn eval(&self, x: f64) -> (f64, f64, f64) {
         let i = self.interval(x);
         let h = self.x[i + 1] - self.x[i];
         let a = self.x[i + 1] - x;

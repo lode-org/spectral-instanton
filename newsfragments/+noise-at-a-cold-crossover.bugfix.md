@@ -1,0 +1,1 @@
+The plain rate on noisy forces is no longer refused with `step_below_branch_resolution` where the crossover temperature is low. The search for the orbit uses fewer cosines there. What they left of the path hid the noise, and the search waited for an accuracy that the forces do not allow. The row then had only the uniform rate, with a wider bar.

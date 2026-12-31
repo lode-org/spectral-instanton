@@ -354,7 +354,7 @@ fn kink_coefficient(half: f64, points: usize) -> Result<f64, SiError> {
     let mut acceleration = vec![0.0; m];
     for i in 0..m {
         let t = -half + dt * (i as f64 + 1.0);
-        let shape = 1.0 / (1.0 + (-t).exp());
+        let shape = 1.0 / (1.0 + rgsafemath_core::exp_certified(-t));
         let (curve, cube, quad) = quartic_derivatives(shape);
         curvature[i] = curve;
         third[i] = cube;
@@ -4050,7 +4050,7 @@ fn cluster_rigid_modes(
             for &atom in comp {
                 v[atom * 3 + axis] = 1.0;
             }
-            raw.push(v);
+            raw.push((length(&v), v));
         }
         if comp.len() >= 2 {
             let mut com = [0.0; 3];
@@ -4065,6 +4065,7 @@ fn cluster_rigid_modes(
             for coordinate in &mut com {
                 *coordinate /= mass;
             }
+            let mut turns = Vec::new();
             for axis in 0..3 {
                 let mut v = vec![0.0; d];
                 for &atom in comp {
@@ -4077,11 +4078,17 @@ fn cluster_rigid_modes(
                         v[atom * 3 + c] = turned[c];
                     }
                 }
-                raw.push(v);
+                turns.push((length(&v), v));
             }
+            // A straight fragment next to an axis hardly moves in the turn about it. That
+            // turn is one of the other two but for their rounding, so it comes last and
+            // is compared with them.
+            turns.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let longest = turns[0].0;
+            raw.extend(turns.into_iter().map(|(_, turn)| (longest, turn)));
         }
     }
-    orthonormalize(raw)
+    orthonormalize_against(raw)
 }
 
 struct MatsubaraPrecond {
@@ -4540,19 +4547,29 @@ fn cross(axis: usize, relative: [f64; 3]) -> [f64; 3] {
     }
 }
 
+/// A vector of which less than this share is new is rounding, such as the turn of a
+/// straight fragment about its own axis.
+const SMALLEST_NEW_SHARE: f64 = 1e-10;
+
 fn orthonormalize(vectors: Vec<Vec<f64>>) -> Result<Vec<Vec<f64>>, SiError> {
+    orthonormalize_against(vectors.into_iter().map(|v| (length(&v), v)).collect())
+}
+
+/// Each vector comes with the length that its new part is a share of.
+fn orthonormalize_against(vectors: Vec<(f64, Vec<f64>)>) -> Result<Vec<Vec<f64>>, SiError> {
     let mut basis: Vec<Vec<f64>> = Vec::new();
-    for mut vector in vectors {
-        for previous in &basis {
-            let dot = dot_vec(previous, &vector);
-            for (component, along) in vector.iter_mut().zip(previous) {
-                *component -= dot * along;
+    for (whole, mut vector) in vectors {
+        // Twice, for a vector that is almost dependent on those before it.
+        for _ in 0..2 {
+            for previous in &basis {
+                let dot = dot_vec(previous, &vector);
+                for (component, along) in vector.iter_mut().zip(previous) {
+                    *component -= dot * along;
+                }
             }
         }
-        let norm = dot_vec(&vector, &vector).sqrt();
-        let scale = vectors_scale(&basis, &vector);
-        let roundoff = (basis.len() + 1) as f64 * f64::EPSILON * scale;
-        if norm <= roundoff {
+        let norm = length(&vector);
+        if norm <= SMALLEST_NEW_SHARE * whole {
             continue;
         }
         for component in &mut vector {
@@ -4561,6 +4578,10 @@ fn orthonormalize(vectors: Vec<Vec<f64>>) -> Result<Vec<Vec<f64>>, SiError> {
         basis.push(vector);
     }
     Ok(basis)
+}
+
+fn length(vector: &[f64]) -> f64 {
+    dot_vec(vector, vector).sqrt()
 }
 
 fn vectors_scale(basis: &[Vec<f64>], vector: &[f64]) -> f64 {
@@ -5980,6 +6001,39 @@ mod tests {
         let bar = rounding_gamma(64 * big * big).expect("Green comparison count") * scale;
         assert!(scale.is_finite() && scale > 0.0);
         assert!(gap <= bar, "deflated krylov green gap {gap} exceeds {bar}");
+    }
+
+    #[test]
+    fn a_straight_fragment_has_five_rigid_motions_in_every_direction() {
+        let count = |atoms: &[[f64; 3]]| {
+            let masses: Vec<f64> = [12.0, 1.0, 16.0].iter().flat_map(|m| [*m; 3]).collect();
+            let modes = cluster_rigid_modes(&atoms.concat(), &masses, &[vec![0, 1, 2]]);
+            modes.expect("modes").len()
+        };
+        let straight = |axis: [f64; 3]| {
+            let size = dot_vec(&axis, &axis).sqrt();
+            [-1.3, 0.2, 1.7].map(|along| axis.map(|part| along * part / size))
+        };
+        for turn in 0..200 {
+            let angle = 0.7 + 0.3 * f64::from(turn);
+            let height = (0.01 * f64::from(turn) - 1.0) * 0.99;
+            let around = (1.0 - height * height).sqrt();
+            let axis = [around * angle.cos(), around * angle.sin(), height];
+            assert_eq!(count(&straight(axis)), 5, "{axis:?}");
+            // Next to each axis, in every size that rounding can hide.
+            let tilt = 10.0_f64.powf(-0.1 * f64::from(turn));
+            for first in 0..3 {
+                let mut near = [tilt * angle.cos(), tilt * angle.sin(), 1.0];
+                near.rotate_left(first);
+                assert_eq!(count(&straight(near)), 5, "{near:?}");
+            }
+        }
+        for axis in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            let mut bent = straight(axis);
+            assert_eq!(count(&bent), 5, "{axis:?}");
+            bent[1] = bent[1].map(|value| value + 1.0e-6);
+            assert_eq!(count(&bent), 6, "{axis:?}");
+        }
     }
 
     #[test]

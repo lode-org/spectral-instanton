@@ -1,0 +1,1 @@
+The error bar of a rate with `determinant = "interpolated"` now contains `stopping_bar.energies`, the part from energies that do not quite fit the gradients. The route left it out of the total when it added its own part. For H + CH4 on the `cbe` surface at 150 K the bar was 6.8e-5 where `determinant = "direct"` gives 1.3e-4.

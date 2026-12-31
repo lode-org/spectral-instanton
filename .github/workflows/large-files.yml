@@ -2,13 +2,22 @@ name: large files
 
 on:
   push:
+    branches: [main, develop]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
 
 permissions:
   contents: read
 
+# A new push to a pull request cancels its older run, and so does closing or
+# merging it: that run starts no job. Every other run has a group of its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   audit:
+    if: github.event.action != 'closed'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -19,7 +28,7 @@ jobs:
           persist-credentials: false
 
       - name: Audit repository history
-        uses: HaoZeke/large-file-auditor@89121a5c3c35c73685264379b7ac099247bfaa93 # v0.2.0
+        uses: HaoZeke/large-file-auditor@6fb4aaa51ea4ff5682618b30542a48c57dee8428 # v0.3.0
         with:
           file-size-threshold: "2M"
           git-filter-repo-version: "2.47.0"

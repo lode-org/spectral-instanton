@@ -105,8 +105,8 @@ two displaced points, within the source's declared roundoff
 
 The compiled gradient is not a reference. It converts with the truncated
 factor `0.0201723` where the energy uses `0.03812 * 0.52918 =
-0.0201723416`, a relative offset of -2.06e-6; its owner is fixing it in the
-potlibc wrapper.
+0.0201723416`, a relative offset of -2.06e-6. `ch52008.f` in this repository
+has the exact factor since.
 
 ## Reference cells (`tests/resurgence_cells.rs`)
 

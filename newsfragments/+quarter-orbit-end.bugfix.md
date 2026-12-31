@@ -1,0 +1,1 @@
+`cold_ln_kappa_with_symmetry` with `QuarterSymmetry::Auto` no longer refuses a temperature with "theta must be finite and inside [0, pi]" because rounding put the end of the half period just outside. An angle that is further outside than rounding explains is still refused.

@@ -2,11 +2,12 @@
 
 use std::f64::consts::PI;
 
-use ndarray::{arr1, Array2};
+use ndarray::{arr1, arr2, Array2};
 use rgsafemath_core::exact_dot_f64;
 
 use super::mesh::{surface, surface_hessians, weighted_square};
 use super::newton::{ActionGradient, DiscreteAction};
+use super::path_hessian::PathHessian;
 use super::*;
 use crate::error::{Gamma2Refusal, PathCurvatureRefusal};
 use crate::golden::{golden_rule_rate, GoldenOptions, GoldenRuleRate, GoldenSeed, SegmentBasis};
@@ -14,6 +15,9 @@ use crate::pes::{CallbackPes, DirectionalProduct, PesDeriv};
 
 mod broken;
 mod error_bars;
+mod many_modes;
+mod sparse;
+mod starts;
 
 /// Energy, gradient and row-major Hessian at one point.
 type PointValues = (f64, Vec<f64>, Vec<f64>);
@@ -521,6 +525,24 @@ fn a_free_molecule_matches_ring_polymers() {
     assert_close("ln k", panels.log_rate, limit, 5e-5);
 }
 
+/// The determinant with the hop in it is the same number in either order.
+#[test]
+fn a_held_hop_gives_the_rate_of_a_relaxed_one() {
+    let relaxed = free_molecule();
+    let held = LobattoGoldenOptions {
+        hop_held: true,
+        ..relaxed.clone()
+    };
+    let rate = |options: &LobattoGoldenOptions| {
+        lobatto_golden_rule_rate(&mut triangle_pair(), &triangle_seed(), options).unwrap()
+    };
+    let (relaxed, held) = (rate(&relaxed), rate(&held));
+    assert_close("ln k", held.log_rate, relaxed.log_rate, 1e-9);
+    assert!((held.tau_curvature / relaxed.tau_curvature - 1.0).abs() > 0.01);
+    let bars = [&held, &relaxed].map(|rate| rate.error.total().unwrap());
+    assert!(bars[0] < 2.0 * bars[1] + 1e-9, "{bars:?}");
+}
+
 #[test]
 fn rigid_motions_of_a_path_do_no_work() {
     let mut pair = triangle_pair();
@@ -712,8 +734,10 @@ fn a_crossing_point_of_a_free_molecule_has_no_net_force() {
     }
 }
 
+/// A bent hop has one turn more than a linear reactant, in twice the volume `4 pi`. So the rate has
+/// the factor `8 pi^2 (2 pi)^-3 / (4 pi (2 pi)^-5/2)` beside both partition functions.
 #[test]
-fn linear_and_bent_geometries_are_not_combined() {
+fn a_linear_reactant_and_a_bent_hop_share_a_rate() {
     let expect = |refused: SiError, reason: &str| {
         let text = refused.to_string();
         assert!(text.contains(reason), "{text}");
@@ -734,10 +758,13 @@ fn linear_and_bent_geometries_are_not_combined() {
         reactant_check: ReactantCheck::OtherSurface,
         ..free_molecule()
     };
-    let panels = lobatto_golden_rule_rate(&mut triangle_pair(), &seed, &options);
-    expect(panels.unwrap_err(), "different rigid motions");
-    let ring = rpi_golden_rule_rate(&mut triangle_pair(), &seed, [8; 2], &options);
-    expect(ring.unwrap_err(), "different rigid motions");
+    let turns = 0.5 * (2.0 * PI).ln();
+    let panels = lobatto_golden_rule_rate(&mut triangle_pair(), &seed, &options).unwrap();
+    let expected = panels.log_rate_times_zr - panels.log_partition + turns;
+    assert_close("ln k", panels.log_rate, expected, 1e-13);
+    let ring = rpi_golden_rule_rate(&mut triangle_pair(), &seed, [8; 2], &options).unwrap();
+    let expected = ring.log_rate_times_zr - ring.log_partition + turns;
+    assert_close("ln k of a ring", ring.log_rate, expected, 1e-13);
     let mut pair = triangle_pair();
     let at_hop = [0, 1].map(|s| surface(&mut pair, s).evaluate(&seed.hop, 1, 9, 2));
     let reactant = ReactantWell {
@@ -747,8 +774,26 @@ fn linear_and_bent_geometries_are_not_combined() {
         spin_degeneracy: 1.0,
     };
     let crossing = crossing_at(&seed.hop, &at_hop);
-    let classical = na_tst_and_wc_rate(&crossing, &reactant, &pair.masses, 4.0, 1.0, true);
-    expect(classical.unwrap_err(), "different rigid motions");
+    let classical = na_tst_and_wc_rate(&crossing, &reactant, &pair.masses, 1.0, 1.0, true).unwrap();
+    // The hop as a reactant of its own with the same Hessian has every rigid motion of the hop.
+    let bent = ReactantWell {
+        coordinates: &seed.hop,
+        ..reactant
+    };
+    let own = na_tst_and_wc_rate(&crossing, &bent, &pair.masses, 1.0, 1.0, true).unwrap();
+    let parts = [&reactant, &bent].map(|well| {
+        reactant_partition(well, &pair.masses, 1.0, 1.0, true)
+            .unwrap()
+            .0
+            .log
+    });
+    let expected = own.log_na_tst_rate + parts[1] - parts[0] + turns;
+    assert_close(
+        "ln k at the crossing",
+        classical.log_na_tst_rate,
+        expected,
+        1e-11,
+    );
 
     // A linear turning point.
     let start = LobattoGoldenSeed {
@@ -1096,8 +1141,8 @@ impl DiscreteAction for TooStiff {
         }
     }
 
-    fn hessian(&mut self, _: &[f64], (): &()) -> Result<Array2<f64>, SiError> {
-        Ok(Array2::from_diag(&arr1(&[2.2, -1.0])))
+    fn hessian(&mut self, _: &[f64], (): &()) -> Result<PathHessian, SiError> {
+        Ok(Array2::from_diag(&arr1(&[2.2, -1.0])).into())
     }
 
     fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
@@ -1115,11 +1160,232 @@ fn the_radius_grows_with_a_hessian_that_is_not_exact() {
         tolerance: 1e-2,
         max_iterations: 200,
         min_split: 1e-4,
+        whole_steps: false,
         trace: None,
     };
     let path = find_stationary_path(&mut action, &mut z, None, &options).unwrap();
     assert!(path.converged(), "residual {}", path.residual);
     assert!(action.gradients <= 25, "{} gradients", action.gradients);
+}
+
+/// The predissociation with this error in each gradient, another one at each geometry.
+fn noisy_orbit(noise: f64, goal: Option<f64>) -> LobattoGoldenOrbit {
+    let [well, wall] = predissociation(0.0).map(|truth| {
+        surface_from(move |x| {
+            let (energy, mut gradient, hessian) = truth(x);
+            gradient[0] += noise * (1e9 * x[0]).sin();
+            (energy, gradient, hessian)
+        })
+    });
+    let mut pair = DiabaticPair::new(well, wall, 0.01, 1.0, vec![1.0], 3.0).unwrap();
+    let options = LobattoGoldenOptions {
+        newton_tolerance: 1e-2,
+        newton_goal: goal,
+        ..Default::default()
+    };
+    lobatto_golden_rule_orbit(&mut pair, &predissociation_seed(2.3, 1.2), &options).unwrap()
+}
+
+#[test]
+fn a_path_goes_on_to_its_goal() {
+    let [accepted, tight] = [None, Some(1e-10)].map(|goal| noisy_orbit(0.0, goal));
+    assert!(accepted.residual() > 1e-10 && accepted.residual() <= 1e-2);
+    assert!(tight.residual() <= 1e-10, "{:e}", tight.residual());
+    assert_eq!(tight.tolerance(), accepted.tolerance());
+    assert!(tight.iterations > accepted.iterations);
+}
+
+/// The noise is far above the goal, so the path cannot reach it.
+#[test]
+fn noise_ends_the_way_to_the_goal() {
+    for noise in [1e-7, 1e-5, 1e-3] {
+        let [accepted, tight] = [None, Some(1e-12)].map(|goal| noisy_orbit(noise, goal));
+        assert!(tight.residual() > 1e-12, "{noise}");
+        assert!(tight.residual() <= accepted.residual(), "{noise}");
+        assert!(tight.residual() < 10.0 * noise, "{noise}");
+        let more = tight.calls.gradients - accepted.calls.gradients;
+        assert!(
+            more <= 6 * accepted.calls.gradients / accepted.iterations,
+            "{noise}: {more}"
+        );
+    }
+}
+
+/// `S = c^2 / 2 - (tau - 1/2)^2 / 2` on a surface that has no value anywhere else.
+struct Lost;
+
+impl DiscreteAction for Lost {
+    type Samples = ();
+
+    fn period(&self) -> f64 {
+        1.0
+    }
+
+    fn hbar(&self) -> f64 {
+        1.0
+    }
+
+    fn sample(&mut self, _: &[f64]) -> Result<(), SiError> {
+        Err(SiError::runtime("the engine gave no forces"))
+    }
+
+    fn gradient(&self, z: &[f64], (): &()) -> ActionGradient {
+        ActionGradient {
+            action: 0.5 * (z[0].powi(2) - (z[1] - 0.5).powi(2)),
+            gradient: vec![z[0], 0.5 - z[1]],
+            tau_magnitude: 0.5,
+        }
+    }
+
+    fn hessian(&mut self, _: &[f64], (): &()) -> Result<PathHessian, SiError> {
+        Ok(PathHessian::Whole(Array2::from_diag(&arr1(&[1.0, -1.0]))))
+    }
+
+    fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_failed_step_to_the_goal_leaves_the_path() {
+    let mut z = [1e-3, 0.5];
+    let options = NewtonOptions {
+        tolerance: 1e-2,
+        max_iterations: 10,
+        min_split: 1e-4,
+        whole_steps: false,
+        trace: None,
+    };
+    let path = find_stationary_path(&mut Lost, &mut z, Some(()), &options).unwrap();
+    let path = improve(&mut Lost, &mut z, path, 1e-6, options.min_split);
+    assert!(path.converged());
+    assert_eq!((path.residual, z), (1e-3, [1e-3, 0.5]));
+}
+
+/// A bond of length one with a weak force that turns it onto the axis `y`, and one coordinate
+/// that nothing depends on:
+/// `S = STIFF (x^2 + y^2 - 1)^2 / 8 - y - (tau - 1/2)^2 / 2`.
+struct Bond {
+    gradients: usize,
+    exact: bool,
+}
+
+impl Bond {
+    const STIFF: f64 = 300.0;
+}
+
+impl DiscreteAction for Bond {
+    type Samples = ();
+
+    fn period(&self) -> f64 {
+        1.0
+    }
+
+    fn hbar(&self) -> f64 {
+        1.0
+    }
+
+    fn sample(&mut self, _: &[f64]) -> Result<(), SiError> {
+        self.gradients += 1;
+        Ok(())
+    }
+
+    fn gradient(&self, z: &[f64], (): &()) -> ActionGradient {
+        let [x, y, _, tau] = z.try_into().unwrap();
+        let off = x * x + y * y - 1.0;
+        let pull = 0.5 * Self::STIFF * off;
+        ActionGradient {
+            action: 0.125 * Self::STIFF * off * off - y - 0.5 * (tau - 0.5).powi(2),
+            gradient: vec![pull * x, pull * y - 1.0, 0.0, 0.5 - tau],
+            tau_magnitude: 0.5,
+        }
+    }
+
+    fn hessian(&mut self, z: &[f64], (): &()) -> Result<PathHessian, SiError> {
+        let (x, y) = (z[0], z[1]);
+        let pull = 0.5 * Self::STIFF * (x * x + y * y - 1.0);
+        let cross = Self::STIFF * x * y;
+        let mut hessian = Array2::from_diag(&arr1(&[
+            pull + Self::STIFF * x * x,
+            pull + Self::STIFF * y * y,
+            0.0,
+            -1.0,
+        ]));
+        hessian[[0, 1]] = cross;
+        hessian[[1, 0]] = cross;
+        Ok(hessian.into())
+    }
+
+    fn rigid_basis(&self, _: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
+        Ok(Some(arr2(&[[0.0], [0.0], [1.0]])))
+    }
+
+    fn has_exact_hessian(&self) -> bool {
+        self.exact
+    }
+}
+
+/// Every straight step makes the bond longer, and the gradient larger.
+#[test]
+fn a_molecule_turns_in_whole_steps_with_exact_hessians() {
+    let turned = |exact: bool| {
+        let mut action = Bond {
+            gradients: 0,
+            exact,
+        };
+        // The bond is as long as the force makes it in this direction.
+        let (sine, cosine) = 1.0_f64.sin_cos();
+        let length = (1.0 + 2.0 * sine / Bond::STIFF).sqrt();
+        let mut z = [length * cosine, length * sine, 0.3, 0.4];
+        let options = NewtonOptions {
+            tolerance: 1e-9,
+            max_iterations: 1000,
+            min_split: 1e-4,
+            whole_steps: true,
+            trace: None,
+        };
+        let path = find_stationary_path(&mut action, &mut z, None, &options).unwrap();
+        assert!(path.converged(), "residual {}", path.residual);
+        assert!(z[0].abs() < 1e-8, "{z:?}");
+        assert!((z[1] - 1.0 - 1.0 / Bond::STIFF).abs() < 1e-4, "{z:?}");
+        assert_eq!(z[2], 0.3);
+        action.gradients
+    };
+    let (exact, model) = (turned(true), turned(false));
+    assert!(exact <= 25, "{exact} gradients");
+    assert!(model > 2 * exact, "{model} gradients, and {exact}");
+}
+
+#[test]
+fn only_hessians_of_the_surfaces_are_exact() {
+    let mut pair = triangle_pair();
+    let options = free_molecule();
+    let orbit = lobatto_golden_rule_orbit(&mut pair, &triangle_seed(), &options).unwrap();
+    let (sampled, _) = sample_path_curvature(
+        &mut pair,
+        &orbit.mesh,
+        &orbit.dofs,
+        &orbit.samples,
+        true,
+        2,
+        None,
+        &mut true_hessians,
+    )
+    .unwrap();
+    for (curvature, exact) in [
+        (Curvature::Surface, true),
+        (Curvature::Surrogate, false),
+        (Curvature::Path(&sampled), false),
+    ] {
+        let action = LobattoAction {
+            pair: &mut pair,
+            mesh: &orbit.mesh,
+            free_cartesian: true,
+            curvature,
+            calls: SurfaceCalls::default(),
+        };
+        assert_eq!(action.has_exact_hessian(), exact, "{curvature:?}");
+    }
 }
 
 #[test]
@@ -1189,7 +1455,7 @@ fn true_gradients_finish_a_path_where_the_fit_stalls() {
 }
 
 /// The last two orders of a rate agree, and the last one is at least four. Their
-/// difference is the error of the rate from its Hessians.
+/// difference is a part of the error of the rate from its Hessians.
 fn assert_agreement(sampled: &PathCurvatureRate, refinement: &PathCurvatureOptions) {
     let [.., coarse, fine] = &sampled.levels[..] else {
         panic!("a single order: {:?}", sampled.levels);
@@ -1200,8 +1466,8 @@ fn assert_agreement(sampled: &PathCurvatureRate, refinement: &PathCurvatureOptio
         "{:?}",
         sampled.levels
     );
-    assert_eq!(sampled.rate.error.hessians, Some(change));
-    assert!(sampled.rate.error.total().unwrap() >= change);
+    let of_hessians = sampled.rate.error.hessians.unwrap();
+    assert!(of_hessians >= change && of_hessians <= sampled.rate.error.total().unwrap());
 }
 
 #[test]
@@ -1730,10 +1996,13 @@ fn channel_rates(
 
 #[test]
 fn a_change_between_the_first_three_points_is_not_taken_for_converged() {
-    let refinement = PathCurvatureOptions::default();
+    let refinement = PathCurvatureOptions {
+        max_order: 16,
+        ..PathCurvatureOptions::default()
+    };
     // The step is antisymmetric about the middle, so the parabola through three
     // points is the line through the two at the ends.
-    let step = |fraction: f64| 4.0 + 2.4 * ((fraction - 0.5) / 0.1).tanh();
+    let step = |fraction: f64| 4.0 + 2.4 * ((fraction - 0.5) / 0.15).tanh();
     let (sampled, full) = channel_rates(step, 6, &refinement);
     let sampled = sampled.unwrap();
     assert_agreement(&sampled, &refinement);
@@ -2094,6 +2363,16 @@ fn a_tolerance_that_accepts_any_path_is_refused() {
             "{newton_tolerance}: {refused:?}"
         );
     }
+
+    let options = LobattoGoldenOptions {
+        newton_goal: Some(f64::NAN),
+        ..Default::default()
+    };
+    let refused = lobatto_golden_rule_rate(&mut wells.pair(), &seed, &options);
+    assert!(matches!(
+        refused,
+        Err(SiError::Golden(GoldenRefusal::NewtonTolerance))
+    ));
 
     // So far from the origin two neighbouring coordinates differ by 0.5, and the
     // rounding error of the gradient is above one.

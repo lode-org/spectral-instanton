@@ -21,7 +21,9 @@
 //! - Falco, Fedorenko and Gruzberg, J. Phys. A 50, 485201 (2017),
 //!   doi:10.1088/1751-8121/aa9205 (zero modes of the Gelfand–Yaglom ratio).
 
+use std::cell::Cell;
 use std::f64::consts::{LN_2, PI};
+use std::rc::Rc;
 
 use ndarray::{arr1, arr2, s, Array1, Array2};
 use rgsafemath_core::log_sinh_positive;
@@ -31,7 +33,8 @@ use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::pes::{Pes, PesDeriv};
 use crate::quad::gauss_legendre_rule;
 use crate::sector_det::{
-    sector_ratio_with_options, SectorDet, SectorModes, SectorOptions, SectorProblem,
+    curvature_corner, sector_ratio_at_corner, sector_ratio_change, sector_ratio_with_options,
+    sector_ratio_with_reflection, SectorDet, SectorModes, SectorOptions, SectorProblem,
 };
 use crate::sector_dtn::{dtn_ratio, DtnDet, DtnModes, DtnProblem};
 
@@ -326,6 +329,8 @@ struct Problem {
     directions: Vec<Direction>,
     tau_star: f64,
     omega_max: f64,
+    /// Whether the propagated determinant is a certified one.
+    precise: bool,
     /// Factor on the reported zero modes.
     scale: f64,
     /// Angle by which the reported rotations lean into the first direction
@@ -469,6 +474,7 @@ impl Problem {
             directions,
             tau_star: 0.25 * beta,
             omega_max,
+            precise: true,
             scale: 1.0,
             lean: 0.0,
             offset: 0.0,
@@ -523,34 +529,77 @@ impl Problem {
     /// [`crate::sector_det::sector_ratio`]. Every zero mode here is even about
     /// `T/2`, so its velocity vanishes there.
     fn shoot(&self, panels: usize, tol: f64, doublings: u8) -> Result<SectorDet, SiError> {
+        let options = SectorOptions {
+            unbounded_grid_doublings: doublings,
+            ..SectorOptions::default()
+        };
+        self.propagated(panels, self.tau_star, |problem, pes| {
+            sector_ratio_with_options(problem, pes, tol, options)
+        })
+    }
+
+    /// [`Problem::shoot`] over a quarter of the period, for curvatures that
+    /// are even about `T/2`.
+    fn shoot_reflected(&self, panels: usize, tol: f64) -> Result<SectorDet, SiError> {
+        self.propagated(panels, self.tau_star, |problem, pes| {
+            // The cold path admits a reflection only after it has checked the
+            // orbit. This even curvature is the identity on the propagated
+            // coordinates, and the determinant prices what that image leaves.
+            let reflection = Array2::eye(problem.dim).into_raw_vec_and_offset().0;
+            let options = SectorOptions::default();
+            sector_ratio_with_reflection(problem, pes, tol, options, &reflection)
+        })
+    }
+
+    /// The corner of the curvature and the determinant matched there.
+    fn at_corner(&self, tol: f64) -> Result<(f64, SectorDet), SiError> {
+        let options = SectorOptions::default();
+        let panels = self.panels();
+        let found = self.propagated(panels, self.tau_star, |problem, pes| {
+            curvature_corner(problem, pes, options)
+        })?;
+        let corner = found.ok_or_else(|| SiError::runtime("no corner"))?;
+        let det = self.propagated(panels, corner, |problem, pes| {
+            sector_ratio_at_corner(problem, pes, tol, options)
+        })?;
+        Ok((corner, det))
+    }
+
+    /// Poses the propagated determinant with the match at `tau_star`.
+    fn propagated<T>(
+        &self,
+        panels: usize,
+        tau_star: f64,
+        run: impl FnOnce(
+            &SectorProblem<'_, &dyn Fn(f64) -> Result<Vec<f64>, SiError>>,
+            &mut Surface<'_>,
+        ) -> Result<T, SiError>,
+    ) -> Result<T, SiError> {
         assert_eq!(self.tau_star, 0.25 * self.beta);
         let posed = Posed::new(self);
         let modes = |which: &[usize]| SectorModes {
-            psi: posed.columns(which, 0.0, self.tau_star),
+            psi: posed.columns(which, 0.0, tau_star),
             psi_dot: vec![0.0; posed.kept.len() * which.len()],
             norm: posed.norm(which),
             count: which.len(),
         };
         let free = self.directions.len() - posed.kept.len();
+        let orbit_at = |tau: f64| Ok(posed.at(tau));
         let problem = SectorProblem {
             beta: self.beta,
             masses: &posed.masses,
             basis: &posed.basis,
             dim: posed.kept.len(),
             free,
-            orbit_at: |tau: f64| Ok(posed.at(tau)),
-            tau_star: self.tau_star,
+            orbit_at: &orbit_at as &dyn Fn(f64) -> Result<Vec<f64>, SiError>,
+            tau_star,
             omega_max: (panels as f64 - 0.5) / (0.5 * self.beta),
             dirichlet: modes(&posed.kinks),
             neumann: modes(&posed.rotations),
             removed: posed.kinks.len() + posed.rotations.len() + free,
-            precise: true,
+            precise: self.precise,
         };
-        let options = SectorOptions {
-            unbounded_grid_doublings: doublings,
-            ..SectorOptions::default()
-        };
-        sector_ratio_with_options(&problem, &mut posed.surface(), tol, options)
+        run(&problem, &mut posed.surface())
     }
 
     /// Asserts that the bar of a propagated determinant covers its error, and
@@ -1274,49 +1323,432 @@ fn a_kink_is_refused_where_rounding_exceeds_what_a_rate_may_carry() {
 }
 
 #[test]
-fn a_jump_or_a_cusp_stalls_above_rounding_and_is_refused() {
-    // The error depends on where between two nodes the jump falls. It has no
+fn a_sharp_cusp_is_refused() {
+    // The error depends on where between two nodes the cusp falls. It has no
     // expansion in `h²`, and the gaps do not contract.
     let beta = 16.0;
-    for (shape, levels, slopes) in [
-        ("cusp", [2.0, 2.0], [3.0, 3.0]),
-        ("jump", [1.0, 6.0], [0.0, 0.0]),
-        ("jump and bend", [0.5, 2.0], [1.5, 0.2]),
-    ] {
-        for at in [3.9, 4.1, 4.33, 5.0] {
-            let problem = Problem::new(beta, 3.5, vec![bent(levels, slopes, at, beta)]);
-            let refused = problem.shoot(problem.panels(), 5e-5, 0);
-            assert!(
-                matches!(
-                    refused,
-                    Err(SiError::Sector(SectorRefusal::Stalled {
-                        gap,
-                        roundoff: Some(roundoff),
-                        ..
-                    })) if gap > 1e6 * roundoff
-                ),
-                "{shape} at {at}: {refused:?}"
-            );
-        }
+    for at in [3.9, 4.1, 4.33, 5.0] {
+        let problem = Problem::new(beta, 3.5, vec![bent([2.0, 2.0], [3.0, 3.0], at, beta)]);
+        let refused = problem.shoot(problem.panels(), 5e-5, 0);
+        assert!(
+            matches!(
+                refused,
+                Err(SiError::Sector(
+                    SectorRefusal::Stalled { .. } | SectorRefusal::CurvatureUnresolved { .. }
+                ))
+            ),
+            "{at}: {refused:?}"
+        );
     }
 }
 
 #[test]
-fn a_finer_grid_certifies_a_table_that_began_outside_its_series() -> Result<(), SiError> {
+fn no_place_of_a_jump_or_a_cusp_gives_a_value_outside_its_bar() {
+    let beta = 16.0;
+    for (shape, levels, slopes) in [
+        ("cusp", [2.0, 2.0], [3.0, 3.0]),
+        ("soft cusp", [2.0, 2.0], [0.1, 0.1]),
+        ("jump from 1 to 6", [1.0, 6.0], [0.0, 0.0]),
+        ("jump and bend", [0.5, 2.0], [1.5, 0.2]),
+        ("jump of 5 %", [2.0, 2.1], [0.0, 0.0]),
+        ("jump of 0.5 %", [2.0, 2.01], [0.0, 0.0]),
+        ("jump of 1e-4", [2.0, 2.0002], [0.0, 0.0]),
+        ("jump of 1e-9", [2.0, 2.0 + 2e-9], [0.0, 0.0]),
+    ] {
+        for tol in [5e-5, 5e-8] {
+            // The last place is the match.
+            for at in (0..100)
+                .map(|place| 0.3 + 0.0731 * f64::from(place))
+                .chain([0.25 * beta])
+            {
+                let name = format!("{shape} at {at}, {tol:e}");
+                let problem = Problem::new(beta, 3.5, vec![bent(levels, slopes, at, beta)]);
+                match problem.shoot(problem.panels(), tol, 0) {
+                    Ok(det) => {
+                        problem.covered_by(&name, &det);
+                    }
+                    Err(SiError::Sector(
+                        SectorRefusal::Stalled { .. }
+                        | SectorRefusal::UnboundedGap { .. }
+                        | SectorRefusal::LevelLimit { .. }
+                        | SectorRefusal::CurvatureUnresolved { .. },
+                    )) if shape.contains("cusp") => {}
+                    Err(other) => panic!("{name}: {other}"),
+                }
+            }
+        }
+    }
+}
+
+/// A curvature that changes within `width` around `at`, or has a corner there. The
+/// solutions are integrated in pieces with short steps near that place.
+fn narrow(w: Function, at: f64, width: f64, beta: f64) -> Direction {
+    let half = 0.5 * beta;
+    let mut ends: Vec<f64> = [-40.0, -10.0, -3.0, 0.0, 3.0, 10.0, 40.0]
+        .map(|k| at + k * width)
+        .into_iter()
+        .filter(|end| *end > 0.0 && *end < half)
+        .collect();
+    ends.extend([0.0, half]);
+    ends.sort_by(f64::total_cmp);
+    let solved = |steps: usize| {
+        let mut y = [[1.0, 0.0], [0.0, 1.0]];
+        for pair in ends.windows(2) {
+            let n = steps.max(((pair[1] - pair[0]) * steps as f64 / 3.0) as usize);
+            let h = (pair[1] - pair[0]) / n as f64;
+            for i in 0..n {
+                let s = pair[0] + h * i as f64;
+                let [first, middle, last] = [s, s + 0.5 * h, s + h].map(&w);
+                for [q, p] in &mut y {
+                    let (k1, l1) = (*p, first * *q);
+                    let (k2, l2) = (*p + 0.5 * h * l1, middle * (*q + 0.5 * h * k1));
+                    let (k3, l3) = (*p + 0.5 * h * l2, middle * (*q + 0.5 * h * k2));
+                    let (k4, l4) = (*p + h * l3, last * (*q + h * k3));
+                    *q += h / 6.0 * (k1 + 2.0 * (k2 + k3) + k4);
+                    *p += h / 6.0 * (l1 + 2.0 * (l2 + l3) + l4);
+                }
+            }
+        }
+        -0.5 * rgsafemath_core::ln_certified(4.0 * y[0][1] * y[1][0])
+    };
+    let (coarse, fine) = (solved(300), solved(600));
+    assert!((fine - coarse).abs() < 1e-5, "{fine} {coarse}");
+    Direction {
+        w,
+        zero: Zero::None,
+        mode: Box::new(|_| 0.0),
+        norm: 0.0,
+        raw: fine + (fine - coarse) / 15.0,
+    }
+}
+
+/// Half the step gives a value where the curvature is smooth or bends weakly, and
+/// none at a corner whose defect falls too slowly.
+#[test]
+fn half_the_step_gives_no_value_outside_its_bar() {
+    let beta = 16.0;
+    let mut halved = [0; 4];
+    for place in 0..25 {
+        let at = 0.3 + 0.2946 * f64::from(place);
+        let shapes: [(f64, Function); 4] = [
+            (
+                0.05,
+                Box::new(move |s| {
+                    1.0 + 4.0 / rgsafemath_core::cosh_certified((s - at) / 0.05).powi(2)
+                }),
+            ),
+            (
+                0.02,
+                Box::new(move |s| {
+                    1.0 + 0.5 / (1.0 + rgsafemath_core::exp_certified((s - at) / 0.02))
+                }),
+            ),
+            (
+                0.05,
+                Box::new(move |s| {
+                    let beyond = (s - at).clamp(0.0, 1.0);
+                    1.0 + 2.0 * (beyond * (1.0 - beyond).powi(2)).powi(2)
+                }),
+            ),
+            (0.05, Box::new(move |s| 2.0 + 0.03 * (s - at).abs())),
+        ];
+        for (shape, (width, w)) in shapes.into_iter().enumerate() {
+            let problem = Problem::new(beta, 3.5, vec![narrow(w, at, width, beta)]);
+            match problem.shoot(problem.panels(), 5e-5, 0) {
+                Ok(det) => {
+                    let error = problem.covered_by(&format!("{shape} at {at}"), &det);
+                    if det.coarse_steps > problem.panels() {
+                        halved[shape] += 1;
+                        println!("{shape} at {at}: {:.2e}, bar {:.2e}", error, det.bar);
+                    }
+                }
+                Err(SiError::Sector(_)) => {}
+                Err(other) => panic!("{shape} at {at}: {other}"),
+            }
+        }
+    }
+    println!("{halved:?}");
+    assert!(halved[..3].iter().all(|count| *count > 0), "{halved:?}");
+}
+
+/// The bend parts the courses of the two sides by more than the jump does, except
+/// at the jump. In the third case the gaps of the table grow before it shows, and in
+/// the last one it shows only across two steps.
+#[test]
+fn a_small_jump_is_found_where_the_curvature_bends_too() -> Result<(), SiError> {
+    let beta = 16.0;
+    for (jump, at, precise) in [
+        (1e-4, 5.4555, true),
+        (3e-4, 5.4555, true),
+        (1e-4, 5.0136, true),
+        (1e-4, 2.2149, false),
+    ] {
+        let direction = bent([1.0, 1.0 + jump], [0.3, 0.0], at, beta);
+        let mut problem = Problem::new(beta, 3.5, vec![direction]);
+        problem.precise = precise;
+        let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+        problem.covered_by(&format!("{jump} at {at}"), &det);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_grid_is_divided_at_every_one_of_several_jumps() -> Result<(), SiError> {
+    let beta = 16.0;
+    // An even number of elements has a jump at the match.
+    for elements in 2..=7 {
+        for step in [0.01, 0.4] {
+            let lengths: Vec<f64> = (0..elements)
+                .map(|i| 8.0 / f64::from(elements) * (1.4 + step * f64::from(i * i % 3)))
+                .collect();
+            let name = format!("{elements} elements, step {step}");
+            let directions = vec![stairs(lengths, beta), harmonic(1.1, beta)];
+            let problem = Problem::new(beta, 2.3, directions);
+            let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+            problem.covered_by(&name, &det);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cusp_is_found_and_its_determinant_is_covered() -> Result<(), SiError> {
+    let beta = 16.0;
+    for (levels, slopes) in [
+        ([2.0, 2.0], [3.0, 3.0]),
+        ([2.0, 2.0], [0.3, 0.3]),
+        ([0.5, 0.5], [1.5, 0.2]),
+    ] {
+        for at in [1.7, 3.9, 4.0, 4.1, 4.33, 5.0, 6.1] {
+            let name = format!("cusp {slopes:?} at {at}");
+            let problem = Problem::new(beta, 3.5, vec![bent(levels, slopes, at, beta)]);
+            let (corner, det) = problem.at_corner(5e-5)?;
+            assert!((corner - at).abs() < 1e-3, "{name}: {corner}");
+            problem.covered_by(&name, &det);
+        }
+    }
+    Ok(())
+}
+
+/// The same surface along a path that runs a little ahead has its corner a
+/// little earlier. With the match of both at the corner of the first, the
+/// change of the determinant is right up to a share that falls with the step.
+#[test]
+fn the_change_of_a_determinant_with_a_cusp_is_measured_at_the_cusp() -> Result<(), SiError> {
+    let (beta, ahead) = (16.0, 1e-4);
+    for at in [3.9, 4.0, 4.33, 6.1] {
+        let cusp = |at: f64| Problem::new(beta, 3.5, vec![bent([0.5, 0.5], [1.5, 0.2], at, beta)]);
+        let problem = cusp(at);
+        let exact = cusp(at - ahead).exact() - problem.exact();
+        let panels = problem.panels();
+        for (finer, share) in [(2, 0.08), (8, 0.02)] {
+            let (change, _) = problem.propagated(panels, at, |here, pes| {
+                let ran_ahead = |tau: f64| (here.orbit_at)(tau + ahead);
+                let there = SectorProblem {
+                    orbit_at: &ran_ahead as &dyn Fn(f64) -> Result<Vec<f64>, SiError>,
+                    dirichlet: SectorModes::none(),
+                    neumann: SectorModes::none(),
+                    ..*here
+                };
+                sector_ratio_change(here, &there, pes, finer * panels, SectorOptions::default())
+            })?;
+            assert!(
+                (change - exact).abs() < share * exact.abs(),
+                "cusp at {at}: {change:e} for {exact:e}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_jump_is_found_on_an_orbit_with_a_verified_reflection() -> Result<(), SiError> {
+    let beta = 16.0;
+    for lengths in [[2.8, 3.0, 2.8], [3.7, 3.72, 3.7], [2.0, 5.0, 2.0]] {
+        let directions = vec![stairs(lengths.to_vec(), beta), harmonic(1.1, beta)];
+        let problem = Problem::new(beta, 2.3, directions);
+        let det = problem.shoot_reflected(problem.panels(), 5e-5)?;
+        problem.covered_by(&format!("{lengths:?}"), &det);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_jump_that_force_differences_smear_out_is_certified() -> Result<(), SiError> {
+    let beta = 16.0;
+    // The smear keeps the integral of the curvature. The ratio moves by its
+    // square.
+    for smear in [1e-7, 1e-5, 1e-3] {
+        for place in 0..20 {
+            let at = 1.1 + 0.31 * f64::from(place);
+            for levels in [[2.0, 2.01], [2.0, 2.3]] {
+                let mut jump = bent(levels, [0.0, 0.0], at, beta);
+                let sharp = jump.w;
+                jump.w = Box::new(move |tau| 0.5 * (sharp(tau - smear) + sharp(tau + smear)));
+                let problem = Problem::new(beta, 2.0, vec![jump, harmonic(1.1, beta)]);
+                let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+                problem.covered_by(&format!("{levels:?} at {at}, smear {smear}"), &det);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A product from two force calls is the mean `a` of the curvature over its step
+/// `h`, and one from four calls is `(4 a(h) - a(2h)) / 3`. Both shift the one node at
+/// the corner. The exact ratio is that of the sharp corner.
+#[test]
+fn a_corner_that_force_differences_smear_out_has_a_value() -> Result<(), SiError> {
+    let beta = 16.0;
+    let mut refused = 0;
+    for (smear, four) in [1e-4, 1e-3, 1e-2]
+        .into_iter()
+        .flat_map(|smear| [(smear, false), (smear, true)])
+    {
+        for place in 0..12 {
+            let at = 2.1 + 0.31 * f64::from(place);
+            for slopes in [[0.6, 0.6], [1.5, 0.2]] {
+                let mut corner = bent([2.0, 2.0], slopes, at, beta);
+                let integral = move |tau: f64| {
+                    let slope = slopes[usize::from(tau > at)];
+                    2.0 * tau + 0.5 * slope * (tau - at) * (tau - at).abs()
+                };
+                let mean =
+                    move |tau: f64, h: f64| (integral(tau + h) - integral(tau - h)) / (2.0 * h);
+                corner.w = Box::new(move |tau| match four {
+                    true => (4.0 * mean(tau, smear) - mean(tau, 2.0 * smear)) / 3.0,
+                    false => mean(tau, smear),
+                });
+                let problem = Problem::new(beta, 2.0, vec![corner, harmonic(1.1, beta)]);
+                let name = format!("{slopes:?} at {at}, smear {smear}, four calls {four}");
+                match problem.at_corner(5e-5) {
+                    Ok((_, det)) => {
+                        problem.covered_by(&name, &det);
+                    }
+                    // A step this long can leave the last levels too far apart.
+                    Err(SiError::Sector(_)) if smear > 5e-3 => refused += 1,
+                    Err(error) => return Err(SiError::runtime(format!("{name}: {error}"))),
+                }
+            }
+        }
+    }
+    println!("refused {refused} of 48 long steps");
+    assert!(refused < 24, "{refused} of 48 corners have no value");
+    Ok(())
+}
+
+/// The caller looks for the corner after the refusal. A finer grid shows no more
+/// of it, and costs more than all levels before.
+#[test]
+fn a_corner_is_refused_without_a_finer_grid() {
+    let beta = 16.0;
+    for at in [3.1, 5.3] {
+        let calls = Rc::new(Cell::new(0));
+        let mut corner = bent([2.0, 2.0], [3.0, 3.0], at, beta);
+        let (sharp, count) = (corner.w, Rc::clone(&calls));
+        corner.w = Box::new(move |tau| {
+            count.set(count.get() + 1);
+            sharp(tau)
+        });
+        let problem = Problem::new(beta, 3.5, vec![corner]);
+        let refused = problem.shoot(problem.panels(), 5e-5, 0);
+        assert!(refused.is_err(), "{at} has a value");
+        assert!(calls.get() < 3600, "{at}: {} calls", calls.get());
+    }
+}
+
+/// One node on the wrong side of a small jump turns the course of its side, and
+/// the two courses then cross as they do at a corner. The curvature changes along
+/// the orbit, so that only a finer grid shows the jump.
+#[test]
+fn a_small_jump_beside_a_node_is_no_corner() -> Result<(), SiError> {
+    for (turns, at) in [
+        (1.1_f64, 0.7798),
+        (1.1, 0.4252),
+        (1.5, 0.4332),
+        (2.5, 0.403),
+    ] {
+        let beta = 2.0 * PI * turns;
+        let (rate, reach) = (2.0 * PI / beta, (turns * turns - 1.0).sqrt());
+        let along = move |tau: f64| {
+            rgsafemath_core::asinh_certified(reach * rgsafemath_core::cos_certified(rate * tau))
+        };
+        let there = along(0.5 * beta * at);
+        let mut jump = harmonic(1.2, beta);
+        jump.w = Box::new(move |tau| {
+            let q = along(tau);
+            1.5 + 0.5 * rgsafemath_core::tanh_certified(q) + if q < there { 1e-4 } else { 0.0 }
+        });
+        let mut problem = Problem::new(beta, 2.0, vec![eckart(1.0, beta), jump]);
+        let strict = problem.shoot(problem.panels(), 1e-7, 0)?;
+        problem.precise = false;
+        let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+        let apart = (det.raw - strict.raw).abs();
+        assert!(apart <= det.bar + strict.bar, "a jump at {at}: {apart:e}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_smooth_curvature_has_no_corner_that_stops_its_determinant() -> Result<(), SiError> {
     let (kink, beta) = pendulum(1.0, 0.1);
     let problem = Problem::new(beta, 1.3, vec![kink, harmonic(0.4, beta), free()]);
-    let panels = problem.panels();
-    let refused = problem.shoot(panels, 5e-5, 0);
+    let found = problem.propagated(problem.panels(), problem.tau_star, |problem, pes| {
+        curvature_corner(problem, pes, SectorOptions::default())
+    })?;
+    assert_eq!(found, None);
+    Ok(())
+}
+
+#[test]
+fn a_gap_that_is_small_by_chance_is_followed_to_a_certificate() -> Result<(), SiError> {
+    // The third gap of this table is larger than the second.
+    let (kink, beta) = pendulum(1.0, 0.1);
+    let problem = Problem::new(beta, 1.3, vec![kink, harmonic(0.4, beta), free()]);
+    let det = problem.shoot(problem.panels(), 5e-5, 0)?;
+    problem.covered_by("kink", &det);
+    assert_eq!((det.levels, det.coarse_steps), (7, problem.panels()));
+    // One temperature after another, as a scan of the rate asks for them.
+    for tol in [5e-5, 5e-8] {
+        for kelvin in 60..300 {
+            let beta = 2.0 * PI * 300.0 / f64::from(kelvin);
+            let bounce = Problem::new(beta, 1.0, vec![eckart(1.0, beta)]);
+            let name = format!("{kelvin} K at {tol:e}");
+            let det = bounce.shoot(bounce.panels(), tol, 0)?;
+            bounce.covered_by(&name, &det);
+            assert!(det.bar <= tol, "{name}: {:e}", det.bar);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_table_that_began_outside_its_series_is_certified_late_or_on_a_finer_grid(
+) -> Result<(), SiError> {
+    // Four panels are a third of what the kink asks for. At level 7 the last
+    // three ratios fit the tolerance, and the value is off by 1.6e-4.
+    let panels = 4;
+    let beside = |frequency: f64| {
+        let (kink, beta) = pendulum(1.0, 0.03);
+        Problem::new(beta, 1.3, vec![kink, harmonic(frequency, beta), free()])
+    };
+    let slow = beside(1.3);
+    let det = slow.shoot(panels, 5e-5, 0)?;
+    slow.covered_by("a third of the panels", &det);
+    assert!(det.levels > 7 && det.coarse_steps == panels, "{det:?}");
+    // Beside a fast vibration the gaps still fall at the last level.
+    let fast = beside(12.0);
+    let refused = fast.shoot(panels, 5e-8, 0);
     assert!(
         matches!(
             refused,
-            Err(SiError::Sector(SectorRefusal::Stalled { level: 3, .. }))
+            Err(SiError::Sector(SectorRefusal::LevelLimit { level: 24, .. }))
         ),
         "{refused:?}"
     );
-    let det = problem.shoot(panels, 5e-5, 1)?;
-    problem.covered_by("twice the panels", &det);
-    assert!(det.coarse_steps == 2 * panels && det.bar <= 5e-5);
+    let det = fast.shoot(panels, 5e-8, 1)?;
+    fast.covered_by("twice the panels", &det);
+    assert!(det.coarse_steps == 2 * panels && det.bar <= 1e-7, "{det:?}");
     Ok(())
 }
 

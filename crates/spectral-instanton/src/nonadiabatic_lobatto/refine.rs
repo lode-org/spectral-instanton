@@ -27,15 +27,18 @@
 //! solve, which has the Hessians of the surfaces at the nodes of these elements, is
 //! compared in the same way with those of two and of four more degrees in the tube.
 
-use ndarray::{Array1, Array2, ArrayView1, Axis};
+use ndarray::{s, Array1, Array2, ArrayView1, Axis};
 
 use super::dense::from_row_major;
-use super::dtn::{split_nodes, sweep_path, SweepMesh};
+use super::dtn::{split_nodes, sweep_path, SurfacePart, SweepMesh};
 use super::mesh::{
-    assemble_gradient, assemble_hessian, path_time_curvature, OrbitSamples, PanelMesh, PanelSamples,
+    assemble_gradient, assemble_hessian, path_time_curvature, OrbitSamples, PanelMesh,
+    PanelSamples, Shares, TimeCurvature,
 };
 use super::newton::{find_stationary_path, ActionGradient, DiscreteAction, NewtonOptions};
 use super::path_curvature::path_points;
+use super::path_hessian::PathHessian;
+use super::start::FixedSplit;
 use super::LobattoGoldenOptions;
 use crate::error::{GoldenRefusal, SiError};
 use crate::quad::{barycentric_weights, lagrange_cardinals};
@@ -62,13 +65,30 @@ pub(crate) struct StoredPath<'a> {
     pub hop: &'a [f64],
     pub tau: f64,
     pub action: f64,
-    pub tau_curvature: f64,
+    pub time: TimeCurvature,
+    /// `tau` is beside a surface without time and stands for a stationary one that is
+    /// closer to it. The finer paths keep it, because they cannot resolve the closer one.
+    pub beside_stop: bool,
     /// Quadrature nodes of an element.
     pub nodes: &'a [f64],
+    /// Lengths of the elements of both panels.
+    pub shares: &'a [Shares; 2],
     /// Path and surfaces at these nodes. `dx` is the derivative by their coordinate.
     pub samples: &'a OrbitSamples,
     pub hessians: &'a [Vec<Vec<f64>>; 2],
     pub clock: &'a Clock<'a>,
+}
+
+impl StoredPath<'_> {
+    /// `tau` at twice the distance from the stop that the path is beside.
+    fn twice_as_far(&self) -> Option<f64> {
+        let stop = if self.tau.abs() < 0.5 * self.period {
+            0.0
+        } else {
+            self.period
+        };
+        self.beside_stop.then_some(2.0 * self.tau - stop)
+    }
 }
 
 /// Interpolation from the quadrature nodes of an element.
@@ -241,9 +261,11 @@ impl Level {
 /// A path of the tube on finer elements.
 struct Refined {
     mesh: PanelMesh,
+    /// Parts of every element of the stored path.
+    parts: [Vec<usize>; 2],
     z: Vec<f64>,
     samples: OrbitSamples,
-    tau_curvature: f64,
+    time: TimeCurvature,
     /// Without the coupling at its hop.
     level: Level,
 }
@@ -285,12 +307,13 @@ fn remainder([first, second]: [f64; 2]) -> f64 {
     second * ratio / (1.0 - ratio)
 }
 
-/// `(element, xi)` on elements that are `parts` equal parts of those of the path.
-fn within_parts((element, xi): (usize, f64), parts: usize) -> (usize, f64) {
-    let position = 0.5 * (xi + 1.0) * parts as f64;
-    let part = (position as usize).min(parts - 1);
+/// `(element, xi)` on elements that are equal parts of those of the path, `parts` for each.
+fn within_parts((element, xi): (usize, f64), parts: &[usize]) -> (usize, f64) {
+    let position = 0.5 * (xi + 1.0) * parts[element] as f64;
+    let part = (position as usize).min(parts[element] - 1);
     let start = part as f64;
-    (element * parts + part, 2.0 * (position - start) - 1.0)
+    let before: usize = parts[..element].iter().sum();
+    (before + part, 2.0 * (position - start) - 1.0)
 }
 
 impl<'a> Tube<'a> {
@@ -305,10 +328,6 @@ impl<'a> Tube<'a> {
         };
         let panels = [panel(0)?, panel(1)?];
         Ok(Self { path, rule, panels })
-    }
-
-    fn elements(&self) -> [usize; 2] {
-        [self.panels[0].len(), self.panels[1].len()]
     }
 
     fn expansion(&self, alpha: usize, (element, time): (usize, f64)) -> Result<Expansion, SiError> {
@@ -326,15 +345,22 @@ impl<'a> Tube<'a> {
 
     /// Hessian at one time on the stored path, or beside it at `x`. The surface is known
     /// to third order only along the path, so only that part of the way to `x` counts.
+    /// `part` of it is given.
     fn hessian(
         &self,
         alpha: usize,
         (element, time): (usize, f64),
         x: Option<&[f64]>,
+        part: SurfacePart,
     ) -> Result<Vec<f64>, SiError> {
         let (xi, _) = (self.path.clock)(time)?;
         let (stored, stencil) = (&self.panels[alpha][element], self.rule.at(xi)?.lagrange);
-        let mut hessian = stencil.dot(&stored.hessian[0]);
+        let step = match part {
+            SurfacePart::Whole => 1,
+            SurfacePart::Diagonal => self.path.masses.len() + 1,
+        };
+        let entries = |stored: &Array2<f64>| stencil.dot(&stored.slice(s![.., ..;step]));
+        let mut hessian = entries(&stored.hessian[0]);
         if let Some(x) = x {
             let (place, tangent) = (stencil.dot(&stored.place), stencil.dot(&stored.tangent));
             let (mut along, mut length) = (0.0, 0.0);
@@ -343,7 +369,7 @@ impl<'a> Tube<'a> {
                 length += mass * tangent[a] * tangent[a];
             }
             if length > 0.0 {
-                hessian.scaled_add(along / length, &stencil.dot(&stored.hessian[1]));
+                hessian.scaled_add(along / length, &entries(&stored.hessian[1]));
             }
         }
         Ok(hessian.to_vec())
@@ -355,24 +381,33 @@ impl<'a> Tube<'a> {
         sweep: &SweepMesh,
         hop: &[f64],
         tau: f64,
+        time: &TimeCurvature,
         finer: Option<&Refined>,
     ) -> Result<f64, SiError> {
         let (masses, free) = (self.path.masses, self.path.free);
         let durations = [0.5 * tau, 0.5 * (self.path.period - tau)];
-        let swept = sweep_path(sweep, hop, durations, masses, free, &mut |alpha, nodes| {
-            let moved = finer
-                .map(|finer| self.places(finer, alpha, nodes))
-                .transpose()?;
-            nodes
-                .iter()
-                .enumerate()
-                .map(|(row, &node)| {
-                    let d = masses.len();
-                    let x = moved.as_ref().map(|places| &places[row * d..(row + 1) * d]);
-                    self.hessian(alpha, node, x)
-                })
-                .collect()
-        });
+        let swept = sweep_path(
+            sweep,
+            hop,
+            durations,
+            masses,
+            free,
+            time,
+            &mut |alpha, nodes, part| {
+                let moved = finer
+                    .map(|finer| self.places(finer, alpha, nodes))
+                    .transpose()?;
+                nodes
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &node)| {
+                        let d = masses.len();
+                        let x = moved.as_ref().map(|places| &places[row * d..(row + 1) * d]);
+                        self.hessian(alpha, node, x, part)
+                    })
+                    .collect()
+            },
+        );
         Ok(or_too_coarse(swept)?.log_prefactor_ratio)
     }
 
@@ -383,38 +418,38 @@ impl<'a> Tube<'a> {
         alpha: usize,
         nodes: &[(usize, f64)],
     ) -> Result<Vec<f64>, SiError> {
-        let parts = finer.mesh.layout.elements[alpha] / self.panels[alpha].len();
         let nodes: Vec<_> = nodes
             .iter()
-            .map(|&node| within_parts(node, parts))
+            .map(|&node| within_parts(node, &finer.parts[alpha]))
             .collect();
         path_points(&finer.mesh, &finer.z, alpha, &nodes)
     }
 
-    /// Stationary path of the tube with every element of the stored one in `parts`
-    /// equal parts of `degree`.
+    /// Stationary path of the tube with the elements of the stored one in `parts` equal
+    /// parts of `degree`. It starts from `tau`, and keeps it beside a stop.
     fn refine(
         &self,
-        parts: [usize; 2],
+        parts: &[Vec<usize>; 2],
         degree: usize,
+        tau: f64,
         sweep: &SweepMesh,
     ) -> Result<Refined, SiError> {
         let path = self.path;
-        let elements = self.elements();
-        let mesh = PanelMesh::new(
-            path.masses.len(),
-            [elements[0] * parts[0], elements[1] * parts[1]],
-            degree,
-            EXTRA_NODES,
-        )?;
-        let nodes =
-            [0, 1].map(|alpha| split_nodes(elements[alpha], parts[alpha], &mesh.element.nodes));
+        let shares = [0, 1].map(|alpha| {
+            path.shares[alpha]
+                .iter()
+                .zip(&parts[alpha])
+                .flat_map(|(share, &parts)| std::iter::repeat_n(share / parts as f64, parts))
+                .collect()
+        });
+        let mesh = PanelMesh::new(path.masses.len(), shares, degree, EXTRA_NODES)?;
+        let nodes = [0, 1].map(|alpha| split_nodes(&parts[alpha], &mesh.element.nodes));
         let points = |alpha: usize| {
             let at = |&node: &(usize, f64)| self.expansion(alpha, node);
             nodes[alpha].iter().map(at).collect::<Result<Vec<_>, _>>()
         };
         let hessians = |alpha: usize| {
-            let at = |&node: &(usize, f64)| self.hessian(alpha, node, None);
+            let at = |&node: &(usize, f64)| self.hessian(alpha, node, None, SurfacePart::Whole);
             nodes[alpha].iter().map(at).collect::<Result<Vec<_>, _>>()
         };
         let mut action = TubeAction {
@@ -424,18 +459,24 @@ impl<'a> Tube<'a> {
             hessians: [hessians(0)?, hessians(1)?],
         };
         let mut z = self.start(&action, parts)?;
+        z[mesh.layout.n_coord] = tau;
         let newton = NewtonOptions {
             // The rounding error of the gradient decides.
             tolerance: 1e-13,
             max_iterations: 40,
             min_split: 0.0,
+            whole_steps: false,
             trace: None,
         };
-        let found = or_too_coarse(find_stationary_path(&mut action, &mut z, None, &newton))?;
+        let found = or_too_coarse(if path.beside_stop {
+            find_stationary_path(&mut FixedSplit(&mut action), &mut z, None, &newton)
+        } else {
+            find_stationary_path(&mut action, &mut z, None, &newton)
+        })?;
         if !found.converged() {
             return Err(too_coarse(f64::INFINITY, f64::INFINITY));
         }
-        let tau_curvature = or_too_coarse(path_time_curvature(
+        let time = or_too_coarse(path_time_curvature(
             path.masses,
             path.period,
             &mesh,
@@ -443,27 +484,29 @@ impl<'a> Tube<'a> {
             &found.samples,
             &action.hessians,
             path.free,
+            path.time.hop_coupling.is_some(),
         ))?;
         let (hop, tau) = (&z[..mesh.layout.dim], z[mesh.layout.n_coord]);
-        let log_fluctuation = self.log_fluctuation(sweep, hop, tau, None)?;
+        let log_fluctuation = self.log_fluctuation(sweep, hop, tau, &time, None)?;
         Ok(Refined {
             level: Level {
                 action: found.action / path.hbar,
-                prefactor: log_fluctuation - 0.5 * rgsafemath_core::ln_certified(-tau_curvature),
+                prefactor: log_fluctuation - 0.5 * rgsafemath_core::ln_certified(time.value.abs()),
             },
             samples: found.samples,
-            tau_curvature,
+            time,
             mesh,
+            parts: parts.clone(),
             z,
         })
     }
 
-    /// The stored path in the basis of `action`.
-    fn start(&self, action: &TubeAction<'_>, parts: [usize; 2]) -> Result<Vec<f64>, SiError> {
+    /// The stored path in the basis of `action`, without its `tau`.
+    fn start(&self, action: &TubeAction<'_>, parts: &[Vec<usize>; 2]) -> Result<Vec<f64>, SiError> {
         let (mesh, d) = (action.mesh, self.path.masses.len());
         let mut z = vec![0.0; mesh.layout.n_coord + 1];
-        for (alpha, parts) in parts.into_iter().enumerate() {
-            let ends = split_nodes(self.panels[alpha].len(), parts, &[-1.0, 1.0]);
+        for (alpha, parts) in parts.iter().enumerate() {
+            let ends = split_nodes(parts, &[-1.0, 1.0]);
             for e in 0..mesh.layout.elements[alpha] {
                 let offsets = mesh.layout.element_offsets(alpha, e);
                 for (&offset, &end) in offsets.iter().zip(&ends[2 * e..2 * e + 2]) {
@@ -477,7 +520,7 @@ impl<'a> Tube<'a> {
                     .zip(&mesh.element.weights)
                     .zip(&mesh.element.shapes)
                 {
-                    let share = weight / parts as f64;
+                    let share = weight / parts[ends[2 * e].0] as f64;
                     for (&offset, slope) in offsets.iter().zip(&shape.derivatives).skip(2) {
                         for (value, velocity) in z[offset..].iter_mut().zip(&point.velocity) {
                             *value += share * slope * velocity;
@@ -486,34 +529,40 @@ impl<'a> Tube<'a> {
                 }
             }
         }
-        z[mesh.layout.n_coord] = self.path.tau;
         Ok(z)
     }
 
     /// Error of `ln k` from the elements of the stored path.
     ///
     /// The finer paths have two and four degrees more than `degree` on every element of
-    /// the stored one, which is divided into `parts` equal parts. The elements of `sweep`
+    /// the stored one, which is divided into its `parts`. The elements of `sweep`
     /// give the determinants of all paths and need a small error of their own. `coupling`
     /// is asked for its value at the hops.
+    ///
+    /// A path beside a stop has the change of `ln k` between it and the stationary one in its
+    /// error too, from the path twice as far away.
     ///
     /// Refused with [`GoldenRefusal::CoarsePath`] when there is no finer path, when `S''`
     /// changes by more than a quarter, and when the error is one or more.
     pub fn path_error(
         &self,
         sweep: &SweepMesh,
-        parts: [usize; 2],
+        parts: &[Vec<usize>; 2],
         degree: usize,
         coupling: &mut dyn FnMut(&[f64]) -> Result<f64, SiError>,
     ) -> Result<f64, SiError> {
         let path = self.path;
-        let log_fluctuation = self.log_fluctuation(sweep, path.hop, path.tau, None)?;
+        let log_fluctuation = self.log_fluctuation(sweep, path.hop, path.tau, &path.time, None)?;
         let stored = Level {
             action: path.action / path.hbar,
-            prefactor: log_fluctuation - 0.5 * rgsafemath_core::ln_certified(-path.tau_curvature),
+            prefactor: log_fluctuation - 0.5 * rgsafemath_core::ln_certified(path.time.value.abs()),
         };
-        let middle = self.refine(parts, degree + 2, sweep)?;
-        let finest = self.refine(parts, degree + 4, sweep)?;
+        let middle = self.refine(parts, degree + 2, path.tau, sweep)?;
+        let finest = self.refine(parts, degree + 4, path.tau, sweep)?;
+        let farther = match path.twice_as_far() {
+            Some(tau) => Some(self.refine(parts, degree + 4, tau, sweep)?),
+            None => None,
+        };
         let beside = (self.prefactor_there(&finest, sweep)? - finest.level.prefactor).abs();
         let mut with_coupling = |level: Level, hop: &[f64]| -> Result<Level, SiError> {
             let coupling = or_too_coarse(coupling(hop))?;
@@ -528,9 +577,14 @@ impl<'a> Tube<'a> {
             with_coupling(finest.level, finest.hop())?,
         ];
         let steps = [levels[0].distance(levels[1]), levels[1].distance(levels[2])];
-        let error = levels[0].distance(levels[2]) + beside + remainder(steps);
-        let smaller = path.tau_curvature.abs().min(finest.tau_curvature.abs());
-        let curvature_change = (path.tau_curvature - finest.tau_curvature).abs() / smaller;
+        let mut error = levels[0].distance(levels[2]) + beside + remainder(steps);
+        if let Some(farther) = farther {
+            // The stationary path can be as far away on the other side of the stop.
+            let farther = with_coupling(farther.level, farther.hop())?;
+            error += 2.0 * levels[2].distance(farther);
+        }
+        let (own, finer) = (path.time.value, finest.time.value);
+        let curvature_change = (own - finer).abs() / own.abs().min(finer.abs());
         if curvature_change <= LARGEST_CHANGE && error < 1.0 {
             Ok(error)
         } else {
@@ -548,9 +602,10 @@ impl<'a> Tube<'a> {
         let finer = |more: usize| {
             let mesh = SweepMesh {
                 degree: sweep.degree + more,
-                ..*sweep
+                ..sweep.clone()
             };
-            self.log_fluctuation(&mesh, self.path.hop, self.path.tau, None)
+            let path = self.path;
+            self.log_fluctuation(&mesh, path.hop, path.tau, &path.time, None)
         };
         let (middle, finest) = (finer(2)?, finer(4)?);
         let steps = [log_fluctuation - middle, middle - finest].map(f64::abs);
@@ -560,17 +615,15 @@ impl<'a> Tube<'a> {
     /// `L` of a finer path with the Hessians where it runs, without the coupling.
     fn prefactor_there(&self, finer: &Refined, sweep: &SweepMesh) -> Result<f64, SiError> {
         let (path, mesh) = (self.path, &finer.mesh);
-        let elements = self.elements();
         let hessians = |alpha: usize| {
-            let parts = mesh.layout.elements[alpha] / elements[alpha];
-            let nodes = split_nodes(elements[alpha], parts, &mesh.element.nodes);
+            let nodes = split_nodes(&finer.parts[alpha], &mesh.element.nodes);
             nodes
                 .iter()
                 .zip(finer.samples[alpha].x.chunks_exact(path.masses.len()))
-                .map(|(&node, x)| self.hessian(alpha, node, Some(x)))
+                .map(|(&node, x)| self.hessian(alpha, node, Some(x), SurfacePart::Whole))
                 .collect::<Result<Vec<_>, _>>()
         };
-        let tau_curvature = or_too_coarse(path_time_curvature(
+        let time = or_too_coarse(path_time_curvature(
             path.masses,
             path.period,
             mesh,
@@ -578,9 +631,11 @@ impl<'a> Tube<'a> {
             &finer.samples,
             &[hessians(0)?, hessians(1)?],
             path.free,
+            path.time.hop_coupling.is_some(),
         ))?;
-        let log_fluctuation = self.log_fluctuation(sweep, finer.hop(), finer.tau(), Some(finer))?;
-        Ok(log_fluctuation - 0.5 * rgsafemath_core::ln_certified(-tau_curvature))
+        let (hop, tau) = (finer.hop(), finer.tau());
+        let log_fluctuation = self.log_fluctuation(sweep, hop, tau, &time, Some(finer))?;
+        Ok(log_fluctuation - 0.5 * rgsafemath_core::ln_certified(time.value.abs()))
     }
 }
 
@@ -626,16 +681,17 @@ impl DiscreteAction for TubeAction<'_> {
         assemble_gradient(self.path.masses, self.path.period, self.mesh, z, samples)
     }
 
-    fn hessian(&mut self, z: &[f64], samples: &OrbitSamples) -> Result<Array2<f64>, SiError> {
+    fn hessian(&mut self, z: &[f64], samples: &OrbitSamples) -> Result<PathHessian, SiError> {
         let (masses, period) = (self.path.masses, self.path.period);
-        Ok(assemble_hessian(
+        assemble_hessian(
             masses,
             period,
             self.mesh,
             z,
             samples,
             &self.hessians,
-        ))
+            self.path.free,
+        )
     }
 
     fn rigid_basis(&self, z: &[f64]) -> Result<Option<Array2<f64>>, SiError> {
@@ -657,8 +713,8 @@ pub(crate) fn path_error(
     let durations = [0.5 * path.tau, 0.5 * (path.period - path.tau)];
     let options = LobattoGoldenOptions::default();
     let (masses, hessians, degree) = (path.masses, path.hessians, options.degree);
-    let sweep = SweepMesh::new([1; 2], durations, masses, hessians, degree, &options)?;
-    Tube::new(path)?.path_error(&sweep, sweep.parts, degree, coupling)
+    let sweep = SweepMesh::new(path.shares, durations, masses, hessians, degree, &options)?;
+    Tube::new(path)?.path_error(&sweep, &sweep.parts, degree, coupling)
 }
 
 #[cfg(test)]
@@ -719,14 +775,15 @@ mod tests {
     #[test]
     fn a_time_lies_in_the_part_that_contains_it() {
         for (node, parts, expected) in [
-            ((1, -0.5), 1, (1, -0.5)),
-            ((0, -1.0), 4, (0, -1.0)),
-            ((0, 1.0), 4, (3, 1.0)),
-            ((2, 0.25), 2, (5, -0.5)),
-            ((1, -0.4), 5, (6, 0.0)),
+            ((1, -0.5), [1, 1, 1], (1, -0.5)),
+            ((0, -1.0), [4, 1, 1], (0, -1.0)),
+            ((0, 1.0), [4, 1, 1], (3, 1.0)),
+            ((2, 0.25), [2, 2, 2], (5, -0.5)),
+            ((2, 0.25), [1, 3, 2], (5, -0.5)),
+            ((1, -0.4), [5, 5, 5], (6, 0.0)),
         ] {
-            let (element, xi) = within_parts(node, parts);
-            assert_eq!(element, expected.0, "{node:?} in {parts} parts");
+            let (element, xi) = within_parts(node, &parts);
+            assert_eq!(element, expected.0, "{node:?} in {parts:?} parts");
             assert!((xi - expected.1).abs() < 1e-15, "{xi} and {expected:?}");
         }
     }

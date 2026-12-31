@@ -31,8 +31,8 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
-use ndarray::Array1;
-use rgsaddle::{index_at, IndexCheck};
+use ndarray::ArrayView1;
+use rgsaddle::IndexCheck;
 use rgsafemath_core::{log_add_exp_certified, log_sinh_positive};
 use rustfft::num_complex::Complex;
 
@@ -44,6 +44,7 @@ use crate::cold::ColdSystem;
 use crate::error::SiError;
 use crate::forcegate::RgpotGate;
 use crate::galerkin::{cc_grid, dealias_m};
+use crate::index::settled_index;
 use crate::pes::Pes;
 use crate::log_domain::log_cosh;
 pub use crate::quantum_rate::eckart_exact_transmission;
@@ -2303,8 +2304,9 @@ fn relax_reactant<P: Pes + Send + 'static>(
 /// One-dimensional continuum threshold along a cold orbit.
 ///
 /// [`Entrance::Bimolecular`] is refused before [`climb::relax_minimum`].
-/// A unimolecular entrance is that relaxation. The channel is not read
-/// from [`crate::cold::ColdSystem::molecule`]. The zero-point is the sum
+/// A unimolecular entrance is that relaxation. The motions that `motion`
+/// names are left out when the index of the saddle is counted. The channel is
+/// not read from [`crate::cold::ColdSystem::molecule`]. The zero-point is the sum
 /// over every bound mode. Below it the continuum threshold does not apply.
 /// Above it, the next-order contour is still refused: a molecular surface
 /// has no certified complex continuation. Each of those outcomes is
@@ -2325,10 +2327,12 @@ pub fn continuum_threshold<P: Pes + Send + 'static>(
         return Err(SiError::value("the saddle width does not match the masses").into());
     }
     let point = PesPoint::new(pes);
-    let mut check = IndexCheck::first_order();
-    check.lowest = saddle.len().min(check.lowest);
-    let index = index_at(&point, Array1::from_vec(saddle.to_vec()).view(), check)
-        .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
+    let index = settled_index(
+        &point,
+        ArrayView1::from(saddle),
+        IndexCheck::first_order(),
+        motion.into(),
+    )?;
     if index.negative != 1 {
         return Err(
             SiError::runtime(format!("the saddle index is {}, not 1", index.negative)).into(),
@@ -4034,6 +4038,66 @@ mod tests {
             matches!(refusal, ContinuumRefusal::BelowZeroPoint { .. }),
             "{refusal}"
         );
+    }
+
+    /// Atoms on a line in three dimensions that a noisy spring pushes apart.
+    struct NoisyPair;
+
+    impl Pes for NoisyPair {
+        fn evaluate(
+            &mut self,
+            xs: &[f64],
+            n_geom: usize,
+            n_dof: usize,
+            _: u8,
+        ) -> crate::pes::PesDeriv {
+            let mut energy = Vec::with_capacity(n_geom);
+            let mut gradient = Vec::with_capacity(n_geom * n_dof);
+            for x in xs.chunks(n_dof) {
+                let u = [x[3] - x[0], x[4] - x[1], x[5] - x[2]];
+                let r = u.iter().map(|u| u * u).sum::<f64>().sqrt();
+                energy.push(-0.5 * (r - 1.0).powi(2));
+                let mut word = x.iter().fold(3u64, |word, x| {
+                    (word.rotate_left(7) ^ x.to_bits()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                });
+                for dof in 0..6 {
+                    word = (word ^ (word >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    let noise = 1e-6 * ((word >> 11) as f64 / (1u64 << 52) as f64 - 1.0);
+                    let slope = -(r - 1.0) * u[dof % 3] / r;
+                    gradient.push(if dof < 3 { -slope } else { slope } + noise);
+                }
+            }
+            crate::pes::PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+    }
+
+    #[test]
+    fn a_noisy_free_molecule_passes_the_index_check_of_the_threshold() {
+        use crate::spectral::ExternalMotion;
+        // An orbit of two coordinates: the check of the orbit, which comes after
+        // that of the index, refuses it.
+        let run = proton_system(150.0).expect("proton 150");
+        let refusal = |motion| {
+            continuum_threshold(
+                NoisyPair,
+                &run.rate,
+                run.beta,
+                &[1.0; 6],
+                &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                Entrance::Unimolecular,
+                motion,
+            )
+            .expect_err("no orbit of this molecule")
+            .to_string()
+        };
+        let free = refusal(ExternalMotion::Molecule { linear: true });
+        assert!(free.contains("do not match the masses"), "{free}");
+        let held = refusal(ExternalMotion::None);
+        assert!(held.contains("unresolved_morse"), "{held}");
     }
 
     #[test]

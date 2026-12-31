@@ -37,7 +37,7 @@ use ndarray::{Array1, Array2, ArrayView2};
 use rayon::prelude::*;
 
 use crate::chirped_hill::{
-    chirped_euler_lagrange_residual, node_symbol, symmetric_eigh, ChirpSchedule,
+    chirped_euler_lagrange_residual, free_green, node_symbol, symmetric_eigh, ChirpSchedule,
     ChirpedActionResidual, ChirpedHillConfig, ChirpedHillResult, HillSector, SaddleError,
 };
 use crate::chirped_kernel::{ChirpedActionQuadrature, ChirpedPhaseSpaceKernel};
@@ -824,21 +824,43 @@ pub fn lapack_symmetric_eigenvalues_only(matrix: ArrayView2<f64>) -> Result<Arra
             "lapack_symmetric_eigenvalues_only requires a non-empty square matrix",
         ));
     }
-    let n_i32 = i32::try_from(n).map_err(|_| SiError::value("matrix dimension exceeds i32"))?;
     let mut a = match matrix.as_slice() {
         Some(s) => s.to_vec(),
         None => matrix.to_owned().into_raw_vec_and_offset().0,
     };
+    dsyevd(b'N', n, &mut a)
+}
+
+/// Ascending eigenvalues of a symmetric matrix via `dsyevd`, and its eigenvectors in the rows.
+pub(crate) fn lapack_symmetric_eigen(
+    matrix: Array2<f64>,
+) -> Result<(Array1<f64>, Array2<f64>), SiError> {
+    let n = matrix.nrows();
+    if n == 0 || matrix.ncols() != n || matrix.iter().any(|entry| !entry.is_finite()) {
+        return Err(SiError::value(
+            "lapack_symmetric_eigen requires a finite non-empty square matrix",
+        ));
+    }
+    let (mut a, _) = matrix.into_raw_vec_and_offset();
+    let values = dsyevd(b'V', n, &mut a)?;
+    let vectors = Array2::from_shape_vec((n, n), a)
+        .map_err(|err| SiError::runtime(format!("lapack::dsyevd: {err}")))?;
+    Ok((values, vectors))
+}
+
+/// `dsyevd` on the lower triangle of `a`, which has the eigenvectors afterwards if `jobz` is `V`.
+fn dsyevd(jobz: u8, n: usize, a: &mut [f64]) -> Result<Array1<f64>, SiError> {
+    let n_i32 = i32::try_from(n).map_err(|_| SiError::value("matrix dimension exceeds i32"))?;
     let mut w = vec![0.0_f64; n];
     let mut work_query = [0.0_f64; 1];
     let mut iwork_query = [0_i32; 1];
     let mut info = 0_i32;
     unsafe {
         lapack::dsyevd(
-            b'N',
+            jobz,
             b'L',
             n_i32,
-            &mut a,
+            a,
             n_i32,
             &mut w,
             &mut work_query,
@@ -860,8 +882,7 @@ pub fn lapack_symmetric_eigenvalues_only(matrix: ArrayView2<f64>) -> Result<Arra
     info = 0;
     unsafe {
         lapack::dsyevd(
-            b'N', b'L', n_i32, &mut a, n_i32, &mut w, &mut work, lwork, &mut iwork, liwork,
-            &mut info,
+            jobz, b'L', n_i32, a, n_i32, &mut w, &mut work, lwork, &mut iwork, liwork, &mut info,
         );
     }
     if info != 0 {
@@ -1427,29 +1448,6 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     });
 
     let half_period = config.schedule.half_period();
-    let eval_g0 = |omega: f64, t1: f64, t2: f64| -> f64 {
-        let t_min = t1.min(t2);
-        let t_max = t1.max(t2);
-        let a = omega * t_min;
-        let b = omega * (half_period - t_max).max(0.0);
-        let t_tot = omega * half_period;
-        let denom = 2.0 * omega * (1.0 - rgsafemath_core::exp_certified(-2.0 * t_tot));
-        let diff = omega * (t_max - t_min);
-        match config.sector {
-            HillSector::EvenNeumann => {
-                rgsafemath_core::exp_certified(-diff)
-                    * (1.0 + rgsafemath_core::exp_certified(-2.0 * a))
-                    * (1.0 + rgsafemath_core::exp_certified(-2.0 * b))
-                    / denom
-            }
-            HillSector::OddDirichlet => {
-                rgsafemath_core::exp_certified(-diff)
-                    * (1.0 - rgsafemath_core::exp_certified(-2.0 * a))
-                    * (1.0 - rgsafemath_core::exp_certified(-2.0 * b))
-                    / denom
-            }
-        }
-    };
 
     // Precompute the D discrete and continuum Green's matrices in parallel across modes α ∈ 0..D.
     let (g_disc, g_cont): (Vec<Array2<f64>>, Vec<Array2<f64>>) = pool.install(|| {
@@ -1468,7 +1466,13 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
                         }
                         g_na[(m, n)] = s;
                         g_na[(n, m)] = s;
-                        let val = eval_g0(omega, tau_nodes[m], tau_nodes[n]);
+                        let val = free_green(
+                            config.sector,
+                            omega,
+                            half_period,
+                            tau_nodes[m],
+                            tau_nodes[n],
+                        );
                         g_0a[(m, n)] = val;
                         g_0a[(n, m)] = val;
                     }
@@ -1491,26 +1495,17 @@ pub fn chirped_cosine_hill_hpc_with_backend<P: Pes + Clone + Send + Sync>(
     let mut trace_continuum = 0.0;
     for alpha in 0..dof {
         let omega = ref_evals[alpha].sqrt();
-        let t_tot = omega * half_period;
-        let denom = 2.0 * omega * (1.0 - rgsafemath_core::exp_certified(-2.0 * t_tot));
         let mut integrand = vec![0.0; m_nodes];
         let mut trap = 0.0;
         for m in 0..m_nodes {
             let dw_aa = dw_proj[m][(alpha, alpha)];
-            let a = omega * tau_nodes[m];
-            let b = omega * (half_period - tau_nodes[m]).max(0.0);
-            let g0_diag = match config.sector {
-                HillSector::EvenNeumann => {
-                    (1.0 + rgsafemath_core::exp_certified(-2.0 * a))
-                        * (1.0 + rgsafemath_core::exp_certified(-2.0 * b))
-                        / denom
-                }
-                HillSector::OddDirichlet => {
-                    (1.0 - rgsafemath_core::exp_certified(-2.0 * a))
-                        * (1.0 - rgsafemath_core::exp_certified(-2.0 * b))
-                        / denom
-                }
-            };
+            let g0_diag = free_green(
+                config.sector,
+                omega,
+                half_period,
+                tau_nodes[m],
+                tau_nodes[m],
+            );
             let val = jac_nodes[m] * g0_diag * dw_aa;
             integrand[m] = val;
             trap += weights[m] * val;
@@ -2304,6 +2299,45 @@ mod tests {
             );
             assert_eq!(res.hill.negative_modes, baseline.negative_modes);
         }
+    }
+
+    #[test]
+    fn a_soft_reference_mode_matches_the_serial_trace_bit_for_bit() {
+        let _blas = blas_thread_count_guard();
+        let n_modes = 16;
+        // A path at rest on the barrier top q = 0, where the Hessian is -2.
+        let c_modes = vec![0.0; n_modes];
+        let hessians = vec![Array2::from_elem((1, 1), -2.0); 2 * n_modes + 1];
+        let omega = 1e-9_f64;
+        let ref_h = Array2::from_elem((1, 1), omega * omega);
+        let cfg = ChirpedHillConfig::new(
+            ChirpSchedule::Uniform { half_period: 8.0 },
+            HillSector::OddDirichlet,
+            n_modes,
+        )
+        .with_expected_negative_modes(None);
+        let serial = chirped_cosine_hill(&cfg, &hessians, ref_h.view()).unwrap();
+        let mut pes = PoeschlTeller1D { omega_ref: 2.0 };
+        let hpc = chirped_cosine_hill_hpc(
+            &cfg,
+            &c_modes,
+            &[1.0],
+            ref_h.view(),
+            &mut pes,
+            &MpiComm::serial(),
+            &HpcThreadPool::new(2).unwrap(),
+        )
+        .unwrap()
+        .hill;
+        // The trace of a constant ΔW over τ(T − τ)/T is ΔW T²/6.
+        let exact = -2.0 * 64.0 / 6.0;
+        assert!((hpc.trace_continuum / exact - 1.0).abs() < 1e-13);
+        assert_eq!(
+            hpc.trace_continuum.to_bits(),
+            serial.trace_continuum.to_bits()
+        );
+        // The two sum the rows of the squared trace in a different order.
+        assert!((hpc.trace_sq_continuum / serial.trace_sq_continuum - 1.0).abs() < 1e-14);
     }
 
     #[test]

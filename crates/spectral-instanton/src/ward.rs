@@ -21,6 +21,8 @@
 //! field), pass `include_rotations = false` to complete only the three
 //! translation columns.
 
+use rgsafemath_core::blue_norm2;
+
 use crate::error::SiError;
 use crate::linalg;
 use crate::pes::Pes;
@@ -199,8 +201,8 @@ fn cross_axis(axis: usize, v: [f64; 3]) -> [f64; 3] {
 /// The numerical rank of the rigid generator matrix `T` is checked against the
 /// binary64 singular-value error scale `d · ε · σ_max(T)` and reconciled with
 /// [`cartesian_rigid_symmetry`] (or [`periodic_rigid_symmetry`] when
-/// `include_rotations` is `false`). Any degenerate or rank-ambiguous geometry
-/// is refused rather than silently thresholded.
+/// `include_rotations` is `false`), which leaves out the rotation of a linear molecule about
+/// its line. Any other degenerate geometry is refused rather than silently thresholded.
 pub fn ward_rigid_basis(
     x: &[f64],
     gradient: &[f64],
@@ -253,9 +255,10 @@ pub fn ward_rigid_basis(
     if s_vals.is_empty() || !(s_vals[0].is_finite() && s_vals[0] > 0.0) {
         return Err(SiError::Degenerate);
     }
+    // A linear molecule may have atoms next to its line, and then a small sixth value too.
     let tol = f64::EPSILON * (d as f64) * s_vals[0];
     let numerical_rank = s_vals.iter().take_while(|&&sv| sv > tol).count();
-    if numerical_rank != expected_rank || expected_rank == 0 || expected_rank > s_vals.len() {
+    if numerical_rank < expected_rank || expected_rank == 0 {
         return Err(SiError::runtime(format!(
             "Ward rigid generator rank {numerical_rank} disagrees with certified rigid rank {expected_rank}"
         )));
@@ -344,7 +347,14 @@ pub fn ward_project_hessian(
     let basis = ward_rigid_basis(x, &vec![0.0; d], masses, true)?;
     let root: Vec<f64> = masses.iter().map(|m| m.sqrt()).collect();
     let mut force: Vec<f64> = gradient.iter().zip(&root).map(|(g, s)| g / s).collect();
+    let given = blue_norm2(&force);
+    // Once more takes out what rounding leaves of a net force above the rest. Without a rest
+    // there is no force.
     linalg::project_out(&basis.u, d, basis.rank, &mut force);
+    linalg::project_out(&basis.u, d, basis.rank, &mut force);
+    if blue_norm2(&force) <= d as f64 * linalg::EPS * given {
+        force.fill(0.0);
+    }
     let internal: Vec<f64> = force.iter().zip(&root).map(|(f, s)| f * s).collect();
     let columns = basis.columns(&internal, masses)?;
     let mut weighted = hessian.to_vec();
@@ -754,6 +764,29 @@ mod tests {
         ]
     }
 
+    /// All of the force moves the molecule, and rounding leaves a little more.
+    #[test]
+    fn a_net_force_alone_leaves_the_rigid_directions_without_curvature() {
+        let x = [
+            0.0, 0.0, 0.1, 1.4, 0.3, -0.9, -1.5, 0.2, -0.8, 0.4, 2.1, 0.7,
+        ];
+        let masses: Vec<f64> = [15.999, 1.008, 12.011, 1.008]
+            .iter()
+            .flat_map(|mass| [mass * 1822.888; 3])
+            .collect();
+        let force: Vec<f64> = masses
+            .iter()
+            .zip([0.3, -0.7, 0.2].iter().cycle())
+            .map(|(mass, along)| 1e-5 * mass * along)
+            .collect();
+        let hessian: Vec<f64> = (0..144)
+            .map(|cell| if cell % 13 == 0 { 0.3 } else { 0.0 })
+            .collect();
+        let still = ward_project_hessian(&x, &[0.0; 12], &masses, &hessian).unwrap();
+        let pushed = ward_project_hessian(&x, &force, &masses, &hessian).unwrap();
+        assert!(frob_diff(&still, &pushed) < 1e-12);
+    }
+
     #[test]
     fn ward_completion_recovers_64_nonstationary_molecules_and_is_se3_equivariant() {
         let mut rng = Lcg(784113);
@@ -884,6 +917,27 @@ mod tests {
             min_wrong_if_zeroed > 1.0e-3,
             "zeroing rigid columns unexpectedly small: {min_wrong_if_zeroed:.3e}"
         );
+    }
+
+    #[test]
+    fn a_linear_molecule_that_is_bent_by_rounding_has_two_rotations() {
+        let masses = [6.0, 6.0, 6.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0].map(|mass| 1822.9 * mass);
+        for bend in [0.0, 1e-15, 1e-13, 1e-11] {
+            let x = [0.0, bend, 0.0, bend, 0.0, 5.8, 0.0, 0.0, 4.1];
+            let basis = ward_rigid_basis(&x, &[0.0; 9], &masses, true).expect("linear");
+            assert_eq!(basis.rank, 5, "{bend}");
+            assert_eq!((basis.u.len(), basis.q.len()), (9 * 5, 9 * 4));
+        }
+        // Far from the origin the centre of mass has a larger rounding error, and a larger bend
+        // is still a straight molecule.
+        for bend in [1e-7, 1e-6] {
+            let x = [100.0, 0.0, 0.0, 100.0 + bend, 0.0, 5.8, 100.0, 0.0, 4.1];
+            let basis = ward_rigid_basis(&x, &[0.0; 9], &masses, true).expect("linear and far");
+            assert_eq!(basis.rank, 5, "{bend}");
+        }
+        let x = [0.0, 0.0, 0.0, 1e-3, 0.0, 5.8, 0.0, 0.0, 4.1];
+        let basis = ward_rigid_basis(&x, &[0.0; 9], &masses, true).expect("bent");
+        assert_eq!(basis.rank, 6);
     }
 
     #[test]

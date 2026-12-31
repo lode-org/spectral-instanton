@@ -1,10 +1,19 @@
-#+TITLE: GPRidge Curvature Surrogate (ABI 1.18–1.26)
+#+TITLE: GPRidge Curvature Surrogate
 #+OPTIONS: toc:nil num:nil
 
 When enabled via =--features gpridge=, =spectral-instanton= loads =libgpridge.so= dynamically at runtime (via =GPR_CAPI= or an explicit path passed to =GpCurvaturePes::new=) with no compile-time link dependency on =TheochemUI/gpridge=. Every energy-and-gradient observation returned by the physical =Pes= oracle is stored in an exact-bit archive, and the Gaussian process models the anharmonic residual around the true quadratic expansion at the saddle so that curvature falls back smoothly to the exact saddle Hessian far from training points. Laude, Calderini, Tew and Richardson, Faraday Discuss. 212, 237 (2018), doi:10.1039/c8fd00085a, find instantons on such a process, which there also learns Hessians. The kernel takes the inverse distances of the atoms (Koistinen, Ásgeirsson, Vehtari and Jónsson, J. Chem. Theory Comput. 15, 6738 (2019), doi:10.1021/acs.jctc.9b00692).
 
-* C ABI 1.18--1.26 Contract
-=crates/spectral-instanton/src/gpridge.rs= matches the =TheochemUI/gpridge= C ABI (=gpr/capi/gpr_optim_c.h=) across versions =1.18= through =1.26=. An older library is refused:
+* Versions of gpridge
+The library says its C ABI (=gpr/capi/gpridge_c.h=) when it is loaded, before the first force. A version that is not in this table is refused with a message that names the ones that work.
+
+| Used for             | C ABI           | gpridge releases                          |
+|----------------------+-----------------+-------------------------------------------|
+| =kind = "gpridge"=   | 1.18--1.30, 2.0 | 1.0.0 to 2.2.0                            |
+| =[surrogate]=        | 1.30, 2.0       | 2.0.0 to 2.2.0 (1.30 is in no release)    |
+
+C ABI 2.0 removed three functions of 1.30 that this crate doesn't call. The functions, structures and constants that it uses are the same in both.
+
+* What the curvature uses
 
 - *=GprModelConfig::use_hssvd_backend= (ABI 1.18+)*: selects the posterior linear solver (=0= = library default, =1= = HS-SVD, =2= = Cholesky). Select =2= (Cholesky) when enabling =RefitPolicy::Judged= or exact curvature trace variance queries.
 - *=GpCurvaturePes::hessian_batch= (=gpr_model_mean_hessian_batch_checked=, ABI 1.20--1.26)*: 11-argument checked batch entry point returning the posterior-mean Hessian plus the saddle Hessian across =n= geometries in one call, agreeing with per-point =GpCurvaturePes::hessian= to IEEE-754 machine precision (=0.000e0= max discrepancy on the synthetic dimer benchmark).

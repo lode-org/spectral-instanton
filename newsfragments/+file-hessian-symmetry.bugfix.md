@@ -1,0 +1,1 @@
+`spectral-instanton` refuses a Hessian file with zeros in place of one triangle, or with another large asymmetry. This holds for the `quadratic` surfaces of `golden-rule` and for `saddle_hessian` of `kind = "gpridge"`. Before, `golden-rule` gave a rate without a warning, and for the shipped example it was 0.88 to 1.75 times the right one.

@@ -497,8 +497,10 @@ fn mode_error<R, P>(
         hop: &solved.rate.hop,
         tau: solved.rate.tau,
         action: solved.rate.action,
-        tau_curvature: solved.rate.tau_curvature,
+        time: solved.rate.tau_curvature.into(),
+        beside_stop: false,
         nodes: &nodes,
+        shares: &[vec![1.0], vec![1.0]],
         samples: &samples,
         hessians: &hessians,
         clock: &clock,
@@ -2678,8 +2680,11 @@ pub(crate) mod tests {
             u - epsilon / gamma
         };
         for _ in 0..40 {
-            let residual = z.cosh() - z.sinh() / u.tanh() - target;
-            let slope = z.sinh() - z.cosh() / u.tanh();
+            let residual = rgsafemath_core::cosh_certified(z)
+                - rgsafemath_core::sinh_certified(z) / rgsafemath_core::tanh_certified(u)
+                - target;
+            let slope = rgsafemath_core::sinh_certified(z)
+                - rgsafemath_core::cosh_certified(z) / rgsafemath_core::tanh_certified(u);
             assert!(slope.abs() > 1e-14, "stationary-phase slope vanished");
             let next = z - residual / slope;
             if (next - z).abs() <= 1e-14 * (1.0 + z.abs()) {
@@ -2689,14 +2694,22 @@ pub(crate) mod tests {
             z = next;
         }
         let tau1 = z / omega;
-        let action = -epsilon * tau1 + gamma * ((1.0 - z.cosh()) / u.tanh() + z.sinh());
-        let curvature = gamma * omega * omega * (z.sinh() - z.cosh() / u.tanh());
+        let action = -epsilon * tau1
+            + gamma
+                * ((1.0 - rgsafemath_core::cosh_certified(z)) / rgsafemath_core::tanh_certified(u)
+                    + rgsafemath_core::sinh_certified(z));
+        let curvature = gamma
+            * omega
+            * omega
+            * (rgsafemath_core::sinh_certified(z)
+                - rgsafemath_core::cosh_certified(z) / rgsafemath_core::tanh_certified(u));
         assert!(curvature < 0.0, "spin-boson curvature {curvature}");
         let rate = delta * delta / (hbar * hbar)
             * (2.0 * PI * hbar / -curvature).sqrt()
-            * (-action / hbar).exp();
-        let hop = -xi * (0.5 * omega * (period - 2.0 * tau1)).sinh() / u.sinh();
-        let log_z = -(2.0 * u.sinh()).ln();
+            * rgsafemath_core::exp_certified(-action / hbar);
+        let hop = -xi * rgsafemath_core::sinh_certified(0.5 * omega * (period - 2.0 * tau1))
+            / rgsafemath_core::sinh_certified(u);
+        let log_z = -rgsafemath_core::ln_certified(2.0 * rgsafemath_core::sinh_certified(u));
         SpinExact {
             rate,
             bar: 32.0 * f64::EPSILON * rate.abs(),
@@ -2715,7 +2728,7 @@ pub(crate) mod tests {
             let s = (i as f64 + 0.5) / n as f64;
             let y = path(s);
             for (mode, slot) in coeff.iter_mut().enumerate() {
-                *slot += y * ((mode as f64 + 0.5) * PI * s).sin();
+                *slot += y * rgsafemath_core::sin_certified((mode as f64 + 0.5) * PI * s);
             }
         }
         for value in &mut coeff {
@@ -2737,10 +2750,14 @@ pub(crate) mod tests {
         let alpha0 = 0.5 * omega * tau0;
         let alpha1 = 0.5 * omega * tau1;
         let c0 = project(modes, |s| {
-            -xi + (hop + xi) * (alpha0 * (1.0 - s)).cosh() / alpha0.cosh() - hop
+            -xi + (hop + xi) * rgsafemath_core::cosh_certified(alpha0 * (1.0 - s))
+                / rgsafemath_core::cosh_certified(alpha0)
+                - hop
         });
         let c1 = project(modes, |s| {
-            xi + (hop - xi) * (alpha1 * (1.0 - s)).cosh() / alpha1.cosh() - hop
+            xi + (hop - xi) * rgsafemath_core::cosh_certified(alpha1 * (1.0 - s))
+                / rgsafemath_core::cosh_certified(alpha1)
+                - hop
         });
         GoldenSeed {
             hop: vec![hop],
@@ -2818,7 +2835,7 @@ pub(crate) mod tests {
             got.tau_curvature,
             exact.curvature
         );
-        let z = exact.log_z.exp();
+        let z = rgsafemath_core::exp_certified(exact.log_z);
         assert!(
             (got.van_vleck - z * z).abs() <= 1.0e-6 * z * z,
             "{}",
@@ -2921,7 +2938,10 @@ pub(crate) mod tests {
             let mut pair = spin_pair(1.0, 1.0, 1.0, 0.0, delta, 1.0, beta);
             let got = golden_rule_rate(&mut pair, &seed, &options).expect("rate");
             assert_matches(&got, &exact);
-            let marcus = delta * delta * (PI * beta / lambda).sqrt() * (-beta * lambda / 4.0).exp();
+            let marcus = delta
+                * delta
+                * (PI * beta / lambda).sqrt()
+                * rgsafemath_core::exp_certified(-beta * lambda / 4.0);
             let rel = (got.rate - marcus).abs() / marcus;
             assert!(rel < previous, "relative Marcus gap {rel} did not fall");
             previous = rel;
@@ -3232,7 +3252,9 @@ pub(crate) mod tests {
         let mut shifted = exact;
         let period = 4.0;
         shifted.tau0 = 1.2;
-        shifted.hop = -(0.5 * (period - 2.0 * (period - shifted.tau0))).sinh() / 2.0_f64.sinh();
+        shifted.hop =
+            -rgsafemath_core::sinh_certified(0.5 * (period - 2.0 * (period - shifted.tau0)))
+                / rgsafemath_core::sinh_certified(2.0_f64);
         let seed = harmonic_seed(&shifted, modes, 1.0, 1.0, period);
         let err = golden_rule_rate(&mut pair, &seed, &options).expect_err("tau");
         assert!(
@@ -3616,7 +3638,11 @@ pub(crate) mod tests {
         }
 
         fn logu(&mut self, a: f64, b: f64) -> f64 {
-            (a.ln() + (b.ln() - a.ln()) * self.uni()).exp()
+            rgsafemath_core::exp_certified(
+                rgsafemath_core::ln_certified(a)
+                    + (rgsafemath_core::ln_certified(b) - rgsafemath_core::ln_certified(a))
+                        * self.uni(),
+            )
         }
 
         fn int(&mut self, a: usize, b: usize) -> usize {
@@ -3653,7 +3679,8 @@ pub(crate) mod tests {
             let amp = sign * rng.logu(1.0e-8, 10.0);
             let power = rng.range(0.5, 5.0);
             let samples = tail_samples(n, |q| {
-                1.0 - (q.powi(-3) * (1.0 + beta / q) + amp * q.powf(-power))
+                1.0 - (q.powi(-3) * (1.0 + beta / q)
+                    + amp * rgsafemath_core::pow_certified(q, -power))
             });
             if let Ok((rate, gap)) = super::certify_mode_tail(n, &samples, &[0.0; 5]) {
                 ok += 1;
@@ -3687,7 +3714,9 @@ pub(crate) mod tests {
             let a2 = sign(&mut rng) * rng.logu(1.0e-8, 10.0);
             let p2 = rng.range(0.5, 6.0);
             let samples = tail_samples(n, |q| {
-                1.0 - (q.powi(-3) * (1.0 + beta / q) + a1 * q.powf(-p1) + a2 * q.powf(-p2))
+                1.0 - (q.powi(-3) * (1.0 + beta / q)
+                    + a1 * rgsafemath_core::pow_certified(q, -p1)
+                    + a2 * rgsafemath_core::pow_certified(q, -p2))
             });
             if let Ok((rate, gap)) = super::certify_mode_tail(n, &samples, &[0.0; 5]) {
                 ok += 1;
@@ -3715,7 +3744,9 @@ pub(crate) mod tests {
                 let beta = -1.5 + 0.1 * ib as f64;
                 for ic in 0..=200 {
                     for sign in [-1.0, 1.0] {
-                        let coeff = sign * 1.0e-7 * 10f64.powf(ic as f64 * 4.0 / 200.0);
+                        let coeff = sign
+                            * 1.0e-7
+                            * rgsafemath_core::pow_certified(10f64, ic as f64 * 4.0 / 200.0);
                         let samples =
                             tail_samples(n, |q| 1.0 - (q.powi(-3) * (1.0 + beta / q) + coeff / q));
                         if let Ok((rate, gap)) = super::certify_mode_tail(n, &samples, &[0.0; 5]) {
@@ -3745,7 +3776,9 @@ pub(crate) mod tests {
         ];
         for (n, beta, a1, p1, a2, p2) in plants {
             let samples = tail_samples(n, |q| {
-                1.0 - (q.powi(-3) * (1.0 + beta / q) + a1 * q.powf(-p1) + a2 * q.powf(-p2))
+                1.0 - (q.powi(-3) * (1.0 + beta / q)
+                    + a1 * rgsafemath_core::pow_certified(q, -p1)
+                    + a2 * rgsafemath_core::pow_certified(q, -p2))
             });
             match super::certify_mode_tail(n, &samples, &[0.0; 5]) {
                 Ok((rate, gap)) => assert!(

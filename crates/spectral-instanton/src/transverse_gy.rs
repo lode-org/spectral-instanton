@@ -324,7 +324,7 @@ fn orthonormalise_precise(
                 "a propagated fluctuation column collapsed",
             ));
         }
-        let ln_norm = norm.ln();
+        let ln_norm = rgsafemath_core::ln_certified(norm);
         if !precise(ln_norm).is_finite() {
             return Err(SiError::NonFinite {
                 quantity: std::borrow::Cow::Borrowed("frame log determinant"),
@@ -827,7 +827,7 @@ fn lu_logabs_signed_precise(a: &[TwoFloat], n: usize) -> Result<(TwoFloat, i8, f
             ));
         }
         let sgn = if precise(a[0]) >= 0.0 { 1 } else { -1 };
-        return Ok((mag.ln(), sgn, 1.0));
+        return Ok((rgsafemath_core::ln_certified(mag), sgn, 1.0));
     }
     let mut m = a.to_vec();
     let mut sgn: i8 = 1;
@@ -857,7 +857,7 @@ fn lu_logabs_signed_precise(a: &[TwoFloat], n: usize) -> Result<(TwoFloat, i8, f
         if precise(diag) < 0.0 {
             sgn = -sgn;
         }
-        logabs += diag.abs().ln();
+        logabs += rgsafemath_core::ln_certified(diag.abs());
         for row in (col + 1)..n {
             let factor = m[row * n + col] / diag;
             for c in col..n {

@@ -10,10 +10,17 @@ imports the Rust crate.
 
 import json
 import math
+import sys
 
-import mpmath as mp
-import numpy as np
-from scipy.special import eval_genlaguerre, eval_hermite
+try:
+    import mpmath as mp
+    import numpy as np
+    from scipy.special import eval_genlaguerre, eval_hermite
+except ModuleNotFoundError as missing:
+    sys.exit(
+        f"python3 has no module {missing.name}. The golden-rule test needs mpmath, numpy "
+        "and scipy, for example from `python3 -m pip install mpmath numpy scipy`."
+    )
 
 mp.mp.dps = 18
 

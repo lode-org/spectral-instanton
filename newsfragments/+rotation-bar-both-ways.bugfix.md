@@ -1,0 +1,1 @@
+The part `coordinate` in the bar of a rate with the integral over an internal rotation no longer depends on how the molecule is turned or on the order of its atoms. It is now the larger of two changes, and was too small by up to 39 times in the tests.

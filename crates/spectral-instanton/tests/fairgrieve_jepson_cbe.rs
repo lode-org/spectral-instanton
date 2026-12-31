@@ -58,7 +58,7 @@ fn fairgrieve_jepson_agrees_with_cbe_150k_and_100k_in_referee_intervals() {
         .expect("the Störmer path records a Neumann condition");
     assert!(fj_neumann < rem_neumann);
     assert!(
-        (11.4502260..=11.4502262).contains(&fj_150.log_kappa),
+        (11.4502300..=11.4502302).contains(&fj_150.log_kappa),
         "150 K ln kappa {}",
         fj_150.log_kappa
     );
@@ -69,7 +69,7 @@ fn fairgrieve_jepson_agrees_with_cbe_150k_and_100k_in_referee_intervals() {
     assert_eq!(fj_100.index_one_count, 1);
     assert!(fj_100.morse_kink_schur > 0.0);
     assert!(
-        (28.5439038..=28.5439040).contains(&fj_100.log_kappa),
+        (28.5439126..=28.5439128).contains(&fj_100.log_kappa),
         "100 K ln kappa {}",
         fj_100.log_kappa
     );

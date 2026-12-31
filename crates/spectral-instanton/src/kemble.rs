@@ -12,9 +12,10 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
 use ndarray::ArrayView1;
-use rgsaddle::{index_at, IndexCheck};
+use rgsaddle::IndexCheck;
 
 use crate::error::SiError;
+use crate::index::{settled_index, FreeMotion};
 use crate::linalg;
 use crate::pes::{DirectionalProduct, Pes};
 use crate::surface::PesPoint;
@@ -314,6 +315,10 @@ impl Mul<f64> for Rect {
 }
 
 /// Thermal `ln kappa` from a first-order saddle of `pes`.
+///
+/// A surface that declares a free molecule or a periodic cell with
+/// [`Pes::spatial_dimension`] and [`Pes::periodic`] has its translations and
+/// rotations left out when the index of the saddle is counted.
 pub fn kemble_ln_kappa<P: Pes + Send>(
     pes: P,
     query: KembleQuery<'_>,
@@ -386,10 +391,14 @@ fn model_from_surface<P: Pes + Send>(pes: P, query: &KembleQuery<'_>) -> Result<
         }
     }
     let (inv_sqrt_point, inv_sqrt) = inv_sqrts(query.masses)?;
+    let motion = FreeMotion::declared(pes.spatial_dimension(), pes.periodic());
     let point = PesPoint::new(pes);
-    let check = IndexCheck::first_order().with_lowest(n);
-    let report = index_at(&point, ArrayView1::from(query.coordinate), check)
-        .map_err(|err| SiError::runtime(format!("rgsaddle index: {err}")))?;
+    let report = settled_index(
+        &point,
+        ArrayView1::from(query.coordinate),
+        IndexCheck::first_order(),
+        motion,
+    )?;
     if report.negative != 1 {
         return Err(SiError::Index {
             expected: 1,

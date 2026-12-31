@@ -1,0 +1,1 @@
+The bar of a rate constant holds the energy that two charged reactants still have between them at ``separation_angstrom``. Their relaxation pushed them apart from there, or pulled them together, and the bar was up to 15 % too small for reactants of like charge.

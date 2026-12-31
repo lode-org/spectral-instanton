@@ -1,0 +1,1 @@
+The two-panel golden-rule solver finds its path from a crude start: a search along the time on the reactant comes before the Newton iteration. The `golden-rule` command gives a rate for the example bath at 120 K and below, for a driving force equal to the reorganization energy, and for larger ones. It repeats a calculation that is too coarse with more path elements.

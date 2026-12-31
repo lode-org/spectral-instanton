@@ -372,11 +372,19 @@ impl<'a, P: Pes> MemoPes<'a, P> {
     }
 }
 
-impl<P: Pes> Pes for MemoPes<'_, P> {
-    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+impl<P: Pes> MemoPes<'_, P> {
+    /// The values from memory, with `ask` for the points that are not in it.
+    fn remembered(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+        ask: impl FnOnce(&mut P, &[f64], usize, u8) -> Result<PesDeriv, SiError>,
+    ) -> Result<PesDeriv, SiError> {
         if deriv >= 2 {
             self.forwarded += n_geom as u64;
-            return self.inner.evaluate(xs, n_geom, n_dof, deriv);
+            return ask(self.inner, xs, n_geom, deriv);
         }
         let key = |row: &[f64]| -> Vec<u64> { row.iter().map(|v| v.to_bits()).collect() };
         let mut missing = Vec::new();
@@ -392,10 +400,10 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
         if !missing_rows.is_empty() {
             let m = missing_rows.len();
             self.forwarded += m as u64;
-            let got = self.inner.evaluate(&missing, m, n_dof, 1);
-            let gradient = got
-                .gradient
-                .expect("MemoPes: the surface answered deriv 1 without a gradient");
+            let got = ask(self.inner, &missing, m, 1)?;
+            let gradient = got.gradient.ok_or_else(|| {
+                SiError::runtime("MemoPes: the surface answered deriv 1 without a gradient")
+            })?;
             for (j, row) in missing.chunks(n_dof).enumerate() {
                 self.seen.insert(
                     key(row),
@@ -410,11 +418,183 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
             energy.push(*e);
             gradient.extend_from_slice(g);
         }
-        PesDeriv {
+        Ok(PesDeriv {
             energy,
             gradient: if deriv >= 1 { Some(gradient) } else { None },
             hessian: None,
-        }
+        })
+    }
+}
+
+#[deny(clippy::missing_trait_methods)]
+impl<P: Pes> Pes for MemoPes<'_, P> {
+    fn evaluate(&mut self, xs: &[f64], n_geom: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+        self.remembered(xs, n_geom, n_dof, deriv, |inner, xs, n_geom, deriv| {
+            Ok(inner.evaluate(xs, n_geom, n_dof, deriv))
+        })
+        .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn try_evaluate(
+        &mut self,
+        xs: &[f64],
+        n_geom: usize,
+        n_dof: usize,
+        deriv: u8,
+    ) -> Result<PesDeriv, SiError> {
+        self.remembered(xs, n_geom, n_dof, deriv, |inner, xs, n_geom, deriv| {
+            inner.try_evaluate(xs, n_geom, n_dof, deriv)
+        })
+    }
+
+    fn settled(&mut self, x: &[f64]) -> Result<(f64, Vec<f64>), SiError> {
+        self.inner.settled(x)
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        self.inner.product(x, v)
+    }
+
+    fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.inner.independent_product(x, v)
+    }
+
+    fn check_orbit(&mut self, at: &dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> {
+        self.inner.check_orbit(at)
+    }
+
+    fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
+        self.inner.lengthen_steps(x, v)
+    }
+
+    fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
+        self.inner.shorten_a_mixed_step()
+    }
+
+    fn product_step(&self) -> Option<f64> {
+        self.inner.product_step()
+    }
+
+    fn whole_hessian(&mut self, x: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
+        self.inner.whole_hessian(x)
+    }
+
+    fn products(
+        &mut self,
+        points: &[f64],
+        directions: &[f64],
+        n_points: usize,
+        n_dof: usize,
+        n_directions: usize,
+    ) -> Result<Vec<f64>, SiError> {
+        self.inner
+            .products(points, directions, n_points, n_dof, n_directions)
+    }
+
+    fn expect_products(&mut self, pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>) -> bool {
+        self.inner.expect_products(pairs)
+    }
+
+    fn expect_independent_products(
+        &mut self,
+        pairs: &mut dyn Iterator<Item = (Vec<f64>, Vec<f64>)>,
+    ) -> bool {
+        self.inner.expect_independent_products(pairs)
+    }
+
+    fn energies_of_product(&mut self) -> Vec<[f64; 3]> {
+        self.inner.energies_of_product()
+    }
+
+    fn redraw_noise(&mut self, draw: u64) -> bool {
+        self.inner.redraw_noise(draw)
+    }
+
+    fn measure_again(&mut self) {
+        self.inner.measure_again();
+    }
+
+    fn expect_hessians(
+        &mut self,
+        points: &mut dyn Iterator<Item = (f64, Result<Vec<f64>, SiError>)>,
+        half: f64,
+    ) -> Result<(), SiError> {
+        self.inner.expect_hessians(points, half)
+    }
+
+    fn expect_jumps(&mut self, jumps: &[(f64, f64)]) {
+        self.inner.expect_jumps(jumps);
+    }
+
+    fn noise_is_open(&self) -> bool {
+        self.inner.noise_is_open()
+    }
+
+    fn products_are_smooth(&self) -> bool {
+        self.inner.products_are_smooth()
+    }
+
+    fn product_noise(&self) -> Option<f64> {
+        self.inner.product_noise()
+    }
+
+    fn charge_noise(&mut self, noise: f64) {
+        self.inner.charge_noise(noise);
+    }
+
+    fn curvature_without_surface_calls(&self) -> bool {
+        self.inner.curvature_without_surface_calls()
+    }
+
+    fn curvature_depends_on_phase(&self) -> bool {
+        self.inner.curvature_depends_on_phase()
+    }
+
+    fn values_without_surface_calls(&self) -> bool {
+        self.inner.values_without_surface_calls()
+    }
+
+    fn enclosed_product(
+        &mut self,
+        x: &[maryada::Interval],
+        v: &[maryada::Interval],
+    ) -> Result<crate::pes::EnclosedProduct, SiError> {
+        self.inner.enclosed_product(x, v)
+    }
+
+    fn taylor_jet(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        order: usize,
+    ) -> Result<Vec<maryada::Interval>, crate::pes::TaylorRefusal> {
+        self.inner.taylor_jet(x, v, order)
+    }
+
+    fn generation(&self) -> u64 {
+        self.inner.generation()
+    }
+
+    fn linear_product(&self) -> bool {
+        self.inner.linear_product()
+    }
+
+    fn certified_bernstein_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        self.inner.certified_bernstein_hessian_bound(orbit)
+    }
+
+    fn certified_real_hessian_bound(
+        &mut self,
+        orbit: &crate::pes::BernsteinOrbit<'_>,
+    ) -> Result<f64, SiError> {
+        self.inner.certified_real_hessian_bound(orbit)
+    }
+
+    fn coupled_well_mpfr_v0(&self) -> Result<f64, SiError> {
+        self.inner.coupled_well_mpfr_v0()
     }
 
     fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
@@ -1293,6 +1473,7 @@ fn is_recorded_refusal(error: &SiError) -> bool {
         error,
         SiError::Runtime(_)
             | SiError::Continuation(_)
+            | SiError::ColdContinuation(_)
             | SiError::Coarse(_)
             | SiError::Resumed(_)
             | SiError::Index { .. }
@@ -1369,7 +1550,7 @@ fn validation_pass<O: Pes>(
 mod tests {
     use super::*;
     use crate::doublewell::CoupledWell;
-    use crate::error::SectorRefusal;
+    use crate::error::{ContinuationFailure, SectorRefusal};
 
     #[test]
     fn a_sector_refusal_is_recorded_like_the_runtime_refusal_it_replaced() {
@@ -1394,6 +1575,16 @@ mod tests {
             }
         )));
         assert!(!is_recorded_refusal(&SiError::value("a bad input")));
+    }
+
+    #[test]
+    fn a_cold_branch_refusal_is_recorded() {
+        let failure = ContinuationFailure::StepBelowBranchResolution {
+            step: 1.25e-19,
+            beta: 2.1e3,
+            cosines: 96,
+        };
+        assert!(is_recorded_refusal(&SiError::ColdContinuation(failure)));
     }
 
     fn plane_chart() -> LinearChart {

@@ -1,0 +1,30 @@
+schema_version = 1
+temperatures = [300.0, 250.0, 200.0]
+
+[system]
+name = "H + CH4 CBE"
+geometry = "../geometries/h-ch4-cbe.xyz"
+masses_amu = [1.00794, 12.0107, 1.00794, 1.00794, 1.00794, 1.00794]
+molecule = true
+
+[pes]
+kind = "cbe"
+library = "../../../../build/libcbe.so"
+
+[rate_constant]
+saddle_symmetry_number = 3        # C3v
+saddle_electronic_degeneracy = 2  # doublet
+
+[[rate_constant.reactants]]
+name = "H"
+atoms = [5]
+electronic_degeneracy = 2
+
+[[rate_constant.reactants]]
+name = "CH4"
+atoms = [0, 1, 2, 3, 4]
+symmetry_number = 12              # Td
+electronic_degeneracy = 1
+
+[output]
+format = "text"

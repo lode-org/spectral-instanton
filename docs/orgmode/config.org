@@ -10,16 +10,205 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 |------------------+----------------------------------+----------------+-----------------------------------------------------------------------------|
 | =schema_version= | integer                          | =1=            | Must be =1=.                                                                |
 | =temperatures=   | array of numbers                 | required       | Temperatures in kelvin. Must be non-empty; every value positive and finite. |
+| =route=          | ="chirped"= or ="uniform"=       | ="chirped"=    | How the orbit is laid out in imaginary time. See below.                     |
+| =orbit=          | ="direct"= or ="interpolated"=   | see below      | Where the Hessians that steer the search of the orbit come from. See below. |
+| =determinant=    | ="direct"= or ="interpolated"=   | ="direct"=     | Where the Hessians of the fluctuation determinant come from. See below.     |
 | =strictness=     | ="production"= or ="certified"=  | ="production"= | ="certified"= tightens the orbit and determinant checks.                    |
+| =target=         | number                           | =1e-4=, =1e-2= with =[surrogate]= | Largest error of =ln κ= that you accept. See below.      |
+| =uniform=        | boolean                          | see below      | Give the rate that holds through the crossover temperature. See below.      |
 | =kb_convention=  | ="codata2018"= or ="pre_codata"= | ="codata2018"= | Which Boltzmann constant turns a temperature into =β=. See below.           |
 | =[system]=       | table                            | required       | What is being computed.                                                     |
 | =[pes]=          | table                            | required       | The potential energy surface.                                               |
 | =[output]=       | table                            | none           | Default output format and path.                                             |
+| =bend_integral=  | boolean                          | see below      | Integrate the rate over a soft, doubly degenerate bend of the orbit.        |
+| =direction_integral= | boolean                      | see below      | Integrate the rate over a single soft direction across the orbit.           |
+| =[internal_rotation]= | table                       | none           | Integrate the rate over a hindered internal rotation. See below.            |
+| =[rate_constant]= | table                            | none           | The reactants of an absolute rate constant. See below.                      |
+| =[anharmonic]=    | table                            | none           | First-order anharmonic correction of the rate. See below.                   |
+| =reactant_level_hartree=| number                           | none           | Lowest level of the separate reactants. See below.                          |
+| =[surrogate]=    | table                            | none           | Learn the forces and Hessians of an expensive surface. See below.           |
 
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
+** =bend_integral=
+Without this key, a run with =kind = "cbe"= and =route = "chirped"= integrates over the bend only at the temperatures where the recommended rate needs it, and a run with any other surface or route does not. =true= integrates at every temperature below the crossover, and =false= at none. It can be set to =true= with =cbe=, =rgpot= and =potlibc=, for a free molecule whose straight orbit has a threefold axis. At and above the crossover the path rests at the saddle, and the integral over the bend there runs unless the key is =false= or the surface or route leaves the bend out by default. It takes some thousand Hessian-vector products.
+
+The integral takes some hundred thousand gradients and up to about two million Hessian-vector products per temperature. An estimate for about a hundredth of that decides whether it is needed, see [[file:output.org][=bend_estimate=]]. H + CH4 on the =cbe= surface takes about 11,000 gradient equivalents at 300 K without this key, with two for a product, and about 440,000 with =true=, and the recommended rate is the same. The integral is needed from about 130 K down. A row that goes without it says so where the bend matters. With =true= a row has the integrated rate also where the recommended one goes without it.
+
+Where the straight orbit is unstable against the bend, as on the =cbe= surface below 57.52 K, a run with =false= refuses the row. Above that temperature it gives a rate that can be far too high, with a =warning=. [[file:method.org][The method page]] has the formula and [[file:output.org][the output page]] the fields.
+
+Wherever the bend is integrated or estimated, the command also looks once for a resonance of the bend, which no orbit shows. That takes 100 gradients and about 750 products for H + CH4, and some ten seconds of its own. [[file:output.org][=resonance=]] has the fields. The same path has the lowest level on both sides of the barrier, and the recommended rate leaves out the energies below the higher one.
+
+** =direction_integral=
+Integrates the rate over the softest direction across the orbit where that direction is no pair of equal modes and its motion is not harmonic. The default is =true= with =route = "chirped"= on a =cbe=, =rgpot= or =potlibc= surface, without =[internal_rotation]=, =[anharmonic]= and =[surrogate]=. With another route =true= turns it on. It is refused with =[internal_rotation]=, with =[surrogate]=, because the places beside the orbit would ask the true surface, and with =[anharmonic]=, whose first order has this direction already.
+
+It acts below the crossover temperature only. Two places on each side of the orbit show whether the integral is needed, and the integral uses them again. Along the bend of H + CH4 such a look took 0.6 to 2.5 times the calls of the whole rate, and an integral 2.6 to 3.8 times. A row whose softest direction is stiff or one of a pair pays only for the curvature. That is 4 to 8 % more for H + CH4 on the =cbe= surface from 250 to 100 K, where the softest motion is a pair. With =false= only the curvature is taken, and a row whose direction is soft is =uncertain=, because nothing measures what it does. A row whose plain rate was refused gets only the curvature with either value. [[file:output.org][=soft_direction=]] has the fields and [[file:method.org][the method page]] the formula.
+
+** =[internal_rotation]=
+Names one part of a molecule that turns against the rest about a bond that forms or breaks. The rate is then integrated over the turn and printed beside the Gaussian rate. It needs a free nonlinear molecule on a =cbe=, =rgpot= or =potlibc= surface, and cannot be combined with =bend_integral=. With =route = "uniform"= an orbit that is unstable against the turn is refused; the chirped route integrates there too.
+
+| Key     | Type              | Meaning                                                                          |
+|---------+-------------------+----------------------------------------------------------------------------------|
+| =axis=  | array of 2 atoms  | The two ends of the axis.                                                        |
+| =rotor= | array of atoms    | The atoms that turn.                                                             |
+| =frame= | array of atoms    | The atoms they turn against. The angle is the mean over all rotor-frame pairs.   |
+
+Atoms are numbered from *zero* in the order of the geometry file. An atom on or near the axis, such as a hydrogen that is passed along it, must not be in =rotor= or =frame=. For OH + CH4 with the atoms H, C, H, H, H, O, H, where the first hydrogen is transferred:
+
+#+begin_src toml
+[internal_rotation]
+axis = [1, 5]
+rotor = [6]
+frame = [2, 3, 4]
+#+end_src
+
+The symmetry number of the turn is found, not given: it follows from the atoms of each group that a turn exchanges, and each exchange is tested on the surface. See [[file:method.org][the method page]].
+
+** =[surrogate]= and =target=
+For a surface from an electronic-structure program, where only the number of forces and Hessians counts. The orbit and its determinant are solved on a Gaussian process of gpridge. The run buys true forces until the process knows the orbit, and then true Hessians at nested points of the orbit, 5 at first and at most 65.
+
+| Key              | Type   | Default  | Meaning                                                                                        |
+|------------------+--------+----------+------------------------------------------------------------------------------------------------|
+| =library=        | path   | required | The C library of gpridge 2.0.0 to 2.2.0. Another version is refused before the first force.    |
+| =gradient_noise= | number | 0        | Standard deviation of the noise in each component of a gradient, in hartree/bohr.              |
+| =energy_noise=   | number | 0        | Standard deviation of the noise in an energy, in hartree. It can stay out when it is not known. |
+
+=target= stands at the top level of the file. It is an absolute error of =ln κ=, =1e-2= by default, which is about 1 % of the rate. A temperature is accepted when =stopping_bar.total= is at most =target=, and refused with =insufficient-resolution= when 65 Hessians do not reach it.
+
+#+begin_src toml
+temperatures = [300.0]
+target = 1e-2
+
+[surrogate]
+library = "/opt/gpridge/lib/libgpridge.so"
+#+end_src
+
+- *The negative modes are counted on the surface.* The last solve before a rate is accepted uses the measured Hessians on the final orbit and counts all negative modes with them. The temperature is refused unless there is exactly one. Between the measured points the Hessians are interpolated.
+- *Products from differences of forces are checked in the run.* With ="four-call"= the forces of each product also give the two-call product of twice the step, and the difference to it is taken as the error. When that leaves the target out of reach, and always with ="two-call"=, the products at the saddle point and at both ends of the orbit are made again with half the step. This costs two more forces for each internal coordinate and place, 72 for H + CH_{4}. Noise in the forces shows in both. A run whose products are too wrong for =target= ends after the first Hessians.
+- *Noisy forces need* =gradient_noise=. The forces of an electronic-structure program that stops at a tolerance are noisy, often by 1e-7 to 1e-6 hartree/bohr. With =gradient_noise= the process smooths over the noise instead of following it, and the products come from ="six-call"= differences with a longer step. The error then has two parts. The noise is measured from how far the Hessians are from symmetric, or taken as declared when that is more, and its effect on =ln κ= counts with two standard deviations. The error of the step is extrapolated from the formulas of second, fourth and sixth order, which the same six forces give, and counts twice. Without =gradient_noise= a run prints on the standard error how much its forces scatter.
+- *The saddle comes first.* The process expands about the saddle that [[file:output.org][the search]] finds next to =system.geometry=, and learns nothing from the calls of the search. They are in =saddle= of the report. A geometry that is the saddle on this surface saves them. With =gradient_noise= the search makes at least one whole Hessian. The process uses it when the geometry of the file is the saddle to within the noise, and the first accepted row counts it.
+- *It gives the Gaussian rate only.* The integral over a soft bend, the rate through the crossover and the anharmonic correction would ask the surface for far more than the process saves. They are off, and =bend_integral = true=, =uniform = true=, =[internal_rotation]= and =[anharmonic]= are refused. The error of a row therefore lacks that of the formula, so every rate is =uncertain= and the run ends with exit status 3; a run without this table measures that error and can give an =ok= rate.
+- *It takes a free molecule* on a =cbe=, =rgpot= or =potlibc= surface with =strictness = "production"=, below the crossover temperature, and no =route=, =orbit= or =determinant=.
+- *Atoms of one element are treated alike.* The process does not know that they can be exchanged.
+- *The time goes into the process.* A run on H + CH4 takes one to a few minutes, also when the surface answers at once.
+
+[[file:output.org][The report]] lists every value on the way, and [[file:limitations.org][limitations]] says what the error estimate does not see.
+
+** =uniform=
+With =true= the =rate= and =scan= commands print a second rate beside the plain one of the single orbit. It holds just below, at and above the crossover temperature, and the report says which of the two to use. A temperature at least 22 % in =β= below the crossover costs 32 more gradients and 32 more products. The =eckart= surface solves the orbit a second time instead. Every other temperature is read from four orbits below the crossover, which are solved once per run. On H + CH4 they take 227 gradients and about 820 products. With a =determinant=, =strictness= or =route= other than the default, each of them is solved on its own from the saddle, which takes ten times as many calls or more. An orbit that the short way refuses, as on a barrier with a sharp corner at its top, is solved on its own as well. Set =uniform = false= to leave this out when a surface is expensive. The plain rate does not change, but nothing then measures the error of the formula: every row is =uncertain=, and the run ends with exit status 3.
+
+The default is =true= with =route = "chirped"= and =false= with =route = "uniform"=. The two names are not related: =route= places the time steps of one orbit, and this key adds a second formula. The formula reads orbits of the chirped route, so with =route = "uniform"= and =uniform = true= every row solves its orbit a second time. Without =uniform = true= the rows of this route are =uncertain= as well. On the =proton= model =route = "chirped"= gives the whole error with about half the calls of the two keys together.
+
+A row whose =ln_kappa= is integrated over a soft bend or an internal rotation has no such rate, because the formula is Gaussian in every mode.
+
+** =reactant_level_hartree=
+The energy of the lowest level of the separate reactants, zero-point energy included, on the scale of the surface. Two free reactants have no energies below it. Where both sides of the barrier have a well, orbits below it exist, and the plain rate counts them. With this key the recommended rate has only the energies from there up, see [[file:output.org][=reactant_level=]].
+
+With =[rate_constant]= and two reactants the command finds the level itself, and the key is refused. With one reactant only a product that lies higher changes the rate, because the reactant is bound. Without the key and without =[rate_constant]= the higher side of the barrier is the level wherever the command follows the path to both sides, see [[file:output.org][=reactant_level=]]. That needs a saddle with a degenerate bend and =bend_integral=. The key needs the uniform rate, and =kind = "eckart"= refuses it because that barrier has no wells.
+
 ** =kb_convention=
 ="codata2018"= uses =k_B = 3.1668115634556e-6= Hartree per kelvin. ="pre_codata"= uses =3.1668152e-6=, the constant behind the published proton and H + CH4 reference values. With ="pre_codata"= the orbit is solved at the =β= the older constant gives, and the row still reports the nominal temperature you wrote.
+
+** =route=
+="chirped"= places the time steps near the fast part of the orbit.
+
+="uniform"= spaces them evenly and takes the determinant from the Hill matrix of the orbit, with Hessians interpolated between nested grids. Against ="chirped"= with =orbit = "direct"= it asks the surface for fewer Hessian-vector products at most temperatures, and it can ask for more forces. Compare the two when one kind of call dominates the cost of your surface. The table shows this for H + CH4 on the =cbe= surface, with one run for each temperature. The default search of ="chirped"=, below, needs fewer products than both: 1 574 at 300 K, 4 168 at 150 K and 8 819 at 100 K, with 968, 2 624 and 4 878 force calls.
+
+| Temperature | Products, ="chirped"= | Products, ="uniform"= | Force calls, ="chirped"= | Force calls, ="uniform"= |
+|-------------+-----------------------+-----------------------+--------------------------+--------------------------|
+| 300 K       | 4 674                 | 1 940                 | 980                      | 564                      |
+| 150 K       | 12 413                | 12 488                | 2 276                    | 3 241                    |
+| 100 K       | 33 186                | 14 252                | 4 268                    | 6 120                    |
+| 80 K        | 48 339                | 35 060                | 6 116                    | 13 414                   |
+| 60 K        | 148 879               | 24 026                | 17 117                   | 5 704                    |
+
+The route aims at half of =target= in =ln κ=. Its bar is an estimate and not a bound, and a rate whose bar exceeds =target= is refused.
+
+It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"= and without a =determinant= setting other than ="direct"=. For a free molecule whose products are differences of forces, as they can be through =rgpot=, the run moves the whole molecule and compares the forces, which takes 63 more gradients. The error that the differences put on the translations joins the bar. See [[file:limitations.org][limitations]] for what was tested.
+
+The rate over the soft bend is not computed with this route unless =bend_integral = true=, because the integral takes far more calls than the route saves. Without it, H + CH4 on the =cbe= surface is refused below 57.52 K. The refusal names =bend_integral= when the orbit has exactly two extra negative modes and the surface and molecule fit the integral.
+
+** =orbit=
+The search for the orbit solves Newton's equations, and each step needs the Hessian along the path.
+
+="direct"= asks the surface for a Hessian-vector product at every node of the path in every iteration of the linear solver.
+
+="interpolated"= measures the Hessian at 9 nodes of the path, interpolates it between them and updates it with the gradients of the next steps. When a step does not lower the residual enough, the Hessian is measured again. When it fails from the same path once more, the number of nodes is doubled, up to all of them. After that the search takes the ="direct"= step.
+
+It is the default for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"= and =route = "chirped"=. Any other combination uses ="direct"= and refuses ="interpolated"=. =route = "uniform"= has a search of its own and refuses both values.
+
+- *The orbit is held to the same residual.* The interpolated Hessian steers the search. The residual of the orbit is made of true gradients, and its limit is that of ="direct"=.
+- *The stiffness of the shift is checked on the surface.* In the cold an orbit consists of two jumps, and shifting them against each other costs almost nothing, so the residual does not show a shift. Before an orbit is accepted, one Hessian-vector product of the surface along the whole path has to confirm the stiffness that the interpolated Hessians give to the shift. If it does and the orbit is still too far away, the search takes another step. If it does not, the Hessians are measured once more on that path. If they still disagree, the stiffness is measured on the surface and the shift is corrected with it. An orbit whose shift stays open is refused, and the search is repeated with ="direct"=. The last stage of the search moves the orbit by very little. It uses the answer of the surface once more, with the change that the interpolated Hessians tell, as long as that change is below a tenth. The products of the check are in =evaluations.orbit_hvps=. A path that a reflection of the surface maps onto itself cannot have the shift, and the search keeps to such paths where it finds the reflection.
+- *A refused search is repeated with ="direct"=.* The row then has =evaluations.orbit_fallback= with the reason, and the calls of both searches are counted. A refusal is therefore always the one of ="direct"=, but it takes longer.
+- *An orbit with further negative modes starts another search.* The search follows one path from the crossover down. It can stay on a symmetric path after a bent orbit has split off, land beside the orbit, or stop. A search with ="direct"= that ends so is followed by one from temperature to temperature, which leaves each further negative mode in the direction where the action falls. It also follows a search with =orbit = "direct"= in the configuration. A row whose orbit it finds has the first refusal in =evaluations.orbit_fallback=, and it takes about twenty times the calls of an undisturbed search in the molecules that were tested. With =bend_integral= or =[internal_rotation]= the integral over the soft mode comes first, because it starts from the unstable orbit. This search follows only where the integral gives no rate, and a doubly degenerate soft bend is left to that integral. The orbit that it finds can be bent beside a straight saddle, or straight beside a bent one. =straightening= in [[file:output.org][the row]] says how far the bend moves such a rate.
+- *The integrals keep ="direct"=.* The integral over the soft bend and the integral over an internal rotation solve orbits of their own, and those searches ask the surface for every product.
+- *The search measures the noise of the forces.* An SCF that stops at a limit leaves an error that jumps from one point of the path to the next. The search reads its size from the forces on the path, without further calls, and does not take a difference of forces below ten times that size for curvature. An error that changes smoothly along the path looks like the surface itself: neither this nor any other check of the program can see it, and it goes into the rate, so converge the SCF to =thresh 1e-7= in NWChem, or as tightly in another code.
+- *The gain grows when the temperature falls.* The table counts the search on H + CH4 in gradients, with two gradients for a Hessian-vector product.
+
+| Temperature | Gradients, ="direct"= | Gradients, ="interpolated"= |
+|-------------+-----------------------+-----------------------------|
+| 300 K       | 5 111                 | 939                         |
+| 150 K       | 19 473                | 3 331                       |
+| 100 K       | 57 957                | 9 808                       |
+| 70 K        | 155 910               | 11 853                      |
+
+With =determinant = "interpolated"= as well, the whole rate at 100 K takes 12 172 gradients instead of 70 640.
+
+** =target=
+The largest printed error of =ln κ= that you accept, as an absolute number. A temperature whose error comes out larger is refused, with the exceptions below. A larger target costs less, by a little or by a lot (see the table). Half of it is the tolerance of the orbit and half that of the determinant, and =determinant = "interpolated"= adds points until =ln κ= changes by less than a tenth of it.
+
+- *It bounds the numerical error only.* The error of the semiclassical approximation is a different number, =recommended.bar=, and mostly the larger one. A target far below it buys digits that the theory does not have.
+- *The exceptions.* The target does not limit six errors, and they do not refuse the temperature. When one of them lifts the printed error above the target, the text report writes =(above the target)= beside the error and gives the reason below the table, and =stopping_bar.target_met= is false in JSON and CSV.
+  - An rgpot engine can form its products from differences of forces. The error that the step of the difference makes, =stopping_bar.products=, is known only after the rate was accepted and is added to the printed error then. So is what noise of the forces leaves of the distance to [[file:output.org][the saddle]].
+  - Noise in those forces can stop the determinant from converging. It may take up to 1 of =ln κ=, or up to 3 where the row would have no rate otherwise, and nothing with =strictness = "certified"=, see [[*=kind = "rgpot"=][below]]. Noise in the Hessians of [[*=determinant=][=determinant = "interpolated"=]] has the same limits.
+  - The uniform rate near the crossover temperature is read from four orbits, and its numerical error is the sum of what the errors of the four do to it. For H + CH4 on the =cbe= surface at 300 K it is 1.2e-2, and 6.0e-5 with =orbit = "direct"=. This error is in =uniform.bar.numerical= and not in =stopping_bar=, so =stopping_bar.target_met= stays true.
+  - The integrals over a soft bend and over an internal rotation have errors of their own.
+  - Forces can be too noisy for the target, because the self-consistent field of the engine ends early. The search then takes the smallest target that the noise allows and goes on from the orbit that it has. The printed error grows with it, and the reason says how much smaller the noise has to be. Noise moves an orbit furthest where a part of the molecule turns almost freely, such as a methyl group. The orbit then takes more steps, with the forces at four times as many points, and the bar holds what a last step to either side does to =ln κ=. See [[file:limitations.org][limitations]].
+  - A surface whose force jumps where a cold path crosses it adds =stopping_bar.force_jump=, an estimate of what the instanton leaves out there. It is an error of the theory on that surface and no numerical work makes it smaller, see [[file:limitations.org][the limitations]].
+- *A refused temperature is repeated with the default target.* Close to the crossover temperature the orbit is short, and a search with a loose tolerance can end on the saddle point or miss the orbit. The row then has =evaluations.orbit_fallback= with the reason, and the calls of both runs are counted. A loose target therefore refuses nothing that the default accepts.
+- *The part of the orbit is an allowance and not a bound.* The search stops at a residual, and half of =target= stands for what the rest does to =ln κ=. With =orbit = "direct"= that error is measured, and one above the allowance widens the bar. What the finite cosine series of the orbit leaves out is estimated from the residual that twice the cosines show. Above a tenth of the allowance the orbit takes one correction with twice the cosines. With =orbit = "interpolated"= five points on the corrected path are calculated first. If the noise of the forces there is so large that it would hide the correction, the orbit keeps its cosines and the rest of the path is not calculated. Close to the crossover of a low barrier this matters: for the Eckart barrier with =opacity = 2= and a crossover temperature of 100 K the error at 88.1 K is 2e-6 beside a bar of 5.1e-5, and 5.8e-5 without the correction. A target above the default is searched with half of the allowance to leave a margin.
+- *With* =[surrogate]= *the default is* =1e-2= *and it limits the whole printed error*, that of the products too. The exception, the repeat and the allowance of the orbit above do not apply there.
+- *What it saves depends on* =determinant=. The table shows H + CH4 on the =cbe= surface in gradients, with two gradients for a Hessian-vector product. The real error of every rate in it is below =5e-6=.
+
+| Temperature | ="direct"=, =1e-4= | ="direct"=, =1e-2= | ="interpolated"=, =1e-4= | ="interpolated"=, =1e-2= |
+|-------------+--------------------+--------------------+--------------------------+--------------------------|
+| 300 K       | 4 116              | 3 166              | 1 575                    | 1 201                    |
+| 200 K       | 8 778              | 6 777              | 3 661                    | 2 787                    |
+| 150 K       | 10 960             | 9 835              | 4 543                    | 3 443                    |
+| 100 K       | 22 516             | 19 436             | 12 172                   | 7 965                    |
+
+The target must be above zero and at most =0.1=. It cannot be combined with =strictness = "certified"=, which has tighter tolerances of its own. A temperature is refused before the orbit search when the rounding of the action on the first basis is already above the target.
+
+** =determinant=
+="direct"= asks the surface for the Hessian at every time step of the determinant and at every node of the orbit. The determinant steps over several grids, for two boundary conditions, and each geometry is measured once for all of them. A Hessian is made of one product for each coordinate. For a free molecule it is made of one gradient and six products fewer, because the gradient gives the Hessian along the rigid motions. One product at the first node checks that. Where it fails, as in an outer field, every coordinate gets a product. A molecule on a line, or within about a degree of one, takes one product more. The gradients are counted in =forces=.
+
+The table shows what this saves for H + CH4 on the =cbe= surface in gradients of the whole rate, with two gradients for a product. =ln κ= is the same.
+
+| Temperature | A product for each use | A Hessian for each geometry |
+|-------------+------------------------+-----------------------------|
+| 300 K       | 10 277                 | 4 116                       |
+| 200 K       | 20 715                 | 8 778                       |
+| 150 K       | 26 097                 | 10 960                      |
+| 100 K       | 45 930                 | 22 516                      |
+
+="interpolated"= measures the Hessian at a few points of the orbit and interpolates it between them, in the mass-weighted length of the path. The points are the nested Chebyshev--Lobatto points, 9 at first. Their number is doubled, up to 257, until neither the last change of =ln κ= nor the estimate of the next one is above a tenth of =target=. The orbit search is the same as with ="direct"=, and so are its surface calls, unless an engine makes whole Hessians (see below).
+
+- *The accuracy check is an estimate, not a bound.* The larger one of the last change and the estimate of the next one is added to the bar and reported as =stopping_bar.interpolation=. The change alone can be small by chance, because errors of the Hessian along the path cancel in it. The estimate takes the largest change of =ln κ= so far for each unit by which the interpolation missed the Hessians at the new points, and expects the next miss to be smaller by the same factor as the last one. It asks for no Hessians of its own. Where the noise of the Hessians matters and is not known, it is measured first, because more points do not lower what is below the noise. Where noise is all that is left between the points, only the change counts. A feature of the curvature that is narrower than the spacing of the points can escape it.
+- *A corner of the curvature splits the orbit.* Some surfaces have a third derivative that jumps, such as BKMP2, whose damping has an odd power of a distance. Points across such a corner settle slowly or not at all. Where they do not settle, the corner is looked for in the measured Hessians, from 48 points on, which in practice is at 65. Each side of it then gets points of its own, 17 at first, and the test starts again. On H + H_2 at 200 to 300 K that took 131 Hessians.
+- *The direct determinant follows where the interpolation gives no rate.* This is so when the points do not settle, when the determinant of the interpolated Hessians is refused, and when more points would cost more than the direct determinant. The orbit stays the same. The rate and its bar are then those of =determinant = "direct"=, =evaluations.determinant_fallback= says why, and the row has a =warning=, because the points on the orbit came on top of the cost. A refusal of such a row is that of the direct determinant.
+- *Noise in the Hessians is in the bar.* Every set of points contains the one before, so most of the noise does not show in that change. It is measured from how smoothly the Hessian changes along the orbit, or, while there are too few points for that, from two more Hessians beside one or a few of them. Noise that a course of less than 48 points shows is also checked with such Hessians, because a corner looks like noise there. What it can do to =ln κ=, at the points and at the saddle, replaces a smaller change in =stopping_bar.determinant=. The target does not limit it, but it may take at most 1 of =ln κ=, or 3 in the last search that a temperature has; with more the direct determinant takes over, which has the same limits and refuses the temperature with =product_noise=. In 600 runs of the =proton= model at 220 to 80 K with noise between 10^{-6} and 3 × 10^{-5} hartree/bohr² in each Hessian the bar held every rate. The error was typically 0.15 of the bar and at most 0.55.
+- *It pays off when the surface is expensive.* The table shows H + CH4 through an rgpot engine, where a Hessian-vector product costs four force calls, with =orbit = "direct"=.
+- *It can be slower when the surface is cheap.* The determinant is formed again for each set of points, and the search for the orbit is repeated from its stored answers. In the runs of the table this took no more time at 300 K, 1.5 s more at 150 K and 12 s more at 100 K, on a surface that answers in about ten microseconds. A surface whose force call takes a millisecond gains at each of these temperatures.
+
+| Temperature | Force calls, ="direct"= | Force calls, ="interpolated"= | Points |
+|-------------+-------------------------+-------------------------------+--------|
+| 300 K       | 16 806                  | 10 922                        | 17     |
+| 150 K       | 53 215                  | 40 113                        | 33     |
+| 100 K       | 142 194                 | 121 229                       | 65     |
+
+*Whole Hessians.* Where the =rgpot= engine reports an exact Hessian-vector product, this route builds whole Hessians from exact products along all coordinates, whatever =hvp= says about the other products. It takes one at each point of the determinant, and one at each node of the orbit where the search needs a Hessian: every node in every Newton step with =orbit = "direct"=, and with =orbit = "interpolated"= the few measured nodes, or every node in a step that asks the surface. The check of the shift needs no whole Hessian: it takes one product of the kind =hvp= at each node of the path. An engine that keeps the Hessian of its last geometry, such as that of NWChem, calculates it once for each matrix. Any other engine answers one product per coordinate. They are counted in =evaluations.hessians=, and not in =hvps=, =exact_hvps= or =forces=. The saddle keeps the products that =hvp= selects. An engine without exact products forms them from differences of forces, as in the table.
+
+It is available for the =proton=, =cbe=, =rgpot= and =potlibc= surfaces with =strictness = "production"=. Any other combination is refused. See [[file:limitations.org][limitations]] for what was tested.
 
 * =[system]=
 | Key          | Type             | Default  | Meaning                                                                                                |
@@ -28,10 +217,23 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =geometry=   | path             | none     | The saddle-point geometry, =.con= or =.xyz=. Coordinates are in ångström.                              |
 | =masses_amu= | array of numbers | none     | One mass per atom in daltons. Required with =.xyz=; refused with =.con=, which carries its own masses. |
 | =molecule=   | boolean          | =false=  | =true= removes the three translations and three rotations of a free molecule.                          |
+| =periodic=   | boolean          | =false=  | =true= removes the translations of a periodic system that nothing holds, and no rotation.              |
 
-The analytic surfaces (=eckart=, =proton=) take no geometry: =geometry= and =masses_amu= must be absent and =molecule= must be =false=, or the configuration is refused.
+The analytic surfaces (=eckart=, =proton=) take no geometry: =geometry= and =masses_amu= must be absent and =molecule= and =periodic= must be =false=, or the configuration is refused.
 
-An =.xyz= file is an atom count, a comment line, then one =symbol x y z= line per atom. For a =.con= file only the box lengths of the cell are read; the cell angles are not (see [[file:limitations.org][limitations]]).
+Set =periodic = true= for a crystal or a slab whose atoms can all move together without a change of the energy. The three translations then cost nothing and must not count as vibrations. Leave it =false= when anything holds the system in place, such as a substrate: its lowest vibrations are real. The file cannot decide this, because a =.con= file without =pbc= metadata counts as periodic along every axis. The command therefore moves all atoms together by about 0.2 bohr at the saddle point, which takes three gradients, and refuses the run when the key contradicts the forces. The message says which value to set. =molecule = true= skips this test and excludes =periodic = true=. A system that is periodic along one axis also turns freely about it; that rotation is not removed, so =periodic = true= is refused there unless fixed atoms prevent it. It is also refused for a geometry that repeats along no axis, such as an =.xyz= file, which has no cell, and for a surface that does not repeat the atoms, whose rate would be that of isolated ones: every second atom is moved by a lattice vector, and the forces must stay the same.
+
+A coordinate that a =.con= file marks as fixed keeps its value from the file. It is no coordinate of the orbit, and the vibrations and the determinant leave it out. The flag before the atom number is 1 for =x=, 2 for =y= and 4 for =z=, and the sum for several of them, such as 7 for an atom that is fixed altogether. In a file without =con_spec_version= any flag but 0 fixes all three. What the fixed coordinates leave free still needs a word:
+
+- A slab with fixed atoms runs with =periodic= at either value. =true= is the better one, because the run is then refused when the surface does not repeat the atoms, or fails for atoms outside the cell so that this cannot be checked.
+- Along an axis on which no coordinate is fixed, such as =x= and =y= when only =z= is fixed, all atoms can still move together. =periodic = true= or =molecule = true= removes these translations only. Without either, the run is refused when the forces do not change under them.
+- One fixed atom of a molecule, or fixed atoms on one line, leave the molecule free to turn about them. The rate for this is missing, and the run is refused with a message that says so. Fix three atoms that are not on one line. Two are enough when all other atoms lie on their line.
+
+The tests take five gradients for each such motion and five more.
+
+An =.xyz= file is an atom count, a comment line, then one =symbol x y z= line per atom. A file of either kind has one geometry: the run is refused when anything but blank lines follows the atoms that the header counts, such as a second frame. To use one frame of a trajectory, copy it to a file of its own. For six atoms =head -n 8 path.xyz > first.xyz= takes the first one. For a =.con= file the cell comes from its box lengths and angles, or from =lattice_vectors= in its metadata when they are there. The run is refused when the angles make no cell, and when an rgpot engine cannot take a cell that is not rectangular (see [[file:limitations.org][limitations]]). The message names the angles.
+
+The =pbc= metadata of a =.con= file says along which axes the cell repeats. The rgpot engine interface has no place for it, so an rgpot engine would repeat the atoms along an open axis too. A file with an open axis of non-zero length is refused with a message that names the axis. When the empty space along that axis is long enough for the images not to matter, mark it as periodic.
 
 * =[pes]=
 =kind= selects the surface. The other keys depend on it.
@@ -54,39 +256,177 @@ H + CH4 on the Corchado--Bravo--Espinosa-García surface.
 |-----------+------+-----------------------------------------------------------------------------------------|
 | =library= | path | The =libcbe.so= built from the vendored Fortran. See [[file:install.org][installation]]. |
 
-Needs =system.geometry= with six atoms.
+Needs =system.geometry= with the atoms H C H H H H in this order. The sixth is the hydrogen that comes in, and the surface treats the other four alike. Another order is refused before the solve. In a =.con= file the order of the lines counts and not the atom numbers in the last column, so the carbon needs a component of its own between two of hydrogen.
 
 ** =kind = "rgpot"=
 Any potential served by an rgpot engine shared library.
 
-| Key      | Type | Meaning                             |
-|----------+------+-------------------------------------|
-| =engine= | path | The engine shared library.          |
-| =config= | path | The engine's configuration message. |
+| Key                     | Type                                     | Default   | Meaning                                                                                                                          |
+|-------------------------+------------------------------------------+-----------+----------------------------------------------------------------------------------------------------------------------------------|
+| =engine=                | path                                     | required  | The engine shared library.                                                                                                       |
+| =config=                | path                                     | required  | The engine's configuration message.                                                                                              |
+| =hvp=                   | ="four-call"=, ="six-call"=, ="two-call"= or ="exact"= | see below | How a Hessian-vector product is made.                                                                                            |
+| =hvp_step_bohr=         | number                                   | see below | Length of the displacement of a differenced product. A run changes its default, and never a given one.                             |
+| =check_periodic_images= | boolean                                  | =true=    | Refuse an engine that misses periodic images in a short cell. Read [[file:limitations.org][limitations]] before you turn it off. |
+| =batch=                 | integer                                  | no limit  | Most geometries in one call of an engine that answers many together. With 1 every geometry is a call of its own.                 |
 
 Needs =system.geometry=.
+
+*Many geometries in one call.* Where the engine reports that it answers batches, the command sends every group of geometries that do not depend on each other as one call: the points of the orbit in a Newton step, the displaced points of all products along the orbit, and those of one time step of the determinant. For H + CH4 at 300 K the rate itself makes 138 calls one after the other out of 7 640, and with the orbits for the crossover it makes 910 out of 58 780, and =ln κ= stays the same. The gain is in time only where the engine works on a batch in parallel, as a model on a graphics card or a pool of servers does. A batch that fails is halved until it gets through, so one that is too large for the memory of the device costs a few calls more. An engine that stops the program in place of returning an error needs =batch=. A geometry of a batch that comes back from another electronic state is taken again, as described below, and the others are not. Exact products are sent together where the engine also has the derivative batch =rgpot_engine_taylor_jet=. An engine without batches gets one geometry at a time, as before. The report counts the calls in =evaluations.engine_calls=.
+
+Almost all the work of a rate is Hessian-vector products. Without =hvp= and =hvp_step_bohr= a run takes the engine's exact product when the engine reports one, and differences of four force calls when it does not. With =hvp_step_bohr= alone the products are the four-call differences of that step. With =surrogate.gradient_noise= six calls take the place of four in both cases. The report names the products used in =hvp= and counts the exact ones in =exact_hvps=, apart from the force calls. An exact product can take longer than four force calls where forces are cheap, as on the analytic H + CH4 surface below.
+
+| =hvp=         | Force calls a product | Default step (bohr) | Error of a product                                                                       |
+|---------------+-----------------------+---------------------+------------------------------------------------------------------------------------------|
+| ="four-call"= |                     4 |                5e-3 | Falls with the fourth power of the step.                                                 |
+| ="six-call"=  |                     6 |                5e-3 | Falls with the sixth power of the step. For the long steps that noisy forces need.       |
+| ="two-call"=  |                     2 |                3e-4 | Falls with the square of the step.                                                       |
+| ="exact"=     |                     0 |                none | That of the engine's own product. An engine that reports none is refused at once.        |
+
+*The stopping bar contains an estimate of what the step does to* =ln_kappa=. It is =stopping_bar.products=, and it is zero with exact products. A few more products are made at up to 64 points of the orbit, with the step and with half of it, and their differences are weighted by how strongly =ln κ= depends on them. This adds at most 3 % to the force calls, or three points where 3 % does not pay for them. It is always 64 points for a row that started again with a shorter step (see below) and has no second estimate, because its orbit passes the barrier quickly. Those points can miss how the errors add up in the determinant. Its first one or two grids are therefore propagated again with half the step, and the vibrations of the saddle are taken again. The larger of the two estimates counts. The second one added 6 % to the force calls in the median of 3469 models, and up to 19 % where the determinant needs few grids. If the engine fails in either of them, the row keeps its rate without an error bar and says why. On a barrier hardly wider than the displacements the step alone can keep the energies of a point from fitting their gradients. That does not refuse the row next to a kink of the surface, where the slope jumps and the energy does not, as long as the central differences with the step and with twice of it agree within 5 % of the largest curvature. Those of the rate had to pass the same test. What the step and the kink do to the product is then in the estimate, which can be large. Where the determinant had whole Hessians, only the products at the saddle can err, and only they are measured. On H + CH4, on a surface that is smooth to rounding, =ln_kappa= is off from its value with exact products by:
+
+| Products        | Quantity |  300 K |  150 K |  100 K |
+|-----------------+----------+--------+--------+--------|
+| four-call, 5e-3 | error    | 1.3e-8 | 8.2e-9 | 8.4e-8 |
+|                 | estimate | 1.5e-7 | 4.6e-7 | 2.0e-6 |
+| two-call, 3e-4  | error    | 6.2e-7 | 1.4e-6 | 8.0e-6 |
+|                 | estimate | 5.3e-6 | 2.1e-5 | 6.7e-5 |
+| two-call, 1e-3  | error    | 3.6e-6 | 2.1e-5 | 9.8e-5 |
+|                 | estimate | 5.9e-5 | 2.4e-4 | 7.5e-4 |
+
+The other parts of the bar add up to between 5.2e-5 and 5.8e-5 there.
+
+The difference formula errs most where a mode is soft. For the bent orbit of the same system at 55 K with four-call products, the Gaussian =ln κ= is off by:
+
+| Step (bohr) |   5e-3 |   2e-3 |   1e-3 |
+|-------------+--------+--------+--------|
+| error       | 2.9e-4 | 5.4e-6 | 3.3e-7 |
+| estimate    | 4.8e-3 | 1.0e-4 | 7.7e-6 |
+
+The other parts of that bar are 6.2e-5. Exact products or a shorter step narrow it. The rate integrated over the bend has a bar of about 0.02 there and gains little. With ="two-call"= at its default step that run is refused. At 40 K the four-call products need the shorter step too: at 5e-3 the row is refused, because the bend is lost. At 2e-3 the row is accepted, and its Gaussian =ln κ= is off by 9.3e-6 with an estimate of 6.8e-5. The integrated one is then 121.21 with a bar of 0.10, against 121.165 with a bar of 0.015 for exact products. Both effects come from a jump in the forces of that surface, which a shorter step does not remove (see [[file:limitations.org][limitations]]). Use exact products for the integral there.
+
+The estimate is a cautious one and not a bound. It adds sizes where errors can cancel, and it sees the orbit only at its points. Noise in the forces makes it larger, but it is then one sample of that noise. In 415 accepted runs at 300, 150 and 100 K with independent random noise on the forces of the products, it was smaller than the error once, by 8 %, and the total bar covered the error every time. In 6413 =certified= runs on separable models with a known =ln κ=, with products of both kinds and without noise, the total bar covered the error in all but one. That one is missed with exact products too. Noise that is the same in every call, or that follows the geometry, was not tested. The more noise, the more often the determinant refuses the row.
+
+Noise in the forces enters a product divided by the step. The forces of an electronic-structure code are converged to a threshold and carry such noise, so ="two-call"= needs a larger step there than its default. The four-call products look for noise on their own: the energies and the forces of a product tell without more calls whether there can be any, and 17 calls on one line then measure it. From 2e-7 hartree/bohr on they take 0.02 bohr, and from 1e-5 on 0.04 bohr. Where that is too long for the surface they go back. The row says so in =evaluations.hvp_step_bohr=. A step that you set stays. With =surrogate.gradient_noise= the default steps grow with the noise: that of ="six-call"= is 0.039, 0.054 and 0.075 bohr at 1e-8, 1e-7 and 1e-6 hartree/bohr. Otherwise vary =hvp_step_bohr= on one temperature before relying on it. It has no meaning with ="exact"= and is refused.
+
+*Noise that stops the determinant.* The determinant is extrapolated from grids with more and more points, and noise in the Hessians or in the products ends that after a few of them. Such a row gets the rate of the grid with the smallest bar, and the noise is in that bar. The noise of stored Hessians is estimated from the Hessians along the orbit: they change smoothly from one point to the next, and the part that does not is noise. The points of all grids are used for that. If they are too far apart to tell the two from each other, and it matters for the target, further Hessians are measured in between. Otherwise this takes no further calls. The determinant is then computed eight more times with random noise of that size added, and four times the root mean square of what =ln κ= changes by goes into the bar. The grids share their Hessians and so their noise, and the difference between two grids alone would not show it. A row that converges in spite of the noise gets the same addition. Products from differences of forces are measured before the row is refused: the products of the first four grids are taken again with half the step, which moves every point, and what the determinant changes by is the noise. That half-step bar is an estimate from four samples and no bound. Noise also moves the sums of the curvature over the grids, as a jump of the second derivative does. A row gets this bar only where the measured noise is large enough for that, and the bar then holds the error of a jump that moves the sums as much. Between two points of a grid only a change well above what that noise makes counts as a jump, and only there is the grid divided. The four orbits behind the =uniform= rate next to the crossover may have up to 0.1, because that rate changes by more when one of them is missing. Where one has more than 0.03 it is searched a second time without interpolated Hessians, and the search with the smaller bar counts. Noise of the forces is in every search, so that is not done where the search itself found them noisy. =uniform.bar.numerical= holds what their noise does to it. For HCOH with AM1 at 500 K and the self-consistent field converged to 10^{-6}, =ln κ= is 4.4212 with a bar of 0.0029, against 4.4209 from a much tighter field. It takes about twice the force calls.
+
+The noise is in =determinant= and =continuum_estimate= of =stopping_bar=, and it may take up to 1 of =ln κ=. Above that the search is repeated with safer settings, and the last search may leave up to 3. A table of differenced products that noise keeps from converging ends after the fourth grid or one of the next, because more grids only show more of it. The bar is an estimate and no bound. On the =proton= model with random noise of up to 10^{-5} hartree/bohr^2 in the Hessians, the error was inside the bar in all of 1 680 runs at 80 and 150 K. For H + CH4 on the =cbe= surface at 300 K with every force component rounded to 10^{-6} eV/Å, =ln κ= is 2.27363 with a bar of 0.0035, against 2.27341 without rounding. It takes 9 572 force calls instead of 7 115, because more grids are tried before the noise stops them and the products are taken again with half the step. =determinant = "interpolated"= estimates the noise from its Hessians instead, see above.
+
+More noise than that is refused with =product_noise=, and the message names the settings that the surface has: the self-consistent field of an rgpot engine, and =hvp_step_bohr= where the products are differences. For any other surface it names none, because there is none. A tighter self-consistent field in the settings of the engine lowers the noise of the forces. A longer =hvp_step_bohr= divides it by the step: for HCOH, 0.02 in place of 0.005 made the products about nine times quieter, at the price of a larger error of the step, which =stopping_bar.products= shows. With =strictness = "certified"= noise gets no such bar: the row is calculated as =production= and has =status= =noise-limited=, see [[file:output.org][the output]]. One wrong gradient does not stop the measurement. Up to ten products that fail with half the step are taken with the whole one, and then show no noise.
+
+*Another electronic state.* A self-consistent field can settle on an excited state at some geometries, and rounding decides at which. AM1 did so for the singlet of HCOH in about 1 of 9000 calls through mopacc 0.2.2, at an energy 5.3 eV too high. Without a check one such gradient at the saddle moved $\ln \kappa$ of a test surface from 3.1 to 15.1, and one on the path with =route = "uniform"= from 3.1 to 1.5. A run therefore compares the calls that it makes anyway:
+
+- ="four-call"=: the differences with the short and with the long step may differ by 5 % of the largest curvature met so far. Smooth surfaces stay far below that, unless a barrier is hardly wider than the displacements.
+- ="six-call"=: the same after the leading error of the step is taken out, and the energies of the three pairs of points have to fit their gradients.
+- ="two-call"=: the change of the energy between the two points may differ by 10^{-4} hartree from the integral of the two gradients.
+- The energy of the saddle has to fit that of a second geometry close by in the same way, and so has every point of the search for [[file:output.org][the saddle]].
+- Neighbours on the path are compared like that too, with a limit of 0.01 hartree or, when that is more, 20 % of the range of the energies on the path, because they are further apart.
+- The energies along the finished orbit have to follow from the integral of the gradients along it. The two may move apart by 10^{-4} hartree. This is the only check that sees a state whose forces are those of the right one and whose energy is not, and it holds on every surface and not only with an engine. The energy of the saddle has to fit the nearest point of the orbit in the same way, with the gradients on the line between the two.
+
+A product that fails is taken again with 0.9, 1.1 and 0.5 times the step, and an energy that fails with the atoms moved by some 10^{-9} bohr, which changes the rounding only. On a path the energy and the gradient of a geometry both have to repeat. When the state keeps changing, the row is refused and the reason says so. A path with few points can exceed the limit too. Its energies then stay the same, and it is not refused. The check costs one more force call for the saddle and for each point of the search, and those that are taken again. The finished orbit is checked with the energies that came with its gradients. The line between the saddle and the orbit takes one to seven more gradients on most orbits, and up to 63 where the orbit passes far from the saddle.
+
+*A step that is too long.* The differences also disagree where a smooth surface bends within the displacements, as on a barrier of heavy atoms that is 0.015 bohr wide. When a product fails with all four steps, the run therefore takes energies and gradients at even distances on the line through the displacements, 25 or more of them. Their fifth differences vanish on a smooth surface as the distance shrinks, and those of a jump stay. If there is a jump, the row is refused as above. If there is none, the step was too long. Without =hvp_step_bohr= the row then starts again with 1/4 of the default step of ="four-call"=, and with 1/16 when that is too long as well. The rest of the run keeps the shorter step, and =hvp_step_bohr= in the =evaluations= of each row names it. Shorter displacements do not reach as far, so the whole orbit of such a row is searched for a jump in the same way. If there is one, the run goes back to the default step and the row is refused. A step that you set is never changed: the row is refused, and the reason asks for a shorter one.
+
+With =strictness = "certified"= a step can also be too long without any product that fails. The products then differ from the true ones by more than the determinant allows, which looks like noise of the forces. Where both ways to the determinant are refused for that, the run measures on the orbit of the row how large the error of the step is in =ln κ=, and halves the step until that error is below 10^{-6}. It goes no further than 1/16 of the default step. The row then starts again with the step that was found. Each time the step is halved, its error falls to a sixteenth and noise doubles. Where the measured error does not fall like that, the forces are noisy: the step stays as it was, and the row is =noise-limited=. When a row is refused again with the step that was found for it, the run looks for no other one. The row is then calculated as =production= with the step that it had before, and where that gives no rate with the one that was found.
+
+The run looks for a shorter step in the same way where a row is certified, but its bar is wider than a tenth of the target, =1e-5=, and most of that comes from the products. The step does not move the orbit, so only the determinant is measured again. The step may then be 1/16 of the default one also where the error is not below 10^{-6} yet. Next to a kink of the surface a shorter step does not help, and none is looked for. A row that finds no shorter step keeps its rate and its bar, and so does one whose products are too noisy with it: that row goes back to the step it was certified with. The step that a row found holds for the next temperatures too. One of them that is too noisy for it starts again with the step from before.
+
+The levels of a determinant share one Hessian for each geometry, so its noise is the same in all of them. Where a table does not settle for that, the run looks for a shorter step as it does for noise, and without one the row is calculated as =production=. A product that was taken again with 0.9, 1.1 or 0.5 times the step differs a little from the ones beside it, and the determinant can take that for a jump of the curvature. The rate stays right, and the row takes some more calls.
+
+With =determinant = "interpolated"= the points can settle although the step alone leaves more in =ln κ= than the =target=. That error is =stopping_bar.products=, and it is known only after the points have settled. The row then starts again with 1/4 of the default step, after three places on the orbit have shown that this leaves less than half of the error. It keeps its first rate where the shorter step gives none, a larger bar or another value, and =stopping_bar.above_target= says which. The second try takes at most one set of points more than the first one, and never the direct determinant. There is none where the estimate of that error met a kink of the surface: a shorter step does not help there. The next temperature begins with the default step again. On narrow barriers of heavy atoms bars of 0.0014 to 0.0016 at 270 K came down to less than =1e-4= for about 4000 force calls more. A step that you set stays here too. With =determinant = "direct"= the row keeps its first rate, because a second one costs as much as the first.
+
+It does not see everything. An ="exact"= product is one answer of the engine and is not compared with anything. A state that is closer than the limit on the path, or one that the engine gives for a whole stretch of the path, passes.
+
+The check along the finished orbit does see a state for a whole stretch, when its energy is another one. What passes there is any change between the end of the orbit and the reactants: that one moves the barrier in =rate_constant= and not =ln κ=.
+
+Energies that miss the gradients by less than that limit still change the action. The largest distance between the two along the orbit and the one between the saddle and the orbit, times the length of the orbit in imaginary time, are added to the error of the rate and stand in =stopping_bar.energies=. The line to an orbit that an internal rotation has turned to the other side of its axis is bowed around that axis, because a straight one takes atoms through each other. At 300 K 10^{-5} hartree makes 0.01 of =ln κ=. A looser self-consistent field has more of it. When it takes the error of a row above =target=, the row keeps its rate, =stopping_bar.target_met= is false and =above_target= says so. Another =target= or =strictness= does not make this part smaller. A fitted surface can have it from rounded unit constants, and then no setting helps: take the rate with the error that the row states.
+
+** =kind = "potlibc"=
+A surface of the [[https://github.com/OmniPotentRPC/potlibc][potlibc]] catalogue, by name. Works on Linux, where potlibc runs.
+
+| Key       | Type    | Default  | Meaning                                                                                                          |
+|-----------+---------+----------+------------------------------------------------------------------------------------------------------------------|
+| =surface= | string  | required | The name in the catalogue, for example ="ch52008"=. A name that does not exist is refused with the closest ones. |
+| =library= | path    | none     | =libpotlibc.so=. Without it the system's loader looks for potlibc. See [[file:install.org][installation]].       |
+| =charge=  | integer | none     | The total charge of the system. Without it the charge is the one that potlibc publishes. See below.              |
+
+When =system.geometry= is given, it holds the atoms of the surface in the order that potlibc publishes. Other atoms or another order are refused, and the message has the order to use. A surface with a pseudo-atom, or with an atom whose element potlibc does not know, is refused too. The Hessian-vector products are the exact ones of potlibc.
+
+*Charge.* A =charge= other than the published one is refused. potlibc does not know the charge of 22 surfaces, and version 0.2.2 and older publish none. The run then goes on, and =charge= in [[file:output.org][the report]] says why the charge is not known. Of these 22 only =sioh= is made of elements; the others have pseudo-atoms and are refused.
+
+*Published geometry.* Without =system.geometry= the calculation takes the geometry that potlibc publishes, if no force component on it exceeds $1.5 \times 10^{-5}$ hartree/bohr. Many of these geometries are test inputs or saddle points of another surface, and are refused with the force on them. =system.masses_amu= is still needed, in the published order of the atoms. =geometry= in the report has this order and the place of the geometry in the deposit. =[rate_constant]= needs =system.geometry=.
+
+The surface runs in a process of its own. When it stops that process, returns a number that is not finite, or returns zero for the force and for the curvature, the temperature gets a refusal and no rate. See [[file:limitations.org][limitations]] for what these checks do not see.
 
 ** =kind = "gpridge"=
 Gaussian-process curvature over a true energy and force surface. Needs the crate built with =--features gpridge=; otherwise the run is refused with =route-unavailable=.
 
-| Key              | Type    | Default  | Meaning                                                                                                         |
-|------------------+---------+----------+-----------------------------------------------------------------------------------------------------------------|
-| =capi=           | path    | required | The gpridge C API shared library.                                                                               |
-| =saddle_hessian= | path    | required | The saddle-point Hessian as raw little-endian 64-bit floats.                                                    |
+| Key              | Type    | Default  | Meaning                                                                                                          |
+|------------------+---------+----------+------------------------------------------------------------------------------------------------------------------|
+| =capi=           | path    | required | The C library of gpridge 1.0.0 to 2.2.0. Another version is refused before the first force.                      |
+| =saddle_hessian= | path    | required | The saddle-point Hessian as raw little-endian 64-bit floats, with both triangles.                                |
 | =hill_true=      | boolean | =false=  | Ask for true-surface curvature in the fluctuation determinant. Read [[file:limitations.org][limitations]] first. |
-| =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with =engine= and =config=.                |
+| =[pes.oracle]=   | table   | required | The true surface: =kind = "cbe"= with =library=, or =kind = "rgpot"= with its keys above.                        |
 
 Needs =system.geometry=.
 
-* =[output]=
-| Key      | Type                | Default  | Meaning                                                           |
-|----------+---------------------+----------+-------------------------------------------------------------------|
-| =format= | ="json"= or ="csv"= | ="json"= | Report format.                                                    |
-| =path=   | path                | none     | Where to write the report. ="-"= or absent means standard output. |
+* =[rate_constant]=
+With this table =rate= and =scan= report absolute rate constants beside =ln κ=: the recommended one, the plain instanton one and the harmonic transition-state one. Two reactants give cm³/s and one gives s⁻¹. [[file:method.org][The method page]] has the formula.
 
-=--format= and =--output= on the command line override this table.
+| Key                            | Type            | Default  | Meaning                                                                |
+|--------------------------------+-----------------+----------+------------------------------------------------------------------------|
+| =saddle_symmetry_number=       | number          | =1=      | Rotational symmetry number of the saddle.                              |
+| =saddle_electronic_degeneracy= | number          | =1=      | Electronic degeneracy of the saddle.                                   |
+| =separation_angstrom=          | number          | =20=     | Closest approach of two reactants when the energy of both is computed. The energy is computed at twice that distance as well, and the change goes into the bar. Take less where the surface is a fit that ends before. |
+| =[[rate_constant.reactants]]=  | array of tables | required | One or two reactants.                                                  |
+
+Each reactant has:
+
+| Key                     | Type              | Default  | Meaning                                                                                                                                                                       |
+|-------------------------+-------------------+----------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =name=                  | string            | required | A label copied into the report.                                                                                                                                               |
+| =atoms=                 | array of integers | required | Its atoms in the saddle geometry, counted from zero. Every atom of the saddle belongs to one reactant.                                                                        |
+| =geometry=              | path              | none     | A starting geometry with these atoms in this order, =.con= or =.xyz=. Without it the atoms start where the saddle has them. The reactant of a unimolecular reaction needs it. |
+| =symmetry_number=       | number            | =1=      | Rotational symmetry number. An atom has 1.                                                                                                                                    |
+| =electronic_degeneracy= | number            | =1=      | Electronic degeneracy.                                                                                                                                                        |
+
+The surface, the masses and the atoms are those of the saddle. Each reactant is relaxed to its minimum on that surface, and its frequencies come from there. A reactant that does not relax to a minimum gives no rate constant, and the report says why. =ln κ= stays.
+
+The symmetry numbers enter as $\sigma_A\sigma_B/\sigma^{\ddagger}$ and the degeneracies as $g^{\ddagger}/(g_A g_B)$. Give each kind for the saddle and every molecule, or for none of them. The report lists the values that were assumed. Three cases need care:
+
+- A saddle with a mirror image that is not the same saddle has two forms. Give half its symmetry number. This number is about the saddle alone. The orbit can have another symmetry. =rate= then multiplies both instanton rate constants by the number of orbits for each saddle, 1/2 or 2, and prints it: see [[file:method.org][the method page]]. Do not put this factor into the symmetry number. =rate= multiplies by it only when the symmetry number of the saddle is that of its geometry. With any other number it takes yours as it is, multiplies by nothing else and prints a line that says so. =ln_kappa= never contains the factor.
+- A reactant that differs from its mirror image also takes half its symmetry number. Its saddle can be planar, and both forms go through it then. With 0.5 for such a reactant and 1 for its saddle the rate constant is that of one form, which is also that of the mixture. With 1 and 1 it is twice too large.
+- A rotation that swaps the reactants with the products, as in a symmetric exchange, does not count for the saddle. For H + H_2 the saddle has 1, not 2.
+
+The table needs =system.molecule = true= with no fixed atoms and a surface of kind =cbe=, =rgpot= or =potlibc=. An rgpot engine or a potlibc surface sees all atoms of the saddle at once with the reactants =separation_angstrom= apart, so the opposite faces of the box must be three times that distance and the size of the molecules apart. A box that is too small gives no rate constant. Two charged reactants are set four times as far apart as well, which needs five times instead of three. In a smaller box their energy is not extrapolated, and the bar is larger. The =cbe= surface has no box and ignores the one of the geometry.
+
+* =[anharmonic]=
+Gives the first order in =ħ= of every vibration and of the rotation, less that of the reactants, beside the rate of =spectral-instanton rate=. The recommended rate does not contain it, but its bar is at least as large as it. An empty table is enough beside =[rate_constant]=. Do not use the corrected rate below about 0.6 times the crossover temperature, where the report has a warning, see [[file:limitations.org][the limitations]].
+
+| Key                       | Type            | Default                              | Meaning                                                                      |
+|---------------------------+-----------------+--------------------------------------+------------------------------------------------------------------------------|
+| =reactants=               | array of tables | the reactants of =[rate_constant]=   | =name=, =atoms= and =geometry= of each reactant, as in =[rate_constant]=.     |
+| =separation_angstrom=     | number          | 20                                   | Closest approach of two reactants when their energy is calculated.           |
+
+The reaction needs a =cbe=, =rgpot= or =potlibc= surface and =molecule = true=, or =kind = "eckart"= without reactants. Linear reactants and collinear reactions are included. On the =cbe= surface this table switches =bend_integral= on for every route unless you set it, because a soft bend cannot be expanded: the integral then takes the bend and the correction the other modes. The recommended rate can hold that integral, as it does with =bend_integral = true=. At and above the crossover it is the one over the bend at the saddle. With =[internal_rotation]= it is the same for the named rotation.
+
+The third and fourth derivatives are differences of Hessian-vector products or of forces, so noise in the forces shows up in =anharmonic.bar.step=. The rows near the crossover share about fifteen more orbits and saddle sums. H + CH4 on CBE takes 5 to 15 minutes for one or two temperatures on one core.
+
+[[file:output.org][The report]] has every term, and =docs/derivations/anharmonic-rate.md= the formulas.
+
+* =[output]=
+| Key          | Type                | Default  | Meaning                                                                                                                                                |
+|--------------+---------------------+----------+--------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =format=     | ="json"=, ="csv"= or ="text"= | ="json"= | Report format. ="text"= is a short table for reading.                                                                                                     |
+| =path=       | path                | none     | Where to write the report. ="-"= or absent means standard output.                                                                                      |
+| =orbit_file= | path                | none     | Where =orbit= writes the path of the atoms, as a =.con= trajectory. =rate= and =scan= ignore it. See [[file:output.org][the output reference]]. |
+
+=--format=, =--output= and, for =orbit=, =--orbit-file= on the command line override this table. A path on the command line is resolved from the working directory.
 
 * Examples
+H + CH4 with its rate constants is in =examples/config/h-ch4-cbe-rate-constant.toml=.
+
 The symmetric Eckart barrier, as shipped in =crates/spectral-instanton/examples/config/eckart.toml=:
 
 #+begin_src toml

@@ -276,11 +276,12 @@ The run looks for this where the recommended rate is the plain one, the molecule
 |----------------------+-----------------------------------------------------------------------------------------------------------------------------------------------|
 | =frequency_cm1=      | Frequency of the soft vibration at the saddle.                                                                                                |
 | =next_frequency_cm1= | Frequency of the next vibration.                                                                                                              |
+| =pair_frequency_cm1= | Frequency of the two equal softer vibrations beside it, where there are such.                                                                 |
 | =change=             | Change of =ln κ= by it. The recommended rate has it, and the plain one not.                                                                   |
 | =ends=               | Half the difference that free and fixed ends of the way make to =change=. An end on a ridge has states of both kinds, so there it is no error. |
 | =other_vibrations=   | Change of =ln κ= by the first order of the other vibrations at the saddle, less that of the reactants. No rate contains it.                   |
 | =reactants=          | The part of the reactants in it. Null where the configuration names none.                                                                     |
-| =bar=                | What it adds to =recommended.bar=: a tenth of =change= and all of =other_vibrations=.                                                         |
+| =bar=                | What it adds to =recommended.bar=: a tenth of =change= and all of =other_vibrations=, or 0.15 for a stiff third vibration, see below.         |
 | =places=             | Places of the orbit over which =change= is averaged.                                                                                          |
 | =evaluations=        | Surface calls. The first row that needs the way has the calls for it.                                                                         |
 | =refusal=            | Why =change= is not known.                                                                                                                    |
@@ -291,7 +292,11 @@ The way is also refused where its energy falls more than 14 $k_BT$ below that of
 
 *Two soft vibrations close to each other.* Where the next vibration is less than two times faster than the softest one, the two move the rate together, and the run does not calculate by how much. The row is =uncertain=, =refusal= says so, and the rate and its bar stay as they are. *The bar does not reach the exact rate there: on models the rate was up to 4.4 too low in =ln κ=, beside bars of 0.2 to 0.4.*
 
-Two equal vibrations, such as the bends of a saddle with a threefold axis, are left to the integral over a bend and have no =soft_motion=. So are two that only different isotopes of hydrogen split, as in D + CH_{3}D. To find these the run takes the vibrations of the saddle once more, with the same mass for H, D and T. *The integral over a bend does not take two that isotopes split, and nothing in the row measures them.* A third vibration that is close to such two is not looked at either.
+Two equal vibrations, such as the bends of a saddle with a threefold axis, are left to the integral over a bend and have no =soft_motion=. So are two that only different isotopes of hydrogen split, as in D + CH_{3}D. To find these the run takes the vibrations of the saddle once more, with the same mass for H, D and T. *The integral over a bend does not take two that isotopes split, and nothing in the row measures them.*
+
+*A third vibration beside two equal ones.* The two equal ones are the softest here, and the integral over a bend leaves out how a third vibration changes them. Where the third is softer than the barrier and the next one is at least two times faster than the third, the run follows the third in the same way, with the two equal ones held at rest. The rate and the bar change as for a single soft vibration, and =pair_frequency_cm1= is set. Where the way cannot be followed the row is =uncertain=.
+
+Where the next vibration is closer to the third than that, nothing is measured, and =refusal= says so. *The row is =uncertain= where the quantum of the third is below 4 $k_BT$,* and the rate and its bar stay as they are. From 4 $k_BT$ on the row keeps its status and =recommended.bar= grows by 0.15. This is so in all molecules of the tests, such as H + CH_{4}.
 
 *What it costs.* On models the way took 55 Hessians, once in a run, and the places of the orbit 42 for each row. A saddle without such a vibration costs nothing more with =rate=, and one Hessian with =scan=.
 

@@ -24,6 +24,11 @@ use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
 const PART: f64 = 0.1;
 /// Largest first order of the other vibrations with which a rate is `ok`.
 const LARGEST: f64 = 0.25;
+/// Quantum over `kT` from which a third vibration beside a pair, too close to the next one
+/// to be followed, leaves a rate `ok`, and what the bar then has for it. On models such
+/// rates were off by up to 0.11 more than their bars.
+const STIFF: f64 = 4.0;
+const UNMEASURED: f64 = 0.15;
 
 /// The integral over the softest motion of the saddle.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -31,6 +36,8 @@ pub struct SoftMotionSummary {
     /// Frequency of the motion at the saddle, and of the next vibration.
     pub frequency_cm1: f64,
     pub next_frequency_cm1: Option<f64>,
+    /// Frequency of the two softest vibrations, where they are equal and this is the third.
+    pub pair_frequency_cm1: Option<f64>,
     /// Change of `ln κ` by it, which the recommended rate has and the plain one not.
     pub change: Option<f64>,
     /// Half the difference that free and fixed ends of the way make to it.
@@ -57,7 +64,7 @@ struct Shared {
 
 /// Whether the recommended rate has the change.
 pub(super) fn moved(row: &RateRecord) -> bool {
-    (row.soft_motion.as_ref()).is_some_and(|soft| soft.bar.is_some())
+    (row.soft_motion.as_ref()).is_some_and(|soft| soft.change.is_some() && soft.bar.is_some())
 }
 
 fn is_open(row: &RateRecord) -> bool {
@@ -87,14 +94,16 @@ pub(super) fn measure<P: Pes>(
     let Ok(motion @ ExternalMotion::Molecule { linear: false }) = system_motion(system) else {
         return;
     };
-    if curvatures.is_some_and(|values| Soft::of(values).is_none()) {
+    let softest = |values: &[f64]| Soft::of(values).or_else(|| Soft::beside_pair(values));
+    if curvatures.is_some_and(|values| softest(values).is_none()) {
         return;
     }
     let warmest = (report.results.iter().zip(orbits))
         .filter(|(row, orbit)| orbit.is_some() && is_open(row))
         .map(|(row, _)| beta_of(config, row))
         .fold(f64::INFINITY, f64::min);
-    let mut saddle: Option<(Modes, Soft)> = None;
+    let mut soft = curvatures.and_then(softest).filter(Soft::is_crowded_third);
+    let mut modes: Option<Modes> = None;
     let mut shared: Option<Result<Shared, SiError>> = None;
     for (row, orbit) in report.results.iter_mut().zip(orbits) {
         let Some(orbit) = orbit.as_ref().filter(|_| is_open(row)) else {
@@ -105,18 +114,24 @@ pub(super) fn measure<P: Pes>(
         let (found, evaluations) = counted(pes, monitor, |pes| {
             let mut surface = Weighted::new(pes, system.masses, motion);
             let rest = surface.place(system.x_ts);
-            if saddle.is_none() {
-                let modes = surface.modes(&rest)?;
-                let Some(soft) = Soft::of(&modes.values) else {
+            if soft.is_none() {
+                let found = surface.modes(&rest)?;
+                let Some(softest) = softest(&found.values) else {
                     return Ok(None);
                 };
                 // The integral over a bend has the pair, also where isotopes split it.
-                if !soft.is_alone() && surface.is_split_pair(&rest)? {
+                if softest.pair.is_none() && !softest.is_alone() && surface.is_split_pair(&rest)? {
                     return Ok(None);
                 }
-                saddle = Some((modes, soft));
+                (soft, modes) = (Some(softest), Some(found));
             }
-            let Some((modes, soft)) = &saddle else {
+            if soft.is_some_and(|soft| soft.is_crowded_third()) {
+                return Err(SiError::runtime(
+                    "the next vibration is so close to it that the two move the rate together, and \
+                     by how much is not calculated",
+                ));
+            }
+            let (Some(modes), Some(soft)) = (&modes, &soft) else {
                 return Ok(None);
             };
             if !soft.is_alone() {
@@ -141,15 +156,16 @@ pub(super) fn measure<P: Pes>(
             Ok(Some((change, own.others.first_order(beta))))
         });
         row.wall_seconds += started.elapsed().as_secs_f64();
-        let soft = match (&found, &saddle) {
+        let soft = match (&found, soft) {
             (Ok(None), _) => return,
-            (_, Some((_, soft))) => *soft,
+            (_, Some(soft)) => soft,
             // Without the modes nobody knows whether there is such a motion.
             (_, None) => continue,
         };
         let mut summary = SoftMotionSummary {
             frequency_cm1: soft.frequency * HARTREE_TO_WAVENUMBER,
             next_frequency_cm1: soft.next.map(|next| next * HARTREE_TO_WAVENUMBER),
+            pair_frequency_cm1: soft.pair.map(|pair| pair * HARTREE_TO_WAVENUMBER),
             evaluations,
             ..SoftMotionSummary::default()
         };
@@ -165,6 +181,9 @@ pub(super) fn measure<P: Pes>(
                     Some("the first order of the other vibrations is not finite".to_string());
             }
             Err(error) => summary.refusal = Some(error.to_string()),
+        }
+        if soft.is_crowded_third() && beta * soft.frequency >= STIFF {
+            summary.bar = Some(UNMEASURED);
         }
         row.soft_motion = Some(summary);
     }
@@ -270,6 +289,11 @@ fn apply(row: &mut RateRecord) {
         return;
     };
     let name = match summary.next_frequency_cm1 {
+        _ if summary.pair_frequency_cm1.is_some() => format!(
+            "the motion at {:.0} cm^-1, the third beside two equal ones at {:.0} cm^-1",
+            summary.frequency_cm1,
+            summary.pair_frequency_cm1.unwrap_or_default()
+        ),
         Some(next) if summary.change.is_some() => format!(
             "the motion at {:.0} cm^-1, which is much softer than the next one at {next:.0} cm^-1",
             summary.frequency_cm1
@@ -313,6 +337,16 @@ fn apply(row: &mut RateRecord) {
                  first order that changes ln kappa by {others:+.2}, and above {LARGEST} the first \
                  order is no measure of the rest{apart}"
             )
+            }
+            _ if summary.bar.is_some() => {
+                if let (Some(best), Some(part)) = (&mut row.recommended, summary.bar) {
+                    best.bar = best.bar.map(|bar| bar + part);
+                    best.reason = format!(
+                        "{}. Its bar has {part} for {name}, whose effect is not measured",
+                        best.reason
+                    );
+                }
+                return;
             }
             _ => format!(
             "this rate is uncertain: it takes {name}, as harmonic, and what that leaves out is \
@@ -373,6 +407,41 @@ mod tests {
             assert_eq!(row.recommended.expect("a rate").formula, name);
             assert_eq!((row.status, row.warning), ("ok", None));
         }
+    }
+
+    #[test]
+    fn a_third_vibration_beside_a_pair_moves_the_rate_too() {
+        let third = SoftMotionSummary {
+            pair_frequency_cm1: Some(40.0),
+            ..found(2.0, 0.0)
+        };
+        let row = settled(Formula::Plain, third);
+        let rate = row.recommended.expect("a rate");
+        assert_eq!(
+            (rate.ln_kappa, rate.bar, row.status),
+            (7.0, Some(0.4), "ok")
+        );
+        assert!(rate
+            .reason
+            .contains("the third beside two equal ones at 40 cm^-1"));
+    }
+
+    #[test]
+    fn a_stiff_third_vibration_that_is_not_measured_is_in_the_bar() {
+        let third = |bar: Option<f64>| SoftMotionSummary {
+            pair_frequency_cm1: Some(40.0),
+            bar,
+            refusal: Some("the next vibration is close".to_string()),
+            ..SoftMotionSummary::default()
+        };
+        let row = settled(Formula::Plain, third(Some(UNMEASURED)));
+        let rate = row.recommended.as_ref().expect("a rate");
+        assert_eq!((rate.ln_kappa, rate.bar), (5.0, Some(0.2 + UNMEASURED)));
+        assert_eq!((rate.formula, row.status), (Formula::Plain, "ok"));
+        assert!(rate.reason.contains("not measured") && !moved(&row));
+        let row = settled(Formula::Plain, third(None));
+        assert_eq!(row.recommended.expect("a rate").bar, Some(0.2));
+        assert_eq!(row.status, UNCERTAIN);
     }
 
     #[test]

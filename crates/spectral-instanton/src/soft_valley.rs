@@ -214,11 +214,13 @@ impl<'a, P: Pes> Weighted<'a, P> {
         is_split_pair(&self.raw_hessian(&x)?, &x, self.masses, self.motion)
     }
 
-    /// Relax `y` across `ahead` and the external motions. `None` where it does not end.
+    /// Relax `y` across `ahead`, `fixed` and the external motions. `None` where it does
+    /// not end.
     fn relax(
         &mut self,
         mut y: Vec<f64>,
         ahead: &[f64],
+        fixed: &[Vec<f64>],
         step: f64,
         hessian: &mut Vec<f64>,
     ) -> Result<Option<(f64, Vec<f64>)>, SiError> {
@@ -227,7 +229,10 @@ impl<'a, P: Pes> Weighted<'a, P> {
             if round % SAME_HESSIAN == 0 {
                 *hessian = self.hessian(&y)?;
             }
-            let held = with(self.external(&y)?, &[ahead]);
+            let mut held = with(self.external(&y)?, &[ahead]);
+            for q in fixed {
+                held = with(held, &[q]);
+            }
             let across = complement(&held, y.len());
             let slope: Vec<f64> = across.iter().map(|q| dot(q, &slope)).collect();
             let moves = linalg::solve(&within(hessian, &across), across.len(), &slope)?;
@@ -270,6 +275,8 @@ pub(crate) struct Soft {
     pub frequency: f64,
     /// Frequency of the next vibration.
     pub next: Option<f64>,
+    /// Frequency of the two softest vibrations, where they are equal and this is the third.
+    pub pair: Option<f64>,
 }
 
 impl Soft {
@@ -277,16 +284,38 @@ impl Soft {
     /// than the barrier. `None` for a pair of equal ones, which the integral over a bend
     /// takes.
     pub fn of(values: &[f64]) -> Option<Self> {
+        Self::at_place(values, 0).filter(|soft| soft.pair.is_none())
+    }
+
+    /// The third vibration beside such a pair, where it is slower than the barrier too.
+    pub fn beside_pair(values: &[f64]) -> Option<Self> {
+        Self::at_place(values, 2).filter(|soft| soft.pair.is_some())
+    }
+
+    fn at_place(values: &[f64], place: usize) -> Option<Self> {
         let barrier = values.iter().copied().fold(f64::INFINITY, f64::min);
         let mut bound: Vec<usize> = (0..values.len()).filter(|&k| values[k] > 0.0).collect();
         bound.sort_by(|&i, &j| values[i].total_cmp(&values[j]));
-        let at = *bound.first()?;
         let sorted: Vec<f64> = bound.iter().map(|&k| values[k]).collect();
-        (values[at] < -barrier && !are_equal(&sorted, 0)).then(|| Self {
+        let at = *bound.get(place)?;
+        (values[at] < -barrier).then(|| Self {
             at,
             frequency: values[at].sqrt(),
-            next: sorted.get(1).map(|value| value.sqrt()),
+            next: sorted.get(place + 1).map(|value| value.sqrt()),
+            pair: are_equal(&sorted, 0).then(|| sorted[0].sqrt()),
         })
+    }
+
+    /// The two equal vibrations beside this one, among those with the slowest first.
+    fn pair_at(&self) -> std::ops::Range<usize> {
+        let count = if self.pair.is_some() { 2 } else { 0 };
+        self.at - count..self.at
+    }
+
+    /// Whether this is the third vibration beside a pair, and the next one is so close that
+    /// it has no way of its own.
+    pub fn is_crowded_third(&self) -> bool {
+        self.pair.is_some() && !self.is_alone()
     }
 
     /// Whether the next vibration is much faster.
@@ -357,6 +386,8 @@ impl Valley {
             energy: 0.0,
             y: y.to_vec(),
         };
+        // A way beside a softer pair slides into the pair. By symmetry that is at rest on it.
+        let fixed = &modes.vectors[soft.pair_at()];
         let bottom = surface.point(y)?.0;
         let hessian = surface.hessian(y)?;
         let mut broken = false;
@@ -365,7 +396,15 @@ impl Valley {
             let ahead: Vec<f64> = mode.iter().map(|v| sign * v).collect();
             let mut side = vec![start.clone()];
             let known = hessian.clone();
-            let end = one_side(surface, &mut side, ahead, step, [bottom, highest], known)?;
+            let end = one_side(
+                surface,
+                &mut side,
+                ahead,
+                fixed,
+                step,
+                [bottom, highest],
+                known,
+            )?;
             broken |= end == End::Broken;
             side.iter_mut().for_each(|point| point.s *= sign);
             sides.push(side);
@@ -513,6 +552,7 @@ fn one_side<P: Pes>(
     surface: &mut Weighted<'_, P>,
     side: &mut Vec<Point>,
     mut ahead: Vec<f64>,
+    fixed: &[Vec<f64>],
     step: f64,
     [bottom, highest]: [f64; 2],
     mut hessian: Vec<f64>,
@@ -521,10 +561,11 @@ fn one_side<P: Pes>(
         let last = side.last().cloned();
         let Some(last) = last else { break };
         let guess = plus(&last.y, step, &ahead);
-        let Some((energy, y)) = surface.relax(guess, &ahead, step, &mut hessian)? else {
+        let Some((energy, y)) = surface.relax(guess, &ahead, fixed, step, &mut hessian)? else {
             return Ok(End::Broken);
         };
         let moved = without(plus(&y, -1.0, &last.y), &surface.external(&y)?);
+        let moved = without(moved, fixed);
         let length = dot(&moved, &moved).sqrt();
         let Some(next) = unit(moved).filter(|next| dot(next, &ahead) >= TURNED) else {
             return Ok(End::Broken);
@@ -663,7 +704,7 @@ pub(crate) struct Quartic {
 }
 
 impl Quartic {
-    /// Two Hessians for each vibration but the one at `soft`.
+    /// Two Hessians for each vibration but `soft` and the pair beside it.
     pub fn of<P: Pes>(
         surface: &mut Weighted<'_, P>,
         y: &[f64],
@@ -671,7 +712,8 @@ impl Quartic {
         soft: Option<Soft>,
     ) -> Result<Self, SiError> {
         let kept: Vec<usize> = (0..modes.values.len())
-            .filter(|&k| modes.values[k] > 0.0 && soft.is_none_or(|soft| soft.at != k))
+            .filter(|&k| modes.values[k] > 0.0)
+            .filter(|&k| soft.is_none_or(|soft| soft.at != k && !soft.pair_at().contains(&k)))
             .collect();
         let vectors: Vec<Vec<f64>> = kept.iter().map(|&k| modes.vectors[k].clone()).collect();
         let frequencies: Vec<f64> = kept.iter().map(|&k| modes.values[k].sqrt()).collect();
@@ -890,6 +932,76 @@ mod tests {
         assert_eq!(of(&[-0.9, 1.0, 20.0]), None);
         assert_eq!(of(&[-2.0, 1.0]), Some((1, true)));
         assert_eq!(of(&[-2.0]), None);
+    }
+
+    #[test]
+    fn the_third_vibration_beside_an_equal_pair_is_found() {
+        let beside = |values: &[f64]| {
+            Soft::beside_pair(values).map(|soft| (soft.pair_at(), soft.at, soft.is_crowded_third()))
+        };
+        assert_eq!(
+            beside(&[-25.0, 1.0, 1.0, 3.0, 100.0]),
+            Some((1..3, 3, false))
+        );
+        assert_eq!(beside(&[-25.0, 1.0, 1.0, 3.0]), Some((1..3, 3, false)));
+        assert_eq!(beside(&[-25.0, 1.0, 1.0, 3.0, 3.0]), Some((1..3, 3, true)));
+        assert_eq!(beside(&[-2.0, 1.0, 1.0, 3.0, 100.0]), None);
+        assert_eq!(beside(&[-25.0, 1.0, 2.0, 3.0, 100.0]), None);
+        assert_eq!(beside(&[-25.0, 1.0, 1.0]), None);
+    }
+
+    /// A barrier, two equal vibrations and a third one that pushes on the first of them.
+    struct Pushed;
+
+    impl Pushed {
+        const SQUARES: [f64; 4] = [-1e-4, 1e-6, 1e-6, 4e-6];
+        const PUSH: f64 = 1e-9;
+    }
+
+    impl Pes for Pushed {
+        fn evaluate(&mut self, xs: &[f64], _: usize, d: usize, _: u8) -> PesDeriv {
+            let (mut energy, mut gradient) = (Vec::new(), Vec::new());
+            for x in xs.chunks_exact(d) {
+                let square: f64 = x.iter().zip(Self::SQUARES).map(|(x, k)| k * x * x).sum();
+                energy.push(0.5 * square + Self::PUSH * x[3] * x[3] * x[1]);
+                let mut slope: Vec<f64> = x.iter().zip(Self::SQUARES).map(|(x, k)| k * x).collect();
+                slope[1] += Self::PUSH * x[3] * x[3];
+                slope[3] += 2.0 * Self::PUSH * x[3] * x[1];
+                gradient.extend(slope);
+            }
+            PesDeriv {
+                energy,
+                gradient: Some(gradient),
+                hessian: None,
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let mut out: Vec<f64> = v.iter().zip(Self::SQUARES).map(|(v, k)| k * v).collect();
+            out[1] += 2.0 * Self::PUSH * x[3] * v[3];
+            out[3] += 2.0 * Self::PUSH * (x[1] * v[3] + x[3] * v[1]);
+            Ok(out)
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_way_beside_a_pair_holds_the_pair_at_rest() {
+        let mut pushed = Pushed;
+        let mut surface = Weighted::new(&mut pushed, &[1.0; 4], ExternalMotion::None);
+        let modes = surface.modes(&[0.0; 4]).expect("modes");
+        let soft = Soft::beside_pair(&modes.values).expect("a third vibration");
+        let mut furthest = |soft: Soft| {
+            let valley = Valley::follow(&mut surface, &[0.0; 4], &modes, soft, BETA);
+            let points = valley.expect("a valley").points;
+            assert!(points.iter().any(|point| point.y[3].abs() > 20.0));
+            (points.iter()).fold(0.0, |most: f64, point| most.max(point.y[1].abs()))
+        };
+        assert!(furthest(soft) < 1e-9);
+        assert!(furthest(Soft { pair: None, ..soft }) > 0.1);
     }
 
     #[test]

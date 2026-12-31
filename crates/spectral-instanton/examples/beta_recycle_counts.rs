@@ -36,6 +36,8 @@ fn kind(error: &SiError) -> &'static str {
         SiError::Resumed(_) => "Resumed",
         SiError::Sector(_) => "Sector",
         SiError::Acc1x(_) => "Acc1x",
+        SiError::UnresolvedHillMode { .. } => "UnresolvedHillMode",
+        SiError::UncertifiedNodalModel { .. } => "UncertifiedNodalModel",
         SiError::UnresolvedSpectrum { .. } => "UnresolvedSpectrum",
         SiError::AmbiguousCrossing { .. } => "AmbiguousCrossing",
         SiError::InstantonCertificate { .. } => "InstantonCertificate",

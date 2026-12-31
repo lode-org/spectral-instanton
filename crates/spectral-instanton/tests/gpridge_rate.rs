@@ -105,11 +105,44 @@ fn cell(place: &Path, name: &str, x: f64) -> PathBuf {
     file
 }
 
+const HALF: f64 = 0.6;
+const HEIGHT: f64 = 0.16;
+const STIFF: f64 = 6.0;
+const HELD: [[f64; 3]; 4] = [
+    [1.5, 1.6, 1.4],
+    [4.6, 4.5, 1.5],
+    [4.5, 1.4, 4.6],
+    [1.4, 4.6, 4.5],
+];
+
+/// The pull on the held atoms that goes with `force` on the moving one at `at`. Its place
+/// follows from its squared distances to them, so each pull lies along one distance and
+/// they add up to `-force`.
+fn held_forces(at: [f64; 3], force: [f64; 3]) -> [f64; 12] {
+    let minus = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let triple = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| {
+        a[0] * (b[1] * c[2] - b[2] * c[1])
+            + a[1] * (b[2] * c[0] - b[0] * c[2])
+            + a[2] * (b[0] * c[1] - b[1] * c[0])
+    };
+    let [e, f, g] = [1, 2, 3].map(|atom| minus(HELD[atom], HELD[0]));
+    let volume = triple(e, f, g);
+    let [p, q, r] = [
+        triple(force, f, g) / volume,
+        triple(e, force, g) / volume,
+        triple(e, f, force) / volume,
+    ];
+    let mut forces = [0.0; 12];
+    for (atom, pull) in [-p - q - r, p, q, r].into_iter().enumerate() {
+        for (axis, away) in minus(HELD[atom], at).into_iter().enumerate() {
+            forces[3 * atom + axis] = -pull * away;
+        }
+    }
+    forces
+}
+
 /// Answer every request with the force of a double well along x.
 fn serve(listener: UnixListener) {
-    const HALF: f64 = 0.6;
-    const HEIGHT: f64 = 0.16;
-    const STIFF: f64 = 6.0;
     let (mut stream, _) = listener.accept().expect("the program connects");
     let requests = BufReader::new(stream.try_clone().expect("the other half of the socket"));
     for request in requests.lines().map_while(Result::ok) {
@@ -121,24 +154,25 @@ fn serve(listener: UnixListener) {
         let s = x / HALF;
         let energy = HEIGHT * (s * s - 1.0).powi(2) + 0.5 * STIFF * (y * y + z * z);
         let along = -4.0 * HEIGHT * s * (s * s - 1.0) / HALF;
+        let force = [along, -STIFF * y, -STIFF * z];
         let mut forces = [0.0; 15];
-        forces[12..].copy_from_slice(&[along, -STIFF * y, -STIFF * z]);
+        forces[12..].copy_from_slice(&force);
+        forces[..12].copy_from_slice(&held_forces([x, y, z].map(|q| q + 3.0), force));
         let answer = json!({"energy_ev": energy, "forces_ev_a": forces, "wall_s": 0.0});
         writeln!(stream, "{answer}").expect("answer");
     }
 }
 
-#[test]
-#[ignore = "needs GPR_CAPI"]
-fn the_dft_ladder_prints_the_version_of_the_library() {
-    let place = directory("gpridge-ladder");
+/// The rows of the ladder on that double well.
+fn ladder(name: &str, temperatures: &str, noise: &str) -> Value {
+    let place = directory(name);
     let socket = place.join("worker.sock");
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).expect("bind the socket");
     std::thread::spawn(move || serve(listener));
     let output = Command::new(env!("CARGO_BIN_EXE_si-gpridge-cpmd"))
-        .args(["--dft", "--samples", "1", "--temperatures", "10000"])
-        .args(["--gradient-noise", "1e-6"])
+        .args(["--dft", "--samples", "1", "--temperatures", temperatures])
+        .args(["--gradient-noise", noise])
         .arg("--capi")
         .arg(library())
         .arg("--dft-sock")
@@ -154,8 +188,43 @@ fn the_dft_ladder_prints_the_version_of_the_library() {
         .output()
         .expect("run si-gpridge-cpmd");
     let errors = String::from_utf8_lossy(&output.stderr);
-    let rows: Value =
-        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {errors}"));
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {errors}"))
+}
+
+/// Harmonic quantum transition state rate of the double well, as ln(k / s^-1). Its two
+/// stiff motions are the same at the saddle and in the well.
+fn double_well_ln_k(kelvin: f64) -> f64 {
+    const EV: f64 = 1.602_176_634e-19;
+    let mass = 180.94788 * 1.660_539_066_60e-27;
+    let thermal = 1.380_649e-23 * kelvin;
+    let hbar = 1.054_571_817e-34;
+    let omega = (8.0 * HEIGHT * EV / (HALF * 1e-10).powi(2) / mass).sqrt();
+    let modes = (2.0 * (hbar * omega / (2.0 * thermal)).sinh()).ln();
+    (thermal / (std::f64::consts::TAU * hbar)).ln() + modes - HEIGHT * EV / thermal
+}
+
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn the_dft_ladder_prints_the_rate_of_the_surface_inside_its_bar() {
+    for noise in ["1e-7", "1e-5", "1.94469e-4"] {
+        let rows = ladder(&format!("gpridge-ladder-{noise}"), "1500,600", noise);
+        assert_eq!(rows.as_array().map(Vec::len), Some(2), "{rows}");
+        for row in rows.as_array().unwrap() {
+            let number = |key: &str| row[key].as_f64().unwrap_or_else(|| panic!("{key}: {row}"));
+            let gap = number("ln_k_s") - double_well_ln_k(number("temperature_K"));
+            let bar = number("ln_k_bar");
+            assert!(gap.abs() <= bar && bar < 0.3, "gap {gap:e}: {row}");
+            // The error of the formula is not in that bar.
+            assert_eq!(row["status"], "uncertain", "{row}");
+            assert!(!row["warning"].as_str().unwrap().contains("too wide"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn the_dft_ladder_prints_the_version_of_the_library() {
+    let rows = ladder("gpridge-ladder", "10000", "1e-6");
 
     let (mut major, mut minor) = (0, 0);
     unsafe {

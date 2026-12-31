@@ -47,15 +47,18 @@ use spectral_instanton::{
     cosine_velocity, coupled_masses,
     dft::{
         active_curvature_refine, certify_production_saddle, enforce_monotonic_instanton_policy,
-        ln_kappa_from_ts_product, probe_displacement_bohr, reactant_log_2sinh,
-        reactant_rigid_count, spectrum_log_2sinh, verified_hill_ratio, CrystalFrame, CrystalLayout,
-        DftPes, HillVerifyOrbit, VerifiedHill, TA_H_DIFFUSION_FACTOR_CM2,
+        learned_log_2sinh_error, ln_kappa_from_ts_product, probe_displacement_bohr,
+        reactant_log_2sinh, reactant_rigid_count, spectrum_log_2sinh, verified_hill_ratio,
+        CrystalFrame, CrystalLayout, DftPes, HillVerifyOrbit, VerifiedHill,
+        TA_H_DIFFUSION_FACTOR_CM2,
     },
     dealias_m, fluctuation_nq, hill_grid, imaginary_mode, kinetic_integrals, potential_integral,
     production_prefactor_with_limit, solve_orbit_with, surrogate_orbit, thermal_phase,
-    vibrational_spectrum, AmplitudeRoot, CallCounter, CbePes, ColdGridMap, ColdOptions, ColdSystem,
-    CoupledWell, GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions, OrbitSeed, Pes,
-    PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError, KB_DEFAULT,
+    vibrational_spectrum,
+    workflow::status_of_a_numerical_bar,
+    AmplitudeRoot, CallCounter, CbePes, ColdGridMap, ColdOptions, ColdSystem, CoupledWell,
+    GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions, OrbitSeed, Pes, PesDeriv,
+    Phase, PrefactorLimit, ProductionPrefactor, SiError, KB_DEFAULT,
 };
 
 fn arg(name: &str) -> Option<String> {
@@ -2055,6 +2058,19 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                     - log_2sinh_ts
                     - beta * barrier_ha;
                 let ln_k_s = ln_k_qtst - AU_TIME_S.ln();
+                let mut ln_k_bar = 0.0;
+                for (x, spectrum, skipped) in [(&x_ts, &spec_ts, 1), (&x_r, &spec_r, rigid)] {
+                    ln_k_bar += learned_log_2sinh_error(
+                        &mut pes,
+                        x,
+                        &masses,
+                        spectrum,
+                        beta,
+                        skipped,
+                        gradient_noise / delta_probe,
+                    )?;
+                }
+                let (status, warning) = status_of_a_numerical_bar(0.0, ln_k_bar);
                 let diff_cm2_s = diffusion_cm2_s_from_ln_k_s(ln_k_s)?;
                 let dft_total = pes.oracle().calls();
                 let dft_delta = dft_total - dft_before;
@@ -2063,7 +2079,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 }
                 row_count += 1;
                 rows_json.push_str(&format!(
-                    "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"regime\":\"qtst\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"ln_k_qtst_s\":{ln_k_s:.9},\"ln_kappa\":0.0,\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0}}",
+                    "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"regime\":\"qtst\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"ln_k_qtst_s\":{ln_k_s:.9},\"ln_kappa\":0.0,\"ln_k_s\":{ln_k_s:.9},\"ln_k_bar\":{ln_k_bar:.3e},\"status\":\"{status}\",\"warning\":\"{warning}\",\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0}}",
                     barrier_ha / HARTREE_PER_EV,
                     t_start.elapsed().as_secs_f64(),
                     started.elapsed().as_secs_f64(),
@@ -2294,6 +2310,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             fs::write(out.join(format!("{orbit_stem}_meta.json")), orbit_meta)
                 .map_err(|err| SiError::runtime(format!("write orbit meta: {err}")))?;
 
+            let (status, warning) = status_of_a_numerical_bar(ln_kappa, published);
             let dft_total = pes.oracle().calls();
             let dft_delta = dft_total - dft_before;
             if row_count > 0 {
@@ -2301,7 +2318,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             }
             row_count += 1;
             rows_json.push_str(&format!(
-                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"empirical_non_increasing_cooling\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
+                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"empirical_non_increasing_cooling\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"status\":\"{status}\",\"warning\":\"{warning}\",\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
                 barrier_ha / HARTREE_PER_EV,
                 ratio.modes,
                 ratio.n_negative_kept,

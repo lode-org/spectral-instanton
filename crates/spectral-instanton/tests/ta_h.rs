@@ -2,7 +2,7 @@
 //!
 //! Unit tests check `CrystalLayout` minimum-image unwrapping across
 //! multi-frame inputs, atomic masses from the `.con` files, Hessian-free
-//! `GpCurvaturePes` active curvature probing on pinned gpridge ABI 1.12, and
+//! `GpCurvaturePes` active curvature probing on gpridge C ABI 1.27 or later, and
 //! `verified_hill_ratio`. The full serial DFT run is marked `#[ignore]`.
 
 use std::path::PathBuf;
@@ -199,21 +199,21 @@ impl Pes for Harmonic3DSaddle {
     }
 }
 
+/// The learned surface of one atom at that saddle, alone or in the middle of a regular
+/// tetrahedron `held` of held atoms.
 #[cfg(feature = "gpridge")]
-#[test]
-#[ignore = "needs GPR_CAPI"]
-fn ta_h_active_curvature_refine_probes_using_abi_1_12_variance() {
-    let capi = std::env::var("GPR_CAPI").expect("GPR_CAPI");
-    let x_ts = [0.0, 0.0, 0.0];
+fn saddle_between(held: &[f64]) -> GpCurvaturePes<Harmonic3DSaddle> {
+    let atoms = 1 + held.len() / 3;
     let spec = GpAtomsSpec {
-        atom_types: vec![0],
-        atomic_nrs: vec![1],
-        fixed_tail: Vec::new(),
+        atom_types: vec![0; atoms],
+        atomic_nrs: vec![1; atoms],
+        fixed_tail: held.to_vec(),
     };
+    let capi = std::env::var("GPR_CAPI").expect("GPR_CAPI");
     let mut pes = GpCurvaturePes::without_saddle_hessian(
         Harmonic3DSaddle,
         Path::new(&capi),
-        &x_ts,
+        &[0.0; 3],
         0.0,
         &spec,
         HillPolicy::Gp,
@@ -223,9 +223,49 @@ fn ta_h_active_curvature_refine_probes_using_abi_1_12_variance() {
         },
     )
     .expect("gpridge without_saddle_hessian");
+    // Held atoms at `h`, which add up to zero: pulls of `-g.h / 4 a^2` along the distances
+    // to them add up to `-g`.
+    let around = held.to_vec();
+    pes.set_full_gradient_hook(move |oracle, x| {
+        let mut full = oracle.evaluate(x, 1, 3, 1).gradient.expect("a gradient");
+        let norm = around.iter().map(|h| h * h).sum::<f64>() / 3.0;
+        for h in around.chunks_exact(3) {
+            let pull = -(0..3).map(|a| full[a] * h[a]).sum::<f64>() / norm;
+            full.extend((0..3).map(|a| pull * (h[a] - x[a])));
+        }
+        Ok(full)
+    });
     let init_xs = [-0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0];
     pes.set_phase(Phase::Orbit);
     let _ = pes.evaluate(&init_xs, 3, 3, 1);
+    pes
+}
+
+/// The surface is one of distances, so it cannot learn anything about an atom alone.
+#[cfg(feature = "gpridge")]
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn ta_h_active_curvature_refine_refuses_an_atom_without_neighbours() {
+    let mut pes = saddle_between(&[]);
+    let beta = 1.0 / (KB_DEFAULT * 160.0);
+    let refusal =
+        active_curvature_refine(&mut pes, &[0.0; 3], &[1822.8885; 3], 0.05, 1e-5, beta, None)
+            .expect_err("nothing is known about its curvature");
+    assert!(refusal.to_string().contains("no variance"), "{refusal}");
+}
+
+#[cfg(feature = "gpridge")]
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn ta_h_active_curvature_refine_probes_with_the_variance_of_the_surface() {
+    let x_ts = [0.0, 0.0, 0.0];
+    let held = [
+        [-2.8, -2.8, -2.8],
+        [2.8, 2.8, -2.8],
+        [2.8, -2.8, 2.8],
+        [-2.8, 2.8, 2.8],
+    ];
+    let mut pes = saddle_between(&held.concat());
     let masses = [1822.8885; 3];
     let beta = 1.0 / (KB_DEFAULT * 160.0);
     let outcome = active_curvature_refine(&mut pes, &x_ts, &masses, 0.05, 1e-5, beta, Some(1));

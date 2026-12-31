@@ -285,6 +285,14 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 * The surrogate orbit loop
 The surrogate loop (=surrogate_orbit=) returns its last orbit together with the true residual it reached. An orbit at the true-residual tolerance has its Morse index counted on the true surface and is refused unless that index is one. An orbit above the tolerance (the loop stalled or ran out of passes) is returned uncertified, so that the caller can finish the solve on the true surface: the H + CH4 scoring route and =si-gpridge-cpmd= do that with =solve_orbit=, which counts the index of the orbit it returns. If you call =surrogate_orbit= yourself, compare the returned residual with the tolerance and finish the solve the same way before scoring.
 
+* The temperature ladder of a learned surface
+=si-gpridge-cpmd --dft= buys forces around the saddle and the well until the learned curvatures are known within the noise of the forces, =--gradient-noise=. It needs a gpridge library with C ABI 1.27 or later.
+
+- Above the crossover temperature the rate is the harmonic one without tunnelling. Its error =ln_k_bar= holds what is not known about the learned curvatures and the noise of the forces. The error of the formula is not in it, so every row has the =status= =uncertain=. Where the bar itself is too wide for a rate, =warning= says that too.
+- Below the crossover temperature no row was reached in the tests: hydrogen at 100 to 155 K over a barrier of 0.16 eV. The program compares the curvatures at the saddle before and after it learned the orbit. It refuses a difference above 0.0001 in ln k, whatever the noise of the forces allows. A refusal ends the whole run, so ask for temperatures above the crossover in a run of their own.
+- A noise of 1e-10 hartree/bohr or less is refused as unsettled. The variance of the learned surface is then a difference of two nearly equal numbers and is lost to rounding, so more forces do not help. In the test the same surface had a rate with 1e-8. The default is 1.94469e-4.
+- A moving atom needs others around it. The learned surface is one of distances, so it knows nothing about an atom alone, and the program refuses that.
+
 * The orbit index after continuation
 =find_instanton= refuses a continuation step that converges to an orbit of index other than one, and counts the index again on the orbit it returns. =find_instanton_from= and =solve_orbit= do the same.
 

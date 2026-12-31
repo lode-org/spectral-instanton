@@ -1,7 +1,7 @@
 //! Persistent DFT PES adapter (GPAW over Unix socket via `RgpotGate`),
 //! generic minimum-image crystal unwrapping via `minimage`, heuristic
-//! Hessian-free active curvature probing via `gpr_model_predict_variance_checked`
-//! and `Pes::directional` (ABI 1.12), and bordered Hill verification.
+//! Hessian-free active curvature probing via `gpr_model_posterior_covariance_batch_checked`
+//! (ABI 1.27) and `Pes::directional`, and bordered Hill verification.
 
 use std::collections::HashMap;
 #[cfg(feature = "gpridge")]
@@ -1090,6 +1090,47 @@ pub fn reactant_log_2sinh(eigenvalues: &[f64], beta: f64, rigid: usize) -> Resul
     Ok(sum)
 }
 
+/// Error of `Σ ln(2 sinh(β ω / 2))` over the stable motions of a learned Hessian at `x`,
+/// to first order: its posterior deviation, and the force noise of a curvature
+/// (`curvature_noise`, `sigma / delta`) in each motion, as in
+/// [`ActiveRefineOutcome::err_u_sum`]. The first `skipped` motions are left out.
+#[cfg(feature = "gpridge")]
+pub fn learned_log_2sinh_error<O: Pes>(
+    pes: &mut GpCurvaturePes<O>,
+    x: &[f64],
+    masses: &[f64],
+    spectrum: &crate::index::VibrationalSpectrum,
+    beta: f64,
+    skipped: usize,
+    curvature_noise: f64,
+) -> Result<f64, SiError> {
+    let d = x.len();
+    let mut weight = vec![0.0; d * d];
+    let motions = spectrum
+        .eigenvalues
+        .iter()
+        .zip(&spectrum.eigenvectors_mw)
+        .skip(skipped);
+    for (&eigenvalue, mode) in motions {
+        let omega = eigenvalue.sqrt();
+        let slope = 0.25 * beta / (omega * (0.5 * beta * omega).tanh());
+        if !(slope.is_finite() && slope > 0.0) {
+            return Err(SiError::NonFiniteCurvature);
+        }
+        for a in 0..d {
+            for b in 0..d {
+                weight[a * d + b] += slope * mode[a] * mode[b] / (masses[a] * masses[b]).sqrt();
+            }
+        }
+    }
+    let trace: f64 = weight.iter().step_by(d + 1).sum();
+    let error = pes.hessian_trace_variance(x, &weight)?.sqrt() + trace * curvature_noise;
+    if !error.is_finite() {
+        return Err(SiError::NonFiniteCurvature);
+    }
+    Ok(error)
+}
+
 /// Rigid-mode count of `motion` for a coordinate vector of length `dof`.
 ///
 /// [`crate::spectral::ExternalMotion::None`] is zero, including when `dof`
@@ -1309,7 +1350,7 @@ fn reduced_hyperbolic(arg: f64, positive: bool) -> Result<f64, SiError> {
 ///
 /// `settled` is true only when the loop met its ratio. Exhaustion is
 /// [`SiError::UnsettledCurvature`], not an Ok report that forces `settled`.
-/// `err_u_sum` adds every direction's GP curvature uncertainty and the
+/// `err_u_sum` adds every direction's deviation of the learned force slope and the
 /// finite-difference force noise `slope * sigma / delta` on that pass.
 #[cfg(feature = "gpridge")]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1321,6 +1362,15 @@ pub struct ActiveRefineOutcome {
     pub err_u_sum: f64,
 }
 
+/// Buy gradients around `center` until the learned curvature is known there.
+///
+/// The stop reads the slope of the learned force over `delta_step`, with the posterior
+/// variance of the surface itself. A predicted variance also contains the noise of an
+/// observation: with it the ratio never falls below `sqrt(2)` where that noise makes the
+/// tolerance, however many gradients are bought.
+///
+/// Each direction is probed in pairs, at `center ± k delta_step` with `k = 1, 2, ...`,
+/// because the third derivative cancels in a pair.
 #[cfg(feature = "gpridge")]
 pub fn active_curvature_refine<O: Pes>(
     pes: &mut GpCurvaturePes<O>,
@@ -1342,7 +1392,8 @@ pub fn active_curvature_refine<O: Pes>(
     {
         return Err(SiError::value("active_curvature_refine invalid inputs"));
     }
-    let mut visited_probes: HashSet<Vec<u64>> = HashSet::new();
+    let bits = |x: &[f64]| -> Vec<u64> { x.iter().map(|v| v.to_bits()).collect() };
+    let mut probed: HashSet<Vec<u64>> = HashSet::new();
     let mut added = 0usize;
     let mut settled = false;
     let mut last_worst_ratio = 0.0_f64;
@@ -1371,35 +1422,11 @@ pub fn active_curvature_refine<O: Pes>(
             break;
         }
 
-        let center_var_g = match pes.predict_variance_at(center) {
-            Ok((_, vg)) => Some(vg),
-            Err(SiError::OutsidePredictionSupport(_)) => None,
-            Err(err) => return Err(err),
-        };
-
         let mut scored: Vec<(f64, f64, Vec<f64>)> = Vec::with_capacity(complement.len());
         let mut worst_ratio = 0.0_f64;
         let mut worst_err = 0.0_f64;
         let mut err_u_sum = 0.0_f64;
         for u in complement {
-            let Some(ref vg0) = center_var_g else {
-                worst_ratio = f64::INFINITY;
-                scored.push((f64::INFINITY, f64::INFINITY, u));
-                continue;
-            };
-            let mut probe_x = Vec::with_capacity(d);
-            for (&c, &dir) in center.iter().zip(&u) {
-                probe_x.push(c + delta_step * dir);
-            }
-            let probe_var_g = match pes.predict_variance_at(&probe_x) {
-                Ok((_, vg)) => vg,
-                Err(SiError::OutsidePredictionSupport(_)) => {
-                    worst_ratio = f64::INFINITY;
-                    scored.push((f64::INFINITY, f64::INFINITY, u));
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
             let mean_c = match pes.directional(center, &u) {
                 Ok(prod) => {
                     let c: f64 = u.iter().zip(&prod.value).map(|(a, b)| a * b).sum();
@@ -1415,13 +1442,28 @@ pub fn active_curvature_refine<O: Pes>(
                 }
                 Err(err) => return Err(err),
             };
-            let var_g_dir: f64 = u
-                .iter()
-                .zip(vg0.iter().zip(&probe_var_g))
-                .map(|(&u_a, (&v0, &vp))| u_a * u_a * (v0 + vp))
-                .sum();
-            if !(var_g_dir.is_finite() && var_g_dir >= 0.0) {
+            let mut ends = center.to_vec();
+            ends.extend(center.iter().zip(&u).map(|(&c, &a)| c + delta_step * a));
+            let covariance = pes.posterior_covariance(&ends, 2)?;
+            let order = 2 * (1 + d);
+            let mut var_g_dir = 0.0;
+            for end in 0..2 {
+                for a in 0..d {
+                    for b in 0..d {
+                        let cell = (2 * (1 + a) + end) * order + 2 * (1 + b) + end;
+                        var_g_dir += u[a] * u[b] * covariance[cell];
+                    }
+                }
+            }
+            if !var_g_dir.is_finite() {
                 return Err(SiError::NonFiniteCurvature);
+            }
+            // With a noise above zero the exact variance is above zero too, unless the
+            // surface does not depend on this direction at all.
+            if var_g_dir <= 0.0 {
+                return Err(SiError::runtime(
+                    "the learned surface has no variance of the force along one direction: it does not depend on that motion, or the noise is too small for its arithmetic",
+                ));
             }
             let std_c = var_g_dir.sqrt() / delta_step;
             let m_eff: f64 = masses.iter().zip(&u).map(|(m, c)| m * c * c).sum();
@@ -1477,22 +1519,26 @@ pub fn active_curvature_refine<O: Pes>(
         let mut batch_xs = Vec::new();
         let mut batch_count = 0usize;
         for dir in &candidates {
-            let mut probe_x = Vec::with_capacity(d);
-            for (&c, &d_a) in center.iter().zip(dir) {
-                probe_x.push(c + delta_step * d_a);
+            let mut step = delta_step;
+            loop {
+                let mut bought = false;
+                for side in [step, -step] {
+                    let probe_x: Vec<f64> = center
+                        .iter()
+                        .zip(dir)
+                        .map(|(&c, &a)| c + side * a)
+                        .collect();
+                    if probed.insert(bits(&probe_x)) {
+                        batch_xs.extend(probe_x);
+                        batch_count += 1;
+                        bought = true;
+                    }
+                }
+                if bought {
+                    break;
+                }
+                step += delta_step;
             }
-            let key: Vec<u64> = probe_x.iter().map(|v| v.to_bits()).collect();
-            if visited_probes.insert(key) {
-                batch_xs.extend_from_slice(&probe_x);
-                batch_count += 1;
-            }
-        }
-        if batch_count == 0 {
-            eprintln!(
-                "heuristic active curvature exhausted unique probes at center: n_neg={:?}, ratio={worst_ratio:.3}, passes={passes_run}/{max_passes}",
-                n_neg.map(|(c, _)| c)
-            );
-            break;
         }
         pes.set_phase(Phase::Orbit);
         pes.try_evaluate(&batch_xs, batch_count, d, 1)?;

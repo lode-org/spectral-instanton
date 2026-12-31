@@ -5,7 +5,7 @@
 //! stays smooth. The uniform rate and its bar have this from
 //! [`crate::OwnOrbit::new`] on. The plain rate stays as it is and says so.
 
-use super::crossover::integrated_formula;
+use super::crossover::{integrated_formula, Formula};
 use super::{RateRecord, UNCERTAIN};
 use crate::uniform_rate::{growth_at_a_meeting, SMALL_GROWTH};
 
@@ -17,7 +17,14 @@ pub(super) fn mark(rows: &mut [RateRecord]) {
         let Some(plain) = plain else {
             continue;
         };
-        let alone = row.recommended.is_none();
+        // The integral over a soft direction leaves the growth in the rate, and only the
+        // uniform rate puts it into the bar.
+        let measured = (row.uniform.as_ref()).is_some_and(|own| own.ln_kappa.is_some());
+        let moved = (row.recommended.as_ref())
+            .filter(|best| best.formula == Formula::DirectionIntegrated && !measured)
+            .map(|best| best.ln_kappa);
+        let alone = row.recommended.is_none() || moved.is_some();
+        let plain = moved.unwrap_or(plain);
         let which = if alone { "this rate" } else { "the plain rate" };
         row.warn(&format!(
             "{which} is uncertain: its orbit is about to meet another one. The plain rate grows \
@@ -216,12 +223,12 @@ mod tests {
 
     #[test]
     fn only_a_plain_rate_that_grows_by_enough_loses_its_ok() {
-        let marked = |meeting, best: bool| {
+        let marked = |meeting, best: Option<Formula>| {
             let mut row = row(5.0, 5.0);
             row.bend = None;
             row.orbit.meeting = meeting;
-            row.recommended = best.then(|| Recommendation {
-                formula: Formula::Uniform,
+            row.recommended = best.map(|formula| Recommendation {
+                formula,
                 ln_kappa: 4.0,
                 bar: Some(1.0),
                 reason: String::new(),
@@ -232,17 +239,27 @@ mod tests {
             (row.status, row.warning)
         };
         for meeting in [None, Some(-20.0), Some(0.9), Some(1.6)] {
-            for best in [false, true] {
+            for best in [
+                None,
+                Some(Formula::Uniform),
+                Some(Formula::DirectionIntegrated),
+            ] {
                 assert_eq!(marked(meeting, best), ("ok", None), "{meeting:?}");
             }
         }
-        let (status, warning) = marked(Some(1.0_f64.exp().powi(2)), false);
+        let (status, warning) = marked(Some(1.0_f64.exp().powi(2)), None);
         assert_eq!(status, UNCERTAIN);
         assert!(warning
             .expect("a warning")
             .contains("4.000 in place of 5.000"));
-        let (status, warning) = marked(Some(1.7), true);
+        let (status, warning) = marked(Some(1.7), Some(Formula::Uniform));
         assert_eq!(status, "ok");
         assert!(warning.expect("a warning").starts_with("the plain rate"));
+        let over_the_direction = Some(Formula::DirectionIntegrated);
+        let (status, warning) = marked(Some(1.0_f64.exp().powi(2)), over_the_direction);
+        assert_eq!(status, UNCERTAIN);
+        assert!(warning
+            .expect("a warning")
+            .contains("3.000 in place of 4.000"));
     }
 }

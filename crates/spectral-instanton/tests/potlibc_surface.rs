@@ -336,6 +336,224 @@ fn an_integral_that_gives_no_rate_does_not_end_the_search() {
     }
 }
 
+/// The rate of one soft direction, with keys at the top and at the end of the input.
+fn stiff_saddle(name: &str, options: &str, tables: &str) -> Output {
+    let options = format!("temperatures = [150.0]\n{options}");
+    soft_saddle("stiff-saddle", name, &options, tables)
+}
+
+fn soft_saddle(surface: &str, name: &str, options: &str, tables: &str) -> Output {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("potlibc-{surface}"));
+    std::fs::create_dir_all(&directory).expect("create the directory of the case");
+    std::fs::write(directory.join("saddle.xyz"), "1\n\nH 0.0 0.0 0.0\n").expect("geometry");
+    let config = directory.join(format!("{name}.toml"));
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+                {options}
+                [system]
+                name = "one soft direction"
+                geometry = "saddle.xyz"
+                masses_amu = [1.0]
+                [pes]
+                kind = "potlibc"
+                surface = "{surface}"
+                library = "{}"
+                {tables}
+            "#,
+            libraries()[0].display()
+        ),
+    )
+    .expect("write config");
+    run("rate", &config)
+}
+
+/// The exact rate is the flux over every state of the two directions on a grid.
+/// The barrier alone, without a soft direction, has a rate that is 0.13 too low.
+#[test]
+fn a_soft_direction_is_integrated_where_its_motion_is_not_harmonic() {
+    const EXACT: f64 = 12.359;
+    let of = |row: &serde_json::Value, path: &str| row.pointer(path).and_then(|v| v.as_f64());
+    let left_out = |bar: f64| {
+        let off = rows(&stiff_saddle("off", "direction_integral = false", ""));
+        assert_eq!(off[0]["status"], "uncertain", "{}", off[0]);
+        let warning = off[0]["warning"].as_str().expect("warning");
+        assert!(warning.contains("direction_integral = false"), "{warning}");
+        assert!(off[0]["soft_direction"]["shift"].is_null());
+        let rate = of(&off[0], "/ln_kappa").expect("rate");
+        assert!(rate - EXACT > 0.9 && rate - EXACT > bar, "{rate}");
+        rate
+    };
+    for (uniform, name) in [(false, "alone"), (true, "beside")] {
+        let row = &rows(&stiff_saddle(name, &format!("uniform = {uniform}"), ""))[0];
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["recommended"]["formula"], "direction-integrated");
+        let own = &row["soft_direction"];
+        assert_eq!(own["integrated"], true);
+        let ratio = of(own, "/ratio").expect("ratio");
+        assert!((ratio - 0.11).abs() < 0.01, "{ratio}");
+        let rate = of(row, "/recommended/ln_kappa").expect("rate");
+        let bar = of(row, "/recommended/bar").expect("bar");
+        assert!((rate - EXACT).abs() < 0.17, "{rate}");
+        assert!((rate - EXACT).abs() < bar && bar < 0.7, "{bar}");
+        // The plain rate stays, and the uniform one has the push of its own.
+        let plain = of(row, "/ln_kappa").expect("rate");
+        assert_eq!(plain, left_out(bar));
+        assert!((rate - plain - of(own, "/shift").expect("shift")).abs() < 1e-3);
+        assert_eq!(own.get("back_action").is_some(), !uniform, "{own}");
+        let calls = of(own, "/evaluations/hvps").expect("calls");
+        assert!(calls > 0.0 && of(row, "/total_evaluations/hvps").expect("calls") > calls);
+        assert!(row["stopping_bar"].get("soft_direction").is_none());
+    }
+}
+
+/// Where rates of one saddle at several temperatures contradict each other. They fall
+/// where a colder one is below a warmer one by more than both bars. They jump where one
+/// lies further than its bar from the polynomial in `1/T` through the nearest one on
+/// either side and up to two more.
+fn contradictions(rates: &[[f64; 3]]) -> Vec<String> {
+    let mut rates = rates.to_vec();
+    rates.sort_by(|a, b| b[0].total_cmp(&a[0]));
+    let mut found = Vec::new();
+    for (i, &[at, rate, bar]) in rates.iter().enumerate() {
+        for [colder, lower, other] in &rates[i + 1..] {
+            if rate - lower > bar + other {
+                found.push(format!("{at} K falls to {colder} K"));
+            }
+        }
+        if i == 0 || i + 1 == rates.len() {
+            continue;
+        }
+        let away = |k: &usize| (1.0 / rates[*k][0] - 1.0 / at).abs();
+        let mut more: Vec<usize> = (0..rates.len()).filter(|k| k.abs_diff(i) > 1).collect();
+        more.sort_by(|a, b| away(a).total_cmp(&away(b)));
+        let near = [i - 1, i + 1].into_iter().chain(more.into_iter().take(2));
+        let near: Vec<[f64; 2]> = near.map(|k| [1.0 / rates[k][0], rates[k][1]]).collect();
+        let curve = near.iter().enumerate().map(|(k, [x, value])| {
+            let others = near.iter().enumerate().filter(|(other, _)| *other != k);
+            value
+                * others
+                    .map(|(_, [y, _])| (1.0 / at - y) / (x - y))
+                    .product::<f64>()
+        });
+        if (curve.sum::<f64>() - rate).abs() > bar {
+            found.push(format!("{at} K jumps"));
+        }
+    }
+    found
+}
+
+#[test]
+fn integrated_rates_of_one_saddle_do_not_contradict_each_other() {
+    let options = "temperatures = [190.0, 170.0, 150.0, 130.0]";
+    let rows = rows(&soft_saddle("stiff-saddle", "several", options, ""));
+    let of = |row: &serde_json::Value, path: &str| row.pointer(path).unwrap().as_f64().unwrap();
+    let mut rates: Vec<[f64; 3]> = (rows.iter())
+        .map(|row| {
+            assert_eq!(row["status"], "ok", "{row}");
+            assert_eq!(row["soft_direction"]["integrated"], true, "{row}");
+            [
+                "/temperature_k",
+                "/recommended/ln_kappa",
+                "/recommended/bar",
+            ]
+            .map(|path| of(row, path))
+        })
+        .collect();
+    assert_eq!(contradictions(&rates), Vec::<String>::new());
+    rates[1][1] += 4.0;
+    assert!(contradictions(&rates).len() > 1);
+}
+
+/// A hole of the surface beside the path. A step from one place to the next can pass over
+/// it, and the integral then has a potential between them that is not there.
+#[test]
+fn a_second_valley_beside_the_orbit_is_not_passed_over() {
+    let options = "temperatures = [190.0, 170.0, 150.0, 130.0]";
+    for row in rows(&soft_saddle("second-valley", "several", options, "")) {
+        assert_eq!(row["status"], "uncertain", "{row}");
+        let bar = row["recommended"]["bar"].as_f64().expect("bar");
+        assert!(bar > 0.0, "{row}");
+    }
+}
+
+#[test]
+fn the_text_names_the_integral_over_a_direction_and_no_noise_as_the_reason_of_a_missed_target() {
+    let config = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-stiff-saddle/text.toml");
+    assert!(stiff_saddle("text", "", "").status.success());
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .args(["rate", "--format", "text"])
+        .arg(&config)
+        .output()
+        .expect("run");
+    let text = String::from_utf8(output.stdout).expect("text");
+    assert!(
+        text.contains("the target does not limit the error of the integral"),
+        "{text}"
+    );
+    assert!(!text.contains("noisy"), "{text}");
+}
+
+/// The orbit leaves the line between 301.5 and 302 K. There the ring that starts from
+/// it is unstable against the direction, and the plain rate has a pole.
+#[test]
+fn a_direction_that_the_ring_is_unstable_against_is_not_passed_over() {
+    let options = "temperatures = [303.0, 301.8, 301.3]\nuniform = false";
+    let rows = rows(&soft_saddle("softens", "split", options, ""));
+    let ratio = |row: &serde_json::Value| row["soft_direction"]["ratio"].as_f64().expect("ratio");
+    for row in [&rows[0], &rows[2]] {
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["soft_direction"]["integrated"], true, "{row}");
+        assert!(ratio(row) > 0.0 && ratio(row) < 0.05, "{row}");
+        let shift = row["soft_direction"]["shift"].as_f64().expect("shift");
+        assert!(shift < -2.0, "{shift}");
+    }
+    let row = &rows[1];
+    assert_eq!(row["status"], "uncertain", "{row}");
+    assert!(ratio(row) < 0.0, "{row}");
+    let warning = row["warning"].as_str().expect("warning");
+    assert!(warning.contains("not above zero"), "{warning}");
+    assert!(warning.contains("unstable against it"), "{warning}");
+}
+
+/// The plain rate is refused below the crossover temperature of 300 K, and above it
+/// there is no orbit.
+#[test]
+fn a_uniform_rate_alone_is_uncertain_where_a_direction_is_soft() {
+    for (name, option) in [("on", ""), ("off", "direction_integral = false")] {
+        let options = format!("temperatures = [200.0, 330.0]\n{option}");
+        let rows = rows(&soft_saddle("creased-saddle", name, &options, ""));
+        for (row, status) in rows.iter().zip(["uncertain", "ok"]) {
+            assert_eq!(row["status"], status, "{row}");
+            assert_eq!(row["recommended"]["formula"], "uniform");
+            assert!(row["ln_kappa"].is_null());
+        }
+        let own = &rows[0]["soft_direction"];
+        let ratio = own["ratio"].as_f64().expect("ratio");
+        assert!(ratio > 0.0 && ratio < 0.3, "{ratio}");
+        assert_eq!(own["integrated"], false);
+        let warning = rows[0]["warning"].as_str().expect("warning");
+        assert!(warning.contains("the plain rate that the integral starts from was refused"));
+        assert!(rows[1]["soft_direction"].is_null());
+    }
+}
+
+const FIRST_ORDER: &str = r#"
+    [[anharmonic.reactants]]
+    name = "atom"
+    atoms = [0]
+    geometry = "saddle.xyz"
+"#;
+
+#[test]
+fn the_integral_over_a_direction_is_refused_beside_the_first_order_of_it() {
+    let output = stiff_saddle("both", "direction_integral = true", FIRST_ORDER);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("cannot be combined"), "{error}");
+}
+
 /// The rows of the molecule with a turn, in the order of `temperatures`.
 fn turn(name: &str, temperatures: &str, options: &str) -> Vec<serde_json::Value> {
     turn_on("turn", "scan", name, temperatures, options)
@@ -727,9 +945,9 @@ fn the_report_gives_the_charge_or_why_it_is_not_known() {
     }
     let csv = run(new, "no-charge", "[output]\nformat = \"csv\"", "");
     let mut lines = csv.lines();
-    assert!(lines.next().expect("header").ends_with(
+    assert!(lines.next().expect("header").contains(
         ",charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,\
-         reactant_level_bar_stiff_modes"
+         reactant_level_bar_stiff_modes,"
     ));
     for line in lines {
         assert!(line.contains(&format!(",,{unknown},,,,")), "{line}");

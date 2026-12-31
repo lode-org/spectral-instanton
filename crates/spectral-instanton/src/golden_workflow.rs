@@ -912,6 +912,11 @@ pub struct InstantonRecord {
     pub refusal: Option<Refusal>,
 }
 
+/// [`GoldenRecord::target_met`] of a row that has the field and prints `error`.
+fn in_target(field: Option<bool>, error: Option<f64>) -> Option<bool> {
+    field.map(|_| error.is_some_and(|error| error <= std::f64::consts::LN_2))
+}
+
 impl GoldenRecord {
     fn instanton(&self) -> InstantonRecord {
         InstantonRecord {
@@ -933,6 +938,7 @@ impl GoldenRecord {
         further: Option<String>,
     ) -> Self {
         let rate = exp_certified(known.ln_rate);
+        let ln_rate_error = closed.is_none().then_some(known.error);
         Self {
             status: match closed {
                 None => "ok",
@@ -941,8 +947,8 @@ impl GoldenRecord {
             refusal: None,
             rate_per_s: Some(rate),
             ln_rate: Some(known.ln_rate),
-            ln_rate_error: closed.is_none().then_some(known.error),
-            target_met: self.target_met.map(|_| true),
+            ln_rate_error,
+            target_met: in_target(self.target_met, ln_rate_error),
             ratio_to_classical: self.classical_rate_per_s.map(|classical| rate / classical),
             warning: joined(closed.into_iter().chain(further)),
             known_rate: Some(KnownRateRecord {
@@ -1002,9 +1008,7 @@ impl GoldenRecord {
             rate_per_s: Some(rate),
             ln_rate: Some(sum.ln_rate),
             ln_rate_error,
-            target_met: self
-                .target_met
-                .map(|_| ln_rate_error.is_some_and(|error| error <= std::f64::consts::LN_2)),
+            target_met: in_target(self.target_met, ln_rate_error),
             ratio_to_classical: self.classical_rate_per_s.map(|classical| rate / classical),
             warning,
             refusal: None,
@@ -1650,6 +1654,37 @@ mod tests {
         };
         let found = on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |error| *error);
         (found.ok(), solved)
+    }
+
+    #[test]
+    fn a_known_rate_meets_the_target_by_the_error_that_the_row_prints() {
+        let bath = SpinBoson::debye(20, 0.02, 5e-4, 0.01).unwrap();
+        let instanton = GoldenRecord {
+            target_met: Some(true),
+            ..row(&bath, 300.0, 1e-4)
+        };
+        let met = |row: &GoldenRecord, error: f64, closed: Option<&str>| {
+            let known = KnownRate {
+                source: "levels",
+                ln_rate: 20.0,
+                error,
+                is_exact: false,
+            };
+            let row = (row.clone()).with_known_rate(known, closed.map(str::to_string), None);
+            (row.status, row.ln_rate_error, row.target_met)
+        };
+        let closed = Some("a barrier closes the product");
+        assert_eq!(met(&instanton, 0.1, None), ("ok", Some(0.1), Some(true)));
+        assert_eq!(met(&instanton, 0.7, None), ("ok", Some(0.7), Some(false)));
+        assert_eq!(
+            met(&instanton, 0.1, closed),
+            ("approximate", None, Some(false))
+        );
+        let without_the_field = GoldenRecord {
+            target_met: None,
+            ..instanton
+        };
+        assert_eq!(met(&without_the_field, 0.1, None).2, None);
     }
 
     #[test]

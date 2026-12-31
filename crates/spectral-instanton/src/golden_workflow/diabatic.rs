@@ -31,9 +31,9 @@ use super::outgoing_waves::{ByWaves, OutgoingWavesRecord};
 use super::real_time::{INSTANTON, RealTime, Taken, TimeIntegral, TimeIntegralRecord, Unsure};
 use super::unlisted_wells::unlisted_wells;
 use super::{
-    error_from_exact, far_from_exact, instanton, is_normal, joined, refused, start_share, too_wide,
-    within, GoldenRecord, ThermalPaths, FAR_FROM_EXACT, INVERSE_CM, KCAL_MOL, WRONG,
-    NUMERICAL_ALONE,
+    error_from_exact, far_from_exact, in_target, instanton, is_normal, joined, refused,
+    start_share, too_wide, within, GoldenRecord, ThermalPaths, FAR_FROM_EXACT, INVERSE_CM,
+    KCAL_MOL, WRONG, NUMERICAL_ALONE,
 };
 use crate::dft::AU_TIME_S;
 use crate::diabatic_states::{DiabaticStates, Polynomial, StatesConfig, Surface};
@@ -2012,8 +2012,7 @@ impl Diabatic {
             classical_rate_per_s: classical_rate,
             ln_rate: log_rate,
             ln_rate_error: error.filter(|_| is_open),
-            target_met: from_time
-                .then(|| error.is_some_and(|error| error <= ln_certified(APPROXIMATE))),
+            target_met: in_target(from_time.then_some(true), error.filter(|_| is_open)),
             noise_bar: None,
             action: single.map(|path| path.orbit.action()),
             product_time_fraction: single.map(|path| 1.0 - path.orbit.tau() / beta),
@@ -2119,8 +2118,10 @@ impl Diabatic {
         let record = match from_levels {
             Some(Ok(rate)) => {
                 let record = with_levels(record, &rate, closed.clone(), classical_rate);
+                let ln_rate_error = record.ln_rate_error.filter(|_| is_open);
                 let record = GoldenRecord {
-                    ln_rate_error: record.ln_rate_error.filter(|_| is_open),
+                    ln_rate_error,
+                    target_met: in_target(record.target_met, ln_rate_error),
                     ..record
                 };
                 match self.far_without_spectators(rate.log, beta) {
@@ -2652,7 +2653,7 @@ fn with_levels(
         ln_rate: Some(log_rate),
         ln_rate_error: Some(rate.log_error()),
         ratio_to_classical: classical.map(|classical| own / classical),
-        target_met: row.target_met.map(|_| true),
+        target_met: in_target(row.target_met, Some(rate.log_error())),
         warning: joined(closed.into_iter().chain(back)),
         refusal: None,
         coupled_levels: Some(beside),
@@ -3037,6 +3038,7 @@ impl ThermalPaths for Crossing<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spin_boson::SpinBoson;
 
     #[test]
     fn a_well_can_have_the_integral_and_all_paths_beside_it() {
@@ -3046,5 +3048,24 @@ mod tests {
             assert!((missed - ln_certified(factor)).abs() < 1e-12, "{missed}");
         }
         assert!(missed_beside(integral, integral - 50.0) < 1e-12);
+    }
+
+    #[test]
+    fn a_rate_from_levels_meets_the_target_by_its_own_error() {
+        let bath = SpinBoson::debye(20, 0.02, 5e-4, 0.01).unwrap();
+        for (field, spread, expected) in [
+            (Some(false), 0.05, Some(true)),
+            (Some(true), 0.7, Some(false)),
+            (None, 0.05, None),
+        ] {
+            let instanton = GoldenRecord {
+                target_met: field,
+                ..super::super::row(&bath, 300.0, 1e-4)
+            };
+            let rate = CoupledRate::with_spread(-20.0, spread);
+            let row = with_levels(instanton, &rate, None, None);
+            assert_eq!(row.ln_rate_error, Some(rate.log_error()));
+            assert_eq!(row.target_met, expected, "{spread}");
+        }
     }
 }

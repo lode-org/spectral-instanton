@@ -138,6 +138,18 @@ pub(super) struct CoupledRate {
 }
 
 impl CoupledRate {
+    #[cfg(test)]
+    pub fn with_spread(log: f64, spread: f64) -> Self {
+        Self {
+            log,
+            functions: 0,
+            basis: 0.0,
+            spread,
+            rest: 0.0,
+            back: None,
+        }
+    }
+
     pub fn log_error(&self) -> f64 {
         self.basis + self.spread + self.rest + LEAST_ERROR
     }

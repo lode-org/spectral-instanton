@@ -378,7 +378,7 @@ pub(super) fn of_path<P: Pes>(
     let bend = (row.bend.as_ref()).and_then(|bend| bend.pair.as_ref());
     let turn = (row.internal_rotation.as_ref())
         .is_some_and(|turn| turn.integrated.ln_kappa.is_some())
-        .then_some(config.internal_rotation.as_ref())
+        .then_some(config.turn())
         .flatten();
     let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
     let mut sum = || -> Result<AnharmonicSummary, SiError> {
@@ -470,12 +470,23 @@ impl Rigid {
         system: &ColdSystem<'_>,
         beta: f64,
         orbit: &'m Orbit,
+        held: Held<'_>,
     ) -> Result<Option<(PathSum, PathDerivatives<'m>)>, SiError> {
         if system.masses.len() <= self.motions.len() + 1 {
             return Ok(None);
         }
         let (stiffest, motions) = (self.stiffest, &self.motions);
-        coupling_sum(pes, system, beta, stiffest, motions, orbit, &OF_THE_BAR).map(Some)
+        coupling_sum(
+            pes,
+            system,
+            beta,
+            stiffest,
+            motions,
+            orbit,
+            held,
+            &OF_THE_BAR,
+        )
+        .map(Some)
     }
 
     /// [`coupling_with_temperature`] of the values of [`Rigid::coupling`].
@@ -485,9 +496,10 @@ impl Rigid {
         system: &ColdSystem<'_>,
         beta: f64,
         orbit: &Orbit,
+        held: Held<'_>,
         (sum, along): (&PathSum, &mut PathDerivatives<'_>),
     ) -> Result<(f64, f64), SiError> {
-        coupling_with_temperature(pes, system, beta, &self.motions, orbit, sum, along)
+        coupling_with_temperature(pes, system, beta, &self.motions, orbit, held, sum, along)
     }
 
     /// The whole first order of an orbit, as well as the bar of a rate needs it.
@@ -497,11 +509,9 @@ impl Rigid {
         system: &ColdSystem<'_>,
         beta: f64,
         orbit: &Orbit,
+        held: Held<'_>,
     ) -> Result<PathSum, SiError> {
-        let path = Path::Orbit {
-            orbit,
-            held: Held::Nothing,
-        };
+        let path = Path::Orbit { orbit, held };
         let (stiffest, motions) = (self.stiffest, &self.motions);
         path_sum(pes, system, beta, stiffest, motions, &path, &OF_THE_BAR)
     }

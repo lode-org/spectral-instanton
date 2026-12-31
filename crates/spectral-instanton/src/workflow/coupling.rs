@@ -15,6 +15,10 @@
 //! A first order that changes fast with temperature says no more, also where it is
 //! small. On models with an exact rate its two parts cancelled there, and the rate missed
 //! by much more than the first order.
+//!
+//! A soft mode that is a turn ([`super::turn`]) is not harmonic at all, and the part
+//! along the path does not see what that does. Where the rate is integrated over the turn,
+//! the turn is held as an angle here. Where it is not, the whole first order counts.
 
 use std::time::Instant;
 
@@ -22,11 +26,13 @@ use serde::Serialize;
 
 use super::anharmonic::Rigid;
 use super::crossover::{self, counted, Formula, UniformCalls};
+use super::turn;
 use super::{
     effective_temperature, row_is_refused, RateRecord, SurfaceSnapshot, WorkflowCommand,
     WorkflowConfig, WorkflowReport, UNCERTAIN,
 };
-use crate::anharmonic::{noise_bar, PathSum};
+use crate::anharmonic::{noise_bar, Held, PathSum};
+use crate::rotation::Turn;
 use crate::step_error::Orbit;
 use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
 
@@ -44,7 +50,7 @@ const CROSSOVER: &str = "crossover";
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct CouplingSummary {
     /// Change of `ln κ` by it, with the first correction along the path in it. It is
-    /// not in any rate.
+    /// not in any rate. What an integral over a soft mode holds is not in it.
     pub first_order: Option<f64>,
     /// Numerical error of `first_order`.
     pub numerical: Option<f64>,
@@ -62,6 +68,12 @@ pub struct CouplingSummary {
     pub whole_numerical: Option<f64>,
     /// `"orbit"`, or `"crossover"` next to the crossover.
     pub whole_from: Option<&'static str>,
+    /// The turn that the rate has as a harmonic vibration, and why. The whole first order
+    /// counts then, also where it is the larger one.
+    pub harmonic_turn: Option<String>,
+    /// First order of the reactants, taken off `whole` for such a turn. Only with
+    /// `[anharmonic]`.
+    pub reactants: Option<f64>,
     /// What it adds to the bar of `recommended`. `None` on a refused row.
     pub bar: Option<f64>,
     pub evaluations: UniformCalls,
@@ -71,16 +83,24 @@ pub struct CouplingSummary {
 }
 
 impl CouplingSummary {
-    /// The smaller of the two first orders, with its numerical error.
-    fn smaller(&self) -> Option<(f64, f64)> {
+    /// The first order that counts, with its numerical error: the smaller of the two, or
+    /// the whole with a turn that is harmonic.
+    fn first(&self) -> Option<(f64, f64)> {
         let along = (self.first_order?, self.numerical.unwrap_or(0.0));
-        Some(self.smaller_whole().unwrap_or(along))
+        match self.harmonic_turn {
+            Some(_) => self.counted_whole(),
+            None => Some(self.counted_whole().unwrap_or(along)),
+        }
     }
 
-    /// The whole first order where it is the smaller one.
-    fn smaller_whole(&self) -> Option<(f64, f64)> {
+    /// The whole first order where it is the one that counts.
+    fn counted_whole(&self) -> Option<(f64, f64)> {
         let along = (self.first_order?, self.numerical.unwrap_or(0.0));
         let whole = self.whole.zip(self.whole_numerical);
+        if self.harmonic_turn.is_some() {
+            let apart = self.reactants.unwrap_or(0.0);
+            return whole.map(|(whole, numerical)| (whole - apart, numerical));
+        }
         whole.filter(|whole| size(*whole) < size(along))
     }
 }
@@ -131,16 +151,46 @@ fn is_large(row: &RateRecord, size: f64) -> bool {
     size > LARGEST || bar.is_some_and(|bar| new_part(row, size) > ADDED * bar)
 }
 
-/// Whether the row recommends the plain rate, which has nothing in its bar for the
-/// coupling. The bar of the uniform rate has held on every model with an exact rate.
-/// A rate over the channels of the bend already puts the curvature of the path into
-/// the bar.
+/// Whether the row recommends the plain rate or the one integrated over a turn, which have
+/// nothing in their bar for the coupling. The bar of the uniform rate has held on every model
+/// with an exact rate. A rate over the channels of the bend already puts the curvature of the
+/// path into the bar.
 pub(super) fn is_open(row: &RateRecord) -> bool {
     let checked = (row.resonance.as_ref()).is_some_and(|check| check.ln_kappa.is_some());
     !checked
         && !row_is_refused(row.status, row.refusal.is_some())
-        && (row.recommended.as_ref())
-            .is_some_and(|best| best.formula == Formula::Plain && best.bar.is_some())
+        && (row.recommended.as_ref()).is_some_and(|best| {
+            matches!(best.formula, Formula::Plain | Formula::RotationIntegrated)
+                && best.bar.is_some()
+        })
+}
+
+fn has_bar(row: &RateRecord) -> bool {
+    !row_is_refused(row.status, row.refusal.is_some())
+        && (row.recommended.as_ref()).is_some_and(|best| best.bar.is_some())
+}
+
+/// The turn that the recommended rate has as a harmonic vibration, and why.
+fn harmonic_turn(config: &WorkflowConfig, row: &RateRecord) -> Option<String> {
+    let turn = config.any_turn()?;
+    let formula = row.recommended.as_ref()?.formula;
+    if !matches!(formula, Formula::Plain | Formula::BendIntegrated) {
+        return None;
+    }
+    let why = if config.turn().is_none() {
+        "the configuration turns the integral over it off".to_string()
+    } else {
+        let refusal = row
+            .internal_rotation
+            .as_ref()
+            .and_then(|own| own.refusal.as_deref());
+        format!(
+            "the integral over it was refused: {}. It used {}",
+            refusal.unwrap_or("there is no reason"),
+            turn::table(turn)
+        )
+    };
+    Some(format!("{}, because {why}", turn::name(turn)))
 }
 
 /// Whether the row can end as `ok`. The symmetry numbers of a rate constant can still
@@ -163,7 +213,9 @@ pub(super) fn measure<P: Pes>(
     // The rows next to the crossover share these orbits.
     let mut crossing = None;
     for (row, orbit) in report.results.iter_mut().zip(orbits) {
-        let Some(orbit) = orbit.as_ref().filter(|_| is_open(row)) else {
+        let harmonic_turn = harmonic_turn(config, row);
+        let open = is_open(row) || (harmonic_turn.is_some() && has_bar(row));
+        let Some(orbit) = orbit.as_ref().filter(|_| open) else {
             continue;
         };
         let started = Instant::now();
@@ -173,23 +225,47 @@ pub(super) fn measure<P: Pes>(
                 Some(rigid) => rigid,
                 none => none.insert(Rigid::of(pes, system)?),
             };
+            let formula = row.recommended.as_ref().map(|best| best.formula);
+            let turn = (config.turn())
+                .filter(|_| formula == Some(Formula::RotationIntegrated))
+                .map(|turn| Turn::new(turn, pes, system, beta))
+                .transpose()?;
+            let bend = (row.bend.as_ref())
+                .filter(|_| formula == Some(Formula::BendIntegrated))
+                .and_then(|bend| bend.pair.as_ref());
+            let held = match (&turn, bend) {
+                (Some(turn), _) => Held::Turn(turn),
+                (None, Some(bend)) => Held::Bend(bend),
+                (None, None) => Held::Nothing,
+            };
             // Nothing lies across a path of one coordinate.
-            let Some((sum, mut along)) = rigid.coupling(pes, system, beta, orbit)? else {
+            let Some((sum, mut along)) = rigid.coupling(pes, system, beta, orbit, held)? else {
                 return Ok(None);
             };
             let mut out = CouplingSummary {
                 first_order: Some(sum.gamma),
                 numerical: Some(sum.beads_bar),
+                harmonic_turn,
                 ..CouplingSummary::default()
             };
             let part = size((sum.gamma, sum.beads_bar));
+            if out.harmonic_turn.is_some() {
+                match rigid.whole(pes, system, beta, orbit, held) {
+                    Ok(sum) => {
+                        out.whole = Some(sum.gamma);
+                        out.whole_numerical = Some(numerical(&sum));
+                        out.whole_from = Some(ORBIT);
+                    }
+                    Err(error) => out.refusal = Some(error.to_string()),
+                }
             // The whole needs at least as many times, and has the same noise.
-            if !sum.limited && is_large(row, part) {
+            } else if !sum.limited && is_large(row, part) {
                 // Without the whole the part along the path counts.
-                let sum = rigid.whole(pes, system, beta, orbit).ok();
+                let sum = rigid.whole(pes, system, beta, orbit, held).ok();
                 let mut whole = sum.map(|sum| ((sum.gamma, numerical(&sum)), ORBIT));
                 let large = whole.is_none_or(|(whole, _)| size(whole) > LARGEST);
-                if let Some(plain) = row.ln_kappa.filter(|_| large && part > LARGEST) {
+                let crosses = matches!(held, Held::Nothing) && large && part > LARGEST;
+                if let Some(plain) = row.ln_kappa.filter(|_| crosses) {
                     let options = || super::cold_options(config);
                     whole = rigid
                         .beyond_plain(pes, system, beta, plain, &options, &mut crossing)
@@ -200,10 +276,12 @@ pub(super) fn measure<P: Pes>(
                 out.whole_numerical = whole.map(|(whole, _)| whole.1);
                 out.whole_from = whole.map(|(_, from)| from);
             }
-            let small = out.smaller().is_some_and(|first| size(first) <= LARGEST);
+            // The part of the reactants comes later and can still make a large one small.
+            let open = out.harmonic_turn.is_some() && config.anharmonic.is_some();
+            let small = open || out.first().is_some_and(|first| size(first) <= LARGEST);
             if can_be_ok(config, row) && small && out.whole_from != Some(CROSSOVER) {
                 let known = (&sum, &mut along);
-                match rigid.coupling_with_temperature(pes, system, beta, orbit, known) {
+                match rigid.coupling_with_temperature(pes, system, beta, orbit, held, known) {
                     Ok((change, error)) => {
                         out.change_with_temperature = Some(change);
                         out.change_numerical = Some(error);
@@ -248,6 +326,7 @@ pub(super) fn charge(report: &mut WorkflowReport) {
         if report.command == WorkflowCommand::Rate {
             name_unmeasured(row);
         }
+        take_off_the_reactants(row);
         widen(row);
         mark(row);
     }
@@ -264,6 +343,15 @@ fn name_unmeasured(row: &mut RateRecord) {
     }
 }
 
+fn take_off_the_reactants(row: &mut RateRecord) {
+    let terms = (row.anharmonic.as_ref()).map(|own| &own.reactants);
+    let known = terms.filter(|terms| !terms.is_empty());
+    let sum = known.map(|terms| terms.iter().map(|term| term.value).sum());
+    if let Some(summary) = &mut row.path_coupling {
+        summary.reactants = sum.filter(|_| summary.harmonic_turn.is_some());
+    }
+}
+
 fn widen(row: &mut RateRecord) {
     if crossover::best(row).is_none() {
         return;
@@ -271,17 +359,17 @@ fn widen(row: &mut RateRecord) {
     let Some(summary) = &row.path_coupling else {
         return;
     };
-    let Some(smaller) = summary.smaller() else {
+    let Some(first) = summary.first() else {
         return;
     };
     // The whole has the bend with its own potential, and the estimate of that is in the
     // bar already.
-    let bend = (summary.smaller_whole()).and(row.bend_left_out);
+    let bend = (summary.counted_whole()).and(row.bend_left_out);
     // The bar of the plain rate has its own numerical error already.
-    let crossing = (summary.smaller_whole()).filter(|_| summary.whole_from == Some(CROSSOVER));
+    let crossing = (summary.counted_whole()).filter(|_| summary.whole_from == Some(CROSSOVER));
     let own = crossing.map_or(0.0, |_| of_plain(row));
     let known = bend.map_or(0.0, f64::abs) + own;
-    let part = (new_part(row, size(smaller)) - known).max(0.0);
+    let part = (new_part(row, size(first)) - known).max(0.0);
     if let Some(summary) = &mut row.path_coupling {
         summary.bar = Some(part);
     }
@@ -296,9 +384,15 @@ fn mark(row: &mut RateRecord) {
     let Some(summary) = row.path_coupling.as_ref() else {
         return;
     };
-    let what = "what the motion along the path and the one across it do to each other";
+    let what = match &summary.harmonic_turn {
+        Some(turn) => format!(
+            "what the vibrations across the path do beyond the harmonic order. It has {turn}. As a \
+             harmonic vibration a turn is wrong by an unknown amount"
+        ),
+        None => "what the motion along the path and the one across it do to each other".to_string(),
+    };
     let why = summary.refusal.as_deref();
-    let text = match summary.smaller() {
+    let text = match summary.first() {
         Some(change) if size(change) <= LARGEST => match (summary.change_with_temperature, why) {
             (Some(change), _)
                 if change.abs() <= FASTEST
@@ -386,7 +480,7 @@ mod tests {
         for (kelvin, exact) in [(41.78, 18.806), (32.5, 47.636), (25.43, 91.031)] {
             let beta = 1.0 / (KB_DEFAULT * kelvin);
             let (rate, orbit) = orbit_of(&mut tube, &system, beta);
-            let sum = rigid.coupling(&mut tube, &system, beta, &orbit);
+            let sum = rigid.coupling(&mut tube, &system, beta, &orbit, Held::Nothing);
             let (sum, _) = sum.expect("a sum").expect("modes across the path");
             let miss = exact - rate;
             println!("{kelvin} {miss} {}", sum.gamma);
@@ -503,11 +597,11 @@ mod tests {
         let beta = 1.0 / (KB_DEFAULT * kelvin);
         let orbit = orbit_of(&mut surface, &system, beta).1;
         surface.noise = Some(noise);
-        let sum = rigid.coupling(&mut surface, &system, beta, &orbit);
+        let sum = rigid.coupling(&mut surface, &system, beta, &orbit, Held::Nothing);
         let (sum, mut along) = sum.expect("a sum").expect("modes across the path");
         let known = (&sum, &mut along);
         let change = rigid
-            .coupling_with_temperature(&mut surface, &system, beta, &orbit, known)
+            .coupling_with_temperature(&mut surface, &system, beta, &orbit, Held::Nothing, known)
             .expect("a change");
         (sum, change)
     }
@@ -687,9 +781,11 @@ mod tests {
         let beta = 1.0 / (KB_DEFAULT * kelvin);
         let orbit = orbit_of(surface, &system, beta).1;
         surface.displacement = displacement;
-        let part = rigid.coupling(surface, &system, beta, &orbit);
+        let part = rigid.coupling(surface, &system, beta, &orbit, Held::Nothing);
         let part = part.expect("a sum").expect("modes across the path").0;
-        let whole = rigid.whole(surface, &system, beta, &orbit).expect("a sum");
+        let whole = rigid
+            .whole(surface, &system, beta, &orbit, Held::Nothing)
+            .expect("a sum");
         [part, whole].map(|sum| (sum.gamma, numerical(&sum)))
     }
 
@@ -908,6 +1004,74 @@ mod tests {
         let mut noisy = plain(Some(0.5));
         noisy.status = super::super::NOISE_LIMITED;
         assert_eq!(marked(noisy).0, super::super::NOISE_LIMITED);
+    }
+
+    fn with_harmonic_turn(whole: Option<f64>) -> RateRecord {
+        let mut row = plain(Some(0.01));
+        let summary = row.path_coupling.as_mut().expect("a coupling");
+        summary.harmonic_turn = Some("the turn of atom 6".to_string());
+        summary.change_with_temperature = Some(0.0);
+        (summary.whole, summary.whole_numerical) = (whole, whole.map(|_| 0.004));
+        row
+    }
+
+    #[test]
+    fn a_turn_that_is_harmonic_has_the_whole_first_order_in_the_bar() {
+        let (bar, part) = widened(with_harmonic_turn(Some(-0.2)));
+        assert!((part.expect("a part") - 0.189).abs() < 1e-12);
+        assert!((bar.expect("a bar") - 0.229).abs() < 1e-12);
+        let marked = |mut row: RateRecord| {
+            take_off_the_reactants(&mut row);
+            mark(&mut row);
+            (row.status, row.warning)
+        };
+        assert_eq!(marked(with_harmonic_turn(Some(-0.2))), ("ok", None));
+        let (status, warning) = marked(with_harmonic_turn(Some(0.52)));
+        assert_eq!(status, UNCERTAIN);
+        let warning = warning.expect("a warning");
+        assert!(warning.contains("the turn of atom 6") && warning.contains("+0.52"));
+        assert_eq!(marked(with_harmonic_turn(None)).0, UNCERTAIN);
+
+        let mut known = with_harmonic_turn(Some(0.52));
+        let mut own = super::super::AnharmonicSummary::default();
+        own.reactants.push(super::super::ReactantTerm {
+            name: "HCOH".to_string(),
+            value: 0.4,
+        });
+        known.anharmonic = Some(own);
+        assert_eq!(marked(known), ("ok", None));
+    }
+
+    #[test]
+    fn a_turn_is_harmonic_in_a_recommended_plain_rate() {
+        let config: WorkflowConfig = toml::from_str(
+            "temperatures = [100.0]\n[system]\nname = \"turn\"\nmolecule = true\n[pes]\nkind = \
+             \"cbe\"\nlibrary = \"libcbe.so\"\n[internal_rotation]\naxis = [0, 1]\nrotor = \
+             [2]\nframe = [3]\n",
+        )
+        .expect("a configuration");
+        let mut row = plain(None);
+        assert!(harmonic_turn(&config, &row).is_some());
+        row.recommended.as_mut().expect("a rate").formula = Formula::RotationIntegrated;
+        assert_eq!(harmonic_turn(&config, &row), None);
+        row.recommended.as_mut().expect("a rate").formula = Formula::Plain;
+        row.internal_rotation = Some(super::super::RotationSummary {
+            refusal: Some("no ring".to_string()),
+            ..super::super::RotationSummary::default()
+        });
+        let turn = harmonic_turn(&config, &row).expect("a turn");
+        assert!(turn.contains("no ring"), "{turn}");
+        row.recommended = None;
+        assert_eq!(harmonic_turn(&config, &row), None);
+    }
+
+    #[test]
+    fn the_rate_over_a_turn_has_its_first_order_too() {
+        let mut row = plain(None);
+        row.recommended.as_mut().expect("a rate").formula = Formula::RotationIntegrated;
+        assert!(is_open(&row));
+        row.recommended.as_mut().expect("a rate").formula = Formula::BendIntegrated;
+        assert!(!is_open(&row));
     }
 
     #[test]

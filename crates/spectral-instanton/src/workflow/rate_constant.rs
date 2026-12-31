@@ -809,7 +809,7 @@ impl Reaction {
         let own = crossover::plain(row)
             .and(row.orbit.course.as_ref())
             .and_then(|orbit| self.way.orbits(&Places::along(geometry, orbit)));
-        let turned = (config.internal_rotation.as_ref()).and_then(|turn| self.way.turns(turn));
+        let turned = config.turn().and_then(|turn| self.way.turns(turn));
         (own, turned)
     }
 

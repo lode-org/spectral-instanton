@@ -27,6 +27,7 @@ use super::{
     coordinate_masses, joined, lowest_crossing, na_tst_and_wc_rate, valence, CrossingPoint,
     GoldenRecord, Molecule, RigidSplit, State, BOHR_TO_ANGSTROM, KCAL_MOL, LOWEST_CROSSING,
 };
+use crate::golden_workflow::diabatic::log_sum;
 use crate::linalg;
 use crate::SiError;
 
@@ -176,8 +177,12 @@ impl Bonds {
         Self {
             at_rings: at_rings.collect(),
             all,
+            // At a ring only the end that is in no ring can turn.
             angles: (angles.into_iter())
-                .filter_map(|[i, middle, j]| Some(([i, middle, j], behind(middle, j)?)))
+                .filter_map(|[i, middle, j]| {
+                    let turning = |i, j| Some(([i, middle, j], behind(middle, j)?));
+                    turning(i, j).or_else(|| turning(j, i))
+                })
                 .collect(),
             rings,
         }
@@ -880,7 +885,7 @@ impl Molecule {
             hessians: self.crossed.each_ref().map(|state| &state.hessian[..]),
             coupling: 1.0,
         };
-        let mut sums = [0.0; 3];
+        let mut of_kinds: [Vec<f64>; 3] = Default::default();
         for kind in &self.crossings.kinds {
             let masses = coordinate_masses(&kind.masses);
             // The rate leaves out `hbar^(-1/2)` of each rigid motion, and a place on a line has one
@@ -890,16 +895,14 @@ impl Molecule {
             let rate =
                 |hbar| na_tst_and_wc_rate(&crossing, &self.well(), &masses, beta, hbar, true);
             let (classical, quantum) = (rate(CLASSICAL)?, rate(1.0)?);
-            let ways = self.crossings.ways(kind);
-            let zero_point =
-                ways * exp_certified(quantum.log_na_tst_rate - classical.log_na_tst_rate);
-            // Only ratios of these rates count, so the largest kind needs no care.
-            let own = exp_certified(classical.log_na_tst_rate);
-            sums[0] += ways * own * exp_certified(without_hbar);
-            sums[1] += zero_point * own;
-            sums[2] += zero_point * own * exp_certified(quantum.t_onset_over_t.powi(3));
+            let ways = ln_certified(self.crossings.ways(kind));
+            let quantum_rate = ways + quantum.log_na_tst_rate;
+            of_kinds[0].push(ways + classical.log_na_tst_rate + without_hbar);
+            of_kinds[1].push(quantum_rate);
+            of_kinds[2].push(quantum_rate + quantum.t_onset_over_t.powi(3));
         }
-        let logs = sums.map(ln_certified);
+        // A cold rate over a high barrier is too small for a number, and its logarithm is not.
+        let logs = of_kinds.map(|logs| log_sum(&logs));
         match logs.iter().all(|log| log.is_finite()) {
             true => Ok(logs),
             false => Err(SiError::value(
@@ -918,7 +921,8 @@ impl Molecule {
     /// - The whole of what the harmonic widths miss, for each place by its share. For the crossing
     ///   point these are the bonds only, because the row has the bends of its own.
     ///
-    /// A place whose rate is not known counts in the error with its Boltzmann factor. With a place
+    /// A place whose rate is not known counts in the error with its Boltzmann factor. Where that of
+    /// the crossing point is not known, no other place can be compared with it. With a place
     /// that differs at a ring the rate of the row stays, and the logarithm of the factor is in the
     /// error.
     ///
@@ -1061,11 +1065,12 @@ impl Molecule {
                 Some(along.and(search.along_angles(bonds, &place.crossing, states)?))
             })
             .collect();
-        let own = self.log_rates(beta);
+        let own = match places.is_empty() {
+            true => [0.0; 3],
+            false => self.log_rates(beta)?,
+        };
         let ratios = |which: usize| -> Vec<f64> {
-            let own = own
-                .as_ref()
-                .map_or(f64::NAN, |own| own[which] + own_bend.ln_factor);
+            let own = own[which] + own_bend.ln_factor;
             let others = places.iter().zip(&widths).map(|((_, rates), width)| {
                 exp_certified(rates[which] - own + width.map_or(0.0, |width| width.sum))
             });
@@ -1073,6 +1078,11 @@ impl Molecule {
         };
         let [classical, quantum, tunnelling] =
             [0, 1, 2].map(|which| ln_certified(exact_sum_f64(&ratios(which))));
+        if !quantum.is_finite() {
+            return Err(SiError::value(
+                "the rate over that through the crossing point is no number",
+            ));
+        }
         let (log_factor, of_shares) = match places.is_empty() {
             true => (0.0, 0.0),
             false => (
@@ -1266,7 +1276,6 @@ impl GoldenRecord {
                        place is in the error and not in the rate";
         Self {
             status: "approximate",
-            target_met: self.target_met.map(|_| false),
             warning: joined(self.warning.into_iter().chain([warning.to_string()])),
             ..self
         }
@@ -1284,7 +1293,6 @@ impl GoldenRecord {
         };
         let approximate = |row: Self, warning: String| Self {
             status: "approximate",
-            target_met: row.target_met.map(|_| false),
             warning: joined(row.warning.into_iter().chain([warning])),
             ..row
         };
@@ -1301,7 +1309,7 @@ impl GoldenRecord {
             ),
             _ => row,
         };
-        match places {
+        let row = match places {
             OtherPlaces::Counted(found) => {
                 let factor = found.ln_factor.unwrap_or(0.0);
                 let error = self.ln_rate_error.zip(found.ln_error).map(|(a, b)| a + b);
@@ -1363,6 +1371,11 @@ impl GoldenRecord {
                     ..row
                 }
             }
+        };
+        let is_met = (row.ln_rate_error).is_some_and(|error| error <= valence::LARGEST_ERROR);
+        Self {
+            target_met: row.target_met.map(|met| met && is_met),
+            ..row
         }
     }
 }
@@ -1741,6 +1754,105 @@ mod tests {
         assert!(!open.differ_at_a_ring(&ring[3..], &ring[..12]));
     }
 
+    #[test]
+    fn an_angle_at_a_ring_turns_for_every_order_of_the_atoms() {
+        let elements = vec!["C".to_string(); 5];
+        let ring = [
+            [0.0, 0.0, 0.0],
+            [2.8, 0.0, 0.0],
+            [1.4, 2.4, 0.0],
+            [1.4, 5.2, 0.0],
+            [1.4, 7.9, 0.0],
+        ];
+        let turning = |x: Vec<[f64; 3]>| {
+            let mut found = Bonds::new(&elements, &x.concat()).angles;
+            found.iter_mut().for_each(|(_, moving)| moving.sort());
+            found
+        };
+        let last = turning(ring.to_vec());
+        assert_eq!(
+            last,
+            [
+                ([0, 2, 3], vec![3, 4]),
+                ([1, 2, 3], vec![3, 4]),
+                ([2, 3, 4], vec![4])
+            ]
+        );
+        let first = turning(ring.iter().rev().copied().collect());
+        assert_eq!(
+            first,
+            [
+                ([0, 1, 2], vec![2, 3, 4]),
+                ([3, 2, 1], vec![0, 1]),
+                ([4, 2, 1], vec![0, 1])
+            ]
+        );
+    }
+
+    /// No other place can be compared with such a crossing point, so the error is not known.
+    #[test]
+    fn a_crossing_point_without_a_rate_makes_no_row_ok() {
+        let two = || molecule(Arc::new(well), twice, [CROSSED, BOTTOM[1], BOTTOM[2]]);
+        let (regular, mut without) = (two(), two());
+        for state in &mut without.crossed {
+            (0..9).for_each(|row| state.hessian[10 * row] -= 5.0);
+        }
+        assert!(without.log_rates(BETA).is_err());
+        let (alone, mut crossed) = regular.from_the_minimum(1_000.0, COUPLING, true);
+        let (rate, log) = (alone.rate_per_s, alone.ln_rate);
+        let (classical, error) = (alone.classical_rate_per_s, alone.ln_rate_error);
+        assert!(rate.is_some() && classical.is_some() && error.is_some());
+        let before = GoldenRecord {
+            status: "ok",
+            ..alone
+        };
+        let row = without.with_places(before, &mut crossed, BETA);
+        assert_eq!((row.rate_per_s, row.ln_rate), (rate, log));
+        assert_eq!(row.classical_rate_per_s, classical);
+        assert_eq!((row.status, row.ln_rate_error), ("approximate", None));
+        assert!(row.warning.unwrap().contains("other places"));
+        assert!(crossed.iter().all(|one| one.is_open));
+    }
+
+    #[test]
+    fn a_cold_crossing_point_has_a_rate_too_small_for_a_number() {
+        let one = molecule(Arc::new(well), once, [CROSSED, BOTTOM[1], BOTTOM[2]]);
+        let [classical, quantum, _] = one.log_rates(5e4).unwrap();
+        assert!(
+            classical < -800.0 && quantum < -800.0,
+            "{classical} {quantum}"
+        );
+    }
+
+    #[test]
+    fn a_row_with_other_places_meets_the_target_by_the_error_that_it_prints() {
+        let one = molecule(Arc::new(well), once, [CROSSED, BOTTOM[1], BOTTOM[2]]);
+        let met = |before: Option<bool>, ln_factor: Option<f64>, ln_error: Option<f64>| {
+            let (alone, _) = one.from_the_minimum(1_000.0, COUPLING, false);
+            let row = GoldenRecord {
+                ln_rate_error: Some(0.1),
+                target_met: before,
+                ..alone
+            };
+            let places = OtherPlacesRecord {
+                ln_factor,
+                ln_error,
+                places: Vec::new(),
+            };
+            let row = row.with_other_places(OtherPlaces::Counted(places));
+            (row.ln_rate_error.map(|error| error > 0.69), row.target_met)
+        };
+        let [small, large] = [0.1, 0.7].map(Some);
+        for ln_factor in [Some(0.2), None] {
+            assert_eq!(met(Some(true), ln_factor, small), (Some(false), Some(true)));
+            assert_eq!(met(Some(true), ln_factor, large), (Some(true), Some(false)));
+            assert_eq!(met(Some(true), ln_factor, None), (None, Some(false)));
+            // A molecule that comes back stays off the target.
+            assert_eq!(met(Some(false), ln_factor, small).1, Some(false));
+            assert_eq!(met(None, ln_factor, small).1, None);
+        }
+    }
+
     /// The three atoms with radii for which the ends are bound too.
     fn ring_of_three(gap: fn(f64) -> (f64, f64)) -> [Molecule; 2] {
         [["C", "O", "N"], ["S", "C", "Cl"]].map(|elements| {
@@ -1794,6 +1906,50 @@ mod tests {
         assert!(found.is_none());
     }
 
+    /// Two atoms with the constant and the length of the spring between them.
+    type Spring = ([usize; 2], f64, f64);
+
+    /// Carbon atoms with springs between them. Each state has an energy and its springs.
+    fn of_springs(
+        masses: &[f64],
+        bottom: Vec<f64>,
+        near: &[f64],
+        states: [(f64, Vec<Spring>); 2],
+    ) -> Molecule {
+        let states = states.map(|(offset, springs)| {
+            let engine = move |x: &[f64]| {
+                let (mut energy, mut gradient) = (offset, vec![0.0; x.len()]);
+                for ([i, j], constant, rest) in &springs {
+                    let apart = minus(&x[3 * j..3 * j + 3], &x[3 * i..3 * i + 3]);
+                    let length = blue_norm2(&apart);
+                    let (more, slope) = spring(*constant, length - rest);
+                    energy += more;
+                    for axis in 0..3 {
+                        gradient[3 * j + axis] += slope * apart[axis] / length;
+                        gradient[3 * i + axis] -= slope * apart[axis] / length;
+                    }
+                }
+                Ok((energy, gradient))
+            };
+            RefCell::new(RgpotGate::new(Box::new(engine) as EngineEval))
+        });
+        let elements = vec!["C".to_string(); masses.len()];
+        let of_atoms = coordinate_masses(masses);
+        let (_, x, crossed) = lowest_crossing(&states, &elements, near, &of_atoms).unwrap();
+        let minimum = State::of_engine(&states[0], &bottom).unwrap();
+        Molecule::new(
+            masses,
+            (elements.clone(), bottom, minimum),
+            (elements, x, crossed),
+            Some(Engines::new(states, 0.0, 0)),
+        )
+        .unwrap()
+    }
+
+    fn far(x: &[f64], [i, j]: [usize; 2]) -> f64 {
+        blue_norm2(&minus(&x[3 * i..3 * i + 3], &x[3 * j..3 * j + 3]))
+    }
+
     /// Six atoms in a chair with springs between all of them. The bonds of the product are 0.05 bohr
     /// longer and softer, as those of an excited aromatic molecule are.
     #[test]
@@ -1804,46 +1960,80 @@ mod tests {
         };
         let bottom: Vec<f64> = (0..6).flat_map(at).collect();
         let states = [(0.0, 0.0, 0.40), (0.02, 0.05, 0.36)].map(|(offset, longer, constant)| {
-            let rest = bottom.clone();
-            let springs = move |x: &[f64]| {
-                let (mut energy, mut gradient) = (offset, vec![0.0; 18]);
-                for (i, j) in (0..6).flat_map(|i| (i + 1..6).map(move |j| (i, j))) {
-                    let far = |x: &[f64]| {
-                        let apart = minus(&x[3 * j..3 * j + 3], &x[3 * i..3 * i + 3]);
-                        (blue_norm2(&apart), apart)
-                    };
-                    let is_bond = matches!(j - i, 1 | 5);
-                    let (constant, longer) = if is_bond {
-                        (constant, longer)
-                    } else {
-                        (0.1, 0.0)
-                    };
-                    let (length, apart) = far(x);
-                    let (more, slope) = spring(constant, length - far(&rest).0 - longer);
-                    energy += more;
-                    for axis in 0..3 {
-                        gradient[3 * j + axis] += slope * apart[axis] / length;
-                        gradient[3 * i + axis] -= slope * apart[axis] / length;
-                    }
-                }
-                Ok((energy, gradient))
-            };
-            RefCell::new(RgpotGate::new(Box::new(springs) as EngineEval))
+            let pairs = (0..6).flat_map(|i| (i + 1..6).map(move |j| [i, j]));
+            let springs = pairs.map(|[i, j]| match j - i {
+                1 | 5 => ([i, j], constant, far(&bottom, [i, j]) + longer),
+                _ => ([i, j], 0.1, far(&bottom, [i, j])),
+            });
+            (offset, springs.collect())
         });
-        let elements = vec!["C".to_string(); 6];
-        let masses = [12.0; 6];
-        let of_atoms = coordinate_masses(&masses);
-        let (_, x, crossed) = lowest_crossing(&states, &elements, &bottom, &of_atoms).unwrap();
-        let minimum = State::of_engine(&states[0], &bottom).unwrap();
-        let ring = Molecule::new(
-            &masses,
-            (elements.clone(), bottom, minimum),
-            (elements, x, crossed),
-            Some(Engines::new(states, 0.0, 0)),
-        );
-        let found = counted(&ring.unwrap(), &[]);
+        let ring = of_springs(&[12.0; 6], bottom.clone(), &bottom, states);
+        let found = counted(&ring, &[]);
         assert_eq!((found.places.len(), found.ln_factor), (0, Some(0.0)));
         assert_eq!(found.ln_error, Some(0.0));
+    }
+
+    /// A ring of three atoms with a fourth one bound to the first. The states cross where the fourth
+    /// one is near the second one, and again where it is farther away.
+    fn beside_a_ring(order: [usize; 4]) -> Molecule {
+        let place = |cosines: [f64; 2]| {
+            let (sin, cos) = (PI / 6.0).sin_cos();
+            let along = 0.5 * (cosines[0] + cosines[1]) / cos;
+            let across = 0.5 * (cosines[0] - cosines[1]) / sin;
+            let up = (1.0 - along * along - across * across).sqrt();
+            let unit = [
+                [0.0; 3],
+                [cos, sin, 0.0],
+                [cos, -sin, 0.0],
+                [along, across, up],
+            ];
+            unit.map(|atom| atom.map(|own| 2.8 * own))
+        };
+        let numbered = |atoms: [[f64; 3]; 4]| order.map(|atom| atoms[atom]).concat();
+        let own = |atoms: [usize; 2]| {
+            atoms.map(|atom| order.iter().position(|new| *new == atom).unwrap())
+        };
+        let [bottom, near, again] =
+            [-0.2, 0.0, -0.42].map(|cosine| numbered(place([cosine, -0.4])));
+        let springs = [
+            ([0, 1], 0.45),
+            ([0, 2], 0.5),
+            ([1, 2], 0.4),
+            ([0, 3], 0.45),
+            ([1, 3], 0.15),
+            ([2, 3], 0.1),
+        ];
+        let springs = springs.map(|(atoms, constant)| {
+            let atoms = own(atoms);
+            (atoms, constant, far(&bottom, atoms))
+        });
+        let hop = own([1, 3]);
+        let [near_by, away] = [&near, &again].map(|x| far(x, hop));
+        // `0.1 (r - near) (r - away)` as one more spring.
+        let gap = (hop, 0.2, 0.5 * (near_by + away));
+        let product = springs.iter().copied().chain([gap]).collect();
+        let offset = -0.1 * (0.5 * (near_by - away)).powi(2);
+        let masses = order.map(|atom| [300.0, 350.0, 400.0, 250.0][atom]);
+        let states = [(0.0, springs.to_vec()), (offset, product)];
+        of_springs(&masses, bottom, &near, states)
+    }
+
+    #[test]
+    fn the_numbers_of_the_atoms_change_no_rate_and_no_error() {
+        let [first, last] = [[0, 1, 2, 3], [3, 2, 1, 0]].map(|order| {
+            let molecule = beside_a_ring(order);
+            // Without the integral over the time, which takes nearly all of the test.
+            let (row, mut crossed) = molecule.from_the_minimum(1_000.0, COUPLING, false);
+            let row = molecule.with_places(row, &mut crossed, BETA);
+            let places = row.other_places.unwrap();
+            assert_eq!(places.places.len(), 1, "{order:?}");
+            assert_eq!(row.status, "approximate");
+            [row.ln_rate, row.ln_rate_error, places.ln_error].map(Option::unwrap)
+        });
+        assert!(first[2] > 0.5, "{first:?}");
+        for (first, last) in first.iter().zip(last) {
+            assert!((first - last).abs() < 1e-6, "{first} {last}");
+        }
     }
 
     /// Two equal bonds of which either can break. The program has both in its number of ways.

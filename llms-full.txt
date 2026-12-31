@@ -2402,7 +2402,7 @@ The error is calculated for each molecule, and no part of it is a chosen number:
 
 - *The shares of the places:* how much the zero-point energies change $\ln$ of the factor, and how much tunneling does.
 - *The width of the crossing:* the same integrals are compared with the harmonic widths. The error has the sum of the $|\ln|$ of these ratios, for each place by its share. The crossing point has this part in the lengths of its bonds too, also when there is no other place, so nearly every row has a somewhat larger error than from its path alone.
-- *A place without a rate* counts with its Boltzmann factor.
+- *A place without a rate* counts with its Boltzmann factor. When the crossing point itself has no such rate, another place cannot be compared with it. The row then keeps its rate, is =approximate=, and has no error.
 
 Where a row has [[*The bend over all its angles][the integral over all angles]], a place with another angle that this integral passes is in the rate already and does not count again. The ratio of any other place is then taken to the crossing point with the factor of the integral.
 

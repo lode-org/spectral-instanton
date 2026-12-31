@@ -3117,7 +3117,10 @@ impl Molecule {
         let record = match places {
             Ok(Some(places)) => record.with_other_places(places),
             Ok(None) => record,
-            Err(error) => record.without_places(&error),
+            Err(error) => {
+                crossed.iter_mut().for_each(|one| one.is_open = true);
+                record.without_places(&error)
+            }
         };
         let places = record.other_places.as_ref();
         if let Some(factor) = places.and_then(|places| places.ln_factor) {

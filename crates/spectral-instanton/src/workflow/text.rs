@@ -3,6 +3,7 @@
 
 use std::fmt::Write;
 
+use super::coupling;
 use super::rate_constant::{RateConstant, RowRateConstants, SpeciesSummary};
 use super::remedy::Remedies;
 use super::{
@@ -125,6 +126,9 @@ pub(super) fn render(report: &WorkflowReport) -> String {
                     row.temperature_k
                 ));
             }
+        }
+        if let Some(note) = row.path_coupling.as_ref().and_then(coupling::cost) {
+            notes.push(format!("{} K: {note}", row.temperature_k));
         }
         if let Some(excess) = k.and_then(|k| k.soft_mirror_mode) {
             notes.push(format!(
@@ -347,7 +351,7 @@ fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
         return row.stopping_bar.above_target.clone();
     }
     let formula = match row.recommended.as_ref().map(|best| best.formula) {
-        Some(Formula::Uniform | Formula::FromReactantLevel) => None,
+        Some(Formula::Uniform | Formula::FromReactantLevel | Formula::LoweredBarrier) => None,
         Some(
             Formula::BendIntegrated
             | Formula::UniformBendIntegrated

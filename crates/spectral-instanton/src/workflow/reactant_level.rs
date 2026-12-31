@@ -111,8 +111,9 @@ pub(super) fn highest(known: Option<Level>, rows: &[RateRecord]) -> Option<Level
 }
 
 /// Say on every row below the crossover that nobody looked at the other side of the
-/// barrier or at the curvature of the path, which both take the same walk. `known` is
-/// whether the level of the reactants is.
+/// barrier or at the curvature of the path, which both take the same walk. A row with
+/// `path_coupling` has the curvature in its bar. `known` is whether the level of the
+/// reactants is.
 pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut [RateRecord]) {
     // Both sides of that barrier lie at zero.
     if config.pes.kind() == "eckart" {
@@ -138,8 +139,10 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
         }
         let check = row.resonance.as_ref();
         let refusal = check.and_then(|check| check.refusal.clone());
+        // Where it was refused the row says so itself.
+        let curved = row.path_coupling.is_some();
         if check.is_some_and(|check| check.ends.is_some()) {
-            if let Some(refusal) = refusal {
+            if let Some(refusal) = refusal.filter(|_| !curved) {
                 row.warn(&format!(
                     "how strongly the path over the barrier is curved was not looked at. Where it \
                      is, this rate can be too low, and the bar does not contain that. The rate \
@@ -151,11 +154,16 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
         let how = refusal.map_or(how.to_string(), |refusal| {
             format!("The path to both sides was refused: {refusal}")
         });
+        let curvature = if curved {
+            ""
+        } else {
+            "How strongly the path is curved was not looked at either. Where it is, this rate can \
+             be too low, and the bar does not contain that. "
+        };
         row.warn(&format!(
             "the lowest level on both sides of the barrier was not looked at. Where {than}, this \
              rate has energies at which nothing can react and is too high, and the bar does not \
-             contain that. How strongly the path is curved was not looked at either. Where it \
-             is, this rate can be too low, and the bar does not contain that. {how}"
+             contain that. {curvature}{how}"
         ));
     }
 }
@@ -453,6 +461,10 @@ fn orbit_of(row: &RateRecord) -> (Option<OwnOrbit>, Result<Reach, &'static str>)
     let whole = match formula {
         Some(Formula::Plain | Formula::Uniform) if gaussian => Ok(Reach::Gaussian),
         Some(Formula::Plain | Formula::Uniform) => Err("the plain rate was refused"),
+        Some(Formula::LoweredBarrier) => Err(
+            "a mode across the path lowers the barrier, and the energies of the plain orbit are \
+             not those of that rate",
+        ),
         _ => Err(
             "the rate is integrated over a mode across the orbit, and the energies of the \
              harmonic mode are not those of that rate",
@@ -646,8 +658,9 @@ fn apply(
         best.ln_kappa += energies.shift;
         if energies.shift.abs() >= VISIBLE {
             best.reason = format!(
-                "only energies from {} up count here, which moves the {} rate by {:.2}. That one \
-                 was the choice because {}",
+                "only energies from {} up count here, each with the factor that its wave has \
+                 beside the barrier. Together this moves the {} rate by {:.2}. That one was the \
+                 choice because {}",
                 name(summary.from_path),
                 best.formula.name(),
                 energies.shift,

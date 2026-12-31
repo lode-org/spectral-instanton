@@ -22,7 +22,11 @@ use crate::quad::{gauss_legendre_rule, QuadratureRule};
 use crate::spectral::PI;
 use lowered::Lowered;
 
+mod colder;
 mod lowered;
+#[cfg(test)]
+pub(crate) use colder::ColderBar;
+pub(crate) use colder::{ColderRate, NoColderRate};
 
 /// Largest bar of a rate. A barrier-top rate with a larger one is refused too.
 const LARGEST_BAR: f64 = 3.0;
@@ -190,15 +194,35 @@ impl Actions {
 
     /// `ln κ` at `β/β_c = ratio`.
     fn ln_kappa(&self, ratio: f64, rule: &QuadratureRule) -> Result<f64, SiError> {
+        self.ln_kappa_and_rest(ratio, f64::INFINITY, rule)
+            .map(|(ln_kappa, _)| ln_kappa)
+    }
+
+    /// The same, and how much of the rate comes from energies deeper than `split`.
+    fn ln_kappa_and_rest(
+        &self,
+        ratio: f64,
+        split: f64,
+        rule: &QuadratureRule,
+    ) -> Result<(f64, f64), SiError> {
         let mut terms: Vec<f64> = vec![above_the_top(ratio, self.opens()?, rule).ln()];
         let mut lowered = self.softens.then(|| Lowered::new(self));
         let mut lead = terms[0];
+        let mut above = usize::MAX;
         let (mut depth, mut next) = (0.0_f64, 1);
         for _ in 0..MOST_PANELS {
             let mut end = depth + depth.sqrt().max(1.0);
             let knot = self.knots.get(next).map(|knot| knot.depth);
             let ends_at_knot = knot.is_some_and(|knot| end >= knot);
             end = knot.filter(|_| ends_at_knot).unwrap_or(end);
+            if depth >= split {
+                above = above.min(terms.len());
+            }
+            let ends_at_split = depth < split && end >= split;
+            let ends_at_knot = ends_at_knot && (!ends_at_split || end == split);
+            if ends_at_split {
+                end = split;
+            }
             if let Some(lowered) = &mut lowered {
                 lowered.reach(end)?;
             }
@@ -220,8 +244,10 @@ impl Actions {
             }
             lead = lead.max(largest);
             if knot.is_none() && largest < lead - NEGLIGIBLE {
-                let sum: f64 = terms.iter().map(|term| (term - lead).exp()).sum();
-                return Ok(ratio.ln() + lead + sum.ln());
+                let add = |terms: &[f64]| -> f64 { terms.iter().map(|t| (t - lead).exp()).sum() };
+                let sum = add(&terms);
+                let rest = add(&terms[above.min(terms.len())..]);
+                return Ok((ratio.ln() + lead + sum.ln(), rest / sum));
             }
             next += usize::from(ends_at_knot);
             depth = end;
@@ -347,4 +373,4 @@ impl CrossoverRate {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -13,26 +13,29 @@ fn close(value: f64, expected: f64, within: f64, place: &str) {
 /// The orbits of an Eckart barrier of this opacity, whose action is
 /// `2γ (1 - √(1 - ε/γ))`, with a factor `e^{growth ε}` of the modes across the path.
 fn eckart(opacity: f64, growth: f64) -> Vec<OwnOrbit> {
-    let orbit = |delta: f64| {
-        let ratio = 1.0 + delta;
-        let depth = opacity * (1.0 - ratio.powi(-2));
-        let action_gap = ratio * depth - 2.0 * opacity * (1.0 - 1.0 / ratio);
-        let bend = ratio.powi(3) / (2.0 * opacity);
-        OwnOrbit {
-            ratio,
-            ln_kappa: action_gap + ratio.ln() + 0.5 * (2.0 * PI / bend).ln() + growth * depth,
-            bar: 0.0,
-            tolerance: 0.0,
-            action_gap,
-            ln_a: 0.0,
-            slope: depth / action_gap - (1.0 + ratio) / (ratio * delta),
-            h: 0.0,
-            next_order: 0.0,
-            next_order_here: 0.0,
-            force_noise: None,
-        }
-    };
-    FAMILY.map(orbit).to_vec()
+    FAMILY
+        .map(|delta| of_eckart(opacity, growth, 1.0 + delta))
+        .to_vec()
+}
+
+/// The one at `β/β_c = ratio`.
+fn of_eckart(opacity: f64, growth: f64, ratio: f64) -> OwnOrbit {
+    let depth = opacity * (1.0 - ratio.powi(-2));
+    let action_gap = ratio * depth - 2.0 * opacity * (1.0 - 1.0 / ratio);
+    let bend = ratio.powi(3) / (2.0 * opacity);
+    OwnOrbit {
+        ratio,
+        ln_kappa: action_gap + ratio.ln() + 0.5 * (2.0 * PI / bend).ln() + growth * depth,
+        bar: 0.0,
+        tolerance: 0.0,
+        action_gap,
+        ln_a: 0.0,
+        slope: depth / action_gap - (1.0 + ratio) / (ratio * (ratio - 1.0)),
+        h: 0.0,
+        next_order: 0.0,
+        next_order_here: 0.0,
+        force_noise: None,
+    }
 }
 
 #[test]
@@ -226,14 +229,14 @@ fn a_barrier_that_narrows_with_a_jump_keeps_its_rate() {
 /// `V₀ sech²(x/a)` in hartree and electron masses, with two harmonic modes across the
 /// path. Each has its wavenumber at the saddle, that far away, and the length over which
 /// its force constant changes as `sech²`, over `a`.
-struct Across {
+pub(crate) struct Across {
     length: f64,
     modes: [[f64; 3]; 2],
 }
 
-const HEIGHT: f64 = 0.02;
+pub(crate) const HEIGHT: f64 = 0.02;
 /// `β` at the crossover, 250 K.
-const COLD: f64 = 1.0 / (3.166_811_563e-6 * 250.0);
+pub(crate) const COLD: f64 = 1.0 / (3.166_811_563e-6 * 250.0);
 
 /// `sech²(x/a)` with its first two derivatives.
 fn bell(x: f64, a: f64) -> [f64; 3] {
@@ -242,7 +245,7 @@ fn bell(x: f64, a: f64) -> [f64; 3] {
 }
 
 impl Across {
-    fn new(modes: [[f64; 3]; 2]) -> Self {
+    pub(crate) fn new(modes: [[f64; 3]; 2]) -> Self {
         let length = (2.0 * HEIGHT).sqrt() * COLD / (2.0 * PI);
         Self { length, modes }
     }
@@ -349,4 +352,124 @@ fn the_smaller_bar_holds_with_the_larger_push() {
     assert!(taken && energies.ln_kappa == 1.2);
     assert_eq!(energies.neighbours_plain, Some(1.0));
     close(energies.bar.total(), 0.4, 1e-12, "the larger push");
+}
+
+fn family_of(orbits: Vec<OwnOrbit>) -> CrossoverFamily {
+    let system = ColdSystem {
+        masses: &[1.0; 3],
+        x_ts: &[0.0; 3],
+        e_ts: HEIGHT,
+        molecule: false,
+        periodic: false,
+    };
+    let mut surface = Across::new(SOFTENING[0].0);
+    let found = CrossoverFamily::new(&mut surface, &system, COLD, ColdOptions::default);
+    CrossoverFamily {
+        orbits,
+        ..found.expect("orbits")
+    }
+}
+
+#[test]
+fn colder_orbits_are_added_until_little_of_the_rate_lies_below_them() {
+    let family = family_of(eckart(12.0, 0.4));
+    let mut asked = vec![];
+    let rate = family.over_colder_energies(1.8, -0.2, |ratio| {
+        asked.push(ratio);
+        Ok(of_eckart(12.0, 0.4, ratio))
+    });
+    let rate = rate.expect("rate");
+    assert!(!asked.is_empty() && asked.len() <= 8, "{asked:?}");
+    close(asked[0], 2.5, 1e-9, "the first colder orbit");
+    assert_eq!(rate.orbits_at.len(), 4 + asked.len());
+    assert!(rate.orbits_at.is_sorted(), "{:?}", rate.orbits_at);
+    assert!(rate.below <= 0.05, "{}", rate.below);
+    close(rate.bar.across, 0.2, 1e-12, "part across");
+    assert_eq!(rate.bar.join, 0.0);
+
+    // This one has other panels, and so other slices of the lowered barrier.
+    let whole = |orbits: &[OwnOrbit]| {
+        let (actions, _) = Actions::through(orbits).expect("steady");
+        actions.ln_kappa(1.8, &rule()).expect("rate")
+    };
+    let all: Vec<_> = (rate.orbits_at.iter())
+        .map(|ratio| of_eckart(12.0, 0.4, *ratio))
+        .collect();
+    close(
+        rate.ln_kappa,
+        whole(&all) - 0.2,
+        1e-3,
+        "integral over all orbits",
+    );
+}
+
+#[test]
+fn a_missing_orbit_ends_the_rate_and_is_named() {
+    let refused = || Err(SiError::runtime("no path there"));
+    let family = family_of(eckart(12.0, 0.4));
+    let missing = family.over_colder_energies(1.8, 0.0, |_| refused());
+    let missing = missing.expect_err("no rate over a gap");
+    assert!(missing.missing);
+    let reason = &missing.reason;
+    assert!(
+        reason.contains("2.500 was not found: no path there"),
+        "{reason}"
+    );
+
+    // The second one of a row that needs more than one.
+    let mut calls = 0;
+    let second = family.over_colder_energies(2.5, 0.0, |ratio| {
+        calls += 1;
+        if calls == 2 {
+            return refused();
+        }
+        Ok(of_eckart(12.0, 0.4, ratio))
+    });
+    assert!(calls == 2 && second.expect_err("no rate over a gap").missing);
+
+    let mut orbits = eckart(12.0, 0.4);
+    orbits.remove(2);
+    let mut gap = family_of(orbits);
+    gap.refused = vec![(1.6, "no path there".to_string())];
+    let usual = gap.over_colder_energies(1.3, 0.0, |ratio| Ok(of_eckart(12.0, 0.4, ratio)));
+    let usual = usual.expect_err("no rate over a gap");
+    assert!(usual.missing && usual.reason.contains("1.600"), "{usual:?}");
+}
+
+#[test]
+fn a_rate_from_below_the_last_colder_orbit_is_refused() {
+    let family = family_of(eckart(4.0, 3.0));
+    let mut calls = 0;
+    let refusal = family.over_colder_energies(3.0, 0.0, |ratio| {
+        calls += 1;
+        Ok(of_eckart(4.0, 3.0, ratio))
+    });
+    let refusal = refusal.expect_err("too deep");
+    assert_eq!(calls, 8);
+    assert!(!refusal.missing && refusal.reason.contains("the last of the 8 colder ones"));
+}
+
+/// Next to the crossover the rate starts from the one of the four usual orbits.
+#[test]
+fn the_colder_rate_joins_the_one_of_the_usual_orbits() {
+    let family = family_of(eckart(12.0, 0.4));
+    let across = 0.3;
+    let at = |ratio: f64| {
+        let rate =
+            family.over_colder_energies(ratio, across, |ratio| Ok(of_eckart(12.0, 0.4, ratio)));
+        rate.expect("rate")
+    };
+    let (actions, _) = Actions::through(&family.orbits).expect("steady");
+    let usual = |ratio: f64| actions.ln_kappa(ratio, &rule()).expect("rate");
+    close(at(1.22).ln_kappa, usual(1.22), 1e-12, "where it starts");
+    assert_eq!(at(1.22).bar.across, 0.0);
+    let (middle, end) = (at(1.29), at(1.36));
+    close(middle.bar.across, 0.15, 1e-9, "half of the part across");
+    close(
+        (middle.ln_kappa - usual(1.29)).abs(),
+        middle.bar.join,
+        1e-9,
+        "half way",
+    );
+    close(end.bar.join, 0.0, 1e-12, "where it ends");
 }

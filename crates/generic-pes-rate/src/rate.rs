@@ -133,7 +133,7 @@ pub fn barrier_factor<P: Pes>(
     v_barrier: f64,
     jacobian: Jacobian,
 ) -> Result<RateReport, GenericPesError> {
-    let gmax = crate::ring::max_abs(&crate::ring::project_gradient(&ring.gradient(pes), &[]));
+    let gmax = crate::ring::max_abs(&ring.gradient(pes));
     if gmax > 1e-6 {
         return Err(GenericPesError::NotStationary { grad_norm: gmax });
     }
@@ -182,10 +182,7 @@ pub fn rate_from_well<P: Pes>(
             "reactant and instanton must share P and beta".into(),
         ));
     }
-    let gmax = crate::ring::max_abs(&crate::ring::project_gradient(
-        &instanton.gradient(pes),
-        translations_instanton,
-    ));
+    let gmax = crate::ring::max_abs(&instanton.projected_gradient(pes, translations_instanton));
     if gmax > 1e-6 {
         return Err(GenericPesError::NotStationary { grad_norm: gmax });
     }
@@ -203,7 +200,13 @@ pub fn rate_from_well<P: Pes>(
     )?;
     require_morse_index(1, fluct_i.n_negative_kept)?;
     let (diag_r, spring_r) = reactant.dynamical_matrix(pes);
-    let fluct_r = fluctuation(&diag_r, reactant.dof, spring_r, translations_reactant, None)?;
+    let fluct_r = fluctuation(&diag_r, reactant.dof, spring_r, translations_reactant, None)
+        .map_err(|error| match error {
+            GenericPesError::RegularizedPivot(why) => {
+                GenericPesError::RegularizedPivot(format!("the reactant: {why}"))
+            }
+            other => other,
+        })?;
     require_morse_index(0, fluct_r.n_negative_kept)?;
     let n_tot = instanton.beads * instanton.dof;
     let kept_i = n_tot - fluct_i.n_removed;

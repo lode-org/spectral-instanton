@@ -485,6 +485,15 @@ fn a_row_says_that_the_other_side_was_not_looked_at() {
         found.contains("products lie higher") && found.contains("from a saddle with a degenerate"),
         "{found}"
     );
+    assert_eq!(found.matches("the bar does not contain that").count(), 2);
+    let mut without = plain.clone();
+    without.recommended.as_mut().expect("a rate").bar = None;
+    let found = text("bend_integral = true", true, without).expect("a sentence");
+    assert!(
+        !found.contains("the bar does")
+            && found.matches("nothing here says by how much").count() == 2,
+        "{found}"
+    );
     let mut lost = checked(None, None);
     lost.resonance.as_mut().expect("a check").refusal = Some("no end".to_string());
     let found = text("bend_integral = true", false, lost).expect("a sentence");

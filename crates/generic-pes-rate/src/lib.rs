@@ -135,9 +135,9 @@ pub use bead_rate::{
 pub use block_score::spring_ring_kept_log;
 pub use instanton::{rate, rate_sweep, RateError, RatePoint, RateSweep, Station, CERTIFIED_BAR};
 pub use logdet::{
-    assemble_cyclic, block_work, dense_logabs, dense_ring_allocations, jacobi_sym,
-    logdet_cyclic_blocks, logdet_cyclic_strict, reset_block_work, reset_dense_ring_allocations,
-    solve_cyclic_blocks, BlockWork, Spectrum,
+    assemble_cyclic, dense_logabs, dense_ring_allocations, jacobi_sym, logdet_cyclic_blocks,
+    logdet_cyclic_strict, reset_dense_ring_allocations, reset_ring_eliminations, ring_eliminations,
+    solve_cyclic_blocks, Spectrum,
 };
 pub use pes::{Pes, PesOut};
 pub use ring::{

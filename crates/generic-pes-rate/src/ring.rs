@@ -5,6 +5,7 @@
 //! only samples a cosine series is not accepted as an instanton.
 
 use ndarray::{ArrayView1, ArrayView2};
+use rgmin::vecops::{dot_slice, nrm2_slice};
 use rgsaddle::eigensolve::{relative_zero_tolerance, solve_dense};
 use rgsaddle::SaddleError;
 
@@ -82,9 +83,30 @@ impl Ring {
         g
     }
 
+    /// [`Ring::gradient`] without its part along `vectors`, which are
+    /// orthonormal in the mass-weighted coordinates `√m x`, as
+    /// [`global_translations`] and [`time_shift_vector`] are.
+    ///
+    /// A gradient there is `dS/dx / √m`. The result is `dS/dx` again.
+    pub fn projected_gradient<P: Pes>(&self, pes: &mut P, vectors: &[Vec<f64>]) -> Vec<f64> {
+        let roots: Vec<f64> = self.masses.iter().map(|m| m.sqrt()).collect();
+        let weighted: Vec<f64> = self
+            .gradient(pes)
+            .iter()
+            .zip(roots.iter().cycle())
+            .map(|(g, root)| g / root)
+            .collect();
+        project_gradient(&weighted, vectors)
+            .iter()
+            .zip(roots.iter().cycle())
+            .map(|(g, root)| g * root)
+            .collect()
+    }
+
     /// Mass-weighted ring dynamical matrix used by the bead fluctuation formula.
     ///
-    /// Diagonal block `i` is `H_i / sqrt(m m) + 2 spring I`.
+    /// Diagonal block `i` is `H_i / sqrt(m m) + 2 spring I`, with the symmetric
+    /// part of the Hessian `H_i`.
     /// Neighbor blocks are `-spring I`, with `spring = 1/β_N^2`.
     /// Mass weighting is applied once.
     pub fn dynamical_matrix<P: Pes>(&self, pes: &mut P) -> (Vec<Vec<f64>>, f64) {
@@ -96,7 +118,9 @@ impl Ring {
             let mut block = vec![0.0; n * n];
             for a in 0..n {
                 for b in 0..n {
-                    let h = out.hessian[(bead * n + a) * n + b];
+                    let h = 0.5
+                        * (out.hessian[(bead * n + a) * n + b]
+                            + out.hessian[(bead * n + b) * n + a]);
                     block[a * n + b] = h / (self.masses[a] * self.masses[b]).sqrt();
                 }
                 block[a * n + a] += 2.0 * spring;
@@ -200,7 +224,7 @@ pub fn global_translations(
                 v[ring.index(bead, dof)] = ring.masses[dof].sqrt();
             }
         }
-        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let norm = nrm2_slice(&v);
         if norm > 0.0 {
             for x in &mut v {
                 *x /= norm;
@@ -222,7 +246,7 @@ pub fn time_shift_vector(ring: &Ring) -> Vec<f64> {
             v[ring.index(bead, a)] = ring.masses[a].sqrt() * speed;
         }
     }
-    let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let norm = nrm2_slice(&v);
     if norm > 0.0 {
         for x in &mut v {
             *x /= norm;
@@ -231,10 +255,13 @@ pub fn time_shift_vector(ring: &Ring) -> Vec<f64> {
     v
 }
 
+/// `gradient` without its part along the orthonormal `vectors`. Both are in the
+/// same coordinates; [`Ring::projected_gradient`] is the one for `dS/dx` and
+/// mass-weighted vectors.
 pub fn project_gradient(gradient: &[f64], vectors: &[Vec<f64>]) -> Vec<f64> {
     let mut g = gradient.to_vec();
     for q in vectors {
-        let dot = g.iter().zip(q).map(|(a, b)| a * b).sum::<f64>();
+        let dot = dot_slice(&g, q);
         for (gi, qi) in g.iter_mut().zip(q) {
             *gi -= dot * qi;
         }
@@ -351,6 +378,8 @@ pub struct RefineReport {
 /// The negative curvature is left in the Hessian, so the iteration looks for
 /// a saddle rather than a minimum of the action. The linear solve is the
 /// cyclic block factorization, so the coordinate count is not capped at 1024.
+/// The step is taken in the coordinates `√m x`, where the spring between two
+/// beads is the same for every mass.
 pub fn refine_index1<P: Pes>(
     ring: &mut Ring,
     pes: &mut P,
@@ -362,10 +391,10 @@ pub fn refine_index1<P: Pes>(
     for _ in 0..80 {
         let time = time_shift_vector(ring);
         let mut constraints = translations.to_vec();
-        if time.iter().map(|v| v * v).sum::<f64>() > 0.5 {
+        if nrm2_slice(&time) > 0.5 {
             constraints.push(time);
         }
-        let g = project_gradient(&ring.gradient(pes), &constraints);
+        let g = ring.projected_gradient(pes, &constraints);
         let gmax = max_abs(&g);
         if gmax < tol {
             let ray = unstable_rayleigh(ring, pes);
@@ -375,14 +404,21 @@ pub fn refine_index1<P: Pes>(
                 steps,
             });
         }
-        let (diag, spring) = action_blocks(ring, pes);
-        let tau = spring * 1e-8 + 1e-10;
-        let mut rhs = vec![0.0; n];
-        for i in 0..n {
-            rhs[i] = -g[i];
-        }
+        // d²S/dy² = β_N D for y = √m x, and dS/dy = dS/dx / √m.
+        let (diag, spring) = ring.dynamical_matrix(pes);
+        let beta_n = ring.beta_n();
+        let roots: Vec<f64> = ring.masses.iter().map(|m| m.sqrt()).collect();
+        let rhs: Vec<f64> = g
+            .iter()
+            .zip(roots.iter().cycle())
+            .map(|(g, root)| -g / (beta_n * root))
+            .collect();
+        let tau = spring * 1e-8;
         let solved = crate::logdet::solve_cyclic_blocks(&diag, ring.dof, spring, &rhs, tau)?;
         let mut step = project_gradient(&solved, &constraints);
+        for (s, root) in step.iter_mut().zip(roots.iter().cycle()) {
+            *s /= root;
+        }
         let step_max = max_abs(&step).max(1e-30);
         if step_max > 0.2 {
             let scale = 0.2 / step_max;
@@ -397,7 +433,7 @@ pub fn refine_index1<P: Pes>(
             for i in 0..n {
                 ring.x[i] += alpha * step[i];
             }
-            let trial = max_abs(&project_gradient(&ring.gradient(pes), &constraints));
+            let trial = max_abs(&ring.projected_gradient(pes, &constraints));
             if trial < gmax * 0.995 || trial < tol {
                 accepted = true;
                 steps += 1;
@@ -417,32 +453,6 @@ pub fn refine_index1<P: Pes>(
     ))
 }
 
-fn action_blocks<P: Pes>(ring: &Ring, pes: &mut P) -> (Vec<Vec<f64>>, f64) {
-    let n = ring.dof;
-    let p = ring.beads;
-    let beta_n = ring.beta_n();
-    let out = pes.evaluate(&ring.x, p, n, 2);
-    // The block solver uses one spring. Unequal masses are scaled into the
-    // coordinates of the block by using the first mass when they match, and
-    // the mean mass otherwise. The diagonal still carries each mass.
-    let spring = ring.masses.iter().sum::<f64>() / ring.masses.len() as f64 / beta_n;
-    let mut diag = Vec::with_capacity(p);
-    for bead in 0..p {
-        let mut block = vec![0.0; n * n];
-        for a in 0..n {
-            for b in 0..n {
-                block[a * n + b] = beta_n * out.hessian[(bead * n + a) * n + b];
-            }
-            block[a * n + a] += 2.0 * ring.masses[a] / beta_n;
-        }
-        diag.push(block);
-    }
-    let _ = spring;
-    // Off-diagonal blocks of the action Hessian are -m_a/β_N on each coordinate.
-    // The scalar-spring solver is exact when every mass equals `spring * β_N`.
-    (diag, ring.masses[0] / beta_n)
-}
-
 /// Rayleigh quotient of the action Hessian along a central bead difference.
 /// A negative value means the stationary point is not a minimum.
 fn unstable_rayleigh<P: Pes>(ring: &Ring, pes: &mut P) -> f64 {
@@ -454,7 +464,7 @@ fn unstable_rayleigh<P: Pes>(ring: &Ring, pes: &mut P) -> f64 {
             2.0 * std::f64::consts::PI * bead as f64 / ring.beads as f64,
         );
     }
-    let norm = dir.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-30);
+    let norm = nrm2_slice(&dir).max(1e-30);
     let mut shifted = ring.clone();
     for (x, d) in shifted.x.iter_mut().zip(&dir) {
         *x += eps * d / norm;
@@ -505,30 +515,25 @@ pub fn potential_index1<P: Pes>(
     frame: RigidFrame,
 ) -> Result<f64, GenericPesError> {
     let n = x.len();
+    let n_atom = frame_atoms(frame, n)?;
+    let axes = rigid_translations(frame, n_atom);
+    // The force on the whole moves every atom alike: `g_a -= m_a Σ g / Σ m`.
+    let project = |gradient: &mut [f64]| {
+        for axis in 0..axes {
+            let along = || (axis..n).step_by(3);
+            let force: f64 = along().map(|a| gradient[a]).sum();
+            let mass: f64 = along().map(|a| masses[a]).sum();
+            for a in along() {
+                gradient[a] -= masses[a] * force / mass;
+            }
+        }
+    };
     let mut scratch = vec![0.0; n];
     for _ in 0..40 {
         scratch.copy_from_slice(x);
         let out = pes.evaluate(&scratch, 1, n, 2);
         let mut g = out.gradient.clone();
-        let n_atom = frame_atoms(frame, n)?;
-        if rigid_translations(frame, n_atom) > 0 {
-            for axis in 0..3 {
-                let mut v = vec![0.0; n];
-                for atom in 0..n_atom {
-                    v[atom * 3 + axis] = masses[atom * 3 + axis].sqrt();
-                }
-                let norm = v.iter().map(|t| t * t).sum::<f64>().sqrt();
-                if norm > 0.0 {
-                    for t in &mut v {
-                        *t /= norm;
-                    }
-                    let dot = g.iter().zip(&v).map(|(a, b)| a * b).sum::<f64>();
-                    for (gi, vi) in g.iter_mut().zip(&v) {
-                        *gi -= dot * vi;
-                    }
-                }
-            }
-        }
+        project(&mut g);
         let gmax = max_abs(&g);
         if gmax < 1e-10 {
             return Ok(gmax);
@@ -546,8 +551,9 @@ pub fn potential_index1<P: Pes>(
             for i in 0..n {
                 x[i] += alpha * rhs[i];
             }
-            let trial = pes.evaluate(x, 1, n, 1);
-            if max_abs(&trial.gradient) < gmax {
+            let mut trial = pes.evaluate(x, 1, n, 1).gradient;
+            project(&mut trial);
+            if max_abs(&trial) < gmax {
                 accepted = true;
                 break;
             }
@@ -602,7 +608,7 @@ pub fn unstable_mode<P: Pes>(
     for a in 0..n {
         mode[a] = spec.vectors[a * n + k] / masses[a].sqrt();
     }
-    let norm = mode.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let norm = nrm2_slice(&mode);
     for v in &mut mode {
         *v /= norm;
     }

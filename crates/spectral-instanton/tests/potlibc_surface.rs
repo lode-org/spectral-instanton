@@ -1265,7 +1265,8 @@ fn a_surface_that_ends_beside_the_bend_keeps_its_integral() {
 
 /// The row has the rate of the sum, and the instanton stands beside it as it is without the sum.
 /// The logarithm of the rate is from another program, with its own grid and a larger basis. With
-/// heavy atoms the sum is too large, and the row keeps the instanton.
+/// heavy atoms the sum is too large, and the row keeps the instanton. Only with atoms as light as
+/// deuterium the row is approximate, and it keeps its error.
 #[test]
 fn three_atoms_have_the_sum_over_their_quantum_states() {
     let row = |mass, keys| {
@@ -1295,7 +1296,19 @@ fn three_atoms_have_the_sum_over_their_quantum_states() {
     assert!(number(&both["ln_rate_error"]) < 0.3);
     let ratio = number(&both["rate_per_s"]) / number(&both["classical_rate_per_s"]);
     assert!((ratio / number(&both["ratio_to_classical"]) - 1.0).abs() < 1e-12);
-    assert!(both["status"] == "ok" && both["warning"].is_null());
+    assert_eq!(both["status"], "approximate");
+    let warning = both["warning"].as_str().expect("a warning");
+    assert!(
+        warning.starts_with("the molecule is straight and has three atoms"),
+        "{warning}"
+    );
+
+    let tritium = row(3.0, "");
+    assert!(tritium["state_sum"]["ln_rate"].is_f64(), "{tritium:#}");
+    assert!(
+        tritium["status"] == "ok" && tritium["warning"].is_null(),
+        "{tritium:#}"
+    );
 
     let heavy = row(60.0, "");
     let reason = heavy["state_sum"]["refusal"]["reason"].as_str();
@@ -1372,8 +1385,8 @@ fn a_lower_well_on_the_way_to_the_crossing_leaves_the_error_open() {
         }
     }
     let output = golden_rule_with(&libraries()[1], "two-wells", &atoms, [1, 2], 2.0, "");
-    let warning = &rows(&output)[0]["warning"];
-    assert!(warning.is_null(), "{warning}");
+    let warning = rows(&output)[0]["warning"].to_string();
+    assert!(!warning.contains("lower well"), "{warning}");
 }
 
 #[test]

@@ -44,6 +44,11 @@ const WARMER: [f64; 5] = [0.8, 0.65, 0.5, 0.4, 0.3];
 /// misses and of what the steps change.
 const CHANGE_IN_THE_COLD: f64 = 2.0;
 
+/// Parts of the thermal time at which the line is asked for a row that it says nothing about.
+const INSTEAD: [f64; 7] = [0.8, 0.65, 0.5, 0.4, 0.3, 0.2, 0.1];
+/// Error of the logarithm of a rate that the line says nothing about at any of them.
+const NO_LINE: f64 = 0.3;
+
 /// Steps with their energies and slopes that a polynomial between two of them has.
 const STENCIL: usize = 6;
 
@@ -503,6 +508,43 @@ impl EngineLine {
     }
 }
 
+/// What the rate gets by the line to its hop.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ByTheLine {
+    /// `ln` of the rate loses this.
+    pub correction: f64,
+    /// Error on both sides of the rate.
+    pub error: f64,
+    /// More of it below and above the rate.
+    pub beside: [f64; 2],
+}
+
+/// What a row has that the line says nothing about.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum WithoutLine {
+    /// The line at a warmer temperature.
+    Warmer { line: LineRatio, beta: f64 },
+    /// It says nothing there either.
+    Nothing,
+}
+
+impl WithoutLine {
+    pub(super) fn warning(&self) -> String {
+        match self {
+            Self::Warmer { line, beta } => format!(
+                ". At {:.0} K the instanton is {:.2} times the exact rate there, and the error has \
+                 this ratio",
+                1.0 / (KB_HARTREE * beta),
+                exp_certified(line.log)
+            ),
+            Self::Nothing => format!(
+                ". It has no exact rate at warmer temperatures either, and the error has {NO_LINE} \
+                 for that"
+            ),
+        }
+    }
+}
+
 impl LineRatio {
     /// Whether the rate needs no doubt. The limit for a bond is that of an exact rate.
     pub(super) fn is_good(&self, modes: usize) -> bool {
@@ -531,17 +573,25 @@ impl LineRatio {
 }
 
 impl Molecule {
-    /// What `ln` of the rate loses by the line, and what it adds to the error. An instanton that
-    /// stays the rate has its distance from the exact rate of the line in the error. A bond further
-    /// away has its exact rate from the line. With more vibrations the line is a check only, and an
-    /// instanton that is wrong by more than [`USELESS_RATE`] there is no rate.
-    pub(super) fn by_the_line(&self, line: LineRatio) -> Result<[f64; 2], NoResult> {
+    /// What the rate gets by the line. An instanton that stays the rate has its distance from the
+    /// exact rate of the line in the error. A bond further away has its exact rate from the line.
+    ///
+    /// With more vibrations the line has one of them, and an instanton that is wrong by more than
+    /// [`USELESS_RATE`] there is no rate. The other vibrations can add as much again on the same
+    /// side, which the error has there. The rate stays: moving it by the line left 5 of 28 rates of
+    /// bent molecules of three light atoms outside their error, and nothing checks it for more atoms.
+    pub(super) fn by_the_line(&self, line: LineRatio) -> Result<ByTheLine, NoResult> {
         let modes = self.modes();
         if modes == 1 {
             let error = line.error + ROTATION;
-            return Ok(match line.is_good(modes) {
+            let [correction, error] = match line.is_good(modes) {
                 true => [0.0, line.log.abs() + error],
                 false => [line.log, error],
+            };
+            return Ok(ByTheLine {
+                correction,
+                error,
+                beside: [0.0; 2],
             });
         }
         if !within(USELESS_RATE, line.log) {
@@ -554,7 +604,41 @@ impl Molecule {
                 ),
             ));
         }
-        Ok([0.0, line.log.abs()])
+        Ok(ByTheLine {
+            correction: 0.0,
+            error: line.log.abs(),
+            beside: [line.log.max(0.0), (-line.log).max(0.0)],
+        })
+    }
+
+    /// [`Self::by_the_line`] for a row that the line says nothing about.
+    pub(super) fn by_the_line_of(&self, instead: &WithoutLine) -> Result<ByTheLine, NoResult> {
+        match instead {
+            WithoutLine::Warmer { line, .. } => self.by_the_line(*line),
+            WithoutLine::Nothing => Ok(ByTheLine {
+                correction: 0.0,
+                error: NO_LINE,
+                beside: [0.0; 2],
+            }),
+        }
+    }
+
+    /// The line at the first warmer temperature where it says something about the instanton there.
+    pub(super) fn without_line(
+        &self,
+        channel: &Channel<'_>,
+        beta: f64,
+        coupling: f64,
+        cost: &mut Cost,
+    ) -> WithoutLine {
+        let mut warmer = INSTEAD.iter().filter_map(|part| {
+            let beta = part * beta;
+            channel.require_path(beta).ok()?;
+            let path = instanton(channel, beta, coupling).ok()?;
+            let line = self.line_ratio(channel, &path, beta, cost)?.ok()?;
+            within(USELESS_RATE, line.log).then_some(WithoutLine::Warmer { line, beta })
+        });
+        warmer.next().unwrap_or(WithoutLine::Nothing)
     }
 
     /// The instanton over the exact rate on the line from the minimum to its hop, or why the line

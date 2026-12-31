@@ -160,6 +160,7 @@ impl GoldenRecord {
         Self {
             status: "approximate",
             ln_rate_error: None,
+            ln_rate_range: None,
             target_met: self.target_met.map(|_| false),
             warning: super::joined(self.warning.into_iter().chain([warning])),
             ..self

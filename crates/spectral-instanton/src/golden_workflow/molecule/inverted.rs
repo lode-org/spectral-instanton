@@ -515,7 +515,8 @@ impl Molecule {
         let is_open = self.sharing_error(beta) > ln_certified(DOUBTFUL_FACTOR);
         let wells = is_open.then(|| self.wells_warning(beta));
         let light = self.bent_and_light();
-        let is_doubtful = [&found.doubt, &wide, &wells, &light]
+        let stiff = self.has_stiff_bends().then(|| STIFF_BENDS.to_string());
+        let is_doubtful = [&found.doubt, &wide, &wells, &light, &stiff]
             .iter()
             .any(|reason| reason.is_some());
         let is_doubtful = is_doubtful || self.wells_may_meet(beta);
@@ -526,6 +527,7 @@ impl Molecule {
             self.meeting_warning(beta),
             self.minimum_warning(beta),
             light,
+            stiff,
             almost_linear,
         ];
         let warning = joined(warnings.into_iter().flatten());

@@ -1938,6 +1938,8 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             },
         )?;
         pes.set_full_gradient_hook(|oracle, x| oracle.full_gradient_for(x));
+        let (major, minor) = pes.abi_version()?;
+        let gpridge_abi = format!("{major}.{minor}");
 
         let mut init_full_g = Vec::with_capacity(5 * layout.n_total_dof());
         for i in 0..5 {
@@ -2061,7 +2063,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
                 }
                 row_count += 1;
                 rows_json.push_str(&format!(
-                    "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"1.12\",\"temperature_K\":{temp},\"regime\":\"qtst\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"ln_k_qtst_s\":{ln_k_s:.9},\"ln_kappa\":0.0,\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0}}",
+                    "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"regime\":\"qtst\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"ln_k_qtst_s\":{ln_k_s:.9},\"ln_kappa\":0.0,\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0}}",
                     barrier_ha / HARTREE_PER_EV,
                     t_start.elapsed().as_secs_f64(),
                     started.elapsed().as_secs_f64(),
@@ -2299,7 +2301,7 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             }
             row_count += 1;
             rows_json.push_str(&format!(
-                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"1.12\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"empirical_non_increasing_cooling\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
+                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"empirical_non_increasing_cooling\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
                 barrier_ha / HARTREE_PER_EV,
                 ratio.modes,
                 ratio.n_negative_kept,

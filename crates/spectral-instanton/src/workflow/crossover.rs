@@ -1206,7 +1206,7 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     let forgotten = row.stopping_bar.products_failure.is_some();
     // The uniform rate of the own orbit has these two for its first bar.
     let along = (uniform.and_then(|own| own.own.as_ref()))
-        .map(|orbit| orbit.next_order.abs() + orbit.next_order_here.abs())
+        .map(|orbit| orbit.left_out())
         .filter(|size| size.is_finite())
         .unwrap_or(0.0);
     // The other warnings of a plain rate say what its bar now contains.

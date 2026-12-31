@@ -960,10 +960,10 @@ A path that leaves the symmetry of its crossing point is refused, because its mi
 ** Fields of a molecule
 =molecule= in the report has the elements, the masses, the wavenumbers of the reactant, the height of the crossing point and the difference of the two energies there. With engines it also has =engine_calls=. =minimum= and =crossing= are the points that belong to the rate, where these are not the structures of the files. =modes= is the number of vibrations.
 
-=classical_rate_per_s= is nonadiabatic transition-state theory: classical motion through the lowest crossing with quantum vibrations of the reactant and in the crossing. =classical_refusal= says why it is missing. =exact_rate_per_s= is always null. For two atoms with engines =rate_per_s= is itself the [[*Two atoms at a temperature][exact golden-rule rate]] within its error.
+=classical_rate_per_s= is nonadiabatic transition-state theory: classical motion through the lowest crossing with quantum vibrations of the reactant and in the crossing. =classical_refusal= says why it is missing. =exact_rate_per_s= is always null. For two atoms with engines =rate_per_s= is itself the [[*Two atoms at a temperature][exact golden-rule rate]] within its error, unless the product holds the bond at the energy of the hop.
 
 ** Two atoms at a temperature
-Two atoms with engines need no instanton. The command integrates the wave functions of both states along the bond, and the rate is the mean over the levels $E_{vJ}$ of the reactant with their rotation:
+Two atoms with engines need no instanton where the product lets the bond go. The command integrates the wave functions of both states along the bond, and the rate is the mean over the levels $E_{vJ}$ of the reactant with their rotation:
 \[
 k(\beta) = \frac{\sum_{vJ} (2 J + 1)\, e^{-\beta E_{vJ}}\, k_{vJ}}{\sum_{vJ} (2 J + 1)\, e^{-\beta E_{vJ}}} , \qquad
 k_{vJ} = \frac{2 \pi}{\hbar} \left| \langle \chi_{vJ} | V | \phi_{E J} \rangle \right|^2 ,
@@ -980,7 +980,7 @@ with the function $\phi_{E J}$ of the product at the energy of the level, normal
 =action=, =product_time_fraction=, =newton_steps=, =harmonic_ratio_to_exact=, =correlation_return= and =channels= still belong to the instanton.
 
 *What each partition function has.* Both numbers are called a rate of the reactant in equilibrium, but their denominators differ:
-- *The mean over the levels* has the real levels of the bond, with the real change of the bond by the rotation. Levels below the limit of the product have the rate zero and count in the denominator.
+- *The mean over the levels* has the real levels of the bond, with the real change of the bond by the rotation. Levels below the limit of the product have the rate zero and count in the denominator. That is right for a product that only falls. Where it has a well, =ln_rate_error= has what the levels in this well can add.
 - *The instanton* has harmonic levels at the minimum and the classical rotation of a rigid body, as every molecule with more atoms.
 - =exact_rate_per_s= of [[*The exact rate][states from a file]] has the real levels of the one coordinate, as the mean here, and no rotation because the file has none.
 
@@ -989,9 +989,25 @@ with the function $\phi_{E J}$ of the product at the energy of the level, normal
 - *The error:* =ln_rate_error= is the change of the mean with half of the samples and twice the step, 3e-4 or more for each overlap, and what the levels above the last one can add. A bump of a curve that is 0.005 bohr wide gets more samples and stays within it. =noise_bar= is from 32 copies of the samples with noise on every slope, and a part of the error.
 - *What it takes:* 110 to 300 calls of each engine beside those of the instanton, and up to 540 at 1000 K. Narrow bumps need the most.
 - *Long and heavy bonds:* these have hundreds of angular momenta. The command integrates the levels at a part of them, at least 8 up to $k_B T$, and interpolates the energies and the overlaps in $J (J + 1)$. When half of these change $\ln k$ by more than 1e-4 it takes more, and the change is in the error. The copies with noise have a quarter of these angular momenta. A level that crosses the limit of the product has every $J$ there.
-- *Where there is no mean:* the row keeps the instanton, is =approximate= without an error and says why. An inverted crossing with an [[*A molecule with engines][integral over real time]] keeps the error of that integral. This happens when the product holds the bond as far as its surface is known, so that its levels are separate, when an engine fails on the way, when the product has no wall at short bonds, and when the bond breaks below the levels that carry the rate.
+- *Where the product holds the bond:* see [[*A product that holds two atoms][below]]. The row keeps the instanton.
+- *Where there is no mean:* the row keeps the instanton, is =approximate= without an error and says why. An inverted crossing with an [[*A molecule with engines][integral over real time]] keeps the error of that integral. This happens when an engine fails on the way, when the product has no wall at short bonds, and when the bond breaks below the levels that carry the rate.
 
 Two atoms from files alone have only their quadratic surfaces. Their row has the instanton, with =harmonic_ratio_to_exact= for its distance to the exact rate of these surfaces. A [[file:any-coupling-command.org][rate at any coupling]] has the mean as its limit at weak coupling. A rate through a [[*A molecule with a bridge][bridge]] is that of the instanton. Compare it with =ln_instanton_rate= of the direct coupling and not with =ln_rate=.
+
+** A product that holds two atoms
+Below its limit a product with a well has separate levels, and so has the reactant. Between two such levels the golden rule has no rate: it is infinite where they have the same energy and zero everywhere else. A real molecule has a rate because collisions, a solvent or a decay give its levels a width, and the command does not know this width.
+
+The product holds the bond when the energy of the hop is below its limit. The energy of the hop is that of the instanton, or that of the lowest level of the reactant where this one is higher. The limit is the energy of the product with the atoms far apart. It takes about 20 to 30 calls of its engine, once in a run. Then:
+
+- The row has the rate of the instanton. It is an average over the separate levels, as if they were dense. The mean over the levels would have only the hot ones above the limit, and was too small by a factor of up to e¹⁷².
+- It is =approximate= without an error, with or without a [[*A molecule with a bridge][bridge]], and =warning= says so with the distance to the limit.
+- The [[*Check of an instanton between engines][check on a line]] can lower the rate and never raises it. In 65 rows of fresh molecules the lower rate of the line was closer to an average over widths than the instanton (0.75 against 0.86 in $\ln k$, the median of 21), and the higher one further away in each of the other 44 (1.73 against 0.58).
+
+*What a width can do.* Widths between 0.3 and 1 times the distance of two product levels change $\ln k$ by about 1 in the cold and by less when it is hot. A narrower line can change it by much more, in both directions.
+
+A product with a well that is open at the energy of the hop can still hold a part of the levels. The command takes the mean a second time with a product that stays at its lowest energy behind its bottom, so that it holds none. What this adds is in =ln_rate_error= twice. When it would be more than the mean itself, most of the rate is between bound levels, and the row is as above.
+
+Two atoms from files have only the quadratic surfaces at the crossing point, which do not say where the product ends. They have no such check.
 
 ** Three atoms on a line
 A straight molecule of three light atoms has few levels, and the instanton is not good for it: its path has harmonic vibrations beside it, and the first few levels of the reactant can have the whole rate. With engines the command takes the rate from the levels of both states instead. The two bonds and the bend are in them with their real energies, and with the coupling of one bond to the other and of both to the bend:
@@ -1025,6 +1041,8 @@ An instanton takes the levels of the reactant as if they were dense. When the pr
 - The product falls apart when it relaxes from the crossing point. When it relaxes into a well that is not deeper than the next condition, it falls apart when it moves from the crossing point as a classical molecule that starts at rest. This takes up to 400 calls, once in a run.
 - Its energy apart is less than 1.25 $\hbar \Omega$ below the minimum of the reactant, or above it.
 - $\hbar \Omega$ is above 4 $k_B T$.
+
+Two atoms with a [[*A molecule with a bridge][bridge]] have this check too, because their rate is that of the instanton. The energy apart is then the limit of the product.
 
 $\Omega$ is the quantum of the vibrations that lead to the crossing. With the mass-weighted displacement $d$ from the minimum to the crossing point and the Hessian $H$ of the minimum it is $\Omega^2 = d^T H^2 d / d^T H d$. The row is then =approximate=, =ln_rate_error= is null, and =warning= has both energies.
 
@@ -1455,7 +1473,7 @@ The ratio on the line is not in =ln_rate_error=, except with [[*Error bar of sev
 When the integral or the line that a row needs gives no ratio, =status= is =approximate= and the =warning= says why. A path of the normal regime that changes the state at least one quantum above the bottom of the well needs no ratio. The ratio is a check and not a correction, so the command does not multiply the rate by it.
 
 ** Check of an instanton between engines
-An instanton is one path with harmonic fluctuations around it. In a well that is far from harmonic a second path can carry most of the rate, and nothing in the first one shows it. A thermal rate that is an instanton between two engines therefore has a check in both regimes. A straight molecule of three atoms has the [[*Three atoms on a line][rate of its levels]] in place of the instanton where these give one. Two atoms have it only where the [[*Two atoms at a temperature][mean over their levels]] has no result, because this mean is exact. Their row is =approximate= then. The command takes the energies and forces of both engines at equal steps of the straight line, in mass-weighted coordinates, from the minimum of the reactant to the hop, and goes on behind both ends until the reactant is $6 k_B T$ above the hop. This gives two states in one coordinate, with an exact rate and an instanton. A coupling that depends on the geometry is in the exact rate at every step, while the instanton has the coupling at the hop. Their ratio is =instanton_over_exact_on_line= in =channels=.
+An instanton is one path with harmonic fluctuations around it. In a well that is far from harmonic a second path can carry most of the rate, and nothing in the first one shows it. A thermal rate that is an instanton between two engines therefore has a check in both regimes. A straight molecule of three atoms has the [[*Three atoms on a line][rate of its levels]] in place of the instanton where these give one. Two atoms have it only where the [[*Two atoms at a temperature][mean over their levels]] is not the rate, because this mean is exact. Their row is =approximate= then. The command takes the energies and forces of both engines at equal steps of the straight line, in mass-weighted coordinates, from the minimum of the reactant to the hop, and goes on behind both ends until the reactant is $6 k_B T$ above the hop. This gives two states in one coordinate, with an exact rate and an instanton. A coupling that depends on the geometry is in the exact rate at every step, while the instanton has the coupling at the hop. Their ratio is =instanton_over_exact_on_line= in =channels=.
 
 | Ratio                                                     | Row                                                                                                                                                                                    |
 |-----------------------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -1465,6 +1483,8 @@ An instanton is one path with harmonic fluctuations around it. In a well that is
 | Further away, more atoms                                  | The rate of the instanton, =approximate=, with twice the logarithm of the ratio in =ln_rate_error=.                                                                                    |
 | Further away than a factor of 100, more atoms             | =refused=, with the ratio in the reason.                                                                                                                                               |
 | None, more atoms                                          | The rate of the instanton with the ratio of the first warmer temperature that has one, down to a tenth of $\beta$. When none has one, it is =approximate= with 0.3 in =ln_rate_error=. |
+
+Two atoms with a [[*A product that holds two atoms][product that holds the bond]] keep the instanton where the ratio is below one.
 
 An instanton that stays the rate has its distance from the exact rate on the line in =ln_rate_error=, however small it is. The error is null, and the ratio only in =warning=, where only the harmonic surfaces have a [[*A second crossing][second crossing]]. For two atoms the line is the whole molecule but its rotation, so the error has 0.15 for that too. The rotation left at most 0.145 in the rates of 106 bonds of 1.8 to 5 bohr, and 0.04 in those of 60 bohr. With more atoms the vibrations beside the line can add as much again to the same side. The error therefore has the logarithm of the ratio on both sides and once more on the side of the exact rate: below the rate when the instanton is too high on the line. =ln_rate_range= has both ends, and the row is =approximate= when the farther one is more than a factor of 2 away. The rate itself does not move by the ratio, because for four or more atoms no exact rate exists that could check this.
 

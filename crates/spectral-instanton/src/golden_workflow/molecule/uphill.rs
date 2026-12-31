@@ -20,9 +20,9 @@ const STEP: f64 = 0.3;
 
 impl Molecule {
     /// What a row says when the levels next to the opening of the product carry its rate. Two
-    /// atoms have the rate over their levels instead.
+    /// atoms have the rate over their levels instead, but not through a bridge.
     pub(super) fn next_to_the_opening(&self, beta: f64, cost: &mut Cost) -> Option<String> {
-        let engines = self.engines.as_ref().filter(|_| self.modes() > 1)?;
+        let engines = self.engines.as_ref()?;
         let masses = coordinate_masses(&self.masses_amu);
         let quantum = self.quantum_of_the_hop(&masses)?;
         if beta * quantum < COLD {
@@ -30,8 +30,12 @@ impl Molecule {
         }
         let lowest = -BELOW * quantum;
         let fastest = self.frequencies.iter().copied().fold(quantum, f64::max);
-        let opening = engines.product_opening(&self.crossing, &masses, [lowest, fastest], cost)?;
-        (opening > lowest).then(|| {
+        let opening = if self.modes() == 1 {
+            self.product_limit()?.energy
+        } else {
+            engines.product_opening(&self.crossing, &masses, [lowest, fastest], cost)?
+        };
+        (opening > lowest && opening.is_finite()).then(|| {
             format!(
                 "the product falls apart at an energy of {:.1} kcal/mol from the minimum of the \
                  reactant, and the vibration that leads to the crossing has a quantum of {:.0} \

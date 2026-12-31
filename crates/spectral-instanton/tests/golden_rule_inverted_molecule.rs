@@ -429,12 +429,10 @@ fn a_bond_in_the_cold_has_the_ratio_of_warmer_temperatures() {
         assert!((on_line - 1.33).abs() < 0.005, "{on_line}: {row:#}");
         let warning = row["warning"].as_str().unwrap();
         assert!(warning.contains("1.33 times the exact rate"), "{warning}");
-        // The levels have no rate here, and the line has the bond without its rotation.
+        // The product rises as the bond gets longer, so it has levels only.
         assert_eq!(row["status"], "approximate", "{row:#}");
-        assert!(
-            number(row, "ln_rate_error") > on_line.ln() + 0.15,
-            "{row:#}"
-        );
+        assert!(row["ln_rate_error"].is_null(), "{row:#}");
+        assert!(warning.contains("the product holds the bond"), "{warning}");
     }
 }
 

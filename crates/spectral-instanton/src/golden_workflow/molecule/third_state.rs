@@ -10,8 +10,9 @@ use std::time::Instant;
 use rgsafemath_core::{exp_certified, ln_certified};
 
 use super::bridge_factor::{AtKind, Place};
+use super::level_mean::BoundProduct;
 use super::{
-    coordinate_masses, distance, engine_gate, force_calls, read_xyz, Channel, EngineGate,
+    coordinate_masses, distance, engine_gate, force_calls, read_xyz, Channel, Cost, EngineGate,
     HvpMethod, LobattoGoldenRate, Molecule, OppositeOrders, Rotation, State, SurfacePoint,
     SurfacesConfig, CHOICE_OF_PATH, SAME_POINT,
 };
@@ -229,6 +230,15 @@ impl BridgedMolecule {
             }));
         }
 
+        let bound = self.molecule.bound_at_the_hop(beta, &crossed);
+        let bound = bound.filter(|_| alone.is_some());
+        reasons.extend(bound.iter().map(BoundProduct::warning));
+        // With more atoms this is in the warning of the row.
+        if self.molecule.modes() == 1 && bound.is_none() && row.ln_rate.is_some() {
+            let mut cost = Cost::default();
+            reasons.extend(self.molecule.next_to_the_opening(beta, &mut cost));
+        }
+
         let factors: Vec<_> = all.iter().filter_map(|one| one.factor.as_ref()).collect();
         let main = factors.first().filter(|_| factors.len() == all.len());
         // For one vibration the ratio of the harmonic surfaces is the next order of the rate. With
@@ -243,11 +253,11 @@ impl BridgedMolecule {
             (0.0, order.abs())
         };
         let mut errors = BridgeErrors {
-            numerical: row.ln_rate_error,
+            numerical: row.ln_rate_error.filter(|_| bound.is_none()),
             next_order,
             ..BridgeErrors::default()
         };
-        if row.refusal.is_some() {
+        if row.refusal.is_some() && bound.is_none() {
             errors.numerical = Some(WITHOUT_INTEGRAL);
         }
         let factor = match main {
@@ -314,7 +324,8 @@ impl BridgedMolecule {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        in_opposite_orders, lose_the_noise, one_is_linear, pyramid, steep_pyramid, LIGHT,
+        bond_with_a_bound_product, in_opposite_orders, lose_the_noise, one_is_linear, pyramid,
+        steep_pyramid, LIGHT,
     };
     use super::*;
     use crate::golden_workflow::bridge::csv_cells;
@@ -389,6 +400,19 @@ mod tests {
         }
         let cells = csv_cells(&row);
         assert!(cells[4..7].iter().all(String::is_empty), "{cells:?}");
+    }
+
+    #[test]
+    fn a_rate_between_bound_levels_has_no_error_through_a_bridge() {
+        let row = bridged(bond_with_a_bound_product()).thermal_row(300.0);
+        assert_eq!((row.status, row.ln_rate_error), ("approximate", None));
+        assert!(row.ln_rate.is_some());
+        assert_eq!(row.error_parts.unwrap().numerical, None);
+        let warning = row.warning.unwrap();
+        assert!(
+            warning.contains("the product holds the bond at"),
+            "{warning}"
+        );
     }
 
     #[test]

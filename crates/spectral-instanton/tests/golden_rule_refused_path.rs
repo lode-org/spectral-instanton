@@ -305,18 +305,19 @@ fn another_path_still_gives_the_rate_after_a_refused_one() {
 /// The calls include 300 to 550 for the exact rate on the line to the hop.
 #[test]
 fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
-    // Up to 24 of the calls look for a narrow feature next to the minimum.
+    // Up to 24 of the calls look for a narrow feature next to the minimum, and 48 for vibrations
+    // that are not harmonic.
     for (molecule, temperature, ln_rate, calls) in [
-        (M05, 1300.0, 22.869_332_10, 866),
-        (M09, 1000.0, 23.207_994_73, 854),
-        (M10, 1000.0, 24.613_266_61, 996),
-        (M11, 1520.0, 24.673_846_97, 798),
-        (M12, 1300.0, 23.417_442_07, 951),
-        (M13, 1000.0, 23.670_178_02, 900),
+        (M05, 1300.0, 22.869_332_10, 914),
+        (M09, 1000.0, 23.207_994_73, 902),
+        (M10, 1000.0, 24.613_266_61, 1044),
+        (M11, 1520.0, 24.673_846_97, 846),
+        (M12, 1300.0, 23.417_442_07, 999),
+        (M13, 1000.0, 23.670_178_02, 948),
     ] {
         assert_rate(&molecule, temperature, ln_rate, calls);
     }
     // Rounding on the processor decides which geometries this fit of the surfaces takes, and that
     // moves the rate. A much tighter fit gives 22.866.
-    assert_rate_within(&SPRINGS, 1000.0, 22.866, 0.03, 80);
+    assert_rate_within(&SPRINGS, 1000.0, 22.866, 0.03, 128);
 }

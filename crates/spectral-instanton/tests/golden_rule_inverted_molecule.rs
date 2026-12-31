@@ -540,13 +540,13 @@ fn the_order_of_equal_atoms_does_not_change_the_check_on_the_line() {
     let [same, other] = [("methyl", [0, 1, 2]), ("methyl-exchanged", [0, 2, 1])]
         .map(|(name, order)| methyl(name, order));
     let ratio = |row: &Value| number(&row["channels"][0], "instanton_over_exact_on_line");
-    for (place, expected, status) in [(0, 1.47, "approximate"), (1, 1.32, "ok")] {
+    for (place, expected) in [(0, 1.47), (1, 1.32)] {
         let [same, other] = [&same[place], &other[place]];
         assert!((ratio(same) - expected).abs() < 0.02, "{same}");
         assert!((ratio(other) / ratio(same) - 1.0).abs() < 1e-6, "{other}");
         for row in [same, other] {
-            assert_eq!(row["status"], status, "{row}");
-            // The distance on the line is in the error, also of a row that is ok.
+            assert_eq!(row["status"], "approximate", "{row}");
+            // The distance on the line is in the error.
             assert!(number(row, "ln_rate_error") >= ratio(row).ln(), "{row}");
         }
     }

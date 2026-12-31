@@ -233,8 +233,7 @@ fn bow(x_ts: &[f64], line: &[f64]) -> (Vec<f64>, bool) {
             (x, strain) = to_mean_distances(&x, x_ts, &end);
         }
         let bow: Vec<f64> = x.iter().zip(&middle).map(|(x, m)| x - m).collect();
-        if best.as_ref().map_or(true, |(least, _)| strain < *least) && !atoms_meet(x_ts, line, &bow)
-        {
+        if best.as_ref().is_none_or(|(least, _)| strain < *least) && !atoms_meet(x_ts, line, &bow) {
             best = Some((strain, bow));
         }
     }
@@ -256,7 +255,7 @@ fn to_mean_distances(x: &[f64], from: &[f64], to: &[f64]) -> (Vec<f64>, f64) {
             let distance = norm(&between);
             let mean = 0.5 * (norm(&pair(from, i, j)) + norm(&pair(to, i, j)));
             strain += (distance - mean) * (distance - mean);
-            if !(distance > 0.0) {
+            if distance.is_nan() || distance <= 0.0 {
                 continue;
             }
             for (k, between) in between.iter().enumerate() {
@@ -285,7 +284,7 @@ fn atoms_meet(x_ts: &[f64], line: &[f64], bow: &[f64]) -> bool {
                 return looks.iter().any(|x| norm(&pair(x, i, j)) < limit);
             }
             let length = dot(&way, &way);
-            if !(length > 0.0) {
+            if length.is_nan() || length <= 0.0 {
                 return false;
             }
             let s = (-dot(&start, &way) / length).clamp(0.0, 1.0);
@@ -321,9 +320,9 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 mod tests {
     use super::*;
     use crate::{
-        cold_ln_kappa, cold_ln_kappa_interpolated, cold_ln_kappa_with_options, coupled_masses,
-        uniform_ln_kappa, ColdOptions, ColdSystem, CoupledWell, DirectionalProduct, PesDeriv,
-        KB_DEFAULT,
+        cold_ln_kappa, cold_ln_kappa_interpolated, cold_ln_kappa_with_curvature,
+        cold_ln_kappa_with_options, coupled_masses, uniform_ln_kappa, ColdCurvature, ColdOptions,
+        ColdSystem, CoupledWell, DirectionalProduct, NodalUpdate, PesDeriv, KB_DEFAULT,
     };
 
     const X_TS: [f64; 2] = [0.0, 0.0];
@@ -385,7 +384,7 @@ mod tests {
     /// `ln κ`, the bar and its part from the energies at 150 K.
     type Rate = Result<(f64, f64, Option<f64>), SiError>;
 
-    fn rates(place: f64, jump: f64, e_ts: f64) -> [Rate; 3] {
+    fn rates(place: f64, jump: f64, e_ts: f64) -> [Rate; 5] {
         let masses = coupled_masses();
         let cold = cold_ln_kappa(
             &mut Jump::new(place, jump),
@@ -402,7 +401,17 @@ mod tests {
             ColdOptions::default(),
         )
         .map(|found| (found.rate.log_kappa, found.rate.bar, found.rate.energy_bar));
-        [cold, uniform, interpolated]
+        let [powell, bofill] = [NodalUpdate::Powell, NodalUpdate::Bofill].map(|update| {
+            cold_ln_kappa_with_curvature(
+                &mut Jump::new(place, jump),
+                &system(&masses, e_ts),
+                1.0 / (KB_DEFAULT * 150.0),
+                ColdOptions::default(),
+                ColdCurvature::Secant(update),
+            )
+            .map(|found| (found.rate.log_kappa, found.rate.bar, found.rate.energy_bar))
+        });
+        [cold, uniform, interpolated, powell, bofill]
     }
 
     #[test]
@@ -508,6 +517,25 @@ mod tests {
             assert!(apart && !atoms_meet(&start, &line, &bow), "{angle}");
             assert_eq!(bow.iter().any(|b| *b != 0.0), meets, "{angle}");
         }
+    }
+
+    /// One coordinate that is not a number spoils that coordinate and no other, and its
+    /// pairs do not count as atoms that meet.
+    #[test]
+    fn a_pair_without_a_distance_is_left_out() {
+        let end = [0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 3.0, 0.0];
+        let mut x = end;
+        x[0] = f64::NAN;
+        let (next, strain) = to_mean_distances(&x, &end, &end);
+        assert!(strain.is_nan());
+        for (k, value) in next.iter().enumerate() {
+            assert_eq!(value.is_nan(), k % 3 == 0, "{next:?}");
+        }
+        let meeting = [0.0, 0.0, 0.0, 0.0, 0.0, -4.0, 0.0, 0.0, 0.0];
+        assert!(atoms_meet(&end, &meeting, &[0.0; 9]));
+        let mut line = meeting;
+        line[3] = f64::NAN;
+        assert!(!atoms_meet(&end, &line, &[0.0; 9]));
     }
 
     #[test]

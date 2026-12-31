@@ -775,9 +775,9 @@ fn above_target(
             )
         }
         Some(RateFormula::Gaussian) if energies > products => format!(
-            "the energies along the orbit do not quite fit its gradients, which leaves an \
-             estimated error of {energies:.1e} and is added after the target was checked. \
-             The bar of this row holds the error, and a smaller target does not change it"
+            "the energies along the orbit, or between it and the saddle, do not quite fit the \
+             gradients, which leaves an estimated error of {energies:.1e} and is added after \
+             the target was checked. The bar of this row holds the error, and a smaller target does not change it"
         ),
         Some(RateFormula::Gaussian) if products > 0.0 => format!(
             "products that are differences of forces, or noise of the forces at the saddle, leave \
@@ -1133,8 +1133,8 @@ pub struct StoppingBar {
     /// and from what noisy forces leave of the distance to the saddle. `None`
     /// where it is not estimated.
     pub products: Option<f64>,
-    /// Estimated error of the action from energies along the orbit that do not
-    /// fit its gradients. Absent where it is less than one hundredth of the rest.
+    /// Estimated error of the action from energies along the orbit, or between it
+    /// and the saddle, that do not fit the gradients. Absent where it is less than one hundredth of the rest.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub energies: Option<f64>,
     /// Why the error in `products` is unknown although the surface has a way to

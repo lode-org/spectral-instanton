@@ -4373,7 +4373,7 @@ impl Molecule {
 
     /// Why a rate at a temperature is not sure for a bent molecule of three atoms with an isotope of
     /// hydrogen on engines, when it is not from the levels. Of 28 such rates with an error within a
-    /// factor of 2, 9 had the exact one outside it, and with tritium 2 of 33.
+    /// factor of 2, 10 had the exact one outside it, and with tritium 2 of 33.
     fn bent_and_light(&self) -> Option<String> {
         (self.has_atom_below(HEAVIER_THAN_TRITIUM) && !self.is_straight())
             .then(|| light_atoms("bent", "hydrogen, deuterium or tritium"))

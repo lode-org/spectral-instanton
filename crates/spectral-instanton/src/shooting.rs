@@ -1348,8 +1348,7 @@ fn assign_principal(args: &[f64], principal: &[f64], speeds: &[f64], width: f64)
 }
 
 /// Square Hungarian assignment. `cost[row][column]`, returns the column of each row.
-#[cfg(test)]
-fn hungarian(cost: &[Vec<f64>]) -> Vec<usize> {
+pub(crate) fn hungarian(cost: &[Vec<f64>]) -> Vec<usize> {
     let n = cost.len();
     let mut u = vec![0.0; n + 1];
     let mut v = vec![0.0; n + 1];
@@ -2174,6 +2173,9 @@ fn rigid_states(
         .ok_or_else(|| SiError::value("rigid monodromy modes require Cartesian atoms"))?;
     // The border count selects the frame, the same way the Hill kernel does.
     // Two rotations then use the principal axes, not the laboratory x and y.
+    // A pure translation outside the Cartesian frames comes only from the
+    // count the cold secant schedule declares. This call passes `None`, so a
+    // rejected border stays a refusal.
     let motion = crate::hill::hill_border_motion(d, n_remove)?;
     let modes = crate::spectral::rigid_modes(motion, atoms);
     if modes.count() == 0 {

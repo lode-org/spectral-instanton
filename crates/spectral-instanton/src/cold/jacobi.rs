@@ -768,6 +768,11 @@ pub fn jacobi_orbit<P: Pes>(
         return Err(SiError::dtn(DtnRefusal::JacobiCurve));
     }
     refuse_interpolated(&options)?;
+    if matches!(options.curvature, ColdCurvature::Secant(_)) {
+        return Err(SiError::value(
+            "the secant curvature schedule is cold_ln_kappa_with_curvature",
+        ));
+    }
     let d = check_system(system)?;
     if !(energy.is_finite() && energy < 0.0) {
         return Err(SiError::value(
@@ -809,6 +814,7 @@ pub fn jacobi_orbit<P: Pes>(
         last_system_norm: 0.0,
         last_krylov_solver: None,
         solve_guess: None,
+        secant: None,
         linear: super::Linear::default(),
         principal_axes: options.principal_axes,
         carry: options.curvature == super::ColdCurvature::Carried,
@@ -819,7 +825,10 @@ pub fn jacobi_orbit<P: Pes>(
                 system.masses,
                 system.molecule,
             ),
-            super::ColdCurvature::Surface | super::ColdCurvature::Interpolated => None,
+            super::ColdCurvature::Surface
+            | super::ColdCurvature::Products
+            | super::ColdCurvature::Secant(_)
+            | super::ColdCurvature::Interpolated => None,
         },
         stale: false,
         interpolation: None,
@@ -924,6 +933,11 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
         return Err(SiError::dtn(DtnRefusal::JacobiCurve));
     }
     refuse_interpolated(&options)?;
+    if matches!(options.curvature, ColdCurvature::Secant(_)) {
+        return Err(SiError::value(
+            "the secant curvature schedule is cold_ln_kappa_with_curvature",
+        ));
+    }
     let d = check_system(system)?;
     if !(beta.is_finite() && beta > 0.0) {
         return Err(SiError::value("beta must be finite and positive"));
@@ -973,6 +987,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
             last_system_norm: 0.0,
             last_krylov_solver: None,
             solve_guess: None,
+            secant: None,
             linear: super::Linear::default(),
             principal_axes: options.principal_axes,
             carry: options.curvature == super::ColdCurvature::Carried,
@@ -983,7 +998,10 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
                     system.masses,
                     system.molecule,
                 ),
-                super::ColdCurvature::Surface | super::ColdCurvature::Interpolated => None,
+                super::ColdCurvature::Surface
+                | super::ColdCurvature::Products
+                | super::ColdCurvature::Secant(_)
+                | super::ColdCurvature::Interpolated => None,
             },
             stale: false,
             interpolation: None,
@@ -1274,6 +1292,7 @@ mod tests {
             last_system_norm: 0.0,
             last_krylov_solver: None,
             solve_guess: None,
+            secant: None,
             linear: super::Linear::default(),
             principal_axes: false,
             carry: false,
@@ -1313,5 +1332,38 @@ mod tests {
         assert_eq!(machine.last_krylov_solver, None);
         assert_eq!(machine.last_krylov.iterations, 0);
         Ok(())
+    }
+
+    /// Secant curvature is the cold schedule. The test builds that schedule
+    /// beside the Jacobi march.
+    #[test]
+    fn jacobi_routes_refuse_the_secant_curvature_schedule() {
+        let masses = [1.0, 1.0];
+        let x_ts = [0.0, 0.0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let message = "the secant curvature schedule is cold_ln_kappa_with_curvature";
+        let mut well = CoupledWell::new(1.0);
+        let orbit_options = ColdOptions {
+            curvature: ColdCurvature::Secant(NodalUpdate::Powell),
+            ..ColdOptions::default()
+        };
+        match jacobi_orbit(&mut well, &system, -0.1, 10.0, orbit_options) {
+            Err(SiError::Value(text)) => assert_eq!(text, message),
+            other => panic!("jacobi_orbit accepted the secant schedule: {other:?}"),
+        }
+        let rate_options = ColdOptions {
+            curvature: ColdCurvature::Secant(NodalUpdate::Powell),
+            ..ColdOptions::default()
+        };
+        match cold_ln_kappa_jacobi(&mut well, &system, 10.0, rate_options) {
+            Err(SiError::Value(text)) => assert_eq!(text, message),
+            other => panic!("cold_ln_kappa_jacobi accepted the secant schedule: {other:?}"),
+        }
     }
 }

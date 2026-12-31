@@ -850,6 +850,7 @@ mod tests {
                 certify: CertifyOptions {
                     strict: true,
                     jacobi_flow: false,
+                    feast_hill: false,
                 },
                 ..on(ColdCurvature::Interpolated)
             };

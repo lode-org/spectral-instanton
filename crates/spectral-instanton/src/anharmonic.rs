@@ -326,6 +326,7 @@ pub(crate) fn path_sum<P: Pes>(
 /// across the path have by themselves is not in it, and reactants have much the same
 /// of that. It has no `largest_mode` and no `push`, and takes no more than Hessians
 /// on the path. They stay in the second value, for [`coupling_with_temperature`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn coupling_sum<'m, P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -333,14 +334,12 @@ pub(crate) fn coupling_sum<'m, P: Pes>(
     stiffest: f64,
     motions: &'m [Generator],
     orbit: &'m Orbit,
+    held: Held<'_>,
     settings: &PathSettings,
 ) -> Result<(PathSum, PathDerivatives<'m>), SiError> {
     let root = system.masses.iter().map(|m| m.sqrt()).collect();
     let mut along = PathDerivatives::along(orbit, root, motions).coupling_only();
-    let path = Path::Orbit {
-        orbit,
-        held: Held::Nothing,
-    };
+    let path = Path::Orbit { orbit, held };
     let sum = path_sum_with(
         pes, system, beta, stiffest, motions, &path, settings, &mut along,
     )?;
@@ -361,14 +360,12 @@ pub(crate) fn coupling_with_temperature<P: Pes>(
     beta: f64,
     motions: &[Generator],
     orbit: &Orbit,
+    held: Held<'_>,
     sum: &PathSum,
     along: &mut PathDerivatives<'_>,
 ) -> Result<(f64, f64), SiError> {
     let n = sum.beads / 2;
-    let path = Path::Orbit {
-        orbit,
-        held: Held::Nothing,
-    };
+    let path = Path::Orbit { orbit, held };
     let ring = Loop::new(&mut *pes, system, beta, n, motions, &path, along)?;
     let (own, times) = (along.kept(), along.times());
     let near = SQRT_2 * sum.of_noise / HOTTER;
@@ -399,10 +396,7 @@ pub(crate) fn coupling_with_temperature<P: Pes>(
             if let Some(order) = order {
                 along.keep(order);
             }
-            let path = Path::Orbit {
-                orbit,
-                held: Held::Nothing,
-            };
+            let path = Path::Orbit { orbit, held };
             let beta = beta * (-shift).exp();
             let mut ring = Loop::new(&mut *pes, system, beta, n, motions, &path, along)?;
             Ok::<f64, SiError>(ring.sum(along)?.0.total())
@@ -2073,9 +2067,17 @@ pub(crate) mod tests {
             for shift in [0.0, -0.01, 0.01_f64] {
                 let beta = 1.0 / (crate::KB_DEFAULT * kelvin * shift.exp());
                 let orbit = orbit_of(&mut tube, &system, beta).1;
-                let (sum, mut along) =
-                    coupling_sum(&mut tube, &system, beta, stiffest, &[], &orbit, &settings)
-                        .expect("a sum");
+                let (sum, mut along) = coupling_sum(
+                    &mut tube,
+                    &system,
+                    beta,
+                    stiffest,
+                    &[],
+                    &orbit,
+                    Held::Nothing,
+                    &settings,
+                )
+                .expect("a sum");
                 gamma.push(sum.gamma);
                 change = change.or_else(|| {
                     coupling_with_temperature(
@@ -2084,6 +2086,7 @@ pub(crate) mod tests {
                         beta,
                         &[],
                         &orbit,
+                        Held::Nothing,
                         &sum,
                         &mut along,
                     )
@@ -2248,9 +2251,17 @@ pub(crate) mod tests {
             };
             let all = path_sum(&mut tube, &system, beta, stiffest, &[], &path, &settings)
                 .expect("the whole sum");
-            let (part, _) =
-                coupling_sum(&mut tube, &system, beta, stiffest, &[], &orbit, &settings)
-                    .expect("the part along the path");
+            let (part, _) = coupling_sum(
+                &mut tube,
+                &system,
+                beta,
+                stiffest,
+                &[],
+                &orbit,
+                Held::Nothing,
+                &settings,
+            )
+            .expect("the part along the path");
             println!("{kelvin} {} {}", all.gamma, part.gamma);
             assert!((all.gamma - part.gamma).abs() < 2e-3);
             assert!(part.gamma.abs() > 0.02);

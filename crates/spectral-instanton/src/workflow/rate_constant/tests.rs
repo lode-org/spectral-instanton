@@ -566,6 +566,7 @@ fn empty_report(config: &WorkflowConfig) -> WorkflowReport {
             blas: String::new(),
             thread_policy: String::new(),
         },
+        soft_turn: None,
         crossover: None,
         results: Vec::new(),
         bar_leaves_out: None,
@@ -603,11 +604,12 @@ fn run_at(
         &mut report,
         |_| {
             calls += 1;
-            // Two calls around the search for the saddle, one before the rows,
-            // and three for each: after its rate, after the estimate of the
-            // step error, and after the search for a jump of the force.
+            // Two calls around the search for the saddle, three for the look for a
+            // turn there, one before the rows, and three for each: after its rate,
+            // after the estimate of the step error, and after the search for a jump
+            // of the force.
             SurfaceSnapshot {
-                failure: (fail && calls > 9).then(|| "the engine stopped".to_string()),
+                failure: (fail && calls > 12).then(|| "the engine stopped".to_string()),
                 ..SurfaceSnapshot::default()
             }
         },
@@ -1181,6 +1183,16 @@ impl Pes for Chain {
 
 /// The row at `temperature` for the saddle of `pes` with this dihedral in degrees.
 fn chain_row(pes: &mut Chain, dihedral: f64, temperature: f64, number: f64) -> RateRecord {
+    chain_row_with(pes, dihedral, temperature, number, true)
+}
+
+fn chain_row_with(
+    pes: &mut Chain,
+    dihedral: f64,
+    temperature: f64,
+    number: f64,
+    turns: bool,
+) -> RateRecord {
     let (s, c) = dihedral.to_radians().sin_cos();
     let bond = |stretch: f64, turned: f64| {
         let scale = 1.0 + stretch / 5.33_f64.sqrt();
@@ -1212,6 +1224,7 @@ fn chain_row(pes: &mut Chain, dihedral: f64, temperature: f64, number: f64) -> R
     let config = toml::from_str::<WorkflowConfig>(&format!(
         r#"
         temperatures = [{temperature:?}]
+        internal_rotation = {turns}
         [system]
         name = "chain"
         geometry = "chain.xyz"
@@ -1299,10 +1312,13 @@ fn the_rate_constants_count_the_orbits_of_each_saddle() {
     assert!((counted - given).abs() < 1.0e-12);
     check(&chain_row(&mut planar, 0.0, 180.0, 1.0), Some(2.0));
 
-    // The mode out of the plane is soft, and the bar says what that does.
-    let k = shared.rate_constant.as_ref().unwrap();
+    // The mode out of the plane is soft. Where the rate is not integrated over it, the
+    // bar says what that does.
+    let harmonic = chain_row_with(&mut twisted, 150.0, 150.0, 0.5, false);
+    check(&harmonic, Some(0.5));
+    let k = harmonic.rate_constant.as_ref().unwrap();
     let excess = k.soft_mirror_mode.expect("a soft mode");
-    let bar = shared.recommended.as_ref().unwrap().bar.unwrap();
+    let bar = harmonic.recommended.as_ref().unwrap().bar.unwrap();
     assert!((excess - 0.147).abs() < 1.0e-3, "{excess}");
     for k in [k.recommended.unwrap(), k.plain_instanton.unwrap()] {
         assert!(k.bar.unwrap() >= bar + excess);

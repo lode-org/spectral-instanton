@@ -546,15 +546,23 @@ const NOISE_STEPS: usize = 3;
 /// to no more than one, and they do not shrink. The steps of a ring that still
 /// moves add up, also where they shrink slowly or not at all for a while. Steps
 /// of an old factor can have changing signs, but shrink fast.
+///
+/// The first step of a new factor takes back what steps of an old one left. It
+/// corrects them, and nothing is noisy. Only the step after it, also of a new
+/// factor, tells whether the ring still moves.
 #[derive(Default)]
 pub(crate) struct Steps {
     taken: Vec<Vec<f64>>,
+    /// How many of the last steps came from a factor of their own.
+    fresh: usize,
 }
 
 impl Steps {
     /// Whether noise ends the search with `step`, of which `largest` is the
-    /// largest component in bohr.
-    pub(crate) fn end_in_noise(&mut self, step: Vec<f64>, largest: f64) -> bool {
+    /// largest component in bohr. `fresh` says that its factor is the one of the
+    /// ring that it starts from.
+    pub(crate) fn end_in_noise(&mut self, step: Vec<f64>, largest: f64, fresh: bool) -> bool {
+        self.fresh = if fresh { self.fresh + 1 } else { 0 };
         if !(largest < NOISE) {
             self.taken.clear();
             return false;
@@ -570,7 +578,10 @@ impl Steps {
             longest = longest.max(dot(step, step));
             sum.iter_mut().zip(step).for_each(|(s, v)| *s += v);
         }
-        self.taken.len() == NOISE_STEPS && dot(&sum, &sum) <= longest && 4.0 * length > longest
+        self.fresh >= 2
+            && self.taken.len() == NOISE_STEPS
+            && dot(&sum, &sum) <= longest
+            && 4.0 * length > longest
     }
 
     /// `ring`, where the search ended, as it was before its last step. That step
@@ -972,6 +983,7 @@ impl<'p, P: Pes> Ring<'p, P> {
                 let (step, _) = sector.solve(&factor, &rhs, &[0.0; RIGID]);
                 (self.largest(&step) < SHRINKS * before).then_some((sector, factor, step))
             });
+            let fresh = again.is_none();
             let (sector, factor, step) = match again {
                 Some(again) => again,
                 None => {
@@ -991,7 +1003,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             if largest < settled {
                 return Ok(y);
             }
-            if steps.end_in_noise(step, largest) {
+            if steps.end_in_noise(step, largest, fresh) {
                 self.at_rest.push(steps.unsettled(&y, 0.0));
                 return Ok(y);
             }
@@ -1036,10 +1048,13 @@ impl<'p, P: Pes> Ring<'p, P> {
     /// modes otherwise.
     ///
     /// Where noise ended the search for `y`, `noise` takes in what its last step
-    /// changed.
+    /// changed. A ring that is no first-order saddle only shows where the integral
+    /// ends. Its weight is in no rate, so its noise is not either.
     fn weight(&mut self, y: &[f64], frame: &Frame, held: bool) -> Result<Weight, SiError> {
         let weight = self.weight_of(y, frame, held)?;
-        if let Some((before, _)) = self.before_last_step(y) {
+        let counts = weight.require_index_one().is_ok();
+        let unsettled = self.before_last_step(y).filter(|_| counts);
+        if let Some((before, _)) = unsettled {
             let kept = self.kept.take();
             let change = self.weight_of(&before, frame, held)?.over(&weight).abs();
             self.noise = self.noise.max(change);
@@ -1194,7 +1209,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             if largest < STATIONARY {
                 return Ok(y);
             }
-            if steps.end_in_noise(step, largest) {
+            if steps.end_in_noise(step, largest, true) {
                 self.at_rest.push(steps.unsettled(&y, 0.0));
                 return Ok(y);
             }
@@ -1257,7 +1272,7 @@ impl<'p, P: Pes> Ring<'p, P> {
             for (v, s) in y.iter_mut().zip(&step) {
                 *v += s;
             }
-            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest);
+            let noisy = !(largest < 1e-7) && steps.end_in_noise(step, largest, fresh);
             if largest < 1e-7 || noisy {
                 if noisy {
                     self.unsettled = Some(steps.unsettled(&y, 0.0));
@@ -1353,6 +1368,33 @@ impl Pair {
         !self.plane.is_empty()
             && width > 0
             && (self.share(&other.plane, width)).is_ok_and(|share| share > 0.5)
+    }
+
+    /// The pair that moves all of three beads along two of the `width` coordinates.
+    #[cfg(test)]
+    pub(crate) fn along(width: usize, axes: [usize; 2]) -> Self {
+        let beads = 3;
+        let mut plane = vec![0.0; beads * width * 2];
+        for bead in plane.chunks_exact_mut(width * 2) {
+            for (column, axis) in axes.into_iter().enumerate() {
+                bead[2 * axis + column] = (beads as f64).sqrt().recip();
+            }
+        }
+        Self { beads, plane }
+    }
+
+    /// The share of the mass-weighted `mode` of one geometry that lies in this pair at
+    /// every bead, from 0 to 1.
+    pub(crate) fn holds(&self, mode: &[f64]) -> f64 {
+        let length = mode.iter().map(|v| v * v).sum::<f64>();
+        let beads = self.plane.chunks_exact(2 * mode.len().max(1));
+        let shares = beads.flat_map(|bead| {
+            [0, 1].map(|column| {
+                let along = bead.iter().skip(column).step_by(2);
+                along.zip(mode).map(|(a, b)| a * b).sum::<f64>().powi(2)
+            })
+        });
+        shares.sum::<f64>() / length
     }
 
     /// The eigenvalue and the vectors of this pair on the ring of `sector`. `root` has
@@ -3725,9 +3767,22 @@ mod tests {
             let mut steps = Steps::default();
             for k in 0..12 {
                 let step = 5e-6 * ratio.powi(k);
-                assert!(!steps.end_in_noise(vec![step], step.abs()), "{ratio} {k}");
+                assert!(
+                    !steps.end_in_noise(vec![step], step.abs(), true),
+                    "{ratio} {k}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn a_new_factor_that_corrects_an_old_one_is_no_noise() {
+        let mut steps = Steps::default();
+        for (step, fresh) in [(4e-3, false), (1.5e-3, false), (-5e-3, true)] {
+            assert!(!steps.end_in_noise(vec![step], step.abs(), fresh), "{step}");
+        }
+        // The next step of a new factor is as long again: that is noise.
+        assert!(steps.end_in_noise(vec![4e-3], 4e-3, true));
     }
 
     #[test]
@@ -3751,9 +3806,13 @@ mod tests {
         assert!(stretch_at_rest(&mut surface, 0.01).is_err());
     }
 
+    /// Force and curvature of a first spring that makes the triangle a saddle.
+    const UNSTABLE: fn(f64) -> [f64; 2] = |u| [-0.1 * u, -0.1];
+
     /// The noise that each of two weights counts, of the ring of a noisy search
-    /// or of one that was found before it without noise.
-    fn noise_of_two_weights(of_the_noisy_ring: bool) -> [f64; 2] {
+    /// or of one that was found before it without noise. The noisy search has the
+    /// first spring of `last`.
+    fn noise_of_two_weights(of_the_noisy_ring: bool, last: fn(f64) -> [f64; 2]) -> [f64; 2] {
         let x = [
             [0.0; 3],
             [SIDE, 0.0, 0.0],
@@ -3768,9 +3827,8 @@ mod tests {
             molecule: true,
             periodic: false,
         };
-        // A saddle, unstable along the first spring.
         let mut surface = Triangle {
-            slope: |u| [-0.1 * u, -0.1],
+            slope: UNSTABLE,
             noise: 0.0,
             calls: 0,
         };
@@ -3787,7 +3845,8 @@ mod tests {
         let frame = ring.frame(quiet.clone(), plane).expect("frame");
 
         ring.surface().noise = 1e-7;
-        let noisy = ring.relax(start).expect("a saddle");
+        ring.surface().slope = last;
+        let noisy = ring.relax(start).expect("a ring at rest");
         let y = if of_the_noisy_ring { noisy } else { quiet };
         [true, false].map(|held| {
             ring.noise = 0.0;
@@ -3798,13 +3857,18 @@ mod tests {
 
     #[test]
     fn the_last_step_of_a_noisy_search_counts_in_every_weight_of_its_ring() {
-        let noise = noise_of_two_weights(true);
+        let noise = noise_of_two_weights(true, UNSTABLE);
         assert!(noise.iter().all(|noise| *noise > 1e-12), "{noise:?}");
     }
 
     #[test]
     fn the_last_step_of_a_noisy_search_does_not_count_for_another_ring() {
-        assert_eq!(noise_of_two_weights(false), [0.0; 2]);
+        assert_eq!(noise_of_two_weights(false, UNSTABLE), [0.0; 2]);
+    }
+
+    #[test]
+    fn a_minimum_that_ends_the_integral_adds_no_noise() {
+        assert_eq!(noise_of_two_weights(true, |u| [0.1 * u, 0.1]), [0.0; 2]);
     }
 
     #[test]

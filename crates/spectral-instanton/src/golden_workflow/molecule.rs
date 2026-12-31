@@ -8843,6 +8843,7 @@ mod tests {
     /// product falls apart: a molecule that comes back has no error, with noise or without it.
     #[test]
     fn noise_along_the_paths_widens_the_temperatures_of_an_energy() {
+        let _serial = crate::cbe::cbe_test_guard();
         let mut molecule = pyramid_with([LIGHT; 3], |step| pulled(step, -0.3, -0.12), true);
         let mut row = |size: f64| {
             set_noise(&mut molecule, 0.0, size);

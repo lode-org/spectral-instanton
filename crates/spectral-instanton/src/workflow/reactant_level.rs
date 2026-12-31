@@ -205,8 +205,11 @@ pub struct LevelBar {
     pub orbits: Option<f64>,
     /// What the bar of the level itself changes.
     pub level: Option<f64>,
-    /// Size of the first order of `[anharmonic]`, which this rate leaves out.
+    /// Size of the first order of `[anharmonic]`, which this rate leaves out. It is
+    /// `anharmonic.correction` alone, because other parts of the bar are held against it.
     pub first_order: Option<f64>,
+    /// Size of `anharmonic.stiff_vibrations`, which this rate leaves out too.
+    pub stiff_modes: Option<f64>,
 }
 
 pub(super) const CSV_COLUMNS: [&str; 10] = [
@@ -462,8 +465,11 @@ fn orbit_of(row: &RateRecord) -> (Option<OwnOrbit>, Result<Reach, &'static str>)
     }
     let own = row.uniform.as_ref().and_then(|uniform| uniform.own);
     let gaussian = row.formula == Some(RateFormula::Gaussian);
+    // The bar of that rate has the whole of what the bend moves it by.
+    let same_shape = (row.straightening.as_ref()).is_some_and(|bend| bend.same_shape);
     let whole = match formula {
         Some(Formula::Plain | Formula::Uniform) if gaussian => Ok(Reach::Gaussian),
+        Some(Formula::BendIntegrated) if gaussian && same_shape => Ok(Reach::Gaussian),
         Some(Formula::Plain | Formula::Uniform) => Err("the plain rate was refused"),
         _ => Err(
             "the rate is integrated over a mode across the orbit, and the energies of the \
@@ -639,21 +645,23 @@ fn apply(
         orbits: Some(energies.rest.orbits),
         level: Some(moved),
         first_order: None,
+        stiff_modes: None,
     };
     if energies.shift != 0.0 {
-        summary.bar.first_order = row
-            .anharmonic
-            .as_mut()
-            .and_then(|first_order| first_order.leave_out(FIRST_ORDER));
+        (summary.bar.first_order, summary.bar.stiff_modes) = (row.anharmonic.as_mut())
+            .map_or((None, None), |first_order| {
+                first_order.leave_out(FIRST_ORDER)
+            });
     }
     summary.orbits_at = energies.orbits_at;
     summary.refusal = energies.refusal;
     let Some(best) = &mut row.recommended else {
         return;
     };
+    let left_out = summary.bar.first_order.unwrap_or(0.0) + summary.bar.stiff_modes.unwrap_or(0.0);
     best.bar = best
         .bar
-        .map(|bar| bar + energies.rest.total() + moved + summary.bar.first_order.unwrap_or(0.0));
+        .map(|bar| bar + energies.rest.total() + moved + left_out);
     if energies.shift != 0.0 {
         best.ln_kappa += energies.shift;
         if energies.shift.abs() >= VISIBLE {

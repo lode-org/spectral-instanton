@@ -984,6 +984,8 @@ The rate of wells that share a crossing was tested once on 40 new molecules A-B-
 
 *Soft bends between engines.* A straight step of a bend also stretches its bonds, so the pull on the bonds is a part of its curvature. For a bend of 15 to 60 cm⁻¹ this is much more than its own curvature, and another amount in each state. The integral would then have two very unequal bends that the molecule does not have. With engines a soft vibration therefore has its curvature with lengths and angles as coordinates in this comparison. A vibration is soft when its wavenumber there is below $k_B T/\hbar$ in both states, which is 209 cm⁻¹ at 300 K. This is where a vibration stops being classical, and not a number that was fitted. The faster ones keep the straight steps, which show what the instanton of a light atom misses. A reactant that still curves down keeps them for all vibrations, and so do files. The rate does not depend on any of this.
 
+This was tested once on 78 new molecules with exact rates. In 60 of them, with bends of 15 to 430 cm⁻¹, six rows had been =approximate= only because of this comparison, and all six are =ok= now. The median =ln_rate_error= of the 22 =ok= rows falls from 0.50 to 0.32, and none of the 60 has an error that is too small. In 15 of all 78 the reactant still curves down, and in 10 others an atom is light. No status changes in either.
+
 It tests the instanton on harmonic surfaces and not on those of the molecule, where the error can be another one. It is null in these cases:
 - More than 5 % of the correlation function comes back. The integral then depends on where it ends.
 - The integral belongs to a [[*A second crossing][second crossing]] and not to the path, or the harmonic surfaces have no path.

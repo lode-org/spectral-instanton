@@ -11,6 +11,7 @@
 //! never used for another field, and a tag that the reader does not know is
 //! refused.
 
+use super::require_finite_stored;
 use crate::cold::{ColdRate, ForceNoise};
 use crate::error::{CheckpointRefusal, SiError};
 
@@ -192,8 +193,8 @@ fn corrupt() -> SiError {
     SiError::checkpoint(CheckpointRefusal::Corrupt)
 }
 
-/// The `N` numbers of a part as they were written, and `None` where it is empty or not
-/// there.
+/// The `N` finite numbers of a part as they were written, and `None` where it is empty
+/// or not there.
 fn numbers<const N: usize>(value: Option<&[u8]>) -> Result<Option<[f64; N]>, SiError> {
     let Some(value) = value.filter(|value| !value.is_empty()) else {
         return Ok(None);
@@ -203,7 +204,9 @@ fn numbers<const N: usize>(value: Option<&[u8]>) -> Result<Option<[f64; N]>, SiE
     if !rest.is_empty() {
         return Err(corrupt());
     }
-    Ok(Some(words.map(f64::from_le_bytes)))
+    let numbers = words.map(f64::from_le_bytes);
+    numbers.into_iter().try_for_each(require_finite_stored)?;
+    Ok(Some(numbers))
 }
 
 fn noise_from(value: Option<&[u8]>) -> Result<Option<ForceNoise>, SiError> {

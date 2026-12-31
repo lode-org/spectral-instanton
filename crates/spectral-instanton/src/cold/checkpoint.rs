@@ -211,6 +211,18 @@ fn require_stored_rate(rate: &ColdRate) -> Result<(), SiError> {
     require_finite_stored(rate.det_bar)?;
     require_stored_opt(rate.continuum_estimate)?;
     require_stored_opt(rate.meeting)?;
+    if let Some(Ok(size)) = rate.product_change {
+        require_finite_stored(size)?;
+    }
+    require_stored_opt(rate.energy_bar)?;
+    for noise in [rate.force_noise, rate.measured_noise]
+        .into_iter()
+        .flatten()
+    {
+        require_finite_stored(noise.size)?;
+        require_finite_stored(noise.allowed)?;
+        require_finite_stored(noise.target)?;
+    }
     require_finite_stored(rate.orbit_bar)?;
     require_finite_stored(rate.roundoff_bar)?;
     require_finite_stored(rate.symmetry_bar)?;
@@ -1294,6 +1306,7 @@ fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cold::ForceNoise;
     use crate::sector_dtn::{DtnDet, DtnGauge, DtnInertia};
 
     fn bits(left: f64, right: f64) -> bool {
@@ -2117,9 +2130,6 @@ mod tests {
     #[test]
     fn a_non_finite_rate_is_refused_and_leaves_the_file() -> Result<(), SiError> {
         let path = path("nan-rate");
-        fs::write(&path, b"keep").map_err(|err| SiError::runtime(format!("write: {err}")))?;
-        let mut rate = sample_rate(Vec::new());
-        rate.log_kappa = f64::NAN;
         let masses = [1.0, -0.0];
         let x_ts = [0.25, -0.5];
         let system = ColdSystem {
@@ -2129,37 +2139,81 @@ mod tests {
             molecule: true,
             periodic: true,
         };
-        match write_cold_ladder_checkpoint(
-            &system,
-            &[1.5, 2.5],
-            ColdLadderRoute::BetaTangent,
-            &[rate.clone()],
-            &ColdCheckpoint {
-                path: &path,
-                model_digest: b"model-a",
-                options: varied_options(),
+        let noise = |size, allowed, target| {
+            Some(ForceNoise {
+                size,
+                allowed,
+                target,
+            })
+        };
+        let spoiled = [
+            ColdRate {
+                log_kappa: f64::NAN,
+                ..sample_rate(Vec::new())
             },
-        ) {
-            Err(SiError::Numeric(NumericRefusal::NonFiniteStoredRate)) => {}
-            other => return Err(SiError::runtime(format!("write nan returned {other:?}"))),
-        }
-        assert_eq!(
-            fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?,
-            b"keep"
-        );
-        let payload = encode_unchecked(
-            b"model-a",
-            &system,
-            &varied_options(),
-            ColdLadderRoute::BetaTangent,
-            &[1.5, 2.5],
-            &[rate],
-        )?;
-        fs::write(&path, seal(&payload))
-            .map_err(|err| SiError::runtime(format!("write: {err}")))?;
-        match read_sample(&path) {
-            Err(SiError::Numeric(NumericRefusal::NonFiniteStoredRate)) => {}
-            other => return Err(SiError::runtime(format!("read nan returned {other:?}"))),
+            ColdRate {
+                product_change: Some(Ok(f64::NAN)),
+                ..sample_rate(Vec::new())
+            },
+            ColdRate {
+                energy_bar: Some(f64::INFINITY),
+                ..sample_rate(Vec::new())
+            },
+            ColdRate {
+                force_noise: noise(f64::NAN, 1.0, 1.0),
+                ..sample_rate(Vec::new())
+            },
+            ColdRate {
+                force_noise: noise(1.0, f64::INFINITY, 1.0),
+                ..sample_rate(Vec::new())
+            },
+            ColdRate {
+                measured_noise: noise(1.0, 1.0, f64::NAN),
+                ..sample_rate(Vec::new())
+            },
+        ];
+        for (field, rate) in spoiled.into_iter().enumerate() {
+            fs::write(&path, b"keep").map_err(|err| SiError::runtime(format!("write: {err}")))?;
+            match write_cold_ladder_checkpoint(
+                &system,
+                &[1.5, 2.5],
+                ColdLadderRoute::BetaTangent,
+                std::slice::from_ref(&rate),
+                &ColdCheckpoint {
+                    path: &path,
+                    model_digest: b"model-a",
+                    options: varied_options(),
+                },
+            ) {
+                Err(SiError::Numeric(NumericRefusal::NonFiniteStoredRate)) => {}
+                other => {
+                    return Err(SiError::runtime(format!(
+                        "write nan returned {other:?} for the field {field}"
+                    )))
+                }
+            }
+            assert_eq!(
+                fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?,
+                b"keep"
+            );
+            let payload = encode_unchecked(
+                b"model-a",
+                &system,
+                &varied_options(),
+                ColdLadderRoute::BetaTangent,
+                &[1.5, 2.5],
+                &[rate],
+            )?;
+            fs::write(&path, seal(&payload))
+                .map_err(|err| SiError::runtime(format!("write: {err}")))?;
+            match read_sample(&path) {
+                Err(SiError::Numeric(NumericRefusal::NonFiniteStoredRate)) => {}
+                other => {
+                    return Err(SiError::runtime(format!(
+                        "read nan returned {other:?} for the field {field}"
+                    )))
+                }
+            }
         }
         let _ = fs::remove_file(&path);
         Ok(())

@@ -192,6 +192,8 @@ length in bytes as `u64`, and then one entry for each part.
 | 5 | `from_saddle` | one `f64` |
 | 6 | `curvature_jumps` | one `f64` for each jump of the curvature on the orbit |
 | 7 | `unstable_bar` | one `f64` |
+| 8 | `corner_forces` | one `u64` |
+| 9 | `at_corner` | one byte, 1 for yes and 0 for no |
 
 The writer stores every part that it knows, also an empty one. So an empty value
 says that the rate has no such part, and a missing tag says that the part was
@@ -213,6 +215,9 @@ Without tag 7 the `bar` of a rate by shooting leaves out what the orbit's own un
 mode adds, and nothing in the file says how much that is. The prefix reader refuses such
 a rate. Resume keeps the refusals in front of the first one and solves that station and
 all later ones again, at their full cost.
+
+Without tags 8 and 9 the rate and its bar are the same. The estimate of the step error can
+then take more points, and a row beside a corner says that its forces are noisy.
 
 A tag that the reader doesn't know is refused with its number, because the rate
 could depend on it. A repeated tag, an entry that does not fit the list, and a

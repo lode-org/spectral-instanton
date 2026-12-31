@@ -1155,6 +1155,7 @@ pub fn cold_ln_kappa_jacobi<P: Pes>(
         residual_norm: curve.corrected.residual_norm,
         contraction_diagnostic: curve.corrected.contraction_diagnostic,
         forces,
+        corner_forces: 0,
         hvps,
         rungs,
         rejected,

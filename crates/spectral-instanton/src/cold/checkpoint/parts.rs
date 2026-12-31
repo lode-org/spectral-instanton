@@ -22,7 +22,9 @@ const MEASURED_NOISE: u8 = 4;
 const FROM_SADDLE: u8 = 5;
 const CURVATURE_JUMPS: u8 = 6;
 const UNSTABLE_BAR: u8 = 7;
-const KNOWN: [u8; 7] = [
+const CORNER_FORCES: u8 = 8;
+const AT_CORNER: u8 = 9;
+const KNOWN: [u8; 9] = [
     PRODUCT_CHANGE,
     ENERGY_BAR,
     FORCE_NOISE,
@@ -30,6 +32,8 @@ const KNOWN: [u8; 7] = [
     FROM_SADDLE,
     CURVATURE_JUMPS,
     UNSTABLE_BAR,
+    CORNER_FORCES,
+    AT_CORNER,
 ];
 
 /// First byte of [`PRODUCT_CHANGE`]: a number follows, or why there is none.
@@ -51,6 +55,8 @@ pub(in crate::cold) fn write(rate: &ColdRate) -> Vec<u8> {
         from_saddle,
         curvature_jumps,
         unstable_bar,
+        corner_forces,
+        at_corner,
         // No part of the rate, and too large for the file.
         at_nodes: _,
         // In the body of both formats, before the parts. The prefix file refuses
@@ -117,6 +123,8 @@ pub(in crate::cold) fn write(rate: &ColdRate) -> Vec<u8> {
     put(&mut out, CURVATURE_JUMPS, &number_bytes(curvature_jumps));
     let unstable = number_bytes(unstable_bar.as_slice());
     put(&mut out, UNSTABLE_BAR, &unstable);
+    put(&mut out, CORNER_FORCES, &corner_forces.to_le_bytes());
+    put(&mut out, AT_CORNER, &[u8::from(*at_corner)]);
     out
 }
 
@@ -212,6 +220,17 @@ impl<'a> Parts<'a> {
         // Without it an integral beside the orbit counts a jump of the energy twice.
         rate.from_saddle = numbers(self.get(FROM_SADDLE))?.map_or(0.0, |[size]| size);
         rate.unstable_bar = numbers(self.get(UNSTABLE_BAR))?.map(|[size]| size);
+        // Without the first the estimate of the step error takes more points than it needs.
+        // Without the second a row calls the error of its orbit noise of the forces.
+        rate.corner_forces = match self.get(CORNER_FORCES) {
+            None => 0,
+            Some(value) => u64::from_le_bytes(value.try_into().map_err(|_| corrupt())?),
+        };
+        rate.at_corner = match self.get(AT_CORNER) {
+            None | Some([0]) => false,
+            Some([1]) => true,
+            Some(_) => return Err(corrupt()),
+        };
         // The search for a corner then has the lines past the turning points alone.
         rate.curvature_jumps = every_number(self.get(CURVATURE_JUMPS).unwrap_or_default())?;
         Ok(())
@@ -287,6 +306,8 @@ pub(in crate::cold) mod tests {
         rate.from_saddle = -7.5e-7;
         rate.curvature_jumps = vec![0.25, 0.75];
         rate.unstable_bar = Some(2.5e-6);
+        rate.corner_forces = 5;
+        rate.at_corner = true;
     }
 
     /// `parts` as a version wrote them that did not know that one.

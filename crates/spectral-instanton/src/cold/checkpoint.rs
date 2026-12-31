@@ -1117,6 +1117,8 @@ fn read_rate(inp: &mut Get<'_>, version: u32) -> Result<ColdRate, SiError> {
         roundoff_bar,
         symmetry_bar,
         forces,
+        corner_forces: 0,
+        at_corner: false,
         hvps,
         action,
         log_det,
@@ -1393,6 +1395,8 @@ mod tests {
             && left.force_noise == right.force_noise
             && left.measured_noise == right.measured_noise
             && left.curvature_jumps == right.curvature_jumps
+            && left.corner_forces == right.corner_forces
+            && left.at_corner == right.at_corner
             && bits(left.orbit_bar, right.orbit_bar)
             && bits(left.roundoff_bar, right.roundoff_bar)
             && bits(left.symmetry_bar, right.symmetry_bar)
@@ -1503,6 +1507,8 @@ mod tests {
             roundoff_bar: 3e-7,
             symmetry_bar: 0.0,
             forces: 11,
+            corner_forces: 0,
+            at_corner: false,
             hvps: 13,
             action: 0.125,
             log_det: -1.5,
@@ -2549,8 +2555,9 @@ mod tests {
             Err(SiError::Checkpoint(CheckpointRefusal::Corrupt)) => {}
             other => return Err(SiError::runtime(format!("overflow returned {other:?}"))),
         }
+        let more = payload.len() as u64;
         let mut exceeds = payload;
-        exceeds[trace].copy_from_slice(&1u64.to_le_bytes());
+        exceeds[trace].copy_from_slice(&more.to_le_bytes());
         fs::write(&path, seal(&exceeds))
             .map_err(|err| SiError::runtime(format!("write: {err}")))?;
         match read_cold_ladder_checkpoint(

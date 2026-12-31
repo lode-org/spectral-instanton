@@ -375,6 +375,8 @@ pub struct SectorProblem<'a, X> {
 #[derive(Debug, Clone)]
 pub struct SectorDet {
     pub raw: f64,
+    /// Where the curvature jumps in the half period.
+    pub(crate) jumps: Vec<Jump>,
     /// Error bar stored with [`SectorDet::raw`].
     ///
     /// On the Neville path this is the truncation piece of the certified
@@ -438,9 +440,6 @@ pub struct SectorDet {
     /// of the second leg. Zero where both legs were propagated. It is no part
     /// of [`SectorDet::bar`].
     pub reflection_error: f64,
-    /// Where the grid is divided for a jump of the curvature along the path, in
-    /// shares of half the period.
-    pub jumps: Vec<f64>,
 }
 
 /// Change of a determinant when its products come from other evaluations, such
@@ -1290,6 +1289,21 @@ struct Legs {
 }
 
 impl Legs {
+    /// The same legs with the steps of those of `other`, stretch by stretch from the
+    /// start of the half period to its end.
+    fn with_steps_of(mut self, other: &Self) -> Self {
+        let count = |legs: &Self| legs.forward.len() + legs.backward.len();
+        if count(&self) == count(other) {
+            let like = other.forward.iter().chain(other.backward.iter().rev());
+            let own = (self.forward.iter_mut()).chain(self.backward.iter_mut().rev());
+            for (own, like) in own.zip(like) {
+                own.h *= own.steps as f64 / like.steps as f64;
+                own.steps = like.steps;
+            }
+        }
+        self
+    }
+
     fn uniform(half: f64, n_steps: usize, n_star: usize) -> Self {
         let h = half / n_steps as f64;
         Self {
@@ -1376,13 +1390,74 @@ impl Legs {
     }
 }
 
+/// `jumps` in the whole half period, where a `reflected` one has them in its
+/// first half alone.
+fn over_the_half(jumps: &[Jump], reflected: bool, half: f64) -> Vec<Jump> {
+    let mut all = jumps.to_vec();
+    if reflected {
+        let image = |jump: &Jump| Jump {
+            at: half - jump.at,
+            before: half - jump.after,
+            after: half - jump.before,
+            ..jump.clone()
+        };
+        all.extend(jumps.iter().filter(|jump| 2.0 * jump.at != half).map(image));
+        all.sort_by(|a, b| a.at.total_cmp(&b.at));
+    }
+    all
+}
+
+/// The times on both sides of `jump` on a path beside the one it was found on,
+/// or `None` where there is none within `most`. `sides` are the curvatures before
+/// and after it, and `curvature` is that of the other path.
+fn jump_beside(
+    jump: &Jump,
+    sides: &[Vec<f64>; 2],
+    curvature: &mut dyn FnMut(f64) -> Result<Vec<f64>, SiError>,
+    most: f64,
+    half: f64,
+) -> Result<Option<[f64; 2]>, SiError> {
+    /// First distance to look at, in distances between the two sides.
+    const FIRST: f64 = 4.0;
+    /// The next distance over the one before.
+    const FURTHER: f64 = 8.0;
+    /// Share of the distance down to which the place is halved.
+    const CLOSE: f64 = 1e-3;
+    let mut after = |tau: f64| -> Result<bool, SiError> {
+        let value = curvature(tau)?;
+        let [before, after] = [0, 1].map(|side| norm(&difference(&value, &sides[side])));
+        Ok(after < before)
+    };
+    let mut reach = FIRST * (jump.after - jump.before);
+    let (mut low, mut high) = loop {
+        let (low, high) = ((jump.at - reach).max(0.0), (jump.at + reach).min(half));
+        if !after(low)? && after(high)? {
+            break (low, high);
+        }
+        reach *= FURTHER;
+        if reach > most {
+            return Ok(None);
+        }
+    };
+    let least = CLOSE * (high - low);
+    while high - low > least {
+        let middle = 0.5 * (low + high);
+        if after(middle)? {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    Ok(Some([low, high]))
+}
+
 /// Panels of the coarsest level in the shortest stretch.
 const FEWEST_PANELS: usize = 2;
 
 /// A place in the half period where the curvature jumps.
 #[derive(Debug, Clone)]
-struct Jump {
-    at: f64,
+pub(crate) struct Jump {
+    pub(crate) at: f64,
     /// The surface is read here for the side of the smaller times.
     before: f64,
     /// And here for the side of the larger times.
@@ -4697,6 +4772,7 @@ where
                 + problem.removed as f64 * problem.beta.ln();
             return Ok(SectorDet {
                 raw,
+                jumps: Vec::new(),
                 bar: 0.5 * gap,
                 continuum_estimate: 0.5 * gap,
                 step_estimate: 0.5 * gap,
@@ -4711,7 +4787,6 @@ where
                 kink_schur_abs: None,
                 product_change: None,
                 reflection_error: 0.0,
-                jumps: Vec::new(),
             });
         }
         if previous.is_some() && gap.partial_cmp(&last_gap) != Some(std::cmp::Ordering::Less) {
@@ -9699,6 +9774,11 @@ where
             None
         };
         Ok(Some(SectorDet {
+            jumps: over_the_half(
+                table.jumps,
+                self.quarter_reflection.is_some(),
+                0.5 * problem.beta,
+            ),
             raw: -0.5 * (problem.masses.len() as f64 * 4.0_f64.ln() + level.extrapolant)
                 + problem.removed as f64 * problem.beta.ln(),
             bar: summed_sector_bar(bar, level.column_bar)?,
@@ -9714,9 +9794,6 @@ where
             kink_schur_abs: Some(kink),
             product_change,
             reflection_error,
-            jumps: (table.jumps.iter())
-                .map(|jump| jump.at / (0.5 * problem.beta))
-                .collect(),
         }))
     }
 
@@ -10075,6 +10152,7 @@ pub(crate) fn sector_ratio_change<X, Y, P>(
     pes: &mut P,
     panels: usize,
     options: SectorOptions,
+    jumps: &[Jump],
 ) -> Result<(f64, u64), SiError>
 where
     X: Fn(f64) -> Result<Vec<f64>, SiError>,
@@ -10082,9 +10160,14 @@ where
     P: Pes,
 {
     let mut products = 0;
+    let legs = legs_beside(from, to, pes, panels, options, jumps, &mut products)?;
+    let [here_on, there_on] = match &legs {
+        Some([here, there]) => [Some(here), Some(there)],
+        None => [None, None],
+    };
     let mut change = |options| -> Result<f64, SiError> {
-        let there = log_det_on_one_grid(to, pes, panels, options, &mut products)?;
-        let here = log_det_on_one_grid(from, pes, panels, options, &mut products)?;
+        let there = log_det_on_one_grid(to, pes, panels, options, there_on, &mut products)?;
+        let here = log_det_on_one_grid(from, pes, panels, options, here_on, &mut products)?;
         Ok(-0.5 * precise(there - here))
     };
     let change = match change(options) {
@@ -10094,13 +10177,80 @@ where
     Ok((change, products))
 }
 
+/// The grids of [`sector_ratio_change`] where the curvature jumps at `jumps` on
+/// the path `from`, or `None` where it jumps on no path or not on both.
+///
+/// A jump is at another time on the path `to`. That changes the determinant in
+/// first order, and a grid that is the same for both paths does not see it with
+/// any number of steps.
+fn legs_beside<X, Y, P>(
+    from: &SectorProblem<'_, X>,
+    to: &SectorProblem<'_, Y>,
+    pes: &mut P,
+    panels: usize,
+    options: SectorOptions,
+    jumps: &[Jump],
+    products: &mut u64,
+) -> Result<Option<[Legs; 2]>, SiError>
+where
+    X: Fn(f64) -> Result<Vec<f64>, SiError>,
+    Y: Fn(f64) -> Result<Vec<f64>, SiError>,
+    P: Pes,
+{
+    let half = 0.5 * from.beta;
+    let mut sides = Vec::with_capacity(jumps.len());
+    if !jumps.is_empty() {
+        let mut prop = open_propagator(from, pes, options, None)?;
+        for jump in jumps {
+            sides.push([
+                prop.curvature_at(jump.before)?,
+                prop.curvature_at(jump.after)?,
+            ]);
+        }
+        *products += prop.products;
+    }
+    let mut kept = Vec::with_capacity(jumps.len());
+    let mut moved = Vec::with_capacity(jumps.len());
+    if !jumps.is_empty() {
+        let mut prop = open_propagator(to, pes, options, None)?;
+        for (jump, sides) in jumps.iter().zip(&sides) {
+            let most = half / panels as f64;
+            let there = jump_beside(jump, sides, &mut |tau| prop.curvature_at(tau), most, half)?;
+            let Some([low, high]) = there else {
+                continue;
+            };
+            moved.push(Jump {
+                // The zero modes are those at the match, so a jump there does not move it.
+                at: if jump.at == from.tau_star {
+                    to.tau_star
+                } else {
+                    0.5 * (low + high)
+                },
+                before: (low - (jump.at - jump.before)).max(0.0),
+                after: (high + (jump.after - jump.at)).min(half),
+                ..jump.clone()
+            });
+            kept.push(jump.clone());
+        }
+        *products += prop.products;
+    }
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    let here = Legs::split(half, from.tau_star, panels, 1, &kept);
+    // The match can lie between the two places of a jump. The other leg then has it.
+    let there = Legs::split(half, to.tau_star, panels, 1, &moved).with_steps_of(&here);
+    Ok(Some([here, there]))
+}
+
 /// `ln(D_B D_C)` on one grid of `panels` steps a half period, with the error
-/// of that step.
+/// of that step, or on `legs`.
 fn log_det_on_one_grid<X, P>(
     problem: &SectorProblem<'_, X>,
     pes: &mut P,
     panels: usize,
     options: SectorOptions,
+    legs: Option<&Legs>,
     products: &mut u64,
 ) -> Result<TwoFloat, SiError>
 where
@@ -10122,15 +10272,21 @@ where
             problem.tau_star
         )));
     }
-    let legs = if on_node {
-        Legs::uniform(half, panels, star)
+    let own;
+    let legs = if let Some(legs) = legs {
+        legs
     } else {
-        Legs::split(half, problem.tau_star, panels, 1, &[])
+        own = if on_node {
+            Legs::uniform(half, panels, star)
+        } else {
+            Legs::split(half, problem.tau_star, panels, 1, &[])
+        };
+        &own
     };
     let mut prop = open_propagator(problem, pes, options, None)?;
-    let odd = sector_log_det(&mut prop, &legs, None);
+    let odd = sector_log_det(&mut prop, legs, None);
     let both = odd.and_then(|odd| {
-        let even = sector_log_det(&mut prop, &legs, odd.state.as_ref())?;
+        let even = sector_log_det(&mut prop, legs, odd.state.as_ref())?;
         Ok(odd.value + even.value)
     });
     *products += prop.products;
@@ -10500,6 +10656,7 @@ where
                         )?);
                     }
                     let mut det = SectorDet {
+                        jumps: over_the_half(&jumps, quarter_reflection.is_some(), half),
                         raw: -0.5 * (d as f64 * 4.0_f64.ln() + precise(table[0]))
                             + problem.removed as f64 * problem.beta.ln(),
                         bar: summed_sector_bar(bar.max(defect), levels[level - 1].column_bar)?,
@@ -10526,7 +10683,6 @@ where
                         kink_schur_abs: Some(even.kink_schur_abs),
                         product_change: None,
                         reflection_error: 0.0,
-                        jumps: jumps.iter().map(|jump| jump.at / half).collect(),
                     };
                     if more.is_empty() && defect <= tol.max(bar) && fell(defect) {
                         // The rounding grows with every level.
@@ -10751,6 +10907,7 @@ where
             if bar <= tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR) && fell(defect) {
                 let [dirichlet, neumann, kink] = taken.conditions;
                 let det = SectorDet {
+                    jumps: over_the_half(&jumps, quarter_reflection.is_some(), half),
                     raw: -0.5 * (d as f64 * 4.0_f64.ln() + taken.extrapolant)
                         + problem.removed as f64 * problem.beta.ln(),
                     bar: summed_sector_bar(bar, taken.column_bar)?,
@@ -10776,7 +10933,6 @@ where
                     kink_schur_abs: Some(kink),
                     product_change: None,
                     reflection_error: 0.0,
-                    jumps: jumps.iter().map(|jump| jump.at / half).collect(),
                 };
                 if finer.is_none() || fallback.as_ref().is_none_or(|(old, _)| bar < old.bar) {
                     fallback = Some((det, levels.clone()));

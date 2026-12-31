@@ -111,6 +111,268 @@ impl Pes for Ridge {
     }
 }
 
+/// `V = h exp(−u² − c p² / (1 + r p²))` with `u = x/l` and `p = max(u − a, 0)`,
+/// whose curvature jumps at `u = a`, and an even vibration across the path. With
+/// `noise` each force is off by up to that much, by an amount that depends on the
+/// point alone.
+struct Jump {
+    height: f64,
+    width: f64,
+    strength: f64,
+    /// `r`, by which the wall behind the corner levels off.
+    levels: f64,
+    corner: f64,
+    noise: f64,
+}
+
+impl Pes for Jump {
+    fn evaluate(&mut self, points: &[f64], count: usize, width: usize, order: u8) -> PesDeriv {
+        let (mut energy, mut gradient, mut hessian) = (vec![], vec![], vec![]);
+        for x in points.chunks_exact(width).take(count) {
+            let (value, slope, bend) = self.at(x[0], x[1]);
+            let off = (x[0].to_bits() ^ x[1].to_bits().rotate_left(17))
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                >> 11;
+            let off = self.noise * (off as f64 / (1_u64 << 52) as f64 - 1.0);
+            energy.push(value);
+            gradient.extend([slope[0] + off, slope[1]]);
+            hessian.extend(bend);
+        }
+        PesDeriv {
+            energy,
+            gradient: (order > 0).then_some(gradient),
+            hessian: (order > 1).then_some(hessian),
+        }
+    }
+
+    fn has_directional_second_derivative(&self) -> bool {
+        false
+    }
+
+    fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+        let (_, _, bend) = self.at(x[0], x[1]);
+        Ok(vec![bend[0] * v[0], bend[3] * v[1]])
+    }
+}
+
+impl Jump {
+    fn at(&self, x: f64, y: f64) -> (f64, [f64; 2], [f64; 4]) {
+        let u = x / self.width;
+        let past = (u - self.corner).max(0.0);
+        let square = past * past;
+        let level = 1.0 + self.levels * square;
+        let top = self.height * (-u * u - self.strength * square / level).exp();
+        let slope = 2.0 * (u + self.strength * past / level.powi(2));
+        let mut bend = 2.0;
+        if past > 0.0 {
+            bend += self.strength * (2.0 - 6.0 * self.levels * square) / level.powi(3);
+        }
+        (
+            top + 0.025 * y * y,
+            [-top * slope / self.width, 0.05 * y],
+            [
+                top * (slope * slope - bend) / (self.width * self.width),
+                0.0,
+                0.0,
+                0.05,
+            ],
+        )
+    }
+
+    fn rate(&mut self, beta: f64) -> ColdRate {
+        let system = ColdSystem {
+            masses: &[1.008 * 1822.888_486; 2],
+            x_ts: &[0.0; 2],
+            e_ts: self.height,
+            molecule: false,
+            periodic: false,
+        };
+        cold_ln_kappa_with_options(self, &system, beta, ColdOptions::default()).expect("a rate")
+    }
+}
+
+/// The turning points are at most 0.8 percent of the way past the corner. `ln κ`
+/// comes from the integrals between the turning points with 30 digits. It was off
+/// by 9.6e-4 with a bar of 1.1e-4 in the first row, where the changes between more
+/// and more points were taken for noise. In the next three the forces between
+/// the points have to be taken on the path of the corrected orbit, and in the two after
+/// those the orbit needs twice the cosines. In the last three it moves so far with
+/// them that the forces between the points have to be taken again.
+#[test]
+fn a_turning_point_just_past_a_corner_keeps_the_bar() {
+    for (height, width, strength, levels, corner, beta, expected) in [
+        (
+            0.011028326529536201,
+            0.6,
+            3.0,
+            0.0,
+            0.7,
+            1306.5951772878368,
+            3.0541357911791374,
+        ),
+        (
+            0.007377268909423079,
+            0.620852926471713,
+            4.950635501606047,
+            0.0,
+            0.6866973517237323,
+            1641.9684896924591,
+            2.9315821709815424,
+        ),
+        (
+            0.007377268909423079,
+            0.620852926471713,
+            4.950635501606047,
+            0.0,
+            0.6866973517237323,
+            1642.4610802393668,
+            2.999423803804996,
+        ),
+        (
+            0.017938692178643464,
+            0.8581879669472143,
+            3.907396794999536,
+            0.0,
+            0.6141826860752306,
+            1405.1485383676015,
+            3.479303337497901,
+        ),
+        (
+            0.021526087727557965,
+            0.6613284845208454,
+            4.023876918101229,
+            0.0,
+            0.7062937311590982,
+            1034.5021238953157,
+            3.6404350579364926,
+        ),
+        (
+            0.01723310275356043,
+            0.45955798753899585,
+            3.475769543676965,
+            1.0,
+            0.6523939423950491,
+            782.9914508001939,
+            3.1670101226665373,
+        ),
+        (
+            0.01942938924877768,
+            0.6408730432329341,
+            20.050473277001966,
+            1.0,
+            1.0566515151477698,
+            1326.1303272392443,
+            6.294360668021564,
+        ),
+        (
+            0.007646280118044819,
+            0.5147920989112185,
+            12.012747150453238,
+            1.0,
+            0.839815730517109,
+            1459.2818910614887,
+            3.375522105139302,
+        ),
+        (
+            0.02264963614899137,
+            0.7398130224661512,
+            7.420025481333736,
+            0.0,
+            0.7128964590314053,
+            1131.881317449366,
+            3.8771398300513216,
+        ),
+    ] {
+        let mut surface = Jump {
+            height,
+            width,
+            strength,
+            levels,
+            corner,
+            noise: 0.0,
+        };
+        let rate = surface.rate(beta);
+        let miss = rate.log_kappa - expected;
+        // Eight of the nine bars are at most 2.4e-4 and one is 3.33e-4. Each holds its miss.
+        assert!(rate.bar < 4e-4, "{beta}: bar {:e}", rate.bar);
+        assert!(
+            miss.abs() < rate.bar,
+            "{beta}: off by {miss:e}, bar {:e}",
+            rate.bar
+        );
+    }
+}
+
+/// The strongest corners. In the first row the forces between the points leave more
+/// than the target once the orbit has followed them, and in the second the cosines
+/// beyond those of the orbit are few and make the determinant refuse a path that has
+/// them. Both rows had no rate.
+#[test]
+fn a_strong_corner_past_the_turning_point_widens_the_bar() {
+    for (height, width, strength, levels, corner, beta, expected) in [
+        (
+            0.011474795333881866,
+            0.4163030246565239,
+            15.116092794865656,
+            0.0,
+            1.0190665921808224,
+            1092.9404941473945,
+            4.565458543675437,
+        ),
+        (
+            0.024803199901694717,
+            0.7310091541157703,
+            28.21452066481807,
+            1.0,
+            0.9039702615484013,
+            1181.1700028381435,
+            6.516165007786229,
+        ),
+    ] {
+        let mut surface = Jump {
+            height,
+            width,
+            strength,
+            levels,
+            corner,
+            noise: 0.0,
+        };
+        let rate = surface.rate(beta);
+        let miss = rate.log_kappa - expected;
+        assert!(rate.at_corner, "{beta}");
+        assert!(rate.orbit_bar > 1e-4, "{beta}: {:e}", rate.orbit_bar);
+        assert!(rate.bar < 2e-2, "{beta}: bar {:e}", rate.bar);
+        assert!(
+            miss.abs() < rate.bar,
+            "{beta}: off by {miss:e}, bar {:e}",
+            rate.bar
+        );
+    }
+}
+
+/// Noise that is smaller than what the corner does shows in the last changes
+/// only. It is still in the bar.
+#[test]
+fn noise_beside_a_corner_is_in_the_bar() {
+    for noise in [1e-9, 1e-8, 1e-7] {
+        let mut surface = Jump {
+            height: 0.011028326529536201,
+            width: 0.6,
+            strength: 3.0,
+            levels: 0.0,
+            corner: 0.7,
+            noise,
+        };
+        let rate = surface.rate(1306.5951772878368);
+        let miss = rate.log_kappa - 3.0541357911791374;
+        assert!(
+            miss.abs() < rate.bar,
+            "{noise:e}: off by {miss:e}, bar {:e}",
+            rate.bar
+        );
+    }
+}
+
 /// `ln κ` comes from the orbit integrated in time from the turning point to the
 /// corner and on, with the growth of the vibration across it. Without the forces
 /// between the points of the search it was off by 4e-4 with bars of 9e-5.

@@ -886,6 +886,12 @@ fn above_target(
             "one direction across the orbit is soft, which leaves an estimated error of {soft:.1e} \
              and is added after the target was checked"
         ),
+        Some(RateFormula::Gaussian) if noisy && parts.at_corner => format!(
+            "the surface has a corner beside the orbit, where its curvature jumps or has a \
+             kink. That leaves an estimated error of {:.1e}, which a smaller target does not \
+             change",
+            parts.orbit.unwrap_or(0.0)
+        ),
         Some(RateFormula::Gaussian) if noisy => {
             "the forces are noisy, and what that does to the rate is not limited by the \
              target"
@@ -1345,6 +1351,9 @@ pub struct StoppingBar {
     /// other orbits behind its uniform rate.
     #[serde(skip)]
     noise_of_neighbours: bool,
+    /// Whether `orbit` is above its share of the target beside a corner of the surface.
+    #[serde(skip)]
+    at_corner: bool,
     /// What became of the row with a shorter step of the products, where the first one stays.
     #[serde(skip)]
     shorter_step: Option<String>,
@@ -3421,6 +3430,7 @@ fn run_rows<P: Pes>(
                 } else {
                     Differenced::of(solved.as_ref(), orbit)
                 };
+                let calls = calls_for_step_error(calls, solved.as_ref());
                 let failure = step_error(&system, beta, differenced, calls, free).map(|error| {
                     products = match (&noisy, error) {
                         (Some(noisy), ProductError::Estimate(size)) => {
@@ -3721,7 +3731,7 @@ fn run_rows<P: Pes>(
                         &system,
                         beta,
                         Differenced::of(turn.turned.as_deref(), &orbit),
-                        calls,
+                        calls_for_step_error(calls, turn.turned.as_deref()),
                         free,
                     )?;
                     Ok((error, orbit))
@@ -4132,9 +4142,10 @@ fn integrate_bend<P: Pes>(
         bend_failure = after.failure.clone();
         let calls = calls_between(before, &after) + exact_between(before, &after);
         let bent = Some(&bend.gaussian).filter(|_| bend.gaussian_orbit == GaussianOrbit::Bent);
-        match (bend.bent_orbit.as_ref())
-            .map(|orbit| step_error(Differenced::of(bent, orbit), calls))
-        {
+        match (bend.bent_orbit.as_ref()).map(|orbit| {
+            let calls = calls_for_step_error(calls, bent);
+            step_error(Differenced::of(bent, orbit), calls)
+        }) {
             Some(Ok(error)) => {
                 products = error;
                 let compared = monitor(pes);
@@ -4566,6 +4577,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             energies: rate.energy_bar,
             force_noise: rate.measured_noise.map(|noise| noise.size),
             force_noise_allowed: rate.measured_noise.map(|noise| noise.allowed),
+            at_corner: rate.at_corner,
             ..StoppingBar::default()
         },
         evaluations: Evaluations {
@@ -6710,6 +6722,13 @@ fn use_whole_hessians(gate: &mut EngineGate, handle: &EngineHandle) -> Result<()
         gate.set_hessian(move |x| lock_engine(&engine)?.whole_hessian(x));
     }
     Ok(())
+}
+
+/// The force calls of a row that set the number of points for the estimate of its step error.
+/// What a corner of the curvature took is no reason for more of them: it says nothing about the
+/// products, and beside a jump of the slope other points give another estimate.
+fn calls_for_step_error(calls: u64, rate: Option<&ColdRate>) -> u64 {
+    calls.saturating_sub(rate.map_or(0, |rate| rate.corner_forces))
 }
 
 /// Share of a row's force calls that the estimate of the step error may add.
@@ -10871,6 +10890,7 @@ mod tests {
                 force_noise: Some(0.5),
                 force_noise_allowed: Some(0.25),
                 noise_of_neighbours: false,
+                at_corner: false,
                 shorter_step: None,
             },
             bend_estimate: None,

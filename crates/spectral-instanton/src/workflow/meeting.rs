@@ -62,13 +62,14 @@ pub(super) mod tests {
     }
 
     /// Two orbits meet on both. The first has its rate from the orbit of the row, and
-    /// the second from those next to the crossover.
+    /// the second from those next to the crossover. At 158.9127 K the two of the first
+    /// lie so close together that the orbit has no plain rate.
     const FAR: Cornered = Cornered {
         height: 0.007_699_497_045_925_516,
         width: 0.689_867_941_831_534_9,
         strength: 24.948_031_727_976_13,
         corner: 0.871_022_844_429_080_4,
-        kelvin: 158.912_735_220_903_44,
+        kelvin: 158.920_680_857_664_48,
         levels_off: true,
         ends: f64::INFINITY,
     };

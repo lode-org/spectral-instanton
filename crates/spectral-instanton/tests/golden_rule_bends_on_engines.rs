@@ -48,6 +48,7 @@ impl State {
 
 /// Both states with the minimum of the reactant and the crossing point.
 struct Model {
+    masses: [f64; 3],
     states: [State; 2],
     minimum: [f64; 3],
     crossing: [f64; 3],
@@ -75,6 +76,7 @@ fn inverted(steeper: f64, minimum: f64, crossing: f64, bends: [[f64; 2]; 2]) -> 
         curvature: [0.0, 0.5, of_product[1]],
     };
     Model {
+        masses: MASSES,
         states: [reactant, product],
         minimum,
         crossing,
@@ -100,6 +102,7 @@ fn normal([slope, curvature]: [f64; 2], of_product: [f64; 2]) -> Model {
     };
     let bent = if slope < 0.0 { slope / curvature } else { 0.0 };
     Model {
+        masses: MASSES,
         states: [reactant, product],
         minimum: [2.1, 2.3, -1.0 - bent],
         crossing,
@@ -152,7 +155,7 @@ impl Model {
 
     /// The cumulative reaction probability with the whole rotation.
     fn classical_number(&self, energy: f64) -> f64 {
-        let masses = MASSES.map(|mass| mass * DALTON);
+        let masses = self.masses.map(|mass| mass * DALTON);
         let turn = 2.0 * std::f64::consts::PI;
         let reduced = masses.iter().product::<f64>() / masses.iter().sum::<f64>();
         let states = reduced.powf(1.5) / turn.powi(3) * 2.0 * turn * turn;
@@ -193,11 +196,12 @@ impl Model {
             "config.toml",
             format!(
                 "schema_version = 1\n{rows}\n[system]\nname = \"three atoms\"\n[model]\n\
-                 kind = \"molecule\"\nmasses_amu = {MASSES:?}\ncoupling_cm1 = {}\n\
+                 kind = \"molecule\"\nmasses_amu = {:?}\ncoupling_cm1 = {}\n\
                  rotation = {rotation}\n[model.surfaces]\nkind = \"rgpot\"\n\
                  minimum = \"minimum.xyz\"\ncrossing = \"crossing.xyz\"\n\
                  reactant = {{ engine = \"{engine}\", config = \"reactant.txt\" }}\n\
                  product = {{ engine = \"{engine}\", config = \"product.txt\" }}\n",
+                self.masses,
                 COUPLING * HARTREE_CM1
             ),
         );
@@ -286,6 +290,26 @@ fn a_reactant_with_a_flat_bend_has_the_classical_rate() {
     }
 }
 
+/// The first place along a bend that is almost flat is as far away as its zero point, and there the
+/// bond to a light atom is too steep. The integral over all angles needs no fourth order.
+#[test]
+fn a_rate_with_every_order_of_the_bend_has_no_warning_about_the_fourth() {
+    let model = Model {
+        masses: [6400.0, 4800.0, 20.0],
+        ..normal([1e-6, 0.0], [0.02, 0.08])
+    };
+    let expected = model.classical_rate(1000.0);
+    let row = model.row("flat-and-light");
+    assert_eq!(row["status"], "ok", "{row:#}");
+    assert_eq!(row["channels"][0]["near_line"]["over_all_angles"], true);
+    assert!(row["warning"].is_null(), "{row:#}");
+    let off = (number(&row, "rate_per_s") / expected).ln().abs();
+    assert!(
+        off < number(&row, "ln_rate_error") && off < 0.03,
+        "{off}: {row:#}"
+    );
+}
+
 /// The minimum leaves the line where the force constant changes its sign, and the rate must not
 /// notice.
 #[test]
@@ -354,6 +378,7 @@ fn the_turn_about_the_axis_counts_once_at_a_fixed_energy() {
         curvature: [0.4, 0.45, 0.08],
     };
     let model = Model {
+        masses: MASSES,
         states: [reactant, product],
         minimum,
         crossing,

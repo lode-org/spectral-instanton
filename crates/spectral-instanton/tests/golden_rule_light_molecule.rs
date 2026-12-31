@@ -38,6 +38,19 @@ const BENT_CROSSING: [[f64; 2]; 2] = [
     [0.0, 1.058354421806],
 ];
 
+/// A product that holds the molecule, with a Morse curve of the first bond for both states, and one
+/// that comes apart above the minimum of the reactant.
+const BOUND: [&str; 2] = [
+    "0 0.12 1.05 2.0 0.06 1.42 2.45 0.0123 0.49 2.0 0.12 0.05 0",
+    "0 0.0118579138972267 1.05 3.2 0.06 1.42 2.45 0.0123 0.49 2.0 0.12 0.05 0",
+];
+const UPHILL: [&str; 2] = [
+    BOUND[0],
+    "1 0.12 1.05 2.0 0.01 1.42 2.45 0.0170155371200130 0.49 2.0 0.12 0.05 0",
+];
+const BOUND_MINIMUM: [[f64; 2]; 2] = [[0.0, -1.058354421806], [0.0, 1.058354421806]];
+const BOUND_CROSSING: [[f64; 2]; 2] = [[0.0, -1.296484166712], [0.0, 1.058354421806]];
+
 fn number(row: &Value, key: &str) -> f64 {
     row[key]
         .as_f64()
@@ -107,6 +120,33 @@ fn a_straight_molecule_of_light_atoms_has_the_rate_of_its_levels() {
     assert!((log - EXACT).abs() < error && error < 0.15, "{row:#}");
     let levels = &row["straight_levels"];
     assert!(number(levels, "ln_instanton_rate") > EXACT + 0.4, "{row:#}");
+}
+
+/// The row keeps the instanton with its warning.
+#[test]
+fn a_straight_molecule_that_the_product_does_not_set_free_has_no_rate_of_its_levels() {
+    let cases = [
+        ("held", BOUND, "comes back", "holds the molecule"),
+        (
+            "uphill",
+            UPHILL,
+            "falls apart at an energy of",
+            "comes apart above",
+        ),
+    ];
+    for (name, states, of_instanton, of_levels) in cases {
+        let row = row(
+            &format!("light-molecule-{name}"),
+            [1.008, 12.0, 15.995],
+            states,
+            [BOUND_MINIMUM, BOUND_CROSSING],
+        );
+        assert_eq!(row["status"], "approximate", "{row:#}");
+        let warning = row["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains(of_instanton), "{row:#}");
+        let refusal = row["straight_levels"]["refusal"]["reason"].as_str();
+        assert!(refusal.unwrap_or_default().contains(of_levels), "{row:#}");
+    }
 }
 
 #[test]

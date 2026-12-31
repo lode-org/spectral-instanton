@@ -17,6 +17,8 @@ use crate::golden_workflow::correlation::Correlation;
 use crate::golden_workflow::line_check::Line;
 use crate::nonadiabatic_lobatto::{mass_weighted, per_root_mass, row_major};
 
+const NO_LINE: &str = "the straight line to the hop has no exact rate to compare with";
+
 /// The parts of the error, each with what it comes from.
 pub(super) struct Estimate([(f64, &'static str); 3]);
 
@@ -40,33 +42,39 @@ impl Estimate {
 
 impl Diabatic {
     /// The error of a row whose rate is that of one path, from the instanton over the exact rate
-    /// `on_line` of each path. `None` for one coordinate, where the line is the whole model, for
-    /// several wells or paths, and where one of the parts is not known.
+    /// `on_line` of each path, or what is missing for it. This is for one well and for several
+    /// coordinates, because with one the line is the whole model.
     pub(super) fn estimate(
         &self,
         paths: &[Found],
         counts: impl Fn(&Found) -> bool,
         on_line: &[Option<f64>],
         beta: f64,
-    ) -> Option<Estimate> {
-        if self.masses.len() == 1 || !self.other_minima.is_empty() {
-            return None;
-        }
+    ) -> Result<Estimate, &'static str> {
         let own = paths.iter().zip(on_line);
         let mut own = own.filter(|(path, _)| counts(path) && !path.repeats && path.rate.is_some());
-        let (path, ratio) = own.next().filter(|_| own.next().is_none())?;
-        let orbit = &path.solved()?.orbit;
+        let only = own.next().filter(|_| own.next().is_none());
+        let only = only.and_then(|(path, ratio)| Some((path, &path.solved()?.orbit, *ratio)));
+        let (path, orbit, ratio) = only.ok_or("the rate is not that of one path")?;
+        let ratio = ratio.ok_or(NO_LINE)?;
         let (minimum, hop) = (self.minimum(path.well), orbit.hop());
 
-        let line = Line::new(self, minimum, hop).ok()?;
+        let line = Line::new(self, minimum, hop).map_err(|_| NO_LINE)?;
         let anharmonic = |states: &Self| {
+            if states.states[0].degree() <= 2 {
+                return Some(0.0);
+            }
             states
                 .over_time(0, beta)
                 .ok()?
                 .ln_anharmonic_partition()
                 .ok()
         };
-        let reactant = anharmonic(self)? - anharmonic(line.states())?;
+        let reactant = anharmonic(self).zip(anharmonic(line.states()));
+        let reactant = reactant.map(|(all, on_line)| all - on_line);
+        let reactant = reactant.ok_or(
+            "the next order of the partition function of the reactant is not known at its minimum",
+        )?;
 
         let way = hop.iter().zip(minimum).zip(&self.masses);
         let way: Vec<f64> = way
@@ -75,12 +83,15 @@ impl Diabatic {
         let length = blue_norm2(&way);
         let direction: Vec<f64> = way.iter().map(|part| part / length).collect();
         let time = beta - orbit.tau();
-        let coupled = self.log_ratio_at(hop, None, time, beta)?
-            - self.log_ratio_at(hop, Some(&direction), time, beta)?;
+        let at_hop = |direction| self.log_ratio_at(hop, direction, time, beta);
+        let coupled = at_hop(None).zip(at_hop(Some(&direction)));
+        let coupled = coupled.map(|(all, on_line)| all - on_line);
+        let coupled = coupled
+            .ok_or("the quadratic surfaces at the hop have no integral over the time that ends")?;
 
         let parts = [
             (
-                ln_certified((*ratio)?),
+                ln_certified(ratio),
                 "the instanton over the exact rate on the straight line to the hop",
             ),
             (
@@ -93,7 +104,9 @@ impl Diabatic {
             ),
         ];
         let known = parts.iter().all(|(part, _)| part.is_finite());
-        known.then_some(Estimate(parts))
+        known
+            .then_some(Estimate(parts))
+            .ok_or("one of its parts is not a number")
     }
 
     /// `ln` of the instanton over the first pass of the integral over the time, for the quadratic

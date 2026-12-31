@@ -1934,9 +1934,9 @@ fn the_error_of_coupled_vibrations_holds_the_exact_rate() {
 }
 
 /// The correlation function of the quadratic surfaces at the hop does not die out, so one part of
-/// the estimate is not known.
+/// the estimate is not known. The error of the equations alone would say that the rate is right.
 #[test]
-fn a_row_without_a_part_of_the_estimate_says_that_its_error_is_the_numerical_one() {
+fn a_row_without_a_part_of_the_estimate_has_no_error() {
     let model = Model {
         coordinates: json!(["u", "v"]),
         reactant: plane(&[
@@ -1966,12 +1966,16 @@ fn a_row_without_a_part_of_the_estimate_says_that_its_error_is_the_numerical_one
         crossings: json!([[-0.263, -0.345]]),
     };
     let row = &model.run("no-estimate", &[2.0141; 2], &[702.5])["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(row["ln_rate_error"].is_null(), "{row}");
+    assert!(number(row, "rate_per_s") > 0.0, "{row}");
     let warning = row["warning"].as_str().unwrap();
     assert!(
-        only_numerical(warning) && !is_estimate(warning),
+        !only_numerical(warning) && !is_estimate(warning),
         "{warning}"
     );
-    assert!(number(row, "ln_rate_error") < 1e-6, "{row}");
+    let missing = "the quadratic surfaces at the hop have no integral over the time that ends";
+    assert!(warning.contains(missing), "{warning}");
 }
 
 /// Quadratic states whose product holds the system, so that the correlation function comes back

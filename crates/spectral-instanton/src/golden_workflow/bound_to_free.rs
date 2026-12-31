@@ -31,7 +31,9 @@ const LEFT_OUT: f64 = 1e-5;
 const DECAYED: f64 = 40.0;
 /// Share of the largest wave number of the grid that the product of both functions reaches.
 const BANDWIDTH: f64 = 0.7;
-/// Largest phase of the product in one step.
+/// Largest phase of a function in one Numerov step on the wider of the two grids. The finer grid has
+/// shorter steps too, and the product is followed further there, so that the difference of the two
+/// rates has these errors as well.
 const PHASE_STEP: f64 = 0.04;
 /// Largest relative change of the wave number on its own length where the amplitude is read.
 /// The first correction is taken along, so the error is about the square.
@@ -267,6 +269,7 @@ impl BoundToFree<'_> {
         grid: &Grid,
         energy: f64,
         mut function: Vec<f64>,
+        finer: f64,
     ) -> (Vec<f64>, Range<usize>, f64) {
         let n = grid.points;
         let largest = function
@@ -285,7 +288,7 @@ impl BoundToFree<'_> {
             let place = |point: f64| edge + sign * point * grid.step;
             let fastest = (0..=points).map(|i| gap(place(i as f64)).abs().sqrt());
             let fastest = fastest.fold(0.0, f64::max);
-            let parts = (grid.step * fastest / PHASE_STEP).ceil().max(4.0) as usize;
+            let parts = (grid.step * fastest * finer / PHASE_STEP).ceil().max(4.0) as usize;
             let factor = (grid.step / parts as f64).powi(2) / 12.0;
             let curve = |i: usize| factor * gap(place(i as f64 / parts as f64));
             let mut values = vec![0.0; points + 1];
@@ -318,7 +321,13 @@ impl BoundToFree<'_> {
     }
 
     /// The product at `energy` on the points of the grid, normalized in energy.
-    fn product_wave(&self, grid: &Grid, energy: f64, open: f64) -> Result<Vec<f64>, SiError> {
+    fn product_wave(
+        &self,
+        grid: &Grid,
+        energy: f64,
+        open: f64,
+        finer: f64,
+    ) -> Result<Vec<f64>, SiError> {
         let n = grid.points;
         let edges = [grid.first, grid.at(n - 1)];
         let (closed_edge, open_edge) = if open > 0.0 {
@@ -327,11 +336,23 @@ impl BoundToFree<'_> {
             (edges[1], edges[0])
         };
         let gap = |x: f64| 2.0 * self.mass * (self.product_energy(x) - energy);
-        let fastest = (0..n)
+        let within = (0..n)
             .map(|i| (-gap(grid.at(i))).max(0.0).sqrt())
             .fold(1.0 / (grid.step * n as f64), f64::max);
-        let parts = (grid.step * fastest / PHASE_STEP).ceil().max(4.0) as usize;
+        // Before the last turn of the product it can hold a wave that looks free.
+        let turn = match self.product_within {
+            None => self.product.last_turn(open).unwrap_or(open_edge),
+            Some([first, last]) => [first, last][usize::from(open > 0.0)],
+        };
+        let free = open * (open * open_edge).max(open * turn);
+        let (end, outside) =
+            self.fastest_outside(energy, [open_edge, free], open * grid.step, finer)?;
+        let fastest = within.max(outside);
+        let parts = (grid.step * fastest * finer / PHASE_STEP).ceil().max(4.0) as usize;
         let step = open * grid.step / parts as f64;
+        if !((end - closed_edge) / step < MOST_STEPS as f64) {
+            return Err(never_free());
+        }
         let (mut before, mut decay) = (0_usize, 0.0);
         while decay < DECAYED {
             before += 1;
@@ -362,11 +383,11 @@ impl BoundToFree<'_> {
                     wave[if open > 0.0 { point } else { n - 1 - point }] = last[1];
                 }
             }
-            let outside = (place(i) - open_edge) * open > 0.0;
+            let outside = (place(i) - free) * open > 0.0;
             if outside {
                 let slope = (next - last[0]) / (2.0 * step)
                     - step / 12.0 * (curve * next - curves[0] * last[0]);
-                if let Some(amplitude) = self.amplitude(energy, place(i), last[1], slope) {
+                if let Some(amplitude) = self.amplitude(energy, place(i), last[1], slope, finer) {
                     let scale = (2.0 * self.mass / PI).sqrt() / amplitude;
                     wave.iter_mut().for_each(|value| *value *= scale);
                     return Ok(wave);
@@ -379,21 +400,45 @@ impl BoundToFree<'_> {
                 wave.iter_mut().for_each(|value| *value *= 1e-200);
             }
         }
-        Err(SiError::value(
-            "the product does not become a free particle on its open side",
-        ))
+        Err(never_free())
     }
 
-    /// `A` of the wave `A w sin(int w^-2 dx)` with the value `wave` and the slope `slope`, or
-    /// `None` where the wave number still changes too fast.
-    fn amplitude(&self, energy: f64, x: f64, wave: f64, slope: f64) -> Option<f64> {
+    /// Where the product at `energy` moves like a free particle, not before `free`, and its largest
+    /// wave number between `edge` and there. Behind a barrier the product can fall far below the well
+    /// of the reactant.
+    fn fastest_outside(
+        &self,
+        energy: f64,
+        [edge, free]: [f64; 2],
+        step: f64,
+        finer: f64,
+    ) -> Result<(f64, f64), SiError> {
+        let (mut x, mut fastest) = (edge, 0.0_f64);
+        while (free - x) * step > 0.0 || self.free_wave(energy, x, finer).is_none() {
+            x += step + 1e-3 * (x - edge);
+            let square = 2.0 * self.mass * (energy - self.product_energy(x));
+            if !square.is_finite() {
+                return Err(never_free());
+            }
+            fastest = fastest.max(square.max(0.0).sqrt());
+        }
+        Ok((x, fastest))
+    }
+
+    /// Square of the wave number of the product with its two derivatives, or `None` where it still
+    /// changes too fast.
+    fn free_wave(&self, energy: f64, x: f64, finer: f64) -> Option<[f64; 3]> {
         let [value, first, second] = self.product_along(x);
         let square = 2.0 * self.mass * (energy - value);
         let [first, second] = [first, second].map(|part| -2.0 * self.mass * part);
         let smooth = second.abs() / square.powi(2) + first * first / square.powi(3);
-        if !(square > 0.0 && smooth < SMOOTH) {
-            return None;
-        }
+        (square > 0.0 && smooth * finer * finer < SMOOTH).then_some([square, first, second])
+    }
+
+    /// `A` of the wave `A w sin(int w^-2 dx)` with the value `wave` and the slope `slope`, or
+    /// `None` where the wave number still changes too fast.
+    fn amplitude(&self, energy: f64, x: f64, wave: f64, slope: f64, finer: f64) -> Option<f64> {
+        let [square, first, second] = self.free_wave(energy, x, finer)?;
         let number = (square - second / (4.0 * square)
             + 5.0 * first * first / (16.0 * square * square))
             .sqrt();
@@ -442,14 +487,14 @@ impl BoundToFree<'_> {
             }
             let weight = exp_certified(-beta * (energy - levels[0]));
             partition.push(weight);
-            let wave = self.product_wave(&grid, *energy, open)?;
+            let wave = self.product_wave(&grid, *energy, open, finer)?;
             let coupled = wave
                 .iter()
                 .zip(&couplings)
                 .map(|(wave, coupling)| wave * coupling);
             let coupled: Vec<f64> = coupled.map(|value| value * grid.step.sqrt()).collect();
             let function = functions.iter().skip(level).step_by(n).copied().collect();
-            let (function, inner, error) = self.with_tails(&grid, *energy, function);
+            let (function, inner, error) = self.with_tails(&grid, *energy, function, finer);
             let parts = coupled
                 .iter()
                 .zip(&function)
@@ -470,9 +515,10 @@ impl BoundToFree<'_> {
         let most = self.largest_square(&grid, &couplings, highest, beta) * partition;
         let left = ln_certified(most) - ln_certified(known) - ln_certified(LEFT_OUT);
         let enough = levels[0] + left / beta;
+        let left_out = LEFT_OUT * exp_certified(beta * (enough - highest).min(0.0));
         let rate = ExactRate {
             log_rate: ln_certified(2.0 * PI) + ln_certified(flux) - ln_certified(partition),
-            error: rounding / flux,
+            error: rounding / flux + left_out,
         };
         Ok((rate, enough))
     }
@@ -491,6 +537,10 @@ impl BoundToFree<'_> {
         });
         exact_sum_f64(&parts.collect::<Vec<_>>())
     }
+}
+
+fn never_free() -> SiError {
+    SiError::value("the product does not become a free particle on its open side")
 }
 
 /// Levels of a state, and its functions as the columns of a row-major matrix.
@@ -611,6 +661,58 @@ mod tests {
             };
             let got = model.log_rate(600.001_947_223_142_3).unwrap();
             assert!((got.log_rate - expected).abs() < 1e-3, "{got:?} {expected}");
+        }
+    }
+
+    /// Behind the barrier the product falls far below the reactant, and its steps have to be short
+    /// there too. A heavy atom has a wave in the well of the product that already looks free. The
+    /// values are from Numerov steps of 0.04 along both functions, up to where the wave number changes
+    /// by less than 5e-4 on its own length.
+    #[test]
+    fn a_level_below_the_barrier_of_the_product_has_its_known_rate() {
+        let coupling = polynomial(&[1e-5]);
+        for (mass, reactant, product, crossing, beta, expected) in [
+            (
+                2_551.806_236_1,
+                [
+                    0.0,
+                    0.0,
+                    0.097_109_049_962_881_78,
+                    0.0,
+                    0.020_268_821_792_537_976,
+                ],
+                [
+                    0.115_642_568_068_292_43,
+                    -0.243_494_359_678_049_05,
+                    0.234_151_092_791_765_96,
+                    -0.065_428_896_466_601_06,
+                ],
+                0.612_662_674_078_447_9,
+                1_578.875_124,
+                -73.401_529_5,
+            ),
+            (
+                182_288.85,
+                [0.0, 0.0, 0.007_58, 0.0, 0.0],
+                [0.0348, -0.0667, 0.023_345, -0.006_67 / 3.0],
+                0.599_505_071_053_086_1,
+                3_157.750_248,
+                -40.616_978,
+            ),
+        ] {
+            let (reactant, product) = (polynomial(&reactant), polynomial(&product));
+            let model = BoundToFree {
+                reactant: &reactant,
+                product: &product,
+                coupling: &coupling,
+                mass,
+                minima: [0.0; 2],
+                crossing: reactant.energy(&[crossing]),
+                product_within: None,
+            };
+            let got = model.log_rate(beta).unwrap();
+            let away = (got.log_rate - expected).abs();
+            assert!(away < 1e-5 && got.error < 1e-4, "{got:?} {expected}");
         }
     }
 

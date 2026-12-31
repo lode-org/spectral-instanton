@@ -1604,7 +1604,40 @@ fn a_normal_rate_far_from_the_exact_one_is_refused() {
     let time = number(&row["paths"][0], "product_time_fraction");
     assert!((0.0..1.0).contains(&time), "{row}");
     let reason = row["refusal"]["reason"].as_str().unwrap();
-    assert!(reason.contains("times the exact one"), "{reason}");
+    let named = reason.ends_with("times the exact one. The exact rate is in exact_rate_per_s");
+    assert!(named, "{reason}");
+}
+
+/// The crossing is 0.1 quanta above the bottom of the right one of two wells, and the path through it
+/// has merged with another one. The rate is that of a sum over levels with Airy functions.
+#[test]
+fn a_crossing_without_a_path_has_the_exact_rate_of_the_coordinate_that_is_left() {
+    let model = Model {
+        reactant: vec![
+            constant(0.011_149_711_729_529_62),
+            term(-0.000_589_323_323_056_909_3, "x", 1),
+            term(-0.009_831_703_425_414_6, "x", 2),
+            term(-0.000_305_937_975_427_896_2, "x", 3),
+            term(0.002_558_300_150_895_912, "x", 4),
+        ],
+        product: vec![
+            constant(-0.010_966_257_234_782_66),
+            term(0.009_126_971_773_609_346, "x", 1),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[1.446_046_862_252_541], [-1.326_330_308_821_606_5]]),
+        crossings: json!([[1.266_546_862_252_542_2], [1.928_299_002_834_995_8]]),
+        ..Model::shipped()
+    };
+    let report = with_a_vibration(model, None).run("no-path", &[1.007_825_03, 12.0], &[1000.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert!(
+        (number(row, "rate_per_s") / 3.827_368e12 - 1.0).abs() < 1e-5,
+        "{row}"
+    );
+    assert!(row["action"].is_null(), "{row}");
+    assert_eq!(row["known_rate"]["instanton"]["status"], "refused", "{row}");
 }
 
 /// A deuterium atom whose product has a well behind the crossing and is open only behind a far barrier.
@@ -1631,8 +1664,9 @@ fn open_behind_a_far_barrier() -> Model {
     }
 }
 
+/// A vibration that cancels leaves the exact rate, and one with a term of its own leaves none.
 #[test]
-fn a_vibration_that_takes_no_part_does_not_bring_back_a_refused_rate() {
+fn a_refused_path_has_the_exact_rate_of_the_coordinate_that_is_left() {
     let model = open_behind_a_far_barrier();
     let refused = |name: &str, model: &Model, masses: &[f64]| {
         let config = states(name, &model.file(), masses, &[1000.0]);
@@ -1641,16 +1675,27 @@ fn a_vibration_that_takes_no_part_does_not_bring_back_a_refused_rate() {
         let row = report(&output)["results"][0].clone();
         assert_eq!(row["status"], "refused", "{row}");
         assert!(row["rate_per_s"].is_null(), "{row}");
-        row["refusal"]["reason"].as_str().unwrap().to_string()
+        row
     };
-    refused("open-behind-a-far-barrier", &model, &[2.0]);
+    let one = refused("open-behind-a-far-barrier", &model, &[2.0]);
     let mut both = with_a_vibration(model, None);
-    let reason = refused("open-with-a-vibration", &both, &[2.0, 2.0]);
+    let two = both.run("open-with-a-vibration", &[2.0, 2.0], &[1000.0]);
+    let two = &two["results"][0];
+    assert_eq!(two["status"], "ok", "{two}");
+    assert!(two["refusal"].is_null(), "{two}");
+    let exact = number(&one, "exact_rate_per_s");
+    let away = (number(two, "rate_per_s") / exact - 1.0).abs();
+    assert!(away < 1e-9, "{two}");
+    let known = &two["known_rate"];
+    assert_eq!(known["source"], "one-coordinate", "{known}");
+    assert_eq!(known["instanton"]["status"], "refused", "{known}");
+    let reason = known["instanton"]["refusal"]["reason"].as_str().unwrap();
     let named = reason.contains("times the exact one of the states without y, which is the same");
     assert!(named, "{reason}");
     both.product
         .push(json!({ "coefficient": 0.001, "powers": { "x": 1, "y": 2 } }));
-    let reason = refused("open-with-a-small-term", &both, &[2.0, 2.0]);
+    let row = refused("open-with-a-small-term", &both, &[2.0, 2.0]);
+    let reason = row["refusal"]["reason"].as_str().unwrap();
     let named = reason.contains("times the exact one of the states without y. The terms of y");
     assert!(named, "{reason}");
 }
@@ -1678,7 +1723,10 @@ fn a_rate_from_the_levels_is_compared_with_the_states_without_a_vibration_too() 
         crossings: json!([[-0.347035563496]]),
         ..Model::shipped()
     };
-    let both = with_a_vibration(model, None);
+    let mut both = with_a_vibration(model, None);
+    // Without this small term the row has the exact rate.
+    both.product
+        .push(json!({ "coefficient": 0.001, "powers": { "x": 1, "y": 2 } }));
     let config = states(
         "levels-with-a-vibration",
         &both.file(),
@@ -2457,6 +2505,44 @@ fn an_instanton_in_the_rate_is_checked_on_the_line() {
     assert!(is_estimate(warning), "{warning}");
     let least = on_line.ln() * 0.999;
     assert!(number(row, "ln_rate_error") > least, "{row}");
+}
+
+/// The product has a well behind the crossing and is open only behind a barrier. The levels do not get
+/// there, and at 150 K no instanton says so. The exact rate, from the flux of outgoing waves in both
+/// coordinates, is 3.786e-16 per second, and that of the levels is 3.7e-26.
+#[test]
+fn the_levels_of_a_product_that_a_barrier_closes_have_no_known_error() {
+    let model = Model {
+        reactant: vec![
+            term(0.097_109_049_962_881_78, "x", 2),
+            term(0.020_268_821_792_537_976, "x", 4),
+        ],
+        product: vec![
+            constant(0.115_642_568_068_292_43),
+            term(-0.243_494_359_678_049_05, "x", 1),
+            term(0.234_151_092_791_765_96, "x", 2),
+            term(-0.065_428_896_466_601_06, "x", 3),
+        ],
+        coupling: vec![constant(1e-5)],
+        minima: json!([[0.0]]),
+        crossings: json!([[0.612_662_674_078_447_9]]),
+        ..Model::shipped()
+    };
+    let mut both = with_a_vibration(model, None);
+    both.product
+        .push(json!({ "coefficient": 0.01, "powers": { "x": 1, "y": 2 } }));
+    let masses = [1.399_869_622_360_485_6, 2.0];
+    let row = &both.run("levels-behind-a-barrier", &masses, &[150.0])["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert_eq!(
+        row["coupled_levels"]["instanton_status"], "refused",
+        "{row}"
+    );
+    assert!(row["ln_rate_error"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    let named =
+        "a barrier of 33.7 kcal/mol above the lowest level of the reactant closes the product";
+    assert!(warning.contains(named), "{warning}");
 }
 
 /// The well of the product next to the crossing is open only behind a barrier. The integral over

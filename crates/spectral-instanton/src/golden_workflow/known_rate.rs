@@ -9,17 +9,14 @@ use rgsafemath_core::ln_certified;
 use super::bound_to_bound::LevelAverage;
 use super::diabatic::Diabatic;
 
-/// The only source that has what comes back from a barrier of the product.
-pub(super) const ONE_COORDINATE: &str = "one-coordinate";
-
 /// Factor that the rate of the first pass can be away from an average over the levels, besides the
 /// spread of its widths: up to 1.10 on the rows whose first pass is known. An instanton that is nearer
 /// to the average is kept, because it is often the better one of the two.
 const FROM_THE_AVERAGE: f64 = 1.1;
 
-/// What the estimate of the exact rate leaves out: up to 2e-7 of the rate on 178 rows with an exact
-/// one from another program, because both of its runs take the same steps along the product.
-const OF_THE_STEPS: f64 = 1e-6;
+/// Least error of the exact rate. Its two runs can agree by chance, and the other programs that it was
+/// compared with are no closer than 3e-7 themselves.
+const LEAST_ERROR: f64 = 1e-6;
 
 /// A rate that needs no steepest descent.
 pub(super) struct KnownRate {
@@ -28,6 +25,8 @@ pub(super) struct KnownRate {
     pub ln_rate: f64,
     /// Estimated distance to the exact `ln k`.
     pub error: f64,
+    /// The product may have a barrier, and the row may have no instanton.
+    pub is_exact: bool,
 }
 
 impl Diabatic {
@@ -37,24 +36,26 @@ impl Diabatic {
         (own.masses.len() == 1).then_some(own)
     }
 
-    /// The rate that is known for these states without their instanton.
-    pub(super) fn known_exactly(&self, beta: f64) -> Option<KnownRate> {
-        let exact = self
-            .in_one_coordinate()
-            .and_then(|own| own.exact(beta).ok());
-        if let Some(rate) = exact {
-            return Some(KnownRate {
-                source: ONE_COORDINATE,
-                ln_rate: rate.log_rate,
-                error: rate.error + OF_THE_STEPS,
-            });
-        }
+    /// The exact rate in the only coordinate that differs between the states.
+    pub(super) fn exact_in_one_coordinate(&self, beta: f64) -> Option<KnownRate> {
+        let rate = self.in_one_coordinate()?.exact(beta).ok()?;
+        Some(KnownRate {
+            source: "one-coordinate",
+            ln_rate: rate.log_rate,
+            error: rate.error + LEAST_ERROR,
+            is_exact: true,
+        })
+    }
+
+    /// The rate of the first pass of quadratic states.
+    pub(super) fn of_quadratic_states(&self, beta: f64) -> Option<KnownRate> {
         let (log, error) = self.first_pass_of_quadratic_states(beta)?;
         let [_, log_partition] = self.log_partitions(beta).ok()?;
         Some(KnownRate {
             source: "quadratic-states",
             ln_rate: log - log_partition,
             error,
+            is_exact: false,
         })
     }
 
@@ -80,6 +81,7 @@ impl Diabatic {
             source: "levels",
             ln_rate: ln_instanton - log_ratio,
             error,
+            is_exact: false,
         })
     }
 }

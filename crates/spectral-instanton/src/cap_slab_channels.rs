@@ -31,6 +31,7 @@ use faer::sparse::linalg::solvers::{Llt, Lu, SymbolicLlt, SymbolicLu};
 use faer::sparse::{SparseColMat, Triplet};
 use faer::{c64, Conj, Mat, Side};
 use ndarray::{Array1, ArrayView1};
+use rgmin::small_eigen::TridiagVectors;
 
 use crate::coherent_certificate::{
     bilinear_enclosure, envelope_ldl, optical_wing, real_optical_factor, residual_rank,
@@ -417,44 +418,6 @@ pub fn full_slab(domain: &SlabDomain) -> GroupedSlab {
     )
 }
 
-/// The `count` lowest eigenvalues of the symmetric tridiagonal matrix with
-/// diagonal `diag` and constant off-diagonal `off`, by Sturm-count
-/// bisection to the spacing of adjacent doubles.
-pub fn tridiagonal_lowest(diag: &[f64], off: f64, count: usize) -> Vec<f64> {
-    let below = |x: f64| {
-        let mut n = 0;
-        let mut q = 1.0;
-        for (i, &d) in diag.iter().enumerate() {
-            q = d - x - if i == 0 { 0.0 } else { off * off / q };
-            if q == 0.0 {
-                q = f64::MIN_POSITIVE;
-            }
-            if q < 0.0 {
-                n += 1;
-            }
-        }
-        n
-    };
-    let lo = diag.iter().copied().fold(f64::INFINITY, f64::min) - 2.0 * off.abs();
-    let hi = diag.iter().copied().fold(f64::NEG_INFINITY, f64::max) + 2.0 * off.abs();
-    (0..count)
-        .map(|k| {
-            let (mut a, mut b) = (lo, hi);
-            loop {
-                let m = 0.5 * (a + b);
-                if m <= a || m >= b {
-                    break 0.5 * (a + b);
-                }
-                if below(m) > k {
-                    b = m;
-                } else {
-                    a = m;
-                }
-            }
-        })
-        .collect()
-}
-
 /// Lowest vibrational levels of the reactant diatom: the collinear surface
 /// along `r₁` with the third atom `far` bohr away, on the grid
 /// `r = dx, 2 dx, … < r_max` with a second-order stencil and reduced mass
@@ -462,7 +425,7 @@ pub fn tridiagonal_lowest(diag: &[f64], off: f64, count: usize) -> Vec<f64> {
 ///
 /// # Errors
 ///
-/// Any error of `pes`.
+/// Any error of `pes`, and energies that are not finite.
 pub fn diatom_levels<F>(
     mut pes: F,
     mass: f64,
@@ -482,7 +445,12 @@ where
     let v = pes(&r, &vec![far; r.len()])?;
     let t = 1.0 / (mass * dx * dx);
     let diag: Vec<f64> = v.iter().map(|&x| 2.0 * t + x).collect();
-    Ok(tridiagonal_lowest(&diag, -t, count))
+    let off = vec![-t; diag.len().saturating_sub(1)];
+    let mut levels = rgmin::small_eigen::tridiagonal_eig(&diag, &off, TridiagVectors::Values)
+        .map_err(|error| SiError::runtime(format!("levels of the diatom: {error}")))?
+        .values;
+    levels.truncate(count);
+    Ok(levels)
 }
 
 /// Local exact high-channel elimination after dropping high-high
@@ -2079,22 +2047,19 @@ mod tests {
     }
 
     #[test]
-    fn tridiagonal_bisection_finds_harmonic_levels() {
-        let (dx, n) = (0.01, 2001);
-        let t = 1.0 / (dx * dx);
-        let diag: Vec<f64> = (0..n)
-            .map(|i| {
-                let x = (i as f64 - 1000.0) * dx;
-                2.0 * t + 0.5 * x * x * 2.0
-            })
-            .collect();
-        // H = −d² + x², a harmonic oscillator with levels 2j + 1; the
-        // second-order grid is accurate to O(dx²).
-        let ev = tridiagonal_lowest(&diag, -t, 3);
-        for (j, e) in ev.iter().enumerate() {
+    fn a_harmonic_diatom_has_its_levels() -> Result<(), SiError> {
+        // H = -d² + x² on 0 < x + 10 < 20, with levels 2j + 1. The stencil is
+        // accurate to O(dx²).
+        let pes = |r: &[f64], _: &[f64]| Ok(r.iter().map(|x| (x - 10.0).powi(2)).collect());
+        let levels = diatom_levels(pes, 1.0, 0.01, 20.0, 50.0, 3)?;
+        assert_eq!(levels.len(), 3);
+        for (j, level) in levels.iter().enumerate() {
             let exact = 2.0 * j as f64 + 1.0;
-            assert!((e - exact).abs() < 1e-3, "{j}: {e} {exact}");
+            assert!((level - exact).abs() < 1e-3, "{j}: {level} {exact}");
         }
+        let broken = |r: &[f64], _: &[f64]| Ok(vec![f64::NAN; r.len()]);
+        assert!(diatom_levels(broken, 1.0, 0.1, 20.0, 50.0, 3).is_err());
+        Ok(())
     }
 
     #[test]

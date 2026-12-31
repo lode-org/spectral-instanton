@@ -441,26 +441,10 @@ impl Anchor {
     /// and turns its gradient and Hessian with it.
     pub fn align(&mut self, reference: &[f64]) {
         let n = reference.len();
-        // Four points without mass, the origin and the unit vectors, show the
-        // rotation.
-        let probes = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-        let mut moved = [&self.coordinates[..], &probes].concat();
-        let masses: Vec<f64> = self
-            .masses
-            .iter()
-            .step_by(3)
-            .copied()
-            .chain([0.0; 4])
-            .collect();
-        rgmin::align_rigid(
-            &mut moved,
-            &[reference, &probes].concat(),
-            Some(&masses),
-            [false; 3],
-        );
-        let shown = moved.split_off(n);
-        let rotation: [[f64; 3]; 3] =
-            std::array::from_fn(|i| std::array::from_fn(|j| shown[3 * (j + 1) + i] - shown[i]));
+        let masses: Vec<f64> = self.masses.iter().step_by(3).copied().collect();
+        let rotation = rgmin::rigid::rigid_rotation(&self.coordinates, reference, Some(&masses))
+            .expect("two finite geometries of the same atoms");
+        rgmin::align_rigid(&mut self.coordinates, reference, Some(&masses), [false; 3]);
         let turn = |vector: &[f64]| -> Vec<f64> {
             vector
                 .chunks_exact(3)
@@ -473,7 +457,6 @@ impl Anchor {
             self.point.hessian = (0..n * n).map(|k| rows[k % n][k / n]).collect();
         }
         self.point.gradient = turn(&self.point.gradient);
-        self.coordinates = moved;
     }
 }
 

@@ -1,14 +1,13 @@
-//! Finite-Galerkin inertia from a Rayleigh matrix, a numerical symmetric
-//! eigensolve, and a rigorous Weyl radius.
+//! Finite-Galerkin inertia from an enclosed Rayleigh matrix.
 //!
-//! This is not an LDLᵀ pivot certificate. The product callback encloses every
-//! component of `A q`. Interval arithmetic encloses the Rayleigh assembly.
-//! The eigensolver is checked a posteriori: matrix-multiplication roundoff,
-//! the congruence residual, the eigenvector Gram defect, and the product
-//! enclosure are all included in one Weyl radius. Sylvester's law transfers
-//! the certified inertia through the two verified nonsingular bases.
+//! The product callback encloses every component of `A q`, and interval
+//! arithmetic encloses the Rayleigh matrix. The norm of that enclosure goes to
+//! [`certify_shifted_ldlt_inertia`] of rgmin, which counts the signs of two
+//! factorizations shifted by more than every error. Sylvester's law transfers
+//! the counts through the verified nonsingular basis.
 
 use maryada::{EnclosureOps, Interval, IntervalOps};
+use rgmin::newton::{certify_shifted_ldlt_inertia, ShiftedLdlRefusal};
 
 use crate::error::{InertiaStage, MorseIndexRefusal, SiError};
 use crate::pes::EnclosedProduct;
@@ -114,6 +113,7 @@ impl From<InertiaFailure> for MorseIndexRefusal {
 pub struct InertiaCertificate {
     pub negative: usize,
     pub positive: usize,
+    /// Shift that the counts of signs withstand in both directions.
     pub radius: f64,
     pub dimension: usize,
 }
@@ -142,87 +142,6 @@ fn interval_frobenius(values: &[Interval], stage: InertiaStage) -> Result<f64, S
         return fail(InertiaFailure::NonFiniteArithmetic { stage });
     }
     Ok(norm)
-}
-
-fn point_frobenius(values: &[f64], stage: InertiaStage) -> Result<f64, SiError> {
-    let mut enclosed = Vec::with_capacity(values.len());
-    for value in values {
-        if !value.is_finite() {
-            return fail(InertiaFailure::NonFiniteArithmetic { stage });
-        }
-        enclosed.push(Interval::new(*value, *value));
-    }
-    interval_frobenius(&enclosed, stage)
-}
-
-fn exact_count(value: usize, stage: InertiaStage) -> Result<Interval, SiError> {
-    if (value as u128) > (1_u128 << 53) {
-        return fail(InertiaFailure::NonFiniteArithmetic { stage });
-    }
-    Ok(Interval::new(value as f64, value as f64))
-}
-
-fn matrix_product(
-    left: &[f64],
-    right: &[f64],
-    dimension: usize,
-    stage: InertiaStage,
-) -> Result<Vec<f64>, SiError> {
-    let mut out = vec![0.0; dimension * dimension];
-    for row in 0..dimension {
-        for column in 0..dimension {
-            let mut value = 0.0;
-            for inner in 0..dimension {
-                value += left[row * dimension + inner] * right[inner * dimension + column];
-            }
-            if !value.is_finite() {
-                return fail(InertiaFailure::NonFiniteArithmetic { stage });
-            }
-            out[row * dimension + column] = value;
-        }
-    }
-    Ok(out)
-}
-
-fn product_roundoff(
-    left: &[f64],
-    right: &[f64],
-    dimension: usize,
-    stage: InertiaStage,
-) -> Result<f64, SiError> {
-    let left_norm = point_frobenius(left, stage)?;
-    let right_norm = point_frobenius(right, stage)?;
-    let operations = dimension
-        .checked_mul(2)
-        .ok_or_else(|| SiError::morse_index(MorseIndexRefusal::NonFiniteArithmetic { stage }))?;
-    let scaled =
-        exact_count(operations, stage)? * Interval::new(0.5 * f64::EPSILON, 0.5 * f64::EPSILON);
-    if !finite_interval(scaled) || scaled.sup() >= 1.0 {
-        return fail(InertiaFailure::NonFiniteArithmetic { stage });
-    }
-    let gamma = scaled / (Interval::ONE - scaled);
-    let entries = dimension
-        .checked_mul(dimension)
-        .and_then(|value| value.checked_mul(2))
-        .ok_or_else(|| SiError::morse_index(MorseIndexRefusal::NonFiniteArithmetic { stage }))?;
-    let underflow =
-        exact_count(entries, stage)? * Interval::new(f64::MIN_POSITIVE, f64::MIN_POSITIVE);
-    let bound = gamma * Interval::new(left_norm, left_norm) * Interval::new(right_norm, right_norm)
-        + underflow;
-    if !finite_interval(bound) {
-        return fail(InertiaFailure::NonFiniteArithmetic { stage });
-    }
-    Ok(bound.sup())
-}
-
-fn transpose(matrix: &[f64], dimension: usize) -> Vec<f64> {
-    let mut out = vec![0.0; matrix.len()];
-    for row in 0..dimension {
-        for column in 0..dimension {
-            out[column * dimension + row] = matrix[row * dimension + column];
-        }
-    }
-    out
 }
 
 fn gram_defect_from_basis(basis: &[Vec<f64>], dimension: usize) -> Result<f64, SiError> {
@@ -258,50 +177,10 @@ fn is_canonical_basis(basis: &[Vec<f64>]) -> bool {
     true
 }
 
-fn gram_defect_from_matrix(matrix: &[f64], dimension: usize) -> Result<f64, SiError> {
-    let transposed = transpose(matrix, dimension);
-    let gram = matrix_product(
-        &transposed,
-        matrix,
-        dimension,
-        InertiaStage::EigenvectorGram,
-    )?;
-    let rounding = product_roundoff(
-        &transposed,
-        matrix,
-        dimension,
-        InertiaStage::EigenvectorGram,
-    )?;
-    let mut difference = Vec::with_capacity(gram.len());
-    for row in 0..dimension {
-        for column in 0..dimension {
-            let identity = if row == column {
-                Interval::ONE
-            } else {
-                Interval::ZERO
-            };
-            difference.push(
-                Interval::new(
-                    gram[row * dimension + column],
-                    gram[row * dimension + column],
-                ) - identity,
-            );
-        }
-    }
-    let nominal = interval_frobenius(&difference, InertiaStage::EigenvectorGram)?;
-    let enclosed = Interval::new(nominal, nominal) + Interval::new(rounding, rounding);
-    if !finite_interval(enclosed) {
-        return fail(InertiaFailure::NonFiniteArithmetic {
-            stage: InertiaStage::EigenvectorGram,
-        });
-    }
-    Ok(enclosed.sup())
-}
-
 /// Certify the inertia of a symmetric operator on a complete finite basis.
 ///
 /// `apply(j, q_j)` must enclose the exact-real product `A q_j`. A result is
-/// returned only when every Weyl interval lies strictly on one side of zero.
+/// returned only when the sign of every eigenvalue is certain.
 pub fn rayleigh_jacobi_weyl_inertia<F>(
     ambient: usize,
     basis: &[Vec<f64>],
@@ -427,97 +306,39 @@ where
     }
     let matrix_radius = interval_frobenius(&uncertainty, InertiaStage::RayleighAssembly)?;
 
-    let (eigenvalues, eigenvectors) = crate::linalg::eigh(&center, ambient).map_err(|_| {
-        SiError::morse_index(MorseIndexRefusal::NonFiniteArithmetic {
-            stage: InertiaStage::Eigensolver,
-        })
-    })?;
-    if eigenvalues.len() != ambient || eigenvectors.len() != ambient * ambient {
-        return fail(InertiaFailure::NonFiniteArithmetic {
-            stage: InertiaStage::Eigensolver,
-        });
-    }
-    if eigenvalues.iter().any(|value| !value.is_finite())
-        || eigenvectors.iter().any(|value| !value.is_finite())
-    {
-        return fail(InertiaFailure::NonFiniteArithmetic {
-            stage: InertiaStage::Eigensolver,
-        });
-    }
-    let eigenvector_defect = gram_defect_from_matrix(&eigenvectors, ambient)?;
-    if !eigenvector_defect.is_finite() || eigenvector_defect >= 1.0 {
-        return fail(InertiaFailure::SingularBasis {
-            defect: eigenvector_defect,
-        });
-    }
-
-    let transposed = transpose(&eigenvectors, ambient);
-    let temporary = matrix_product(&center, &eigenvectors, ambient, InertiaStage::Congruence)?;
-    let first_rounding =
-        product_roundoff(&center, &eigenvectors, ambient, InertiaStage::Congruence)?;
-    let congruence = matrix_product(&transposed, &temporary, ambient, InertiaStage::Congruence)?;
-    let second_rounding =
-        product_roundoff(&transposed, &temporary, ambient, InertiaStage::Congruence)?;
-    let eigenvector_norm = point_frobenius(&eigenvectors, InertiaStage::Congruence)?;
-    let congruence_rounding = Interval::new(eigenvector_norm, eigenvector_norm)
-        * Interval::new(first_rounding, first_rounding)
-        + Interval::new(second_rounding, second_rounding);
-
-    let mut residual = Vec::with_capacity(congruence.len());
-    for row in 0..ambient {
-        for column in 0..ambient {
-            let diagonal = if row == column {
-                Interval::new(eigenvalues[row], eigenvalues[row])
-            } else {
-                Interval::ZERO
-            };
-            residual.push(
-                Interval::new(
-                    congruence[row * ambient + column],
-                    congruence[row * ambient + column],
-                ) - diagonal,
-            );
-        }
-    }
-    let residual_norm = interval_frobenius(&residual, InertiaStage::Congruence)?;
-    let basis_scale = Interval::ONE + Interval::new(eigenvector_defect, eigenvector_defect);
-    let radius = Interval::new(residual_norm, residual_norm)
-        + congruence_rounding
-        + basis_scale * Interval::new(matrix_radius, matrix_radius);
-    if !finite_interval(radius) {
-        return fail(InertiaFailure::NonFiniteArithmetic {
-            stage: InertiaStage::Radius,
-        });
-    }
-    let radius = radius.sup();
-    let mut negative = 0usize;
-    let mut positive = 0usize;
-    let mut unresolved = 0usize;
-    for value in eigenvalues {
-        let enclosure = Interval::new(value, value) + Interval::new(-radius, radius);
-        if enclosure.sup() < 0.0 {
-            negative += 1;
-        } else if enclosure.inf() > 0.0 {
-            positive += 1;
-        } else {
-            unresolved += 1;
-        }
-    }
-    if unresolved != 0 {
-        return fail(InertiaFailure::Unresolved {
-            certified_negative: negative,
-            certified_positive: positive,
-            unresolved,
-            radius,
+    match certify_shifted_ldlt_inertia(&center, ambient, 0.0, matrix_radius) {
+        Ok(certificate) => Ok(InertiaCertificate {
+            negative: certificate.negative,
+            positive: certificate.positive,
+            radius: certificate.shift_applied,
             dimension: ambient,
-        });
+        }),
+        Err(ShiftedLdlRefusal::UnresolvedInertia {
+            certified_negative,
+            certified_positive,
+            unresolved,
+            shift_applied,
+            ..
+        }) => fail(InertiaFailure::Unresolved {
+            certified_negative,
+            certified_positive,
+            unresolved,
+            radius: shift_applied,
+            dimension: ambient,
+        }),
+        Err(ShiftedLdlRefusal::AmbiguousPivot { shift_applied, .. }) => {
+            fail(InertiaFailure::Unresolved {
+                certified_negative: 0,
+                certified_positive: 0,
+                unresolved: ambient,
+                radius: shift_applied,
+                dimension: ambient,
+            })
+        }
+        Err(_) => fail(InertiaFailure::NonFiniteArithmetic {
+            stage: InertiaStage::Radius,
+        }),
     }
-    Ok(InertiaCertificate {
-        negative,
-        positive,
-        radius,
-        dimension: ambient,
-    })
 }
 
 #[cfg(test)]

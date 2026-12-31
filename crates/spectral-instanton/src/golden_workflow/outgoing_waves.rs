@@ -44,6 +44,10 @@ use crate::workflow::Refusal;
 const LARGEST_ERROR: f64 = 0.02;
 /// Least error. Rates of models whose exact rate is known were off by up to 0.0007.
 const LEAST_ERROR: f64 = 1e-3;
+/// How often the change with the second run and the share of the highest levels are in the error of a
+/// rate that is that of the second run. What this run leaves out was up to as much as the change, and
+/// so were the levels above the highest one to their share.
+const OFTEN: f64 = 2.0;
 
 /// The share of the levels in the last this many `k_B T` is in the error. A small share of some levels
 /// says nothing about the next ones: one that meets a level of the product can have 1000 times their
@@ -87,6 +91,7 @@ const BOXES: [f64; 3] = [1.0, 1.7, 3.0];
 /// Cells to each side of the grid of the search for the way out, for two and for three coordinates.
 const HALF: [usize; 2] = [80, 40];
 const MOST_BOXES: usize = 24;
+/// More levels take too long.
 const MOST_LEVELS: usize = 500;
 
 /// One in this many slices shows how much work a run is.
@@ -257,7 +262,7 @@ const MAIN_OF_THREE: Settings = Settings {
 };
 /// The slices have two vibrations, so they are the most work, and the first run is less exact.
 const THREE: Method = Method {
-    top: 9.0,
+    top: 12.0,
     has_zero_point: true,
     along: 0.38,
     across: 2.5,
@@ -316,7 +321,8 @@ impl WaveRate {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct OutgoingWavesRecord {
     /// Parts of `ln_rate_error`: the change with a shorter step and more vibrations, the one with
-    /// another end, and the share of the highest levels.
+    /// another end, and the share of the highest levels. With three coordinates the first and the last
+    /// one are twice as large.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ln_step_change: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -426,15 +432,15 @@ impl AllWidths {
     pub fn rate(&self, beta: f64) -> Result<WaveRate, SiError> {
         let [main, step, end] =
             (self.runs.each_ref()).map(|run| run.rate(beta, LAST / self.hottest));
-        let change = match self.is_continued {
-            true => (step.0 - main.0) / (1.0 - FINER.powi(-4)),
-            false => step.0 - main.0,
+        let (change, often) = match self.is_continued {
+            true => ((step.0 - main.0) / (1.0 - FINER.powi(-4)), 1.0),
+            false => (step.0 - main.0, OFTEN),
         };
         let rate = WaveRate {
             log: main.0 + change,
-            step: change.abs(),
+            step: often * change.abs(),
             end: (end.0 - main.0).abs(),
-            top: main.1,
+            top: often * main.1,
             next_order: (self.runs.iter())
                 .map(|run| run.next_order(beta))
                 .fold(0.0, f64::max),

@@ -4,7 +4,7 @@ use super::super::growth::graded;
 use super::super::levels::{level_sum, LevelSum};
 use super::super::model::Reduced;
 use super::super::*;
-use super::predissociation::{hydride, DEUTERIUM, KELVIN, WAVENUMBER};
+use super::predissociation::{curves, hydride, DEUTERIUM, KELVIN, WAVENUMBER};
 
 fn double_well(beta: f64) -> ZarotiadisDoubleHarmonic {
     ZarotiadisDoubleHarmonic {
@@ -163,6 +163,145 @@ fn only_equal_wells_have_the_sum_over_the_levels_at_a_strong_coupling() {
     }
 }
 
+/// A path that needs no levels is not compared with a sum that is refused.
+#[test]
+fn a_sum_over_the_levels_that_is_too_strong_leaves_the_error_of_a_path() {
+    let wells = ZarotiadisDoubleHarmonic::paper_default();
+    let model = AlmostEqual {
+        wells,
+        lower: 0.01,
+        stretch: 0.0,
+    };
+    let compared = |model: &dyn GeneralizedNaModel, delta: f64| {
+        let found = rate(model, 6.5, delta);
+        assert_eq!(found.way(), RateWay::Growth, "{found:?}");
+        found.other_way == Some(RateWay::Levels)
+    };
+    assert!(compared(&wells, 2.1));
+    assert!(compared(&model, 1.9));
+    assert!(!compared(&model, 2.1));
+}
+
+/// A well, its bias, the inverse temperature, the coupling and the exact rate from complex scaling.
+/// The lowest level lies at the crossing.
+const AT_THE_CROSSING: [[f64; 5]; 4] = [
+    [2.201685, 5.202708, 13.000536, 0.459969, 1.96996e-4],
+    [2.235293, 5.312089, 4.503154, 0.343225, 4.10174e-3],
+    [2.041153, 4.120383, 14.6539, 0.384624, 5.80926e-5],
+    [1.708178, 3.072543, 2.913709, 0.330602, 1.80159e-2],
+];
+
+/// Second-order energies and widths gave 1.4 times the exact rate for the first one.
+#[test]
+fn a_level_at_the_crossing_has_its_exact_rate() {
+    for [x0, bias, beta, coupling, exact] in AT_THE_CROSSING {
+        let model = BiasedDoubleHarmonic {
+            hbar: 1.0,
+            mass: 1.0,
+            omega: 1.0,
+            x0,
+            bias,
+        };
+        let found = rate_of_the_levels(&model, beta, coupling);
+        assert!(
+            (found.0 / exact - 1.0).abs() < 0.02,
+            "{x0}: {found:?} {exact}"
+        );
+    }
+}
+
+/// Rate of the sum over the levels alone, and its error.
+fn rate_of_the_levels(model: &dyn GeneralizedNaModel, beta: f64, coupling: f64) -> (f64, f64) {
+    let system = Reduced::new(model, beta, coupling).unwrap();
+    let sum = level_sum(&system, &graded().unwrap()).unwrap();
+    ((sum.ln_rate - system.time.ln()).exp(), sum.error())
+}
+
+/// Bonds with a coupling of several quanta: the depth, the end, height, distance and steepness of
+/// the repulsive curve, the inverse temperature, the coupling, and the exact rate from complex
+/// scaling with at most one decay in each vibration and with the sum of the widths.
+const STRONG: [[f64; 9]; 7] = [
+    [
+        22.056031, -0.736657, 5.038434, 3.807100, 1.522220, 4.258039, 8.603554, 8.2103e-03,
+        1.1532e-02,
+    ],
+    [
+        24.518730, -2.277806, 7.233475, 4.111100, 1.316385, 3.054798, 9.911339, 1.0936e-02,
+        1.9403e-02,
+    ],
+    [
+        9.278589, -2.321683, 6.021739, 4.182000, 1.235067, 5.368302, 7.400112, 2.6080e-03,
+        3.2872e-03,
+    ],
+    [
+        24.220573, -2.535069, 6.893007, 3.782100, 1.726502, 3.261757, 8.715876, 3.3736e-03,
+        4.9587e-03,
+    ],
+    [
+        22.918032, -1.212080, 6.388074, 4.286800, 1.212744, 0.819215, 8.248195, 9.1450e-02,
+        4.7856e-01,
+    ],
+    [
+        11.090699, -2.425104, 5.126253, 3.142900, 1.013955, 5.197587, 4.704256, 5.0745e-02,
+        1.0469e-01,
+    ],
+    [
+        11.176704, -0.149078, 4.350495, 4.372000, 1.089763, 2.257837, 7.270399, 3.3033e-02,
+        9.4703e-02,
+    ],
+];
+
+/// Second-order energies and widths gave 1.4 to 2.7 times the sum of the widths.
+#[test]
+fn a_strong_coupling_keeps_the_rate_of_a_bond() {
+    for [depth, asymptote, height, distance, steepness, beta, coupling, least, most] in STRONG {
+        let bound = BoundCurve {
+            depth,
+            position: 10.0,
+            steepness: depth.sqrt().recip(),
+            quadratic: 0.0,
+        };
+        let repulsive = RepulsiveCurve {
+            asymptote,
+            height,
+            position: 10.0 + distance,
+            steepness,
+            quadratic: 0.0,
+        };
+        let model = Predissociation::new(1.0, 1.0, bound, repulsive).unwrap();
+        let (found, error) = rate_of_the_levels(&model, beta, coupling);
+        let off = (least / found).ln().max((found / most).ln());
+        let what = format!("{depth}: {found} {error} {least} {most}");
+        assert!(off < 0.02, "{what}");
+        // With more than one decay in a vibration the sum of the widths is no rate.
+        if most < 2.0 * least {
+            let far = (found / least).ln().max((most / found).ln());
+            assert!(far < error, "{what}");
+        }
+    }
+}
+
+/// Second-order energies and widths gave 0.65 times the least exact rate with an error of 0.31. What
+/// may come from above the dissociation is in the error now.
+#[test]
+fn a_molecule_close_to_its_dissociation_has_a_large_error() {
+    let (bound, repulsive) = curves();
+    let repulsive = RepulsiveCurve {
+        height: 0.021457685441730708,
+        position: 3.222837526901659,
+        ..repulsive
+    };
+    let model = Predissociation::new(2823.0544462264543, 1.0, bound, repulsive).unwrap();
+    let (found, error) = rate_of_the_levels(&model, 741.7799945748876, 0.012445468720869105);
+    // From complex scaling, as for the bonds above.
+    let [least, most] = [8.442e-5, 1.2408e-4];
+    assert!((least / found).ln() < 0.25, "{found}");
+    assert!(
+        (most / found).ln() < error && error < 1.0,
+        "{found} {error}"
+    );
+}
+
 /// A given position of the surface asks for the rate of this surface.
 #[test]
 fn a_given_surface_keeps_its_own_rate() {
@@ -259,11 +398,11 @@ fn an_open_well_has_its_own_gap_in_both_directions() {
             let model = LevelsOff { higher_reacts };
             level_sum(&Reduced::new(&model, beta, coupling).unwrap(), &rule).unwrap()
         });
-        assert!(forward.lowering_error > 0.0, "{forward:?}");
+        assert!(forward.order_errors[1] > 0.0, "{forward:?}");
         for value in [
             |sum: &LevelSum| sum.ln_rate.exp(),
             |sum: &LevelSum| sum.growth,
-            |sum: &LevelSum| sum.lowering_error,
+            |sum: &LevelSum| sum.order_errors.iter().sum::<f64>(),
         ] {
             let ratio = value(&backward) / value(&forward);
             assert!(
@@ -272,4 +411,35 @@ fn an_open_well_has_its_own_gap_in_both_directions() {
             );
         }
     }
+}
+
+/// The levels are near the top in both, and their rates are known all the same. The sum of all
+/// parts was 0.33 and 0.17.
+#[test]
+fn levels_near_the_top_with_one_rate_have_a_small_error() {
+    let beta = 3.8959698022872513;
+    let well = ZarotiadisDoubleHarmonic {
+        x0: 3.5320579997513666,
+        beta,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let found = rate(&well, beta, 3.2901610065023807);
+    assert_eq!(found.way(), RateWay::Levels);
+    assert!(found.other_counts.is_none());
+    assert!((0.1..0.2).contains(&found.theory_error), "{found:?}");
+
+    let (bound, repulsive) = curves();
+    let repulsive = RepulsiveCurve {
+        height: 0.021187545129565118,
+        position: 3.184112720588955,
+        ..repulsive
+    };
+    let bond = Predissociation::new(2414.794252006014, 1.0, bound, repulsive).unwrap();
+    let found = rate(&bond, 1161.3405664847883, 0.0037655580080345093);
+    let [fewer, more] = found.other_counts.unwrap();
+    assert!(more - fewer > 0.03 && more - fewer < 0.05, "{found:?}");
+    assert!(
+        found.theory_error > more - fewer && found.theory_error < 0.08,
+        "{found:?}"
+    );
 }

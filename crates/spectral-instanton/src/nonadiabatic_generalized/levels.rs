@@ -1,37 +1,44 @@
 //! Rate of a cold reactant from its vibrational levels.
 //!
 //! A path with little energy above the wells stands for one or two levels of the reactant, and
-//! an integral over its energy does not give their sum. Every level `n` of the diabatic reactant
-//! decays into the product with a width, and
+//! an integral over its energy does not give their sum. Every level `n` of the reactant decays into
+//! the product with a width, and
 //! ```text
-//! k Z_R = sum_n Gamma_n G_n exp(-beta E'_n) / hbar,
-//! Gamma_n = 2 pi Delta^2 |<n | chi(E_n)>|^2.
+//! k Z_R = sum_n Gamma_n exp(-beta E_n) / hbar.
 //! ```
-//! `Gamma_n` is the golden rule with the product wave `chi` at the energy `E_n` of the level,
-//! so at weak coupling the rate is exact. Two things change with the coupling:
-//!
-//! - The energy is `E'_n = E_n + Delta^2 Re <n| 1 / (E'_n - H_1) |n>`, with the Hamiltonian `H_1`
-//!   of an open product.
-//! - `G_n = B(d') exp(-W(E'_n) / hbar) / (2 pi d exp(-W_0(E_n) / hbar))` is the growth of
-//!   [`super::growth`] at the energy of the level, with the action `W` of the closed orbit on the
-//!   lower adiabatic surface and `W_0` of that on the diabatic states. It is 1 for a level above
-//!   the barrier.
-//!
-//! Nothing here is fitted.
-//!
 //! The product is open: its potential is constant beyond the minimum of the lower adiabatic
 //! surface. When the product well is the higher one, its levels react instead. By detailed balance
 //! both directions have the same `k Z_R`.
 //!
-//! A reactant that is open too has the levels of a wide box, and those that the coupling pulls
-//! below its edge. Both states are then [`lowered`] in their wells, which takes the place of the
-//! change to `E'_n`, and `W_0` belongs to the lowered states.
+//! `E_n` and `Gamma_n` belong to an eigenstate of both coupled states with an outgoing wave in the
+//! product, see [`super::decay`]. It is followed in small steps from the level of the uncoupled
+//! reactant to the full coupling, so the rate has every order of the coupling and nothing is fitted.
+//!
+//! A level that decays within a vibration is no longer separate from its neighbours. It counts at
+//! most as one passage in each period, and the distance to that is an error of the rate. Where a
+//! strong coupling leaves no level at all, every passage counts, with half of it as the error.
+//!
+//! A reactant that is open too has the levels of a wide box, which no coupling moves, and those that
+//! the coupling pulls below its edge. Its rate has only the second order of the coupling,
+//! ```text
+//! k Z_R = sum_n Gamma_n G_n exp(-beta E_n) / hbar,
+//! Gamma_n = 2 pi Delta^2 |<n | chi(E_n)>|^2,
+//! ```
+//! with the product wave `chi`, in states that are [`lowered`] in their wells. The growth
+//! `G_n = B(d') exp(-W(E_n) / hbar) / (2 pi d exp(-W_0(E_n) / hbar))` is that of [`super::growth`]
+//! at the energy of the level, with the action `W` of the closed orbit on the lower adiabatic
+//! surface and `W_0` of that on the lowered states. It is 1 for a level above the barrier.
 
+use faer::c64;
+
+use super::bond_decay::spaced;
+use super::decay::{trail, Followed, Level as CoupledLevel, Mesh as CoupledMesh};
 use super::growth::{graded, half_gaps, lowered, path_rate, Barrier, PathRate, CLOSE_ENERGY_RATIO};
+use super::scattering::adiabatic;
 use super::model::{GeneralizedNaModel, Reduced};
 use super::{
     GeneralizedLobattoOptions, GeneralizedNaRate, GeneralizedNaRefusal, LARGEST_LEVEL_COUPLING,
-    RateWay, LEAST_ENERGY_RATIO,
+    LEAST_ENERGY_RATIO, PI, RateWay,
 };
 
 /// Distances between the points of the meshes in units of `sqrt(hbar / (m omega))`. The error of
@@ -49,13 +56,17 @@ const DIED_OUT: f64 = 20.0;
 
 /// Width of the box for an open reactant, and farthest end of a potential that falls for ever.
 const BOX: f64 = 60.0;
-const FARTHEST_END: f64 = 40.0;
+const FARTHEST_END: f64 = 80.0;
 
-/// Change of the product potential over one unit of length, in quanta, that does not matter.
-const FLAT: f64 = 3e-5;
+/// Change of the lower adiabatic surface over one unit of length that does not matter, in quanta and
+/// for a speed of one. It grows with the third power of the speed, as the reflection falls.
+const FLAT: f64 = 3e-3;
 
-/// The potentials are cut at this many quanta above the highest level.
+/// The reactant potential is cut at `CUT` quanta above the highest level, and so is the product of
+/// an open reactant. The product of a closed one is cut at `HIGH` quanta. The coupling moves a level
+/// by its square over the height of the product there, so a low cut would move it too far.
 const CUT: f64 = 40.0;
+const HIGH: f64 = 1e8;
 
 const MOST_LEVELS: usize = 400;
 
@@ -66,6 +77,10 @@ const LARGEST_UNCERTAIN_ERROR: f64 = 0.125;
 const GROWTH_ERROR: f64 = 0.04;
 const LEAST_ERROR: f64 = 0.01;
 
+/// Logarithm of the ratio of two counts of the decays, see [`GeneralizedNaRate::other_counts`], up
+/// to which there is one exact rate.
+const ONE_RATE: f64 = 0.05;
+
 /// Part of the error for the depth of the lowered well over `1 / beta`, times a quantum over the
 /// gap to the other state. The rate was up to 0.8 times the exact one in the cold by about this.
 const LOWERING_ERROR: f64 = 0.65;
@@ -75,8 +90,17 @@ const LOWERING_ERROR: f64 = 0.65;
 const LOW_BARRIER: f64 = 0.2;
 const CLOSE_LOW_BARRIER: [f64; 2] = [0.1, 0.3];
 
-/// Iterations for the energy of a level in the open product.
-const SHIFTS: usize = 12;
+/// Distance of two complex energies, in quanta, below which they are one level.
+const SAME: f64 = 1e-6;
+
+/// A level is no level any more with more decays in each vibration, or with a smaller part of its
+/// norm before the top, and the error of what stands for it.
+const WIDE: f64 = 4.0;
+const LEAST_SHARE: f64 = 0.5;
+const LOST_ERROR: f64 = 0.5;
+
+/// Part of the largest term below which a level does not matter.
+const NEGLIGIBLE: f64 = 1e-6;
 
 /// The sum over the levels.
 #[derive(Debug, Clone, Copy)]
@@ -88,15 +112,22 @@ pub(super) struct LevelSum {
     /// Part of the levels above the barrier, plus `exp(-W)` of every other one with its share. A
     /// level counts less where its hop is close to the golden rule, which needs no barrier.
     pub(super) uncertain: f64,
+    /// Part of the rate that separate levels do not settle: what their widths add to one passage
+    /// in a period, half of what passes where a strong coupling leaves no levels, and energies
+    /// above the dissociation of the reactant.
+    pub(super) unresolved: f64,
+    /// See [`GeneralizedNaRate::other_counts`].
+    pub(super) other_counts: Option<[f64; 2]>,
     /// Number of levels with an equal share that the sum stands for.
     pub(super) number: f64,
     /// Coupling in vibrational quanta of the reactant.
     pub(super) quanta: f64,
-    /// Whether the two wells are open and mirror images of each other. The sum over their levels
-    /// was tested up to 9 quanta.
-    equal_wells: bool,
-    /// Relative error by the lowered wells of an open reactant.
-    pub(super) lowering_error: f64,
+    /// Whether the sum has only the second order of the coupling and no test at a strong one. This
+    /// is an open reactant whose product is no mirror image.
+    untested: bool,
+    /// Relative errors of an open reactant, by the second order of the energies and widths and by
+    /// the lowered wells. The levels of a closed one have every order.
+    pub(super) order_errors: [f64; 2],
     /// Relative change of the rate from the last mesh to the limit.
     pub(super) mesh_error: f64,
 }
@@ -107,6 +138,7 @@ fn without_path(system: &Reduced) -> GeneralizedNaRate {
         rate_zr: f64::NAN,
         growth: None,
         growth_error: None,
+        other_counts: None,
         other_change: None,
         other_way: None,
         levels: None,
@@ -153,11 +185,10 @@ pub(super) fn level_sum(system: &Reduced, rule: &[(f64, f64)]) -> Option<LevelSu
         return None;
     };
     let range = Range::new(system, &strong)?;
-    let weak = if range.open {
-        weak.with_lowered_wells()
-    } else {
-        weak
-    };
+    if !range.open {
+        return range.followed_sum(&strong);
+    }
+    let weak = weak.with_lowered_wells();
     let [coarse, fine] = STEPS.map(|step| range.sum(system, [&weak, &strong], step));
     let (coarse, fine) = (coarse?, fine?);
     let change = (fine.ln_rate - coarse.ln_rate) / 3.0;
@@ -243,10 +274,17 @@ impl<'a> Range<'a> {
         };
         let wall = died_out(place, -step, BOX);
         let last = died_out(0.0, step, FARTHEST_END).unwrap_or(FARTHEST_END * length);
-        let end = barrier.minimum(side).map(|x| side * x);
+        // On its way down to a product without a well, a strong coupling can leave a dent in the
+        // lower surface at the crossing. The product does not end there. The equal wells that are open
+        // have their minimum at the edge of the flat part, where `well` is false.
+        let ends = well || wall.is_none();
+        let end = barrier.minimum(side).filter(|_| ends).map(|x| side * x);
+        let lower = |x: f64| adiabatic(out.potentials(x), system.coupling).0[0];
+        let slowest = barrier.lowest(-side) + 0.5 * quantum;
         let flat = |x: &f64| {
-            let change = out.potentials(*x)[1] - out.potentials(x + length)[1];
-            change.abs() < FLAT * quantum
+            let speed = (2.0 * (slowest - lower(*x)).max(0.0) / quantum).sqrt();
+            let change = (lower(*x) - lower(x + length)) / quantum;
+            change.abs() < FLAT * speed.powi(3)
         };
         let flat_from = end.unwrap_or_else(|| {
             let mut places = (1..(FARTHEST_END / 0.5) as usize).map(|i| 0.5 * i as f64 * length);
@@ -274,21 +312,22 @@ impl<'a> Range<'a> {
         [own[0], other[0]]
     }
 
-    fn mesh(&self, step: f64) -> Mesh {
+    fn mesh(&self, step: f64, last: f64) -> Mesh {
         let step = (step / self.quantum.sqrt()).min(step / STEPS[0] * LARGEST_PHASE / self.fastest);
-        let points = ((self.last - self.wall) / step).round();
-        let step = (self.last - self.wall) / points;
+        let points = ((last - self.wall) / step).round();
+        let step = (last - self.wall) / points;
         let cut = self.highest + CUT * self.quantum;
+        let high = if self.open { cut } else { HIGH * self.quantum };
         let place = |i: usize| self.wall + i as f64 * step;
-        let on_mesh = |value: &dyn Fn(f64) -> f64| {
+        let on_mesh = |cut: f64, value: &dyn Fn(f64) -> f64| {
             (1..=points as usize)
                 .map(|i| value(place(i)).min(cut))
                 .collect()
         };
         Mesh {
             step,
-            reactant: on_mesh(&|x| self.potentials(x)[0]),
-            product: on_mesh(&|x| self.potentials(x.min(self.end))[1]),
+            reactant: on_mesh(cut, &|x| self.potentials(x)[0]),
+            product: on_mesh(high, &|x| self.potentials(x.min(self.end))[1]),
         }
     }
 
@@ -302,8 +341,131 @@ impl<'a> Range<'a> {
         LOWERING_ERROR * depth * self.quantum / (2.0 * half_gap)
     }
 
+    /// The two coupled states on the points of `mesh`.
+    fn coupled(&self, mesh: &Mesh, coupling: f64) -> CoupledMesh {
+        let from_wall = (1..=mesh.reactant.len()).map(|i| i as f64 * mesh.step);
+        let potentials = mesh.reactant.iter().zip(&mesh.product);
+        CoupledMesh::new_on(
+            from_wall.collect(),
+            potentials.map(|(own, other)| [*own, *other]).collect(),
+            coupling,
+            mesh.step,
+        )
+    }
+
+    /// The width of one decay in each vibration.
+    fn once(&self) -> f64 {
+        self.quantum / (2.0 * PI)
+    }
+
+    /// The sum over the levels of a well in both coupled states.
+    ///
+    /// Each level is followed from the uncoupled reactant to the full coupling. Above the top of the
+    /// lower surface a strong coupling leaves no levels, only waves on their way out, and what is
+    /// followed there has no meaning. Such a level comes in its distance to the one below it and
+    /// passes every time.
+    ///
+    /// Levels above the dissociation of the reactant are no levels. What comes from there is in
+    /// [`LevelSum::unresolved`].
+    fn followed_sum(&self, strong: &Barrier) -> Option<LevelSum> {
+        let coupling = self.system.coupling;
+        // Behind the end of the product the reactant stays as it is too. It would close the way out
+        // on the lower surface if it went on.
+        let [coarse, fine] = STEPS.map(|step| self.mesh(step, self.end.min(self.last)));
+        let own = coarse.levels(self.highest)?;
+        let limit = coarse.reactant.last().copied()?.min(self.highest);
+        let meshes = |coupling: f64| self.coupled(&coarse, coupling);
+        let coupled = meshes(coupling);
+        let before_the_top = ((self.side * strong.top - self.wall) / coarse.step) as usize;
+        let below = || own.iter().filter(|level| level.energy < limit);
+        let mut found: Vec<Followed> = Vec::new();
+        // Largest term so far, and the number of levels since the last one that counts.
+        let (mut largest, mut idle) = (0.0_f64, 0);
+        let mut likeliest = 0.0_f64;
+        let mut last = 0.0;
+        for level in below() {
+            let start = Followed {
+                level: CoupledLevel {
+                    energy: level.energy,
+                    width: 0.0,
+                    spacing: self.quantum,
+                    converged: true,
+                },
+                energy: c64::new(level.energy, 0.0),
+                wave: (level.wave.iter())
+                    .map(|&a| [c64::new(a, 0.0), c64::new(0.0, 0.0)])
+                    .collect(),
+            };
+            let widest = 2.0 * WIDE * self.once();
+            let mut now = trail(meshes, start, coupling, self.quantum, widest);
+            let near = |other: &Followed| (other.energy - now.energy).norm() < SAME * self.quantum;
+            now.level.converged &= now.level.width < WIDE * self.once()
+                && coupled.share(&now, before_the_top) > LEAST_SHARE
+                && !found.iter().any(near);
+            if !now.level.converged {
+                now.level.energy = found.last()?.level.energy + level.energy - last;
+            }
+            last = level.energy;
+            let zero = found.first().unwrap_or(&now).level.energy;
+            let term = (zero - now.level.energy).exp();
+            let passed = if now.level.converged {
+                (now.level.width / self.once()).min(1.0)
+            } else {
+                1.0
+            };
+            likeliest = likeliest.max(passed);
+            largest = largest.max(term * passed);
+            idle = if term < NEGLIGIBLE * largest {
+                idle + 1
+            } else {
+                0
+            };
+            found.push(now);
+            if idle == 2 {
+                break;
+            }
+        }
+        let zero = found.first()?.level.energy;
+        let rough: Vec<CoupledLevel> = found.iter().map(|one| one.level).collect();
+        let kept: Vec<Followed> =
+            (found.iter().filter(|one| one.level.converged).cloned()).collect();
+        let mut finer = (self.coupled(&coarse, coupling))
+            .refined(&kept, &self.coupled(&fine, coupling), self.quantum)
+            .into_iter();
+        let refined = rough.iter().map(|&old| {
+            let new = finer.by_ref().take(usize::from(old.converged)).next();
+            new.filter(|new| new.converged).unwrap_or(old)
+        });
+        let parts = LevelParts::new(refined.collect(), strong, zero);
+        let rough = LevelParts::new(rough, strong, zero);
+        let change = (parts.rate / rough.rate).ln() / 3.0;
+        let golden: f64 = below()
+            .map(|level| coarse.width(level) * (zero - level.energy).exp())
+            .sum();
+        // Nothing above the dissociation passes more often than the levels do.
+        let above = if limit < self.highest {
+            likeliest * (zero - limit).exp() / (2.0 * PI)
+        } else {
+            0.0
+        };
+        let rate = parts.rate;
+        (rate > 0.0 && rate.is_finite()).then(|| LevelSum {
+            ln_rate: rate.ln() - zero + change,
+            growth: rough.rate / (golden * coupling * coupling),
+            uncertain: parts.uncertain / rate,
+            unresolved: parts.unresolved(above),
+            other_counts: Some(parts.other_counts()),
+            number: rate * rate / parts.squares,
+            quanta: coupling / self.quantum,
+            untested: false,
+            order_errors: [0.0; 2],
+            mesh_error: change.abs(),
+        })
+    }
+
+    /// The sum over the levels of a wide box, from their second order in the coupling.
     fn sum(&self, system: &Reduced, barriers: [&Barrier; 2], step: f64) -> Option<LevelSum> {
-        let mesh = self.mesh(step);
+        let mesh = self.mesh(step, self.last);
         let levels = mesh.levels(self.highest)?;
         let [weak, strong] = barriers;
         let square = system.coupling * system.coupling;
@@ -313,21 +475,9 @@ impl<'a> Range<'a> {
         let mut golden = 0.0;
         for level in &levels {
             let width = square * mesh.width(level);
-            // The lowered wells have it already.
-            let shift = if self.open {
-                0.0
-            } else {
-                mesh.shift(level, square)
-            };
-            let energy = level.energy + shift;
-            let growth = (strong.ln_passage(energy) - weak.ln_passage(level.energy)).exp();
-            let over = if energy < strong.height {
-                (-strong.action(energy)).exp()
-            } else {
-                1.0
-            };
-            let uncertain = over * strong.strength(energy);
-            let part = width * growth * (zero - energy).exp();
+            let growth = (strong.ln_passage(level.energy) - weak.ln_passage(level.energy)).exp();
+            let uncertain = above_the_top(strong, level.energy);
+            let part = width * growth * (zero - level.energy).exp();
             golden += width * (zero - level.energy).exp();
             let values = [1.0, uncertain, part];
             for (sum, value) in sums.iter_mut().zip(values) {
@@ -339,12 +489,82 @@ impl<'a> Range<'a> {
             ln_rate: rate.ln() - zero,
             growth: rate / golden,
             uncertain: uncertain / rate,
+            unresolved: 0.0,
+            other_counts: None,
             number: rate * rate / squares,
             quanta: system.coupling / self.quantum,
-            equal_wells: self.open && system.model.is_symmetric(),
-            lowering_error: self.lowering_error(),
+            untested: !system.model.is_symmetric(),
+            order_errors: [
+                GROWTH_ERROR * (rate / golden).ln().abs(),
+                self.lowering_error(),
+            ],
             mesh_error: 0.0,
         })
+    }
+}
+
+/// Part of a level that reacts over the top of the lower surface or close below it, less where
+/// its hop is close to the golden rule, which needs no barrier.
+fn above_the_top(strong: &Barrier, energy: f64) -> f64 {
+    let over = if energy < strong.height {
+        (-strong.action(energy)).exp()
+    } else {
+        1.0
+    };
+    over * strong.strength(energy)
+}
+
+/// Sums over the parts of the levels in the rate.
+#[derive(Default)]
+struct LevelParts {
+    rate: f64,
+    uncertain: f64,
+    /// What the rate loses when a wide level reacts with `1 - exp(-Gamma / once)` in a period, and
+    /// what it wins with its whole width.
+    fewer: f64,
+    more: f64,
+    /// Error by the energies without levels.
+    lost: f64,
+    squares: f64,
+}
+
+impl LevelParts {
+    /// See [`GeneralizedNaRate::other_counts`].
+    fn other_counts(&self) -> [f64; 2] {
+        [-self.fewer, self.more].map(|change| (change / self.rate).ln_1p())
+    }
+
+    /// See [`LevelSum::unresolved`]. `above` is the part above the dissociation.
+    fn unresolved(&self, above: f64) -> f64 {
+        let widths = (self.fewer / self.rate).max((self.more / self.rate).ln_1p());
+        widths + (self.lost + above) / self.rate
+    }
+
+    /// A level tries the barrier once in a period and passes with the probability `T`, so its
+    /// width is `-ln(1 - T)` over the period. In a bath it reacts `T` times. A wide level counts once
+    /// in a period, and its error reaches both of these.
+    fn new(levels: Vec<CoupledLevel>, strong: &Barrier, zero: f64) -> Self {
+        let mut out = Self::default();
+        for level in spaced(levels) {
+            let weight = (zero - level.energy).exp();
+            let once = level.spacing / (2.0 * PI);
+            let width = if level.converged {
+                let width = level.width.min(once);
+                out.fewer += (width + (-level.width / once).exp_m1() * once) * weight;
+                out.more += (level.width - width) * weight;
+                width
+            } else {
+                // Without levels the energies on both sides count too, up to the next one.
+                let all = (0.5 * level.spacing).sinh() / PI;
+                out.lost += LOST_ERROR * all * weight;
+                all
+            };
+            let part = width * weight;
+            out.rate += part;
+            out.squares += part * part;
+            out.uncertain += part * above_the_top(strong, level.energy);
+        }
+        out
     }
 }
 
@@ -361,8 +581,9 @@ impl<'a> Range<'a> {
 ///   energy of less than [`LEAST_ENERGY_RATIO`] above both the reactant and the product. An
 ///   integral over its energy is 0.6 to 1.4 times this sum there. It also replaces a growth over a
 ///   low barrier at any energy, and stands in for paths without a rate where its own estimated
-///   error is below 1. Above [`LARGEST_LEVEL_COUPLING`] it does none of these unless the wells are
-///   open and equal, and only the rate of a dividing surface stays in its place.
+///   error is below 1. Above [`LARGEST_LEVEL_COUPLING`] it does none of these for an open reactant
+///   whose product is not its mirror image, and only the rate of a dividing surface stays in its
+///   place.
 ///
 /// Close to the limits between them two ways are computed, and their difference is
 /// [`GeneralizedNaRate::other_change`]. A given position of the dividing surface always has the
@@ -402,7 +623,9 @@ pub fn any_coupling_na_rate(
             };
             let energy = path.path_energy().unwrap_or(0.0);
             if energy >= LEAST_ENERGY_RATIO && uncertain <= LOW_BARRIER {
-                path.compare(&levels);
+                if !sum.is_too_strong() {
+                    path.compare(&levels);
+                }
                 return Ok(path);
             }
             if sum.is_too_strong() {
@@ -417,7 +640,7 @@ pub fn any_coupling_na_rate(
             Ok(levels)
         }
         Err(refusal) => {
-            let holds = sum.error() < 1.0;
+            let holds = sum.all_errors() < 1.0;
             let Some(mut rate) = holds.then(|| sum.rate(&system, None)).flatten() else {
                 return Err(refusal);
             };
@@ -433,7 +656,7 @@ pub fn any_coupling_na_rate(
 impl LevelSum {
     /// Whether the second order of the coupling is too little for the energies and widths.
     fn is_too_strong(&self) -> bool {
-        self.quanta > LARGEST_LEVEL_COUPLING && !self.equal_wells
+        self.quanta > LARGEST_LEVEL_COUPLING && self.untested
     }
 
     fn refusal(&self, path: Option<GeneralizedNaRefusal>) -> GeneralizedNaRefusal {
@@ -443,12 +666,30 @@ impl LevelSum {
         }
     }
 
-    /// Estimated relative error without that of the mesh.
-    fn error(&self) -> f64 {
+    fn near_the_top(&self) -> f64 {
         (UNCERTAIN_ERROR * self.uncertain).min(LARGEST_UNCERTAIN_ERROR)
-            + GROWTH_ERROR * self.growth.ln().abs()
-            + self.lowering_error
-            + LEAST_ERROR
+    }
+
+    /// The sum of all parts of the error. It decides whether the levels stand in for a path without
+    /// a rate, because a smaller error says nothing new about a coupling that is too strong.
+    fn all_errors(&self) -> f64 {
+        let orders: f64 = self.order_errors.iter().sum();
+        self.near_the_top() + self.unresolved + orders + LEAST_ERROR
+    }
+
+    /// Estimated relative error without that of the mesh.
+    pub(super) fn error(&self) -> f64 {
+        let near_the_top = self.near_the_top();
+        let [order, lowering] = self.order_errors;
+        let parts = match self.other_counts {
+            // Such levels are followed at the full coupling, also over the top.
+            Some([fewer, more]) if more - fewer <= ONE_RATE => self.unresolved.max(more - fewer),
+            Some(_) => near_the_top + self.unresolved,
+            None if self.untested => near_the_top + order + lowering,
+            // The three have one cause, the coupling close to the crossing.
+            None => near_the_top.max(order).max(lowering),
+        };
+        parts + LEAST_ERROR
     }
 
     /// The sum as a rate, with what is known of the `path` that it replaces.
@@ -472,6 +713,7 @@ impl LevelSum {
             growth: Some(self.growth),
             growth_error: Some(error),
             levels: Some(self.number),
+            other_counts: self.other_counts,
             theory_error: error,
             time_error: 0.0,
             mesh_error: Some(self.mesh_error),
@@ -616,46 +858,6 @@ impl Mesh {
             (before * before + wave * wave - 2.0 * before * wave * turn) / (sine * sine);
         4.0 * (overlap * step).powi(2) * step / (sine * amplitude)
     }
-
-    /// Change of the energy of a level by the coupling to the open product.
-    fn shift(&self, level: &Level, square: f64) -> f64 {
-        let mut shift = 0.0;
-        for _ in 0..SHIFTS {
-            let next = -square * self.resolvent(level, level.energy + shift);
-            let done = (next - shift).abs() < 1e-9;
-            shift = next;
-            if done {
-                break;
-            }
-        }
-        shift
-    }
-
-    /// Real part of `<n| 1 / (H_1 - E) |n>` with outgoing waves behind the end.
-    fn resolvent(&self, level: &Level, energy: f64) -> f64 {
-        let (points, step) = (self.product.len(), self.step);
-        let (mut last, mut carried, mut sum) = (f64::INFINITY, 0.0, 0.0);
-        for (i, (&potential, own)) in self.product.iter().zip(&level.wave).enumerate() {
-            let value = diagonal(potential, energy, step);
-            let side = own + carried / last;
-            let real = value - 1.0 / last;
-            if i + 1 < points {
-                last = pivot(real);
-                carried = side;
-                sum += side * side / last;
-                continue;
-            }
-            // The next point is the last one times a phase, or times a factor below 1.
-            let turn = 0.5 * value;
-            let [re, im] = if turn < 1.0 {
-                [real - turn, -(1.0 - turn * turn).sqrt()]
-            } else {
-                [real - turn + (turn * turn - 1.0).sqrt(), 0.0]
-            };
-            sum += side * side * re / (re * re + im * im);
-        }
-        2.0 * step.powi(3) * sum
-    }
 }
 
 #[cfg(test)]
@@ -700,33 +902,6 @@ mod tests {
         let expected = width_of_the_gaussian((2.0 * (0.5 - FLOOR)).sqrt());
         let found = mesh.width(&levels[0]);
         assert!((found / expected - 1.0).abs() < 1e-3, "{found} {expected}");
-    }
-
-    /// The resolvent is the integral over the widths, with a principal value above the floor.
-    #[test]
-    fn the_shift_of_a_level_belongs_to_its_widths() {
-        let mesh = harmonic_above_free_waves();
-        let level = &mesh.levels(1.0).unwrap()[0];
-        for (energy, pole) in [(-0.7, 0.0), (0.72, 1.2), (-0.3 + 0.5 * 0.7 * 0.7, 0.7)] {
-            let pole: f64 = pole;
-            let energy = if pole > 0.0 {
-                FLOOR + 0.5 * pole * pole
-            } else {
-                energy
-            };
-            // The points lie symmetrically about the pole.
-            let step = if pole > 0.0 { pole / 400.0 } else { 0.003 };
-            let sum: f64 = (0..(8.0 / step) as usize)
-                .map(|i| (i as f64 + 0.5) * step)
-                .map(|k| k * width_of_the_gaussian(k) / (FLOOR + 0.5 * k * k - energy))
-                .sum();
-            let expected = sum * step / (2.0 * PI);
-            let found = mesh.resolvent(level, energy);
-            assert!(
-                (found - expected).abs() < 2e-3,
-                "{energy}: {found} {expected}"
-            );
-        }
     }
 
     fn biased(bias: f64) -> BiasedDoubleHarmonic {

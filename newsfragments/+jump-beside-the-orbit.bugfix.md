@@ -1,0 +1,1 @@
+The energy of the saddle may miss that of the orbit by up to 1e-4 hartree, where the engine goes over to another electronic state between the two. That was not in the error of the rate: 9.5e-5 hartree at 34 K moved `ln κ` by 0.88 with a bar of 5e-5. It is in `stopping_bar.energies` now, as a misfit along the orbit was before.

@@ -68,7 +68,7 @@ mod jacobi;
 pub(crate) mod leave;
 pub(crate) mod noise;
 mod onset;
-mod reflection;
+pub(crate) mod reflection;
 mod second_variation;
 
 use checkpoint::{
@@ -16100,7 +16100,7 @@ fn rigid_rotation(x: &[f64], m_atom: &[f64], axis: usize) -> Vec<f64> {
 /// largest one and of the smallest one of a bent saddle.
 const STRAIGHT: f64 = 1.0e-6;
 
-fn nearly_straight(about_the_line: f64, largest: f64) -> bool {
+pub(crate) fn nearly_straight(about_the_line: f64, largest: f64) -> bool {
     about_the_line <= STRAIGHT * largest
 }
 

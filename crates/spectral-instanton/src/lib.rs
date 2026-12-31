@@ -29,6 +29,7 @@ mod anharmonic;
 mod bead_times;
 mod bend;
 mod bend_channels;
+mod product_error;
 mod rotation;
 mod bound;
 mod outer_path;

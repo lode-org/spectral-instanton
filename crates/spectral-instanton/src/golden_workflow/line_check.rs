@@ -91,6 +91,10 @@ impl Line {
         Ok(Self { model, hop: length })
     }
 
+    pub fn states(&self) -> &Diabatic {
+        &self.model
+    }
+
     /// Energy of the hop above the bottom of the well, over that of a quantum on the line.
     pub fn quanta_to_hop(&self) -> f64 {
         let reactant = &self.model.states[0];
@@ -98,8 +102,10 @@ impl Line {
         (reactant.energy(&[self.hop]) - bottom) / curvature.max(0.0).sqrt()
     }
 
-    /// `ln` of the instanton rate over the exact rate on the line.
-    pub fn log_ratio(&self, beta: f64) -> Result<f64, SiError> {
+    /// `ln` of the instanton rate over the exact rate on the line, or `None` where the path runs
+    /// past the part of the product that the exact rate has. The product of the path turns up
+    /// there, and that of the exact rate goes on falling, so the two are of different states.
+    pub fn log_ratio(&self, beta: f64) -> Result<Option<f64>, SiError> {
         let within = self.kept_product()?;
         let [reactant, product] = &self.model.states;
         let minima = std::iter::once(0.0).chain(self.model.other_minima.iter().map(|x| x[0]));
@@ -115,9 +121,12 @@ impl Line {
             crossing: reactant.energy(&[self.hop]),
             product_within: Some(within),
         };
-        let at = |part: &f64| -> Result<f64, SiError> {
-            let log_rate = self.model.log_rate_of_paths(part * beta)?;
-            Ok(log_rate - exact.log_rate(part * beta)?.log_rate)
+        let at = |part: &f64| -> Result<Option<f64>, SiError> {
+            let (log_rate, turns) = self.model.paths_on_line(part * beta)?;
+            if turns.iter().any(|x| !(within[0]..=within[1]).contains(x)) {
+                return Ok(None);
+            }
+            Ok(Some(log_rate - exact.log_rate(part * beta)?.log_rate))
         };
         let mut warmer = WARMER[1..].iter().map(at);
         at(&WARMER[0]).or_else(|error| warmer.find_map(Result::ok).ok_or(error))
@@ -132,19 +141,35 @@ impl Line {
         kept_product(reactant, product, self.hop)
     }
 
-    /// Height above the lowest level of the reactant of the barrier that closes the product at that
-    /// level, or `None` for a product that is open there or that rises on both sides for good.
+    /// Height of the barrier that closes the product, above the lowest level of the reactant or above
+    /// `energy` when that is higher. `None` for a product that is open there or that rises on both
+    /// sides for good.
     ///
     /// The integral over real time ends before the system comes back, and the instanton has only the
     /// first pass, so both take such a product for an open one.
-    pub fn closing_barrier(&self) -> Option<f64> {
-        let [reactant, product] = &self.model.states;
-        let [bottom, _, curvature] = reactant.along(0.0);
-        let level = bottom + 0.5 * curvature.max(0.0).sqrt();
-        let falling = -product.along(self.hop)[1].signum();
-        let ways = [falling, -falling].map(|sign| self.top_before_way_out(sign, level));
-        let lowest = ways.into_iter().flatten().fold(f64::INFINITY, f64::min);
+    pub fn closing_barrier(&self, energy: f64) -> Option<f64> {
+        let level = energy.max(self.lowest_level());
+        let lowest = self.lowest_top(level);
         (lowest > level && lowest.is_finite()).then_some(lowest - level)
+    }
+
+    /// Whether the product is open and rises somewhere before each way out, so that a part of the
+    /// system comes back at every energy.
+    pub fn sends_back(&self) -> bool {
+        self.lowest_top(self.lowest_level()).is_finite()
+    }
+
+    fn lowest_level(&self) -> f64 {
+        let [bottom, _, curvature] = self.model.states[0].along(0.0);
+        bottom + 0.5 * curvature.max(0.0).sqrt()
+    }
+
+    /// The lower one of [`Self::top_before_way_out`] on both sides, and infinity for a product
+    /// without a way out.
+    fn lowest_top(&self, level: f64) -> f64 {
+        let falling = -self.model.states[1].along(self.hop)[1].signum();
+        let ways = [falling, -falling].map(|sign| self.top_before_way_out(sign, level));
+        ways.into_iter().flatten().fold(f64::INFINITY, f64::min)
     }
 
     /// Highest point of the product between the hop and the place on the side `sign` from where it
@@ -314,7 +339,7 @@ mod tests {
 
     fn ratio(line: Result<Line, SiError>, temperature: f64) -> f64 {
         let beta = 1.0 / (KB_HARTREE * temperature);
-        line.unwrap().log_ratio(beta).unwrap().exp()
+        line.unwrap().log_ratio(beta).unwrap().unwrap().exp()
     }
 
     /// The exact rate of the first model is that of a grid.
@@ -375,19 +400,26 @@ mod tests {
     /// 0.09686 at -3.25, and goes down behind it. The lowest level is at 0.0041.
     #[test]
     fn a_product_is_closed_only_by_a_barrier_before_its_way_out() {
-        let barrier = |name: &str, level: f64, parts: [f64; 3]| {
+        let above = |energy: f64, name: &str, level: f64, parts: [f64; 3]| {
             let reactant = vec![term(0.0618, "x", 2)];
             let product = (1..).zip(parts);
             let product = product
                 .map(|(power, part)| term(part, "x", power))
                 .collect();
             let own = line(name, reactant, level, product, 1.008, &[1.0]).unwrap();
-            own.closing_barrier()
+            own.closing_barrier(energy)
         };
+        let barrier = |name: &str, level: f64, parts| above(f64::NEG_INFINITY, name, level, parts);
         assert!(barrier("falling", -0.1382, [0.2, 0.0, 0.0]).is_none());
         assert!(barrier("holding", -0.0382, [0.0, 0.1, 0.0]).is_none());
         let closed = barrier("closed", -0.0502, [0.036, 0.064, 0.012]).unwrap();
         assert!((closed - (0.09686 - 0.0041)).abs() < 1e-5, "{closed}");
+        // A path that is higher than the lowest level sees less of the barrier, or nothing.
+        let from = |energy: f64| above(energy, "path", -0.0502, [0.036, 0.064, 0.012]);
+        assert_eq!(from(0.002), Some(closed));
+        let lower = from(0.05).unwrap();
+        assert!((lower - (0.09686 - 0.05)).abs() < 1e-5, "{lower}");
+        assert!(from(0.1).is_none());
     }
 
     #[test]

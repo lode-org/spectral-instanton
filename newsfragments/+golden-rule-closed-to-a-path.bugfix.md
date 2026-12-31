@@ -1,0 +1,1 @@
+`spectral-instanton golden-rule` marks the rate of an instanton into a product that has a well behind the crossing and is open only behind a higher barrier. Without an exact rate the row was `ok`, and the rate can be too high by many powers of ten. It is `approximate` without an error now, also in `any-coupling`.

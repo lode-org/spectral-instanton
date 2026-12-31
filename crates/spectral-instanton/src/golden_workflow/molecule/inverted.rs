@@ -562,7 +562,10 @@ impl Molecule {
             straight_levels: None,
             reach: None,
             state_sum: None,
+            known_rate: None,
             level_average: None,
+            coupled_levels: None,
+            outgoing_waves: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         }
         .with_a_number()

@@ -50,8 +50,9 @@ const WEAK: f64 = 0.5;
 /// What the limit leaves open in `ln k`, for particles that tunnel far below the crossing, below
 /// which the lower surface needs no orbit of its own. The cusp is then so sharp that the orbit
 /// takes thousands of cosines, and the noise of its determinant is larger than all that it could
-/// tell. In a double well with three times this value both rates were 0.001 apart.
-const SETTLED: f64 = 0.01;
+/// tell. In a double well at 0.03 both rates were 0.001 apart, and 16 other rows below this value
+/// had no orbit. In a bath at 0.044 the two were further apart than the error of the estimate.
+const SETTLED: f64 = 0.04;
 /// The largest anharmonic correction of the barrier that enters the error. A larger one says
 /// that the expansion does not converge, and not how large the error is.
 const LARGEST_ANHARMONIC: f64 = 1.0;
@@ -148,6 +149,35 @@ pub(crate) trait TwoStates {
     /// to which the search goes on while it can.
     fn path_tolerance(&self, _beta: f64) -> (f64, Option<f64>) {
         (LobattoGoldenOptions::default().newton_tolerance, None)
+    }
+}
+
+/// These states with the product higher by `by`. Its lowest levels have the order of the real ones
+/// then, and a cold path rests in the right well.
+pub(crate) struct Raised<'a, S> {
+    pub states: &'a S,
+    pub by: f64,
+}
+
+impl<S: TwoStates> TwoStates for Raised<'_, S> {
+    fn masses(&self) -> &[f64] {
+        self.states.masses()
+    }
+
+    fn state(&self, which: usize, x: &[f64]) -> Local {
+        let mut local = self.states.state(which, x);
+        if which == 1 {
+            local.energy += self.by;
+        }
+        local
+    }
+
+    fn coupling(&self, x: &[f64]) -> Local {
+        self.states.coupling(x)
+    }
+
+    fn path_tolerance(&self, beta: f64) -> (f64, Option<f64>) {
+        self.states.path_tolerance(beta)
     }
 }
 
@@ -278,6 +308,15 @@ struct Classical<const N: usize> {
     tilt: f64,
 }
 
+/// The reactant of a lower surface as a state of its own.
+pub(crate) struct Well {
+    rest: Rest,
+    /// `ln` of its partition function over that without the coupling.
+    deeper: f64,
+    /// Barrier over `k_B T`.
+    barrier: f64,
+}
+
 /// What the rate on the lower surface is made of.
 #[derive(Clone, Debug)]
 pub(crate) struct LowerRate {
@@ -335,6 +374,23 @@ impl LowerRate {
     /// by heat.
     pub fn thermal_growth(&self) -> f64 {
         self.thermal_rise.min(self.ln_rate - self.limit).max(0.0)
+    }
+
+    /// This rate as it joins the golden rule, where the lower surface has the `weight`.
+    ///
+    /// Over a low barrier `ln_rate` has the harmonic formula for the curve along the gap. The top
+    /// of that curve gets sharper with a smaller coupling, so the formula has no limit, and
+    /// `ln_rate` can fall below its own limit. Such a fall is no change with the coupling, and
+    /// the share of the golden rule does not have it.
+    pub fn with_weight(self, weight: f64) -> Self {
+        let change = self.ln_rate - self.limit;
+        if self.method != Method::LowBarrier || change >= 0.0 {
+            return self;
+        }
+        Self {
+            ln_rate: self.limit + weight * change,
+            ..self
+        }
     }
 }
 
@@ -421,7 +477,7 @@ fn column(matrix: &[f64], d: usize, k: usize) -> Vec<f64> {
 }
 
 /// The harmonic mean square of a vibration in mass-weighted coordinates.
-fn width_squared(curvature: f64, beta: f64) -> f64 {
+pub(crate) fn width_squared(curvature: f64, beta: f64) -> f64 {
     let frequency = curvature.sqrt();
     0.5 / (frequency * (0.5 * beta * frequency).tanh())
 }
@@ -713,25 +769,48 @@ impl<S: TwoStates> LowerSurface<'_, S> {
         Ok(self.reactant(minimum, frequencies, beta)?.1)
     }
 
-    /// The rate on this surface. `minimum` and `crossing` are those of the diabatic states,
-    /// and `frequencies` those of their reactant, whose minimum has the energy zero.
-    pub fn rate(
-        &mut self,
+    /// The reactant. `minimum` and `crossing` are those of the diabatic states, and `frequencies`
+    /// those of their reactant, whose minimum has the energy zero.
+    pub fn well(
+        &self,
         minimum: &[f64],
         crossing: &[f64],
         frequencies: &[f64],
         beta: f64,
-        cusp: &CuspOrbit,
-    ) -> Result<LowerRate, SiError> {
-        let (reactant, deeper) = self.reactant(minimum, frequencies, beta)?;
+    ) -> Result<Well, SiError> {
+        let (rest, deeper) = self.reactant(minimum, frequencies, beta)?;
         let saddle = self.rest(crossing, 1, beta)?;
-        let barrier = beta * (saddle.energy - reactant.energy);
+        let barrier = beta * (saddle.energy - rest.energy);
         if !(barrier > 0.0) {
             return Err(SiError::value(
                 "the lower adiabatic surface has no barrier between the reactant and the product, \
                  so there is no rate constant. A smaller coupling has one",
             ));
         }
+        Ok(Well {
+            rest,
+            deeper,
+            barrier,
+        })
+    }
+
+    /// The rate on this surface from `well`, which can be that of the states without
+    /// [`Raised`]. `crossing` is that of the diabatic states of this surface.
+    pub fn rate(
+        &mut self,
+        well: &Well,
+        crossing: &[f64],
+        frequencies: &[f64],
+        beta: f64,
+        cusp: &CuspOrbit,
+    ) -> Result<LowerRate, SiError> {
+        let Well {
+            rest: reactant,
+            deeper,
+            ..
+        } = well;
+        let saddle = self.rest(crossing, 1, beta)?;
+        let barrier = beta * (saddle.energy - reactant.energy);
         let crossover = 2.0 * PI / (-saddle.curvatures[0]).sqrt();
         let ratio = beta / crossover;
         let transition =
@@ -756,7 +835,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                 beta * coupling,
             ),
         };
-        if barrier < LEAST_BARRIER {
+        if well.barrier < LEAST_BARRIER {
             let curve = classical.map(|found| GapCurve {
                 reorganization: 0.5 * beta * beta * found.variance,
                 driving: beta * beta * found.variance * found.tilt,
@@ -773,7 +852,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
                 follows_limit: false,
                 thermal_rise: rise,
                 crossover_ratio: ratio,
-                barrier,
+                barrier: well.barrier,
             };
             return found.over_a_low_barrier(curve, anharmonic);
         }
@@ -803,7 +882,7 @@ impl<S: TwoStates> LowerSurface<'_, S> {
             follows_limit: true,
             thermal_rise: weight * rise,
             crossover_ratio: ratio,
-            barrier,
+            barrier: well.barrier,
         };
         let settled = weight < 0.5 && spread < SETTLED;
         let transmission = if beta * coupling < WEAK || settled {

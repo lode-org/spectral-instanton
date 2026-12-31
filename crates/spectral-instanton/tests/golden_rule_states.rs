@@ -30,6 +30,15 @@ fn number(row: &Value, key: &str) -> f64 {
         .unwrap_or_else(|| panic!("{key} is {}", row[key]))
 }
 
+/// The row with what the instanton has, also where another rate takes its place.
+fn of_instanton(row: &Value) -> Value {
+    let mut row = row.clone();
+    if let Some(own) = row["known_rate"]["instanton"].as_object().cloned() {
+        row.as_object_mut().unwrap().extend(own);
+    }
+    row
+}
+
 /// The states `a` and `b` with a coupling, in a folder of their own.
 fn states(name: &str, file: &Value, masses: &[f64], temperatures: &[f64]) -> PathBuf {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-states-{name}"));
@@ -323,7 +332,7 @@ fn a_rate_next_to_a_branch_point_is_close_to_the_exact_one() {
 
 #[test]
 fn a_rate_far_from_a_branch_point_is_the_leading_one() {
-    let row = spectators("branch-far", &[300.0]);
+    let row = of_instanton(&spectators("branch-far", &[300.0]));
     assert_eq!(row["status"], "ok", "{row}");
     assert!(row["paths"][0].get("branch_point").is_none(), "{row}");
     // The rate of version 0.16.0, which has no branch points.
@@ -513,12 +522,13 @@ fn two_wells_that_a_low_barrier_hardly_separates_have_a_warning() {
             &betas,
         );
         for (row, expected) in expected.into_iter().enumerate() {
-            let [one, two] = [&one, &two].map(|report| &report["results"][row]);
-            assert!(!warns(one), "{one}");
-            assert_eq!(warns(two), expected, "{two}");
+            let [one, two] = [&one, &two].map(|report| of_instanton(&report["results"][row]));
+            assert!(!warns(&one), "{one}");
+            assert_eq!(warns(&two), expected, "{two}");
         }
         // The quantum of the higher well is 3.6 to 4.6 `k_B T` at 316 K.
-        assert_eq!(two["results"][0]["status"] == "ok", high, "{two}");
+        let coldest = of_instanton(&two["results"][0]);
+        assert_eq!(coldest["status"] == "ok", high, "{two}");
     }
 }
 
@@ -533,13 +543,13 @@ fn paths_that_merge_in_two_coordinates_have_a_warning_only() {
     model.crossings = json!([[0.35, 0.0]]);
     let betas = [650.0, 1500.0].map(temperature);
     let report = model.run("barrier-merging-two", &[BARRIER_MASS, 2.0], &betas);
-    let [merging, far] = [0, 1].map(|row| &report["results"][row]);
+    let [merging, far] = [0, 1].map(|row| of_instanton(&report["results"][row]));
     assert_eq!(merging["status"], "approximate", "{merging}");
-    assert!(warns_of_merging_paths(merging), "{merging}");
-    assert!(number(merging, "integral_over_leading") < 0.6);
+    assert!(warns_of_merging_paths(&merging), "{merging}");
+    assert!(number(&merging, "integral_over_leading") < 0.6);
     assert_eq!(far["status"], "ok", "{far}");
-    assert!(!warns_of_merging_paths(far), "{far}");
-    for row in [merging, far] {
+    assert!(!warns_of_merging_paths(&far), "{far}");
+    for row in [&merging, &far] {
         assert!((number(row, "rate_per_s") / sum_of_paths(row) - 1.0).abs() < 1e-9);
     }
 }
@@ -569,7 +579,8 @@ fn a_crossing_next_to_a_barrier_has_a_rate_in_two_coordinates() {
     two.crossings = json!([[0.4, 0.05]]);
     let masses = [BARRIER_MASS, 2.0];
     let same = two.run("barrier-two", &masses, &[temperature(1000.0)]);
-    let [own, same] = [&own, &same].map(|report| number(&report["results"][0], "ln_rate"));
+    let [own, same] =
+        [&own, &same].map(|report| number(&of_instanton(&report["results"][0]), "ln_rate"));
     assert!((own - same).abs() < 1e-9, "{own} {same}");
     two.reactant
         .push(json!({"coefficient": 0.02, "powers": {"x": 1, "y": 1}}));
@@ -603,7 +614,8 @@ fn a_branch_point_next_to_a_barrier_has_a_warning() {
     }
 }
 
-/// Another vibration that is the same in both states takes no part.
+/// Another vibration that is the same in both states takes no part. The instanton is the same, and
+/// the levels of both coordinates give the exact rate of the one.
 #[test]
 fn a_second_coordinate_that_does_not_change_leaves_the_rate() {
     let one = Model::shipped();
@@ -618,12 +630,16 @@ fn a_second_coordinate_that_does_not_change_leaves_the_rate() {
     assert_eq!(both["modes"], 2);
     for row in 0..2 {
         let (own, both) = (&own["results"][row], &both["results"][row]);
-        for key in ["ln_rate", "classical_rate_per_s"] {
-            assert!(
-                (number(own, key) / number(both, key) - 1.0).abs() < 1e-11,
-                "{key}"
-            );
-        }
+        let same = |a: f64, b: f64| assert!((a / b - 1.0).abs() < 1e-11, "{both}");
+        let beside = &both["known_rate"]["instanton"];
+        same(number(own, "ln_rate"), number(beside, "ln_rate"));
+        same(
+            number(own, "classical_rate_per_s"),
+            number(both, "classical_rate_per_s"),
+        );
+        let away = number(both, "ln_rate") - number(own, "exact_rate_per_s").ln();
+        assert!(away.abs() < number(both, "ln_rate_error"), "{both}");
+        assert!(number(both, "ln_rate_error") < 0.02, "{both}");
         assert_eq!(both["exact_refusal"]["kind"], "no-exact-result");
     }
 }
@@ -791,6 +807,9 @@ fn a_soft_well_in_the_inverted_regime_has_a_rate_close_to_the_exact_one() {
     let plane = soft_well(&["x", "y"]).run("soft-two", &[BARRIER_MASS; 2], &temperatures);
     let rows = |report: &Value| report["results"].as_array().unwrap().clone();
     for (one, two) in rows(&line).iter().zip(&rows(&plane)) {
+        assert_eq!(two["known_rate"]["source"], "one-coordinate", "{two}");
+        assert!(holds(two, number(one, "exact_rate_per_s")), "{two}");
+        let two = &of_instanton(two);
         let exact = number(one, "exact_rate_per_s");
         for row in [one, two] {
             assert_eq!(row["status"], "ok", "{row}");
@@ -1136,6 +1155,7 @@ fn two_equal_wells_in_a_shared_coordinate_change_no_rate() {
     for (one, two) in rows(&one).iter().zip(&rows(&two)) {
         assert_eq!(two["status"], "ok", "{two}");
         assert!(holds(two, number(one, "exact_rate_per_s")), "{two}");
+        let two = &of_instanton(two);
         let found = &two["time_integral"];
         let others = found["other_wells"].as_array().unwrap();
         assert_eq!(others.len(), 1, "{two}");
@@ -1357,7 +1377,8 @@ fn wells_of_different_shape_have_their_anharmonic_shares() {
     assert!(holds(row, exact), "{row}");
     let two = with_a_vibration(model, None);
     let two = two.run("three-shares-two", &[2.014_101_78; 2], &[300.0]);
-    let ratio = number(&two["results"][0], "rate_per_s") / number(row, "rate_per_s");
+    let two = of_instanton(&two["results"][0]);
+    let ratio = number(&two, "rate_per_s") / number(row, "rate_per_s");
     assert!((ratio - 1.0).abs() < 1e-5, "{two}");
 }
 
@@ -1487,6 +1508,12 @@ fn a_well_that_the_file_does_not_list_has_its_rate() {
     model.minima.as_array_mut().unwrap().pop();
     let (two, says_so) = run(&with_a_vibration(model, None), "unlisted-two", &[2.014; 2]);
     assert!(says_so, "{two}");
+    assert_eq!(two["known_rate"]["source"], "one-coordinate", "{two}");
+    assert!(
+        (number(&two, "rate_per_s") / exact - 1.0).abs() < 1e-6,
+        "{two}"
+    );
+    let two = of_instanton(&two);
     // In two coordinates the shares come from the two-loop term and not from the levels.
     for (row, tolerance) in [(&listed, 1e-3), (&two, 0.02)] {
         let ratio = number(row, "rate_per_s") / number(&unlisted, "rate_per_s");
@@ -1577,7 +1604,196 @@ fn a_normal_rate_far_from_the_exact_one_is_refused() {
     let time = number(&row["paths"][0], "product_time_fraction");
     assert!((0.0..1.0).contains(&time), "{row}");
     let reason = row["refusal"]["reason"].as_str().unwrap();
-    assert!(reason.contains("times the exact one"), "{reason}");
+    let named = reason.ends_with("times the exact one. The exact rate is in exact_rate_per_s");
+    assert!(named, "{reason}");
+}
+
+/// The crossing is 0.1 quanta above the bottom of the right one of two wells, and the path through it
+/// has merged with another one. The rate is that of a sum over levels with Airy functions.
+#[test]
+fn a_crossing_without_a_path_has_the_exact_rate_of_the_coordinate_that_is_left() {
+    let model = Model {
+        reactant: vec![
+            constant(0.011_149_711_729_529_62),
+            term(-0.000_589_323_323_056_909_3, "x", 1),
+            term(-0.009_831_703_425_414_6, "x", 2),
+            term(-0.000_305_937_975_427_896_2, "x", 3),
+            term(0.002_558_300_150_895_912, "x", 4),
+        ],
+        product: vec![
+            constant(-0.010_966_257_234_782_66),
+            term(0.009_126_971_773_609_346, "x", 1),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[1.446_046_862_252_541], [-1.326_330_308_821_606_5]]),
+        crossings: json!([[1.266_546_862_252_542_2], [1.928_299_002_834_995_8]]),
+        ..Model::shipped()
+    };
+    let report = with_a_vibration(model, None).run("no-path", &[1.007_825_03, 12.0], &[1000.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert!(
+        (number(row, "rate_per_s") / 3.827_368e12 - 1.0).abs() < 1e-5,
+        "{row}"
+    );
+    assert!(row["action"].is_null(), "{row}");
+    assert_eq!(row["known_rate"]["instanton"]["status"], "refused", "{row}");
+}
+
+/// A deuterium atom whose product has a well behind the crossing and is open only behind a far barrier.
+/// The exact rate is 1e-88 times that of the path. The second well of the reactant is not listed.
+fn open_behind_a_far_barrier() -> Model {
+    Model {
+        reactant: vec![
+            constant(0.010_833_236_407_175_189),
+            term(-5.761_467_266_436_633e-6, "x", 1),
+            term(-0.032_657_560_506_266_14, "x", 2),
+            term(0.024_622_798_153_279_84, "x", 4),
+        ],
+        product: vec![
+            constant(-0.003_403_896_321_994_719),
+            term(-0.049_662_765_543_574_38, "x", 1),
+            term(-0.032_657_560_506_266_14, "x", 2),
+            term(0.023_336_994_615_213_02, "x", 4),
+            term(-0.004_484_691_738_547_705, "x", 5),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[-0.814_300_395_445_843_8]]),
+        crossings: json!([[-0.286_709_458_091_585_6]]),
+        ..Model::shipped()
+    }
+}
+
+/// A vibration that cancels leaves the exact rate, and one with a term of its own leaves none.
+#[test]
+fn a_refused_path_has_the_exact_rate_of_the_coordinate_that_is_left() {
+    let model = open_behind_a_far_barrier();
+    let refused = |name: &str, model: &Model, masses: &[f64]| {
+        let config = states(name, &model.file(), masses, &[1000.0]);
+        let output = golden_rule(&config, &[]);
+        assert_eq!(output.status.code(), Some(3));
+        let row = report(&output)["results"][0].clone();
+        assert_eq!(row["status"], "refused", "{row}");
+        assert!(row["rate_per_s"].is_null(), "{row}");
+        row
+    };
+    let one = refused("open-behind-a-far-barrier", &model, &[2.0]);
+    let mut both = with_a_vibration(model, None);
+    let two = both.run("open-with-a-vibration", &[2.0, 2.0], &[1000.0]);
+    let two = &two["results"][0];
+    assert_eq!(two["status"], "ok", "{two}");
+    assert!(two["refusal"].is_null(), "{two}");
+    let exact = number(&one, "exact_rate_per_s");
+    let away = (number(two, "rate_per_s") / exact - 1.0).abs();
+    assert!(away < 1e-9, "{two}");
+    let known = &two["known_rate"];
+    assert_eq!(known["source"], "one-coordinate", "{known}");
+    assert_eq!(known["instanton"]["status"], "refused", "{known}");
+    let reason = known["instanton"]["refusal"]["reason"].as_str().unwrap();
+    let named = reason.contains("times the exact one of the states without y, which is the same");
+    assert!(named, "{reason}");
+    both.product
+        .push(json!({ "coefficient": 0.001, "powers": { "x": 1, "y": 2 } }));
+    let row = refused("open-with-a-small-term", &both, &[2.0, 2.0]);
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    let named = reason.contains("times the exact one of the states without y. The terms of y");
+    assert!(named, "{reason}");
+}
+
+/// The same product next to a harmonic reactant with one well, where the levels of both states have a
+/// rate as well: that of the first pass.
+#[test]
+fn a_rate_from_the_levels_is_compared_with_the_states_without_a_vibration_too() {
+    let place = -0.8;
+    let model = Model {
+        reactant: vec![
+            constant(0.05 * place * place),
+            term(-0.1 * place, "x", 1),
+            term(0.05, "x", 2),
+        ],
+        product: vec![
+            constant(-0.003_403_896_321_994_719),
+            term(-0.049_662_765_543_574_38, "x", 1),
+            term(-0.032_657_560_506_266_14, "x", 2),
+            term(0.023_336_994_615_213_02, "x", 4),
+            term(-0.004_484_691_738_547_705, "x", 5),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[place]]),
+        crossings: json!([[-0.347035563496]]),
+        ..Model::shipped()
+    };
+    let mut both = with_a_vibration(model, None);
+    // Without this small term the row has the exact rate.
+    both.product
+        .push(json!({ "coefficient": 0.001, "powers": { "x": 1, "y": 2 } }));
+    let config = states(
+        "levels-with-a-vibration",
+        &both.file(),
+        &[2.0, 2.0],
+        &[1000.0],
+    );
+    let output = golden_rule(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let row = report(&output)["results"][0].clone();
+    assert!(row["coupled_levels"]["functions"].is_u64(), "{row}");
+    assert_eq!(row["status"], "refused", "{row}");
+    assert!(row["rate_per_s"].is_null(), "{row}");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    let named = reason.contains("times the exact one of the states without y");
+    assert!(named, "{reason}");
+}
+
+/// The vibration has a large term with the coordinate of the reaction, so no exact rate says that the
+/// first pass is wrong.
+#[test]
+fn a_path_into_a_product_that_a_barrier_closes_has_no_known_error() {
+    let mut closed = with_a_vibration(open_behind_a_far_barrier(), None);
+    for state in [&mut closed.reactant, &mut closed.product] {
+        state.push(json!({ "coefficient": 0.015, "powers": { "x": 1, "y": 2 } }));
+    }
+    let row = &closed.run("closed-to-a-path", &[2.0; 2], &[300.0])["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(number(row, "rate_per_s") > 1e9, "{row}");
+    assert!(row["ln_rate_error"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("the energy of the path closes the product"),
+        "{warning}"
+    );
+    assert!(!warning.contains("error bar"), "{warning}");
+}
+
+/// The product turns up behind the crossing too, but the path is above the barrier. The exact rate of
+/// the states without the vibration is within 2 % of that of the path.
+#[test]
+fn a_path_above_the_barrier_of_the_product_keeps_its_status() {
+    let open = Model {
+        reactant: vec![
+            term(0.009_302_128_574_791_606, "x", 2),
+            term(0.000_125_436_708_248_927_2, "x", 4),
+        ],
+        product: vec![
+            constant(0.423_124_438_522_787_2),
+            term(-0.355_702_073_947_697_76, "x", 1),
+            term(0.094_319_984_024_12, "x", 2),
+            term(-0.007_955_323_257_837_602, "x", 3),
+        ],
+        coupling: vec![constant(1e-5)],
+        minima: json!([[0.0]]),
+        crossings: json!([[1.883_756_113_847_802_3]]),
+        ..Model::shipped()
+    };
+    let masses = [1.455_069_239_661_226_1, 2.0];
+    let one = &open.run("above-the-barrier", &masses[..1], &[1000.0])["results"][0];
+    let exact = number(one, "exact_rate_per_s");
+    let two = with_a_vibration(open, None).run("above-the-barrier-two", &masses, &[1000.0]);
+    let two = &two["results"][0];
+    assert_eq!(two["status"], "ok", "{two}");
+    assert!(
+        (number(two, "rate_per_s") / exact - 1.0).abs() < 0.02,
+        "{two}"
+    );
 }
 
 fn deep_neighbour() -> Model {
@@ -1670,6 +1886,36 @@ fn the_check_on_the_line_has_the_path_of_a_listed_well_without_a_level() {
     let ratios = on_the_line(row);
     assert_eq!(ratios.len(), 3, "{row}");
     assert!(ratios.iter().all(|ratio| ratio.ln().abs() < 0.3), "{row}");
+}
+
+/// The lowest point of the product at 0.7 bohr is above the reactant, and the cold path runs down to
+/// it. The exact rate on the line has a product that falls on, and its rate is 3e5 times larger.
+#[test]
+fn a_path_that_rests_in_the_product_has_no_ratio_on_the_line() {
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![term(0.1, "x", 2), term(0.05, "y", 2)],
+        product: vec![
+            constant(0.25),
+            term(-0.7, "x", 1),
+            term(0.5, "x", 2),
+            term(0.05, "y", 2),
+            json!({"coefficient": 0.01, "powers": {"x": 1, "y": 2}}),
+        ],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[0.5, 0.0]]),
+        coupling: vec![constant(1e-6)],
+    };
+    let report = model.run("rests-in-the-product", &[1.007_192_7; 2], &[200.0, 1500.0]);
+    let [cold, warm] = [0, 1].map(|row| &report["results"][row]);
+    assert_eq!(cold["status"], "approximate", "{cold}");
+    assert!(cold["rate_per_s"].is_f64(), "{cold}");
+    assert!(on_the_line(cold).is_empty(), "{cold}");
+    let warning = cold["warning"].as_str().unwrap();
+    assert!(warning.contains("the product turns up again"), "{warning}");
+    assert!(cold["ln_rate_error"].is_null(), "{cold}");
+    assert_eq!(warm["status"], "ok", "{warm}");
+    assert!((on_the_line(warm)[0] - 0.94).abs() < 0.01, "{warm}");
 }
 
 /// The third minimum has no level of its own. The rate is 1.35 times the exact one, which shows it.
@@ -1784,7 +2030,7 @@ fn a_crossing_without_a_path_that_can_add_more_than_the_others_refuses_the_row()
 /// The correlation function comes back in the real time, so its integral has no end.
 #[test]
 fn an_inverted_crossing_to_a_bound_product_keeps_the_rate_of_its_path() {
-    let row = spectators("bound-product", &[300.0]);
+    let row = of_instanton(&spectators("bound-product", &[300.0]));
     assert_eq!(row["status"], "ok", "{row}");
     assert!(row.get("time_integral").is_none(), "{row}");
     assert_eq!(row["rate_per_s"], row["paths"][0]["rate_per_s"]);
@@ -1850,17 +2096,328 @@ fn a_rate_over_real_time_has_no_check_of_the_instanton() {
     }
 }
 
-/// A second vibration that is the same in both states changes no rate, but the row does not know the
-/// exact one any more.
+fn is_estimate(warning: &str) -> bool {
+    warning.contains("no exact rate is known, so the error bar is an estimate and can be too small")
+}
+
+/// A second vibration that is the same in both states changes no rate. The instanton has no exact
+/// one next to it any more, but the line to the hop has all of the distance.
 #[test]
-fn a_row_without_an_exact_rate_says_that_its_error_is_the_numerical_one() {
+fn a_vibration_that_takes_no_part_leaves_the_error_bar() {
     let one = Model::shipped().run("alone-one", &[12.0], &[300.0]);
     let two = with_a_vibration(Model::shipped(), None).run("alone-two", &[12.0; 2], &[300.0]);
-    let [one, two] = [&one, &two].map(|report| &report["results"][0]);
-    assert!((number(one, "rate_per_s") / number(two, "rate_per_s") - 1.0).abs() < 1e-6);
+    let [one, two] = [&one, &two].map(|report| of_instanton(&report["results"][0]));
+    assert!((number(&one, "rate_per_s") / number(&two, "rate_per_s") - 1.0).abs() < 1e-6);
     assert!(one["warning"].is_null(), "{one}");
-    assert!(two["warning"].as_str().is_some_and(only_numerical), "{two}");
+    let [known, estimate] = [&one, &two].map(|row| number(row, "ln_rate_error"));
+    assert!((known - estimate).abs() < 1e-3, "{known} and {estimate}");
+    assert!(two["warning"].as_str().is_some_and(is_estimate), "{two}");
     assert_eq!(two["status"], "ok", "{two}");
+}
+
+/// `coefficient u^a v^b` for each entry.
+fn plane(terms: &[(f64, i32, i32)]) -> Vec<Value> {
+    let terms = terms.iter();
+    terms
+        .map(|(coefficient, u, v)| json!({"coefficient": coefficient, "powers": {"u": u, "v": v}}))
+        .collect()
+}
+
+/// Two carbon masses in a well whose two vibrations are coupled by cubic and quartic terms. The
+/// exact rates are from the levels of both states and the integral over real time to its first
+/// decay.
+fn coupled_vibrations() -> Model {
+    Model {
+        coordinates: json!(["u", "v"]),
+        reactant: plane(&[
+            (0.05924, 2, 0),
+            (0.05298, 1, 1),
+            (0.26779, 0, 2),
+            (0.28157, 4, 0),
+            (0.50355, 3, 1),
+            (2.77049, 2, 2),
+            (2.27603, 1, 3),
+            (5.75246, 0, 4),
+            (0.04731, 3, 0),
+            (-0.05152, 2, 1),
+            (-0.2319, 1, 2),
+            (0.03713, 0, 3),
+        ]),
+        product: plane(&[
+            (0.02298, 0, 0),
+            (0.0594, 1, 0),
+            (-0.01011, 0, 1),
+            (0.00163, 2, 0),
+            (0.01622, 1, 1),
+            (0.04029, 0, 2),
+            (0.07391, 4, 0),
+            (0.13218, 3, 1),
+            (0.72722, 2, 2),
+            (0.59743, 1, 3),
+            (1.50995, 0, 4),
+            (-0.01184, 3, 0),
+            (-0.00252, 2, 1),
+            (0.28625, 1, 2),
+            (-0.02102, 0, 3),
+        ]),
+        coupling: vec![constant(1e-5)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[-0.295, 0.044]]),
+    }
+}
+
+/// The instanton is 0.74 times the exact rate, and its error was below 1e-12 without an estimate.
+#[test]
+fn coupled_vibrations_have_the_rate_of_their_levels() {
+    let report = coupled_vibrations().run("coupled", &[12.0; 2], &[385.8, 231.5]);
+    let rows = report["results"].as_array().unwrap();
+    for (row, exact) in rows.iter().zip([16.937, 15.796]) {
+        let away = |row: &Value, key: &str| (number(row, key) - exact).abs();
+        let error = number(row, "ln_rate_error");
+        assert!(away(row, "ln_rate") < error && error < 0.02, "{row}");
+        assert_eq!(row["status"], "ok", "{row}");
+        let beside = &row["coupled_levels"];
+        assert!(
+            number(beside, "ln_instanton_rate_error") > away(beside, "ln_instanton_rate"),
+            "{row}"
+        );
+        assert!(away(beside, "ln_instanton_rate") > 0.2, "{row}");
+        let warning = beside["instanton_warning"].as_str().unwrap();
+        assert!(
+            is_estimate(warning) && !only_numerical(warning),
+            "{warning}"
+        );
+        let largest = "the anharmonic part of the reactant beside the straight line to the hop";
+        assert!(warning.contains(largest), "{warning}");
+    }
+}
+
+/// Two hydrogen masses and a harmonic product. The exact rate is that of the first decay with the
+/// levels of another program in two bases with other centres and frequencies. The return is that of
+/// a wave packet on a grid, 0.65 of the start after 19.1 fs.
+#[test]
+fn a_correlation_function_that_comes_back_later_is_named() {
+    let model = Model {
+        coordinates: json!(["u", "v"]),
+        reactant: plane(&[
+            (0.04936, 2, 0),
+            (0.08459, 0, 2),
+            (0.02378, 1, 1),
+            (0.00893, 3, 0),
+            (0.00971, 2, 1),
+            (0.03989, 4, 0),
+            (0.04557, 2, 2),
+            (0.02278, 0, 4),
+        ]),
+        product: plane(&[
+            (0.06824, 0, 0),
+            (-0.10897, 1, 0),
+            (0.05031, 2, 0),
+            (0.01281, 0, 1),
+            (0.08475, 0, 2),
+            (-0.00871, 1, 1),
+        ]),
+        coupling: vec![constant(4e-4)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[0.577, -0.061]]),
+    };
+    let row = &model.run("coupled-return", &[1.00782503; 2], &[1000.0])["results"][0];
+    let away = (number(row, "ln_rate") - 20.98682).abs();
+    assert!(away < number(row, "ln_rate_error"), "{row}");
+    assert_eq!(row["status"], "ok", "{row}");
+    let beside = &row["coupled_levels"];
+    assert!(
+        (number(beside, "return_time_fs") - 19.0).abs() < 0.3,
+        "{row}"
+    );
+    assert!((number(beside, "return_size") - 0.65).abs() < 0.02, "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    let named = warning.contains("comes back to 0.6") && warning.contains("after 19 fs");
+    assert!(
+        named && warning.contains("the first pass only"),
+        "{warning}"
+    );
+}
+
+/// The product holds the system, so the correlation function of a cold reactant comes back before
+/// it has died out. The row keeps the instanton and says why.
+#[test]
+fn a_correlation_function_that_does_not_die_out_leaves_the_instanton() {
+    let report = coupled_vibrations().run("coupled-cold", &[12.0; 2], &[80.0]);
+    let row = &report["results"][0];
+    let beside = &row["coupled_levels"];
+    assert!(beside["refusal"]["reason"].is_string(), "{row}");
+    assert!(beside["ln_instanton_rate"].is_null(), "{row}");
+    assert!(row["warning"].as_str().is_some_and(is_estimate), "{row}");
+}
+
+/// A light mass and two heavier ones, all three coupled. The exact rate is that of the levels of
+/// another program in two bases with other centres and frequencies, which agree within 1e-5.
+#[test]
+fn three_coupled_vibrations_have_the_rate_of_their_levels() {
+    let terms = |terms: &[(f64, i32, i32, i32)]| -> Vec<Value> {
+        let own = |(own, u, v, w): &(f64, i32, i32, i32)| json!({"coefficient": own, "powers": {"u": u, "v": v, "w": w}});
+        terms.iter().map(own).collect()
+    };
+    let model = Model {
+        coordinates: json!(["u", "v", "w"]),
+        reactant: terms(&[
+            (0.08121, 2, 0, 0),
+            (0.12691, 1, 1, 0),
+            (-0.01315, 1, 0, 1),
+            (0.49265, 0, 2, 0),
+            (0.34321, 0, 1, 1),
+            (0.11707, 0, 0, 2),
+            (0.254, 4, 0, 0),
+            (0.79385, 3, 1, 0),
+            (-0.08226, 3, 0, 1),
+            (3.70185, 2, 2, 0),
+            (2.01827, 2, 1, 1),
+            (0.73896, 2, 0, 2),
+            (4.8155, 1, 3, 0),
+            (2.85577, 1, 2, 1),
+            (0.7967, 1, 1, 2),
+            (-0.11858, 1, 0, 3),
+            (9.34649, 0, 4, 0),
+            (13.02267, 0, 3, 1),
+            (8.97831, 0, 2, 2),
+            (3.09465, 0, 1, 3),
+            (0.5278, 0, 0, 4),
+            (-0.04727, 3, 0, 0),
+            (0.4599, 2, 1, 0),
+            (0.28484, 2, 0, 1),
+            (1.60812, 1, 2, 0),
+            (0.76627, 1, 1, 1),
+            (-0.10486, 1, 0, 2),
+            (1.88869, 0, 3, 0),
+            (1.9631, 0, 2, 1),
+            (1.0185, 0, 1, 2),
+            (0.25213, 0, 0, 3),
+        ]),
+        product: terms(&[
+            (0.04469, 0, 0, 0),
+            (0.01407, 1, 0, 0),
+            (-0.1076, 0, 1, 0),
+            (0.04066, 0, 0, 1),
+            (0.05813, 2, 0, 0),
+            (0.36674, 1, 1, 0),
+            (0.09123, 1, 0, 1),
+            (0.65321, 0, 2, 0),
+            (0.35764, 0, 1, 1),
+            (0.05211, 0, 0, 2),
+        ]),
+        coupling: terms(&[
+            (1e-05, 0, 0, 0),
+            (-4.054e-06, 1, 0, 0),
+            (-6.221e-06, 0, 1, 0),
+            (4.48e-07, 0, 0, 1),
+        ]),
+        minima: json!([[0.0, 0.0, 0.0]]),
+        crossings: json!([[-0.187, 0.171, -0.356]]),
+    };
+    let row = &model.run("three-coupled", &[1.0078, 12.0, 2.0141], &[402.0])["results"][0];
+    let away = |row: &Value, key: &str| (number(row, key) - 15.34067).abs();
+    let error = number(row, "ln_rate_error");
+    assert!(away(row, "ln_rate") < error && error < 0.02, "{row}");
+    let beside = &row["coupled_levels"];
+    assert!(
+        (away(beside, "ln_instanton_rate") - 0.299).abs() < 0.002,
+        "{row}"
+    );
+}
+
+/// An inverted crossing of two coupled coordinates. The reference is from the same two bases.
+#[test]
+fn an_inverted_rate_of_coupled_vibrations_is_that_of_their_levels() {
+    let model = Model {
+        coordinates: json!(["u", "v"]),
+        reactant: plane(&[
+            (0.11606, 2, 0),
+            (0.08191, 1, 1),
+            (0.07812, 0, 2),
+            (1.01865, 4, 0),
+            (1.43785, 3, 1),
+            (1.87868, 2, 2),
+            (0.9678, 1, 3),
+            (0.4615, 0, 4),
+            (-0.36697, 3, 0),
+            (-0.55775, 2, 1),
+            (-0.28751, 1, 2),
+            (-0.08918, 0, 3),
+        ]),
+        product: plane(&[
+            (-0.02754, 0, 0),
+            (0.08641, 1, 0),
+            (0.14194, 0, 1),
+            (0.21636, 2, 0),
+            (-0.27102, 1, 1),
+            (0.08487, 0, 2),
+            (0.45336, 4, 0),
+            (0.63992, 3, 1),
+            (0.83611, 2, 2),
+            (0.43072, 1, 3),
+            (0.20539, 0, 4),
+            (-0.16019, 3, 0),
+            (-0.1889, 2, 1),
+            (0.04649, 1, 2),
+            (0.0182, 0, 3),
+        ]),
+        coupling: plane(&[(1e-05, 0, 0), (1.4754e-05, 1, 0), (-1.4367e-05, 0, 1)]),
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[-0.055, 0.196]]),
+    };
+    let row = &model.run("two-inverted", &[12.0, 15.999], &[743.5])["results"][0];
+    let away = (number(row, "ln_rate") - 19.43165).abs();
+    let error = number(row, "ln_rate_error");
+    assert!(away < error && error < 0.02, "{row}");
+    let integral = number(&row["time_integral"], "rate_per_s").ln();
+    let beside = number(&row["coupled_levels"], "ln_instanton_rate");
+    assert!((beside - integral).abs() < 1e-9, "{row}");
+}
+
+/// The correlation function of the quadratic surfaces at the hop does not die out, so one part of
+/// the estimate is not known. The error of the equations alone would say that the rate is right.
+#[test]
+fn a_row_without_a_part_of_the_estimate_has_no_error() {
+    let model = Model {
+        coordinates: json!(["u", "v"]),
+        reactant: plane(&[
+            (0.04616, 2, 0),
+            (0.00305, 1, 1),
+            (0.06701, 0, 2),
+            (0.04831, 4, 0),
+            (0.00639, 3, 1),
+            (0.14048, 2, 2),
+            (0.00928, 1, 3),
+            (0.10182, 0, 4),
+            (0.0062, 3, 0),
+            (-0.01894, 2, 1),
+            (-0.04431, 1, 2),
+            (-0.02677, 0, 3),
+        ]),
+        product: plane(&[
+            (0.06209, 0, 0),
+            (0.07112, 1, 0),
+            (0.12104, 0, 1),
+            (0.04812, 2, 0),
+            (0.04233, 1, 1),
+            (0.07019, 0, 2),
+        ]),
+        coupling: plane(&[(1e-5, 0, 0), (7.45e-6, 1, 0), (-3.22e-6, 0, 1)]),
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[-0.263, -0.345]]),
+    };
+    let row = &model.run("no-estimate", &[2.0141; 2], &[702.5])["results"][0];
+    let beside = &row["coupled_levels"];
+    assert_eq!(beside["instanton_status"], "approximate", "{row}");
+    assert!(beside["ln_instanton_rate_error"].is_null(), "{row}");
+    let warning = beside["instanton_warning"].as_str().unwrap();
+    assert!(
+        !only_numerical(warning) && !is_estimate(warning),
+        "{warning}"
+    );
+    let missing = "the quadratic surfaces at the hop have no integral over the time that ends";
+    assert!(warning.contains(missing), "{warning}");
 }
 
 /// Quadratic states whose product holds the system, so that the correlation function comes back
@@ -1908,6 +2465,11 @@ fn an_inverted_rate_of_quadratic_states_is_checked_with_the_time_integral() {
     ] {
         let model = with_a_vibration(model, None);
         let row = &model.run(name, &[mass; 2], &[300.0])["results"][0];
+        assert_eq!(row["known_rate"]["source"], "quadratic-states", "{row}");
+        let own = &of_instanton(row);
+        let over = number(own, "rate_per_s") / number(row, "rate_per_s");
+        assert!((over - ratio).abs() < 2e-3, "{row}");
+        let row = own;
         assert_eq!(row["status"], status, "{row}");
         let found = number(row, "harmonic_ratio_to_exact");
         assert!((found - ratio).abs() < 2e-3, "{row}");
@@ -1941,7 +2503,56 @@ fn an_instanton_in_the_rate_is_checked_on_the_line() {
     assert!((on_line - 2.06).abs() < 0.05, "{row}");
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("2.08 times the exact"), "{warning}");
-    assert!(only_numerical(warning), "{warning}");
+    assert!(is_estimate(warning), "{warning}");
+    let least = on_line.ln() * 0.999;
+    assert!(number(row, "ln_rate_error") > least, "{row}");
+}
+
+/// The product has a well behind the crossing and is open only behind a barrier. The levels do not get
+/// there, and at 150 K no instanton says so. The exact rate, from the flux of outgoing waves in both
+/// coordinates, is 3.786e-16 per second, and that of the levels is 3.7e-26. The row has the exact one
+/// unless the outgoing waves are switched off.
+#[test]
+fn the_levels_of_a_product_that_a_barrier_closes_have_no_known_error() {
+    let model = Model {
+        reactant: vec![
+            term(0.097_109_049_962_881_78, "x", 2),
+            term(0.020_268_821_792_537_976, "x", 4),
+        ],
+        product: vec![
+            constant(0.115_642_568_068_292_43),
+            term(-0.243_494_359_678_049_05, "x", 1),
+            term(0.234_151_092_791_765_96, "x", 2),
+            term(-0.065_428_896_466_601_06, "x", 3),
+        ],
+        coupling: vec![constant(1e-5)],
+        minima: json!([[0.0]]),
+        crossings: json!([[0.612_662_674_078_447_9]]),
+        ..Model::shipped()
+    };
+    let mut both = with_a_vibration(model, None);
+    both.product
+        .push(json!({ "coefficient": 0.01, "powers": { "x": 1, "y": 2 } }));
+    let masses = [1.399_869_622_360_485_6, 2.0];
+    let config = states("levels-behind-a-barrier", &both.file(), &masses, &[150.0]);
+    let first = |config: &Path| report(&golden_rule(config, &[]))["results"][0].clone();
+    let row = first(&config);
+    assert_eq!(row["status"], "ok", "{row}");
+    let away = (number(&row, "rate_per_s") / 3.786e-16).ln();
+    assert!(away.abs() < number(&row, "ln_rate_error"), "{away} {row}");
+
+    without_outgoing_waves(&config);
+    let row = first(&config);
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert_eq!(
+        row["coupled_levels"]["instanton_status"], "refused",
+        "{row}"
+    );
+    assert!(row["ln_rate_error"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    let named =
+        "a barrier of 33.7 kcal/mol above the lowest level of the reactant closes the product";
+    assert!(warning.contains(named), "{warning}");
 }
 
 /// The well of the product next to the crossing is open only behind a barrier. The integral over
@@ -2001,9 +2612,10 @@ fn a_crossing_below_that_of_the_file_is_named() {
     }
 }
 
-/// Rounding leaves a coupling of 0 or of 1e-26 at the hop, and neither is a rate.
+/// Rounding leaves a coupling of 0 or of 1e-26 at the hop, and neither is a rate. The outgoing waves
+/// have the coupling at every place.
 #[test]
-fn a_coupling_that_vanishes_at_the_crossing_is_refused() {
+fn a_coupling_that_vanishes_at_the_crossing_has_the_exact_rate() {
     for power in [1, 2] {
         let mut model = Model::shipped();
         model.coordinates = json!(["x", "y"]);
@@ -2015,21 +2627,58 @@ fn a_coupling_that_vanishes_at_the_crossing_is_refused() {
         let name = format!("vanishing-{power}");
         let config = states(&name, &model.file(), &[12.0, 1.0], &[600.0]);
         let output = golden_rule(&config, &[]);
-        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(output.status.code(), Some(0));
         let row = &report(&output)["results"][0];
-        assert!(row["rate_per_s"].is_null(), "{row}");
-        let reason = row["refusal"]["reason"].as_str().unwrap();
-        assert!(
-            reason.contains("over the width of the reactant"),
-            "{reason}"
-        );
+        assert!(row["refusal"].is_null(), "{row}");
+        has_no_coupling_at_the_hop(row);
+        if power == 1 {
+            let exact = exact_rate_beside_a_line(0.1, 1.0, 600.0);
+            let away = number(row, "ln_rate") - exact.ln();
+            assert!(away.abs() < number(row, "ln_rate_error"), "{exact}: {row}");
+        }
     }
 }
 
+fn has_no_coupling_at_the_hop(row: &Value) {
+    assert_eq!(row["known_rate"]["source"], "outgoing-waves", "{row}");
+    let instanton = &row["known_rate"]["instanton"];
+    assert!(instanton["ln_rate"].is_null(), "{row}");
+    let reason = instanton["refusal"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("over the width of the reactant"),
+        "{reason}"
+    );
+}
+
+/// The exact rate with the coupling `1e-3 y` and an energy `stiffness y^2` in both states, from
+/// one coordinate. A quantum `w` of `y` goes in or out: the rate is `1e-6 / (2 m w)` times the sum
+/// of `n + 1` times the rate to a product `w` higher and `n` times that to one `w` lower, with the
+/// mean `n` of the quanta.
+fn exact_rate_beside_a_line(stiffness: f64, mass: f64, temperature: f64) -> f64 {
+    const AMU: f64 = 1_822.888_486;
+    const HARTREE_IN_KELVIN: f64 = 315_775.024_8;
+    let quantum = (2.0 * stiffness / (mass * AMU)).sqrt();
+    let mean = 1.0 / (quantum * HARTREE_IN_KELVIN / temperature).exp_m1();
+    let rate = |change: f64| {
+        let mut model = Model::shipped();
+        model.reactant = vec![term(0.1, "x", 2)];
+        model.product = vec![constant(0.06 + change), term(-0.04, "x", 1)];
+        model.coupling = vec![constant(1.0)];
+        model.minima = json!([[0.0]]);
+        model.crossings = json!([[-0.2 + (0.04 + 10.0 * (0.06 + change)).sqrt()]]);
+        let name = format!("one-quantum-{change}-{temperature}");
+        let report = model.run(&name, &[12.0], &[temperature]);
+        number(&report["results"][0], "exact_rate_per_s")
+    };
+    1e-6 / (2.0 * mass * AMU * quantum) * ((mean + 1.0) * rate(quantum) + mean * rate(-quantum))
+}
+
 /// The coupling is zero in a plane that is tilted against the coordinates. Rounding then leaves
-/// exactly zero on one mesh and 1e-19 on another one, which is no change of the path.
+/// exactly zero on one mesh and 1e-19 on another one, which is no change of the path. The instanton
+/// is refused for the coupling then, and the row has the exact rate.
 #[test]
-fn a_coupling_that_vanishes_in_a_tilted_plane_is_refused_for_the_coupling() {
+fn a_coupling_that_vanishes_in_a_tilted_plane_has_the_exact_rate() {
+    let exact = [600.0, 300.0].map(|own| exact_rate_beside_a_line(0.13, 12.0, own).ln());
     let mixed = |coefficient: f64| json!({"coefficient": coefficient, "powers": {"x": 1, "y": 1}});
     for tilt in [0.0457_f64, 0.0971, 0.2513, 0.3027] {
         let (sin, cos) = tilt.sin_cos();
@@ -2074,12 +2723,10 @@ fn a_coupling_that_vanishes_in_a_tilted_plane_is_refused_for_the_coupling() {
             &[600.0, 300.0],
         );
         let report = report(&golden_rule(&config, &[]));
-        for row in report["results"].as_array().unwrap() {
-            let reason = row["refusal"]["reason"].as_str().unwrap();
-            assert!(
-                reason.contains("over the width of the reactant"),
-                "{tilt}: {reason}"
-            );
+        for (row, exact) in report["results"].as_array().unwrap().iter().zip(exact) {
+            has_no_coupling_at_the_hop(row);
+            let away = number(row, "ln_rate") - exact;
+            assert!(away.abs() < number(row, "ln_rate_error"), "{exact}: {row}");
         }
     }
 }
@@ -2231,9 +2878,9 @@ fn a_temperature_too_low_for_the_product_is_an_error_that_names_it() {
 
 /// A stiff well with a second coordinate that takes no part. Steepest descent fails for a crossing
 /// 0.05 quanta above the bottom and holds for one 3 quanta above it. The first ratio is that of
-/// the exact rate in one coordinate.
+/// the exact rate in one coordinate, which is the rate of the row.
 #[test]
-fn a_crossing_low_in_a_well_of_two_coordinates_is_approximate() {
+fn a_crossing_low_in_a_well_of_two_coordinates_has_the_rate_of_one() {
     let model = |stretch: f64, height: f64, slope: f64, crossing: f64| Model {
         coordinates: json!(["x", "y"]),
         reactant: vec![term(stretch, "x", 2), term(0.0030511858799175825, "y", 2)],
@@ -2254,10 +2901,17 @@ fn a_crossing_low_in_a_well_of_two_coordinates_is_approximate() {
         0.06310414066491205,
     );
     let row = &low.run("low-crossing", &[1.00783; 2], &[300.0])["results"][0];
-    assert_eq!(row["status"], "approximate", "{row}");
+    assert_eq!(row["status"], "ok", "{row}");
+    assert!(row["warning"].is_null(), "{row}");
+    let known = &row["known_rate"];
+    assert_eq!(known["source"], "one-coordinate", "{row}");
+    let instanton = &known["instanton"];
+    assert_eq!(instanton["status"], "approximate", "{row}");
+    let ratio = number(instanton, "rate_per_s") / number(row, "rate_per_s");
+    assert!((ratio - 9.064).abs() < 0.01, "{row}");
     let on_line = |row: &Value| number(&row["paths"][0], "instanton_over_exact_on_line");
     assert!((on_line(row) - 9.064).abs() < 0.01, "{row}");
-    let warning = row["warning"].as_str().unwrap();
+    let warning = instanton["warning"].as_str().unwrap();
     assert!(warning.contains("9.06 times the exact"), "{warning}");
 
     // The product has half the slope of the reactant at the crossing, downwards.
@@ -2276,10 +2930,265 @@ fn a_crossing_low_in_a_well_of_two_coordinates_is_approximate() {
     assert!(row["warning"].is_null(), "{row}");
 }
 
+/// Two coordinates whose product is open behind a well of its own. The levels of the reactant are
+/// far above the pass, and still a part of the system comes back.
+fn open_behind_a_well() -> Model {
+    let mixed = |coefficient: f64, x: i32, y: i32| json!({"coefficient": coefficient, "powers": {"x": x, "y": y}});
+    Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![
+            term(1.6562542175859536, "x", 2),
+            term(0.9552356455468405, "x", 4),
+            term(0.04628543608041675, "y", 2),
+        ],
+        product: vec![
+            constant(0.01421930283967535),
+            term(-0.07746062882664681, "x", 1),
+            term(0.05912804084220163, "x", 2),
+            term(-0.01143543698187077, "x", 3),
+            term(0.04628543608041675, "y", 2),
+            mixed(-0.08336689053014608, 1, 1),
+            term(0.02015461924855508, "y", 1),
+            mixed(0.015438519184222779, 2, 2),
+        ],
+        coupling: vec![constant(1e-05)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[0.0730704679105127, 0.0]]),
+    }
+}
+
+const MASSES_BEHIND_A_WELL: [f64; 2] = [14.173106160684275, 1.591101633550407];
+
+/// The exact rate is that of a separate program, which follows the packets `D |n>` in the product
+/// over the time on a grid in the axes of the file.
+#[test]
+fn an_open_product_that_sends_a_part_back_has_the_exact_rate() {
+    let model = open_behind_a_well();
+    let report = model.run("waves-back", &MASSES_BEHIND_A_WELL, &[300.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["known_rate"]["source"], "outgoing-waves", "{row}");
+    assert!((number(row, "ln_rate") - 18.8321).abs() < 1e-3, "{row}");
+    let error = number(row, "ln_rate_error");
+    assert!((1e-3..0.01).contains(&error), "{row}");
+    let instanton = number(&row["known_rate"]["instanton"], "rate_per_s");
+    assert!(instanton / number(row, "rate_per_s") > 1.2, "{row}");
+    assert!(row["outgoing_waves"]["refusal"].is_null(), "{row}");
+}
+
+/// A third vibration that is the same in both states changes nothing.
+#[test]
+fn a_vibration_of_its_own_leaves_the_rate_of_the_outgoing_waves() {
+    let mut model = open_behind_a_well();
+    model.coordinates = json!(["x", "y", "z"]);
+    for state in [&mut model.reactant, &mut model.product] {
+        state.push(term(0.02, "z", 2));
+    }
+    model.minima = json!([[0.0, 0.0, 0.0]]);
+    model.crossings = json!([[0.0730704679105127, 0.0, 0.0]]);
+    let [x, y] = MASSES_BEHIND_A_WELL;
+    let report = model.run("waves-beside", &[x, y, 2.0], &[300.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["known_rate"]["source"], "outgoing-waves", "{row}");
+    assert!((number(row, "ln_rate") - 18.8321).abs() < 1e-3, "{row}");
+}
+
+fn without_outgoing_waves(config: &Path) {
+    let text = std::fs::read_to_string(config).unwrap();
+    let text = text.replace("[model.states]", "outgoing_waves = false\n[model.states]");
+    std::fs::write(config, text).unwrap();
+}
+
+/// Without the outgoing waves the row has the instanton, and says what nothing has looked at.
+#[test]
+fn outgoing_waves_can_be_switched_off() {
+    let model = open_behind_a_well();
+    let config = states("waves-off", &model.file(), &MASSES_BEHIND_A_WELL, &[300.0]);
+    without_outgoing_waves(&config);
+    let row = &report(&golden_rule(&config, &[]))["results"][0];
+    assert!(row["known_rate"].is_null(), "{row}");
+    assert!(row["outgoing_waves"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("outgoing_waves is off"), "{warning}");
+}
+
+/// The shipped states with a second vibration, turned by 35 degrees in mass-weighted coordinates.
+/// Every term is coupled then, and the rate is that of the one coordinate.
+#[test]
+fn turned_states_have_the_exact_rate_of_their_one_coordinate() {
+    let own = Model::shipped().run("waves-one", &[12.0], &[600.0, 300.0]);
+    let (sin, cos) = 35.0_f64.to_radians().sin_cos();
+    let turned = |terms: &[Value], stretch: f64| -> Vec<Value> {
+        // `x = cos u - sin v / 2` and `y = sin u + cos v / 2` for masses of 12 and 3.
+        let mut powers = std::collections::BTreeMap::<(i32, i32), f64>::new();
+        let parts = terms.iter().map(|term| {
+            let power = term["powers"]["x"].as_i64().unwrap_or(0) as i32;
+            (number(term, "coefficient"), [cos, -0.5 * sin], power)
+        });
+        for (coefficient, [u, v], power) in parts.chain([(stretch, [sin, 0.5 * cos], 2)]) {
+            let mut ways = 1.0;
+            for k in 0..=power {
+                *powers.entry((power - k, k)).or_default() +=
+                    coefficient * ways * u.powi(power - k) * v.powi(k);
+                ways *= f64::from(power - k) / f64::from(k + 1);
+            }
+        }
+        let term = |((i, j), coefficient): ((i32, i32), f64)| {
+            let mut powers = json!({"u": i, "v": j});
+            powers
+                .as_object_mut()
+                .unwrap()
+                .retain(|_, power| *power != 0);
+            json!({"coefficient": coefficient, "powers": powers})
+        };
+        powers.into_iter().map(term).collect()
+    };
+    let one = Model::shipped();
+    let place = |x: f64| json!([[cos * x, -2.0 * sin * x]]);
+    let two = Model {
+        coordinates: json!(["u", "v"]),
+        reactant: turned(&one.reactant, 0.1),
+        product: turned(&one.product, 0.1),
+        coupling: turned(&one.coupling, 0.0),
+        minima: place(0.0),
+        crossings: place(0.45),
+    };
+    let two = two.run("waves-turned", &[12.0, 3.0], &[600.0, 300.0]);
+    let rows = |report: &Value| report["results"].as_array().unwrap().clone();
+    for (own, row) in rows(&own).iter().zip(rows(&two)) {
+        assert_eq!(row["known_rate"]["source"], "outgoing-waves", "{row}");
+        let away = (number(&row, "rate_per_s") / number(own, "exact_rate_per_s")).ln();
+        assert!(away.abs() < number(&row, "ln_rate_error"), "{away} {row}");
+    }
+}
+
+/// Three coupled coordinates whose product turns up again behind the crossing. It has a way out.
+fn three_that_turn_up_again() -> Model {
+    let mixed = |coefficient: f64, own: [&str; 2], powers: [i32; 2]| json!({"coefficient": coefficient, "powers": {own[0]: powers[0], own[1]: powers[1]}});
+    Model {
+        coordinates: json!(["x", "y", "z"]),
+        reactant: vec![
+            term(0.030100793924321915, "x", 2),
+            term(0.004576634758438668, "x", 4),
+            term(0.06530826595067207, "y", 2),
+            mixed(0.03168954927468188, ["x", "y"], [1, 1]),
+            term(0.05933194890230445, "z", 2),
+            mixed(0.019339423939966495, ["x", "z"], [1, 1]),
+            mixed(-0.009589986263578806, ["y", "z"], [1, 1]),
+        ],
+        product: vec![
+            constant(0.1192154373333689),
+            term(-0.17540345404014107, "x", 1),
+            term(0.08376076825241198, "x", 2),
+            term(-0.012672366391342199, "x", 3),
+            term(0.06530826595067207, "y", 2),
+            mixed(0.01725469662830838, ["x", "y"], [1, 1]),
+            term(0.006109715695633428, "y", 1),
+            mixed(0.05199944693964723, ["x", "y"], [2, 2]),
+            term(0.05933194890230445, "z", 2),
+            mixed(-0.012452149644067703, ["x", "z"], [1, 1]),
+            term(-0.003792560307686864, "z", 1),
+            mixed(0.009687297650038486, ["x", "z"], [2, 2]),
+        ],
+        coupling: vec![constant(1e-05)],
+        minima: json!([[0.0, 0.0, 0.0]]),
+        crossings: json!([[0.8395890065163981, 0.0, 0.0]]),
+    }
+}
+
+const MASSES_OF_THREE: [f64; 3] = [3.036992351229932, 3.0271683583421933, 1.3145298606513802];
+
+/// The exact rate is that of a separate program on a grid. The one of the first pass is 1.33 times it.
+#[test]
+fn three_coordinates_that_send_a_part_back_have_the_exact_rate() {
+    let model = three_that_turn_up_again();
+    let report = model.run("three-waves", &MASSES_OF_THREE, &[300.0]);
+    let row = &report["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["known_rate"]["source"], "outgoing-waves", "{row}");
+    assert!((number(row, "ln_rate") - 2.3759).abs() < 1e-3, "{row}");
+    assert!(
+        (1e-3..0.01).contains(&number(row, "ln_rate_error")),
+        "{row}"
+    );
+}
+
+/// Without the outgoing waves nothing shows how far the rate is off, and the row says that a part of
+/// the system comes back.
+#[test]
+fn an_open_product_in_three_coordinates_that_turns_up_again_is_marked() {
+    let first_pass = |name: &str, model: &Model| {
+        let config = states(name, &model.file(), &MASSES_OF_THREE, &[300.0]);
+        without_outgoing_waves(&config);
+        report(&golden_rule(&config, &[]))["results"][0].clone()
+    };
+    let mut model = three_that_turn_up_again();
+    let row = &first_pass("three-come-back", &model);
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(row["ln_rate_error"].is_null(), "{row}");
+    assert!((number(row, "ln_rate") - 2.3759) > 0.2, "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("turns up again behind the crossing"),
+        "{warning}"
+    );
+
+    // Without the terms that bring the product up again it falls for good.
+    let falls =
+        |own: &Value| !["{\"x\":2}", "{\"x\":3}"].contains(&own["powers"].to_string().as_str());
+    model.product.retain(falls);
+    let warning = &first_pass("three-fall", &model)["warning"];
+    let warning = warning.as_str().unwrap_or_default();
+    assert!(!warning.contains("turns up again behind"), "{warning}");
+}
+
+/// A product that holds the system has no way out, so the row keeps what it had.
+#[test]
+fn a_product_without_a_way_out_has_no_outgoing_waves() {
+    let mut model = open_behind_a_well();
+    model.product.push(term(0.5, "x", 4));
+    let report = model.run("waves-bound", &MASSES_BEHIND_A_WELL, &[300.0]);
+    let row = &report["results"][0];
+    assert_ne!(row["known_rate"]["source"], "outgoing-waves", "{row}");
+    let reason = row["outgoing_waves"]["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("no way out"), "{reason}");
+}
+
+/// Two coupled coordinates and quadratic states. The rate is that of the first pass from the levels
+/// of both states on a grid in two coordinates, by a program of its own.
+#[test]
+fn coupled_quadratic_states_have_the_rate_of_their_first_pass() {
+    let mixed = |coefficient: f64| json!({"coefficient": coefficient, "powers": {"x": 1, "y": 1}});
+    let model = Model {
+        coordinates: json!(["x", "y"]),
+        reactant: vec![
+            term(0.2320762705071706, "x", 2),
+            term(0.17134570514836353, "y", 2),
+            mixed(0.03361443525102352),
+        ],
+        product: vec![
+            constant(0.025607225155915216),
+            term(-0.11178611477864292, "x", 1),
+            term(0.07260120762182988, "y", 1),
+            term(0.23273850120302808, "x", 2),
+            term(0.15902432195289506, "y", 2),
+            mixed(-0.08645932000543248),
+        ],
+        coupling: vec![constant(4e-4)],
+        minima: json!([[0.0, 0.0]]),
+        crossings: json!([[0.16139887143307424, -0.13805503474284295]]),
+    };
+    let row = &model.run("coupled-quadratic", &[2.01410178, 12.0], &[1000.0])["results"][0];
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["known_rate"]["source"], "quadratic-states", "{row}");
+    let ratio = number(row, "rate_per_s") / 1.3427e11;
+    assert!((ratio - 1.0).abs() < 0.02, "{row}");
+}
+
 /// Three wells of deuterium and a product that is bound. The ratios are those of a sum over the
 /// levels of a program of its own.
 #[test]
-fn a_rate_into_a_bound_product_is_compared_with_its_levels() {
+fn a_rate_into_a_bound_product_is_that_of_its_levels() {
     let model = Model {
         coordinates: json!(["x"]),
         reactant: vec![
@@ -2308,19 +3217,27 @@ fn a_rate_into_a_bound_product_is_compared_with_its_levels() {
         ]),
     };
     let row = &model.run("three-wells-bound", &[2.01410178], &[300.0])["results"][0];
-    assert_eq!(row["status"], "approximate", "{row}");
+    assert_eq!(row["status"], "ok", "{row}");
+    let known = &row["known_rate"];
+    assert_eq!(known["source"], "levels", "{row}");
+    let instanton = &known["instanton"];
+    assert_eq!(instanton["status"], "approximate", "{row}");
+    let ratio = number(instanton, "rate_per_s") / number(row, "rate_per_s");
+    assert!((ratio - 2.04).abs() < 0.02, "{row}");
+    let error = 1.1_f64.ln() + (2.110_f64 / 2.026).ln();
+    assert!((number(row, "ln_rate_error") - error).abs() < 0.01, "{row}");
     assert!(row["exact_rate_per_s"].is_null(), "{row}");
     let ratios = row["level_average"]["ratios"].as_array().unwrap();
     for (ratio, own) in ratios.iter().zip([2.03, 2.04, 2.11]) {
         assert!((ratio.as_f64().unwrap() - own).abs() < 0.02, "{row}");
     }
-    let warning = row["warning"].as_str().unwrap();
+    let warning = instanton["warning"].as_str().unwrap();
     assert!(
         warning.contains("2.11 times the golden-rule sum"),
         "{warning}"
     );
     assert!(
-        (number(row, "ln_rate_error") - 2.11_f64.ln()).abs() < 0.01,
+        (number(instanton, "ln_rate_error") - 2.11_f64.ln()).abs() < 0.01,
         "{row}"
     );
 }

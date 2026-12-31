@@ -3503,7 +3503,10 @@ impl Molecule {
             straight_levels: None,
             reach,
             state_sum: None,
+            known_rate: None,
             level_average: None,
+            coupled_levels: None,
+            outgoing_waves: None,
             wall_seconds: started.elapsed().as_secs_f64(),
         };
         let record = GoldenRecord {
@@ -6901,7 +6904,7 @@ impl<'a> Channel<'a> {
     /// good, so it stays until its rate is too large by [`LARGEST_EXCESS`]. With engines this is
     /// not known without both paths. `exp(beta |E_product - E_reactant|)` with the lowest levels `E`
     /// is about the largest excess, so the path has the shift from where this is the limit.
-    fn product_shift(&self, beta: f64) -> Option<f64> {
+    pub(super) fn product_shift(&self, beta: f64) -> Option<f64> {
         let known = |shifts: &Vec<(f64, Option<f64>)>| {
             let mut shifts = shifts.iter();
             shifts.find(|(own, _)| *own == beta).map(|(_, own)| *own)

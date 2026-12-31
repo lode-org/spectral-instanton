@@ -1,0 +1,1 @@
+A `golden-rule` row with three or more coordinates is `approximate` without an error when its open product turns up again behind the crossing. A part of the system then comes back, and the rate of the first pass could be `ok` and 1.33 times too high beside an error of 3 %. The mark also takes the `ok` from rates that are right.

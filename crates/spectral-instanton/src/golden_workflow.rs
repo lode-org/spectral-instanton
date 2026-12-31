@@ -17,6 +17,7 @@ mod bound_to_bound;
 mod bound_to_free;
 mod bridge;
 mod correlation;
+mod coupled_levels;
 mod crossing_point;
 mod diabatic;
 mod effective;
@@ -26,14 +27,17 @@ mod flat_seam;
 mod fourth_order;
 mod harmonic_orders;
 mod input_range;
+mod known_rate;
 mod line_check;
 mod line_integral;
 mod line_paths;
 mod lowest_levels;
+mod lowest_pass;
 mod miss;
 mod molecule;
 mod near_line;
 mod on_line;
+mod outgoing_waves;
 mod noise;
 mod reach;
 mod real_time;
@@ -67,6 +71,8 @@ use crate::workflow::{
 pub use crate::diabatic_states::bridged::BridgedStatesConfig;
 pub use crate::diabatic_states::StatesConfig;
 pub use bound_to_bound::LevelAverage;
+pub use coupled_levels::CoupledLevelsRecord;
+pub use outgoing_waves::OutgoingWavesRecord;
 pub use bridge::{BridgeConfig, BridgeErrors, BridgeRecord, BridgeSummary, BridgeSurfaceConfig};
 use bridge::Bridged;
 pub use crossing_point::{CrossingEnergyRecord, CrossingPointSummary, CrossingThermalRecord};
@@ -76,6 +82,8 @@ pub use diabatic::{BranchRecord, CrossingSummary, PathRecord, StatesSummary, Wel
 pub use fixed_energy::EnergyRecord;
 pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
+use known_rate::KnownRate;
+use outgoing_waves::ByWaves;
 pub use molecule::{
     ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource,
     StraightLevelsRecord, SurfaceFitRecord, SurfacesConfig,
@@ -176,6 +184,10 @@ pub enum ModelConfig {
         /// a potlibc surface.
         masses_amu: Vec<f64>,
         states: StatesConfig,
+        /// Whether the exact golden-rule rate is looked for when the states from a file have two
+        /// or three coupled coordinates. It is without this key.
+        #[serde(default)]
+        outgoing_waves: Option<bool>,
     },
     /// Two states without a coupling of their own, and a third one that both couple to.
     Bridge(BridgeConfig),
@@ -388,6 +400,18 @@ impl ModelConfig {
         }
     }
 
+    /// Whether two or three coupled coordinates from a file have their rate from the outgoing waves.
+    fn has_waves(&self) -> bool {
+        let is_off = matches!(
+            self,
+            Self::Diabatic {
+                outgoing_waves: Some(false),
+                ..
+            }
+        );
+        !is_off
+    }
+
     /// The model and its coupling in atomic units. The file of diabatic states has a coupling
     /// of its own, as has a bridge, and the one here is 1. That of a potlibc surface is the one at
     /// the crossing point.
@@ -397,13 +421,20 @@ impl ModelConfig {
             Self::Diabatic {
                 ref masses_amu,
                 states: StatesConfig::Potlibc(ref states),
+                outgoing_waves,
             } => {
+                if outgoing_waves.is_some() {
+                    return Err(SiError::value(
+                        "outgoing_waves is for states from a file, not for a potlibc surface",
+                    ));
+                }
                 let (molecule, coupling) = Molecule::of_states(masses_amu, states)?;
                 return Ok((Model::Molecule(Box::new(molecule)), coupling));
             }
             Self::Diabatic {
                 ref masses_amu,
                 ref states,
+                ..
             } => {
                 let model = Diabatic::read(masses_amu, states)?;
                 return Ok((Model::Diabatic(Box::new(model)), 1.0));
@@ -790,10 +821,21 @@ pub struct GoldenRecord {
     /// Where it has a rate, that is the rate of the row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_sum: Option<StateSumRecord>,
-    /// For states in one coordinate whose product is bound, the rate over the average over its
-    /// levels.
+    /// Where the rate of the row comes from, when it is better than the instanton.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known_rate: Option<KnownRateRecord>,
+    /// For states in one coordinate whose product is bound, the instanton rate over the average
+    /// over its levels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level_average: Option<LevelAverage>,
+    /// For states in two or three coupled coordinates, the rate from the levels of both. Where it
+    /// has no refusal, that is the rate of the row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coupled_levels: Option<CoupledLevelsRecord>,
+    /// For states in two or three coupled coordinates with a product that is open, how the exact rate from
+    /// the outgoing waves was found, or why there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_waves: Option<OutgoingWavesRecord>,
     pub wall_seconds: f64,
 }
 
@@ -834,6 +876,19 @@ impl GoldenRecord {
     }
 }
 
+/// A rate that takes the place of the instanton, because it is known for the states of a file.
+#[derive(Clone, Debug, Serialize)]
+pub struct KnownRateRecord {
+    /// `one-coordinate` for the exact rate in the only coordinate that differs between the states,
+    /// `outgoing-waves` for the exact rate of two or three coupled coordinates into an open product,
+    /// `quadratic-states` for the integral of the correlation function over its first pass, and
+    /// `levels` for the average over the levels of a bound product.
+    pub source: &'static str,
+    /// The path and the other numbers of the row belong to it. It is refused in a row that has only
+    /// the exact rate.
+    pub instanton: InstantonRecord,
+}
+
 /// The sum over quantum states in a row, or why it has none.
 #[derive(Clone, Debug, Serialize)]
 pub struct StateSumRecord {
@@ -846,7 +901,7 @@ pub struct StateSumRecord {
     pub instanton: Option<InstantonRecord>,
 }
 
-/// What a row without the sum has.
+/// What a row has without the rate that takes its place.
 #[derive(Clone, Debug, Serialize)]
 pub struct InstantonRecord {
     pub status: &'static str,
@@ -857,7 +912,54 @@ pub struct InstantonRecord {
     pub refusal: Option<Refusal>,
 }
 
+/// [`GoldenRecord::target_met`] of a row that has the field and prints `error`.
+fn in_target(field: Option<bool>, error: Option<f64>) -> Option<bool> {
+    field.map(|_| error.is_some_and(|error| error <= std::f64::consts::LN_2))
+}
+
 impl GoldenRecord {
+    fn instanton(&self) -> InstantonRecord {
+        InstantonRecord {
+            status: self.status,
+            rate_per_s: self.rate_per_s,
+            ln_rate: self.ln_rate,
+            ln_rate_error: self.ln_rate_error,
+            warning: self.warning.clone(),
+            refusal: self.refusal.clone(),
+        }
+    }
+
+    /// Puts a rate that is known in the place of the instanton. `closed` says why neither of
+    /// them is the rate into a product that a barrier closes, and `further` is about both too.
+    fn with_known_rate(
+        self,
+        known: KnownRate,
+        closed: Option<String>,
+        further: Option<String>,
+    ) -> Self {
+        let rate = exp_certified(known.ln_rate);
+        let ln_rate_error = closed.is_none().then_some(known.error);
+        Self {
+            status: match closed {
+                None => "ok",
+                Some(_) => "approximate",
+            },
+            refusal: None,
+            rate_per_s: Some(rate),
+            ln_rate: Some(known.ln_rate),
+            ln_rate_error,
+            target_met: in_target(self.target_met, ln_rate_error),
+            ratio_to_classical: self.classical_rate_per_s.map(|classical| rate / classical),
+            warning: joined(closed.into_iter().chain(further)),
+            known_rate: Some(KnownRateRecord {
+                source: known.source,
+                instanton: self.instanton(),
+            }),
+            ..self
+        }
+        .with_a_number()
+    }
+
     /// Puts the sum over quantum states in the place of the instanton. A sum without a rate
     /// leaves the row as it is. A rate with the warning of a wide bend of the reactant has no
     /// error. One of `light` atoms over the harmonic partition function of the reactant is not sure
@@ -906,23 +1008,14 @@ impl GoldenRecord {
             rate_per_s: Some(rate),
             ln_rate: Some(sum.ln_rate),
             ln_rate_error,
-            target_met: self
-                .target_met
-                .map(|_| ln_rate_error.is_some_and(|error| error <= std::f64::consts::LN_2)),
+            target_met: in_target(self.target_met, ln_rate_error),
             ratio_to_classical: self.classical_rate_per_s.map(|classical| rate / classical),
             warning,
             refusal: None,
             state_sum: Some(StateSumRecord {
                 sum: Some(sum),
                 refusal: None,
-                instanton: Some(InstantonRecord {
-                    status: self.status,
-                    rate_per_s: self.rate_per_s,
-                    ln_rate: self.ln_rate,
-                    ln_rate_error: self.ln_rate_error,
-                    warning: self.warning,
-                    refusal: self.refusal,
-                }),
+                instanton: Some(self.instanton()),
             }),
             wall_seconds,
             ..self
@@ -1225,7 +1318,10 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         target_met: None,
         reach: None,
         state_sum: None,
+        known_rate: None,
         level_average: None,
+        coupled_levels: None,
+        outgoing_waves: None,
         wall_seconds: started.elapsed().as_secs_f64(),
     }
     .with_a_number()
@@ -1235,6 +1331,7 @@ fn thermal_rows(
     model: &Model,
     temperatures: &[f64],
     coupling: f64,
+    with_waves: bool,
 ) -> Result<GoldenResults, SiError> {
     let kelvin = temperatures.iter().copied();
     Ok(match model {
@@ -1255,7 +1352,8 @@ fn thermal_rows(
                 .collect(),
         ),
         Model::Diabatic(model) => {
-            GoldenResults::Temperatures(kelvin.map(|at| model.thermal_row(at)).collect())
+            let waves = ByWaves::new(model, temperatures, with_waves);
+            GoldenResults::Temperatures(kelvin.map(|at| model.thermal_row(at, &waves)).collect())
         }
         Model::Bridge(model) => {
             GoldenResults::BridgeTemperatures(kelvin.map(|at| model.thermal_row(at)).collect())
@@ -1306,9 +1404,10 @@ pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
         .energies
         .map(|energies| energy_rows(&model, config.at_energies(energies), coupling))
         .transpose()?;
+    let with_waves = config.model.has_waves();
     let thermal = scales
         .temperatures
-        .map(|temperatures| thermal_rows(&model, temperatures, coupling))
+        .map(|temperatures| thermal_rows(&model, temperatures, coupling, with_waves))
         .transpose()?;
     let energy_reference = at_energies.as_ref().map(|_| model.energy_reference());
     let (results, averages) = match (at_energies, thermal) {
@@ -1439,15 +1538,25 @@ impl Table {
         };
         let mut table = Self { columns, rows };
         if let GoldenResults::Temperatures(records) = results {
-            let beside = |row: &GoldenRecord| match (&row.level_mean, &row.straight_levels) {
-                (Some(mean), _) => Some(mean.ln_instanton_rate),
-                (_, Some(levels)) if levels.refusal.is_none() => Some(levels.ln_instanton_rate),
-                _ => None,
+            let beside = |row: &GoldenRecord| {
+                let coupled = row.coupled_levels.as_ref();
+                match (&row.level_mean, coupled, &row.straight_levels) {
+                    (Some(mean), _, _) => Some(mean.ln_instanton_rate),
+                    (_, Some(own), _) if own.refusal.is_some() => Some(row.ln_rate),
+                    (_, Some(own), _) => Some(own.ln_instanton_rate),
+                    (_, _, Some(own)) if own.refusal.is_none() => Some(own.ln_instanton_rate),
+                    _ => None,
+                }
             };
-            if records.iter().any(|row| beside(row).is_some()) {
+            let any_known = records.iter().any(|row| row.known_rate.is_some());
+            if any_known || records.iter().any(|row| beside(row).is_some()) {
                 table.columns.push("ln_instanton_rate");
                 for (cells, record) in table.rows.iter_mut().zip(records) {
-                    cells.push(optional(beside(record).flatten()));
+                    let instanton = match &record.known_rate {
+                        Some(known) => known.instanton.ln_rate,
+                        None => beside(record).unwrap_or(record.ln_rate.filter(|_| any_known)),
+                    };
+                    cells.push(optional(instanton));
                 }
             }
         }
@@ -1545,6 +1654,37 @@ mod tests {
         };
         let found = on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |error| *error);
         (found.ok(), solved)
+    }
+
+    #[test]
+    fn a_known_rate_meets_the_target_by_the_error_that_the_row_prints() {
+        let bath = SpinBoson::debye(20, 0.02, 5e-4, 0.01).unwrap();
+        let instanton = GoldenRecord {
+            target_met: Some(true),
+            ..row(&bath, 300.0, 1e-4)
+        };
+        let met = |row: &GoldenRecord, error: f64, closed: Option<&str>| {
+            let known = KnownRate {
+                source: "levels",
+                ln_rate: 20.0,
+                error,
+                is_exact: false,
+            };
+            let row = (row.clone()).with_known_rate(known, closed.map(str::to_string), None);
+            (row.status, row.ln_rate_error, row.target_met)
+        };
+        let closed = Some("a barrier closes the product");
+        assert_eq!(met(&instanton, 0.1, None), ("ok", Some(0.1), Some(true)));
+        assert_eq!(met(&instanton, 0.7, None), ("ok", Some(0.7), Some(false)));
+        assert_eq!(
+            met(&instanton, 0.1, closed),
+            ("approximate", None, Some(false))
+        );
+        let without_the_field = GoldenRecord {
+            target_met: None,
+            ..instanton
+        };
+        assert_eq!(met(&without_the_field, 0.1, None).2, None);
     }
 
     #[test]

@@ -4626,12 +4626,16 @@ impl Molecule {
         let largest = factors()
             .map(|solved| solved.fourth_orders)
             .max_by(|a, b| a.ln_error.total_cmp(&b.ln_error));
-        warnings.extend(fourth_order::warning(
-            &self.fourth_orders,
-            largest,
-            coldest,
-            has_error,
-        ));
+        // The integral over all angles has every order.
+        let harmonic = |solved: &Solved| !solved.near_line.over_all_angles;
+        if factors().next().is_none() || factors().any(harmonic) {
+            warnings.extend(fourth_order::warning(
+                &self.fourth_orders,
+                largest,
+                coldest,
+                has_error,
+            ));
+        }
         if total.unknown_error {
             warnings.push(match self.unmeasured_noise() {
                 Some(error) => format!(

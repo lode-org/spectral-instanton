@@ -1451,6 +1451,23 @@ mod tests {
         }
     }
 
+    /// The farther the crossing is from the structure, the less the files show of it.
+    #[test]
+    fn a_file_far_from_the_crossing_gives_no_error() {
+        let turn = (-0.4_f64).acos();
+        let at = |oo: f64, more: f64| peroxide([1.83, oo, 1.83], [1.75, 1.75], turn + more);
+        let mut with_error = [0, 0];
+        for more in [0.05, 0.1, 0.2, 0.3, 0.4, 0.5] {
+            let row = rate("far", &at(2.74, 0.0), &at(CROSSED.0, more));
+            let warning = row.warning.unwrap_or_default();
+            let is_known = !warning.contains("so the rate has no error");
+            assert_eq!(row.ln_rate_error.is_some(), is_known, "{more} {warning}");
+            assert!(is_known || row.status == "approximate", "{more} {warning}");
+            with_error[usize::from(is_known)] += 1;
+        }
+        assert!(with_error.iter().all(|rows| *rows > 0), "{with_error:?}");
+    }
+
     /// The turn is on top of its barrier, and the stretched bonds hide it from the Hessian.
     #[test]
     fn a_file_that_hides_its_minimum_has_a_rate_with_a_wide_error() {

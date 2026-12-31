@@ -1193,6 +1193,12 @@ impl Found {
         }
     }
 
+    /// Whether the point behind the structure is so far from it that the error cannot be trusted
+    /// to hold what the surface there leaves out.
+    fn is_too_far(&self, beta: f64) -> bool {
+        matches!(self, Self::Behind { .. }) && self.log_error(beta) > valence::LARGEST_ERROR
+    }
+
     fn point(&self) -> Option<&StationaryPoint> {
         match self {
             Self::Behind { point, .. } => Some(point),
@@ -1207,9 +1213,14 @@ impl Found {
             Self::Behind { point, .. } if error > ln_certified(DOUBTFUL_FACTOR) => format!(
                 "the structure of {name} is not optimized well enough: {place} is {:.3} angstrom \
                  away, and what the gradients and the Hessians of the files leave open there can \
-                 change the rate by a factor of {:.1}",
+                 change the rate by a factor of {:.1}{}",
                 point.moved_angstrom,
-                exp_certified(error)
+                exp_certified(error),
+                if self.is_too_far(beta) {
+                    " or more, so the rate has no error"
+                } else {
+                    ""
+                }
             ),
             Self::Hidden(vibrations) => {
                 let known = match vibrations {
@@ -2170,9 +2181,13 @@ impl Molecule {
     }
 
     /// Error of the logarithm of the rate from structures of files that are not optimized well,
-    /// infinite where the points behind them are not known.
+    /// infinite where the points behind them are not known well enough for one.
     fn file_error(&self, beta: f64) -> f64 {
-        self.found.iter().map(|found| found.log_error(beta)).sum()
+        let known = |found: &Found| match found {
+            _ if found.is_too_far(beta) => f64::INFINITY,
+            _ => found.log_error(beta),
+        };
+        self.found.iter().map(known).sum()
     }
 
     /// Whether the structures or their bends make the rate only approximate.

@@ -1288,6 +1288,19 @@ impl GoldenRecord {
             warning: joined(row.warning.into_iter().chain([warning])),
             ..row
         };
+        let was_known = self
+            .ln_rate_error
+            .is_some_and(|own| own <= valence::LARGEST_ERROR);
+        let checked = |row: Self| match row.ln_rate_error {
+            Some(error) if was_known && error > valence::LARGEST_ERROR => approximate(
+                row,
+                "the crossing is not harmonic in the lengths of the bonds, or another place \
+                 of it has a part of the rate that is not sure, and the error of the rate \
+                 is above a factor of 2"
+                    .to_string(),
+            ),
+            _ => row,
+        };
         match places {
             OtherPlaces::Counted(found) => {
                 let factor = found.ln_factor.unwrap_or(0.0);
@@ -1296,9 +1309,6 @@ impl GoldenRecord {
                     0.0 => rate,
                     _ => rate.map(|rate| rate * exp_certified(factor)),
                 };
-                let was_known = self
-                    .ln_rate_error
-                    .is_some_and(|own| own <= valence::LARGEST_ERROR);
                 let row = Self {
                     rate_per_s: scaled(self.rate_per_s),
                     classical_rate_per_s: scaled(self.classical_rate_per_s),
@@ -1314,14 +1324,7 @@ impl GoldenRecord {
                          the lengths of the bonds, so the error of the rate is not known"
                             .to_string(),
                     ),
-                    Some(error) if was_known && error > valence::LARGEST_ERROR => approximate(
-                        row,
-                        "the crossing is not harmonic in the lengths of the bonds, or another place \
-                         of it has a part of the rate that is not sure, and the error of the rate \
-                         is above a factor of 2"
-                            .to_string(),
-                    ),
-                    _ => row,
+                    _ => checked(row),
                 };
                 let row = match found.ln_factor {
                     Some(_) => row,
@@ -1334,11 +1337,11 @@ impl GoldenRecord {
             }
             OtherPlaces::Seen(found, missed) => {
                 let row = match self.ln_rate_error {
-                    Some(error) if missed <= error => Self {
+                    Some(error) if missed <= error => checked(Self {
                         ln_rate_error: Some(error + missed),
                         ln_rate_range: wider(0.0, Some(missed)),
                         ..self
-                    },
+                    }),
                     _ => {
                         let warning = format!(
                             "the quadratic surfaces cross again where the bonds have other lengths, \
@@ -1676,6 +1679,31 @@ mod tests {
             .other_places(BETA, &OwnBend::default())
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn a_file_whose_error_grows_above_a_factor_of_two_is_approximate() {
+        let mut files = molecule(Arc::new(well), once, [CROSSED, BOTTOM[1], BOTTOM[2]]);
+        files.engines = None;
+        for (missed, status) in [(0.1, "ok"), (0.4, "approximate")] {
+            let (row, _) = files.from_the_minimum(1_000.0, COUPLING, true);
+            assert_eq!(row.status, "ok", "{:?}", row.warning);
+            let row = GoldenRecord {
+                ln_rate_error: Some(0.5),
+                ..row
+            };
+            let places = OtherPlacesRecord {
+                ln_factor: None,
+                ln_error: None,
+                places: Vec::new(),
+            };
+            let row = row.with_other_places(OtherPlaces::Seen(places, missed));
+            assert_eq!(
+                (row.status, row.ln_rate_error),
+                (status, Some(0.5 + missed))
+            );
+            assert_eq!(row.warning.is_some(), status != "ok");
+        }
     }
 
     #[test]

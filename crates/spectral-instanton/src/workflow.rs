@@ -2664,7 +2664,7 @@ fn run_generic_monitored<P: Pes + Send>(
     let geometry = settled.as_ref().unwrap_or(geometry);
     let atoms = orbit_atoms(config, geometry);
     let free = free_coordinates(&config.system, geometry);
-    match &free {
+    let sides = match &free {
         None => run_rows(
             config,
             command,
@@ -2702,7 +2702,7 @@ fn run_generic_monitored<P: Pes + Send>(
                 OrbitFile::sample(pes.surface, &atoms, saddle_energy, kelvin, &whole)
             },
         ),
-    }
+    };
     anharmonic::attach(config, command, geometry, pes, report, |pes| {
         monitor(pes).failure
     });
@@ -2751,7 +2751,7 @@ fn run_generic_monitored<P: Pes + Send>(
     let given = |energy| reactant_level::Level::of_reactants(energy, 0.0);
     let known = (config.reactant_level_hartree.map(given))
         .or_else(|| found.map(|reaction| reaction.lowest_level(saddle_energy)));
-    let level = reactant_level::highest(known, &report.results);
+    let level = reactant_level::highest(known, sides);
     if let Some(level) = level {
         let system = cold_system(config, geometry, free.as_ref(), saddle_energy);
         match &free {
@@ -2930,7 +2930,7 @@ fn run_rows<P: Pes>(
         Option<&FreeCoordinates>,
     ) -> Result<ProductError, SiError>,
     sample: impl Fn(&mut P, f64, &CosineOrbit<'_>) -> Result<(OrbitFile, u64), SiError>,
-) {
+) -> Option<resonance::Sides> {
     // The noise that shows in the products also leaves the saddle uncertain.
     let mut step_error =
         |system: &ColdSystem<'_>, beta: f64, products: Differenced<'_>, calls: u64, free| {
@@ -2955,7 +2955,7 @@ fn run_rows<P: Pes>(
                 Instant::now(),
             ));
         }
-        return;
+        return None;
     }
     let system = cold_system(config, geometry, free, saddle_energy);
     let noise = match config.strictness {
@@ -3939,7 +3939,7 @@ fn run_rows<P: Pes>(
         report,
         &mut monitor,
     );
-    resonance::check(config, pes, &system, report, &mut monitor);
+    let sides = resonance::check(config, pes, &system, report, &mut monitor);
     coupling::measure(config, pes, &system, &coupled, report, &mut monitor);
     let coordinates = geometry.coordinates_bohr.len();
     for row in &mut report.results {
@@ -3953,6 +3953,7 @@ fn run_rows<P: Pes>(
         report,
         |pes| monitor(pes).failure,
     );
+    sides
 }
 
 /// Integrate the rate of `record` over the soft bend, and return the calls of the

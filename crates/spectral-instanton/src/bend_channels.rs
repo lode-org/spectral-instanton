@@ -241,14 +241,12 @@ pub(crate) struct BendPath {
 type RatesOnPath = (BendPath, Result<Vec<ChannelRate>, SiError>);
 
 /// The path and the rates over it at each of the `betas` that is below the crossover
-/// temperature, in their order. `None` where the saddle has no degenerate bend or no
-/// `beta` is that cold.
+/// temperature, in their order. `None` where the saddle has no degenerate bend.
 pub(crate) fn rates_along_path<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
     betas: &[f64],
 ) -> Result<Option<RatesOnPath>, SiError> {
-    let beta = betas.iter().copied().fold(0.0, f64::max);
     let motion = system_motion(system)?;
     let saddle = cbe::saddle_modes(pes, system.x_ts, system.masses, motion)?;
     let mut order: Vec<usize> = (0..saddle.values.len()).collect();
@@ -262,9 +260,8 @@ pub(crate) fn rates_along_path<P: Pes>(
         return Err(SiError::runtime("the saddle has no unstable mode"));
     }
     let crossover = 2.0 * PI / (-values[0]).sqrt();
-    if beta <= crossover {
-        return Ok(None);
-    }
+    // The levels at both ends are asked for above the crossover temperature too.
+    let beta = betas.iter().copied().fold(crossover, f64::max);
     let pair = [vector(first), vector(first + 1)];
     let bend = values[first].sqrt();
     let mut walker = Walker {
@@ -310,6 +307,9 @@ pub(crate) fn rates_along_path<P: Pes>(
         others,
     };
     let below: Vec<f64> = betas.iter().copied().filter(|b| *b > crossover).collect();
+    if below.is_empty() {
+        return Ok(Some((found, Ok(Vec::new()))));
+    }
     let mut rates = channel_rates(&found, &below);
     let certain = (rates.as_ref()).is_ok_and(|r| r.iter().all(|r| r.share < NO_RESONANCE));
     if !certain && path.iter().any(|point| point.place.is_some()) {

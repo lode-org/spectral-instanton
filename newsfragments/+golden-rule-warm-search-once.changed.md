@@ -1,0 +1,1 @@
+``golden-rule`` takes fewer calls for a molecule with engines whose path is hard to find or is not found. Only one mesh goes on to higher temperatures, and the finer ones are searched at the temperature of the row alone. A row whose way back from a higher temperature works only on a finer mesh is now refused. The refusal says how many meshes and higher temperatures were tried.

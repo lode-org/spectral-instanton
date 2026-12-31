@@ -785,12 +785,12 @@ fn quieter_rate<P: Pes>(
     let first = find(&mut taken)?;
     let (target, curvature) = (taken.ln_kappa_target, taken.curvature);
     let other = curvature == ColdCurvature::Interpolated && !taken.noisy_forces;
-    if !(other && first.bar - first.orbit_bar > LARGE_NOISE) {
+    if !(other && first.solver_bar() - first.orbit_bar > LARGE_NOISE) {
         return Ok((first, target));
     }
     options.curvature = ColdCurvature::Surface;
     Ok(match find(&mut options) {
-        Ok(second) if second.bar < first.bar => (second, options.ln_kappa_target),
+        Ok(second) if second.solver_bar() < first.solver_bar() => (second, options.ln_kappa_target),
         _ => (first, target),
     })
 }

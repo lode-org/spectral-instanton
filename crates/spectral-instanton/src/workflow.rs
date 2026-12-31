@@ -871,9 +871,11 @@ fn above_target(
     }
     let products = parts.products.unwrap_or(0.0);
     let energies = parts.energies.unwrap_or(0.0);
+    let unstable = parts.unstable_mode.unwrap_or(0.0);
     // A rate is refused above the target, except for what the noise of the
     // products adds to the determinant.
     let jump = parts.force_jump.unwrap_or(0.0);
+    let others = jump.max(energies).max(products);
     let soft = parts.soft_direction.unwrap_or(0.0);
     let steady = parts.force_error.unwrap_or(0.0);
     let added = parts.added_after_the_check();
@@ -888,10 +890,15 @@ fn above_target(
              target"
                 .to_string()
         }
-        Some(RateFormula::Gaussian) if steady > jump.max(energies).max(products) => format!(
+        Some(RateFormula::Gaussian) if steady > others.max(unstable) => format!(
             "the forces are not quite the derivatives of the energy, which leaves an estimated \
              error of {steady:.1e}, added after the target was checked. A tighter limit of the \
              self-consistent field makes it smaller, and a smaller target does not"
+        ),
+        Some(RateFormula::Gaussian) if unstable > others => format!(
+            "the orbit's own unstable mode responds strongly to what the time steps of the \
+             determinant leave of the curvature, an estimated error of {unstable:.1e}, which is \
+             added after the target was checked. The bar of this row holds the error"
         ),
         Some(RateFormula::Gaussian) if jump >= energies && jump >= products && jump > 0.0 => {
             format!(
@@ -1281,6 +1288,11 @@ pub struct StoppingBar {
     /// with the direct determinant.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interpolation: Option<f64>,
+    /// Estimated error of `ln κ` from the orbit's own unstable mode: what it makes of
+    /// the curvature that the time steps of the determinant leave out. Absent where it
+    /// responds no more than the other modes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unstable_mode: Option<f64>,
     /// Estimated error of `ln κ` from products that are not the derivatives of the forces,
     /// and from what noisy forces leave of the distance to the saddle. `None`
     /// where it is not estimated.
@@ -1314,7 +1326,7 @@ pub struct StoppingBar {
     pub force_error_refusal: Option<String>,
     /// Whether `total` is at most the target. It can be more in a row that has
     /// a rate, because the target does not limit these errors:
-    /// [`Self::products`], [`Self::energies`], [`Self::force_jump`],
+    /// [`Self::unstable_mode`], [`Self::products`], [`Self::energies`], [`Self::force_jump`],
     /// [`Self::soft_direction`], [`Self::force_error`], that of noisy forces in the
     /// determinant, and that of the integral over a soft mode.
     pub target_met: Option<bool>,
@@ -1381,6 +1393,7 @@ impl StoppingBar {
     /// The errors the solver did not know when it checked the target.
     fn added_after_the_check(&self) -> f64 {
         [
+            self.unstable_mode,
             self.products,
             self.energies,
             self.force_jump,
@@ -1806,6 +1819,7 @@ fn run_surface(
                             orbit: Some(rate.orbit_bar),
                             roundoff: Some(rate.roundoff_bar),
                             symmetry: Some(rate.symmetry_bar),
+                            unstable_mode: rate.unstable_bar,
                             products: Some(0.0),
                             ..StoppingBar::default()
                         },
@@ -4455,6 +4469,7 @@ impl FirstRate {
     }
 
     /// Whether `other` has a smaller bar, with every part known, and agrees with this rate.
+    /// The part of the orbit's unstable mode does not count for the size.
     fn is_improved_by(&self, other: &RateRecord) -> bool {
         let rate = |row: &RateRecord| {
             let bar = &row.stopping_bar;
@@ -4467,7 +4482,10 @@ impl FirstRate {
             return false;
         };
         let first = self.record.ln_kappa.zip(self.record.stopping_bar.total);
-        first.is_none_or(|(before, wide)| bar < wide && (value - before).abs() <= bar + wide)
+        let own = |row: &RateRecord| row.stopping_bar.unstable_mode.unwrap_or(0.0);
+        first.is_none_or(|(before, wide)| {
+            bar - own(other) < wide - own(&self.record) && (value - before).abs() <= bar + wide
+        })
     }
 }
 
@@ -4543,6 +4561,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
             orbit: Some(rate.orbit_bar),
             roundoff: Some(rate.roundoff_bar),
             symmetry: Some(rate.symmetry_bar),
+            unstable_mode: rate.unstable_bar,
             energies: rate.energy_bar,
             force_noise: rate.measured_noise.map(|noise| noise.size),
             force_noise_allowed: rate.measured_noise.map(|noise| noise.allowed),
@@ -4870,6 +4889,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                 "bar_force_error",
                 "bend_bar_energies",
                 "internal_rotation_bar_energies",
+                "bar_unstable_mode",
             ]),
         )
         .map_err(|error| SiError::runtime(format!("serialize CSV header: {error}")))?;
@@ -5077,6 +5097,7 @@ fn render_csv(report: &WorkflowReport) -> Result<String, SiError> {
                     number(row.stopping_bar.force_error),
                     number(integrated.bar.energies),
                     number(turn.integrated.bar.energies),
+                    number(row.stopping_bar.unstable_mode),
                 ]),
             )
             .map_err(|error| SiError::runtime(format!("serialize CSV row: {error}")))?;
@@ -9077,7 +9098,9 @@ mod tests {
             let value = row.ln_kappa.expect("a rate");
             let bar = row.stopping_bar.total.expect("a bar");
             assert!((value - exact).abs() <= bar, "{value} {exact} {bar:e}");
-            assert!(bar < 3.0e-3, "{bar:e}");
+            // The time steps make the rest smaller, and this part is only told.
+            let rest = bar - row.stopping_bar.unstable_mode.unwrap_or(0.0);
+            assert!(rest < 3.0e-3 && bar < 6.0e-3, "{bar:e} {rest:e}");
         }
     }
 
@@ -9272,6 +9295,22 @@ mod tests {
         assert!(forces(kept) > forces(first));
         let reason = kept.stopping_bar.shorter_step.as_ref().expect("a reason");
         assert!(reason.starts_with("is refused: "), "{reason}");
+
+        // The part of the orbit's unstable mode decides nothing between the two.
+        let with = |numerical: f64, unstable: f64| {
+            let mut row = first.clone();
+            row.stopping_bar.total = Some(numerical + unstable);
+            row.stopping_bar.unstable_mode = Some(unstable);
+            row
+        };
+        let before = FirstRate {
+            record: with(1.0e-3, 0.0),
+            solved: None,
+            orbit: None,
+            orbit_file: None,
+        };
+        assert!(before.is_improved_by(&with(1.0e-4, 1.0e-2)));
+        assert!(!before.is_improved_by(&with(2.0e-3, 0.0)));
 
         // The step became shorter within the first try, and that is no second one.
         let row = &rows(&[424.1], 0.0116, [0.0226, 2.41e-4, 0.0], true)[0];
@@ -10220,11 +10259,11 @@ mod tests {
         let mut lines = csv.lines();
         assert_eq!(
             lines.next().expect("header"),
-            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,reactant_level_bar_stiff_modes,soft_direction_ratio,soft_direction_shift,soft_direction_bar,soft_direction_refusal,bar_soft_direction,further_hill_recommended,further_hill_loss,further_hill_bar,further_hill_into_well_ln_kappa,further_hill_ln_kappa,further_hill_note,bar_force_error,bend_bar_energies,internal_rotation_bar_energies"
+            "system,command,strictness,kb_convention,temperature_k,status,ln_kappa,bar_total,bar_continuum_estimate,bar_determinant,bar_orbit,bar_roundoff,bar_symmetry,forces,solver_force_requests,hvps,saddle_hvps,orbit_hvps,determinant_hvps,action,log_determinant,phase,rotation,stable_modes,cosines,gp_true_energy_calls,gp_true_gradient_calls,gp_true_hessian_calls,gp_hessians,gp_predictions,gp_fits,gp_observations,refusal_kind,refusal_reason,git_sha,blas,formula,bend_integrated_ln_kappa,bend_integrated_bar,bend_bar_gaussian,bend_bar_beads,bend_bar_radial,bend_bar_angular,bend_bar_cut,bend_bar_coordinate,gaussian_orbit,gaussian_ln_kappa,gaussian_bar,gaussian_morse_index,straight_orbit_morse_index,soft_eigenvalue,bend_refusal,exact_hvps,internal_rotation_ln_kappa,internal_rotation_bar,internal_rotation_bar_gaussian,internal_rotation_bar_beads,internal_rotation_bar_angle,internal_rotation_bar_coordinate,internal_rotation_bar_winding,internal_rotation_gaussian_orbit,internal_rotation_gaussian_ln_kappa,internal_rotation_gaussian_bar,internal_rotation_saddle_orbit_morse_index,internal_rotation_symmetry_number,internal_rotation_action_range,internal_rotation_exchange,internal_rotation_refusal,bar_products,hessians,target,target_met,bar_force_jump,recommended,recommended_ln_kappa,recommended_bar,recommended_reason,uniform_ln_kappa,uniform_bar,uniform_bar_next_order,uniform_bar_continuation,uniform_bar_orbits,uniform_bar_numerical,uniform_bar_zero_point_push,uniform_zero_point_push,uniform_refusal,temperature_ratio,plain_refusal_kind,plain_refusal_reason,bend_estimate_shift,bend_estimate_refusal,total_forces,total_hvps,total_hessians,total_gradient_equivalents,warning,reactant_level_hartree,reactant_level_bar_hartree,reactant_level_mean_energy_hartree,reactant_level_spread_hartree,reactant_level_shift,reactant_level_bar_threshold,reactant_level_bar_orbits,reactant_level_bar_level,reactant_level_bar_first_order,reactant_level_refusal,charge,charge_note,bar_energies,force_noise,force_noise_allowed,uniform_bar_soft_modes,reactant_level_bar_stiff_modes,soft_direction_ratio,soft_direction_shift,soft_direction_bar,soft_direction_refusal,bar_soft_direction,further_hill_recommended,further_hill_loss,further_hill_bar,further_hill_into_well_ln_kappa,further_hill_ln_kappa,further_hill_note,bar_force_error,bend_bar_energies,internal_rotation_bar_energies,bar_unstable_mode"
         );
         assert_eq!(
             lines.next().expect("ok row"),
-            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,,,,,,,,,,,,,,,,",
+            "toy,rate,production,codata2018,150,ok,1.25000000000000000e0,5.00000000000000000e-1,7.50000000000000000e-1,2.50000000000000000e-1,-1.50000000000000000e0,0.00000000000000000e0,1.25000000000000000e0,8,4,2,1,1,0,-1.50000000000000000e0,5.00000000000000000e-1,2.50000000000000000e-1,1.25000000000000000e0,5.00000000000000000e-1,12,3,4,5,5,6,7,8,,,0,test,gaussian,1.25000000000000000e0,,,,,,,,,,,,,,,2,,,,,,,,,,,,,,,,0.00000000000000000e0,5,0.0001,false,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,5.00000000000000000e-1,2.50000000000000000e-1,,,,,,,,,,,,,,,,,",
         );
         assert!(lines.next().is_none());
         let json = render(&accepted_report, OutputFormat::Json).expect("ok json");
@@ -10649,6 +10688,7 @@ mod tests {
                     bar.orbit,
                     bar.roundoff,
                     bar.symmetry,
+                    bar.unstable_mode,
                     bar.energies,
                 ];
                 let own: f64 = own.into_iter().flatten().sum();
@@ -10823,6 +10863,7 @@ mod tests {
                 force_error: None,
                 force_error_refusal: None,
                 interpolation: None,
+                unstable_mode: None,
                 energies: None,
                 target_met: Some(false),
                 above_target: Some("the bar is above the target".to_string()),
@@ -11767,7 +11808,9 @@ mod tests {
         let orbit = row.stopping_bar.orbit.expect("orbit bar");
         let roundoff = row.stopping_bar.roundoff.expect("roundoff bar");
         let symmetry = row.stopping_bar.symmetry.expect("symmetry bar");
-        assert_eq!(total, determinant + orbit + roundoff + symmetry);
+        let unstable = row.stopping_bar.unstable_mode.unwrap_or(0.0);
+        let limited = determinant + orbit + roundoff + symmetry;
+        assert_eq!(total, crate::bound::add_bar(limited, unstable));
         assert!(orbit > crate::action_tolerance());
         assert!(roundoff > 0.0);
         assert_eq!(symmetry, 0.0);
@@ -11797,8 +11840,10 @@ mod tests {
         let orbit = record.stopping_bar.orbit.expect("orbit bar");
         let roundoff = record.stopping_bar.roundoff.expect("roundoff bar");
         let symmetry = record.stopping_bar.symmetry.expect("symmetry bar");
+        let unstable = record.stopping_bar.unstable_mode.unwrap_or(0.0);
         assert!(symmetry > 0.0);
-        assert_eq!(total, determinant + orbit + roundoff + symmetry);
+        let limited = determinant + orbit + roundoff + symmetry;
+        assert_eq!(total, crate::bound::add_bar(limited, unstable));
         assert_ne!(total, determinant + orbit + roundoff);
     }
 
@@ -11993,9 +12038,10 @@ mod tests {
                 };
                 let bar = &noisy.stopping_bar;
                 let total = bar.total.expect("bar");
+                let limited = total - bar.unstable_mode.unwrap_or(0.0);
                 assert!(
-                    total <= target + crate::sector_det::PRODUCT_NOISE_LIMIT,
-                    "{total}"
+                    limited <= target + crate::sector_det::PRODUCT_NOISE_LIMIT,
+                    "{limited}"
                 );
                 assert_eq!(bar.target_met, Some(total <= target));
                 if total <= target {
@@ -12005,7 +12051,8 @@ mod tests {
                 }
                 assert!((noisy.ln_kappa.expect("rate") - exact).abs() <= total);
                 let reason = bar.above_target.as_ref().expect("a reason");
-                assert!(reason.contains("noisy"), "{reason}");
+                let of_noise = reason.contains("noisy");
+                assert!(of_noise || reason.contains("unstable mode"), "{reason}");
                 missed += 1;
             }
             // A target that has room for the noise is met.
@@ -12747,6 +12794,18 @@ mod tests {
             "{reason}"
         );
 
+        let mut bar = StoppingBar {
+            total: Some(4.1e-4),
+            unstable_mode: Some(3.2e-4),
+            energies: Some(1.0e-5),
+            ..StoppingBar::default()
+        };
+        bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
+        assert_eq!(bar.target_met, Some(false));
+        let reason = bar.above_target.expect("a reason");
+        assert!(reason.contains("unstable mode responds"), "{reason}");
+        assert!(reason.contains("error of 3.2e-4"), "{reason}");
+
         let (bar, _) = shown(RateFormula::BendIntegrated, 3e-4);
         let reason = bar.above_target.expect("a reason");
         assert!(reason.contains("soft mode"), "{reason}");
@@ -12816,7 +12875,9 @@ mod tests {
             let orbit = row.stopping_bar.orbit.expect("orbit bar");
             let roundoff = row.stopping_bar.roundoff.expect("roundoff bar");
             let symmetry = row.stopping_bar.symmetry.expect("symmetry bar");
-            assert_eq!(total, determinant + orbit + roundoff + symmetry);
+            let unstable = row.stopping_bar.unstable_mode.unwrap_or(0.0);
+            let sum = determinant + orbit + roundoff + symmetry + unstable;
+            assert!((total - sum).abs() < 1.0e-12 * sum, "{total:e} {sum:e}");
             assert!(row.evaluations.saddle_hvps > 0);
             assert!(row.evaluations.orbit_hvps > 0);
             assert!(row.evaluations.determinant_hvps > 0);
@@ -12832,5 +12893,63 @@ mod tests {
             production.results[0].stopping_bar.orbit,
             certified.results[0].stopping_bar.orbit
         );
+    }
+
+    /// Where both leave a large error, the row names the larger one.
+    #[test]
+    fn the_larger_of_the_force_error_and_the_unstable_mode_is_the_reason() {
+        let reason = |force_error, unstable_mode| {
+            let mut bar = StoppingBar {
+                total: Some(6.7e-4),
+                force_error: Some(force_error),
+                unstable_mode: Some(unstable_mode),
+                ..StoppingBar::default()
+            };
+            bar.compare(1e-4, Some(RateFormula::Gaussian), "ok");
+            assert_eq!((bar.total, bar.target_met), (Some(6.7e-4), Some(false)));
+            bar.above_target.expect("a reason")
+        };
+
+        let forces = reason(3.2e-4, 2.6e-4);
+        assert!(forces.contains("derivatives of the energy"), "{forces}");
+        assert!(forces.contains("error of 3.2e-4"), "{forces}");
+        assert!(!forces.contains("unstable mode"), "{forces}");
+
+        let mode = reason(2.6e-4, 3.2e-4);
+        assert!(mode.contains("unstable mode responds"), "{mode}");
+        assert!(mode.contains("error of 3.2e-4"), "{mode}");
+        assert!(!mode.contains("derivatives of the energy"), "{mode}");
+    }
+
+    /// The part of the orbit's unstable mode is added after the target was checked. Where
+    /// it takes the bar above the target, the row keeps its rate and says why.
+    #[test]
+    fn a_rate_above_the_target_for_the_unstable_mode_is_kept_and_says_so() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                schema_version = 1
+                temperatures = [50.0]
+                uniform = false
+                [system]
+                name = "Eckart"
+                [pes]
+                kind = "eckart"
+                opacity = 12.0
+                crossover_temperature = 300.0
+            "#,
+        )
+        .expect("config");
+        let report = execute(&config, WorkflowCommand::Rate).expect("Eckart rate");
+        let row = &report.results[0];
+        let bar = &row.stopping_bar;
+        let (total, unstable) = (
+            bar.total.expect("a bar"),
+            bar.unstable_mode.expect("a part"),
+        );
+        assert!(row.status == UNCERTAIN && row.ln_kappa.is_some());
+        assert!(total > 1.0e-4 && total - unstable <= 1.0e-4, "{bar:?}");
+        assert_eq!(bar.target_met, Some(false));
+        let reason = bar.above_target.as_deref().expect("a reason");
+        assert!(reason.contains("unstable mode"), "{reason}");
     }
 }

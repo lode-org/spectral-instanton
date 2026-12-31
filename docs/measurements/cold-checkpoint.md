@@ -190,6 +190,7 @@ length in bytes as `u64`, and then one entry for each part.
 | 3 | `force_noise` | `size`, `allowed` and `target`, each `f64` |
 | 4 | `measured_noise` | as tag 3 |
 | 5 | `from_saddle` | one `f64` |
+| 7 | `unstable_bar` | one `f64` |
 
 The writer stores every part that it knows, also an empty one. So an empty value
 says that the rate has no such part, and a missing tag says that the part was
@@ -205,6 +206,11 @@ look as if nothing were left out of its `bar`. Tags 2, 3 and 4 only name what
 
 A rate without tag 5 comes back with zero. Then an integral over a soft motion can count
 a jump of the energy between the orbit and the saddle twice, and its bar is too wide.
+
+Without tag 7 the `bar` of a rate by shooting leaves out what the orbit's own unstable
+mode adds, and nothing in the file says how much that is. The prefix reader refuses such
+a rate. Resume keeps the refusals in front of the first one and solves that station and
+all later ones again, at their full cost.
 
 A tag that the reader doesn't know is refused with its number, because the rate
 could depend on it. A repeated tag, an entry that does not fit the list, and a

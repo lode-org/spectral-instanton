@@ -1,0 +1,5 @@
+The error bar of a cold rate now holds a jump of the second derivative in the short time where the orbit moves. A mode that lives only there was made of too few waves, or was not counted although it responds more than the mean curvature. In a test with such orbits, 33 of 1,216 determinants had an error outside their bar, and now 1 of 1,792, by 2 %. Bars there are wider for it, by a fifth in the middle and more than four times in one of ten.
+
+The motion along the orbit, which is unstable, can respond a hundred times as much as the other motions. Its part is the new field `stopping_bar.unstable_mode` and the CSV column `bar_unstable_mode`. It starts no further calls and refuses no rate, and `stopping_bar.above_target` says so where it takes the bar above the target. On a smooth barrier it is small.
+
+A checkpoint of cold rates keeps this part, and so do the resumed rates. The error bars in files of earlier versions leave it out. `cold_ladder_resume` solves such rates again, and `read_cold_ladder_checkpoint` refuses the file.

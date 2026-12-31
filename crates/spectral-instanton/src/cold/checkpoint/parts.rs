@@ -20,12 +20,14 @@ const ENERGY_BAR: u8 = 2;
 const FORCE_NOISE: u8 = 3;
 const MEASURED_NOISE: u8 = 4;
 const FROM_SADDLE: u8 = 5;
-const KNOWN: [u8; 5] = [
+const UNSTABLE_BAR: u8 = 7;
+const KNOWN: [u8; 6] = [
     PRODUCT_CHANGE,
     ENERGY_BAR,
     FORCE_NOISE,
     MEASURED_NOISE,
     FROM_SADDLE,
+    UNSTABLE_BAR,
 ];
 
 /// First byte of [`PRODUCT_CHANGE`]: a number follows, or why there is none.
@@ -45,6 +47,7 @@ pub(in crate::cold) fn write(rate: &ColdRate) -> Vec<u8> {
         force_noise,
         measured_noise,
         from_saddle,
+        unstable_bar,
         // No part of the rate, and too large for the file.
         at_nodes: _,
         // In the body of both formats, before the parts. The prefix file refuses
@@ -108,6 +111,8 @@ pub(in crate::cold) fn write(rate: &ColdRate) -> Vec<u8> {
     put(&mut out, FORCE_NOISE, &noise_bytes(*force_noise));
     put(&mut out, MEASURED_NOISE, &noise_bytes(*measured_noise));
     put(&mut out, FROM_SADDLE, &number_bytes(&[*from_saddle]));
+    let unstable = number_bytes(unstable_bar.as_slice());
+    put(&mut out, UNSTABLE_BAR, &unstable);
     out
 }
 
@@ -180,6 +185,12 @@ impl<'a> Parts<'a> {
             .map(|(_, value)| *value)
     }
 
+    /// Whether the file says what the orbit's own unstable mode adds to the bar. The bar
+    /// of a rate by shooting is too small where it does not.
+    pub(in crate::cold) fn has_unstable_bar(&self) -> bool {
+        self.get(UNSTABLE_BAR).is_some()
+    }
+
     /// Gives `rate` its parts. Without the one for its products `bar` can leave
     /// out an error of unknown size, and the rate says so.
     pub(in crate::cold) fn give_to(&self, rate: &mut ColdRate) -> Result<(), SiError> {
@@ -196,6 +207,7 @@ impl<'a> Parts<'a> {
         rate.measured_noise = noise_from(self.get(MEASURED_NOISE))?;
         // Without it an integral beside the orbit counts a jump of the energy twice.
         rate.from_saddle = numbers(self.get(FROM_SADDLE))?.map_or(0.0, |[size]| size);
+        rate.unstable_bar = numbers(self.get(UNSTABLE_BAR))?.map(|[size]| size);
         Ok(())
     }
 }
@@ -259,6 +271,18 @@ pub(in crate::cold) mod tests {
         rate.force_noise = Some(noise(1.0e-7));
         rate.measured_noise = Some(noise(3.0e-8));
         rate.from_saddle = -7.5e-7;
+        rate.unstable_bar = Some(2.5e-6);
+    }
+
+    /// `parts` as a version wrote them that did not know that one.
+    pub(in crate::cold) fn without_unstable_bar(parts: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (tag, value) in Parts::read(parts).expect("parts").0 {
+            if tag != UNSTABLE_BAR {
+                put(&mut out, tag, value);
+            }
+        }
+        out
     }
 
     /// A value whose tag is `tag`.

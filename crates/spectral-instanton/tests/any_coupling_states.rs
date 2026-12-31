@@ -515,6 +515,66 @@ fn a_low_barrier_of_many_modes_has_its_exact_rate_inside_the_error() {
     }
 }
 
+/// A well whose crossing is less than 2 `k_B T` above its bottom, with an open product. At a weak
+/// coupling the harmonic formula for the sharp top made the rate 83 times too low. The exact rates
+/// are the exact golden rule, and the decay of each level of the well with both states on a grid.
+#[test]
+fn a_weak_coupling_over_a_low_barrier_has_its_golden_rule() {
+    let term = |coefficient: f64, power: i32| {
+        json!({
+            "coefficient": coefficient,
+            "powers": if power == 0 { json!({}) } else { json!({ "x": power }) },
+        })
+    };
+    let file = json!({
+        "coordinates": ["x"],
+        "states": [
+            {
+                "name": "well",
+                "energy_hartree": [
+                    term(0.11885891010023655, 2),
+                    term(0.0008723372288064898, 3),
+                    term(0.02139460381804258, 4),
+                ],
+                "minima_bohr": [[0.0]],
+            },
+            {
+                "name": "open",
+                "energy_hartree": [
+                    term(0.016154789470816, 0),
+                    term(0.09074835303338352, 1),
+                    term(0.006431447528180779, 2),
+                    term(0.01432503216779149, 3),
+                ],
+            },
+        ],
+        "couplings": [{
+            "between": ["well", "open"],
+            "energy_hartree": [{ "coefficient": 4e-4 }],
+            "crossings_bohr": [[-0.1496552201500181]],
+        }],
+    });
+    let folder = folder("weak-over-a-low-barrier");
+    std::fs::write(folder.join("states.json"), file.to_string()).unwrap();
+    let config = folder.join("config.toml");
+    let text = "temperatures = [1000.0]\ncoupling_factors = [0.001, 1.0, 4.0]\n\
+                [system]\nname = \"weak coupling over a low barrier\"\n\
+                [model]\nkind = \"diabatic\"\nmasses_amu = [1.0071927]\n\
+                [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+                reactant = \"well\"\nproduct = \"open\"\n";
+    std::fs::write(&config, text).unwrap();
+    let report = report(&any_coupling(&config, &[]));
+    let rows = report["results"].as_array().unwrap();
+    let exact = [(-8.2914, 0.001), (-2.292, 0.02), (-1.095, 0.1)];
+    assert_eq!(rows.len(), exact.len());
+    for (row, (exact, largest)) in rows.iter().zip(exact) {
+        assert_eq!(row["lower_surface_method"], "low-barrier", "{row}");
+        let off = number(row, "log10_reduced_rate") - exact;
+        assert!(off.abs() < largest, "{off} {row}");
+        assert!(off.abs() < number(row, "log10_error"), "{off} {row}");
+    }
+}
+
 /// The shipped states with a crossing next to a barrier, with the tilt of the wells and the
 /// minima that count.
 fn beside_barrier(name: &str, tilt: f64, minima: Value, temperature: f64) -> PathBuf {

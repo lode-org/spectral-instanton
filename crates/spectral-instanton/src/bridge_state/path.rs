@@ -1,6 +1,6 @@
 //! Paths between three surfaces that have a value everywhere.
 
-use rgsafemath_core::{exact_dot_f64, exact_sum_f64, ln_certified};
+use rgsafemath_core::{exact_dot_f64, exact_sum_f64, exp_certified, ln_certified};
 
 use super::orders::{covariance, over_points, over_time, spread_at};
 use super::quadratic::{log_step_from_levels, Hop};
@@ -17,6 +17,20 @@ const COLD: f64 = 8.0;
 /// The first `beta` of such a path over the last one. The next is for a path that is lost.
 const WARM: [f64; 3] = [1.0 / 8.0, 1.0 / 3.0, 1.0];
 const COOLING: f64 = 1.5;
+/// Parts of `beta` on the second state for paths that start from the minimum of the first one.
+const RESTING_SHARES: [f64; 3] = [0.1, 0.2, 0.35];
+/// Parts of `beta` on the second state where the search for a path starts without any other one.
+const ANY_SHARES: [f64; 6] = [0.5, 0.3, 0.7, 0.15, 0.85, 0.05];
+/// The search for the time of the least weight: its steps, the distance of the differences, the
+/// largest step and the last one over the shorter one of the two times, and the smallest one of
+/// that over `beta`.
+const TIME_STEPS: usize = 40;
+const DIFFERENCE: f64 = 0.01;
+const LONGEST_TIME_STEP: f64 = 0.3;
+const SAME_TIME: f64 = 1e-3;
+const SMALLEST_ROOM: f64 = 1e-3;
+/// Largest fall of `ln` of the weight on the way to an end of the times that still leaves the path.
+const LEVEL: f64 = 0.5;
 /// Growth of the time on the product with that of all of the path.
 const PRODUCT_TIME_GROWTH: f64 = 0.7;
 /// Smallest share of the thermal time on either state at the start.
@@ -160,6 +174,19 @@ pub(crate) struct Step {
     /// Where the path changes the state. `None` without a path, and for one whose action is not
     /// the least one among the paths around it.
     pub hop: Option<Hop>,
+    pub path: Option<StepPath>,
+}
+
+/// The path of a step, as a start for the one on other surfaces.
+#[derive(Debug, Clone)]
+pub(crate) struct StepPath {
+    /// On each state, from its hop to the middle of its time there.
+    pub halves: [Vec<Vec<f64>>; 2],
+    /// All of its points with their parts of the whole time, or only the hop.
+    pub points: Vec<f64>,
+    pub shares: Vec<f64>,
+    /// Time on the second state.
+    pub time: f64,
 }
 
 impl StepFrom {
@@ -303,6 +330,114 @@ fn direct<S: Surface>(
     Ok(path)
 }
 
+/// The closed path between two states from one whose part on the first state falls to the minimum
+/// and rests there. Where the first state bends down at the crossing, a path that starts at the
+/// crossing runs away from the minimum.
+fn from_rest<S: Surface>(
+    ring: &Ring<'_, S>,
+    crossing: &Crossing<'_, S>,
+    minimum: &[f64],
+    fastest: f64,
+    beta: f64,
+) -> Option<ClosedPath> {
+    let d = ring.dimension;
+    RESTING_SHARES.iter().find_map(|share| {
+        let times = [(1.0 - share) * beta, share * beta];
+        let mut x = crossing.place.repeat(ring.count(&DIRECT));
+        let mut before = 0.0;
+        for element in ring.elements(&DIRECT).iter().filter(|own| own.piece == 0) {
+            let inside = element.points.iter().zip(&ring.nodes).skip(1);
+            for (point, node) in inside.take(ring.degree) {
+                let time = times[0] * (before + 0.5 * element.share * (1.0 + node));
+                let [near, far, whole] =
+                    [time, times[0] - time, times[0]].map(|time| exp_certified(-fastest * time));
+                let left = (near + far) / (1.0 + whole);
+                for (k, own) in x[point * d..(point + 1) * d].iter_mut().enumerate() {
+                    *own = minimum[k] + left * (crossing.place[k] - minimum[k]);
+                }
+            }
+            before += element.share;
+        }
+        let still = ring.solve(&DIRECT, None, &x, &times).ok()?;
+        let path = ring.solve(&DIRECT, Some([0, 1]), &still.x, &times).ok()?;
+        log_weight(&path).is_some().then_some(path)
+    })
+}
+
+/// The path at the time where its weight is the least, and not only that of its action. On a stiff
+/// second state the width of the paths falls with the time there faster than the action rises. A
+/// weight without a least value that is nearly the one of the path anywhere leaves the path.
+fn of_least_weight<S: Surface>(
+    ring: &Ring<'_, S>,
+    path: ClosedPath,
+    beta: f64,
+) -> Option<ClosedPath> {
+    let mut lowest = log_at_time(&path);
+    let found = least_weight(ring, &path, beta, |path| {
+        let own = log_at_time(path);
+        lowest = lowest.min(own);
+        own
+    });
+    let falls = log_at_time(&path) - lowest;
+    found.or_else(|| (falls < LEVEL).then_some(path))
+}
+
+/// `ln` of the weight of the paths around this one with its times.
+fn log_at_time(path: &ClosedPath) -> f64 {
+    -path.action - 0.5 * path.log_determinant
+}
+
+fn least_weight<S: Surface>(
+    ring: &Ring<'_, S>,
+    path: &ClosedPath,
+    beta: f64,
+    mut log: impl FnMut(&ClosedPath) -> f64,
+) -> Option<ClosedPath> {
+    let at = |from: &ClosedPath, time: f64| {
+        ring.solve(&DIRECT, None, &from.x, &[beta - time, time])
+            .ok()
+    };
+    let mut now = path.clone();
+    let [mut low, mut high] = [0.0, beta];
+    for _ in 0..TIME_STEPS {
+        let time = now.times[1];
+        let room = time.min(beta - time);
+        if room < SMALLEST_ROOM * beta {
+            return None;
+        }
+        let h = DIFFERENCE * room;
+        let here = at(&now, time)?;
+        let [before, after] = [at(&now, time - h)?, at(&now, time + h)?].map(|path| log(&path));
+        let slope = (after - before) / (2.0 * h);
+        let own = log(&here);
+        let curvature = (after - own + (before - own)) / (h * h);
+        let step = -slope / curvature;
+        if curvature > 0.0 && step.abs() < SAME_TIME * room {
+            return Some(ClosedPath {
+                curvature: Some(-curvature),
+                ..here
+            });
+        }
+        if slope > 0.0 {
+            high = time;
+        } else {
+            low = time;
+        }
+        let longest = LONGEST_TIME_STEP * room;
+        let step = if curvature > 0.0 {
+            step.clamp(-longest, longest)
+        } else {
+            -longest * slope.signum()
+        };
+        let mut next = time + step;
+        if next <= low || next >= high {
+            next = 0.5 * (low + high);
+        }
+        now = at(&here, next)?;
+    }
+    None
+}
+
 fn cooled<S: Surface>(
     ring: &Ring<'_, S>,
     crossing: &Crossing<'_, S>,
@@ -337,6 +472,12 @@ fn cooled<S: Surface>(
     }
 }
 
+/// What a step without a path of the action starts from, with the number of its points.
+enum Search<'a> {
+    Near(usize),
+    Anywhere(&'a [f64], usize),
+}
+
 impl<S: Surface> ThreeStates<'_, S> {
     fn direct_crossing(&self) -> Crossing<'_, S> {
         Crossing {
@@ -364,8 +505,46 @@ impl<S: Surface> ThreeStates<'_, S> {
         Ok((step.log, step.from))
     }
 
-    /// The same on this grid, with the hop of the path.
+    /// The same on this grid, with the path.
     pub fn log_step_on(&self, grid: Grid, second: bool, beta: f64) -> Result<Step, SiError> {
+        self.step(grid, second, beta, |_| None)
+    }
+
+    /// The same with a path from the one on nearly these surfaces first, and from any time where
+    /// there is no other. A path whose action is not stationary has a weight that can be.
+    pub fn log_step_near(
+        &self,
+        grid: Grid,
+        second: bool,
+        beta: f64,
+        near: Option<&StepPath>,
+    ) -> Result<Step, SiError> {
+        self.step(grid, second, beta, |search| match search {
+            Search::Near(points) => {
+                let near = near?;
+                let hop = &near.halves[0][0];
+                let same = near.points.len() == points * hop.len();
+                let start = if same {
+                    near.points.clone()
+                } else {
+                    hop.repeat(points)
+                };
+                Some((start, vec![near.time]))
+            }
+            Search::Anywhere(place, points) => Some((
+                place.repeat(points),
+                ANY_SHARES.map(|share| share * beta).to_vec(),
+            )),
+        })
+    }
+
+    fn step(
+        &self,
+        grid: Grid,
+        second: bool,
+        beta: f64,
+        starts: impl Fn(Search<'_>) -> Option<(Vec<f64>, Vec<f64>)>,
+    ) -> Result<Step, SiError> {
         let (states, place, coupling) = if second {
             ([self.bridge, self.product], self.crossings[1], 1)
         } else {
@@ -389,7 +568,42 @@ impl<S: Surface> ThreeStates<'_, S> {
             self.reach(),
         )?;
         let at = |x: &[f64]| (self.log_couplings)(coupling, x).0;
-        let tunnelling = direct(&ring, &crossing, first, beta).ok().and_then(|path| {
+        let points = ring.count(&DIRECT);
+        let search = |search: Search<'_>| {
+            let (x, times) = starts(search)?;
+            times.iter().find_map(|time| {
+                let start = ring.solve(&DIRECT, None, &x, &[beta - time, *time]).ok()?;
+                least_weight(&ring, &start, beta, log_at_time)
+            })
+        };
+        let near = search(Search::Near(points));
+        let by_action = (near.is_none())
+            .then(|| {
+                let hot = direct(&ring, &crossing, first, beta).ok();
+                hot.or_else(|| {
+                    let minimum = (!second).then_some(self.minimum)?;
+                    from_rest(&ring, &crossing, minimum, first, beta)
+                })
+            })
+            .flatten();
+        let parts = |path: &ClosedPath| {
+            let hop = ring.end_of(&DIRECT, 0);
+            let point = |k: usize| path.x[k * place.len()..(k + 1) * place.len()].to_vec();
+            StepPath {
+                halves: [
+                    (hop / 2..=hop).rev().map(point).collect(),
+                    (hop..=(hop + points) / 2).map(point).collect(),
+                ],
+                points: path.x.clone(),
+                shares: ring.shares_of_time(&DIRECT, &path.times),
+                time: path.times[1],
+            }
+        };
+        let other = by_action.as_ref().map(parts);
+        let found = near
+            .or_else(|| of_least_weight(&ring, by_action?, beta))
+            .or_else(|| search(Search::Anywhere(place, points)));
+        let tunnelling = found.and_then(|path| {
             let hops = [0, 1].map(|piece| {
                 let own = ring.end_of(&DIRECT, piece) * place.len();
                 &path.x[own..own + place.len()]
@@ -398,7 +612,8 @@ impl<S: Surface> ThreeStates<'_, S> {
             log.is_finite().then(|| {
                 let spread = spread_at(&ring, &DIRECT, &path, ring.end_of(&DIRECT, 0));
                 let (mean, time) = (hops[0].to_vec(), path.times[1]);
-                (log, spread.map(|spread| Hop { mean, spread, time }))
+                let hop = spread.map(|spread| Hop { mean, spread, time });
+                (log, hop, parts(&path))
             })
         });
         let levels = (!second)
@@ -419,17 +634,22 @@ impl<S: Surface> ThreeStates<'_, S> {
                 )),
                 _ => Ok(log + 2.0 * at(place)),
             });
-        let (log, from, hop) = match (tunnelling, classical) {
+        let (log, from, hop, path) = match (tunnelling, classical) {
             // The classical rate can be the higher one. It leaves out the vibration across the
             // crossing, whose energy at rest is large on a light, stiff bridge.
-            (Some((log, hop)), _) => (log, StepFrom::Path, hop),
-            (None, Ok(classical)) => (classical, StepFrom::Crossing, None),
+            (Some((log, hop, path)), _) => (log, StepFrom::Path, hop, Some(path)),
+            (None, Ok(classical)) => (classical, StepFrom::Crossing, None, other),
             (None, Err(error)) => {
                 let log = levels.ok_or(error)?;
-                (log + 2.0 * at(place), StepFrom::Levels, None)
+                (log + 2.0 * at(place), StepFrom::Levels, None, other)
             }
         };
-        Ok(Step { log, from, hop })
+        Ok(Step {
+            log,
+            from,
+            hop,
+            path,
+        })
     }
 
     /// `ln(k Z)` of the outer states at the crossing with the coupling `D_RB D_BP / gap`, without
@@ -561,7 +781,7 @@ impl<S: Smooth> ThreeStates<'_, S> {
 mod tests {
     use super::*;
     use crate::bridge_state::expanded::Expanded;
-    use crate::bridge_state::quadratic::at_crossing;
+    use crate::bridge_state::quadratic::{at_crossing, hop_between};
     use crate::lower_adiabatic::Local;
 
     const BETA: f64 = 1000.0;
@@ -615,6 +835,62 @@ mod tests {
         let (log, from) = first_step(&bridge, 12.0);
         assert_eq!(from, StepFrom::Path);
         assert!((log - exact).abs() < 0.02, "{log} {exact}");
+    }
+
+    #[test]
+    fn a_step_to_a_stiff_bridge_has_the_time_of_its_least_weight() {
+        // Four times as stiff, and met below its lowest level. The width of the paths falls with the
+        // time on the bridge, and the time of the least action has a rate that is 15 times larger.
+        let bridge = parabola(1e-3, 10.0, 4e-4);
+        let place = 7.186_970_361_804_742;
+        let [reactant, there] =
+            [&parabola(0.0, 0.0, 1e-4), &bridge].map(|state| state.local(&[place]));
+        let exact = at_crossing([&reactant, &there, &reactant], BETA, None).unwrap();
+        let exact = exact.steps[0].unwrap().log;
+        let (log, from) = first_step(&bridge, place);
+        assert_eq!(from, StepFrom::Path);
+        assert!((log - exact).abs() < 0.02, "{log} {exact}");
+    }
+
+    #[test]
+    fn a_path_from_rest_reaches_a_crossing_where_the_reactant_bends_down() {
+        // A Morse curve to second order at places from its minimum to past its inflection at 5.8.
+        let (depth, range) = (0.01, 0.12);
+        let morse = |x: f64| {
+            let left = (-range * x).exp();
+            let own = Local {
+                energy: depth * (1.0 - left) * (1.0 - left),
+                gradient: vec![2.0 * depth * range * left * (1.0 - left)],
+                hessian: vec![2.0 * depth * range * range * left * (2.0 * left - 1.0)],
+            };
+            (vec![x], own)
+        };
+        let place = 9.0;
+        let reactant = Expanded::new((0..=6).map(|k| morse(1.5 * f64::from(k))).collect()).unwrap();
+        let (_, there) = morse(place);
+        assert!(there.hessian[0] < 0.0);
+        let bridge = Local {
+            energy: there.energy,
+            gradient: vec![-1e-3],
+            hessian: vec![1e-4],
+        };
+        let bridge = Expanded::new(vec![(vec![place], bridge)]).unwrap();
+        let crossing = Crossing {
+            states: [&reactant, &bridge],
+            place: &[place],
+        };
+        let frequency = (2.0 * depth).sqrt() * range;
+        let other = crossing.frequency().unwrap();
+        let states = [&reactant, &bridge, &bridge];
+        let ring = Ring::new(states, 1, COARSE, [frequency, other], BETA, 0.3 * place).unwrap();
+        let path = from_rest(&ring, &crossing, &[0.0], frequency, BETA).unwrap();
+        let hop = path.x[ring.end_of(&DIRECT, 0)];
+        assert!((hop - place).abs() < 0.1, "{hop}");
+        let nearest = path.x.iter().copied().fold(f64::INFINITY, f64::min);
+        assert!(nearest < 0.2 * place, "{nearest}");
+        let shares = ring.shares_of_time(&DIRECT, &path.times);
+        assert_eq!(shares.len(), path.x.len());
+        assert!((shares.iter().sum::<f64>() - 1.0).abs() < 1e-12);
     }
 
     #[test]
@@ -676,15 +952,20 @@ mod tests {
             };
             let step = model.log_step_on(COARSE, false, BETA).unwrap();
             assert_eq!((step.from, step.hop.is_some()), (StepFrom::Path, held));
-            if let Some(hop) = step.hop {
-                // As in equilibrium on one parabola, because both have the same curvature.
-                let width = 0.5 / (1e-2 * (0.5 * BETA * 1e-2_f64).tanh());
+            if let Some(hop) = &step.hop {
+                // The closed form is exact between quadratic surfaces.
+                let states = [&reactant, &bridge].map(|state| state.local(&[6.0, 0.0]));
+                let exact = at_crossing([&states[0], &states[1], &states[0]], BETA, None).unwrap();
+                let exact = exact.steps[0].unwrap();
+                assert!((step.log - exact.log).abs() < 0.02, "{step:?} {exact:?}");
+                assert!((hop.time - exact.time).abs() < 2.0, "{hop:?} {exact:?}");
+                let there = hop_between(states.each_ref(), BETA, hop.time).unwrap();
+                let mean = 6.0 + there.mean[0];
+                assert!((hop.mean[0] - mean).abs() < 1e-2, "{hop:?} {mean}");
                 assert!(
-                    (hop.spread[0] / width - 1.0).abs() < 1e-3,
-                    "{:?}",
-                    hop.spread
+                    (hop.spread[0] / there.spread[0] - 1.0).abs() < 1e-2,
+                    "{hop:?} {there:?}"
                 );
-                assert!((hop.mean[0] - 6.0).abs() < 1e-6, "{:?}", hop.mean);
             }
         }
     }

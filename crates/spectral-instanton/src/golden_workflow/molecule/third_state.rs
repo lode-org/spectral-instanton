@@ -36,6 +36,7 @@ pub(in crate::golden_workflow) struct BridgedMolecule {
     molecule: Molecule,
     /// With the energy from the minimum of the reactant.
     bridge: State,
+    engine: Option<RefCell<EngineGate>>,
     /// Of the bridge to the reactant and to the product.
     couplings: [f64; 2],
 }
@@ -48,6 +49,7 @@ impl BridgedMolecule {
         couplings: [f64; 2],
     ) -> Result<Self, SiError> {
         let mut molecule = Molecule::read(masses_amu, surfaces)?;
+        let mut own_engine = None;
         let bridge = match (surfaces, &bridge.engine, &bridge.config, &bridge.file) {
             (SurfacesConfig::Quadratic { reactant, .. }, None, None, Some(file)) => {
                 let point = SurfacePoint::read(file)?;
@@ -72,12 +74,14 @@ impl BridgedMolecule {
                 let step = Some(FOUR_CALL_STEP_BOHR);
                 let (gate, engine, _): (EngineGate, _, _) =
                     engine_gate(engine, config, hessians, step, false, None, &crossing)?;
-                let mut state = State::of_engine(&RefCell::new(gate), &molecule.crossing)?;
+                let gate = RefCell::new(gate);
+                let mut state = State::of_engine(&gate, &molecule.crossing)?;
                 let engines = molecule.engines.as_mut();
                 let engines =
                     engines.ok_or_else(|| SiError::value("the surfaces have no engine"))?;
                 state.energy -= engines.zero;
                 engines.first_calls += force_calls(&engine)?;
+                own_engine = Some(gate);
                 state
             }
             _ => {
@@ -91,6 +95,7 @@ impl BridgedMolecule {
         Ok(Self {
             molecule,
             bridge,
+            engine: own_engine,
             couplings: couplings.map(f64::abs),
         })
     }
@@ -139,7 +144,11 @@ impl BridgedMolecule {
         let [first, second] = self.couplings;
         let over_gap = 1.0 / gap.abs().max(1.0 / beta);
         // The two states alone, with the coupling of a bridge that is far away.
-        let calls_before = self.molecule.engine_calls();
+        let calls = || {
+            let own = (self.engine.as_ref()).map_or(0, |engine| engine.borrow().calls());
+            self.molecule.engine_calls().map(|outer| outer + own)
+        };
+        let calls_before = calls();
         let (row, crossed) =
             self.molecule
                 .row_of_paths(temperature, first * second * over_gap, true);
@@ -159,16 +168,9 @@ impl BridgedMolecule {
             .map(|kind| crossings.ways(kind))
             .sum();
         let partition = log_partition(&self.molecule.frequencies, beta);
-        let bends = channels
-            .iter()
-            .flatten()
-            .next()
-            .map_or(0.0, |channel| channel.log_bends_over_reactant(beta));
         // What `ln(k Z)` of a step at a coupling of 1 lacks to be the logarithm of its rate.
         let of_step = |which: usize| {
-            2.0 * ln_certified(self.couplings[which]) + ln_certified(ways) + bends
-                - partition
-                - per_second
+            2.0 * ln_certified(self.couplings[which]) + ln_certified(ways) - partition - per_second
         };
         let over_first_step =
             (row.ln_rate).map(|log| log - 2.0 * ln_certified(over_gap) - of_step(0));
@@ -179,10 +181,15 @@ impl BridgedMolecule {
         let choice = OppositeOrders::worst(choice);
         let all: Vec<AtKind> = (places.into_iter())
             .filter_map(|(channel, path)| {
+                let without_rotation = (channels.iter().flatten())
+                    .find(|one| std::ptr::eq(one.kind, channel.kind))
+                    .unwrap_or(channel);
                 let place = Place {
                     channel,
+                    without_rotation,
                     path,
                     bridge: &self.bridge,
+                    bridge_engine: self.engine.as_ref(),
                     beta,
                     over_first_step,
                 };
@@ -288,7 +295,7 @@ impl BridgedMolecule {
             effective_coupling: Some(first * second * exp_certified(0.5 * factor)),
             mean_time: main.map(|found| found.mean_time),
         };
-        let engine_calls = self.molecule.engine_calls_since(calls_before);
+        let engine_calls = calls().zip(calls_before).map(|(now, before)| now - before);
         found.row(temperature, engine_calls, started)
     }
 }
@@ -306,6 +313,7 @@ mod tests {
         BridgedMolecule {
             molecule,
             bridge,
+            engine: None,
             couplings: [1e-3, 1e-3],
         }
     }

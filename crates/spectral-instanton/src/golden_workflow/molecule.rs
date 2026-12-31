@@ -38,7 +38,8 @@ use super::lowest_levels::{
 use super::miss::{Miss, REST, USELESS};
 use super::noise::{bar_from_samples, deviation_of, noise_bar, HessianNoise, Signs, DIRECTIONS, DRAWS};
 use super::near_line::{
-    log_turn, moment_about_axis, needed, AlmostStraight, BendPlane, BendSlopes, NearLine, States,
+    log_turn, moment_about_axis, needed, principal_moments, AlmostStraight, BendPlane, BendSlopes,
+    NearLine, States,
 };
 use super::flat_seam::{self, FlatSeam, SeamWidth};
 use super::fourth_order::{self, FourthOrder, FourthOrders};
@@ -6250,25 +6251,86 @@ impl<'a> Channel<'a> {
         if !self.has_bends() {
             return 0.0;
         }
-        self.log_bends_with(place, self.turns_alone(), self.needed, beta)
+        self.log_bends_with(self.planes(), place, self.turns_alone(), self.needed, beta)
     }
 
-    /// Logarithm of what the crossing has for its bends and the turn about the axis over the
-    /// reactant at a temperature, for a rate from the vibrations alone. Zero for two bent
-    /// structures far from a line.
-    fn log_bends_over_reactant(&self, beta: f64) -> f64 {
-        let needed = needed(self.planes(), beta);
+    /// The bends of the reactant and of the crossing of these two states at the crossing point. Where
+    /// they have none there, it is that of the crossing of the outer states.
+    fn with_planes_between<T>(
+        &self,
+        states: &[State; 2],
+        of: impl FnOnce([Option<&BendPlane>; 2]) -> T,
+    ) -> T {
+        let own = plane_of_crossing(&self.molecule.crossing, states, &self.masses);
+        let crossing = own.ok().and_then(|(crossing, _)| crossing);
+        let [reactant, other] = self.planes();
+        of([reactant, crossing.as_ref().or(other)])
+    }
+
+    /// Logarithm of what the crossing of these two states has for its bends and the turn about the
+    /// axis over the reactant, for a rate from the vibrations alone. Zero for two bent structures far
+    /// from a line.
+    fn log_bends_between(&self, states: &[State; 2], beta: f64) -> f64 {
+        self.with_planes_between(states, |planes| self.log_bends_over(planes, beta))
+    }
+
+    /// The same for the vibrations of one state at the crossing point.
+    fn log_bends_of(&self, state: &State, beta: f64) -> Result<f64, SiError> {
+        let hessian = mass_weighted(&state.hessian, &self.masses)?;
+        let x = &self.molecule.crossing;
+        let own = BendPlane::new(x, &self.masses, &self.split, &hessian, None)?;
+        let [reactant, other] = self.planes();
+        Ok(self.log_bends_over([reactant, own.as_ref().or(other)], beta))
+    }
+
+    /// Whether the second derivatives leave the bends of this crossing too open for a rate. See
+    /// [`NearLine::new`].
+    fn has_open_bends_between(&self, states: &[State; 2], beta: f64) -> bool {
+        self.with_planes_between(states, |planes| {
+            NearLine::new(planes, needed(planes, beta), [beta; 2], false).is_err()
+        })
+    }
+
+    fn log_bends_over(&self, planes: [Option<&BendPlane>; 2], beta: f64) -> f64 {
+        let needed = needed(planes, beta);
         let turns = self.turns_alone();
-        self.log_bends_with(1, turns, needed, beta) - self.log_bends_with(0, turns, needed, beta)
+        let of = |place| self.log_bends_with(planes, place, turns, needed, beta);
+        of(1) - of(0)
     }
 
-    fn log_bends_with(&self, place: usize, turns: bool, needed: bool, beta: f64) -> f64 {
+    fn log_bends_with(
+        &self,
+        planes: [Option<&BendPlane>; 2],
+        place: usize,
+        turns: bool,
+        needed: bool,
+        beta: f64,
+    ) -> f64 {
         let turn = self.moments[place].filter(|_| turns);
-        let bend = self.bends[place].as_ref().filter(|_| needed);
+        let bend = planes[place].filter(|_| needed);
         turn.map_or(0.0, |moment| log_turn(moment, beta))
-            + bend.map_or(0.0, |own| {
-                own.ln_factor(self.bends[1 - place].as_ref(), beta)
-            })
+            + bend.map_or(0.0, |own| own.ln_factor(planes[1 - place], beta))
+    }
+
+    /// Logarithm of the partition function of the turns along a path, over that of the reactant.
+    /// The path has these shares of the time at its places. It leaves out the turn about the long
+    /// axis where the bends have it.
+    fn log_turns_over_reactant(&self, path: &[(f64, Vec<f64>)]) -> Result<f64, SiError> {
+        let masses = coordinate_masses(&self.molecule.masses_amu);
+        let reactant = principal_moments(&self.molecule.minimum, &masses)?;
+        let mut inverse = [0.0; 3];
+        for (share, x) in path {
+            for (own, moment) in inverse.iter_mut().zip(principal_moments(x, &self.masses)?) {
+                *own += share / moment;
+            }
+        }
+        let straight = self.moments.iter().any(Option::is_none);
+        let first = usize::from(self.turns_alone() || straight);
+        let ratios = inverse.iter().zip(&reactant).skip(first);
+        Ok(-0.5
+            * ratios
+                .map(|(own, whole)| ln_certified(own * whole))
+                .sum::<f64>())
     }
 
     /// Lowest vibrational levels of the reactant and the product, where they are known and

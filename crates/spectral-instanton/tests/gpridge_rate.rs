@@ -214,6 +214,9 @@ fn the_dft_ladder_prints_the_rate_of_the_surface_inside_its_bar() {
             let gap = number("ln_k_s") - double_well_ln_k(number("temperature_K"));
             let bar = number("ln_k_bar");
             assert!(gap.abs() <= bar && bar < 0.3, "gap {gap:e}: {row}");
+            // The error of the formula is not in that bar.
+            assert_eq!(row["status"], "uncertain", "{row}");
+            assert!(!row["warning"].as_str().unwrap().contains("too wide"));
         }
     }
 }

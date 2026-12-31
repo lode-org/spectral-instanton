@@ -1458,7 +1458,14 @@ pub fn active_curvature_refine<O: Pes>(
             if !var_g_dir.is_finite() {
                 return Err(SiError::NonFiniteCurvature);
             }
-            let std_c = var_g_dir.max(0.0).sqrt() / delta_step;
+            // With a noise above zero the exact variance is above zero too, unless the
+            // surface does not depend on this direction at all.
+            if var_g_dir <= 0.0 {
+                return Err(SiError::runtime(
+                    "the learned surface has no variance of the force along one direction: it does not depend on that motion, or the noise is too small for its arithmetic",
+                ));
+            }
+            let std_c = var_g_dir.sqrt() / delta_step;
             let m_eff: f64 = masses.iter().zip(&u).map(|(m, c)| m * c * c).sum();
             let slope = curvature_log_slope(mean_c, m_eff, beta_eval)?;
             // The GP piece is what the stop compares. `slope * sigma / delta`

@@ -299,6 +299,14 @@ $\kappa_G$ comes from the cosine solver, and the ratio of the integrals from one
 
 *Angles without an orbit.* The barrier can be flatter at one angle than at another, so each angle has a crossover of its own. At a temperature between them the ring shrinks to a point on part of the turn. That part has no instanton rate, and the integral is refused with the angle where it begins.
 
+*Several turns.* Where the saddle has two or more soft turns, each is integrated by itself with the others relaxed and Gaussian, and the changes of $\ln\kappa$ are added. For turns that are not coupled that sum is right. For two that are, with $J_a$ and $J_b$ the integrals over one turn, $J_G$ the one with both turns harmonic and $J_{ab}$ the one over both together, it is wrong by
+
+\[
+\ln J_a + \ln J_b - \ln J_G - \ln J_{ab} .
+\]
+
+The command takes these four without the quantum fluctuations: from the potential at four points of the orbit, whose groups are turned as rigid bodies, by one turn alone and by both together, at 24 angles in a full turn and at least 8 in a period. The size of the result is =coupling= and a part of the bar, summed over the pairs of turns. It does not correct the rate. It is zero for a potential that is a sum over the turns, and also for harmonic turns with a coupling between them. A coupling through the masses, as of two groups on a light frame, is not in it.
+
 * Stopping
 The default target for the adaptive spectral calculation is =1e-7= in =ln κ=. The orbit receives half of it. The determinant has a separate convergence estimate, reported as =stopping_bar.continuum_estimate=. Neither estimate bounds model error or the semiclassical approximation. The =stopping_bar= fields of the output record what each part reached. The [[file:limitations.org][limitations]] page says what those numbers do and do not cover.
 

@@ -82,7 +82,7 @@ pub use resonance::ResonanceSummary;
 pub use saddle::StationaryPoint;
 use remedy::{Remedies, JUMPING_ERROR, START_AGAIN, STEP_TOO_LONG, THE_DETERMINANT_NEEDS};
 use saddle::Target;
-pub use turn::{InternalRotation, SoftTurn};
+pub use turn::{InternalRotation, SoftTurn, TurnIntegral};
 pub use uniform::RateRoute;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -1023,6 +1023,15 @@ pub struct RotationSummary {
     pub evaluations: IntegralEvaluations,
     /// Why there is no integrated rate next to a Gaussian one.
     pub refusal: Option<String>,
+    /// The integral over each turn of the saddle by itself, where it has two or more. The
+    /// numbers above except [`Self::integrated`], [`Self::integrated_over_gaussian`] and
+    /// [`Self::evaluations`] are those of the first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<TurnIntegral>,
+    /// By how much the sum of their changes is wrong, because the turns are coupled. An
+    /// estimate from the potential along the orbit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coupling: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1040,6 +1049,9 @@ pub struct RotationBarSummary {
     pub angle: Option<f64>,
     pub coordinate: Option<f64>,
     pub winding: Option<f64>,
+    /// [`RotationSummary::coupling`], where the rate is integrated over several turns.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coupling: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1072,6 +1084,7 @@ impl RotationSummary {
                     angle: Some(bar.angle),
                     coordinate: Some(bar.coordinate),
                     winding: Some(bar.winding),
+                    coupling: None,
                 },
             },
             gaussian: RotationGaussian {
@@ -1102,6 +1115,8 @@ impl RotationSummary {
                 hessians: None,
             },
             refusal: None,
+            turns: Vec::new(),
+            coupling: None,
         }
     }
 }
@@ -2502,7 +2517,7 @@ fn run_generic_monitored<P: Pes + Send>(
     resonance::charge(report);
     soft_motion::settle(config, geometry, pes, report, &mut monitor);
     coupling::charge(report);
-    turn::charge(report);
+    turn::charge(config, report);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
             monitor(pes).failure
@@ -3099,6 +3114,14 @@ fn run_rows<P: Pes>(
             (config.turn(), &orbit, failed, takes_integral(&record))
         {
             let mut before_turned = None;
+            let options = || ColdOptions {
+                curvature: ColdCurvature::Surface,
+                ..if too_noisy_for.is_some() {
+                    production_options(config)
+                } else {
+                    cold_options(config)
+                }
+            };
             let mut rate = crate::rotation::integrate_over_rotation(
                 pes,
                 &system,
@@ -3107,16 +3130,12 @@ fn run_rows<P: Pes>(
                 &RotationSettings::default(),
                 orbit,
                 record.ln_kappa.zip(record.stopping_bar.total),
-                ColdOptions {
-                    curvature: ColdCurvature::Surface,
-                    ..if too_noisy_for.is_some() {
-                        production_options(config)
-                    } else {
-                        cold_options(config)
-                    }
-                },
+                options(),
                 |pes| before_turned = Some(monitor(pes)),
             );
+            let further = (rate.as_mut().ok()).and_then(|first| {
+                turn::further(config, pes, &system, effective, orbit, &options, first)
+            });
             let mut turn_failure = None;
             let mut turned_points = None;
             let mut turned_jump = Jump::default();
@@ -3180,6 +3199,9 @@ fn run_rows<P: Pes>(
                 rate = Err(SiError::runtime(reason));
             }
             apply_rotation(&mut record, rate);
+            if let Some((further, own)) = further.zip(record.internal_rotation.as_mut()) {
+                further.add_to(own);
+            }
             if record.formula == Some(RateFormula::RotationIntegrated) {
                 record.orbit.turning_points = turned_points;
                 record.stopping_bar.set_products(products);

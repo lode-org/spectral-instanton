@@ -376,23 +376,26 @@ pub(super) fn of_path<P: Pes>(
 ) -> Option<AnharmonicSummary> {
     config.anharmonic.as_ref()?;
     let bend = (row.bend.as_ref()).and_then(|bend| bend.pair.as_ref());
-    let turn = (row.internal_rotation.as_ref())
-        .is_some_and(|turn| turn.integrated.ln_kappa.is_some())
-        .then_some(config.turn())
-        .flatten();
+    let over_turns =
+        (row.internal_rotation.as_ref()).is_some_and(|turn| turn.integrated.ln_kappa.is_some());
+    let turns = if over_turns {
+        super::turn::held(config, row)
+    } else {
+        Vec::new()
+    };
     let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
     let mut sum = || -> Result<AnharmonicSummary, SiError> {
-        let angle = turn
+        let angles = (turns.iter())
             .map(|turn| Turn::new(turn, pes, system, beta))
-            .transpose()?;
+            .collect::<Result<Vec<_>, SiError>>()?;
         let rigid = Rigid::of(pes, system)?;
         let mut summary = AnharmonicSummary {
             ratio: Some(beta / rigid.beta_c),
             ..AnharmonicSummary::default()
         };
-        let held = match (&angle, bend) {
-            (Some(angle), _) => Some(Held::Turn(angle)),
-            (None, bend) => bend.map(Held::Bend),
+        let held = match angles.is_empty() {
+            false => Some(Held::Turns(&angles)),
+            true => bend.map(Held::Bend),
         };
         let ratio = beta / rigid.beta_c;
         let near = ratio <= COLDEST;
@@ -430,7 +433,7 @@ pub(super) fn of_path<P: Pes>(
         summary.largest_mode = own.map(|sum| sum.largest_mode);
         summary.bar.zero_point_push = own.and_then(|sum| sum.push);
         summary.integrates = match held {
-            Some(Held::Turn(_)) => Some("internal-rotation"),
+            Some(Held::Turns(_)) => Some("internal-rotation"),
             Some(Held::Bend(_)) => Some("bend"),
             _ => None,
         };

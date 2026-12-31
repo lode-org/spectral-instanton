@@ -12,14 +12,17 @@ use std::fmt;
 use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use super::coupling::LARGEST;
 use super::crossover::{counted, Formula, UniformCalls};
 use super::{
-    row_is_refused, surface_takes_bend, RateRecord, SurfaceSnapshot, WorkflowCommand,
-    WorkflowConfig, WorkflowReport, RateFormula, UNCERTAIN,
+    row_is_refused, surface_takes_bend, RateRecord, RotationSummary, SurfaceSnapshot,
+    WorkflowCommand, WorkflowConfig, WorkflowReport, RateFormula, UNCERTAIN,
 };
 use crate::rotation::find::{find, find_all, FoundTurn};
-use crate::rotation::Rotation;
-use crate::{ColdSystem, Pes};
+use crate::rotation::pair::coupling_of_turns;
+use crate::rotation::{Rotation, RotationBar, RotationRate, RotationSettings};
+use crate::step_error::Orbit;
+use crate::{ColdOptions, ColdSystem, Pes, KB_DEFAULT};
 
 const AU_TO_CM1: f64 = 219_474.631_363_2;
 
@@ -77,14 +80,26 @@ impl WorkflowConfig {
     /// The rotation that the run integrates over.
     pub(super) fn turn(&self) -> Option<&Rotation> {
         let found = self.soft_turn.as_ref().filter(|turn| turn.integrated);
-        self.named_turn().or(found.map(|turn| &turn.rotation))
+        let named = self.named_turn();
+        // Among several turns its groups leave out what the others move.
+        let first = (self.soft_turns.first())
+            .filter(|turn| turn.integrated)
+            .filter(|turn| named.is_none_or(|named| is_on(named, &turn.rotation)));
+        (first.map(|turn| &turn.rotation))
+            .or(named)
+            .or(found.map(|turn| &turn.rotation))
     }
 
     /// The rotation that a rate has harmonic unless it is integrated over it.
     pub(super) fn any_turn(&self) -> Option<&Rotation> {
-        let found = self.soft_turn.as_ref().map(|turn| &turn.rotation);
-        self.named_turn().or(found)
+        let found = self.soft_turn.as_ref().or(self.soft_turns.first());
+        self.named_turn().or(found.map(|turn| &turn.rotation))
     }
+}
+
+/// Whether both turns are about the same two atoms.
+fn is_on(one: &Rotation, other: &Rotation) -> bool {
+    other.axis.iter().all(|atom| one.axis.contains(atom))
 }
 
 /// Look for a turn at the saddle and give the configuration that knows it.
@@ -130,20 +145,17 @@ pub(super) fn look<P: Pes>(
         integrated,
         evaluations,
     };
-    let one = one.map(|one| of(one, integrates));
-    let named = config.named_turn();
-    let chosen = named.or(one
-        .as_ref()
-        .filter(|one| one.integrated)
-        .map(|one| &one.rotation));
-    let all: Vec<SoftTurn> = (all.into_iter())
-        .map(|turn| {
-            let integrated = Some(&turn.rotation) == chosen;
-            of(turn, integrated)
-        })
-        .collect();
-    // One turn is that of `one`, or the run has no name for it.
     let all = if all.len() > 1 { all } else { Vec::new() };
+    // The bend of the atom that crosses can look like a turn too. It gives way to the turns.
+    let first = |one: FoundTurn| match all.first() {
+        None => Some(one),
+        Some(own) => is_on(&one.rotation, &own.rotation).then(|| FoundTurn {
+            rotation: own.rotation.clone(),
+            ..one
+        }),
+    };
+    let one = one.and_then(first).map(|one| of(one, integrates));
+    let all: Vec<SoftTurn> = all.into_iter().map(|own| of(own, integrates)).collect();
     if one.is_none() && all.is_empty() {
         return None;
     }
@@ -156,8 +168,208 @@ pub(super) fn look<P: Pes>(
     })
 }
 
+/// What the integral over one of several turns gave in a row. See
+/// [`super::RotationSummary::turns`].
+#[derive(Clone, Debug, Serialize)]
+pub struct TurnIntegral {
+    #[serde(flatten)]
+    pub rotation: Rotation,
+    /// Whether the rate of the row holds it.
+    pub integrated: bool,
+    /// Change of `ln κ` from the integral over this turn alone, and its bar without the
+    /// part of the Gaussian rate.
+    pub change: Option<f64>,
+    pub bar: Option<f64>,
+    pub symmetry_number: Option<usize>,
+    pub action_range: Option<f64>,
+    pub exchange: Option<f64>,
+    pub angles: Option<usize>,
+    pub beads: Option<[usize; 2]>,
+    pub refusal: Option<String>,
+}
+
+impl TurnIntegral {
+    fn of(rotation: &Rotation, rate: Result<&RotationRate, String>) -> Self {
+        let known = rate.as_ref().ok().copied();
+        let bar = |rate: &RotationRate| rate.bar.total() - rate.bar.gaussian;
+        Self {
+            rotation: rotation.clone(),
+            integrated: false,
+            change: known.map(|rate| rate.log_kappa - rate.gaussian),
+            bar: known.map(bar),
+            symmetry_number: known.map(|rate| rate.symmetry),
+            action_range: known.map(|rate| rate.action_range),
+            exchange: known.map(|rate| rate.exchange),
+            angles: known.map(|rate| rate.angles),
+            beads: known.map(|rate| rate.beads),
+            refusal: rate.err(),
+        }
+    }
+}
+
+/// The integrals over the turns of a row beside the first one, and what the coupling
+/// between the turns does to their sum.
+pub(super) struct Further {
+    turns: Vec<TurnIntegral>,
+    bars: RotationBar,
+    coupling: Option<f64>,
+}
+
+/// Integrate over each further turn by itself, from the same orbit and Gaussian rate as
+/// `first`, which takes the calls.
+pub(super) fn further<P: Pes>(
+    config: &WorkflowConfig,
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    temperature: f64,
+    orbit: &Orbit,
+    options: &dyn Fn() -> ColdOptions<'static>,
+    first: &mut RotationRate,
+) -> Option<Further> {
+    let own = config.turn()?;
+    if config.soft_turns.is_empty() {
+        return None;
+    }
+    let mut out = Further {
+        turns: vec![TurnIntegral::of(own, Ok(first))],
+        bars: RotationBar {
+            gaussian: 0.0,
+            beads: 0.0,
+            angle: 0.0,
+            coordinate: 0.0,
+            winding: 0.0,
+        },
+        coupling: None,
+    };
+    out.turns[0].integrated = true;
+    let others = config.soft_turns.iter().map(|turn| &turn.rotation);
+    let others: Vec<&Rotation> = others.filter(|turn| *turn != own).collect();
+    let unstable = || "the orbit from the saddle is unstable against a turn".to_string();
+    let mut all_known = true;
+    for turn in &others {
+        let rate = if first.turned.is_some() || !all_known {
+            // One turn that stays harmonic takes the `ok` already.
+            Err(if first.turned.is_some() {
+                unstable()
+            } else {
+                "another turn was refused".to_string()
+            })
+        } else {
+            crate::rotation::integrate_over_rotation(
+                pes,
+                system,
+                temperature,
+                turn,
+                &RotationSettings::default(),
+                orbit,
+                Some((first.gaussian, first.gaussian_bar)),
+                options(),
+                |_| {},
+            )
+            .map_err(|error| error.to_string())
+            .and_then(|rate| match rate.turned {
+                Some(_) => Err(unstable()),
+                None => Ok(rate),
+            })
+        };
+        match &rate {
+            Ok(rate) => {
+                first.forces += rate.forces;
+                first.hvps += rate.hvps;
+                out.bars.beads += rate.bar.beads;
+                out.bars.angle += rate.bar.angle;
+                out.bars.coordinate += rate.bar.coordinate;
+                out.bars.winding += rate.bar.winding;
+            }
+            Err(_) => all_known = false,
+        }
+        out.turns
+            .push(TurnIntegral::of(turn, rate.as_ref().map_err(String::clone)));
+    }
+    if !all_known {
+        return Some(out);
+    }
+    let beta = 1.0 / (KB_DEFAULT * temperature);
+    let turns: Vec<&Rotation> = std::iter::once(own).chain(others).collect();
+    let mut sum = 0.0;
+    for (k, one) in turns.iter().enumerate() {
+        for other in &turns[..k] {
+            match coupling_of_turns(pes, system, beta, [other, one], orbit) {
+                Ok((error, forces)) => {
+                    sum += error.abs();
+                    first.forces += forces;
+                }
+                Err(error) => {
+                    out.refuse(&format!(
+                        "its coupling to the other turn is unknown: {error}"
+                    ));
+                    return Some(out);
+                }
+            }
+        }
+    }
+    out.coupling = Some(sum);
+    if sum > LARGEST {
+        out.refuse(&format!(
+            "the coupling between the turns moves the sum of their integrals by {sum:.3} in ln \
+             kappa, more than {LARGEST}"
+        ));
+    }
+    Some(out)
+}
+
+impl Further {
+    fn refuse(&mut self, why: &str) {
+        for turn in &mut self.turns[1..] {
+            turn.refusal.get_or_insert_with(|| why.to_string());
+        }
+    }
+
+    /// Put the integrals beside the one of the first turn, and their changes into the rate
+    /// of the row where none was refused.
+    pub(super) fn add_to(mut self, summary: &mut RotationSummary) {
+        if summary.refusal.is_some() {
+            return;
+        }
+        if self.turns.iter().all(|turn| turn.refusal.is_none()) {
+            let change: f64 = self.turns[1..].iter().filter_map(|turn| turn.change).sum();
+            self.turns
+                .iter_mut()
+                .for_each(|turn| turn.integrated = true);
+            let coupling = self.coupling.unwrap_or(0.0);
+            let own = &mut summary.integrated;
+            own.ln_kappa = own.ln_kappa.map(|value| value + change);
+            let add = |to: &mut Option<f64>, part: f64| *to = to.map(|own| own + part);
+            add(&mut own.bar.total, self.bars.total() + coupling);
+            add(&mut own.bar.beads, self.bars.beads);
+            add(&mut own.bar.angle, self.bars.angle);
+            add(&mut own.bar.coordinate, self.bars.coordinate);
+            add(&mut own.bar.winding, self.bars.winding);
+            own.bar.coupling = Some(coupling);
+            add_factor(&mut summary.integrated_over_gaussian, change);
+        }
+        summary.coupling = self.coupling;
+        summary.turns = self.turns;
+    }
+}
+
+fn add_factor(to: &mut Option<f64>, change: f64) {
+    *to = to.map(|own| own * change.exp());
+}
+
+/// The turns that the integral of a row holds, or would hold.
+pub(super) fn held<'a>(config: &'a WorkflowConfig, row: &'a RateRecord) -> Vec<&'a Rotation> {
+    match &row.internal_rotation {
+        Some(own) if !own.turns.is_empty() => (own.turns.iter())
+            .filter(|turn| turn.integrated)
+            .map(|turn| &turn.rotation)
+            .collect(),
+        _ => config.turn().into_iter().collect(),
+    }
+}
+
 /// Take the `ok` from the rates that have one of several turns as a harmonic vibration.
-pub(super) fn charge(report: &mut WorkflowReport) {
+pub(super) fn charge(config: &WorkflowConfig, report: &mut WorkflowReport) {
     if report.soft_turns.is_empty() {
         return;
     }
@@ -165,7 +377,7 @@ pub(super) fn charge(report: &mut WorkflowReport) {
         if row_is_refused(row.status, row.refusal.is_some()) {
             continue;
         }
-        let Some(text) = left_harmonic(&report.soft_turns, row) else {
+        let Some(text) = left_harmonic(config, &report.soft_turns, row) else {
             continue;
         };
         row.warn(&text);
@@ -176,7 +388,7 @@ pub(super) fn charge(report: &mut WorkflowReport) {
 }
 
 /// Which of the turns the rate of the row has as harmonic vibrations.
-fn left_harmonic(turns: &[SoftTurn], row: &RateRecord) -> Option<String> {
+fn left_harmonic(config: &WorkflowConfig, turns: &[SoftTurn], row: &RateRecord) -> Option<String> {
     let over_turn = match &row.recommended {
         Some(best) => matches!(
             best.formula,
@@ -184,18 +396,28 @@ fn left_harmonic(turns: &[SoftTurn], row: &RateRecord) -> Option<String> {
         ),
         None => row.formula == Some(RateFormula::RotationIntegrated),
     };
-    let (held, left): (Vec<_>, Vec<_>) =
-        (turns.iter()).partition(|turn| over_turn && turn.integrated);
+    let held = if over_turn {
+        held(config, row)
+    } else {
+        Vec::new()
+    };
+    let left: Vec<&Rotation> = (turns.iter())
+        .map(|turn| &turn.rotation)
+        .filter(|turn| !held.contains(turn))
+        .collect();
     if left.is_empty() {
         return None;
     }
-    let names = |turns: &[&SoftTurn]| {
-        let names: Vec<_> = turns.iter().map(|turn| name(&turn.rotation)).collect();
+    let names = |turns: &[&Rotation]| {
+        let names: Vec<_> = turns.iter().map(|turn| name(turn)).collect();
         names.join(", and ")
     };
+    let why = (row.internal_rotation.as_ref())
+        .and_then(|own| own.turns.iter().find_map(|turn| turn.refusal.clone()))
+        .map_or(String::new(), |why| format!(", because {why}"));
     let held = match held.is_empty() {
         true => String::new(),
-        false => format!(". It is integrated over {}", names(&held)),
+        false => format!(". It is integrated over {} only{why}", names(&held)),
     };
     Some(format!(
         "this rate is uncertain: the saddle has {} soft turns, and it has {} as harmonic. As a \
@@ -322,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_with_one_of_two_turns_as_a_vibration_is_not_ok() {
+    fn a_rate_is_ok_with_two_turns_only_where_it_is_integrated_over_both() {
         let turn = |rotor: usize, integrated: bool| SoftTurn {
             rotation: Rotation {
                 axis: [0, rotor - 3],
@@ -338,8 +560,11 @@ mod tests {
             formula: Some(RateFormula::Gaussian),
             ..RateRecord::default()
         };
-        let turns = [turn(4, true), turn(5, false)];
-        let text = left_harmonic(&turns, &row).expect("both are left");
+        let turns = [turn(4, true), turn(5, true)];
+        let mut config = config("").expect("a configuration");
+        config.soft_turns = turns.to_vec();
+        assert_eq!(config.turn(), Some(&turns[0].rotation));
+        let text = left_harmonic(&config, &turns, &row).expect("both are left");
         assert!(
             text.contains("2 soft turns") && !text.contains("integrated over"),
             "{text}"
@@ -347,11 +572,52 @@ mod tests {
         assert!(text.contains(&name(&turns[0].rotation)), "{text}");
         assert!(text.contains(&name(&turns[1].rotation)), "{text}");
 
+        // A row above the crossover has no integral, and one below it has those that it held.
         row.formula = Some(RateFormula::RotationIntegrated);
-        let text = left_harmonic(&turns, &row).expect("one is left");
+        let part = |turn: &SoftTurn, change: f64, refusal: Option<&str>| TurnIntegral {
+            change: Some(change),
+            bar: Some(0.03),
+            refusal: refusal.map(str::to_string),
+            ..TurnIntegral::of(&turn.rotation, Err(String::new()))
+        };
+        let further = |refusal: Option<&str>| Further {
+            turns: vec![part(&turns[0], 0.5, None), part(&turns[1], 0.7, refusal)],
+            bars: RotationBar {
+                gaussian: 0.0,
+                beads: 0.01,
+                angle: 0.02,
+                coordinate: 0.0,
+                winding: 0.0,
+            },
+            coupling: Some(0.1),
+        };
+        let mut summary = RotationSummary::default();
+        summary.integrated.ln_kappa = Some(3.0);
+        summary.integrated.bar.total = Some(0.05);
+        summary.integrated.bar.beads = Some(0.01);
+        summary.integrated_over_gaussian = Some(0.5_f64.exp());
+
+        let mut refused = summary.clone();
+        let mut left = further(Some("the ring was lost"));
+        left.turns[0].integrated = true;
+        left.add_to(&mut refused);
+        assert_eq!(refused.integrated.ln_kappa, Some(3.0));
+        assert_eq!(refused.integrated.bar.total, Some(0.05));
+        row.internal_rotation = Some(refused);
+        let text = left_harmonic(&config, &turns, &row).expect("one is left");
         let (left, held) = text.split_once("integrated over").expect("both are named");
         assert!(left.contains(&name(&turns[1].rotation)), "{text}");
         assert!(held.contains(&name(&turns[0].rotation)), "{text}");
-        assert!(left_harmonic(&[turn(4, true), turn(5, true)], &row).is_none());
+        assert!(held.contains("because the ring was lost"), "{text}");
+
+        further(None).add_to(&mut summary);
+        let close = |a: Option<f64>, b: f64| (a.expect("a number") - b).abs() < 1e-12;
+        assert!(close(summary.integrated.ln_kappa, 3.7));
+        assert!(close(summary.integrated.bar.total, 0.18));
+        assert!(close(summary.integrated.bar.beads, 0.02));
+        assert!(close(summary.integrated.bar.coupling, 0.1));
+        assert!(close(summary.integrated_over_gaussian, 1.2_f64.exp()));
+        row.internal_rotation = Some(summary);
+        assert!(left_harmonic(&config, &turns, &row).is_none());
     }
 }

@@ -23,6 +23,7 @@ use super::crossover::{self, Estimate};
 use super::reactant_level::Level;
 use super::saddle::{newton_step, shape, strain, Left, Target, NOISE_FACTOR};
 use super::symmetry::Path as Places;
+use super::turn;
 use super::{
     effective_temperature, read_con, read_xyz, resolve_path, soft_motion, torsion, Formula,
     Geometry, RateRecord, WorkflowCommand, WorkflowConfig, WorkflowReport,
@@ -809,7 +810,7 @@ impl Reaction {
         let own = crossover::plain(row)
             .and(row.orbit.course.as_ref())
             .and_then(|orbit| self.way.orbits(&Places::along(geometry, orbit)));
-        let turned = config.turn().and_then(|turn| self.way.turns(turn));
+        let turned = self.way.turns(&turn::held(config, row));
         (own, turned)
     }
 

@@ -37,6 +37,7 @@
 //! stationary for `S − μ φ`, so the determinant is that of `S″ − μ φ″`.
 
 pub(crate) mod find;
+pub(crate) mod pair;
 
 use std::f64::consts::PI;
 

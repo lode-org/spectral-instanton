@@ -38,7 +38,7 @@ use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
 
 /// Largest size of the first order with which a rate is `ok`. On models with an exact
 /// rate, what is left after a larger one can be as large as the first order itself.
-const LARGEST: f64 = 0.25;
+pub(super) const LARGEST: f64 = 0.25;
 /// Largest change of the first order along the path with `ln T` with which a rate is `ok`.
 const FASTEST: f64 = 0.75;
 /// Part of the bar that the coupling may add before the whole first order is looked at.
@@ -227,17 +227,17 @@ pub(super) fn measure<P: Pes>(
                 none => none.insert(Rigid::of(pes, system)?),
             };
             let formula = row.recommended.as_ref().map(|best| best.formula);
-            let turn = (config.turn())
+            let turns = (turn::held(config, row).into_iter())
                 .filter(|_| formula == Some(Formula::RotationIntegrated))
                 .map(|turn| Turn::new(turn, pes, system, beta))
-                .transpose()?;
+                .collect::<Result<Vec<_>, SiError>>()?;
             let bend = (row.bend.as_ref())
                 .filter(|_| formula == Some(Formula::BendIntegrated))
                 .and_then(|bend| bend.pair.as_ref());
-            let held = match (&turn, bend) {
-                (Some(turn), _) => Held::Turn(turn),
-                (None, Some(bend)) => Held::Bend(bend),
-                (None, None) => Held::Nothing,
+            let held = match bend {
+                _ if !turns.is_empty() => Held::Turns(&turns),
+                Some(bend) => Held::Bend(bend),
+                None => Held::Nothing,
             };
             // Nothing lies across a path of one coordinate.
             let Some((sum, mut along)) = rigid.coupling(pes, system, beta, orbit, held)? else {

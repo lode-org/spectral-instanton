@@ -59,7 +59,8 @@ pub(crate) fn find(
 
 /// The turns that do not follow from each other and lie in the modes that are softer than
 /// the barrier, taken together. Two equal turns share both of their modes, so that neither
-/// mode is a turn. The turn of `first` comes first, where it is one of them.
+/// mode is a turn. The turn of `first` comes first, where it is one of them. The groups of
+/// each leave out what another turn moves.
 ///
 /// A turn that moves only the atom that crosses the barrier against the rest is a bend.
 pub(crate) fn find_all(
@@ -132,7 +133,46 @@ pub(crate) fn find_all(
             out.push(own);
         }
     }
+    let whole: Vec<Rotation> = out.iter().map(|own| own.rotation.clone()).collect();
+    for (k, own) in out.iter_mut().enumerate() {
+        let others = whole.iter().enumerate().filter(|(other, _)| *other != k);
+        own.rotation = apart(&own.rotation, others.map(|(_, other)| other));
+    }
     Ok(out)
+}
+
+/// `turn` with a frame that no other turn moves against its axis. Its angle would change
+/// with the other turn too, and the integral over it at a fixed angle would mix the two.
+///
+/// The rotor stays whole, because all of it turns. It is the side that the others leave
+/// still, where there is one.
+fn apart<'a>(turn: &Rotation, others: impl Iterator<Item = &'a Rotation>) -> Rotation {
+    let moved: Vec<usize> = others
+        .flat_map(|other| {
+            let holds = |group: &[usize]| turn.axis.iter().any(|atom| group.contains(atom));
+            let other_side = holds(&other.rotor) && !holds(&other.frame);
+            (if other_side {
+                &other.frame
+            } else {
+                &other.rotor
+            })
+            .clone()
+        })
+        .collect();
+    let mut out = turn.clone();
+    let is_moved = |group: &[usize]| group.iter().any(|atom| moved.contains(atom));
+    if is_moved(&out.rotor) && !is_moved(&out.frame) {
+        std::mem::swap(&mut out.rotor, &mut out.frame);
+        out.axis.reverse();
+    }
+    let still: Vec<usize> = (out.frame.iter().copied())
+        .filter(|atom| !moved.contains(atom))
+        .collect();
+    // A group with no other atom keeps them.
+    if !still.is_empty() {
+        out.frame = still;
+    }
+    out
 }
 
 /// The modes that are softer than the barrier, the softest first.
@@ -378,15 +418,29 @@ mod tests {
             assert!(turn.overlap > 0.99, "{turn:?}");
             assert!((turn.curvature - 0.02).abs() < 1.0e-3, "{turn:?}");
         }
-        // The one that the run has already stands first, with its own names for the atoms.
+        // The one that the run has already stands first. The angle of neither turn is
+        // measured against the atom that the other one moves, and the rotor is the side that
+        // the other one leaves still.
         let other_way = Rotation {
             axis: [two.axis[1], two.axis[0]],
             rotor: two.frame.clone(),
             frame: two.rotor.clone(),
         };
-        let found = find_all(&x, &masses, &both, Some(&other_way)).expect("a search");
-        assert_eq!(found[0].rotation, other_way);
-        assert_eq!(found[1].rotation, one);
+        assert_eq!(
+            (&one.frame, &two.frame),
+            (&vec![2, 3, 5, 6], &vec![1, 3, 4, 6])
+        );
+        let without = |turn: &Rotation, atom: usize| Rotation {
+            frame: (turn.frame.iter().copied())
+                .filter(|own| *own != atom)
+                .collect(),
+            ..turn.clone()
+        };
+        for first in [&two, &other_way] {
+            let found = find_all(&x, &masses, &both, Some(first)).expect("a search");
+            assert_eq!(found[0].rotation, without(&two, 4));
+            assert_eq!(found[1].rotation, without(&one, 5));
+        }
 
         // With one of the two modes stiff neither turn is soft as a whole.
         let half_stiff = modes(&[-4.0, 0.01, 4.1], vec![path, even, odd]);
@@ -420,6 +474,26 @@ mod tests {
         assert_eq!(
             find_all(&x, &masses, &all, None).expect("a search").len(),
             1
+        );
+    }
+
+    /// In the middle one of three turns of a chain both sides have an atom that another
+    /// turn moves. Its rotor stays whole.
+    #[test]
+    fn a_rotor_stays_whole_between_two_other_turns() {
+        let turn = |axis: [usize; 2], rotor: &[usize], frame: &[usize]| Rotation {
+            axis,
+            rotor: rotor.to_vec(),
+            frame: frame.to_vec(),
+        };
+        let left = turn([1, 0], &[4], &[5, 2, 3, 6, 7]);
+        let middle = turn([1, 2], &[3, 6, 7], &[0, 4, 5]);
+        let right = turn([2, 3], &[7], &[6, 1, 0, 4, 5]);
+        let own = apart(&middle, [&left, &right].into_iter());
+        assert_eq!(own, turn([1, 2], &[3, 6, 7], &[0, 5]));
+        assert_eq!(
+            apart(&right, [&left].into_iter()),
+            turn([2, 3], &[7], &[6, 1, 0, 5])
         );
     }
 }

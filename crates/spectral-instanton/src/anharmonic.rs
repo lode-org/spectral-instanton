@@ -281,10 +281,10 @@ pub(crate) enum Held<'a> {
     Nothing,
     /// The pair of modes that [`crate::bend`] integrated over.
     Bend(&'a Pair),
-    /// The angle of [`crate::rotation`], averaged over the beads. It is not
-    /// linear in the coordinates, and its second and third derivatives enter
-    /// `Γ` as vertices with the multiplier that fixes it.
-    Turn(&'a Turn),
+    /// The angles of [`crate::rotation`], averaged over the beads. They are not
+    /// linear in the coordinates, and their second and third derivatives enter
+    /// `Γ` as vertices with the multiplier that fixes each.
+    Turns(&'a [Turn]),
 }
 
 /// The closed path about which the action is expanded.
@@ -935,7 +935,7 @@ struct Angle {
 }
 
 /// Propagators between beads. The rows and columns have the coordinates of a
-/// bead and, for a held turn, the multiplier after them.
+/// bead and, for each held turn, its multiplier after them.
 struct Green {
     width: usize,
     /// `near[k]` joins bead `k` to every bead, and `far[k]` to its mirror image.
@@ -982,8 +982,8 @@ struct Placed<'m> {
     y: Vec<f64>,
     even: Sector,
     odd: Sector,
-    /// The held turn, whose gradient is the first column of the even border.
-    turn: Option<(&'m Turn, Vec<Angle>)>,
+    /// The held turns, whose gradients are the first columns of the even border.
+    turns: Vec<(&'m Turn, Vec<Angle>)>,
 }
 
 impl<'m> Placed<'m> {
@@ -1012,7 +1012,7 @@ impl<'m> Placed<'m> {
             y = y.repeat(n);
         }
         let (mut border, mut k) = rigid_border(&y, d, motions)?;
-        let mut turn = None;
+        let mut turns = Vec::new();
         match held {
             Held::Nothing => {}
             Held::Bend(pair) => {
@@ -1020,10 +1020,11 @@ impl<'m> Placed<'m> {
                 border = orthonormal(&joined(&border, k, &plane, 2), k + 2)?;
                 k += 2;
             }
-            Held::Turn(angle) => {
+            Held::Turns(angles) => {
                 let beads = (2 * n) as f64;
-                let jets: Vec<Angle> = (ring.cartesian(&y).chunks_exact(d))
-                    .map(|x| {
+                let jets = |angle: &Turn| -> Vec<Angle> {
+                    let x = ring.cartesian(&y);
+                    let own = x.chunks_exact(d).map(|x| {
                         let (_, gradient, hessian) = angle.jet(x, 0.0);
                         let root = &ring.root;
                         Angle {
@@ -1034,12 +1035,16 @@ impl<'m> Placed<'m> {
                                 .map(|(i, h)| h / (root[i / d] * root[i % d] * beads))
                                 .collect(),
                         }
-                    })
-                    .collect();
-                let turned: Vec<f64> = jets.iter().flat_map(|jet| jet.gradient.clone()).collect();
-                border = joined(&turned, 1, &border, k);
-                k += 1;
-                turn = Some((angle, jets));
+                    });
+                    own.collect()
+                };
+                turns = angles.iter().map(|angle| (angle, jets(angle))).collect();
+                for (_, jets) in turns.iter().rev() {
+                    let turned: Vec<f64> =
+                        jets.iter().flat_map(|jet| jet.gradient.clone()).collect();
+                    border = joined(&turned, 1, &border, k);
+                    k += 1;
+                }
             }
         }
         let odd_border = if rest { Vec::new() } else { ring.velocity(&y) };
@@ -1051,7 +1056,7 @@ impl<'m> Placed<'m> {
             y,
             even,
             odd,
-            turn,
+            turns,
         })
     }
 
@@ -1151,18 +1156,17 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
 
     fn green(&self, even: &Factor, odd: &Factor) -> Green {
         let (n, d, step) = (self.ring.n, self.ring.d, self.ring.step);
-        let held = usize::from(self.placed.turn.is_some());
+        let held = self.placed.turns.len();
         let width = d + held;
         let zeros = (vec![0.0; self.placed.even.k], vec![0.0; self.placed.odd.k]);
         // The sector is the Hessian of half the action over `β_N`.
-        let mut fixed = zeros.0.clone();
-        let (multiplier, own) = if held == 1 {
-            fixed[0] = 0.5;
-            let (z, lambda) = self.placed.even.solve(even, &vec![0.0; n * d], &fixed);
-            (z, step * lambda[0])
-        } else {
-            (Vec::new(), 0.0)
-        };
+        let multipliers: Vec<(Vec<f64>, Vec<f64>)> = (0..held)
+            .map(|t| {
+                let mut fixed = zeros.0.clone();
+                fixed[t] = 0.5;
+                self.placed.even.solve(even, &vec![0.0; n * d], &fixed)
+            })
+            .collect();
         let mut near = vec![vec![0.0; n * width * width]; self.sources()];
         let mut far = near.clone();
         for (k, (near, far)) in near.iter_mut().zip(&mut far).enumerate() {
@@ -1177,15 +1181,17 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
                     far[at] = (e - o) / (2.0 * step);
                 }
             }
-            if held == 1 {
-                for rows in [near, far] {
+            for rows in [near, far] {
+                for (t, (moved, lambda)) in multipliers.iter().enumerate() {
                     for j in 0..n {
                         let start = j * width * width;
                         for a in 0..d {
-                            rows[start + a * width + d] = multiplier[j * d + a];
-                            rows[start + d * width + a] = multiplier[k * d + a];
+                            rows[start + a * width + d + t] = moved[j * d + a];
+                            rows[start + (d + t) * width + a] = moved[k * d + a];
                         }
-                        rows[start + d * width + d] = own;
+                        for (other, lambda) in lambda[..held].iter().enumerate() {
+                            rows[start + (d + t) * width + d + other] = step * lambda;
+                        }
                     }
                 }
             }
@@ -1235,7 +1241,7 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
         Ok((third.into_iter().enumerate())
             .map(|(k, third)| {
                 let mut out = Tensors { third, fourth };
-                self.add_turn(&mut out, green, k);
+                self.add_turns(&mut out, green, k);
                 out
             })
             .collect())
@@ -1279,12 +1285,12 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
         Ok(changes)
     }
 
-    /// Put the derivatives of the held angle beside those of the surface, with
-    /// the multiplier as the last coordinate.
-    fn add_turn(&self, tensors: &mut Tensors, green: &Green, k: usize) {
-        let Some((turn, angles)) = &self.placed.turn else {
+    /// Put the derivatives of the held angles beside those of the surface, with
+    /// the multipliers as the last coordinates.
+    fn add_turns(&self, tensors: &mut Tensors, green: &Green, k: usize) {
+        if self.placed.turns.is_empty() {
             return;
-        };
+        }
         let (d, step) = (self.ring.d, self.ring.step);
         let w = green.width;
         let mut third = vec![0.0; w * w * w];
@@ -1293,20 +1299,25 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
                 let row = (a * w + b) * w;
                 third[row..row + d]
                     .copy_from_slice(&tensors.third[(a * d + b) * d..(a * d + b + 1) * d]);
-                let curved = angles[k].hessian[a * d + b] / step;
-                third[row + d] = curved;
-                third[(a * w + d) * w + b] = curved;
-                third[(d * w + a) * w + b] = curved;
+                for (t, (_, angles)) in self.placed.turns.iter().enumerate() {
+                    let curved = angles[k].hessian[a * d + b] / step;
+                    third[row + d + t] = curved;
+                    third[(a * w + d + t) * w + b] = curved;
+                    third[((d + t) * w + a) * w + b] = curved;
+                }
             }
         }
         tensors.third = third;
-        // The third derivative of the angle along its propagator.
+        // The third derivative of each angle along its propagator.
         let own = green.own(k);
         let root = &self.ring.root;
         let x = self.ring.cartesian(&self.placed.y[k * d..(k + 1) * d]);
-        let along: Vec<f64> = (0..d).map(|a| own[a * w + d] / root[a]).collect();
-        let size = dot(&along, &along).sqrt();
-        if size > 0.0 {
+        for (t, (turn, _)) in self.placed.turns.iter().enumerate() {
+            let along: Vec<f64> = (0..d).map(|a| own[a * w + d + t] / root[a]).collect();
+            let size = dot(&along, &along).sqrt();
+            if !(size > 0.0) {
+                continue;
+            }
             let at = |sign: f64| {
                 let moved: Vec<f64> = (x.iter().zip(&along))
                     .map(|(x, v)| x + sign * ANGLE_STEP * v / size)
@@ -1331,7 +1342,7 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
         let copies = if self.rest { n } else { 1 };
         let mut fourth = Neumaier::new();
         let mut loops = Vec::with_capacity(n * d);
-        let mut multiplier = Neumaier::new();
+        let mut multipliers = vec![Neumaier::new(); w - d];
         for (k, tensor) in tensors.iter().enumerate() {
             fourth.add(tensor.fourth);
             for (a, slab) in tensor.third.chunks_exact(w * w).enumerate() {
@@ -1339,23 +1350,23 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
                 if a < d {
                     loops.push(value);
                 } else {
-                    multiplier.add(2.0 * value);
+                    multipliers[a - d].add(2.0 * value);
                 }
             }
         }
         let loops = loops.repeat(copies);
-        let multiplier = multiplier.total();
+        let multipliers: Vec<f64> = multipliers.iter().map(Neumaier::total).collect();
         // An even vector of the full ring has every entry twice.
         let even = self.placed.even.factor()?;
         let force: Vec<f64> = loops.iter().map(|v| v / step).collect();
         let mut target = vec![0.0; self.placed.even.k];
-        if self.placed.turn.is_some() {
-            target[0] = 0.5 * multiplier;
+        for (target, multiplier) in target.iter_mut().zip(&multipliers) {
+            *target = 0.5 * multiplier;
         }
         let (moved, lambda) = self.placed.even.solve(&even, &force, &target);
         let mut tadpoles = 0.25 * dot(&loops, &moved);
-        if self.placed.turn.is_some() {
-            tadpoles += 0.125 * multiplier * step * lambda[0];
+        for (multiplier, lambda) in multipliers.iter().zip(&lambda) {
+            tadpoles += 0.125 * multiplier * step * lambda;
         }
         let mut sunset = Neumaier::new();
         let weight = 2.0 * copies as f64 * step * step / 12.0;
@@ -1387,7 +1398,7 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
     /// order holds. The second value leaves the energy where it is, for a sum
     /// that integrates over it.
     fn push(&mut self, tensors: &[Tensors]) -> Result<Option<(f64, f64)>, SiError> {
-        if self.rest || self.placed.turn.is_some() {
+        if self.rest || !self.placed.turns.is_empty() {
             return Ok(None);
         }
         let (n, d, step) = (self.ring.n, self.ring.d, self.ring.step);
@@ -2502,7 +2513,7 @@ pub(crate) mod tests {
                 times,
                 even: ring.sector(&blocks, -1.0, &border, k),
                 odd: ring.sector(&blocks, 1.0, &velocity, 1),
-                turn: None,
+                turns: Vec::new(),
                 y,
             },
             ring,

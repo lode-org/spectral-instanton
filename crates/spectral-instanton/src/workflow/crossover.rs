@@ -6,6 +6,7 @@ use std::time::Instant;
 use serde::Serialize;
 
 use super::saddle::Left;
+use super::turn;
 use super::{
     asks_for_bend, effective_temperature, integrates_bend, optional, reactant_level,
     row_is_refused, soft_motion, surface_takes_bend, BendEstimate, RateFormula, RateRecord,
@@ -777,11 +778,14 @@ pub(super) fn add_uniform<P: Pes>(
     if report.results.iter().any(wants) {
         let (loose, calls) = counted(pes, monitor, |pes| LooseModes::new(pes, system, &modes));
         summary.count(calls);
-        let turn = config.turn();
-        let slope = turn.and_then(|turn| angle_slope(turn, system.x_ts));
         for row in report.results.iter_mut().filter(|row| wants(row)) {
             let beta = beta_of(row);
             let drop = row.components.action.map(|action| -action);
+            let turns = turn::held(config, row);
+            let slopes: Option<Vec<_>> = (turns.iter())
+                .map(|turn| angle_slope(turn, system.x_ts))
+                .collect();
+            let slopes = slopes.filter(|slopes| !slopes.is_empty());
             let read = |size: &dyn Fn(&LooseModes) -> Result<f64, SiError>| {
                 let loose = loose.as_ref().map_err(|error| error.to_string())?;
                 loose.larger(size).map_err(|error| error.to_string())
@@ -793,8 +797,8 @@ pub(super) fn add_uniform<P: Pes>(
                 if !matches!(uniform.soft_modes, Some(Ok(_))) {
                     uniform.at_saddle = Some(read(&|loose| loose.at_saddle(beta)));
                 }
-                uniform.beside_rotation = (slope.as_ref())
-                    .map(|slope| read(&|loose| loose.size_beside(beta, slope, drop)));
+                uniform.beside_rotation = (slopes.as_ref())
+                    .map(|slopes| read(&|loose| loose.size_beside(beta, slopes, drop)));
             }
         }
     }

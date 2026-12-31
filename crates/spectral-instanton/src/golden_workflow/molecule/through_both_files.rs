@@ -79,8 +79,8 @@ impl Joined {
             ln_error_between_files: between,
             ..
         } = self.record;
-        let [change, between] = [found.map(|found| found - before), between]
-            .map(|known| known.unwrap_or(f64::NAN));
+        let [change, between] =
+            [found.map(|found| found - before), between].map(|known| known.unwrap_or(f64::NAN));
         let because = match &self.kept {
             None => {
                 return Some(format!(
@@ -357,8 +357,7 @@ impl<'a> Channel<'a> {
         compared: &Compared,
         beta: f64,
     ) {
-        let change =
-            path.log_rate_times_zr - solved.path.log_rate_times_zr + compared.of_levels;
+        let change = path.log_rate_times_zr - solved.path.log_rate_times_zr + compared.of_levels;
         let between = compared.error(path.log_rate_times_zr - other.log_rate_times_zr)
             + self.choice_of_path(&path, beta);
         // All other errors are those of the row.
@@ -441,7 +440,10 @@ mod tests {
         assert!(!near.is_open() && near.warning().is_none());
 
         let far = joined(None, Some(23.0), Some(0.6)).warning().unwrap();
-        assert!(far.contains("gets steeper") && far.contains("+3.00"), "{far}");
+        assert!(
+            far.contains("gets steeper") && far.contains("+3.00"),
+            "{far}"
+        );
         let soft = joined(Some(Kept::TooSoft), Some(19.5), Some(0.1));
         assert!(soft.is_open());
         let soft = soft.warning().unwrap();
@@ -452,6 +454,9 @@ mod tests {
         assert!(without.is_open());
         let without = without.warning().unwrap();
         assert!(without.contains("it has no error"), "{without}");
-        assert!(without.ends_with("the two surfaces do not cross"), "{without}");
+        assert!(
+            without.ends_with("the two surfaces do not cross"),
+            "{without}"
+        );
     }
 }

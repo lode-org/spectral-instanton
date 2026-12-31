@@ -1424,7 +1424,10 @@ mod tests {
             crossing_height_kcal_mol: None,
         };
         let molecule = Molecule::read(&[1.008, 15.999, 15.999, 1.008], &surfaces).unwrap();
-        let rows = [molecule.quadratic_row(600.0, 1e-5), molecule.thermal_row(600.0, 1e-5)];
+        let rows = [
+            molecule.quadratic_row(600.0, 1e-5),
+            molecule.thermal_row(600.0, 1e-5),
+        ];
         std::fs::remove_dir_all(&place).unwrap();
         rows
     }

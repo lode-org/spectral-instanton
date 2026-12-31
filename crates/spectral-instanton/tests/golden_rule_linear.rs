@@ -232,9 +232,8 @@ fn the_rate_has_no_step_next_to_the_line() {
     let straight = run("cold-step", DOWN_TO_THE_COLD, &|_, x| x);
     let rows = |report: &Value| report["results"].as_array().unwrap().clone();
     for off in [1e-6, 1e-5, 1e-4, 1e-3] {
-        let place = |atom: usize, [x, y, z]: [f64; 3]| {
-            [x + if atom == 1 { off } else { 0.0 }, y, z]
-        };
+        let place =
+            |atom: usize, [x, y, z]: [f64; 3]| [x + if atom == 1 { off } else { 0.0 }, y, z];
         let found = run("step", DOWN_TO_THE_COLD, &place);
         for (row, known) in rows(&found).iter().zip(&rows(&straight)) {
             assert_eq!(row["status"], known["status"], "{off}: {row}");

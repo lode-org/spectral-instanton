@@ -24,7 +24,11 @@ struct Outer {
     kelvin: f64,
 }
 
-const HYDROGEN: Outer = Outer { element: "H", mass: 1.008, kelvin: 300.0 };
+const HYDROGEN: Outer = Outer {
+    element: "H",
+    mass: 1.008,
+    kelvin: 300.0,
+};
 
 fn stretch_mass(outer: &Outer) -> f64 {
     1.0 / (1.0 / (outer.mass * AMU) + (1.0 - COSINE) / (HEAVY * AMU))
@@ -86,9 +90,8 @@ fn file(outer: &Outer, curve: Curve, x: &[f64]) -> Value {
             surface(outer, curve, &x).1
         };
         let [one, back, two, far] = [1.0, -1.0, 2.0, -2.0].map(at);
-        hessian.extend((0..9).map(|j| {
-            (8.0 * (one[j] - back[j]) - (two[j] - far[j])) / (12.0 * step)
-        }));
+        hessian
+            .extend((0..9).map(|j| (8.0 * (one[j] - back[j]) - (two[j] - far[j])) / (12.0 * step)));
     }
     let (energy, gradient) = surface(outer, curve, x);
     json!({
@@ -102,7 +105,13 @@ fn file(outer: &Outer, curve: Curve, x: &[f64]) -> Value {
 
 /// The row at the temperature. The product is a line through the crossing point with a slope opposite to
 /// that of the reactant and `steeper` times as large.
-fn row(outer: &Outer, name: &str, curve: Curve, [minimum, crossing]: [f64; 2], steeper: f64) -> Value {
+fn row(
+    outer: &Outer,
+    name: &str,
+    curve: Curve,
+    [minimum, crossing]: [f64; 2],
+    steeper: f64,
+) -> Value {
     let place = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("both-files-{name}"));
     std::fs::create_dir_all(&place).unwrap();
     let (height, slope) = curve(crossing);
@@ -145,7 +154,13 @@ fn number(row: &Value, key: &str) -> f64 {
 fn a_well_that_gets_steeper_has_the_rate_of_a_surface_through_both_files() {
     let (k, c) = (1.038_009_546_846_432_7e-5, 3.445_923_380_586_32e-8);
     let curve = |q: f64| (0.5 * k * q * q + c * q.powi(4), k * q + 4.0 * c * q.powi(3));
-    let row = row(&HYDROGEN, "steeper", &curve, [0.0, -15.843_723_058_517_938], 2.0);
+    let row = row(
+        &HYDROGEN,
+        "steeper",
+        &curve,
+        [0.0, -15.843_723_058_517_938],
+        2.0,
+    );
     let off = number(&row, "ln_rate") - 23.542_06;
     assert!(off.abs() < 0.2, "{off}");
     assert!(number(&row, "ln_rate_error") > off.abs(), "{row}");
@@ -153,7 +168,10 @@ fn a_well_that_gets_steeper_has_the_rate_of_a_surface_through_both_files() {
     let both = &row["channels"][0]["anharmonic_reactant"];
     assert_eq!(both["is_through_both_files"], true);
     let quadratic = number(both, "ln_rate_of_quadratic_surfaces");
-    assert!(number(both, "ln_rate_through_both_files") - quadratic > 3.0, "{both}");
+    assert!(
+        number(both, "ln_rate_through_both_files") - quadratic > 3.0,
+        "{both}"
+    );
     let warning = row["warning"].as_str().unwrap();
     assert!(warning.contains("gets steeper on the way"), "{warning}");
 }
@@ -166,7 +184,13 @@ fn a_well_that_gets_softer_keeps_its_rate_with_a_wide_error() {
         let root = (1.0 + (q / l).powi(2)).sqrt();
         (k * l * l * (root - 1.0), k * q / root)
     };
-    let row = row(&HYDROGEN, "softer", &curve, [0.0, -33.508_632_495_489_64], 4.0);
+    let row = row(
+        &HYDROGEN,
+        "softer",
+        &curve,
+        [0.0, -33.508_632_495_489_64],
+        4.0,
+    );
     let off = number(&row, "ln_rate") - 21.928_70;
     assert!((off - 0.44).abs() < 0.01, "{off}");
     assert!(number(&row, "ln_rate_error") > off, "{row}");
@@ -174,9 +198,15 @@ fn a_well_that_gets_softer_keeps_its_rate_with_a_wide_error() {
     let both = &row["channels"][0]["anharmonic_reactant"];
     assert_eq!(both["is_through_both_files"], false);
     let kept = number(both, "ln_rate_of_quadratic_surfaces");
-    assert!((number(&row, "ln_rate") - kept - 2.0_f64.ln()).abs() < 1e-9, "{row}");
+    assert!(
+        (number(&row, "ln_rate") - kept - 2.0_f64.ln()).abs() < 1e-9,
+        "{row}"
+    );
     let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("softer, at least in one direction"), "{warning}");
+    assert!(
+        warning.contains("softer, at least in one direction"),
+        "{warning}"
+    );
 }
 
 /// The other well of the stretch is the same one with its hydrogen atoms swapped.
@@ -187,13 +217,23 @@ fn the_minimum_can_have_another_order_of_equal_atoms() {
         let part = (q / own).powi(2) - 1.0;
         (b * part * part, 4.0 * b * part * q / (own * own))
     };
-    let [near, swapped] = [("near", own), ("swapped", -own)]
-        .map(|(name, bottom)| row(&HYDROGEN, name, &curve, [bottom, -16.757_737_038_634_28], 2.0));
+    let [near, swapped] = [("near", own), ("swapped", -own)].map(|(name, bottom)| {
+        row(
+            &HYDROGEN,
+            name,
+            &curve,
+            [bottom, -16.757_737_038_634_28],
+            2.0,
+        )
+    });
     for key in ["ln_rate", "ln_rate_error"] {
         let [a, b] = [&near, &swapped].map(|row| number(row, key));
         assert!((a - b).abs() < 1e-5, "{key}: {a} {b}");
     }
-    assert_eq!(near["channels"][0]["anharmonic_reactant"]["is_through_both_files"], true);
+    assert_eq!(
+        near["channels"][0]["anharmonic_reactant"]["is_through_both_files"],
+        true
+    );
 }
 
 /// The crossing is 110 times the thermal energy above the minimum. The search for a path on the
@@ -205,8 +245,18 @@ fn a_search_without_an_end_leaves_the_rate_of_the_quadratic_surfaces() {
         let part = (q / own).powi(2) - 1.0;
         (height * part * part, 4.0 * height * part * q / (own * own))
     };
-    let oxygen = Outer { element: "O", mass: 16.0, kelvin: 1000.0 };
-    let row = row(&oxygen, "endless", &curve, [-own, -89.503_861_331_665_29], 19.0);
+    let oxygen = Outer {
+        element: "O",
+        mass: 16.0,
+        kelvin: 1000.0,
+    };
+    let row = row(
+        &oxygen,
+        "endless",
+        &curve,
+        [-own, -89.503_861_331_665_29],
+        19.0,
+    );
     assert_eq!(row["status"], "approximate");
     assert!(row["ln_rate_error"].is_null(), "{row}");
     let both = &row["channels"][0]["anharmonic_reactant"];
@@ -214,7 +264,13 @@ fn a_search_without_an_end_leaves_the_rate_of_the_quadratic_surfaces() {
     assert!(both["ln_rate_through_both_files"].is_null(), "{both}");
     let kept = number(both, "ln_rate_of_quadratic_surfaces");
     let of_two_crossings = 2.0_f64.ln();
-    assert!((number(&row, "ln_rate") - kept - of_two_crossings).abs() < 1e-9, "{row}");
+    assert!(
+        (number(&row, "ln_rate") - kept - of_two_crossings).abs() < 1e-9,
+        "{row}"
+    );
     let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("not over at its limit of 20000 points"), "{warning}");
+    assert!(
+        warning.contains("not over at its limit of 20000 points"),
+        "{warning}"
+    );
 }

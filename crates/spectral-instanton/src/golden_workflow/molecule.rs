@@ -2959,9 +2959,10 @@ impl Molecule {
         }
         if let (Ok((channels, ..)), true) = (&prepared, joins) {
             for (channel, solved) in channels.iter().zip(solved.iter_mut().flatten()) {
-                let joined = solved.as_mut().ok().map(|solved| {
-                    channel.join_the_files(solved, beta, coupling, &mut cost)
-                });
+                let joined = solved
+                    .as_mut()
+                    .ok()
+                    .map(|solved| channel.join_the_files(solved, beta, coupling, &mut cost));
                 if let Some(Err(error)) = joined {
                     *solved = Err(error.into());
                 }
@@ -3100,7 +3101,10 @@ impl Molecule {
                             - channel.log_bends(1, beta),
                         log_ratio_to_exact: solved.log_ratio_to_exact(),
                         is_open: solved.near_line.has_wide_bend(),
-                        path: solved.joined.and_then(|own| own.before).unwrap_or(solved.path),
+                        path: solved
+                            .joined
+                            .and_then(|own| own.before)
+                            .unwrap_or(solved.path),
                         channel,
                     })
                 })
@@ -6744,8 +6748,7 @@ impl<'a> Channel<'a> {
         } else {
             let mut product = self.turning(1);
             product.energy += shift;
-            let [reactant, product] =
-                [self.reactant_in_space(), Box::new(product)].map(InSpace);
+            let [reactant, product] = [self.reactant_in_space(), Box::new(product)].map(InSpace);
             let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
             let close = self.guided(&near, beta, |guide| {
                 lobatto_golden_rule_guided_rate(&mut pair, &close_seed, guide, &close)

@@ -248,7 +248,13 @@ fn log_over_harmonic(
     }
     let waves = 2.0 * far * unit * (2.0 * HIGHEST / beta).sqrt() / std::f64::consts::PI;
     if waves > MOST_POINTS as f64 {
-        return Ok(close_levels(energy, curvature * unit * unit, beta, far, unit));
+        return Ok(close_levels(
+            energy,
+            curvature * unit * unit,
+            beta,
+            far,
+            unit,
+        ));
     }
     let wanted = POINTS * (far / (GRID * width)).max(1.0);
     let n = (wanted as usize).min(MOST_POINTS).max(waves as usize);
@@ -443,17 +449,19 @@ impl Ends {
         let apart = levels.iter().map(|[a, b]| 0.5 * (a - b).abs()).sum::<f64>();
         let sum: Vec<f64> = minimum.iter().zip(crossing).map(|(a, b)| a + b).collect();
         let of_mean = scaled(&form(&sum, &self.way), 0.5);
-        let third =
-            beta * blue_norm2(&difference(&self.slope, &of_mean)) * blue_norm2(&self.way);
+        let third = beta * blue_norm2(&difference(&self.slope, &of_mean)) * blue_norm2(&self.way);
         // The free energy of the vibrations that change without a way of their own is a force on
         // the way. This is the second order of a constant one in a harmonic well, an estimate and
         // no bound.
-        let changed: Vec<f64> = minimum.iter().zip(&rest.hessian).map(|(a, b)| a + b).collect();
+        let changed: Vec<f64> = minimum
+            .iter()
+            .zip(&rest.hessian)
+            .map(|(a, b)| a + b)
+            .collect();
         let free = [linalg::eigvalsh(&changed, n)?, curvatures.clone()];
         let [changed, own] = free.map(|curvatures| free_energy(&curvatures, beta));
         let pull = (changed - own).powi(2) / (4.0 * beta * harmonic).max(f64::MIN_POSITIVE);
-        let error =
-            apart + SHARE_OF_LEVELS * of_levels.abs() + SHARE_OF_SLOPE * third + pull;
+        let error = apart + SHARE_OF_LEVELS * of_levels.abs() + SHARE_OF_SLOPE * third + pull;
         Ok(Some(Compared {
             wells,
             rest,
@@ -569,11 +577,7 @@ fn blend(t: f64) -> [f64; 3] {
     match t {
         t if t <= 0.0 => [0.0; 3],
         t if t >= 1.0 => [1.0, 0.0, 0.0],
-        t => [
-            t * t * (3.0 - 2.0 * t),
-            6.0 * t * (1.0 - t),
-            6.0 - 12.0 * t,
-        ],
+        t => [t * t * (3.0 - 2.0 * t), 6.0 * t * (1.0 - t), 6.0 - 12.0 * t],
     }
 }
 
@@ -581,7 +585,11 @@ fn blend(t: f64) -> [f64; 3] {
 /// that the slope has no step.
 fn linear(t: f64) -> [f64; 3] {
     let behind = |far: f64| match far < FADES {
-        true => [far - 0.5 * far * far / FADES, 1.0 - far / FADES, -1.0 / FADES],
+        true => [
+            far - 0.5 * far * far / FADES,
+            1.0 - far / FADES,
+            -1.0 / FADES,
+        ],
         false => [0.5 * FADES, 0.0, 0.0],
     };
     if t < 0.0 {
@@ -605,7 +613,9 @@ impl Between {
         let without_way = |slope: &[f64]| -> Vec<f64> {
             let along = exact_dot_f64(slope, &self.way);
             let parts = slope.iter().zip(&self.normal);
-            parts.map(|(slope, normal)| slope - along * normal).collect()
+            parts
+                .map(|(slope, normal)| slope - along * normal)
+                .collect()
         };
         let mut hessian = Vec::new();
         // The derivatives by the part of the way and by what is beside it, as those by `x`.
@@ -643,8 +653,8 @@ impl Between {
                 let pull = form(&self.hessian, x);
                 let bends = form(&rest.hessian, &beside);
                 let open: Vec<f64> = bends.iter().zip(&rest.slope).map(|(h, g)| h + g).collect();
-                let value = exact_dot_f64(&rest.slope, &beside)
-                    + 0.5 * exact_dot_f64(&bends, &beside);
+                let value =
+                    exact_dot_f64(&rest.slope, &beside) + 0.5 * exact_dot_f64(&bends, &beside);
                 let slope = scaled(&open, share);
                 let mixed = scaled(&open, rate);
                 let mut gradient =
@@ -653,12 +663,19 @@ impl Between {
                     });
                 let mut energies = vec![0.5 * exact_dot_f64(&pull, x), share * value];
                 gradient.iter_mut().zip(&pull).for_each(|(g, h)| *g += h);
-                hessian.iter_mut().zip(&self.hessian).for_each(|(h, own)| *h += own);
+                hessian
+                    .iter_mut()
+                    .zip(&self.hessian)
+                    .for_each(|(h, own)| *h += own);
                 for well in wells {
-                    let [energy, slope, bend] = well.added.at(exact_dot_f64(&well.unit, x) / well.way);
+                    let [energy, slope, bend] =
+                        well.added.at(exact_dot_f64(&well.unit, x) / well.way);
                     let (slope, bend) = (slope / well.way, bend / (well.way * well.way));
                     energies.push(energy);
-                    gradient.iter_mut().zip(&well.unit).for_each(|(g, e)| *g += slope * e);
+                    gradient
+                        .iter_mut()
+                        .zip(&well.unit)
+                        .for_each(|(g, e)| *g += slope * e);
                     for (cell, value) in hessian.iter_mut().enumerate() {
                         *value += bend * well.unit[cell / n] * well.unit[cell % n];
                     }
@@ -676,10 +693,18 @@ impl Between {
                 let of_order = |k: usize| -> Vec<f64> { slopes.iter().map(|own| own[k]).collect() };
                 let [value, first, turn] = [0, 1, 2].map(of_order);
                 let (own, changed) = (form(&self.hessian, &beside), form(change, &beside));
-                let bends: Vec<f64> = own.iter().zip(&changed).map(|(a, b)| a + share * b).collect();
+                let bends: Vec<f64> = own
+                    .iter()
+                    .zip(&changed)
+                    .map(|(a, b)| a + share * b)
+                    .collect();
                 let more = 0.5 * exact_dot_f64(&changed, &beside);
                 let slope: Vec<f64> = value.iter().zip(&bends).map(|(g, h)| g + h).collect();
-                let mixed: Vec<f64> = first.iter().zip(&changed).map(|(g, h)| g + rate * h).collect();
+                let mixed: Vec<f64> = first
+                    .iter()
+                    .zip(&changed)
+                    .map(|(g, h)| g + rate * h)
+                    .collect();
                 let by_part = along + exact_dot_f64(&first, &beside) + rate * more;
                 let twice = twice + exact_dot_f64(&turn, &beside) + bend * more;
                 let gradient = from_parts([by_part, twice], &slope, &mixed, &|cell| {
@@ -739,18 +764,17 @@ mod tests {
         let (a, b) = (x[0], x[1]);
         let (k, l, c) = (2e-5, 9e-6, 3e-6);
         let (t, q, u) = (-1.5e-7, 2.5e-9, 8e-8);
-        let energy = 0.5 * k * a * a + 0.5 * l * b * b + c * a * b
-            + t * a.powi(3) + q * a.powi(4) + u * b.powi(3);
+        let energy = 0.5 * k * a * a
+            + 0.5 * l * b * b
+            + c * a * b
+            + t * a.powi(3)
+            + q * a.powi(4)
+            + u * b.powi(3);
         let slope = vec![
             k * a + c * b + 3.0 * t * a * a + 4.0 * q * a.powi(3),
             l * b + c * a + 3.0 * u * b * b,
         ];
-        let bends = vec![
-            k + 6.0 * t * a + 12.0 * q * a * a,
-            c,
-            c,
-            l + 6.0 * u * b,
-        ];
+        let bends = vec![k + 6.0 * t * a + 12.0 * q * a * a, c, c, l + 6.0 * u * b];
         (energy, slope, bends)
     }
 
@@ -773,7 +797,11 @@ mod tests {
     fn both_surfaces_go_through_both_ends() {
         // The last way is so short along one direction that this one has only a part of what it
         // misses there. The surface along the line has it in full.
-        for (way, short) in [([-40.0, 12.0], 0.0), ([35.0, 30.0], 0.0), ([-3.0, 45.0], 2e-2)] {
+        for (way, short) in [
+            ([-40.0, 12.0], 0.0),
+            ([35.0, 30.0], 0.0),
+            ([-3.0, 45.0], 2e-2),
+        ] {
             for (surface, off) in surfaces(&ends(way)).iter().zip([short, 0.0]) {
                 for x in [[0.0; 2], way] {
                     let (energy, slope, bends) = surface.at(&x, true);
@@ -840,7 +868,10 @@ mod tests {
         for (surface, share) in surfaces(&ends).iter().zip(known) {
             for t in [0.0, 0.2, 0.5, 0.9, 1.0] {
                 let found = surface.at(&[t * way, 0.0], true).2[3];
-                assert!((found - own - share(t) * change).abs() < 1e-15, "{t}: {found}");
+                assert!(
+                    (found - own - share(t) * change).abs() < 1e-15,
+                    "{t}: {found}"
+                );
             }
         }
     }
@@ -863,7 +894,10 @@ mod tests {
             let half = |curvature: f64| (0.5 * BETA * curvature.sqrt()).sinh().ln();
             let known = (half(crossing) - half(own)).powi(2) / (4.0 * height);
             let found = error(own, crossing);
-            assert!((found - known).abs() < 1e-9, "{own} {crossing}: {found} {known}");
+            assert!(
+                (found - known).abs() < 1e-9,
+                "{own} {crossing}: {found} {known}"
+            );
         }
     }
 
@@ -871,13 +905,19 @@ mod tests {
     fn a_linear_share_has_no_step() {
         for end in [-FADES, 0.0, 1.0, 1.0 + FADES] {
             let [low, high] = [-1e-9, 1e-9].map(|off| linear(end + off));
-            assert!((high[0] - low[0]).abs() < 1e-8 && (high[1] - low[1]).abs() < 1e-7, "{end}");
+            assert!(
+                (high[0] - low[0]).abs() < 1e-8 && (high[1] - low[1]).abs() < 1e-7,
+                "{end}"
+            );
         }
         for t in [-0.5, -0.03, 0.4, 1.06, 1.5] {
             let [low, high] = [-1e-5, 1e-5].map(|off| linear(t + off));
             let [_, slope, bend] = linear(t);
             for (k, known) in [slope, bend].into_iter().enumerate() {
-                assert!(((high[k] - low[k]) / 2e-5 - known).abs() < 1e-6, "{t} {known}");
+                assert!(
+                    ((high[k] - low[k]) / 2e-5 - known).abs() < 1e-6,
+                    "{t} {known}"
+                );
             }
         }
     }
@@ -903,10 +943,19 @@ mod tests {
             ends.normal(BETA)
         };
         let turned = |size: f64| normal(size)[1] / normal(size)[0];
-        let known = [(0.0, 0.0), (1e-9, 0.75e-7), (1e-3, 0.075), (0.02, 0.75), (1.0, 0.75)];
+        let known = [
+            (0.0, 0.0),
+            (1e-9, 0.75e-7),
+            (1e-3, 0.075),
+            (0.02, 0.75),
+            (1.0, 0.75),
+        ];
         for (size, known) in known {
             let found = turned(size);
-            assert!((found - known).abs() < 1e-5 * known.max(1e-3), "{size}: {found} {known}");
+            assert!(
+                (found - known).abs() < 1e-5 * known.max(1e-3),
+                "{size}: {found} {known}"
+            );
         }
         assert!((turned(0.009_999) - turned(0.010_001)).abs() < 1e-3);
     }
@@ -933,15 +982,22 @@ mod tests {
     /// quantum term below. Both agree to 1e-4 from 0.6 down.
     #[test]
     fn a_quartic_well_has_its_levels_at_every_distance() {
-        for (apart, known) in [(3.0, -0.161), (1.0, -0.094_7), (0.4, -0.086_2), (0.03, -0.084_6)] {
+        for (apart, known) in [
+            (3.0, -0.161),
+            (1.0, -0.094_7),
+            (0.4, -0.086_2),
+            (0.03, -0.084_6),
+        ] {
             let own = (apart / BETA).powi(2);
             let width = thermal_width(own, BETA).sqrt();
             for (share, known) in [(0.0, 0.0), (1.0, known)] {
-                let energy = |t: f64| {
-                    0.5 * own * t * t + share * own * t.powi(4) / (24.0 * width * width)
-                };
+                let energy =
+                    |t: f64| 0.5 * own * t * t + share * own * t.powi(4) / (24.0 * width * width);
                 let found = log_over_harmonic(&energy, own, BETA, width, 1.0).unwrap();
-                assert!((found - known).abs() < 2e-4, "{apart} {share}: {found} {known}");
+                assert!(
+                    (found - known).abs() < 2e-4,
+                    "{apart} {share}: {found} {known}"
+                );
             }
         }
     }

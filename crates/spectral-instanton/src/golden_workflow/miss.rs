@@ -39,6 +39,14 @@ impl Miss {
         REST + self.log_ratio.map_or(0.0, f64::abs)
     }
 
+    /// Without the part `known` of the ratio, which the rate has from elsewhere.
+    pub fn beside(self, known: f64) -> Self {
+        Self {
+            log_ratio: self.log_ratio.map(|ratio| ratio - known),
+            ..self
+        }
+    }
+
     /// Refuses an instanton that is far from the integral.
     pub fn require_rate(self) -> Result<Self, NoResult> {
         let Some(ratio) = self
@@ -78,6 +86,8 @@ mod tests {
         for ratio in [0.5, 2.0] {
             let known = miss(Some(ratio));
             assert!((known.log_error() - 2.0_f64.ln() - REST).abs() < 1e-15);
+            let without = known.beside(ratio.ln() + 0.01).log_error();
+            assert!((without - 0.01 - REST).abs() < 1e-15);
             assert!(known.require_rate().is_ok());
         }
         assert!(miss(None).require_rate().is_ok());

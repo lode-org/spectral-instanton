@@ -1209,17 +1209,24 @@ fn a_linear_crossing_has_the_integral_over_its_bend() {
         let found = golden_rule_with(&libraries()[1], surface, &atoms, [1, 2], 24.0, instanton);
         let row = rows(&found)[0].clone();
         let bend = row["reach"]["bend"]["ln_factor"].as_f64().expect("bend");
-        // The bend of the reactant is far from harmonic, so the error of the rate is not known.
         assert!(row["reach"]["ln_error"].is_number(), "{row}");
-        assert!(row["ln_rate_error"].is_null(), "{row}");
         let step = 1e-4;
-        let terms = (0..20_000).map(|k| {
-            let u = (f64::from(k) + 0.5) * step;
-            step * (-beta * (0.003 * u + wall * u * u)).exp() * (1.0 + u).powi(2)
-        });
-        let expected = (0.003 * beta * terms.sum::<f64>()).ln();
+        let integral = |power: i32| {
+            let terms = (0..20_000).map(|k| {
+                let u = (f64::from(k) + 0.5) * step;
+                step * (-beta * (0.003 * u + wall * u * u)).exp() * (1.0 + u).powi(power)
+            });
+            (0.003 * beta * terms.sum::<f64>()).ln()
+        };
+        let expected = integral(2);
         assert!((bend - expected).abs() < 0.05, "{bend} and {expected}");
-        (row, bend)
+        // The reactant has the same bend without the coupling.
+        let near_line = &row["channels"][0]["near_line"];
+        assert!(near_line["crossing"].is_null(), "{near_line}");
+        let own = near_line["reactant"]["ln_factor"].as_f64().expect("bend");
+        let expected = integral(0);
+        assert!((own - expected).abs() < 0.01, "{own} and {expected}");
+        (row, bend - own)
     });
     for field in ["rate_per_s", "classical_rate_per_s"] {
         let rate = |row: &serde_json::Value| row[field].as_f64().expect("rate");
@@ -1229,12 +1236,13 @@ fn a_linear_crossing_has_the_integral_over_its_bend() {
             (ratio - expected).abs() < 1e-4,
             "{field}: {ratio} and {expected}"
         );
-        assert!(ratio < -0.3, "{ratio}");
+        assert!(ratio < -0.1, "{ratio}");
     }
 }
 
-/// The integral over the bend does not stretch the second bond, so it is known also where the
-/// surface has no energies for the thermal width of that bond.
+/// The integral over the bend of the crossing does not stretch the second bond, so it is known also
+/// where the surface has no energies for the thermal width of that bond. That of the reactant has to
+/// know how far the bonds are from harmonic, and the row does without it.
 #[test]
 fn a_surface_that_ends_beside_the_bend_keeps_its_integral() {
     let [whole, short] = ["tight-bend", "short-bend"].map(|surface| {
@@ -1249,15 +1257,11 @@ fn a_surface_that_ends_beside_the_bend_keeps_its_integral() {
         rows(&found)[0].clone()
     });
     let number = |value: &serde_json::Value| value.as_f64().expect("number");
-    for (found, expected) in [
-        (&short["ln_rate"], &whole["ln_rate"]),
-        (
-            &short["reach"]["bend"]["ln_factor"],
-            &whole["reach"]["bend"]["ln_factor"],
-        ),
-    ] {
-        assert!((number(found) - number(expected)).abs() < 1e-6);
-    }
+    let factor = |row: &serde_json::Value| number(&row["reach"]["bend"]["ln_factor"]);
+    assert!((factor(&short) - factor(&whole)).abs() < 1e-6);
+    let own = number(&whole["channels"][0]["near_line"]["reactant"]["ln_factor"]);
+    let apart = number(&short["ln_rate"]) - number(&whole["ln_rate"]);
+    assert!((apart - own).abs() < 1e-6, "{apart} and {own}");
     assert_eq!(short["status"], "approximate");
     let left = short["reach"]["not_covered"].to_string();
     assert!(left.contains("harmonic is not known"), "{left}");
@@ -1319,36 +1323,35 @@ fn three_atoms_have_the_sum_over_their_quantum_states() {
     assert!(heavy["rate_per_s"].is_f64() && heavy["state_sum"]["instanton"].is_null());
 }
 
-/// The sum over quantum states is over the harmonic partition function of the reactant. A bend that
-/// is wider than the sphere refuses it, and a wide one leaves its error open. The force constants
-/// are 0.005 and 1.6 k_BT.
+/// The sum over quantum states has the integral over the bend of the reactant. The force constants
+/// are 0.005 and 1.6 k_BT, and the harmonic partition function is 550 and 3 times too large.
 #[test]
-fn a_wide_bend_of_the_reactant_is_in_the_sum_over_quantum_states_too() {
-    let row = |surface| {
+fn a_wide_bend_of_the_reactant_has_its_integral_in_the_sum_over_quantum_states() {
+    let beta = 1.0 / (3.166_811_563_455_6e-6 * 600.0);
+    for (surface, slope) in [("flat-reactant", 1e-5), ("soft-reactant", 3e-3)] {
         let atoms = ["C", "O", "S"];
-        rows(&golden_rule_with(
-            &libraries()[1],
-            surface,
-            &atoms,
-            [1, 2],
-            2.0,
-            "",
-        ))[0]
-            .clone()
-    };
-    let flat = row("flat-reactant");
-    assert_eq!(flat["status"], "refused", "{flat}");
-    assert!(flat["rate_per_s"].is_null());
-    for refusal in [&flat["refusal"], &flat["state_sum"]["refusal"]] {
-        let reason = refusal["reason"].as_str().expect("a reason");
-        assert!(reason.contains("bend S-O-C is flat"), "{reason}");
+        let output = golden_rule_with(&libraries()[1], surface, &atoms, [1, 2], 2.0, "");
+        let row = &rows(&output)[0];
+        let number = |value: &serde_json::Value| value.as_f64().expect("a number");
+        assert_eq!(row["status"], "ok", "{row:#}");
+        assert_eq!(row["ln_rate"], row["state_sum"]["ln_rate"]);
+        assert_eq!(row["state_sum"]["reactant_over_all_angles"], true);
+        let own = &row["state_sum"]["reactant"];
+        let step = 1e-4;
+        let terms = (0..20_000).map(|k| {
+            let u = (f64::from(k) + 0.5) * step;
+            step * (-beta * (slope * u + 0.02 * u * u)).exp()
+        });
+        // The factor is over the harmonic bend of the rate, whose force constant is not `slope`
+        // where the fourth order is larger. All atoms have 2 u and the bonds 2.5 and 2 bohr.
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        let wavenumber = number(&report["molecule"]["reactant_frequencies_cm1"][0]);
+        let turn = 0.4_f64.powi(2) + 0.5_f64.powi(2) + 0.9_f64.powi(2);
+        let stiffness = (wavenumber / 219_474.631).powi(2) * 2.0 * 1822.888_486 / turn;
+        let expected = (stiffness * beta * terms.sum::<f64>()).ln();
+        let off = (number(&own["ln_factor"]) - expected).abs();
+        assert!(off < number(&own["ln_error"]) && off < 0.02, "{off}: {own}");
     }
-    let soft = row("soft-reactant");
-    assert_eq!(soft["status"], "approximate", "{soft}");
-    assert!(soft["rate_per_s"].is_f64() && soft["ln_rate_error"].is_null());
-    assert_eq!(soft["ln_rate"], soft["state_sum"]["ln_rate"]);
-    let warning = soft["warning"].as_str().expect("a warning");
-    assert!(warning.contains("harmonic bend S-O-C is"), "{warning}");
 }
 
 /// The harmonic bend and the turn of a reactant 8 degrees off its line have 1.69 times its
@@ -1366,7 +1369,7 @@ fn a_reactant_that_is_almost_straight_has_its_own_partition_function_in_the_sum(
     let own = &row["state_sum"]["reactant"];
     assert!((number(&own["ln_factor"]) + 0.526).abs() < number(&own["ln_error"]));
     assert_eq!(row["ln_rate"], row["state_sum"]["ln_rate"]);
-    assert_eq!(row["status"], "approximate");
+    assert_eq!(row["status"], "ok");
 }
 
 /// The way from the crossing goes down to a well 0.0309 hartree below the minimum of the file.

@@ -130,6 +130,11 @@ const UNKNOWN: &str = "The second derivatives do not show how far such a bend go
                        no rate";
 
 impl Bend {
+    /// Force constant over `k_B T`, or in hartree without a time.
+    pub fn stiffness(&self) -> f64 {
+        self.stiffness
+    }
+
     /// Whether the bend leaves the error of a rate open.
     pub fn is_wide(&self) -> bool {
         !(self.stiffness >= WIDE)

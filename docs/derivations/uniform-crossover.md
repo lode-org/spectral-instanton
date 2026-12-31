@@ -387,6 +387,21 @@ On 45 models with such modes, 15 of them with two, all drawn after the rule was 
 root mean square error in \(\ln\kappa\) between \(\rho=0.8\) and 1.15 falls from 0.40 to
 0.06. No rate lies outside its bar, where it was 5 of 135.
 
+**The bar of it.** The second order of \(t\), \(t'^2/2W''\), stands in the bar for what an
+integral with \(W-t\) leaves open. \(W_s\) has that order. The polynomial through the
+orbits gives an estimate of the same term, and only the distance between the two stays in
+the bar of the integral. Without the term at all five of 589 known rates would lie outside
+their bars. For a barrier whose mode softens strongly the whole term can be 3 to 5 next to
+\(\rho=1.22\), where the integral is 0.2 to 0.6 off, and such an integral used to be
+dropped. It now stays beside a polynomial whose bar is wider still.
+
+One kind of barrier is left out. The action of an orbit lies \(c\,(\rho-1)^2/\rho\) below that of
+the path at rest, and \(c\) is the same at every \(\rho\) on an Eckart barrier. On two model
+barriers \(c\) was 35 and 42 at \(\rho=1.22\) and grew by 37 % and 21 % to \(\rho=1.36\),
+and the integral was 0.4 to 0.5 too low with a smaller bar. Of 1739 random barriers one
+has \(c>30\) with a growth above 10 %. There the integral is dropped with a wide bar as
+before.
+
 **The same below \(\rho=1.22\).** A row with an orbit of its own has the plain rate of that
 orbit, which takes \(t\) at one depth and leaves out that the lowered barrier moves the
 orbit. The integral with \(W_s\) has that. Its largest contribution lies where

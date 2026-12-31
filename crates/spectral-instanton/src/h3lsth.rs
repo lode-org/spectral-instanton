@@ -182,33 +182,14 @@ fn to_angstrom(bohr: &[f64]) -> Vec<f64> {
     bohr.iter().map(|value| value * BOHR_TO_ANGSTROM).collect()
 }
 
-/// Sign bracket in `f64` for seventy steps. The slope may refuse, and the
-/// result is the final midpoint. It stays separate from the double-double
-/// search, the predicate searches and the three-way radicand search.
+/// Root of a slope that may refuse.
 fn bisect_root(
     label: &str,
-    mut lo: f64,
-    mut hi: f64,
-    mut slope: impl FnMut(f64) -> Result<f64, SiError>,
+    lo: f64,
+    hi: f64,
+    slope: impl FnMut(f64) -> Result<f64, SiError>,
 ) -> Result<f64, SiError> {
-    let mut f_lo = slope(lo)?;
-    let f_hi = slope(hi)?;
-    if f_lo * f_hi >= 0.0 {
-        return Err(SiError::value(format!(
-            "{label} bracket {lo}..{hi} did not change sign ({f_lo}, {f_hi})"
-        )));
-    }
-    for _ in 0..70 {
-        let mid = 0.5 * (lo + hi);
-        let f_mid = slope(mid)?;
-        if f_mid * f_lo > 0.0 {
-            lo = mid;
-            f_lo = f_mid;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(0.5 * (lo + hi))
+    rgmin::root::bisect(slope, lo, hi).map_err(|error| SiError::value(format!("{label}: {error}")))
 }
 
 fn collinear(bond: f64) -> [f64; N_DOF] {

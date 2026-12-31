@@ -1,0 +1,1 @@
+`solve_coupled_whole_space` finds the index 1 down to 46 K. It refused 49 K and everything colder as unresolved. `rayleigh_jacobi_weyl_inertia` now counts the signs with `certify_shifted_ldlt_inertia` of `rgmin`, whose allowance for rounding is about four times smaller, and its `radius` is the shift of that count.

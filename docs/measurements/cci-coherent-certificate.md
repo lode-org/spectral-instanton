@@ -48,7 +48,7 @@ from the Rust run:
 |---|---|---|
 | `common/potential.py`, `common/setup.sh` | `si-cci-certificate` (`RgpotPotlib` via `rgpot_core::engine::PotlibcConfig`, `Potlibc`; potlibc vendors `cci.f`) | `--engine`, `--potlibc` |
 | `common/cap4.py`, `common/cap_scattering.py` (slab, Caroli trace) | `SlabDomain`, `full_slab`, `BlockTri` | `full` |
-| `cap_scattering.py::diatom` | `diatom_levels`, `tridiagonal_lowest` | `levels` |
+| `cap_scattering.py::diatom` | `diatom_levels` | `levels` |
 | `common/enriched_channels.py`, `response-enriched/channel_projection.py` | `ChannelBasis`, `reduced` | `enriched` |
 | `response-enriched/enriched_threshold.py` | seed rule in the driver | `threshold` |
 | `response-enriched/local_closed.py` | `LocalClosed` | `closed` |

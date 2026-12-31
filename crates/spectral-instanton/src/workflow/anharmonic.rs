@@ -63,6 +63,14 @@ const OF_THE_BAR: PathSettings = PathSettings {
     at_finest: Some(0.1),
     ..PathSettings::USUAL
 };
+/// What the bar of a rate that is averaged over the bend has no part for. The first order
+/// of the path is one sum with the bend in it, so that bar does not take it.
+const OTHER_VIBRATIONS: &str =
+    "the anharmonicity of the other vibrations along the path. The rate is averaged over the \
+     bend, so its bar has the bend and the first order of the reactants";
+const REACTANTS_TOO: &str =
+    "the anharmonicity of the reactants and of the other vibrations along the path. The rate is \
+     averaged over the bend, and of these its bar has only the bend";
 /// What the bar of a corrected value has no part for.
 const HIGHER_ORDERS: &str = "the orders after the first, which bar.next_order estimates";
 /// Displacement in bohr off the line of a linear run that is still rounding.
@@ -270,6 +278,9 @@ pub struct AnharmonicBar {
     /// [`BAR_OF_FIRST_ORDER`] times the correction and at least the first order of the
     /// reactants.
     pub recommended: Option<f64>,
+    /// What `recommended.bar` has no part for although `[anharmonic]` is set. Only for a
+    /// rate that is averaged over the bend.
+    pub recommended_leaves_out: Option<&'static str>,
     /// A quarter of `stiff_vibrations`, for what that term leaves out. It is in
     /// `next_order`.
     pub stiff_vibrations: Option<f64>,
@@ -1022,9 +1033,15 @@ fn same(one: f64, other: f64) -> bool {
 impl AnharmonicSummary {
     /// Take the corrected value out of a rate that the first order does not belong
     /// to, for this reason. Returns the sizes of the first order and of
-    /// `stiff_vibrations`.
-    pub(super) fn leave_out(&mut self, cut: &str) -> (Option<f64>, Option<f64>) {
-        let Some(correction) = self.size else {
+    /// `stiff_vibrations`. A rate that is `averaged` over the bend has a part of the first
+    /// order of the path, so there only that of the reactants counts.
+    pub(super) fn leave_out(&mut self, cut: &str, averaged: bool) -> (Option<f64>, Option<f64>) {
+        let (first, stiff) = if averaged {
+            (self.of_reactants(), None)
+        } else {
+            (self.size, self.stiff_vibrations)
+        };
+        let Some(first) = first else {
             return (None, None);
         };
         self.ln_kappa = None;
@@ -1034,7 +1051,7 @@ impl AnharmonicSummary {
             Some(other) => format!("{other}. Also, {cut}"),
             None => cut.to_string(),
         });
-        (Some(correction.abs()), self.stiff_vibrations.map(f64::abs))
+        (Some(first.abs()), stiff.map(f64::abs))
     }
 }
 
@@ -1045,16 +1062,21 @@ impl AnharmonicSummary {
         self.size.is_some()
     }
 
+    fn of_reactants(&self) -> Option<f64> {
+        (!self.reactants.is_empty()).then(|| self.reactants.iter().map(|term| term.value).sum())
+    }
+
     /// The larger one of [`BAR_OF_FIRST_ORDER`] times the correction and of the first
     /// order of the reactants. The two orders cancel in part, and a rate over harmonic
     /// reactants can miss as much as either. Without a correction the first order of the
     /// path itself takes its place. Every form of the correction gets its factor here.
-    fn floor(&self) -> Option<f64> {
-        let reactants = (!self.reactants.is_empty())
-            .then(|| self.reactants.iter().map(|term| term.value).sum::<f64>());
+    /// A rate that is `averaged` over the bend leaves out only that of the reactants: the
+    /// sum of the path has the bend in it, which is often most of it there.
+    fn floor(&self, averaged: bool) -> Option<f64> {
+        let reactants = self.of_reactants();
         let stiff = self.stiff_vibrations.unwrap_or(0.0);
         let whole = self.size.map(|first| first + stiff);
-        let missing = whole.or(self.nearest);
+        let missing = whole.or(self.nearest).filter(|_| !averaged);
         (missing.map(|first| BAR_OF_FIRST_ORDER * first).into_iter())
             .chain(reactants)
             .map(f64::abs)
@@ -1066,11 +1088,19 @@ impl AnharmonicSummary {
 /// leaves out. Only a further hill widens it after this step.
 pub(super) fn charge(results: &mut [RateRecord]) {
     for row in results {
+        let averaged = crossover::is_averaged(row);
         let Some(own) = &mut row.anharmonic else {
             continue;
         };
         let bar = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut());
-        if let Some((floor, bar)) = own.floor().zip(bar) {
+        own.bar.recommended_leaves_out = (averaged && bar.is_some()).then(|| {
+            if own.reactants.is_empty() {
+                REACTANTS_TOO
+            } else {
+                OTHER_VIBRATIONS
+            }
+        });
+        if let Some((floor, bar)) = own.floor(averaged).zip(bar) {
             let more = (floor - *bar).max(0.0);
             *bar += more;
             own.bar.recommended = Some(more);
@@ -1208,6 +1238,7 @@ pub(super) fn finish(
 ) {
     let base = Base::of(row);
     let straightens = crossover::straightening_shift(row);
+    let averaged = crossover::is_averaged(row);
     let Some(summary) = &mut row.anharmonic else {
         return;
     };
@@ -1367,13 +1398,21 @@ pub(super) fn finish(
     summary.bar.numerical = Some(numerical);
     summary.bar.next_order = Some(next_order);
     summary.bar.resummation = Some(resummation);
-    let straight = straightens.map(|shift| {
-        format!(
-            "a bend of the orbit is soft, because the orbit is near the temperature where it \
-             straightens. The integral over the bend moves the recommended rate by {shift:+.2}, and \
-             this correction has the bend to first order only"
+    let straight = if averaged {
+        Some(
+            "the recommended rate is averaged over the bend and the turn of the saddle, and this \
+             correction has the bend to first order only"
+                .to_string(),
         )
-    });
+    } else {
+        straightens.map(|shift| {
+            format!(
+                "a bend of the orbit is soft, because the orbit is near the temperature where it \
+                 straightens. The integral over the bend moves the recommended rate by {shift:+.2}, and \
+                 this correction has the bend to first order only"
+            )
+        })
+    };
     let large = if mode.abs() > LARGEST_PART && integrated_through {
         Some(format!(
             "next to the crossover the integral over the energy takes the integrated mode to first \
@@ -1703,6 +1742,10 @@ mod tests {
         assert_eq!((moved.formula_ln_kappa, moved.ln_kappa), (Some(1.0), None));
         let warning = moved.warning.expect("the bend is soft");
         assert!(warning.contains("by -0.20"), "{warning}");
+        let averaged = finished(Formula::BendAveraged);
+        assert_eq!(averaged.ln_kappa, None);
+        let warning = averaged.warning.expect("the bend is soft");
+        assert!(warning.contains("averaged over the bend"), "{warning}");
         let held = finished(Formula::Plain);
         assert_eq!((held.ln_kappa, held.warning), (Some(1.1), None));
     }
@@ -2019,11 +2062,11 @@ mod tests {
     /// The bar is the largest of three, and a missing one stays missing.
     #[test]
     fn the_recommended_bar_is_at_least_as_large_as_the_first_order() {
-        let charged = |bar, size, nearest, reactants: &[f64]| {
+        let charged_as = |formula, bar, size, nearest, reactants: &[f64]| {
             let mut row = crossover::tests::row(1.0, 0.8);
             row.recommended = Some(crossover::Recommendation {
                 bar,
-                ..crossover::tests::best(crossover::Formula::Plain, 1.0)
+                ..crossover::tests::best(formula, 1.0)
             });
             let reactants = reactants.iter().map(|value| ReactantTerm {
                 name: "well".to_string(),
@@ -2038,6 +2081,9 @@ mod tests {
             charge(std::slice::from_mut(&mut row));
             let own = row.anharmonic.expect("first order");
             (row.recommended.expect("rate").bar, own.bar.recommended)
+        };
+        let charged = |bar, size, nearest, reactants: &[f64]| {
+            charged_as(crossover::Formula::Plain, bar, size, nearest, reactants)
         };
         assert_eq!(
             charged(Some(0.3125), Some(-0.25), Some(2.0), &[0.25]),
@@ -2057,6 +2103,69 @@ mod tests {
         );
         assert_eq!(charged(Some(0.125), None, None, &[]), (Some(0.125), None));
         assert_eq!(charged(None, Some(0.25), None, &[]), (None, None));
+        let averaged = crossover::Formula::BendAveraged;
+        assert_eq!(
+            charged_as(averaged, Some(0.125), Some(2.0), Some(1.0), &[0.25]),
+            (Some(0.25), Some(0.125))
+        );
+        assert_eq!(
+            charged_as(averaged, Some(0.125), Some(2.0), Some(1.0), &[]),
+            (Some(0.125), None)
+        );
+    }
+
+    /// Such a row is the only one whose bar has less than `[anharmonic]` lets a reader expect.
+    #[test]
+    fn an_averaged_rate_says_that_its_bar_leaves_out_the_other_vibrations() {
+        let left_out = |formula, bar, reactants: &[f64]| {
+            let mut row = crossover::tests::row(1.0, 0.8);
+            row.recommended = Some(crossover::Recommendation {
+                bar,
+                ..crossover::tests::best(formula, 1.0)
+            });
+            let reactants = reactants.iter().map(|value| ReactantTerm {
+                name: "well".to_string(),
+                value: *value,
+            });
+            row.anharmonic = Some(AnharmonicSummary {
+                size: Some(2.0),
+                refusal: Some("no orbits".to_string()),
+                reactants: reactants.collect(),
+                ..AnharmonicSummary::default()
+            });
+            charge(std::slice::from_mut(&mut row));
+            let own = row.anharmonic.expect("first order");
+            let text = super::super::text::of_first_order(100.0, &own);
+            let json = serde_json::to_value(&own).expect("json");
+            let json = json["bar"]["recommended_leaves_out"]
+                .as_str()
+                .map(str::to_string);
+            assert!(text.contains("100 K: no orbits"), "{text}");
+            match &json {
+                Some(left_out) => {
+                    assert!(text.contains(&format!("leaves out {left_out}.")), "{text}")
+                }
+                None => assert!(!text.contains("leaves out"), "{text}"),
+            }
+            json
+        };
+        let averaged = crossover::Formula::BendAveraged;
+        let both = left_out(averaged, Some(0.5), &[0.25]).expect("a sentence");
+        assert!(both.contains("other vibrations along the path"), "{both}");
+        assert!(
+            both.contains("has the bend and the first order of the reactants"),
+            "{both}"
+        );
+        let bend = left_out(averaged, Some(0.5), &[]).expect("a sentence");
+        assert!(
+            bend.contains("of the reactants and of the other vibrations"),
+            "{bend}"
+        );
+        assert_eq!(left_out(averaged, None, &[0.25]), None);
+        assert_eq!(
+            left_out(crossover::Formula::Plain, Some(0.5), &[0.25]),
+            None
+        );
     }
 
     /// A row whose orbits give no correction still knows the first order of the path.
@@ -2079,7 +2188,7 @@ mod tests {
             finish(row, 1.0, &mut |_| Err("no minimum".to_string()));
             let own = row.anharmonic.as_ref().unwrap();
             assert!(own.refusal.is_some() && own.size.is_none(), "{own:?}");
-            assert_eq!(own.floor(), Some(BAR_OF_FIRST_ORDER * gamma.abs()));
+            assert_eq!(own.floor(false), Some(BAR_OF_FIRST_ORDER * gamma.abs()));
         }
     }
 

@@ -350,6 +350,17 @@ At $E_0$ the wave does what no orbit shows. It is reflected by the potential bes
 
 and at least 0.45, goes into the bar. Adding $\ln\Phi$ to the rate does not make it better: in 78 of 187 rows of known models it is farther from the exact rate with it.
 
+* A saddle that can become straight
+Between the crossover and 1.22 times below it the rate can also be averaged over the bend. The straight molecule is found first. The bend is then held at each amplitude $r$ from there outwards, every other coordinate relaxes, and
+
+\[
+\kappa = \frac{1}{Z}\int_0^\infty r\,J(r)\, e^{-\beta V(r)}\, \kappa(r) \prod_i \frac{1}{\omega_i(r)}\, dr .
+\]
+
+$J$ is the volume of the rotations over $r$, $\omega_i(r)$ are the vibrations with the bend held, and $Z$ is the same product for the harmonic saddle. $\kappa(r)$ is the uniform rate of the barrier that is left at this bend, with its fourth-order part and with how the other modes stiffen along it. The bend is quantum: $V - \ln\kappa/\beta$ is smeared with the width of its free fluctuations, by the variational effective potential of Feynman and Kleinert.
+
+No orbit is needed, so nothing diverges where one straightens. A path along the bend that ends early counts its whole length once more at the last weight. Where this is more than 0.3 of the integral the average is refused. It is refused too where the energy falls again along the bend, because the integral then has no end.
+
 * A rate integrated over an internal rotation
 In OH + CH4 the hydroxyl turns against the methyl group about the C--O axis. On the surface of Li and Guo the action of the orbit changes by less than $0.03\,\hbar$ over the whole turn between 300 and 60 K. The turn is then almost free, no orbit has a Gaussian neighbourhood in it, and the harmonic =κ= is too large by a factor of 3.4 to 4.3. This is so at every temperature, also where the orbit is stable.
 

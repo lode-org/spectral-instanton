@@ -11,7 +11,7 @@ use super::rate_constant::HARTREE_TO_WAVENUMBER;
 use super::resonance::Sides;
 use super::{
     cold_options, integrates_bend, Formula, RateFormula, RateRecord, SurfaceSnapshot,
-    WorkflowConfig, WorkflowReport,
+    WorkflowConfig, WorkflowReport, UNCERTAIN,
 };
 use crate::bend::{straight_orbit_over_bend, BendSettings, Pair};
 use crate::bend_channels::PathEnd;
@@ -194,7 +194,8 @@ pub struct LevelSummary {
     /// `resonance.ends`. Otherwise it is that of the separate reactants.
     pub from_path: bool,
     /// Mean energy of the plain rate, that of its orbit with the vibrations and
-    /// rotations. Below zero the rate counts energies that no reactants have.
+    /// rotations, or of the rate averaged over the bend. Below zero the rate counts
+    /// energies that no reactants have.
     pub mean_energy_hartree: Option<f64>,
     pub spread_hartree: Option<f64>,
     /// What `recommended` holds for them on top of the rate it started from.
@@ -322,12 +323,18 @@ pub(super) fn cut<P: Pes>(
             ..LevelSummary::default()
         };
         let kelvin = super::effective_temperature(config, row.temperature_k);
-        let at = Behind::of(row, level.bound);
+        let at = Behind::of(row, level);
         // The pair of modes that the integrals at the other temperatures run over.
         let pair = (row.bend.as_ref())
             .filter(|_| at.reach == Ok(Reach::SoftMode))
             .and_then(|bend| bend.pair.clone());
-        let beta_c = known(level, kelvin).and_then(|()| at.beta_c(kelvin));
+        // An averaged rate is not cut, so its level only has to be far enough below it.
+        let beta_c = (if at.averaged {
+            Ok(())
+        } else {
+            known(level, kelvin)
+        })
+        .and_then(|()| at.beta_c(kelvin));
         let energies = match beta_c {
             Err(reason) => Err(reason),
             Ok(beta_c) => {
@@ -451,12 +458,14 @@ struct Behind {
     /// Whether the uniform rate has an integral over a bend. `Err` says why there is no
     /// uniform rate with the energies of this one.
     uniform: Result<bool, &'static str>,
+    /// Whether the rate is averaged over the bend and the level of the reactants is known.
+    averaged: bool,
 }
 
 type Energetic = Result<Energies, (Option<[f64; 2]>, String)>;
 
 impl Behind {
-    fn of(row: &RateRecord, bound: bool) -> Self {
+    fn of(row: &RateRecord, level: Level) -> Self {
         let (own, mut reach) = orbit_of(row);
         let formula = row.recommended.as_ref().map(|best| best.formula);
         let mut uniform = match formula {
@@ -464,7 +473,7 @@ impl Behind {
             Some(Formula::BendIntegrated | Formula::UniformBendIntegrated) => Ok(true),
             _ => Err(OTHER_MODE),
         };
-        if bound {
+        if level.bound {
             reach = Err(BOUND);
             uniform = Err(BOUND);
         }
@@ -473,6 +482,7 @@ impl Behind {
             own,
             reach,
             uniform,
+            averaged: crossover::is_averaged(row) && level.free_rotations.is_none(),
         }
     }
 
@@ -556,7 +566,7 @@ impl Behind {
                 Ok(energies)
             }
             (Err((plain, reason)), None) => {
-                let of_orbit = (self.own.as_ref())
+                let of_orbit = (self.own.as_ref().filter(|_| !self.averaged))
                     .map(|own| threshold.of_one_orbit(own))
                     .transpose()?;
                 Err((plain.or(of_orbit), reason))
@@ -573,7 +583,13 @@ impl Behind {
         row: &RateRecord,
         families: Option<&mut Families>,
     ) -> Energetic {
-        let over_bend = self.uniform.map_err(|reason| (None, reason.to_string()))?;
+        let over_bend = self.uniform.map_err(|reason| {
+            let averaged = (self.ratio.zip(families.as_deref())).filter(|_| self.averaged);
+            let energies =
+                averaged.and_then(|(ratio, families)| families.of_average(threshold, ratio).ok());
+            let reason = if self.averaged { AVERAGED } else { reason };
+            (energies, reason.to_string())
+        })?;
         let (Some(ratio), Some(families)) = (self.ratio, families) else {
             return Err((None, "there are no orbits near the crossover".to_string()));
         };
@@ -610,6 +626,8 @@ impl Behind {
 const BOUND: &str = "that side is a well. A reactant that is bound in it reacts from single \
                      levels, and then no energy has to be left out. Give the reactants in \
                      [rate_constant] or as reactant_level_hartree";
+const AVERAGED: &str =
+    "the rate is averaged over the bend, and no cut of such a rate is calculated";
 const OTHER_MODE: &str =
     "the rate is integrated over a mode across the orbit, and the energies of \
                           the harmonic mode are not those of that rate";
@@ -747,15 +765,24 @@ fn beside<P: Pes>(
 }
 
 /// A rate that keeps the energies below the level, for `reason`. `plain` is the
-/// mean energy and the spread of the plain rate.
+/// mean energy and the spread of the plain rate, or of the one averaged over the bend
+/// where the level is that of the reactants. No bar has what they do to that one, so it
+/// is uncertain where they can matter.
 fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2]>, reason: &str) {
     summary.refusal = Some(reason.to_string());
     if let Some([mean, spread]) = plain {
         summary.mean_energy_hartree = Some(mean);
         summary.spread_hartree = Some(spread);
     }
-    let warm = plain.is_some_and(|[mean, spread]| spread > 0.0 && mean >= UNTOUCHED * spread);
     let from_path = summary.from_path;
+    let averaged = crossover::is_averaged(row) && !from_path;
+    let level_bar = if averaged {
+        summary.level_bar_hartree
+    } else {
+        0.0
+    };
+    let warm =
+        plain.is_some_and(|[mean, spread]| spread > 0.0 && mean - level_bar >= UNTOUCHED * spread);
     let ratio = (row.uniform.as_ref().map(|own| own.temperature_ratio))
         .or_else(|| orbit_of(row).0.map(|own| 1.0 / own.ratio));
     let nothing_known = plain.is_none() && ratio.is_some_and(|ratio| ratio >= WARM);
@@ -776,7 +803,9 @@ fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2
         _ => "the bar does not contain it".to_string(),
     };
     let of_plain = plain.map_or(String::new(), |[mean, _]| {
-        let kind = if ratio.is_some_and(|ratio| ratio >= 1.0) {
+        let kind = if averaged {
+            "averaged"
+        } else if ratio.is_some_and(|ratio| ratio >= 1.0) {
             "uniform"
         } else {
             "plain"
@@ -787,11 +816,19 @@ fn leave(row: &mut RateRecord, summary: &mut LevelSummary, plain: Option<[f64; 2
             if mean < 0.0 { "below" } else { "above" }
         )
     });
+    let uncertain = if averaged {
+        "this rate is uncertain: "
+    } else {
+        ""
+    };
+    if averaged && row.status == "ok" {
+        row.status = UNCERTAIN;
+    }
     warn(
         row,
         format!(
-            "energies below {} were not taken out of this rate: {reason}. It can be too high for \
-             that, and {bar}{of_plain}",
+            "{uncertain}energies below {} were not taken out of this rate: {reason}. It can be \
+             too high for that, and {bar}{of_plain}",
             name(from_path)
         ),
     );
@@ -840,9 +877,15 @@ fn apply(
         stiff_modes: None,
     };
     if energies.shift != 0.0 {
+        let averaged = crossover::is_averaged(row);
+        let cut = if averaged {
+            FIRST_ORDER.replace("the correction", "the first order of the reactants")
+        } else {
+            FIRST_ORDER.to_string()
+        };
         (summary.bar.first_order, summary.bar.stiff_modes) = (row.anharmonic.as_mut())
             .map_or((None, None), |first_order| {
-                first_order.leave_out(FIRST_ORDER)
+                first_order.leave_out(&cut, averaged)
             });
     }
     summary.orbits_at = energies.orbits_at;
@@ -872,6 +915,7 @@ fn apply(
             Formula::BendIntegrated | Formula::UniformBendIntegrated => {
                 Formula::BendIntegratedFromReactantLevel
             }
+            Formula::BendAveraged => Formula::BendAveraged,
             _ => Formula::FromReactantLevel,
         };
     }

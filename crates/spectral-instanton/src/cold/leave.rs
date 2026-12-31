@@ -59,6 +59,8 @@ use crate::{linalg, ColdSystem};
 mod same_shape;
 mod straighten;
 pub(crate) use same_shape::{is_near_a_line, soft_bend_shift};
+#[cfg(test)]
+pub(crate) use straighten::tests::Row;
 pub(crate) use straighten::{may_have_another_shape, straightening_shift};
 
 /// Smallest cosine basis of the search. The corrector doubles it where the

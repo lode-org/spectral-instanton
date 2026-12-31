@@ -287,6 +287,11 @@ fn first_order(out: &mut String, rows: &[(f64, &AnharmonicSummary)]) {
         if let Some(reason) = own.refusal.as_ref().or(own.warning.as_ref()) {
             notes.push(format!("{temperature} K: {reason}"));
         }
+        if let Some(left_out) = own.bar.recommended_leaves_out {
+            notes.push(format!(
+                "{temperature} K: the error of the recommended rate leaves out {left_out}."
+            ));
+        }
         if own.correction.is_none() {
             continue;
         }
@@ -332,6 +337,13 @@ fn first_order(out: &mut String, rows: &[(f64, &AnharmonicSummary)]) {
     for note in &notes {
         line(out, note);
     }
+}
+
+#[cfg(test)]
+pub(super) fn of_first_order(temperature: f64, own: &AnharmonicSummary) -> String {
+    let mut out = String::new();
+    first_order(&mut out, &[(temperature, own)]);
+    out
 }
 
 fn aligned(out: &mut String, table: &[Vec<String>]) {
@@ -381,7 +393,12 @@ fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
         return row.stopping_bar.above_target.clone();
     }
     let formula = match further_hill::formula(row) {
-        Some(Formula::Uniform | Formula::FromReactantLevel | Formula::OverFurtherHill) => None,
+        Some(
+            Formula::Uniform
+            | Formula::BendAveraged
+            | Formula::FromReactantLevel
+            | Formula::OverFurtherHill,
+        ) => None,
         Some(
             Formula::BendIntegrated
             | Formula::UniformBendIntegrated

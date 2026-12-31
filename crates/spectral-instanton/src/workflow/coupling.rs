@@ -285,7 +285,7 @@ fn name_unmeasured(row: &mut RateRecord) {
 }
 
 fn widen(row: &mut RateRecord) {
-    if crossover::best(row).is_none() {
+    if crossover::best(row).is_none() || crossover::is_averaged(row) {
         return;
     }
     let Some(summary) = &row.path_coupling else {
@@ -314,7 +314,10 @@ fn widen(row: &mut RateRecord) {
 
 /// Say what the rate leaves out where that is unknown or large, and take the `ok`.
 fn mark(row: &mut RateRecord) {
-    let Some(summary) = row.path_coupling.as_ref() else {
+    // The symmetry numbers of a rate constant can choose the average after this was measured.
+    // It has the bend, which is a part of the first order.
+    let summary = row.path_coupling.as_ref();
+    let Some(summary) = summary.filter(|_| !crossover::is_averaged(row)) else {
         return;
     };
     let what = "what the motion along the path and the one across it do to each other";
@@ -838,6 +841,16 @@ mod tests {
         let best = row.recommended.expect("a rate");
         assert_eq!(best.ln_kappa, 5.0);
         (best.bar, row.path_coupling.expect("a coupling").bar)
+    }
+
+    #[test]
+    fn a_rate_that_is_averaged_over_the_bend_gets_nothing_from_the_first_order() {
+        let mut row = plain(Some(2.0));
+        row.status = "ok";
+        row.recommended.as_mut().expect("a rate").formula = Formula::BendAveraged;
+        mark(&mut row);
+        assert_eq!((row.status, row.warning.as_deref()), ("ok", None));
+        assert_eq!(widened(row), (Some(0.04), None));
     }
 
     #[test]

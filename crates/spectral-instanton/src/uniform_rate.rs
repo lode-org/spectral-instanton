@@ -667,6 +667,17 @@ impl Shape {
     }
 }
 
+/// The uniform `ln κ` at `ratio` times `β_c` of a barrier whose orbits have the
+/// same `A` at every temperature, and the same `h` from the modes across them.
+pub(crate) fn quartic_ln_kappa(ratio: f64, ln_a: f64, h: f64) -> Result<f64, SiError> {
+    let shape = Shape {
+        ln_a: vec![ln_a],
+        h: vec![h],
+        flat: false,
+    };
+    Ok(shape.pushed(ratio)?.0)
+}
+
 /// The orbit that runs several times, with the factor of the modes across the path
 /// under the integral: `e^whole - e^alone + e^product + boundary`.
 struct Repeated {

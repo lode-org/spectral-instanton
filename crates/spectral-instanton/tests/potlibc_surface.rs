@@ -545,6 +545,10 @@ fn a_direction_that_is_not_soft_is_integrated_too_where_it_ends_at_a_wall() {
         assert!((number(own, "/shift") - shift).abs() < 1e-6, "{own}");
         let beside = surface == "walled-beside-soft";
         assert_eq!(own["integrates_second"], beside, "{own}");
+        assert_eq!(
+            (&own["turns"], &own["other_turns"]),
+            (&false.into(), &false.into())
+        );
         assert_eq!(own["other_shift"].is_null(), !beside, "{own}");
         let creased = surface == "walled-creased";
         assert_eq!(row["ln_kappa"].is_null(), creased, "{row}");
@@ -576,6 +580,10 @@ fn a_direction_that_turns_like_a_rotation_is_not_integrated_and_is_in_the_bar() 
     assert_eq!(own["integrated"], false, "{own}");
     let why = own["refusal"].as_str().expect("a refusal");
     assert!(why.contains("internal rotation"), "{why}");
+    assert_eq!(
+        (&own["turns"], &own["other_turns"]),
+        (&true.into(), &false.into())
+    );
     // The change is that of the levels, -0.32, or larger.
     let shift = own["shift"].as_f64().expect("a size");
     assert!(shift.abs() > 0.32 && shift.abs() < 3.0, "{own}");

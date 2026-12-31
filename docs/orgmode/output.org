@@ -195,7 +195,7 @@ At and above the crossover the path rests at the saddle. The shift is then the i
 ** =soft_direction=
 The softest direction across the orbit can be one without a partner of equal curvature, such as an out-of-plane motion. The plain and the uniform rate take it as harmonic. It need not be softer than at the saddle for that to be wrong: a wall beside it changes the rate at any curvature. Below the crossover the command holds the ring of the orbit at two places on each side, relaxes everything else there, and reads how the action and the determinant change. Where one of the two moves =ln κ= by more than 0.25, the rate is integrated over the direction, on more places.
 
-*A direction that turns like an internal rotation is not integrated.* The places are at distances along a straight line, and that line ends where the atoms have gone a quarter of the way round. The command sees this from the determinant, which grows there as the inverse cosine of the angle. The rate then stays harmonic in the direction and =refusal= says so. =bar= has 1.5 times the largest change that the rest of the full turn can make. That is much for a nearly free rotation, so such a row is mostly =uncertain=. [[file:config.org][=[internal_rotation]=]] integrates over the rotation where it is named.
+*A direction that turns like an internal rotation is not integrated.* The places are at distances along a straight line, and that line ends where the atoms have gone a quarter of the way round. The command sees this from the determinant, which grows there as the inverse cosine of the angle. The rate then stays harmonic in the direction and =turns= is true. =bar= has 1.5 times the largest change that the rest of the full turn can make. That is much for a nearly free rotation, so such a row is mostly =uncertain=. [[file:config.org][=[internal_rotation]=]] integrates over the rotation where it is named.
 
 | Field             | Meaning                                                                                                              |
 |-------------------+----------------------------------------------------------------------------------------------------------------------|
@@ -208,6 +208,8 @@ The softest direction across the orbit can be one without a partner of equal cur
 | =second_ratio=    | The =ratio= of the next direction. Null where there is none, or where it was not taken.                             |
 | =other_shift=     | What the other one of two directions that are nearly as soft would add. It is not in the rate. Null where =second_ratio= is at least twice =ratio=. |
 | =integrates_second= | Whether =shift= is that of the next direction and =other_shift= that of the softest one.                          |
+| =turns=           | Whether the direction of =shift= turns like an internal rotation. It then has no integral, and =shift= is the largest change that the full turn can make. |
+| =other_turns=     | The same for the direction of =other_shift=.                                                                         |
 | =evaluations=     | Gradients, products and whole Hessians that it took.                                                                 |
 | =refusal=         | Why there is no integral although the direction may need one.                                                        |
 

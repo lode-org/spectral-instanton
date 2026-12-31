@@ -42,6 +42,11 @@ pub struct SoftDirection {
     /// Part of `shift` that the action along the direction has. The rest is that of
     /// the determinant of the other motions.
     pub shift_of_action: Option<f64>,
+    /// Whether the direction of `shift` turns like an internal rotation. It has no
+    /// integral then, and `shift` is the largest change that the full turn can make.
+    pub turns: bool,
+    /// The same for the direction of `other_shift`.
+    pub other_turns: bool,
     /// What the bar of the row has for the direction.
     pub bar: Option<f64>,
     /// Part of `bar` for what the motion along the direction does to the size of the
@@ -184,6 +189,8 @@ impl SoftDirection {
                 .map(|shift| shift.whole),
             shift: found.shift.map(|shift| shift.whole),
             shift_of_action: found.shift.map(|shift| shift.action),
+            turns: found.turns,
+            other_turns: found.beside.as_ref().is_some_and(|beside| beside.turns),
             evaluations,
             refusal: found.refusal.clone(),
             found: Some(found),
@@ -470,6 +477,7 @@ mod tests {
             integrated,
             refusal: None,
             ridge: false,
+            turns: false,
             beside: None,
             of_next: false,
             gradient: integrated.then(|| vec![1.0, 0.0, 0.0]),
@@ -692,6 +700,7 @@ mod tests {
                         shift,
                         refusal: refusal.map(str::to_string),
                         ridge,
+                        turns: refusal.is_some(),
                         both,
                     }),
                     ..found(true, -0.2, -0.5)
@@ -703,6 +712,7 @@ mod tests {
             let bar = 0.4 + 0.25 * 0.8 + 0.02 + 0.03 + more;
             assert!(near(row.recommended.and_then(|best| best.bar), bar));
             let own = row.soft_direction.expect("the direction");
+            assert_eq!((own.turns, own.other_turns), (false, refusal.is_some()));
             assert_eq!(own.other_shift, shift.map(|shift| shift.whole));
         }
     }

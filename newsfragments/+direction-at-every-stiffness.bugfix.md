@@ -6,4 +6,4 @@ measured. Where a second direction is nearly as soft, the one that needs the
 integral gets it, and the size of the other one is in the bar. The new fields
 `second_ratio`, `other_shift` and `integrates_second` of `soft_direction` say so.
 A direction that turns like an internal rotation is not integrated, and such a row is
-mostly `uncertain`. Most rows take more calls of the surface.
+mostly `uncertain`. The fields `turns` and `other_turns` say so. Most rows take more calls of the surface.

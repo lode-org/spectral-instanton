@@ -111,6 +111,9 @@ pub(crate) struct Along {
     pub refusal: Option<String>,
     /// Another orbit lies behind a ridge beside this one. The change does not have it.
     pub ridge: bool,
+    /// The motion turns like an internal rotation, so `shift` is only the largest change
+    /// that the rest of the full turn can make.
+    pub turns: bool,
     /// The next direction, where it is nearly as soft and was looked at.
     pub beside: Option<Beside>,
     /// `shift` belongs to the next direction and [`Self::beside`] to the softest one.
@@ -134,6 +137,7 @@ pub(crate) struct Beside {
     /// Why the look at it did not end.
     pub refusal: Option<String>,
     pub ridge: bool,
+    pub turns: bool,
     /// Both directions need an integral, and there is one for a single direction.
     pub both: bool,
 }
@@ -148,6 +152,7 @@ impl Along {
             shift: self.shift,
             refusal: self.refusal.clone(),
             ridge: self.ridge,
+            turns: self.turns,
             both,
         }
     }
@@ -1135,6 +1140,7 @@ pub(crate) fn along_softest<P: Pes>(
         integrated: false,
         refusal: None,
         ridge: false,
+        turns: false,
         beside: None,
         of_next: false,
         gradient: None,
@@ -1170,6 +1176,7 @@ pub(crate) fn along_softest<P: Pes>(
             integrated: false,
             refusal: None,
             ridge: false,
+            turns: false,
             gradient: None,
             ..found.clone()
         };
@@ -1330,6 +1337,7 @@ fn measure<P: Pes>(
     }
     found.refusal = valley.refusal();
     found.ridge = valley.has_ridge();
+    found.turns = valley.has_turned() && !found.ridge && !valley.has_open();
     if found.refusal.is_none() {
         if let Some(shift) = valley.change(true, false)? {
             let few = valley.change(false, true)?;
@@ -1356,7 +1364,7 @@ fn measure<P: Pes>(
         };
         found.refusal = Some(reason.to_string());
     }
-    let size = if valley.has_turned() && !found.ridge && !valley.has_open() {
+    let size = if found.turns {
         valley.change_of_a_turn()?
     } else if found.ridge || valley.ways.iter().all(Way::is_known) {
         valley.change(false, false)?

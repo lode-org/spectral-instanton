@@ -156,8 +156,13 @@ pub struct LobattoGoldenOptions {
     /// The rate is the same number. This form also has a value where both surfaces are flat
     /// or straight along a direction, as for two lines that cross. A path of such surfaces
     /// is not fixed by `tau` alone, so the hop cannot be relaxed. In the inverted regime
-    /// only a path next to a barrier has a rate in this form.
+    /// only a path next to a barrier has a rate in this form, see [`Self::known_instanton`].
     pub hop_held: bool,
+    /// The seed is an instanton by another proof, such as a path that was followed from its
+    /// crossing point at a high temperature without meeting another one. An inverted path with
+    /// [`Self::hop_held`] then needs no barrier. Its rate is that of its own crossing also where
+    /// the integral over the real time belongs to another path.
+    pub known_instanton: bool,
     /// Take the branch points of the flux correlation function into the rate of an inverted
     /// path, see [`LobattoGoldenRate::branch`]. It has no effect together with
     /// [`Self::hop_held`], and with Hessians that are not those of the surfaces.
@@ -193,6 +198,7 @@ impl Default for LobattoGoldenOptions {
             dtn_max_phase: 2.5,
             dtn_degree: None,
             hop_held: false,
+            known_instanton: false,
             branch_points: false,
             near_seed: false,
             keep_coarse: false,
@@ -963,7 +969,8 @@ fn surrogate_orbit_from<R: Pes, P: Pes>(
 /// doi:10.1021/acs.jctc.5c01040). In the inverted regime a barrier has such paths too, and
 /// so has a crossing on the inner side of a steep wall, behind a branch point of the flux
 /// correlation function. The second kind is refused because its rate can be far too small,
-/// unless [`LobattoGoldenOptions::branch_points`] takes the branch point into account.
+/// unless [`LobattoGoldenOptions::branch_points`] takes the branch point into account, or
+/// the path is a [`LobattoGoldenOptions::known_instanton`].
 ///
 /// Refused with [`GoldenRefusal::CoarsePath`] when the elements are too coarse for an
 /// error of the path in [`LogRateError`]: on finer elements no path is found, `S''`

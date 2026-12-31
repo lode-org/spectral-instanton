@@ -93,6 +93,7 @@ mod level_mean;
 mod lower_well;
 mod narrow;
 mod nearest_image;
+mod own_path;
 mod real_well;
 mod straight_levels;
 mod uphill;
@@ -103,6 +104,7 @@ use lower_well::LowerWell;
 use real_well::{RealWell, Shell};
 pub use inverted::SurfaceFitRecord;
 pub use level_mean::LevelMeanRecord;
+use own_path::{OwnPath, WithoutIntegral};
 use straight_levels::StraightLevels;
 pub use straight_levels::StraightLevelsRecord;
 
@@ -139,6 +141,12 @@ const DOUBTFUL_PATHS: f64 = 0.1;
 const UNKNOWN_ERROR: &str = "the noise of the forces of the engine is large enough to remove a \
                              soft vibration, so no error of the rate can be given and the rate is \
                              not confirmed";
+/// Refusal of a path that is not the one of the crossing point.
+const OTHER_CROSSING: &str =
+    "the search for the path of this crossing point went to the second crossing of the harmonic \
+     surfaces";
+/// The shortest step on the way past a second crossing, which starts with [`COOLING`].
+const SMALLEST_COOLING: f64 = 1.01;
 /// Warning of a row whose molecule comes back to the crossing point.
 const COMES_BACK: &str =
     "the molecule vibrates in the product and comes back to the crossing point. The rate has the \
@@ -208,6 +216,10 @@ const MEAN_ENERGY_STEP: f64 = 0.01;
 const SAME_CROSSING: f64 = 0.1;
 /// What the action of such a path can differ from the one that its times allow.
 const ACTION_ERROR: f64 = 0.02;
+/// Calls of each engine for each coordinate that the searches of one row always have after its first
+/// path, where the harmonic surfaces have a second crossing. They have more where the first path
+/// took more.
+const CALLS_OF_ROW: u64 = 20_000;
 const ANOTHER_CROSSING: &str = "the search went to another crossing";
 /// Smallest step to the shift of the product, as a part of it, and to a colder path, as a part of
 /// [`COOLING`].
@@ -511,6 +523,17 @@ impl Quadratic {
 struct EngineSide<'a> {
     engine: &'a RefCell<EngineGate>,
     zero: f64,
+    /// Calls of the engine after which it is not asked any more.
+    most: u64,
+}
+
+/// The calls of both engines for the path of one row.
+#[derive(Clone, Copy)]
+struct RowCalls {
+    beta: f64,
+    before: [u64; 2],
+    /// After which no search goes on. `None` before the row has a path.
+    most: Option<[u64; 2]>,
 }
 
 impl Pes for EngineSide<'_> {
@@ -536,6 +559,9 @@ impl Pes for EngineSide<'_> {
         let mut gradient = Vec::with_capacity(n_geom * n_dof);
         let mut hessian = Vec::new();
         for x in xs.chunks_exact(n_dof) {
+            if engine.calls() >= self.most {
+                return Err(SiError::runtime("the search has no engine calls left"));
+            }
             let (value, slope) = engine.one(x)?;
             energy.push(value - self.zero);
             gradient.extend(slope);
@@ -714,6 +740,9 @@ struct Solved {
     fourth_orders: FourthOrders,
     /// Only `error` has it. For a row at a temperature.
     seam: Option<SeamWidth>,
+    /// Set where the integral over the time belongs to another crossing. Only `error` has it.
+    without_integral: Option<WithoutIntegral>,
+    /// A path at a higher temperature where this one has none, see [`WithoutIntegral`].
     path: LobattoGoldenRate,
     /// `None` where the harmonic surfaces say nothing about the rate, and for a fixed energy.
     miss: Option<Miss>,
@@ -1056,7 +1085,8 @@ enum Integral {
     OfPath(Option<f64>),
     /// A singularity separates the two, and the integral belongs to the path of another crossing.
     OfOtherCrossing(OtherCrossing),
-    /// The same, but the molecule does not have the other crossing.
+    /// The same, but the molecule does not have the other crossing, by its engines or by its
+    /// surfaces in bonds and angles.
     OfQuadraticSurfacesOnly,
     /// A singularity separates the two, and nothing more was found.
     Unknown,
@@ -1069,9 +1099,24 @@ struct OtherCrossing {
     energy: f64,
     /// Largest distance of an atom from its place at the crossing point of the path, in bohr.
     distance: f64,
+    /// Whether other surfaces than the quadratic ones say that it is there.
+    confirmed: bool,
 }
 
 impl QuadraticCheck {
+    /// Whether the integral over the time does not belong to the path of the rate.
+    fn is_of_another_path(&self) -> bool {
+        !matches!(self.integral, Integral::OfPath(_))
+    }
+
+    /// Logarithm of the integral at another crossing of the molecule over the instanton.
+    fn log_gap(&self) -> Option<f64> {
+        match &self.integral {
+            Integral::OfOtherCrossing(crossing) => Some(crossing.log_integral - self.log_leading?),
+            _ => None,
+        }
+    }
+
     /// Logarithm of the instanton over the integral over the time. `None` when the function
     /// returns, because the integral then depends on where it ends.
     fn log_ratio(&self) -> Option<f64> {
@@ -2899,15 +2944,52 @@ impl Molecule {
             Err(error) => (Err(NoResult::from(error.clone())), Err(error.clone())),
             Ok((channels, partition, left, at_minimum)) => {
                 let solve = |channel: &Channel<'_>| -> Result<Solved, NoResult> {
-                    channel.require_path(beta)?;
+                    let past_the_end = |coldest: f64| {
+                        channel.past_the_end(beta, coupling, coldest, |warm| {
+                            let own = reactant_partition(&self.well(), &masses, warm, 1.0, true);
+                            own.map(|(partition, _)| partition.log)
+                        })
+                    };
                     let near_line = channel.near_line(beta, self.has_coupling())?;
-                    let extra_turn = channel.log_extra_turn();
-                    let path = instanton(channel, beta, coupling)?;
+                    let ended = channel.end_of_path(beta).map(past_the_end).transpose()?;
+                    let found = match ended {
+                        Some(past) => Err(past),
+                        None => {
+                            channel.require_path(beta)?;
+                            match instanton(channel, beta, coupling) {
+                                Ok(path) => Ok(path),
+                                Err(refusal) => {
+                                    let lost = channel.lost_at(beta).or_else(|| {
+                                        channel.is_without_integral(beta).then_some(beta)
+                                    });
+                                    let Some(coldest) = lost else {
+                                        return Err(refusal.into());
+                                    };
+                                    Err(past_the_end(coldest).map_err(|_| refusal)?)
+                                }
+                            }
+                        }
+                    };
+                    let leading_of_rate = found.as_ref().err().map(|past| past.log_leading);
+                    let (path, log_rate, without_integral) = match found {
+                        Err(past) => (past.path, past.log_rate, Some(past.open)),
+                        Ok(path) => {
+                            let log_rate =
+                                path.log_rate_times_zr - partition.log + channel.log_extra_turn();
+                            let open = channel.without_integral(log_rate, beta, coupling)?;
+                            (path, log_rate, open)
+                        }
+                    };
+                    let has_ended = without_integral.is_some_and(|open| !open.has_path());
                     let near_line = channel.along_path(near_line, &path, [beta; 2])?;
                     if !self.has_coupling() {
                         near_line.require_bends(&self.elements)?;
                     }
-                    let excess = channel.excess(&path, beta, coupling);
+                    let excess = if has_ended {
+                        Excess::Small(0.0)
+                    } else {
+                        channel.excess(&path, beta, coupling)
+                    };
                     excess.require_states()?;
                     cost.gradients += path.calls.gradients;
                     cost.hessians += path.calls.hessians;
@@ -2933,10 +3015,14 @@ impl Molecule {
                         .map(|(a, b)| bar_from_samples(DIRECTIONS, &[a, b, of_bends]));
                     // The crossing follows below, where its bend is known.
                     let of_bend = near_line.reactant.unwrap_or_default();
-                    let checked = channel.check(&path, beta, &mut cost);
+                    let mut checked = channel.check(&path, beta, &mut cost);
+                    if let Some(log_leading) = leading_of_rate {
+                        checked.quadratic = channel.check_past_the_end(beta, log_leading);
+                    }
                     let miss = channel.miss(&checked);
                     let open = miss.map_or(0.0, Miss::log_error);
-                    let errors = partition.rounding + left + noise.unwrap_or(0.0);
+                    let of_path = without_integral.map_or(0.0, WithoutIntegral::ln_error);
+                    let errors = partition.rounding + left + noise.unwrap_or(0.0) + of_path;
                     let line = check
                         .then(|| self.line_ratio(channel, &path, beta, &mut cost))
                         .flatten();
@@ -2960,9 +3046,7 @@ impl Molecule {
                     let seam = channel.seam.as_ref().map(|seam| seam.at(beta, error));
                     let open_seam = seam.and_then(|seam| seam.ln_error).unwrap_or(0.0);
                     Ok(Solved {
-                        log: path.log_rate_times_zr - partition.log - per_second + extra_turn
-                            - of_bend.ln_factor
-                            - correction,
+                        log: log_rate - per_second - of_bend.ln_factor - correction,
                         error: error
                             .map(|error| error + open_seam)
                             .filter(|error| error.is_finite()),
@@ -2978,6 +3062,7 @@ impl Molecule {
                         near_line,
                         fourth_orders: FourthOrders::default(),
                         seam,
+                        without_integral,
                         miss,
                         check: checked,
                         excess,
@@ -3089,8 +3174,8 @@ impl Molecule {
                 None => error.max(total.least_error),
             };
             let own = match &unknown {
-                Some(_) => total.error.unwrap_or(0.0),
-                None => total.error?,
+                Some(_) if !is_of_another_path(&solved) => total.error.unwrap_or(0.0),
+                _ => total.error?,
             };
             Some(beside.map(|more| least(own + more)))
         });
@@ -3114,7 +3199,7 @@ impl Molecule {
                 Some(_) if is_unconfirmed(&solved) => "approximate",
                 Some(_) if open_bends(&solved).is_some() || may_be_far => "approximate",
                 Some(_) if self.open_wells(&solved).is_some() => "approximate",
-                Some(_) if has_unknown_error(&solved) => "approximate",
+                Some(_) if is_of_another_path(&solved) => "approximate",
                 Some(_) if misses(&solved, error) || self.is_far_from_integral(&solved) => {
                     "approximate"
                 }
@@ -3124,6 +3209,7 @@ impl Molecule {
                 Some(_) if far_by_line || has_no_line(&solved) => "approximate",
                 Some(_) if self.bent_and_light().is_some() => "approximate",
                 Some(_) if has_flat_seam(&solved) => "approximate",
+                Some(_) if without_integral(&solved).next().is_some() => "approximate",
                 Some(_) => "ok",
             },
             integral_over_leading: None,
@@ -3143,8 +3229,8 @@ impl Molecule {
                 .filter(|_| !has_unknown_error(&solved) && !has_unknown_width(&solved)),
             ln_rate_range: None,
             noise_bar: found.and_then(|total| total.noise),
-            action: single.map(|solved| solved.path.orbit.action()),
-            product_time_fraction: single.map(Solved::product_share),
+            action: single.and_then(Solved::action),
+            product_time_fraction: single.and_then(Solved::product_share),
             newton_steps: found.map(|_| newton_steps),
             gradients: found.map(|_| cost.gradients),
             hessians: found.map(|_| cost.hessians),
@@ -3189,7 +3275,9 @@ impl Molecule {
                 .map(|([below, above], log)| [log - below, log + above]),
             ..record
         };
-        let crossed = match (record.refusal.is_none(), prepared, solved) {
+        let has_paths =
+            record.refusal.is_none() && without_integral(&solved).all(WithoutIntegral::has_path);
+        let crossed = match (has_paths, prepared, solved) {
             (true, Ok((channels, ..)), Ok(solved)) => channels
                 .into_iter()
                 .zip(solved)
@@ -3501,9 +3589,19 @@ impl Molecule {
                     + fourth_orders.ln_error
                     + self.wells_error(flux.at.beta);
                 let check = channel.check(&flux.path, flux.at.beta, &mut cost);
+                // The distance to a second crossing takes the place of what the time leaves.
+                let again = check
+                    .quadratic
+                    .as_ref()
+                    .is_ok_and(QuadraticCheck::is_of_another_path);
+                let own = if again {
+                    Some(flux.total_error() + flux.at.remainder)
+                } else {
+                    flux.error()
+                };
                 let mut solved = Solved {
                     log: flux.at.log + ln_certified(2.0 * PI),
-                    error: (flux.error())
+                    error: own
                         .map(|error| error + rest)
                         .filter(|error| error.is_finite()),
                     // `flux.error` has the part of the width already.
@@ -3519,6 +3617,7 @@ impl Molecule {
                     near_line,
                     fourth_orders,
                     seam: None,
+                    without_integral: None,
                     miss: None,
                     check,
                     excess,
@@ -3529,8 +3628,8 @@ impl Molecule {
                     opposite: channel.opposite_orders(&flux.path, flux.at.beta, CHOICE_AT_ENERGY),
                 };
                 // Two atoms have separate levels at every energy, and the overlap knows these.
-                if self.modes() > 1 && !solved.comes_back() {
-                    let found = channel.log_exact_over_instanton(&flux, energy);
+                if self.modes() > 1 && !solved.comes_back() && solved.log_gap().is_some() {
+                    let found = channel.log_exact_over_instanton(&flux, energy, coupling);
                     let found = found.map(|over_instanton| {
                         let averages = over_instanton.iter().zip(WIDTHS);
                         let rate = averages.map(|(average, width)| {
@@ -3672,8 +3771,9 @@ impl Molecule {
                         && narrow.is_none()
                         && (solved.iter().flatten().flatten())
                             .all(|one| one.passages.is_certain())
+                        && ln_error.is_some()
                         && !comes_back(&solved)
-                        && !has_unknown_error(&solved)
+                        && !is_of_another_path(&solved)
                         && self.inverted_is_right(&solved)
                         && open_bends(&solved).is_none()
                         && !large_bends(&solved)
@@ -3709,8 +3809,8 @@ impl Molecule {
             stationary_temperature_k: single.map(Solved::temperature),
             correlation_return: found.and_then(|_| largest_return(&solved)),
             harmonic_ratio_to_exact: found.and_then(|_| self.ratio_to_exact(&solved)),
-            action: single.map(|solved| solved.path.orbit.action()),
-            product_time_fraction: single.map(Solved::product_share),
+            action: single.and_then(Solved::action),
+            product_time_fraction: single.and_then(Solved::product_share),
             thermal_paths: cost.paths,
             gradients: cost.gradients,
             hessians: cost.hessians,
@@ -4055,6 +4155,14 @@ impl Molecule {
             let values: Option<Vec<f64>> = parts.iter().map(|(_, solved)| of(solved)).collect();
             values.map(|values| exact_dot_f64(&shares, &values) / sum)
         };
+        // Of the exponentials, which can be too large for a number.
+        let log_mean = |of: &dyn Fn(&Solved) -> Option<f64>| {
+            let logs: Option<Vec<f64>> = parts.iter().map(|(_, solved)| of(solved)).collect();
+            let logs = logs?;
+            let most = logs.iter().copied().fold(f64::MIN, f64::max);
+            let parts: Vec<f64> = logs.iter().map(|log| exp_certified(log - most)).collect();
+            Some(most + ln_certified(exact_dot_f64(&shares, &parts) / sum))
+        };
         let unknown = |noise: &f64| !noise.is_finite();
         let unknown_error = parts
             .iter()
@@ -4090,7 +4198,7 @@ impl Molecule {
                 rest: mean(&|solved| {
                     solved
                         .exact()
-                        .map_or(solved.error, |found| Some(found.rest))
+                        .map_or(solved.error_with_gap(), |found| Some(found.rest))
                 }),
                 thermal: thermal / share,
                 share,
@@ -4103,7 +4211,10 @@ impl Molecule {
         let of_kinds = mean(&|solved| solved.error);
         Ok(Total {
             log: largest + ln_certified(sum),
-            error: of_kinds.zip(of_sums).map(|(one, other)| one.max(other)),
+            error: of_kinds
+                .zip(of_sums)
+                .zip(log_mean(&|solved| solved.log_gap()))
+                .map(|((one, other), gap)| one.max(other) + gap.abs()),
             time_factor: mean(&|solved| solved.log_time_factor.map(exp_certified)),
             noise: mean(&|solved| known(solved.noise)),
             unknown_error,
@@ -4253,13 +4364,6 @@ impl Molecule {
                 .flatten()
                 .map(|solved| &solved.check)
         };
-        let harmonic = || {
-            let found = solved.iter().flatten().flatten();
-            found
-                .filter(|solved| solved.passages.needs_harmonic_check())
-                .map(|solved| &solved.check)
-        };
-        let quadratic = || harmonic().filter_map(|check| check.quadratic.as_ref().ok());
         let factors = || solved.iter().flatten().flatten();
         let mut warnings = Vec::new();
         let coldest = factors().map(|solved| solved.beta).fold(0.0, f64::max);
@@ -4348,18 +4452,25 @@ impl Molecule {
         warnings.extend(opposite.map(|orders| orders.warning()));
         let mut only_quadratic = false;
         let mut other: Option<(f64, &OtherCrossing)> = None;
-        for check in quadratic() {
+        for solved in factors().filter(|solved| solved.passages.needs_harmonic_check()) {
+            let Ok(check) = &solved.check.quadratic else {
+                continue;
+            };
             match &check.integral {
                 Integral::OfOtherCrossing(crossing) => {
-                    let Some(leading) = check.log_leading else {
+                    // At an energy the error is from the average over the energy.
+                    let measured = solved.exact().and_then(|found| found.rate.first()?.own());
+                    let Some(ratio) = measured.or_else(|| check.log_gap()) else {
                         continue;
                     };
-                    let ratio = crossing.log_integral - leading;
                     if other.is_none_or(|(most, _)| ratio.abs() > most.abs()) {
                         other = Some((ratio, crossing));
                     }
                 }
-                Integral::OfQuadraticSurfacesOnly => only_quadratic = true,
+                Integral::OfQuadraticSurfacesOnly if solved.without_integral.is_none() => {
+                    only_quadratic = true;
+                }
+                Integral::OfQuadraticSurfacesOnly => {}
                 Integral::Unknown | Integral::OfPath(_) => {}
             }
         }
@@ -4368,25 +4479,38 @@ impl Molecule {
             warnings.push(format!(
                 "the harmonic surfaces have a second crossing, where an atom is {:.2} bohr away \
                  and the energy is {:.1} kcal/mol {}. The integral over the time belongs to it and \
-                 is 10^{:.1} times the instanton, and this rate does not contain it",
+                 is 10^{:.1} times {}, and this rate does not contain it{}",
                 crossing.distance,
                 energy.abs(),
                 if energy < 0.0 { "lower" } else { "higher" },
                 ratio / ln_certified(10.0),
+                if without_integral(solved).all(WithoutIntegral::has_path) {
+                    "the instanton"
+                } else {
+                    "the rate"
+                },
+                if crossing.confirmed {
+                    ""
+                } else {
+                    ". It was not checked whether the molecule has this crossing"
+                }
             ));
         }
         if only_quadratic {
-            warnings.push(
-                "the rate is not checked against the integral over the time, because on the \
-                 harmonic surfaces this integral belongs to a second crossing that the engines do \
-                 not have"
-                    .to_string(),
-            );
+            let others = match self.engines {
+                Some(_) => "engines",
+                None => "same surfaces in bonds and angles",
+            };
+            warnings.push(format!(
+                "only the harmonic surfaces have a second crossing, and the {others} do not have \
+                 it. The integral over the time belongs to that crossing and says nothing about \
+                 this rate, so no error of the rate can be given"
+            ));
         }
         let furthest_line = factors()
             .filter_map(Solved::on_the_line)
             .max_by(|a, b| furthest(&a.log, &b.log));
-        warnings.extend(furthest_line.and_then(|line| line.warning(self.modes())));
+        warnings.extend(furthest_line.and_then(|line| line.warning(self.modes(), only_quadratic)));
         let no_line = factors()
             .find_map(|solved| Some((solved.line.as_ref()?.as_ref().err()?, solved.without_line)));
         warnings.extend(no_line.map(|(error, without)| {
@@ -4415,6 +4539,10 @@ impl Molecule {
         if has_flat_seam(solved) {
             warnings.push(flat_seam::WARNING.to_string());
         }
+        let largest = without_integral(solved)
+            .filter(|_| !has_unknown_error(solved))
+            .max_by(|a, b| a.ln_error().total_cmp(&b.ln_error()));
+        warnings.extend(largest.map(WithoutIntegral::warning));
         warnings.extend(self.rigid_warning());
         warnings.extend(self.bent_and_light());
         let unchecked = |check: &&Check| check.held.is_none();
@@ -4612,8 +4740,8 @@ impl Molecule {
                     .filter(|solved| !solved.comes_back() && !solved.is_unconfirmed())
                     .filter(|solved| !solved.has_unknown_error() && !solved.has_unknown_width())
                     .and_then(|solved| solved.whole_error(self.engines.is_none())),
-                action: found.map(|solved| solved.path.orbit.action()),
-                product_time_fraction: found.map(Solved::product_share),
+                action: found.and_then(Solved::action),
+                product_time_fraction: found.and_then(Solved::product_share),
                 harmonic_ratio_to_exact: found
                     .and_then(Solved::log_ratio_to_exact)
                     .map(exp_certified),
@@ -4676,6 +4804,14 @@ fn has_flat_seam(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bo
     seams.any(SeamWidth::is_flat)
 }
 
+/// What the rates leave open whose crossing points have no integral over the time.
+fn without_integral(
+    solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>,
+) -> impl Iterator<Item = WithoutIntegral> + '_ {
+    let found = solved.iter().flatten().flatten();
+    found.filter_map(|own| own.without_integral)
+}
+
 /// Whether nothing is known about the error of this width.
 fn has_unknown_width(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
     (solved.iter().flatten().flatten()).any(Solved::has_unknown_width)
@@ -4688,6 +4824,15 @@ fn comes_back(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool 
 
 fn has_unknown_error(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
     (solved.iter().flatten().flatten()).any(Solved::has_unknown_error)
+}
+
+/// Whether the integral over the time in one of the channels does not belong to its path.
+fn is_of_another_path(solved: &Result<Vec<Result<Solved, NoResult>>, NoResult>) -> bool {
+    solved
+        .iter()
+        .flatten()
+        .flatten()
+        .any(Solved::is_of_another_path)
 }
 
 fn no_engine() -> SiError {
@@ -4784,6 +4929,33 @@ impl Solved {
                 || self.returned().is_some_and(|share| share > DOUBTFUL_RETURN))
     }
 
+    /// Whether a singularity separates the path from the integral over the time on the harmonic
+    /// surfaces.
+    fn is_of_another_path(&self) -> bool {
+        self.passages.needs_harmonic_check()
+            && (self.check.quadratic.as_ref()).is_ok_and(QuadraticCheck::is_of_another_path)
+    }
+
+    /// Logarithm of the integral at a second crossing over the instanton, and zero where the
+    /// integral belongs to the path or the molecule does not have the crossing and the error is
+    /// that of [`WithoutIntegral`]. `None` when nothing is known about the crossing, or when the
+    /// integral says nothing about the rate.
+    fn log_gap(&self) -> Option<f64> {
+        if !self.is_of_another_path() {
+            return Some(0.0);
+        }
+        let quadratic = self.check.quadratic.as_ref().ok()?;
+        match quadratic.integral {
+            Integral::OfQuadraticSurfacesOnly => self.without_integral.map(|_| 0.0),
+            _ => quadratic.log_gap(),
+        }
+    }
+
+    /// The error with the distance to a second crossing.
+    fn error_with_gap(&self) -> Option<f64> {
+        Some(self.error? + self.log_gap()?.abs())
+    }
+
     fn exact(&self) -> Option<&Measured> {
         self.measured.as_ref()?.as_ref().ok()
     }
@@ -4811,9 +4983,9 @@ impl Solved {
         match self.exact() {
             Some(found) => {
                 let distance = found.flux.first()?.steady()?;
-                with_measured(self.error, Some(found.rest + distance), harmonic)
+                with_measured(self.error_with_gap(), Some(found.rest + distance), harmonic)
             }
-            None => with_measured(self.error, None, harmonic),
+            None => with_measured(self.error_with_gap(), None, harmonic),
         }
         .map(|error| (error + self.beside[0].max(self.beside[1])).max(self.least_error()))
     }
@@ -4874,12 +5046,23 @@ impl Solved {
         self.line.as_ref()?.as_ref().ok().copied()
     }
 
-    fn product_share(&self) -> f64 {
-        1.0 - self.path.orbit.tau() / self.beta
+    /// Whether the path is that of the row, and not one at a higher temperature.
+    fn has_path(&self) -> bool {
+        self.without_integral.is_none_or(WithoutIntegral::has_path)
+    }
+
+    fn action(&self) -> Option<f64> {
+        self.has_path().then(|| self.path.orbit.action())
+    }
+
+    fn product_share(&self) -> Option<f64> {
+        let share = 1.0 - self.path.orbit.tau() / self.beta;
+        self.has_path().then_some(share)
     }
 
     fn is_inverted(&self) -> bool {
-        !is_normal(self.product_share())
+        let warm = self.without_integral.and_then(WithoutIntegral::warm_share);
+        !warm.or(self.product_share()).is_some_and(is_normal)
     }
 
     fn temperature(&self) -> f64 {
@@ -5270,6 +5453,11 @@ pub(super) struct Channel<'a> {
     rotation: Rotation,
     /// The last path, from which the next one starts.
     last: RefCell<Option<(f64, Start)>>,
+    /// The last search that went to the second crossing of the quadratic surfaces.
+    strayed: RefCell<Option<Strayed>>,
+    /// Whether a search ends when there is no path next to its first start.
+    only_near: Cell<bool>,
+    row: Cell<Option<RowCalls>>,
     /// Hessians of the engines along the last path, and at the crossing point before it.
     nearby: RefCell<NearbyHessians>,
     /// Paths of the engines that have unstable fluctuations.
@@ -5428,6 +5616,20 @@ fn no_path(error: &SiError) -> bool {
                 | GoldenRefusal::NonMaximumCurvature { .. }
         )
     )
+}
+
+fn is_of_other_crossing(error: &SiError) -> bool {
+    matches!(error, SiError::Runtime(reason) if reason == OTHER_CROSSING)
+}
+
+/// A search at `beta` that went to a second crossing.
+#[derive(Clone)]
+struct Strayed {
+    beta: f64,
+    /// The path at a higher temperature from which the way to `beta` starts.
+    warm: (f64, Start),
+    /// Where the way ended on the last mesh.
+    end: Option<f64>,
 }
 
 /// A refusal of the kind of a path with its meaning.
@@ -5615,6 +5817,9 @@ impl<'a> Channel<'a> {
             internal,
             rotation,
             last: RefCell::new(None),
+            strayed: RefCell::new(None),
+            only_near: Cell::new(false),
+            row: Cell::new(None),
             nearby: RefCell::new(molecule.crossed.each_ref().map(|state| {
                 vec![PlacedHessian {
                     fraction: 0.0,
@@ -6330,7 +6535,9 @@ impl<'a> Channel<'a> {
         }
         let shift = match self.shifted.get() {
             Shifted::Never => None,
-            Shifted::Always => self.zero_point_shift(),
+            Shifted::Always => {
+                (self.zero_point_shift()).filter(|_| !self.is_without_integral(beta))
+            }
             Shifted::WhereNeeded => self.needed_shift(beta),
         };
         self.shifts.borrow_mut().push((beta, shift));
@@ -6339,6 +6546,10 @@ impl<'a> Channel<'a> {
 
     fn needed_shift(&self, beta: f64) -> Option<f64> {
         let shift = self.zero_point_shift()?;
+        // The shift is for the line of the integral over the time.
+        if self.is_without_integral(beta) {
+            return None;
+        }
         let Some(engines) = &self.molecule.engines else {
             return self.needed_by_quadratic(shift, beta);
         };
@@ -6668,8 +6879,20 @@ impl<'a> Channel<'a> {
 
     /// The path without [`Self::product_shift`].
     fn stationary_path(&self, correlation: &Correlation) -> Result<QuadraticPath, SiError> {
+        match self.own_path(correlation) {
+            OwnPath::OfIntegral => correlation.path(self.start_on_product()),
+            OwnPath::Separate(path) => Ok(path),
+            OwnPath::Ended(coldest) => Err(SiError::runtime(format!(
+                "the harmonic surfaces have an instanton of the crossing point only above {:.0} K",
+                1.0 / (KB_HARTREE * coldest)
+            ))),
+        }
+    }
+
+    /// Part of the time on the product at a high temperature.
+    fn start_on_product(&self) -> f64 {
         let [reactant, product] = self.normal().1;
-        correlation.path(1.0 - product / (product - reactant))
+        1.0 - product / (product - reactant)
     }
 
     /// The same as a start of the engines, and whether it comes from the crossing point.
@@ -6711,13 +6934,23 @@ impl<'a> Channel<'a> {
 
     /// The exact `N(E)` of the harmonic surfaces over that of their instanton, for the averages with
     /// the [`WIDTHS`]. `energy` is that of the surfaces.
-    fn log_exact_over_instanton(&self, flux: &Flux, energy: f64) -> Result<Vec<Average>, String> {
+    fn log_exact_over_instanton(
+        &self,
+        flux: &Flux,
+        energy: f64,
+        coupling: f64,
+    ) -> Result<Vec<Average>, String> {
         let beta = flux.at.beta;
         let text = |error: SiError| error.to_string();
         let correlation = self.correlation(beta).map_err(text)?;
         let time = self.compared_path(&correlation).map_err(text)?.time;
         let logs = self.harmonic_flux(&flux.at, &flux.path).map(|(log, _)| log);
-        let instanton = (flux.at.of(logs))
+        // The row itself is the instanton of the quadratic surfaces where these come from files. The
+        // molecule turns on its path, which moves the row a little from the one of `logs`.
+        let of_row = flux.at.log - 2.0 * ln_certified(coupling.abs());
+        let own = || self.molecule.engines.is_none().then_some(of_row);
+        let instanton = (flux.at.of(logs).map(|found| found.log))
+            .or_else(own)
             .ok_or("their instanton has no stationary temperature next to that of the row")?;
         let log_rotation = self.log_rotation(&flux.path, beta);
         let exact = if self.rotation == Rotation::Without {
@@ -6738,7 +6971,7 @@ impl<'a> Channel<'a> {
             correlation.log_at_energy(time, energy, Some(&turning))?
         };
         let over_instanton = |exact: Average| {
-            exact.map(|log, _| Some(log + log_rotation - ln_certified(2.0 * PI) - instanton.log))
+            exact.map(|log, _| Some(log + log_rotation - ln_certified(2.0 * PI) - instanton))
         };
         Ok(exact.into_iter().map(over_instanton).collect())
     }
@@ -6774,6 +7007,46 @@ impl<'a> Channel<'a> {
         Some(match [before, beta].map(|beta| self.harmonic_start(beta)) {
             [Ok((old, first)), Ok((new, second))] if first == second => last.moved(&old, &new),
             _ => last,
+        })
+    }
+
+    /// The path at the `beta` of `strayed`, followed from a higher temperature. Each step takes
+    /// only the path next to the one before. The steps get shorter where there is none.
+    fn cooled(
+        &self,
+        strayed: Strayed,
+        solve: &dyn Fn(Start, f64) -> Result<LobattoGoldenRate, SiError>,
+    ) -> Result<LobattoGoldenRate, SiError> {
+        let Strayed { beta, warm, end } = strayed.clone();
+        self.only_near.set(true);
+        *self.last.borrow_mut() = Some(warm.clone());
+        let (mut reached, start) = warm;
+        // The warm path is one of another mesh.
+        let _ = solve(start, reached);
+        let mut step = COOLING;
+        let mut found = None;
+        while found.is_none() && step > SMALLEST_COOLING {
+            let next = beta.min(reached * step);
+            match self.next_start(next).map(|start| solve(start, next)) {
+                Some(Ok(path)) if next == beta => found = Some(path),
+                Some(Ok(_)) => reached = next,
+                _ => step = step.sqrt(),
+            }
+        }
+        self.only_near.set(false);
+        found.ok_or_else(|| {
+            let refusal = SiError::runtime(format!(
+                "{OTHER_CROSSING}. Followed from higher temperatures, the path of this crossing \
+                 point was found down to about {:.1} K and not below",
+                1.0 / (KB_HARTREE * reached)
+            ));
+            let same_end = |end: f64| (end / reached).max(reached / end) < SMALLEST_COOLING;
+            if end.is_some_and(same_end) {
+                self.refused.borrow_mut().keep(beta, &refusal);
+            }
+            let end = Some(reached);
+            *self.strayed.borrow_mut() = Some(Strayed { end, ..strayed });
+            refusal
         })
     }
 
@@ -6860,9 +7133,10 @@ impl<'a> Channel<'a> {
             ..options.clone()
         };
         let close_seed = near.clone().seed(beta);
+        let strayed = |path: &LobattoGoldenRate| self.is_at_second_crossing(path, &near, beta);
         let same = |found: Result<LobattoGoldenRate, SiError>| {
             let found = found.ok()?;
-            (is_normal(found.orbit.tau() / beta) == normal).then_some(found)
+            (is_normal(found.orbit.tau() / beta) == normal && !strayed(&found)).then_some(found)
         };
         let inverted = !is_normal(start.share);
         let options = LobattoGoldenOptions {
@@ -6876,9 +7150,11 @@ impl<'a> Channel<'a> {
         let seed = start.seed(beta);
         let masses = self.masses.clone();
         let found = if let Some(engines) = &self.molecule.engines {
+            let most = self.most_calls(beta);
             let [reactant, product] = [(0, 0.0), (1, shift)].map(|(state, raised)| EngineSide {
                 engine: &engines.states[state],
                 zero: engines.zero - raised,
+                most: most.map_or(u64::MAX, |most| most[state]),
             });
             let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
             if let Some(field) = engines.coupling.clone() {
@@ -6906,6 +7182,9 @@ impl<'a> Channel<'a> {
                     return Ok(found);
                 }
             }
+            if self.only_near.get() {
+                return Err(SiError::runtime(OTHER_CROSSING));
+            }
             let found = solve(&seed, None, &from_start);
             match &found {
                 Err(error) if inverted && no_path(error) => solve(&seed, None, &options),
@@ -6926,9 +7205,28 @@ impl<'a> Channel<'a> {
             if let Some(found) = close.and_then(same) {
                 return Ok(found);
             }
+            if self.only_near.get() {
+                return Err(SiError::runtime(OTHER_CROSSING));
+            }
             self.frame.was_lost();
             let mut found = lobatto_golden_rule_rate(&mut pair, &seed, &from_start);
-            if inverted && found.as_ref().is_err_and(no_path) {
+            if inverted && self.is_without_integral(beta) {
+                // With the hop held its unstable direction counts as that of the time.
+                let has_one_more = |error: &SiError| {
+                    matches!(
+                        error,
+                        SiError::Golden(GoldenRefusal::OrbitIndex { even: 1, odd: 0 })
+                    )
+                };
+                if found.as_ref().is_err_and(has_one_more) {
+                    let held = LobattoGoldenOptions {
+                        hop_held: true,
+                        known_instanton: true,
+                        ..from_start
+                    };
+                    found = lobatto_golden_rule_rate(&mut pair, &seed, &held);
+                }
+            } else if inverted && found.as_ref().is_err_and(no_path) {
                 found = lobatto_golden_rule_rate(&mut pair, &seed, &options);
             }
             found.map_err(|error| {
@@ -6943,7 +7241,63 @@ impl<'a> Channel<'a> {
                 }
             })
         };
+        if found.as_ref().is_ok_and(strayed) {
+            return Err(SiError::runtime(OTHER_CROSSING));
+        }
         found.map_err(named)
+    }
+
+    /// Calls of each engine after which no search for the path of a row goes on, or `None` where
+    /// there is no limit. Only a row that had a path and whose quadratic surfaces have a second
+    /// crossing has one. Where the path ends, a finer mesh loses it and starts a long search that
+    /// goes there. A raised product moves the path away from the one of these surfaces without a
+    /// second crossing, and has a check of its own.
+    fn most_calls(&self, beta: f64) -> Option<[u64; 2]> {
+        let most = self.row.get()?.most?;
+        if self.rise(beta).is_some() {
+            return None;
+        }
+        self.second_crossing(beta).map(|_| most)
+    }
+
+    /// Counts the calls of a row from here, or gives them their limit when it `has_path`.
+    fn count_calls(&self, beta: f64, has_path: bool) {
+        let Some(engines) = &self.molecule.engines else {
+            return;
+        };
+        let calls = engines
+            .states
+            .each_ref()
+            .map(|state| state.borrow().calls());
+        let known = self.row.get().filter(|row| row.beta == beta);
+        let mut row = known.unwrap_or(RowCalls {
+            beta,
+            before: calls,
+            most: None,
+        });
+        if has_path && row.most.is_none() {
+            let least = CALLS_OF_ROW * self.masses.len() as u64;
+            row.most = Some([0, 1].map(|k| calls[k] + least.max(calls[k] - row.before[k])));
+        }
+        self.row.set(Some(row));
+    }
+
+    /// The refusal of a row whose searches have made all calls that [`Self::most_calls`] allows. No
+    /// finer mesh goes on then.
+    fn out_of_calls(&self, beta: f64) -> Option<SiError> {
+        let engines = self.molecule.engines.as_ref()?;
+        let most = self.most_calls(beta)?;
+        let before = self.row.get()?.before;
+        let of_row = (engines.states.iter().zip(most).zip(before))
+            .filter(|((state, most), _)| state.borrow().calls() >= *most)
+            .map(|((_, most), before)| most - before)
+            .next()?;
+        let refusal = SiError::runtime(format!(
+            "the harmonic surfaces have a second crossing, and a finer mesh lost the path of this \
+             crossing point. The search did not find it again within {of_row} calls of an engine"
+        ));
+        self.refused.borrow_mut().keep(beta, &refusal);
+        Some(refusal)
     }
 
     /// The shift of the product at `beta` that the path of engines has.
@@ -7056,6 +7410,29 @@ impl<'a> Channel<'a> {
         Ok(path)
     }
 
+    /// The inverse of the lowest temperature with a path where the way down to `beta` has ended.
+    fn lost_at(&self, beta: f64) -> Option<f64> {
+        let strayed = self.strayed.borrow();
+        strayed.as_ref().filter(|own| own.beta == beta)?.end
+    }
+
+    /// The hop of the quadratic surfaces at a second crossing. `None` where the integral over the
+    /// time has the path of the crossing point.
+    fn second_crossing(&self, beta: f64) -> Option<Vec<f64>> {
+        let second = self.correlation(beta).ok()?.convergent_path().ok()?;
+        let hop = self.geometry(&second.hop);
+        let is_same = |(own, _): (Start, bool)| distance(&own.hop, &hop) < SAME_CROSSING;
+        let is_other = !self.harmonic_start(beta).is_ok_and(is_same);
+        is_other.then_some(hop)
+    }
+
+    /// Whether the search has left `start` for the second crossing of the quadratic surfaces.
+    fn is_at_second_crossing(&self, path: &LobattoGoldenRate, start: &Start, beta: f64) -> bool {
+        let hop = path.orbit.hop();
+        self.second_crossing(beta)
+            .is_some_and(|second| distance(hop, &second) < 0.5 * distance(hop, &start.hop))
+    }
+
     /// [`Self::search`], whose path is a start for the next one.
     fn solve(
         &self,
@@ -7127,50 +7504,72 @@ impl<'a> Channel<'a> {
 
     /// What the integral over the time belongs to when a singularity separates it from a path.
     fn other_crossing(&self, correlation: &Correlation) -> Option<Integral> {
-        let QuadraticPath { time, hop, .. } = correlation.convergent_path().ok()?;
-        let log_integral = correlation.behaviour(time)?.log_integral?;
-        let [reactant, product] = &self.internal;
-        if let Some(engines) = &self.molecule.engines {
-            let gap = |x: &[f64]| product.value(x) - reactant.value(x);
-            if !self.has_crossing(engines, &hop, gap).unwrap_or(true) {
-                return Some(Integral::OfQuadraticSurfacesOnly);
-            }
+        let QuadraticPath { hop, .. } = correlation.convergent_path().ok()?;
+        let reactant = &self.internal[0];
+        let there = self.has_crossing(&hop).ok().flatten();
+        if there == Some(false) {
+            return Some(Integral::OfQuadraticSurfacesOnly);
         }
+        // The integral of a check ends with half a period of the slowest vibration, also where the
+        // function has not died out by then.
+        let log_integral = correlation.log_first_pass()?;
         let atoms = self.displacement(&hop);
         let distances = atoms.chunks(3).map(|step| exact_dot_f64(step, step).sqrt());
         Some(Integral::OfOtherCrossing(OtherCrossing {
             log_integral,
             energy: reactant.value(&hop) - reactant.energy,
             distance: distances.fold(0.0, f64::max),
+            confirmed: there.is_some(),
         }))
     }
 
-    /// Whether the states of the engines can cross again on the straight line to a crossing of
-    /// the quadratic surfaces, which have this gap between the states. They do not when their
-    /// own gap keeps its sign and does not get small towards the end. A crossing beside the line
-    /// is not seen.
-    fn has_crossing(
-        &self,
-        engines: &Engines,
-        end: &[f64],
-        gap: impl Fn(&[f64]) -> f64,
-    ) -> Result<bool, SiError> {
-        let mut quadratic = 0.0_f64;
-        let mut last = 0.0;
-        let mut same_sign = true;
-        for k in 1..=GAPS {
+    /// Whether the molecule can cross again on the straight line to a crossing of the quadratic
+    /// surfaces, by the engines or by the surfaces of the files in bonds and angles. It does not
+    /// when the gap between its states keeps its sign and does not get small towards the end. A
+    /// crossing beside the line is not seen. `None` where there are no such surfaces.
+    fn has_crossing(&self, end: &[f64]) -> Result<Option<bool>, SiError> {
+        let [reactant, product] = &self.internal;
+        let on_the_way = (1..=GAPS).map(|k| {
             let part = k as f64 / GAPS as f64;
-            let x: Vec<f64> = end.iter().map(|step| part * step).collect();
-            quadratic = quadratic.max(gap(&x).abs());
-            let geometry = self.geometry(&x);
-            let energy = |state: usize| -> Result<f64, SiError> {
-                Ok(engines.states[state].borrow_mut().settled(&geometry)?.0)
-            };
-            let found = energy(1)? - energy(0)?;
-            same_sign &= k == 1 || found * last > 0.0;
-            last = found;
+            end.iter().map(|step| part * step).collect()
+        });
+        let on_the_way: Vec<Vec<f64>> = on_the_way.collect();
+        let quadratic = on_the_way
+            .iter()
+            .map(|x| (product.value(x) - reactant.value(x)).abs())
+            .fold(0.0, f64::max);
+        let places: Vec<Vec<f64>> = on_the_way.iter().map(|x| self.geometry(x)).collect();
+        let gaps: Vec<f64> = match &self.molecule.engines {
+            Some(engines) => {
+                let energy = |state: usize, place: &[f64]| -> Result<f64, SiError> {
+                    Ok(engines.states[state].borrow_mut().settled(place)?.0)
+                };
+                let gaps = places.iter().map(|x| Ok(energy(1, x)? - energy(0, x)?));
+                gaps.collect::<Result<_, SiError>>()?
+            }
+            None => {
+                let Molecule {
+                    elements,
+                    crossing,
+                    crossed,
+                    ..
+                } = self.molecule;
+                let energies =
+                    valence::energies_at(elements, crossing, crossed, &self.masses, &places)?;
+                let Some(energies) = energies else {
+                    return Ok(None);
+                };
+                energies
+                    .iter()
+                    .map(|states| states[1] - states[0])
+                    .collect()
+            }
+        };
+        if !gaps.iter().all(|gap| gap.is_finite()) {
+            return Ok(None);
         }
-        Ok(!(same_sign && last.abs() > 0.5 * quadratic))
+        let same_sign = gaps.windows(2).all(|pair| pair[0] * pair[1] > 0.0);
+        Ok(Some(!(same_sign && gaps[GAPS - 1].abs() > 0.5 * quadratic)))
     }
 
     /// Whether the product bends down at the crossing point without a force along any of the bends,
@@ -7495,6 +7894,7 @@ impl ThermalPaths for Channel<'_> {
             return Err(refusal);
         }
         self.refused.borrow_mut().begin();
+        self.count_calls(beta, false);
         // A finer mesh does not change which path is the right one.
         if let Some(SecondPath::Missing(error)) = self.second(beta) {
             return Err(error);
@@ -7520,13 +7920,23 @@ impl ThermalPaths for Channel<'_> {
             None => solve(self.first_starts(beta), beta),
         };
         let alone = last.is_none();
-        let mut found = match last {
+        // Few elements lose the path on the way down, and what they have last is no start for more
+        // of them.
+        let strayed = self.strayed.borrow().clone();
+        let strayed = strayed.filter(|strayed| strayed.beta == beta);
+        let follows = strayed.is_some();
+        let next = last.filter(|_| checked || !follows);
+        let from_start = || match strayed {
+            Some(strayed) => self.cooled(strayed, &again),
+            None => first(),
+        };
+        let mut found = match next {
             Some(last) => again(last, beta).or_else(|_| {
                 *self.last.borrow_mut() = None;
                 checked = false;
-                first()
+                from_start()
             }),
-            None => first(),
+            None => from_start(),
         };
         if let Err(refusal) = &found {
             if self.refused.borrow_mut().settle(beta, refusal) {
@@ -7535,6 +7945,7 @@ impl ThermalPaths for Channel<'_> {
         }
         // A first path that is hard to find from the crossing point is close to one at a
         // higher temperature.
+        let went_away = found.as_ref().is_err_and(is_of_other_crossing) && !follows;
         if let (true, Err(refusal), Some(shift)) = (alone, &found, rise) {
             let known = self.shifts.borrow().clone();
             let cooled = self.cooled_path(shift, beta, coupling, options);
@@ -7546,25 +7957,32 @@ impl ThermalPaths for Channel<'_> {
             found = cooled
                 .map(|path| path.with_lower_product(shift))
                 .map_err(|_| refusal.clone());
-        } else if alone && found.is_err() {
+        } else if (alone || went_away) && found.is_err() {
             let hotter = |step: i32| beta / COOLING.powi(step);
             let warm = (1..=COOLING_STEPS)
                 .find(|step| solve(self.first_starts(hotter(*step)), hotter(*step)).is_ok());
-            for step in (0..warm.unwrap_or(0)).rev() {
-                let Some(last) = self.next_start(hotter(step)) else {
-                    break;
-                };
-                found = again(last, hotter(step));
-                if found.is_err() {
-                    break;
+            let path = self.last.borrow().clone();
+            if let Some(warm) = path.filter(|_| went_away && warm.is_some()) {
+                let end = None;
+                found = self.cooled(Strayed { beta, warm, end }, &again);
+            } else {
+                for step in (0..warm.unwrap_or(0)).rev() {
+                    let Some(last) = self.next_start(hotter(step)) else {
+                        break;
+                    };
+                    found = again(last, hotter(step));
+                    if found.is_err() {
+                        break;
+                    }
                 }
             }
         }
-        let mut found = found?;
+        let mut found = found.map_err(|why| self.out_of_calls(beta).unwrap_or(why))?;
         if !checked {
             found = self.lowest_path(found, beta, coupling, options)?;
         }
         self.require_symmetry(&found)?;
+        self.count_calls(beta, true);
         let judged = (beta, found.orbit.action(), self.second(beta));
         self.judged.borrow_mut().push(judged);
         Ok(found)
@@ -7605,6 +8023,7 @@ mod tests {
     use crate::pes::noise_place;
     use crate::crossed_lines::airy;
     use crate::dft::BOHR_PER_ANGSTROM;
+    use crate::laplace_inversion::{inverse_laplace_at, ThermalLog};
     use crate::spin_boson::log_vibrational_partition;
     use crate::workflow::EngineEval;
 
@@ -8176,11 +8595,24 @@ mod tests {
         );
     }
 
+    /// How a warning has the ratio to a second crossing that is in this error at a temperature.
+    fn ratio_of_an_error(error: f64) -> String {
+        let of_path = Miss {
+            log_ratio: None,
+            of_first_pass: true,
+        };
+        format!(
+            "10^{:.1} times",
+            (error - of_path.log_error()) / 10.0_f64.ln()
+        )
+    }
+
     /// The product falls so steeply at a curvature of 1.6 that it meets the reactant again close
     /// to its minimum. The integral over the time belongs to that crossing and is ten times as
     /// large. The rate of the crossing in the file hardly changes. At a curvature of 1.3 no
     /// singularity separates the integral from the path, and it is more than twice the rate,
     /// which the error holds.
+    /// With the second crossing the error has the distance to it.
     #[test]
     fn a_rate_stays_at_its_crossing_where_the_surfaces_cross_again() {
         let [once, twice] =
@@ -8199,13 +8631,15 @@ mod tests {
         assert!(!warning.contains("second crossing"), "{warning}");
 
         let warning = twice.warning.unwrap();
-        assert_eq!(twice.status, "ok", "{warning}");
-        assert!(warning.contains("second crossing"), "{warning}");
+        assert_eq!(twice.status, "approximate", "{warning}");
+        assert!(warning.contains("have a second crossing"), "{warning}");
+        let printed = ratio_of_an_error(twice.ln_rate_error.unwrap());
+        assert!(warning.contains(&printed), "{printed}: {warning}");
     }
 
     /// The ratio of the row is 0.70 at a curvature of 1.24 and 0.62 at 1.26. At 1.3 the harmonic
-    /// surfaces of a heavy atom in the bond that breaks cross again, so its miss is not known. The
-    /// error of the row is then too small, and the ratio of the light atom counts alone.
+    /// surfaces of a heavy atom in the bond that breaks cross again, and the error of the
+    /// row has the distance to that crossing.
     #[test]
     fn a_rate_far_from_its_integral_is_approximate() {
         for (curvature, status, second) in [
@@ -8220,7 +8654,8 @@ mod tests {
             let warning = row.warning.unwrap();
             assert_eq!(row.status, status, "{curvature}: {warning}");
             assert_eq!(warning.contains("second crossing"), second, "{warning}");
-            assert!(row.ln_rate_error.unwrap() < valence::LARGEST_ERROR);
+            let small = row.ln_rate_error.unwrap() < valence::LARGEST_ERROR;
+            assert_eq!(small, !second, "{curvature}: {warning}");
         }
     }
 
@@ -8935,7 +9370,7 @@ mod tests {
             let cost = &mut Cost::default();
             let flux = flux(channel, surface_energy, start, coupling, cost).unwrap();
             let beta = flux.at.beta;
-            let over_instanton = channel.log_exact_over_instanton(&flux, surface_energy);
+            let over_instanton = channel.log_exact_over_instanton(&flux, surface_energy, coupling);
             let over_instanton = over_instanton.unwrap();
             for ((ratio, over_instanton), width) in ratios.iter().zip(over_instanton).zip(WIDTHS) {
                 let longest = beta / width;
@@ -10482,7 +10917,9 @@ mod tests {
         let energy = 4.0 * KCAL_MOL + 0.5 * exact_sum_f64(&engines.frequencies);
         let start = channel.start_beta(energy).unwrap();
         let own = flux(channel, energy, start, 1e-4, &mut Cost::default()).unwrap();
-        let without = channel.log_exact_over_instanton(&own, energy).unwrap();
+        let without = channel
+            .log_exact_over_instanton(&own, energy, 1e-4)
+            .unwrap();
         let correlation = channel.correlation(own.at.beta).unwrap();
         *channel.shifts.borrow_mut() = vec![(own.at.beta, Some(2.0 * KCAL_MOL))];
         let [shifted, compared] = [
@@ -10491,7 +10928,9 @@ mod tests {
         ]
         .map(|path| path.unwrap().time / own.at.beta);
         assert!((shifted - compared).abs() > 1e-2, "{shifted} {compared}");
-        let with = channel.log_exact_over_instanton(&own, energy).unwrap();
+        let with = channel
+            .log_exact_over_instanton(&own, energy, 1e-4)
+            .unwrap();
         assert_eq!(with, without);
     }
 
@@ -11077,38 +11516,249 @@ mod tests {
     /// on the side of the reactant too and crosses it a second time, close to its minimum. The
     /// first engine does the same, and the product of the second one goes up there.
     #[test]
-    fn a_second_crossing_has_a_warning_where_the_molecule_has_it() {
+    fn a_second_crossing_is_the_error_of_a_rate_where_the_molecule_has_it() {
         let falling: Bond = |step| pulled(step, -0.3, -0.05);
         let closed: Bond = |step| {
             let (energy, slope) = pulled(step.max(-0.1), -0.3, -0.05);
             (energy + slope * (step + 0.1).min(0.0), slope)
         };
-        let [quadratic, second, only] =
-            [(falling, false), (falling, true), (closed, true)].map(|(bond, engines)| {
-                pyramid_with([LIGHT; 3], bond, engines).thermal_row(600.0, 1e-4)
-            });
+        let molecules = [(falling, false), (falling, true), (closed, true)]
+            .map(|(bond, engines)| pyramid_with([LIGHT; 3], bond, engines));
+        let rows = molecules.each_ref().map(|own| own.thermal_row(600.0, 1e-4));
+        for row in &rows {
+            assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+            assert_eq!(row.harmonic_ratio_to_exact, None);
+            assert_eq!(row.correlation_return, None);
+        }
+        let [quadratic, second, only] = rows;
         // The line to the hop has no exact rate for an engine with a second crossing on it.
-        for (row, status) in [(&quadratic, "ok"), (&second, "approximate")] {
-            assert_eq!(row.status, status, "{:?}", row.refusal);
+        for (row, without_line) in [(&quadratic, 0.0), (&second, 0.3)] {
             let warning = row.warning.as_ref().unwrap();
             assert!(warning.contains("have a second crossing"), "{warning}");
             assert!(warning.contains("kcal/mol lower"), "{warning}");
-            assert!(warning.contains("10^"), "{warning}");
-            assert_eq!(row.harmonic_ratio_to_exact, None);
+            assert!(!warning.contains("was not checked whether"), "{warning}");
+            let printed = ratio_of_an_error(row.ln_rate_error.unwrap() - without_line);
+            assert!(warning.contains(&printed), "{printed}: {warning}");
         }
-        assert_eq!(only.status, "ok", "{:?}", only.refusal);
-        assert_eq!(only.harmonic_ratio_to_exact, None);
-        assert_eq!(only.correlation_return, None);
+        assert_eq!(only.ln_rate_error, None);
         let warning = only.warning.unwrap();
         assert!(warning.contains("engines do not have"), "{warning}");
+        assert!(!warning.contains("10^"), "{warning}");
         let [second, only] = [second.ln_rate, only.ln_rate].map(Option::unwrap);
         assert!((second - only).abs() < 1e-3, "{second} {only}");
 
-        let energy = pyramid_with([LIGHT; 3], closed, true).energy_row(5.0, None, 1e-4);
-        assert_ne!(energy.status, "refused", "{:?}", energy.refusal);
-        assert_eq!(energy.ln_error, None);
-        let warning = energy.warning.unwrap();
+        let [quadratic, _, only] = molecules.map(|own| own.energy_row(5.0, None, 1e-4));
+        assert_eq!([quadratic.status, only.status], ["approximate"; 2]);
+        assert!(
+            quadratic.ln_error.unwrap() > 3.0,
+            "{:?}",
+            quadratic.ln_error
+        );
+        let ratio = quadratic.energy_average.unwrap().ratios_to_exact[0].unwrap();
+        let printed = format!("10^{:.1} times", -ratio.log10());
+        let warning = quadratic.warning.unwrap();
+        assert!(warning.contains(&printed), "{printed}: {warning}");
+        assert_eq!(only.ln_error, None);
+        let warning = only.warning.unwrap();
         assert!(warning.contains("engines do not have"), "{warning}");
+    }
+
+    /// Five atoms whose harmonic surfaces cross a second time.
+    fn two_crossings() -> Molecule {
+        let height = 7.553_048_607_927_789 * KCAL_MOL;
+        let [minimum, reactant, product] =
+            [("minimum", 0.0), ("reactant", height), ("product", height)].map(|(state, energy)| {
+                let file = format!("testdata/two_crossings_{state}.json");
+                let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+                let mut point = SurfacePoint::read(&file).unwrap();
+                point.energy_hartree = energy;
+                point
+            });
+        let place = |point: &SurfacePoint| (point.elements.clone(), point.coordinates_bohr.clone());
+        let [(atoms, well), (same, crossing)] = [&minimum, &reactant].map(place);
+        Molecule::new(
+            &[12.0, 13.0, 14.0, 16.0, 19.0],
+            (atoms, well, State::of_point(minimum)),
+            (same, crossing, [reactant, product].map(State::of_point)),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Surfaces with one crossing have no second one, wherever a search for its path starts.
+    #[test]
+    fn a_search_from_far_away_that_finds_the_path_has_not_left_it() {
+        let molecule = soft_product();
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let beta = 1.0 / (KB_HARTREE * 1_000.0);
+        let Ok(path) = instanton(channel, beta, 2e-5) else {
+            panic!("no path")
+        };
+        let [mut start, _] = channel.first_starts(beta);
+        start.hop[0] += 1.0;
+        assert!(!channel.is_at_second_crossing(&path, &start, beta));
+    }
+
+    /// Below 12.5 K the search goes from the crossing point to the second crossing. The expected
+    /// path is that of a separate program with up to 2816 beads, followed from 100 K. It ends
+    /// at 12.2 K, where the second derivative of the action by the time vanishes.
+    #[test]
+    fn a_path_is_followed_past_a_second_crossing_until_it_ends() {
+        let molecule = two_crossings();
+        let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+        let beta = |kelvin: f64| 1.0 / (KB_HARTREE * kelvin);
+        let Ok(found) = instanton(channel, beta(12.4), 2e-5) else {
+            panic!("no path at 12.4 K")
+        };
+        let action = found.orbit.action();
+        assert!((action - 41.6398).abs() < 1e-3, "{action}");
+        // From a warm path the way down is short. Its end is that of the path on a second mesh too,
+        // and then no finer one is tried.
+        let (cold, warm) = (beta(11.8), channel.last.borrow().clone().unwrap());
+        let end = None;
+        *channel.strayed.borrow_mut() = Some(Strayed {
+            beta: cold,
+            warm,
+            end,
+        });
+        for settled in [false, true] {
+            let refusal = channel.path(cold, 2e-5, &channel.options(cold));
+            let reason = refusal.map(|path| path.orbit.action()).unwrap_err();
+            let reason = reason.to_string();
+            assert!(reason.contains("went to the second crossing"), "{reason}");
+            assert_eq!(channel.is_settled(cold), settled);
+        }
+
+        // Engines follow it to the same path as files.
+        let molecule = turning_engines(two_crossings());
+        let engines = &molecule.channels(Rotation::Without).unwrap()[0];
+        let (cold, warm) = (beta(13.5), beta(15.0));
+        let found = instanton(channel, warm, 2e-5).ok().unwrap();
+        let warm = (warm, Start::of_path(&found, warm));
+        let follow = |channel: &Channel| {
+            *channel.last.borrow_mut() = Some(warm.clone());
+            let (beta, warm, end) = (cold, warm.clone(), None);
+            *channel.strayed.borrow_mut() = Some(Strayed { beta, warm, end });
+            let path = channel.path(cold, 2e-5, &channel.options(cold));
+            path.map(|path| path.orbit.action())
+        };
+        let [files, own] = [channel, engines].map(|channel| follow(channel).unwrap());
+        assert!((files - own).abs() < 1e-3, "{files} {own}");
+        // The row had a path. Without calls left there is no finer mesh.
+        let row = engines.row.get().unwrap();
+        assert!(row.most.unwrap()[0] >= row.before[0] + 300_000);
+        let most = Some(row.before);
+        engines.row.set(Some(RowCalls { most, ..row }));
+        let reason = follow(engines).unwrap_err().to_string();
+        assert!(reason.contains("did not find it again"), "{reason}");
+        assert!(engines.is_settled(cold));
+
+        // They do not take the path at the second crossing. The files give it as a start, because a
+        // search that has to stay next to the second crossing does.
+        let cold = beta(12.3);
+        let correlation = channel.correlation(cold).unwrap();
+        let second = correlation.convergent_path().unwrap();
+        let second = channel.placed(Start::of_harmonic(&correlation, &second));
+        let near = channel.harmonic_start(cold).unwrap().0;
+        let options = channel.options(cold);
+        let other = channel.search([second, near.clone()], cold, 2e-5, &options, true);
+        let other = Start::of_path(&other.unwrap(), cold);
+        engines.row.set(None);
+        let refusal = engines.search([near, other], cold, 2e-5, &engines.options(cold), true);
+        let reason = refusal.map(|path| path.orbit.action()).unwrap_err();
+        assert!(is_of_other_crossing(&reason), "{reason}");
+    }
+
+    /// Three atoms whose harmonic surfaces cross again where the energy is lower, with masses that
+    /// are `heavier` than 13.129, 1.014 and 8.358 u.
+    fn with_an_ending_path(heavier: f64) -> Molecule {
+        let [minimum, reactant, product] = ["minimum", "reactant", "product"].map(|state| {
+            let file = format!("testdata/ending_path_{state}.json");
+            let file = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+            SurfacePoint::read(&file).unwrap()
+        });
+        let place = |point: &SurfacePoint| (point.elements.clone(), point.coordinates_bohr.clone());
+        let [(atoms, well), (same, crossing)] = [&minimum, &reactant].map(place);
+        Molecule::new(
+            &[13.129, 1.014, 8.358].map(|mass| mass * heavier),
+            (atoms, well, State::of_point(minimum)),
+            (same, crossing, [reactant, product].map(State::of_point)),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// The exact rates are those of the levels of both surfaces in a separate program without
+    /// rotation, times the ratio of the moments of inertia.
+    #[test]
+    fn a_row_below_the_end_of_its_path_has_an_estimate_that_holds_the_exact_rate() {
+        let molecule = with_an_ending_path(8.0);
+        for (kelvin, exact) in [(276.0, 22.773), (441.0, 23.103)] {
+            let row = molecule.thermal_row(kelvin, 1e-4);
+            assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+            let (rate, error) = (row.ln_rate.unwrap(), row.ln_rate_error.unwrap());
+            assert!((rate - exact).abs() < 1.0, "{rate} {exact}");
+            let classical = ln_certified(row.classical_rate_per_s.unwrap());
+            assert!((classical - exact).abs() > 1.5, "{classical} {exact}");
+            assert!(error > rate - classical, "{error}");
+            assert_eq!([row.action, row.product_time_fraction], [None; 2]);
+            let warning = row.warning.unwrap();
+            assert!(warning.contains("only above 548"), "{warning}");
+            assert!(warning.contains("not a strict bound"), "{warning}");
+        }
+        // The rows before it do not change a row.
+        let after = molecule.thermal_row(276.0, 1e-4);
+        let alone = with_an_ending_path(8.0).thermal_row(276.0, 1e-4);
+        assert_eq!(after.ln_rate, alone.ln_rate);
+        assert_eq!(after.ln_rate_error, alone.ln_rate_error);
+    }
+
+    /// Masses this large leave the classical rate. The integral over the time belongs to the second
+    /// crossing, which the molecule does not have.
+    #[test]
+    fn a_crossing_of_the_harmonic_surfaces_alone_does_not_decide_the_rate() {
+        let row = with_an_ending_path(1e6).thermal_row(50.0, 1e-4);
+        assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+        let (rate, error) = (row.ln_rate.unwrap(), row.ln_rate_error.unwrap());
+        let exact = ln_certified(row.classical_rate_per_s.unwrap());
+        assert!((rate - exact).abs() < 0.01, "{rate} {exact}");
+        assert!((0.01..0.2).contains(&error), "{error}");
+        assert!(row.action.is_some());
+        let warning = row.warning.unwrap();
+        assert!(warning.contains("converges on another path"), "{warning}");
+    }
+
+    /// The transform has its stationary temperature where the harmonic surfaces have none.
+    #[test]
+    fn a_row_from_files_is_its_own_instanton_where_the_harmonic_one_is_not_found() {
+        let coupling = 1e-4;
+        let compared = |engines: bool, shift: f64, coupling_there: f64| {
+            let molecule = pyramid([LIGHT, HEAVY, HEAVY], engines);
+            let channels = molecule.channels(Rotation::Without).unwrap();
+            let channel = &channels[0];
+            let energy = 5.0 * KCAL_MOL + 0.5 * exact_sum_f64(&molecule.frequencies);
+            let start = channel.start_beta(energy).unwrap();
+            let mut found = flux(channel, energy, start, coupling, &mut Cost::default()).unwrap();
+            let near = channel.log_exact_over_instanton(&found, energy, coupling);
+            assert!(near.is_ok(), "{near:?}");
+            let cold = 2.0 * found.at.beta;
+            found.at = inverse_laplace_at(energy, cold, &mut |beta| {
+                Ok(ThermalLog {
+                    log: shift - energy * beta + 50.0 * (beta / cold - 1.0).powi(2),
+                    error: 0.0,
+                })
+            })
+            .unwrap();
+            let averages = channel.log_exact_over_instanton(&found, energy, coupling_there);
+            averages.map(|found| found[0].own().unwrap())
+        };
+        let [one, higher, stronger] = [(0.0, 1.0), (1.0, 1.0), (0.0, 2.0)]
+            .map(|(shift, times)| compared(false, shift, times * coupling).unwrap());
+        assert!((one - higher - 1.0).abs() < 1e-9, "{one} {higher}");
+        let expected = 2.0 * ln_certified(2.0);
+        assert!((stronger - one - expected).abs() < 1e-9, "{one} {stronger}");
+        let refusal = compared(true, 0.0, coupling).unwrap_err();
+        assert!(refusal.contains("no stationary temperature"), "{refusal}");
     }
 
     /// The integral at the temperature of the path is not the one of a row at an energy.
@@ -11260,6 +11910,7 @@ mod tests {
             near_line: NearLine::default(),
             fourth_orders: FourthOrders::default(),
             seam: None,
+            without_integral: None,
             miss: None,
             check: channel.check(&path, beta, &mut Cost::default()),
             excess: Excess::Small(0.0),
@@ -11968,6 +12619,58 @@ mod tests {
         assert!(row.ln_rate_error.is_some(), "{:?}", row.warning);
         let off = (row.rate_per_s.unwrap() / expected).ln();
         assert!(off.abs() < 0.07, "{off}");
+    }
+
+    /// A linear molecule whose second bond gets 0.75 bohr longer up to the crossing point, where
+    /// the reactant is past the bend of its energy.
+    fn long_bond(masses: [f64; 3]) -> Molecule {
+        let bottom: Bent = |[a, b, z]| {
+            let (a, b) = (a - 2.08, b - 2.333);
+            0.813 * a * a + 0.13 * a * b + 0.207 * b * b + 0.0857 * (1.0 + z)
+        };
+        let reactant: Bent = |[a, b, z]| {
+            let (a, b) = (a - 2.054, b - 3.078);
+            0.020_356 + 0.002_05 * a + 0.014_54 * b + 0.93 * a * a + 0.0082 * a * b
+                - 0.017_35 * b * b
+                + 0.0203 * (1.0 + z)
+        };
+        let product: Bent = |[a, b, z]| {
+            let (a, b) = (a - 2.054, b - 3.078);
+            0.020_356 - 0.027_73 * a - 0.197_07 * b + 0.84 * a * a + 0.0451 * a * b + 0.1576 * b * b
+                - 0.083 * (1.0 + z)
+        };
+        let elements: Vec<String> = ["N", "N", "O"].map(String::from).into();
+        let (minimum, well) = three_atoms(bottom, [2.08, 2.333, -1.0]);
+        let [first, second] =
+            [reactant, product].map(|state| three_atoms(state, [2.054, 3.078, -1.0]));
+        Molecule::new(
+            &masses,
+            (elements.clone(), minimum, well),
+            (elements, first.0, [first.1, second.1]),
+            None,
+        )
+        .unwrap()
+    }
+
+    /// The bond gets softer on its way back to the minimum only on the harmonic surfaces. With
+    /// heavy atoms these have a second crossing, which the same surfaces along the bonds do not
+    /// have, and with light ones nothing more is known than the singularity.
+    #[test]
+    fn a_rate_without_a_check_has_no_error() {
+        for (scale, reason) in [
+            (400.0, "same surfaces in bonds and angles do not have it"),
+            (1.0, "nothing is known about the error"),
+        ] {
+            let molecule = long_bond([14.0, 14.0, 16.0].map(|mass| scale * mass));
+            let row = molecule.thermal_row(1000.0, 1e-4);
+            assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+            assert!(row.rate_per_s.is_some());
+            assert_eq!(row.ln_rate_error, None);
+            assert_eq!(row.harmonic_ratio_to_exact, None);
+            let warning = row.warning.unwrap();
+            assert!(warning.contains(reason), "{warning}");
+            assert!(!warning.contains("10^"), "{warning}");
+        }
     }
 
     /// The integral over the bonds and the angle, with the crossing as a delta function, from an

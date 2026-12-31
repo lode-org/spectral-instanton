@@ -212,6 +212,32 @@ that of the correction in the warning.
 | 2, without | −0.07 | −0.12 | −0.19 | −0.31 | −0.40 |
 | 2, corrected | +0.02 | −0.01 | −0.06 | −0.12 | −0.15 |
 
+## Stiff vibrations across the path
+
+Let \(X\) be the vibrations in which the path never moves, by symmetry those that are not
+totally symmetric. They enter through their determinant alone, whose change along the path
+is a force \(f_X=\tfrac12S^{(3)}G_X\) on it. With \(X\) integrated for every path, the
+effective action \(S+\tfrac12\ln\det S''_{XX}\) is stationary on another path \(q^*\).
+There \(\nabla S+f_X=0\), and the curvature is \(S''+D\) with
+\(D=\tfrac12S^{(4)}G_X-\tfrac12S^{(3)}G_XG_XS^{(3)}\).
+
+The first order has \(f_X\) and \(D\) once. For stiff vibrations that change much along the
+path its terms are large and cancel. `anharmonic.stiff_vibrations` is the rest,
+
+\[
+B=\bigl[W_D(q^*)-W(q_0)\bigr]
+-\bigl[\tfrac12f_XGf_X+f_XG(f-f_X)-\tfrac12\operatorname{Tr}GD\bigr],
+\]
+
+with the orbit \(q_0\), the plain rate \(W\) about a path, the whole force \(f\) of first
+order, and the second bracket as `stiff_first_order`. \(B\) has no first order, so nothing
+counts twice. Without such vibrations it is absent, and it is dropped below 0.01.
+
+\(q^*\) is found by turning the force on in steps. Where that does not end in a path of the
+same index there is no corrected rate. The bar takes a quarter of \(|B|\) for what the term
+leaves out: the change of \(f_X\) beyond \(D\), and the products of \(X\) with the other
+modes. That quarter is a rounded guess.
+
 ## When it does not hold
 
 No term of this order measures the next one. The report gives the size of the
@@ -249,8 +275,12 @@ is not recommended:
 The values are \(\ln k\) less the exact one. The correction makes six of the seven
 better. The push is below 0.1 on both models and does not tell them apart. On
 H + CH\(_4\) at 100 K a path integral on the same surface is 0.97 ± 0.3 below the
-first order. There the size of the correction, 0.90, is above the limit. None of the
-second-order terms that were calculated explains these gaps.
+first order. There the size of the correction, 0.90, is above the limit.
+
+The table is without \(B\) of the section on stiff vibrations. With it the first model is
+−0.05, +0.01 and +0.07 from the exact value at 150, 125 and 100 K, and at 100 K \(B\) is
+above the limit of 0.5, so there is no corrected rate. The gaps of the second model stay,
+and nothing that was calculated explains them.
 
 **A soft bend in the cold.** Four more models, from 150 to 60 K with \(T_c=341\) K, tested
 this with a rule that was fixed beforehand. The correction failed. On the model with the

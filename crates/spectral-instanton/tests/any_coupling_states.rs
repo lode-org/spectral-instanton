@@ -650,7 +650,7 @@ fn stiffening_mode(name: &str, betas: &[f64]) -> PathBuf {
 }
 
 /// The exact rates are from the scattering of both states in both coordinates, over the levels
-/// of the well.
+/// of the well. The outgoing waves are off, so these are the errors of the joined rate.
 #[test]
 fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bars() {
     let exact = [
@@ -661,19 +661,18 @@ fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bar
         (3.3099, -6.848),
     ];
     let config = stiffening_mode("stiffening-mode", &exact.map(|(beta, _)| beta));
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text.replace("[model.states]", "outgoing_waves = false\n[model.states]");
+    std::fs::write(&config, text).unwrap();
     let output = any_coupling(&config, &[]);
     assert_eq!(output.status.code(), Some(0));
     let report = report(&output);
     let rows = report["results"].as_array().unwrap();
     assert_eq!(rows.len(), exact.len());
     for (row, (_, exact)) in rows.iter().zip(exact) {
-        // The product is open and the coupling strong, where nothing checks what comes back.
-        assert_eq!(row["status"], "approximate", "{row}");
+        assert_eq!(row["rate_method"], "joined", "{row}");
         let warning = row["warning"].as_str().unwrap();
-        assert!(
-            warning.contains("too strong here to take it alone"),
-            "{row}"
-        );
+        assert!(warning.contains("outgoing_waves is off"), "{row}");
         assert_eq!(row["lower_surface_method"], "uniform-instanton", "{row}");
         let error = number(row, "log10_error");
         let distance = (number(row, "log10_reduced_rate") - exact).abs();
@@ -682,6 +681,31 @@ fn a_mode_that_stiffens_along_the_orbit_has_its_exact_rates_inside_the_error_bar
         // the own orbit at 1.22, which lies farther below the exact ones than the shared orbits:
         // up to 0.108, well inside the bars of 0.24 to 0.38. In return the rate has no step there.
         assert!(distance < 0.11, "{exact}: {row}");
+    }
+}
+
+/// The exact values are `ln` of the thermal mean of the rates at which the levels of the closed well
+/// decay, from the separate program of the tests of the outgoing waves. The scattering would open the
+/// well, which lowers the rate by up to 12 % here.
+#[test]
+fn levels_of_a_mode_that_stiffens_have_their_exact_rates() {
+    let exact = [
+        (2.4825, 19.350_f64),
+        (2.8962, 17.679),
+        (3.0341, 17.142),
+        (3.1720, 16.618),
+        (3.3099, 16.107),
+    ];
+    let config = stiffening_mode("stiffening-levels", &exact.map(|(beta, _)| beta));
+    let report = report(&any_coupling(&config, &[]));
+    let rows = report["results"].as_array().unwrap();
+    assert_eq!(rows.len(), exact.len());
+    for (row, (_, ln_exact)) in rows.iter().zip(exact) {
+        assert!(number(row, "adiabatic_weight") > 0.7, "{row}");
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["rate_method"], "outgoing-waves", "{row}");
+        let [away, error] = away_from(row, ln_exact.exp());
+        assert!(away.abs() < error && error < 0.2, "{away} {row}");
     }
 }
 
@@ -1101,7 +1125,7 @@ fn a_barrier_beside_the_straight_line_leaves_the_rate_of_the_outgoing_waves() {
     assert_eq!(output.status.code(), Some(0));
     let row = report(&output)["results"][0].clone();
     assert_eq!(row["status"], "ok", "{row}");
-    assert_eq!(row["golden_rule_method"], "outgoing-waves", "{row}");
+    assert_eq!(row["rate_method"], "outgoing-waves", "{row}");
     let away = (number(&row, "rate_per_s") / 7.81e-19).log10().abs();
     let rounded = 0.0006;
     assert!(away < number(&row, "log10_error") + rounded, "{row}");
@@ -1158,6 +1182,7 @@ fn three_coordinates_have_the_rate_of_the_outgoing_waves() {
     std::fs::write(&config, text).unwrap();
     let row = report(&any_coupling(&config, &[]))["results"][0].clone();
     assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["rate_method"], "golden-rule", "{row}");
     assert_eq!(row["golden_rule_method"], "outgoing-waves", "{row}");
     assert!(
         (1e-4..0.1).contains(&number(&row, "next_order_in_coupling")),
@@ -1370,6 +1395,28 @@ const LEVELS_THAT_MEET: OpenBehindWell = OpenBehindWell {
     crossing: 0.14729908997641633,
 };
 
+const STRONG_COUPLING: OpenBehindWell = OpenBehindWell {
+    masses: [12.461819839964482, 2.25391437626286],
+    reactant: [
+        0.6273165995684026,
+        0.09846202398168162,
+        0.046340241072019936,
+        0.04850727458521595,
+    ],
+    product: [
+        0.033437608056265146,
+        -0.1168027032238049,
+        0.06603059778382743,
+        -0.010027676783708408,
+        0.046340241072019936,
+        -0.02247465720696275,
+        -0.018706489204018722,
+        0.0077930791630043275,
+    ],
+    coupling: 0.0022663891856984464,
+    crossing: 0.16091755459717072,
+};
+
 impl OpenBehindWell {
     fn rows(&self, name: &str, temperature: f64, factors: &[f64]) -> Vec<Value> {
         let terms = |coefficients: &[f64], powers: &[[i32; 2]]| -> Vec<Value> {
@@ -1428,54 +1475,55 @@ fn away_from(row: &Value, exact: f64) -> [f64; 2] {
     [(number(row, "rate_per_s") / exact).ln(), error]
 }
 
-/// The exact rates of the next tests are those of a separate program: the poles of the levels of the
-/// reactant that are coupled to the waves of the product and through them to each other. The rate of
-/// the first pass is 15 times too high here.
-#[test]
-fn a_weak_coupling_has_the_golden_rule_with_what_comes_back() {
-    let rows = LEVELS_FAR_APART.rows("waves-weak", 200.0, &[1.0, 100.0, 200.0]);
-    for (row, exact) in rows.iter().zip([1.4679e6, 1.5563e10]) {
-        assert_eq!(row["status"], "ok", "{row}");
-        assert_eq!(row["golden_rule_method"], "outgoing-waves", "{row}");
-        assert!(row["warning"].is_null(), "{row}");
-        let [away, error] = away_from(row, exact);
-        assert!(away.abs() < error && error < 0.25, "{away} {row}");
-    }
-    // The lower surface has too large a part here, and it has no barrier of the product.
-    let strong = &rows[2];
-    assert!(number(strong, "adiabatic_weight") > 0.01, "{strong}");
-    assert_eq!(strong["status"], "approximate", "{strong}");
-    let warning = strong["warning"].as_str().unwrap();
-    assert!(warning.contains("exact golden rule"), "{warning}");
+fn assert_has(row: &Value, exact: f64) {
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["rate_method"], "outgoing-waves", "{row}");
+    assert!(row["warning"].is_null(), "{row}");
+    let [away, error] = away_from(row, exact);
+    assert!(away.abs() < error && error < 0.1, "{away} {row}");
 }
 
-/// The change by the coupling is 100 times the weight of the lower surface. All parts of the next
-/// order have one sign here, so their sizes add up to the change itself.
+/// The exact rates of the next tests are those of a separate program: the decaying states of both
+/// surfaces on a grid in the coordinates of the file, with the first one turned into the complex plane
+/// behind the way out. The rate of the first pass is 15 times too high here.
 #[test]
-fn the_next_order_in_the_coupling_is_in_the_error() {
+fn what_comes_back_is_in_the_rate_at_every_coupling() {
+    let rows = LEVELS_FAR_APART.rows("waves-weak", 200.0, &[1.0, 100.0, 200.0]);
+    for (row, ln_exact) in rows.iter().zip([14.1993_f64, 23.4118, 24.7999]) {
+        assert_has(row, ln_exact.exp());
+    }
+    assert!(number(&rows[2], "adiabatic_weight") > 0.01, "{}", rows[2]);
+}
+
+#[test]
+fn a_strong_coupling_has_the_rate_to_all_orders() {
+    let rows = STRONG_COUPLING.rows("waves-strong", 300.0, &[1.0, 4.0]);
+    for (row, ln_exact) in rows.iter().zip([23.372_f64, 26.183]) {
+        assert_has(row, ln_exact.exp());
+    }
+    assert!(number(&rows[1], "adiabatic_weight") > 0.5, "{}", rows[1]);
+    // Some levels empty within a vibration.
+    let waves = &rows[1]["outgoing_waves"];
+    assert!(number(waves, "ln_sum_over_once") > 0.01, "{waves}");
+}
+
+/// The coupling lowers the golden rule by 0.17 %, which is more than the error.
+#[test]
+fn a_weak_coupling_has_more_than_the_golden_rule() {
     let row = &UNDER_A_BARRIER.rows("waves-next-order", 200.0, &[1.0])[0];
-    assert_eq!(row["status"], "ok", "{row}");
-    let change = -(2.990_300_346e-8_f64 / 2.995_370_266e-8).ln();
-    let next = number(row, "next_order_in_coupling");
-    assert!((next / change - 1.0).abs() < 0.05, "{next} {change}");
-    assert!(number(row, "adiabatic_weight") < 0.02 * change, "{row}");
-    let [away, error] = away_from(row, 2.990_300_346e-8);
-    assert!(away.abs() < error && error < 5.0 * change, "{away} {row}");
+    let [golden, exact] = [2.995_370_266e-8, 2.990_300_346e-8];
+    assert_has(row, exact);
+    let [away, error] = away_from(row, golden);
+    assert!(away.abs() > error, "{away} {row}");
 }
 
 /// A level of the reactant lies on a narrow one of the product, and the coupling is stronger than the
-/// decay of that level.
+/// decay of that level. The golden rule is more than 1.5 times too high.
 #[test]
-fn levels_that_meet_leave_an_approximate_rate() {
+fn levels_that_meet_have_a_rate() {
     let row = &LEVELS_THAT_MEET.rows("waves-meet", 300.0, &[1.0])[0];
     assert!(number(row, "adiabatic_weight") < 1e-3, "{row}");
-    assert!(number(row, "next_order_in_coupling") > 0.1, "{row}");
-    assert_eq!(row["status"], "approximate", "{row}");
-    assert_eq!(row["golden_rule_method"], "outgoing-waves", "{row}");
-    let [away, error] = away_from(row, 13.0714);
-    assert!((0.4..error).contains(&away), "{away} {row}");
-    let warning = row["warning"].as_str().unwrap();
-    assert!(warning.contains("next order in the coupling"), "{warning}");
+    assert_has(row, 13.126);
 }
 
 #[test]

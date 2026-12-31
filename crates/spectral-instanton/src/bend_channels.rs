@@ -11,6 +11,8 @@
 //! The curvature of the path is left out, so the rate is not better than the one
 //! of the orbit. It shows how much of the rate one resonance carries.
 
+pub(crate) use ends::{path_ends, PathEnds};
+
 use crate::bend::{dot, is_pair};
 use crate::cbe;
 use crate::cold::{system_motion, ColdSystem};
@@ -23,6 +25,8 @@ use rayon::prelude::*;
 use rustfft::num_complex::Complex;
 use serde::Serialize;
 use std::f64::consts::PI;
+
+mod ends;
 
 /// Hartree per cm⁻¹.
 const WAVENUMBER: f64 = 1.0 / 219_474.631_363_2;
@@ -225,37 +229,63 @@ pub(crate) struct BendPath {
     floor: f64,
 }
 
+/// The vibrations of a saddle, the unstable one first.
+pub(crate) struct Saddle {
+    values: Vec<f64>,
+    vectors: Vec<Vec<f64>>,
+}
+
+impl Saddle {
+    pub(crate) fn of<P: Pes>(pes: &mut P, system: &ColdSystem<'_>) -> Result<Self, SiError> {
+        let motion = system_motion(system)?;
+        let found = cbe::saddle_modes(pes, system.x_ts, system.masses, motion)?;
+        let mut order: Vec<usize> = (0..found.values.len()).collect();
+        order.sort_by(|&a, &b| found.values[a].total_cmp(&found.values[b]));
+        let saddle = Self {
+            values: order.iter().map(|&i| found.values[i]).collect(),
+            vectors: order.iter().map(|&i| found.vectors[i].clone()).collect(),
+        };
+        if !(saddle.values[0] < 0.0) {
+            return Err(SiError::runtime("the saddle has no unstable mode"));
+        }
+        Ok(saddle)
+    }
+
+    fn vector(&self, i: usize) -> Vec<f64> {
+        self.vectors[i].clone()
+    }
+
+    /// In mass-weighted coordinates, without the rigid motions.
+    fn hessian(&self) -> Vec<f64> {
+        let d = self.vectors[0].len();
+        let mut hessian = vec![0.0; d * d];
+        for (value, v) in self.values.iter().zip(&self.vectors) {
+            for i in 0..d {
+                for j in 0..d {
+                    hessian[i * d + j] += value * v[i] * v[j];
+                }
+            }
+        }
+        hessian
+    }
+}
+
 /// `None` where the saddle has no degenerate bend.
 pub(crate) fn bend_path<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
+    saddle: &Saddle,
 ) -> Result<Option<BendPath>, SiError> {
-    let motion = system_motion(system)?;
-    let saddle = cbe::saddle_modes(pes, system.x_ts, system.masses, motion)?;
-    let mut order: Vec<usize> = (0..saddle.values.len()).collect();
-    order.sort_by(|&a, &b| saddle.values[a].total_cmp(&saddle.values[b]));
-    let values: Vec<f64> = order.iter().map(|&i| saddle.values[i]).collect();
-    let vector = |i: usize| saddle.vectors[order[i]].clone();
-    let Some(first) = (1..values.len()).find(|&i| values[i] > 0.0 && is_pair(&values, i)) else {
+    let values = &saddle.values;
+    let vector = |i: usize| saddle.vector(i);
+    let Some(first) = (1..values.len()).find(|&i| values[i] > 0.0 && is_pair(values, i)) else {
         return Ok(None);
     };
-    if !(values[0] < 0.0) {
-        return Err(SiError::runtime("the saddle has no unstable mode"));
-    }
     let crossover = 2.0 * PI / (-values[0]).sqrt();
     let pair = [vector(first), vector(first + 1)];
     let bend = values[first].sqrt();
-    let mut walker = Walker {
-        pes,
-        masses: system.masses,
-        roots: system.masses.iter().map(|m| m.sqrt()).collect(),
-        motion,
-        e_ts: system.e_ts,
-        reach: 2.0 / bend.sqrt(),
-    };
-    let start: Vec<f64> = (system.x_ts.iter().zip(&walker.roots))
-        .map(|(x, root)| x * root)
-        .collect();
+    let mut walker = Walker::new(pes, system, 2.0 / bend.sqrt())?;
+    let start = walker.weighted(system.x_ts);
     let mode = vector(0);
     let hessian = walker.hessian(&start)?;
     let mut held = Some(pair.clone());
@@ -328,7 +358,29 @@ struct Walker<'a, P: Pes> {
 
 type Pair = [Vec<f64>; 2];
 
-impl<P: Pes> Walker<'_, P> {
+impl<'a, P: Pes> Walker<'a, P> {
+    fn new(pes: &'a mut P, system: &ColdSystem<'a>, reach: f64) -> Result<Self, SiError> {
+        Ok(Self {
+            pes,
+            masses: system.masses,
+            roots: system.masses.iter().map(|m| m.sqrt()).collect(),
+            motion: system_motion(system)?,
+            e_ts: system.e_ts,
+            reach,
+        })
+    }
+
+    fn weighted(&self, x: &[f64]) -> Vec<f64> {
+        x.iter()
+            .zip(&self.roots)
+            .map(|(x, root)| x * root)
+            .collect()
+    }
+
+    fn is_molecule(&self) -> bool {
+        matches!(self.motion, ExternalMotion::Molecule { .. })
+    }
+
     fn plain(&self, y: &[f64]) -> Vec<f64> {
         y.iter()
             .zip(&self.roots)
@@ -392,7 +444,7 @@ impl<P: Pes> Walker<'_, P> {
             moments: [0.0; 3],
             axes: [[0.0; 3]; 3],
         };
-        if matches!(self.motion, ExternalMotion::Molecule { .. }) {
+        if self.is_molecule() {
             let found = spectral::principal_inertia(&self.plain(y), self.masses)?;
             let mut order: Vec<usize> = (0..found.moments.len()).collect();
             order.sort_by(|&a, &b| found.moments[a].total_cmp(&found.moments[b]));
@@ -760,28 +812,10 @@ impl BendPath {
         self.crossover
     }
 
-    pub(crate) fn ends(&self) -> [PathEnd; 2] {
-        self.ends
-    }
-
-    /// Half the frequencies of the saddle across the path.
-    pub(crate) fn zero_point(&self) -> f64 {
-        self.others + self.bend
-    }
-
-    pub(crate) fn rotations(&self) -> f64 {
-        self.rotations
-    }
-
     /// Leave out what comes in with less than `energy` above the saddle, where the free
     /// molecules lie higher than the complex at the end of the path.
     pub(crate) fn open_from(&mut self, energy: f64) {
         self.floor = self.floor.max(energy);
-    }
-
-    /// The geometry at both ends in bohr.
-    pub(crate) fn shapes(&self) -> &[Vec<f64>; 2] {
-        &self.shapes
     }
 
     fn profile(&self) -> Result<Profile, SiError> {
@@ -1814,7 +1848,8 @@ mod tests {
             molecule: false,
             periodic: false,
         };
-        let path = bend_path(&mut CurvedValley, &system)?.expect("a path");
+        let saddle = Saddle::of(&mut CurvedValley, &system)?;
+        let path = bend_path(&mut CurvedValley, &system, &saddle)?.expect("a path");
         for station in &path.stations {
             let bent = station.others / (0.5 * CurvedValley::STIFF);
             assert!((0.99..1.06).contains(&bent), "{bent} at {}", station.s);
@@ -1822,7 +1857,7 @@ mod tests {
         let ends = [&path.stations[0], &path.stations[path.stations.len() - 1]];
         assert!(ends.iter().all(|end| end.s.abs() > 150.0), "{ends:?}");
         let zero_point = 0.5 * CurvedValley::STIFF + CurvedValley::BEND;
-        for end in path.ends() {
+        for end in path.ends {
             let off = (end.level_hartree - zero_point) / WAVENUMBER;
             assert!(off.abs() < 2.0 && !end.well, "{off} {end:?}");
         }

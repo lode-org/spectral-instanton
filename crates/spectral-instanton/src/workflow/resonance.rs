@@ -12,7 +12,9 @@ use super::{
     effective_temperature, integrates_bend, row_is_refused, Geometry, RateRecord, SurfaceSnapshot,
     WorkflowConfig, WorkflowReport,
 };
-use crate::bend_channels::{bend_path, channel_rates, BendPath, ChannelRate, PathEnd, WINDOW};
+use crate::bend_channels::{
+    bend_path, channel_rates, path_ends, ChannelRate, PathEnd, PathEnds, Saddle, WINDOW,
+};
 use crate::golden_workflow::valence::pieces;
 use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
 
@@ -67,9 +69,23 @@ pub(super) struct Sides {
     pub reactant_end: Option<usize>,
 }
 
-/// Check the rows below the crossover temperature of a molecule whose bend is
-/// integrated. A uniform rate needs the levels at both sides above it too, and must not
-/// depend on whether the input has a colder row.
+/// What the path over the barrier says of both sides.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Walk {
+    pub sides: Option<Sides>,
+    /// Whether the potential of a bend was followed along it too.
+    pub over_bend: bool,
+    /// Whether an end is a well that the path leaves for no level below the saddle, in a
+    /// system that is not a free molecule.
+    pub in_well: bool,
+    /// Why there are no sides.
+    pub refusal: Option<String>,
+}
+
+/// Follow the path over the barrier to both sides, once for all rows, and check the rows
+/// below the crossover temperature of a molecule whose bend is integrated. A uniform rate
+/// needs the levels at both sides above it too, and must not depend on whether the input
+/// has a colder row.
 pub(super) fn check<P: Pes + Send>(
     config: &WorkflowConfig,
     pes: &mut P,
@@ -77,37 +93,60 @@ pub(super) fn check<P: Pes + Send>(
     geometry: &Geometry,
     report: &mut WorkflowReport,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
-) -> Option<Sides> {
-    if !system.molecule || config.internal_rotation.is_some() || !integrates_bend(config) {
-        return None;
-    }
-    let asks = |row: &RateRecord| !is_above(row) || crossover::best(row).is_some();
-    if !report.results.iter().any(asks) || monitor(pes).failure.is_some() {
-        return None;
+) -> Walk {
+    let over_bend =
+        system.molecule && config.internal_rotation.is_none() && integrates_bend(config);
+    // Both sides of that barrier lie at zero.
+    let is_known = config.pes.kind() == "eckart";
+    let asks = |row: &RateRecord| crossover::best(row).is_some() || over_bend && !is_above(row);
+    if is_known || !report.results.iter().any(asks) || monitor(pes).failure.is_some() {
+        return Walk::default();
     }
     let started = Instant::now();
     let beta =
         |row: &RateRecord| 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
-    let (path, mut evaluations) = counted(pes, monitor, |pes| bend_path(pes, system));
-    let mut sides = None;
+    let mut walk = Walk::default();
     let mut summaries: Vec<(usize, ResonanceSummary)> = Vec::new();
-    match path {
-        Ok(None) => {}
-        Ok(Some(mut path)) => {
-            let reactant_end = reactant_end(config, path.shapes());
+    let mut refusal = None;
+    let mut path = None;
+    let (ends, mut evaluations) = counted(pes, monitor, |pes| {
+        let saddle = Saddle::of(pes, system)?;
+        if over_bend {
+            match bend_path(pes, system, &saddle) {
+                Ok(found) => path = found,
+                Err(error) => refusal = Some(error.to_string()),
+            }
+        }
+        match &path {
+            Some(path) => Ok(path.both_ends()),
+            None => path_ends(pes, system, &saddle),
+        }
+    });
+    match ends {
+        Ok(found) => {
+            // The numbers of the atoms are those of the file.
+            let is_whole = found.shapes[0].len() == geometry.coordinates_bohr.len();
+            let reactant_end = is_whole
+                .then(|| reactant_end(config, &found.shapes))
+                .flatten();
             let coldest = (report.results.iter())
                 .map(|row| effective_temperature(config, row.temperature_k))
                 .fold(f64::INFINITY, f64::min);
             let accuracy = report.target * KB_DEFAULT * coldest;
-            let mut ends = path.ends();
+            let mut ends = found.ends;
             let levels = [0, 1].map(|side| {
+                let parts = if system.molecule && is_whole {
+                    pieces(&geometry.symbols, &found.shapes[side])
+                } else {
+                    vec![Vec::new()]
+                };
                 let (level, calls) = level_of_end(
                     config,
                     pes,
                     geometry,
-                    &path,
+                    &found,
                     system.e_ts,
-                    side,
+                    (side, &parts),
                     reactant_end,
                     accuracy,
                     monitor,
@@ -118,36 +157,62 @@ pub(super) fn check<P: Pes + Send>(
                     .map(Some)
                     .contains(&taken)
                 {
-                    path.open_from(level.energy - system.e_ts);
+                    if let Some(path) = &mut path {
+                        path.open_from(level.energy - system.e_ts);
+                    }
                 }
                 if taken != Some(choice::COMPLEX) {
-                    let parts = pieces(&geometry.symbols, &path.shapes()[side]).len();
-                    ends[side] = ends[side].of_parts(parts);
+                    ends[side] = ends[side].of_parts(parts.len());
                 }
                 level
             });
-            let below: Vec<usize> = (0..report.results.len())
-                .filter(|&i| beta(&report.results[i]) > path.crossover())
-                .collect();
-            let betas: Vec<f64> = below.iter().map(|&i| beta(&report.results[i])).collect();
-            if !below.is_empty() {
-                match channel_rates(&path, &betas) {
-                    Ok(rates) => summaries.extend(below.into_iter().zip(rates.iter().map(of_rate))),
-                    Err(error) => summaries.extend(below.into_iter().map(|i| (i, refused(&error)))),
+            if let Some(path) = &path {
+                let below: Vec<usize> = (0..report.results.len())
+                    .filter(|&i| beta(&report.results[i]) > path.crossover())
+                    .collect();
+                let betas: Vec<f64> = below.iter().map(|&i| beta(&report.results[i])).collect();
+                if !below.is_empty() {
+                    summaries = match channel_rates(path, &betas) {
+                        Ok(rates) => below.into_iter().zip(rates.iter().map(of_rate)).collect(),
+                        Err(error) => {
+                            let reason = error.to_string();
+                            below.into_iter().map(|i| (i, refused(&reason))).collect()
+                        }
+                    };
                 }
+            } else {
+                let below = (0..report.results.len()).filter(|&i| !is_above(&report.results[i]));
+                summaries.extend(below.map(|i| {
+                    let summary = ResonanceSummary {
+                        refusal: refusal.clone(),
+                        ..Default::default()
+                    };
+                    (i, summary)
+                }));
             }
             for (_, summary) in &mut summaries {
                 summary.ends = Some(ends);
                 summary.reactant_end = reactant_end;
             }
-            sides = Some(Sides {
+            walk.sides = Some(Sides {
                 ends: levels,
                 reactant_end,
             });
+            walk.over_bend = path.is_some();
+            walk.in_well = !system.molecule && found.ends.iter().any(|end| end.well);
         }
         Err(error) => {
+            let reason = refusal.unwrap_or_else(|| error.to_string());
             let below = (0..report.results.len()).filter(|&i| !is_above(&report.results[i]));
-            summaries.extend(below.map(|i| (i, refused(&error))));
+            summaries.extend(below.map(|i| {
+                let summary = if over_bend {
+                    refused(&reason)
+                } else {
+                    ResonanceSummary::default()
+                };
+                (i, summary)
+            }));
+            walk.refusal = Some(reason);
         }
     }
     let seconds = started.elapsed().as_secs_f64();
@@ -156,7 +221,7 @@ pub(super) fn check<P: Pes + Send>(
         crossover.count(calls);
         crossover.wall_seconds += seconds;
     }
-    sides
+    walk
 }
 
 fn add(calls: &mut UniformCalls, more: UniformCalls) {
@@ -173,16 +238,15 @@ fn level_of_end<P: Pes + Send>(
     config: &WorkflowConfig,
     pes: &mut P,
     geometry: &Geometry,
-    path: &BendPath,
+    path: &PathEnds,
     e_ts: f64,
-    side: usize,
+    (side, parts): (usize, &[Vec<usize>]),
     reactant_end: Option<usize>,
     accuracy: f64,
     monitor: &mut impl FnMut(&mut P) -> SurfaceSnapshot,
 ) -> (Level, UniformCalls) {
-    let shape = &path.shapes()[side];
-    let end = path.ends()[side];
-    let parts = pieces(&geometry.symbols, shape);
+    let shape = &path.shapes[side];
+    let end = path.ends[side];
     let reactants_known = config.rate_constant.is_some() || config.reactant_level_hartree.is_some();
     let is_asked = match reactant_end {
         Some(of_reactants) => side != of_reactants,
@@ -200,7 +264,7 @@ fn level_of_end<P: Pes + Send>(
         }
         return (level, calls);
     }
-    let free = if let [one, other] = &parts[..] {
+    let free = if let [one, other] = parts {
         let mut complex = geometry.clone();
         complex.coordinates_bohr.clone_from(shape);
         if config.pes.kind() == "cbe" {
@@ -218,8 +282,8 @@ fn level_of_end<P: Pes + Send>(
         )))
     };
     let top = choice::Top {
-        energy: e_ts + path.zero_point(),
-        rotations: path.rotations(),
+        energy: e_ts + path.zero_point,
+        rotations: path.rotations,
     };
     (choice::of_complex(&end, free, top, reactants_known), calls)
 }
@@ -304,9 +368,9 @@ fn attach(
     left
 }
 
-fn refused(error: &crate::SiError) -> ResonanceSummary {
+fn refused(reason: &str) -> ResonanceSummary {
     ResonanceSummary {
-        refusal: Some(error.to_string()),
+        refusal: Some(reason.to_string()),
         ..Default::default()
     }
 }

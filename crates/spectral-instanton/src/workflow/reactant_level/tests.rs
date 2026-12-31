@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::workflow::crossover::Recommendation;
-use crate::workflow::refused;
+use crate::workflow::{refused, CouplingSummary, StraighteningSummary};
 
 fn row(bar: f64) -> RateRecord {
     let mut row = refused(60.0, SiError::runtime("none"), Instant::now());
@@ -125,6 +125,30 @@ fn a_cut_rate_has_no_first_order_but_its_size_in_the_bar() {
     assert!(reason.contains("reactants"), "{reason}");
     assert_eq!(part.first_order, Some(0.15));
     assert!((bar - 0.36).abs() < 1.0e-15);
+}
+
+/// The parts of the bar for the bend of the path subtract `first_order`, so it holds
+/// nothing of the stiff modes.
+#[test]
+fn a_cut_rate_has_the_stiff_modes_beside_the_first_order_in_the_bar() {
+    let mut row = row(0.2);
+    let mut corrected = anharmonic::AnharmonicSummary::default();
+    corrected.correction = Some(-0.15);
+    corrected.stiff_vibrations = Some(0.3);
+    corrected.ln_kappa = Some(80.15);
+    row.anharmonic = Some(corrected);
+    let mut summary = LevelSummary::default();
+    apply(
+        &mut row,
+        &mut summary,
+        energies(-0.5, 0.0, false),
+        0.0,
+        true,
+    );
+    assert_eq!(summary.bar.first_order, Some(0.15));
+    assert_eq!(summary.bar.stiff_modes, Some(0.3));
+    let bar = row.recommended.expect("rate").bar.expect("bar");
+    assert!((bar - 0.66).abs() < 1.0e-15);
 }
 
 #[test]
@@ -475,11 +499,25 @@ fn a_row_says_that_the_other_side_was_not_looked_at() {
     );
     let mut half = checked(Some([end(0.0, 0.0), end(0.0, 0.0)]), None);
     half.resonance.as_mut().expect("a check").refusal = Some("no states".to_string());
-    let found = text("bend_integral = true", false, half).expect("a sentence");
+    let found = text("bend_integral = true", false, half.clone()).expect("a sentence");
     assert!(
         found.starts_with("how strongly") && found.contains("was refused: no states"),
         "{found}"
     );
+
+    let coupled = |mut row: RateRecord| {
+        row.path_coupling = Some(CouplingSummary {
+            first_order: Some(-0.05),
+            ..Default::default()
+        });
+        row
+    };
+    let found = text("", false, coupled(plain.clone())).expect("a sentence");
+    assert!(
+        found.contains("was not looked at") && !found.contains("curved"),
+        "{found}"
+    );
+    assert_eq!(text("bend_integral = true", false, coupled(half)), None);
 
     let known = checked(Some([end(0.0, 0.0), end(0.0, 0.0)]), None);
     assert_eq!(text("bend_integral = true", false, known), None);
@@ -591,4 +629,38 @@ fn a_bend_counts_before_it_is_integrated() {
     assert!(close(Formula::Uniform, 3.9) && !close(Formula::Uniform, 4.5));
     let bent = Formula::UniformBendIntegrated;
     assert!(close(bent, 4.5) && !close(bent, 5.1));
+}
+
+/// A bend that moves the plain rate is in its bar, and the orbit is the harmonic one.
+#[test]
+fn a_moved_rate_of_the_same_shape_keeps_the_energies_of_its_orbit() {
+    let moved = |same_shape: bool| {
+        let mut row = row(0.2);
+        row.formula = Some(RateFormula::Gaussian);
+        row.straightening = Some(StraighteningSummary {
+            same_shape,
+            shift: Some(-0.5),
+            ..StraighteningSummary::default()
+        });
+        row.recommended.as_mut().expect("rate").formula = Formula::BendIntegrated;
+        (row.status, row.refusal) = ("ok", None);
+        row
+    };
+    assert_eq!(orbit_of(&moved(true)).1, Ok(Reach::Gaussian));
+    assert!(orbit_of(&moved(false)).1.is_err());
+
+    let mut row = moved(true);
+    apply(
+        &mut row,
+        &mut LevelSummary::default(),
+        energies(-0.5, 0.1, false),
+        0.0,
+        false,
+    );
+    let rate = crate::workflow::crossover::recommended(&row).expect("rate");
+    assert_eq!(
+        row.recommended.map(|best| best.formula),
+        Some(Formula::BendIntegratedFromReactantLevel)
+    );
+    assert_eq!(rate.ln_kappa, 79.5);
 }

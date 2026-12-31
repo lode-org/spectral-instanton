@@ -14,8 +14,8 @@ use super::{
     WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
 use crate::anharmonic::{
-    generators, noise_bar, path_sum, path_sum_with, Generator, Held, Path, PathSettings, PathSum,
-    NOISE_DRAWS,
+    coupling_sum, generators, noise_bar, path_sum, path_sum_with, Generator, Held, Path,
+    PathSettings, PathSum, NOISE_DRAWS,
 };
 use crate::path_derivatives::PathDerivatives;
 use crate::cbe::saddle_modes;
@@ -26,6 +26,7 @@ use crate::orbit_hessians::Missed;
 use crate::orbit_energy::{Sample, Table, Terms, Top, COLDEST, LEAST_ORBITS, ORBITS, TOPS};
 use crate::rotation::Turn;
 use crate::step_error::Orbit;
+use crate::stiff_modes::{beyond_first_order, Beyond, Split};
 use crate::{CertifyOptions, ColdOptions, ColdSystem, Pes, SiError, KB_DEFAULT};
 
 /// Largest size of the correction, of the part of one soft mode in it and of
@@ -34,6 +35,12 @@ use crate::{CertifyOptions, ColdOptions, ColdSystem, Pes, SiError, KB_DEFAULT};
 /// exact rate all seven rows are below it, and four miss the exact rate by more
 /// than `next_order`.
 const LARGEST_PART: f64 = 0.5;
+/// Largest size of `stiff_vibrations` with which `ln_kappa` is still given.
+const LARGEST_STIFF: f64 = 0.5;
+/// The part of `stiff_vibrations` that its own approximation can miss: a rounded guess on
+/// the safe side. On models with an exact rate it missed at most 0.12 of a term above 0.02,
+/// but for one of 0.03 with 0.30.
+const MISSED_OF_STIFF: f64 = 0.25;
 /// Largest numerical error with which `ln_kappa` is still given.
 const LARGEST_NUMERICAL: f64 = 0.1;
 /// Temperature over the crossover temperature below which the correction is not
@@ -42,6 +49,10 @@ const LARGEST_NUMERICAL: f64 = 0.1;
 const COLDEST_RATIO: f64 = 0.6;
 /// Accepted change of the sum at the barrier top. The poles multiply it.
 const SADDLE_SETTLED: f64 = 2e-4;
+/// The same for the coupling along the path, of which only the bar of a rate is made.
+const COUPLING_SETTLED: f64 = 5e-3;
+/// What the finest ring may still change that coupling by. It is added to its size.
+const COUPLING_AT_FINEST: f64 = 0.1;
 /// What the bar of a corrected value has no part for.
 const HIGHER_ORDERS: &str = "the orders after the first, which bar.next_order estimates";
 /// Displacement in bohr off the line of a linear run that is still rounding.
@@ -58,14 +69,21 @@ pub struct AnharmonicConfig {
 
 /// The first-order correction of one row.
 ///
-/// `ln_kappa` is `formula_ln_kappa + integrated_mode + correction`, and each
-/// term counts once.
+/// `ln_kappa` is `formula_ln_kappa + integrated_mode + correction +
+/// stiff_vibrations`, and each term counts once.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct AnharmonicSummary {
     /// First-order change of `ln κ` by every mode that `integrated_mode` does
     /// not hold, less that of the reactants.
     pub correction: Option<f64>,
     pub bar: AnharmonicBar,
+    /// What the vibrations in which the path never moves do beyond first order. Their
+    /// zero-point energy moves the path, and `correction` has only the first order of
+    /// that, `stiff_first_order`. Absent below 0.01, next to the crossover, above it, and
+    /// with an internal rotation.
+    pub stiff_vibrations: Option<f64>,
+    /// The part of `correction` in which these vibrations act on the path.
+    pub stiff_first_order: Option<f64>,
     /// The formula that is corrected, and its `ln κ`. It is the rate before the
     /// integral over a soft mode, also where `recommended` holds that integral.
     pub formula: Option<&'static str>,
@@ -127,6 +145,9 @@ struct Parts {
     crossing: Option<Shared>,
     /// Numerical error of `path_of_integrated_mode` at the saddle.
     of_mode_bar: f64,
+    /// What the stiff vibrations do beyond first order in `without_mode`, or in `orbit`
+    /// where that is absent.
+    stiff: Option<Beyond>,
 }
 
 impl Parts {
@@ -213,7 +234,8 @@ pub struct AnharmonicBar {
     /// The size of the last order that is kept, as the estimate of what the
     /// left ones add: `correction`, or `largest_mode`, `resummation` or
     /// `zero_point_push` where that is larger. On a curved path it also has what
-    /// `resonance.curvature` says the orbit can miss.
+    /// `resonance.curvature` says the orbit can miss. With
+    /// `stiff_vibrations` the bar of that term is added.
     pub next_order: Option<f64>,
     /// Next to the crossover, the bar of the orbits and the largest change when
     /// one is left out of the integral over the energy, or the energies past
@@ -226,6 +248,9 @@ pub struct AnharmonicBar {
     /// large part means that the path is another one. Next to the crossover it is
     /// what is left at a fixed energy. Absent for a turn.
     pub zero_point_push: Option<f64>,
+    /// A quarter of `stiff_vibrations`, for what that term leaves out. It is in
+    /// `next_order`.
+    pub stiff_vibrations: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -394,6 +419,10 @@ pub(super) fn of_path<P: Pes>(
                 "there is no orbit at this temperature about which to expand",
             ));
         }
+        let split = match orbit.filter(|_| !near && angle.is_none()) {
+            Some(orbit) => Split::of(pes, system, beta, &rigid.motions, orbit)?,
+            None => None,
+        };
         let mut add = |held| -> Result<Option<PathSum>, SiError> {
             let Some(orbit) = orbit else {
                 return Ok(None);
@@ -420,6 +449,26 @@ pub(super) fn of_path<P: Pes>(
             summary.parts.orbit = whole.or(rest);
             summary.parts.without_mode = whole.and(rest);
         }
+        let gain = (row.bend.as_ref())
+            .and_then(|bend| Some(bend.integrated.ln_kappa? - bend.gaussian.ln_kappa?));
+        if let (Some(split), Some(orbit), true) = (&split, orbit, own.is_some()) {
+            let found = beyond_first_order(
+                pes,
+                system,
+                beta,
+                rigid.stiffest,
+                &rigid.motions,
+                split,
+                orbit,
+                bend.zip(gain).filter(|_| rest.is_some()),
+            );
+            // The first order does not depend on this term, so it stays without it.
+            let (found, [hvps, forces]) =
+                found.unwrap_or_else(|error| (Beyond::Skipped(error.to_string()), [0, 0]));
+            summary.evaluations.hvps += hvps;
+            summary.evaluations.forces += forces;
+            summary.parts.stiff = Some(found);
+        }
         summary.largest_mode = own.map(|sum| sum.largest_mode);
         summary.bar.zero_point_push = own.and_then(|sum| sum.push);
         summary.integrates = match held {
@@ -436,14 +485,14 @@ pub(super) fn of_path<P: Pes>(
 }
 
 /// What every sum of one system shares.
-struct Rigid {
+pub(super) struct Rigid {
     motions: Vec<Generator>,
     stiffest: f64,
     beta_c: f64,
 }
 
 impl Rigid {
-    fn of<P: Pes>(pes: &mut P, system: &ColdSystem<'_>) -> Result<Self, SiError> {
+    pub(super) fn of<P: Pes>(pes: &mut P, system: &ColdSystem<'_>) -> Result<Self, SiError> {
         let motion = crate::cold::system_motion(system)?;
         let modes = saddle_modes(pes, system.x_ts, system.masses, motion)?.values;
         let lowest = modes.iter().copied().fold(f64::INFINITY, f64::min);
@@ -454,6 +503,77 @@ impl Rigid {
                 .sqrt(),
             beta_c: 2.0 * std::f64::consts::PI / (-lowest).max(0.0).sqrt(),
         })
+    }
+
+    /// [`coupling_sum`] of an orbit, or its [`path_sum`] for the `whole` first order.
+    /// `None` where nothing lies across the path.
+    pub(super) fn coupling<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        orbit: &Orbit,
+        whole: bool,
+    ) -> Result<Option<PathSum>, SiError> {
+        if system.masses.len() <= self.motions.len() + 1 {
+            return Ok(None);
+        }
+        let settings = PathSettings {
+            settled: COUPLING_SETTLED,
+            at_finest: Some(COUPLING_AT_FINEST),
+            ..PathSettings::default()
+        };
+        let (stiffest, motions) = (self.stiffest, &self.motions);
+        if whole {
+            let path = Path::Orbit {
+                orbit,
+                held: Held::Nothing,
+            };
+            path_sum(pes, system, beta, stiffest, motions, &path, &settings)
+        } else {
+            coupling_sum(pes, system, beta, stiffest, motions, orbit, &settings)
+        }
+        .map(Some)
+    }
+
+    /// What the rate through the crossover to first order has more than `plain`, with
+    /// its numerical error. The sum about one orbit alone grows without limit towards
+    /// the crossover. `None` where that is far. The rows share `crossing`.
+    pub(super) fn beyond_plain<P: Pes>(
+        &self,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        beta: f64,
+        plain: f64,
+        options: &impl Fn() -> ColdOptions<'static>,
+        crossing: &mut Option<Result<Arc<Crossing>, SiError>>,
+    ) -> Option<(f64, f64)> {
+        let ratio = beta / self.beta_c;
+        if ratio > COLDEST || Top::needs_own(ratio) {
+            return None;
+        }
+        let crossing = crossing.get_or_insert_with(|| {
+            let root = system.masses.iter().map(|m| m.sqrt()).collect();
+            let mut at_top = PathDerivatives::at_rest(system.x_ts, root, &self.motions);
+            Crossing::new(self, pes, system, options, &mut at_top).map(Arc::new)
+        });
+        let crossing = crossing.as_ref().ok()?;
+        let row = Shared {
+            crossing: Arc::clone(crossing),
+            ratio,
+            own: None,
+        };
+        let none = Reactant {
+            row: Apart::default(),
+            tops: vec![Apart::default(); crossing.tops.len()],
+            orbits: vec![Apart::default(); crossing.orbits.len()],
+        };
+        let rate = crossing.through(&row, &none).ok()?;
+        let error =
+            crossing.beads_bar() + crossing.bar + rate.fewer + noise_bar(&rate.noise) + rate.step;
+        error
+            .is_finite()
+            .then_some((rate.ln_kappa[0] - plain, error))
     }
 
     fn sum<P: Pes>(
@@ -477,7 +597,7 @@ impl Rigid {
 
 /// The orbits and barrier tops that every row next to the crossover shares.
 #[derive(Clone, Debug)]
-struct Crossing {
+pub(super) struct Crossing {
     beta_c: f64,
     orbits: Vec<(Sample, PathSum)>,
     /// At [`TOPS`].
@@ -524,6 +644,10 @@ impl Crossing {
             tops,
             bar,
         })
+    }
+
+    fn beads_bar(&self) -> f64 {
+        (self.orbits.iter()).fold(0.0, |most, (_, sum)| most.max(sum.beads_bar))
     }
 
     /// The inverse temperatures of the barrier tops and of the orbits.
@@ -655,6 +779,7 @@ impl Rigid {
                 certify: CertifyOptions {
                     strict: true,
                     jacobi_flow: false,
+                    feast_hill: false,
                 },
                 ..options()
             })
@@ -732,8 +857,7 @@ pub(super) fn near_crossover<P: Pes>(
             if let Some(own) = &own {
                 summary.count(own);
             }
-            let worst = |bar: fn(&PathSum) -> f64| sums().map(bar).fold(0.0, f64::max);
-            summary.bar.beads = Some(worst(|sum| sum.beads_bar));
+            summary.bar.beads = Some(crossing.beads_bar());
             let nearest = (crossing.orbits.iter()).min_by(|a, b| {
                 (a.0.ratio - ratio)
                     .abs()
@@ -838,9 +962,12 @@ fn same(one: f64, other: f64) -> bool {
 
 impl AnharmonicSummary {
     /// Take the corrected value out of a rate that keeps only energies above the
-    /// lowest level of the reactants. Returns the size of the correction.
-    pub(super) fn leave_out(&mut self) -> Option<f64> {
-        let correction = self.correction?;
+    /// lowest level of the reactants. Returns the sizes of the first order and of
+    /// `stiff_vibrations`.
+    pub(super) fn leave_out(&mut self) -> (Option<f64>, Option<f64>) {
+        let Some(correction) = self.correction else {
+            return (None, None);
+        };
         self.ln_kappa = None;
         self.ln_kappa_bar = None;
         self.ln_kappa_bar_leaves_out = None;
@@ -852,7 +979,7 @@ impl AnharmonicSummary {
             Some(other) => format!("{other}. Also, {cut}"),
             None => cut.to_string(),
         });
-        Some(correction.abs())
+        (Some(correction.abs()), self.stiff_vibrations.map(f64::abs))
     }
 }
 
@@ -985,6 +1112,7 @@ pub(super) fn finish(
     reactants: &mut impl FnMut(f64) -> Reactants,
 ) {
     let base = Base::of(row);
+    let straightens = crossover::straightening_shift(row);
     let Some(summary) = &mut row.anharmonic else {
         return;
     };
@@ -1086,8 +1214,44 @@ pub(super) fn finish(
         (whole, leading, resummation) = (gamma - apart, 0.0, 0.0);
         summary.path = Some(gamma);
     }
-    let numerical = summary.numerical() + parts.of_mode_bar;
+    let mut numerical = summary.numerical() + parts.of_mode_bar;
     let correction = whole - integrated;
+    // The term belongs to the sum without the integrated mode, where there is one.
+    let same_sum = parts.without_mode.is_none() || summary.path_of_integrated_mode.is_some();
+    let mut stiff_bar = 0.0;
+    // Why there is no corrected rate, and why the term is missing in one.
+    let (mut stiff_warning, mut stiff_note) = (None, None);
+    match parts.stiff.filter(|_| same_sum) {
+        None | Some(Beyond::Nothing) => {}
+        Some(Beyond::Found(found)) => {
+            stiff_bar = MISSED_OF_STIFF * found.value.abs();
+            numerical += found.beads_bar + found.step.abs();
+            summary.stiff_vibrations = Some(found.value);
+            summary.stiff_first_order = Some(found.share);
+            summary.bar.stiff_vibrations = Some(stiff_bar);
+            summary.beads = summary.beads.max(Some(found.beads));
+            if found.value.abs() > LARGEST_STIFF {
+                stiff_warning = Some(format!(
+                    "the stiff vibrations across the path change the rate by {:+.2} beyond the \
+                     first order, above the size limit {LARGEST_STIFF} of that term",
+                    found.value
+                ));
+            }
+        }
+        Some(Beyond::Lost(share, reason)) => {
+            summary.stiff_first_order = Some(share);
+            stiff_warning = Some(format!(
+                "the zero-point energy of the stiff vibrations across the path moves the path, and \
+                 no path with this force was found: {reason}"
+            ));
+        }
+        Some(Beyond::Skipped(reason)) => {
+            stiff_note = Some(format!(
+                "what the stiff vibrations across the path do beyond the first order was not \
+                 calculated: {reason}"
+            ));
+        }
+    }
     // The first order alone. The rest of the correction replaces the shape that
     // the uniform formula continues to where there is no orbit.
     let next = correction - leading;
@@ -1098,12 +1262,19 @@ pub(super) fn finish(
     let integrated_through = parts.crossing.is_some() && summary.integrates.is_some();
     let next_order = [correction, next, mode, resummation, push]
         .into_iter()
-        .fold(0.0_f64, |most, part| most.max(part.abs()));
+        .fold(0.0_f64, |most, part| most.max(part.abs()))
+        + stiff_bar;
     summary.correction = Some(correction);
     summary.bar.numerical = Some(numerical);
     summary.bar.next_order = Some(next_order);
     summary.bar.resummation = Some(resummation);
-    summary.warning = if mode.abs() > LARGEST_PART && integrated_through {
+    summary.warning = if let Some(shift) = straightens {
+        Some(format!(
+            "a bend of the orbit is soft, because the orbit is near the temperature where it \
+             straightens. The integral over the bend moves the recommended rate by {shift:+.2}, and \
+             this correction has the bend to first order only"
+        ))
+    } else if mode.abs() > LARGEST_PART && integrated_through {
         Some(format!(
             "next to the crossover the integral over the energy takes the integrated mode to first \
              order too, and there it gives {mode:+.2}, above the size limit {LARGEST_PART}"
@@ -1127,6 +1298,8 @@ pub(super) fn finish(
                 correction
             }
         ))
+    } else if stiff_warning.is_some() {
+        stiff_warning
     } else if !(numerical <= LARGEST_NUMERICAL) {
         Some(format!(
             "the numerical error of {numerical:.2} is above {LARGEST_NUMERICAL}"
@@ -1140,11 +1313,13 @@ pub(super) fn finish(
     if summary.warning.is_some() {
         return;
     }
-    summary.ln_kappa = Some(base.ln_kappa + integral + correction);
+    let stiff = summary.stiff_vibrations.unwrap_or(0.0);
+    summary.ln_kappa = Some(base.ln_kappa + integral + correction + stiff);
     // Next to the crossover the value of the formula cancels, and with it its bar.
     let formula_bar = parts.crossing.as_ref().map_or(base.bar, |_| Some(0.0));
     summary.ln_kappa_bar = (formula_bar.zip(integral_bar)).map(|(bar, own)| bar + own + numerical);
     summary.ln_kappa_bar_leaves_out = summary.ln_kappa_bar.map(|_| HIGHER_ORDERS);
+    summary.warning = stiff_note;
 }
 
 /// The rate that the correction belongs to.
@@ -1229,6 +1404,9 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         "anharmonic_bar_orbits",
         "anharmonic_bar_resummation",
         "anharmonic_bar_zero_point_push",
+        "anharmonic_bar_stiff_vibrations",
+        "anharmonic_stiff_vibrations",
+        "anharmonic_stiff_first_order",
         "anharmonic_formula",
         "anharmonic_formula_ln_kappa",
         "anharmonic_integrates",
@@ -1257,6 +1435,9 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
             optional(own.bar.orbits),
             optional(own.bar.resummation),
             optional(own.bar.zero_point_push),
+            optional(own.bar.stiff_vibrations),
+            optional(own.stiff_vibrations),
+            optional(own.stiff_first_order),
             own.formula.unwrap_or_default().to_string(),
             optional(own.formula_ln_kappa),
             own.integrates.unwrap_or_default().to_string(),
@@ -1382,6 +1563,40 @@ mod tests {
             assert!((found.0 - correction).abs() < 1e-15, "{found:?}");
             assert!((found.1 - bar).abs() < 1e-15, "{found:?}");
         }
+    }
+
+    /// The correction has the bend to first order, and the recommended rate has the
+    /// integral over it.
+    #[test]
+    fn a_bend_that_moves_the_recommended_rate_leaves_no_corrected_one() {
+        let finished = |formula| {
+            let mut row = crossover::tests::row(1.0, 0.8);
+            row.bend = None;
+            row.straightening = Some(crate::workflow::StraighteningSummary {
+                same_shape: true,
+                shift: Some(-0.2),
+                ..Default::default()
+            });
+            row.recommended = Some(crossover::tests::best(formula, 0.8));
+            row.anharmonic = Some(AnharmonicSummary {
+                parts: Parts {
+                    orbit: Some(PathSum {
+                        gamma: 0.1,
+                        ..PathSum::default()
+                    }),
+                    ..Parts::default()
+                },
+                ..AnharmonicSummary::default()
+            });
+            finish(&mut row, 1.0, &mut |_| Ok(Vec::new()));
+            row.anharmonic.expect("correction")
+        };
+        let moved = finished(Formula::BendIntegrated);
+        assert_eq!((moved.formula_ln_kappa, moved.ln_kappa), (Some(1.0), None));
+        let warning = moved.warning.expect("the bend is soft");
+        assert!(warning.contains("by -0.20"), "{warning}");
+        let held = finished(Formula::Plain);
+        assert_eq!((held.ln_kappa, held.warning), (Some(1.1), None));
     }
 
     /// The barrier `y/(1+y) V∞ + 4 V0 y/(1+y)²` with the given `V1/kTc` and
@@ -1513,6 +1728,54 @@ mod tests {
                 |_, _, _, _, _| Ok(crate::workflow::ProductError::Estimate(Some(0.0))),
             );
             report.results
+        }
+    }
+
+    /// The rate over a barrier without anything across it is known. The sum about the
+    /// orbit is not what the plain rate misses next to the crossover, and the integral
+    /// over the energy is.
+    #[test]
+    fn the_integral_through_the_crossover_is_what_the_plain_rate_misses() {
+        let mut barrier = Asymmetric::new(12.0, 0.0);
+        let masses = [barrier.surface.mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[barrier.top.0],
+            e_ts: barrier.top.1,
+            molecule: false,
+            periodic: false,
+        };
+        let rigid = Rigid::of(&mut barrier.surface, &system).expect("the modes");
+        let mut shared = None;
+        for ratio in [1.1, 1.2, 1.35] {
+            let beta = ratio * rigid.beta_c;
+            let (plain, orbit) =
+                crate::anharmonic::tests::orbit_of(&mut barrier.surface, &system, beta);
+            let miss = barrier.exact(beta) - plain;
+            let path = Path::Orbit {
+                orbit: &orbit,
+                held: Held::Nothing,
+            };
+            let about = rigid.sum(&mut barrier.surface, &system, beta, &path);
+            let mut beyond = |beta: f64| {
+                let options = ColdOptions::default;
+                rigid.beyond_plain(
+                    &mut barrier.surface,
+                    &system,
+                    beta,
+                    plain,
+                    &options,
+                    &mut shared,
+                )
+            };
+            let (change, error) = beyond(beta).expect("next to the crossover");
+            println!(
+                "{ratio} {miss} {change} {error:.1e} {:?}",
+                about.as_ref().map(|sum| sum.gamma)
+            );
+            assert!((change - miss).abs() < error, "{change} {miss}");
+            assert!((about.expect("sum").gamma - miss).abs() > 0.1);
+            assert_eq!(beyond(1.6 * rigid.beta_c), None);
         }
     }
 

@@ -30,7 +30,7 @@ The file is little-endian.
 | 4 | ISO-HDLC CRC-32 of the version bytes followed by the payload |
 | rest | payload |
 
-A short file is truncated. A wrong magic, a version other than 2, 11 or 13, and a
+A short file is truncated. A wrong magic, a version other than 2, 11, 13 or 15, and a
 checksum that does not cover the version word and the payload are refused.
 Flipping the version word without rebuilding the checksum is a checksum
 error. The check value of the ASCII string `123456789` is `0xCBF43926`, a
@@ -39,6 +39,8 @@ regression pin of that CRC, not a rate referee.
 The payload records the model digest, the masses, the saddle, the saddle
 energy, the molecule and periodic flags, the cold options (including the
 Jacobi-flow flag), the route, every beta, and one row per stored station.
+Bit 0 of the Jacobi-flow byte is that gate and bit 1 is `feast_hill`.
+A byte of 0 or 1 resumes on the dense Hill spectrum, and any bit above bit 1 is refused.
 A stored rate includes the index products and the optional Jacobi flow.
 A row tag of 0 is a finite rate. Any other row tag is refused. A rate that
 carries a Dirichlet-to-Neumann record is refused and the named file is left
@@ -123,7 +125,8 @@ optional sector-conditioning values. Versions 3 through 6 read those as `0.0`
 and `None`. Version 8 then stores the index product count, the optional index
 margin, the spectrum bar, and the carried fallback. Versions 3 through 7 leave
 those unset. Version 9 stores the Jacobi-flow gate in bit 1 of the certify
-byte (bit 0 remains the strict flag; any other bit is refused) and, after the
+byte (bit 0 remains the strict flag, bit 2 is `feast_hill`, and any bit above
+bit 2 is refused) and, after the
 carried fallback, the projected index products, the optional flow index, and
 the optional flow products. Versions 3 through 8 resume with that gate off and
 those fields unset. Version 10 stores the time map, the amplitude mode, and
@@ -145,7 +148,7 @@ preconditioner refusal, and a Krylov refusal are error tags 56, 57, 58, and
 timeout, a DFT response past its limit, a reactant rigid-mode count, and an
 inconsistent transition-state product are error tags 60, 61, 62, 63, 64, and
 65. A coincident free geometry and a frame mismatch are error tags 66 and
-67. A grid ceiling is error tag 68. A prefactor refusal is error tag 69. A cosine gate, a kink tail, a cosine limit, and an unstable reactant are error tags 70, 71, 72, and 73. An inconsistent curvature, a curvature budget, and an unpriced column roundoff are error tags 74, 75, and 76. An uncertified sector column is sector tag 3. Version 3 tag 7 is a runtime string. Index tag 7 stores the expected and found
+67. A grid ceiling is error tag 68. A prefactor refusal is error tag 69. A cosine gate, a kink tail, a cosine limit, and an unstable reactant are error tags 70, 71, 72, and 73. An inconsistent curvature, a curvature budget, and an unpriced column roundoff are error tags 74, 75, and 76. An unresolved Hill mode and an uncertified nodal model are error tags 84 and 85. An uncertified sector column is sector tag 3. Version 3 tag 7 is a runtime string. Index tag 7 stores the expected and found
 counts and, in version 9, the optional flow, projected products, and flow
 products; older files read those three as unset. A row tag of
 1 is an error. Golden-rule refusals are error tag 13; a vanishing coupling

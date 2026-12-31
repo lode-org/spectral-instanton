@@ -183,7 +183,7 @@ At 64 beads that eigenvalue was about `-4.4e-13`.
 v2 replaced that subtraction with the LU logarithm of the complement of
 the same eigenvector (`complement_logabs`).
 The two kept products differ by `0.013140` in `log_kappa`.
-The block score in this deposit uses a shifted block factorization whose
+The block score of that version used a shifted block factorization whose
 64-bead value is `8.167049`, on the v2 side of that split.
 The orbit is unchanged.
 The kept product is what moved.
@@ -244,15 +244,44 @@ After the translation projectors are removed, that count has to be 1.
 Every other eigenvalue has absolute value at least `σ`.
 With `δ = σ − |ρ|` and `r < δ`, the eigenvalue error is at most
 `r² δ / (δ² − r²)`.
-That error has to sit well below the shift `τ`.
-The shift moves each kept logarithm by at most `τ / (|λ| − τ)`.
-The sum of those moves is at most `n_kept τ / (σ − τ)`.
-The logged shift bound, including the uncertainty in `ln|λ_t + τ|`,
-stays at most `1e-4`.
+
+The determinant of `M` is about as small as `λ_t`, and its rounding error is
+that of the entries of `M`, which grow with `P²`. At 2048 beads the entries are
+near `1e5` and `λ_t` near `1e-11`, so `det M / λ_t` has no digits left. The
+matrix that is eliminated is `M + α e_k e_kᵀ`, with `α` added to the diagonal
+entry `k` where the time vector `v` is largest. With `(M + α e_k e_kᵀ) b = e_k`,
+
+`det' M = det(M + α e_k e_kᵀ) (v·b) / v_k`
+
+for every `α` and every `λ_t`, zero included. Nothing near `λ_t` is left in the
+elimination. Beside 60-digit arithmetic `ln det' M` of a curved orbit is off by
+less than `1e-12` at 64 beads and less than `1e-9` at 4096.
+
+## The error bar of a ring
+
+`uncertainty` of `barrier_factor` and `rate_from_well` is the error of `ln κ`
+for the given number of beads. It has two parts.
+
+- Rounding. An elimination is that of a matrix that is off by `4 n ε ‖M‖`, and
+  `ln det'` changes by at most this times `Σ 1/|λ|`. The eigenvalues are at least
+  those of free beads, `4 sin²(πj/P)/β_N²`, plus the lowest curvature of a bead,
+  and at least `σ`. The eliminations are those of the pinned matrix `N`, which
+  can have an eigenvalue nearer to zero, and the determinant and `b` come from
+  one each. With `w = N⁻¹ v` that adds `‖w'‖ + 2 ‖w‖` to the sum, `w'` being the
+  part of `w` across `v`. An error of the time vector adds its own part. A
+  determinant with a bound above `1e-4` is refused.
+- The rest of the gradient. The ring is a step `δ = −M⁻¹ g/β_N` away from the
+  stationary one. `S0` is taken at both ends of the step. `ln det'` changes by at
+  most the change of the curvature along `δ` times `Σ 1/|λ|`; how fast the
+  curvature changes is taken from neighbor beads.
+
+The error of a finite number of beads is not in the bar. It falls with `P⁻²`,
+and rings of three sizes show it.
+
 A second eigenvalue inside the window changes the inertia count.
 The rate is refused.
-The index stored on the rate is the negative count of the shifted block
-factorization.
+The index stored on the rate is the negative count of the pinned matrix,
+which is that of `M` without `λ_t`.
 On the 2048-bead Eckart ring that count is 1.
 
 `rgmin::Solver` minimizes.

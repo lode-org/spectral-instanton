@@ -6,8 +6,9 @@
 
 use ndarray::{Array2, ArrayView1, ArrayView2};
 use rgmin::vecops::{dot_slice, gemm, gemv, nrm2_slice, Dot2};
+use rgsaddle::block_cyclic::CyclicFactor;
 
-use crate::logdet::{factor_cyclic, logdet_cyclic_strict};
+use crate::logdet::{eigenvalues, factor_cyclic, logdet_cyclic_strict};
 use crate::relative::complement;
 use crate::GenericPesError;
 
@@ -20,9 +21,12 @@ pub struct BlockScore {
     pub removed_abs: Vec<f64>,
     pub time_residual: f64,
     pub eigen_error_bound: f64,
-    pub shift_error_bound: f64,
+    pub log_det_error_bound: f64,
     pub certified_gap: f64,
-    pub tau: f64,
+    /// Upper bound of `Σ 1/|λ|` over the kept eigenvalues.
+    pub response: f64,
+    /// `−M⁻¹ force` without the time mode, in the coordinates of the call.
+    pub offset: Vec<f64>,
 }
 
 pub fn score_blocks(
@@ -31,12 +35,28 @@ pub fn score_blocks(
     spring: f64,
     projectors: &[Vec<f64>],
     time: Option<&[f64]>,
+    force: Option<&[f64]>,
 ) -> Result<BlockScore, GenericPesError> {
     let p = diag.len();
     let (blocks, n_q, n_trans, basis) = reduce_translations(diag, n, spring, projectors)?;
     let phonon = spring_ring_kept_log(spring, p) * n_trans as f64;
-    let time_red = time.map(|t| reduce_time(t, n, basis.as_ref()));
-    let scored = score_transverse(&blocks, n_q, spring, time_red.as_deref())?;
+    let time_red = time.map(|t| reduce_vector(t, n, basis.as_ref()));
+    let force_red = force.map(|f| reduce_vector(f, n, basis.as_ref()));
+    let scored = score_transverse(
+        &blocks,
+        n_q,
+        spring,
+        time_red.as_deref(),
+        force_red.as_deref(),
+    )?;
+    let offset = match &basis {
+        None => scored.offset,
+        Some(basis) => scored
+            .offset
+            .chunks_exact(n_q.max(1))
+            .flat_map(|bead| gemv(basis.view(), ArrayView1::from(bead)))
+            .collect(),
+    };
     Ok(BlockScore {
         log_abs_kept: scored.log_abs_kept + phonon,
         n_negative_kept: scored.n_negative_kept,
@@ -46,9 +66,10 @@ pub fn score_blocks(
         removed_abs: scored.removed_abs,
         time_residual: scored.time_residual,
         eigen_error_bound: scored.eigen_error_bound,
-        shift_error_bound: scored.shift_error_bound,
+        log_det_error_bound: scored.log_det_error_bound,
         certified_gap: scored.certified_gap,
-        tau: scored.tau,
+        response: scored.response,
+        offset,
     })
 }
 
@@ -61,9 +82,10 @@ struct Transverse {
     removed_abs: Vec<f64>,
     time_residual: f64,
     eigen_error_bound: f64,
-    shift_error_bound: f64,
+    log_det_error_bound: f64,
     certified_gap: f64,
-    tau: f64,
+    response: f64,
+    offset: Vec<f64>,
 }
 
 fn score_transverse(
@@ -71,19 +93,25 @@ fn score_transverse(
     n: usize,
     spring: f64,
     time: Option<&[f64]>,
+    force: Option<&[f64]>,
 ) -> Result<Transverse, GenericPesError> {
     if n == 0 {
         return Ok(empty_transverse());
     }
     let Some(t0) = time else {
         let (log_full, n_neg) = logdet_cyclic_strict(diag, n, spring)?;
+        let rounding = Rounding::new(diag, n, spring)?;
+        let response = rounding.response(None);
         return Ok(Transverse {
             log_abs_kept: log_full,
             n_negative_kept: n_neg,
+            log_det_error_bound: rounding.of_matrix * response,
+            response,
             ..empty_transverse()
         });
     };
-    let (lambda, mode, residual) = inverse_iterate(diag, n, spring, t0)?;
+    let pinned = Pinned::new(diag, n, spring, t0)?;
+    let (lambda, mode, residual) = pinned.softest_mode(diag, n, spring, t0)?;
     let overlap = overlap(t0, &mode);
     if overlap < 0.99 {
         return Err(GenericPesError::SpectralExclusion(format!(
@@ -118,29 +146,15 @@ fn score_transverse(
     }
     // |λ−ρ| ≤ r² δ / (δ² − r²) once inertia isolates one eigenvalue and r < δ.
     let eigen_error = residual * residual * gap_rest / (gap_rest * gap_rest - residual * residual);
-    let n_tot = diag.len() * n;
-    let n_kept = n_tot - 1;
-    let shift_budget = 5e-5;
-    let tau_hi = shift_budget * sigma / (n_kept as f64 + shift_budget);
-    let tau_lo = (eigen_error / 1e-4).max(0.0);
-    if !(tau_lo <= tau_hi && tau_hi < sigma) {
+    let rounding = Rounding::new(diag, n, spring)?;
+    let tilt = (residual + rounding.of_matrix) / gap_rest;
+    let (log_kept, n_kept_neg, mode_error) = pinned.log_det_without(&mode, n, spring, tilt)?;
+    let response = rounding.response(Some(sigma));
+    let log_det_error_bound =
+        rounding.of_matrix * (response + pinned.extra_response(&mode)?) + mode_error;
+    if log_det_error_bound > 1e-4 {
         return Err(GenericPesError::SpectralExclusion(format!(
-            "time residual {residual} eigen error {eigen_error} is not well below a shift that keeps the determinant bound under 1e-4"
-        )));
-    }
-    let tau = tau_hi;
-    let shift_sum = n_kept as f64 * tau / (sigma - tau);
-    let log_den = (lambda + tau).abs() - eigen_error;
-    if !(log_den > 0.0) {
-        return Err(GenericPesError::SpectralExclusion(format!(
-            "eigen error {eigen_error} reaches the shifted time eigenvalue {lambda} + {tau}"
-        )));
-    }
-    let log_sub = eigen_error / log_den;
-    let shift_error_bound = shift_sum + log_sub;
-    if shift_error_bound > 1e-4 {
-        return Err(GenericPesError::SpectralExclusion(format!(
-            "shift bound {shift_error_bound} exceeds 1e-4; refusing an uncertified determinant"
+            "error bound {log_det_error_bound} of the determinant exceeds 1e-4"
         )));
     }
     let soft = lambda.abs() + eigen_error;
@@ -155,22 +169,8 @@ fn score_transverse(
             "time-shift is ambiguous: overlap {overlap}, eigenvalue {lambda}, certified gap ratio {gap_ratio}"
         )));
     }
-    let mut shifted = diag.to_vec();
-    for block in &mut shifted {
-        for i in 0..n {
-            block[i * n + i] += tau;
-        }
-    }
-    let (log_shift, n_neg) = logdet_cyclic_strict(&shifted, n, spring)?;
-    let mut n_kept_neg = n_neg;
-    if lambda + tau < 0.0 {
-        n_kept_neg = n_kept_neg.saturating_sub(1);
-    }
-    println!(
-        "time residual {residual} eigen_error {eigen_error} shift_bound {shift_error_bound} certified_gap {sigma} tau {tau}"
-    );
     Ok(Transverse {
-        log_abs_kept: log_shift - (lambda + tau).abs().ln(),
+        log_abs_kept: log_kept,
         n_negative_kept: n_kept_neg,
         n_removed: 1,
         gap_ratio,
@@ -178,9 +178,13 @@ fn score_transverse(
         removed_abs: vec![lambda],
         time_residual: residual,
         eigen_error_bound: eigen_error,
-        shift_error_bound,
+        log_det_error_bound,
         certified_gap: sigma,
-        tau,
+        response,
+        offset: match force {
+            Some(force) => pinned.offset(force, &mode)?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -194,9 +198,10 @@ fn empty_transverse() -> Transverse {
         removed_abs: Vec::new(),
         time_residual: 0.0,
         eigen_error_bound: 0.0,
-        shift_error_bound: 0.0,
+        log_det_error_bound: 0.0,
         certified_gap: f64::INFINITY,
-        tau: 0.0,
+        response: 0.0,
+        offset: Vec::new(),
     }
 }
 
@@ -240,29 +245,182 @@ fn overlap(a: &[f64], b: &[f64]) -> f64 {
     dot_slice(a, b).abs() / (nrm2_slice(a).max(1e-300) * nrm2_slice(b).max(1e-300))
 }
 
-fn inverse_iterate(
-    diag: &[Vec<f64>],
-    n: usize,
-    spring: f64,
-    v0: &[f64],
-) -> Result<(f64, Vec<f64>, f64), GenericPesError> {
-    let factor = factor_cyclic(diag, n, spring, 1e-10)?;
-    let mut v = normalize(v0);
-    let mut lambda = rayleigh_matvec(diag, n, spring, &v)?;
-    let mut residual = residual_norm(diag, n, spring, &v, lambda)?;
-    for _ in 0..30 {
-        if residual < 1e-12 {
-            break;
-        }
-        let y = factor.solve(&v)?;
-        if dot_slice(&y, &y) < 1e-30 {
-            break;
-        }
-        v = normalize(&y);
-        lambda = rayleigh_matvec(diag, n, spring, &v)?;
-        residual = residual_norm(diag, n, spring, &v, lambda)?;
+/// The ring matrix `M` with `α` added to one diagonal entry `k`.
+///
+/// `M` has an eigenvalue `λ` near zero, that of the time translation. Its
+/// determinant is a number near `λ` and loses to rounding what the entries of
+/// `M`, which grow with the square of the number of beads, are larger than
+/// `λ`. The entry `α` takes `λ` away. With `(M + α e_k e_kᵀ) b = e_k` and
+/// `M v = λ v`, the determinant without `λ` is
+/// `det'(M) = det(M + α e_k e_kᵀ) (v·b) / v_k`, for every `λ` and `α`.
+struct Pinned {
+    diag: Vec<Vec<f64>>,
+    entry: usize,
+    alpha: f64,
+    factor: CyclicFactor,
+    response: Vec<f64>,
+}
+
+impl Pinned {
+    /// `near` is close to `v`. Its largest entry is the one to pin.
+    fn new(
+        diag: &[Vec<f64>],
+        n: usize,
+        spring: f64,
+        near: &[f64],
+    ) -> Result<Self, GenericPesError> {
+        let entry = (0..near.len())
+            .max_by(|&i, &j| near[i].abs().total_cmp(&near[j].abs()))
+            .ok_or_else(|| GenericPesError::InvalidInput("an empty time vector".into()))?;
+        let mut pinned = diag.to_vec();
+        pinned[entry / n][(entry % n) * (n + 1)] += spring;
+        let factor = factor_cyclic(&pinned, n, spring, 0.0)?;
+        let mut unit = vec![0.0; near.len()];
+        unit[entry] = 1.0;
+        let response = factor.solve(&unit)?;
+        Ok(Self {
+            diag: pinned,
+            entry,
+            alpha: spring,
+            factor,
+            response,
+        })
     }
-    Ok((lambda, v, residual))
+
+    /// Inverse iteration on `M` itself. By Sherman and Morrison `M⁻¹ v` is
+    /// along `(1 − α b_k) a + α a_k b` with `a = (M + α e_k e_kᵀ)⁻¹ v`, which
+    /// stays finite for `λ = 0`.
+    fn softest_mode(
+        &self,
+        diag: &[Vec<f64>],
+        n: usize,
+        spring: f64,
+        near: &[f64],
+    ) -> Result<(f64, Vec<f64>, f64), GenericPesError> {
+        let rest = 1.0 - self.alpha * self.response[self.entry];
+        let mut v = normalize(near);
+        let mut lambda = rayleigh_matvec(diag, n, spring, &v)?;
+        let mut residual = residual_norm(diag, n, spring, &v, lambda)?;
+        for _ in 0..30 {
+            if residual < 1e-12 {
+                break;
+            }
+            let a = self.factor.solve(&v)?;
+            let weight = self.alpha * a[self.entry];
+            let next: Vec<f64> = a
+                .iter()
+                .zip(&self.response)
+                .map(|(a, b)| rest * a + weight * b)
+                .collect();
+            if dot_slice(&next, &next) < 1e-30 {
+                break;
+            }
+            v = normalize(&next);
+            lambda = rayleigh_matvec(diag, n, spring, &v)?;
+            residual = residual_norm(diag, n, spring, &v, lambda)?;
+        }
+        Ok((lambda, v, residual))
+    }
+
+    /// The step `δ` with `M δ = −force` and no part along `mode`.
+    fn offset(&self, force: &[f64], mode: &[f64]) -> Result<Vec<f64>, GenericPesError> {
+        let a = self.factor.solve(&project_out(force, mode))?;
+        let along = dot_slice(&a, mode) / dot_slice(&self.response, mode);
+        Ok(a.iter()
+            .zip(&self.response)
+            .map(|(a, b)| along * b - a)
+            .collect())
+    }
+
+    /// `ln |det'(M)|`, the number of negative eigenvalues besides `λ`, and what
+    /// an error `tilt` of the unit vector `mode` adds to the logarithm.
+    ///
+    /// The pinned matrix has as many negative eigenvalues as `M` without `λ`:
+    /// a positive `α` moves at most one of them through zero, and with a
+    /// positive `(v·b) / v_k` both determinants have the same sign.
+    fn log_det_without(
+        &self,
+        mode: &[f64],
+        n: usize,
+        spring: f64,
+        tilt: f64,
+    ) -> Result<(f64, usize, f64), GenericPesError> {
+        let (log, n_negative) = logdet_cyclic_strict(&self.diag, n, spring)?;
+        let (along, own) = (dot_slice(mode, &self.response), mode[self.entry]);
+        let ratio = along / own;
+        if !(ratio > 0.0) {
+            return Err(GenericPesError::SpectralExclusion(format!(
+                "the time eigenvalue does not leave the pinned ring matrix: factor {ratio}"
+            )));
+        }
+        let error = tilt * (own.abs().recip() + nrm2_slice(&self.response) / along.abs());
+        Ok((log + ratio.ln(), n_negative, error))
+    }
+
+    /// What the eliminations add to `Σ 1/|λ|`, because they are those of the
+    /// pinned matrix `N` and not of `M`. An eigenvalue of `N` can be nearer to
+    /// zero than all kept ones of `M`.
+    ///
+    /// With `w = N⁻¹ v`, an error `E` of the determinant and `F` of the solve
+    /// change `ln det'(M)` by `tr(M⁺ E) + v·E w' + w·(E − F) v`, where `w'` is
+    /// the part of `w` across `v`. The last term is zero only if both
+    /// eliminations round alike.
+    fn extra_response(&self, mode: &[f64]) -> Result<f64, GenericPesError> {
+        let w = self.factor.solve(mode)?;
+        Ok(nrm2_slice(&project_out(&w, mode)) + 2.0 * nrm2_slice(&w))
+    }
+}
+
+/// What rounding does to the determinant of a ring matrix.
+struct Rounding {
+    /// Size of the error matrix of an elimination.
+    of_matrix: f64,
+    /// Lower bounds of the eigenvalues, one for each bead, `n` times each.
+    lowest: Vec<f64>,
+    n: usize,
+}
+
+impl Rounding {
+    /// The ring matrix is that of free beads, with the eigenvalues
+    /// `4 spring sin²(π j/P)`, plus the curvature of each bead. So its
+    /// eigenvalues in ascending order are at least those of the free beads plus
+    /// the lowest curvature (Weyl).
+    ///
+    /// The elimination is that of a matrix which is off by some units of
+    /// rounding of its largest entries. `4 n` units are taken.
+    fn new(diag: &[Vec<f64>], n: usize, spring: f64) -> Result<Self, GenericPesError> {
+        let (mut low, mut high) = (f64::INFINITY, 0.0_f64);
+        for block in diag {
+            for value in eigenvalues(block, n)? {
+                low = low.min(value - 2.0 * spring);
+                high = high.max(value.abs());
+            }
+        }
+        let beads = diag.len();
+        let lowest = (0..beads)
+            .map(|j| {
+                let s = (std::f64::consts::PI * j as f64 / beads as f64).sin();
+                4.0 * spring * s * s + low
+            })
+            .collect();
+        Ok(Self {
+            of_matrix: 4.0 * n as f64 * f64::EPSILON * (high + 2.0 * spring),
+            lowest,
+            n,
+        })
+    }
+
+    /// Upper bound of `Σ 1/|λ|`, by which an error matrix is multiplied in the
+    /// logarithm of the determinant. No kept eigenvalue is nearer to zero than
+    /// `gap`. Without a gap, and with a curvature that is not positive, there
+    /// is no bound and the result is infinite.
+    fn response(&self, gap: Option<f64>) -> f64 {
+        let floor = gap.unwrap_or(0.0);
+        self.lowest
+            .iter()
+            .map(|value| self.n as f64 / value.max(floor))
+            .sum()
+    }
 }
 
 fn next_mode(
@@ -489,11 +647,102 @@ fn congruence(block: &[f64], basis: &Array2<f64>) -> Result<Vec<f64>, GenericPes
         .collect())
 }
 
-fn reduce_time(time: &[f64], n: usize, basis: Option<&Array2<f64>>) -> Vec<f64> {
+fn reduce_vector(vector: &[f64], n: usize, basis: Option<&Array2<f64>>) -> Vec<f64> {
     let Some(basis) = basis else {
-        return time.to_vec();
+        return vector.to_vec();
     };
-    time.chunks_exact(n)
+    vector
+        .chunks_exact(n)
         .flat_map(|bead| gemv(basis.t(), ArrayView1::from(bead)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ring::reference_spectrum;
+
+    /// A ring matrix whose second eigenvalue is `lambda`, and its eigenvector.
+    fn ring_with_eigenvalue(beads: usize, spring: f64, lambda: f64) -> (Vec<Vec<f64>>, Vec<f64>) {
+        let n = 2;
+        let curvature = |b: usize| {
+            let c = (2.0 * std::f64::consts::PI * b as f64 / beads as f64).cos();
+            [0.4 - 1.1 * c * c, 0.3 * c, 0.3 * c, 1.7]
+        };
+        let block = |b: usize, add: f64| -> Vec<f64> {
+            let h = curvature(b);
+            vec![
+                h[0] + 2.0 * spring + add,
+                h[1],
+                h[2],
+                h[3] + 2.0 * spring + add,
+            ]
+        };
+        let diag: Vec<_> = (0..beads).map(|b| block(b, 0.0)).collect();
+        let spectrum = reference_spectrum(&diag, n, spring).unwrap();
+        let second = spectrum.eigenvalues[1];
+        let order = beads * n;
+        let near = (0..order)
+            .map(|i| spectrum.vectors[i * order + 1])
+            .collect();
+        let moved = (0..beads).map(|b| block(b, lambda - second)).collect();
+        (moved, near)
+    }
+
+    /// `det'` does not depend on what the time eigenvalue is, also at zero and
+    /// where a shift of a fixed size would cancel it.
+    #[test]
+    fn the_time_eigenvalue_leaves_the_determinant_whatever_it_is() {
+        for lambda in [0.0, 1e-10, -1e-10, 1e-6, -1e-6, 1e-4, -1e-4] {
+            let (diag, near) = ring_with_eigenvalue(24, 3.0, lambda);
+            let spectrum = reference_spectrum(&diag, 2, 3.0).unwrap();
+            let kept: Vec<f64> = (0..48)
+                .filter(|i| *i != 1)
+                .map(|i| spectrum.eigenvalues[i])
+                .collect();
+            let exact: f64 = kept.iter().map(|e| e.abs().ln()).sum();
+            let scored = score_blocks(&diag, 2, 3.0, &[], Some(&near), None).unwrap();
+            assert!((scored.log_abs_kept - exact).abs() < 1e-11, "{lambda}");
+            assert_eq!(scored.n_negative_kept, 1, "{lambda}");
+            assert!((scored.removed_abs[0] - lambda).abs() < 1e-13, "{lambda}");
+            assert!(scored.response >= kept.iter().map(|e| e.abs().recip()).sum());
+        }
+    }
+
+    /// Four weakly bound beads: the pinned matrix has an eigenvalue nearer to
+    /// zero than every kept one, and the two eliminations are off in opposite
+    /// directions.
+    #[test]
+    fn the_bound_covers_errors_of_the_pinned_matrix() {
+        let (n, beads, spring) = (2, 4, 1e-3);
+        let diag = vec![vec![2.0 * spring, 0.0, 0.0, 2.0 * spring - 0.7]; beads];
+        let mode: Vec<f64> = [0.5, 0.0].repeat(beads);
+        let kept: f64 = reference_spectrum(&diag, n, spring)
+            .unwrap()
+            .eigenvalues
+            .iter()
+            .filter(|e| e.abs() > 1e-9)
+            .map(|e| e.abs().recip())
+            .sum();
+        let size = 1e-9;
+        let score = |of_determinant: f64, of_solve: f64| {
+            let moved = |by: f64| {
+                let mut diag = diag.clone();
+                for block in &mut diag {
+                    block[0] += by;
+                }
+                Pinned::new(&diag, n, spring, &mode).unwrap()
+            };
+            let mut pinned = moved(of_solve);
+            pinned.diag = moved(of_determinant).diag;
+            pinned.log_det_without(&mode, n, spring, 0.0).unwrap().0
+        };
+        let change = (score(size, -size) - score(0.0, 0.0)).abs();
+        let extra = Pinned::new(&diag, n, spring, &mode)
+            .unwrap()
+            .extra_response(&mode)
+            .unwrap();
+        assert!(change > 2.0 * size * kept, "{change} {kept}");
+        assert!(change < size * (kept + extra), "{change} {kept} {extra}");
+    }
 }

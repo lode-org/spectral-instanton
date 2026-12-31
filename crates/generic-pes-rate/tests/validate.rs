@@ -1422,7 +1422,6 @@ fn kept_from_chains(
     spring: f64,
     transverse_from: usize,
     time_lambda: f64,
-    tau: f64,
     n_trans: usize,
     beads: usize,
 ) -> (f64, usize) {
@@ -1462,7 +1461,7 @@ fn kept_from_chains(
                 dropped = true;
                 continue;
             }
-            kept += (e + tau).abs().ln();
+            kept += e.abs().ln();
             if e < 0.0 {
                 neg += 1;
             }
@@ -1476,7 +1475,7 @@ fn missed_negative_near_zero_is_refused_or_counted() {
     // Circulant blocks. The next-mode seed has no constant Fourier piece, so a
     // constant negative on another coordinate is invisible to that iteration.
     // Inertia at the proposed window has to refuse it, or the kept count has
-    // to include it. Dropping it under the shift is a failure.
+    // to include it. Dropping it is a failure.
     let n = 4usize;
     let p = 16usize;
     let spring = 1.0;
@@ -1496,7 +1495,7 @@ fn missed_negative_near_zero_is_refused_or_counted() {
         Ok(scored) => {
             println!("missed negative counted {}", scored.n_negative_kept);
             assert_eq!(scored.n_negative_kept, 1);
-            assert!(scored.shift_error_bound <= 1e-4);
+            assert!(scored.log_det_error_bound <= 1e-4);
         }
     }
 }
@@ -1518,7 +1517,7 @@ fn coupled_indefinite_quasimode_matches_dense_above_100() {
     let amp = vec![1.0; p];
     let time = embed_mode(p, n, &v, 0, &amp);
     let scored = fluctuation(&diag, n, spring, &[], Some(&time)).unwrap();
-    let (kept, neg) = kept_from_chains(&curves, spring, 0, scored.removed_abs[0], scored.tau, 0, p);
+    let (kept, neg) = kept_from_chains(&curves, spring, 0, scored.removed_abs[0], 0, p);
     let spec = reference_spectrum(&diag, n, spring).unwrap();
     let mut structured = Vec::new();
     for curve in curves.iter().take(n) {
@@ -1535,20 +1534,20 @@ fn coupled_indefinite_quasimode_matches_dense_above_100() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f64::max);
     println!(
-        "dense-100 block {} structured {} spectrum_gap {spectrum_gap} negative {} residual {} eigen_error {} shift_bound {}",
+        "dense-100 block {} structured {} spectrum_gap {spectrum_gap} negative {} residual {} eigen_error {} error_bound {}",
         scored.log_abs_kept,
         kept,
         scored.n_negative_kept,
         scored.time_residual,
         scored.eigen_error_bound,
-        scored.shift_error_bound
+        scored.log_det_error_bound
     );
     assert!(spectrum_gap < 1e-6, "structured vs dense {spectrum_gap}");
     assert!((scored.log_abs_kept - kept).abs() < 1e-5);
     assert_eq!(scored.n_negative_kept, neg);
     assert_eq!(neg, 1);
-    assert!(scored.shift_error_bound <= 1e-4);
-    assert!(scored.eigen_error_bound < 1e-3 * scored.tau.max(1e-30));
+    assert!(scored.log_det_error_bound <= 1e-4);
+    assert!((scored.log_abs_kept - kept).abs() <= scored.log_det_error_bound);
     assert!(scored.time_residual < scored.certified_gap);
 }
 
@@ -1634,7 +1633,7 @@ fn indefinite_762_block_with_time_zero_matches_lapack() {
         projectors.push(q);
     }
     let scored = fluctuation(&diag, n, spring, &projectors, Some(&time)).unwrap();
-    let (kept, neg) = kept_from_chains(&curves, spring, 3, scored.removed_abs[0], scored.tau, 3, p);
+    let (kept, neg) = kept_from_chains(&curves, spring, 3, scored.removed_abs[0], 3, p);
     let mut structured = Vec::new();
     for curve in curves.iter().take(n) {
         let d: Vec<f64> = curve.iter().take(p).map(|&c| c + 2.0 * spring).collect();
@@ -1651,23 +1650,22 @@ fn indefinite_762_block_with_time_zero_matches_lapack() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f64::max);
     println!(
-        "762x4 block {} structured {} lapack_gap {spectrum_gap} negative {} removed {} residual {} eigen_error {} shift_bound {} tau {}",
+        "762x4 block {} structured {} lapack_gap {spectrum_gap} negative {} removed {} residual {} eigen_error {} error_bound {}",
         scored.log_abs_kept,
         kept,
         scored.n_negative_kept,
         scored.n_removed,
         scored.time_residual,
         scored.eigen_error_bound,
-        scored.shift_error_bound,
-        scored.tau
+        scored.log_det_error_bound
     );
     assert!(spectrum_gap < 1e-5, "structured vs lapack {spectrum_gap}");
     assert!((scored.log_abs_kept - kept).abs() < 1e-4);
     assert_eq!(scored.n_negative_kept, neg);
     assert_eq!(neg, 1);
     assert_eq!(scored.n_removed, 4);
-    assert!(scored.shift_error_bound <= 1e-4);
-    assert!(scored.eigen_error_bound < 1e-3 * scored.tau);
+    assert!(scored.log_det_error_bound <= 1e-4);
+    assert!((scored.log_abs_kept - kept).abs() <= scored.log_det_error_bound);
 }
 
 fn integrate_velocity(speed: &[f64], beta_n: f64) -> Vec<f64> {
@@ -1798,7 +1796,7 @@ fn synthetic_762_by_64_public_path_is_bounded() {
     for b in 0..p {
         curves[3][b] = dyn_soft[b] - 2.0 * spring;
     }
-    let (_log, neg_expected) = kept_from_chains(&curves, spring, 3, -1.0e-6, 0.0, 3, p);
+    let (_log, neg_expected) = kept_from_chains(&curves, spring, 3, -1.0e-6, 3, p);
     println!("762x64 structured kept negatives {neg_expected}");
     let amp: Vec<f64> = (0..p).map(|b| vectors[b * p + k]).collect();
     let amp_norm = amp.iter().map(|x| x * x).sum::<f64>().sqrt();
@@ -1862,8 +1860,8 @@ fn synthetic_762_by_64_public_path_is_bounded() {
     let dense = dense_ring_allocations();
     let eliminations = ring_eliminations();
     println!(
-        "public 762x64 seconds {seconds} VmHWM_kB {hwm} dense {dense} eliminations {eliminations} geometries {:?} negative {} removed {} stationarity {} shift_bound {}",
-        pes.geometries, rate.n_negative_kept, rate.n_removed, refined.stationarity, rate.shift_error_bound
+        "public 762x64 seconds {seconds} VmHWM_kB {hwm} dense {dense} eliminations {eliminations} geometries {:?} negative {} removed {} stationarity {} error bar {}",
+        pes.geometries, rate.n_negative_kept, rate.n_removed, refined.stationarity, rate.uncertainty
     );
     assert_eq!(dense, 0);
     // The path is stationary: three gradients confirm it, one is repeated
@@ -1884,6 +1882,6 @@ fn synthetic_762_by_64_public_path_is_bounded() {
     assert_eq!(rate.n_negative_kept, neg_expected);
     assert!(neg_expected >= 1, "the synthetic ring is indefinite");
     assert_eq!(rate.n_removed, 4);
-    assert!(rate.shift_error_bound <= 1e-4);
+    assert!(rate.uncertainty <= 1e-4);
     assert!(hwm < 8_000_000, "VmHWM {hwm} kB");
 }

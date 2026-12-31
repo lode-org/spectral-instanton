@@ -280,9 +280,10 @@ pub struct Fluctuation {
     pub used_block_logdet: bool,
     pub time_residual: f64,
     pub eigen_error_bound: f64,
-    pub shift_error_bound: f64,
+    /// Bound on the rounding error of `log_abs_kept`. It is infinite when there
+    /// is no `time` vector and a bead has a curvature that is not positive.
+    pub log_det_error_bound: f64,
     pub certified_gap: f64,
-    pub tau: f64,
 }
 
 /// Spectrum of the dynamical matrix after removing structural projectors.
@@ -298,21 +299,25 @@ pub fn fluctuation(
     projectors: &[Vec<f64>],
     time: Option<&[f64]>,
 ) -> Result<Fluctuation, GenericPesError> {
-    let scored = crate::block_score::score_blocks(dyn_diag, n, spring, projectors, time)?;
-    return Ok(Fluctuation {
-        log_abs_kept: scored.log_abs_kept,
-        n_negative_kept: scored.n_negative_kept,
-        n_removed: scored.n_removed,
-        removed_abs: scored.removed_abs,
-        gap_ratio: scored.gap_ratio,
-        time_overlap: scored.time_overlap,
-        used_block_logdet: true,
-        time_residual: scored.time_residual,
-        eigen_error_bound: scored.eigen_error_bound,
-        shift_error_bound: scored.shift_error_bound,
-        certified_gap: scored.certified_gap,
-        tau: scored.tau,
-    });
+    Ok(crate::block_score::score_blocks(dyn_diag, n, spring, projectors, time, None)?.into())
+}
+
+impl From<crate::block_score::BlockScore> for Fluctuation {
+    fn from(scored: crate::block_score::BlockScore) -> Self {
+        Self {
+            log_abs_kept: scored.log_abs_kept,
+            n_negative_kept: scored.n_negative_kept,
+            n_removed: scored.n_removed,
+            removed_abs: scored.removed_abs,
+            gap_ratio: scored.gap_ratio,
+            time_overlap: scored.time_overlap,
+            used_block_logdet: true,
+            time_residual: scored.time_residual,
+            eigen_error_bound: scored.eigen_error_bound,
+            log_det_error_bound: scored.log_det_error_bound,
+            certified_gap: scored.certified_gap,
+        }
+    }
 }
 
 pub fn max_abs(v: &[f64]) -> f64 {
@@ -379,7 +384,8 @@ pub struct RefineReport {
 /// a saddle rather than a minimum of the action. The linear solve is the
 /// cyclic block factorization, so the coordinate count is not capped at 1024.
 /// The step is taken in the coordinates `√m x`, where the spring between two
-/// beads is the same for every mass.
+/// beads is the same for every mass. When the gradient is below `tol`, one more
+/// step with the last curvature is taken, which costs one gradient.
 pub fn refine_index1<P: Pes>(
     ring: &mut Ring,
     pes: &mut P,
@@ -388,6 +394,7 @@ pub fn refine_index1<P: Pes>(
 ) -> Result<RefineReport, GenericPesError> {
     let n = ring.beads * ring.dof;
     let mut steps = 0;
+    let mut curvature: Option<(Vec<Vec<f64>>, f64)> = None;
     for _ in 0..80 {
         let time = time_shift_vector(ring);
         let mut constraints = translations.to_vec();
@@ -397,28 +404,31 @@ pub fn refine_index1<P: Pes>(
         let g = ring.projected_gradient(pes, &constraints);
         let gmax = max_abs(&g);
         if gmax < tol {
+            let mut stationarity = gmax;
+            // The rate changes in first order with what is left of the gradient.
+            if let Some((diag, spring)) = &curvature {
+                let step = newton_step(ring, diag, *spring, &g, &constraints)?;
+                let saved = ring.x.clone();
+                for (x, s) in ring.x.iter_mut().zip(&step) {
+                    *x += s;
+                }
+                let last = max_abs(&ring.projected_gradient(pes, &constraints));
+                if last < gmax {
+                    stationarity = last;
+                } else {
+                    ring.x = saved;
+                }
+            }
             let ray = unstable_rayleigh(ring, pes);
             return Ok(RefineReport {
-                stationarity: gmax,
+                stationarity,
                 rayleigh_unstable: ray,
                 steps,
             });
         }
-        // d²S/dy² = β_N D for y = √m x, and dS/dy = dS/dx / √m.
         let (diag, spring) = ring.dynamical_matrix(pes);
-        let beta_n = ring.beta_n();
-        let roots: Vec<f64> = ring.masses.iter().map(|m| m.sqrt()).collect();
-        let rhs: Vec<f64> = g
-            .iter()
-            .zip(roots.iter().cycle())
-            .map(|(g, root)| -g / (beta_n * root))
-            .collect();
-        let tau = spring * 1e-8;
-        let solved = crate::logdet::solve_cyclic_blocks(&diag, ring.dof, spring, &rhs, tau)?;
-        let mut step = project_gradient(&solved, &constraints);
-        for (s, root) in step.iter_mut().zip(roots.iter().cycle()) {
-            *s /= root;
-        }
+        let mut step = newton_step(ring, &diag, spring, &g, &constraints)?;
+        curvature = Some((diag, spring));
         let step_max = max_abs(&step).max(1e-30);
         if step_max > 0.2 {
             let scale = 0.2 / step_max;
@@ -451,6 +461,31 @@ pub fn refine_index1<P: Pes>(
     Err(GenericPesError::Solver(
         "index-1 Newton stopped before the gradient tolerance".into(),
     ))
+}
+
+/// `d²S/dy² = β_N D` for `y = √m x`, and `dS/dy = dS/dx / √m`. The result is a
+/// step in `x`.
+fn newton_step(
+    ring: &Ring,
+    diag: &[Vec<f64>],
+    spring: f64,
+    gradient: &[f64],
+    constraints: &[Vec<f64>],
+) -> Result<Vec<f64>, GenericPesError> {
+    let beta_n = ring.beta_n();
+    let roots: Vec<f64> = ring.masses.iter().map(|m| m.sqrt()).collect();
+    let rhs: Vec<f64> = gradient
+        .iter()
+        .zip(roots.iter().cycle())
+        .map(|(g, root)| -g / (beta_n * root))
+        .collect();
+    let tau = spring * 1e-8;
+    let solved = crate::logdet::solve_cyclic_blocks(diag, ring.dof, spring, &rhs, tau)?;
+    Ok(project_gradient(&solved, constraints)
+        .iter()
+        .zip(roots.iter().cycle())
+        .map(|(s, root)| s / root)
+        .collect())
 }
 
 /// Rayleigh quotient of the action Hessian along a central bead difference.

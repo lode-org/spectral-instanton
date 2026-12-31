@@ -1500,11 +1500,12 @@ The report has =schema_version=, =command=, =validity=, =system=, =model=, =mode
 | =straight_levels=                 | For three atoms on a line with engines only: the instanton beside a rate from the [[*Three atoms on a line][levels of the bonds and the bend]]. |
 | =target_met=                      | Only with =time_integral=: whether =ln_rate_error= is at most a factor of 2. For two atoms with a mean over their levels the error is that of the mean. It is false too when there is no error bar, and when a molecule comes back to the crossing point. |
 | =time_integral=                   | For states from a file and for a molecule with engines: the [[*The integral over real time][integral over real time]] of an inverted crossing. |
-| =level_average=                   | For one coordinate with a product that is bound: the rate over the [[*Check of a rate without an exact one][average over the levels]] for three =widths=. |
+| =known_rate=                      | For states from a file: where a rate comes from that is [[*A rate in place of the instanton][in place of the instanton]], and the row that the instanton had. |
+| =level_average=                   | For one coordinate with a product that is bound: the instanton rate over the [[*Check of a rate without an exact one][average over the levels]] for three =widths=. |
 | =coupled_levels=                  | For two or three coordinates with states that are not quadratic: the instanton beside a rate [[*Two or three coordinates from their levels][from the levels]], or why the levels give none. |
 | =state_sum=                       | For three atoms with states from potlibc: [[*Three atoms: the sum over the quantum states][the sum over the quantum states]], which is the rate of the row then. |
 
-CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. Two atoms with engines, three on a line, and states with =coupled_levels= have =ln_instanton_rate= after these. =git_sha= is last, and there is no wall time. A table with energies and temperatures has the columns of the rows at the energies and then those that only the averages have. An average has no =energy_kcal_mol=, a row at an energy has no =temperature_k=, and a cell without a value is empty.
+CSV has one line for each temperature with these columns in this order, after =system=, =command=, =model= and =modes=. The refusals are the columns =refusal_kind=, =refusal_reason= and =exact_refusal_reason=, and =warning= and =engine_calls= come after them. Two atoms with engines, three on a line, and states with =coupled_levels= or =known_rate= have =ln_instanton_rate= after these. =git_sha= is last, and there is no wall time. A table with energies and temperatures has the columns of the rows at the energies and then those that only the averages have. An average has no =energy_kcal_mol=, a row at an energy has no =temperature_k=, and a cell without a value is empty.
 
 ** The error of a rate
 =ln_rate_error= has two parts: how well the instanton equations are solved, and how far the instanton is from the exact golden-rule rate. In the example the first part is $6 \times 10^{-9}$ and the second one 0.009.
@@ -1515,6 +1516,7 @@ CSV has one line for each temperature with these columns in this order, after =s
 | Quadratic states with =harmonic_ratio_to_exact=                        | The numerical error plus the logarithm of this ratio                                        |
 | An [[*The integral over real time][integral over real time]], or [[*Error bar of several wells][several wells]] | An estimate of the distance, and at least the distance to =exact_rate_per_s= in the row |
 | Two or three coordinates with a rate [[*Two or three coordinates from their levels][from the levels]] | The error of that rate, which is the exact one within it |
+| A [[*A rate in place of the instanton][rate in place of the instanton]]                                | The numerical error of the exact rate, what the correlation function still has where its first pass ends, or $\ln 1.1$ plus the spread of the three averages over the levels |
 | Other states with several coordinates and one well                     | The numerical error plus an [[*Estimate without an exact rate][estimate]] of the distance. =warning= says so and names the largest part |
 | Several coordinates and one well where a part of this estimate is missing | Null, and the row is =approximate= |
 | A bath, or one coordinate, without an exact rate                        | The numerical error alone. =warning= says so, and the instanton can be further off than that |
@@ -2847,7 +2849,22 @@ For all other states the command takes the straight line, in mass-weighted coord
 
 The ratio on the line is a part of =ln_rate_error= with [[*Error bar of several wells][several wells]] and in the [[*Estimate without an exact rate][estimate]] for one well. =status= is =approximate= when this ratio is more than a factor of 1.35 away from one, and a =warning= names the ratio from a factor of 1.1. The limit is below the 1.5 of an exact rate because coupled coordinates add an error of their own, which the line does not see. With strong coupling between the coordinates the line finds only about half of the wrong rates and also marks some right ones.
 
-When the integral or the line that a row needs gives no ratio, =status= is =approximate= and the =warning= says why. A path of the normal regime that changes the state at least one quantum above the bottom of the well needs no ratio, unless it rests in the product. The ratio is a check and not a correction, so the command does not multiply the rate by it.
+When the integral or the line that a row needs gives no ratio, =status= is =approximate= and the =warning= says why. A path of the normal regime that changes the state at least one quantum above the bottom of the well needs no ratio, unless it rests in the product. The ratio on a line is a check and not a correction, so the command does not multiply the rate by it.
+
+** A rate in place of the instanton
+For some states the command knows a better rate than the instanton. It is then the rate of the row, with =status= =ok=, and =known_rate= has its =source= and, as =instanton=, the rate, error, =status= and =warning= of the instanton. The path, the action and the ratios of the checks in the row belong to the instanton. CSV has the rate of the instanton as =ln_instanton_rate=.
+
+| =source=           | States                                                                                  | Rate                                                         |
+|--------------------+-----------------------------------------------------------------------------------------+--------------------------------------------------------------|
+| =one-coordinate=   | Only one coordinate differs between the states, with a product that is open on one side | [[*The exact rate][The exact rate]] in this coordinate       |
+| =quadratic-states= | Both quadratic, a constant coupling, any number of coordinates                          | The integral of the correlation function over its first pass |
+| =levels=           | Only one coordinate differs between the states, with a product that is bound            | The average over the levels with the middle width            |
+
+A coordinate does not differ when its energy is the same in both states and it is in no term together with another coordinate and not in the coupling. It cancels in the rate. The integral over the first pass is taken only when the function dies out within half a period of the slowest vibration. The average over the levels takes the place of the instanton only when its three widths agree within a factor of 1.1 and the instanton is outside its error, which is $\ln 1.1$ plus the spread of the three. The average can be that far from the rate of the first pass, and a closer instanton is often the better one of the two. Where [[*Two or three coordinates from their levels][the levels of two or three coordinates]] give a rate, the row has that one and not the average.
+
+The last two sources end with the first pass. When a barrier closes the product, such a row is =approximate= and has the =warning= about the barrier, like the instanton. A row whose instanton is refused stays refused. With one coordinate and an exact rate =rate_per_s= stays the instanton, because =exact_rate_per_s= is next to it.
+
+For a crossing 0.05 quanta above the bottom of a well in two coordinates, one of which takes no part, the instanton at 300 K is 9.1 times too high, and the row has the exact rate. A [[file:any-coupling-command.org][rate at any coupling]] goes on from the instanton in all these rows, because the limit of strong coupling has the same path.
 
 ** Estimate without an exact rate
 This is for an instanton in several coordinates with states that are not quadratic, where the levels give no rate. Beside a rate from the levels it is in =ln_instanton_rate_error= and =instanton_warning=. When the reactant has one well and the rate is that of one path, =ln_rate_error= has three parts next to the numerical error, and they are added:

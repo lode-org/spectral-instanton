@@ -628,6 +628,20 @@ impl Correlation {
         self.log_integral_to(s, start, end, true)
     }
 
+    /// [`Self::log_first_pass`] with an estimate of its error, when [`Self::passes_once`].
+    ///
+    /// What the function still has at the end decays at least as slowly as at the start, so the
+    /// first decay times this value is about what the integral leaves out.
+    pub fn first_pass_once(&self) -> Option<(f64, f64)> {
+        let (s, start, end) = self
+            .first_pass()
+            .filter(|(_, start, end)| *end <= start.half)?;
+        let log = self.log_integral_to(s, start, end, true)?;
+        let decay = start.log + 0.5 * ln_certified(2.0 * PI) - ln_certified(start.width);
+        let left = self.modulus(s, start, end) * exp_certified(decay - log);
+        Some((log, left + CONVERGED))
+    }
+
     /// Whether the first pass is over within half a period of the slowest vibration. Otherwise the
     /// function has come back in it, and [`Self::log_first_pass`] has more than one passage.
     pub fn passes_once(&self) -> bool {

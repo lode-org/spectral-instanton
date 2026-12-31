@@ -27,6 +27,7 @@ mod flat_seam;
 mod fourth_order;
 mod harmonic_orders;
 mod input_range;
+mod known_rate;
 mod line_check;
 mod line_integral;
 mod line_paths;
@@ -78,6 +79,7 @@ pub use diabatic::{BranchRecord, CrossingSummary, PathRecord, StatesSummary, Wel
 pub use fixed_energy::EnergyRecord;
 pub use lowest_levels::{SharpLevel, SmoothPart};
 use fixed_energy::FixedEnergy;
+use known_rate::KnownRate;
 pub use molecule::{
     ChannelRecord, EngineConfig, LevelMeanRecord, MoleculeSummary, StatesSource,
     StraightLevelsRecord, SurfaceFitRecord, SurfacesConfig,
@@ -792,8 +794,11 @@ pub struct GoldenRecord {
     /// Where it has a rate, that is the rate of the row.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_sum: Option<StateSumRecord>,
-    /// For states in one coordinate whose product is bound, the rate over the average over its
-    /// levels.
+    /// Where the rate of the row comes from, when it is better than the instanton.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub known_rate: Option<KnownRateRecord>,
+    /// For states in one coordinate whose product is bound, the instanton rate over the average
+    /// over its levels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level_average: Option<LevelAverage>,
     /// For states in two or three coupled coordinates, the rate from the levels of both. Where it
@@ -840,6 +845,17 @@ impl GoldenRecord {
     }
 }
 
+/// A rate that takes the place of the instanton, because it is known for the states of a file.
+#[derive(Clone, Debug, Serialize)]
+pub struct KnownRateRecord {
+    /// `one-coordinate` for the exact rate in the only coordinate that differs between the states,
+    /// `quadratic-states` for the integral of the correlation function over its first pass, and
+    /// `levels` for the average over the levels of a bound product.
+    pub source: &'static str,
+    /// The path and the other numbers of the row belong to it.
+    pub instanton: InstantonRecord,
+}
+
 /// The sum over quantum states in a row, or why it has none.
 #[derive(Clone, Debug, Serialize)]
 pub struct StateSumRecord {
@@ -852,7 +868,7 @@ pub struct StateSumRecord {
     pub instanton: Option<InstantonRecord>,
 }
 
-/// What a row without the sum has.
+/// What a row has without the rate that takes its place.
 #[derive(Clone, Debug, Serialize)]
 pub struct InstantonRecord {
     pub status: &'static str,
@@ -864,6 +880,46 @@ pub struct InstantonRecord {
 }
 
 impl GoldenRecord {
+    fn instanton(&self) -> InstantonRecord {
+        InstantonRecord {
+            status: self.status,
+            rate_per_s: self.rate_per_s,
+            ln_rate: self.ln_rate,
+            ln_rate_error: self.ln_rate_error,
+            warning: self.warning.clone(),
+            refusal: self.refusal.clone(),
+        }
+    }
+
+    /// Puts a rate that is known in the place of the instanton. `closed` says why neither of
+    /// them is the rate into a product that a barrier closes, and `further` is about both too.
+    fn with_known_rate(
+        self,
+        known: KnownRate,
+        closed: Option<String>,
+        further: Option<String>,
+    ) -> Self {
+        let rate = exp_certified(known.ln_rate);
+        Self {
+            status: match closed {
+                None => "ok",
+                Some(_) => "approximate",
+            },
+            rate_per_s: Some(rate),
+            ln_rate: Some(known.ln_rate),
+            ln_rate_error: closed.is_none().then_some(known.error),
+            target_met: self.target_met.map(|_| true),
+            ratio_to_classical: self.classical_rate_per_s.map(|classical| rate / classical),
+            warning: joined(closed.into_iter().chain(further)),
+            known_rate: Some(KnownRateRecord {
+                source: known.source,
+                instanton: self.instanton(),
+            }),
+            ..self
+        }
+        .with_a_number()
+    }
+
     /// Puts the sum over quantum states in the place of the instanton. A sum without a rate
     /// leaves the row as it is. A rate with the warning of a wide bend of the reactant has no
     /// error. One of `light` atoms over the harmonic partition function of the reactant is not sure
@@ -921,14 +977,7 @@ impl GoldenRecord {
             state_sum: Some(StateSumRecord {
                 sum: Some(sum),
                 refusal: None,
-                instanton: Some(InstantonRecord {
-                    status: self.status,
-                    rate_per_s: self.rate_per_s,
-                    ln_rate: self.ln_rate,
-                    ln_rate_error: self.ln_rate_error,
-                    warning: self.warning,
-                    refusal: self.refusal,
-                }),
+                instanton: Some(self.instanton()),
             }),
             wall_seconds,
             ..self
@@ -1231,6 +1280,7 @@ fn row(model: &SpinBoson, temperature: f64, coupling: f64) -> GoldenRecord {
         target_met: None,
         reach: None,
         state_sum: None,
+        known_rate: None,
         level_average: None,
         coupled_levels: None,
         wall_seconds: started.elapsed().as_secs_f64(),
@@ -1456,10 +1506,15 @@ impl Table {
                     _ => None,
                 }
             };
-            if records.iter().any(|row| beside(row).is_some()) {
+            let any_known = records.iter().any(|row| row.known_rate.is_some());
+            if any_known || records.iter().any(|row| beside(row).is_some()) {
                 table.columns.push("ln_instanton_rate");
                 for (cells, record) in table.rows.iter_mut().zip(records) {
-                    cells.push(optional(beside(record).flatten()));
+                    let instanton = match &record.known_rate {
+                        Some(known) => known.instanton.ln_rate,
+                        None => beside(record).unwrap_or(record.ln_rate.filter(|_| any_known)),
+                    };
+                    cells.push(optional(instanton));
                 }
             }
         }

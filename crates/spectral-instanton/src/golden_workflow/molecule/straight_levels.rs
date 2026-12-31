@@ -451,6 +451,7 @@ impl Region {
             }
             *scan = found;
         }
+        require_opening(scans[1][steps])?;
         let along = |state: usize, x: f64| {
             let place = ((x - ends[0]) / step).clamp(0.0, steps as f64 - 1e-9);
             let (i, part) = (place as usize, place.fract());
@@ -713,6 +714,18 @@ fn ln_of_turn(places: [f64; 4], values: [f64; 4]) -> f64 {
         weight * exp_certified(x + value - (x - last).max(0.0))
     });
     ln_certified(sum.sum())
+}
+
+/// The first decay of the integral is a rate when every level of the reactant can leave the
+/// molecule, so `opening`, the energy of the product apart, is below the minimum of the reactant.
+fn require_opening(opening: f64) -> Result<(), SiError> {
+    match opening < 0.0 {
+        true => Ok(()),
+        false => Err(SiError::value(
+            "the product comes apart above the minimum of the reactant only, so the lowest levels \
+             have no rate",
+        )),
+    }
 }
 
 /// Squares of the overlaps of the first `used` levels of the reactant with those of the product.
@@ -996,6 +1009,18 @@ impl Molecule {
         is_line(&self.minimum) && is_line(&self.crossing)
     }
 
+    /// A product with a minimum has separate levels, and the molecule comes back from them.
+    fn require_free_product(&self, engines: &Engines) -> Result<(), SiError> {
+        let masses = coordinate_masses(&self.masses_amu);
+        match engines.product_holds(&self.crossing, &masses, &mut Cost::default()) {
+            true => Err(SiError::value(
+                "the product holds the molecule, so its levels are separate and the molecule comes \
+                 back",
+            )),
+            false => Ok(()),
+        }
+    }
+
     fn levels_on(
         &self,
         engines: &Engines,
@@ -1003,6 +1028,7 @@ impl Molecule {
         [mut minimum, mut crossing]: [[f64; 2]; 2],
         betas: &[f64],
     ) -> Result<StraightLevels, SiError> {
+        self.require_free_product(engines)?;
         let mut axis = axis;
         let longer = [0, 1].map(|i| (crossing[i] - minimum[i]).abs());
         if longer[1] > longer[0] {

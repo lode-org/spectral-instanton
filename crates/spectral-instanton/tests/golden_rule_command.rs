@@ -958,7 +958,12 @@ fn the_error_at_a_fixed_energy_has_the_exact_rate_at_the_thermal_width() {
         let error = number(row, "ln_error");
         let ratios = values(row, "ratios_to_exact");
         let distance = ratios[0].ln().abs();
-        assert!(distance <= error && error < distance + 0.15, "{row:#}");
+        // The crossing point overlaps with its two images, where a hydrogen atom is 0.32 bohr away.
+        let overlap = 0.24;
+        assert!(
+            distance <= error && error < distance + overlap + 0.15,
+            "{row:#}"
+        );
         let most = ratios
             .iter()
             .fold(0.0, |most, ratio: &f64| ratio.ln().abs().max(most));

@@ -1238,7 +1238,7 @@ pub(super) struct Molecule {
     /// From the crossing point to the image that adds a well, and to the nearest one that would add
     /// one if it were the same crossing point. `None` also where a vibration there curves down.
     images: [Option<WayToImage>; 2],
-    /// The images so close to the crossing point that it overlaps with them, and that count.
+    /// The images that count as other crossing points and that this one can overlap with.
     close: Vec<CloseImage>,
     /// Whether an energy contains the rotation.
     rotates: bool,
@@ -2040,13 +2040,17 @@ impl Molecule {
             modes.map(|(step, seam)| WayToImage::new(step, &masses, seam.modes()))
         });
         let split = RigidSplit::new(&crossing, &masses, true)?;
-        let close = crossings.close_images.iter().map(|step| {
+        let near = crossings.close_images.iter().map(|step| (step, false));
+        let far = crossings.far_images.iter().map(|step| (step, true));
+        let close = near.chain(far).map(|(step, is_far)| {
             let State {
                 energy,
                 gradient,
                 hessian,
             } = &crossed[0];
-            CloseImage::new(step, &masses, &split, *energy, gradient, hessian)
+            let mut image = CloseImage::new(step, &masses, &split, *energy, gradient, hessian);
+            image.is_far = is_far;
+            image
         });
         let close = close.collect();
         let mut molecule = Self {
@@ -2614,22 +2618,29 @@ impl Molecule {
             ));
         }
         if let Some(overlap) = close_crossings::overlap(&self.close, beta) {
-            let away = self.close.iter().map(|image| image.away);
-            let away = away.fold(f64::INFINITY, f64::min);
+            let away = overlap.away;
+            let [why, kind, together] = if overlap.is_far {
+                ["", "zero-point ", ". They overlap, and the error has that"]
+            } else {
+                let why = ", because no force leads to the middle between them";
+                [why, "", ""]
+            };
             let widths = overlap.widths.map_or_else(
                 || "the width of the vibration between them is not known".to_string(),
                 |widths| {
-                    format!("that is {widths:.1} times the width of the vibration between them")
+                    format!(
+                        "that is {widths:.1} times the width of the {kind}vibration between them"
+                    )
                 },
             );
             let what = if overlap.is_open {
                 ". So close to each other they do not simply add, and the error has that"
             } else {
-                ""
+                together
             };
             warnings.push(format!(
-                "an image of the crossing point is {away:.2} bohr away and counts as another one, \
-                 because no force leads to the middle between them, and {widths}{what}"
+                "an image of the crossing point is {away:.2} bohr away and counts as another \
+                 one{why}, and {widths}{what}"
             ));
         }
         warnings
@@ -8097,7 +8108,7 @@ mod tests {
             (1.26, "approximate", false),
             (1.3, "approximate", true),
         ] {
-            let mut molecule = pyramid([LIGHT, HEAVY, HEAVY], false);
+            let mut molecule = alone(pyramid([LIGHT, HEAVY, HEAVY], false));
             let along = molecule.crossed[1].gradient.clone();
             curve_down(&mut molecule.crossed[1], &along, curvature);
             let row = molecule.thermal_row(300.0, 1e-4);
@@ -10304,8 +10315,16 @@ mod tests {
         .unwrap()
     }
 
+    /// A light atom of the pyramid is 0.32 bohr from its place in an image of the crossing point,
+    /// and the two overlap. This leaves out what that adds to the error and to the warning.
+    fn alone(mut molecule: Molecule) -> Molecule {
+        assert!(molecule.close.iter().all(|image| image.is_far));
+        molecule.close.clear();
+        molecule
+    }
+
     pub(super) fn in_opposite_orders() -> Molecule {
-        engines_of(soft_product)
+        alone(engines_of(soft_product))
     }
 
     /// The path itself has an error of about 1e-6 at 2000 K. Files have no such error, and neither
@@ -10332,7 +10351,8 @@ mod tests {
         assert!(warning.contains(orders), "{warning}");
         assert!(warning.contains("is at least 0.5"), "{warning}");
 
-        for molecule in [soft_product(), engines_of(|| pyramid([LIGHT; 3], false))] {
+        let others = [soft_product(), engines_of(|| pyramid([LIGHT; 3], false))];
+        for molecule in others.map(alone) {
             let row = molecule.thermal_row(4_000.0, 1e-4);
             assert!(
                 row.ln_rate_error.unwrap() < CHOICE_OF_PATH,
@@ -10530,7 +10550,7 @@ mod tests {
     /// differ.
     #[test]
     fn a_rate_far_from_its_integral_over_the_time_has_a_warning() {
-        let row = |kelvin: f64| pyramid([LIGHT; 3], false).thermal_row(kelvin, 1e-4);
+        let row = |kelvin: f64| alone(pyramid([LIGHT; 3], false)).thermal_row(kelvin, 1e-4);
         let cold = row(100.0).warning.unwrap();
         assert!(cold.contains("comes back"), "{cold}");
         assert!(
@@ -10551,7 +10571,7 @@ mod tests {
     fn a_bend_without_a_force_brings_back_a_product_that_holds_together() {
         let bent = |wall: f64| bent_product(|step| pulled(step, 0.3, -0.12), 0.0, wall);
         let molecule = |wall: f64, engines: bool| {
-            let mut molecule = pyramid([LIGHT; 3], true);
+            let mut molecule = alone(pyramid([LIGHT; 3], true));
             let product = RefCell::new(RgpotGate::new(bent(wall)));
             molecule.crossed[1] = State::of_engine(&product, &molecule.crossing).unwrap();
             if engines {
@@ -10985,7 +11005,7 @@ mod tests {
 
     #[test]
     fn an_image_that_can_be_a_second_crossing_has_a_warning() {
-        let mut molecule = pyramid([LIGHT; 3], false);
+        let mut molecule = alone(pyramid([LIGHT; 3], false));
         assert!(molecule.crossings.open_images.is_empty());
         let certain = molecule.thermal_row(8_000.0, 1e-4);
         assert!(!certain

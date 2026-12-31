@@ -281,7 +281,10 @@ pub struct Crossings {
     /// The ways from the crossing point to the images that are so close to it that the distance
     /// alone would make them the same one, and that count as others.
     pub close_images: Vec<Vec<f64>>,
-    /// The rearrangements of the minimum that lead to them.
+    /// The ways to all other images that the same well reaches, which are others by the distance
+    /// alone. A light atom can still be at both.
+    pub far_images: Vec<Vec<f64>>,
+    /// The rearrangements of the minimum that lead to [`Self::close_images`].
     pub apart: Vec<Rearrangement>,
     /// Set when the minimum may be one without the symmetry that the count is for: the largest
     /// energy of an image that adds a crossing, on the harmonic surface of the minimum, in
@@ -613,6 +616,9 @@ pub fn equivalent_crossings(
     {
         found[*kind].certain += 1;
     }
+    let far = images.iter().map(|(operation, ..)| pair(operation));
+    let far = far.filter(|(_, away, _)| *away >= 2.0 * SAME_PLACE);
+    let far_images = far.map(|(_, _, step)| step).collect();
     let is_kept = |operation: &Rearrangement| kept.iter().any(|(own, _)| own == operation);
     let mut same: Vec<Rearrangement> = Vec::new();
     let mut shared: Option<SharedImage> = None;
@@ -655,6 +661,7 @@ pub fn equivalent_crossings(
         kinds: found,
         open_images,
         close_images,
+        far_images,
         undecided_minimum: (energy >= DOUBTFUL_WELL).then_some(energy),
         links: links_between(&kept, well),
         wells: wells(&same, kept.iter().map(|(operation, _)| operation)),

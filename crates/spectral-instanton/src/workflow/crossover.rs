@@ -21,7 +21,7 @@ use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
 use crate::loose_modes::LooseModes;
 use crate::rotation::angle_slope;
-use crate::uniform_rate::straight::{may_be_soft, OverBend, StraightFamily};
+use crate::uniform_rate::straight::{may_be_soft, OverBend, SoftBend, StraightFamily};
 use crate::uniform_rate::{crossover_beta_of, growth_at_a_meeting, known_saddle, SolvedOrbit};
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
@@ -180,6 +180,9 @@ pub struct UniformSummary {
     /// Why a bend that is too soft for a harmonic one has no `over_bend`.
     #[serde(skip)]
     pub(super) too_soft: Option<String>,
+    /// Why it is not known whether the bend is too soft for a harmonic one.
+    #[serde(skip)]
+    pub(super) unknown_bend: Option<String>,
     /// The orbit of the row, where it has one.
     #[serde(skip)]
     pub own: Option<OwnOrbit>,
@@ -701,30 +704,26 @@ pub(super) fn add_uniform<P: Pes>(
     let allows_soft: Vec<bool> = (report.results.iter())
         .map(|row| may_have_soft_bend(row, beta_of(row) / beta_c))
         .collect();
-    let mut too_soft = None;
-    let straight = (looks_at_bends(config) && allows_soft.contains(&true))
-        .then(|| {
-            let (straight, calls) = counted(pes, monitor, |pes| {
-                StraightFamily::where_soft(pes, system, &modes, &options)
-            });
-            summary.count(calls);
-            straight.transpose()
-        })
-        .flatten();
-    let mut straight = match straight {
-        Some(Ok(straight)) => {
-            summary.list(straight.family());
-            summary.refusal = None;
-            let mut orbits = Neighbours::default();
-            orbits.add(straight.family(), false);
-            Some((straight, orbits))
+    let (mut too_soft, mut unknown_bend) = (None, None);
+    let mut straight = None;
+    if looks_at_bends(config) && allows_soft.contains(&true) {
+        let (bend, calls) = counted(pes, monitor, |pes| {
+            StraightFamily::where_soft(pes, system, &modes, &options)
+        });
+        summary.count(calls);
+        match bend {
+            Ok(SoftBend::Harmonic) => {}
+            Err(error) => unknown_bend = Some(error.to_string()),
+            Ok(SoftBend::Refused(error)) => too_soft = Some(error.to_string()),
+            Ok(SoftBend::Soft(family)) => {
+                summary.list(family.family());
+                summary.refusal = None;
+                let mut orbits = Neighbours::default();
+                orbits.add(family.family(), false);
+                straight = Some((family, orbits));
+            }
         }
-        Some(Err(error)) => {
-            too_soft = Some(error.to_string());
-            None
-        }
-        None => None,
-    };
+    }
     let mut closer: Option<Option<CrossoverFamily>> = None;
     for (at, (row, mut orbit)) in report.results.iter_mut().zip(orbits).enumerate() {
         let beta = beta_of(row);
@@ -950,6 +949,7 @@ pub(super) fn add_uniform<P: Pes>(
             uniform.shared = shared;
             uniform.force_jump = force_jump;
             uniform.too_soft = left_soft;
+            uniform.unknown_bend = unknown_bend.clone().filter(|_| allows_soft[at]);
         }
     }
     // Behind every rate, so that none depends on it on a surface that learns.
@@ -1208,7 +1208,11 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     let of_soft_modes = (!is_soft)
         .then(|| soft_mode_warning(config, row, counts))
         .flatten();
-    let warnings = [determinant_warning(row), of_soft_modes];
+    let warnings = [
+        determinant_warning(row),
+        of_soft_modes,
+        unknown_bend_warning(row),
+    ];
     let warnings: Vec<String> = warnings.into_iter().flatten().collect();
     row.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
     charge_soft_modes(row);
@@ -2050,6 +2054,21 @@ fn warning_at_rest(config: &WorkflowConfig, row: &RateRecord) -> Option<String> 
     })
 }
 
+/// The check for a soft bend next to the crossover failed, and the rate is not integrated
+/// over the bend along its orbit.
+fn unknown_bend_warning(row: &RateRecord) -> Option<String> {
+    let recommended = row.recommended.as_ref()?;
+    let along_orbit = matches!(
+        recommended.formula,
+        Formula::BendIntegrated | Formula::BendIntegratedFromReactantLevel
+    );
+    let reason = (row.uniform.as_ref()?.unknown_bend.as_ref()).filter(|_| !along_orbit)?;
+    Some(format!(
+        "whether the bend is too soft for a harmonic one next to the crossover temperature is \
+         not known, and the bar has nothing for that: {reason}"
+    ))
+}
+
 /// The row has a rate of another determinant than the one that was asked for.
 fn determinant_warning(row: &RateRecord) -> Option<String> {
     let reason = row.evaluations.determinant_fallback.as_ref()?;
@@ -2559,6 +2578,34 @@ pub(in crate::workflow) mod tests {
             assert_eq!(best.bar, None);
             assert!(!best.reason.contains("the bar contains"), "{}", best.reason);
         }
+    }
+
+    #[test]
+    fn a_row_says_that_the_check_for_a_soft_bend_failed() {
+        let config = turning();
+        let warning = |formula, unknown: Option<&str>| {
+            let mut row = row(80.0, 78.0);
+            if formula != Formula::BendIntegrated {
+                row.bend = None;
+            }
+            row.uniform = Some(UniformSummary {
+                unknown_bend: unknown.map(str::to_string),
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(best(formula, 80.0));
+            settle(&config, &mut row);
+            row.warning.unwrap_or_default()
+        };
+        for formula in [Formula::Uniform, Formula::Plain] {
+            let found = warning(formula, Some("no orbits"));
+            assert!(
+                found.contains("is not known") && found.contains("no orbits"),
+                "{found}"
+            );
+            assert!(!warning(formula, None).contains("is not known"));
+        }
+        let along = warning(Formula::BendIntegrated, Some("no orbits"));
+        assert!(!along.contains("is not known"), "{along}");
     }
 
     #[test]

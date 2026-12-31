@@ -585,12 +585,28 @@ across the path, \(\omega\) the frequency over the barrier and \(F\) the uniform
 formula above.
 
 **The shape at a bend.** \(A(z)\) and \(h_0(z)\) come from orbits with the mean of the
-bend held at \(z\), at \(\rho=1.22\) and 1.36. Their action
-\(S(z)\) gives \(\Delta S(z)=\beta V(z)-S(z)\) and with it \(A(z)\). Their prefactor
-over that of the bent molecule at rest gives \(h_0(z)\). Both enter as the change
-against the straight orbit on the same ring, so that most of the error of the ring
-drops out. The change is taken at five bends, as a polynomial in \(z^2\), and is
-carried on in a line to other temperatures.
+bend held at \(z\). Here \(\rho\) counts from the crossover of the bent molecule
+itself: its orbit at \(\rho=1.22\) and 1.36 has the imaginary time
+\(\rho\beta_c\,\omega(0)/\omega(z)\), which is shorter where the bend makes the barrier
+thinner. Their action \(S(z)\) gives \(\Delta S(z)=\beta V(z)-S(z)\) and with it
+\(A(z)\). Their prefactor over that of the bent molecule at rest gives \(h_0(z)\). Both
+enter as the change against the straight orbit on the same ring, so that most of the
+error of the ring drops out. The change is taken at five bends, as a polynomial in
+\(z^2\), and is carried on in a line in \(\rho\) from there, on top of the shape of the
+straight orbits at the same \(\rho\). A strongly bent molecule can so be below its own
+crossover, with the shape of its orbits, where the straight one is above its own.
+
+With orbits of the straight molecule's imaginary time in place of these, the shape at a
+strong bend belongs to another distance from the crossover. On a barrier that a bend
+makes thinner \(\ln\kappa\) then comes out up to 2.7 too high just above the crossover.
+
+**Stiffer motions above the crossover.** Where \(h_0(z)<0\), the factor
+\(e^{\delta h_0}\) outside the integral over the energies grows without a limit with the
+distance above the crossover, also that of the orbit that runs twice. A strong bend
+that makes the barrier thicker is far above its own crossover, so its weight would grow
+with the bend. The form with the factor under the integral fades there. For a bend with
+\(h_0(z)\) below zero and below that of the straight molecule the rate is the smaller of
+the two, and what the two forms differ by for the straight molecule stays in it.
 
 **Its error.** The bar of the shift is a sum of what \(\ln\kappa\) changes by, each
 time integrated anew: with a radial rule of lower order, with one of the straight orbits
@@ -658,11 +674,22 @@ all orders, sampled, 1.91.
 
 **Test.** Six models of an atom and a rigid rotor with a threefold axis, whose barrier
 frequency rises or falls with the bend, have exact rates from close coupling at six
-temperatures from 0.91 to 2 times that of the crossover. With this formula forced on,
-the largest error of \(\ln\kappa\) is 0.23, and one of the 36 values lay outside its
-bar, by 0.005, when the bar did not have the last two parts yet. The formula with \(h\) and the integral over \(V\) alone is off by up to
-0.44, with 12 values outside. Where \(\omega\) hardly changes with the bend, the usual
+temperatures from 0.91 to 2 times that of the crossover. None of these bends is soft
+on the orbit, so `rate` takes the usual formula for them. With this one forced on, 14 of
+the 36 rows have a value of it, off by 0.15 at most and all inside their bars. It
+refuses the other 22, all of them where the frequency changes strongly with the bend:
+the orbits of the bent molecules then give a shape for which the integral over the
+energies is not positive. The formula with \(h\) and the integral over \(V\) alone is
+off by up to 0.44, with 12 values outside. Where \(\omega\) hardly changes with the bend, the usual
 formula is the better one: 0.04 against 0.08 in the root mean square.
+
+On 400 models with a barrier of 15 to 40 kJ/mol, a bend that makes it thinner or thicker
+and a crossover between 130 and 178 K, drawn at random, 174 rows at 200 K have this
+formula and a bar. The root mean square error is 0.15 and the largest 0.38, and two exact
+rates lie outside the bar, by 0.03 and 0.01. Nearly all of them are above the rate, by 0.12
+in the middle. The second order of the barrier itself, which no crossover formula here has,
+is about \((\hbar\omega)^2/16Dk_BT\) for these barriers of height \(D\) and explains most
+of that.
 
 For NH\(_3^+\) + H\(_2\) at 300 K the rate agrees with the one from ring polymers well within
 its bar. Farther below the crossover, where the integral along the orbit takes over,

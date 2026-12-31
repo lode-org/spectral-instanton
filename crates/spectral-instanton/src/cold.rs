@@ -73,8 +73,8 @@ mod second_variation;
 
 use checkpoint::{
     checkpoint_path_ready, curvature_tag, determinant_from_tag, determinant_tag, fluctuation_tag,
-    grid_from_tag, grid_tag, open_ladder as open_sealed, replace_file, require_finite_stored,
-    route_from_tag, route_tag, seal_version,
+    grid_from_tag, grid_tag, may_lack_unstable_bar, open_ladder as open_sealed, replace_file,
+    require_finite_stored, require_stored_opt, route_from_tag, route_tag, seal_version,
 };
 #[cfg(test)]
 use checkpoint::{crc32, version_crc};
@@ -1091,10 +1091,14 @@ pub struct ColdRate {
     /// and on a rate read from a checkpoint. The error says why the measurement
     /// failed: `bar` then leaves out an error of unknown size.
     pub product_change: Option<Result<f64, String>>,
+    /// What the orbit's own unstable mode adds to the error that the time steps of the
+    /// determinant leave. `bar` contains it, `det_bar` does not, and the target does not
+    /// limit it. `None` where the mode responds no more than the others.
+    pub unstable_bar: Option<f64>,
     /// Estimate of what energies along the orbit that do not fit its gradients
     /// do to the action. `bar` contains it, and the target does not limit it.
     /// `None` where it is below one hundredth of the rest of `bar`, and on a
-    /// rate read from a checkpoint.
+    /// rate read from a checkpoint older than the field.
     pub energy_bar: Option<f64>,
     /// The noise of the forces that kept the orbit from the target, and the larger
     /// one that `orbit_bar` holds for it. `None` where the target stands, and on
@@ -1264,6 +1268,12 @@ impl ColdRate {
     /// the steps were scored.
     pub fn newton_history(&self) -> &[NewtonIterate] {
         &self.newton
+    }
+
+    /// `bar` without [`Self::unstable_bar`], which the target does not limit and
+    /// which decides nothing.
+    pub(crate) fn solver_bar(&self) -> f64 {
+        self.bar - self.unstable_bar.unwrap_or(0.0)
     }
 }
 
@@ -9441,14 +9451,15 @@ pub fn cold_ln_kappa_step_pair<P: HessianStepPair>(
 /// rounds outward. A total above the certification bar is
 /// [`FdJetRefusal::HessianStepBar`]. A non-finite input keeps the nearest
 /// magnitude, and a NaN bar is that same refusal. Two finite values whose
-/// gap overflows return [`NumericRefusal::UncertifiedRate`].
+/// gap overflows return [`NumericRefusal::UncertifiedRate`]. The certification
+/// bar does not limit [`ColdRate::unstable_bar`], which is added afterwards.
 fn step_pair_rate(fine: ColdRate, log_kappa_doubled: f64) -> Result<StepPairRate, SiError> {
     let step_bar = if fine.log_kappa.is_finite() && log_kappa_doubled.is_finite() {
         crate::bound::abs_diff(fine.log_kappa, log_kappa_doubled)?
     } else {
         (fine.log_kappa - log_kappa_doubled).abs()
     };
-    let bar = crate::bound::add_bar(fine.bar, step_bar);
+    let bar = crate::bound::add_bar(fine.solver_bar(), step_bar);
     let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
     if bar.is_nan() || bar > limit {
         return Err(SiError::fd_jet(FdJetRefusal::HessianStepBar {
@@ -9458,6 +9469,7 @@ fn step_pair_rate(fine: ColdRate, log_kappa_doubled: f64) -> Result<StepPairRate
             limit,
         }));
     }
+    let bar = (fine.unstable_bar).map_or(bar, |own| crate::bound::add_bar(bar, own));
     Ok(StepPairRate {
         rate: ColdRate { bar, ..fine },
         log_kappa_doubled_step: log_kappa_doubled,
@@ -14383,6 +14395,7 @@ fn finish_hill_rate(
         // is reported as `ColdSecantRate::hill_tail`.
         continuum_estimate: None,
         product_change: None,
+        unstable_bar: None,
         energy_bar: None,
         force_noise: orbit.force_noise,
         measured_noise: orbit.measured_noise,
@@ -15373,6 +15386,7 @@ fn finish_with_hill<P: Pes>(
         det_bar,
         continuum_estimate,
         noise_bar,
+        unstable_bar,
         det_products,
         det_levels,
         det_panels,
@@ -15502,6 +15516,7 @@ fn finish_with_hill<P: Pes>(
                 det.bar,
                 Some(det.continuum_estimate),
                 det.noise,
+                det.unstable_mode,
                 det.products,
                 det.levels,
                 det.coarse_steps,
@@ -15524,6 +15539,7 @@ fn finish_with_hill<P: Pes>(
                 det.raw,
                 det.estimate,
                 None,
+                0.0,
                 0.0,
                 det.products,
                 det.levels,
@@ -15764,14 +15780,19 @@ fn finish_with_hill<P: Pes>(
         .and_then(|forces| forces.checked_add(link_forces))
         .ok_or_else(|| SiError::runtime("the force count overflowed"))?;
     // The limit above is on what the solver can reduce.
+    let unstable_bar = (unstable_bar > 0.0).then_some(unstable_bar);
     let energy_bar = energy_fit::charge(beta * mismatch, bar);
-    let bar = energy_bar.map_or(bar, |charge| crate::bound::add_bar(bar, charge));
+    let bar = [unstable_bar, energy_bar]
+        .into_iter()
+        .flatten()
+        .fold(bar, crate::bound::add_bar);
     let rate = ColdRate {
         log_kappa,
         bar,
         det_bar: split.det_bar,
         continuum_estimate,
         product_change,
+        unstable_bar,
         energy_bar,
         force_noise: *force_noise,
         measured_noise: *measured_noise,
@@ -16397,6 +16418,10 @@ pub fn cold_ladder_checkpoint<P: Pes>(
 /// Newton trace when the row is a rate. Later stations are solved by
 /// `route`, and the file is replaced after each new station. A stored or
 /// new refusal does not stop the ladder.
+///
+/// The bars of a file from before version 18 leave out [`ColdRate::unstable_bar`]. Where
+/// its rates come from [`ColdFluctuation::Shooting`], the stations from the first rate on
+/// are solved again, and the file is replaced as if they had not been stored.
 pub fn cold_ladder_resume<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -16409,7 +16434,12 @@ pub fn cold_ladder_resume<P: Pes>(
     checkpoint_path_ready(path)?;
     let bytes = fs::read(path)
         .map_err(|err| SiError::runtime(format!("read {}: {err}", path.display())))?;
-    let saved = decode_ladder(&bytes, model_digest, system, &options, route, betas)?;
+    let mut saved = decode_ladder(&bytes, model_digest, system, &options, route, betas)?;
+    let (version, _) = open_sealed(&bytes)?;
+    if version < LADDER_VERSION_UNSTABLE && may_lack_unstable_bar(&options) {
+        let first = saved.iter().position(Result::is_ok);
+        saved.truncate(first.unwrap_or(saved.len()));
+    }
     let done = saved.len();
     let mut out = Vec::with_capacity(betas.len());
     let mut previous: Option<(ColdRate, f64)> = None;
@@ -16801,24 +16831,32 @@ fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
 const LADDER_VERSION_CONTINUUM: u32 = 14;
 /// Ladder files whose rates carry [`ColdRate::linear`] too.
 const LADDER_VERSION_LINEAR: u32 = 16;
+/// Ladder files whose rates carry [`ColdRate::unstable_bar`] and [`ColdRate::energy_bar`]
+/// too. Every rate from [`ColdFluctuation::Shooting`] has a continuum estimate and is in
+/// such a file, so its bar in an older one is known to leave the first of them out.
+const LADDER_VERSION_UNSTABLE: u32 = 18;
 
 /// Version 10 adds the time map and the amplitude, and version 12 the bounds and
 /// residuals of a Dirichlet-to-Neumann record. A ladder that needs neither keeps
 /// version 9. Version 14 stores what version 12 stores and, after each rate,
-/// its continuum estimate, and version 16 also whether its orbit is straight.
-/// Versions 11, 13 and 15 are the prefix checkpoint of the `checkpoint` module.
+/// its continuum estimate, version 16 also whether its orbit is straight, and version
+/// 18 the parts of the bar that the target does not limit. A rate with an estimate needs
+/// version 18, and version 14 is only read.
+/// Versions 11, 13, 15 and 17 are the prefix checkpoint of the `checkpoint` module.
 fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
+    let itemised = |rate: &ColdRate| {
+        rate.continuum_estimate.is_some()
+            || rate.unstable_bar.is_some()
+            || rate.energy_bar.is_some()
+    };
+    if rows.iter().flatten().any(itemised) {
+        return LADDER_VERSION_UNSTABLE;
+    }
     if rows
         .iter()
         .any(|row| matches!(row, Ok(rate) if rate.linear.is_some()))
     {
         return LADDER_VERSION_LINEAR;
-    }
-    if rows
-        .iter()
-        .any(|row| matches!(row, Ok(rate) if rate.continuum_estimate.is_some()))
-    {
-        return LADDER_VERSION_CONTINUUM;
     }
     let panels = rows
         .iter()
@@ -17342,6 +17380,7 @@ fn read_rate(
         det_bar,
         continuum_estimate: None,
         product_change: None,
+        unstable_bar: None,
         energy_bar: None,
         force_noise: None,
         measured_noise: None,
@@ -21247,6 +21286,10 @@ fn encode_ladder(
                 if version >= LADDER_VERSION_LINEAR {
                     out.opt_flag(rate.linear);
                 }
+                if version >= LADDER_VERSION_UNSTABLE {
+                    out.opt_f64(rate.unstable_bar);
+                    out.opt_f64(rate.energy_bar);
+                }
             }
             Err(err) => {
                 out.u8(1);
@@ -21402,6 +21445,12 @@ fn decode_ladder(
                 }
                 if version >= LADDER_VERSION_LINEAR {
                     rate.linear = inp.opt_flag()?;
+                }
+                if version >= LADDER_VERSION_UNSTABLE {
+                    rate.unstable_bar = inp.opt_f64()?;
+                    require_stored_opt(rate.unstable_bar)?;
+                    rate.energy_bar = inp.opt_f64()?;
+                    require_stored_opt(rate.energy_bar)?;
                 }
                 rows.push(Ok(rate));
             }
@@ -23641,6 +23690,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`blank_rate`] with the estimate that every rate by shooting has.
+    fn blank_shooting_rate() -> ColdRate {
+        ColdRate {
+            continuum_estimate: Some(1e-9),
+            ..blank_rate()
+        }
+    }
+
     fn blank_rate() -> ColdRate {
         ColdRate {
             log_kappa: 1.25,
@@ -23648,6 +23705,7 @@ pub(crate) mod tests {
             det_bar: 1e-8,
             continuum_estimate: None,
             product_change: None,
+            unstable_bar: None,
             energy_bar: None,
             force_noise: None,
             measured_noise: None,
@@ -24111,27 +24169,41 @@ pub(crate) mod tests {
             [Ok(rate)] => assert_eq!(rate.dtn.as_ref(), Some(&expected)),
             other => panic!("{other:?}"),
         }
-        // A continuum estimate needs version 14, which keeps the panel record.
+        // A continuum estimate needs version 18, which keeps the panel record. The
+        // older versions lack its last fields.
         let mut separated = blank_rate();
         separated.continuum_estimate = Some(7.0e-9);
         separated.dtn = Some(panel_record());
         let bytes = sealed(separated)?;
-        assert_eq!(open_sealed(&bytes)?.0, 14);
-        match decode(&bytes)?.as_slice() {
-            [Ok(rate)] => {
-                assert_eq!(rate.continuum_estimate, Some(7.0e-9));
-                assert_eq!(rate.dtn, Some(panel_record()));
+        let (version, payload) = open_sealed(&bytes)?;
+        assert_eq!(version, 18);
+        for (version, missing) in [(18, 0), (16, 2), (14, 3)] {
+            let bytes = seal_version(version, &payload[..payload.len() - missing]);
+            match decode(&bytes)?.as_slice() {
+                [Ok(rate)] => {
+                    assert_eq!(rate.continuum_estimate, Some(7.0e-9));
+                    assert_eq!(rate.dtn, Some(panel_record()));
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
+        }
+        // It also keeps the parts of the bar that the target does not limit.
+        for (unstable_bar, energy_bar) in [(Some(3.0e-7), None), (None, Some(2.0e-7))] {
+            let mut itemised = blank_rate();
+            itemised.unstable_bar = unstable_bar;
+            itemised.energy_bar = energy_bar;
+            let bytes = sealed(itemised.clone())?;
+            assert_eq!(open_sealed(&bytes)?.0, 18);
+            assert!(same_rows(&decode(&bytes)?, &[Ok(itemised)]));
         }
         // Version 16 says whether the orbit is straight, and keeps the fields
         // before it.
-        for (linear, estimate) in [(true, None), (false, Some(7.0e-9))] {
+        for (linear, estimate, version) in [(true, None, 16), (false, Some(7.0e-9), 18)] {
             let mut turning = blank_rate();
             turning.linear = Some(linear);
             turning.continuum_estimate = estimate;
             let bytes = sealed(turning)?;
-            assert_eq!(open_sealed(&bytes)?.0, 16);
+            assert_eq!(open_sealed(&bytes)?.0, version);
             match decode(&bytes)?.as_slice() {
                 [Ok(rate)] => {
                     assert_eq!(rate.linear, Some(linear));
@@ -24240,7 +24312,7 @@ pub(crate) mod tests {
             ..ColdOptions::default()
         };
         let betas = [1.0];
-        let rows = vec![Ok(blank_rate())];
+        let rows = vec![Ok(blank_shooting_rate())];
         let sealed = seal_encoded(encode_ladder(
             b"det",
             &system,
@@ -24250,7 +24322,7 @@ pub(crate) mod tests {
             &rows,
         )?);
         let (version, _) = open_sealed(&sealed)?;
-        if version != 9 {
+        if version != 18 {
             return Err(SiError::runtime(format!(
                 "a determinant checkpoint was sealed as version {version}"
             )));
@@ -25749,7 +25821,7 @@ pub(crate) mod tests {
         };
         let mut options = ColdOptions::default();
         let betas = [0.01, 0.02, 0.03];
-        let mut stored = blank_rate();
+        let mut stored = blank_shooting_rate();
         stored.k_count = 0;
         stored.coeff.clear();
         for route in [ColdLadderRoute::BetaRecycled, ColdLadderRoute::BetaTangent] {
@@ -26420,9 +26492,9 @@ pub(crate) mod tests {
         let mut options = ColdOptions::default();
         let betas = [1.0, 2.0, 3.0];
         let rows = vec![
-            Ok(blank_rate()),
+            Ok(blank_shooting_rate()),
             Err(SiError::runtime("the middle rung is refused")),
-            Ok(blank_rate()),
+            Ok(blank_shooting_rate()),
         ];
         let path = std::env::temp_dir().join(format!("sicd-keep-{}", std::process::id()));
         let payload = encode_ladder(
@@ -26477,6 +26549,57 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The bars of a file from before version 18 leave out the orbit's own unstable mode.
+    /// Its rates by shooting are solved again, and those by panels never had that part.
+    #[test]
+    fn resume_solves_the_rates_of_an_older_file_again() -> Result<(), SiError> {
+        let masses = coupled_masses();
+        let x_ts = [0.0, 0.0];
+        let mut pes = CoupledWell::new(1.0);
+        let e_ts = pes.evaluate(&x_ts, 1, 2, 0).energy[0];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let betas = [beta_at_pre_codata(150.0), beta_at_pre_codata(100.0)];
+        let route = ColdLadderRoute::Independent;
+        let path = std::env::temp_dir().join(format!("sicd-older-{}", std::process::id()));
+        let mut resumed = |options: ColdOptions<'_>, rate: ColdRate, version: u32| {
+            let rows = [Err(SiError::runtime("the stored refusal")), Ok(rate)];
+            let (payload, _) = encode_ladder(b"older", &system, &options, route, &betas, &rows)?;
+            let missing = if version == 16 { 2 } else { 0 };
+            replace_file(
+                &path,
+                &seal_version(version, &payload[..payload.len() - missing]),
+            )?;
+            let resumed =
+                cold_ladder_resume(&mut pes, &system, options, &betas, route, &path, b"older")?;
+            let bytes = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
+            let _ = fs::remove_file(&path);
+            Ok::<_, SiError>((resumed, open_sealed(&bytes)?.0))
+        };
+        let mut old = blank_shooting_rate();
+        old.linear = Some(false);
+        let (rows, version) = resumed(ColdOptions::default(), old, 16)?;
+        let fresh = cold_ln_kappa(&mut CoupledWell::new(1.0), &system, betas[1])?;
+        assert!(fresh.unstable_bar.is_some());
+        let refused = Err(SiError::runtime("the stored refusal"));
+        assert!(same_rows(&rows, &[refused.clone(), Ok(fresh)]), "{rows:?}");
+        assert_eq!(version, 18);
+
+        let panels = ColdOptions {
+            fluctuation: ColdFluctuation::DtnPanels,
+            ..ColdOptions::default()
+        };
+        let (rows, version) = resumed(panels, blank_rate(), 9)?;
+        assert!(same_rows(&rows, &[refused, Ok(blank_rate())]), "{rows:?}");
+        assert_eq!(version, 9);
+        Ok(())
+    }
+
     /// A new refusal is written before the next station is solved.
     #[test]
     fn resume_rewrites_the_checkpoint_after_a_refused_rung() -> Result<(), SiError> {
@@ -26494,7 +26617,7 @@ pub(crate) mod tests {
         let mut options = ColdOptions::default();
         let betas = [1.0, f64::NAN, f64::NAN];
         let path = std::env::temp_dir().join(format!("sicd-rewrite-{}", std::process::id()));
-        let first = vec![Ok(blank_rate())];
+        let first = vec![Ok(blank_shooting_rate())];
         let payload = encode_ladder(
             b"rewrite",
             &system,
@@ -27172,6 +27295,7 @@ pub(crate) mod tests {
             det_bar: 0.0,
             continuum_estimate: None,
             product_change: None,
+            unstable_bar: None,
             energy_bar: None,
             force_noise: None,
             measured_noise: None,
@@ -30134,7 +30258,7 @@ pub(crate) mod tests {
             default_distance < 1.0e-7,
             "default distance {default_distance}"
         );
-        assert!(default.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!(default.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
 
         let strict = proton_rate_at(450.0, None);
         let strict_distance = (strict.log_kappa - reference).abs();
@@ -30383,7 +30507,7 @@ pub(crate) mod tests {
             "step {:e} error {error:e}",
             pair.step_bar
         );
-        assert!(pair.rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!(pair.rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         let doubled = (pair.log_kappa_doubled_step - exact.log_kappa).abs();
         assert!(doubled > 3.0 * error, "doubled {doubled:e} error {error:e}");
         match proton_step_pair(2e-2) {
@@ -30402,6 +30526,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// The part of the orbit's unstable mode refuses no pair, and the bar has it.
+    #[test]
+    fn a_step_pair_is_not_refused_for_the_unstable_mode() {
+        let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
+        let own = 16.0 * limit;
+        let fine = ColdRate {
+            log_kappa: 0.0,
+            bar: 0.5 * limit + own,
+            unstable_bar: Some(own),
+            ..proton_rate_at(150.0, None)
+        };
+        let pair = step_pair_rate(fine.clone(), 0.25 * limit).expect("a rate");
+        let whole = 0.75 * limit + own;
+        assert!((pair.rate.bar - whole).abs() < 1.0e-12 * whole);
+        assert!(step_pair_rate(fine, limit).is_err());
+    }
+
     /// A summed bar of exactly the certification bar certifies; the next
     /// double above it and a NaN step term refuse with both rates.
     #[test]
@@ -30411,6 +30552,7 @@ pub(crate) mod tests {
         let fine = ColdRate {
             log_kappa: 0.0,
             bar: half,
+            unstable_bar: None,
             ..proton_rate_at(150.0, None)
         };
         let at = step_pair_rate(fine.clone(), half).unwrap();
@@ -30675,6 +30817,7 @@ pub(crate) mod tests {
                 det_bar,
                 continuum_estimate,
                 product_change,
+                unstable_bar,
                 energy_bar,
                 force_noise,
                 measured_noise,
@@ -30753,6 +30896,7 @@ pub(crate) mod tests {
                 assert_finite(value, field);
             }
             assert_eq!(*product_change, None);
+            assert_finite_or_absent(*unstable_bar, "unstable_bar");
             assert_eq!(*energy_bar, None);
             assert_eq!(*force_noise, None);
             assert_eq!(*measured_noise, None);
@@ -33245,7 +33389,7 @@ pub(crate) mod tests {
     pub(crate) fn assert_certified_to(rate: &ColdRate, index: usize, contraction: f64) {
         let tol = crate::hill::action_tolerance() / (rate.coeff.len() as f64).sqrt();
         assert!(
-            rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR,
+            rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR,
             "bar {} exceeds certification bar {}",
             rate.bar,
             crate::hill::LN_KAPPA_CERTIFICATION_BAR
@@ -33480,7 +33624,7 @@ pub(crate) mod tests {
             let kelvin = spectral::pre_codata_kelvin(temp);
             let rate = proton_rate_at(kelvin, None);
             assert_referee(&rate, referee, 1);
-            assert!(rate.bar <= crate::hill::LN_KAPPA_TARGET);
+            assert!(rate.solver_bar() <= crate::hill::LN_KAPPA_TARGET);
             assert_eq!(rate.energy_bar, None, "proton {temp} K");
             let started = std::time::Instant::now();
             let (negative, oscillations, maslov) = proton_periodic_index(&rate, kelvin);
@@ -33511,7 +33655,7 @@ pub(crate) mod tests {
             // The orbit and the determinant take up to half of the target each,
             // and the rounding of the action comes on top.
             if temp >= 35.0 {
-                assert!(rate.bar <= 1.1 * crate::hill::LN_KAPPA_TARGET);
+                assert!(rate.solver_bar() <= 1.1 * crate::hill::LN_KAPPA_TARGET);
             }
         }
 
@@ -33544,7 +33688,7 @@ pub(crate) mod tests {
         let kelvin = spectral::pre_codata_kelvin(88.0);
         let strict = proton_rate_at(kelvin, None);
         assert_certified(&strict, 1);
-        assert!(strict.bar <= crate::hill::LN_KAPPA_TARGET);
+        assert!(strict.solver_bar() <= crate::hill::LN_KAPPA_TARGET);
         let default =
             try_proton_rate_with(kelvin, ColdOptions::default(), ColdPreconditioner::Saddle)
                 .expect("88 K default");
@@ -33575,7 +33719,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|error| panic!("default proton {temp} K: {error}"));
             assert_eq!(rate.index_one_count, 1);
             assert!(
-                (rate.log_kappa - strict).abs() <= rate.bar && rate.bar <= 1.0e-4,
+                (rate.log_kappa - strict).abs() <= rate.bar && rate.solver_bar() <= 1.0e-4,
                 "proton {temp} K: {} bar {:.2e}",
                 rate.log_kappa,
                 rate.bar
@@ -33810,6 +33954,7 @@ pub(crate) mod tests {
             continuum_estimate: 0.0,
             step_estimate: 0.0,
             noise: 0.0,
+            unstable_mode: 0.0,
             products: 3,
             levels: 2,
             coarse_steps: 8,
@@ -33868,6 +34013,7 @@ pub(crate) mod tests {
                 continuum_estimate: bar,
                 step_estimate,
                 noise: 0.0,
+                unstable_mode: 0.0,
                 products: 3,
                 levels: 13,
                 coarse_steps: 56,
@@ -34072,7 +34218,7 @@ pub(crate) mod tests {
 
     /// A code-owned pin lies inside the rate's own bar. This is not a referee.
     fn within_pin(rate: &ColdRate, pin: f64) -> bool {
-        rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
+        rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
             && rate.index_one_count == 1
             && (rate.log_kappa - pin).abs() <= rate.bar
     }
@@ -34667,6 +34813,7 @@ pub(crate) mod tests {
             det_bar: 0.0,
             continuum_estimate: None,
             product_change: None,
+            unstable_bar: None,
             energy_bar: None,
             force_noise: None,
             measured_noise: None,
@@ -35494,7 +35641,7 @@ pub(crate) mod tests {
         assert_eq!(first.coeff, direct.coeff);
         for (((temperature, pin), beta), predicted) in warm.iter().zip(&betas).zip(&ladder) {
             assert_eq!(predicted.index_one_count, 1);
-            assert!(predicted.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+            assert!(predicted.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
             assert!(
                 (predicted.log_kappa - pin).abs() <= predicted.bar,
                 "proton {temperature} K ln κ {} left the comparison value {pin} by more than bar {}",
@@ -35626,7 +35773,7 @@ pub(crate) mod tests {
                 let gap = rate.log_kappa - PROTON_30K_REFEREE;
                 assert!(
                     gap.abs() <= rate.bar
-                        && rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
+                        && rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
                         && rate.index_one_count == 1,
                     "30 K tangent gap {gap:.6e} bar {:.6e} k {} residual {:.3e} doublings {} calls {}",
                     rate.bar,
@@ -44424,7 +44571,8 @@ pub(crate) mod tests {
             if !(rate.log_kappa.is_finite()
                 && rate.bar.is_finite()
                 && rate.bar > 0.0
-                && rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
+                && rate.bar - rate.unstable_bar.unwrap_or(0.0)
+                    <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
                 && rate.conversion_bar.is_finite()
                 && rate.conversion_bar > 0.0
                 && rate.conversion_bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR
@@ -44597,7 +44745,7 @@ pub(crate) mod tests {
         let gap = (carried.log_kappa - surface.log_kappa).abs();
         let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
         assert!(
-            gap <= limit && carried.bar <= limit && surface.bar <= limit,
+            gap <= limit && carried.solver_bar() <= limit && surface.solver_bar() <= limit,
             "gap {gap:.6e} carried bar {:.6e} surface bar {:.6e} limit {limit:.6e}",
             carried.bar,
             surface.bar
@@ -45313,7 +45461,7 @@ pub(crate) mod tests {
         assert_eq!(rate.index_one_count, 1);
         assert_eq!(rate.log_rot, 0.0);
         assert!(rate.log_kappa.is_finite());
-        assert!(rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!(rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         let shifted: Vec<f64> = saddle.iter().map(|value| value + 0.4).collect();
         let shifted_energy = surface.evaluate(&shifted, 1, atoms, 0).energy[0];
         let shifted_system = ColdSystem {
@@ -45567,7 +45715,7 @@ pub(crate) mod tests {
             rate.morse_kink_schur
         );
         assert!(rate.log_kappa.is_finite());
-        assert!(rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!(rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         Ok(())
     }
 
@@ -45613,7 +45761,7 @@ pub(crate) mod tests {
             "the doubled step left the same ln kappa"
         );
         assert!(pair.step_bar.is_finite());
-        assert!(pair.rate.bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
+        assert!(pair.rate.solver_bar() <= crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         Ok(())
     }
 
@@ -47070,6 +47218,11 @@ pub(crate) mod tests {
         )
     }
 
+    /// The bar of `rate` when `limited` is the part that the limit holds.
+    fn with_the_unstable_mode(limited: f64, rate: &ColdRate) -> f64 {
+        crate::bound::add_bar(limited, rate.unstable_bar.unwrap_or(0.0))
+    }
+
     fn recover_priced_det(
         measured: &ColdRate,
         action_roundoff: f64,
@@ -47083,7 +47236,7 @@ pub(crate) mod tests {
         for _ in 0..256 {
             let split =
                 crate::bound::publish_cold_split(cursor, tol, heuristic, measured.symmetry_bar);
-            if split.total.to_bits() == measured.bar.to_bits()
+            if with_the_unstable_mode(split.total, measured).to_bits() == measured.bar.to_bits()
                 && split.det_bar.to_bits() == measured.det_bar.to_bits()
                 && split.orbit_bar.to_bits() == measured.orbit_bar.to_bits()
                 && split.roundoff_bar.to_bits() == measured.roundoff_bar.to_bits()
@@ -47199,7 +47352,7 @@ pub(crate) mod tests {
         let inside = finish_priced(0.0, tol)?;
         let limit = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
         assert!(
-            inside.bar <= limit,
+            inside.solver_bar() <= limit,
             "the heuristic total {} must stay inside {limit}",
             inside.bar
         );
@@ -47296,10 +47449,7 @@ pub(crate) mod tests {
             };
             assert!(width > action_roundoff);
             match finish_priced(width, tol) {
-                Ok(rate) if rate.bar.to_bits() == limit.to_bits() => {
-                    assert!(rate.bar <= limit);
-                    return Ok(());
-                }
+                Ok(rate) if rate.bar == with_the_unstable_mode(limit, &rate) => return Ok(()),
                 Ok(rate) => notes.push(format!(
                     "tol {tol:.6e} width {width:.16e} certified {}",
                     rate.bar

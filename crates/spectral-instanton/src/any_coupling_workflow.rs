@@ -72,6 +72,13 @@ const LARGE_RETURN_EXCESS: f64 = 0.05;
 /// Logarithm of the growth from which a rate over a low barrier is that of the transmission.
 const LEAST_GROWTH: f64 = 0.05;
 
+/// Difference of the two counts of the wide levels, in the logarithm of the rate, up to which the
+/// sum over the levels of a biased well can stand over a low barrier.
+const LARGEST_COUNT_RANGE: f64 = 0.5;
+
+/// Largest part of the error of the transmission that the sum over these levels can have then.
+const CLEARLY_SMALLER: f64 = 0.8;
+
 /// Factor to the transmission over a low barrier from which another rate has failed.
 const FAILED: f64 = 3.0;
 
@@ -892,6 +899,11 @@ struct OverLowBarrier {
 /// transmission. No reactant behind so low a barrier has such a rate. A dividing
 /// surface at a given place keeps its own rate.
 ///
+/// The levels of a biased well have every order of the coupling too. Their sum has the row at any
+/// growth where its error is at most [`CLEARLY_SMALLER`] of the other one and the ways to count its
+/// wide levels differ by at most [`LARGEST_COUNT_RANGE`]. For bonds the sum was no better than the
+/// transmission, and between equal wells no level is emptied.
+///
 /// Without a barrier a rate of the solver stays too: where the states cross close to the minimum
 /// of the reactant, a coupling far below `k_B T` removes the barrier, and the golden rule holds.
 fn over_a_low_barrier(
@@ -943,7 +955,12 @@ fn over_a_low_barrier(
     let ratio = low.rate_zr / rate.rate_zr;
     let apart = ln_certified(ratio).abs() > low.error() + rate.relative_error();
     let strong = (rate.growth).is_some_and(|growth| ln_certified(growth).abs() > LEAST_GROWTH);
-    let better = strong || low.error() < rate.relative_error();
+    let counted = matches!(model, Model::Biased(_))
+        && !low.equal_wells
+        && rate.levels.is_some()
+        && rate.relative_error() <= CLEARLY_SMALLER * low.error()
+        && (rate.other_counts).is_some_and(|[fewer, more]| more - fewer <= LARGEST_COUNT_RANGE);
+    let better = (strong && !counted) || low.error() < rate.relative_error();
     let failed = better && apart && ln_certified(ratio).abs() > ln_certified(FAILED);
     OverLowBarrier {
         taken: better.then_some(low),

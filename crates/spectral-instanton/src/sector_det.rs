@@ -1230,6 +1230,17 @@ fn continued(from: f64, back: f64, beyond: f64) -> Vec<(f64, f64)> {
 }
 
 impl Stretch {
+    /// The same steps on the other leg of a path of the length `half` that is its own
+    /// mirror image.
+    fn mirrored(self, half: f64) -> Self {
+        Self {
+            start: half - self.start,
+            h: -self.h,
+            ends: self.ends.map(|end| half - end),
+            ..self
+        }
+    }
+
     fn new(start: f64, h: f64, steps: usize) -> Self {
         Self {
             start,
@@ -1381,6 +1392,7 @@ struct Jump {
 }
 
 /// The curvature at the nodes of one stretch, in the order of its steps.
+#[derive(Clone)]
 struct StretchNodes {
     stretch: Stretch,
     values: Vec<Vec<f64>>,
@@ -1417,6 +1429,27 @@ impl CurvatureRecord {
         } else if let Some(stretch) = nodes.last_mut() {
             stretch.values.push(omega);
         }
+    }
+
+    /// The nodes of the first leg and those of the second one, which `reflection` turns
+    /// them into, over the half period `half`. Their sum is that of the first leg.
+    fn with_the_mirrored_leg(&self, reflection: &[f64], half: f64) -> Result<Self, SiError> {
+        let mut nodes = self.nodes.clone();
+        if let Some(nodes) = &mut nodes {
+            for at in 0..nodes.len() {
+                let StretchNodes { stretch, values } = &nodes[at];
+                let values: Vec<&[f64]> = values.iter().map(Vec::as_slice).collect();
+                let turned = StretchNodes {
+                    stretch: stretch.mirrored(half),
+                    values: turned_nodes(&values, reflection)?,
+                };
+                nodes.push(turned);
+            }
+        }
+        Ok(Self {
+            sum: self.sum.clone(),
+            nodes,
+        })
     }
 
     /// Payload of the samples.
@@ -6852,7 +6885,14 @@ impl OwnMode {
         };
         let mirrored = levels.quarter_reflection.is_some();
         let error = |divided: bool, smooth_match: bool| {
-            self.defect_in(nodes, &seen, divided, smooth_match, mirrored, problem)
+            let inside = self.defect_inside(nodes, &seen, divided, problem)?;
+            if !divided {
+                return Ok(inside);
+            }
+            let finest = newest.as_ref().or(earlier.last());
+            let ends =
+                self.misfit_of_the_ends(finest, levels.quarter_reflection, smooth_match, problem)?;
+            Ok::<_, SiError>(inside + levels.steps_beyond(nodes.len()) * ends.error(nodes))
         };
         let defect = match levels.grid {
             Grid::Divided { smooth_match } => error(true, smooth_match)?,
@@ -6862,41 +6902,33 @@ impl OwnMode {
         Ok(Some(defect).filter(|defect| defect.is_finite()))
     }
 
-    /// [`Self::defect`] from what the mode has `seen` of the levels, on a grid that is
-    /// `divided` or as if it were, with legs that meet at a smooth place or at a corner.
-    fn defect_in<X>(
+    /// The error of the ratio's logarithm from a `shift` of `∫ φᵀ Ω φ − ψᵀ Ω ψ`.
+    fn charge(&self, shift: f64, half: f64) -> f64 {
+        0.5 * half * shift.abs() / self.eigenvalue
+    }
+
+    /// [`Self::defect`] from what the mode has `seen` of the levels between the ends of
+    /// the stretches, on a grid that is `divided` or as if it were.
+    fn defect_inside<X>(
         &self,
         nodes: &[f64],
         seen: &[CurvatureRecord],
         divided: bool,
-        smooth_match: bool,
-        mirrored: bool,
         problem: &SectorProblem<'_, X>,
     ) -> Result<f64, SiError> {
         let half = 0.5 * problem.beta;
-        let finest = seen.last();
         let sums: Vec<Vec<f64>> = seen.iter().map(|record| record.sum.clone()).collect();
-        let sums = periodic_sums(&sums, finest, divided, None, problem)?;
+        let sums = periodic_sums(&sums, seen.last(), divided, None, problem)?;
         let charge = |shift: &[f64]| {
-            let shift = shift.iter().map(|part| part.abs()).sum::<f64>();
-            Ok(0.5 * half * shift / self.eigenvalue)
+            Ok(shift
+                .iter()
+                .map(|part| self.charge(*part, half))
+                .sum::<f64>())
         };
         let sums = &sums[..nodes.len()];
         let inside = shifts_of_the_sums(nodes, sums, divided, charge)?;
         if divided {
-            let smooth = smooth_match.then_some(SmoothMatch {
-                at: problem.tau_star,
-                reflection: None,
-            });
-            let mut ends = misfit_at_the_ends(finest, 1.0, smooth, charge)?;
-            if !smooth_match && mirrored {
-                // Two jumps between the mirror plane and the next nodes shift the node
-                // there and nothing else, as an error of its product does.
-                ends.jump += ends.node;
-            }
-            let ends = ends.error(nodes);
-            let steps = seen.len() as f64 / nodes.len() as f64;
-            return Ok(CURVATURE_DEFECT_MARGIN * inside + steps * ends);
+            return Ok(CURVATURE_DEFECT_MARGIN * inside);
         }
         let [.., newest] = nodes else {
             return Ok(0.0);
@@ -6917,6 +6949,60 @@ impl OwnMode {
         Ok(CURVATURE_DEFECT_MARGIN * inside.min(2.0 * finer))
     }
 
+    /// [`misfit_at_the_ends`] of the `finest` nodes for this mode, with legs that meet at
+    /// a smooth place or at a corner.
+    ///
+    /// The nodes predict the curvature alone, and the mode sees what they miss at its
+    /// time. `φᵀ Ω φ − ψᵀ Ω ψ` changes faster than each of its factors, and the nodes on
+    /// one side of a corner would predict it up to forty times worse.
+    fn misfit_of_the_ends<X>(
+        &self,
+        finest: Option<&CurvatureRecord>,
+        quarter_reflection: Option<&[f64]>,
+        smooth_match: bool,
+        problem: &SectorProblem<'_, X>,
+    ) -> Result<EndMisfit, SiError> {
+        let (dim, half) = (problem.dim, 0.5 * problem.beta);
+        let mirrored = match (finest, quarter_reflection) {
+            (Some(record), Some(reflection)) => {
+                Some(record.with_the_mirrored_leg(reflection, half)?)
+            }
+            _ => None,
+        };
+        let smooth = smooth_match.then_some(SmoothMatch {
+            at: problem.tau_star,
+            reflection: None,
+        });
+        // The jump can be anywhere in the step beside the end.
+        let error = |misfit: &[f64], place: End| {
+            let seen = [-place.step, 0.0, place.step].map(|away| {
+                let time = ((place.at + away) / half).clamp(0.0, 1.0);
+                self.charge(self.difference_of_the_squares(misfit, dim, time), half)
+            });
+            Ok(seen.into_iter().fold(0.0, f64::max))
+        };
+        let mut ends = misfit_at_the_ends(mirrored.as_ref().or(finest), 1.0, smooth, error)?;
+        if !smooth_match && mirrored.is_some() {
+            // Two jumps between the mirror plane and the next nodes shift the node
+            // there and nothing else, as an error of its product does.
+            ends.jump += ends.node;
+        }
+        Ok(ends)
+    }
+
+    /// `φᵀ Ω φ − ψᵀ Ω ψ` for the curvature `omega` at a `time` in half periods.
+    fn difference_of_the_squares(&self, omega: &[f64], dim: usize, time: f64) -> f64 {
+        let along = |sector: Boundary, parts: &[f64]| -> f64 {
+            let mode = sector.sum_at(parts, dim, time);
+            (omega.chunks_exact(dim).zip(&mode))
+                .map(|(row, part)| part * dot(row, &mode))
+                .sum()
+        };
+        let taken =
+            (self.velocity.as_deref()).map_or(0.0, |velocity| along(Boundary::Dirichlet, velocity));
+        along(self.sector, &self.parts) - taken
+    }
+
     /// The `record` with `φᵀ Ω φ − ψᵀ Ω ψ` in place of the curvature `Ω`, over the whole
     /// half period where only the forward leg was sampled.
     fn seen_in(
@@ -6931,15 +7017,8 @@ impl OwnMode {
         };
         let mut seen = CurvatureRecord::new(1);
         for StretchNodes { stretch, values } in stretches {
-            let mirrored = quarter_reflection.map(|reflection| {
-                let stretch = Stretch {
-                    start: half - stretch.start,
-                    h: -stretch.h,
-                    ends: stretch.ends.map(|end| half - end),
-                    ..*stretch
-                };
-                (stretch, Some(reflection))
-            });
+            let mirrored =
+                quarter_reflection.map(|reflection| (stretch.mirrored(half), Some(reflection)));
             for (stretch, reflection) in std::iter::once((*stretch, None)).chain(mirrored) {
                 seen.nodes.iter_mut().for_each(|nodes| {
                     nodes.push(StretchNodes {
@@ -7047,8 +7126,9 @@ impl Response {
         legs: f64,
         smooth: Option<SmoothMatch<'_>>,
     ) -> Result<(), SiError> {
-        self.ends = misfit_at_the_ends(finest, legs, smooth, |shift| self.of(shift))?;
-        self.end_jumps = misfit_at_the_ends(finest, legs, smooth, |shift| self.of_a_jump(shift))?;
+        self.ends = misfit_at_the_ends(finest, legs, smooth, |shift, _| self.of(shift))?;
+        self.end_jumps =
+            misfit_at_the_ends(finest, legs, smooth, |shift, _| self.of_a_jump(shift))?;
         Ok(())
     }
 
@@ -7741,7 +7821,15 @@ impl EndMisfit {
     }
 }
 
-/// The [`EndMisfit`] of the `finest` nodes for `legs` equal legs.
+/// The end of a stretch at a time, and the longest step beside it.
+#[derive(Clone, Copy)]
+struct End {
+    at: f64,
+    step: f64,
+}
+
+/// The [`EndMisfit`] of the `finest` nodes for `legs` equal legs. `error` is that of the
+/// ratio from a shift of the curvature's integral that comes from this end.
 ///
 /// A jump between the last two nodes of a stretch leaves only its end on the
 /// other side. The polynomial that [`CurvatureRecord::end_terms`] puts through
@@ -7759,16 +7847,16 @@ fn misfit_at_the_ends(
     finest: Option<&CurvatureRecord>,
     legs: f64,
     smooth: Option<SmoothMatch<'_>>,
-    error: impl Fn(&[f64]) -> Result<f64, SiError>,
+    error: impl Fn(&[f64], End) -> Result<f64, SiError>,
 ) -> Result<EndMisfit, SiError> {
     // Many nodes follow a bend and few nodes add little noise. A jump stands out
     // from all of the predictions.
-    let least = |most: usize, misfit: &dyn Fn(usize) -> Vec<f64>| -> Result<f64, SiError> {
+    let least = |most: usize, end: End, misfit: &dyn Fn(usize) -> Vec<f64>| {
         let mut least = f64::INFINITY;
         for count in 2..=most.min(MOST_NODES_TO_AN_END) {
-            least = least.min(error(&misfit(count))?);
+            least = least.min(error(&misfit(count), end)?);
         }
-        Ok(if least.is_finite() { least } else { 0.0 })
+        Ok::<_, SiError>(if least.is_finite() { least } else { 0.0 })
     };
     let predicted = |nodes: &[&[f64]], count: usize| extrapolate(&nodes[1..=count], 1.0);
     let mut total = EndMisfit::default();
@@ -7779,10 +7867,11 @@ fn misfit_at_the_ends(
         let outward: Vec<&[f64]> = inward.iter().rev().copied().collect();
         for (nodes, read) in [inward, outward].into_iter().zip(stretch.ends) {
             let most = nodes.len().saturating_sub(1);
-            let misfit = least(most, &|count| {
+            let step = stretch.h.abs();
+            let misfit = least(most, End { at: read, step }, &|count| {
                 difference(nodes[0], &predicted(&nodes, count))
             })?;
-            ends.push((read, stretch.h.abs(), nodes, misfit));
+            ends.push((read, step, nodes, misfit));
         }
     }
     while let Some((read, h, nodes, misfit)) = ends.pop() {
@@ -7796,24 +7885,28 @@ fn misfit_at_the_ends(
             };
             let turned: Vec<&[f64]> = turned.iter().map(Vec::as_slice).collect();
             let misfit = match misfit_across(&nodes, &turned, 1.0) {
-                Some((across, _)) => error(&across)?,
+                Some((across, _)) => error(&across, End { at: read, step: h })?,
                 None => misfit,
             };
             total.jump += legs * h * misfit;
             continue;
         };
+        let end = End {
+            at: read,
+            step: h.max(other_h),
+        };
         let across = smooth.and_then(|_| misfit_across(&nodes, &others, other_h / h));
         let [apart, shifted] = if let Some((across, share)) = across {
-            let misfit = error(&across)?;
+            let misfit = error(&across, end)?;
             [misfit / share, misfit]
         } else {
             let most = nodes.len().min(others.len()).saturating_sub(1);
-            let apart = least(most, &|count| {
+            let apart = least(most, end, &|count| {
                 difference(&predicted(&nodes, count), &predicted(&others, count))
             })?;
             [apart, misfit.min(other_misfit)]
         };
-        total.jump += legs * h.max(other_h) * apart;
+        total.jump += legs * end.step * apart;
         total.node += legs * 0.5 * (h + other_h) * shifted;
     }
     Ok(total)
@@ -11559,6 +11652,54 @@ mod tests {
         Ok(())
     }
 
+    /// Two stretches that meet in the middle of a narrow mode, at a corner. Only a jump in
+    /// the last step costs something there, not how fast the mode itself changes.
+    #[test]
+    fn the_ends_charge_a_jump_and_not_the_shape_of_the_unstable_mode() -> Result<(), SiError> {
+        let mode = mode_of_the_crossing(false);
+        let problem = SectorProblem {
+            dim: 1,
+            ..pair_problem(false)
+        };
+        let half = 0.5 * problem.beta;
+        let ends = |curvature: &dyn Fn(f64) -> f64| {
+            let mut record = CurvatureRecord::new(1);
+            record.nodes = Some(
+                [(0.0, 50), (half, 60)]
+                    .map(|(start, steps)| {
+                        let h = (0.5 * half - start) / f64::from(steps);
+                        let time = |n: i32| (start + h * f64::from(n)) / half;
+                        StretchNodes {
+                            stretch: Stretch {
+                                start,
+                                h,
+                                steps: steps as usize,
+                                ends: [start, 0.5 * half],
+                                clear: [0.0; 2],
+                            },
+                            values: (0..=steps).map(|n| vec![curvature(time(n))]).collect(),
+                        }
+                    })
+                    .into(),
+            );
+            mode.misfit_of_the_ends(Some(&record), None, false, &problem)
+        };
+        let corner = |time: f64| (3.0 * time).cos() + 20.0 * (time - 0.5).abs();
+        let without = ends(&corner)?.error(&[1.0]);
+        let step = 0.01;
+        for part in [0.1, 0.5, 0.9] {
+            let from = 0.5 - part * step;
+            let jump = |time: f64| corner(time) + f64::from(u8::from(time > from));
+            let with = ends(&jump)?.error(&[1.0]);
+            // The sum has the node of the corner with half of the step.
+            let shift = half * (part - 0.5).abs() * step * crossing(0.5).powi(2);
+            let error = mode.charge(shift, half);
+            assert!(with >= error, "{part}: {with} {error}");
+            assert!(without < 1.0e-6 * with, "{part}: {without} {with}");
+        }
+        Ok(())
+    }
+
     /// On a path that is its own mirror image every level has a node at the mirror
     /// plane. The extrapolation takes off what a corner there does, but not a jump
     /// beside it.
@@ -11666,7 +11807,7 @@ mod tests {
             whole: None,
         };
         let mut record = waved_record(1.0, 0.5, 1.0);
-        let smooth = misfit_at_the_ends(Some(&record), 1.0, None, |shift| response.of(shift))?;
+        let smooth = misfit_at_the_ends(Some(&record), 1.0, None, |shift, _| response.of(shift))?;
         assert!(smooth.jump < 1.0e-8, "{}", smooth.jump);
         let jump = 0.1;
         for ends in 1..=2 {
@@ -11675,7 +11816,7 @@ mod tests {
             let at = if ends == 1 { 0 } else { values.len() - 1 };
             values[at][0] += jump;
             let misfit =
-                misfit_at_the_ends(Some(&record), 1.0, None, |shift| response.of(shift))?.jump;
+                misfit_at_the_ends(Some(&record), 1.0, None, |shift, _| response.of(shift))?.jump;
             let whole = f64::from(ends) * response.of(&[jump])? / 64.0;
             assert!((misfit - whole).abs() < 0.05 * whole, "{misfit} {whole}");
         }
@@ -11711,7 +11852,7 @@ mod tests {
                 sum: vec![1.0],
                 nodes: Some(vec![leg(0.0, h, jump), leg(1.0, -h, 0.0)]),
             };
-            misfit_at_the_ends(Some(&record), 1.0, None, |shift| response.of(shift))
+            misfit_at_the_ends(Some(&record), 1.0, None, |shift, _| response.of(shift))
         };
         let whole = h * change * unit;
         let node = of(change, 0.0)?;
@@ -11757,7 +11898,7 @@ mod tests {
                 sum: vec![1.0],
                 nodes: Some(legs),
             };
-            misfit_at_the_ends(Some(&record), 1.0, smooth, |shift| response.of(shift))
+            misfit_at_the_ends(Some(&record), 1.0, smooth, |shift, _| response.of(shift))
         };
         let smooth = |reflection| {
             Some(SmoothMatch {

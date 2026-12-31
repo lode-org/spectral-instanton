@@ -12,9 +12,11 @@ use rgsafemath_core::blue_norm2;
 
 use super::bound_to_free::BoundToFree;
 use super::diabatic::Diabatic;
+use super::unlisted_wells::{minima_below, HIGHEST_WELL, SAME_WELL};
 use super::KCAL_MOL;
 use crate::diabatic_states::{DiabaticStates, Polynomial, Surface};
 use crate::error::SiError;
+use crate::rearrangements::distance;
 
 /// `int |p| dx` behind the turning point at the energy of the hop up to which the product is taken
 /// as it is.
@@ -39,10 +41,6 @@ const FARTHEST: f64 = 100.0;
 /// distance of the hop, and the smallest step of it relative to the distance so far.
 const WAY_OUT: f64 = 1e4;
 const SMALLEST_GROWTH: f64 = 2e-3;
-/// Range of the search for other wells on the line, by the distance of the hop.
-const WELLS_WITHIN: f64 = 10.0;
-/// Halvings of the stretch that has such a well.
-const HALVINGS: usize = 60;
 
 /// The states on the line, with the mass 1. The minimum of the reactant is at 0.
 pub(super) struct Line {
@@ -65,7 +63,18 @@ impl Line {
             .map(|(part, root)| part / length / root)
             .collect();
         let on_line = |surface: &Polynomial| surface.on_line(minimum, &direction, length, ROUNDING);
-        let mut states = DiabaticStates {
+        let wells = || std::iter::once(&states.minimum).chain(&states.other_minima);
+        let energies = wells().map(|well| states.states[0].energy(well));
+        let lowest = energies.fold(f64::INFINITY, f64::min);
+        let known = |x: f64| {
+            let place = minimum
+                .iter()
+                .zip(&direction)
+                .map(|(start, e)| start + x * e);
+            let place: Vec<f64> = place.collect();
+            wells().any(|well| distance(well, &place) <= SAME_WELL)
+        };
+        let mut on_line_states = DiabaticStates {
             coordinates: vec!["line".to_string()],
             masses_amu: vec![1.0 / crate::dft::AMU_TO_AU],
             masses: vec![1.0],
@@ -76,8 +85,9 @@ impl Line {
             other_minima: Vec::new(),
             crossings: vec![vec![length]],
         };
-        states.other_minima = other_minima(&states.states[0], length);
-        let model = Diabatic::of_states(states)?;
+        on_line_states.other_minima =
+            other_minima(&on_line_states.states[0], length, lowest, known);
+        let model = Diabatic::of_states(on_line_states)?;
         Ok(Self { model, hop: length })
     }
 
@@ -233,58 +243,21 @@ pub(super) fn kept_product(
     Ok([falling.min(rising), falling.max(rising)])
 }
 
-/// The wells of a state on the line that are lower than its energy at the hop, without the one at
-/// 0. The levels in them are part of the exact rate. A well counts only if its lowest level is
-/// below the barrier around it, since the harmonic partition function of a flatter one has no
-/// meaning.
-fn other_minima(reactant: &Polynomial, hop: f64) -> Vec<Vec<f64>> {
-    let height = reactant.energy(&[hop]);
-    let slope = |x: f64| reactant.along(x)[1];
-    let range = WELLS_WITHIN * hop;
-    let width = 2.0 * range / SAMPLES as f64;
-    let place = |i: usize| i as f64 * width - range;
-    (0..SAMPLES)
-        .map(|i| (place(i), place(i + 1)))
-        .filter(|(a, b)| a.abs() > width && b.abs() > width && slope(*a) < 0.0 && slope(*b) >= 0.0)
-        .map(|(mut a, mut b)| {
-            for _ in 0..HALVINGS {
-                let middle = 0.5 * (a + b);
-                if slope(middle) < 0.0 {
-                    a = middle;
-                } else {
-                    b = middle;
-                }
-            }
-            b
-        })
-        .filter(|x| {
-            let [energy, _, curvature] = reactant.along(*x);
-            let level = energy + 0.5 * curvature.max(0.0).sqrt();
-            energy < height && level < barrier_around(reactant, *x, width, range)
-        })
-        .map(|x| vec![x])
+/// The wells of the reactant on the line, without the one at 0. The exact rate has the levels of
+/// all of them. A well without a level below the barrier around it has no population of its own, and
+/// it counts only if it is one of the `known` wells, since the paths to compare have it then as well.
+fn other_minima(
+    reactant: &Polynomial,
+    hop: f64,
+    lowest: f64,
+    known: impl Fn(f64) -> bool,
+) -> Vec<Vec<f64>> {
+    let highest = reactant.energy(&[hop]).max(lowest + HIGHEST_WELL);
+    minima_below(reactant, hop, highest)
+        .into_iter()
+        .filter(|(x, is_flat)| !is_flat || known(*x))
+        .map(|(x, _)| vec![x])
         .collect()
-}
-
-/// Lowest energy that leads from the well at `x` to a lower point, in steps of `width` and up to
-/// the distance `range` from 0.
-fn barrier_around(reactant: &Polynomial, x: f64, width: f64, range: f64) -> f64 {
-    let bottom = reactant.energy(&[x]);
-    let top = |sign: f64| {
-        let mut top = bottom;
-        for y in (1..).map(|i| x + sign * f64::from(i) * width) {
-            let energy = reactant.energy(&[y]);
-            if energy < bottom {
-                return top;
-            }
-            if y.abs() > range {
-                break;
-            }
-            top = top.max(energy);
-        }
-        f64::INFINITY
-    };
-    top(-1.0).min(top(1.0))
 }
 
 #[cfg(test)]

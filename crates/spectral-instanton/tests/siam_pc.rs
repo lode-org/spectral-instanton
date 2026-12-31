@@ -90,26 +90,27 @@ fn read_le_f64(path: &std::path::Path) -> Result<Vec<f64>, SiError> {
 
 fn assert_rate_certified(label: &str, rate: &ColdRate) {
     let orbit_budget = 0.5 * LN_KAPPA_CERTIFICATION_BAR;
+    let parts = rate.det_bar + rate.orbit_bar + rate.roundoff_bar + rate.symmetry_bar;
     // The certification bar does not limit the part of the orbit's unstable mode.
-    let limited = rate.det_bar + rate.orbit_bar + rate.roundoff_bar + rate.symmetry_bar;
+    let limited = parts + rate.energy_bar.unwrap_or(0.0);
     assert!(
         rate.bar.is_finite() && limited <= LN_KAPPA_CERTIFICATION_BAR,
         "{label}: bar {} is non-finite, or {limited} of it exceeds {LN_KAPPA_CERTIFICATION_BAR:.3e}",
         rate.bar
     );
-    match rate.unstable_bar {
-        None => assert_eq!(
-            rate.bar.to_bits(),
-            limited.to_bits(),
-            "{label}: bar breakdown does not sum bitwise"
-        ),
-        // The last sum is rounded up.
-        Some(own) => assert!(
-            own > 0.0 && [limited + own, (limited + own).next_up()].contains(&rate.bar),
-            "{label}: bar {} is not the sum of {limited} and {own}",
-            rate.bar
-        ),
+    // The parts that the target does not limit are added one after the other, and each of
+    // these sums is rounded up.
+    let own = [rate.unstable_bar, rate.energy_bar];
+    let (mut least, mut most) = (parts, parts);
+    for part in own.into_iter().flatten() {
+        assert!(part > 0.0, "{label}: {own:?}");
+        (least, most) = (least + part, (most + part).next_up());
     }
+    assert!(
+        (least..=most).contains(&rate.bar),
+        "{label}: bar {} is not the sum of {parts} and {own:?}",
+        rate.bar
+    );
     assert_eq!(rate.orbit_bar, orbit_budget);
     assert!(rate.det_bar >= 0.0 && rate.roundoff_bar >= 0.0 && rate.symmetry_bar >= 0.0);
     assert!(rate.residual_norm <= orbit_budget);

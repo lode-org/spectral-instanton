@@ -150,7 +150,8 @@ fn score_transverse(
     let tilt = (residual + rounding.of_matrix) / gap_rest;
     let (log_kept, n_kept_neg, mode_error) = pinned.log_det_without(&mode, n, spring, tilt)?;
     let response = rounding.response(Some(sigma));
-    let log_det_error_bound = rounding.of_matrix * response + mode_error;
+    let log_det_error_bound =
+        rounding.of_matrix * (response + pinned.extra_response(&mode)?) + mode_error;
     if log_det_error_bound > 1e-4 {
         return Err(GenericPesError::SpectralExclusion(format!(
             "error bound {log_det_error_bound} of the determinant exceeds 1e-4"
@@ -354,6 +355,19 @@ impl Pinned {
         }
         let error = tilt * (own.abs().recip() + nrm2_slice(&self.response) / along.abs());
         Ok((log + ratio.ln(), n_negative, error))
+    }
+
+    /// What the eliminations add to `Σ 1/|λ|`, because they are those of the
+    /// pinned matrix `N` and not of `M`. An eigenvalue of `N` can be nearer to
+    /// zero than all kept ones of `M`.
+    ///
+    /// With `w = N⁻¹ v`, an error `E` of the determinant and `F` of the solve
+    /// change `ln det'(M)` by `tr(M⁺ E) + v·E w' + w·(E − F) v`, where `w'` is
+    /// the part of `w` across `v`. The last term is zero only if both
+    /// eliminations round alike.
+    fn extra_response(&self, mode: &[f64]) -> Result<f64, GenericPesError> {
+        let w = self.factor.solve(mode)?;
+        Ok(nrm2_slice(&project_out(&w, mode)) + 2.0 * nrm2_slice(&w))
     }
 }
 
@@ -693,5 +707,42 @@ mod tests {
             assert!((scored.removed_abs[0] - lambda).abs() < 1e-13, "{lambda}");
             assert!(scored.response >= kept.iter().map(|e| e.abs().recip()).sum());
         }
+    }
+
+    /// Four weakly bound beads: the pinned matrix has an eigenvalue nearer to
+    /// zero than every kept one, and the two eliminations are off in opposite
+    /// directions.
+    #[test]
+    fn the_bound_covers_errors_of_the_pinned_matrix() {
+        let (n, beads, spring) = (2, 4, 1e-3);
+        let diag = vec![vec![2.0 * spring, 0.0, 0.0, 2.0 * spring - 0.7]; beads];
+        let mode: Vec<f64> = [0.5, 0.0].repeat(beads);
+        let kept: f64 = reference_spectrum(&diag, n, spring)
+            .unwrap()
+            .eigenvalues
+            .iter()
+            .filter(|e| e.abs() > 1e-9)
+            .map(|e| e.abs().recip())
+            .sum();
+        let size = 1e-9;
+        let score = |of_determinant: f64, of_solve: f64| {
+            let moved = |by: f64| {
+                let mut diag = diag.clone();
+                for block in &mut diag {
+                    block[0] += by;
+                }
+                Pinned::new(&diag, n, spring, &mode).unwrap()
+            };
+            let mut pinned = moved(of_solve);
+            pinned.diag = moved(of_determinant).diag;
+            pinned.log_det_without(&mode, n, spring, 0.0).unwrap().0
+        };
+        let change = (score(size, -size) - score(0.0, 0.0)).abs();
+        let extra = Pinned::new(&diag, n, spring, &mode)
+            .unwrap()
+            .extra_response(&mode)
+            .unwrap();
+        assert!(change > 2.0 * size * kept, "{change} {kept}");
+        assert!(change < size * (kept + extra), "{change} {kept} {extra}");
     }
 }

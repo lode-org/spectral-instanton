@@ -265,7 +265,10 @@ for the given number of beads. It has two parts.
 - Rounding. An elimination is that of a matrix that is off by `4 n ε ‖M‖`, and
   `ln det'` changes by at most this times `Σ 1/|λ|`. The eigenvalues are at least
   those of free beads, `4 sin²(πj/P)/β_N²`, plus the lowest curvature of a bead,
-  and at least `σ`. An error of the time vector adds its own part. A
+  and at least `σ`. The eliminations are those of the pinned matrix `N`, which
+  can have an eigenvalue nearer to zero, and the determinant and `b` come from
+  one each. With `w = N⁻¹ v` that adds `‖w'‖ + 2 ‖w‖` to the sum, `w'` being the
+  part of `w` across `v`. An error of the time vector adds its own part. A
   determinant with a bound above `1e-4` is refused.
 - The rest of the gradient. The ring is a step `δ = −M⁻¹ g/β_N` away from the
   stationary one. `S0` is taken at both ends of the step. `ln det'` changes by at

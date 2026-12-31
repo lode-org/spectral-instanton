@@ -41,6 +41,11 @@ use crate::{ColdSystem, Pes, SiError, KB_DEFAULT};
 const LARGEST: f64 = 0.25;
 /// Largest change of the first order along the path with `ln T` with which a rate is `ok`.
 const FASTEST: f64 = 0.75;
+/// Share of [`PathDerivatives::change_across`] up to which nothing across a straight path
+/// changes. The products of an engine by differences have reached 2e-4.
+///
+/// [`PathDerivatives::change_across`]: crate::path_derivatives::PathDerivatives::change_across
+const UNCHANGED: f64 = 1e-3;
 /// Part of the bar that the coupling may add before the whole first order is looked at.
 const ADDED: f64 = 1.0 / 3.0;
 const ORBIT: &str = "orbit";
@@ -59,6 +64,9 @@ pub struct CouplingSummary {
     pub change_with_temperature: Option<f64>,
     /// Error of `change_with_temperature` by the noise of the forces and by too few times.
     pub change_numerical: Option<f64>,
+    /// Whether the path is straight and nothing across it changes. `first_order` is then
+    /// that of a barrier in one dimension, and the row can be `ok` with a large one.
+    pub path_only: bool,
     /// Change of `ln κ` by the whole first order of the path, with what the vibrations
     /// across it do by themselves. Only where `first_order` is large. Next to the
     /// crossover it is what the rate through it has more to first order. The reactants
@@ -248,6 +256,10 @@ pub(super) fn measure<P: Pes>(
                 harmonic_turn,
                 ..CouplingSummary::default()
             };
+            if out.harmonic_turn.is_none() && along.change_across()? <= UNCHANGED {
+                out.path_only = true;
+                return Ok(Some(out));
+            }
             let part = size((sum.gamma, sum.beads_bar));
             if out.harmonic_turn.is_some() {
                 match rigid.whole(pes, system, beta, orbit, held) {
@@ -384,6 +396,11 @@ fn mark(row: &mut RateRecord) {
     let Some(summary) = row.path_coupling.as_ref() else {
         return;
     };
+    // The bar has the first order of a barrier in one dimension. All smooth ones with an
+    // exact rate were inside it, however large that order was.
+    if summary.path_only {
+        return;
+    }
     let what = match &summary.harmonic_turn {
         Some(turn) => format!(
             "what the vibrations across the path do beyond the harmonic order. It has {turn}. As a \
@@ -829,6 +846,53 @@ mod tests {
         assert!((whole.0 - first.0).abs() <= whole.1 + first.1, "{whole:?}");
     }
 
+    /// [`PathDerivatives::change_across`] of the orbit at 32.5 K for atoms of 20 amu.
+    ///
+    /// [`PathDerivatives::change_across`]: crate::path_derivatives::PathDerivatives::change_across
+    fn change_across(surface: &mut impl Pes, x_ts: &[f64], e_ts: f64) -> f64 {
+        let masses = [20.0 * 1_822.888_486_209; 3];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts,
+            e_ts,
+            molecule: false,
+            periodic: false,
+        };
+        let rigid = Rigid::of(surface, &system).expect("the modes of the saddle");
+        let beta = 1.0 / (KB_DEFAULT * 32.5);
+        let orbit = orbit_of(surface, &system, beta).1;
+        let sum = rigid.coupling(surface, &system, beta, &orbit, Held::Nothing);
+        let (_, along) = sum.expect("a sum").expect("modes across the path");
+        along.change_across().expect("tangents")
+    }
+
+    /// The last tube turns by 0.003 from the middle of the orbit to its end. That is enough.
+    #[test]
+    fn only_on_a_straight_path_with_constant_vibrations_is_nothing_across_it() {
+        let mut straight = Turned::new(
+            [0.02, 0.02, 40.0],
+            &[-0.56, -0.78, -0.28],
+            &[1.4e-6, 1.4e-5],
+            &[20.0 * 1_822.888_486_209; 3],
+        );
+        let top = straight.along(0.0)[0];
+        let change = change_across(&mut straight, &[0.0; 3], top);
+        assert!(change < 1e-6, "{change}");
+        for (radius, swell) in [(1.7, 0.0), (1.0e6, 0.3), (300.0, 0.0)] {
+            let mut tube = BentTube {
+                barrier: 0.02,
+                width: 0.9,
+                radius,
+                spring: 0.05,
+                swell,
+            };
+            let (x_ts, e_ts) = (tube.top(), tube.barrier);
+            let change = change_across(&mut tube, &x_ts, e_ts);
+            println!("{radius} {swell} {change}");
+            assert!(change > UNCHANGED, "{radius} {swell}: {change}");
+        }
+    }
+
     fn plain(change: Option<f64>) -> RateRecord {
         let mut row = row(5.0, 5.0);
         row.recommended = Some(Recommendation {
@@ -990,6 +1054,11 @@ mod tests {
         let (status, warning) = marked(plain(Some(-3.87)));
         assert_eq!(status, UNCERTAIN);
         assert!(warning.expect("a warning").contains("by -3.87"));
+
+        let mut straight = plain(Some(-3.87));
+        let summary = straight.path_coupling.as_mut().expect("a coupling");
+        summary.path_only = true;
+        assert_eq!(marked(straight), ("ok", None));
 
         let mut unknown = plain(None);
         unknown.path_coupling.as_mut().expect("a coupling").refusal = Some("no ring".to_string());

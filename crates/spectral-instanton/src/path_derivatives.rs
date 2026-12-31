@@ -672,6 +672,33 @@ impl<'m> PathDerivatives<'m> {
         Ok(())
     }
 
+    /// How far the path is from a straight one across which nothing changes: the sine of the
+    /// largest angle that it turns by, or the largest change of a Hessian without the part
+    /// along the path, as a share of the largest whole change, whichever is larger.
+    pub(crate) fn change_across(&self) -> Result<f64, SiError> {
+        let d = self.root.len();
+        let tangents = self.tangents(&slopes_in_cosine(self.times.len()))?;
+        let middle = self.times.len() / 2;
+        let (e, still) = (&tangents[middle].0, &self.times[middle].hessian);
+        let bend = (tangents.iter())
+            .map(|(other, _)| (1.0 - dot(e, other).powi(2)).max(0.0).sqrt())
+            .fold(0.0, f64::max);
+        let (mut whole, mut across) = (0.0_f64, 0.0_f64);
+        for time in &self.times {
+            let mut change: Vec<f64> = (time.hessian.iter().zip(still))
+                .map(|(here, still)| here - still)
+                .collect();
+            whole = whole.max(length(&change));
+            let own = dot(e, &combine(&change, d, e, 1));
+            for (value, k) in change.iter_mut().zip(0..) {
+                *value -= own * e[k / d] * e[k % d];
+            }
+            across = across.max(length(&change));
+        }
+        let share = if whole > 0.0 { across / whole } else { 0.0 };
+        Ok(bend.max(share))
+    }
+
     /// Unit tangents of the path and its length for each unit of `cos φ`, at the times.
     fn tangents(&self, slopes: &[f64]) -> Result<Vec<(Vec<f64>, f64)>, SiError> {
         let positions: Vec<&[f64]> = self.times.iter().map(|time| &time.y[..]).collect();

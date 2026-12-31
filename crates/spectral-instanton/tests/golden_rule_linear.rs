@@ -391,6 +391,22 @@ fn a_difference_of_the_bends_in_a_file_is_noise_and_the_row_says_so() {
     assert!(row["warning"].as_str().unwrap().contains("taken for noise"));
 }
 
+/// A folder for a test, with the engine of atoms on springs in it.
+fn springs(name: &str) -> (PathBuf, PathBuf) {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    std::fs::create_dir_all(&folder).unwrap();
+    let library = folder.join("springs.so");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgpot_springs.c");
+    let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-shared", "-fPIC", "-O2", "-o"])
+        .args([&library, &source])
+        .arg("-lm")
+        .status()
+        .unwrap();
+    assert!(built.success());
+    (folder, library)
+}
+
 /// The bonds of the crossing point and the terms of the two states below.
 const SPRINGS_CROSSING: [f64; 2] = [2.251_020_403_429_506_7, 4.475_510_188_828_411];
 const SPRINGS_STATES: [&str; 2] = [
@@ -404,17 +420,7 @@ const SPRINGS_STATES: [&str; 2] = [
 /// harmonic one.
 #[test]
 fn engines_have_the_bends_in_the_rate_or_their_fourth_order_in_the_error() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("linear-engines");
-    std::fs::create_dir_all(&folder).unwrap();
-    let library = folder.join("springs.so");
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rgpot_springs.c");
-    let built = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
-        .args(["-shared", "-fPIC", "-O2", "-o"])
-        .args([&library, &source])
-        .arg("-lm")
-        .status()
-        .unwrap();
-    assert!(built.success());
+    let (folder, library) = springs("linear-engines");
     let write = |name: &str, text: String| std::fs::write(folder.join(name), text).unwrap();
     let states = SPRINGS_STATES;
     write("reactant.txt", states[0].into());
@@ -477,5 +483,166 @@ fn engines_have_the_bends_in_the_rate_or_their_fourth_order_in_the_error() {
             change != 0.0,
             "{says}"
         );
+    }
+}
+
+/// The rates of four atoms on springs at 500 and 300 K. `states` are the terms of the reactant and
+/// the product, and `places` those of the last three atoms at the minimum and the crossing point in
+/// angstrom.
+fn four_atoms(
+    name: &str,
+    elements: [&str; 4],
+    masses: [f64; 4],
+    states: [&str; 2],
+    places: [[f64; 3]; 2],
+) -> Value {
+    let (folder, library) = springs(name);
+    let write = |name: &str, text: &str| std::fs::write(folder.join(name), text).unwrap();
+    write("reactant.txt", states[0]);
+    write("product.txt", states[1]);
+    let [a, b, c, d] = elements;
+    for (name, [one, two, three]) in ["minimum.xyz", "crossing.xyz"].into_iter().zip(places) {
+        let atoms = format!("{a} 0 0 0\n{b} 0 0 {one:.14}\n{c} 0 0 {two:.14}\n{d} 0 0 {three:.14}");
+        write(name, &format!("4\n\n{atoms}\n"));
+    }
+    write(
+        "engines.toml",
+        &format!(
+            "schema_version = 1\ntemperatures = [500.0, 300.0]\n[system]\nname = \"springs\"\n\
+             [model]\nkind = \"molecule\"\nmasses_amu = {masses:?}\n\
+             coupling_cm1 = 10.0\n[model.surfaces]\nkind = \"rgpot\"\nminimum = \"minimum.xyz\"\n\
+             crossing = \"crossing.xyz\"\n\
+             reactant = {{ engine = {library:?}, config = \"reactant.txt\" }}\n\
+             product = {{ engine = {library:?}, config = \"product.txt\" }}\n"
+        ),
+    );
+    let report = report(&command(&folder.join("engines.toml")));
+    assert_eq!(report["results"].as_array().unwrap().len(), 2);
+    report
+}
+
+/// Four atoms on springs have two pairs of bends, and a fourth order couples them. Without it the
+/// changes would be -0.20 and -0.14. The classical integral over the bonds, both bends and the
+/// angle between their planes has the ones here.
+#[test]
+fn the_rate_of_four_atoms_has_the_coupling_of_their_two_pairs_of_bends() {
+    let report = four_atoms(
+        "linear-four-atoms",
+        ["O", "C", "C", "S"],
+        // Masses for which the rate has almost no tunnelling. The change does not depend on them.
+        [267_908.0, 42_340.0, 143_994.0, 77_033.0],
+        [
+            "energy 0.12856053746613746\n\
+             spring 0 1 0.42070060045408864 2.0936778512645042\n\
+             spring 1 2 0.44162445938249717 2.46721491570446\n\
+             spring 2 3 0.651262585971536 2.533052362415552\n\
+             pull 0 2 -0.010698247044127137 0.0\n\
+             pull 1 3 -0.015729215093987642 0.0\n",
+            "energy 0.051913147312898554\n\
+             spring 0 1 0.42070060045408864 2.26035757084015\n\
+             spring 1 2 0.44162445938249717 3.2005165648003886\n\
+             spring 2 3 0.651262585971536 3.198175041691234\n\
+             spring 0 2 0.05487859313440687 5.002361301782619\n\
+             pull 0 2 -0.010071374000877407 0.0\n\
+             spring 1 3 0.044208348443203566 5.637990576544031\n\
+             pull 1 3 -0.006957830922210728 0.0\n",
+        ],
+        [
+            [
+                1.121_383_369_475_02,
+                2.458_644_025_808_31,
+                3.811_858_233_925_22,
+            ],
+            [
+                1.156_878_690_603_50,
+                2.647_135_601_606_43,
+                4.140_374_818_996_46,
+            ],
+        ],
+    );
+    let rows = report["results"].as_array().unwrap();
+    for (row, change) in rows.iter().zip([-0.342, -0.235]) {
+        let found = row["channels"][0]["fourth_order_of_bends"]["ln_factor"]
+            .as_f64()
+            .unwrap();
+        assert!((found - change).abs() < 0.03, "{change}: {row}");
+        let harmonic = row["classical_rate_per_s"].as_f64().unwrap().ln() - found;
+        let off = row["ln_rate"].as_f64().unwrap() - harmonic - change;
+        assert!(off.abs() < 0.04, "{off}: {row}");
+    }
+}
+
+/// H-C-C-F on springs, with real masses. Its path tunnels more in the cold, and between the two
+/// temperatures it passes the limit above which the change is in the error only.
+#[test]
+fn a_light_molecule_has_the_fourth_order_in_its_rate_only_where_it_tunnels_little() {
+    let report = four_atoms(
+        "linear-light-four-atoms",
+        ["H", "C", "C", "F"],
+        [1.007_83, 12.0, 12.0, 18.9984],
+        [
+            "energy 0.1028422222222222\n\
+             spring 0 1 0.38 1.9736842105263157\n\
+             spring 1 2 0.95 2.23578947368421\n\
+             spring 2 3 0.45 2.391111111111111\n\
+             pull 0 2 -0.01 0.0\n\
+             pull 1 3 -0.013 0.0\n",
+            "energy 0.12201115497076025\n\
+             spring 0 1 0.38 2.2157894736842105\n\
+             spring 1 2 0.95 2.469122807017544\n\
+             spring 2 3 0.45 2.614444444444444\n\
+             spring 0 2 0.05 4.55\n\
+             pull 0 2 -0.013 0.0\n\
+             spring 1 3 0.03 4.95\n\
+             pull 1 3 -0.01 0.0\n",
+        ],
+        [
+            [
+                1.058_354_421_806,
+                2.254_294_918_446_78,
+                3.534_903_768_832_04,
+            ],
+            [
+                1.137_731_003_441_45,
+                2.407_756_309_608_65,
+                3.757_158_197_411_3,
+            ],
+        ],
+    );
+    let height = report["molecule"]["crossing_height_kcal_mol"]
+        .as_f64()
+        .unwrap()
+        / 627.509_474_063_1;
+    let rows = report["results"].as_array().unwrap();
+    // ln k of the classical motion with harmonic bends, from the Hessians of the springs without
+    // the code of this crate.
+    for (row, (is_below, harmonic)) in rows.iter().zip([(true, 14.3116), (false, 8.8935)]) {
+        let temperature = row["temperature_k"].as_f64().unwrap();
+        let tunnelling = height / (KB * temperature) - row["action"].as_f64().unwrap();
+        assert_eq!(tunnelling < 3.0, is_below, "{tunnelling}");
+        let found = &row["channels"][0]["fourth_order_of_bends"];
+        let number = |name: &str| found[name].as_f64().unwrap_or_else(|| panic!("{row}"));
+        let parts = [number("reactant"), number("crossing")];
+        let [sum, sizes] = [parts[0] + parts[1], parts[0].abs() + parts[1].abs()];
+        assert!(sum < -0.2, "{found}");
+        let [in_rate, in_error] = if is_below {
+            [sum, 0.0]
+        } else {
+            [0.0, sum.abs()]
+        };
+        assert!((number("ln_factor") - in_rate).abs() < 1e-12, "{found}");
+        assert!(
+            (number("ln_error") - 0.3 * sizes - in_error).abs() < 1e-12,
+            "{found}"
+        );
+        let says = row["warning"].as_str().unwrap();
+        assert_eq!(says.contains("The rate has it"), is_below, "{says}");
+        assert_eq!(
+            says.contains("The rate does not have it"),
+            !is_below,
+            "{says}"
+        );
+        let classical = row["classical_rate_per_s"].as_f64().unwrap().ln();
+        assert!((classical - in_rate - harmonic).abs() < 1e-3, "{classical}");
     }
 }

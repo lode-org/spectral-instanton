@@ -720,8 +720,8 @@ pub struct ChannelRecord {
     /// Which of the two structures of a linear molecule were a little off their line.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_onto_line: Option<OntoLine>,
-    /// What the fourth orders of the bends of the linear structures change in `ln k`, which the
-    /// rate does not have.
+    /// What the fourth orders of the bends of the linear structures change in `ln k`, and what the
+    /// rate has of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fourth_order_of_bends: Option<FourthOrders>,
     pub refusal: Option<Refusal>,
@@ -752,7 +752,7 @@ struct Solved {
     passages: Passages,
     /// The factor of the rate or of the density of states has it already, and `error` too.
     near_line: NearLine,
-    /// Only `error` has it.
+    /// `log` has its factor already, and `error` its error.
     fourth_orders: FourthOrders,
     /// Only `error` has it. For a row at a temperature.
     seam: Option<SeamWidth>,
@@ -3339,6 +3339,7 @@ impl Molecule {
                 Ok(rates)
             });
         }
+        let barrier = beta * self.crossed[0].energy;
         for solved in solved.iter_mut().flatten().flatten() {
             let (factor, error) = match bend {
                 Some(bend) => {
@@ -3349,8 +3350,11 @@ impl Molecule {
                 None => (solved.near_line.crossing.unwrap_or_default().ln_factor, 0.0),
             };
             solved.log += factor;
+            let tunnelling = barrier - solved.path.orbit.action();
             solved.fourth_orders =
-                FourthOrders::new(&self.fourth_orders, &solved.near_line, beta, bend.is_some());
+                FourthOrders::new(&self.fourth_orders, &solved.near_line, beta, bend.is_some())
+                    .in_rate(&self.fourth_orders, beta, tunnelling);
+            solved.log += solved.fourth_orders.ln_factor;
             let of_bends = solved.near_line.ln_error();
             let of_wells = self.wells_error(beta);
             // The bonds next to the integral are harmonic, and two wells of three atoms are apart
@@ -3370,6 +3374,13 @@ impl Molecule {
         let total = self.total(&solved);
         let classical = classical.map(|rates| {
             let whole = bend.map(|bend| exp_certified(bend.ln_factor));
+            let of_kind = |kind: usize| solved.as_ref().ok()?.get(kind)?.as_ref().ok();
+            let rates: Vec<[f64; 2]> = (rates.iter().enumerate())
+                .map(|(kind, [rate, crossing])| {
+                    let orders = of_kind(kind).map_or(0.0, |own| own.fourth_orders.ln_factor);
+                    [rate * exp_certified(orders), *crossing]
+                })
+                .collect();
             sum_of(&rates, whole) * exp_certified(-per_second)
         });
         let found = total.as_ref().ok();
@@ -3399,12 +3410,20 @@ impl Molecule {
                 Vec::new(),
             );
         }
+        // The integral has harmonic bends.
+        let of_bends = |own: &Solved| own.fourth_orders.ln_factor;
+        let of_bends = solved
+            .iter()
+            .flatten()
+            .flatten()
+            .next()
+            .map_or(0.0, of_bends);
         // The integral says how far an instanton can be off. The status is that of the side with the
         // larger error.
         let beside = found.map_or([0.0; 2], |total| total.beside);
         let sides = found.and_then(|total| {
             let least = |error: f64| match &unknown {
-                Some(unsure) => unsure.error(total.log).max(error),
+                Some(unsure) => unsure.error(total.log - of_bends).max(error),
                 None => error.max(total.least_error),
             };
             let own = match &unknown {

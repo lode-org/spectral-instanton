@@ -39,9 +39,11 @@ use super::{
 };
 use crate::dft::AU_TIME_S;
 use crate::error::SiError;
-use crate::fast_modes::{Modes, Slow};
+use crate::fast_modes::{lowest_crossing, Modes, Slow, Surface};
 use crate::golden::DiabaticPair;
-use crate::lower_adiabatic::{CuspOrbit, Local, LowerRate, LowerSurface, Method, Side, TwoStates};
+use crate::lower_adiabatic::{
+    CuspOrbit, Local, LowerRate, LowerSurface, Method, Raised, Side, TwoStates,
+};
 use crate::mean_field::{MeanField, MeanFieldRate, Start};
 use crate::nonadiabatic_lobatto::{
     lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
@@ -694,6 +696,18 @@ struct Reaction<'a, S> {
     crossing: Vec<f64>,
     frequencies: Vec<f64>,
     golden: Result<Golden, SiError>,
+    /// The other order of the levels, see [`Raised`].
+    raised: Option<Order>,
+}
+
+/// States whose lowest levels are in another order than their minima. The path of [`Golden`] and
+/// the orbits on the lower surface have the product higher by `by`, and the rates are without it.
+struct Order {
+    by: f64,
+    crossing: Vec<f64>,
+    /// The path with the product where it is, and [`Golden::scale`] for it. The mean-field theory
+    /// starts from it.
+    plain: Result<(LobattoGoldenRate, f64), SiError>,
 }
 
 fn golden_of(
@@ -766,6 +780,7 @@ impl<'a> Reaction<'a, Bath<'a>> {
             crossing: seed.hop,
             frequencies: bath.frequencies().to_vec(),
             golden,
+            raised: None,
         }
     }
 }
@@ -889,6 +904,7 @@ impl<'a> Reaction<'a, Diabatic> {
             crossing: crossing.clone(),
             frequencies: frequencies.clone(),
             golden,
+            raised: None,
         })
     }
 }
@@ -901,8 +917,13 @@ impl<'a> Reaction<'a, Effective> {
         crossed: &Crossed<'_>,
         weak: &WeakLimit,
     ) -> Self {
-        let golden = states.golden(beta).map(|(log_effective, path)| {
-            let unit = 2.0 * ln_certified(coupling.abs());
+        let unit = 2.0 * ln_certified(coupling.abs());
+        let by = states.raised;
+        // The levels are those of the reactant, which the lower surface has too, so both rates
+        // move. With the golden rule alone S-H at 99 K was off by 0.31 in `ln k` where both
+        // give 0.07, at a weight of 0.22 for the lower surface.
+        let log_rate = crossed.log_rate + weak.over_instanton.unwrap_or(0.0);
+        let golden = states.golden(by, beta).map(|(log_effective, path)| {
             let instanton = log_effective + unit;
             let left_out = match crossed.log_ratio_to_exact {
                 Some(orders) => ANHARMONIC_ORDERS * orders,
@@ -912,10 +933,6 @@ impl<'a> Reaction<'a, Effective> {
                 Some(_) => error,
                 None => blue_norm2(&[error, GOLDEN_ERROR, left_out]),
             });
-            // The levels are those of the reactant, which the lower surface has too, so both rates
-            // move. With the golden rule alone S-H at 99 K was off by 0.31 in `ln k` where both
-            // give 0.07, at a weight of 0.22 for the lower surface.
-            let log_rate = crossed.log_rate + weak.over_instanton.unwrap_or(0.0);
             Golden {
                 log_rate,
                 error,
@@ -924,7 +941,8 @@ impl<'a> Reaction<'a, Effective> {
                 instanton,
                 scale: log_rate - instanton,
                 levels: weak.over_instanton,
-                apart: path.log_rate_times_zr + unit - crossed.log_internal,
+                apart: path.log_rate_times_zr + by * (beta - path.orbit.tau()) + unit
+                    - crossed.log_internal,
                 misfit: states.left,
                 path,
                 returned: None,
@@ -944,6 +962,13 @@ impl<'a> Reaction<'a, Effective> {
             crossing: states.crossing.clone(),
             frequencies: states.frequencies.clone(),
             golden,
+            raised: (by != 0.0).then(|| Order {
+                by,
+                crossing: states.raised_crossing.clone(),
+                plain: states
+                    .golden(0.0, beta)
+                    .map(|(log_effective, path)| (path, log_rate - log_effective - unit)),
+            }),
         }
     }
 }
@@ -1077,10 +1102,18 @@ impl JoinedRecord {
     }
 }
 
-/// The slow states with their golden-rule path.
-impl<S: TwoStates> ThermalPaths for Slow<'_, S> {
+/// The slow states with their golden-rule path. It starts at `crossing`, with `share` of the
+/// thermal time on the reactant.
+struct SlowPath<'a, S> {
+    states: Raised<'a, Slow<'a, S>>,
+    crossing: Vec<f64>,
+    share: f64,
+    turning: [Option<Vec<f64>>; 2],
+}
+
+impl<S: TwoStates> ThermalPaths for SlowPath<'_, S> {
     fn options(&self, beta: f64) -> LobattoGoldenOptions {
-        let (newton_tolerance, newton_goal) = self.path_tolerance(beta);
+        let (newton_tolerance, newton_goal) = self.states.path_tolerance(beta);
         LobattoGoldenOptions {
             reactant_check: ReactantCheck::NoReactant,
             hop_held: true,
@@ -1096,16 +1129,18 @@ impl<S: TwoStates> ThermalPaths for Slow<'_, S> {
         coupling: f64,
         options: &LobattoGoldenOptions,
     ) -> Result<LobattoGoldenRate, SiError> {
-        let [reactant, product] = [0, 1].map(|which| self.surface(which));
-        let masses = self.masses().to_vec();
+        let states = &self.states;
+        let [reactant, product] = [0, 1].map(|which| Surface { states, which });
+        let masses = states.masses().to_vec();
         let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
+        let [turning_reactant, turning_product] = self.turning.clone();
         let seed = LobattoGoldenSeed {
             hop: self.crossing.clone(),
             tau: self.share * beta,
-            reactant: self.minimum.clone(),
+            reactant: states.states.minimum.clone(),
             reactant_energy_override: Some(0.0),
-            turning_reactant: None,
-            turning_product: None,
+            turning_reactant,
+            turning_product,
         };
         lobatto_golden_rule_rate(&mut pair, &seed, options)
     }
@@ -1127,40 +1162,76 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         let ln_golden = golden.log_rate + 2.0 * ln_certified(factor);
         let ends = [&self.minimum[..], &self.crossing[..]];
         let factor = factor * self.unit;
+        let by = self.raised.as_ref().map_or(0.0, |order| order.by);
         let Some(slow) = modes.slow(self.states, ends, line, beta)? else {
             let path = &golden.path;
+            let states = &Raised {
+                states: self.states,
+                by,
+            };
             let cusp = CuspOrbit {
-                ln_rate: golden.instanton
-                    + ln_limit_over_golden(self.states, self.unit, path, beta)?,
+                ln_rate: golden.instanton + ln_limit_over_golden(states, self.unit, path, beta)?,
                 action: path.orbit.action(),
                 sides: [0, 1].map(|state| path.orbit.path(state)),
             };
-            let states = self.states;
+            let crossing = self
+                .raised
+                .as_ref()
+                .map_or(ends[1], |order| &order.crossing);
+            let plain = LowerSurface {
+                states: self.states,
+                factor,
+            };
+            let well = plain.well(ends[0], ends[1], &self.frequencies, beta)?;
             let mut surface = LowerSurface { states, factor };
-            let mut lower = surface.rate(ends[0], ends[1], &self.frequencies, beta, &cusp)?;
+            let mut lower = surface.rate(&well, crossing, &self.frequencies, beta, &cusp)?;
             lower.limit_error = lower.limit_error.hypot(golden.away);
             lower.ln_rate += golden.scale;
             lower.limit += golden.scale;
             return Ok(golden.join(ln_golden, 0.0, lower));
         };
-        let path = instanton(&slow, beta, 1.0)?;
+        let states = Raised { states: &slow, by };
+        let (crossing, share) = if self.raised.is_some() {
+            lowest_crossing(&states, golden.path.orbit.hop(), beta)
+                .map_err(|error| SiError::value(format!("{error} without the fast modes")))?
+        } else {
+            (slow.crossing.clone(), slow.share)
+        };
+        let mut slowest = SlowPath {
+            states,
+            crossing,
+            share,
+            turning: [None, None],
+        };
+        let path = instanton(&slowest, beta, 1.0).or_else(|error| {
+            if self.raised.is_none() {
+                return Err(error);
+            }
+            // A cold path rests far from the crossing. That of all modes shows where.
+            let orbit = &golden.path.orbit;
+            slowest.share = orbit.tau() / beta;
+            slowest.turning = [orbit.turning_reactant(), orbit.turning_product()]
+                .map(|place| Some(place.to_vec()));
+            instanton(&slowest, beta, 1.0)
+        })?;
         let numerical = path.error.total().unwrap_or(GOLDEN_ERROR);
         let ln_slow = path.log_rate_times_zr - slow.log_partition(beta)?
             + slow.log_square(path.orbit.hop(), factor);
         let cusp = CuspOrbit {
-            ln_rate: ln_slow + ln_limit_over_golden(&slow, factor, &path, beta)?,
+            ln_rate: ln_slow + ln_limit_over_golden(&slowest.states, factor, &path, beta)?,
             action: path.orbit.action(),
             sides: [0, 1].map(|state| path.orbit.path(state)),
         };
-        let states = &slow;
-        let (minimum, crossing) = (&slow.minimum, &slow.crossing);
-        let mut lower = LowerSurface { states, factor }.rate(
-            minimum,
-            crossing,
-            &slow.frequencies,
-            beta,
-            &cusp,
-        )?;
+        let plain = LowerSurface {
+            states: &slow,
+            factor,
+        };
+        let well = plain.well(&slow.minimum, &slow.crossing, &slow.frequencies, beta)?;
+        let mut surface = LowerSurface {
+            states: &slowest.states,
+            factor,
+        };
+        let mut lower = surface.rate(&well, &slowest.crossing, &slow.frequencies, beta, &cusp)?;
         lower.ln_rate += ln_golden - ln_slow;
         lower.limit += ln_golden - ln_slow;
         lower.limit_error = lower.limit_error.hypot(golden.away);
@@ -1202,10 +1273,18 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
         row.correlation_return = golden.returned;
         row.warning = golden.warning.clone();
 
-        let sides = [0, 1].map(|state| golden.path.orbit.path(state));
-        match self.mean_field(row, factor, hop, &sides) {
-            Ok(rate) => {
-                let ln_rate = rate.ln_rate + golden.scale;
+        let plain = match &self.raised {
+            Some(order) => order.plain.as_ref().map(|(path, scale)| (path, *scale)),
+            None => Ok((&golden.path, golden.scale)),
+        };
+        let mean_field = plain.map_err(SiError::clone).and_then(|(path, scale)| {
+            let sides = [0, 1].map(|state| path.orbit.path(state));
+            let rate = self.mean_field(row, factor, path.orbit.hop(), &sides)?;
+            Ok((rate, scale))
+        });
+        match mean_field {
+            Ok((rate, scale)) => {
+                let ln_rate = rate.ln_rate + scale;
                 row.log10_mean_field = Some(reduced(ln_rate));
                 row.mean_field_error = Some(rate.error / LN_10);
                 let whole = LowerSurface {

@@ -99,16 +99,16 @@ mod sector_dtn;
 pub use cold::{
     cold_asymptotic_ladder, cold_ladder, cold_ladder_checkpoint, cold_ladder_resume,
     cold_ladder_with_options, cold_ln_kappa, cold_ln_kappa_from_uniform,
-    cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_jacobi, cold_ln_kappa_step_pair,
-    cold_ln_kappa_with_observer, cold_ln_kappa_with_options, cold_ln_kappa_with_orbit,
-    cold_ln_kappa_with_preconditioner, cold_ln_kappa_with_sector_options,
-    cold_ln_kappa_with_solver, cold_ln_kappa_with_symmetry, cold_ln_kappa_hill,
+    cold_ln_kappa_from_uniform_on_map, cold_ln_kappa_hill, cold_ln_kappa_jacobi,
+    cold_ln_kappa_step_pair, cold_ln_kappa_with_curvature, cold_ln_kappa_with_observer,
+    cold_ln_kappa_with_options, cold_ln_kappa_with_orbit, cold_ln_kappa_with_preconditioner,
+    cold_ln_kappa_with_sector_options, cold_ln_kappa_with_solver, cold_ln_kappa_with_symmetry,
     cold_orbit_from_uniform, jacobi_orbit, read_cold_ladder_checkpoint,
     write_cold_ladder_checkpoint, AmplitudeMode, CarriedFallback, CertifyOptions, ChirpedOrbit,
     ColdCheckpoint, LadderCheckpoint, ColdCurvature, ColdDeterminant, ColdFluctuation, ColdGridMap,
-    ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner, ColdRate, ColdRotors,
-    ColdSystem, ForceNoise, EstimatorOptions, JacobiOrbit, JacobiRate, PeriodTransfer,
-    QuarterSymmetry, StepPairRate,
+    accept_nodal_model_bar, ColdHill, ColdLadderRoute, ColdMap, ColdOptions, ColdPreconditioner,
+    ColdRate, ColdRotors, ColdSecantRate, ColdSystem, EstimatorOptions, ForceNoise, JacobiOrbit,
+    JacobiRate, NodalUpdate, PeriodTransfer, QuarterSymmetry, StepPairRate,
 };
 pub use cold::{cold_ln_kappa_from_uniform_with_seed_beta, UniformSeed};
 mod trace;
@@ -289,6 +289,7 @@ mod rpipc;
 mod shooting;
 mod spectral;
 mod step_error;
+mod stiff_modes;
 mod surface;
 mod twoloop;
 #[cfg(feature = "thimble")]
@@ -380,12 +381,13 @@ pub use forcegate::RgpotGate;
 pub use galerkin::ORBIT_STEPS;
 pub use hill_band::HillSectorWork;
 pub use hill::{
-    action_tolerance, hill_bordered_core_perturbation_bound, hill_log_ratio,
-    hill_log_ratio_bordered, hill_log_ratio_bordered_translation_tail,
-    hill_log_ratio_harmonic_tail, hill_log_ratio_local_harmonic, hill_log_ratio_tol,
-    hill_low_rank_audit, hill_matrix_audit, logdet_tolerance, ln_kappa_target, HillOptions,
-    HarmonicTailHillRatio, HillAudit, HillLowRankAudit, HillOrbit, HillRatio,
-    SignedCorePerturbationBound, LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
+    action_tolerance, hill_bordered_core_perturbation_bound, hill_eigenvalues,
+    hill_eigenvalues_feast, hill_log_ratio, hill_round_off_floor, hill_log_ratio_bordered,
+    hill_log_ratio_bordered_translation_tail, hill_log_ratio_harmonic_tail,
+    hill_log_ratio_local_harmonic, hill_log_ratio_tol, hill_low_rank_audit, hill_matrix_audit,
+    logdet_tolerance, ln_kappa_target, HillOptions, HarmonicTailHillRatio, HillAudit,
+    HillLowRankAudit, HillOrbit, HillRatio, HillWindow, SignedCorePerturbationBound,
+    LN_KAPPA_CERTIFICATION_BAR, LN_KAPPA_TARGET,
 };
 pub use ward::{
     ward_complete_from_internal_hvps, ward_hessian_from_pes, ward_project_hessian,

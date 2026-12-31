@@ -473,7 +473,7 @@ impl<'a> Vibrations<'a> {
     }
 
     /// The geometry after a change of the mass-weighted coordinates.
-    fn moved(&self, x: &[f64], change: &[f64]) -> Vec<f64> {
+    pub fn moved(&self, x: &[f64], change: &[f64]) -> Vec<f64> {
         let steps = x.iter().zip(change).zip(self.masses);
         steps.map(|((x, c), mass)| x + c / mass.sqrt()).collect()
     }
@@ -560,6 +560,11 @@ impl<'a> Vibrations<'a> {
             }
         }
         Ok((worst, Some(CouplingChange::new(center, &sides, across))))
+    }
+
+    /// The frequency and the direction of each vibration.
+    pub fn modes(&self) -> &[(f64, Vec<f64>)] {
+        &self.modes
     }
 
     /// Energy of the lowest level: that at the center with half a quantum of each vibration.

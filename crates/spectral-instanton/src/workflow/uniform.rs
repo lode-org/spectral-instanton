@@ -378,8 +378,16 @@ mod tests {
         };
         for (uniform, chirped) in rates("uniform").iter().zip(&rates("chirped")) {
             let kelvin = uniform.temperature_k;
-            assert_eq!(uniform.status, "ok", "{kelvin} K: {:?}", uniform.refusal);
-            assert_eq!(chirped.status, "ok", "{kelvin} K: {:?}", chirped.refusal);
+            let reason = &uniform.refusal;
+            assert_eq!(uniform.status, "uncertain", "{kelvin} K: {reason:?}");
+            // This run recommends its rate. In the cold the first order across the path is
+            // 0.4 or does not settle, so that rate has no known error.
+            let expected = if kelvin > 120.0 { "ok" } else { "uncertain" };
+            assert_eq!(
+                chirped.status, expected,
+                "{kelvin} K: {:?}",
+                chirped.refusal
+            );
             let gap = (uniform.ln_kappa.unwrap() - chirped.ln_kappa.unwrap()).abs();
             let bars = uniform.stopping_bar.total.unwrap() + chirped.stopping_bar.total.unwrap();
             assert!(gap <= bars, "{kelvin} K: {gap:e} against {bars:e}");

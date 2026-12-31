@@ -1,6 +1,7 @@
 //! Gauss--Legendre, Gauss--Lobatto--Legendre and Gauss--Jacobi quadrature
 //! rules, barycentric interpolation and hierarchical Lobatto shape functions.
 //!
+//! The shape functions are those of [`rgmin::quadrature`].
 //! The rules and the interpolation are those of [`gauss_jacobi_quad`]. Every
 //! node and weight is a double-double value rounded once, for any order and any
 //! exponents above -1. A default build uses the implementation in Rust. With
@@ -15,6 +16,9 @@ use gauss_jacobi_quad::gauss_jacobi_ends;
 #[cfg(not(feature = "gjp-native"))]
 use gauss_jacobi_quad::rules::gauss_jacobi_ends;
 
+pub use rgmin::quadrature::LobattoShapes;
+use rgmin::quadrature::lobatto_shapes;
+
 use crate::error::SiError;
 
 /// Quadrature nodes and weights on `[-1, 1]`.
@@ -22,18 +26,6 @@ use crate::error::SiError;
 pub struct QuadratureRule {
     pub nodes: Vec<f64>,
     pub weights: Vec<f64>,
-}
-
-/// Hierarchical Lobatto shape values and derivatives at one point `xi in [-1, 1]`.
-///
-/// Order: vertex hats `phi_0(xi) = (1 - xi)/2`, `phi_1(xi) = (1 + xi)/2`,
-/// followed by integrated Legendre bubbles
-/// `phi_j(xi) = (P_j(xi) - P_{j-2}(xi)) / sqrt(2 * (2*j - 1))` for `2 <= j <= degree`,
-/// with `phi_j'(xi) = sqrt((2*j - 1) / 2) * P_{j-1}(xi)`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LobattoShapes {
-    pub values: Vec<f64>,
-    pub derivatives: Vec<f64>,
 }
 
 /// Evaluate Legendre polynomial `P_n(x)` and its derivative `P_n'(x)` at `x in [-1, 1]`.
@@ -66,42 +58,15 @@ pub fn legendre_p_and_deriv(n: usize, x: f64) -> (f64, f64) {
     (p_curr, deriv)
 }
 
-/// Hierarchical Lobatto shape functions of polynomial `degree >= 1` at `xi in [-1, 1]`.
+/// The Lobatto shape functions of [`rgmin::quadrature::lobatto_shapes`]. A
+/// coordinate that rounding put up to `1e-14` outside `[-1, 1]` counts as the end.
 pub fn lobatto_shapes_at(degree: usize, xi: f64) -> Result<LobattoShapes, SiError> {
-    if degree < 1 {
-        return Err(SiError::value("Lobatto shape degree must be at least 1"));
-    }
-    if !(-1.0 - 1e-14..=1.0 + 1e-14).contains(&xi) {
-        return Err(SiError::value("Lobatto coordinate xi must lie in [-1, 1]"));
-    }
-    let xi = xi.clamp(-1.0, 1.0);
-    let mut values = Vec::with_capacity(degree + 1);
-    let mut derivatives = Vec::with_capacity(degree + 1);
-    values.push(0.5 * (1.0 - xi));
-    values.push(0.5 * (1.0 + xi));
-    derivatives.push(-0.5);
-    derivatives.push(0.5);
-    if degree >= 2 {
-        let mut p = Vec::with_capacity(degree + 1);
-        p.push(1.0_f64);
-        p.push(xi);
-        for k in 2..=degree {
-            let kf = k as f64;
-            let pk = ((2.0 * kf - 1.0) * xi * p[k - 1] - (kf - 1.0) * p[k - 2]) / kf;
-            p.push(pk);
-        }
-        for j in 2..=degree {
-            let two_j_minus_1 = (2 * j - 1) as f64;
-            let scale_v = (2.0 * two_j_minus_1).sqrt();
-            let scale_d = (0.5 * two_j_minus_1).sqrt();
-            values.push((p[j] - p[j - 2]) / scale_v);
-            derivatives.push(scale_d * p[j - 1]);
-        }
-    }
-    Ok(LobattoShapes {
-        values,
-        derivatives,
-    })
+    let xi = if xi.abs() <= 1.0 + 1e-14 {
+        xi.clamp(-1.0, 1.0)
+    } else {
+        xi
+    };
+    lobatto_shapes(degree, xi).map_err(|error| SiError::value(error.to_string()))
 }
 
 /// Gauss--Legendre quadrature rule of order `n >= 1` on `[-1, 1]`.
@@ -236,6 +201,36 @@ mod tests {
                     "n={n} power={power}: {got} against {exact}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn lobatto_shapes_keep_their_order_scale_and_sign() {
+        let shapes = lobatto_shapes_at(5, 0.3).unwrap();
+        let values = [
+            0.35,
+            0.65,
+            -0.557258916483173,
+            -0.21582545030649186,
+            0.11704372013002234,
+            0.17156443443581557,
+        ];
+        let derivatives = [
+            -0.5,
+            0.5,
+            0.36742346141747667,
+            -0.5771156729807293,
+            -0.7155919752205163,
+            0.1547238025583814,
+        ];
+        assert_eq!(shapes.values, values);
+        assert_eq!(shapes.derivatives, derivatives);
+        assert_eq!(
+            lobatto_shapes_at(5, 1.0 + 5e-15).unwrap(),
+            lobatto_shapes_at(5, 1.0).unwrap()
+        );
+        for (degree, at) in [(0, 0.3), (5, 1.0 + 1e-13), (5, f64::NAN)] {
+            assert!(lobatto_shapes_at(degree, at).is_err());
         }
     }
 

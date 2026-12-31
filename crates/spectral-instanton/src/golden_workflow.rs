@@ -290,6 +290,22 @@ trait ThermalPaths {
         false
     }
 
+    /// What the searches at `beta` met, for the refusal of a path that stays too coarse.
+    fn met(&self, _beta: f64) -> Option<&'static str> {
+        None
+    }
+
+    /// Forgets the last path and, when `keeps`, takes at every later temperature the one next to the
+    /// path before. `false` when no search has met another path, and then nothing changes.
+    fn keeps_to_one_path(&self, _keeps: bool) -> bool {
+        false
+    }
+
+    /// The inverse temperature at which the one path was last looked for and is lost.
+    fn beyond_the_end(&self) -> Option<f64> {
+        None
+    }
+
     /// Whether a search without a stationary point on the first mesh is the last one. A finer
     /// mesh rarely finds it, and takes several times as long.
     fn gives_up(&self) -> bool {
@@ -980,9 +996,11 @@ fn path_on(
         if rate.error.path.is_finite() {
             Ok(rate)
         } else {
-            Err(SiError::runtime(
-                "the path is too coarse for an estimate of its error",
-            ))
+            let coarse = "the path is too coarse for an estimate of its error";
+            Err(SiError::runtime(match model.met(beta) {
+                Some(met) => format!("{coarse}, and {met}"),
+                None => coarse.to_string(),
+            }))
         }
     });
     (found, finer)
@@ -1593,8 +1611,41 @@ mod tests {
             Ok(rate)
         }
 
+        fn met(&self, _beta: f64) -> Option<&'static str> {
+            self.gives_up.then_some("the search went away")
+        }
+
         fn gives_up(&self) -> bool {
             self.gives_up
+        }
+    }
+
+    #[test]
+    fn a_path_that_is_too_coarse_says_what_its_search_met() {
+        for (gives_up, end) in [
+            (false, "its error"),
+            (true, "its error, and the search went away"),
+        ] {
+            let model = Unconverged {
+                lines: Lines {
+                    lines: CrossedLines::new(AMU_TO_AU, [0.03, -0.02]).unwrap(),
+                    attempt: None,
+                },
+                meshes: 0..0,
+                refusal: GoldenRefusal::StationaryTau {
+                    residual: 1.0,
+                    tolerance: 1e-10,
+                    iterations: 60,
+                },
+                coarse: true,
+                gives_up,
+                solved: Default::default(),
+            };
+            let beta = model.lines.start(-5.0 * KCAL_MOL).unwrap();
+            let options = model.options(beta);
+            let mesh = ElementLengths::of(&options);
+            let refusal = path_on(&model, beta, 5e-5, &mesh, options).0.err().unwrap();
+            assert!(refusal.to_string().ends_with(end), "{refusal}");
         }
     }
 

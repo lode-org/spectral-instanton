@@ -81,7 +81,7 @@ This is every diabatic crossing seen from close by, and the exact result is know
 |---------------+-----------------+--------------------------------------------------------------------------------------|
 | =masses_amu=  | list of numbers | Mass of each coordinate, in the order of the coordinates in the file. For a potlibc surface the mass of each atom. |
 | =states=      | table           | The two states and their coupling, from [[*Diabatic states from a file][a file]] or from [[*Diabatic states from potlibc][potlibc]]. |
-| =outgoing_waves= | boolean      | Optional, =true=. With =false= two coupled coordinates have no rate from [[*Two coordinates from their outgoing waves][their outgoing waves]], and the row says that it was not checked. Only for states from a file. |
+| =outgoing_waves= | boolean      | Optional, =true=. With =false= two coupled coordinates have no rate from [[*Two coordinates from their outgoing waves][their outgoing waves]], and the row says that it was not checked. Only for states from a file. =any-coupling= accepts the key and has no such rate. |
 
 ** =[model]= with =kind = "crossing-point"=
 | Key                                | Type            | Meaning                                                                                   |
@@ -1107,7 +1107,7 @@ The command moves each point to the minimum or to the lowest crossing next to it
 A normal mode with the wavenumber $\tilde\nu$ in units of $\sqrt{\mathrm{u}}\,\mathrm{bohr}$ is a coordinate with the mass 1 and the coefficient $\frac{1}{2} \cdot 1822.888 \cdot (4.55634 \times 10^{-6}\, \tilde\nu)^2$.
 
 ** The coupling
-The rate has the coupling at the hop, except for an [[*The integral over real time][integral over real time]]. This is the leading order, and the error is about the square of the change of the coupling over the width of the path. A row is refused when the coupling changes by more than half of its value over the thermal width of the reactant around the hop. A coupling that is zero at the crossing, as at a conical intersection, is such a case.
+The rate has the coupling at the hop, except for an [[*The integral over real time][integral over real time]]. This is the leading order, and the error is about the square of the change of the coupling over the width of the path. A row is refused when the coupling changes by more than half of its value over the thermal width of the reactant around the hop. A coupling that is zero at the crossing, as at a conical intersection, is such a case. Two coordinates with an open product still have the rate [[*Two coordinates from their outgoing waves][from their outgoing waves]], which has the coupling at every place.
 
 ** A crossing next to a barrier
 The reactant can have a barrier near the crossing. The configuration =crates/spectral-instanton/examples/config/golden-rule-beside-barrier.toml= is model A of Ye et al., J. Chem. Theory Comput. (2025), doi:10.1021/acs.jctc.5c01040. The reactant has two wells with a barrier between them, and it crosses a repulsive line on the side of the higher well. Both wells are in =minima_bohr=:

@@ -426,7 +426,7 @@ of it. The size of \(c_w-c_\parallel\) is in the bar. From \(\rho=1.22\), where 
 orbits give the rate, to \(\rho=1.36\) the rate goes over linearly in \(\rho\).
 
 On 25 models with such a mode, drawn after the rule was fixed, the root mean square error in
-\(\ln\kappa\) was 0.17 from \(\rho=1.25\) to 2, 0.22 at 2.5 and 0.22 at 2.99. With the plain
+\(\ln\kappa\) was 0.14 from \(\rho=1.25\) to 2, 0.17 at 2.5 and 0.22 at 2.99. With the plain
 rate it was 2.1 down to \(\rho=2\).
 
 **A mode that is stiffer along the orbit.** Its frequency is higher away from the

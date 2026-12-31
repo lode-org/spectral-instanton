@@ -91,6 +91,10 @@ impl Line {
         Ok(Self { model, hop: length })
     }
 
+    pub fn states(&self) -> &Diabatic {
+        &self.model
+    }
+
     /// Energy of the hop above the bottom of the well, over that of a quantum on the line.
     pub fn quanta_to_hop(&self) -> f64 {
         let reactant = &self.model.states[0];

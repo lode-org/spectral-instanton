@@ -468,6 +468,9 @@ pub struct RateRecord {
     /// Why nothing shows how far the states of two equal bends move this rate.
     #[serde(skip)]
     pub unknown_bend: Option<resonance::UnknownBend>,
+    /// What the bar has for the states of these bends. `None` where nothing asks for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bend_parts: Option<resonance::BendPartsSummary>,
     /// What can make the rate wrong by more than its bar.
     pub warning: Option<String>,
     /// The plain rate of the single orbit at this temperature.
@@ -1321,12 +1324,13 @@ impl TotalEvaluations {
         let straightening = (row.straightening.as_ref()).map(|bend| bend.evaluations);
         let energies = (row.energy_integral.as_ref()).map(|found| found.evaluations);
         let resonance = (row.resonance.as_ref()).map(|check| check.evaluations);
+        let states = (row.bend_parts.as_ref()).map(|parts| parts.evaluations);
         let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
             .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
             .chain(
                 (uniform.into_iter().chain(estimate))
                     .chain(straightening.into_iter().chain(resonance))
-                    .chain(energies)
+                    .chain(energies.into_iter().chain(states))
                     .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
             );
         let mut total = Self::default();
@@ -1558,6 +1562,7 @@ fn run_surface(
                         unsettled: None,
                         bend_left_out: None,
                         unknown_bend: None,
+                        bend_parts: None,
                         warning: None,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
@@ -2639,6 +2644,7 @@ fn run_rows<P: Pes>(
     let mut lost_to_noise = Vec::new();
     let mut orbits = Vec::new();
     let mut straight = Vec::new();
+    let mut own_orbits = Vec::new();
     // `execute` asked for the energy at the saddle before this loop. The first
     // accepted row of the uniform route counts it.
     let mut saddle_calls = u64::from(config.route == RateRoute::Uniform);
@@ -3180,6 +3186,7 @@ fn run_rows<P: Pes>(
         }
         let bends = integrates_bend(config) && record.refusal.is_none() && !failed;
         straight.push(orbit.clone().filter(|_| bends));
+        own_orbits.push(orbit.clone());
         let asks = own_rotor && !failed && record.refusal.is_none();
         if let Some(Orbit {
             coeff,
@@ -3276,6 +3283,7 @@ fn run_rows<P: Pes>(
         pes,
         &system,
         &mut saddle_hessian,
+        &own_orbits,
         report,
         &mut monitor,
     );
@@ -3824,6 +3832,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         unsettled: None,
         bend_left_out: None,
         unknown_bend: None,
+        bend_parts: None,
         warning: None,
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
@@ -3891,6 +3900,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         unsettled: None,
         bend_left_out: None,
         unknown_bend: None,
+        bend_parts: None,
         warning: None,
         formula: None,
         ln_kappa: None,
@@ -8254,6 +8264,7 @@ mod tests {
             unsettled: None,
             bend_left_out: None,
             unknown_bend: None,
+            bend_parts: None,
             warning: None,
             uniform: None,
             plain_refusal: None,
@@ -9046,6 +9057,7 @@ mod tests {
             unsettled: None,
             bend_left_out: None,
             unknown_bend: None,
+            bend_parts: None,
             warning: None,
             uniform: None,
             plain_refusal: None,

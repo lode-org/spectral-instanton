@@ -325,20 +325,51 @@ pub fn eigvalsh_values(a: &[f64], n: usize) -> Result<Vec<f64>, SiError> {
 /// LAPACK `dgeev`, without eigenvectors. A real eigenvalue has a zero
 /// imaginary part; a complex conjugate pair occupies two consecutive entries.
 pub fn eigvals(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    let (wr, wi, _) = dgeev(a, n, false)?;
+    Ok((wr, wi))
+}
+
+/// Eigenvalues of a general real matrix, as real and imaginary parts, and its right
+/// eigenvectors. Of a complex conjugate pair the first vector is the real part and the second
+/// the imaginary part.
+pub(crate) fn eigenvectors(a: &[f64], n: usize) -> Result<(Vec<[f64; 2]>, Vec<Vec<f64>>), SiError> {
+    let (wr, wi, vr) = dgeev(a, n, true)?;
+    let values = wr.into_iter().zip(wi).map(|(re, im)| [re, im]).collect();
+    Ok((
+        values,
+        vr.chunks_exact(n.max(1)).map(<[f64]>::to_vec).collect(),
+    ))
+}
+
+/// Both parts of the eigenvalues, and the right eigenvectors by columns where asked for.
+fn dgeev(a: &[f64], n: usize, right: bool) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>), SiError> {
     if n == 0 {
-        return Ok((vec![], vec![]));
+        return Ok((vec![], vec![], vec![]));
     }
     let mut acol = to_col(a, n, n);
     let mut wr = vec![0.0; n];
     let mut wi = vec![0.0; n];
     let mut vl = vec![0.0; 0];
-    let mut vr = vec![0.0; 0];
+    let (job, wide) = if right { (b'V', n) } else { (b'N', 1) };
+    let mut vr = vec![0.0; if right { n * n } else { 0 }];
     let mut work = [0.0];
     let mut info = 0i32;
     unsafe {
         lapack::dgeev(
-            b'N', b'N', n as i32, &mut acol, n as i32, &mut wr, &mut wi, &mut vl, 1, &mut vr, 1,
-            &mut work, -1, &mut info,
+            b'N',
+            job,
+            n as i32,
+            &mut acol,
+            n as i32,
+            &mut wr,
+            &mut wi,
+            &mut vl,
+            1,
+            &mut vr,
+            wide as i32,
+            &mut work,
+            -1,
+            &mut info,
         );
     }
     if info != 0 {
@@ -353,14 +384,26 @@ pub fn eigvals(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), SiError> {
     info = 0;
     unsafe {
         lapack::dgeev(
-            b'N', b'N', n as i32, &mut acol, n as i32, &mut wr, &mut wi, &mut vl, 1, &mut vr, 1,
-            &mut work, lwork, &mut info,
+            b'N',
+            job,
+            n as i32,
+            &mut acol,
+            n as i32,
+            &mut wr,
+            &mut wi,
+            &mut vl,
+            1,
+            &mut vr,
+            wide as i32,
+            &mut work,
+            lwork,
+            &mut info,
         );
     }
     if info != 0 {
         return Err(SiError::runtime(format!("dgeev info {info}")));
     }
-    Ok((wr, wi))
+    Ok((wr, wi, vr))
 }
 
 fn lapack_lwork(query: f64) -> Result<i32, SiError> {

@@ -2398,6 +2398,8 @@ mod tests {
         let mut rate = sample_rate(Vec::new());
         rate.continuum_estimate = None;
         rate.linear = None;
+        rate.unstable_bar = None;
+        rate.energy_bar = None;
         let payload = encode_unchecked(
             b"model",
             &system,

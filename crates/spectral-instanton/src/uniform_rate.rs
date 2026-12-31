@@ -800,7 +800,19 @@ fn taken_out(growth: f64) -> f64 {
     (growth - SMALL_GROWTH).max(0.0)
 }
 
-fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
+/// Half the logarithm of [`ColdRate::meeting`] where that is up to 1, for an orbit
+/// that turns near a corner of the surface. It is negative.
+///
+/// Up to 1 the ratio is that of the mean width of the peak over the energies to the one
+/// at the orbit. Near a corner the width changes within the peak, and the mean is
+/// closer to the whole. On a smooth barrier the width at the orbit is right.
+pub(crate) fn growth_beside_a_corner(meeting: Option<f64>) -> Option<f64> {
+    meeting
+        .filter(|ratio| *ratio > 0.0 && *ratio <= 1.0)
+        .map(|ratio| 0.5 * ratio.ln())
+}
+
+pub(crate) fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
     let map = ChirpMap::from_parts(
         rate.map == ColdMap::Plain,
         rate.theta_star,
@@ -850,6 +862,17 @@ impl OwnOrbit {
             force_noise: rate.measured_noise,
             ..own
         })
+    }
+
+    /// This orbit with the width of the peak from [`growth_beside_a_corner`]. The rate
+    /// goes without all of `growth`, and `next_order` has its size.
+    pub(crate) fn beside_a_corner(self, growth: f64) -> Self {
+        Self {
+            ln_kappa: self.ln_kappa - growth,
+            h: self.h - growth / (self.ratio - 1.0),
+            next_order: self.next_order + growth.abs().copysign(self.next_order),
+            ..self
+        }
     }
 
     /// `orbit` with a rate `ln_kappa` that is not its own Gaussian one, such as

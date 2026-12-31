@@ -286,7 +286,7 @@ impl Place {
 }
 
 /// The cubic with these values and slopes at the ends of a step, at the part `t` of it.
-fn cubic(from: (f64, f64), to: (f64, f64), wide: f64, t: f64) -> f64 {
+pub(crate) fn cubic(from: (f64, f64), to: (f64, f64), wide: f64, t: f64) -> f64 {
     let rest = 1.0 - t;
     let ends = from.0 * (1.0 + 2.0 * t) * rest * rest + to.0 * (3.0 - 2.0 * t) * t * t;
     ends + wide * (from.1 * t * rest * rest - to.1 * t * t * rest)

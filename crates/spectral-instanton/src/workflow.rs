@@ -3993,7 +3993,13 @@ fn run_rows<P: Pes>(
                 soft_direction::of_row((config, row), pes, &system, beta, orbit, saddle)
             });
             row.soft_direction = SoftDirection::new(found, evaluations, measures);
-            soft_direction::measure_others(row, loose.as_ref(), beta);
+            let (measured, calls) = crossover::counted(pes, &mut monitor, |pes| {
+                soft_direction::measure_others(row, loose.as_ref(), (pes, &system), beta);
+                Ok(())
+            });
+            if let Some(own) = &mut row.soft_direction {
+                own.count_others(measured, calls);
+            }
             row.wall_seconds += started.elapsed().as_secs_f64();
         }
         crossover::settle(config, row);

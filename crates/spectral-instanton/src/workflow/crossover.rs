@@ -170,10 +170,7 @@ pub struct PathSummary {
 
 impl CrossoverSummary {
     pub(super) fn count(&mut self, calls: UniformCalls) {
-        self.evaluations.forces += calls.forces;
-        self.evaluations.hvps += calls.hvps;
-        let hessians = self.evaluations.hessians.zip(calls.hessians);
-        self.evaluations.hessians = hessians.map(|(before, more)| before + more);
+        self.evaluations.add(calls);
     }
 
     /// Counts and lists the four usual orbits.
@@ -222,6 +219,15 @@ pub struct UniformCalls {
     pub hvps: u64,
     /// Whole Hessians of the rgpot engine, which are not among `hvps`.
     pub hessians: Option<u64>,
+}
+
+impl UniformCalls {
+    pub(super) fn add(&mut self, calls: Self) {
+        self.forces += calls.forces;
+        self.hvps += calls.hvps;
+        let hessians = self.hessians.zip(calls.hessians);
+        self.hessians = hessians.map(|(before, more)| before + more);
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

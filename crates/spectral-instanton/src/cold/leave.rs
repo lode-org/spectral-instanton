@@ -55,7 +55,9 @@ use crate::pes::{Pes, Phase};
 use crate::spectral::ExternalMotion;
 use crate::{linalg, ColdSystem};
 
+mod same_shape;
 mod straighten;
+pub(crate) use same_shape::{is_near_a_line, soft_bend_shift};
 pub(crate) use straighten::{may_have_another_shape, straightening_shift};
 
 /// Smallest cosine basis of the search. The corrector doubles it where the
@@ -172,23 +174,22 @@ struct Variation {
 
 impl Variation {
     fn of<P: Pes>(
-        machine: &mut Machine<'_, '_, '_, P>,
-        local: &Local,
+        pes: &mut P,
+        masses: &[f64],
+        (grid, path, rigid): (&ChirpGrid, &[f64], &[Vec<f64>]),
+        curvature: Option<&NodalCurvature>,
         k_count: usize,
     ) -> Result<Self, SiError> {
-        let masses = machine.system.masses;
         let d = masses.len();
         let n = dense_order(k_count, d)?;
-        let curvature = local
-            .curvature
-            .as_ref()
-            .ok_or_else(|| SiError::runtime("the path has no Hessians to follow"))?;
+        let curvature =
+            curvature.ok_or_else(|| SiError::runtime("the path has no Hessians to follow"))?;
         let (jacobian, _, _) = action_jacobian_with_curvatures(
-            machine.pes,
+            pes,
             masses,
             k_count,
-            &local.grid,
-            &local.eval.path,
+            grid,
+            path,
             Some(curvature),
             false,
         )?;
@@ -200,8 +201,8 @@ impl Variation {
                 weighted[row * n + column] = mean / (roots[row % d] * roots[column % d]);
             }
         }
-        let mut matrix = project_symmetric(&weighted, n, &local.rigid);
-        raise(&mut matrix, &local.rigid);
+        let mut matrix = project_symmetric(&weighted, n, rigid);
+        raise(&mut matrix, rigid);
         Ok(Self { n, matrix })
     }
 
@@ -559,7 +560,13 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
     }
 
     fn variation(&mut self) -> Result<Variation, SiError> {
-        Variation::of(self.machine, &self.local, self.point.k_count)
+        Variation::of(
+            self.machine.pes,
+            self.machine.system.masses,
+            (&self.local.grid, &self.local.eval.path, &self.local.rigid),
+            self.local.curvature.as_ref(),
+            self.point.k_count,
+        )
     }
 
     /// Whether noise of the forces alone makes steps of this `length` on a path
@@ -671,6 +678,12 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         self.machine.reference.clone_from(&measured);
         self.local.curvature = measured;
         Ok(())
+    }
+
+    /// Takes `hessians` as those of the surface at the nodes of this path.
+    fn know(&mut self, hessians: &NodalCurvature) {
+        self.machine.reference = Some(hessians.clone());
+        self.local.curvature = Some(hessians.clone());
     }
 
     fn at(&self) -> (Point, Option<NodalCurvature>) {

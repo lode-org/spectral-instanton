@@ -130,7 +130,7 @@ impl FreeCoordinates {
     }
 
     /// A displacement of all coordinates, without its fixed and common parts.
-    fn displacement(&self, full: &[f64]) -> Vec<f64> {
+    pub(crate) fn displacement(&self, full: &[f64]) -> Vec<f64> {
         let mut full = full.to_vec();
         for centre in &self.centres {
             centre.turn(&mut full, |ratio, entry| entry / ratio, |_, entry| entry);

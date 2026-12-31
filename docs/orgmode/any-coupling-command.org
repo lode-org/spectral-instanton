@@ -439,7 +439,7 @@ Close to these limits the row computes both rates, and their difference is in =s
 ** What it needs
 For the shipped example the rate is within 11 % of the exact one from a coupling of $10^{-4}$ to 6. It needs two things:
 
-- *A barrier.* The coupling lowers the barrier of the lower adiabatic surface, and the rate becomes uncertain. For the example at $\beta = 6$ the growth gives 1.21 times the exact rate at a coupling of 6.4. From 6.5 on the levels have the rate, 0.95 to 0.97 times the exact one up to 8.25, with a =rate_error= of 0.7 to 1.0. All of these rows have a =warning=. From 8.5 on neither has one, although the barrier is still 10 $k_B T$, and the row is refused. Below 2 $k_B T$, here from 12.8 on, there is [[*A low barrier][a rate again]]. Without a barrier, from 16 on, the row is refused as =no-barrier=. A biased well whose curves cross close to the minimum of the reactant loses its barrier at a weak coupling already. It keeps the rate of its path as long as the solver has one: in 23 random rows this is 1.00 to 1.10 times the exact rate, with a =rate_error= of 0.03 to 0.27.
+- *A barrier.* The coupling lowers the barrier of the lower adiabatic surface, and the rate becomes uncertain. For the example at $\beta = 6$ the growth gives 1.21 times the exact rate at a coupling of 6.4. From 6.5 on the levels have the rate, 0.95 to 0.97 times the exact one up to 8.25, with a =rate_error= of 0.5 to 0.9. All of these rows have a =warning=. From 8.5 on neither has one, although the barrier is still 10 $k_B T$, and the row is refused. Below 2 $k_B T$, here from 12.8 on, there is [[*A low barrier][a rate again]]. Without a barrier, from 16 on, the row is refused as =no-barrier=. A biased well whose curves cross close to the minimum of the reactant loses its barrier at a weak coupling already. It keeps the rate of its path as long as the solver has one: in 23 random rows this is 1.00 to 1.10 times the exact rate, with a =rate_error= of 0.03 to 0.27.
 - *A temperature clearly below the crossover, or a weak coupling.* At a higher temperature the row is refused, unless the coupling is so weak that the golden rule holds. For the rate of a dividing surface =action_margin= is less than 3 just below this limit, and the rate is too large, by up to 28 %. At $\beta = 3$ the rate of the example is 1.04 times the exact one at a coupling of 1. At 2 and 3 it comes from the levels and is 0.97 times the exact one.
 
 A cold reactant needs nothing else. Its rate comes from its levels, see the section on [[*Low temperature][low temperature]].
@@ -466,7 +466,7 @@ This was tested with a random draw after everything was fixed: 80 wells, half of
 | Wells with a bias | 37 of 37          |          27 |            0.49 to 1.04 |                   0.44 |
 | Bonds             | 34 of 34          |          26 |            0.61 to 1.22 |                   0.38 |
 
-The table has the transmission for all wells with a bias. The levels now have the rate of 14 of these 40.
+The table has the transmission for all wells with a bias. The levels now have the rate of 7 of these 40.
 
 The rates far below the exact one are those of a reactant that is mostly above the barrier from the start. The other 32 rows have no exact rate to compare with. An earlier draw had shown that wave packets leave such a well up to 1.8 times faster than its levels do, and the rate has this since.
 
@@ -486,12 +486,12 @@ The factors come from a comparison with the exact rates of other wells and bonds
 
 | Rows                                                        | Inside     | With a =growth= only | With =levels= | Median of =rate_error= | Median distance | More than 20 % away |
 |-------------------------------------------------------------+------------+----------------------+---------------+------------------------+-----------------+---------------------|
-| Low barriers of all three models, see below                 | 218 of 218 |                  113 |           102 |                   0.13 |           0.013 |                   1 |
+| Low barriers of all three models, see below                 | 218 of 218 |                  113 |           102 |                   0.11 |           0.013 |                   1 |
 | High barriers, $x_0$ of 3.5 to 6, couplings of 0.7 to 1.5   | 49 of 49   |                   43 |             6 |                   0.03 |           0.004 |                   0 |
 | Biased wells, $x_0$ of 1.6 to 4.5, couplings of 0.02 to 1.5 | 71 of 71   |                   39 |            11 |                   0.05 |           0.008 |                   0 |
 | Nearly equal wells, a bias of at most half a quantum        | 55 of 55   |                   11 |            36 |                   0.01 |         < 0.001 |                   0 |
 | Double wells, $x_0$ of 1.6 to 5                             | 70 of 70   |                    9 |            45 |                   0.01 |         < 0.001 |                   0 |
-| SH and SD, 150 to 500 K, 10 to 1,600 cm^{-1}                | 86 of 86   |                   11 |            43 |                   0.09 |         < 0.001 |                   0 |
+| SH and SD, 150 to 500 K, 10 to 1,600 cm^{-1}                | 86 of 86   |                   11 |            43 |                   0.08 |         < 0.001 |                   0 |
 | Other bonds with the same ranges                            | 63 of 63   |                   11 |            28 |                   0.10 |           0.002 |                   0 |
 
 The low barriers have a coupling of 0.25 to 0.6 times the energy of the crossing above the higher well. This allows for =exact_error=. Without it 1 row is outside. The row that is more than 20 % away has a =growth= of 74 and a =warning=, and it is 1.201 times the exact rate. Another 183 rows have an exact rate with an error of 5 to 25 %, and all are inside with it.
@@ -504,7 +504,7 @@ An earlier draw of 2,000 rows had 1,556 with an exact rate, and in 515 of these 
 
 The levels of bonds and biased wells were tested at strong couplings too, against levels from complex scaling in separate code. The draw had 160 bonds, 80 bonds with the curves of SH, 160 biased wells and 40 double wells, with couplings up to 31 quanta and barriers of at least 2 $k_B T$. No rate of the 272 closed models with an exact one is outside its =rate_error=, and those from the levels are 0.79 to 1.12 times the exact one. The sum over the levels and =projected_rate_zr= of a biased well now use the same code for their levels, so their agreement is no test of either.
 
-A level that decays within about a vibration has no single rate, and the row uses at most one decay in a period. Two other counts are possible, a smaller one and one with the whole width of the level. =warning= has the rates by these when they make up most of a large error, and says whether =rate_error= holds them. When they differ from each other by more than =rate_error=, the row is =approximate=. This was so for 16 of the 340 rows above that have the levels of a bond or of a biased well.
+A level that decays within about a vibration has no single rate, and the row uses at most one decay in a period. Two other counts are possible, a smaller one and one with the whole width of the level. =warning= has the rates by these when they make up most of a large error, and says whether =rate_error= holds them. When they differ from each other by more than =rate_error=, the row is =approximate=. This was so for 16 of the 345 rows in the draw of the table that have the levels of a bond or of a biased well.
 
 The estimate is still often several times the distance where the rate is good, mostly because of =theory_error=. So =ratio_to_exact= is better where there is one, and =ratio_to_projected= where a row has it.
 
@@ -556,7 +556,7 @@ These are the ratios for the example, at a coupling of $10^{-4}$ to =exact_rate_
 |      14 |               1.00 |       0.92 |       0.92 |            |
 |      16 |               1.00 |       0.90 |            |            |
 
-The projected rate itself is uncertain at a strong coupling in the cold: by 2 % at $\beta = 8$ and a coupling of 3, 9 % at 6, and 25 % and 31 % at $\beta = 12$ and couplings of 5 and 6. At $\beta = 16$ and a coupling of 3 it is 11 %. Where the table is empty it is refused, because it depends by more than 25 % on where the product is cut off or on the time. So it is open whether the rate or the projected one is too small in the last rows. =rate_error= is 0.14 to 0.18 at a coupling of 3 and 0.36 to 0.66 at 5 and 6 there.
+The projected rate itself is uncertain at a strong coupling in the cold: by 2 % at $\beta = 8$ and a coupling of 3, 9 % at 6, and 25 % and 31 % at $\beta = 12$ and couplings of 5 and 6. At $\beta = 16$ and a coupling of 3 it is 11 %. Where the table is empty it is refused, because it depends by more than 25 % on where the product is cut off or on the time. So it is open whether the rate or the projected one is too small in the last rows. From $\beta = 8$ on =rate_error= is 0.09 to 0.10 at a coupling of 3 and 0.22 to 0.36 at 5 and 6. The projected rate is inside in every row of the table. At $\beta = 16$ and a coupling of 3 this needs the error of the projected rate too.
 
 *** The rate of a path in the cold
 A run with =solver.surface_position= has the rate of this surface at every temperature. For the example with the best surface it is 0.74 times the exact one at $\beta = 12$ and a coupling of $10^{-4}$. There are two causes:

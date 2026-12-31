@@ -13,13 +13,13 @@ use crate::linalg;
 use crate::rearrangements::distance;
 
 /// Distance of two minima that are one, in the units of the coordinates.
-const SAME_WELL: f64 = 1e-3;
+pub(super) const SAME_WELL: f64 = 1e-3;
 /// Energy above the crossing, in hartree, at which the search on a line ends. A well behind a
 /// higher barrier is not in equilibrium with the others.
 const HIGHEST_BARRIER: f64 = 0.1;
 /// Energy above the lowest known well, in hartree, up to which a well counts that is not below the
 /// crossing. At 1000 K a higher one has less than 0.2 % of the population of an equal well.
-const HIGHEST_WELL: f64 = 0.02;
+pub(super) const HIGHEST_WELL: f64 = 0.02;
 /// Step of the search over the distance from the well, the smallest one over the distance of the
 /// crossing, and the largest distance over that of the crossing. A crossing can be much closer to
 /// the well than the next well is, so the distance of the crossing is no measure for the range.
@@ -107,7 +107,7 @@ fn on_the_line(
 
 /// The minima of a state on the line that are lower than `highest`, without the one at 0, and
 /// whether the lowest level of each is above the barrier around it.
-fn minima_below(reactant: &Polynomial, crossing: f64, highest: f64) -> Vec<(f64, bool)> {
+pub(super) fn minima_below(reactant: &Polynomial, crossing: f64, highest: f64) -> Vec<(f64, bool)> {
     let top = reactant.energy(&[crossing]);
     let side = |sign: f64| {
         let next = |s: &f64| Some(s + STEP * s.max(crossing));

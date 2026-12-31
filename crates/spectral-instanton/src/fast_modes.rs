@@ -331,13 +331,6 @@ impl<S: TwoStates> Slow<'_, S> {
         Ok(-exact_sum_f64(&parts.collect::<Result<Vec<_>, _>>()?))
     }
 
-    pub fn surface(&self, which: usize) -> Surface<'_, Self> {
-        Surface {
-            states: self,
-            which,
-        }
-    }
-
     /// `ln` of the squared coupling at `x` for a coupling that is multiplied by `factor`.
     pub fn log_square(&self, x: &[f64], factor: f64) -> f64 {
         2.0 * ln_certified(factor * self.coupling(x).energy.abs())

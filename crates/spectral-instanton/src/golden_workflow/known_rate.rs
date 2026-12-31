@@ -10,7 +10,7 @@ use super::bound_to_bound::LevelAverage;
 use super::diabatic::Diabatic;
 
 /// Factor that the rate of the first pass can be away from an average over the levels, besides the
-/// spread of its widths: up to 1.11 on the rows whose first pass is known. An instanton that is nearer
+/// spread of its widths: up to 1.10 on the rows whose first pass is known. An instanton that is nearer
 /// to the average is kept, because it is often the better one of the two.
 const FROM_THE_AVERAGE: f64 = 1.1;
 

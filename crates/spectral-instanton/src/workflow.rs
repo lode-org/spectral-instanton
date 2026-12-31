@@ -8238,9 +8238,11 @@ mod tests {
         };
         let clean = rate(0.0);
         assert_eq!(clean.stopping_bar.target_met, Some(true));
+        assert!(!clean.steadied);
         let exact = clean.ln_kappa.expect("a rate");
         for noise in [1.0e-6, 1.0e-5, 3.0e-5] {
             let row = rate(noise);
+            assert!(row.steadied, "{noise:e}");
             let bar = row.stopping_bar.total.expect("a bar");
             let value = row.ln_kappa.expect("a rate");
             assert_eq!(row.stopping_bar.target_met, Some(false));

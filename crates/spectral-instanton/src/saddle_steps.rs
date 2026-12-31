@@ -27,8 +27,9 @@ const GROWTH: f64 = 16.0;
 /// where each force has noise of its own. The two have the forces of one step in common:
 /// `(4² + 5²/2² + 1/4²) / (4² + 1/2²)`.
 const APART: f64 = 357.0 / 260.0;
-/// Standard deviations of the noise in the error of the sum.
-const NOISE_ERRORS: f64 = 2.0;
+/// Standard deviations of the noise in the error of the sum. The noise comes from a few gaps, so
+/// two of them leave out more than 5 % of the sums.
+const NOISE_ERRORS: f64 = 3.0;
 
 /// The sum over the vibrations with the products of this module.
 #[derive(Clone, Debug, PartialEq)]
@@ -396,7 +397,9 @@ mod tests {
                 .expect("one of them")
         };
         assert_eq!(best(0.0, 1e-6), 0);
-        assert_eq!(best(1e-3, 1e-12), 4);
+        // The longest product has none after it, and the noise in its gap counts as an error of
+        // the step.
+        assert_eq!(best(1e-3, 1e-12), 3);
         let steps = [1e-7, 1e-5, 1e-3].map(|noise| best(noise, 1e-6));
         assert!(steps[0] <= steps[1] && steps[1] < steps[2], "{steps:?}");
         assert!(best(1e-4, 1e-4) < best(1e-4, 1e-8));

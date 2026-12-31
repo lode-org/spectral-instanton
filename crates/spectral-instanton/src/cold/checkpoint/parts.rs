@@ -111,11 +111,9 @@ pub(in crate::cold) fn write(rate: &ColdRate) -> Vec<u8> {
     put(&mut out, FORCE_NOISE, &noise_bytes(*force_noise));
     put(&mut out, MEASURED_NOISE, &noise_bytes(*measured_noise));
     put(&mut out, FROM_SADDLE, &number_bytes(&[*from_saddle]));
-    put(
-        &mut out,
-        SADDLE_ERROR,
-        &number_bytes(saddle_error.as_slice()),
-    );
+    if let Some(error) = saddle_error {
+        put(&mut out, SADDLE_ERROR, &number_bytes(&[*error]));
+    }
     out
 }
 

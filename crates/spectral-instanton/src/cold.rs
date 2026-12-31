@@ -15719,8 +15719,13 @@ fn finish_with_hill<P: Pes>(
     // Every decision above has the products that the search had. Forces without noise that the
     // search, the determinant or the surface knows of are not asked again.
     let noisy = measured_noise.is_some() || noise_bar.max(of_the_saddle) > tol;
+    // Noise of the forces can have lifted the target, and the saddle needs no such room.
+    let asked = match orbit.force_noise {
+        Some(_) => tol.min(Accuracy::PRODUCTION.share()),
+        None => tol,
+    };
     let steadied = noisy
-        .then(|| saddle_steps::steadied(pes, system.x_ts, masses, saddle, beta, tol))
+        .then(|| saddle_steps::steadied(pes, system.x_ts, masses, saddle, beta, asked))
         .flatten();
     let of_the_saddle = (steadied.as_ref()).map_or(of_the_saddle, |found| found.error);
     let noise = noise_bar.hypot(of_the_saddle);

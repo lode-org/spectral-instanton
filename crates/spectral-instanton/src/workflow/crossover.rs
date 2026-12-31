@@ -1289,6 +1289,27 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     }
 }
 
+/// Whether `bar` reaches past the rate without tunnelling, or over more than
+/// [`WIDEST_BAR`]. See [`mark_wide_bars`].
+fn is_too_wide(bar: f64, tunnelling: f64) -> bool {
+    bar > tunnelling.abs().max(1.0) || bar > WIDEST_BAR
+}
+
+/// `status` and `warning` of a rate whose `bar` holds the error of the calculation alone,
+/// for a program that prints rows of its own. The rows of the workflow follow the same
+/// rules, see [`mark_wide_bars`] and [`mark_without_recommendation`].
+pub fn status_of_a_numerical_bar(ln_kappa: f64, bar: f64) -> (&'static str, String) {
+    let mut warning = String::from("this rate is uncertain: ");
+    if is_too_wide(bar, ln_kappa) {
+        let _ = write!(
+            warning,
+            "its bar of {bar:.1} is too wide to say anything about it, and "
+        );
+    }
+    warning += "how far the formula is from the exact rate is not known and not in its bar";
+    (UNCERTAIN, warning)
+}
+
 /// A rate whose bar says nothing about it is not `ok`: a bar that reaches past the
 /// rate without tunnelling, or over more than [`WIDEST_BAR`]. With a second hill
 /// close behind the saddle a bar was 1028 and the rate 39 too low. Close to the
@@ -1306,6 +1327,9 @@ pub(super) fn mark_wide_bars(rows: &mut [RateRecord]) {
         // The other soft modes move the rate without tunnelling by the same.
         let moved = soft_mode_shift(row);
         let tunnelling = best.ln_kappa - moved.unwrap_or(0.0);
+        if !is_too_wide(bar, tunnelling) {
+            continue;
+        }
         let why = if bar > tunnelling.abs().max(1.0) {
             match moved {
                 None => {
@@ -1316,10 +1340,8 @@ pub(super) fn mark_wide_bars(rows: &mut [RateRecord]) {
                      without tunnelling"
                 }
             }
-        } else if bar > WIDEST_BAR {
-            "leaves a factor of more than 100 in the rate open"
         } else {
-            continue;
+            "leaves a factor of more than 100 in the rate open"
         };
         let text = format!("this rate is uncertain: its bar of {bar:.1} {why}");
         row.warning = Some(match row.warning.take() {
@@ -2042,6 +2064,20 @@ pub(in crate::workflow) mod tests {
             reason: String::new(),
             zero_point_push: 0.0,
             numerical: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_numerical_bar_alone_never_makes_a_rate_ok_and_a_wide_one_is_named() {
+        for (ln_kappa, bar, wide) in [
+            (0.0, 0.1, false),
+            (0.0, 1.5, true),
+            (3.0, 1.5, false),
+            (9.0, 6.0, true),
+        ] {
+            let (status, warning) = status_of_a_numerical_bar(ln_kappa, bar);
+            assert_eq!(status, UNCERTAIN);
+            assert_eq!(warning.contains("too wide"), wide, "{warning}");
         }
     }
 

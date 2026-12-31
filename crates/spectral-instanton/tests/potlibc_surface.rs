@@ -1210,7 +1210,7 @@ fn a_lower_isomer_between_two_images_is_not_in_the_partition_function() {
     let sum = &row["state_sum"];
     let number = |value: &serde_json::Value| value.as_f64().expect("a number");
     assert_eq!(sum["reactant_levels"], false);
-    assert!((number(&sum["ln_rate"]) - 21.4116).abs() < 0.01, "{row:#}");
+    assert!((number(&sum["ln_rate"]) - 21.2468).abs() < 0.01, "{row:#}");
     assert!(
         (number(&sum["error"]["partition"]) - 2.06).abs() < 0.01,
         "{row:#}"

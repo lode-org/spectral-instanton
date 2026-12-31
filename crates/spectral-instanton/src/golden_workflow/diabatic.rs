@@ -22,6 +22,7 @@ use super::bound_to_free::{BoundToFree, ExactRate};
 use super::correlation::Correlation;
 use super::coupled_levels::{coupled_rate, CoupledLevelsRecord, CoupledRate};
 use super::harmonic_orders::{harmonic_orders, HarmonicOrders};
+use super::known_rate::{KnownRate, ONE_COORDINATE};
 use super::line_check::Line;
 use super::line_integral::{beside_barrier, integral_over_leading, ln_over_classical};
 use super::line_paths::{CrossingLines, LinePath, OnLine};
@@ -561,9 +562,10 @@ impl Diabatic {
         }))
     }
 
-    /// What the row of the golden rule knows about the instanton of the only well.
+    /// What the row of the golden rule knows about the instanton of the only well. A rate that takes
+    /// the place of the instanton is not in it, as the limit of the lower surface has the same path.
     pub(super) fn doubts(&self, beta: f64) -> Result<Doubts, SiError> {
-        let row = self.thermal_row(1.0 / (KB_HARTREE * beta));
+        let row = self.row(1.0 / (KB_HARTREE * beta), false);
         if let Some(refusal) = row.refusal {
             return Err(SiError::value(format!(
                 "the golden rule of these states is refused: {}",
@@ -666,7 +668,7 @@ impl Diabatic {
             return Ok((0.0, true));
         }
         let population = -self.log_share_of_first(beta)?;
-        let row = self.thermal_row(1.0 / (KB_HARTREE * beta));
+        let row = self.row(1.0 / (KB_HARTREE * beta), false);
         let Some(rate) = row.ln_rate else {
             let reason = row.refusal.map(|refusal| refusal.reason);
             return Err(SiError::value(format!(
@@ -1557,6 +1559,12 @@ impl Diabatic {
     }
 
     pub fn thermal_row(&self, temperature: f64) -> GoldenRecord {
+        self.row(temperature, true)
+    }
+
+    /// [`Self::thermal_row`], where only `with_known` lets a rate that is known without steepest
+    /// descent take the place of the instanton.
+    fn row(&self, temperature: f64, with_known: bool) -> GoldenRecord {
         let started = Instant::now();
         let beta = 1.0 / (KB_HARTREE * temperature);
         let per_second = ln_certified(AU_TIME_S);
@@ -1964,6 +1972,7 @@ impl Diabatic {
             && flat.is_none()
             && doubts.into_iter().all(Option::is_none);
         let is_good = is_good && !checked.past_product;
+        let further = self.wells_not_in_the_file("the rate is that with it");
         let record = GoldenRecord {
             temperature_k: temperature,
             status: match found {
@@ -2006,7 +2015,7 @@ impl Diabatic {
                     lower,
                     one_well,
                     flat,
-                    self.wells_not_in_the_file("the rate is that with it"),
+                    further.clone(),
                 ]
                 .into_iter()
                 .flatten(),
@@ -2026,6 +2035,7 @@ impl Diabatic {
             level_mean: None,
             reach: None,
             state_sum: None,
+            known_rate: None,
             level_average: checked.levels.map(|(levels, _)| levels),
             coupled_levels: None,
             wall_seconds: started.elapsed().as_secs_f64(),
@@ -2042,9 +2052,30 @@ impl Diabatic {
             }
             None => record.with_a_number(),
         };
-        let record = match self.rate_from_levels(beta) {
+        // A rate that is known does not bring back a refused row.
+        let has_rate = record.rate_per_s.is_some() && exact.is_err() && with_known;
+        let in_row = |known: KnownRate| KnownRate {
+            ln_rate: known.ln_rate - per_second,
+            ..known
+        };
+        // The exact rate has what comes back from a barrier of the product, the others do not.
+        let comes_back = |known: &KnownRate| match known.source {
+            ONE_COORDINATE => None,
+            _ => closed.clone(),
+        };
+        let known = has_rate.then(|| self.known_exactly(beta)).flatten();
+        let is_known = known.is_some();
+        let record = match known {
+            Some(known) => {
+                let closed = comes_back(&known);
+                record.with_known_rate(in_row(known), closed, further.clone())
+            }
+            None => record,
+        };
+        let from_levels = (!is_known).then(|| self.rate_from_levels(beta)).flatten();
+        let record = match from_levels {
             Some(Ok(rate)) => {
-                let record = with_levels(record, &rate, closed, classical_rate);
+                let record = with_levels(record, &rate, closed.clone(), classical_rate);
                 let record = GoldenRecord {
                     ln_rate_error: record.ln_rate_error.filter(|_| is_open),
                     ..record
@@ -2054,14 +2085,23 @@ impl Diabatic {
                     None => record,
                 }
             }
-            Some(Err(error)) => {
-                let coupled_levels = Some(CoupledLevelsRecord::refused(&error));
-                GoldenRecord {
-                    coupled_levels,
+            other => {
+                let refused = |error: SiError| CoupledLevelsRecord::refused(&error);
+                let record = GoldenRecord {
+                    coupled_levels: other.and_then(Result::err).map(refused),
                     ..record
+                };
+                let averaged = log_rate
+                    .filter(|_| has_rate && !is_known)
+                    .and_then(|log_rate| {
+                        let levels = record.level_average.as_ref();
+                        self.averaged_over_levels(levels, log_rate + per_second, beta)
+                    });
+                match averaged {
+                    Some(known) => record.with_known_rate(in_row(known), closed, further),
+                    None => record,
                 }
             }
-            None => record,
         };
         GoldenRecord {
             wall_seconds: started.elapsed().as_secs_f64(),
@@ -2102,6 +2142,24 @@ impl Diabatic {
     ///
     /// With `once` there is no ratio when the function comes back before it has died out.
     fn log_ratio_of_quadratic_states(&self, total: &Total, once: bool, beta: f64) -> Option<f64> {
+        let (correlation, coupling) = self.correlation_of_quadratic_states(beta)?;
+        if once && !correlation.passes_once() {
+            return None;
+        }
+        let exact = correlation.log_first_pass()? + coupling;
+        Some(total.log + total.log_partition - exact)
+    }
+
+    /// `ln (k Z)` and its error for quadratic states, when their correlation function dies out before
+    /// it comes back.
+    pub(super) fn first_pass_of_quadratic_states(&self, beta: f64) -> Option<(f64, f64)> {
+        let (correlation, coupling) = self.correlation_of_quadratic_states(beta)?;
+        let (log, error) = correlation.first_pass_once()?;
+        Some((log + coupling, error))
+    }
+
+    /// The correlation function of two quadratic states, and `ln` of the square of the coupling.
+    fn correlation_of_quadratic_states(&self, beta: f64) -> Option<(Correlation, f64)> {
         if !self.is_harmonic() {
             return None;
         }
@@ -2114,16 +2172,12 @@ impl Diabatic {
         let scaled = [scaled(&self.states[0])?, scaled(&self.states[1])?];
         let surfaces = scaled.each_ref().map(|(e, g, h)| (*e, &g[..], &h[..]));
         let correlation = Correlation::new(surfaces, beta).ok()?;
-        if once && !correlation.passes_once() {
-            return None;
-        }
         let coupling = ln_certified(self.coupling.energy(&self.minimum).abs());
-        let exact = correlation.log_first_pass()? + 2.0 * coupling;
-        Some(total.log + total.log_partition - exact)
+        Some((correlation, 2.0 * coupling))
     }
 
     /// The rate over the average over the levels of a product that is bound in one coordinate.
-    fn level_average(&self, log_rate: f64, beta: f64) -> Result<LevelAverage, SiError> {
+    pub(super) fn level_average(&self, log_rate: f64, beta: f64) -> Result<LevelAverage, SiError> {
         let [mass] = self.masses.as_slice() else {
             return Err(SiError::value(
                 "the levels of both states are known for one coordinate only",

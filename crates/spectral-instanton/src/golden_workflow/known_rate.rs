@@ -1,0 +1,85 @@
+//! Golden-rule rates of diabatic states that are better than the instanton.
+//!
+//! Steepest descent fails where the states cross less than about one quantum above the bottom of the
+//! well. For some states the rate is known without it, and then it is the rate of the row. The rate
+//! from the levels of coupled coordinates is in `coupled_levels`.
+
+use rgsafemath_core::ln_certified;
+
+use super::bound_to_bound::LevelAverage;
+use super::diabatic::Diabatic;
+
+/// The only source that has what comes back from a barrier of the product.
+pub(super) const ONE_COORDINATE: &str = "one-coordinate";
+
+/// Factor that the rate of the first pass can be away from an average over the levels, besides the
+/// spread of its widths: up to 1.10 on the rows whose first pass is known. An instanton that is nearer
+/// to the average is kept, because it is often the better one of the two.
+const FROM_THE_AVERAGE: f64 = 1.1;
+
+/// What the estimate of the exact rate leaves out: up to 2e-7 of the rate on 178 rows with an exact
+/// one from another program, because both of its runs take the same steps along the product.
+const OF_THE_STEPS: f64 = 1e-6;
+
+/// A rate that needs no steepest descent.
+pub(super) struct KnownRate {
+    pub source: &'static str,
+    /// `ln k`, in atomic units until it is in a row.
+    pub ln_rate: f64,
+    /// Estimated distance to the exact `ln k`.
+    pub error: f64,
+}
+
+impl Diabatic {
+    /// These states without the coordinates that take no part, when one coordinate is left.
+    fn in_one_coordinate(&self) -> Option<Self> {
+        let own = self.without_spectators().ok()??;
+        (own.masses.len() == 1).then_some(own)
+    }
+
+    /// The rate that is known for these states without their instanton.
+    pub(super) fn known_exactly(&self, beta: f64) -> Option<KnownRate> {
+        let exact = self
+            .in_one_coordinate()
+            .and_then(|own| own.exact(beta).ok());
+        if let Some(rate) = exact {
+            return Some(KnownRate {
+                source: ONE_COORDINATE,
+                ln_rate: rate.log_rate,
+                error: rate.error + OF_THE_STEPS,
+            });
+        }
+        let (log, error) = self.first_pass_of_quadratic_states(beta)?;
+        let [_, log_partition] = self.log_partitions(beta).ok()?;
+        Some(KnownRate {
+            source: "quadratic-states",
+            ln_rate: log - log_partition,
+            error,
+        })
+    }
+
+    /// The average over the levels of a bound product, when the rate `ln_instanton` is outside its
+    /// error. `levels` compares both for states in one coordinate.
+    pub(super) fn averaged_over_levels(
+        &self,
+        levels: Option<&LevelAverage>,
+        ln_instanton: f64,
+        beta: f64,
+    ) -> Option<KnownRate> {
+        let of_one = match levels {
+            Some(_) => None,
+            None => Some(
+                self.in_one_coordinate()?
+                    .level_average(ln_instanton, beta)
+                    .ok()?,
+            ),
+        };
+        let (log_ratio, spread) = levels.or(of_one.as_ref())?.settled()?;
+        let error = spread + ln_certified(FROM_THE_AVERAGE);
+        (log_ratio.abs() > error).then_some(KnownRate {
+            source: "levels",
+            ln_rate: ln_instanton - log_ratio,
+            error,
+        })
+    }
+}

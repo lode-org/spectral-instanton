@@ -789,8 +789,9 @@ fn a_step_of_the_energy_on_the_way_to_a_turned_orbit_is_in_the_bar() {
 
 /// The same without a word about the rotation, where the plain rate is recommended. Its bar
 /// has what the turn and the other vibrations do to each other as well, which is larger. No
-/// force and no Hessian has the step, so that part is the same in both rows, and what the
-/// second bar has more is the part for the step alone.
+/// force and no Hessian has the step, so that part is the same in both rows. The size of the
+/// softest direction comes from energies, so the step widens that part of the bar too. What
+/// the second bar has more beside it is the part for the step alone.
 #[test]
 fn a_step_of_the_energy_is_in_the_bar_of_a_turned_orbit_without_a_declared_rotation() {
     let number = |value: &serde_json::Value| value.as_f64().expect("number");
@@ -807,6 +808,9 @@ fn a_step_of_the_energy_is_in_the_bar_of_a_turned_orbit_without_a_declared_rotat
     let coupling = more(&|row| number(&row["path_coupling"]["bar"]));
     assert!(coupling.abs() < 1e-3, "{coupling}");
 
+    let direction = more(&|row| number(&row["soft_direction"]["bar"]));
+    assert!(direction >= 0.0, "{direction}");
+
     let moved = more(&|row| number(&row["ln_kappa"])).abs();
     let of_energies =
         |row: &serde_json::Value| row["stopping_bar"]["energies"].as_f64().unwrap_or(0.0);
@@ -814,7 +818,10 @@ fn a_step_of_the_energy_is_in_the_bar_of_a_turned_orbit_without_a_declared_rotat
     let recommended = more(&|row| number(&row["recommended"]["ln_kappa"])).abs();
     for (moved, part) in [
         (moved, more(&of_energies)),
-        (recommended, more(&|row| number(&row["recommended"]["bar"]))),
+        (
+            recommended,
+            more(&|row| number(&row["recommended"]["bar"])) - direction,
+        ),
     ] {
         assert!((moved..1.2 * moved).contains(&part), "{moved} and {part}");
     }

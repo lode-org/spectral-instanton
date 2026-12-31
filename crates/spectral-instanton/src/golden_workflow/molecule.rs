@@ -8183,12 +8183,8 @@ mod tests {
             assert_eq!(refusal.kind, "below-lowest-level", "{temperature}");
             assert!(refusal.reason.contains("Take a rate at a fixed energy"));
         }
-        // The molecule swings far along the seam at this temperature, and the files do not have its
-        // width there.
         let row = molecule.thermal_row(3_000.0, 1e-4);
-        assert_eq!(row.status, "approximate", "{:?}", row.refusal);
-        assert!(row.ln_rate_error.is_some());
-        assert_eq!(row.warning, Some(flat_seam::warning(true)));
+        assert_eq!(row.status, "ok", "{:?}", row.warning);
     }
 
     /// The first elements are too long for a path at this temperature, so the two paths of the

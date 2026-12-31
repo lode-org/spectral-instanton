@@ -506,6 +506,55 @@ fn a_first_step_whose_path_drifts_on_has_no_rate() {
     );
 }
 
+/// The bridge and the product slope the same way where they cross, and the quadratic surfaces there
+/// do not hold along the path of the second step.
+#[test]
+fn an_inverted_second_step_next_to_a_morse_curve_has_the_surfaces_of_its_engines() {
+    let folder = folder("inverted-on-engines");
+    build_engine(&folder, "curves.so", "rgpot_two_curves.c", None);
+    for (state, curve) in [
+        (
+            "reactant",
+            "own-morse 0 0.16134381784679333 1.1151638100880923 1.83",
+        ),
+        (
+            "product",
+            "own-parabola 0.009596433245503301 2.080687022928701 -0.06594669699314301 \
+             0.4807629747122259",
+        ),
+        (
+            "bridge",
+            "own-morse 0.0010205863797544822 0.14580451369198655 1.060548986336105 \
+             2.18769140940364",
+        ),
+    ] {
+        std::fs::write(folder.join(format!("{state}.txt")), curve).unwrap();
+    }
+    for (file, bond) in [("minimum", 1.83), ("crossing", 2.080_687_022_928_701)] {
+        let [x, y, z] = [0.48, 0.6, 0.64].map(|part| part * bond * 0.529_177_210_903);
+        let text = format!("2\n\nO 0 0 0\nH {x} {y} {z}\n");
+        std::fs::write(folder.join(format!("{file}.xyz")), text).unwrap();
+    }
+    let config = folder.join("config.toml");
+    let text = format!(
+        "schema_version = 1\ntemperatures = [800.0]\n[system]\nname = \"inverted\"\n\
+         [model]\nkind = \"bridge\"\nmasses_amu = {MASSES}\n\
+         reactant_bridge_coupling_cm1 = 54.05940364708068\n\
+         bridge_product_coupling_cm1 = 5.193910517957953\n\
+         [model.surfaces]\nkind = \"rgpot\"\n\
+         minimum = \"minimum.xyz\"\ncrossing = \"crossing.xyz\"\n\
+         reactant = {{ engine = \"curves.so\", config = \"reactant.txt\" }}\n\
+         product = {{ engine = \"curves.so\", config = \"product.txt\" }}\n\
+         [model.bridge]\nengine = \"curves.so\"\nconfig = \"bridge.txt\"\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    let row = report(&golden_rule(&config, &[]))["results"][0].clone();
+    // From the traces over the curves on a grid and over all rotations, by steepest descent over
+    // the real time, that of the second step continued to a negative time.
+    let both = number(&row, "two_step_rate_per_s") / 3.2485e8;
+    assert!(both.ln().abs() < 0.3, "{both} {row:#}");
+}
+
 /// The path moves away from the crossing point until `ln k` changes by 0.07 only, and is too far
 /// there. The next ones come back to just inside the limit, where the rate was 11 000 times below
 /// the classical one.

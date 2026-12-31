@@ -6,8 +6,8 @@
 use rgsafemath_core::blue_norm2;
 
 use super::*;
-use crate::bridge_state::path::StepPath;
-use crate::bridge_state::quadratic::step_between;
+use crate::bridge_state::path::{inverted_step, StepPath};
+use crate::bridge_state::quadratic::{inverted_between, step_between};
 
 /// Places from the crossing point to the minimum where the engine of the reactant has a Hessian
 /// for the first step, without a path between the outer states.
@@ -22,6 +22,12 @@ const SHRINKING: f64 = 0.9;
 const NOISE: f64 = 0.03;
 /// Two places are one below this part of the way from the minimum to the crossing point.
 const SAME_PLACE: f64 = 0.02;
+/// Places on each state along an inverted path.
+const INVERTED_PLACES: usize = 2;
+/// Paths of an inverted step after which the next places are halfway from those before.
+const DAMPED: usize = 3;
+/// Largest step of a point of an inverted path over the distance from the minimum to its hop.
+const REACH: f64 = 0.3;
 /// The same between places on one path, over their distance.
 const SAME_PART: f64 = 0.1;
 
@@ -75,6 +81,7 @@ impl Place<'_, '_> {
         known: Option<&[Known; 2]>,
         starts: Option<&[Option<Step>; 2]>,
         rough: [Option<&Step>; 2],
+        second_has_rate: bool,
     ) -> Option<[Result<Step, Unknown>; 2]> {
         let outer = self.channel.molecule.engines.as_ref()?;
         let engine = self.bridge_engine?;
@@ -99,10 +106,112 @@ impl Place<'_, '_> {
         let second_start = rough[1].cloned().or(second_start);
         let there = || at_crossing_point(bridge);
         let engines = [&outer.states[0], engine];
-        let first = self.step_on_engines(false, [reactants, there()], engines, first_start);
+        let mut known = [reactants, there()];
+        let first = self.step_on_engines(false, &mut known, engines, first_start);
         let engines = [engine, &outer.states[1]];
-        let second = self.step_on_engines(true, [there(), products], engines, second_start);
-        Some([first, second])
+        let start = (second_start.as_ref()).and_then(|step| step.path.clone());
+        let mut known = [there(), products];
+        let second = self.step_on_engines(true, &mut known, engines, second_start);
+        let is_known = match &second {
+            Ok(_) => true,
+            Err(Unknown::NotLeast | Unknown::TooFar) => false,
+            Err(_) => second_has_rate,
+        };
+        let inverted = start
+            .filter(|_| !is_known)
+            .and_then(|start| self.inverted_on_engines(known, engines, start));
+        Some([first, inverted.map_or(second, Ok)])
+    }
+
+    /// The inverted step on the engines of its two states, from a path on any surfaces. The states
+    /// slope the same way where they cross, and the time on one of them is negative. The rate is
+    /// from two paths of this search that agree.
+    fn inverted_on_engines(
+        &self,
+        mut known: [Known; 2],
+        engines: [&RefCell<EngineGate>; 2],
+        mut path: StepPath,
+    ) -> Option<Step> {
+        let minimum = self.minimum().ok()?;
+        let same = SAME_PLACE * blue_norm2(&minimum);
+        let mut before: Option<f64> = None;
+        for round in 0..REFINED {
+            let mut changed = false;
+            for (which, half) in path.halves.iter().enumerate() {
+                let (places, apart) = spaced(half, INVERTED_PLACES, same);
+                changed |= (self.ask(engines[which], &mut known[which], places, apart)).ok()?;
+            }
+            let [first, other] = known.each_ref().map(|known| surface(known));
+            let states = [&first.ok()?, &other.ok()?];
+            let next = |path: &StepPath| {
+                let reach = REACH * away(&path.halves[0][0], &minimum);
+                inverted_step(states, self.beta, path, reach)
+            };
+            // Without a path yet, the next Hessians are along the one around the hop.
+            let (step, around) = match next(&path) {
+                Some(step) => (Some(step), None),
+                None => {
+                    let around = self.inverted_around(states, &path.halves[0][0])?;
+                    (next(&around), Some(around))
+                }
+            };
+            let log = step.as_ref().map(|step| step.log);
+            if (before.zip(log)).is_some_and(|(a, b)| (a - b).abs() < SETTLED) {
+                return self.near_enough(step?).ok();
+            }
+            // The places of the first path can be known from the search before this one.
+            if !changed && round > 0 {
+                return None;
+            }
+            before = log;
+            let found = step.and_then(|step| step.path).or(around)?;
+            path = if round < DAMPED {
+                found
+            } else {
+                found.halfway_from(&path)
+            };
+        }
+        None
+    }
+
+    /// The inverted path on the quadratic surfaces of this place.
+    fn inverted_around(&self, states: [&Expanded; 2], place: &[f64]) -> Option<StepPath> {
+        let own = states.map(|state| state.local(place));
+        let own = [&own[0], &own[1]];
+        let mut path = (self.from_quadratic(own, inverted_between(own, self.beta)?)).path?;
+        for point in path.halves.iter_mut().flatten() {
+            for (own, place) in point.iter_mut().zip(place) {
+                *own += place;
+            }
+        }
+        path.points.clone_from(&path.halves[0][0]);
+        Some(path)
+    }
+
+    /// A state at these places, from its engine where it is not known yet. Whether the places are
+    /// others than before.
+    fn ask(
+        &self,
+        engine: &RefCell<EngineGate>,
+        known: &mut Known,
+        places: Vec<Vec<f64>>,
+        apart: f64,
+    ) -> Result<bool, SiError> {
+        let mut changed = places.len() != known.len();
+        let mut next = Known::with_capacity(places.len());
+        for place in places {
+            let old = (known.iter()).find(|(old, _)| away(old, &place) < apart);
+            next.push(match old {
+                Some((old, own)) => (old.clone(), copy(own)),
+                None => {
+                    changed = true;
+                    let own = self.of_engine(engine, &place)?;
+                    (place, own)
+                }
+            });
+        }
+        *known = next;
+        Ok(changed)
     }
 
     /// The reactant on the way from the crossing point to its minimum, from the engine.
@@ -125,7 +234,7 @@ impl Place<'_, '_> {
     fn step_on_engines(
         &self,
         second: bool,
-        mut known: [Known; 2],
+        known: &mut [Known; 2],
         engines: [&RefCell<EngineGate>; 2],
         start: Option<Step>,
     ) -> Result<Step, Unknown> {
@@ -167,7 +276,7 @@ impl Place<'_, '_> {
             if (changes.last()).is_some_and(|last| last.abs() < SETTLED) {
                 self.near_enough(step.clone())?;
             }
-            if !self.ask_along(&path.halves, &mut known, engines, same, true)? {
+            if !self.ask_along(&path.halves, known, engines, same, true)? {
                 if !has_rate {
                     return Err(Unknown::NoPath);
                 }
@@ -176,7 +285,7 @@ impl Place<'_, '_> {
                 }
                 self.near_enough(step.clone())?;
                 // The path still moves, by less than the distance of two places.
-                self.ask_along(&path.halves, &mut known, engines, same, false)?;
+                self.ask_along(&path.halves, known, engines, same, false)?;
             }
             before = Some(step);
         }
@@ -196,20 +305,9 @@ impl Place<'_, '_> {
         let mut changed = false;
         for (which, half) in halves.iter().enumerate() {
             let (places, apart) = spaced(half, PLACES[which], same);
-            changed |= places.len() != known[which].len();
-            let mut next = Known::with_capacity(places.len());
-            for place in places {
-                let old = (known[which].iter()).find(|(old, _)| keep && away(old, &place) < apart);
-                next.push(match old {
-                    Some((old, own)) => (old.clone(), copy(own)),
-                    None => {
-                        changed = true;
-                        let own = self.of_engine(engines[which], &place);
-                        (place, own.map_err(|_| Unknown::NoPath)?)
-                    }
-                });
-            }
-            known[which] = next;
+            let apart = if keep { apart } else { 0.0 };
+            changed |= (self.ask(engines[which], &mut known[which], places, apart))
+                .map_err(|_| Unknown::NoPath)?;
         }
         Ok(changed)
     }

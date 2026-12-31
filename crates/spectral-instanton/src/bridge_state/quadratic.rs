@@ -390,6 +390,12 @@ pub(crate) fn step_between(states: [&Local; 2], beta: f64) -> Option<QuadraticSt
     with_path(states, beta).or_else(|| inverted(states, beta))
 }
 
+/// The inverted step between two surfaces that are quadratic around its own hop.
+pub(crate) fn inverted_between(states: [&Local; 2], beta: f64) -> Option<QuadraticStep> {
+    let [first, second] = states.map(|state| Principal::new(state).ok());
+    inverted([&first?, &second?], beta)
+}
+
 /// Where the paths between two surfaces change the state.
 #[derive(Debug, Clone)]
 pub(crate) struct Hop {

@@ -3,7 +3,7 @@
 
 use rgsafemath_core::exact_sum_f64;
 
-use super::ring::{ClosedPath, Ring, Smooth, Surface};
+use super::ring::{ClosedPath, Ring, Smooth, Surface, DIRECT};
 use crate::error::SiError;
 use crate::linalg;
 
@@ -112,6 +112,66 @@ pub(crate) fn spread_at<S: Surface>(
         let mut unit = vec![0.0; size];
         unit[k] = 1.0;
         spread.extend_from_slice(&linalg::solve_spd(&factor, &unit).ok()?[own.clone()]);
+    }
+    Some(spread)
+}
+
+/// The covariance of the hop of an inverted path between two states. Its two changes of the state
+/// are apart along the imaginary axis of the coordinates, so their distance has the largest action
+/// among the paths around it, and so have the points on the state with the negative time. `None`
+/// for any other path.
+pub(crate) fn inverted_spread<S: Surface>(
+    ring: &Ring<'_, S>,
+    path: &ClosedPath,
+) -> Option<Vec<f64>> {
+    let (d, size) = (ring.dimension, path.x.len());
+    let hessian = ring.hessian(&DIRECT, path);
+    let hop = ring.end_of(&DIRECT, 0);
+    let ends: Vec<usize> = (0..d).chain(hop * d..(hop + 1) * d).collect();
+    let mut left: Vec<f64> = (ends.iter())
+        .flat_map(|&row| ends.iter().map(move |column| (row, column)))
+        .map(|(row, column)| hessian[row * size + column])
+        .collect();
+    for (inside, time) in [(1..hop, path.times[0]), (hop + 1..size / d, path.times[1])] {
+        let inside: Vec<usize> = (inside.start * d..inside.end * d).collect();
+        let own: Vec<f64> = (inside.iter())
+            .flat_map(|&row| inside.iter().map(move |column| (row, column)))
+            .map(|(row, column)| time.signum() * hessian[row * size + column])
+            .collect();
+        let factor = linalg::factor_spd(&own, inside.len()).ok()?;
+        for (j, column) in ends.iter().enumerate() {
+            let side: Vec<f64> = inside.iter().map(|k| hessian[k * size + column]).collect();
+            let solved = linalg::solve_spd(&factor, &side).ok()?;
+            for (i, row) in ends.iter().enumerate() {
+                let parts = inside
+                    .iter()
+                    .zip(&solved)
+                    .map(|(k, x)| hessian[row * size + k] * x);
+                left[i * 2 * d + j] -= time.signum() * parts.sum::<f64>();
+            }
+        }
+    }
+    // Along the mean of both changes and along half of their distance, which do not mix.
+    let along = |sign: f64, of_all: f64| {
+        let matrix: Vec<f64> = (0..d * d)
+            .map(|cell| {
+                let (i, j) = (cell / d, cell % d);
+                let same = left[i * 2 * d + j] + left[(d + i) * 2 * d + d + j];
+                let mixed = left[i * 2 * d + d + j] + left[(d + i) * 2 * d + j];
+                of_all * (same + sign * mixed)
+            })
+            .collect();
+        linalg::factor_spd(&matrix, d).ok()
+    };
+    let parts = [along(1.0, 1.0)?, along(-1.0, -1.0)?];
+    let mut spread = Vec::with_capacity(d * d);
+    for k in 0..d {
+        let mut unit = vec![0.0; d];
+        unit[k] = 1.0;
+        let [mean, distance] = parts
+            .each_ref()
+            .map(|factor| linalg::solve_spd(factor, &unit).ok());
+        spread.extend(mean?.iter().zip(&distance?).map(|(a, b)| a + b));
     }
     Some(spread)
 }

@@ -311,7 +311,9 @@ fn links_between(
         first.remove(0);
     }
     images.extend(other.iter().cloned());
-    let second = join(&mut linked, own(other), |a, b| between(&mut images, a, b));
+    let mut second = join(&mut linked, own(other), |a, b| between(&mut images, a, b));
+    // Two other wells that count as one have the same way between them as two of the kept ones.
+    second.retain(|image| image.energy >= SAME_WELL);
     [first, second]
 }
 

@@ -88,12 +88,14 @@ mod inverted;
 mod level_mean;
 mod narrow;
 mod nearest_image;
+mod reactant_turn;
 mod uphill;
 
 use engine_line::{KnownLine, LineRatio};
 use inverted::FittedMolecule;
 pub use inverted::SurfaceFitRecord;
 pub use level_mean::LevelMeanRecord;
+use reactant_turn::ReactantTurn;
 
 /// Error of a gradient of an engine that a path has to live with, in hartree/bohr.
 const GRADIENT_ERROR: f64 = 3e-6;
@@ -673,6 +675,8 @@ struct Solved {
     near_line: NearLine,
     /// Only `error` has it.
     fourth_orders: FourthOrders,
+    /// Only `error` has it, and only at a temperature.
+    reactant_turn: ReactantTurn,
     path: LobattoGoldenRate,
     /// `None` where the harmonic surfaces say nothing about the rate, and for a fixed energy.
     miss: Option<Miss>,
@@ -2523,6 +2527,7 @@ impl Molecule {
                         widths: None,
                         log_time_factor: None,
                         passages: Passages::Averaged,
+                        reactant_turn: channel.reactant_turn(beta, &near_line),
                         near_line,
                         fourth_orders: FourthOrders::default(),
                         miss,
@@ -2583,7 +2588,9 @@ impl Molecule {
             solved.fourth_orders =
                 FourthOrders::new(&self.fourth_orders, &solved.near_line, beta, bend.is_some());
             let error = error + solved.near_line.ln_error() + solved.fourth_orders.ln_error;
-            solved.error = (solved.error.map(|known| known + error)).filter(|sum| sum.is_finite());
+            let known = solved.error.zip(solved.reactant_turn.as_ref().ok());
+            solved.error =
+                (known.map(|(known, turn)| known + error + turn)).filter(|sum| sum.is_finite());
             // The error of a rate whose molecule comes back stays unknown.
             if let Some(reach) = reach.as_ref().filter(|_| !solved.comes_back()) {
                 let known = solved.error.zip(reach.error_of_the_rate());
@@ -2626,6 +2633,8 @@ impl Molecule {
             Some(unsure) => Some(unsure.error(total.log).max(total.error.unwrap_or(0.0))),
             None => total.error,
         });
+        let turned =
+            found.and_then(|_| reactant_turn::warning(solved.iter().flatten().flatten(), error));
         let single = self.single(&solved);
         let rate = found.map(|total| exp_certified(total.log));
         let classical_rate = classical.as_ref().ok().copied();
@@ -2649,6 +2658,7 @@ impl Molecule {
                 Some(_) if self.is_doubtful(1.0, beta) || large_bends(&solved) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) if !self.is_right_on_the_line(&solved) => "approximate",
+                Some(_) if turned.is_some() => "approximate",
                 Some(_) => "ok",
             },
             integral_over_leading: None,
@@ -2688,6 +2698,7 @@ impl Molecule {
                     .into_iter())
                 .chain(opening)
                 .chain(narrow)
+                .chain(turned)
                 .chain(self.almost_linear(&solved)),
             ),
             refusal: total.as_ref().err().cloned(),
@@ -3001,6 +3012,7 @@ impl Molecule {
                     passages: Passages::Averaged,
                     near_line,
                     fourth_orders,
+                    reactant_turn: Ok(0.0),
                     miss: None,
                     check,
                     excess,
@@ -9896,6 +9908,7 @@ mod tests {
             passages: Passages::Averaged,
             near_line: NearLine::default(),
             fourth_orders: FourthOrders::default(),
+            reactant_turn: Ok(0.0),
             miss: None,
             check: channel.check(&path, beta, &mut Cost::default()),
             excess: Excess::Small(0.0),

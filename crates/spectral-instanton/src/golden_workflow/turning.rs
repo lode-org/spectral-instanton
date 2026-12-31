@@ -27,6 +27,10 @@ use crate::pes::{Pes, PesDeriv};
 /// atoms come to lie on a line, and beyond it the molecule is closer to its turned image.
 const SMALLEST_STIFFNESS: f64 = 0.1;
 
+/// Two directions are opposite when one plus their cosine is below this. The shortest turn divides
+/// by this sum, which has few digits left there.
+const OPPOSITE: f64 = 1e-6;
+
 type Vector = [f64; 3];
 pub(super) type Matrix = [[f64; 3]; 3];
 
@@ -140,10 +144,21 @@ fn closest_turn(s: &Matrix) -> Result<(Matrix, f64), SiError> {
     Ok((rotation, 0.5 * (values[3] - values[2])))
 }
 
-/// The shortest turn of the direction of `from` to the unit vector `to`.
+/// The shortest turn of the direction of `from` to the unit vector `to`. For opposite directions it
+/// is one of the half turns.
 fn shortest_turn(from: Vector, to: Vector) -> Matrix {
     let size = dot(from, from).sqrt();
     let from = from.map(|value| value / size);
+    if 1.0 + dot(from, to) < OPPOSITE {
+        // A half turn first, about the axis that is farthest from the direction.
+        let axis = (0..3).map(unit).map(|axis| cross(from, axis));
+        let axis = axis.max_by(|a, b| dot(*a, *a).total_cmp(&dot(*b, *b)));
+        let axis = axis.expect("three axes");
+        let half = [0, 1, 2]
+            .map(|i| [0, 1, 2].map(|k| 2.0 * axis[i] * axis[k] / dot(axis, axis) - unit(i)[k]));
+        let rest = shortest_turn(from.map(|value| -value), to);
+        return rest.map(|row| back(&half, row));
+    }
     let axis = cross(from, to);
     let cosine = dot(from, to);
     let mut rotation = [[0.0; 3]; 3];
@@ -480,6 +495,7 @@ impl Pes for Turning<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f64::consts::PI;
 
     /// Any quadratic form, with the forces and torques that a free molecule does not have.
     fn form(d: usize) -> (Vec<f64>, Vec<f64>) {
@@ -534,6 +550,26 @@ mod tests {
 
     fn masses(atoms: &[f64]) -> Vec<f64> {
         atoms.iter().flat_map(|mass| [1800.0 * mass; 3]).collect()
+    }
+
+    #[test]
+    fn a_line_that_is_turned_around_comes_back() {
+        let line = [0.0, 0.0, -2.0, 0.0, 0.0, 0.3, 0.0, 0.0, 3.1];
+        let frame = Frame::new(&line, &masses(&[16.0, 12.0, 32.0]), 4).unwrap();
+        for off in [0.0, 1e-9, 1e-7, 1e-5, 1e-2, 1.0, PI] {
+            let (sin, cos) = (PI - off).sin_cos();
+            let turn = |atom: &[f64]| [sin * atom[2] + 0.4, 0.0, cos * atom[2] - 1.0];
+            let turned: Vec<f64> = line.chunks(3).flat_map(turn).collect();
+            let (rotation, left) = frame.onto(&turned).unwrap();
+            assert!(
+                left.iter().all(|value| value.abs() < 1e-9),
+                "{off} {left:?}"
+            );
+            for (i, j) in (0..9).map(|cell| (cell / 3, cell % 3)) {
+                let own = dot(rotation[i], rotation[j]) - unit(i)[j];
+                assert!(own.abs() < 1e-9, "{off} {rotation:?}");
+            }
+        }
     }
 
     #[test]

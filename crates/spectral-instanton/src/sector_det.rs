@@ -6890,12 +6890,8 @@ impl OwnMode {
                 return Ok(inside);
             }
             let finest = newest.as_ref().or(earlier.last());
-            let ends = self.misfit_of_the_ends(
-                finest,
-                levels.quarter_reflection,
-                smooth_match,
-                problem,
-            )?;
+            let ends =
+                self.misfit_of_the_ends(finest, levels.quarter_reflection, smooth_match, problem)?;
             Ok::<_, SiError>(inside + levels.steps_beyond(nodes.len()) * ends.error(nodes))
         };
         let defect = match levels.grid {
@@ -6923,8 +6919,12 @@ impl OwnMode {
         let half = 0.5 * problem.beta;
         let sums: Vec<Vec<f64>> = seen.iter().map(|record| record.sum.clone()).collect();
         let sums = periodic_sums(&sums, seen.last(), divided, None, problem)?;
-        let charge =
-            |shift: &[f64]| Ok(shift.iter().map(|part| self.charge(*part, half)).sum::<f64>());
+        let charge = |shift: &[f64]| {
+            Ok(shift
+                .iter()
+                .map(|part| self.charge(*part, half))
+                .sum::<f64>())
+        };
         let sums = &sums[..nodes.len()];
         let inside = shifts_of_the_sums(nodes, sums, divided, charge)?;
         if divided {
@@ -6964,7 +6964,9 @@ impl OwnMode {
     ) -> Result<EndMisfit, SiError> {
         let (dim, half) = (problem.dim, 0.5 * problem.beta);
         let mirrored = match (finest, quarter_reflection) {
-            (Some(record), Some(reflection)) => Some(record.with_the_mirrored_leg(reflection, half)?),
+            (Some(record), Some(reflection)) => {
+                Some(record.with_the_mirrored_leg(reflection, half)?)
+            }
             _ => None,
         };
         let smooth = smooth_match.then_some(SmoothMatch {
@@ -6996,8 +6998,8 @@ impl OwnMode {
                 .map(|(row, part)| part * dot(row, &mode))
                 .sum()
         };
-        let taken = (self.velocity.as_deref())
-            .map_or(0.0, |velocity| along(Boundary::Dirichlet, velocity));
+        let taken =
+            (self.velocity.as_deref()).map_or(0.0, |velocity| along(Boundary::Dirichlet, velocity));
         along(self.sector, &self.parts) - taken
     }
 
@@ -7015,9 +7017,8 @@ impl OwnMode {
         };
         let mut seen = CurvatureRecord::new(1);
         for StretchNodes { stretch, values } in stretches {
-            let mirrored = quarter_reflection.map(|reflection| {
-                (stretch.mirrored(half), Some(reflection))
-            });
+            let mirrored =
+                quarter_reflection.map(|reflection| (stretch.mirrored(half), Some(reflection)));
             for (stretch, reflection) in std::iter::once((*stretch, None)).chain(mirrored) {
                 seen.nodes.iter_mut().for_each(|nodes| {
                     nodes.push(StretchNodes {

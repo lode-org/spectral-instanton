@@ -1901,8 +1901,7 @@ mod tests {
         rate.energy_bar = None;
         for (rates, answered) in [(vec![rate], false), (vec![], true)] {
             write_cold_ladder_checkpoint(&system, &[1.0], route, &rates, &checkpoint)?;
-            let bytes =
-                fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
+            let bytes = fs::read(&path).map_err(|err| SiError::runtime(format!("read: {err}")))?;
             let (_, payload) = open_sealed(&bytes)?;
             let older = seal_version(15, &payload[..payload.len() - 2 * rates.len()]);
             fs::write(&path, older).map_err(|err| SiError::runtime(format!("write: {err}")))?;
@@ -2407,9 +2406,9 @@ mod tests {
             &[1.0],
             &[rate],
         )?;
-        // Two tags follow the trace: neither the continuum estimate nor whether
-        // the orbit is straight is known.
-        let trace = payload.len() - 10..payload.len() - 2;
+        // Four tags follow the trace: the continuum estimate, whether the orbit is
+        // straight and the parts of the unstable mode and of the energies are unknown.
+        let trace = payload.len() - 12..payload.len() - 4;
         assert_eq!(&payload[trace.clone()], &0u64.to_le_bytes());
         let mut overflow = payload.clone();
         overflow[trace.clone()].copy_from_slice(&u64::MAX.to_le_bytes());

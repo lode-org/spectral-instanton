@@ -157,6 +157,17 @@ again with \(\Gamma\) of the shorter step alone in all of them, and the bar of a
 the change of its own \(\ln\kappa\).
 At a barrier top the frequency changes with the step as well as the sum over the ring.
 
+**Derivatives that do not exist.** A term \(k|x|^3\) at a point at rest has no fourth
+derivative, and the extrapolated difference with the steps \(h\) and \(2h\) gives
+\(14k/h\). The change with the shorter step alone is \(2k/h\), so it misses most of that
+error. The points at rest are therefore taken with the steps \((h,2h)\), \((2h,4h)\) and
+\((4h,8h)\), and each of the three goes through the whole correction. With a smooth surface
+the changes between them shrink with the step, and the first value stays, with the larger one of
+its change and the error above. With the kink they are in the ratio \(2:1\) and grow as the
+step gets shorter. The last value then has the smallest change, and that change is as large as
+what the kink still adds to it. A value that does not exist, because no integral over the
+energy goes through its barrier tops, has no finite change.
+
 *At \(T_c\)* the poles of the last two terms cancel. This is used to read
 \(W''(0)\), \(h'(0)\) and \(g(0)\) from the poles of \(\Gamma_\mathrm{top}\), and
 they are the values at \(\varepsilon=0\) of the functions that the orbits give

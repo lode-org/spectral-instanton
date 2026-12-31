@@ -34,6 +34,7 @@ use crate::outward::{add_up, sub_down};
 use crate::pbc::face_distances;
 use crate::spectral::{self, ExternalMotion};
 use crate::units::{ANGSTROM_TO_BOHR, BOHR_TO_ANGSTROM};
+use crate::vibration_shift::{Sampling, Vibrations};
 use crate::cold::CountedPes;
 use crate::{ColdSystem, DirectionalProduct, Pes, PesDeriv, Phase, SiError, AMU, KB_DEFAULT};
 
@@ -65,8 +66,9 @@ const CHARGED: f64 = 0.85;
 const STRETCH: f64 = 3.0;
 
 const LEFT_OUT: [&str; 3] = [
-    "anharmonicity: the vibrations of the reactants, of the saddle and across the path are \
-     harmonic, unless the formula of the row integrates over one, and no error bar covers this",
+    "anharmonicity: the vibrations across the path are harmonic, and in a row without a shift in \
+     `vibration_shift` those of the reactants and of the saddle too, unless the formula of the \
+     row integrates over one, and no error bar covers this",
     "rotation-vibration coupling: every species rotates as a rigid classical body",
     "the error of the surface: no error bar covers it",
 ];
@@ -659,6 +661,8 @@ pub(super) struct Reaction {
     moved: [f64; 2],
     /// Magnitude of the energies whose difference is the barrier.
     energy_scale: f64,
+    /// Every atom with the reactants relaxed and apart, in bohr.
+    full: Vec<f64>,
 }
 
 impl Reaction {
@@ -762,7 +766,28 @@ impl Reaction {
             // An extrapolated energy has twice one of them and once another.
             energy_scale: saddle_energy.abs()
                 + if apart.extrapolated { 3.0 } else { 1.0 } * energy.abs(),
+            full,
         })
+    }
+
+    /// The potential of the vibrations of each reactant beyond their parabolas.
+    pub(super) fn vibrations<P: Pes>(
+        &self,
+        settings: &RateConstantConfig,
+        pes: &mut P,
+        how: Sampling,
+    ) -> Result<Vec<Vibrations>, SiError> {
+        (settings.reactants.iter().zip(&self.reactants))
+            .map(|(reactant, body)| {
+                let modes: Vec<(f64, &[f64])> = (body.curvatures.iter().zip(&body.modes))
+                    .filter(|(curvature, _)| **curvature > 0.0)
+                    .map(|(curvature, mode)| (*curvature, &mode[..]))
+                    .collect();
+                let mut calls = Calls::default();
+                let mut part = Part::new(&mut *pes, &self.full, &reactant.atoms, &mut calls);
+                Vibrations::new(&mut part, &body.x, &body.masses, &modes, how)
+            })
+            .collect()
     }
 
     /// Compare the plain rate of each row with the one over its soft mode again,

@@ -61,6 +61,7 @@ mod symmetry;
 mod text;
 mod torsion;
 mod uniform;
+mod vibrations;
 
 pub use anharmonic::{
     AnharmonicBar, AnharmonicCalls, AnharmonicConfig, AnharmonicSummary, ReactantTerm,
@@ -80,6 +81,7 @@ pub use saddle::StationaryPoint;
 use remedy::{Remedies, JUMPING_ERROR, START_AGAIN, STEP_TOO_LONG, THE_DETERMINANT_NEEDS};
 use saddle::Target;
 pub use uniform::RateRoute;
+pub use vibrations::{VibrationBar, VibrationShift};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -509,6 +511,11 @@ pub struct RateRecord {
     /// the recommended rate is not the plain one, or `resonance` has a rate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_coupling: Option<CouplingSummary>,
+    /// What the vibrations of the saddle and of the reactants do beyond their
+    /// parabolas. `None` where the recommended rate is not that of a system with
+    /// vibrations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vibration_shift: Option<VibrationShift>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1310,11 +1317,13 @@ impl TotalEvaluations {
         let straightening = (row.straightening.as_ref()).map(|bend| bend.evaluations);
         let resonance = (row.resonance.as_ref()).map(|check| check.evaluations);
         let coupling = (row.path_coupling.as_ref()).map(|coupling| coupling.evaluations);
+        let vibrations = (row.vibration_shift.as_ref()).map(|shift| shift.evaluations);
         let parts = std::iter::once((plain.forces, plain.hvps, plain.hessians))
             .chain(integrals.map(|calls| (calls.forces, calls.hvps, calls.hessians)))
             .chain(
                 (uniform.into_iter().chain(estimate))
                     .chain(straightening.into_iter().chain(resonance).chain(coupling))
+                    .chain(vibrations)
                     .map(|calls| (calls.forces, calls.hvps, calls.hessians)),
             );
         let mut total = Self::default();
@@ -1592,6 +1601,7 @@ fn run_surface(
                         anharmonic: None,
                         resonance: None,
                         path_coupling: None,
+                        vibration_shift: None,
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                         rate_constant: None,
@@ -2396,24 +2406,6 @@ fn run_generic_monitored<P: Pes + Send>(
     let coordinates = geometry.coordinates_bohr.len();
     if crossover::has_modes_across(&config.system, coordinates, free.as_ref()) {
         anharmonic::warn_in_the_cold(&mut report.results);
-        let corrected = |row: &RateRecord| {
-            (row.anharmonic.as_ref()).is_some_and(|own| own.correction.is_some())
-        };
-        if report.results.iter().any(corrected) {
-            report.bar_leaves_out = Some(
-                "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path, what the ones softer than the barrier do at the \
-                 saddle, and how far a soft bend moves the recommended rate. The first-order \
-                 correction estimates it",
-            );
-        } else if (report.results.iter()).any(|row| crossover::best(row).is_some()) {
-            report.bar_leaves_out = Some(
-                "the anharmonicity of the modes across the path, other than how their zero-point \
-                 energy moves the path, what the ones softer than the barrier do at the \
-                 saddle, and how far a soft bend moves the recommended rate. For a molecule the \
-                 table [anharmonic] estimates it with the rate command",
-            );
-        }
     }
     let mut step = monitor(pes).changed_step;
     let reaction = loop {
@@ -2456,6 +2448,36 @@ fn run_generic_monitored<P: Pes + Send>(
     }
     reactant_level::name_unknown_side(config, known.is_some(), &mut report.results);
     resonance::charge(report);
+    let system = cold_system(config, geometry, free.as_ref(), saddle_energy);
+    let reactants = (reaction.as_ref()).map(|solved| solved.as_ref().map_err(ToString::to_string));
+    match &free {
+        None => vibrations::apply(
+            config,
+            command,
+            pes,
+            &system,
+            reactants,
+            report,
+            &mut monitor,
+        ),
+        Some(free) => vibrations::apply(
+            config,
+            command,
+            &mut FreeSurface { surface: pes, free },
+            &system,
+            reactants,
+            report,
+            |pes| monitor(pes.surface),
+        ),
+    }
+    for row in &mut report.results {
+        if row.vibration_shift.is_some() && row.total_evaluations.is_some() {
+            row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
+        }
+    }
+    if crossover::has_modes_across(&config.system, coordinates, free.as_ref()) {
+        report.bar_leaves_out = bar_leaves_out(&report.results);
+    }
     coupling::charge(report);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
@@ -2467,6 +2489,38 @@ fn run_generic_monitored<P: Pes + Send>(
         if let Some(text) = line::warning(&saddle) {
             report.results.iter_mut().for_each(|row| row.warn(&text));
         }
+    }
+}
+
+/// What no bar of the rows contains of the modes across the path.
+fn bar_leaves_out(rows: &[RateRecord]) -> Option<&'static str> {
+    let any = |has: fn(&RateRecord) -> bool| rows.iter().any(has);
+    let rated = any(|row| crossover::best(row).is_some());
+    let corrected =
+        any(|row| (row.anharmonic.as_ref()).is_some_and(|own| own.correction.is_some()));
+    match (corrected, any(|row| vibrations::shift(row).is_some())) {
+        (true, false) => Some(
+            "the anharmonicity of the modes across the path, other than how their zero-point \
+             energy moves the path, what the ones softer than the barrier do at the saddle, and \
+             how far a soft bend moves the recommended rate. The first-order correction \
+             estimates it",
+        ),
+        (false, false) if rated => Some(
+            "the anharmonicity of the modes across the path, other than how their zero-point \
+             energy moves the path, what the ones softer than the barrier do at the saddle, and \
+             how far a soft bend moves the recommended rate. For a molecule the \
+             table [anharmonic] estimates it with the rate command",
+        ),
+        (true, true) => Some(
+            "the anharmonicity of the modes across the path away from the saddle, other than how \
+             their zero-point energy moves the path. The first-order correction estimates it",
+        ),
+        (false, true) => Some(
+            "the anharmonicity of the modes across the path away from the saddle, other than how \
+             their zero-point energy moves the path. For a molecule the table [anharmonic] \
+             estimates it with the rate command",
+        ),
+        _ => None,
     }
 }
 
@@ -3835,6 +3889,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         anharmonic: None,
         resonance: None,
         path_coupling: None,
+        vibration_shift: None,
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
@@ -3866,6 +3921,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         anharmonic: None,
         resonance: None,
         path_coupling: None,
+        vibration_shift: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
             reason: refusal_reason(&error),
@@ -8570,6 +8626,7 @@ mod tests {
             anharmonic: None,
             resonance: None,
             path_coupling: None,
+            vibration_shift: None,
             refusal: None,
             recommended: None,
             unsettled: None,
@@ -9363,6 +9420,7 @@ mod tests {
             anharmonic: None,
             resonance: None,
             path_coupling: None,
+            vibration_shift: None,
             refusal,
             recommended: None,
             unsettled: None,
@@ -9514,7 +9572,7 @@ mod tests {
         }
     }
 
-    fn report_of(row: RateRecord) -> WorkflowReport {
+    pub(super) fn report_of(row: RateRecord) -> WorkflowReport {
         WorkflowReport {
             schema_version: 1,
             command: WorkflowCommand::Rate,

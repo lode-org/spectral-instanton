@@ -1323,6 +1323,15 @@ pub(crate) struct Pair {
 }
 
 impl Pair {
+    /// Two modes of a path that rests at the saddle.
+    pub(crate) fn at_rest(modes: [&[f64]; 2]) -> Self {
+        let rows = modes[0].iter().zip(modes[1]);
+        Self {
+            beads: 1,
+            plane: rows.flat_map(|(a, b)| [*a, *b]).collect(),
+        }
+    }
+
     /// The vectors on `beads` beads, by linear interpolation.
     fn spread(&self, beads: usize) -> Result<Vec<f64>, SiError> {
         let width = self.plane.len() / self.beads;

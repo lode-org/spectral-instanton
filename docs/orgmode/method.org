@@ -307,6 +307,16 @@ The derivatives of a single mode are those along its arc, with every stiffer mod
 
 Without =[internal_rotation]= the same sum moves the rate with every $s_k = 0$, over the modes that no other integral of the row has. A rotation that is not named is then one of these modes, and only the well of the saddle is in the sum.
 
+*The vibrations beyond their parabolas.* The other vibrations are harmonic in every formula above, at the saddle and in the reactants. Where the reactants are known, the recommended rate is moved by $\Delta_\mathrm{saddle} - \Delta_\mathrm{reactants}$ less what the row has already, and $\Delta$ is the change of $\ln Q$ against the harmonic one:
+
+\[
+\Delta = F + \sum_k t_k \left( \ln\frac{Q_k}{Q_k^\mathrm{h}} - F_k \right) .
+\]
+
+$F$ is the first order of all vibrations together, from the third and fourth derivatives at the stationary point. $F_k$ is the part of it that the vibration $k$ has alone. $Q_k$ comes from the exact levels on the straight line along $k$, so the orders after the first are there for each single vibration. The weight $t_k$ grows from 0 to 1 between 0.7 and 1 times the barrier frequency. Below that, at the saddle, the integral over the mode with the stiffer ones relaxed stands in its place. It also goes to 0 where the line does not rise by two to four quanta on both sides, as for a turn or a bond that breaks. In the reactants every vibration has its levels.
+
+The orders after the first between two vibrations are not in the sum. Nothing measures them, and the bar has the sum of the sizes in the bracket for them. Each term is a smooth function of the temperature and of the frequencies, so the rate has no step where a vibration passes one of these limits.
+
 *Which value the command returns.* When the orbit continued from the saddle has index 1, =ln_kappa= is its Gaussian rate and the integrated one is printed beside it. When that orbit is unstable against the turn (index 2) =ln_kappa= is the integrated rate and =formula= is =rotation-integrated=. $\kappa_G$ then belongs to the orbit turned by half a period. Where that one is unstable too, as between two planar orbits, it belongs to the stable orbit of lowest action at another angle.
 
 *Angles without an orbit.* The barrier can be flatter at one angle than at another, so each angle has a crossover of its own. At a temperature between them the ring shrinks to a point on part of the turn. That part has no instanton rate, and the integral is refused with the angle where it begins.

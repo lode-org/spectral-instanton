@@ -2334,9 +2334,9 @@ This holds for a row at a temperature, for a minimum and a crossing point that a
 | =ln_change_by_bends=                              | Change of $\ln k$ with at most four levels of the bend at a place, not six.   |
 | =ln_change_by_degree=                             | The same with a polynomial of degree six in the bonds in place of eight.      |
 | =ln_change_by_end=                                | The same with another end of the integral over the time.                      |
-| =refusal=                                         | Why the levels have no rate. The row then has the instanton.                  |
+| =refusal=                                         | Why the row has the instanton and not the rate of the levels.                 |
 
-*The error* is 0.05 plus the three changes, and plus what noise and files add to every row. When it is above 0.20, or when a state needs more than 700 pairs of bonds because the atoms are heavy, the levels give no rate.
+*The error* is 0.05 plus the three changes, and plus what noise and files add to every row. Of the levels and the instanton the row has the rate with the smaller calculated error, and the levels where the instanton has no error. When that is the instanton, =refusal= has the rate of the levels with its error. A rate from the levels is =ok= up to an error of a factor of 1.2 and =approximate= above it. When a state needs more than 700 pairs of bonds because the atoms are heavy, the levels give no rate.
 
 *How good it is.* For 40 random molecules with a hydrogen or deuterium atom that leaves, the rate was compared with one from more places and higher levels at 200, 300 and 500 K. In 110 rows where that one is known to 0.02 the rate was at most 0.026 off in $\ln k$, with a mean error of 0.07, and none was outside its error. Of the 47 instantons that were =ok= there, 14 were outside theirs, and they were up to 2 times too high.
 

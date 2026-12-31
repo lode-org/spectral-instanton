@@ -3151,9 +3151,6 @@ impl Molecule {
             Some((Err(unsure), _)) => Some(unsure),
             None => None,
         };
-        // The levels of a straight molecule are its rate, and the instanton is beside them.
-        let has_levels =
-            check && matches!(self.straight_levels(beta), Some((_, Ok(_)))) && prepared.is_ok();
         let (mut solved, mut classical) = match &prepared {
             Err(error) => (Err(NoResult::from(error.clone())), Err(error.clone())),
             Ok((channels, partition, left, at_minimum)) => {
@@ -3249,7 +3246,7 @@ impl Molecule {
                         .flatten();
                     let without_line = line
                         .as_ref()
-                        .filter(|line| line.is_err() && self.modes() != 1 && !has_levels)
+                        .filter(|line| line.is_err() && self.modes() != 1)
                         .map(|_| self.without_line(channel, beta, coupling, &mut cost));
                     let ByTheLine {
                         correction,

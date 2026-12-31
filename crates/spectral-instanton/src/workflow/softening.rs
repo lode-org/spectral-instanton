@@ -24,6 +24,9 @@ use crate::{ColdOptions, ColdSystem, Pes, SiError, KB_DEFAULT};
 
 /// Largest bar of such a rate that is `ok`.
 const LARGEST_BAR: f64 = 1.0;
+/// Largest first order along the path that is compared with the rate. The orders after a
+/// larger one are not small, so it says nothing about the error.
+const LARGEST_FIRST_ORDER: f64 = 1.0;
 
 /// The rate over the energies of the lowered barrier.
 #[derive(Clone, Debug, Default, Serialize)]
@@ -72,25 +75,33 @@ pub struct SofteningBar {
     /// Next to the crossover the rate goes over from the one of the four orbits there.
     /// This is what it still leaves out of the difference.
     pub join: Option<f64>,
+    /// How far the change of the plain rate is from its first order along the path, where
+    /// that is below 1. The orbits leave the top of some barriers much sooner than the
+    /// energies near the crossover say, and the rate then holds only a part of the change.
+    pub first_order: Option<f64>,
     /// Numerical errors of the orbits and of `across`, and a jump of the force.
     pub numerical: Option<f64>,
 }
 
 impl SofteningSummary {
-    fn new(rate: ColderRate, [across, error]: [f64; 2], jump: f64) -> Self {
+    /// `plain` is the rate over the orbit of the row alone, `jump` that of the force.
+    fn new(rate: ColderRate, parts: coupling::Parts, plain: Option<f64>, jump: f64) -> Self {
         let mut bar = rate.bar;
-        bar.numerical += error + jump;
+        bar.numerical += parts.numerical + jump;
+        let first_order = (plain.filter(|_| parts.along < LARGEST_FIRST_ORDER))
+            .map(|plain| (rate.ln_kappa - plain - parts.along).abs());
         Self {
             ln_kappa: Some(rate.ln_kappa),
             bar: SofteningBar {
-                total: Some(bar.total()),
+                total: Some(bar.total() + first_order.unwrap_or(0.0)),
                 across: Some(bar.across),
                 orbits: Some(bar.orbits),
                 next_order: Some(bar.next_order),
                 join: Some(bar.join),
+                first_order,
                 numerical: Some(bar.numerical),
             },
-            across: Some(across),
+            across: Some(parts.across),
             orbits_at: rate.orbits_at,
             below_orbits: Some(rate.below),
             state: State::Found,
@@ -157,9 +168,9 @@ pub(super) fn measure<P: Pes>(
             let ratio = ratio_of(row).unwrap_or(1.0);
             let found = look(pes, system, family, ratio, across, &mut colder, options);
             Ok(found.map(|found| match found {
-                Ok((rate, across)) => {
+                Ok((rate, parts)) => {
                     let jump = row.stopping_bar.force_jump.unwrap_or(0.0);
-                    SofteningSummary::new(rate, across, jump)
+                    SofteningSummary::new(rate, parts, row.ln_kappa, jump)
                 }
                 Err((state, reason)) => SofteningSummary::without(state, reason),
             }))
@@ -202,10 +213,10 @@ fn look<P: Pes>(
     system: &ColdSystem<'_>,
     family: &Result<CrossoverFamily, String>,
     ratio: f64,
-    across: impl FnOnce(&mut P) -> Result<(f64, f64), SiError>,
+    across: impl FnOnce(&mut P) -> Result<coupling::Parts, SiError>,
     colder: &mut Vec<(f64, Result<OwnOrbit, String>)>,
     options: &impl Fn() -> ColdOptions<'static>,
-) -> Option<Result<(ColderRate, [f64; 2]), (State, String)>> {
+) -> Option<Result<(ColderRate, coupling::Parts), (State, String)>> {
     let unknown = |reason: &str| {
         let what = "whether a mode across the path softens is unknown";
         Some(Err((State::Unknown, format!("{what}: {reason}"))))
@@ -224,8 +235,8 @@ fn look<P: Pes>(
         }
         Err(error) => return unknown(&error.to_string()),
     }
-    let (across, error) = match across(pes) {
-        Ok(found) => found,
+    let parts = match across(pes) {
+        Ok(parts) => parts,
         Err(error) => {
             return Some(Err((
                 State::Refused,
@@ -233,7 +244,7 @@ fn look<P: Pes>(
             )))
         }
     };
-    let found = family.over_colder_energies(ratio, across, |at| {
+    let found = family.over_colder_energies(ratio, parts.across, |at| {
         // The orbits of two rows are the same up to rounding.
         let known = colder.iter().find(|(other, _)| (other - at).abs() < 1.0e-9);
         let orbit = match known {
@@ -248,7 +259,7 @@ fn look<P: Pes>(
         orbit.map_err(SiError::runtime)
     });
     Some(match found {
-        Ok(rate) => Ok((rate, [across, error])),
+        Ok(rate) => Ok((rate, parts)),
         Err(NoColderRate { reason, missing }) => {
             let state = if missing {
                 State::Missing
@@ -335,7 +346,7 @@ mod tests {
     use super::super::crossover::tests::row;
     use super::super::{execute, run_generic, Geometry, WorkflowCommand};
     use super::*;
-    use crate::uniform_rate::{Across, COLD, HEIGHT};
+    use crate::uniform_rate::{Across, ColderBar, COLD, HEIGHT};
 
     /// The rows of [`Across`] at these `β/β_c`.
     fn rows(modes: [[f64; 3]; 2], ratios: &[f64]) -> (Vec<RateRecord>, u64) {
@@ -392,6 +403,7 @@ mod tests {
                 own.bar.orbits,
                 own.bar.next_order,
                 own.bar.join,
+                own.bar.first_order,
                 own.bar.numerical,
             ];
             let sum: f64 = parts.into_iter().flatten().sum();
@@ -400,6 +412,40 @@ mod tests {
             assert!(own.orbits_at.len() >= 4 && own.orbits_at.is_sorted());
             let coupling = row.path_coupling.as_ref();
             assert!(coupling.is_none_or(|coupling| coupling.bar.is_none()));
+        }
+    }
+
+    /// The integral holds 0.31 of the change that is 0.74 on this barrier. The first order
+    /// along the path says 0.59.
+    #[test]
+    fn what_the_first_order_sees_beyond_the_rate_is_in_the_bar() {
+        let bar = |along: f64, plain: Option<f64>| {
+            let rate = ColderRate {
+                ln_kappa: 15.82,
+                bar: ColderBar {
+                    across: 0.07,
+                    orbits: 0.05,
+                    next_order: 0.1,
+                    join: 0.0,
+                    numerical: 0.01,
+                },
+                orbits_at: vec![1.22, 1.36, 1.6, 2.0],
+                below: 0.0,
+            };
+            let parts = coupling::Parts {
+                along,
+                across: 0.07,
+                numerical: 0.02,
+            };
+            SofteningSummary::new(rate, parts, plain, 0.0).bar
+        };
+        let own = bar(0.59, Some(15.51));
+        assert!((own.first_order.expect("a part") - 0.28).abs() < 1e-12);
+        assert!((own.total.expect("a bar") - 0.53).abs() < 1e-12);
+        assert!(own.total > Some(16.24 - 15.82));
+        for own in [bar(1.0, Some(15.51)), bar(0.59, None)] {
+            assert_eq!(own.first_order, None);
+            assert!((own.total.expect("a bar") - 0.25).abs() < 1e-12);
         }
     }
 

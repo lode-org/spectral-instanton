@@ -48,6 +48,8 @@ mod energies;
 mod outside;
 #[cfg(test)]
 pub(crate) use actions::tests::{Across, COLD, HEIGHT};
+#[cfg(test)]
+pub(crate) use actions::ColderBar;
 pub(crate) use actions::{ColderRate, NoColderRate};
 pub(crate) use energies::{ln_share, Energies, Reach, Threshold, UNTOUCHED};
 pub(crate) use outside::Outside;

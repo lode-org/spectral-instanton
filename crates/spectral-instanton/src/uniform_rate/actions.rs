@@ -24,6 +24,8 @@ use lowered::Lowered;
 
 mod colder;
 mod lowered;
+#[cfg(test)]
+pub(crate) use colder::ColderBar;
 pub(crate) use colder::{ColderRate, NoColderRate};
 
 /// Largest bar of a rate. A barrier-top rate with a larger one is refused too.

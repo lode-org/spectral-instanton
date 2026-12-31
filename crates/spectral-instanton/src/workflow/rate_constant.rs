@@ -66,7 +66,8 @@ const STRETCH: f64 = 3.0;
 
 const LEFT_OUT: [&str; 3] = [
     "anharmonicity: the vibrations of the reactants, of the saddle and across the path are \
-     harmonic, unless the formula of the row integrates over one, and no error bar covers this",
+     harmonic, unless the formula of the row integrates over one. An error bar has the first order \
+     of this only with the table [anharmonic]",
     "rotation-vibration coupling: every species rotates as a rigid classical body",
     "the error of the surface: no error bar covers it",
 ];

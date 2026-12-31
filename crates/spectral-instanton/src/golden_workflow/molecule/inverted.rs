@@ -524,6 +524,7 @@ impl Molecule {
             wide,
             wells,
             self.meeting_warning(beta),
+            self.minimum_warning(beta),
             light,
             almost_linear,
         ];

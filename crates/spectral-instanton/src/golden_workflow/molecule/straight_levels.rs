@@ -942,10 +942,15 @@ impl Molecule {
         let unit = 2.0 * ln_certified(coupling.abs()) - ln_certified(AU_TIME_S);
         // The levels are those of a reactant with one minimum, so no image is a well of its own.
         let more = self.file_error(beta) + self.sharing_error(beta) + known.unwrap_or(0.0);
-        let more = [unit, more + row.noise_bar.unwrap_or(0.0)];
+        // The noise of the row has a minimum that it hides already.
+        let noise = row
+            .noise_bar
+            .map_or(0.0, |noise| noise - self.unsure_minimum(beta));
+        let more = [unit, more + noise];
         let warnings = [
             self.found[0].warning("the reactant", "its minimum", beta),
             self.found[1].warning("the crossing point", "the lowest crossing", beta),
+            self.minimum_warning(beta),
         ];
         GoldenRecord {
             engine_calls: self.engine_calls_since(calls_before),

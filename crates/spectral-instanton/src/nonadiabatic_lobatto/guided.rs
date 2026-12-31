@@ -8,7 +8,11 @@
 use super::mesh::{LobattoAction, PanelMesh, SurfaceCalls};
 use super::newton::find_stationary_path;
 use super::path_curvature::Curvature;
-use super::{prefactor, LobattoGoldenOptions, LobattoGoldenOrbit, LobattoGoldenRate, LobattoGoldenSeed};
+use super::refused::RefusedPaths;
+use super::{
+    lobatto_golden_rule_orbit, prefactor, LobattoGoldenOptions, LobattoGoldenOrbit,
+    LobattoGoldenRate, LobattoGoldenSeed,
+};
 use crate::error::SiError;
 use crate::golden::DiabaticPair;
 use crate::pes::Pes;
@@ -59,6 +63,36 @@ pub(crate) fn lobatto_golden_rule_guided_rate<R: Pes, P: Pes>(
     guide: &Guide<'_>,
     options: &LobattoGoldenOptions,
 ) -> Result<LobattoGoldenRate, SiError> {
+    let orbit = guided_orbit(pair, seed, guide, options)?;
+    prefactor(pair, &orbit, seed, options, Curvature::Surface, orbit.calls)
+}
+
+/// [`super::lobatto_golden_rule_rate`], or [`lobatto_golden_rule_guided_rate`] with a `guide`, on
+/// files. `refused` learns which path the search ended on.
+pub(crate) fn lobatto_golden_rule_recorded_rate<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &LobattoGoldenSeed,
+    guide: Option<&Guide<'_>>,
+    options: &LobattoGoldenOptions,
+    refused: &mut RefusedPaths,
+) -> Result<LobattoGoldenRate, SiError> {
+    let free = options.free_cartesian;
+    let found = match guide {
+        Some(guide) => guided_orbit(pair, seed, guide, options),
+        None => lobatto_golden_rule_orbit(pair, seed, options),
+    };
+    let orbit = found.inspect_err(|_| refused.record(None, free))?;
+    let rate = prefactor(pair, &orbit, seed, options, Curvature::Surface, orbit.calls);
+    refused.record(Some((&orbit, rate.as_ref().err())), free);
+    rate
+}
+
+fn guided_orbit<R: Pes, P: Pes>(
+    pair: &mut DiabaticPair<R, P>,
+    seed: &LobattoGoldenSeed,
+    guide: &Guide<'_>,
+    options: &LobattoGoldenOptions,
+) -> Result<LobattoGoldenOrbit, SiError> {
     options.validate()?;
     let mesh = options.mesh(pair.masses.len())?;
     let mut z = guided_start(&mesh, guide, seed.tau);
@@ -71,6 +105,5 @@ pub(crate) fn lobatto_golden_rule_guided_rate<R: Pes, P: Pes>(
     };
     let path = find_stationary_path(&mut action, &mut z, None, &options.newton())?;
     let calls = action.calls;
-    let orbit = LobattoGoldenOrbit::new(pair, mesh, z, path, calls, options.free_cartesian)?;
-    prefactor(pair, &orbit, seed, options, Curvature::Surface, orbit.calls)
+    LobattoGoldenOrbit::new(pair, mesh, z, path, calls, options.free_cartesian)
 }

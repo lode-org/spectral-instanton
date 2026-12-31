@@ -60,13 +60,12 @@ use crate::linalg;
 use crate::line::{self, straighten, MolecularLine};
 use crate::lower_adiabatic::Local;
 use crate::nonadiabatic_lobatto::{
-    harmonic_minimum, height_of_minimum, largest_component, lobatto_golden_rule_guided_rate,
-    lobatto_golden_rule_rate, lobatto_golden_rule_sparse_rate, log_extra_turn, log_rigid_factor,
-    mass_weighted, minimum_offset, na_tst_and_wc_rate, per_root_mass, raised_by_noise,
-    reactant_partition, rigid_part, row_major, CrossingPoint, ElementLengths, Guide,
-    LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate, NearbyHessians,
-    PathCurvatureOptions, PlacedHessian, ReactantCheck, ReactantWell, RefusedPaths, RigidSplit,
-    RIGID_FORCE,
+    harmonic_minimum, height_of_minimum, largest_component, lobatto_golden_rule_recorded_rate,
+    lobatto_golden_rule_sparse_rate, log_extra_turn, log_rigid_factor, mass_weighted,
+    minimum_offset, na_tst_and_wc_rate, per_root_mass, raised_by_noise, reactant_partition,
+    rigid_part, row_major, CrossingPoint, ElementLengths, Guide, LobattoGoldenOptions,
+    LobattoGoldenRate, LobattoGoldenSeed, NaTstWcRate, NearbyHessians, PathCurvatureOptions,
+    PlacedHessian, ReactantCheck, ReactantWell, RefusedPaths, RigidSplit, RIGID_FORCE,
 };
 use crate::pes::{symmetric_hessian, Pes, PesDeriv};
 use crate::rearrangements::{
@@ -4597,7 +4596,7 @@ pub(super) struct Channel<'a> {
     last: RefCell<Option<(f64, Start)>>,
     /// Hessians of the engines along the last path, and at the crossing point before it.
     nearby: RefCell<NearbyHessians>,
-    /// Paths of the engines that have unstable fluctuations.
+    /// Paths that have unstable fluctuations.
     refused: RefCell<RefusedPaths>,
     /// Why the last temperature without an instanton has none.
     without_path: RefCell<Option<String>>,
@@ -6108,16 +6107,20 @@ impl<'a> Channel<'a> {
             let [reactant, mut product] = [0, 1].map(|state| self.turning(state));
             product.energy += shift;
             let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
-            let close = self.guided(&near, beta, |guide| {
-                lobatto_golden_rule_guided_rate(&mut pair, &close_seed, guide, &close)
-            });
+            let mut solve = |seed: &LobattoGoldenSeed,
+                             guide: Option<&Guide<'_>>,
+                             options: &LobattoGoldenOptions| {
+                let mut refused = self.refused.borrow_mut();
+                lobatto_golden_rule_recorded_rate(&mut pair, seed, guide, options, &mut refused)
+            };
+            let close = self.guided(&near, beta, |guide| solve(&close_seed, Some(guide), &close));
             if let Some(found) = close.and_then(same) {
                 return Ok(found);
             }
             self.frame.was_lost();
-            let mut found = lobatto_golden_rule_rate(&mut pair, &seed, &from_start);
+            let mut found = solve(&seed, None, &from_start);
             if inverted && found.as_ref().is_err_and(no_path) {
-                found = lobatto_golden_rule_rate(&mut pair, &seed, &options);
+                found = solve(&seed, None, &options);
             }
             found.map_err(|error| {
                 if self.frame.was_lost() {
@@ -6656,6 +6659,7 @@ mod tests {
     use super::*;
     use crate::crossed_lines::airy;
     use crate::dft::BOHR_PER_ANGSTROM;
+    use crate::nonadiabatic_lobatto::{lobatto_golden_rule_guided_rate, lobatto_golden_rule_rate};
     use crate::spin_boson::log_vibrational_partition;
     use crate::workflow::EngineEval;
 

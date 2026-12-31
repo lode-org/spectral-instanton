@@ -221,11 +221,11 @@ impl Rect {
     }
 
     fn abs(self) -> Interval {
-        self.re.hypot(self.im)
+        rgsafemath_core::hypot_certified(self.re, self.im)
     }
 
     fn arg(self) -> Interval {
-        self.im.atan2(self.re)
+        rgsafemath_core::atan2_certified(self.im, self.re)
     }
 
     fn log(self) -> Self {
@@ -233,8 +233,11 @@ impl Rect {
     }
 
     fn exp(self) -> Self {
-        let magnitude = self.re.exp();
-        Self::new(magnitude * self.im.cos(), magnitude * self.im.sin())
+        let magnitude = rgsafemath_core::exp_certified(self.re);
+        Self::new(
+            magnitude * rgsafemath_core::cos_certified(self.im),
+            magnitude * rgsafemath_core::sin_certified(self.im),
+        )
     }
 
     fn sqrt(self) -> Self {
@@ -974,7 +977,7 @@ fn real_integrand(model: &Model, energy: Interval) -> Option<Interval> {
 
 fn modulus_on(model: &Model, energy: Rect) -> Option<f64> {
     let logged = log_integrand(model, energy)?;
-    let modulus = logged.re.exp();
+    let modulus = rgsafemath_core::exp_certified(logged.re);
     if !modulus.is_bounded() {
         return None;
     }
@@ -1072,7 +1075,10 @@ fn ellipse_point(ellipse: &Ellipse, lower: f64, upper: f64) -> Option<Rect> {
         return None;
     }
     let angle = Interval::new(lower, upper);
-    let t = Rect::new(ellipse.cosh * angle.cos(), ellipse.sinh * angle.sin());
+    let t = Rect::new(
+        ellipse.cosh * rgsafemath_core::cos_certified(angle),
+        ellipse.sinh * rgsafemath_core::sin_certified(angle),
+    );
     if t.is_bounded() {
         Some(t)
     } else {
@@ -1338,7 +1344,7 @@ fn remainder_with_kernel(model: &Model, a: f64, b: f64, mu: f64, kernel: f64) ->
 }
 
 fn asinh_ratio(ratio: f64) -> f64 {
-    (ratio + (ratio * ratio + 1.0).sqrt()).ln()
+    rgsafemath_core::ln_certified(ratio + (ratio * ratio + 1.0).sqrt())
 }
 
 fn best_remainder(model: &Model, a: f64, b: f64, target: f64) -> Option<f64> {
@@ -1665,12 +1671,12 @@ fn point_integrand(nominal: &Nominal, energy: f64) -> Option<f64> {
     let theta = std::f64::consts::PI * reduced / (nominal.hbar * nominal.omega);
     let two = 2.0 * theta;
     let log_p = if two > 0.0 {
-        -two - (1.0 + (-two).exp()).ln()
+        -two - rgsafemath_core::ln_certified(1.0 + rgsafemath_core::exp_certified(-two))
     } else {
-        -(1.0 + two.exp()).ln()
+        -rgsafemath_core::ln_certified(1.0 + rgsafemath_core::exp_certified(two))
     };
     let logged = log_p - nominal.beta * (energy - nominal.barrier);
-    let value = logged.exp();
+    let value = rgsafemath_core::exp_certified(logged);
     if value.is_finite() && value >= 0.0 {
         Some(value)
     } else {

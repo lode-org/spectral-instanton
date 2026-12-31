@@ -410,10 +410,16 @@ fn report(
         return Err(GeneralizedNaRefusal::Cancelled { x_alpha });
     }
 
-    let ln_time = system.time.ln();
+    let ln_time = rgsafemath_core::ln_certified(system.time);
     let ln_scale = surface.ln_scale();
-    let rate_zr = normal("the rate", ln_scale - ln_time + rate.ln())?;
-    let c0_total = normal("c(0)", ln_scale - 2.0 * ln_time + flux.ln())?;
+    let rate_zr = normal(
+        "the rate",
+        ln_scale - ln_time + rgsafemath_core::ln_certified(rate),
+    )?;
+    let c0_total = normal(
+        "c(0)",
+        ln_scale - 2.0 * ln_time + rgsafemath_core::ln_certified(flux),
+    )?;
     let part = |electronic: usize| {
         let share = surface.sum(|p| match p.rate {
             Ok(value) if p.branch.electronic() == electronic => value,
@@ -430,8 +436,10 @@ fn report(
             multiplicity: p.multiplicity,
             tau: p.sigma * system.time,
             action: p.action * system.hbar(),
-            c0_zr: p.flux * (p.ln_weight - 2.0 * ln_time).exp(),
-            rate_zr: p.rate.map(|rate| rate * (p.ln_weight - ln_time).exp()),
+            c0_zr: p.flux * rgsafemath_core::exp_certified(p.ln_weight - 2.0 * ln_time),
+            rate_zr: p
+                .rate
+                .map(|rate| rate * rgsafemath_core::exp_certified(p.ln_weight - ln_time)),
             residual: p.residual,
         })
         .collect();
@@ -465,7 +473,7 @@ fn report(
 
 /// `exp(ln_value)`, or an error with the logarithm when it is no normal number.
 fn normal(what: &str, ln_value: f64) -> Result<f64, SiError> {
-    let value = ln_value.exp();
+    let value = rgsafemath_core::exp_certified(ln_value);
     if value.is_normal() {
         Ok(value)
     } else {

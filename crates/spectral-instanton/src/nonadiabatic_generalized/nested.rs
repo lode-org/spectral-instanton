@@ -224,7 +224,7 @@ impl Nested<'_> {
                 inside.join(&self.integrate(inner, &shifted)?);
             }
             let exponent = (linear[v] + 0.5 * stiffness * t) * t + inside.offset - offset;
-            inside.value *= (-exponent).exp();
+            inside.value *= rgsafemath_core::exp_certified(-exponent);
             Ok(inside)
         };
         let below = match self.held[v].filter(|_| self.excess) {

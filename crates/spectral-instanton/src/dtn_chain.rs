@@ -264,7 +264,7 @@ pub(crate) fn resolve_above(
             negative += 1;
         }
         gap = gap.min(value.abs());
-        logs.push(value.abs().ln());
+        logs.push(rgsafemath_core::ln_certified(value.abs()));
         inverses.push(value.abs().recip());
     }
     Ok(Resolved {
@@ -529,13 +529,13 @@ impl Difference {
         }
         Ok(Self {
             unit: a / norm,
-            log_scale: log_scale + norm.ln(),
+            log_scale: log_scale + rgsafemath_core::ln_certified(norm),
         })
     }
 
     /// The matrix itself, zero once the exponent leaves binary64.
     pub fn value(&self) -> Array2<f64> {
-        &self.unit * self.log_scale.exp()
+        &self.unit * rgsafemath_core::exp_certified(self.log_scale)
     }
 }
 
@@ -638,8 +638,9 @@ pub(crate) fn sweep(links: &[Link]) -> Result<Chain, SiError> {
     let delta = Difference::new(&symmetrized(&-neumann.schur), 0.0)?;
     let reach = frobenius(&neumann.transfer);
     let outer_error = (neumann.transfer_error * frobenius(&first.oi) + first.roundoff * reach)
-        / delta.log_scale.exp()
-        + gamma(n + 2) * frobenius(&first.oi) * reach / delta.log_scale.exp();
+        / rgsafemath_core::exp_certified(delta.log_scale)
+        + gamma(n + 2) * frobenius(&first.oi) * reach
+            / rgsafemath_core::exp_certified(delta.log_scale);
     let mut chain = Chain {
         states: Vec::with_capacity(links.len()),
         transfers: Vec::with_capacity(links.len() - 1),
@@ -704,7 +705,7 @@ impl Chain {
                 dirichlet: previous.negative.dirichlet + pivot_d.negative,
                 neumann: previous.negative.neumann + pivot_n.negative,
             },
-            stretch: previous.stretch + excess.max(0.0).ln_1p(),
+            stretch: previous.stretch + rgsafemath_core::ln1p_certified(excess.max(0.0)),
         };
         self.pivot_logs.dirichlet.push(pivot_d.log_abs);
         self.pivot_logs.neumann.push(pivot_n.log_abs);
@@ -811,15 +812,15 @@ impl Chain {
             let half = 0.5 * (self.states[at].delta.log_scale - outer.log_scale);
             let (dx, dy) = (dx.logs(), dy.logs());
             for i in 0..modes {
-                total.dirichlet[i] += (from_d[i] - left[i] + half).exp();
-                total.neumann[i] += (from_n[i] - right[i] + half).exp();
+                total.dirichlet[i] += rgsafemath_core::exp_certified(from_d[i] - left[i] + half);
+                total.neumann[i] += rgsafemath_core::exp_certified(from_n[i] - right[i] + half);
                 for j in 0..modes {
-                    error[[i, j]] +=
-                        (from_d[i] - left[i] + dy[j]).exp() + (from_n[j] - right[j] + dx[i]).exp();
+                    error[[i, j]] += rgsafemath_core::exp_certified(from_d[i] - left[i] + dy[j])
+                        + rgsafemath_core::exp_certified(from_n[j] - right[j] + dx[i]);
                 }
             }
         }
-        let stretch = (0.5 * self.states[last].stretch).exp();
+        let stretch = rgsafemath_core::exp_certified(0.5 * self.states[last].stretch);
         for ((i, j), bound) in error.indexed_iter_mut() {
             *bound += total.dirichlet[i] * total.neumann[j] * stretch
                 + unit[[i, j]].abs() * (d.log_errors[i] + n.log_errors[j]);
@@ -867,7 +868,7 @@ impl Shot {
 
     fn new(columns: &Array2<f64>, relative_error: f64) -> Result<Self, SiError> {
         let mut shot = Self::start(columns.clone(), 0.0)?;
-        let start = (relative_error + linalg::EPS).ln();
+        let start = rgsafemath_core::ln_certified(relative_error + linalg::EPS);
         shot.added = shot.logs().iter().map(|log| start + log).collect();
         Ok(shot)
     }
@@ -894,7 +895,11 @@ impl Shot {
     }
 
     fn advance(&mut self, transfer: ArrayView2<'_, f64>, error: f64) -> Result<(), SiError> {
-        self.added = self.logs().iter().map(|log| error.ln() + log).collect();
+        self.added = self
+            .logs()
+            .iter()
+            .map(|log| rgsafemath_core::ln_certified(error) + log)
+            .collect();
         self.columns = transfer.dot(&self.columns);
         self.normalize()
     }
@@ -908,8 +913,8 @@ impl Shot {
                 ));
             }
             column.mapv_inplace(|v| v / norm);
-            self.lengths[j].add(norm.ln());
-            self.log_errors[j] += linalg::EPS * (norm.ln().abs() + 2.0);
+            self.lengths[j].add(rgsafemath_core::ln_certified(norm));
+            self.log_errors[j] += linalg::EPS * (rgsafemath_core::ln_certified(norm).abs() + 2.0);
         }
         Ok(())
     }

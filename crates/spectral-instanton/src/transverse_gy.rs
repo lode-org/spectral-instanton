@@ -752,13 +752,13 @@ fn tf(x: f64) -> TwoFloat {
 /// close quantities.
 fn log_domain_asinh_exp(ln_x: f64) -> f64 {
     if ln_x >= 0.0 {
-        let e_neg2 = (-2.0 * ln_x).exp();
+        let e_neg2 = rgsafemath_core::exp_certified(-2.0 * ln_x);
         let root_m1 = e_neg2 / ((1.0 + e_neg2).sqrt() + 1.0);
-        ln_x + std::f64::consts::LN_2 + (0.5 * root_m1).ln_1p()
+        ln_x + std::f64::consts::LN_2 + rgsafemath_core::ln1p_certified(0.5 * root_m1)
     } else {
-        let e_pos = ln_x.exp();
+        let e_pos = rgsafemath_core::exp_certified(ln_x);
         let e_pos2 = e_pos * e_pos;
-        (e_pos + e_pos2 / ((1.0 + e_pos2).sqrt() + 1.0)).ln_1p()
+        rgsafemath_core::ln1p_certified(e_pos + e_pos2 / ((1.0 + e_pos2).sqrt() + 1.0))
     }
 }
 
@@ -1175,7 +1175,7 @@ where
         y[col][col] = 1.0;
         p[d + col][col] = 1.0;
     }
-    let cbrt2 = 2.0_f64.cbrt();
+    let cbrt2 = rgsafemath_core::cbrt_certified(2.0_f64);
     let w1 = 1.0 / (2.0 - cbrt2);
     let w0 = -cbrt2 / (2.0 - cbrt2);
     let stage_weights = [w1, w0, w1];
@@ -1369,7 +1369,7 @@ fn extract_periodic_qr_spectrum(
                     "periodic QR encountered a singular monodromy factor",
                 ));
             }
-            diag_sums[i] += v.ln();
+            diag_sums[i] += rgsafemath_core::ln_certified(v);
         }
     }
 
@@ -1377,7 +1377,7 @@ fn extract_periodic_qr_spectrum(
     // multiplier mixed with an expanding one. Reserve half the significand
     // for the dense eigensolve. Only the overlap determines subspace cuts.
     let decouple_tol = n2 as f64 * f64::EPSILON.sqrt();
-    let safe_span = -0.5 * f64::EPSILON.ln();
+    let safe_span = -0.5 * rgsafemath_core::ln_certified(f64::EPSILON);
     let mut cuts = vec![0usize];
     let mut cluster_start = 0usize;
     for cut in 1..n2 {
@@ -1423,7 +1423,7 @@ fn extract_periodic_qr_spectrum(
             eigs_out.push((diag_sums[a], false, false));
         } else {
             let s_avg = diag_sums[a..b].iter().sum::<f64>() / r as f64;
-            let scale_k = (-s_avg / k_total as f64).exp();
+            let scale_k = rgsafemath_core::exp_certified(-s_avg / k_total as f64);
             let mut prod = vec![0.0; r * r];
             for i in 0..r {
                 for j in 0..r {
@@ -1441,13 +1441,13 @@ fn extract_periodic_qr_spectrum(
             }
             let (wr, wi) = linalg::eigvals(&prod, r)?;
             for (re, im) in wr.into_iter().zip(wi) {
-                let mag = re.hypot(im);
+                let mag = rgsafemath_core::hypot_certified(re, im);
                 if mag <= 0.0 || !mag.is_finite() {
                     return Err(SiError::runtime("periodic QR cluster eigenvalue vanished"));
                 }
                 let is_complex = im.abs() > (r as f64) * f64::EPSILON * mag;
                 eigs_out.push((
-                    mag.ln() + s_avg,
+                    rgsafemath_core::ln_certified(mag) + s_avg,
                     is_complex && re > 0.0,
                     is_complex && re <= 0.0,
                 ));
@@ -1525,7 +1525,8 @@ where
             (2.0 / n2 as f64).sqrt()
         };
         for i in 0..n2 {
-            q_cur[i * n2 + j] = scale * (PI * (j as f64) * (i as f64 + 0.5) / n2 as f64).cos();
+            q_cur[i * n2 + j] = scale
+                * rgsafemath_core::cos_certified(PI * (j as f64) * (i as f64 + 0.5) / n2 as f64);
         }
     }
 
@@ -1687,9 +1688,9 @@ where
         let mut sum_log_sens = 0.0;
         for (&u, &du) in exps.iter().zip(&step_diffs) {
             let half_u = 0.5 * u;
-            let e2 = (-u).exp();
-            let one_minus_e2 = -((-u).exp_m1());
-            let ln_2sinh = half_u + one_minus_e2.ln();
+            let e2 = rgsafemath_core::exp_certified(-u);
+            let one_minus_e2 = -(rgsafemath_core::expm1_certified(-u));
+            let ln_2sinh = half_u + rgsafemath_core::ln_certified(one_minus_e2);
             let coth = (1.0 + e2) / one_minus_e2;
             sum_log -= ln_2sinh;
             sum_log_sens += 0.5 * coth * du;
@@ -1896,8 +1897,10 @@ where
                 let d_perp = d - 1;
                 let log_dirichlet = precise(table_d[0]);
                 let log_neumann = precise(table_n[0]);
-                let log_det_perp =
-                    -0.5 * ((d_perp as f64) * 4.0_f64.ln() + log_dirichlet + log_neumann);
+                let log_det_perp = -0.5
+                    * ((d_perp as f64) * rgsafemath_core::ln_certified(4.0_f64)
+                        + log_dirichlet
+                        + log_neumann);
                 let sector_sign = sgn_d * sgn_n;
                 let transverse_negative_modes = neg_d + neg_n;
                 if transverse_negative_modes > 0 {
@@ -1967,8 +1970,8 @@ where
                 let mut sensitivity = 0.0;
                 for &w in effective_omegas {
                     let a = 0.5 * problem.beta * w;
-                    let e2 = (-2.0 * a).exp();
-                    let coth = (1.0 + e2) / (-((-2.0 * a).exp_m1()));
+                    let e2 = rgsafemath_core::exp_certified(-2.0 * a);
+                    let coth = (1.0 + e2) / (-(rgsafemath_core::expm1_certified(-2.0 * a)));
                     sensitivity += problem.beta * coth / (4.0 * w);
                 }
                 let estimate = gy_disc_est + rho_mw * sensitivity * wronskian_cond + qr_res;
@@ -1982,8 +1985,8 @@ where
                         ..
                     } = &mut stability;
                     let u = exponents[0];
-                    let e = (-u).exp();
-                    let tanh_half = (-((-u).exp_m1())) / (1.0 + e);
+                    let e = rgsafemath_core::exp_certified(-u);
+                    let tanh_half = (-(rgsafemath_core::expm1_certified(-u))) / (1.0 + e);
                     exponent_estimates[0] = 2.0 * tanh_half * estimate;
                 }
                 finite_out(log_det_perp, "log_det_perp")?;

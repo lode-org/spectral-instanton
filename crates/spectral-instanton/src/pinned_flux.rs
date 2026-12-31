@@ -56,7 +56,7 @@ impl Jet {
 
     fn exp(self) -> Result<Self, SiError> {
         let mut w = [0.0; JET];
-        w[0] = libm::exp(self.c[0]);
+        w[0] = rgsafemath_core::exp_certified(self.c[0]);
         if !w[0].is_finite() {
             return Err(SiError::runtime("the action jet exponential overflowed"));
         }
@@ -98,7 +98,7 @@ impl Jet {
             quotient[m] = (deriv[m] - sum) / self.c[0];
         }
         let mut c = [0.0; JET];
-        c[0] = libm::log(self.c[0].abs());
+        c[0] = rgsafemath_core::ln_certified(self.c[0].abs());
         for k in 1..JET {
             c[k] = quotient[k - 1] / (k as f64);
         }
@@ -817,8 +817,11 @@ fn gradient_jets(
 
 fn leading_eckart_log_kappa(opacity: f64, reduced: f64) -> Result<f64, SiError> {
     // Same product as `semiclassical_eckart_rate`: α (β − 1) ((β − 1) / β).
-    let log_prefactor =
-        (2.0_f64).ln() + 0.5 * (std::f64::consts::PI.ln() + opacity.ln() - reduced.ln());
+    let log_prefactor = rgsafemath_core::ln_certified(2.0_f64)
+        + 0.5
+            * (rgsafemath_core::ln_certified(std::f64::consts::PI)
+                + rgsafemath_core::ln_certified(opacity)
+                - rgsafemath_core::ln_certified(reduced));
     let gap = reduced - 1.0;
     let value = log_prefactor + opacity * (gap * (gap / reduced));
     if !value.is_finite() {
@@ -974,7 +977,10 @@ fn ln_det_series(coefficients: &[Vec<f64>], n: usize) -> Result<Jet, SiError> {
         }
     }
     let mut c = [0.0; JET];
-    c[0] = evals.iter().map(|value| libm::log(*value)).sum();
+    c[0] = evals
+        .iter()
+        .map(|value| rgsafemath_core::ln_certified(*value))
+        .sum();
     for order in 1..JET {
         let moment = order - 1;
         let mut derivative = 0.0;

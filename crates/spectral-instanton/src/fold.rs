@@ -56,6 +56,6 @@ pub fn tabulated_cosine(table: &CcTable, k: usize) -> Vec<f64> {
     table
         .theta
         .iter()
-        .map(|theta| (k as f64 * theta).cos())
+        .map(|theta| rgsafemath_core::cos_certified(k as f64 * theta))
         .collect()
 }

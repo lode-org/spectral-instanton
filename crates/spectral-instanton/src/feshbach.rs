@@ -139,7 +139,10 @@ pub fn eliminate(
     // Σ_{j=0}^{p} (−E)^j and the trace series, by repeated products.
     let mut sum = linalg::eye(m);
     let mut power = linalg::eye(m);
-    let mut log_det_high: f64 = k_diag.iter().map(|x| x.ln()).sum();
+    let mut log_det_high: f64 = k_diag
+        .iter()
+        .map(|x| rgsafemath_core::ln_certified(x))
+        .sum();
     for j in 1..=terms {
         power = matmul(&power, &e, m, m, m);
         let sign = if j % 2 == 1 { -1. } else { 1. };
@@ -169,11 +172,14 @@ pub fn eliminate(
     };
     let gap = ev.iter().fold(f64::INFINITY, |g, x| g.min(x.abs()));
     let negative = ev.iter().filter(|x| **x < 0.).count();
-    let log_abs_det_schur = ev.iter().map(|x| x.abs().ln()).sum();
+    let log_abs_det_schur = ev
+        .iter()
+        .map(|x| rgsafemath_core::ln_certified(x.abs()))
+        .sum();
     let (inverse_error, log_det_schur_error) = if gap > schur_error {
         (
             Some(schur_error / (gap * (gap - schur_error))),
-            Some(r as f64 * (gap / (gap - schur_error)).ln()),
+            Some(r as f64 * rgsafemath_core::ln_certified(gap / (gap - schur_error))),
         )
     } else {
         (None, None)
@@ -317,8 +323,14 @@ pub fn eliminate_hill_samples(
     let kept_s: Vec<f64> = ev_s.iter().copied().filter(|x| x.abs() > tol).collect();
     let kept_a: Vec<f64> = ev_a.iter().copied().filter(|x| x.abs() > tol).collect();
     let zero_modes_excluded = r.saturating_sub(kept_s.len());
-    let log_det_s_proj: f64 = kept_s.iter().map(|x| x.abs().ln()).sum();
-    let log_det_a_proj: f64 = kept_a.iter().map(|x| x.abs().ln()).sum();
+    let log_det_s_proj: f64 = kept_s
+        .iter()
+        .map(|x| rgsafemath_core::ln_certified(x.abs()))
+        .sum();
+    let log_det_a_proj: f64 = kept_a
+        .iter()
+        .map(|x| rgsafemath_core::ln_certified(x.abs()))
+        .sum();
     let schur_coupling_log_det_shift = log_det_s_proj - log_det_a_proj;
 
     let projected_gap = kept_s.iter().fold(f64::INFINITY, |g, x| g.min(x.abs()));
@@ -329,7 +341,10 @@ pub fn eliminate_hill_samples(
         (
             Some(feshbach.schur_error / (projected_gap * (projected_gap - feshbach.schur_error))),
             Some(
-                kept_s.len() as f64 * (projected_gap / (projected_gap - feshbach.schur_error)).ln(),
+                kept_s.len() as f64
+                    * rgsafemath_core::ln_certified(
+                        projected_gap / (projected_gap - feshbach.schur_error),
+                    ),
             ),
         )
     } else {
@@ -424,7 +439,8 @@ pub fn signed_factor_coupling(
     }
     let t_norm = 1.0 / gap.sqrt();
     let f_norm_bound = schur_error / gap;
-    let factor_error_bound = t_norm * ((1.0 - f_norm_bound).powf(-0.5) - 1.0);
+    let factor_error_bound =
+        t_norm * (rgsafemath_core::pow_certified(1.0 - f_norm_bound, -0.5) - 1.0);
     Ok(SignedFactorCoupling {
         r,
         signs,

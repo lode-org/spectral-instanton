@@ -26,7 +26,7 @@ pub fn cosine_at(coeff: &[f64], k_count: usize, d: usize, theta: &[f64]) -> Vec<
     let mut x = vec![0.0; n * d];
     for t in 0..n {
         for k in 0..k_count {
-            let c = (theta[t] * k as f64).cos();
+            let c = rgsafemath_core::cos_certified(theta[t] * k as f64);
             for a in 0..d {
                 x[t * d + a] += c * coeff[k * d + a];
             }
@@ -41,7 +41,7 @@ pub fn cosine_path(coeff: &[f64], k_count: usize, d: usize, beta: f64, tau: &[f6
     let mut x = vec![0.0; n * d];
     for t in 0..n {
         for k in 0..k_count {
-            let c = (omega * tau[t] * k as f64).cos();
+            let c = rgsafemath_core::cos_certified(omega * tau[t] * k as f64);
             for a in 0..d {
                 x[t * d + a] += c * coeff[k * d + a];
             }
@@ -129,7 +129,7 @@ pub fn cosine_velocity(
     for (t, time) in tau.iter().enumerate() {
         for k in 1..k_count {
             let rate = omega * k as f64;
-            let weight = -rate * (rate * time).sin();
+            let weight = -rate * rgsafemath_core::sin_certified(rate * time);
             if !weight.is_finite() {
                 return Err(SiError::NonFinite {
                     quantity: std::borrow::Cow::Borrowed("a cosine velocity weight"),
@@ -179,7 +179,8 @@ pub fn thermal_phase(b_int: f64) -> Result<f64, SiError> {
     if !(b_int.is_finite() && b_int > 0.0) {
         return Err(SiError::runtime("the orbit has no kinetic weight"));
     }
-    let phase = 0.5 * ((2.0 * PI).ln() + b_int.ln());
+    let phase =
+        0.5 * (rgsafemath_core::ln_certified(2.0 * PI) + rgsafemath_core::ln_certified(b_int));
     if !phase.is_finite() {
         return Err(SiError::runtime("the thermal phase was not finite"));
     }
@@ -1016,7 +1017,7 @@ pub(crate) fn eckart_rank_basis(
     let mut log_i = 0.0;
     for v in ieval.iter().skip(skip) {
         if *v > 0.0 {
-            log_i += v.abs().ln();
+            log_i += rgsafemath_core::ln_certified(v.abs());
         }
     }
     if !log_i.is_finite() {
@@ -1090,7 +1091,7 @@ pub fn eckart_basis(x: &[f64], masses: &[f64]) -> Result<(Vec<f64>, f64, Vec<f64
     for index in &kept {
         let moment = inertia.moments[*index];
         if moment > inertia.floor {
-            log_i += moment.abs().ln();
+            log_i += rgsafemath_core::ln_certified(moment.abs());
         }
     }
     Ok((q, log_i, inertia.moments))
@@ -1517,7 +1518,8 @@ pub fn interpolate_even_samples(coarse: &[f64], n: usize, nq: usize, tail: usize
     for l in 0..modes {
         for j in 0..=half {
             let weight = if j == 0 || j == half { 1.0 } else { 2.0 };
-            let c = weight * (2.0 * PI * (l * j) as f64 / n as f64).cos() / n as f64;
+            let c = weight * rgsafemath_core::cos_certified(2.0 * PI * (l * j) as f64 / n as f64)
+                / n as f64;
             for f in 0..tail {
                 a[l * tail + f] += c * coarse[j * tail + f];
             }
@@ -1529,7 +1531,7 @@ pub fn interpolate_even_samples(coarse: &[f64], n: usize, nq: usize, tail: usize
         let phase = 2.0 * PI * t as f64 / nq as f64;
         for l in 0..modes {
             let weight = if l == 0 || l == half { 1.0 } else { 2.0 };
-            let c = weight * (phase * l as f64).cos();
+            let c = weight * rgsafemath_core::cos_certified(phase * l as f64);
             for f in 0..tail {
                 out[t * tail + f] += c * a[l * tail + f];
             }
@@ -1584,7 +1586,7 @@ pub fn log_abs_det3(a: &[f64; 9]) -> Result<f64, SiError> {
     if det == 0.0 || det.is_subnormal() {
         return Err(SiError::SingularDeterminant { factor: det });
     }
-    let log_det = det.abs().ln();
+    let log_det = rgsafemath_core::ln_certified(det.abs());
     if !log_det.is_finite() {
         return Err(SiError::SingularDeterminant { factor: det });
     }

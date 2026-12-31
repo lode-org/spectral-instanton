@@ -104,7 +104,7 @@ pub fn solve_sinh_over_alpha(target: f64) -> f64 {
     if target <= 1.0 {
         return 0.0;
     }
-    if target >= 50.0_f64.sinh() / 50.0 {
+    if target >= rgsafemath_core::sinh_certified(50.0_f64) / 50.0 {
         return 50.0;
     }
     // Revert 1 + α²/6 + α⁴/120 + α⁶/5040. Near one the residual in
@@ -113,11 +113,11 @@ pub fn solve_sinh_over_alpha(target: f64) -> f64 {
     if t <= 1e-5 {
         return (6.0 * t).sqrt() * (1.0 + t * (-3.0 / 20.0 + t * (321.0 / 5600.0)));
     }
-    let mut alpha = (2.0 * target).ln();
-    alpha += alpha.max(1.0).ln();
+    let mut alpha = rgsafemath_core::ln_certified(2.0 * target);
+    alpha += rgsafemath_core::ln_certified(alpha.max(1.0));
     for _ in 0..24 {
-        let sh = alpha.sinh();
-        let ch = alpha.cosh();
+        let sh = rgsafemath_core::sinh_certified(alpha);
+        let ch = rgsafemath_core::cosh_certified(alpha);
         let f = sh / alpha - target;
         let fp = (alpha * ch - sh) / (alpha * alpha);
         if fp <= 0.0 || !fp.is_finite() {
@@ -240,12 +240,12 @@ impl ChirpSchedule {
         delta3: f64,
     ) -> (f64, f64, f64) {
         let pi = std::f64::consts::PI;
-        let s1 = (pi * u).sin();
-        let c1 = (pi * u).cos();
-        let s2 = (2.0 * pi * u).sin();
-        let c2 = (2.0 * pi * u).cos();
-        let s3 = (3.0 * pi * u).sin();
-        let c3 = (3.0 * pi * u).cos();
+        let s1 = rgsafemath_core::sin_certified(pi * u);
+        let c1 = rgsafemath_core::cos_certified(pi * u);
+        let s2 = rgsafemath_core::sin_certified(2.0 * pi * u);
+        let c2 = rgsafemath_core::cos_certified(2.0 * pi * u);
+        let s3 = rgsafemath_core::sin_certified(3.0 * pi * u);
+        let c3 = rgsafemath_core::cos_certified(3.0 * pi * u);
         let theta =
             u - (delta1 / pi) * s1 - (delta2 / (2.0 * pi)) * s2 - (delta3 / (3.0 * pi)) * s3;
         let dtheta = 1.0 - delta1 * c1 - delta2 * c2 - delta3 * c3;
@@ -349,7 +349,8 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * u
                 } else {
-                    half_period * (alpha * u).sinh() / alpha.sinh()
+                    half_period * rgsafemath_core::sinh_certified(alpha * u)
+                        / rgsafemath_core::sinh_certified(alpha)
                 }
             }
             Self::CenteredSinh {
@@ -360,9 +361,10 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * u
                 } else {
-                    let s0 = (alpha * center).sinh();
-                    let s1 = (alpha * (1.0 - center)).sinh();
-                    half_period * ((alpha * (u - center)).sinh() + s0) / (s1 + s0)
+                    let s0 = rgsafemath_core::sinh_certified(alpha * center);
+                    let s1 = rgsafemath_core::sinh_certified(alpha * (1.0 - center));
+                    half_period * (rgsafemath_core::sinh_certified(alpha * (u - center)) + s0)
+                        / (s1 + s0)
                 }
             }
             Self::DeformedCosineSinh {
@@ -375,7 +377,8 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * theta
                 } else {
-                    half_period * (alpha * theta).sinh() / alpha.sinh()
+                    half_period * rgsafemath_core::sinh_certified(alpha * theta)
+                        / rgsafemath_core::sinh_certified(alpha)
                 }
             }
             Self::DeformedCosineSinh3 {
@@ -389,7 +392,8 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * theta
                 } else {
-                    half_period * (alpha * theta).sinh() / alpha.sinh()
+                    half_period * rgsafemath_core::sinh_certified(alpha * theta)
+                        / rgsafemath_core::sinh_certified(alpha)
                 }
             }
         }
@@ -403,7 +407,8 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period
                 } else {
-                    half_period * alpha * (alpha * u).cosh() / alpha.sinh()
+                    half_period * alpha * rgsafemath_core::cosh_certified(alpha * u)
+                        / rgsafemath_core::sinh_certified(alpha)
                 }
             }
             Self::CenteredSinh {
@@ -414,9 +419,10 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period
                 } else {
-                    let s0 = (alpha * center).sinh();
-                    let s1 = (alpha * (1.0 - center)).sinh();
-                    half_period * alpha * (alpha * (u - center)).cosh() / (s1 + s0)
+                    let s0 = rgsafemath_core::sinh_certified(alpha * center);
+                    let s1 = rgsafemath_core::sinh_certified(alpha * (1.0 - center));
+                    half_period * alpha * rgsafemath_core::cosh_certified(alpha * (u - center))
+                        / (s1 + s0)
                 }
             }
             Self::DeformedCosineSinh {
@@ -429,7 +435,8 @@ impl ChirpSchedule {
                 let dt_dtheta = if alpha.abs() < 1e-12 {
                     half_period
                 } else {
-                    half_period * alpha * (alpha * theta).cosh() / alpha.sinh()
+                    half_period * alpha * rgsafemath_core::cosh_certified(alpha * theta)
+                        / rgsafemath_core::sinh_certified(alpha)
                 };
                 dt_dtheta * dtheta
             }
@@ -444,7 +451,8 @@ impl ChirpSchedule {
                 let dt_dtheta = if alpha.abs() < 1e-12 {
                     half_period
                 } else {
-                    half_period * alpha * (alpha * theta).cosh() / alpha.sinh()
+                    half_period * alpha * rgsafemath_core::cosh_certified(alpha * theta)
+                        / rgsafemath_core::sinh_certified(alpha)
                 };
                 dt_dtheta * dtheta
             }
@@ -459,7 +467,8 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     0.0
                 } else {
-                    half_period * alpha * alpha * (alpha * u).sinh() / alpha.sinh()
+                    half_period * alpha * alpha * rgsafemath_core::sinh_certified(alpha * u)
+                        / rgsafemath_core::sinh_certified(alpha)
                 }
             }
             Self::CenteredSinh {
@@ -470,9 +479,13 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     0.0
                 } else {
-                    let s0 = (alpha * center).sinh();
-                    let s1 = (alpha * (1.0 - center)).sinh();
-                    half_period * alpha * alpha * (alpha * (u - center)).sinh() / (s1 + s0)
+                    let s0 = rgsafemath_core::sinh_certified(alpha * center);
+                    let s1 = rgsafemath_core::sinh_certified(alpha * (1.0 - center));
+                    half_period
+                        * alpha
+                        * alpha
+                        * rgsafemath_core::sinh_certified(alpha * (u - center))
+                        / (s1 + s0)
                 }
             }
             Self::DeformedCosineSinh {
@@ -485,9 +498,14 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * d2theta
                 } else {
-                    let sh = alpha.sinh();
-                    let dt_dtheta = half_period * alpha * (alpha * theta).cosh() / sh;
-                    let d2t_dtheta2 = half_period * alpha * alpha * (alpha * theta).sinh() / sh;
+                    let sh = rgsafemath_core::sinh_certified(alpha);
+                    let dt_dtheta =
+                        half_period * alpha * rgsafemath_core::cosh_certified(alpha * theta) / sh;
+                    let d2t_dtheta2 = half_period
+                        * alpha
+                        * alpha
+                        * rgsafemath_core::sinh_certified(alpha * theta)
+                        / sh;
                     d2t_dtheta2 * dtheta * dtheta + dt_dtheta * d2theta
                 }
             }
@@ -503,9 +521,14 @@ impl ChirpSchedule {
                 if alpha.abs() < 1e-12 {
                     half_period * d2theta
                 } else {
-                    let sh = alpha.sinh();
-                    let dt_dtheta = half_period * alpha * (alpha * theta).cosh() / sh;
-                    let d2t_dtheta2 = half_period * alpha * alpha * (alpha * theta).sinh() / sh;
+                    let sh = rgsafemath_core::sinh_certified(alpha);
+                    let dt_dtheta =
+                        half_period * alpha * rgsafemath_core::cosh_certified(alpha * theta) / sh;
+                    let d2t_dtheta2 = half_period
+                        * alpha
+                        * alpha
+                        * rgsafemath_core::sinh_certified(alpha * theta)
+                        / sh;
                     d2t_dtheta2 * dtheta * dtheta + dt_dtheta * d2theta
                 }
             }
@@ -978,14 +1001,15 @@ pub fn chirped_cosine_hill(
                         dphi[(k, m)] = 0.0;
                     } else {
                         let kf = k as f64;
-                        phi[(k, m)] = sqrt2 * (kf * pi * u).cos();
-                        dphi[(k, m)] = -sqrt2 * kf * pi * (kf * pi * u).sin();
+                        phi[(k, m)] = sqrt2 * rgsafemath_core::cos_certified(kf * pi * u);
+                        dphi[(k, m)] =
+                            -sqrt2 * kf * pi * rgsafemath_core::sin_certified(kf * pi * u);
                     }
                 }
                 HillSector::OddDirichlet => {
                     let kf = (k + 1) as f64;
-                    phi[(k, m)] = sqrt2 * (kf * pi * u).sin();
-                    dphi[(k, m)] = sqrt2 * kf * pi * (kf * pi * u).cos();
+                    phi[(k, m)] = sqrt2 * rgsafemath_core::sin_certified(kf * pi * u);
+                    dphi[(k, m)] = sqrt2 * kf * pi * rgsafemath_core::cos_certified(kf * pi * u);
                 }
             }
         }
@@ -1152,10 +1176,13 @@ pub fn chirped_cosine_hill(
     // Raw log|det' H̃ / det H̃_0|.
     // Because A = (G_{1D}^{1/2} ⊗ I_D) H̃ (G_{1D}^{1/2} ⊗ I_D) and A_0 = (G_{1D}^{1/2} ⊗ I_D) H̃_0 (G_{1D}^{1/2} ⊗ I_D),
     // det A / det A_0 = det H̃ / det H̃_0 identically.
-    let log_det_h0: f64 = h0_tilde_evals.iter().map(|&ev| ev.ln()).sum();
+    let log_det_h0: f64 = h0_tilde_evals
+        .iter()
+        .map(|&ev| rgsafemath_core::ln_certified(ev))
+        .sum();
     let log_det_h_kept: f64 = (0..total_dim)
         .filter(|&i| !is_deflated[i])
-        .map(|i| eigenvalues[i].abs().ln())
+        .map(|i| rgsafemath_core::ln_certified(eigenvalues[i].abs()))
         .sum();
     let log_abs_det_ratio_raw = log_det_h_kept - log_det_h0;
 
@@ -1223,7 +1250,7 @@ pub fn chirped_cosine_hill(
     for alpha in 0..dof {
         let omega = ref_evals[alpha].sqrt();
         let t_tot = omega * half_period;
-        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
+        let denom = 2.0 * omega * (1.0 - rgsafemath_core::exp_certified(-2.0 * t_tot));
         let mut integrand = vec![0.0; m_nodes];
         let mut trap = 0.0;
         for m in 0..m_nodes {
@@ -1232,10 +1259,14 @@ pub fn chirped_cosine_hill(
             let b = omega * (half_period - tau_nodes[m]).max(0.0);
             let g0_diag = match config.sector {
                 HillSector::EvenNeumann => {
-                    (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
+                    (1.0 + rgsafemath_core::exp_certified(-2.0 * a))
+                        * (1.0 + rgsafemath_core::exp_certified(-2.0 * b))
+                        / denom
                 }
                 HillSector::OddDirichlet => {
-                    (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
+                    (1.0 - rgsafemath_core::exp_certified(-2.0 * a))
+                        * (1.0 - rgsafemath_core::exp_certified(-2.0 * b))
+                        / denom
                 }
             };
             let val = jac_nodes[m] * g0_diag * dw_aa;
@@ -1280,14 +1311,20 @@ pub fn chirped_cosine_hill(
         let a = omega * t_min;
         let b = omega * (half_period - t_max).max(0.0);
         let t_tot = omega * half_period;
-        let denom = 2.0 * omega * (1.0 - (-2.0 * t_tot).exp());
+        let denom = 2.0 * omega * (1.0 - rgsafemath_core::exp_certified(-2.0 * t_tot));
         let diff = omega * (t_max - t_min);
         match config.sector {
             HillSector::EvenNeumann => {
-                (-diff).exp() * (1.0 + (-2.0 * a).exp()) * (1.0 + (-2.0 * b).exp()) / denom
+                rgsafemath_core::exp_certified(-diff)
+                    * (1.0 + rgsafemath_core::exp_certified(-2.0 * a))
+                    * (1.0 + rgsafemath_core::exp_certified(-2.0 * b))
+                    / denom
             }
             HillSector::OddDirichlet => {
-                (-diff).exp() * (1.0 - (-2.0 * a).exp()) * (1.0 - (-2.0 * b).exp()) / denom
+                rgsafemath_core::exp_certified(-diff)
+                    * (1.0 - rgsafemath_core::exp_certified(-2.0 * a))
+                    * (1.0 - rgsafemath_core::exp_certified(-2.0 * b))
+                    / denom
             }
         }
     };
@@ -1367,12 +1404,14 @@ pub fn chirped_cosine_hill(
     let log_det2 = log_abs_det_ratio_raw - trace_discrete;
     let log_abs_det_ratio_fredholm = log_det2 + trace_continuum + wkb_tail_order2;
     let sign = if neg_h % 2 == 1 { -1.0 } else { 1.0 };
-    let signed_det_ratio_fredholm = sign * log_abs_det_ratio_fredholm.exp();
+    let signed_det_ratio_fredholm =
+        sign * rgsafemath_core::exp_certified(log_abs_det_ratio_fredholm);
 
     let log_det3 = log_det2 + 0.5 * trace_sq_discrete;
     let log_abs_det_ratio_fredholm_det3 =
         log_det3 + trace_continuum - 0.5 * trace_sq_continuum + wkb_tail_order3;
-    let signed_det_ratio_fredholm_det3 = sign * log_abs_det_ratio_fredholm_det3.exp();
+    let signed_det_ratio_fredholm_det3 =
+        sign * rgsafemath_core::exp_certified(log_abs_det_ratio_fredholm_det3);
 
     Ok(ChirpedHillResult {
         eigenvalues,
@@ -1508,7 +1547,7 @@ pub(crate) fn symmetric_eigh(
                 ));
             }
             let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let r = g.hypot(1.0);
+            let r = rgsafemath_core::hypot_certified(g, 1.0);
             let signed_r = if g >= 0.0 { r } else { -r };
             g = d[m] - d[l] + e[l] / (g + signed_r);
             let mut s = 1.0;
@@ -1518,7 +1557,7 @@ pub(crate) fn symmetric_eigh(
             for i in (l..m).rev() {
                 let f = s * e[i];
                 let b = c * e[i];
-                let r_i = f.hypot(g);
+                let r_i = rgsafemath_core::hypot_certified(f, g);
                 e[i + 1] = r_i;
                 if r_i == 0.0 {
                     d[i + 1] -= p;
@@ -1664,7 +1703,7 @@ pub(crate) fn symmetric_eigenvalues_only(
                 ));
             }
             let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let r = g.hypot(1.0);
+            let r = rgsafemath_core::hypot_certified(g, 1.0);
             let signed_r = if g >= 0.0 { r } else { -r };
             g = d[m] - d[l] + e[l] / (g + signed_r);
             let mut s = 1.0;
@@ -1674,7 +1713,7 @@ pub(crate) fn symmetric_eigenvalues_only(
             for i in (l..m).rev() {
                 let f = s * e[i];
                 let b = c * e[i];
-                let r_i = f.hypot(g);
+                let r_i = rgsafemath_core::hypot_certified(f, g);
                 e[i + 1] = r_i;
                 if r_i == 0.0 {
                     d[i + 1] -= p;
@@ -1785,8 +1824,8 @@ pub fn desingularized_turning_quadrature(
     let mut i5_sum = 0.0;
     for j in 0..samples {
         let theta = (j as f64 + 0.5) * dtheta;
-        let s = mid - half_span * theta.cos();
-        let ds_dtheta = half_span * theta.sin();
+        let s = mid - half_span * rgsafemath_core::cos_certified(theta);
+        let ds_dtheta = half_span * rgsafemath_core::sin_certified(theta);
         let v = potential(s);
         if !v.is_finite() {
             return Err(SaddleError::NonFinite("turning quadrature potential"));
@@ -1850,7 +1889,8 @@ pub fn deep_tunnelling_endpoint_tail(
             "effective endpoint slope vanishes without a positive floor or curvature".into(),
         ));
     }
-    let dw_tail = (2.0_f64.sqrt() / 3.0) * end_energy_gap.powf(1.5) / g_eff;
+    let dw_tail =
+        (2.0_f64.sqrt() / 3.0) * rgsafemath_core::pow_certified(end_energy_gap, 1.5) / g_eff;
     let dtau_tail = (2.0 * end_energy_gap).sqrt() / g_eff;
     Ok((dw_tail, dtau_tail))
 }
@@ -2125,10 +2165,13 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
         let d_eff = (4.0 * b0 * b0 - std::f64::consts::PI * std::f64::consts::PI)
             .max(0.0)
             .sqrt();
-        let one_minus_exp = 1.0 - (-2.0 * alpha_e).exp();
+        let one_minus_exp = 1.0 - rgsafemath_core::exp_certified(-2.0 * alpha_e);
         if one_minus_exp > 0.0 {
-            let cosh_tail = 2.0 * (-d_eff).exp().ln_1p();
-            anharmonic_weight * (d_eff - 2.0 * b0 + cosh_tail - 2.0 * one_minus_exp.ln())
+            let cosh_tail =
+                2.0 * rgsafemath_core::ln1p_certified(rgsafemath_core::exp_certified(-d_eff));
+            anharmonic_weight
+                * (d_eff - 2.0 * b0 + cosh_tail
+                    - 2.0 * rgsafemath_core::ln_certified(one_minus_exp))
         } else {
             0.0
         }
@@ -2143,9 +2186,9 @@ pub fn goswami_factor(input: &GoswamiInput) -> Result<GoswamiFactor, SaddleError
     let log_one_plus_exp = softplus(sigma_eff);
 
     let log_g = s0_raw_over_hbar - log_one_plus_exp;
-    let g = log_g.exp();
-    let transmission = (-log_one_plus_exp).exp();
-    let primitive_wkb = (-s0_raw_over_hbar).exp();
+    let g = rgsafemath_core::exp_certified(log_g);
+    let transmission = rgsafemath_core::exp_certified(-log_one_plus_exp);
+    let primitive_wkb = rgsafemath_core::exp_certified(-s0_raw_over_hbar);
 
     let orbit_family = if delta_e_top <= 0.1 * delta_v_barrier || sigma_eff <= 1.5 {
         OrbitFamily::NearTopThreshold

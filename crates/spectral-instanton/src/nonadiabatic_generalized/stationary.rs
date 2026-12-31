@@ -121,7 +121,9 @@ impl Problem<'_> {
         self.ring_evaluations.set(self.ring_evaluations.get() + 1);
         let path = ring.path.clone();
         let alone = Ring::new(&uncoupled, &self.mesh, &point.branch, ring.sigma, path)?;
-        Ok(-(ring.action - alone.action).exp_m1())
+        Ok(-rgsafemath_core::expm1_certified(
+            ring.action - alone.action,
+        ))
     }
 
     /// Straight lines between the vertices.
@@ -358,7 +360,8 @@ impl Problem<'_> {
             let rounding = 32.0 * f64::EPSILON * point.reduction.time_scale;
             let resolved = self.tolerance * (-curvature).max(0.0).sqrt();
             if curvature < 0.0 && slope.abs() <= resolved.max(rounding) {
-                point.residual = point.residual.hypot(slope / (-curvature).sqrt());
+                point.residual =
+                    rgsafemath_core::hypot_certified(point.residual, slope / (-curvature).sqrt());
                 return Ok(point);
             }
             let room = if slope > 0.0 {
@@ -449,7 +452,7 @@ impl Problem<'_> {
                 .saddle_step(&point.reduction, bounds, &point.held)?;
             decrement = step.decrement();
             if decrement <= self.tolerance {
-                point.residual = point.residual.hypot(decrement);
+                point.residual = rgsafemath_core::hypot_certified(point.residual, decrement);
                 return Ok(Some(point));
             }
             let attempt = |sigma: f64, path: Vec<f64>| {

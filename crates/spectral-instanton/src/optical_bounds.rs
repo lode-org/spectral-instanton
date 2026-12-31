@@ -192,7 +192,7 @@ pub fn combes_thomas_fd4_slope(
         // Numerically stable positive root: 2 rhs / (b + sqrt(b^2 + 4 a rhs))
         (2.0 * rhs) / (b + (b * b + 4.0 * a * rhs).sqrt())
     };
-    Ok((1.0 + u).acosh())
+    Ok(rgsafemath_core::acosh_certified(1.0 + u))
 }
 
 /// Certified Combes–Thomas gap margins along a 1D chain of FD4 blocks
@@ -227,16 +227,16 @@ pub fn combes_thomas_fd4_gamma(
         }
         let mut penalty = 0.0;
         if i >= 1 {
-            penalty += abs_t1 * ((phi[i] - phi[i - 1]).cosh() - 1.0);
+            penalty += abs_t1 * (rgsafemath_core::cosh_certified(phi[i] - phi[i - 1]) - 1.0);
         }
         if i + 1 < n {
-            penalty += abs_t1 * ((phi[i] - phi[i + 1]).cosh() - 1.0);
+            penalty += abs_t1 * (rgsafemath_core::cosh_certified(phi[i] - phi[i + 1]) - 1.0);
         }
         if i >= 2 {
-            penalty += abs_t2 * ((phi[i] - phi[i - 2]).cosh() - 1.0);
+            penalty += abs_t2 * (rgsafemath_core::cosh_certified(phi[i] - phi[i - 2]) - 1.0);
         }
         if i + 2 < n {
-            penalty += abs_t2 * ((phi[i] - phi[i + 2]).cosh() - 1.0);
+            penalty += abs_t2 * (rgsafemath_core::cosh_certified(phi[i] - phi[i + 2]) - 1.0);
         }
         let g = gaps[i] - penalty;
         if g <= 0.0 {
@@ -294,9 +294,11 @@ impl ChebMinimaxInverse {
         let c = 0.5 * (b - a);
         let s = d / c;
         let eta = (kappa - 1.0) / (kappa + 1.0);
-        let acosh_s = s.acosh();
-        let degree = ((1.0 / eta).acosh() / acosh_s).ceil().max(1.0) as usize;
-        let residual_bound = 1.0 / ((degree as f64) * acosh_s).cosh();
+        let acosh_s = rgsafemath_core::acosh_certified(s);
+        let degree = (rgsafemath_core::acosh_certified(1.0 / eta) / acosh_s)
+            .ceil()
+            .max(1.0) as usize;
+        let residual_bound = 1.0 / rgsafemath_core::cosh_certified((degree as f64) * acosh_s);
         let mut ab = Vec::with_capacity(degree.saturating_sub(1));
         let mut t0 = 1.0;
         let mut t1 = s;
@@ -587,8 +589,8 @@ pub fn nearest_pole_cells(poles: &[c64], a: f64, b: f64) -> Result<Vec<PoleCell>
                     "nearest_pole_cells: real-axis pole requires log-distance branch",
                 ));
             }
-            let u_lo = ((lo - xi) / yi).asinh();
-            let u_hi = ((hi - xi) / yi).asinh();
+            let u_lo = rgsafemath_core::asinh_certified((lo - xi) / yi);
+            let u_hi = rgsafemath_core::asinh_certified((hi - xi) / yi);
             cells.push(PoleCell {
                 lo,
                 hi,
@@ -639,7 +641,7 @@ pub fn pole_metric_mesh(
             cell_idx += 1;
         }
         let c = &cells[cell_idx];
-        let e = c.re + c.abs_im * (c.u_lo + (u - cum[cell_idx])).sinh();
+        let e = c.re + c.abs_im * rgsafemath_core::sinh_certified(c.u_lo + (u - cum[cell_idx]));
         edges.push(e);
     }
     edges.push(b);
@@ -944,9 +946,12 @@ pub fn validated_window_contour(
             stack.push((x, c));
             continue;
         }
-        let m_bound = (g_norm / (1.0 - r_disk * g_norm)) * (-beta * (c.re - a - r_disk)).exp();
+        let m_bound = (g_norm / (1.0 - r_disk * g_norm))
+            * rgsafemath_core::exp_certified(-beta * (c.re - a - r_disk));
         let ratio = (4.0 * m_bound * length / tol).max(1.0);
-        let order = (0.5 * ratio.log2()).ceil().max(1.0) as usize;
+        let order = (0.5 * rgsafemath_core::log2_certified(ratio))
+            .ceil()
+            .max(1.0) as usize;
         let (phi_nodes, w01) = if let Some(pair) = quad_cache.get(&order) {
             pair.clone()
         } else {
@@ -963,7 +968,7 @@ pub fn validated_window_contour(
             let z = x + diff * t01;
             let gz = invert_shifted(a_mat, z)?;
             let exp_arg = -(z - za) * beta;
-            let weight_z = diff * w * exp_arg.exp();
+            let weight_z = diff * w * rgsafemath_core::exp_certified(exp_arg);
             for i in 0..n {
                 for j in 0..n {
                     result[(i, j)] += gz[(i, j)] * weight_z;

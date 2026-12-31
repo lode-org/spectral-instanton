@@ -466,8 +466,8 @@ impl LeadingPrimitive {
                     node.depth
                 )));
             }
-            let value =
-                node.log_kappa - node.period.ln() + node.action - 0.5 * (2.0 * PI / slope).ln();
+            let value = node.log_kappa - rgsafemath_core::ln_certified(node.period) + node.action
+                - 0.5 * rgsafemath_core::ln_certified(2.0 * PI / slope);
             node_log_amplitude.push((node.depth, value));
             action_gaps.push((node.period * node.depth - w) + node.action);
             ln_a.push(value);
@@ -533,8 +533,11 @@ pub fn matched_leading(
         .iter()
         .map(|(e, _)| *e)
         .fold(f64::NEG_INFINITY, f64::max);
-    let sum: f64 = terms.iter().map(|(e, w)| w * (e - top).exp()).sum();
-    let primitive_value = tau * top.exp() * sum;
+    let sum: f64 = terms
+        .iter()
+        .map(|(e, w)| w * rgsafemath_core::exp_certified(e - top))
+        .sum();
+    let primitive_value = tau * rgsafemath_core::exp_certified(top) * sum;
     // M − 1/u = (π/c)[1/sin x − 1/x], x = πu/c; the series below 1e−2
     // carries every term above rounding.
     let u = c - tau;
@@ -542,7 +545,7 @@ pub fn matched_leading(
     let regular = if x.abs() < 1e-2 {
         (PI / c) * (x / 6.0 + 7.0 * x.powi(3) / 360.0 + 31.0 * x.powi(5) / 15120.0)
     } else {
-        (PI / c) * (1.0 / x.sin() - 1.0 / x)
+        (PI / c) * (1.0 / rgsafemath_core::sin_certified(x) - 1.0 / x)
     };
     let boundary = tau * regular;
     let total = primitive_value + boundary;
@@ -553,7 +556,7 @@ pub fn matched_leading(
     }
     Ok(MolecularMatched {
         tau,
-        log_kappa: total.ln(),
+        log_kappa: rgsafemath_core::ln_certified(total),
         primitive: primitive_value,
         boundary,
     })

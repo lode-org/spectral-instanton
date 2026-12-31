@@ -80,7 +80,11 @@ impl Surface {
         let scale = self.ln_scale();
         self.paths
             .iter()
-            .map(|p| p.multiplicity as f64 * value(p) * (p.ln_weight - scale).exp())
+            .map(|p| {
+                p.multiplicity as f64
+                    * value(p)
+                    * rgsafemath_core::exp_certified(p.ln_weight - scale)
+            })
             .sum()
     }
 
@@ -88,7 +92,7 @@ impl Surface {
     fn ln_correlation(&self) -> f64 {
         let sum = self.sum(|p| p.flux);
         if sum > 0.0 {
-            self.ln_scale() + sum.ln()
+            self.ln_scale() + rgsafemath_core::ln_certified(sum)
         } else {
             f64::INFINITY
         }
@@ -100,8 +104,9 @@ impl Surface {
         let rate = |surface: &Self| surface.sum(|p| p.rate.unwrap_or(0.0));
         let (before, after) = (rate(self), rate(other));
         if before > 0.0 && after > 0.0 {
-            let ln_ratio = other.ln_scale() - self.ln_scale() + (after / before).ln();
-            ln_ratio.exp_m1().abs()
+            let ln_ratio =
+                other.ln_scale() - self.ln_scale() + rgsafemath_core::ln_certified(after / before);
+            rgsafemath_core::expm1_certified(ln_ratio).abs()
         } else if before > 0.0 || after > 0.0 {
             f64::INFINITY
         } else {

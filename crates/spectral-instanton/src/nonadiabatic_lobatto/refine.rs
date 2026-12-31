@@ -449,7 +449,7 @@ impl<'a> Tube<'a> {
         Ok(Refined {
             level: Level {
                 action: found.action / path.hbar,
-                prefactor: log_fluctuation - 0.5 * (-tau_curvature).ln(),
+                prefactor: log_fluctuation - 0.5 * rgsafemath_core::ln_certified(-tau_curvature),
             },
             samples: found.samples,
             tau_curvature,
@@ -510,7 +510,7 @@ impl<'a> Tube<'a> {
         let log_fluctuation = self.log_fluctuation(sweep, path.hop, path.tau, None)?;
         let stored = Level {
             action: path.action / path.hbar,
-            prefactor: log_fluctuation - 0.5 * (-path.tau_curvature).ln(),
+            prefactor: log_fluctuation - 0.5 * rgsafemath_core::ln_certified(-path.tau_curvature),
         };
         let middle = self.refine(parts, degree + 2, sweep)?;
         let finest = self.refine(parts, degree + 4, sweep)?;
@@ -518,7 +518,7 @@ impl<'a> Tube<'a> {
         let mut with_coupling = |level: Level, hop: &[f64]| -> Result<Level, SiError> {
             let coupling = or_too_coarse(coupling(hop))?;
             Ok(Level {
-                prefactor: level.prefactor + 2.0 * coupling.abs().ln(),
+                prefactor: level.prefactor + 2.0 * rgsafemath_core::ln_certified(coupling.abs()),
                 ..level
             })
         };
@@ -580,7 +580,7 @@ impl<'a> Tube<'a> {
             path.free,
         ))?;
         let log_fluctuation = self.log_fluctuation(sweep, finer.hop(), finer.tau(), Some(finer))?;
-        Ok(log_fluctuation - 0.5 * (-tau_curvature).ln())
+        Ok(log_fluctuation - 0.5 * rgsafemath_core::ln_certified(-tau_curvature))
     }
 }
 

@@ -797,7 +797,8 @@ struct Point {
 
 impl Point {
     fn beta(&self) -> f64 {
-        self.beta_exact.unwrap_or_else(|| self.lam.exp())
+        self.beta_exact
+            .unwrap_or_else(|| rgsafemath_core::exp_certified(self.lam))
     }
 }
 
@@ -1247,8 +1248,8 @@ fn rotor_model_from_inertia(
             ));
         }
         axes.push([vectors[mode], vectors[3 + mode], vectors[6 + mode]]);
-        log_inertia += values[mode].ln();
-        log_bar += -(1.0 - eigen_bar / values[mode]).ln();
+        log_inertia += rgsafemath_core::ln_certified(values[mode]);
+        log_bar += -rgsafemath_core::ln_certified(1.0 - eigen_bar / values[mode]);
     }
     log_bar += rounding_gamma(2 * (3 - first) + 1)? * (log_inertia.abs() + log_bar);
     if !log_inertia.is_finite() || !log_bar.is_finite() {
@@ -2171,7 +2172,9 @@ fn rigid_shifted_root(
     for r in 0..n {
         project(&mut a[r * n..(r + 1) * n], rigid);
     }
-    let shift = a.iter().fold(0.0_f64, |sum, v| sum.hypot(*v));
+    let shift = a
+        .iter()
+        .fold(0.0_f64, |sum, v| rgsafemath_core::hypot_certified(sum, *v));
     for q in rigid {
         for r in 0..n {
             for c in 0..n {
@@ -4859,13 +4862,13 @@ fn spectrum_condition_number(values: &[f64]) -> Result<f64, SiError> {
     // `max/min` overflows to `+∞` when both eigenvalues are finite. The ratio
     // is formed in logs, and a non-finite result is a typed refusal: an
     // accepted rate must not carry a non-finite condition diagnostic.
-    let log_ratio = max_abs.ln() - min_abs.ln();
+    let log_ratio = rgsafemath_core::ln_certified(max_abs) - rgsafemath_core::ln_certified(min_abs);
     if !log_ratio.is_finite() {
         return Err(SiError::runtime(
             "the reduced cosine Hessian condition number overflowed",
         ));
     }
-    let ratio = log_ratio.exp();
+    let ratio = rgsafemath_core::exp_certified(log_ratio);
     if !ratio.is_finite() {
         return Err(SiError::runtime(
             "the reduced cosine Hessian condition number overflowed",
@@ -5590,7 +5593,7 @@ fn saddle_spectrum_bar(values: &[f64], enclosure: f64, beta: f64) -> Result<f64,
             ));
         }
         let root = low.sqrt();
-        bar += enclosure * beta / (4.0 * root * (0.5 * beta * root).tanh());
+        bar += enclosure * beta / (4.0 * root * rgsafemath_core::tanh_certified(0.5 * beta * root));
     }
     let bar = bar * (1.0 + rounding_gamma(8 * sorted.len() + 8)?);
     if !bar.is_finite() {
@@ -5607,7 +5610,7 @@ fn null_direction(map: ChirpMap, k_count: usize, mode: &[f64]) -> Result<Vec<f64
     let grid = ChirpGrid::new(map, 2.0 * PI, m)?;
     let mut samples = vec![0.0; grid.nodes() * d];
     for t in 0..grid.nodes() {
-        let c = grid.tau[t].cos();
+        let c = rgsafemath_core::cos_certified(grid.tau[t]);
         for a in 0..d {
             samples[t * d + a] = c * mode[a];
         }
@@ -6908,7 +6911,10 @@ fn correct_seeded_orbit<P: Pes>(
         return Err(SiError::runtime("the saddle has no unstable curvature"));
     }
     let omega_b = (-lowest).sqrt();
-    if beta.ln().partial_cmp(&(2.0 * PI / omega_b).ln()) != Some(std::cmp::Ordering::Greater) {
+    if rgsafemath_core::ln_certified(beta)
+        .partial_cmp(&rgsafemath_core::ln_certified(2.0 * PI / omega_b))
+        != Some(std::cmp::Ordering::Greater)
+    {
         return Err(SiError::value("the target beta is not below the crossover"));
     }
     let _ = molecular_ts_axes(system.x_ts, system.masses, molecular_axes(pes, system)?)?;
@@ -6939,12 +6945,12 @@ fn correct_seeded_orbit<P: Pes>(
     let mut point = Point {
         coeff: coeff.to_vec(),
         k_count,
-        lam: seed_beta.ln(),
+        lam: rgsafemath_core::ln_certified(seed_beta),
         map,
         beta_exact: None,
     };
     let target = tol / (point.coeff.len() as f64).sqrt();
-    let delta_lam = beta.ln() - point.lam;
+    let delta_lam = rgsafemath_core::ln_certified(beta) - point.lam;
     if delta_lam != 0.0 {
         let local = machine.local(&point)?;
         let pre = machine.precond(&local, point.k_count)?;
@@ -6967,7 +6973,7 @@ fn correct_seeded_orbit<P: Pes>(
         for (coefficient, tangent) in point.coeff.iter_mut().zip(delta_coeff) {
             *coefficient += delta_lam * tangent;
         }
-        point.lam = beta.ln();
+        point.lam = rgsafemath_core::ln_certified(beta);
         machine.solve_guess = Some(tangent);
     }
     let step = if delta_lam == 0.0 {
@@ -7037,7 +7043,7 @@ fn correct_seeded_orbit<P: Pes>(
     let final_point = Point {
         coeff,
         k_count,
-        lam: beta.ln(),
+        lam: rgsafemath_core::ln_certified(beta),
         map: corrected.local.grid.map,
         beta_exact: None,
     };
@@ -8232,7 +8238,7 @@ fn asymptotic_overlap_step(
             "the asymptotic overlap is not a finite step in beta",
         ));
     }
-    let progress = -2.0 * (-overlap).exp_m1() / (omega_tail * beta_from);
+    let progress = -2.0 * rgsafemath_core::expm1_certified(-overlap) / (omega_tail * beta_from);
     if !progress.is_finite() {
         return Err(SiError::runtime(
             "the asymptotic continuation distance is not finite",
@@ -8324,14 +8330,14 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         omega_b,
         motion,
     )?;
-    let lam_c = (2.0 * PI / omega_b).ln();
-    let lam_target = beta.ln();
+    let lam_c = rgsafemath_core::ln_certified(2.0 * PI / omega_b);
+    let lam_target = rgsafemath_core::ln_certified(beta);
     if lam_target.partial_cmp(&lam_c) != Some(std::cmp::Ordering::Greater) {
         return Err(SiError::value(
             "the asymptotic ladder target is not below the crossover",
         ));
     }
-    let lam_seed = seed_beta.ln();
+    let lam_seed = rgsafemath_core::ln_certified(seed_beta);
     let delta_lam = lam_target - lam_seed;
     if delta_lam.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return Err(SiError::value(
@@ -8404,11 +8410,15 @@ fn asymptotic_cold_ln_kappa<P: Pes>(
         let delta_coeff = machine.scaled(&tangent, point.k_count);
         let last = stage == stages;
         let stage_lam = if last {
-            beta.ln()
+            rgsafemath_core::ln_certified(beta)
         } else {
             lam_seed + stage as f64 * delta_lam / stages as f64
         };
-        let beta_to = if last { beta } else { stage_lam.exp() };
+        let beta_to = if last {
+            beta
+        } else {
+            rgsafemath_core::exp_certified(stage_lam)
+        };
         asymptotic_overlap_step(
             &mut point.coeff,
             &delta_coeff,
@@ -8650,12 +8660,12 @@ fn cold_ln_kappa_tangent<P: Pes>(
         return Err(SiError::runtime("the saddle has no unstable curvature"));
     }
     let omega_b = (-lowest).sqrt();
-    let lam_c = (2.0 * PI / omega_b).ln();
-    let lam_target = beta.ln();
+    let lam_c = rgsafemath_core::ln_certified(2.0 * PI / omega_b);
+    let lam_target = rgsafemath_core::ln_certified(beta);
     if lam_target.partial_cmp(&lam_c) != Some(std::cmp::Ordering::Greater) {
         return Err(SiError::value(format!(
             "β {beta:.6e} is not below the crossover {:.6e}; the saddle is the only orbit",
-            lam_c.exp()
+            rgsafemath_core::exp_certified(lam_c)
         )));
     }
     pes.set_phase(Phase::Orbit);
@@ -8708,7 +8718,7 @@ fn cold_ln_kappa_tangent<P: Pes>(
         let mut point = Point {
             coeff: seed.coeff.clone(),
             k_count: seed.k_count,
-            lam: seed_beta.ln(),
+            lam: rgsafemath_core::ln_certified(seed_beta),
             map,
             beta_exact: None,
         };
@@ -8949,7 +8959,7 @@ pub(super) fn opening_map(options: &ColdOptions) -> Result<ChirpMap, SiError> {
     ChirpMap::from_parts(
         options.map == ColdMap::Plain,
         0.5 * PI,
-        (2.0 * PI / 3.0).sin(),
+        rgsafemath_core::sin_certified(2.0 * PI / 3.0),
         options.amplitude,
         options.amplitude_coefficient,
     )
@@ -9581,7 +9591,7 @@ fn crossover<P: Pes>(pes: &mut P, system: &ColdSystem<'_>) -> Result<Crossover, 
         return Err(SiError::runtime("the saddle has no unstable curvature"));
     }
     let omega_b = (-lowest).sqrt();
-    let lam_c = (2.0 * PI / omega_b).ln();
+    let lam_c = rgsafemath_core::ln_certified(2.0 * PI / omega_b);
     Ok(Crossover {
         saddle,
         at,
@@ -9688,12 +9698,12 @@ fn cold_orbit_with_linear<'s, P: Pes>(
         Ok(crossover) => crossover,
         Err(error) => return Err(refuse(error, linear)),
     };
-    let lam_target = beta.ln();
+    let lam_target = rgsafemath_core::ln_certified(beta);
     if !(lam_target > lam_c) {
         return Err(refuse(
             SiError::value(format!(
                 "β {beta:.6e} is not below the crossover {:.6e}; the saddle is the only orbit",
-                lam_c.exp()
+                rgsafemath_core::exp_certified(lam_c)
             )),
             linear,
         ));
@@ -11275,7 +11285,8 @@ fn finish_with_hill<P: Pes>(
         if lam > 0.0 {
             let w = lam.sqrt();
             let u = 0.5 * beta * w;
-            let coth = (1.0 + (-2.0 * u).exp()) / -((-2.0 * u).exp_m1());
+            let coth = (1.0 + rgsafemath_core::exp_certified(-2.0 * u))
+                / -(rgsafemath_core::expm1_certified(-2.0 * u));
             let term = (beta / (4.0 * w)) * coth * saddle_round;
             saddle_roundoff = crate::bound::add_bar(saddle_roundoff, crate::bound::widen_bar(term));
         }
@@ -12462,7 +12473,7 @@ fn read_dtn_record(inp: &mut Get<'_>, bounds: bool) -> Result<DtnDet, SiError> {
     } else {
         let mut log_abs = 0.0;
         for _ in 0..get_usize(inp)? {
-            log_abs += inp.f64()?.abs().ln();
+            log_abs += rgsafemath_core::ln_certified(inp.f64()?.abs());
         }
         log_abs
     };

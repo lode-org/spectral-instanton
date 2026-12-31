@@ -454,7 +454,7 @@ where
     let error = mode_error(pair, options, &solved)?;
     let mut rate = solved.rate;
     // An error of `ln k` that is not small changes the rate by more than its first order.
-    rate.contributions.mode_gap = rate.rate.abs() * error.exp_m1();
+    rate.contributions.mode_gap = rate.rate.abs() * rgsafemath_core::expm1_certified(error);
     rate.bar = rate.contributions.rate_bar(rate.rate)?;
     Ok(rate)
 }
@@ -586,7 +586,7 @@ where
     let mut out = solved[1].rate.clone();
     out.rate = rate;
     out.log_rate = if rate > 0.0 {
-        rate.ln()
+        rgsafemath_core::ln_certified(rate)
     } else {
         return Err(SiError::runtime("the golden-rule rate is not positive"));
     };
@@ -714,8 +714,8 @@ where
         .saturating_mul(dim);
     // The two degrees are compared through `ln k`, which exists where `k` is
     // below the smallest number.
-    let step =
-        (low.log_rate - high.log_rate).exp_m1().abs() + coordinates as f64 * 64.0 * f64::EPSILON;
+    let step = rgsafemath_core::expm1_certified(low.log_rate - high.log_rate).abs()
+        + coordinates as f64 * 64.0 * f64::EPSILON;
     let mut contributions = BarParts {
         action: action_gap,
         curvature: curvature_gap,
@@ -744,7 +744,7 @@ where
         hop: high.orbit.hop().to_vec(),
         log_partition: high.log_partition,
         tau_curvature: high.tau_curvature,
-        van_vleck: (2.0 * high.dtn.log_prefactor_ratio).exp(),
+        van_vleck: rgsafemath_core::exp_certified(2.0 * high.dtn.log_prefactor_ratio),
         reactant_hill: high.log_partition,
         segment_hill: high.dtn.log_det_neg_delta,
         iterations: low
@@ -1647,20 +1647,20 @@ fn finish<R, P>(
     if !(log_van.is_finite() && sign_van > 0.0) {
         return Err(SiError::runtime("the golden-rule prefactor is not real"));
     }
-    let log_argument = log_van - (-d2).ln();
+    let log_argument = log_van - rgsafemath_core::ln_certified(-d2);
     let hbar = pair.hbar;
     let log_rate = exact_sum_f64(&[
-        0.5 * (2.0 * PI * hbar).ln(),
-        2.0 * (delta.abs() / hbar).ln(),
+        0.5 * rgsafemath_core::ln_certified(2.0 * PI * hbar),
+        2.0 * rgsafemath_core::ln_certified(delta.abs() / hbar),
         0.5 * log_argument,
         -assembly.action / hbar,
         -partition.log_z,
     ]);
-    let rate = log_rate.exp();
+    let rate = rgsafemath_core::exp_certified(log_rate);
     if !(log_rate.is_finite() && rate.is_finite()) {
         return Err(SiError::runtime("the golden-rule rate overflowed"));
     }
-    let van = sign_van * log_van.exp();
+    let van = sign_van * rgsafemath_core::exp_certified(log_van);
     let curvature_gap = 0.5 * (d2 - d2_coarse).abs() / d2.abs();
     // Each monodromy bar is already half a Neville gap of ln|det B|.
     // C_n and the endpoint determinant both move with those blocks, so the
@@ -1939,8 +1939,9 @@ fn add_segment<P: Pes>(
         let row_start = node * modes;
         for mode in 0..modes {
             let angle = (mode as f64 + 0.5) * PI * quad.phi[node];
-            psi[row_start + mode] = angle.sin();
-            dpsi[row_start + mode] = (mode as f64 + 0.5) * PI * angle.cos();
+            psi[row_start + mode] = rgsafemath_core::sin_certified(angle);
+            dpsi[row_start + mode] =
+                (mode as f64 + 0.5) * PI * rgsafemath_core::cos_certified(angle);
         }
         let psi_row = &psi[row_start..row_start + modes];
         let dpsi_row = &dpsi[row_start..row_start + modes];
@@ -2374,7 +2375,7 @@ fn bounce_point(
         Err(_) => return vec![f64::NAN; dim],
     };
     let basis: Vec<f64> = (0..modes)
-        .map(|mode| ((mode as f64 + 0.5) * PI * phi).sin())
+        .map(|mode| rgsafemath_core::sin_certified((mode as f64 + 0.5) * PI * phi))
         .collect();
     let mut x = hop.to_vec();
     let mut axis_coeff = vec![0.0; modes];
@@ -2401,7 +2402,7 @@ fn time_map(basis: SegmentBasis) -> Result<TimeMap, SiError> {
                 return Err(SiError::value("the chirp width must be positive"));
             }
             let h = 1.0 / sigma;
-            let sinh_h = h.sinh();
+            let sinh_h = rgsafemath_core::sinh_certified(h);
             if !(sinh_h > 0.0 && sinh_h.is_finite()) {
                 return Err(SiError::value("the chirp width overflows the spectral map"));
             }
@@ -2418,7 +2419,7 @@ fn forward(map: &TimeMap, phi: f64) -> Result<(f64, f64), SiError> {
         TimeMap::Cosine => Ok((phi, 1.0)),
         TimeMap::Chirp { h, sinh_h } => {
             let arg = phi * sinh_h;
-            let s = arg.asinh() / h;
+            let s = rgsafemath_core::asinh_certified(arg) / h;
             let ds = sinh_h / (h * (1.0 + arg * arg).sqrt());
             if !(s.is_finite() && ds.is_finite() && ds > 0.0) {
                 return Err(SiError::value("the chirp map is not finite"));
@@ -2432,7 +2433,7 @@ fn inverse(map: &TimeMap, s: f64) -> Result<f64, SiError> {
     match *map {
         TimeMap::Cosine => Ok(s),
         TimeMap::Chirp { h, sinh_h } => {
-            let phi = (h * s).sinh() / sinh_h;
+            let phi = rgsafemath_core::sinh_certified(h * s) / sinh_h;
             if !phi.is_finite() {
                 return Err(SiError::value("the chirp inverse is not finite"));
             }

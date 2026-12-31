@@ -1,5 +1,8 @@
 //! Serial head-to-head of exact quantum transmission and stable shooting.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::env;
 use std::fs;
 use std::path::Path;

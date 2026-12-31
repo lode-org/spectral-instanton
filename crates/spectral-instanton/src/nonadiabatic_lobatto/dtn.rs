@@ -146,7 +146,7 @@ impl Matching {
         if change < 1.0 {
             Ok(Self {
                 log_det: block.log_abs,
-                rounding: -(-change).ln_1p(),
+                rounding: -rgsafemath_core::ln1p_certified(-change),
                 negative: block.negative,
             })
         } else {
@@ -392,7 +392,10 @@ pub fn dtn_scaling_stability_probe(
             let block = condense(&element, half / count as f64, 1, &unit)?;
             let exact = -(LN_2 + log_sinh_positive(0.5 * beta_omega));
             let factor = |log_delta: f64, neumann: f64, dirichlet: f64| {
-                0.5 * (2.0 * log_delta - 4.0 * LN_2 - neumann.ln() - dirichlet.ln())
+                0.5 * (2.0 * log_delta
+                    - 4.0 * LN_2
+                    - rgsafemath_core::ln_certified(neumann)
+                    - rgsafemath_core::ln_certified(dirichlet))
             };
             let error = |value: f64| ((value - exact) / exact.abs().max(1.0)).abs();
 
@@ -414,7 +417,7 @@ pub fn dtn_scaling_stability_probe(
                 dirichlet = inner - square / held;
                 neumann = inner - square / free;
             }
-            let raw = factor(delta.ln(), neumann, dirichlet);
+            let raw = factor(rgsafemath_core::ln_certified(delta), neumann, dirichlet);
             let raw_log_prefactor = raw.is_finite().then_some(raw);
             Ok(DtnStabilityRow {
                 beta_omega,

@@ -3,6 +3,9 @@
 //! Outputs one JSON line per requested bead rung. All tolerances come from the
 //! crate (`action_tolerance`, `logdet_tolerance`), with no tuned stops or clamps.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::env;
 use std::time::Instant;
 
@@ -455,11 +458,13 @@ fn run_rp(temperature: f64, nodes_list: &[usize]) -> Result<(), SiError> {
         }
         let raw = ensure_finite(
             "raw",
-            (n as f64).ln() - (nd - 1) as f64 * beta_n.ln() - 0.5 * logabs,
+            rgsafemath_core::ln_certified(n as f64)
+                - (nd - 1) as f64 * rgsafemath_core::ln_certified(beta_n)
+                - 0.5 * logabs,
         )?;
         let phase = ensure_finite(
             "phase",
-            0.5 * (2.0 * std::f64::consts::PI * bn * n as f64 / beta).ln(),
+            0.5 * rgsafemath_core::ln_certified(2.0 * std::f64::consts::PI * bn * n as f64 / beta),
         )?;
         let action = ensure_finite("action", beta_n * energy_sum + 0.5 * bn / beta_n)?;
         let ln_kappa = ensure_finite("ln_kappa", raw + phase + log_2sinh - action)?;

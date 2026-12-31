@@ -223,7 +223,8 @@ impl PaperEckart {
 pub fn paper_tst_rate() -> Result<f64, SiError> {
     let paper = paper_eckart();
     let beta = paper.beta();
-    let rate = libm::exp(-beta * paper.barrier()) / (2.0 * PI * beta * paper.mass).sqrt();
+    let rate = rgsafemath_core::exp_certified(-beta * paper.barrier())
+        / (2.0 * PI * beta * paper.mass).sqrt();
     if !(rate > 0.0) || !rate.is_finite() {
         return Err(SiError::value("the paper TST rate was not positive"));
     }
@@ -241,8 +242,8 @@ pub fn continuum_eckart_transmission(
     }
     let wave = gamma * (energy / barrier).sqrt();
     let shape = (gamma * gamma - 0.25 * PI * PI).sqrt();
-    let sh = libm::sinh(wave);
-    let ch = libm::cosh(shape);
+    let sh = rgsafemath_core::sinh_certified(wave);
+    let ch = rgsafemath_core::cosh_certified(shape);
     let probability = (sh * sh) / (sh * sh + ch * ch);
     if !probability.is_finite() {
         return Err(SiError::value("Eckart transmission was not finite"));
@@ -347,7 +348,7 @@ pub fn morse_reactant_gamma(beta: f64, omega: f64, chi: f64) -> Result<f64, SiEr
         return Err(SiError::value("Morse reactant arguments"));
     }
     let theta = 0.5 * beta * omega;
-    let sh = libm::sinh(theta);
+    let sh = rgsafemath_core::sinh_certified(theta);
     let gamma = beta * omega * chi * (0.25 + 1.0 / (2.0 * sh * sh));
     if !gamma.is_finite() {
         return Err(SiError::value("Morse reactant coefficient was not finite"));
@@ -476,7 +477,7 @@ fn linear_bound(bar_leading: f64, delta_gamma: f64, gamma1: f64) -> Result<f64, 
             tolerance: denom,
         }));
     }
-    let bound = bar_leading - (1.0 - ratio).ln();
+    let bound = bar_leading - rgsafemath_core::ln_certified(1.0 - ratio);
     if !bound.is_finite() || !(bound >= 0.0) {
         return Err(SiError::acc1x(Acc1xRefusal::JetNotConverged {
             stage: std::borrow::Cow::Borrowed("linear_bound"),
@@ -615,7 +616,8 @@ fn eckart_instanton_samples(
     let mut samples = vec![0.0; nodes];
     for (index, sample) in samples.iter_mut().enumerate() {
         let phase = 2.0 * PI * (index as f64) / (nodes as f64);
-        *sample = width * libm::asinh(amplitude * libm::cos(phase));
+        *sample = width
+            * rgsafemath_core::asinh_certified(amplitude * rgsafemath_core::cos_certified(phase));
     }
     Ok(samples)
 }
@@ -718,8 +720,9 @@ fn transverse_value(sigma: f64, nodes: usize) -> Result<f64, SiError> {
     let mut chi = vec![0.0; nodes];
     for (index, value) in chi.iter_mut().enumerate() {
         let phase = 2.0 * PI * (index as f64) / (nodes as f64);
-        let position = paper.width * libm::asinh(amplitude * libm::cos(phase));
-        let gaussian = libm::exp(-position * position / (2.0 * sigma * sigma));
+        let position = paper.width
+            * rgsafemath_core::asinh_certified(amplitude * rgsafemath_core::cos_certified(phase));
+        let gaussian = rgsafemath_core::exp_certified(-position * position / (2.0 * sigma * sigma));
         *value = paper.chi_inf + (paper.chi_0 - paper.chi_inf) * gaussian;
     }
     let along = wick_morse(&chi, paper.mass, paper.omega, beta)?;
@@ -739,17 +742,18 @@ fn wick_morse(chi: &[f64], mass: f64, omega: f64, beta: f64) -> Result<f64, SiEr
         return Err(SiError::value("Morse diagram grid"));
     }
     let theta = 0.5 * beta * omega;
-    let sinh_theta = libm::sinh(theta);
+    let sinh_theta = rgsafemath_core::sinh_certified(theta);
     if !(sinh_theta > 0.0) || !sinh_theta.is_finite() {
         return Err(SiError::value("Morse thermal angle"));
     }
     let weight = beta / nodes as f64;
-    let green0 = libm::cosh(theta) / (2.0 * mass * omega * sinh_theta);
+    let green0 = rgsafemath_core::cosh_certified(theta) / (2.0 * mass * omega * sinh_theta);
     let mut green = vec![0.0; nodes];
     let mut green3 = vec![0.0; nodes];
     for lag in 0..nodes {
         let time = weight * lag as f64;
-        let value = libm::cosh(omega * (0.5 * beta - time)) / (2.0 * mass * omega * sinh_theta);
+        let value = rgsafemath_core::cosh_certified(omega * (0.5 * beta - time))
+            / (2.0 * mass * omega * sinh_theta);
         green[lag] = value;
         green3[lag] = value * value * value;
     }
@@ -919,15 +923,19 @@ fn riccati_step(y: Cx, curvature: f64, dh: f64) -> Result<Cx, SiError> {
         let z = p * dh;
         let magnitude = z.abs();
         let (cred, sred, lred) = if magnitude > 20.0 {
-            let collapsed = libm::exp(-2.0 * magnitude);
+            let collapsed = rgsafemath_core::exp_certified(-2.0 * magnitude);
             (
                 1.0 + collapsed,
                 -(1.0 - collapsed) / p,
                 -p * (1.0 - collapsed),
             )
         } else {
-            let hyperbolic = libm::sinh(z) / p;
-            (libm::cosh(z), hyperbolic, curvature * hyperbolic)
+            let hyperbolic = rgsafemath_core::sinh_certified(z) / p;
+            (
+                rgsafemath_core::cosh_certified(z),
+                hyperbolic,
+                curvature * hyperbolic,
+            )
         };
         let num = Cx::real(lred).add(y.scale(cred));
         let den = Cx::real(cred).add(y.scale(sred));
@@ -935,8 +943,8 @@ fn riccati_step(y: Cx, curvature: f64, dh: f64) -> Result<Cx, SiError> {
     }
     if curvature < 0.0 {
         let wave = (-curvature).sqrt();
-        let cosine = libm::cos(wave * dh);
-        let sine = libm::sin(wave * dh) / wave;
+        let cosine = rgsafemath_core::cos_certified(wave * dh);
+        let sine = rgsafemath_core::sin_certified(wave * dh) / wave;
         let num = y.scale(cosine).add(Cx::real(curvature * sine));
         let den = Cx::real(cosine).add(y.scale(sine));
         return cx_div(num, den);
@@ -996,7 +1004,10 @@ where
         taken += 1;
     }
     let k = k_left;
-    let phase = Cx::new(libm::cos(k * x), libm::sin(k * x));
+    let phase = Cx::new(
+        rgsafemath_core::cos_certified(k * x),
+        rgsafemath_core::sin_certified(k * x),
+    );
     let incoming = phase.scale(1.0 / k.sqrt());
     let ik = Cx::new(0.0, k);
     let num = ik.sub(y).mul(incoming);
@@ -1056,7 +1067,7 @@ where
             grid.h_wing,
             grid.xmax,
         )?;
-        let weight = libm::exp(-u) * probability;
+        let weight = rgsafemath_core::exp_certified(-u) * probability;
         if !weight.is_finite() {
             return Err(SiError::value("a Boltzmann weight was not finite"));
         }
@@ -1068,7 +1079,7 @@ where
             "the thermal transmission integral was not positive",
         ));
     }
-    let ln_kappa = beta * barrier + integral.ln();
+    let ln_kappa = beta * barrier + rgsafemath_core::ln_certified(integral);
     let rate = integral / (2.0 * PI * beta * mass).sqrt();
     if !ln_kappa.is_finite() || !(rate > 0.0) {
         return Err(SiError::value("the scattering rate was not finite"));
@@ -1081,7 +1092,7 @@ where
 }
 
 fn eckart_potential(barrier: f64, width: f64, x: f64) -> f64 {
-    let sech = 1.0 / libm::cosh(x / width);
+    let sech = 1.0 / rgsafemath_core::cosh_certified(x / width);
     barrier * sech * sech
 }
 
@@ -1177,7 +1188,10 @@ where
                 let e = lo + step * xi;
                 let prob = transmission(e)?;
                 if prob > 0.0 {
-                    terms.push((step * wi).ln() - beta * (e - v_ts) + prob.ln());
+                    terms.push(
+                        rgsafemath_core::ln_certified(step * wi) - beta * (e - v_ts)
+                            + rgsafemath_core::ln_certified(prob),
+                    );
                 }
             }
         }
@@ -1191,7 +1205,7 @@ where
             "the thermal transmission integral is empty or not finite",
         ));
     }
-    Ok(beta.ln() + log_integral)
+    Ok(rgsafemath_core::ln_certified(beta) + log_integral)
 }
 
 /// Converged 1D quantum scattering tunneling factor `ln κ` via the Riccati
@@ -1237,7 +1251,8 @@ where
     let coarse_x = eval(h_base, 0.80 * xmax, 16, 12)?;
     let coarse_q = eval(h_base, xmax, 8, 6)?;
     let bar = sum_abs(&[fine - coarse_h, fine - coarse_x, fine - coarse_q])?;
-    let rate = (fine - beta * (v_ts - v_left)).exp() / (2.0 * PI * beta * mass).sqrt();
+    let rate = rgsafemath_core::exp_certified(fine - beta * (v_ts - v_left))
+        / (2.0 * PI * beta * mass).sqrt();
     Ok(ScatteringRate {
         rate,
         ln_kappa: fine,
@@ -1276,10 +1291,10 @@ pub fn exact_asymmetric_eckart_ln_kappa(
         let log_den = if c_val >= 0.0 {
             log_add_exp_certified(lc_p, log_cosh(2.0 * PI * c_val.sqrt()))
         } else {
-            let cos_d = (2.0 * PI * (-c_val).sqrt()).cos();
-            lc_p + (cos_d * (-lc_p).exp()).ln_1p()
+            let cos_d = rgsafemath_core::cos_certified(2.0 * PI * (-c_val).sqrt());
+            lc_p + rgsafemath_core::ln1p_certified(cos_d * rgsafemath_core::exp_certified(-lc_p))
         };
-        let p = (log_num - log_den).exp().clamp(0.0, 1.0);
+        let p = rgsafemath_core::exp_certified(log_num - log_den).clamp(0.0, 1.0);
         Ok(p)
     };
     gl_thermal_ln_kappa(&tx, beta, v_min, v_ts, 32, 24)
@@ -1287,8 +1302,8 @@ pub fn exact_asymmetric_eckart_ln_kappa(
 
 fn asymmetric_potential(v0: f64, v_inf: f64, width: f64, x: f64) -> f64 {
     let u = x / width;
-    let sech = 1.0 / libm::cosh(u);
-    let fermi = 1.0 / (1.0 + libm::exp(-2.0 * u));
+    let sech = 1.0 / rgsafemath_core::cosh_certified(u);
+    let fermi = 1.0 / (1.0 + rgsafemath_core::exp_certified(-2.0 * u));
     v0 * sech * sech + v_inf * fermi
 }
 
@@ -1477,7 +1492,7 @@ struct MorseChannels {
 
 fn morse_potential(y: f64, omega: f64, chi: f64, mass: f64) -> f64 {
     let alpha = (2.0 * mass * omega * chi).sqrt();
-    let z = libm::exp(-alpha * y);
+    let z = rgsafemath_core::exp_certified(-alpha * y);
     (omega / (4.0 * chi)) * (1.0 - z) * (1.0 - z)
 }
 
@@ -1566,7 +1581,7 @@ fn morse_partition(beta: f64, omega: f64, chi: f64) -> Result<f64, SiError> {
             break;
         }
         let energy = omega * (x - chi * x * x);
-        partition += libm::exp(-beta * energy);
+        partition += rgsafemath_core::exp_certified(-beta * energy);
         level += 1;
         if level > 10_000 {
             return Err(SiError::value("Morse partition did not terminate"));
@@ -1590,7 +1605,10 @@ fn channel_potential(
     width: f64,
 ) -> Vec<f64> {
     let chi = match sigma {
-        Some(sigma) => chi_inf + (chi_0 - chi_inf) * libm::exp(-x * x / (2.0 * sigma * sigma)),
+        Some(sigma) => {
+            chi_inf
+                + (chi_0 - chi_inf) * rgsafemath_core::exp_certified(-x * x / (2.0 * sigma * sigma))
+        }
         None => chi_inf,
     };
     let n = channels.n_ch;
@@ -1682,12 +1700,16 @@ fn transfer_diag(lam: f64, dh: f64) -> Result<(f64, f64, f64), SiError> {
     let (cosine, sine, lam_sine) = if lam > 1.0e-18 {
         let p = lam.sqrt();
         let z = p * dh;
-        let hyperbolic = libm::sinh(z) / p;
-        (libm::cosh(z), hyperbolic, lam * hyperbolic)
+        let hyperbolic = rgsafemath_core::sinh_certified(z) / p;
+        (
+            rgsafemath_core::cosh_certified(z),
+            hyperbolic,
+            lam * hyperbolic,
+        )
     } else if lam < -1.0e-18 {
         let wave = (-lam).sqrt();
-        let sine = libm::sin(wave * dh) / wave;
-        (libm::cos(wave * dh), sine, lam * sine)
+        let sine = rgsafemath_core::sin_certified(wave * dh) / wave;
+        (rgsafemath_core::cos_certified(wave * dh), sine, lam * sine)
     } else {
         (1.0, dh, 0.0)
     };
@@ -1852,7 +1874,10 @@ fn transmission_from_log(
     let mut incoming = vec![Cx::real(0.0); n_open * n_open];
     for (column, &state) in open.iter().enumerate() {
         k[column] = (2.0 * mass * (energy - channels.eps[state])).sqrt();
-        let phase = Cx::new(libm::cos(k[column] * x), libm::sin(k[column] * x));
+        let phase = Cx::new(
+            rgsafemath_core::cos_certified(k[column] * x),
+            rgsafemath_core::sin_certified(k[column] * x),
+        );
         incoming[column * n_open + column] = phase.scale(1.0 / k[column].sqrt());
     }
     let unknowns = n_open + n_closed;
@@ -1900,7 +1925,10 @@ fn transmission_from_log(
     for column in 0..n_open {
         let mut reflected = 0.0;
         for row in 0..n_open {
-            let phase = Cx::new(libm::cos(k[row] * x), libm::sin(k[row] * x));
+            let phase = Cx::new(
+                rgsafemath_core::cos_certified(k[row] * x),
+                rgsafemath_core::sin_certified(k[row] * x),
+            );
             let flux = solution[row * n_open + column]
                 .mul(phase)
                 .scale(k[row].sqrt());
@@ -2063,7 +2091,7 @@ fn morse_rate(sigma: Option<f64>, grid: &MorseGrid) -> Result<ScatteringRate, Si
                         other => SiError::value(format!("{other} at translational u={u}")),
                     },
                 )?;
-            let weight = libm::exp(-beta * channels.eps[0] - u) * probability;
+            let weight = rgsafemath_core::exp_certified(-beta * channels.eps[0] - u) * probability;
             if !weight.is_finite() {
                 return Err(SiError::value("a coupled Boltzmann weight was not finite"));
             }
@@ -2079,7 +2107,7 @@ fn morse_rate(sigma: Option<f64>, grid: &MorseGrid) -> Result<ScatteringRate, Si
     let reactant = (paper.mass / (2.0 * PI * beta)).sqrt() * partition;
     let rate = integral / (2.0 * PI * reactant);
     let tst = paper_tst_rate()?;
-    let ln_kappa = rate.ln() - tst.ln();
+    let ln_kappa = rgsafemath_core::ln_certified(rate) - rgsafemath_core::ln_certified(tst);
     if !(rate > 0.0) || !ln_kappa.is_finite() {
         return Err(SiError::value("the coupled rate was not positive"));
     }
@@ -2171,9 +2199,9 @@ pub fn eckart_morse_adiabatic_ln_ratio() -> Result<f64, SiError> {
     let beta = paper.beta();
     let (m, a, v0) = (paper.mass, paper.width, paper.barrier());
     let delta = (2.0 * m * v0 * a * a - 0.25).sqrt();
-    let closed = (PI * delta).cosh().powi(2);
+    let closed = rgsafemath_core::cosh_certified(PI * delta).powi(2);
     let transmission = |e: f64| {
-        let s = (PI * (2.0 * m * e).sqrt() * a).sinh().powi(2);
+        let s = rgsafemath_core::sinh_certified(PI * (2.0 * m * e).sqrt() * a).powi(2);
         s / (s + closed)
     };
     let rule = crate::golden::gauss_legendre(64)?;
@@ -2184,7 +2212,7 @@ pub fn eckart_morse_adiabatic_ln_ratio() -> Result<f64, SiError> {
         for p in 0..panels {
             for (phi, w) in rule.phi.iter().zip(&rule.weight) {
                 let u = lower + (p as f64 + phi) * width;
-                sum += width * w * (-u).exp() * transmission(u / beta);
+                sum += width * w * rgsafemath_core::exp_certified(-u) * transmission(u / beta);
             }
         }
         sum
@@ -2197,19 +2225,22 @@ pub fn eckart_morse_adiabatic_ln_ratio() -> Result<f64, SiError> {
             .collect()
     };
     let (inner, outer) = (levels(paper.chi_0), levels(paper.chi_inf));
-    let reactant: f64 = outer.iter().map(|e| (-beta * e).exp()).sum();
+    let reactant: f64 = outer
+        .iter()
+        .map(|e| rgsafemath_core::exp_certified(-beta * e))
+        .sum();
     let mut numerator = 0.0;
     for (n, e0) in inner.iter().enumerate() {
         let Some(e_inf) = outer.get(n) else { break };
         let gap = (e_inf - e0).max(0.0);
         // The strip lower limit shifts the Boltzmann factor by e^{−βΔ_n}.
-        numerator += (-beta * e0).exp() * thermal(beta * gap);
+        numerator += rgsafemath_core::exp_certified(-beta * e0) * thermal(beta * gap);
     }
     let ratio = numerator / (reactant * thermal(0.0));
     if !(ratio > 0.0 && ratio.is_finite()) {
         return Err(SiError::value("the adiabatic ratio was not positive"));
     }
-    Ok(ratio.ln())
+    Ok(rgsafemath_core::ln_certified(ratio))
 }
 
 /// Coupled-channel log-derivative rate at one `σ_e` (`None` is the uncoupled
@@ -2261,7 +2292,7 @@ pub fn converged_eckart_morse(sigma: Option<f64>) -> Result<ScatteringRate, SiEr
         base.ln_kappa - dvr.ln_kappa,
         base.bar,
     ])?;
-    let rate = paper_tst_rate()? * ln_kappa.exp();
+    let rate = paper_tst_rate()? * rgsafemath_core::exp_certified(ln_kappa);
     if !(rate > 0.0) || !rate.is_finite() {
         return Err(SiError::value(
             "the extrapolated coupled rate was not positive",

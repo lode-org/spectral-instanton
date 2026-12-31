@@ -215,7 +215,7 @@ pub(crate) fn finite_determinant<P: Pes>(
             Ok(anchor as usize)
         })
         .collect::<Result<_, _>>()?;
-    let eta_bits = (-required_eta.log2()).ceil();
+    let eta_bits = (-rgsafemath_core::log2_certified(required_eta)).ceil();
     if !(eta_bits.is_finite() && eta_bits > 0.0 && eta_bits <= u32::MAX as f64) {
         return Err(SiError::uncertified(Uncertified::Overflow(
             CertifiedQuantity::PrecisionCount,
@@ -231,7 +231,7 @@ pub(crate) fn finite_determinant<P: Pes>(
         .ok_or_else(|| {
             SiError::uncertified(Uncertified::Overflow(CertifiedQuantity::OperationCount))
         })?;
-    let accumulation_bits = (operation_count as f64).log2().ceil();
+    let accumulation_bits = rgsafemath_core::log2_certified(operation_count as f64).ceil();
     if !(accumulation_bits.is_finite()
         && accumulation_bits >= 0.0
         && accumulation_bits <= u32::MAX as f64)

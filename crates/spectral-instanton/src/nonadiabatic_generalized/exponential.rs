@@ -35,7 +35,7 @@ impl Exponential {
     /// with `phi_1(x) = (exp(x) - 1)/x` and `phi_2(x) = (exp(x) - 1 - x)/x^2`.
     pub(super) fn new([a, d]: [f64; 2], coupling: f64, alpha: f64) -> Self {
         let half_gap = 0.5 * (a - d);
-        let r = half_gap.hypot(coupling);
+        let r = rgsafemath_core::hypot_certified(half_gap, coupling);
         let lower = 0.5 * (a + d) - r;
         let upper = 0.5 * (a + d) + r;
 
@@ -48,13 +48,13 @@ impl Exponential {
             } else {
                 (r - half_gap, -coupling)
             };
-            let norm = x.hypot(y);
+            let norm = rgsafemath_core::hypot_certified(x, y);
             (x / norm, y / norm)
         };
         let (cc, ss, cs) = (c * c, s * s, c * s);
 
         let z = 2.0 * alpha * r;
-        let decay = (-z).exp();
+        let decay = rgsafemath_core::exp_certified(-z);
         let phi1 = phi1_certified(-z);
         let square = alpha * alpha;
         let f001 = square * phi2_certified(-z);

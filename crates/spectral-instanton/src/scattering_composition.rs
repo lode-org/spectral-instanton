@@ -43,7 +43,10 @@ impl Complex {
         Self::new(self.re, -self.im)
     }
     pub fn cis(phase: f64) -> Self {
-        Self::new(phase.cos(), phase.sin())
+        Self::new(
+            rgsafemath_core::cos_certified(phase),
+            rgsafemath_core::sin_certified(phase),
+        )
     }
 }
 

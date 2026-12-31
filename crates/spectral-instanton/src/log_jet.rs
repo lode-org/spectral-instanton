@@ -189,7 +189,10 @@ impl LogJet {
                     }
                 }
             }
-            let ld = w.iter().map(|x| x.abs().ln()).sum();
+            let ld = w
+                .iter()
+                .map(|x| rgsafemath_core::ln_certified(x.abs()))
+                .sum();
             (cov, ld, w.iter().filter(|x| **x < 0.).count())
         };
         // G = D⁻¹ Cᵀ (m × r); y = η − G l.

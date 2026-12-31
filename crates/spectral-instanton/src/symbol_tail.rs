@@ -64,10 +64,10 @@ fn hurwitz_scaled(s: u32, l: u64) -> f64 {
         .max(((f64::from(s) + 64.0) / (2.0 * PI)).ceil() as u64);
     let mut direct = 0.0;
     for k in l..m {
-        direct += (lf / k as f64).powf(sf);
+        direct += rgsafemath_core::pow_certified(lf / k as f64, sf);
     }
     let mf = m as f64;
-    let scale = (lf / mf).powf(sf);
+    let scale = rgsafemath_core::pow_certified(lf / mf, sf);
     let mut tail = mf / (sf - 1.0) + 0.5;
     // Correction q: c_q (s)_{2q−1} M^{1−2q}, c_q = (−1)^{q+1} 2ζ(2q)/(2π)^{2q}.
     let mut rising = sf; // (s)_{1}
@@ -149,7 +149,7 @@ impl Tail {
 /// are lost to the subtracted terms.
 fn log1p_from(sigma: f64, n0: u32) -> f64 {
     if !(sigma.abs() < 0.5) {
-        let base = sigma.ln_1p() - sigma;
+        let base = rgsafemath_core::ln1p_certified(sigma) - sigma;
         return if n0 == 3 {
             base + 0.5 * sigma * sigma
         } else {

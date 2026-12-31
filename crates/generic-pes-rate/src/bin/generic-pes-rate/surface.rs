@@ -112,7 +112,10 @@ impl Pes for Surface {
 fn eckart(x: &[f64], barrier: f64, width: f64) -> PesOut {
     let mut out = PesOut::default();
     for q in x.iter().map(|x| x / width) {
-        let (tanh, sech2) = (q.tanh(), q.cosh().powi(-2));
+        let (tanh, sech2) = (
+            rgsafemath_core::tanh_certified(q),
+            rgsafemath_core::cosh_certified(q).powi(-2),
+        );
         out.energy.push(barrier * sech2);
         out.gradient.push(-2.0 * barrier / width * sech2 * tanh);
         out.hessian

@@ -257,7 +257,7 @@ impl ProjectedNlo {
         if !hbar.is_finite() || hbar <= 0.0 || !x.is_finite() || x.abs() >= 1.0 {
             return Err(NloRefusal::ExpansionDisk(x));
         }
-        Ok((x.ln_1p(), x))
+        Ok((rgsafemath_core::ln1p_certified(x), x))
     }
 }
 
@@ -800,9 +800,9 @@ impl PinnedBasis {
                         b[a][col] = if end_node {
                             0.0
                         } else {
-                            root2 * (freq * u).sin()
+                            root2 * rgsafemath_core::sin_certified(freq * u)
                         };
-                        db[a][col] = root2 * freq * (freq * u).cos();
+                        db[a][col] = root2 * freq * rgsafemath_core::cos_certified(freq * u);
                     }
                 }
                 for row in &db {

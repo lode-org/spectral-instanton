@@ -1915,7 +1915,7 @@ fn score_at<P: Pes>(
         None => OrbitResponse::default(),
     };
     Ok(Scored {
-        kappa: logk.exp(),
+        kappa: rgsafemath_core::exp_certified(logk),
         log_kappa: logk,
         action,
         phase,

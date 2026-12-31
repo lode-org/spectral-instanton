@@ -9,6 +9,9 @@
 //! no rung depends on another. One JSON object per rung goes to stdout, then
 //! the even-power bracket of `ln κ(∞)` over the last three rungs.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::path::Path;
 use std::time::Instant;
 
@@ -96,7 +99,7 @@ fn main() {
                 "kind": "rung",
                 "N": rung.beads,
                 "log_kappa": rung.log_kappa,
-                "kappa": rung.log_kappa.exp(),
+                "kappa": rgsafemath_core::exp_certified(rung.log_kappa),
                 "action": rung.action,
                 "raw": rung.raw,
                 "phase_log": rung.phase_log,
@@ -122,10 +125,10 @@ fn main() {
                     "kind": "bracket",
                     "log_kappa_low": lo,
                     "log_kappa_high": hi,
-                    "kappa_low": lo.exp(),
-                    "kappa_high": hi.exp(),
-                    "kappa_mid": 0.5 * (lo.exp() + hi.exp()),
-                    "relative_half_width": (hi.exp() - lo.exp()) / (hi.exp() + lo.exp()),
+                    "kappa_low": rgsafemath_core::exp_certified(lo),
+                    "kappa_high": rgsafemath_core::exp_certified(hi),
+                    "kappa_mid": 0.5 * (rgsafemath_core::exp_certified(lo) + rgsafemath_core::exp_certified(hi)),
+                    "relative_half_width": (rgsafemath_core::exp_certified(hi) - rgsafemath_core::exp_certified(lo)) / (rgsafemath_core::exp_certified(hi) + rgsafemath_core::exp_certified(lo)),
                     "last_ratio": ratio,
                 })
             ),

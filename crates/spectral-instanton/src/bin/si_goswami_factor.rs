@@ -11,6 +11,9 @@
 //!
 //! Usage: `si-goswami-factor [--out-capnp PATH] [family...]`
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 #[cfg(feature = "capnp-wire")]
 use spectral_instanton::capnp_io::{
     write_goswami_factor_report, GoswamiFactorRowData, HostProvenanceData,
@@ -36,7 +39,7 @@ struct Gaussian;
 
 impl Gaussian {
     fn local(x: f64) -> [f64; 5] {
-        let v = (-x * x).exp();
+        let v = rgsafemath_core::exp_certified(-x * x);
         let x2 = x * x;
         [
             v,
@@ -85,9 +88,9 @@ struct BroadSech {
 
 impl BroadSech {
     fn local(&self, x: f64) -> [f64; 5] {
-        let ch = x.cosh();
+        let ch = rgsafemath_core::cosh_certified(x);
         let s = 1.0 / (ch * ch);
-        let t = x.tanh();
+        let t = rgsafemath_core::tanh_certified(x);
         let s0 = s;
         let s1 = -2.0 * s * t;
         let s2 = 4.0 * s - 6.0 * s * s;
@@ -187,13 +190,15 @@ impl Pes for Lorentz2 {
 }
 
 fn pct(gap: f64) -> f64 {
-    100.0 * gap.exp_m1()
+    100.0 * rgsafemath_core::expm1_certified(gap)
 }
 
 fn bell_ln_kappa(rho: f64) -> Option<f64> {
     if rho > 0.0 && rho < 0.9999 {
         let th = PI * rho;
-        Some((th / th.sin()).ln())
+        Some(rgsafemath_core::ln_certified(
+            th / rgsafemath_core::sin_certified(th),
+        ))
     } else {
         None
     }
@@ -543,7 +548,7 @@ fn gaussian(
         family_line(&name, &family);
         let inv_betas: Vec<(f64, f64)> = RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
         inversion_lines(&name, &family, Some(0.0), &inv_betas);
-        let pot_fn = |x: f64| (-x * x).exp();
+        let pot_fn = |x: f64| rgsafemath_core::exp_certified(-x * x);
         for rho in RHOS_BARRIER {
             let beta = rho * beta_c;
             let scat = converged_1d_scattering(&pot_fn, mass, beta, 0.0, 0.0, 1.0, 8.0)?;
@@ -611,7 +616,7 @@ fn broad_sech(
         let inv_betas: Vec<(f64, f64)> = RHOS_BARRIER.iter().map(|&r| (r, r * beta_c)).collect();
         inversion_lines(&name, &family, Some(0.0), &inv_betas);
         let pot_fn = |x: f64| {
-            let ch = x.cosh();
+            let ch = rgsafemath_core::cosh_certified(x);
             (1.0 + c * x * x) / (ch * ch)
         };
         for rho in RHOS_BARRIER {
@@ -797,12 +802,12 @@ fn kie_dual_crossover(
                 None,
                 None,
                 None,
-                exact_ln_kie.exp(),
+                rgsafemath_core::exp_certified(exact_ln_kie),
                 Some(&r_h.dynamic),
             );
             println!(
                 "kie-eckart T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_dyn={:+.3}%",
-                exact_ln_kie.exp(),
+                rgsafemath_core::exp_certified(exact_ln_kie),
                 bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 inst.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 pct(kemble - exact_ln_kie),
@@ -890,12 +895,12 @@ fn kie_dual_crossover(
                 None,
                 None,
                 None,
-                exact_ln_kie.exp(),
+                rgsafemath_core::exp_certified(exact_ln_kie),
                 Some(&r_h.dynamic),
             );
             println!(
                 "kie-asym-eckart T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_dyn={:+.3}%",
-                exact_ln_kie.exp(),
+                rgsafemath_core::exp_certified(exact_ln_kie),
                 bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 inst.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 pct(kemble - exact_ln_kie),
@@ -928,7 +933,7 @@ fn kie_dual_crossover(
         let mut pd = Gaussian;
         let fh = dunham_family(&mut ph, &sh, 6.0 * bc_h, INTERVALS)?.with_energy_floor(-1.0);
         let fd = dunham_family(&mut pd, &sd, 6.0 * bc_h, INTERVALS)?.with_energy_floor(-1.0);
-        let pot_fn = |x: f64| (-x * x).exp();
+        let pot_fn = |x: f64| rgsafemath_core::exp_certified(-x * x);
         for tr in KIE_T_RATIOS {
             let beta = bc_h / tr;
             let rho_h = 1.0 / tr;
@@ -968,12 +973,12 @@ fn kie_dual_crossover(
                 None,
                 None,
                 None,
-                exact_ln_kie.exp(),
+                rgsafemath_core::exp_certified(exact_ln_kie),
                 Some(&r_h.dynamic),
             );
             println!(
                 "kie-gaussian T/TcH={tr:.2} KIE_exact={:.4} bell={} inst={} kemble={:+.3}% G={:+.3}% G_dyn={:+.3}%",
-                exact_ln_kie.exp(),
+                rgsafemath_core::exp_certified(exact_ln_kie),
                 bell.map_or("div".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 inst.map_or("refused".into(), |v| format!("{:+.3}%", pct(v - exact_ln_kie))),
                 pct(kemble - exact_ln_kie),

@@ -110,9 +110,9 @@ impl NormalForm {
         let mut var = vec![0.0; m];
         for k in 0..m {
             let x = tau * self.omegas[k];
-            let gap = -(-x).exp_m1();
-            let r = (-x).exp();
-            log_partition += -0.5 * x - gap.ln();
+            let gap = -rgsafemath_core::expm1_certified(-x);
+            let r = rgsafemath_core::exp_certified(-x);
+            log_partition += -0.5 * x - rgsafemath_core::ln_certified(gap);
             mean[k] = 0.5 + r / gap;
             var[k] = r / (gap * gap);
         }
@@ -147,7 +147,7 @@ impl NormalForm {
         }
         let trace = self.thermal_trace(tau)?;
         let k = std::f64::consts::PI / c;
-        let (sin, cos) = (k * tau).sin_cos();
+        let (sin, cos) = rgsafemath_core::sincos_certified(k * tau);
         let m0 = k / sin;
         let m1 = -k * k * cos / (sin * sin);
         let m2 = k * k * k * (1.0 + cos * cos) / (sin * sin * sin);
@@ -155,7 +155,10 @@ impl NormalForm {
             - trace.b / lambda * (tau * m1 + m0)
             + trace.d * tau * m0)
             / m0;
-        Ok(((tau * m0).ln() + trace.log_partition, ratio))
+        Ok((
+            rgsafemath_core::ln_certified(tau * m0) + trace.log_partition,
+            ratio,
+        ))
     }
 
     /// The scalar block of the transverse channel with quanta `n`.
@@ -395,7 +398,7 @@ impl ThermalForm {
         let c = &self.transverse_cubic;
         let g0: Vec<f64> = w
             .iter()
-            .map(|&o| 1.0 / (2.0 * o * (0.5 * tau * o).tanh()))
+            .map(|&o| 1.0 / (2.0 * o * rgsafemath_core::tanh_certified(0.5 * tau * o)))
             .collect();
         let lns: Vec<f64> = w.iter().map(|&o| ln_sinh(0.5 * tau * o)).collect();
         let mut sunset = 0.0;
@@ -415,9 +418,12 @@ impl ThermalForm {
                         let log_den = lns[k] + lns[l] + lns[q];
                         // τ sinh(x)/x / (s s s), formed in logarithms when large.
                         let value = if x.abs() >= 1.0 {
-                            x.signum() * (ln_sinh(x.abs()) - log_den).exp() * tau / x
+                            x.signum()
+                                * rgsafemath_core::exp_certified(ln_sinh(x.abs()) - log_den)
+                                * tau
+                                / x
                         } else {
-                            tau * sinhc(x) * (-log_den).exp()
+                            tau * sinhc(x) * rgsafemath_core::exp_certified(-log_den)
                         };
                         integral += value;
                     }

@@ -86,7 +86,7 @@ pub fn signed_logdet_remainder_certificate(
     let factor = if r < 1e-6 {
         0.5 + r / 3.0 + r * r / 4.0
     } else {
-        (-(1.0 - r).ln() - r) / (r * r)
+        (-rgsafemath_core::ln_certified(1.0 - r) - r) / (r * r)
     };
     let bound = frob_sq * factor;
 
@@ -94,8 +94,14 @@ pub fn signed_logdet_remainder_certificate(
     let h_plus: Vec<f64> = h_mat.iter().zip(delta_mat).map(|(a, b)| a + b).collect();
     let ev_h = linalg::eigvalsh(h_mat, n)?;
     let ev_hp = linalg::eigvalsh(&h_plus, n)?;
-    let exact_log_abs_det: f64 = ev_hp.iter().map(|v| v.abs().ln()).sum::<f64>()
-        - ev_h.iter().map(|v| v.abs().ln()).sum::<f64>();
+    let exact_log_abs_det: f64 = ev_hp
+        .iter()
+        .map(|v| rgsafemath_core::ln_certified(v.abs()))
+        .sum::<f64>()
+        - ev_h
+            .iter()
+            .map(|v| rgsafemath_core::ln_certified(v.abs()))
+            .sum::<f64>();
 
     Ok(SignedLogDetRemainder {
         spectral_radius_r: r,
@@ -284,7 +290,11 @@ pub fn transverse_curvature_identifiability_witness(
         id_plus[idx] += alpha * fgft[idx];
     }
     let ev_small = linalg::eigvalsh(&id_plus, k)?;
-    let lemma_delta_l: f64 = -0.5 * ev_small.iter().map(|v| v.abs().ln()).sum::<f64>();
+    let lemma_delta_l: f64 = -0.5
+        * ev_small
+            .iter()
+            .map(|v| rgsafemath_core::ln_certified(v.abs()))
+            .sum::<f64>();
 
     // Dense check: H_new = H + α Fᵀ F.
     let mut h_new = h_signed.to_vec();
@@ -302,8 +312,14 @@ pub fn transverse_curvature_identifiability_witness(
     let neg_before = ev_before.iter().filter(|&&v| v < 0.0).count();
     let neg_after = ev_after.iter().filter(|&&v| v < 0.0).count();
     let dense_delta_l = -0.5
-        * (ev_after.iter().map(|v| v.abs().ln()).sum::<f64>()
-            - ev_before.iter().map(|v| v.abs().ln()).sum::<f64>());
+        * (ev_after
+            .iter()
+            .map(|v| rgsafemath_core::ln_certified(v.abs()))
+            .sum::<f64>()
+            - ev_before
+                .iter()
+                .map(|v| rgsafemath_core::ln_certified(v.abs()))
+                .sum::<f64>());
 
     Ok(TransverseIdentifiabilityWitness {
         alpha,

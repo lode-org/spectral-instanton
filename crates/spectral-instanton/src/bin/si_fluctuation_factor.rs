@@ -7,6 +7,9 @@
 //!
 //! Usage: `si-fluctuation-factor [pairs] [T ...]`.
 
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use spectral_instanton::{
     anharmonic_fluctuation_factor, annealed_fluctuation_factor, cbe_masses, dense_hessian, eigh,
     pre_codata_kelvin, spectral_kappa, CbePes, Pes, SiError, HILL_REMOVE, KB_DEFAULT,

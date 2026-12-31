@@ -39,6 +39,9 @@
 //! in its `SPENT` line. The measured costs are in
 //! `docs/measurements/gp-local-cost.md`: the route is slower than the direct
 //! engine on every row tried.
+#![cfg_attr(not(test), deny(clippy::disallowed_methods))]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Instant;

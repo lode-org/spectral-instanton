@@ -908,9 +908,9 @@ impl PathFactor {
         };
         Ok(LobattoGoldenRate {
             orbit: orbit.clone(),
-            rate: log_rate.exp(),
+            rate: rgsafemath_core::exp_certified(log_rate),
             log_rate,
-            rate_times_zr: log_rate_times_zr.exp(),
+            rate_times_zr: rgsafemath_core::exp_certified(log_rate_times_zr),
             log_rate_times_zr,
             tau_curvature: self.tau_curvature,
             log_partition: reactant.log_partition,

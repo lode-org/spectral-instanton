@@ -35,7 +35,7 @@ pub fn project_force(
     let mut out = vec![0.0; k_count * d];
     for k in 0..k_count {
         for t in 0..n {
-            let c = (theta[t] * k as f64).cos();
+            let c = rgsafemath_core::cos_certified(theta[t] * k as f64);
             let w = weights[t] * c;
             for a in 0..d {
                 out[k * d + a] += w * samples[t * d + a];
@@ -138,7 +138,7 @@ fn jacobian(
     let mut cos = vec![0.0; n * k_count];
     for t in 0..n {
         for k in 0..k_count {
-            cos[t * k_count + k] = (theta[t] * k as f64).cos();
+            cos[t * k_count + k] = rgsafemath_core::cos_certified(theta[t] * k as f64);
         }
     }
     for t in 0..n {
@@ -418,7 +418,7 @@ fn apply_hessian(
     let mut cos = vec![0.0; n * k_count];
     for t in 0..n {
         for k in 0..k_count {
-            cos[t * k_count + k] = (theta[t] * k as f64).cos();
+            cos[t * k_count + k] = rgsafemath_core::cos_certified(theta[t] * k as f64);
         }
     }
     let mut dx = vec![0.0; n * d];
@@ -1054,7 +1054,7 @@ where
             h[i] = cs[i] * a + sn[i] * b;
             h[i + 1] = -sn[i] * a + cs[i] * b;
         }
-        let r = h[j].hypot(h[j + 1]);
+        let r = rgsafemath_core::hypot_certified(h[j], h[j + 1]);
         if !(r > 0.0) {
             return Err(SiError::runtime("GMRES met a singular Hessenberg matrix"));
         }
@@ -1504,7 +1504,7 @@ pub fn product_jacobian_matvec<P: Pes>(
     let mut cos = vec![0.0; nodes * k_count];
     for t in 0..nodes {
         for k in 0..k_count {
-            cos[t * k_count + k] = (theta[t] * k as f64).cos();
+            cos[t * k_count + k] = rgsafemath_core::cos_certified(theta[t] * k as f64);
         }
     }
     let mut dx = vec![0.0; nodes * d];
@@ -1844,7 +1844,7 @@ fn cosine_pair_block(
     let mut transform = vec![0.0; orders * cell];
     for (order, out) in transform.chunks_exact_mut(cell).enumerate() {
         for (t, samples) in columns.chunks_exact(cell).enumerate() {
-            let factor = weights[t] * (theta[t] * order as f64).cos();
+            let factor = weights[t] * rgsafemath_core::cos_certified(theta[t] * order as f64);
             for (acc, value) in out.iter_mut().zip(samples) {
                 *acc += factor * value;
             }
@@ -2459,7 +2459,9 @@ pub fn quadrature_self_check(beta: f64, m: usize) -> Result<f64, SiError> {
             }
             let mut got = 0.0;
             for t in 0..theta.len() {
-                got += weights[t] * (k as f64 * theta[t]).cos() * (l as f64 * theta[t]).cos();
+                got += weights[t]
+                    * rgsafemath_core::cos_certified(k as f64 * theta[t])
+                    * rgsafemath_core::cos_certified(l as f64 * theta[t]);
             }
             let exact = if k != l {
                 0.0

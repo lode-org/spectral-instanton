@@ -223,7 +223,12 @@ pub fn exact_two_channel_flux_side_rate(
                 let exponent =
                     0.5 * beta * (energies[m] + energies[n]) + 0.5 * (gap * opts.width).powi(2);
                 let element = projection[m * kept + n];
-                sum += 2.0 * (-exponent).exp() * gap * (gap * time).sin() * element * element;
+                sum += 2.0
+                    * rgsafemath_core::exp_certified(-exponent)
+                    * gap
+                    * rgsafemath_core::sin_certified(gap * time)
+                    * element
+                    * element;
             }
         }
         sum
@@ -231,7 +236,7 @@ pub fn exact_two_channel_flux_side_rate(
     let rate = correlation(opts.time);
     // At most two channels are open on each side, so the energies above the cutoff add at
     // most the integral of `2 exp(-beta E) / (2 pi)`.
-    let tail = (-beta * opts.e_max).exp() / (PI * beta);
+    let tail = rgsafemath_core::exp_certified(-beta * opts.e_max) / (PI * beta);
     if !(rate > 0.0 && tail <= LARGEST_TAIL * rate) {
         return Err(SiError::value(format!(
             "the flux-side correlation function is {rate:e}, and the energies above e_max = {} \

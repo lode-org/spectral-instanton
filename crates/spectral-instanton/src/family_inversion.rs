@@ -382,7 +382,7 @@ impl Side {
                 self.v_inf
             }
         } else {
-            let p = (-self.k * (x - self.x_end)).exp();
+            let p = rgsafemath_core::exp_certified(-self.k * (x - self.x_end));
             self.v_inf + self.a * p + self.b * p * p
         }
     }

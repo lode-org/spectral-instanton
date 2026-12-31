@@ -1779,6 +1779,7 @@ fn run_surface(
                         1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
                     anharmonic::finish(row, beta, &mut |_| Ok(Vec::new()));
                 }
+                anharmonic::charge(&mut report.results);
             }
             for row in &mut report.results {
                 row.total_evaluations =
@@ -2623,15 +2624,14 @@ fn run_generic_monitored<P: Pes + Send>(
     let coordinates = geometry.coordinates_bohr.len();
     if crossover::has_modes_across(&config.system, coordinates, free.as_ref()) {
         anharmonic::warn_in_the_cold(&mut report.results);
-        let corrected = |row: &RateRecord| {
-            (row.anharmonic.as_ref()).is_some_and(|own| own.correction.is_some())
-        };
+        let corrected =
+            |row: &RateRecord| (row.anharmonic.as_ref()).is_some_and(|own| own.is_known());
         if report.results.iter().any(corrected) {
             report.bar_leaves_out = Some(
                 "the anharmonicity of the modes across the path, other than how their zero-point \
                  energy moves the path, what the ones softer than the barrier do at the \
                  saddle, and how far a soft bend moves the recommended rate. The first-order \
-                 correction estimates it",
+                 correction estimates it, and the bar of recommended is at least as large as that",
             );
         } else if (report.results.iter()).any(|row| crossover::best(row).is_some()) {
             report.bar_leaves_out = Some(
@@ -2684,6 +2684,7 @@ fn run_generic_monitored<P: Pes + Send>(
     reactant_level::name_unknown_side(config, known.is_some(), &mut report.results);
     resonance::charge(report);
     coupling::charge(report);
+    anharmonic::charge(&mut report.results);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
             monitor(pes).failure

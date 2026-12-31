@@ -23,7 +23,10 @@ use crate::cold::cold_ln_kappa_with_orbit;
 use crate::held::{FreeCoordinates, FreeSurface};
 use crate::interpolated::interpolated_with_orbit;
 use crate::orbit_hessians::Missed;
-use crate::orbit_energy::{Sample, Table, Terms, Top, COLDEST, LEAST_ORBITS, ORBITS, TOPS};
+use crate::orbit_energy::{
+    Sample, Table, Terms, Top, CLOSER, COLDEST, LARGEST_FIRST, LAST_NEEDED, LEAST_ORBITS, ORBITS,
+    TOPS,
+};
 use crate::rotation::Turn;
 use crate::step_error::Orbit;
 use crate::stiff_modes::{beyond_first_order, Beyond, Split};
@@ -74,7 +77,8 @@ pub struct AnharmonicConfig {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct AnharmonicSummary {
     /// First-order change of `ln κ` by every mode that `integrated_mode` does
-    /// not hold, less that of the reactants.
+    /// not hold, less that of the reactants. Absent where a size is above its limit.
+    /// `warning` has the number then.
     pub correction: Option<f64>,
     pub bar: AnharmonicBar,
     /// What the vibrations in which the path never moves do beyond first order. Their
@@ -127,6 +131,13 @@ pub struct AnharmonicSummary {
     pub evaluations: AnharmonicCalls,
     /// Why there is no correction.
     pub refusal: Option<String>,
+    /// The correction, also where a size is above its limit.
+    #[serde(skip)]
+    pub(super) size: Option<f64>,
+    /// First order of the path without the integrated mode, at the orbit nearest in
+    /// temperature. It stands in for `size` where the orbits give no correction.
+    #[serde(skip)]
+    nearest: Option<f64>,
     #[serde(skip)]
     parts: Parts,
     /// `β/β_c` of the row. [`finish`] takes `parts`, and the warning comes after it.
@@ -248,6 +259,9 @@ pub struct AnharmonicBar {
     /// large part means that the path is another one. Next to the crossover it is
     /// what is left at a fixed energy. Absent for a turn.
     pub zero_point_push: Option<f64>,
+    /// What the first order adds to `recommended.bar`, which is at least as large as
+    /// the correction and as the first order of the reactants.
+    pub recommended: Option<f64>,
     /// A quarter of `stiff_vibrations`, for what that term leaves out. It is in
     /// `next_order`.
     pub stiff_vibrations: Option<f64>,
@@ -449,6 +463,7 @@ pub(super) fn of_path<P: Pes>(
             summary.parts.orbit = whole.or(rest);
             summary.parts.without_mode = whole.and(rest);
         }
+        summary.nearest = own.map(|sum| sum.gamma);
         let gain = (row.bend.as_ref())
             .and_then(|bend| Some(bend.integrated.ln_kappa? - bend.gaussian.ln_kappa?));
         if let (Some(split), Some(orbit), true) = (&split, orbit, own.is_some()) {
@@ -606,6 +621,13 @@ pub(super) struct Crossing {
     bar: f64,
 }
 
+/// Whether the first order of a cold orbit is too large to tell anything about the
+/// energies above it. On a barrier with a foot the energy of the orbits levels off
+/// there.
+fn past_first_order(sample: &Sample) -> bool {
+    sample.ratio > LAST_NEEDED && sample.gamma.abs() > LARGEST_FIRST
+}
+
 impl Crossing {
     fn new<P: Pes>(
         rigid: &Rigid,
@@ -621,8 +643,15 @@ impl Crossing {
         let mut orbits = Vec::with_capacity(ORBITS.len());
         let mut refused = Vec::new();
         let mut bar = 0.0_f64;
-        for ratio in ORBITS {
+        let mut wanted = ORBITS.to_vec();
+        while !wanted.is_empty() {
+            let ratio = wanted.remove(0);
             match rigid.sample(pes, system, ratio, options) {
+                Ok((sample, ..)) if past_first_order(&sample) => {
+                    let size = sample.gamma;
+                    refused.push(format!("a first order of {size:+.2} at β/β_c = {ratio}"));
+                    wanted = CLOSER.to_vec();
+                }
                 Ok((sample, sum, own)) => {
                     bar = bar.max(own);
                     orbits.push((sample, sum));
@@ -630,6 +659,7 @@ impl Crossing {
                 Err(error) => refused.push(format!("{error} at β/β_c = {ratio}")),
             }
         }
+        orbits.sort_by(|(one, _), (other, _)| one.ratio.total_cmp(&other.ratio));
         if orbits.len() < LEAST_ORBITS {
             return Err(SiError::runtime(format!(
                 "only {} of {} orbits below the crossover were found: {}",
@@ -834,6 +864,13 @@ pub(super) fn near_crossover<P: Pes>(
         };
         let mut give = |summary: &mut AnharmonicSummary| -> Result<(), SiError> {
             let (crossing, rigid, at_top) = shared.as_mut().map_err(|error| error.clone())?;
+            let nearest = (crossing.orbits.iter()).min_by(|a, b| {
+                (a.0.ratio - ratio)
+                    .abs()
+                    .total_cmp(&(b.0.ratio - ratio).abs())
+            });
+            let gamma = nearest.map(|(_, sum)| sum.gamma);
+            summary.nearest = summary.nearest.or(gamma);
             let own = Top::needs_own(ratio)
                 .then(|| rigid.top(pes, system, beta / rigid.beta_c, at_top))
                 .transpose()?;
@@ -847,11 +884,6 @@ pub(super) fn near_crossover<P: Pes>(
                 summary.count(own);
             }
             summary.bar.beads = Some(crossing.beads_bar());
-            let nearest = (crossing.orbits.iter()).min_by(|a, b| {
-                (a.0.ratio - ratio)
-                    .abs()
-                    .total_cmp(&(b.0.ratio - ratio).abs())
-            });
             // The integral takes the push to another energy at every energy.
             if let Some(sum) = summary.parts.orbit.as_ref().or(nearest.map(|(_, sum)| sum)) {
                 summary.largest_mode = Some(sum.largest_mode);
@@ -867,6 +899,7 @@ pub(super) fn near_crossover<P: Pes>(
                     crate::bend::first_order_at_rest(pes, system, beta, pair.as_ref())?;
                 summary.integrates = Some("bend");
                 summary.path_of_integrated_mode = Some(first);
+                summary.nearest = gamma.map(|gamma| gamma - first);
                 summary.parts.of_mode_bar = bar;
                 summary.evaluations.hvps += hvps;
                 summary.evaluations.forces += forces;
@@ -874,7 +907,10 @@ pub(super) fn near_crossover<P: Pes>(
             Ok(())
         };
         if let Err(error) = give(summary) {
-            *summary = AnharmonicSummary::refused(format!("the orbits: {error}"));
+            *summary = AnharmonicSummary {
+                nearest: summary.nearest,
+                ..AnharmonicSummary::refused(format!("the orbits: {error}"))
+            };
         }
     }
     if let Some(reason) = failure(pes) {
@@ -954,7 +990,7 @@ impl AnharmonicSummary {
     /// lowest level of the reactants. Returns the sizes of the first order and of
     /// `stiff_vibrations`.
     pub(super) fn leave_out(&mut self) -> (Option<f64>, Option<f64>) {
-        let Some(correction) = self.correction else {
+        let Some(correction) = self.size else {
             return (None, None);
         };
         self.ln_kappa = None;
@@ -972,6 +1008,43 @@ impl AnharmonicSummary {
     }
 }
 
+impl AnharmonicSummary {
+    /// Whether the first order is known, also where it is too large for a corrected
+    /// rate.
+    pub(super) fn is_known(&self) -> bool {
+        self.size.is_some()
+    }
+
+    /// The larger one of the correction and of the first order of the reactants. The
+    /// two orders cancel in part, and a rate over harmonic reactants can miss as much
+    /// as either. Without a correction the first order of the path itself takes its place.
+    fn floor(&self) -> Option<f64> {
+        let reactants = (!self.reactants.is_empty())
+            .then(|| self.reactants.iter().map(|term| term.value).sum::<f64>());
+        let stiff = self.stiff_vibrations.unwrap_or(0.0);
+        let whole = self.size.map(|first| first + stiff);
+        (whole.or(self.nearest).into_iter().chain(reactants))
+            .map(f64::abs)
+            .reduce(f64::max)
+    }
+}
+
+/// Make the bar of every recommended rate at least as large as the first order that it
+/// leaves out. This comes after the other steps that widen it.
+pub(super) fn charge(results: &mut [RateRecord]) {
+    for row in results {
+        let Some(own) = &mut row.anharmonic else {
+            continue;
+        };
+        let bar = (row.recommended.as_mut()).and_then(|best| best.bar.as_mut());
+        if let Some((floor, bar)) = own.floor().zip(bar) {
+            let more = (floor - *bar).max(0.0);
+            *bar += more;
+            own.bar.recommended = Some(more);
+        }
+    }
+}
+
 type Reactants = Result<Vec<(String, PathSum)>, String>;
 
 /// Add to every corrected row far below the crossover that its correction is not
@@ -985,7 +1058,7 @@ pub(super) fn warn_in_the_cold(results: &mut [RateRecord]) {
         let Some(ratio) = own.ratio.map(|ratio| 1.0 / ratio) else {
             continue;
         };
-        if own.correction.is_none() || ratio >= COLDEST_RATIO {
+        if own.size.is_none() || ratio >= COLDEST_RATIO {
             continue;
         }
         let cold = format!(
@@ -1127,7 +1200,11 @@ pub(super) fn finish(
         .integral
         .filter(|_| summary.path_of_integrated_mode.is_some());
     if integral.is_none() && !base.holds_mode {
-        summary.path_of_integrated_mode = None;
+        if let Some((mode, nearest)) =
+            (summary.path_of_integrated_mode.take()).zip(summary.nearest.as_mut())
+        {
+            *nearest += mode;
+        }
         summary.integrates = None;
     }
     let (integral, integral_bar) = integral.unwrap_or((0.0, Some(0.0)));
@@ -1253,48 +1330,55 @@ pub(super) fn finish(
         .into_iter()
         .fold(0.0_f64, |most, part| most.max(part.abs()))
         + stiff_bar;
-    summary.correction = Some(correction);
+    summary.size = Some(correction);
     summary.bar.numerical = Some(numerical);
     summary.bar.next_order = Some(next_order);
     summary.bar.resummation = Some(resummation);
-    summary.warning = if let Some(shift) = straightens {
-        Some(format!(
+    let straight = straightens.map(|shift| {
+        format!(
             "a bend of the orbit is soft, because the orbit is near the temperature where it \
              straightens. The integral over the bend moves the recommended rate by {shift:+.2}, and \
              this correction has the bend to first order only"
-        ))
-    } else if mode.abs() > LARGEST_PART && integrated_through {
+        )
+    });
+    let large = if mode.abs() > LARGEST_PART && integrated_through {
         Some(format!(
             "next to the crossover the integral over the energy takes the integrated mode to first \
-             order too, and there it gives {mode:+.2}, above the size limit {LARGEST_PART}"
+             order too, and there it gives {mode:+.2} of the correction of {correction:+.2}, above \
+             the size limit {LARGEST_PART}"
         ))
     } else if mode.abs() > LARGEST_PART {
         Some(format!(
-            "one soft mode of the path gives {mode:+.2} of the correction, above the size limit \
-             {LARGEST_PART}. Integrate that mode, with bend_integral where it is a degenerate bend"
+            "one soft mode of the path gives {mode:+.2} of the correction of {correction:+.2}, above \
+             the size limit {LARGEST_PART}. Integrate that mode, with bend_integral where it is a \
+             degenerate bend"
         ))
     } else if push.abs() > LARGEST_PART {
         Some(format!(
             "the zero-point energy across the path pushes the path along itself and gives {push:+.2} \
-             of the correction, above the size limit {LARGEST_PART}"
+             of the correction of {correction:+.2}, above the size limit {LARGEST_PART}"
         ))
     } else if correction.abs().max(next.abs()) > LARGEST_PART {
+        let of = if next.abs() > correction.abs() {
+            format!("{next:+.2} in the correction of {correction:+.2}")
+        } else {
+            format!("{correction:+.2}")
+        };
         Some(format!(
-            "the first order of {:+.2} is above the size limit {LARGEST_PART}",
-            if next.abs() > correction.abs() {
-                next
-            } else {
-                correction
-            }
-        ))
-    } else if stiff_warning.is_some() {
-        stiff_warning
-    } else if !(numerical <= LARGEST_NUMERICAL) {
-        Some(format!(
-            "the numerical error of {numerical:.2} is above {LARGEST_NUMERICAL}"
+            "the first order of {of} is above the size limit {LARGEST_PART}"
         ))
     } else {
         None
+    };
+    // A number without a use has no place beside those that have one.
+    summary.correction = Some(correction).filter(|_| large.is_none());
+    let size = large.or(stiff_warning).or_else(|| {
+        (!(numerical <= LARGEST_NUMERICAL))
+            .then(|| format!("the numerical error of {numerical:.2} is above {LARGEST_NUMERICAL}"))
+    });
+    summary.warning = match (straight, size) {
+        (Some(one), Some(other)) => Some(format!("{one}. Also, {other}")),
+        (one, other) => one.or(other),
     };
     summary.formula = Some(base.formula);
     summary.formula_ln_kappa = Some(base.ln_kappa);
@@ -1333,7 +1417,9 @@ impl Base {
         if let Some(formula) = crossover::integrated_formula(row) {
             return Some(Self {
                 formula: formula.name(),
-                ln_kappa: best.ln_kappa,
+                // The recommended one can have the potential of the other soft modes,
+                // which the first order has too.
+                ln_kappa: row.ln_kappa?,
                 bar: best.numerical,
                 holds_mode: true,
                 integral: None,
@@ -1416,7 +1502,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         let mut record = record.map_err(failed)?;
         let own = row.anharmonic.clone().unwrap_or_default();
         let reactants =
-            (own.correction).map(|_| own.reactants.iter().fold(0.0, |sum, term| sum + term.value));
+            (own.size).map(|_| own.reactants.iter().fold(0.0, |sum, term| sum + term.value));
         for cell in [
             optional(own.correction),
             optional(own.bar.numerical),
@@ -1468,7 +1554,7 @@ mod tests {
         let settled = |ratio, correction, warning: Option<&str>| {
             let mut row = RateRecord {
                 anharmonic: Some(AnharmonicSummary {
-                    correction,
+                    size: correction,
                     ratio: Some(1.0 / ratio),
                     ln_kappa: correction,
                     warning: warning.map(str::to_string),
@@ -1893,6 +1979,105 @@ mod tests {
                 let step = last.map_or(0.0, |last| (error - last).abs());
                 assert!(step < limit, "a step of {step} {at}");
                 last = Some(error);
+            }
+        }
+    }
+
+    /// The bar is the largest of three, and a missing one stays missing.
+    #[test]
+    fn the_recommended_bar_is_at_least_as_large_as_the_first_order() {
+        let charged = |bar, size, nearest, reactants: &[f64]| {
+            let mut row = crossover::tests::row(1.0, 0.8);
+            row.recommended = Some(crossover::Recommendation {
+                bar,
+                ..crossover::tests::best(crossover::Formula::Plain, 1.0)
+            });
+            let reactants = reactants.iter().map(|value| ReactantTerm {
+                name: "well".to_string(),
+                value: *value,
+            });
+            row.anharmonic = Some(AnharmonicSummary {
+                size,
+                nearest,
+                reactants: reactants.collect(),
+                ..AnharmonicSummary::default()
+            });
+            charge(std::slice::from_mut(&mut row));
+            let own = row.anharmonic.expect("first order");
+            (row.recommended.expect("rate").bar, own.bar.recommended)
+        };
+        assert_eq!(
+            charged(Some(0.5), Some(-0.25), Some(2.0), &[0.25]),
+            (Some(0.5), Some(0.0))
+        );
+        assert_eq!(
+            charged(Some(0.125), Some(-0.25), Some(2.0), &[0.125]),
+            (Some(0.25), Some(0.125))
+        );
+        assert_eq!(
+            charged(Some(0.125), Some(0.0), None, &[-0.25, -0.25]),
+            (Some(0.5), Some(0.375))
+        );
+        assert_eq!(
+            charged(Some(0.125), None, Some(-1.0), &[0.25]),
+            (Some(1.0), Some(0.875))
+        );
+        assert_eq!(charged(Some(0.125), None, None, &[]), (Some(0.125), None));
+        assert_eq!(charged(None, Some(0.25), None, &[]), (None, None));
+    }
+
+    /// A row whose orbits give no correction still knows the first order of the path.
+    #[test]
+    fn a_row_without_a_correction_has_the_first_order_of_the_nearest_orbit() {
+        let barrier = Asymmetric::new(12.0, -1.0);
+        let mut surface = barrier.surface.clone();
+        let ratios = [0.8, 1.2, 1.65];
+        let mut rows = barrier.unfinished(&mut surface, &ratios, |_| SurfaceSnapshot::default());
+        for (row, nearest) in rows.iter_mut().zip([1.06, 1.22, 1.65]) {
+            let parts = &row.anharmonic.as_ref().unwrap().parts;
+            let gamma = parts.crossing.as_ref().map_or_else(
+                || parts.orbit.unwrap().gamma,
+                |own| {
+                    let mut orbits = own.crossing.orbits.iter();
+                    let one = orbits.find(|(sample, _)| sample.ratio == nearest);
+                    one.unwrap().1.gamma
+                },
+            );
+            finish(row, 1.0, &mut |_| Err("no minimum".to_string()));
+            let own = row.anharmonic.as_ref().unwrap();
+            assert!(own.refusal.is_some() && own.size.is_none(), "{own:?}");
+            assert_eq!(own.floor(), Some(gamma.abs()));
+        }
+    }
+
+    /// On a barrier with a foot the energy of the cold orbits levels off, and their
+    /// first order grows without limit. The rows above them do not need it.
+    #[test]
+    fn a_low_barrier_with_a_foot_keeps_its_corrected_rate() {
+        let ratios = [0.8, 0.95, 1.1, 1.3, 1.5];
+        // From the transmission with a flat floor beyond each minimum, by Numerov's
+        // method, for barriers of so many quanta.
+        for (quanta, exact) in [
+            (1.25, [1.294, 1.886, 2.588, 3.667, 4.866]),
+            (2.0, [1.277, 1.973, 2.926, 4.580, 6.539]),
+        ] {
+            let mut barrier = Asymmetric::new(12.0, 0.0);
+            let frequency = 2.0 * PI * KB_DEFAULT * CROSSOVER;
+            // The frequency of the well's own top is 0.4 for the mass one.
+            barrier.surface.mass = (0.4 / frequency).powi(2);
+            barrier.top = (0.0, quanta * frequency);
+            let mut well = crate::doublewell::DoubleWell::new(barrier.top.1);
+            let rows = barrier.on(&mut well, &ratios, |_| SurfaceSnapshot::default());
+            for ((ratio, exact), row) in ratios.iter().zip(exact).zip(rows) {
+                let own = row.anharmonic.unwrap();
+                let at = format!("{quanta} quanta, β/β_c = {ratio}: {own:?}");
+                let size = own.size.unwrap_or_else(|| panic!("{at}"));
+                let error = own.formula_ln_kappa.unwrap() + size - exact;
+                let bar = own.bar.numerical.unwrap() + own.bar.next_order.unwrap();
+                assert!(error.abs() < bar.min(0.16), "{error} {bar} {at}");
+                // Both limits are for the first order, and the coldest rows reach them.
+                assert!(*ratio > 1.2 || own.warning.is_none(), "{at}");
+                assert_eq!(own.warning.is_none(), own.ln_kappa.is_some(), "{at}");
             }
         }
     }

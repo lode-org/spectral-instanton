@@ -84,6 +84,7 @@ mod anharmonic;
 mod coupling;
 mod crossover;
 mod further_hill;
+mod heavy_ends;
 mod line_noise;
 mod meeting;
 mod rate_constant;
@@ -107,6 +108,7 @@ pub use crossover::{
     UniformSummary,
 };
 pub use further_hill::{HillBar, HillRecord, HillSearch, HillSummary, WellRate};
+pub use heavy_ends::{HeavyEnds, Returns};
 pub use soft_direction::SoftDirection;
 pub use rate_constant::{
     RateConstant, RateConstantConfig, RateConstantReport, ReactantConfig, ReactionSummary,
@@ -239,6 +241,9 @@ pub struct WorkflowConfig {
     /// Give the first-order anharmonic correction beside `ln_kappa`.
     #[serde(default)]
     pub anharmonic: Option<AnharmonicConfig>,
+    /// Count with trajectories how often a light atom comes back between two heavy ends.
+    #[serde(default)]
+    pub returns_by_trajectories: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -629,6 +634,10 @@ pub struct RateRecord {
     /// the recommended rate is not the plain one, or `resonance` has a rate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_coupling: Option<CouplingSummary>,
+    /// A light atom between two heavy ends, whose returns no orbit has. `None` where
+    /// there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub heavy_ends: Option<HeavyEnds>,
     pub refusal: Option<Refusal>,
     pub wall_seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1805,6 +1814,7 @@ fn run_surface(
                         anharmonic: None,
                         resonance: None,
                         path_coupling: None,
+                        heavy_ends: None,
                         refusal: None,
                         wall_seconds: started.elapsed().as_secs_f64(),
                         rate_constant: None,
@@ -2243,6 +2253,13 @@ fn validate_config(config: &WorkflowConfig, geometry: Option<&Geometry>) -> Resu
     if config.bend_integral == Some(true) && !surface_takes_bend(&config.pes) {
         return Err(SiError::value(
             "bend_integral needs a molecule on a cbe, rgpot or potlibc surface",
+        ));
+    }
+    if config.returns_by_trajectories
+        && !(surface_takes_bend(&config.pes) && crossover::is_asked(config))
+    {
+        return Err(SiError::value(
+            "returns_by_trajectories needs a cbe, rgpot or potlibc surface and the uniform rate",
         ));
     }
     if config.internal_rotation.is_some() {
@@ -2830,6 +2847,9 @@ fn run_generic_monitored<P: Pes + Send>(
     coupling::charge(report);
     meeting::mark(&mut report.results);
     anharmonic::charge(&mut report.results);
+    heavy_ends::charge(config, geometry, free.as_ref(), pes, report, |pes| {
+        monitor(pes).failure
+    });
     let reactant = (found.zip(config.rate_constant.as_ref()))
         .and_then(|(reaction, settings)| reaction.one_reactant(settings));
     let system = cold_system(config, geometry, free.as_ref(), saddle_energy);
@@ -4547,6 +4567,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         anharmonic: None,
         resonance: None,
         path_coupling: None,
+        heavy_ends: None,
         refusal: None,
         wall_seconds: started.elapsed().as_secs_f64(),
         rate_constant: None,
@@ -4581,6 +4602,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         anharmonic: None,
         resonance: None,
         path_coupling: None,
+        heavy_ends: None,
         refusal: Some(Refusal {
             kind: refusal_kind(&error).to_string(),
             reason: refusal_reason(&error),
@@ -10027,6 +10049,7 @@ mod tests {
             anharmonic: None,
             resonance: None,
             path_coupling: None,
+            heavy_ends: None,
             refusal: None,
             recommended: None,
             unsettled: None,
@@ -10835,6 +10858,7 @@ mod tests {
             anharmonic: None,
             resonance: None,
             path_coupling: None,
+            heavy_ends: None,
             refusal,
             recommended: None,
             unsettled: None,

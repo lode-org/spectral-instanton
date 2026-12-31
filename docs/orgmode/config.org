@@ -28,6 +28,7 @@ Unknown keys are an error at every level. Relative paths are resolved from the d
 | =reactant_level_hartree=| number                           | none           | Lowest level of the separate reactants. See below.                          |
 | =[surrogate]=    | table                            | none           | Learn the forces and Hessians of an expensive surface. See below.           |
 | =well_is_end=    | boolean                          | see below      | Whether the wells beside the barrier are ends of the reaction. See below.   |
+| =returns_by_trajectories= | boolean                     | =false=        | Count how often a light atom comes back between two heavy ends. See below.  |
 
 =rate= and =scan= evaluate every temperature in the list. =orbit= evaluates the first one only.
 
@@ -104,6 +105,13 @@ With =true= the =rate= and =scan= commands print a second rate beside the plain 
 The default is =true= with =route = "chirped"= and =false= with =route = "uniform"=. The two names are not related: =route= places the time steps of one orbit, and this key adds a second formula. The formula reads orbits of the chirped route, so with =route = "uniform"= and =uniform = true= every row solves its orbit a second time. Without =uniform = true= the rows of this route are =uncertain= as well. On the =proton= model =route = "chirped"= gives the whole error with about half the calls of the two keys together.
 
 A row whose =ln_kappa= is integrated over a soft bend or an internal rotation has no such rate, because the formula is Gaussian in every mode.
+
+** =returns_by_trajectories=
+Where a light atom hops between two heavy ends, it can come back from the far end before the two part. No orbit has that, see [[file:output.org][=heavy_ends=]]. With =true=, a run with such a saddle follows classical trajectories from it, 32 starts on either way, and counts how many come back. Where the light atom moves on a line with the ends and more than 10 of 100 come back, the row is =uncertain=. With fewer, what they take from the rate goes into its =bar=, and the row can be =ok=. The 10 of 100 was chosen on collinear models with an exact rate. In space the key only reports how many come back, in =heavy_ends.returns= and in the =warning=. The =status= and the =bar= stay.
+
+The trajectories take gradients, which are counted in =heavy_ends.returns.forces= and in =total_evaluations=. Three atoms on a line took 5,700 to 18,000 for each temperature above the crossover, 9,000 in the middle. OH + CH4 in space took 15,000 to 20,000. All rows at and below the crossover temperature share one set, which counts in the first of them. A saddle without two heavy ends takes none.
+
+The 32 starts leave an error of 0.05 to 0.08 in the share that comes back, so a row on a line with a share near the limit can fall on either side of it. The key needs a surface of kind =cbe=, =rgpot= or =potlibc= and a run with the uniform rate.
 
 ** =reactant_level_hartree=
 The energy of the lowest level of the separate reactants, zero-point energy included, on the scale of the surface. Two free reactants have no energies below it. Where both sides of the barrier have a well, orbits below it exist, and the plain rate counts them. With this key the recommended rate has only the energies from there up, see [[file:output.org][=reactant_level=]].

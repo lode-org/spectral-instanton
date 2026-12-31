@@ -858,9 +858,13 @@ mod tests {
             let [found, whole] = [found.2, whole.2].map(|bar| bar.expect("a bar"));
             assert!((found - whole).abs() < 1.0e-5, "{} K", row.temperature_k);
             assert_eq!(value(row).0, Formula::UniformBendIntegrated);
-            // The higher side is a well, and the input names no reactants.
-            let of_well = |warning: &String| warning.contains("that side is a well");
-            assert!(row.warning.iter().all(of_well), "{:?}", row.warning);
+            // The higher side is a well, and the input names no reactants. The bend swings
+            // between two carbon atoms.
+            let known = |warning: &String| {
+                warning.contains("that side is a well")
+                    || warning.contains("the light atom H1 hops")
+            };
+            assert!(row.warning.iter().all(known), "{:?}", row.warning);
             assert_eq!(row.bend.is_some(), row.temperature_k < 250.0);
             let own = row.uniform.as_ref().and_then(|rate| rate.ln_kappa);
             let shift = row.bend_estimate.as_ref().and_then(|bend| bend.shift);
@@ -917,6 +921,9 @@ mod tests {
         assert_eq!(value(&off.results[0]).0, Formula::Uniform);
         let warning = off.results[0].warning.as_ref().expect("no integral");
         assert!(warning.contains("bend_integral = true"), "{warning}");
+        // Above the crossover nothing is missing but the returns between the two carbon atoms.
+        let warning = hot.warning.as_ref().expect("two heavy ends");
+        assert!(warning.contains("the light atom H1 hops"), "{warning}");
         // A separate program gave -0.5782 at 300 K for the integral over the potential of
         // the bend at the saddle alone.
         let geometry = SoftBend::geometry();

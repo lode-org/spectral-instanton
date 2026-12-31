@@ -2,7 +2,7 @@
 //!
 //! The rate of an orbit has the width of its peak over the energies from the
 //! curvature of the action at the orbit. Beside a corner that curvature changes
-//! within the peak, and [`crate::uniform_rate::beside_a_corner`] corrects the width.
+//! within the peak, and [`crate::uniform_rate::growth_beside_a_corner`] corrects the width.
 //! On a smooth barrier the same correction makes the rate worse, so it needs a sign.
 
 use std::f64::consts::PI;

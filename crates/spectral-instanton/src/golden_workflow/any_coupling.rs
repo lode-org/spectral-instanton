@@ -823,6 +823,7 @@ impl<'a> Reaction<'a, Diabatic> {
         };
         let golden = golden().and_then(|golden| {
             let is_exact = golden.method == "exact";
+            let mut is_known = true;
             let unlisted = match all.unlisted_places().filter(|_| is_exact) {
                 Some(places) => {
                     let limit = |path: &LobattoGoldenRate| ln_speed_over_golden(all, 1.0, path);
@@ -835,7 +836,11 @@ impl<'a> Reaction<'a, Diabatic> {
                         weak: all.ln_weak_factor(golden.log_rate, beta, limit).ok(),
                     }
                 }
-                None => Unlisted::InNoLimit(all.change_by_unlisted(golden.instanton, beta)?),
+                None => {
+                    let change;
+                    (change, is_known) = all.change_by_unlisted(golden.instanton, beta)?;
+                    Unlisted::InNoLimit(change)
+                }
             };
             let further = all.wells_not_in_the_file(if is_exact {
                 "only the exact golden rule has it: the rate on the lower surface counts the well \
@@ -847,11 +852,19 @@ impl<'a> Reaction<'a, Diabatic> {
             let flat = (golden.method != "instanton")
                 .then(|| all.flat_minima("the rate on the lower surface"))
                 .flatten();
-            let warnings = golden.warning.into_iter().chain(further).chain(flat);
+            let without_error = (!is_known).then(|| {
+                "the `golden-rule` row with this well, which says how much the well changes the rate, \
+                 has no error. So this rate has none"
+                    .to_string()
+            });
+            let warnings = golden.warning.into_iter().chain(further);
+            let warnings = warnings.chain(without_error).chain(flat);
             let warnings: Vec<String> = warnings.collect();
             Ok(Golden {
                 warning: (!warnings.is_empty()).then(|| warnings.join("; ")),
                 unlisted,
+                is_unknown: golden.is_unknown || !is_known,
+                is_doubtful: golden.is_doubtful || !is_known,
                 ..golden
             })
         });

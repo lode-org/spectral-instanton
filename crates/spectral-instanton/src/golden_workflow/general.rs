@@ -10,4 +10,10 @@
 #![allow(dead_code)]
 
 mod kernel;
+mod quadratic;
+mod rate;
+mod reference;
+mod returns;
+mod ring;
+mod sampler;
 mod surface;

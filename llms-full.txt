@@ -3126,7 +3126,7 @@ Start with [[file:install.org][installation]], then the
 * What a default build needs
 - *Linux on x86-64.* Other platforms are not tested. Part of the test suite reads =/proc=.
 
-- *Rust through [[https://rustup.rs][rustup]].* =crates/spectral-instanton= pins Rust 1.89.0 in =rust-toolchain.toml=; rustup installs that version the first time you run =cargo= there. =crates/generic-pes-rate= builds with 1.89 or newer.
+- *Rust through [[https://rustup.rs][rustup]].* =crates/spectral-instanton= pins Rust 1.91.1 in =rust-toolchain.toml=; rustup installs that version the first time you run =cargo= there. =crates/generic-pes-rate= builds with 1.89 or newer.
 
 - *A system LAPACK and BLAS.* The crate links =-llapack -lblas=.
 
@@ -5109,7 +5109,7 @@ The module has no interface for passing a Python callable as the potential energ
 * Before you start
 Prerequisites for the two analytic examples (Eckart and proton):
 
-- Linux on x86-64, and a Rust toolchain through rustup. The crate pins Rust 1.89.0 in =rust-toolchain.toml=; rustup installs it on first use.
+- Linux on x86-64, and a Rust toolchain through rustup. The crate pins Rust 1.91.1 in =rust-toolchain.toml=; rustup installs it on first use.
 - A system LAPACK and BLAS (=liblapack-dev libblas-dev= on Debian or Ubuntu), a C compiler, CMake, and =git=.
 - Network access on the first build, for the dependencies from crates.io.
 

@@ -23,7 +23,7 @@ A default build needs:
 
 - Linux on x86-64. Other platforms are not tested.
 - A Rust toolchain through [rustup](https://rustup.rs). The crate pins Rust
-  1.89.0 in `rust-toolchain.toml`, and rustup installs it on first use.
+  1.91.1 in `rust-toolchain.toml`, and rustup installs it on first use.
 - A system LAPACK and BLAS. On Debian or Ubuntu: `sudo apt-get install
   liblapack-dev libblas-dev` (or `libopenblas-dev`). On Fedora:
   `lapack-devel blas-devel`. On Arch: `lapack blas`.

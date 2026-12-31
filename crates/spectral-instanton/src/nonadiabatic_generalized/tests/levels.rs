@@ -398,11 +398,11 @@ fn an_open_well_has_its_own_gap_in_both_directions() {
             let model = LevelsOff { higher_reacts };
             level_sum(&Reduced::new(&model, beta, coupling).unwrap(), &rule).unwrap()
         });
-        assert!(forward.order_error > 0.0, "{forward:?}");
+        assert!(forward.order_errors[1] > 0.0, "{forward:?}");
         for value in [
             |sum: &LevelSum| sum.ln_rate.exp(),
             |sum: &LevelSum| sum.growth,
-            |sum: &LevelSum| sum.order_error,
+            |sum: &LevelSum| sum.order_errors.iter().sum::<f64>(),
         ] {
             let ratio = value(&backward) / value(&forward);
             assert!(
@@ -411,4 +411,35 @@ fn an_open_well_has_its_own_gap_in_both_directions() {
             );
         }
     }
+}
+
+/// The levels are near the top in both, and their rates are known all the same. The sum of all
+/// parts was 0.33 and 0.17.
+#[test]
+fn levels_near_the_top_with_one_rate_have_a_small_error() {
+    let beta = 3.8959698022872513;
+    let well = ZarotiadisDoubleHarmonic {
+        x0: 3.5320579997513666,
+        beta,
+        ..ZarotiadisDoubleHarmonic::paper_default()
+    };
+    let found = rate(&well, beta, 3.2901610065023807);
+    assert_eq!(found.way(), RateWay::Levels);
+    assert!(found.other_counts.is_none());
+    assert!((0.1..0.2).contains(&found.theory_error), "{found:?}");
+
+    let (bound, repulsive) = curves();
+    let repulsive = RepulsiveCurve {
+        height: 0.021187545129565118,
+        position: 3.184112720588955,
+        ..repulsive
+    };
+    let bond = Predissociation::new(2414.794252006014, 1.0, bound, repulsive).unwrap();
+    let found = rate(&bond, 1161.3405664847883, 0.0037655580080345093);
+    let [fewer, more] = found.other_counts.unwrap();
+    assert!(more - fewer > 0.03 && more - fewer < 0.05, "{found:?}");
+    assert!(
+        found.theory_error > more - fewer && found.theory_error < 0.08,
+        "{found:?}"
+    );
 }

@@ -1370,6 +1370,33 @@ impl Pair {
             && (self.share(&other.plane, width)).is_ok_and(|share| share > 0.5)
     }
 
+    /// The pair that moves all of three beads along two of the `width` coordinates.
+    #[cfg(test)]
+    pub(crate) fn along(width: usize, axes: [usize; 2]) -> Self {
+        let beads = 3;
+        let mut plane = vec![0.0; beads * width * 2];
+        for bead in plane.chunks_exact_mut(width * 2) {
+            for (column, axis) in axes.into_iter().enumerate() {
+                bead[2 * axis + column] = (beads as f64).sqrt().recip();
+            }
+        }
+        Self { beads, plane }
+    }
+
+    /// The share of the mass-weighted `mode` of one geometry that lies in this pair at
+    /// every bead, from 0 to 1.
+    pub(crate) fn holds(&self, mode: &[f64]) -> f64 {
+        let length = mode.iter().map(|v| v * v).sum::<f64>();
+        let beads = self.plane.chunks_exact(2 * mode.len().max(1));
+        let shares = beads.flat_map(|bead| {
+            [0, 1].map(|column| {
+                let along = bead.iter().skip(column).step_by(2);
+                along.zip(mode).map(|(a, b)| a * b).sum::<f64>().powi(2)
+            })
+        });
+        shares.sum::<f64>() / length
+    }
+
     /// The eigenvalue and the vectors of this pair on the ring of `sector`. `root` has
     /// the square roots of the masses.
     pub(crate) fn on(&self, sector: &Sector, root: &[f64]) -> Result<(f64, Vec<f64>), SiError> {

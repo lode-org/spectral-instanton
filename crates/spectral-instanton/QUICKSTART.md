@@ -112,6 +112,7 @@ standard error. The first command prints this report on standard output
       "ln_kappa": 8.16139185809867,
       "orbit": {
         "cosines": 48,
+        "meeting": null,
         "morse_index": null,
         "newton_steps": 15,
         "rejected_steps": 0,
@@ -197,6 +198,7 @@ standard error. The first command prints this report on standard output
       "ln_kappa": 17.958659304044595,
       "orbit": {
         "cosines": 96,
+        "meeting": null,
         "morse_index": null,
         "newton_steps": 19,
         "rejected_steps": 0,

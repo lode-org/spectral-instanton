@@ -1193,6 +1193,29 @@ mod tests {
         }
     }
 
+    /// The same line with the trace up to `x = 0.2239`. For linear surfaces the time on the product
+    /// is `r / (r - p)` of the whole with the slopes `r` and `p`. The path itself has
+    /// `tanh((4 + x) / 2) = (p / 3) tanh(3 x / 2)`, which is `x = 0.63` for the first pair.
+    #[test]
+    fn a_path_behind_the_first_singularity_has_the_end_of_the_trace() {
+        let behind = |slopes: [f64; 2]| {
+            let [reactant, product] = slopes.map(|slope| [slope]);
+            let surfaces = [
+                (0.5, &reactant[..], &[1.0][..]),
+                (0.5, &product[..], &[9.0][..]),
+            ];
+            let share = slopes[0] / (slopes[0] - slopes[1]);
+            Correlation::new(surfaces, 4.0)
+                .unwrap()
+                .behind_the_trace(share)
+        };
+        let path = behind([1.0, 4.0]).unwrap();
+        assert!((path.end + 0.2239).abs() < 1e-4, "{path:?}");
+        let balance = (0.5 * (4.0 - path.time)).tanh() + 4.0 / 3.0 * (1.5 * path.time).tanh();
+        assert!(balance.abs() < 1e-6 && path.time < path.end, "{path:?}");
+        assert!(behind([1.0, 31.0]).is_none());
+    }
+
     /// Behind two singularities all signs are the right ones again, after a whole turn of the
     /// unstable vibration on either side.
     #[test]

@@ -46,6 +46,13 @@ pub(in super::super) struct QuadraticPath {
     pub followed: bool,
 }
 
+/// The times on the product of a path behind the trace over both states, and of the end of the trace.
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) struct BehindTheTrace {
+    pub time: f64,
+    pub end: f64,
+}
+
 /// `S` and `f` in the vibrations of the reactant, and their derivatives by `s`.
 struct Balance {
     sums: Vec<f64>,
@@ -135,6 +142,25 @@ impl Correlation {
              do not meet up to a product time of {:.3} thermal times",
             near / self.beta
         )))
+    }
+
+    /// The time on the product of the path that comes from the crossing at the origin, where the
+    /// trace does not converge at it, and the time at which the trace ends on the way there. `share`
+    /// is that of [`Self::path`]. `None` where the trace converges at that path, or no path comes
+    /// from the crossing.
+    ///
+    /// In the inverted regime the trace ends at a branch point of the correlation function when the
+    /// state with the negative time is the stiffer one along the path. From there on the action at a
+    /// fixed time is no minimum in the hop. A search leaves the crossing then, for another one or
+    /// for longer and longer times.
+    pub fn behind_the_trace(&self, share: f64) -> Option<BehindTheTrace> {
+        let converges = |s: f64| self.log_start(s).is_some();
+        let time = self.follow(share)?.share * self.beta;
+        if converges(time) {
+            return None;
+        }
+        let end = bisect(self.inside()?, time, converges);
+        Some(BehindTheTrace { time, end })
     }
 
     /// The path from the crossing at a high temperature, at the temperature of the rate. `None`

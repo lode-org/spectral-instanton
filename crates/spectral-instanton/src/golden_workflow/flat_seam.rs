@@ -10,6 +10,11 @@
 //! and no correction of it: the third order of the product and the fourth order of both states are
 //! as large as the known part.
 //!
+//! A surface that is quadratic in one kind of coordinates has a third order in another. The change
+//! is therefore taken from two surfaces: one that is quadratic in lengths and angles, and the one
+//! of the rate, which is quadratic in the places of the atoms. Where one of them has the Hessian of
+//! the minimum, the files show nothing beyond it, so the smaller effect on the width counts.
+//!
 //! The width is an integral along the softest way through the seam. The other vibrations are
 //! harmonic around the lowest point of the seam at each place of this way. Only the third order
 //! along this way counts. That of a bond is large and gives a surface without a bottom a few tenths
@@ -84,7 +89,7 @@ impl SeamWidth {
     }
 }
 
-/// Shares of the known third order that the reactant and the product have.
+/// Third orders of the reactant and the product, or their shares of the known one.
 type Shares = [f64; 2];
 
 /// The seam of two bent states around their lowest crossing.
@@ -116,6 +121,8 @@ pub(super) struct FlatSeam {
 struct ThirdOrder {
     /// The change of the curvature.
     change: f64,
+    /// The part of it that the surface of the rate does not have.
+    beyond: Option<f64>,
     /// The coordinate and the part of the way from the minimum, for a displacement.
     coordinate: Array1<f64>,
     part: Array1<f64>,
@@ -184,6 +191,7 @@ impl FlatSeam {
         let square = bent.way.dot(&bent.way);
         let third = ThirdOrder {
             change: along.dot(&bent.change.dot(&along)),
+            beyond: (bent.beyond.as_ref()).map(|beyond| along.dot(&beyond.dot(&along))),
             whole: row.dot(&bent.way),
             coordinate: row.to_owned(),
             part: &bent.way / square,
@@ -228,14 +236,23 @@ impl FlatSeam {
         }
     }
 
+    /// The smaller effect of the two changes, or `None` where neither leaves a width.
     fn log_error(&self, beta: f64) -> Option<f64> {
-        let of = |shares: Shares| self.log_width(shares, beta);
-        let known = of([1.0, 0.0])?;
-        let [same, other] = [1.0, -1.0].map(|share| Some((of([1.0, share])? - known).abs()));
-        Some((known - of([0.0, 0.0])?).abs() + same?.max(other?))
+        let changes = [Some(self.third.change), self.third.beyond];
+        let errors = changes.into_iter().flatten();
+        let errors = errors.filter_map(|change| self.log_error_of(change, beta));
+        errors.min_by(f64::total_cmp)
     }
 
-    fn state(&self, state: usize, share: f64, x: &Array1<f64>) -> Local {
+    fn log_error_of(&self, change: f64, beta: f64) -> Option<f64> {
+        let of = |shares: Shares| self.log_width(shares.map(|share| share * change), beta);
+        let known = of([1.0, 0.0])?;
+        let [same, other] = [1.0, -1.0].map(|share| Some((of([1.0, share])? - known).abs()));
+        let error = (known - of([0.0, 0.0])?).abs() + same?.max(other?);
+        error.is_finite().then_some(error)
+    }
+
+    fn state(&self, state: usize, change: f64, x: &Array1<f64>) -> Local {
         let pull = self.curvatures[state].dot(x);
         let mut energy = self.slopes[state].dot(x) + 0.5 * x.dot(&pull);
         let mut force = &self.slopes[state] + &pull;
@@ -243,7 +260,6 @@ impl FlatSeam {
         let third = &self.third;
         // With the part `s` of the way and the coordinate `s whole + y` this is the third order
         // with a leg along the way. The one of `y` alone is not known and left out.
-        let change = share * third.change;
         let (s, whole) = (third.part.dot(x), third.whole);
         let y = third.coordinate.dot(x) - s * whole;
         energy += change * s * ((s * whole).powi(2) + 3.0 * s * whole * y + 3.0 * y * y) / 6.0;
@@ -258,19 +274,19 @@ impl FlatSeam {
     }
 
     /// Logarithm of the width of the seam over that of its lowest point to second order.
-    fn log_width(&self, shares: Shares, beta: f64) -> Option<f64> {
+    fn log_width(&self, changes: Shares, beta: f64) -> Option<f64> {
         let width = 1.0 / (beta * self.stiffness).sqrt();
         let sides = [(1.0, self.limits[1]), (-1.0, -self.limits[0])];
         let sides = sides.map(|(sign, limit)| {
             let end = limit.min(FARTHEST * width);
-            self.side(shares, beta, sign * end, width)
+            self.side(changes, beta, sign * end, width)
         });
         let [up, down] = sides;
         Some(ln_certified((up? + down?) / width) - 0.5 * ln_certified(2.0 * std::f64::consts::PI))
     }
 
     /// The integral of one side, over the density at the crossing point.
-    fn side(&self, shares: Shares, beta: f64, end: f64, width: f64) -> Option<f64> {
+    fn side(&self, changes: Shares, beta: f64, end: f64, width: f64) -> Option<f64> {
         let n = self.along.len();
         let free = n - 1;
         let step = end / PLACES as f64;
@@ -283,7 +299,7 @@ impl FlatSeam {
             let mut found = None;
             for _ in 0..STEPS {
                 let x = &place + &self.across.dot(&aside);
-                let [one, other] = [0, 1].map(|state| self.state(state, shares[state], &x));
+                let [one, other] = [0, 1].map(|state| self.state(state, changes[state], &x));
                 let normal = self.across.t().dot(&(&other.1 - &one.1));
                 let force = &one.1 * (1.0 - share) + &other.1 * share;
                 let force = self.across.t().dot(&force);
@@ -366,6 +382,7 @@ mod tests {
             ],
             way: array![-0.103, -0.043, 0.197],
             change: array![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0153]],
+            beyond: None,
             coordinates: Array2::eye(3),
             limits: vec![
                 [-1.86, f64::INFINITY],
@@ -382,14 +399,14 @@ mod tests {
         let seam = seam();
         assert!((seam.third.change - 0.0153).abs() < 1e-12);
         let x = array![0.11, -0.07, 0.23];
-        for (state, share) in [(0, 1.0), (1, -1.0), (0, 0.0)] {
-            let (_, force, second) = seam.state(state, share, &x);
+        for (state, change) in [(0, 0.0153), (1, -0.0153), (0, 0.0)] {
+            let (_, force, second) = seam.state(state, change, &x);
             for i in 0..3 {
                 let h = 1e-4;
                 let [up, down] = [h, -h].map(|step| {
                     let mut moved = x.clone();
                     moved[i] += step;
-                    seam.state(state, share, &moved)
+                    seam.state(state, change, &moved)
                 });
                 assert!((force[i] - (up.0 - down.0) / (2.0 * h)).abs() < 1e-9);
                 for j in 0..3 {
@@ -407,6 +424,38 @@ mod tests {
         assert!(seam.at(beta, None).ln_error.unwrap() > 0.01);
         seam.third.change = 0.0;
         assert_eq!(seam.at(beta, None).ln_error, Some(0.0));
+    }
+
+    #[test]
+    fn the_surface_that_explains_more_of_the_minimum_gives_the_error() {
+        let error = |change, beyond| {
+            let mut seam = seam();
+            (seam.third.change, seam.third.beyond) = (change, beyond);
+            seam.at(5000.0, None).ln_error.unwrap()
+        };
+        let small = error(0.0153, None);
+        assert!(small < error(0.03, None));
+        assert_eq!(error(0.03, Some(0.0153)), small);
+        assert_eq!(error(0.0153, Some(0.03)), small);
+        assert_eq!(error(0.0153, Some(0.0)), 0.0);
+    }
+
+    #[test]
+    fn a_third_order_without_a_finite_width_gives_no_error() {
+        let mut seam = seam();
+        let mut unknown = 0;
+        for change in (-2..10).map(|k| 10.0_f64.powi(k)) {
+            for change in [change, -change] {
+                seam.third.change = change;
+                let width = seam.at(5000.0, Some(0.07));
+                assert!(width.ln_error.is_none_or(f64::is_finite), "{change}");
+                if width.ln_error.is_none() {
+                    assert!(width.is_flat());
+                    unknown += 1;
+                }
+            }
+        }
+        assert!(unknown > 0);
     }
 
     #[test]

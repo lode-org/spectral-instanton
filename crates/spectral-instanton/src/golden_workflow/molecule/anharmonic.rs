@@ -18,13 +18,20 @@
 //! crossing that is not there. `z` is constant in time, because the difference is zero in its mean
 //! over the path and not at each moment. See [`Seam`].
 //!
+//! In a well with a flat part the first order can be half of the whole change. What the levels
+//! along single vibrations add to it is in the error too, see [`levels`].
+//!
 //! The difference is no correction of the rate, because the path between the two has a part of its
 //! own. It is put into the error. The derivatives come from gradients of the engines and are the
 //! same at every temperature. A direction that turns the molecule takes none, because the energy
-//! does not change with the turn.
+//! does not change with the turn. The energies along the vibrations go further at a higher
+//! temperature.
 
 use ndarray::Array2;
 
+mod levels;
+
+use self::levels::{Added, Curve, Ground};
 use super::super::reach::Vibrations;
 use super::*;
 use crate::anharmonic::{generators, noise_bar, Generator, NOISE_DRAWS};
@@ -95,6 +102,40 @@ impl AnharmonicShare {
 struct Around {
     calm: Expansion,
     noisy: Vec<Expansion>,
+    curves: Vec<Curve>,
+    start: Vec<f64>,
+    masses: Vec<f64>,
+    /// How many of the two surfaces there are here, and the share of each in their mean.
+    states: usize,
+    shares: [f64; 2],
+    /// Energy of the engines at the start.
+    rest: f64,
+}
+
+impl Around {
+    fn added(&self, beta: f64, engines: &Engines, cost: &mut Cost) -> Result<Added, SiError> {
+        let ground = Ground {
+            engines: &engines.states[..self.states],
+            start: &self.start,
+            masses: &self.masses,
+            shares: self.shares,
+            rest: self.rest,
+            noise: engines.noise_of_an_evaluation(),
+        };
+        levels::added(&self.curves, beta, &ground, cost)
+    }
+}
+
+impl Engines {
+    /// Noise of an energy and of a component of a force of each surface.
+    fn noise_of_an_evaluation(&self) -> [[f64; 2]; 2] {
+        match &self.noise {
+            Ok(Some(noise)) => [&noise.minimum, &noise.path[1]]
+                .map(|noise| [noise.of_an_energy(), noise.of_a_force()]),
+            // Without a known noise the row has no error anyway.
+            _ => [[0.0; 2]; 2],
+        }
+    }
 }
 
 /// The surfaces around the minimum and around the lowest point of the crossing.
@@ -111,8 +152,14 @@ fn changed(from: &Expansion, to: &Expansion, beta: f64, way: Way) -> Result<Part
 }
 
 impl Anharmonic {
-    fn share(&self, beta: f64) -> Result<AnharmonicShare, SiError> {
+    fn share(
+        &self,
+        beta: f64,
+        engines: &Engines,
+        cost: &mut Cost,
+    ) -> Result<AnharmonicShare, SiError> {
         let mut log_error = 0.0_f64;
+        let at_minimum = self.minimum.added(beta, engines, cost)?;
         for crossing in &self.crossings {
             let change = |way| changed(&self.minimum.calm, &crossing.calm, beta, way);
             let [mean, single] = [change(Way::Mean)?, change(Way::Single)?];
@@ -124,8 +171,14 @@ impl Anharmonic {
             for (moved, (from, to)) in moved.iter_mut().zip(draws) {
                 *moved = exact_sum_f64(&changed(from, to, beta, Way::Mean)?) - whole;
             }
-            let share = whole.abs().max(0.5 * exact_sum_f64(&mean.map(f64::abs)));
-            log_error = log_error.max(share + open + noise_bar(&moved));
+            let at_crossing = crossing.added(beta, engines, cost)?;
+            let levels = at_minimum.log - at_crossing.log;
+            let sizes = exact_sum_f64(&mean.map(f64::abs)) + levels.abs();
+            // The levels never make the error smaller.
+            let share = whole.abs().max((whole + levels).abs()).max(0.5 * sizes);
+            let of_levels =
+                noise_bar(&[(at_minimum.noise + at_crossing.noise).sqrt(); NOISE_DRAWS]);
+            log_error = log_error.max(share + open + noise_bar(&moved) + of_levels);
         }
         if !log_error.is_finite() {
             return Err(SiError::runtime("the derivatives have no finite sum"));
@@ -710,17 +763,13 @@ impl Molecule {
         let look = || self.expansions(engines, cost);
         let known = engines.anharmonic.get_or_init(look);
         Some(match known {
-            Ok(known) => known.share(beta),
+            Ok(known) => known.share(beta, engines, cost),
             Err(error) => Err(error.clone()),
         })
     }
 
     fn expansions(&self, engines: &Engines, cost: &mut Cost) -> Result<Anharmonic, SiError> {
-        let noise = match &engines.noise {
-            Ok(Some(noise)) => [noise.minimum.of_a_force(), noise.path[1].of_a_force()],
-            // Without a known noise the row has no error anyway.
-            _ => [0.0; 2],
-        };
+        let noise = engines.noise_of_an_evaluation().map(|[_, force]| force);
         let mut around = |x: &[f64], masses: &[f64], states: &[State], shares: [f64; 2]| {
             let surfaces = |_: &[f64]| Ok(states.to_vec());
             let vibrations = Vibrations::new(x, masses, &surfaces)?;
@@ -812,7 +861,19 @@ impl Molecule {
                     curved(again(shares, &hessian, draw, &known)?, draw, &known)
                 })
                 .collect::<Result<Vec<_>, SiError>>()?;
-            Ok::<_, SiError>(Around { calm, noisy })
+            let normal = (states.len() > 1).then(|| mixed(&rest, GAP, &mut None));
+            let energies = states.iter().zip(shares);
+            let energies = energies.map(|(state, share)| share * state.energy);
+            Ok::<_, SiError>(Around {
+                curves: Curve::all(&calm, modes, normal.as_deref()),
+                calm,
+                noisy,
+                start: x.to_vec(),
+                masses: masses.to_vec(),
+                states: states.len(),
+                shares,
+                rest: engines.zero + energies.sum::<f64>(),
+            })
         };
         let masses = coordinate_masses(&self.masses_amu);
         let reactant = std::slice::from_ref(&self.reactant);
@@ -1072,11 +1133,20 @@ mod tests {
         let mut cost = Cost::default();
         let beta = 1.0 / (KB_HARTREE * 300.0);
         let share = molecule.anharmonic_share(beta, &mut cost).unwrap().unwrap();
-        // Three vibrations at the minimum, and two on both states in the crossing.
-        assert_eq!(cost.gradients, 4 * 6 + 2 * 4 * 3);
+        // The derivatives of three vibrations at the minimum, and of two on both states in the
+        // crossing. The bond with hydrogen alone needs its levels.
+        let derivatives = 4 * 6 + 2 * 4 * 3;
+        let first = cost.gradients;
+        assert!(
+            (derivatives + 10..derivatives + 30).contains(&first),
+            "{first}"
+        );
         let again = molecule.anharmonic_share(0.5 * beta, &mut cost).unwrap();
         assert!(again.unwrap().log_error != share.log_error);
-        assert_eq!(cost.gradients, 48);
+        assert!(cost.gradients - first < 10, "{}", cost.gradients - first);
+        let (last, before) = (cost.gradients, share.log_error);
+        let same = molecule.anharmonic_share(beta, &mut cost).unwrap().unwrap();
+        assert_eq!((cost.gradients, same.log_error), (last, before));
         // The bond with hydrogen is the direction of the hop, and nothing cancels its part.
         assert!(share.log_error > 0.01, "{share:?}");
         let row = molecule.thermal_row(300.0, 10.0 * INVERSE_CM);

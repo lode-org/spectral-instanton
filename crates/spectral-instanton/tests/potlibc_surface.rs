@@ -408,6 +408,76 @@ fn a_soft_direction_is_integrated_where_its_motion_is_not_harmonic() {
     }
 }
 
+/// Where rates of one saddle at several temperatures contradict each other. They fall
+/// where a colder one is below a warmer one by more than both bars. They jump where one
+/// lies further than its bar from the polynomial in `1/T` through the nearest one on
+/// either side and up to two more.
+fn contradictions(rates: &[[f64; 3]]) -> Vec<String> {
+    let mut rates = rates.to_vec();
+    rates.sort_by(|a, b| b[0].total_cmp(&a[0]));
+    let mut found = Vec::new();
+    for (i, &[at, rate, bar]) in rates.iter().enumerate() {
+        for [colder, lower, other] in &rates[i + 1..] {
+            if rate - lower > bar + other {
+                found.push(format!("{at} K falls to {colder} K"));
+            }
+        }
+        if i == 0 || i + 1 == rates.len() {
+            continue;
+        }
+        let away = |k: &usize| (1.0 / rates[*k][0] - 1.0 / at).abs();
+        let mut more: Vec<usize> = (0..rates.len()).filter(|k| k.abs_diff(i) > 1).collect();
+        more.sort_by(|a, b| away(a).total_cmp(&away(b)));
+        let near = [i - 1, i + 1].into_iter().chain(more.into_iter().take(2));
+        let near: Vec<[f64; 2]> = near.map(|k| [1.0 / rates[k][0], rates[k][1]]).collect();
+        let curve = near.iter().enumerate().map(|(k, [x, value])| {
+            let others = near.iter().enumerate().filter(|(other, _)| *other != k);
+            value
+                * others
+                    .map(|(_, [y, _])| (1.0 / at - y) / (x - y))
+                    .product::<f64>()
+        });
+        if (curve.sum::<f64>() - rate).abs() > bar {
+            found.push(format!("{at} K jumps"));
+        }
+    }
+    found
+}
+
+#[test]
+fn integrated_rates_of_one_saddle_do_not_contradict_each_other() {
+    let options = "temperatures = [190.0, 170.0, 150.0, 130.0]";
+    let rows = rows(&soft_saddle("stiff-saddle", "several", options, ""));
+    let of = |row: &serde_json::Value, path: &str| row.pointer(path).unwrap().as_f64().unwrap();
+    let mut rates: Vec<[f64; 3]> = (rows.iter())
+        .map(|row| {
+            assert_eq!(row["status"], "ok", "{row}");
+            assert_eq!(row["soft_direction"]["integrated"], true, "{row}");
+            [
+                "/temperature_k",
+                "/recommended/ln_kappa",
+                "/recommended/bar",
+            ]
+            .map(|path| of(row, path))
+        })
+        .collect();
+    assert_eq!(contradictions(&rates), Vec::<String>::new());
+    rates[1][1] += 4.0;
+    assert!(contradictions(&rates).len() > 1);
+}
+
+/// A hole of the surface beside the path. A step from one place to the next can pass over
+/// it, and the integral then has a potential between them that is not there.
+#[test]
+fn a_second_valley_beside_the_orbit_is_not_passed_over() {
+    let options = "temperatures = [190.0, 170.0, 150.0, 130.0]";
+    for row in rows(&soft_saddle("second-valley", "several", options, "")) {
+        assert_eq!(row["status"], "uncertain", "{row}");
+        let bar = row["recommended"]["bar"].as_f64().expect("bar");
+        assert!(bar > 0.0, "{row}");
+    }
+}
+
 #[test]
 fn the_text_names_the_integral_over_a_direction_and_no_noise_as_the_reason_of_a_missed_target() {
     let config = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("potlibc-stiff-saddle/text.toml");

@@ -3241,7 +3241,8 @@ about $-\varepsilon\beta\hbar\omega/4$ for a small $\varepsilon$ and a large $\b
 - *A curvature with corners is not tested.* In 135 models whose curvature across the path has two corners the determinant did not converge, so no row was integrated. In 26 of them the uniform rate was recommended alone, and the exact rate was outside its bar in 18. All 26 are =uncertain= now, also the 8 that were right.
 - From a =ratio= of 0.3 on nothing is measured, and such rates can miss their bar too. In these models more than half of them did.
 - A direction that leads over a ridge to the mirror image of a bent orbit, and one that turns along the path, have no integral. See [[file:output.org][=soft_direction=]].
-- Of 600 rates on published surfaces of molecules none got the integral. 8 are =uncertain= because of a ridge beside the orbit, 6 of them at one saddle.
+- Of 600 rates on published surfaces of molecules none got the integral. 12 are =uncertain= because of a ridge beside the orbit, 7 of them at one saddle and 5 at another. 9 more are =uncertain= because the ring beside the orbit ends before the action shows whether another valley follows. The integral can still be missing a valley that nothing on the way to it announces. A search to the end of the integral found none in the rows that are =ok=.
+- *Rates of one saddle at several temperatures can contradict each other at the =ratio= of 0.3.* The 140 models were run at five temperatures each. No integrated rate was below a warmer one by more than both bars, and one of 635 was further than its bar from the curve through its neighbours. That one is beside a row with a =ratio= of 0.002. In 24 models an integrated rate contradicts a warmer one with a =ratio= above 0.3, which has a narrow bar and no integral. The contradiction does not say which of the rows is wrong.
 
 * The rate integrated over an internal rotation
 - One rotation is integrated, and you name its atoms. The program does not look for soft rotations: a small =action_range= tells you that the one you named is soft, and nothing warns you about one that you did not name.
@@ -3602,7 +3603,7 @@ The first two places on each side decide whether the integral is needed. For the
 
 *What the motion does to the orbit.* A direction whose motion takes energy from the barrier makes the orbit give way. The uniform rate has this to second order. The plain rate and the integral do not, so with =uniform = false= its size is in the bar and not in the rate.
 
-*Where there is no integral.* A direction that leads over a ridge to another orbit is left out, because its integral would hold part of the rate of that other orbit. The ridge shows when the action falls again by more than 0.05 behind its largest value.
+*Where there is no integral.* A direction that leads over a ridge to another orbit is left out, because its integral would hold part of the rate of that other orbit. The ridge shows when the action falls again by more than 0.05 behind its largest value. Every place is checked for that, also those that are added between two others.
 
 * An orbit that straightens
 A bent molecule has three rotations and a straight one has two, with one vibration more. Where the orbit has another shape than the saddle, each has its own rotations and vibrations in the rate, and the ratio of the rotational partition functions keeps a factor $\sqrt{2\pi/\beta}$ or its inverse.
@@ -4316,6 +4317,8 @@ Without the integral the rate stays, and one and a half times the sizes of both 
 A direction can also turn along the path, as where it bends one bond at one end of the orbit and another bond at the other end. No single coordinate holds it then, and there is no integral. The places still say how far the motion is from harmonic, so its size goes into the bar.
 
 *A bent orbit has no such integral.* There the soft direction leads over a ridge to the mirror image of the orbit, and an integral from one orbit would count a part of the other. The command recognizes it by the action, which rises along the direction and then falls again by more than 0.05. The rate is left alone, and =refusal= says so. The size in the bar goes to the top of the ridge and does not have what lies behind it, so such a row is always =uncertain=.
+
+*A second valley beside the orbit has to show itself.* It lies between two places or behind the last one, and the command looks for it in three ways. A step to a new place that is more than 1.3 times the one before counts only when the action in its middle agrees with the curve between its ends to 0.25. Where the slope of the action stops rising, the search goes on to the end of the integral. Where the ring ends there, or before the integrand has fallen by $e^{1.25}$, =shift= is null and the row is =uncertain=.
 
 *Close to the temperature where the orbit splits there may be no integral.* The direction has a curvature of about zero there. The ring of the orbit is relaxed before the command decides, and can still be unstable against the direction where the orbit is just stable. =ratio= is then zero or below, =refusal= says so, and the row is =uncertain=.
 

@@ -257,7 +257,7 @@ The first two places on each side decide whether the integral is needed. For the
 
 *What the motion does to the orbit.* A direction whose motion takes energy from the barrier makes the orbit give way. The uniform rate has this to second order. The plain rate and the integral do not, so with =uniform = false= its size is in the bar and not in the rate.
 
-*Where there is no integral.* A direction that leads over a ridge to another orbit is left out, because its integral would hold part of the rate of that other orbit. The ridge shows when the action falls again by more than 0.05 behind its largest value.
+*Where there is no integral.* A direction that leads over a ridge to another orbit is left out, because its integral would hold part of the rate of that other orbit. The ridge shows when the action falls again by more than 0.05 behind its largest value. Every place is checked for that, also those that are added between two others.
 
 * An orbit that straightens
 A bent molecule has three rotations and a straight one has two, with one vibration more. Where the orbit has another shape than the saddle, each has its own rotations and vibrations in the rate, and the ratio of the rotational partition functions keeps a factor $\sqrt{2\pi/\beta}$ or its inverse.

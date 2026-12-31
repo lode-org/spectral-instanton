@@ -43,6 +43,8 @@ const FIRST: f64 = 0.5;
 const LEAST: f64 = 0.1;
 /// Fall of the logarithm of the integrand at the second place.
 const SECOND: f64 = 2.5;
+/// The least that it has to have fallen at the last place for the change to be known.
+const LEAST_SECOND: f64 = 1.25;
 /// Fall from one place of the integral to the next, and the most that is left so.
 const STEP: f64 = 1.5;
 const GAP: f64 = 2.5;
@@ -59,6 +61,15 @@ const PLACES: usize = 14;
 const LOSSES: usize = 3;
 /// Fall of the action behind a ridge that shows another orbit.
 const RIDGE: f64 = 0.05;
+/// Step, over the one before it, from which a place in its middle has to agree with the
+/// curve between its ends, and the most that the action there may differ from it. A
+/// longer step can pass over a whole valley. From the first place to the second it is
+/// 1.24 for a harmonic motion.
+const WIDE: f64 = 1.3;
+const AGREES: f64 = 0.25;
+/// Curvature of the action over the last step, over the one from the orbit to the first
+/// place, below which the action can be on its way to the top of a ridge.
+const BENDS_OVER: f64 = 0.25;
 /// Fewest beads. With 12 the change was off by up to 0.13 on the models.
 const BEADS: usize = 16;
 /// The smaller ring, whose change shows the error of the number of beads.
@@ -133,9 +144,23 @@ struct Place {
     /// Derivative of the action along `r`.
     slope: f64,
     moved: Vec<f64>,
+    /// The step to it was wide, and no place in between has agreed with the curve yet.
+    open: bool,
 }
 
 impl Place {
+    fn orbit() -> Self {
+        Self {
+            r: 0.0,
+            z: 0.0,
+            action: 0.0,
+            prefactor: 0.0,
+            slope: 0.0,
+            moved: Vec::new(),
+            open: false,
+        }
+    }
+
     fn fall(&self) -> f64 {
         self.action - self.prefactor
     }
@@ -149,6 +174,13 @@ impl Place {
     }
 }
 
+/// The cubic with these values and slopes at the ends of a step, at the part `t` of it.
+fn cubic(from: (f64, f64), to: (f64, f64), wide: f64, t: f64) -> f64 {
+    let rest = 1.0 - t;
+    let ends = from.0 * (1.0 + 2.0 * t) * rest * rest + to.0 * (3.0 - 2.0 * t) * t * t;
+    ends + wide * (from.1 * t * rest * rest - to.1 * t * t * rest)
+}
+
 /// The places with more of them in between. The slopes are known for the action, and a
 /// spline without them is off by more where the action bends up steeply.
 fn between(places: &[&Place]) -> Result<Vec<Place>, SiError> {
@@ -159,19 +191,14 @@ fn between(places: &[&Place]) -> Result<Vec<Place>, SiError> {
         let wide = pair[1].z - pair[0].z;
         for i in 1..PARTS {
             let t = i as f64 / PARTS as f64;
-            let rest = 1.0 - t;
             let z = pair[0].z + t * wide;
-            let ends = pair[0].action * (1.0 + 2.0 * t) * rest * rest
-                + pair[1].action * (3.0 - 2.0 * t) * t * t;
-            let slopes =
-                pair[0].slope_of_z() * t * rest * rest - pair[1].slope_of_z() * t * t * rest;
+            let [from, to] = [0, 1].map(|i| (pair[i].action, pair[i].slope_of_z()));
             out.push(Place {
                 r: z.abs(),
                 z,
-                action: ends + wide * slopes,
+                action: cubic(from, to, wide, t),
                 prefactor: others.eval(z).0,
-                slope: 0.0,
-                moved: Vec::new(),
+                ..Place::orbit()
             });
         }
         out.push(pair[1].clone());
@@ -542,13 +569,68 @@ impl Way {
         last.r + step.clamp(0.2 * wide, 2.0 * wide)
     }
 
-    /// Highest action up to the last place less the one there.
-    fn below_the_ridge(&self) -> f64 {
-        let top = self
-            .places
-            .iter()
-            .fold(0.0_f64, |top, place| top.max(place.action));
-        self.places.last().map_or(0.0, |place| top - place.action)
+    /// How many places lead up to the top of a ridge, where the action falls behind one.
+    fn up_to_the_ridge(&self) -> Option<usize> {
+        let (mut top, mut count) = (0.0, 0);
+        for (i, place) in self.places.iter().enumerate() {
+            if place.action > top {
+                (top, count) = (place.action, i + 1);
+            } else if top - place.action > RIDGE {
+                return Some(count);
+            }
+        }
+        None
+    }
+
+    fn step_before(&self, i: usize) -> f64 {
+        self.places[i].r - i.checked_sub(1).map_or(0.0, |i| self.places[i].r)
+    }
+
+    /// Action on the curve from the place before `i` to it.
+    fn curve(&self, i: usize, t: f64) -> f64 {
+        let from = i.checked_sub(1).map_or((0.0, 0.0), |i| {
+            (self.places[i].action, self.places[i].slope)
+        });
+        let to = (self.places[i].action, self.places[i].slope);
+        cubic(from, to, self.step_before(i), t)
+    }
+
+    /// Whether the action from the place before `i` to it is still a guess: over a wide
+    /// step, and where the slopes at its ends make the curve fall as behind a ridge.
+    fn is_open(&self, i: usize) -> bool {
+        let mut top = (self.places[..i].iter()).fold(0.0_f64, |top, place| top.max(place.action));
+        self.places[i].open
+            || (1..PARTS).any(|part| {
+                let action = self.curve(i, part as f64 / PARTS as f64);
+                top = top.max(action);
+                top - action > RIDGE
+            })
+    }
+
+    /// Whether the integrand is lower at the last place than at the orbit. Else what lies
+    /// behind it can be as large as all that is known.
+    fn has_fallen(&self) -> bool {
+        self.last().1 >= LEAST_SECOND
+    }
+
+    /// Whether the slope of the action comes to its largest value, as before a ridge.
+    fn bends_over(&self) -> bool {
+        let [.., before, last] = self.places.as_slice() else {
+            return true;
+        };
+        let first = &self.places[0];
+        let curvature = (last.slope - before.slope) / (last.r - before.r);
+        curvature < BENDS_OVER * first.slope / first.r
+    }
+
+    /// Whether nothing speaks for another orbit between the places or behind the last one.
+    fn is_known(&self) -> bool {
+        let far = self.last().1 >= LEAST_END;
+        self.has_fallen() && !self.has_open() && (far || !self.bends_over())
+    }
+
+    fn has_open(&self) -> bool {
+        (0..self.places.len()).any(|i| self.is_open(i))
     }
 }
 
@@ -598,6 +680,7 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
             prefactor: weight.log_prefactor - centre.log_prefactor,
             slope: side.held.slope,
             moved: self.bent.moved(side),
+            open: false,
         })
     }
 
@@ -616,7 +699,10 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
                     way.before = start;
                     way.side = side;
                     way.places.push(place);
-                    if way.below_the_ridge() > RIDGE {
+                    let last = way.places.len() - 1;
+                    way.places[last].open =
+                        last > 0 && way.step_before(last) > WIDE * way.step_before(last - 1);
+                    if way.up_to_the_ridge().is_some() {
                         way.end = Some(Halt::Ridge);
                     } else if way.last().1 >= END {
                         way.end = Some(Halt::Done);
@@ -644,8 +730,9 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
         }
     }
 
-    /// Places between the last two while the integrand falls too far from one to
-    /// the next. Those that are not needed behind the end only bend the potential.
+    /// Places between two of them while the integrand falls too far from one to the
+    /// next or the action between them is a guess. Those that are not needed behind the
+    /// end only bend the potential.
     fn refine(&mut self, way: usize) -> Result<(), SiError> {
         let before = self.ways[way].before.clone();
         for _ in 0..MIDDLES {
@@ -655,7 +742,8 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
             };
             let gap = (0..places.len()).find(|&i| {
                 let before = known(0.0, i.checked_sub(1).map(|i| &places[i]));
-                places[i].fall() - before.1 > if i == 0 { FIRST_GAP } else { GAP }
+                let most = if i == 0 { FIRST_GAP } else { GAP };
+                places[i].fall() - before.1 > most || self.ways[way].is_open(i)
             });
             let Some(i) = gap else {
                 break;
@@ -663,7 +751,17 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
             let from = known(0.0, i.checked_sub(1).map(|i| &places[i])).0;
             let middle = 0.5 * (from + places[i].r);
             match self.place(&mut before.clone(), middle, None) {
-                Ok(place) => self.ways[way].places.insert(i, place),
+                Ok(mut place) => {
+                    let way = &mut self.ways[way];
+                    let agrees = (place.action - way.curve(i, 0.5)).abs() <= AGREES;
+                    place.open = way.places[i].open && !agrees;
+                    way.places[i].open = place.open;
+                    way.places.insert(i, place);
+                    if way.up_to_the_ridge().is_some() {
+                        way.end = Some(Halt::Ridge);
+                        return Ok(());
+                    }
+                }
                 Err(Stop::Error(error)) => return Err(error),
                 Err(Stop::Lost { .. }) => break,
             }
@@ -679,22 +777,10 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
     /// other place is left out with `few`.
     fn change(&self, whole: bool, few: bool) -> Result<Option<Change>, SiError> {
         let ridge = self.has_ridge();
-        let orbit = Place {
-            r: 0.0,
-            z: 0.0,
-            action: 0.0,
-            prefactor: 0.0,
-            slope: 0.0,
-            moved: Vec::new(),
-        };
+        let orbit = Place::orbit();
         let mut places = vec![&orbit];
         for way in &self.ways {
-            let mut last = way.places.len();
-            if matches!(way.end, Some(Halt::Ridge)) {
-                let top =
-                    |a: &usize, b: &usize| way.places[*a].action.total_cmp(&way.places[*b].action);
-                last = (0..last).max_by(top).map_or(0, |top| top + 1);
-            }
+            let last = way.up_to_the_ridge().unwrap_or(way.places.len());
             let kept = way.places[..last].iter().enumerate();
             let kept = kept.filter(|(i, _)| !few || (last - 1 - i) % 2 == 0);
             places.extend(kept.map(|(_, place)| place));
@@ -714,10 +800,19 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
         (self.ways.iter()).any(|way| matches!(way.end, Some(Halt::Ridge)))
     }
 
+    fn has_open(&self) -> bool {
+        self.ways.iter().any(Way::has_open)
+    }
+
     fn refusal(&self) -> Option<String> {
         if self.has_ridge() {
             let reason = "the action goes over a ridge beside the orbit and falls again, so \
                           another orbit lies there";
+            return Some(reason.to_string());
+        }
+        if self.has_open() {
+            let reason = "the places beside the orbit do not settle the action between them, so \
+                          another orbit can lie there";
             return Some(reason.to_string());
         }
         let short = |way: &Way| way.last().1 < LEAST_END;
@@ -900,10 +995,13 @@ fn measure<P: Pes>(
             let fall = (SECOND - valley.ways[way].last().1).max(0.5);
             let r = valley.ways[way].next(fall);
             valley.go(way, r, None)?;
+            if valley.ways[way].has_open() {
+                valley.refine(way)?;
+            }
         }
         found.shift = valley.change(false, false)?;
-        let ends = [0, 1].map(|way| valley.ways[way].end.is_none());
-        if ends == [true; 2] && found.shift.is_some_and(|shift| !shift.is_large()) {
+        let settled = (valley.ways.iter()).all(|way| way.end.is_none() && way.is_known());
+        if settled && found.shift.is_some_and(|shift| !shift.is_large()) {
             return Ok(());
         }
     }
@@ -948,6 +1046,11 @@ fn measure<P: Pes>(
             "the other motions beside it leave too few places for its potential"
         };
         found.refusal = Some(reason.to_string());
+    }
+    let known = valley.ways.iter().all(Way::is_known);
+    if !(found.ridge || known) {
+        found.shift = None;
+        return Ok(());
     }
     let size = valley.change(false, false)?;
     // What the look has said of a ridge goes past its top.
@@ -995,14 +1098,7 @@ fn error_of_beads<P: Pes>(
     if coarse.ways.iter().any(|way| way.places.len() != 2) {
         return Ok(None);
     }
-    let orbit = Place {
-        r: 0.0,
-        z: 0.0,
-        action: 0.0,
-        prefactor: 0.0,
-        slope: 0.0,
-        moved: Vec::new(),
-    };
+    let orbit = Place::orbit();
     let mut places: Vec<&Place> = fine.iter().chain([&orbit]).collect();
     places.sort_by(|a, b| a.z.total_cmp(&b.z));
     let change = shape
@@ -1065,7 +1161,7 @@ mod tests {
                     action: BETA * (0.5 * SQUARE * x * x + held * x.powi(4)),
                     prefactor: own(0.0) - own(x) - BETA * extra * x * x,
                     slope: slope * z.signum(),
-                    moved: Vec::new(),
+                    ..Place::orbit()
                 }
             })
             .collect();
@@ -1103,7 +1199,7 @@ mod tests {
             action: SQUARE * z * z,
             prefactor: 0.0,
             slope: 2.0 * SQUARE * z.abs(),
-            moved: Vec::new(),
+            ..Place::orbit()
         };
         let places = [-4.0, -2.0, 0.0, 2.0, 4.0].map(place);
         let places: Vec<&Place> = places.iter().collect();
@@ -1123,7 +1219,7 @@ mod tests {
                         action: 0.5 * z * z + held * z.powi(4),
                         prefactor: -extra * z * z,
                         slope: (z + 4.0 * held * z.powi(3)) * z.signum(),
-                        moved: Vec::new(),
+                        ..Place::orbit()
                     }
                 })
                 .collect();
@@ -1147,5 +1243,56 @@ mod tests {
         let curves = [1.0, 0.0, 0.8, 0.6, 0.3, 0.9];
         let shape = Shape::new(1.0, SQUARE, &curves, 2).expect("a shape");
         assert!(shape.amplitude.iter().all(|a| *a > 0.0));
+    }
+
+    /// A way with these distances, actions and slopes.
+    fn way(places: &[[f64; 3]]) -> Way {
+        let side = Side {
+            direction: [1.0, 0.0],
+            held: super::super::Held {
+                trail: vec![(0.0, Vec::new())],
+                slope: 0.0,
+            },
+            kept: None,
+        };
+        Way {
+            before: side.clone(),
+            side,
+            places: (places.iter())
+                .map(|&[r, action, slope]| Place {
+                    r,
+                    z: r,
+                    action,
+                    slope,
+                    ..Place::orbit()
+                })
+                .collect(),
+            losses: 0,
+            end: None,
+        }
+    }
+
+    #[test]
+    fn a_way_is_known_only_where_nothing_speaks_for_a_second_valley() {
+        let harmonic = [1.0, 2.0].map(|r| [r, 0.5 * r * r, r]);
+        assert!(way(&harmonic).is_known());
+        assert!(!way(&harmonic[..1]).is_known());
+        // The slope no longer rises, as below the top of a ridge.
+        let mut bent = harmonic;
+        bent[1] = [2.0, 1.6, 1.1];
+        assert!(way(&bent).bends_over() && !way(&bent).is_known());
+        // Far enough down, a valley behind the last place no longer counts.
+        let far = [[1.0, 0.5, 1.0], [2.0, 2.0, 2.0], [4.0, 6.0, 2.0]];
+        assert!(way(&far).is_known());
+        // A wide step that no place in its middle has confirmed.
+        let mut wide = way(&harmonic);
+        wide.places[1].open = true;
+        assert!(wide.has_open() && !wide.is_known());
+        // Both slopes lead into a ridge between the places, and the actions do not show it.
+        let hidden = way(&[[1.0, 0.5, 1.0], [2.0, 2.0, 6.0], [4.0, 3.0, 6.0]]);
+        assert!(!hidden.places[2].open && hidden.is_open(2));
+        // Neither place behind the top is much lower than the one before it.
+        let ridge = way(&[[1.0, 0.5, 1.0], [2.0, 1.0, -0.1], [3.0, 0.9, -0.1]]);
+        assert_eq!(ridge.up_to_the_ridge(), Some(2));
     }
 }

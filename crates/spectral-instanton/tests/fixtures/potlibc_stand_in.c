@@ -68,6 +68,7 @@ static const surface surfaces[] = {
     {"softens", 1, {1}},
     {"stiff-saddle", 1, {1}},
     {"creased-saddle", 1, {1}},
+    {"second-valley", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
     {"noisy", 1, {1}},
@@ -378,9 +379,11 @@ static double crease(const surface *s, const double *x)
 
 /* "stiff-saddle": a sech^2 barrier of opacity 18 at its crossover of 300 K. The mode along y is
  * softest beside the saddle, and a wall of y^4 keeps the path on y = 0. With a crease its
- * stiffness has two corners on one side, and the determinant does not converge there. */
-static void stiff_saddle(const double *x, double *energy, double *g1, double *h2, int creased)
+ * stiffness has two corners on one side, and the determinant does not converge there. In
+ * "second-valley" a hole of the surface along y gives the orbit another one beside it. */
+static void stiff_saddle(const surface *s, const double *x, double *energy, double *g1, double *h2)
 {
+    int creased = is(s, "creased-saddle");
     double top = 18.0 * kelvin * 300.0, a = sqrt(2.0 * top / mass) / (2.0 * acos(-1.0) * kelvin * 300.0);
     double t = tanh(x[0] / a), c = 1.0 - t * t, y = x[1], rigid = 0.012, held = 0.005;
     double c1 = -2.0 * t * c / a, c2 = (4.0 - 6.0 * c) * c / (a * a);
@@ -403,6 +406,12 @@ static void stiff_saddle(const double *x, double *energy, double *g1, double *h2
             h2[1] += slope * y;
             h2[2] += slope * u;
         }
+    }
+    if (is(s, "second-valley")) {
+        double wide = 0.1, u = (y - 0.7) / wide, well = -0.001 * exp(-0.5 * u * u);
+        *energy += well;
+        g1[1] -= well * u / wide;
+        h2[2] += well * (u * u - 1.0) / (wide * wide);
     }
 }
 
@@ -451,10 +460,9 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
         *energy = turn(x, crease(s, x), force);
         return SUCCESS;
     }
-    int creased = is(s, "creased-saddle");
-    if (creased || is(s, "stiff-saddle")) {
+    if (is(s, "stiff-saddle") || is(s, "creased-saddle") || is(s, "second-valley")) {
         double g1[3], h2[3];
-        stiff_saddle(x, energy, g1, h2, creased);
+        stiff_saddle(s, x, energy, g1, h2);
         for (int k = 0; k < 3; ++k) {
             force[k] = -g1[k];
         }
@@ -523,10 +531,9 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
         }
         return SUCCESS;
     }
-    int creased = is(s, "creased-saddle");
-    if (creased || is(s, "stiff-saddle")) {
+    if (is(s, "stiff-saddle") || is(s, "creased-saddle") || is(s, "second-valley")) {
         double energy, g1[3], h2[3];
-        stiff_saddle(x, &energy, g1, h2, creased);
+        stiff_saddle(s, x, &energy, g1, h2);
         product[0] = h2[0] * v[0] + h2[1] * v[1];
         product[1] = h2[1] * v[0] + h2[2] * v[1];
         product[2] = across * v[2];

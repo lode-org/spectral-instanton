@@ -243,7 +243,9 @@ modes. That quarter is a rounded guess.
 No term of this order measures the next one. The report gives the size of the
 largest part as `next_order`, an estimate. The correction stands in fields of its
 own, and the recommended rate does not contain it. The bar of the recommended rate is
-at least as large as the correction and as \(\Gamma\) of the reactants. Where the
+at least 1.25 times the correction, and at least \(\Gamma\) of the reactants. That
+rate leaves out the orders after the first too: on models with an exact rate they
+made what is missing up to 1.1 times the correction. Where the
 orbits give no correction, \(\Gamma\) of the orbit nearest in temperature takes its
 place. The report leaves the corrected \(\ln\kappa\) out where the numerical error is above 0.1, or where one of
 these sizes is above 0.5:

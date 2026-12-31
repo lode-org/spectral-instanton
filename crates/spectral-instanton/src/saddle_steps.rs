@@ -11,7 +11,9 @@
 //! next, and the second grows by 16.
 
 use crate::cbe::{saddle_log_2sinh, SaddleModes};
+use crate::forcegate::LARGEST_ENERGY_JUMP;
 use crate::linalg;
+use crate::pes::ForceDifference;
 use crate::spectral::log_two_sinh;
 use crate::workflow::fourth_order;
 use crate::{Pes, SiError};
@@ -23,6 +25,8 @@ const FIRST: [f64; 3] = [1.0, 2.0, 4.0];
 const LONGER: [f64; 3] = [8.0, 16.0, 32.0];
 /// What twice the step multiplies the error of a product by.
 const GROWTH: f64 = 16.0;
+/// The same for [`ForceDifference::misfit`].
+const MISFIT_GROWTH: f64 = 8.0;
 /// Variance of the difference of two products next to each other, by that of the first one,
 /// where each force has noise of its own. The two have the forces of one step in common:
 /// `(4² + 5²/2² + 1/4²) / (4² + 1/2²)`.
@@ -88,13 +92,14 @@ fn measured<P: Pes + ?Sized>(
     let mut differences = Vec::with_capacity(directions.len());
     let (mut change, mut apart) = (0.0, 0.0);
     for (v, before) in directions.iter().zip(&saddle.values) {
-        let first = ask(v, &FIRST)?;
+        let mut first = Vec::with_capacity(FIRST.len() + LONGER.len());
+        take_fitting(&mut first, ask(v, &FIRST)?);
         let [near, middle, far] = &first[..] else {
             return Ok(None);
         };
         if *before > 0.0 {
-            let here = dot(v, &fourth_order(near, middle));
-            let longer = dot(v, &fourth_order(middle, far));
+            let here = dot(v, &fourth_order(&near.product, &middle.product));
+            let longer = dot(v, &fourth_order(&middle.product, &far.product));
             if here <= 0.0 || longer <= 0.0 {
                 // A soft mode whose sign the noise hides.
                 apart = f64::INFINITY;
@@ -113,12 +118,13 @@ fn measured<P: Pes + ?Sized>(
     for (v, mut all) in directions.iter().zip(differences) {
         for width in LONGER {
             // A geometry far out can be one that the engine does not get through.
-            match ask(v, &[width]) {
-                Ok(more) if !more.is_empty() => all.extend(more),
-                _ => break,
+            let more = ask(v, &[width]).unwrap_or_default();
+            if !take_fitting(&mut all, more) {
+                break;
             }
         }
-        chosen.push(choose(v, &all));
+        let products: Vec<Vec<f64>> = all.into_iter().map(|one| one.product).collect();
+        chosen.push(choose(v, &products));
     }
     let count = chosen.len();
     let mut projected = vec![0.0; count * count];
@@ -159,6 +165,24 @@ fn measured<P: Pes + ?Sized>(
         change,
         error,
     }))
+}
+
+/// Takes those of `found` that come before a jump of the energy to another electronic state, each
+/// with twice the step of the one before it. Whether there was one at all.
+///
+/// Far out the energy misses the integral of the forces on a smooth surface too. That is known
+/// from the difference before.
+fn take_fitting(all: &mut Vec<ForceDifference>, found: Vec<ForceDifference>) -> bool {
+    let before = all.len();
+    for one in found {
+        let smooth = all.last().map_or(0.0, |last| MISFIT_GROWTH * last.misfit);
+        let fits = (one.misfit - smooth).abs() <= LARGEST_ENERGY_JUMP;
+        if !fits {
+            break;
+        }
+        all.push(one);
+    }
+    all.len() > before
 }
 
 /// The product along `v` with the step where its noise and the error of the step together are
@@ -271,7 +295,7 @@ mod tests {
             x: &[f64],
             v: &[f64],
             widths: &[f64],
-        ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        ) -> Result<Option<Vec<ForceDifference>>, SiError> {
             if !self.differences {
                 return Ok(None);
             }
@@ -287,7 +311,11 @@ mod tests {
                 };
                 let (plus, minus) = (at(h), at(-h));
                 let both = plus.iter().zip(&minus);
-                Ok(both.map(|(a, b)| (a - b) / (2.0 * h) * length).collect())
+                Ok(ForceDifference {
+                    product: both.map(|(a, b)| (a - b) / (2.0 * h) * length).collect(),
+                    // As a stiff bond has it: too much for the third difference by itself.
+                    misfit: 10.0 * h.powi(3),
+                })
             };
             widths.iter().map(one).collect::<Result<_, _>>().map(Some)
         }
@@ -369,6 +397,25 @@ mod tests {
             assert!(gain > least, "{noise} {reach}: {gain}");
             assert!(held * 20 >= rows * 19, "{noise}: {held} of {rows}");
         }
+    }
+
+    /// The misfit of a smooth surface grows with the cube of the step, that of a jump does not.
+    #[test]
+    fn only_a_jump_of_the_energy_ends_the_steps() {
+        let of = |misfits: &[f64]| {
+            let found = misfits.iter().map(|misfit| ForceDifference {
+                product: vec![0.0],
+                misfit: *misfit,
+            });
+            let mut all = Vec::new();
+            let some = take_fitting(&mut all, found.collect());
+            assert_eq!(some, !all.is_empty());
+            all.len()
+        };
+        assert_eq!(of(&[1e-6, 8e-6, 6.4e-5, 5.12e-4, 4.096e-3]), 5);
+        assert_eq!(of(&[1e-6, 8e-6, 6.4e-5 + 0.2, 5.12e-4]), 2);
+        assert_eq!(of(&[0.2, 0.2, 0.2]), 0);
+        assert_eq!(of(&[1e-6, f64::NAN]), 1);
     }
 
     /// Noise that can be the whole curvature of a mode with every step leaves the sum alone.

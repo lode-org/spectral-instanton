@@ -472,7 +472,7 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
         x: &[f64],
         v: &[f64],
         widths: &[f64],
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
         self.inner.force_differences(x, v, widths)
     }
 

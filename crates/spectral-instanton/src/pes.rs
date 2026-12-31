@@ -135,6 +135,16 @@ pub struct PesDeriv {
     pub hessian: Option<Vec<f64>>,
 }
 
+/// One of [`Pes::force_differences`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForceDifference {
+    /// The product with the Hessian.
+    pub product: Vec<f64>,
+    /// How far the change of the energy between the two sides is from the integral of their
+    /// forces. It grows with the cube of the step where the surface is smooth.
+    pub misfit: f64,
+}
+
 /// Python `pes(xs, deriv)` with `xs` of shape `(n_geom, n_dof)` and `deriv` in {0, 1, 2}.
 ///
 /// A thread-local surface plugs in here. An rgpot CPMD evaluator and a gpridge
@@ -240,7 +250,8 @@ pub trait Pes {
 
     /// Products with the Hessian at `x` along `v` from the forces on both sides, one for each
     /// of `widths`: how many times the step of [`Self::product`] both are away from `x`. Their
-    /// error is of second order. There are fewer where the next one reaches too far.
+    /// error is of second order. There are fewer where the next one reaches too far. None is
+    /// checked for a jump of the energy, see [`ForceDifference::misfit`].
     ///
     /// `None` where products are not differences of forces with a step that the run chooses.
     fn force_differences(
@@ -248,7 +259,7 @@ pub trait Pes {
         x: &[f64],
         v: &[f64],
         widths: &[f64],
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<ForceDifference>>, SiError> {
         let _ = (x, v, widths);
         Ok(None)
     }
@@ -662,7 +673,7 @@ impl Pes for &mut (dyn Pes + '_) {
         x: &[f64],
         v: &[f64],
         widths: &[f64],
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<ForceDifference>>, SiError> {
         (**self).force_differences(x, v, widths)
     }
 
@@ -908,7 +919,7 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         x: &[f64],
         v: &[f64],
         widths: &[f64],
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<ForceDifference>>, SiError> {
         self.surface.force_differences(x, v, widths)
     }
 
@@ -1129,7 +1140,7 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
         x: &[f64],
         v: &[f64],
         widths: &[f64],
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<ForceDifference>>, SiError> {
         let found = self.surface.force_differences(x, v, widths);
         if !matches!(found, Ok(None)) {
             self.count(2 * widths.len(), 1);
@@ -2168,7 +2179,7 @@ mod tests {
             _: &[f64],
             _: &[f64],
             _: &[f64],
-        ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        ) -> Result<Option<Vec<ForceDifference>>, SiError> {
             self.hear("force_differences");
             Ok(None)
         }

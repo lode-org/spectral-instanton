@@ -426,7 +426,7 @@ impl Pes for Counted<'_> {
         x: &[f64],
         v: &[f64],
         widths: &[f64],
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
         self.pes.force_differences(x, v, widths)
     }
 

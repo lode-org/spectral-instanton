@@ -1395,7 +1395,7 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         x: &[f64],
         v: &[f64],
         widths: &[f64],
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
         (self.0.borrow_mut().surface).force_differences(x, v, widths)
     }
 

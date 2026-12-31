@@ -59,8 +59,10 @@ pub(crate) const WRONG_STATE: &str = "Either the surface goes over to another el
 const OTHER_STEPS: [f64; 3] = [0.9, 1.1, 0.8];
 
 type Lengthen = Box<dyn FnMut(&[f64], &[f64]) -> Result<bool, SiError> + Send>;
-type Differences =
-    Box<dyn FnMut(&[f64], &[f64], &[f64]) -> Result<Option<Vec<Vec<f64>>>, SiError> + Send>;
+type Differences = Box<
+    dyn FnMut(&[f64], &[f64], &[f64]) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError>
+        + Send,
+>;
 type OrbitCheck = Box<dyn FnMut(&dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> + Send>;
 
 fn geometry_key(x: &[f64]) -> Vec<u64> {
@@ -247,7 +249,13 @@ where
     /// Closure for [`Pes::force_differences`]. A later call replaces the one stored here.
     pub(crate) fn set_differences<H>(&mut self, differences: H)
     where
-        H: FnMut(&[f64], &[f64], &[f64]) -> Result<Option<Vec<Vec<f64>>>, SiError> + Send + 'static,
+        H: FnMut(
+                &[f64],
+                &[f64],
+                &[f64],
+            ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError>
+            + Send
+            + 'static,
     {
         self.differences = Some(Box::new(differences));
     }
@@ -535,7 +543,7 @@ where
         x: &[f64],
         v: &[f64],
         widths: &[f64],
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
         (self.differences.as_mut()).map_or(Ok(None), |differences| differences(x, v, widths))
     }
 

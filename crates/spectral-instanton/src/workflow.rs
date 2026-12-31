@@ -5715,14 +5715,14 @@ impl EngineSurface {
         Ok(worth_it && self.take_noise(size))
     }
 
-    /// See [`Pes::force_differences`]. They end before one that meets another electronic state.
+    /// See [`Pes::force_differences`].
     fn force_differences(
         &mut self,
         source: HvpSource,
         x: &[f64],
         v: &[f64],
         widths: &[f64],
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
         let norm = length(v);
         let step = source.step_bohr.filter(|_| {
             source.method == HvpMethod::FourCall && self.own_step && !self.jumped && norm > 0.0
@@ -5742,8 +5742,10 @@ impl EngineSurface {
         let answers = self.many(&points)?;
         let differences = (answers.chunks_exact(2).zip(&widths))
             .map(|(sides, width)| central_difference(&sides[0], &sides[1], &unit, *width))
-            .take_while(|one| energies_fit(std::slice::from_ref(one)))
-            .map(|(along, _)| along.iter().map(|value| value * norm).collect());
+            .map(|(along, misfit)| crate::pes::ForceDifference {
+                product: along.iter().map(|value| value * norm).collect(),
+                misfit,
+            });
         Ok(Some(differences.collect()))
     }
 
@@ -6817,7 +6819,7 @@ impl Pes for WorkflowOracle {
         x: &[f64],
         v: &[f64],
         widths: &[f64],
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
         match self {
             Self::Cbe(pes) => pes.force_differences(x, v, widths),
             Self::Rgpot(pes) => pes.force_differences(x, v, widths),

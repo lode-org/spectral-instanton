@@ -463,11 +463,15 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         x: &[f64],
         v: &[f64],
         widths: &[f64],
-    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+    ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
         let found =
             self.surface
                 .force_differences(&self.free.point(x), &self.free.direction(v), widths)?;
-        Ok(found.map(|all| all.iter().map(|one| self.free.gradient(one)).collect()))
+        let of_free = |one: crate::pes::ForceDifference| crate::pes::ForceDifference {
+            product: self.free.gradient(&one.product),
+            ..one
+        };
+        Ok(found.map(|all| all.into_iter().map(of_free).collect()))
     }
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {

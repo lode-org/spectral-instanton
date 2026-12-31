@@ -788,6 +788,18 @@ pub(crate) fn growth_at_a_meeting(meeting: Option<f64>) -> f64 {
         .map_or(0.0, |ratio| 0.5 * ratio.ln())
 }
 
+/// Growth of a plain rate at a meeting, see [`growth_at_a_meeting`], that is still
+/// no sign of one. The same limit as that of the coupling to the vibrations across
+/// the path.
+pub(crate) const SMALL_GROWTH: f64 = 0.25;
+
+/// Part of `growth` that the uniform rate goes without. A smaller growth than
+/// [`SMALL_GROWTH`] is in the bar alone: without it the rate comes hardly closer to
+/// the exact one on average, and on some barriers it goes away from it.
+fn taken_out(growth: f64) -> f64 {
+    (growth - SMALL_GROWTH).max(0.0)
+}
+
 fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
     let map = ChirpMap::from_parts(
         rate.map == ColdMap::Plain,
@@ -812,8 +824,8 @@ impl OwnOrbit {
     /// Read the orbit behind a returned plain rate. It needs a few products
     /// for the curvature along the path and no new orbit.
     ///
-    /// What the plain rate grows by where the orbit is about to meet another one
-    /// is not in `ln_kappa` here, and `next_order` has it.
+    /// Where the orbit is about to meet another one, `next_order` has what the plain
+    /// rate grows by, and `ln_kappa` goes without what is above [`SMALL_GROWTH`].
     pub fn new<P: Pes>(
         pes: &mut P,
         system: &ColdSystem<'_>,
@@ -830,7 +842,7 @@ impl OwnOrbit {
             [beta, beta_c],
             &orbit,
             path,
-            [rate.log_kappa - growth, rate.bar, rate.orbit_bar],
+            [rate.log_kappa - taken_out(growth), rate.bar, rate.orbit_bar],
         )?;
         Ok(Self {
             // A family fits this over its orbits, and parts of opposite sign cancel there.

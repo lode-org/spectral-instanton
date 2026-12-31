@@ -7,17 +7,13 @@
 
 use super::crossover::integrated_formula;
 use super::{RateRecord, UNCERTAIN};
-use crate::uniform_rate::growth_at_a_meeting;
-
-/// Largest growth of the plain rate with which a row that has nothing else is `ok`.
-/// The same as that of the coupling to the vibrations across the path.
-const LARGEST: f64 = 0.25;
+use crate::uniform_rate::{growth_at_a_meeting, SMALL_GROWTH};
 
 pub(super) fn mark(rows: &mut [RateRecord]) {
     for row in rows {
         let growth = growth_at_a_meeting(row.orbit.meeting);
         let plain =
-            (row.ln_kappa).filter(|_| growth > LARGEST && integrated_formula(row).is_none());
+            (row.ln_kappa).filter(|_| growth > SMALL_GROWTH && integrated_formula(row).is_none());
         let Some(plain) = plain else {
             continue;
         };
@@ -77,6 +73,14 @@ mod tests {
         strength: 1.431_399_780_819_544_4,
         corner: 0.699_579_878_860_01,
         kelvin: 315_775.024_804_07 / 1_475.554_332_866_326_8,
+    };
+    /// The orbit is close enough to another one for the bar and not for the rate.
+    const SMALL: Cornered = Cornered {
+        height: 0.019_025_477_777_791_84,
+        width: 0.485_021_236_876_065_96,
+        strength: 23.544_226_930_354_423,
+        corner: 0.759_822_720_004_796_2,
+        kelvin: 315_775.024_804_07 / 830.695_031_542_286_8,
     };
     const MASS: f64 = 1.008 * 1_822.888_486;
 
@@ -164,7 +168,7 @@ mod tests {
             let alone = &barrier.run(false).results[0];
             let plain = alone.ln_kappa.expect("a plain rate");
             let growth = growth_at_a_meeting(alone.orbit.meeting);
-            assert!(growth > LARGEST, "{growth}");
+            assert!(growth > SMALL_GROWTH, "{growth}");
             assert!(plain - exact > 100.0 * alone.stopping_bar.total.expect("a bar"));
             assert_eq!(alone.status, UNCERTAIN);
             let warning = alone.warning.as_ref().expect("a warning");
@@ -184,6 +188,18 @@ mod tests {
             assert_eq!(uniform.bar.orbits == Some(0.0), of_the_row);
             assert!(uniform.bar.next_order.expect("a part") > growth);
         }
+    }
+
+    #[test]
+    fn a_small_growth_of_the_plain_rate_is_in_the_bar_and_moves_no_rate() {
+        let row = &SMALL.run(true).results[0];
+        let growth = growth_at_a_meeting(row.orbit.meeting);
+        assert!(growth > 0.1 && growth < SMALL_GROWTH, "{growth}");
+        let own = row.uniform.as_ref().expect("a uniform rate");
+        assert_eq!(own.bar.orbits, Some(0.0));
+        assert!(own.bar.next_order.expect("a part") > growth);
+        let miss = own.ln_kappa.expect("a rate") - SMALL.exact();
+        assert!(miss.abs() < 0.1, "{miss}");
     }
 
     #[test]

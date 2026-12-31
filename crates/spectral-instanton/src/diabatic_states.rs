@@ -401,6 +401,63 @@ impl Polynomial {
         }
         (0, self.energy(&[0.0]))
     }
+
+    /// Farthest place towards `side` where the slope or the bend is zero, for a polynomial in one
+    /// coordinate. The slope grows for ever behind it.
+    pub fn last_turn(&self, side: f64) -> Option<f64> {
+        let mut coefficients = vec![0.0; self.leading().0 as usize + 1];
+        for term in &self.terms {
+            let power = term.powers.first().map_or(0, |(_, power)| *power as usize);
+            if let Some(sum) = coefficients.get_mut(power) {
+                *sum += term.coefficient;
+            }
+        }
+        let slope = derivative(&coefficients);
+        let turns = [real_roots(&derivative(&slope)), real_roots(&slope)].concat();
+        turns
+            .into_iter()
+            .max_by(|a, b| (side * a).total_cmp(&(side * b)))
+    }
+}
+
+/// Coefficients of the derivative of a polynomial, from the constant on.
+fn derivative(coefficients: &[f64]) -> Vec<f64> {
+    let powers = coefficients.iter().enumerate().skip(1);
+    powers.map(|(power, c)| power as f64 * c).collect()
+}
+
+/// Places where a polynomial with a leading coefficient that is not zero changes its sign, in
+/// ascending order. Each lies between two neighbouring ones of the derivative.
+fn real_roots(coefficients: &[f64]) -> Vec<f64> {
+    let Some((leading, lower)) = coefficients.split_last().filter(|(_, own)| !own.is_empty())
+    else {
+        return Vec::new();
+    };
+    let largest = lower
+        .iter()
+        .map(|c| (c / leading).abs())
+        .fold(0.0, f64::max);
+    let mut ends = vec![-1.0 - largest];
+    ends.extend(real_roots(&derivative(coefficients)));
+    ends.push(1.0 + largest);
+    let is_positive = |x: f64| coefficients.iter().rev().fold(0.0, |sum, c| sum * x + c) > 0.0;
+    let changes = ends
+        .windows(2)
+        .filter(|ends| is_positive(ends[0]) != is_positive(ends[1]));
+    let roots = changes.map(|ends| {
+        let [mut low, mut high] = [ends[0], ends[1]];
+        loop {
+            let middle = 0.5 * (low + high);
+            if !(low < middle && middle < high) {
+                return middle;
+            }
+            match is_positive(middle) == is_positive(ends[0]) {
+                true => low = middle,
+                false => high = middle,
+            }
+        }
+    });
+    roots.collect()
 }
 
 const LARGEST_POWER: i32 = 20;
@@ -415,6 +472,10 @@ pub(crate) trait Surface {
     fn along(&self, x: f64) -> [f64; 3];
     /// Degree and leading coefficient in one coordinate, for a surface that is a polynomial.
     fn leading(&self) -> Option<(i32, f64)> {
+        None
+    }
+    /// See [`Polynomial::last_turn`].
+    fn last_turn(&self, _side: f64) -> Option<f64> {
         None
     }
 }
@@ -438,6 +499,10 @@ impl Surface for Polynomial {
 
     fn leading(&self) -> Option<(i32, f64)> {
         Some(self.leading())
+    }
+
+    fn last_turn(&self, side: f64) -> Option<f64> {
+        self.last_turn(side)
     }
 }
 
@@ -882,6 +947,20 @@ mod tests {
                 "{by:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_last_turn_is_the_farthest_extremum_or_inflection() {
+        // The slope is `(x - 2) (x - 5)`, and the bend is zero at 3.5.
+        let two = sum(&[(10.0, &[(0, 1)]), (-3.5, &[(0, 2)]), (1.0 / 3.0, &[(0, 3)])]);
+        for (side, expected) in [(1.0, 5.0), (-1.0, 2.0)] {
+            assert!((two.last_turn(side).unwrap() - expected).abs() < 1e-12);
+        }
+        // The slope is `x^2 + 1`, which has no extremum.
+        let one = sum(&[(1.0, &[(0, 1)]), (1.0 / 3.0, &[(0, 3)])]);
+        assert!(one.last_turn(1.0).unwrap().abs() < 1e-12);
+        assert_eq!(sum(&[(3.0, &[]), (-0.1, &[(0, 1)])]).last_turn(1.0), None);
+        assert_eq!(sum(&[(3.0, &[])]).last_turn(1.0), None);
     }
 
     fn sum(terms: &[(f64, &[(usize, i32)])]) -> Polynomial {

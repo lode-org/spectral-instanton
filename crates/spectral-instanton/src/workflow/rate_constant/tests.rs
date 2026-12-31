@@ -1343,7 +1343,12 @@ mod cbe {
             assert!((k.harmonic_tst.value / harmonic - 1.0).abs() < 0.005);
             let plain = k.plain_instanton.expect("plain instanton");
             assert!((plain.value / instanton - 1.0).abs() < 0.05);
-            assert!(k.recommended.expect("recommended").value <= plain.value);
+            // The modes softer than the barrier move only the recommended rate.
+            let uniform = row.uniform.as_ref().expect("uniform rate");
+            let shift = uniform.soft_mode_shift.expect("shift");
+            assert!((0.0..0.1).contains(&shift), "{shift}");
+            let unmoved = k.recommended.expect("recommended").value * (-shift).exp();
+            assert!(unmoved <= plain.value * (1.0 + 1.0e-9));
         }
         // Quantum dynamics on the same surface, `doi:10.1021/jp911880u`.
         for (row, exact) in report.results.iter().zip([8.4e-20, 3.1e-21]) {

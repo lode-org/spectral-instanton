@@ -72,6 +72,9 @@ pub(super) const WRONG_ON_LINE: f64 = 1.35;
 const HIGH_CROSSING: f64 = 1.0;
 /// Factor to the exact rate, in either direction, above which a rate is refused.
 pub(super) const USELESS_RATE: f64 = 100.0;
+/// Said of a rate in several coordinates without an exact one when a part of [`Estimate`] is missing.
+const NO_ESTIMATE: &str = "nothing says how far the instanton is from the exact rate, so the row \
+                           has no error";
 /// Factor of the error bar with several wells above which there is no rate.
 const USELESS_WELLS: f64 = 10.0;
 /// Smallest factor of the error bar with several wells and no exact rate. The checks do not see
@@ -1798,17 +1801,26 @@ impl Diabatic {
         let estimated = from_time || several;
         let compared = estimated && error.zip(away).is_some_and(|(error, away)| away > error);
         let alone = !estimated && error.is_some() && away.is_none();
-        let estimate = alone.then(|| self.estimate(&paths, counts, &checked.on_line, beta));
-        let estimate = estimate.flatten();
-        // The numerical error alone would say that such a rate is right.
-        let rests = alone && checked.past_product && estimate.is_none();
-        let error = error.filter(|_| !rests);
-        let away = away.or(estimate.as_ref().map(Estimate::log_error));
-        let error = error.map(|error| match (away, estimated) {
+        let estimate = (alone && self.masses.len() > 1)
+            .then(|| self.estimate(&paths, counts, &checked.on_line, beta));
+        let lacks = estimate.as_ref().and_then(|own| own.as_ref().err());
+        let estimated_away = estimate.as_ref().and_then(|own| own.as_ref().ok());
+        let away = away.or(estimated_away.map(Estimate::log_error));
+        let rests = lacks.is_some() && checked.past_product;
+        // The numerical error alone would say that the rate is right.
+        let error = error.filter(|_| lacks.is_none()).map(|error| match (away, estimated) {
             (Some(away), true) => error.max(away),
             (Some(away), false) => error_from_exact(error, away),
             (None, _) => error,
         });
+        let about_error = match &estimate {
+            _ if !alone => None,
+            Some(Ok(estimate)) => Some(estimate.warning()),
+            // This path has a warning of its own.
+            Some(Err(_)) if rests => None,
+            Some(Err(reason)) => Some(format!("{NO_ESTIMATE}: {reason}")),
+            None => Some(NUMERICAL_ALONE.to_string()),
+        };
         let compared = compared.then(|| {
             "the error bar is the distance to the exact rate, and no estimate of the formula"
                 .to_string()
@@ -1929,6 +1941,7 @@ impl Diabatic {
         };
         let doubts = [&warning, &unclear, &wide, &doubtful];
         let is_good = missed.is_none()
+            && lacks.is_none()
             && close
             && !far_off
             && flat.is_none()
@@ -1969,10 +1982,7 @@ impl Diabatic {
                     wide,
                     far,
                     compared,
-                    error.filter(|_| alone).map(|_| match &estimate {
-                        Some(estimate) => estimate.warning(),
-                        None => NUMERICAL_ALONE.to_string(),
-                    }),
+                    about_error,
                     checked.warning,
                     rests.then(|| RESTS_IN_PRODUCT.to_string()),
                     closed.clone(),

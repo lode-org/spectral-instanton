@@ -1478,6 +1478,27 @@ fn slice_cos(d: usize, k: usize) -> usize {
     }
 }
 
+fn write_translation_columns(
+    vectors: &mut [f64],
+    masses: &[f64],
+    rank: usize,
+    spatial: usize,
+) -> Result<(), SiError> {
+    let atoms = masses.len() / spatial;
+    for axis in 0..spatial {
+        let column = 1 + axis;
+        for atom in 0..atoms {
+            let coordinate = spatial * atom + axis;
+            let mass = masses[coordinate];
+            if !(mass.is_finite() && mass > 0.0) {
+                return Err(SiError::value("rigid-mode mass"));
+            }
+            vectors[coordinate * rank + column] = mass.sqrt();
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn orthonormalize_kernel(
     vectors: &mut [f64],
     rows: usize,
@@ -1512,8 +1533,9 @@ pub(crate) fn orthonormalize_kernel(
 }
 
 /// The border `n_remove` is the phase mode, or the phase mode plus the rigid
-/// motions of a free molecule or a periodic cell. A coordinate count divisible
-/// by three does not by itself select that border.
+/// motions of a free molecule or a periodic cell whose count is `n_remove`.
+/// A pure translation outside these frames comes only from the count the
+/// cold secant schedule passes to [`hill_log_ratio_bordered_declared`].
 pub(crate) fn hill_border_motion(
     d: usize,
     n_remove: usize,
@@ -1541,6 +1563,17 @@ pub(crate) fn hill_border_motion(
     ))
 }
 
+/// The cold schedule declares zero rotations, so a declared border is the
+/// phase mode plus `spatial` translations of `d / spatial` atoms.
+fn declared_translation_border(spatial: usize, n_remove: usize, d: usize) -> Result<(), SiError> {
+    if spatial == 0 || spatial.checked_add(1) != Some(n_remove) || d % spatial != 0 {
+        return Err(SiError::value(
+            "a declared translation count does not match the Hill border",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn analytic_kernel_vectors(
     coeff: &[f64],
     k_count: usize,
@@ -1548,12 +1581,22 @@ pub(crate) fn analytic_kernel_vectors(
     beta: f64,
     modes: usize,
     n_remove: usize,
+    declared_translations: Option<usize>,
 ) -> Result<(Vec<f64>, usize), SiError> {
     let d = masses.len();
+    // An empty border refuses here, since `rank - 1` underflows at zero.
+    if n_remove == 0 || d == 0 {
+        return Err(SiError::value(
+            "the Hill border does not match the coordinate count",
+        ));
+    }
     if k_count < 2 || coeff.len() != k_count * d {
         return Err(SiError::value("analytic kernel dimensions"));
     }
-    let motion = hill_border_motion(d, n_remove)?;
+    if !(beta.is_finite() && beta > 0.0) {
+        return Err(SiError::value("a Hill period is not finite and positive"));
+    }
+    let cartesian = hill_border_motion(d, n_remove);
     let rank = n_remove;
     let nmat = d * (2 * modes + 1);
     let mut vectors = vec![0.0; nmat * rank];
@@ -1567,59 +1610,75 @@ pub(crate) fn analytic_kernel_vectors(
                 -frequency * masses[coordinate].sqrt() * coeff[k * d + coordinate] / root_two;
         }
     }
+    // A declared translation count is the border even when a Cartesian
+    // frame has the same `n_remove`. The cold schedule declares zero
+    // rotations on this path, so the border is the phase mode plus those
+    // translations: `n_remove == t + 1`. The declared count is checked
+    // before any `Ok` return, including the phase-only kernel.
+    if let Some(spatial) = declared_translations {
+        declared_translation_border(spatial, n_remove, d)?;
+        write_translation_columns(&mut vectors, masses, rank, spatial)?;
+        orthonormalize_kernel(&mut vectors, nmat, rank)?;
+        return Ok((vectors, rank));
+    }
     if rank == 1 {
         orthonormalize_kernel(&mut vectors, nmat, rank)?;
         return Ok((vectors, rank));
     }
 
-    let atoms = d / 3;
-    let total_mass: f64 = (0..atoms).map(|atom| masses[3 * atom]).sum();
-    if !(total_mass.is_finite() && total_mass > 0.0) {
-        return Err(SiError::value("rigid-mode mass"));
-    }
-    let modes = crate::spectral::rigid_modes(motion, atoms);
-    let axes = crate::spectral::rotation_axes(&coeff[..d], masses, modes.rotations)?;
-    for axis in 0..modes.translations {
-        let column = 1 + axis;
-        for atom in 0..atoms {
-            let coordinate = 3 * atom + axis;
-            vectors[coordinate * rank + column] = masses[coordinate].sqrt();
-        }
-    }
-    for k in 0..=retained {
-        let mut center = [0.0; 3];
-        for atom in 0..atoms {
-            let mass = masses[3 * atom];
-            for coordinate in 0..3 {
-                center[coordinate] += mass * coeff[k * d + 3 * atom + coordinate];
+    match cartesian {
+        Ok(motion) => {
+            let atoms = d / 3;
+            let total_mass: f64 = (0..atoms).map(|atom| masses[3 * atom]).sum();
+            if !(total_mass.is_finite() && total_mass > 0.0) {
+                return Err(SiError::value("rigid-mode mass"));
             }
-        }
-        for value in &mut center {
-            *value /= total_mass;
-        }
-        let cosine = slice_cos(d, k);
-        let scale = if k == 0 { 1.0 } else { root_two.recip() };
-        for atom in 0..atoms {
-            let base = k * d + 3 * atom;
-            let position = [
-                coeff[base] - center[0],
-                coeff[base + 1] - center[1],
-                coeff[base + 2] - center[2],
-            ];
-            for (axis, e) in axes.iter().enumerate() {
-                let rotated = [
-                    e[1] * position[2] - e[2] * position[1],
-                    e[2] * position[0] - e[0] * position[2],
-                    e[0] * position[1] - e[1] * position[0],
-                ];
-                let column = 1 + modes.translations + axis;
-                for coordinate in 0..3 {
-                    let row = cosine + 3 * atom + coordinate;
-                    vectors[row * rank + column] =
-                        scale * masses[3 * atom + coordinate].sqrt() * rotated[coordinate];
+            let modes = crate::spectral::rigid_modes(motion, atoms);
+            let axes = crate::spectral::rotation_axes(&coeff[..d], masses, modes.rotations)?;
+            for axis in 0..modes.translations {
+                let column = 1 + axis;
+                for atom in 0..atoms {
+                    let coordinate = 3 * atom + axis;
+                    vectors[coordinate * rank + column] = masses[coordinate].sqrt();
+                }
+            }
+            for k in 0..=retained {
+                let mut center = [0.0; 3];
+                for atom in 0..atoms {
+                    let mass = masses[3 * atom];
+                    for coordinate in 0..3 {
+                        center[coordinate] += mass * coeff[k * d + 3 * atom + coordinate];
+                    }
+                }
+                for value in &mut center {
+                    *value /= total_mass;
+                }
+                let cosine = slice_cos(d, k);
+                let scale = if k == 0 { 1.0 } else { root_two.recip() };
+                for atom in 0..atoms {
+                    let base = k * d + 3 * atom;
+                    let position = [
+                        coeff[base] - center[0],
+                        coeff[base + 1] - center[1],
+                        coeff[base + 2] - center[2],
+                    ];
+                    for (axis, e) in axes.iter().enumerate() {
+                        let rotated = [
+                            e[1] * position[2] - e[2] * position[1],
+                            e[2] * position[0] - e[0] * position[2],
+                            e[0] * position[1] - e[1] * position[0],
+                        ];
+                        let column = 1 + modes.translations + axis;
+                        for coordinate in 0..3 {
+                            let row = cosine + 3 * atom + coordinate;
+                            vectors[row * rank + column] =
+                                scale * masses[3 * atom + coordinate].sqrt() * rotated[coordinate];
+                        }
+                    }
                 }
             }
         }
+        Err(err) => return Err(err),
     }
     orthonormalize_kernel(&mut vectors, nmat, rank)?;
     Ok((vectors, rank))
@@ -2463,6 +2522,7 @@ pub(crate) fn hill_log_ratio_with_index<const EXPECTED_INDEX: usize>(
         coupling_tail,
         logdet_tolerance(),
         None,
+        None,
     )
 }
 
@@ -2563,6 +2623,7 @@ pub(crate) fn hill_log_ratio_on_orbit(
         coupling_tail,
         eta,
         Some((orbit, leak)),
+        None,
     )?;
     let rounding = translation_rounding(d);
     if orbit.n_remove > 1 && leak > rounding {
@@ -2574,6 +2635,53 @@ pub(crate) fn hill_log_ratio_on_orbit(
         }
     }
     Ok(result)
+}
+
+/// The analytic border of [`hill_log_ratio_bordered_declared`]: the orbit
+/// cosines, the masses, the removed count and the translation count the cold
+/// secant schedule declared.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeclaredHillBorder<'a> {
+    pub(crate) coeff: &'a [f64],
+    pub(crate) k_count: usize,
+    pub(crate) masses: &'a [f64],
+    pub(crate) n_remove: usize,
+    pub(crate) translations: Option<usize>,
+}
+
+/// [`hill_log_ratio_bordered`] with the translation count the cold secant
+/// schedule declared. `Some(t)` builds those translations and the phase mode
+/// (`n_remove == t + 1`) in place of a Cartesian frame of the same count.
+/// `None` leaves a count that [`hill_border_motion`] rejects as that error.
+pub(crate) fn hill_log_ratio_bordered_declared(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    border: DeclaredHillBorder<'_>,
+    modes: Option<usize>,
+    coupling_tail: bool,
+) -> Result<HillRatio, SiError> {
+    let orbit = HillOrbit {
+        coeff: border.coeff,
+        k_count: border.k_count,
+        masses: border.masses,
+        beta,
+        n_remove: border.n_remove,
+    };
+    let leak = translation_rounding(d);
+    hill_log_ratio_tol_impl::<1>(
+        w_samples,
+        nq,
+        d,
+        beta,
+        border.n_remove,
+        modes,
+        coupling_tail,
+        logdet_tolerance(),
+        Some((&orbit, leak)),
+        border.translations,
+    )
 }
 
 /// [`hill_log_ratio_bordered`] with a rigid border: a border of the phase mode
@@ -2664,22 +2772,127 @@ fn translation_charge(ratio: f64, norm: f64, beta: f64) -> f64 {
 
 /// Refuse a Hessian that a translation moves by more than `level`.
 ///
-/// A larger ratio means the translation is a physical direction, and
-/// stripping it from the tail would drop that curvature.
+/// `t` is the mass-weighted translation along one of `axes` spatial axes,
+/// normalized. A translation-invariant surface has `W t = 0`. The computed
+/// product is then only the rounding of a dot product of length `d`, which
+/// Higham's Theorem 3.1 bounds by `gamma_d = d u / (1 - d u)` times
+/// `||W||`. A larger ratio means the translation is a physical direction,
+/// and stripping it from the tail would drop that curvature.
+/// The check compares the upper bound of [`translation_leak_ratio`] with its
+/// lower bound on `gamma_d`. A `level` above [`translation_rounding`] is
+/// the level [`translation_level`] settled from the forces, and the upper
+/// bound is compared with that level.
 fn refuse_translation_leak(
     w_samples: &[f64],
     nq: usize,
     d: usize,
     masses: &[f64],
+    axes: usize,
     level: f64,
 ) -> Result<(), SiError> {
-    let (ratio, _) = translation_leak(w_samples, nq, d, masses);
-    if !(ratio.is_finite() && ratio <= level) {
+    let (ratio, gamma) = translation_leak_ratio(w_samples, nq, d, masses, axes);
+    if level > translation_rounding(d) {
+        if !(ratio.is_finite() && ratio <= level) {
+            return Err(SiError::runtime(format!(
+                "the Hessian is not translation invariant: ||W t||/||W|| is {ratio:.6e}, above the level {level:.6e}"
+            )));
+        }
+        return Ok(());
+    }
+    let allowed = if level < gamma { level } else { gamma };
+    if !(ratio.is_finite() && level.is_finite() && ratio <= allowed) {
         return Err(SiError::runtime(format!(
-            "the Hessian is not translation invariant: ||W t||/||W|| is {ratio:.6e}, above the level {level:.6e}"
+            "the Hessian is not translation invariant: ||W t||/||W|| is {ratio:.6e}, above the rounding level {allowed:.6e}"
         )));
     }
     Ok(())
+}
+
+/// Upper bound on `||W t|| / ||W||` summed over the `axes` translations and
+/// the `nq` samples, and a lower bound on `gamma_d`.
+///
+/// `t` holds `sqrt(m_j / M)` on one axis, with `M` the mass of one copy of
+/// each atom. Each entry of `W t` is an [`rgsafemath_core::Interval`] sum,
+/// over the distinct masses, of an enclosure of `sqrt(m)` times the summed
+/// entries of the atoms with that mass. The squares and sums take
+/// the rounding that raises `||W t||^2` and lowers `M ||W||^2` from
+/// [`crate::outward`].
+fn translation_leak_ratio(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    masses: &[f64],
+    axes: usize,
+) -> (f64, f64) {
+    use crate::outward::{add_up, mul_down, sqrt_down, sqrt_up, sub_down};
+    use rgsafemath_core::Interval;
+    let atoms = d / axes;
+    let total = masses
+        .iter()
+        .step_by(axes)
+        .fold(0.0, |sum, mass| sub_down(sum, -mass));
+    // Atoms of one mass share one root, so their entries are summed before
+    // the product. Two separate enclosures of the same root would widen a
+    // cancelling sum.
+    let mut groups: Vec<Vec<(f64, Interval, Vec<usize>)>> = vec![Vec::new(); axes];
+    for (axis, axis_groups) in groups.iter_mut().enumerate() {
+        for atom in 0..atoms {
+            let j = axes * atom + axis;
+            let mass = masses[j];
+            match axis_groups
+                .iter_mut()
+                .find(|(shared, _, _)| *shared == mass)
+            {
+                Some((_, _, columns)) => columns.push(j),
+                None => {
+                    let root = Interval::new(sqrt_down(mass), sqrt_up(mass));
+                    axis_groups.push((mass, root, vec![j]));
+                }
+            }
+        }
+    }
+    let mut w2 = 0.0;
+    let mut wt2 = 0.0;
+    for node in 0..nq {
+        let w = &w_samples[node * d * d..(node + 1) * d * d];
+        for &value in w {
+            w2 = sub_down(w2, -mul_down(value, value));
+        }
+        for axis_groups in &groups {
+            for i in 0..d {
+                let mut dot = Interval::point(0.0);
+                for (_, root, columns) in axis_groups {
+                    let mut entries = Interval::point(0.0);
+                    for &j in columns {
+                        entries = entries + Interval::point(w[i * d + j]);
+                    }
+                    dot = dot + entries * *root;
+                }
+                wt2 = add_up(wt2, dot.square().hi);
+            }
+        }
+    }
+    (leak_ratio_upper(wt2, total, w2), rounding_level(d))
+}
+
+/// `sqrt(wt2 / (total w2))` rounded upward, for an upper bound `wt2` and
+/// lower bounds `total` and `w2`. A zero `wt2` is a zero ratio. A positive
+/// `wt2` over a denominator that is not positive is infinite.
+fn leak_ratio_upper(wt2: f64, total: f64, w2: f64) -> f64 {
+    if wt2 == 0.0 {
+        return 0.0;
+    }
+    let denominator = crate::outward::mul_down(total, w2);
+    if denominator.is_nan() || denominator <= 0.0 {
+        return f64::INFINITY;
+    }
+    crate::outward::sqrt_up(crate::outward::div_up(wt2, denominator))
+}
+
+/// Lower bound on `gamma_d = d u / (1 - d u)` at `u = f64::EPSILON`.
+fn rounding_level(d: usize) -> f64 {
+    let width = crate::outward::mul_down(d as f64, f64::EPSILON);
+    crate::outward::div_down(width, crate::outward::add_up(1.0, -width))
 }
 
 /// Displacement in bohr of the whole molecule in
@@ -2823,8 +3036,8 @@ pub(crate) fn translation_level<P: crate::pes::Pes>(
     Ok(harmless)
 }
 
-/// Householder on atom indices, tensored with the three Cartesian axes.
-/// First three transformed coordinates are the kinetic-only translation
+/// Householder on atom indices, tensored with the `axes` spatial axes.
+/// First `axes` transformed coordinates are the kinetic-only translation
 /// channels. Strip their rows and columns from each *exterior* harmonic.
 /// Relative work O(nq d²); no new force evaluations or curvature thresholds.
 fn translation_free_harmonics(
@@ -2832,49 +3045,58 @@ fn translation_free_harmonics(
     masses: &[f64],
     d: usize,
     nq: usize,
+    axes: usize,
 ) -> Result<Vec<Complex<f64>>, SiError> {
     if masses.len() != d
-        || d < 6
-        || d % 3 != 0
+        || axes == 0
+        || d < 2 * axes
+        || d % axes != 0
         || !masses
-            .chunks_exact(3)
-            .all(|m| m[0] > 0.0 && m[0].is_finite() && m[0] == m[1] && m[0] == m[2])
+            .chunks_exact(axes)
+            .all(|m| m[0] > 0.0 && m[0].is_finite() && m.iter().all(|mass| *mass == m[0]))
     {
         return Err(SiError::value("invalid Cartesian translation masses"));
     }
-    let nat = d / 3;
-    let mt: f64 = masses.iter().step_by(3).sum();
+    let nat = d / axes;
+    let mt: f64 = masses.iter().step_by(axes).sum();
     if !mt.is_finite() {
         return Err(SiError::value("nonfinite total mass"));
     }
-    let mut v: Vec<f64> = masses.iter().step_by(3).map(|m| (m / mt).sqrt()).collect();
+    let mut v: Vec<f64> = masses
+        .iter()
+        .step_by(axes)
+        .map(|m| (m / mt).sqrt())
+        .collect();
     v[0] += 1.0;
     let tau = 2.0 / v.iter().map(|x| x * x).sum::<f64>();
-    let mut out = Vec::with_capacity(nq * (d - 3) * (d - 3));
-    let mut tmp = vec![Complex::new(0.0, 0.0); d * (d - 3)];
+    let kept = d - axes;
+    let mut out = Vec::with_capacity(nq * kept * kept);
+    let mut tmp = vec![Complex::new(0.0, 0.0); d * kept];
     for block in hat.chunks_exact(d * d) {
-        // Right multiply the last d-3 columns of the reflector.
+        // Right multiply the last `d - axes` columns of the reflector.
         for i in 0..d {
-            for axis in 0..3 {
-                let dot: Complex<f64> = (0..nat).map(|a| block[i * d + 3 * a + axis] * v[a]).sum();
+            for axis in 0..axes {
+                let dot: Complex<f64> = (0..nat)
+                    .map(|a| block[i * d + axes * a + axis] * v[a])
+                    .sum();
                 for a in 1..nat {
-                    let j = (a - 1) * 3 + axis;
-                    tmp[i * (d - 3) + j] = block[i * d + 3 * a + axis] - dot * (tau * v[a]);
+                    let j = (a - 1) * axes + axis;
+                    tmp[i * kept + j] = block[i * d + axes * a + axis] - dot * (tau * v[a]);
                 }
             }
         }
         // Left multiply the same columns, transposed.
         let offset = out.len();
-        out.resize(offset + (d - 3) * (d - 3), Complex::new(0.0, 0.0));
-        for j in 0..d - 3 {
-            for axis in 0..3 {
+        out.resize(offset + kept * kept, Complex::new(0.0, 0.0));
+        for j in 0..kept {
+            for axis in 0..axes {
                 let dot: Complex<f64> = (0..nat)
-                    .map(|a| tmp[(3 * a + axis) * (d - 3) + j] * v[a])
+                    .map(|a| tmp[(axes * a + axis) * kept + j] * v[a])
                     .sum();
                 for a in 1..nat {
-                    let i = (a - 1) * 3 + axis;
-                    out[offset + i * (d - 3) + j] =
-                        tmp[(3 * a + axis) * (d - 3) + j] - dot * (tau * v[a]);
+                    let i = (a - 1) * axes + axis;
+                    out[offset + i * kept + j] =
+                        tmp[(axes * a + axis) * kept + j] - dot * (tau * v[a]);
                 }
             }
         }
@@ -3060,7 +3282,8 @@ pub fn hill_bordered_core_perturbation_bound(
     let kp_mat = real_hill_matrix(&re_p, &im_p, nq, d, beta, modes, band);
     let nmat = d * (2 * modes + 1);
     let e_mat: Vec<f64> = kp_mat.iter().zip(&k_mat).map(|(p, b)| p - b).collect();
-    let (vectors, rank) = analytic_kernel_vectors(coeff, k_count, masses, beta, modes, n_remove)?;
+    let (vectors, rank) =
+        analytic_kernel_vectors(coeff, k_count, masses, beta, modes, n_remove, None)?;
 
     let even_decoupled = max_im <= 1.0e-14 * max_re.max(1.0);
     if even_decoupled {
@@ -3150,6 +3373,7 @@ pub fn hill_log_ratio_tol(
         coupling_tail,
         eta,
         None,
+        None,
     )
 }
 
@@ -3163,20 +3387,40 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
     coupling_tail: bool,
     eta: f64,
     border: Option<(&HillOrbit<'_>, f64)>,
+    declared_translations: Option<usize>,
 ) -> Result<HillRatio, SiError> {
     let phase = border.map(|(orbit, _)| (orbit.coeff, orbit.k_count, orbit.masses));
+    if phase.is_some() && (d == 0 || n_remove == 0) {
+        return Err(SiError::value(
+            "the Hill border does not match the coordinate count",
+        ));
+    }
     let hat = fft_axis0(w_samples, nq, d)?;
+    if phase.is_some_and(|(_, _, masses)| masses.len() != d) {
+        return Err(SiError::value("analytic phase mode dimensions"));
+    }
+    if let Some(spatial) = declared_translations {
+        declared_translation_border(spatial, n_remove, d)?;
+    }
     let reduced_hat = match border {
         Some((orbit, leak)) if n_remove > 1 => {
-            let _ = hill_border_motion(d, n_remove)?;
-            let reduced = translation_free_harmonics(&hat, orbit.masses, d, nq)?;
-            refuse_translation_leak(w_samples, nq, d, orbit.masses, leak)?;
-            Some(reduced)
+            let axes = match declared_translations {
+                Some(spatial) => spatial,
+                None => {
+                    hill_border_motion(d, n_remove)?;
+                    3
+                }
+            };
+            let reduced = translation_free_harmonics(&hat, orbit.masses, d, nq, axes)?;
+            refuse_translation_leak(w_samples, nq, d, orbit.masses, axes, leak)?;
+            Some((reduced, axes))
         }
         _ => None,
     };
-    let tail_hat = reduced_hat.as_deref().unwrap_or(&hat);
-    let dt = if reduced_hat.is_some() { d - 3 } else { d };
+    let tail_hat = reduced_hat
+        .as_ref()
+        .map_or(hat.as_slice(), |(reduced, _)| reduced.as_slice());
+    let dt = reduced_hat.as_ref().map_or(d, |(_, axes)| d - axes);
     let mean: Vec<f64> = blk_c(tail_hat, 0, dt).iter().map(|z| z.re).collect();
     let mean = sym_real(&mean, dt);
     let (omega, rot) = linalg::eigh(&mean, dt)?;
@@ -3193,7 +3437,17 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         None
     };
     let modes = modes.unwrap_or_else(|| selection.as_ref().unwrap().modes);
-    let section = hill_section(&hat, nq, d, beta, n_remove, modes, phase, eta)?;
+    let section = hill_section(
+        &hat,
+        nq,
+        d,
+        beta,
+        n_remove,
+        modes,
+        phase,
+        declared_translations,
+        eta,
+    )?;
     let mut logdet_inst = section.core.log_abs_det;
     let n_neg = section.core.negative;
     let free = section.free;
@@ -3258,8 +3512,8 @@ fn hill_log_ratio_tol_impl<const EXPECTED_INDEX: usize>(
         return Err(SiError::index(EXPECTED_INDEX, n_neg));
     }
     let mut omega = omega;
-    if reduced_hat.is_some() {
-        omega.extend([0.0; 3]);
+    if let Some((_, axes)) = reduced_hat {
+        omega.extend(std::iter::repeat_n(0.0, axes));
         omega.sort_by(f64::total_cmp);
     }
     Ok(HillRatio {
@@ -3500,6 +3754,475 @@ pub fn hill_matrix_audit(
         negative_eigenvalues,
         most_negative_eigenvalue,
     })
+}
+
+/// Eigenvalues of the unbordered Hill matrix at `modes` in the window
+/// `[-limit, limit]`, from [`hill_eigenvalues`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct HillWindow {
+    /// Values in the window, ascending.
+    pub values: Vec<f64>,
+    /// Each eigenvalue of the Hill matrix in the window lies within `radius`
+    /// of its own entry of `values`.
+    pub radius: f64,
+    /// Round-off floor from [`hill_round_off_floor`].
+    pub floor: f64,
+    /// Half width of the window.
+    pub limit: f64,
+    /// Eigenvalues below `-limit`.
+    pub below: usize,
+    /// Eigenvalues above `limit`.
+    pub above: usize,
+    /// Order of the Hill matrix.
+    pub dim: usize,
+}
+
+/// The round-off floor `dim ε (diag_max + max|W|)` of the unbordered Hill
+/// matrix at `modes`, below which an eigenvalue's sign is unresolved.
+///
+/// A non-finite curvature sample is refused. `f64::max` would drop a NaN
+/// and return the remaining samples as a finite floor. A floor that underflows
+/// to zero is refused, since every kept eigenvalue would then clear it.
+pub fn hill_round_off_floor(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    modes: usize,
+) -> Result<f64, SiError> {
+    if nq == 0 || d == 0 || w_samples.len() != nq * d * d {
+        return Err(SiError::value("Hill spectrum sample dimensions"));
+    }
+    if !(beta.is_finite() && beta > 0.0) {
+        return Err(SiError::value("Hill spectrum beta"));
+    }
+    if modes < 2 || 4 * modes >= nq {
+        return Err(SiError::coarse(
+            "quadrature grid is too coarse for a Hill section",
+        ));
+    }
+    if w_samples.iter().any(|value| !value.is_finite()) {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("a Hill curvature sample"),
+        });
+    }
+    let max_abs_w = w_samples.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let matrix_dim = d
+        .checked_mul(2 * modes + 1)
+        .ok_or_else(|| SiError::runtime("Hill matrix dimension overflowed"))?;
+    let diag_max = (2.0 * PI * modes as f64 / beta).powi(2);
+    let floor = matrix_dim as f64 * f64::EPSILON * (diag_max + max_abs_w);
+    if !floor.is_finite() {
+        return Err(SiError::NonFinite {
+            quantity: std::borrow::Cow::Borrowed("the Hill round-off floor"),
+        });
+    }
+    if floor <= 0.0 {
+        return Err(SiError::runtime(format!(
+            "the Hill round-off floor {floor:e} is not strictly positive"
+        )));
+    }
+    Ok(floor)
+}
+
+/// The unbordered Hill matrix at `modes`, its round-off floor from
+/// [`hill_round_off_floor`] and a bound past which it has no eigenvalue.
+pub(crate) struct HillMatrix {
+    matrix: ndarray::Array2<f64>,
+    floor: f64,
+    reach: f64,
+}
+
+impl HillMatrix {
+    /// Builds the matrix. `reach` is twice the sum of its largest absolute
+    /// row sum and the floor, so every eigenvalue is within half of it.
+    pub(crate) fn new(
+        w_samples: &[f64],
+        nq: usize,
+        d: usize,
+        beta: f64,
+        modes: usize,
+    ) -> Result<Self, SiError> {
+        use crate::outward::{add_up, mul_up};
+        let floor = hill_round_off_floor(w_samples, nq, d, beta, modes)?;
+        let hat = fft_axis0(w_samples, nq, d)?;
+        let re: Vec<f64> = hat.iter().map(|c| c.re).collect();
+        let im: Vec<f64> = hat.iter().map(|c| c.im).collect();
+        let dim = d * (2 * modes + 1);
+        let real = real_hill_matrix(&re, &im, nq, d, beta, modes, 2 * modes);
+        let matrix = ndarray::Array2::from_shape_vec((dim, dim), real)
+            .map_err(|_| SiError::runtime("Hill matrix shape"))?;
+        let reach = matrix
+            .rows()
+            .into_iter()
+            .map(|row| row.iter().fold(0.0, |sum, value| add_up(sum, value.abs())))
+            .fold(0.0_f64, f64::max);
+        let reach = mul_up(2.0, add_up(reach, floor));
+        if !reach.is_finite() {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("the Hill row sum bound"),
+            });
+        }
+        Ok(Self {
+            matrix,
+            floor,
+            reach,
+        })
+    }
+
+    pub(crate) fn dim(&self) -> usize {
+        self.matrix.nrows()
+    }
+
+    pub(crate) fn floor(&self) -> f64 {
+        self.floor
+    }
+
+    pub(crate) fn reach(&self) -> f64 {
+        self.reach
+    }
+
+    /// Half width that holds every negative eigenvalue and at least `n_keep`
+    /// eigenvalues, from the Gershgorin disks of the stored matrix.
+    ///
+    /// A negative eigenvalue is at least the lowest disk edge, so one half
+    /// width covers every negative eigenvalue. Disks that overlap form a
+    /// component, and a component that lies inside the half width contributes
+    /// its disks to the count. The half width grows only to the next component
+    /// that brings the count to `n_keep`, and it stops at [`Self::reach`].
+    /// No inertia factorization is required.
+    pub(crate) fn cover_limit(&self, n_keep: usize) -> f64 {
+        use crate::outward::{add_up, sub_down};
+        let n = self.matrix.nrows();
+        if n == 0 {
+            return self.reach;
+        }
+        let mut left = vec![0.0_f64; n];
+        let mut right = vec![0.0_f64; n];
+        for i in 0..n {
+            let mut off = 0.0_f64;
+            for j in 0..n {
+                if i != j {
+                    off = add_up(off, self.matrix[(i, j)].abs());
+                }
+            }
+            left[i] = sub_down(self.matrix[(i, i)], off);
+            right[i] = add_up(self.matrix[(i, i)], off);
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| left[a].total_cmp(&left[b]));
+        let mut components: Vec<(f64, f64, usize)> = Vec::new();
+        for idx in order {
+            if let Some(last) = components.last_mut() {
+                if left[idx] <= last.1 {
+                    last.1 = last.1.max(right[idx]);
+                    last.2 += 1;
+                    continue;
+                }
+            }
+            components.push((left[idx], right[idx], 1));
+        }
+        let mut negative = 0.0_f64;
+        for &edge in &left {
+            if edge < 0.0 {
+                negative = negative.max(-edge);
+            }
+        }
+        let mut contained = 0_usize;
+        let mut need = negative;
+        let mut ranked = components;
+        ranked.sort_by(|left_disk, right_disk| {
+            disk_need(left_disk.0, left_disk.1).total_cmp(&disk_need(right_disk.0, right_disk.1))
+        });
+        for (lo, hi, count) in ranked {
+            need = need.max(disk_need(lo, hi));
+            contained += count;
+            if contained >= n_keep.max(1) {
+                break;
+            }
+        }
+        need.min(self.reach)
+    }
+
+    pub(crate) fn view(&self) -> ndarray::ArrayView2<'_, f64> {
+        self.matrix.view()
+    }
+
+    pub(crate) fn inertia(&self, shift: f64) -> Result<rgsaddle::eigensolve::Inertia, SiError> {
+        Ok(self.inertia_gap(shift)?.0)
+    }
+
+    /// Certified inertia and a lower bound on the distance from `shift` to
+    /// every eigenvalue of the stored matrix. A zero bound means the
+    /// elimination certified the signs without returning that distance.
+    pub(crate) fn inertia_gap(
+        &self,
+        shift: f64,
+    ) -> Result<(rgsaddle::eigensolve::Inertia, f64), SiError> {
+        rgsaddle::eigensolve::pencil_inertia_gap(self.matrix.view(), None, shift)
+            .map_err(|err| SiError::runtime(format!("Hill inertia: {err}")))
+    }
+
+    /// Eigenvalues in `[-limit, limit]` from the dense symmetric eigensolver.
+    ///
+    /// [`crate::linalg::eigvalsh`] returns every eigenvalue of the stored
+    /// matrix. The radius is the round-off floor. No contour factorization
+    /// and no inertia count run on this route.
+    pub(crate) fn dense_window(&self, limit: Option<f64>) -> Result<HillWindow, SiError> {
+        let (floor, dim) = (self.floor, self.dim());
+        if let Some(limit) = limit {
+            if !(limit.is_finite() && limit > 2.0 * floor) {
+                return Err(SiError::value(format!(
+                    "the Hill window {limit:e} is not finite and above twice the floor {floor:e}"
+                )));
+            }
+        }
+        let limit = limit.map_or(self.reach, |limit| limit.min(self.reach));
+        let mut cells = Vec::with_capacity(dim * dim);
+        for row in self.matrix.rows() {
+            cells.extend(row.iter().copied());
+        }
+        let mut evals = crate::linalg::eigvalsh(&cells, dim)?;
+        if evals.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a Hill eigenvalue"),
+            });
+        }
+        evals.sort_by(f64::total_cmp);
+        let mut values = Vec::with_capacity(evals.len());
+        let (mut below, mut above) = (0_usize, 0_usize);
+        for value in evals {
+            if value < -limit {
+                below += 1;
+            } else if value > limit {
+                above += 1;
+            } else {
+                values.push(value);
+            }
+        }
+        Ok(HillWindow {
+            values,
+            radius: floor,
+            floor,
+            limit,
+            below,
+            above,
+            dim,
+        })
+    }
+
+    /// Certified eigenvalues in `[-limit, limit]`, as in [`hill_eigenvalues_feast`].
+    pub(crate) fn window(&self, limit: Option<f64>) -> Result<HillWindow, SiError> {
+        use crate::outward::{add_up, div_up, mul_up, sqrt_down, sqrt_up, sub_down};
+        let (floor, dim) = (self.floor, self.dim());
+        if let Some(limit) = limit {
+            if !(limit.is_finite() && limit > 2.0 * floor) {
+                return Err(SiError::value(format!(
+                    "the Hill window {limit:e} is not finite and above twice the floor {floor:e}"
+                )));
+            }
+        }
+        let limit = limit.map_or(self.reach, |limit| limit.min(self.reach));
+        let lower_outer_shift = sub_down(-limit, floor);
+        let lower_inner_shift = add_up(-limit, floor);
+        let lower_span = add_up(lower_inner_shift, -lower_outer_shift);
+        let (lower_out, lower_gap) = self.inertia_gap(lower_outer_shift)?;
+        let lower_in = if lower_gap > lower_span {
+            lower_out
+        } else {
+            self.inertia(lower_inner_shift)?
+        };
+        let upper_inner_shift = sub_down(limit, floor);
+        let upper_outer_shift = add_up(limit, floor);
+        let upper_span = add_up(upper_outer_shift, -upper_inner_shift);
+        let (upper_out, upper_gap) = self.inertia_gap(upper_outer_shift)?;
+        let upper_in = if upper_gap > upper_span {
+            upper_out
+        } else {
+            self.inertia(upper_inner_shift)?
+        };
+        if lower_out.negative != lower_in.negative + lower_in.zero
+            || upper_in.positive != upper_out.positive + upper_out.zero
+        {
+            return Err(SiError::runtime(format!(
+                "a Hill eigenvalue is within the round-off floor {floor:e} of the window edge {limit:e}"
+            )));
+        }
+        let (below, above) = (lower_out.negative, upper_in.positive);
+        let spectrum =
+            rgsaddle::eigensolve::feast_symmetric(self.matrix.view(), None, (-limit, limit))
+                .map_err(|err| SiError::runtime(format!("Hill FEAST: {err}")))?;
+        let count = spectrum.values.len();
+        if below + count + above != dim {
+            return Err(SiError::runtime(format!(
+                "the Hill inertia counts {below} below, {count} in and {above} above the window, for order {dim}"
+            )));
+        }
+        if !spectrum.converged {
+            return Err(SiError::runtime(format!(
+                "Hill FEAST did not converge in {} loops",
+                spectrum.loops
+            )));
+        }
+        let mut weyl = 0.0_f64;
+        for radius in &spectrum.radii {
+            if *radius > weyl {
+                weyl = *radius;
+            }
+        }
+        let mut squares = 0.0_f64;
+        for residual in &spectrum.residuals {
+            squares = add_up(squares, mul_up(*residual, *residual));
+        }
+        let overlap = feast_overlap(spectrum.vectors.view());
+        let separation = sub_down(1.0, overlap);
+        let kahan = if count == 0 {
+            0.0
+        } else if overlap < 1.0 && separation > 0.0 {
+            let defect = div_up(mul_up(count as f64, overlap), separation);
+            if defect < 1.0 {
+                div_up(sqrt_up(squares), sqrt_down(sub_down(1.0, defect)))
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            f64::INFINITY
+        };
+        let values = spectrum.values.to_vec();
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a Hill eigenvalue"),
+            });
+        }
+        let Some(matched) = matched_radius(&values, weyl, kahan) else {
+            return Err(SiError::runtime(format!(
+                "the {count} FEAST vectors of the Hill matrix have overlap error {overlap:e}"
+            )));
+        };
+        let radius = add_up(matched, floor);
+        if !radius.is_finite() {
+            return Err(SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a Hill eigenvalue"),
+            });
+        }
+        if let Some(edge) = values
+            .iter()
+            .find(|value| add_up(value.abs(), radius) >= limit)
+        {
+            return Err(SiError::runtime(format!(
+                "the Hill eigenvalue {edge:e} is within its radius {radius:e} of the window edge {limit:e}"
+            )));
+        }
+        Ok(HillWindow {
+            values,
+            radius,
+            floor,
+            limit,
+            below,
+            above,
+            dim,
+        })
+    }
+}
+
+/// Radius within which each of the ascending `values` has its own
+/// eigenvalue, or `None`.
+///
+/// A Weyl radius puts some eigenvalue within `weyl` of each value, and two
+/// values can lean on the same one. Only when the enclosures of radius `weyl`
+/// are pairwise disjoint does the inertia count of the window give each its
+/// own. Otherwise the matching is Kahan's bound `kahan`, which is infinite
+/// for vectors far from orthonormal.
+fn matched_radius(values: &[f64], weyl: f64, kahan: f64) -> Option<f64> {
+    use crate::outward::{add_up, sub_down};
+    let disjoint = weyl.is_finite()
+        && values
+            .windows(2)
+            .all(|pair| sub_down(pair[1], weyl) > add_up(pair[0], weyl));
+    let matched = if disjoint { weyl.min(kahan) } else { kahan };
+    matched.is_finite().then_some(matched)
+}
+
+fn disk_need(lo: f64, hi: f64) -> f64 {
+    let below = if lo < 0.0 { -lo } else { 0.0 };
+    below.max(hi)
+}
+
+/// Largest `|x_p^T x_q - delta_pq|` of the FEAST vectors, enclosed by
+/// [`rgsafemath_core::Interval`].
+fn feast_overlap(vectors: ndarray::ArrayView2<f64>) -> f64 {
+    use rgsafemath_core::Interval;
+    let (dim, count) = vectors.dim();
+    let mut overlap = 0.0_f64;
+    for p in 0..count {
+        for q in p..count {
+            let mut gram = Interval::point(0.0);
+            for i in 0..dim {
+                gram = gram.add_interval(
+                    Interval::point(vectors[(i, p)]).mul_interval(Interval::point(vectors[(i, q)])),
+                );
+            }
+            let target = if p == q { 1.0 } else { 0.0 };
+            let gap = gram.sub_interval(Interval::point(target));
+            let size = gap.lo.abs().max(gap.hi.abs());
+            if !size.is_finite() {
+                return f64::INFINITY;
+            }
+            overlap = overlap.max(size);
+        }
+    }
+    overlap
+}
+
+/// Eigenvalues of the unbordered Hill matrix at `modes` in `[-limit, limit]`,
+/// from the dense symmetric eigensolver [`crate::linalg::eigvalsh`].
+///
+/// This is the default Hill spectrum. `None` returns every eigenvalue.
+/// The radius is the round-off floor from [`hill_round_off_floor`].
+/// [`hill_eigenvalues_feast`] is the opt-in certified FEAST window.
+pub fn hill_eigenvalues(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    modes: usize,
+    limit: Option<f64>,
+) -> Result<HillWindow, SiError> {
+    HillMatrix::new(w_samples, nq, d, beta, modes)?.dense_window(limit)
+}
+
+/// Certified eigenvalues of the unbordered Hill matrix at `modes` in
+/// `[-limit, limit]`, from [`rgsaddle::eigensolve::feast_symmetric`].
+///
+/// `None`, or a `limit` past twice the sum of the largest absolute row sum of
+/// the matrix and the floor, takes that bound, so the window holds the whole
+/// spectrum with a margin of half its width.
+/// [`rgsaddle::eigensolve::pencil_inertia`] counts the eigenvalues below and
+/// above the window at shifts one floor on either side of each edge. A count
+/// that differs across an edge is refused, so no eigenvalue of the stored
+/// matrix is within the floor of it.
+///
+/// `feast_symmetric` proposes the pairs on `(-limit, limit)` and
+/// `rgsafemath-core` certifies them. Kahan's theorem matches the values to
+/// eigenvalues of the stored matrix within the Frobenius norm of the
+/// residuals over the smallest singular value of the Ritz vectors. That
+/// singular value is at least `sqrt(1 - k δ / (1 - δ))` for `k` vectors whose
+/// overlaps are within `δ` of the identity. The largest Weyl radius matches
+/// them only when the values are farther apart than twice that radius, since
+/// two values may otherwise sit beside one eigenvalue. `radius` is the
+/// smaller valid bound, plus the floor.
+/// The floor stands in for the rounding of the Hill matrix. A value within
+/// `radius` of an edge is refused, so each matched eigenvalue is in the
+/// window and the matching covers it.
+pub fn hill_eigenvalues_feast(
+    w_samples: &[f64],
+    nq: usize,
+    d: usize,
+    beta: f64,
+    modes: usize,
+    limit: Option<f64>,
+) -> Result<HillWindow, SiError> {
+    HillMatrix::new(w_samples, nq, d, beta, modes)?.window(limit)
 }
 
 fn sym_real(a: &[f64], n: usize) -> Vec<f64> {
@@ -3791,6 +4514,7 @@ fn hill_section(
     n_remove: usize,
     modes: usize,
     phase: Option<(&[f64], usize, &[f64])>,
+    declared_translations: Option<usize>,
     eta: f64,
 ) -> Result<HillSection, SiError> {
     if nq == 0 || d == 0 || hat.len() != nq * d * d {
@@ -3806,8 +4530,15 @@ fn hill_section(
         if d != masses.len() {
             return Err(prefactor_invalid("analytic phase mode dimensions"));
         }
-        let (kernel, rank) =
-            analytic_kernel_vectors(coeff, k_count, masses, beta, modes, n_remove)?;
+        let (kernel, rank) = analytic_kernel_vectors(
+            coeff,
+            k_count,
+            masses,
+            beta,
+            modes,
+            n_remove,
+            declared_translations,
+        )?;
         let core = HillCore {
             hat,
             d,
@@ -3923,7 +4654,7 @@ pub(crate) fn hill_harmonic_tail_from_fourier(
     } else {
         None
     };
-    let section = hill_section(hat, nq, d, beta, n_remove, modes, phase, eta)?;
+    let section = hill_section(hat, nq, d, beta, n_remove, modes, phase, None, eta)?;
     let (logdet_inst, free) = (section.core.log_abs_det, section.free);
     let (raw_omega, rot) = linalg::eigh(w_ref, d)?;
     let mut ref_omega = vec![0.0; d];
@@ -4061,6 +4792,7 @@ pub fn hill_log_ratio_local_harmonic(
         n_remove,
         modes,
         phase,
+        None,
         logdet_tolerance(),
     )?;
     let (logdet_inst, free) = (section.core.log_abs_det, section.free);
@@ -4415,6 +5147,166 @@ mod double_frequency_nyquist {
         assert!(low_rank.max_deviation <= 8.0 * f64::EPSILON);
         assert_eq!(low_rank.max_singular_values.len(), d);
     }
+
+    #[test]
+    fn hill_spectrum_of_constant_curvature_is_shifted_matsubara(
+    ) -> Result<(), crate::error::SiError> {
+        let (beta, nq, d, modes) = (20.0, 64usize, 2usize, 8usize);
+        let omega2 = [0.25, -0.01];
+        let mut w = vec![0.0; nq * d * d];
+        for t in 0..nq {
+            w[t * d * d] = omega2[0];
+            w[t * d * d + 3] = omega2[1];
+        }
+        let mut expected: Vec<f64> = (-(modes as i64)..=modes as i64)
+            .flat_map(|n| {
+                let nu2 = (2.0 * std::f64::consts::PI * n as f64 / beta).powi(2);
+                omega2.map(|o| o + nu2)
+            })
+            .collect();
+        expected.sort_by(f64::total_cmp);
+        let whole = super::hill_eigenvalues_feast(&w, nq, d, beta, modes, None)?;
+        assert_eq!((whole.below, whole.above), (0, 0));
+        assert_eq!(whole.values.len(), expected.len());
+        for (got, want) in whole.values.iter().zip(&expected) {
+            assert!((got - want).abs() <= whole.radius, "{got} vs {want}");
+        }
+        let window = super::hill_eigenvalues_feast(&w, nq, d, beta, modes, Some(1.0))?;
+        let inside: Vec<f64> = expected
+            .iter()
+            .copied()
+            .filter(|v| v.abs() <= 1.0)
+            .collect();
+        assert_eq!((window.limit, window.below), (1.0, 0));
+        assert_eq!(window.above, expected.len() - inside.len());
+        assert_eq!(window.values.len(), inside.len());
+        for (got, want) in window.values.iter().zip(&inside) {
+            assert!((got - want).abs() <= window.radius, "{got} vs {want}");
+        }
+        // `feast_symmetric` stops at a relative residual of `1e-12`.
+        // The matching radius of this window is a small multiple of that
+        // scale. The measured value is above `1e-13`.
+        assert!(window.radius < 1.0e-11, "radius {}", window.radius);
+        assert!(window.radius >= window.floor, "radius {}", window.radius);
+        Ok(())
+    }
+
+    /// The default Hill spectrum is the dense eigensolver, whose radius is
+    /// the round-off floor. The FEAST window adds a certified radius.
+    #[test]
+    fn the_default_hill_spectrum_is_dense() -> Result<(), crate::error::SiError> {
+        let (beta, nq, d, modes) = (20.0, 64usize, 2usize, 8usize);
+        let omega2 = [0.25, -0.01];
+        let mut w = vec![0.0; nq * d * d];
+        for t in 0..nq {
+            w[t * d * d] = omega2[0];
+            w[t * d * d + 3] = omega2[1];
+        }
+        let whole = super::hill_eigenvalues(&w, nq, d, beta, modes, None)?;
+        assert_eq!(
+            whole.radius, whole.floor,
+            "the default Hill spectrum is not the dense eigensolver"
+        );
+        assert_eq!((whole.below, whole.above), (0, 0));
+        assert_eq!(whole.values.len(), whole.dim);
+        Ok(())
+    }
+
+    #[test]
+    fn the_feast_hill_window_adds_a_certified_radius() -> Result<(), crate::error::SiError> {
+        let (beta, nq, d, modes) = (20.0, 64usize, 2usize, 8usize);
+        let omega2 = [0.25, -0.01];
+        let mut w = vec![0.0; nq * d * d];
+        for t in 0..nq {
+            w[t * d * d] = omega2[0];
+            w[t * d * d + 3] = omega2[1];
+        }
+        let certified = super::hill_eigenvalues_feast(&w, nq, d, beta, modes, Some(1.0))?;
+        assert!(
+            certified.radius > certified.floor,
+            "the FEAST Hill window did not add a certified radius"
+        );
+        Ok(())
+    }
+
+    /// Two values closer than twice the Weyl radius may both sit beside one
+    /// eigenvalue, so their matching radius is Kahan's.
+    #[test]
+    fn clustered_feast_values_take_the_kahan_radius() {
+        let (weyl, kahan) = (1.0e-13, 3.0e-13);
+        assert_eq!(
+            super::matched_radius(&[1.0, 2.0], weyl, kahan),
+            Some(weyl),
+            "separated FEAST values lost the Weyl radius"
+        );
+        assert_eq!(
+            super::matched_radius(&[1.0, 1.0 + 1.0e-14], weyl, kahan),
+            Some(kahan),
+            "clustered FEAST values were matched within the Weyl radius"
+        );
+        assert_eq!(
+            super::matched_radius(&[1.0, 1.0], weyl, f64::INFINITY),
+            None,
+            "clustered FEAST values without Kahan's bound were matched"
+        );
+    }
+
+    /// The constant curvature `0.25` is the eigenvalue of the zero frequency,
+    /// so a window edge there is refused.
+    #[test]
+    fn a_hill_window_edge_on_an_eigenvalue_is_refused() -> Result<(), crate::error::SiError> {
+        let (beta, nq, d, modes) = (20.0, 64usize, 2usize, 8usize);
+        let mut w = vec![0.0; nq * d * d];
+        for t in 0..nq {
+            w[t * d * d] = 0.25;
+            w[t * d * d + 3] = -0.01;
+        }
+        let floor = super::hill_round_off_floor(&w, nq, d, beta, modes)?;
+        match super::hill_eigenvalues_feast(&w, nq, d, beta, modes, Some(0.25)) {
+            Err(crate::error::SiError::Runtime(message)) => assert_eq!(
+                message,
+                format!(
+                    "a Hill eigenvalue is within the round-off floor {floor:e} of the window edge {:e}",
+                    0.25
+                )
+            ),
+            other => panic!("a window edge on an eigenvalue returned {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hill_spectrum_refuses_a_non_finite_sample() {
+        let mut w = vec![0.25; 64 * 4];
+        w[3] = f64::NAN;
+        assert!(matches!(
+            super::hill_eigenvalues(&w, 64, 2, 20.0, 8, None),
+            Err(crate::error::SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a Hill curvature sample"),
+            })
+        ));
+        w[3] = f64::INFINITY;
+        assert!(matches!(
+            super::hill_eigenvalues(&w, 64, 2, 20.0, 8, None),
+            Err(crate::error::SiError::NonFinite {
+                quantity: std::borrow::Cow::Borrowed("a Hill curvature sample"),
+            })
+        ));
+    }
+
+    /// Zero curvature at `beta = 1e160` puts `diag_max` near `2.5e-317`, and
+    /// the floor `dim ε (diag_max + max|W|)` underflows to `+0`.
+    #[test]
+    fn hill_spectrum_refuses_a_floor_that_underflows_to_zero() {
+        let w = vec![0.0; 64];
+        match super::hill_eigenvalues(&w, 64, 1, 1.0e160, 8, None) {
+            Err(crate::error::SiError::Runtime(message)) => assert_eq!(
+                message,
+                "the Hill round-off floor 0e0 is not strictly positive"
+            ),
+            other => panic!("an underflowed Hill floor returned {other:?}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4636,7 +5528,8 @@ mod linear_frame_tests {
                 let (coeff, masses) = geometry(atoms, bond);
                 let n_remove = 1 + 5;
                 let (vectors, rank) =
-                    analytic_kernel_vectors(&coeff, 2, &masses, 1.0, 2, n_remove).expect("kernel");
+                    analytic_kernel_vectors(&coeff, 2, &masses, 1.0, 2, n_remove, None)
+                        .expect("kernel");
                 assert_eq!(rank, n_remove, "atoms {atoms} bond {bond:?}");
                 let msum: f64 = (0..atoms).map(|a| masses[3 * a]).sum();
                 let root_two = 2.0_f64.sqrt();
@@ -6546,5 +7439,532 @@ mod coalescing_and_translation_tail_tests {
             "ln kappa moved by {:e}, charged {charge:e}",
             charged.raw - exact.raw
         );
+    }
+}
+
+#[cfg(test)]
+mod declared_border_tests {
+    use super::hill_log_ratio_bordered;
+    use crate::SiError;
+
+    /// A three-coordinate sample whose border count is two is outside every
+    /// Cartesian frame and refuses. The sample has `(1, 1, 1)` as an exact
+    /// zero mode, and the same border with one declared translation is a
+    /// finite ratio.
+    #[test]
+    fn a_three_mass_border_of_two_is_refused() {
+        let masses = [1.0, 1.0, 1.0];
+        let n_remove = 2;
+        let beta = 1.0;
+        let nq = 16;
+        let modes = Some(2);
+        let k_count = 2;
+        let coeff = [0.0, 0.0, 0.0, 0.4, -0.2, 0.1];
+        let mut samples = vec![0.0; nq * 3 * 3];
+        let w = [[0.4, 0.6, -1.0], [0.6, 0.4, -1.0], [-1.0, -1.0, 2.0]];
+        for geometry in 0..nq {
+            for row in 0..3 {
+                for column in 0..3 {
+                    samples[(geometry * 3 + row) * 3 + column] = w[row][column];
+                }
+            }
+        }
+        let result = hill_log_ratio_bordered(
+            &samples, nq, 3, beta, &coeff, k_count, &masses, n_remove, modes, false,
+        );
+        match result {
+            Err(SiError::Value(message)) => {
+                assert!(
+                    message.contains("Cartesian frame"),
+                    "border refusal was {message}"
+                );
+            }
+            Err(error) => panic!("three-mass border of two returned {error}"),
+            Ok(ratio) => panic!("three-mass border of two returned Ok raw {}", ratio.raw),
+        }
+        let (vectors, rank) =
+            super::analytic_kernel_vectors(&coeff, k_count, &masses, beta, 2, n_remove, Some(1))
+                .expect("declared translation kernel");
+        assert_eq!(rank, 2);
+        let residual = translation_gap(&vectors, rank, &[0, 1, 2]);
+        assert!(
+            residual < 1.0e-7,
+            "one-dimensional translation residual {residual}"
+        );
+        let border = super::DeclaredHillBorder {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            n_remove,
+            translations: Some(1),
+        };
+        let declared =
+            super::hill_log_ratio_bordered_declared(&samples, nq, 3, beta, border, modes, false);
+        match declared {
+            Ok(ratio) => {
+                assert_eq!(ratio.modes, 2, "declared translation modes {}", ratio.modes);
+                assert_eq!(ratio.raw.to_bits(), 4611584434123670403);
+            }
+            Err(error) => panic!("a declared translation of one was refused: {error}"),
+        }
+    }
+
+    /// Two atoms in six dimensions have `n_remove = 7`. That count is also a
+    /// nonlinear molecule in three dimensions. The declared six translations
+    /// keep axis 3 (coordinates 3 and 9) in the kernel. The undeclared
+    /// molecule frame leaves a fixed residual on that axis.
+    #[test]
+    fn a_declared_six_translation_border_keeps_axis_three() {
+        let d = 12usize;
+        let masses = [1.0; 12];
+        let mut coeff = vec![0.0; 2 * d];
+        let constant = [1.0, 0.0, 0.0, 0.2, -0.3, 0.4, 0.0, 1.0, 0.0, -0.4, 0.5, 0.1];
+        coeff[..d].copy_from_slice(&constant);
+        coeff[12] = 0.25;
+        coeff[18] = -0.15;
+        let modes = 2usize;
+        let (declared, rank) =
+            super::analytic_kernel_vectors(&coeff, 2, &masses, 1.0, modes, 7, Some(6))
+                .expect("six translations");
+        assert_eq!(rank, 7);
+        let residual = translation_gap(&declared, rank, &[3, 9]);
+        assert!(residual < 1.0e-7, "axis-3 translation residual {residual}");
+        let (cartesian, cartesian_rank) =
+            super::analytic_kernel_vectors(&coeff, 2, &masses, 1.0, modes, 7, None)
+                .expect("undeclared molecule frame");
+        assert_eq!(cartesian_rank, 7);
+        let cartesian_gap = translation_gap(&cartesian, cartesian_rank, &[3, 9]);
+        let unnormalised = cartesian_gap * 2.0_f64.sqrt();
+        assert!(
+            (unnormalised - 0.934_993_546_580_853_4).abs() < 1.0e-12,
+            "undeclared axis-3 residual {unnormalised}"
+        );
+    }
+
+    /// Five translations plus the phase mode is the same count as a linear
+    /// molecule. The declared count keeps the five-dimensional translations.
+    /// The linear molecule frame leaves axis 3 outside its kernel.
+    #[test]
+    fn a_declared_five_translation_border_keeps_five_dimensional_translations() {
+        let d = 15usize;
+        let spatial = 5usize;
+        let masses = [1.0; 15];
+        let mut coeff = vec![0.0; 2 * d];
+        // Five atoms on a line, so the same count is also a linear molecule.
+        for atom in 0..5 {
+            coeff[3 * atom] = atom as f64;
+        }
+        coeff[d + 1] = 0.3;
+        coeff[d + 4] = -0.2;
+        let modes = 2usize;
+        let coords: Vec<usize> = (0..d / spatial).map(|atom| spatial * atom + 3).collect();
+        let (vectors, rank) =
+            super::analytic_kernel_vectors(&coeff, 2, &masses, 1.0, modes, 6, Some(5))
+                .expect("five translations");
+        assert_eq!(rank, 6);
+        let residual = translation_gap(&vectors, rank, &coords);
+        assert!(
+            residual < 1.0e-7,
+            "five-dimensional axis-3 residual {residual}"
+        );
+        let cartesian = super::analytic_kernel_vectors(&coeff, 2, &masses, 1.0, modes, 6, None)
+            .expect("linear molecule");
+        let cartesian_gap = translation_gap(&cartesian.0, cartesian.1, &coords);
+        assert!(
+            cartesian_gap > 0.5,
+            "linear-molecule axis-3 residual {cartesian_gap}"
+        );
+    }
+
+    /// The same twelve coordinates carry curvature `3` along every
+    /// translation. A declared count measures that leak on its six axes and
+    /// the undeclared molecule frame measures it on three, so the two
+    /// refusals print different ratios.
+    #[test]
+    fn a_declared_six_translation_border_measures_the_leak_on_six_axes() {
+        let d = 12usize;
+        let nq = 16usize;
+        let beta = 1.0;
+        let modes = Some(2);
+        let k_count = 2usize;
+        let masses = [1.0; 12];
+        let mut coeff = vec![0.0; k_count * d];
+        let constant = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.2, 1.0, 0.0, 0.1, 0.2, 1.0];
+        coeff[..d].copy_from_slice(&constant);
+        coeff[12] = 0.2;
+        coeff[13] = -0.1;
+        let v = [
+            0.791_489, 0.106_375, 0.075_268, -0.471_952, -0.205_954, -0.174_302, -0.159_622,
+            0.043_910, 0.044_828, -0.159_916, 0.055_669, 0.054_206,
+        ];
+        let mut block = vec![0.0; d * d];
+        for i in 0..d {
+            block[i * d + i] = 3.0;
+            for j in 0..d {
+                block[i * d + j] -= 4.0 * v[i] * v[j];
+            }
+        }
+        let mut samples = vec![0.0; nq * d * d];
+        for geometry in 0..nq {
+            samples[geometry * d * d..(geometry + 1) * d * d].copy_from_slice(&block);
+        }
+        let border = |translations| super::DeclaredHillBorder {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            n_remove: 7,
+            translations,
+        };
+        for (translations, ratio) in [(Some(6), "7.107030e-1"), (None, "5.196152e-1")] {
+            let refused = super::hill_log_ratio_bordered_declared(
+                &samples,
+                nq,
+                d,
+                beta,
+                border(translations),
+                modes,
+                false,
+            );
+            let expected = format!(
+                "the Hessian is not translation invariant: ||W t||/||W|| is {ratio}, above the rounding level 2.664535e-15"
+            );
+            match refused {
+                Err(SiError::Runtime(message)) => assert_eq!(message, expected, "{translations:?}"),
+                other => panic!("{translations:?} border returned {other:?}"),
+            }
+        }
+    }
+
+    /// At `d = 6` with `M ||W||^2 = 1`, the nearest square root of this
+    /// `||W t||^2` is the nearest `gamma_6`. The real root is larger by
+    /// about `6.57e-32`, so the upward root is above the rounding level.
+    #[test]
+    fn a_leak_root_on_the_nearest_rounding_level_is_refused() {
+        let wt2 = f64::from_bits(0x39c2_0000_0000_000e);
+        let nearest_gamma = 6.0 * f64::EPSILON / (1.0 - 6.0 * f64::EPSILON);
+        assert_eq!(wt2.sqrt().to_bits(), nearest_gamma.to_bits());
+        let gamma = super::rounding_level(6);
+        let ratio = super::leak_ratio_upper(wt2, 1.0, 1.0);
+        assert!(
+            ratio > gamma,
+            "ratio {ratio:e} is not above the rounding level {gamma:e}"
+        );
+    }
+
+    /// At `d = 3` the nearest `3 u / (1 - 3 u)` is above the real `gamma_3`.
+    /// The sign of `g (1 - 3 u) - 3 u` is exact through one rounding of an
+    /// exact dot product, and a lower bound leaves it at or under zero.
+    #[test]
+    fn the_rounding_level_at_three_is_under_gamma_3() {
+        let width = 3.0 * f64::EPSILON;
+        let gamma = super::rounding_level(3);
+        let excess = rgsafemath_core::exact_dot_f64(&[gamma, gamma, -1.0], &[1.0, -width, width]);
+        assert!(
+            excess <= 0.0,
+            "rounding level {gamma:e} at d = 3 is above gamma_3 by a scaled {excess:e}"
+        );
+    }
+
+    /// Two atoms on three axes with every mass `0.5`. Row 1 of `W` moves
+    /// with the translation, and row 0 leaves `||W t||/||W||` at about
+    /// `1.344660444555593e-15`, above `gamma_6`. The nearest products of
+    /// row 0 cancel to a ratio at or under `gamma_6`.
+    #[test]
+    fn a_leak_whose_nearest_ratio_is_under_gamma_is_refused() {
+        let d = 6;
+        let mut w = vec![0.0; d * d];
+        w[0] = -0.25526638224220277;
+        w[3] = 0.2552663822422;
+        w[d] = 1.0;
+        w[d + 3] = -1.0;
+        let masses = [0.5; 6];
+        match super::refuse_translation_leak(&w, 1, d, &masses, 3, super::translation_rounding(d)) {
+            Err(SiError::Runtime(message)) => assert_eq!(
+                message,
+                "the Hessian is not translation invariant: ||W t||/||W|| is 1.344660e-15, above the rounding level 1.332268e-15"
+            ),
+            other => panic!("the 6 by 6 leak sample returned {other:?}"),
+        }
+    }
+
+    /// Two atoms in a periodic six-dimensional cell have the same border
+    /// count as a nonlinear molecule. The six cell translations are exact
+    /// zero modes of the sample. The declared border removes all six and
+    /// returns a raw. The molecule frame keeps one of them as an unresolved
+    /// zero mode and refuses with [`SiError::UnresolvedMorse`].
+    #[test]
+    fn a_periodic_six_translation_border_has_a_raw_the_molecule_frame_refuses() {
+        let d = 12usize;
+        let nq = 16usize;
+        let beta = 1.0;
+        let modes = Some(2);
+        let k_count = 2usize;
+        let masses = [1.0; 12];
+        let mut coeff = vec![0.0; k_count * d];
+        coeff[3] = 1.0;
+        coeff[7] = 1.0;
+        coeff[11] = 1.0;
+        coeff[12] = 0.3;
+        coeff[18] = -0.3;
+        let v = [
+            -0.506_724_981_487_322_5,
+            -7.097_743_228_692_188e-17,
+            0.111_506_016_013_367_74,
+            -0.097_206_131_682_498_49,
+            0.460_323_948_384_340_26,
+            -0.097_206_131_682_498_48,
+            0.506_724_981_487_322_6,
+            -7.097_743_228_692_188e-17,
+            -0.111_506_016_013_367_75,
+            0.097_206_131_682_498_46,
+            -0.460_323_948_384_340_1,
+            0.097_206_131_682_498_49,
+        ];
+        let u = [
+            0.414_514_393_461_219_8,
+            2.705_179_945_908_861_6e-17,
+            0.409_389_546_715_407_4,
+            -0.210_518_578_088_706_72,
+            0.268_219_822_557_260_73,
+            -0.210_518_578_088_706_64,
+            -0.414_514_393_461_219_65,
+            2.705_179_945_908_861_6e-17,
+            -0.409_389_546_715_407_5,
+            0.210_518_578_088_706_58,
+            -0.268_219_822_557_260_8,
+            0.210_518_578_088_706_64,
+        ];
+        let samples = periodic_six_curvature(nq, &v, &u);
+        let border = |translations| super::DeclaredHillBorder {
+            coeff: &coeff,
+            k_count,
+            masses: &masses,
+            n_remove: 7,
+            translations,
+        };
+        let declared = match super::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            d,
+            beta,
+            border(Some(6)),
+            modes,
+            true,
+        ) {
+            Ok(ratio) => ratio,
+            Err(error) => panic!("six translations returned {error:?}"),
+        };
+        // The bordered log-absolute moves in the sixth digit across BLAS.
+        assert!(
+            (declared.raw - 9.215_836_846_827_129).abs() < 1.0e-5,
+            "translation raw {:.16}",
+            declared.raw
+        );
+        assert_eq!(declared.n_negative_kept, 1);
+        assert_eq!(declared.modes, 2);
+        let molecule = super::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            d,
+            beta,
+            border(None),
+            modes,
+            true,
+        );
+        match molecule {
+            Err(SiError::UnresolvedMorse {
+                certified_negative: 1,
+                unresolved: 1,
+                ..
+            }) => {}
+            other => panic!("molecule border returned {other:?}"),
+        }
+        let (cartesian, rank) =
+            super::analytic_kernel_vectors(&coeff, k_count, &masses, beta, 2, 7, None)
+                .expect("molecule kernel");
+        assert_eq!(rank, 7);
+        let residual = unnormalised_residual(&cartesian, rank, &[3, 9]);
+        let leftover = residual * residual;
+        assert!(
+            (leftover - 0.715_370_018_975_331_8).abs() < 1.0e-12,
+            "molecule axis-3 leftover {leftover}"
+        );
+        let (translations, translation_rank) =
+            super::analytic_kernel_vectors(&coeff, k_count, &masses, beta, 2, 7, Some(6))
+                .expect("translation kernel");
+        assert_eq!(translation_rank, 7);
+        let translation_residual = unnormalised_residual(&translations, translation_rank, &[3, 9]);
+        assert!(
+            translation_residual < 1.0e-7,
+            "translation axis-3 residual {translation_residual}"
+        );
+    }
+
+    /// An empty bordered call refuses with the coordinate count sentence.
+    #[test]
+    fn an_empty_bordered_hill_call_is_refused() {
+        let result = hill_log_ratio_bordered(&[], 16, 0, 1.0, &[], 2, &[], 0, Some(2), false);
+        match result {
+            Err(SiError::Value(message)) => {
+                assert!(
+                    message.contains("coordinate count"),
+                    "empty border was {message}"
+                );
+            }
+            Err(error) => panic!("empty bordered Hill call returned {error}"),
+            Ok(_) => panic!("empty bordered Hill call returned Ok"),
+        }
+    }
+
+    /// The `d = 1` curved sample, `nq = 32`, `beta = 1`, `coeff =
+    /// [0.0, 1.0, 0.05]`, `n_remove = 1`, and `modes = Some(4)`. The phase
+    /// border alone is raw `1.350167206240195`. Three declared translations
+    /// on that border refuse before the phase return.
+    #[test]
+    fn a_phase_border_declared_as_three_translations_is_refused() {
+        let nq = 32usize;
+        let mut samples = vec![0.0; nq];
+        for (t, sample) in samples.iter_mut().enumerate() {
+            let cosine = (2.0 * super::PI * t as f64 / nq as f64).cos();
+            *sample = -(2.0 * super::PI).powi(2) * (1.0 + 0.8 * cosine) / (1.0 + 0.2 * cosine);
+        }
+        let coeff = [0.0, 1.0, 0.05];
+        let border = |translations| super::DeclaredHillBorder {
+            coeff: &coeff,
+            k_count: 3,
+            masses: &[1.0],
+            n_remove: 1,
+            translations,
+        };
+        let open = super::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            1,
+            1.0,
+            border(None),
+            Some(4),
+            false,
+        )
+        .expect("undeclared phase border");
+        assert_eq!(open.n_negative_kept, 1);
+        assert_eq!(
+            open.raw.to_bits(),
+            1.350_167_206_240_195_f64.to_bits(),
+            "open raw {:.16}",
+            open.raw
+        );
+        let result = super::hill_log_ratio_bordered_declared(
+            &samples,
+            nq,
+            1,
+            1.0,
+            border(Some(3)),
+            Some(4),
+            false,
+        );
+        match result {
+            Err(SiError::Value(message)) => {
+                assert!(
+                    message.contains("does not match the Hill border"),
+                    "phase border was {message}"
+                );
+            }
+            Err(error) => panic!("phase border with three translations returned {error}"),
+            Ok(ratio) => panic!(
+                "phase border with three translations returned Ok raw {}",
+                ratio.raw
+            ),
+        }
+    }
+
+    /// A declared count other than the phase mode plus those translations
+    /// refuses, also when a Cartesian frame has the same `n_remove`.
+    #[test]
+    fn a_mismatched_translation_count_is_refused() {
+        let masses = [1.0; 12];
+        let mut coeff = vec![0.0; 24];
+        coeff[12] = 0.2;
+        let result = super::analytic_kernel_vectors(&coeff, 2, &masses, 1.0, 2, 7, Some(3));
+        match result {
+            Err(SiError::Value(message)) => {
+                assert!(
+                    message.contains("does not match the Hill border"),
+                    "mismatch was {message}"
+                );
+            }
+            Err(error) => panic!("mismatched translation count returned {error}"),
+            Ok(_) => panic!("mismatched translation count returned Ok"),
+        }
+    }
+
+    fn periodic_six_curvature(nq: usize, v: &[f64; 12], u: &[f64; 12]) -> Vec<f64> {
+        let d = 12usize;
+        let scale = 2.0_f64.sqrt().recip();
+        let mut translations = [[0.0; 12]; 6];
+        for (axis, translation) in translations.iter_mut().enumerate() {
+            translation[axis] = scale;
+            translation[6 + axis] = scale;
+        }
+        let near = 4.0 - 1.0e-10;
+        let mut block = vec![0.0; d * d];
+        for row in 0..d {
+            block[row * d + row] = 4.0;
+            for column in 0..d {
+                let mut projector = 0.0;
+                for translation in &translations {
+                    projector += translation[row] * translation[column];
+                }
+                block[row * d + column] -=
+                    4.0 * projector + near * v[row] * v[column] + 12.0 * u[row] * u[column];
+            }
+        }
+        let mut samples = vec![0.0; nq * d * d];
+        for geometry in 0..nq {
+            samples[geometry * d * d..(geometry + 1) * d * d].copy_from_slice(&block);
+        }
+        samples
+    }
+
+    fn unnormalised_residual(vectors: &[f64], rank: usize, coordinates: &[usize]) -> f64 {
+        let mut proj2 = 0.0;
+        for column in 0..rank {
+            let mut overlap = 0.0;
+            for &coordinate in coordinates {
+                overlap += vectors[coordinate * rank + column];
+            }
+            proj2 += overlap * overlap;
+        }
+        let gap = coordinates.len() as f64 - proj2;
+        if gap <= 0.0 {
+            assert!(
+                gap > -1.0e-12,
+                "kernel projection {proj2} exceeded the probe"
+            );
+            0.0
+        } else {
+            gap.sqrt()
+        }
+    }
+
+    fn translation_gap(vectors: &[f64], rank: usize, coordinates: &[usize]) -> f64 {
+        let scale = (coordinates.len() as f64).sqrt().recip();
+        let mut proj2 = 0.0;
+        for column in 0..rank {
+            let mut overlap = 0.0;
+            for &coordinate in coordinates {
+                overlap += scale * vectors[coordinate * rank + column];
+            }
+            proj2 += overlap * overlap;
+        }
+        let gap = 1.0 - proj2;
+        if gap <= 0.0 {
+            assert!(
+                gap > -1.0e-12,
+                "translation projection {proj2} exceeded one"
+            );
+            0.0
+        } else {
+            gap.sqrt()
+        }
     }
 }

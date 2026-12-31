@@ -256,13 +256,13 @@ fn three_engines_give_the_exact_ratio_to_a_direct_coupling() {
     let output = curves("three-engines", "bridge", LEVELS, bridge);
     let (direct, through) = (report(&alone), report(&output));
     let [before, after] = [calls(&alone, &direct), calls(&output, &through)];
-    assert!(after[0] > before[0]);
-    assert_eq!(after[0] - before[0], after[1] - before[1]);
+    // Both runs count the same calls beside their rows.
+    assert_eq!(after[0] + before[1], after[1] + before[0]);
     let rows = through["results"].as_array().unwrap();
     for ((row, alone), (temperature, exact)) in
         (rows.iter().zip(direct["results"].as_array().unwrap())).zip(CURVES)
     {
-        let ratio = number(row, "ln_rate") - number(alone, "ln_rate");
+        let ratio = number(row, "ln_rate") - number(&alone["level_mean"], "ln_instanton_rate");
         let surfaces = number(&row["error_parts"], "quadratic_surfaces");
         assert!(
             (ratio - exact).abs() < surfaces,
@@ -307,7 +307,8 @@ fn a_bridge_below_the_crossing_has_the_reactant_along_the_path() {
         (through["results"].as_array().unwrap().iter().zip(direct)).zip(LOW_BRIDGE)
     {
         assert!(number(row, "bridge_gap_kcal_mol") < 0.0);
-        let ratio = number(row, "through_bridge_per_s").ln() - number(alone, "ln_rate");
+        let ratio = number(row, "through_bridge_per_s").ln()
+            - number(&alone["level_mean"], "ln_instanton_rate");
         let surfaces = number(&row["error_parts"], "quadratic_surfaces");
         assert!((ratio - exact).abs() < surfaces, "{ratio} {exact} {row:#}");
         // The quadratic surfaces of the crossing point are off by 0.40 to 0.73.

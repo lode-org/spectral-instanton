@@ -614,6 +614,11 @@ pub enum ContinuationFailure {
         beta: f64,
         cosines: usize,
     },
+    /// The branch came to rest a second time, at the inverse temperature
+    /// `beta`. From there on it is its own mirror image.
+    AtRestAgain { beta: f64 },
+    /// The branch had not reached its target after `steps` steps.
+    TooManySteps { steps: usize, beta: f64 },
 }
 
 /// Why a finite-difference jet surface declines a Hessian, a product or a
@@ -1322,6 +1327,25 @@ pub enum SiError {
         projected_hvps: u64,
         flow_hvps: u64,
     },
+    /// The lower bound `smallest` on a kept Hill eigenvalue is not above the
+    /// bound `floor` on the zero modes and the round-off floor, so its sign
+    /// and its logarithm are unresolved.
+    UnresolvedHillMode {
+        smallest: f64,
+        floor: f64,
+    },
+    /// [`crate::accept_nodal_model_bar`] returns this variant when the upward
+    /// sum of the nodal secant block discrepancy and the Jacobian discrepancy
+    /// is above the ln κ certification limit. `model_bar` is that upward sum.
+    /// An exact sum, including a zero term, stays unchanged. The Hill rate
+    /// from [`crate::cold_ln_kappa_with_curvature`] is a different bar. The
+    /// fields record the measurement.
+    UncertifiedNodalModel {
+        model_bar: f64,
+        block: f64,
+        jacobian: f64,
+        limit: f64,
+    },
     /// A free geometry is coincident in a dimension that has a rotation.
     Degenerate,
     /// The ColdSystem flags and [`crate::pes::Pes::periodic`] do not describe the same motion.
@@ -1679,7 +1703,7 @@ impl SiError {
     pub(crate) fn can_be_noise(&self) -> bool {
         matches!(
             self,
-            Self::ColdContinuation(_)
+            Self::ColdContinuation(ContinuationFailure::StepBelowBranchResolution { .. })
                 | Self::Continuation(_)
                 | Self::ForceNoise { .. }
                 | Self::OrbitFloor { .. }
@@ -2076,6 +2100,14 @@ impl fmt::Display for ContinuationFailure {
                 "continuation_failure:step_below_branch_resolution:step={step:.8e}:beta={beta:.8e}:cosines={cosines}: \
                  the search for the orbit stopped short of this temperature, because its steps became \
                  shorter than the accuracy of the orbits that it goes through"
+            ),
+            ContinuationFailure::AtRestAgain { beta } => write!(
+                f,
+                "continuation_failure:at_rest_again:beta={beta:.8e}: the orbits that start at the saddle shrink to a point again before they reach this temperature, so none of them belongs to it"
+            ),
+            ContinuationFailure::TooManySteps { steps, beta } => write!(
+                f,
+                "continuation_failure:too_many_steps:steps={steps}:beta={beta:.8e}: the orbits that start at the saddle did not reach this temperature"
             ),
         }
     }
@@ -2698,6 +2730,19 @@ impl fmt::Display for SiError {
                 f,
                 "projected Morse index {projected} disagrees with Jacobi flow {flow} (projected HVPs {projected_hvps}, flow HVPs {flow_hvps}); Hu-Wu-Yang arXiv:1805.02018 (1.16) gives μ⁻(z) − m⁻(x) = n − i(Gr(I_{{2n}}), Λ₀, Λ_D), so the integers can differ, and these counters are not the two sides of that identity"
             ),
+            SiError::UnresolvedHillMode { smallest, floor } => write!(
+                f,
+                "hill_unresolved_mode:smallest={smallest:.3e}:floor={floor:.3e}"
+            ),
+            SiError::UncertifiedNodalModel {
+                model_bar,
+                block,
+                jacobian,
+                limit,
+            } => write!(
+                f,
+                "uncertified_nodal_model:model_bar={model_bar:.6e}:block={block:.6e}:jacobian={jacobian:.6e}:limit={limit:.1e}"
+            ),
             SiError::Degenerate => f.write_str("the free geometry is coincident"),
             SiError::FrameMismatch {
                 molecule,
@@ -3254,17 +3299,25 @@ mod tests {
                 beta: 1.0e3,
                 cosines: 96,
             },
+            ContinuationFailure::AtRestAgain { beta: 701.5 },
+            ContinuationFailure::TooManySteps {
+                steps: 1000,
+                beta: 701.5,
+            },
         ];
         let fields = [
             ["step=1.25000000e-19", "beta=7.01500000e2", "cosines=12"],
             ["step=3.50000000e-21", "beta=1.00000000e3", "cosines=96"],
+            [
+                "at_rest_again",
+                "beta=7.01500000e2",
+                "shrink to a point again",
+            ],
+            ["too_many_steps", "steps=1000", "beta=7.01500000e2"],
         ];
         for (failure, fields) in failures.into_iter().zip(fields) {
             let text = failure.to_string();
-            assert!(
-                text.starts_with("continuation_failure:step_below_branch_resolution:"),
-                "{text}"
-            );
+            assert!(text.starts_with("continuation_failure:"), "{text}");
             for field in fields {
                 assert!(text.contains(field), "`{field}` is missing from `{text}`");
             }

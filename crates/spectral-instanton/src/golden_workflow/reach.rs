@@ -473,7 +473,7 @@ impl<'a> Vibrations<'a> {
     }
 
     /// The geometry after a change of the mass-weighted coordinates.
-    fn moved(&self, x: &[f64], change: &[f64]) -> Vec<f64> {
+    pub fn moved(&self, x: &[f64], change: &[f64]) -> Vec<f64> {
         let steps = x.iter().zip(change).zip(self.masses);
         steps.map(|((x, c), mass)| x + c / mass.sqrt()).collect()
     }
@@ -562,6 +562,11 @@ impl<'a> Vibrations<'a> {
         Ok((worst, Some(CouplingChange::new(center, &sides, across))))
     }
 
+    /// The frequency and the direction of each vibration.
+    pub fn modes(&self) -> &[(f64, Vec<f64>)] {
+        &self.modes
+    }
+
     /// Energy of the lowest level: that at the center with half a quantum of each vibration.
     pub fn lowest_level(&self) -> f64 {
         let halves = self.modes.iter().map(|(frequency, _)| 0.5 * frequency);
@@ -570,7 +575,7 @@ impl<'a> Vibrations<'a> {
 }
 
 /// Mean square of a harmonic vibration with the mass 1.
-fn mean_square(frequency: f64, beta: f64) -> f64 {
+pub(super) fn mean_square(frequency: f64, beta: f64) -> f64 {
     0.5 / (frequency * (0.5 * beta * frequency).tanh())
 }
 

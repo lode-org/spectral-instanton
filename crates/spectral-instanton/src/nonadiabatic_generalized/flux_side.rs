@@ -12,7 +12,9 @@
 //!
 //! The scattering rate has only the energies above the asymptotes. The coupling lowers the
 //! adiabatic surface behind the wells below them, and the states that are bound there
-//! belong to this rate too. They tunnel back and forth, so `C(t)` keeps a small slope.
+//! belong to this rate too. They tunnel back and forth, so `C(t)` keeps a slope. When it is
+//! too large for a rate, the open product still has one: its product well has no wall
+//! behind it, and what crosses the barrier never returns.
 
 use super::flux_states::{FluxStates, Rounded, Times};
 use super::reference_element::Element;
@@ -47,7 +49,16 @@ pub const LARGEST_ROUNDING: f64 = 0.01;
 /// at 5.
 pub const LARGEST_DRIFT: f64 = 0.25;
 
-/// Options for [`exact_two_channel_flux_side_rate`]. Lengths are in units of
+/// Distance by which the potentials of the open product are held constant further out, in
+/// units of `sqrt(hbar / (m omega))`, for the error of the choice.
+const FREEZE_STEP: f64 = 0.5;
+
+/// Smallest element next to a well. The potentials have only a jump of the second
+/// derivative there, which costs less than the rounding errors of a smaller element.
+const SMALLEST_ELEMENT: f64 = 0.1;
+
+/// Options for [`exact_two_channel_flux_side_rate`] and
+/// [`projected_two_channel_flux_side_rate`]. Lengths are in units of
 /// `sqrt(hbar / (m omega))`, energies in `hbar omega` and times in `1 / omega`.
 #[derive(Debug, Clone, Copy)]
 pub struct ExactFluxSideOptions {
@@ -71,18 +82,35 @@ pub struct ExactFluxSideOptions {
 
 impl Default for ExactFluxSideOptions {
     fn default() -> Self {
-        Self {
-            surface: 0.25,
-            wall: 52.0,
-            element: 2.0,
-            e_max: 20.0,
-            time: 10.0,
-            width: 1.5,
-        }
+        Self::at_time(10.0)
     }
 }
 
 impl ExactFluxSideOptions {
+    /// Options for a rate at `time`, with walls so far away that nothing comes back from
+    /// them before the plateau ends.
+    pub fn at_time(time: f64) -> Self {
+        Self {
+            surface: 0.25,
+            wall: 5.2 * time,
+            element: 2.0,
+            e_max: 20.0,
+            time,
+            width: 1.5,
+        }
+    }
+
+    fn position_of_walls(&self, well: f64) -> f64 {
+        well + self.wall.max(RETURN * well * self.time)
+    }
+
+    fn times(&self, mean: f64) -> Times {
+        Times {
+            mean,
+            width: self.width,
+        }
+    }
+
     /// Options for [`exact_predissociation_rate`](super::exact_predissociation_rate).
     ///
     /// The dividing surface is at the minimum of the bound state and at its mirror image.
@@ -137,13 +165,24 @@ pub(super) struct Grid {
 }
 
 impl Grid {
-    /// Elements of at most the length `step` between the walls, which are the first and the
-    /// last of the `corners`. They end at all corners and at the dividing surface.
+    /// Elements of at most the length `step` between the walls, which are the smallest and the
+    /// largest of the `corners`. They end at all corners and at the dividing surface.
     pub(super) fn new(
         channels: &Channels,
         x_alpha: f64,
         corners: &[f64],
         step: f64,
+    ) -> Result<Self, SiError> {
+        Self::frozen(channels, x_alpha, corners, step, f64::INFINITY)
+    }
+
+    /// The same with both diabatic potentials held at their values at `end` beyond it.
+    fn frozen(
+        channels: &Channels,
+        x_alpha: f64,
+        corners: &[f64],
+        step: f64,
+        end: f64,
     ) -> Result<Self, SiError> {
         let element = Element::new(DEGREE)?;
         let mut corners = [corners, &[-x_alpha, x_alpha]].concat();
@@ -195,7 +234,7 @@ impl Grid {
         }
         let mut product = vec![0.0; size];
         for a in 1..last {
-            let potentials = channels.potentials(position[a]);
+            let potentials = channels.potentials(position[a].min(end));
             for state in 0..2 {
                 let row = state * inner + a - 1;
                 hamiltonian[row * (size + 1)] += potentials[state];
@@ -208,6 +247,18 @@ impl Grid {
             hamiltonian,
             product,
         })
+    }
+
+    /// The Hamiltonian and the projection with the two states of a node next to each
+    /// other, which leaves `2 * DEGREE` diagonals on each side.
+    fn interleaved(&self) -> (Vec<f64>, Vec<f64>) {
+        let inner = self.size / 2;
+        let place = |i: usize| (i % 2) * inner + i / 2;
+        let matrix = (0..self.size * self.size)
+            .map(|k| self.hamiltonian[place(k / self.size) * self.size + place(k % self.size)])
+            .collect();
+        let product = (0..self.size).map(|i| self.product[place(i)]).collect();
+        (matrix, product)
     }
 }
 
@@ -242,7 +293,7 @@ pub fn exact_two_channel_flux_side_rate(
     let channels = Channels::new(model, delta);
     let beta = model.beta * channels.energy;
     let well = channels.well();
-    let wall = well + opts.wall.max(RETURN * well * opts.time);
+    let wall = opts.position_of_walls(well);
     // The potentials have a kink at the wells.
     let grid = Grid::new(
         &channels,
@@ -266,14 +317,12 @@ pub fn exact_two_channel_flux_side_rate(
         &grid.product[..inner],
         opts.e_max,
     )?;
-    let correlation = |time: f64| {
-        let times = Times {
-            mean: time,
-            width: opts.width,
-        };
-        states.correlation(beta, times)
-    };
-    settled(correlation, beta, model.omega, opts)
+    settled(
+        |time| states.correlation(beta, opts.times(time)),
+        beta,
+        model.omega,
+        opts,
+    )
 }
 
 /// The correlation function of any two channels from all states of the grid at once, and the
@@ -377,5 +426,172 @@ pub(super) fn settled(
         rate_zr: rate * omega,
         plateau_error,
         rounding_error: error / rate,
+    })
+}
+
+/// Weights of the values at the time of the rate and at the [`PLATEAU`] for the constant
+/// `a` of their least-squares fit to `a + b / t^2`.
+fn long_time_weights() -> [f64; PLATEAU.len() + 1] {
+    let inverse_squares = plateau_times().map(|part| part.powi(-2));
+    let count = inverse_squares.len() as f64;
+    let mean = inverse_squares.iter().sum::<f64>() / count;
+    let spread: f64 = inverse_squares.iter().map(|u| (u - mean).powi(2)).sum();
+    inverse_squares.map(|u| 1.0 / count - mean * (u - mean) / spread)
+}
+
+/// The time of the rate and those of the [`PLATEAU`], relative to the time of the rate.
+fn plateau_times() -> [f64; PLATEAU.len() + 1] {
+    let mut times = [1.0; PLATEAU.len() + 1];
+    times[1..].copy_from_slice(&PLATEAU);
+    times
+}
+
+/// Output of [`projected_two_channel_flux_side_rate`].
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectedFluxSideRate {
+    /// Rate times the reactant partition function.
+    pub rate_zr: f64,
+    /// Largest distance of a value on the plateau from the rate, relative to the rate. At
+    /// most [`LARGEST_DRIFT`].
+    pub plateau_error: f64,
+    /// Bound of the relative error of the rate from rounding, as in [`ExactFluxSideRate`].
+    pub rounding_error: f64,
+    /// Relative change of the rate when the potentials are held constant
+    /// `0.5 sqrt(hbar / (m omega))` further out. At most [`LARGEST_DRIFT`].
+    pub freeze_error: f64,
+    /// Position beyond which the potentials are constant.
+    pub freeze: f64,
+}
+
+impl ProjectedFluxSideRate {
+    /// Sum of the three errors.
+    pub fn error(&self) -> f64 {
+        self.plateau_error + self.rounding_error + self.freeze_error
+    }
+}
+
+/// Exact rate `k Z_R` with all energies for an open product, which has a plateau where
+/// [`exact_two_channel_flux_side_rate`] has none.
+///
+/// Beyond the product minimum of the lower adiabatic surface,
+/// ```text
+/// x_m = sqrt(x0^2 - (Delta / (m omega^2 x0))^2),
+/// ```
+/// both diabatic potentials are held at their values there. What crosses the barrier leaves
+/// and never returns, so no bound states tunnel back and forth. The reactant well is
+/// unchanged. At weak coupling `x_m` goes to `x0`, where the potential of the product is
+/// already flat, and the rate goes to that of the unchanged model.
+///
+/// It is the exact rate of a changed model, and the change is a choice. The error has what
+/// a shift of the end by `0.5` does.
+///
+/// Particles that are too slow to have crossed at the time `t` are missing from the value.
+/// At a coupling of 0.5 to 1.5 and `beta` from 6 to 12 their part falls as `1 / t^2`, and
+/// at `beta = 12` it is 5 % at the time 10. The rate is therefore the constant of a fit of
+/// `a + b / t^2` to the values on the plateau. At strong coupling the values oscillate, and
+/// the fit is close to their mean.
+///
+/// # Errors
+///
+/// Those of [`exact_two_channel_flux_side_rate`], and as [`SiError::Value`] a coupling of
+/// `m omega^2 x0^2` or more, for which the lower surface has only one minimum, and walls
+/// less than `0.5` behind the end of the potentials. A rate that depends on the end by more
+/// than [`LARGEST_DRIFT`] is an [`SiError::Runtime`].
+pub fn projected_two_channel_flux_side_rate(
+    model: &ZarotiadisDoubleHarmonic,
+    delta: f64,
+    opts: &ExactFluxSideOptions,
+) -> Result<ProjectedFluxSideRate, SiError> {
+    opts.check()?;
+    let channels = Channels::new(model, delta);
+    let beta = model.beta * channels.energy;
+    let well = channels.well();
+    let shift = channels.coupling / well;
+    if !(shift.abs() < well) {
+        return Err(SiError::value(format!(
+            "the lower adiabatic surface has no product minimum at a coupling of {delta}"
+        )));
+    }
+    let end = ((well - shift) * (well + shift)).sqrt();
+    let surface = opts.surface * well;
+    if !(surface < end) {
+        return Err(SiError::value(format!(
+            "the product minimum of the lower adiabatic surface at {:.3} is not behind the \
+             dividing surface at {:.3}",
+            end * model.x0 / well,
+            surface * model.x0 / well
+        )));
+    }
+    let wall = opts.position_of_walls(well);
+    if !(end + FREEZE_STEP < wall) {
+        return Err(SiError::value(format!(
+            "the walls at {:.3} leave no room to shift the end of the potentials at {:.3} \
+             outwards by {:.3}",
+            wall * model.x0 / well,
+            end * model.x0 / well,
+            FREEZE_STEP * model.x0 / well
+        )));
+    }
+    let open = |end: f64| {
+        let mut corners = vec![-wall, -well, wall, end];
+        // Behind `end` there is no kink at the well.
+        if end > well + SMALLEST_ELEMENT {
+            corners.push(well);
+        }
+        let grid = Grid::frozen(&channels, surface, &corners, opts.element, end)?;
+        let (matrix, product) = grid.interleaved();
+        FluxStates::without_symmetry(&matrix, 2 * DEGREE, &product, opts.e_max)
+    };
+    let states = open(end)?;
+    settled(
+        |time| states.correlation(beta, opts.times(time)),
+        beta,
+        model.omega,
+        opts,
+    )?;
+    let further = open(end + FREEZE_STEP)?;
+    let [here, there] = [&states, &further].map(|states| {
+        plateau_times().map(|part| states.correlation(beta, opts.times(part * opts.time)))
+    });
+    let weights = long_time_weights();
+    let fit = |values: &[Rounded]| -> f64 {
+        weights
+            .iter()
+            .zip(values)
+            .map(|(w, value)| w * value.rate)
+            .sum()
+    };
+    let rate = fit(&here);
+    let plateau_error = here
+        .iter()
+        .map(|value| (value.rate / rate - 1.0).abs())
+        .fold(0.0, f64::max);
+    if !(plateau_error <= LARGEST_DRIFT) {
+        return Err(SiError::runtime(format!(
+            "the projected rate {:.2e} is {:.0} % away from a value on its plateau",
+            rate * model.omega,
+            100.0 * plateau_error
+        )));
+    }
+    let rounding: f64 = weights
+        .iter()
+        .zip(&here)
+        .map(|(w, value)| w.abs() * value.error)
+        .sum();
+    let freeze_error = (fit(&there) / rate - 1.0).abs();
+    if !(freeze_error <= LARGEST_DRIFT) {
+        return Err(SiError::runtime(format!(
+            "the projected rate {:.2e} changes by {:.0} % with the position beyond which the \
+             potentials are constant",
+            rate * model.omega,
+            100.0 * freeze_error
+        )));
+    }
+    Ok(ProjectedFluxSideRate {
+        rate_zr: rate * model.omega,
+        plateau_error,
+        rounding_error: rounding / rate,
+        freeze_error,
+        freeze: end * model.x0 / well,
     })
 }

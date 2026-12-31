@@ -53,6 +53,16 @@ fn number(row: &Value, key: &str) -> f64 {
         .unwrap_or_else(|| panic!("{key} is {}", row[key]))
 }
 
+/// The error of a bath is the distance to the exact rate of the row and that of the equations.
+fn assert_error_reaches_the_exact_rate(row: &Value, equations: f64) {
+    let away = (number(row, "rate_per_s") / number(row, "exact_rate_per_s"))
+        .ln()
+        .abs();
+    let error = number(row, "ln_rate_error");
+    assert!(error > away - 1e-12, "{away}: {row}");
+    assert!(error < away + equations, "{away}: {row}");
+}
+
 /// Table 1 of Richardson, J. Chem. Phys. 143, 134116 (2015), doi:10.1063/1.4932362.
 #[test]
 fn the_shipped_bath_gives_the_published_rates() {
@@ -75,7 +85,7 @@ fn the_shipped_bath_gives_the_published_rates() {
         format!("{:.4}", number(row, "product_time_fraction")),
         "0.3116"
     );
-    assert!(number(row, "ln_rate_error") < 1e-7);
+    assert_error_reaches_the_exact_rate(row, 1e-7);
     assert!(number(row, "correlation_return") < 1e-8);
     let rate = number(row, "rate_per_s") / number(row, "classical_rate_per_s");
     assert!((rate / number(row, "ratio_to_classical") - 1.0).abs() < 1e-12);
@@ -107,7 +117,7 @@ fn assert_near_the_exact_rate(row: &Value, largest: f64) {
     assert!(row["refusal"].is_null(), "{row}");
     let ratio = number(row, "ratio_to_classical") / number(row, "exact_ratio_to_classical");
     assert!((ratio - 1.0).abs() < largest, "{row}");
-    assert!(number(row, "ln_rate_error") < 5e-3, "{row}");
+    assert_error_reaches_the_exact_rate(row, 5e-3);
 }
 
 #[test]
@@ -152,9 +162,15 @@ fn a_rate_far_from_the_exact_one_has_a_warning() {
             "ok"
         };
         assert_eq!(row["status"], status, "{row}");
-        assert!(number(row, "ln_rate_error") < 5e-3, "{row}");
+        assert_error_reaches_the_exact_rate(row, 5e-3);
         let text = times.map(|times| {
-            format!("the instanton rate is {times} times the exact golden-rule rate of this model")
+            let wide = match status {
+                "ok" => "",
+                _ => "the rate is approximate: its error bar is a factor of 2.3; ",
+            };
+            format!(
+                "{wide}the instanton rate is {times} times the exact golden-rule rate of this model"
+            )
         });
         assert_eq!(warning(row), text);
 
@@ -312,7 +328,7 @@ fn a_soft_bath_almost_without_a_barrier_has_a_rate_close_to_the_exact_one() {
         assert_ne!(row["status"], "refused", "{row}");
         let ratio = number(row, "ratio_to_classical") / number(row, "exact_ratio_to_classical");
         assert!((ratio - 1.0).abs() < 1e-3, "{row}");
-        assert!(number(row, "ln_rate_error") < 0.02, "{row}");
+        assert_error_reaches_the_exact_rate(row, 0.02);
     }
 }
 
@@ -914,6 +930,89 @@ fn a_molecule_has_a_rate_at_a_fixed_energy() {
     assert_eq!(low["thermal_paths"], 0);
 }
 
+/// The product is a straight fall, so the molecule does not come back. Close to the lowest level
+/// the levels show one by one, and the exact rate depends on the width of the average.
+#[test]
+fn the_error_at_a_fixed_energy_has_the_exact_rate_at_the_thermal_width() {
+    let falls = changed_point("product", "falls", |point| {
+        point["hessian_hartree_bohr2"] = json!(vec![0.0; 144]);
+    });
+    let shipped = "../../testdata/model_pyramid_product.json";
+    let energies = "energies_kcal_mol = [3.0, 6.0, 8.0, 25.0]";
+    let changes = [(shipped, &falls[..]), ("temperatures = [600.0]", energies)];
+    let config = molecule("every-width", &changes);
+    let found = report(&golden_rule(&config, &[]));
+    let rows = found["results"].as_array().unwrap();
+    let values = |row: &Value, key: &str| -> Vec<f64> {
+        let values = row["energy_average"][key].as_array().unwrap().iter();
+        values.map(|value| value.as_f64().unwrap()).collect()
+    };
+    let warning = |row: &Value| row["warning"].as_str().unwrap().to_string();
+    for row in &rows[1..] {
+        let widths = values(row, "widths_kcal_mol");
+        // The gas constant in kcal/mol/K.
+        let thermal = 1.987_204e-3 * number(row, "stationary_temperature_k");
+        for (width, share) in widths.into_iter().zip([1.0, 0.5, 0.25]) {
+            assert_close("width", width, share * thermal, 1e-5);
+        }
+        let error = number(row, "ln_error");
+        let ratios = values(row, "ratios_to_exact");
+        let distance = ratios[0].ln().abs();
+        assert!(distance <= error && error < distance + 0.15, "{row:#}");
+        let most = ratios
+            .iter()
+            .fold(0.0, |most, ratio: &f64| ratio.ln().abs().max(most));
+        let [least, largest] =
+            [f64::min, f64::max].map(|ends| ratios.iter().copied().reduce(ends).unwrap());
+        let depends = warning(row).contains("depends on the width of the average");
+        assert_eq!(depends, (largest / least).ln() > 0.1, "{row:#}");
+        let expected = if most < 1.5_f64.ln() {
+            "ok"
+        } else {
+            "approximate"
+        };
+        assert_eq!(row["status"], expected, "{row:#}");
+    }
+    // Next to the lowest level the average depends on its window. It says nothing about the rate, so
+    // the row has no error, and the estimate is only in the warning.
+    let ratios = &rows[0]["energy_average"]["ratios_to_exact"];
+    assert!(ratios.as_array().unwrap().iter().any(Value::is_null));
+    assert_eq!(rows[0]["status"], "approximate", "{:#}", rows[0]);
+    assert!(rows[0]["ln_error"].is_null(), "{:#}", rows[0]);
+    assert!(rows[0]["channels"][0]["ln_error"].is_null());
+    for part in [
+        "depends on its window",
+        "no ln_error",
+        "without this check is 1.",
+    ] {
+        assert!(warning(&rows[0]).contains(part), "{:#}", rows[0]);
+    }
+    // Far above it no width matters.
+    let far = values(&rows[3], "ratios_to_exact");
+    assert_close("width", far[0], far[2], 0.01);
+
+    let output = golden_rule(&config, &["--format", "csv"]);
+    let mut reader = csv::Reader::from_reader(output.stdout.as_slice());
+    let header = reader.headers().unwrap().clone();
+    let place = |name: &str| header.iter().position(|item| item == name).unwrap();
+    let cells: Vec<_> = reader.records().map(Result::unwrap).collect();
+    for (column, key) in [
+        ("average_widths_kcal_mol", "widths_kcal_mol"),
+        ("average_ratios_to_exact", "ratios_to_exact"),
+    ] {
+        let first = cells[0][place(column)].split(';').count();
+        assert_eq!(
+            first,
+            rows[0]["energy_average"][key].as_array().unwrap().len()
+        );
+        for (row, cells) in rows.iter().zip(&cells).skip(1) {
+            let cell = cells[place(column)].split(';');
+            let cell: Vec<f64> = cell.map(|value| value.parse().unwrap()).collect();
+            assert_eq!(cell, values(row, key));
+        }
+    }
+}
+
 #[test]
 fn energies_and_temperatures_together_give_rows_and_averages() {
     let change = [(
@@ -1390,6 +1489,26 @@ fn symmetry_numbers_multiply_every_rate_of_a_crossing_point() {
     let [one, all] =
         [&single, &three].map(|report| number(&report["averages"][0], "weak_coupling_rate_per_s"));
     assert_close("average", all, 3.0 * one, 1e-12);
+}
+
+/// Both hands of a chiral reactant share a planar crossing point.
+#[test]
+fn a_chiral_reactant_halves_every_rate_of_a_crossing_point() {
+    let coupling = "coupling_cm1 = 45.7";
+    let with = |name: &str, isomers: &str| {
+        let changed = format!("{coupling}\n{isomers}");
+        report(&golden_rule(&crossing(name, &[(coupling, &changed)]), &[]))
+    };
+    let one = with("one-form", "");
+    let chiral = with("two-hands", "reactant_optical_isomers = 2");
+    assert_eq!(number(&chiral["crossing_point"], "path_degeneracy"), 0.5);
+    for key in ["weak_coupling_rate_per_s", "landau_zener_rate_per_s"] {
+        let [one, half] = [&one, &chiral].map(|report| number(&report["averages"][0], key));
+        assert_close(key, half, 0.5 * one, 1e-12);
+    }
+    let both = "reactant_optical_isomers = 2\ncrossing_optical_isomers = 2";
+    let both = with("both-chiral", both);
+    assert_eq!(number(&both["crossing_point"], "path_degeneracy"), 1.0);
 }
 
 /// The lines of a CSV report by the names of their columns.

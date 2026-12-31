@@ -18,9 +18,10 @@
 use std::collections::BTreeMap;
 use std::f64::consts::{LN_2, PI, SQRT_2};
 
-use rgsafemath_core::{exact_sum_f64, exp_certified, expm1_certified, ln_certified};
+use rgsafemath_core::{blue_norm2, exact_sum_f64, exp_certified, expm1_certified, ln_certified};
 use serde::Serialize;
 
+use super::noise::noise_bar;
 use super::KCAL_MOL;
 use crate::error::SiError;
 use crate::state_count::{Rotation, Rotor};
@@ -60,6 +61,19 @@ pub struct SharpLevel {
     pub energy_kcal_mol: f64,
     /// Its part of the integral of `N(E)` over the energy.
     pub weight_kcal_mol: f64,
+    /// Estimated distance of the energy from that of the lowest level of the instanton, by the
+    /// paths, the noise of the engine and what colder paths can still change. `None` where the
+    /// noise is not known, for the second level, which stands for a part of several levels, and for
+    /// the levels of two atoms.
+    ///
+    /// The lowest level is not below that of either state. Where the energy is farther from the
+    /// higher one of these two than by these errors, the distance is the error. Above it a lower
+    /// level with a small weight can be missing. Below it the paths rest in the wrong state.
+    pub energy_error_kcal_mol: Option<f64>,
+    /// The same of the logarithm of the weight, which is that of all levels within the error of the
+    /// energy. `None` also where the distance is the error of the energy, unless the coldest path is
+    /// too warm to tell it from zero.
+    pub ln_weight_error: Option<f64>,
     /// As in [`EnergyRecord::time_integral_factor`](super::EnergyRecord).
     pub time_integral_factor: Option<f64>,
 }
@@ -85,6 +99,9 @@ pub(super) struct ThermalNode {
     /// Logarithm of the integral over the time of the hop over its leading order.
     pub log_factor: Option<f64>,
     pub error: f64,
+    /// Standard deviation of `log` by the noise of the engine, without the part that all
+    /// temperatures have in common. Infinite where it is not known.
+    pub noise: f64,
     /// Principal moments of inertia of the path.
     pub moments: [f64; 3],
     pub linear: bool,
@@ -100,6 +117,10 @@ pub(super) struct ThermalNodes<'a> {
     solve: Box<dyn FnMut(f64) -> Result<ThermalNode, SiError> + 'a>,
     /// By the number of steps to colder temperatures.
     solved: BTreeMap<i32, Result<ThermalNode, String>>,
+    /// Standard deviation of the energy from which all paths count.
+    noise_of_zero: f64,
+    /// Energy below which there is no level.
+    floor: Option<f64>,
 }
 
 impl<'a> ThermalNodes<'a> {
@@ -109,7 +130,21 @@ impl<'a> ThermalNodes<'a> {
             start: 0,
             solve: Box::new(solve),
             solved: BTreeMap::new(),
+            noise_of_zero: 0.0,
+            floor: None,
         }
+    }
+
+    /// The rate has no level below this energy.
+    pub fn with_floor(mut self, energy: f64) -> Self {
+        self.floor = Some(energy);
+        self
+    }
+
+    /// The energy from which all paths count has this standard deviation.
+    pub fn with_noise_of_zero(mut self, deviation: f64) -> Self {
+        self.noise_of_zero = deviation;
+        self
     }
 
     /// Starts the search where it would start for this `stiffer` vibration. The temperatures and the
@@ -184,6 +219,8 @@ struct Exponential {
     log_factor: Option<f64>,
     /// Of `log`, without the integral over the time.
     error: f64,
+    /// What [`SharpLevel`] has as the errors of its energy, in atomic units, and of its weight.
+    errors: [Option<f64>; 2],
 }
 
 /// `N(E) / (2 pi)` of a part.
@@ -382,18 +419,45 @@ pub(super) struct LowestLevels {
 
 impl LowestLevels {
     pub fn separate(nodes: &mut ThermalNodes<'_>, rotation: Rotation) -> Result<Self, String> {
-        let (coldest, change, [colder, cold]) = settled(nodes)?;
+        let Settled {
+            step: coldest,
+            change,
+            nodes: [colder, cold],
+        } = settled(nodes)?;
         let whole_time = (coldest - 2..=coldest)
             .all(|step| nodes.at(step).is_ok_and(|node| node.log_factor.is_some()));
         let factor = |node: &ThermalNode| node.log_factor.filter(|_| whole_time).unwrap_or(0.0);
         let vibrational = |node: &ThermalNode| node.log + factor(node);
         let (warm_beta, cold_beta) = (nodes.beta(coldest - 1), nodes.beta(coldest));
         let energy = (vibrational(&cold) - vibrational(&colder)) / (cold_beta - warm_beta);
+        let between = cold_beta - warm_beta;
+        // An error of the energy from which all paths count is in no weight.
+        let energy_error = |noise_of_zero: f64| {
+            let of_noise = blue_norm2(&[colder.noise, cold.noise]) / between;
+            (colder.error + cold.error) / between
+                + change / warm_beta
+                + noise_bar(&[of_noise, noise_of_zero])
+        };
+        let of_weight = colder.error + energy_error(0.0) * cold_beta + noise_bar(&[colder.noise]);
+        let of_energy = energy_error(nodes.noise_of_zero);
+        let from_floor = nodes.floor.map_or(0.0, |floor| (energy - floor).abs());
+        // The coldest path does not tell a level at this distance from the one found, so the weight
+        // is that of both.
+        let shift = from_floor * cold_beta;
+        let errors = [
+            Some(of_energy.max(from_floor)),
+            if from_floor <= of_energy {
+                Some(of_weight)
+            } else {
+                Some(of_weight + shift).filter(|_| shift < SETTLED)
+            },
+        ];
         let lowest = Exponential {
             energy,
             log: vibrational(&colder) + energy * cold_beta,
             log_factor: colder.log_factor.filter(|_| whole_time),
             error: colder.error.max(cold.error) + change,
+            errors: errors.map(|error| error.filter(|error| error.is_finite())),
         };
         let turn =
             |node: &ThermalNode| Turning::new(node, rotation).map_err(|error| error.to_string());
@@ -488,6 +552,7 @@ impl LowestLevels {
                         log_factor: whole_time.then(|| rest.log_factors[0]),
                         // It stands for a part of several levels.
                         error: 1.0,
+                        errors: [None; 2],
                     });
                 }
             }
@@ -527,9 +592,12 @@ impl LowestLevels {
             let log = one.log - one.log_factor.unwrap_or(0.0);
             let weight = count * 2.0 * PI * exp_certified(log) / KCAL_MOL;
             let (energy, factor) = (one.energy, one.log_factor.map(exp_certified));
+            let [of_energy, of_weight] = one.errors;
             (self.turning.levels.iter()).map(move |turning| SharpLevel {
                 energy_kcal_mol: (energy + turning) / KCAL_MOL,
                 weight_kcal_mol: weight,
+                energy_error_kcal_mol: of_energy.map(|error| error / KCAL_MOL),
+                ln_weight_error: of_weight,
                 time_integral_factor: factor,
             })
         };
@@ -644,10 +712,22 @@ impl LowestLevels {
     }
 }
 
-/// The coldest temperature and the nodes at it and at the one before it, from the first
-/// temperatures where the mean energy no longer changes, and what is left of its change over
-/// `k_B T`.
-fn settled(nodes: &mut ThermalNodes<'_>) -> Result<(i32, f64, [ThermalNode; 2]), String> {
+/// The first temperatures where the mean energy no longer changes.
+struct Settled {
+    /// Number of the coldest one.
+    step: i32,
+    /// What colder paths can still change of the energy, over `k_B T` at the temperature before it.
+    change: f64,
+    /// At the coldest temperature and at the one before it.
+    nodes: [ThermalNode; 2],
+}
+
+/// The search ends where the energy no longer changes, or where the noise of the engine hides the
+/// change. The change falls and its noise rises from one temperature to the next, so no colder path
+/// would show it again. What is hidden is at most the change with its noise, and not more than the
+/// last change that was above the noise.
+fn settled(nodes: &mut ThermalNodes<'_>) -> Result<Settled, String> {
+    let mut seen = f64::INFINITY;
     for step in nodes.start + 2..=COLDEST {
         let [a, b, c] = [step - 2, step - 1, step].map(|step| nodes.beta(step));
         let [hot, middle, cold] = [step - 2, step - 1, step].map(|step| nodes.at(step).cloned());
@@ -670,9 +750,21 @@ fn settled(nodes: &mut ThermalNodes<'_>) -> Result<(i32, f64, [ThermalNode; 2]),
             .filter(|error| error.is_finite());
         let allowed = (SETTLED + errors.sum::<f64>()).min(SETTLED_AT_MOST);
         let change = (energies[0] - energies[1]).abs() * b;
-        if change < allowed {
-            return Ok((step, change, [cold, middle]));
+        let noise = noise_bar(&[
+            hot.noise * b / (b - a),
+            middle.noise * (b / (b - a) + b / (c - b)),
+            cold.noise * b / (c - b),
+        ]);
+        let hidden = noise.is_finite() && change < noise;
+        if change < allowed || hidden {
+            let noise = if noise.is_finite() { noise } else { 0.0 };
+            return Ok(Settled {
+                step,
+                change: change.max(seen.min(change + noise)),
+                nodes: [cold, middle],
+            });
         }
+        seen = change;
     }
     let kelvin = 1.0 / (KB_HARTREE * nodes.beta(COLDEST));
     Err(format!(
@@ -682,6 +774,7 @@ fn settled(nodes: &mut ThermalNodes<'_>) -> Result<(i32, f64, [ThermalNode; 2]),
 
 #[cfg(test)]
 mod tests {
+    use super::super::noise::Signs;
     use super::*;
 
     #[test]
@@ -720,6 +813,7 @@ mod tests {
                 log: log(beta),
                 log_factor: None,
                 error: 1e-6,
+                noise: 0.0,
                 moments: [0.0; 3],
                 linear: false,
                 change_of_shape: 0.0,
@@ -762,6 +856,7 @@ mod tests {
                     log: ladder(beta),
                     log_factor: None,
                     error: 1e-3 / (beta * QUANTA[0]).powi(2),
+                    noise: 0.0,
                     moments: [0.0; 3],
                     linear: false,
                     change_of_shape: 0.0,
@@ -785,6 +880,7 @@ mod tests {
                     log: WEIGHT.ln() - beta * LEVEL,
                     log_factor: None,
                     error: 1e-6,
+                    noise: 0.0,
                     moments: [2e4, 3e4, 4e4],
                     linear: false,
                     change_of_shape: 0.0,
@@ -826,6 +922,127 @@ mod tests {
         let from_stiff = search(QUANTA[0], &soft_ladder);
         assert_eq!(from_soft.0.energy_kcal_mol, from_stiff.0.energy_kcal_mol);
         assert_eq!(from_soft.0.weight_kcal_mol, from_stiff.0.weight_kcal_mol);
+    }
+
+    /// The noise of a path grows with the inverse temperature. A soft vibration still moves the energy
+    /// where the noise begins to hide it, and more noise hides more.
+    #[test]
+    fn the_search_ends_in_the_noise_and_the_errors_hold_the_level() {
+        let search = |softest: f64, size: f64, seed: u64| {
+            let mut signs = Signs::new(seed);
+            let mut nodes = ThermalNodes::new(softest, |beta| {
+                let soft = -(-(-beta * softest).exp()).ln_1p();
+                Ok(ThermalNode {
+                    log: ladder(beta) + soft + size * beta * signs.normal(),
+                    log_factor: None,
+                    error: 0.0,
+                    noise: size * beta,
+                    moments: [0.0; 3],
+                    linear: false,
+                    change_of_shape: 0.0,
+                })
+            });
+            let levels = LowestLevels::separate(&mut nodes, Rotation::Without)
+                .unwrap()
+                .sharp(1.0);
+            (levels[0], *nodes.solved.last_key_value().unwrap().0)
+        };
+        for softest in [0.2, 0.5, 0.9].map(|part| part * QUANTA[0]) {
+            let (_, last) = search(softest, 0.0, 0);
+            for size in [1e-6, 1e-5, 1e-4] {
+                for seed in 1..=1000 {
+                    let (level, coldest) = search(softest, size, seed);
+                    assert!(coldest <= last + 1, "{softest} {size}: {coldest} {last}");
+                    let miss = (level.energy_kcal_mol - LEVEL / KCAL_MOL).abs();
+                    let bar = level.energy_error_kcal_mol.unwrap();
+                    assert!(miss < bar, "{softest} {size}: {miss} {bar}");
+                    let miss = ln_certified(level.weight_kcal_mol * KCAL_MOL / WEIGHT).abs();
+                    let bar = level.ln_weight_error.unwrap();
+                    assert!(miss < bar, "{softest} {size}: {miss} {bar}");
+                }
+            }
+        }
+    }
+
+    /// A lower level with a small weight shows only in the cold, and the search can end before.
+    #[test]
+    fn the_error_reaches_a_lower_level_that_the_search_did_not_find() {
+        let [mut missed, mut refused] = [0, 0];
+        for depth in [2e-4, 1e-3, 3e-3] {
+            for part in [1e-1, 1e-3, 1e-6] {
+                for size in [0.0, 1e-6, 1e-5] {
+                    let mut signs = Signs::new(1);
+                    let lower = LEVEL - depth;
+                    let mut nodes = ThermalNodes::new(QUANTA[0], |beta| {
+                        let log = ladder(beta);
+                        let weak = (part * WEIGHT / (2.0 * PI)).ln() - beta * lower;
+                        Ok(ThermalNode {
+                            log: log + (weak - log).exp().ln_1p() + size * beta * signs.normal(),
+                            log_factor: None,
+                            error: 0.0,
+                            noise: size * beta,
+                            moments: [0.0; 3],
+                            linear: false,
+                            change_of_shape: 0.0,
+                        })
+                    })
+                    .with_floor(lower);
+                    let levels = match LowestLevels::separate(&mut nodes, Rotation::Without) {
+                        Ok(levels) => levels,
+                        Err(reason) => {
+                            assert!(reason.contains("does not settle"), "{reason}");
+                            refused += 1;
+                            continue;
+                        }
+                    };
+                    let level = levels.sharp(1.0)[0];
+                    let miss = (level.energy_kcal_mol - lower / KCAL_MOL).abs();
+                    let bar_of_energy = level.energy_error_kcal_mol.unwrap();
+                    assert!(miss <= bar_of_energy, "{depth} {part} {size}: {miss}");
+                    if let Some(bar) = level.ln_weight_error {
+                        let both = if depth / KCAL_MOL < bar_of_energy {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let exact = (part + both) * WEIGHT / KCAL_MOL;
+                        let miss = ln_certified(level.weight_kcal_mol / exact).abs();
+                        assert!(miss < bar, "{depth} {part} {size}: {miss} {bar}");
+                    } else {
+                        missed += 1;
+                    }
+                }
+            }
+        }
+        assert!(missed > 0 && missed + refused < 27, "{missed} {refused}");
+    }
+
+    #[test]
+    fn a_level_below_that_of_a_state_has_an_error_that_reaches_it() {
+        let state = LEVEL + 1e-3;
+        let mut nodes = nodes(ladder).with_floor(state);
+        let levels = LowestLevels::separate(&mut nodes, Rotation::Without).unwrap();
+        let level = levels.sharp(1.0)[0];
+        let distance = state / KCAL_MOL - level.energy_kcal_mol;
+        let error = level.energy_error_kcal_mol.unwrap();
+        assert!(
+            distance > 0.5 && (error - distance).abs() < 1e-9,
+            "{error} {distance}"
+        );
+        assert_eq!(level.ln_weight_error, None);
+    }
+
+    /// The levels at a minimum and those from the paths differ by the rounding of an engine.
+    #[test]
+    fn a_level_next_to_that_of_a_state_keeps_the_error_of_its_weight() {
+        let mut nodes = nodes(ladder).with_floor(LEVEL + 1e-8);
+        let levels = LowestLevels::separate(&mut nodes, Rotation::Without).unwrap();
+        let level = levels.sharp(1.0)[0];
+        let miss = (level.energy_kcal_mol - LEVEL / KCAL_MOL).abs();
+        assert!(miss < level.energy_error_kcal_mol.unwrap(), "{level:?}");
+        let miss = ln_certified(level.weight_kcal_mol * KCAL_MOL / WEIGHT).abs();
+        let error = level.ln_weight_error.unwrap();
+        assert!(miss < error && error < 2e-2, "{miss} {error}");
     }
 
     #[test]

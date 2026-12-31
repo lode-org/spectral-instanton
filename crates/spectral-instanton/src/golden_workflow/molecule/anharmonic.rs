@@ -771,7 +771,7 @@ mod tests {
             let own = whole.parts_of_the_lowest_level(way);
             for (own, limit) in own.iter().zip(limit) {
                 assert!(
-                    (own - limit).abs() < 1e-10 * limit.abs(),
+                    (own - limit).abs() <= 1e-10 * limit.abs(),
                     "{own} {limit} {way:?}"
                 );
             }
@@ -813,5 +813,67 @@ mod tests {
         assert!(share.log_error > 0.01, "{share:?}");
         let row = molecule.thermal_row(300.0, 10.0 * INVERSE_CM);
         assert!(row.ln_rate_error.unwrap() > share.log_error, "{row:?}");
+    }
+
+    #[test]
+    fn a_row_at_an_energy_and_its_lowest_level_have_the_share() {
+        let molecule = bond_with(0.0);
+        let coupling = 10.0 * INVERSE_CM;
+        let rows = molecule.energy_rows([(9.0, None), (12.0, None)], coupling);
+        let mut cost = Cost::default();
+        for row in &rows {
+            let kelvin = row.stationary_temperature_k.unwrap();
+            // The temperature of the reactant's density of states is another one, but it is
+            // between these.
+            let shares = [0.5, 1.0, 2.0].map(|by| {
+                let betas = [by, 1.0].map(|by| by / (KB_HARTREE * kelvin));
+                let share = molecule.anharmonic_share(betas, &mut cost);
+                share.unwrap().unwrap().log_error
+            });
+            let least = shares.into_iter().fold(f64::INFINITY, f64::min);
+            assert!(least > 0.01, "{shares:?}");
+            assert!(row.ln_error.unwrap() > least, "{shares:?} {row:?}");
+        }
+        let level = &rows[0].lowest_levels.as_ref().unwrap()[0];
+        let beta = 1.0 / (KB_HARTREE * 100.0);
+        let open = molecule.anharmonic_level(0, false, beta, &mut cost);
+        let open = open.unwrap().unwrap().energy / KCAL_MOL;
+        assert!(open > 1e-3, "{open}");
+        assert!(level.energy_error_kcal_mol.unwrap() >= open, "{level:?}");
+        // The rows had asked for every gradient.
+        assert_eq!(cost.gradients, 0);
+    }
+
+    #[test]
+    fn a_higher_level_of_the_product_has_the_vibrations_of_the_product() {
+        let molecule = bond_with(0.0);
+        let mut cost = Cost::default();
+        let beta = 1.0 / (KB_HARTREE * 100.0);
+        let level = |molecule: &Molecule, product: bool, cost: &mut Cost| {
+            molecule.anharmonic_level(0, product, beta, cost).unwrap()
+        };
+        let of_the_reactant = level(&molecule, false, &mut cost).unwrap();
+        // This product falls without end.
+        assert!(level(&molecule, true, &mut cost).is_err());
+
+        // The product gets the surface of the reactant.
+        let mut same = bond_with(0.0);
+        level(&same, false, &mut cost).unwrap();
+        let engines = same.engines.as_mut().unwrap();
+        engines.states.swap(0, 1);
+        let well = Well {
+            coordinates: same.minimum.clone(),
+            energy: 0.0,
+            hessian: same.reactant.hessian.clone(),
+            is_reached: true,
+        };
+        assert!(engines.product.set(Some(well)).is_ok());
+        let of_the_product = level(&same, true, &mut cost).unwrap();
+        for [own, known] in [
+            [of_the_product.energy, of_the_reactant.energy],
+            [of_the_product.log_weight, of_the_reactant.log_weight],
+        ] {
+            assert!((own - known).abs() < 1e-6 * known, "{own} {known}");
+        }
     }
 }

@@ -349,6 +349,16 @@ mod tests {
         rows.iter().map(|row| count(&row.evaluations)).sum()
     }
 
+    /// Forces and products of the path to both sides, which one row counts.
+    fn of_path(rows: &[RateRecord]) -> [u64; 2] {
+        let calls = (rows.iter())
+            .filter_map(|row| row.resonance.as_ref())
+            .map(|check| check.evaluations);
+        calls.fold([0, 0], |[forces, hvps], own| {
+            [forces + own.forces, hvps + own.hvps]
+        })
+    }
+
     #[test]
     fn the_rows_report_every_call_that_the_surface_receives() {
         let (rows, [geometries, _, products]) = rows(false);
@@ -362,8 +372,10 @@ mod tests {
             assert!(calls.solver_force_requests.is_none());
         }
         // No row counts the gradient that shows the geometry to be stationary.
-        assert_eq!(sum(&rows, |calls| calls.forces), geometries - 1);
-        assert_eq!(sum(&rows, |calls| calls.hvps), products);
+        let [forces, hvps] = of_path(&rows);
+        assert!(forces > 0 && hvps > 0);
+        assert_eq!(sum(&rows, |calls| calls.forces) + forces, geometries - 1);
+        assert_eq!(sum(&rows, |calls| calls.hvps) + hvps, products);
     }
 
     /// The search stopped after 200 steps at 60 K. At 50 K and 45 K an almost
@@ -390,11 +402,12 @@ mod tests {
     fn a_monitored_surface_separates_the_gradients_that_the_solver_asked_for() {
         let (rows, [geometries, gradients, _]) = rows(true);
         assert!(gradients < geometries);
-        assert_eq!(sum(&rows, |calls| calls.forces), geometries - 1);
+        let [forces, _] = of_path(&rows);
+        assert_eq!(sum(&rows, |calls| calls.forces) + forces, geometries - 1);
         let requests = sum(&rows, |calls| {
             calls.solver_force_requests.expect("requests")
         });
-        assert_eq!(requests, gradients - 1);
+        assert_eq!(requests + forces, gradients - 1);
     }
 
     /// A free nonlinear molecule whose light atom goes from one heavy atom to

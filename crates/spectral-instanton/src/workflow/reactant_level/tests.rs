@@ -522,43 +522,94 @@ fn a_rate_that_keeps_energies_below_the_higher_side_has_them_in_the_bar() {
 }
 
 #[test]
-fn a_row_says_that_the_other_side_was_not_looked_at() {
-    let text = |top: &str, known: bool, row: RateRecord| {
+fn a_row_says_what_was_not_looked_at() {
+    let text = |known: bool, over_bend: bool, lost: Option<&str>, row: RateRecord| {
         let mut rows = [row];
-        name_unknown_side(&molecule(top), known, &mut rows);
+        let walk = Walk {
+            over_bend,
+            ..Default::default()
+        };
+        name_unknown_side(&molecule(""), known, &walk, lost, &mut rows);
         rows[0].warning.take()
     };
     let mut plain = checked(None, None);
     plain.resonance = None;
-    let found = text("bend_integral = false", false, plain.clone()).expect("a sentence");
+    let found = text(false, false, None, plain.clone()).expect("a sentence");
     assert!(
-        found.contains("one side lies higher") && found.contains("bend_integral = true follows"),
+        found.starts_with("how strongly") && found.contains("where bend_integral = true"),
         "{found}"
     );
-    let found = text("bend_integral = true", true, plain.clone()).expect("a sentence");
+    let found = text(false, false, Some("No end"), plain.clone()).expect("a sentence");
     assert!(
-        found.contains("products lie higher") && found.contains("from a saddle with a degenerate"),
+        found.contains("one side lies higher") && found.contains("does not contain that. No end"),
         "{found}"
     );
-    let mut lost = checked(None, None);
-    lost.resonance.as_mut().expect("a check").refusal = Some("no end".to_string());
-    let found = text("bend_integral = true", false, lost).expect("a sentence");
-    assert!(
-        found.contains("was refused: no end") && found.contains("curved was not looked at either"),
-        "{found}"
-    );
-    let mut half = checked(Some([end(0.0, 0.0), end(0.0, 0.0)]), None);
-    half.resonance.as_mut().expect("a check").refusal = Some("no states".to_string());
-    let found = text("bend_integral = true", false, half).expect("a sentence");
+    assert!(found.contains("curved was not looked at"), "{found}");
+    let found = text(true, false, Some("No end"), plain.clone()).expect("a sentence");
+    assert!(found.contains("products lie higher"), "{found}");
+    let mut refused = checked(None, None);
+    refused.resonance.as_mut().expect("a check").refusal = Some("no states".to_string());
+    let found = text(false, true, None, refused).expect("a sentence");
     assert!(
         found.starts_with("how strongly") && found.contains("was refused: no states"),
         "{found}"
     );
-
-    let known = checked(Some([end(0.0, 0.0), end(0.0, 0.0)]), None);
-    assert_eq!(text("bend_integral = true", false, known), None);
+    assert_eq!(text(false, true, None, plain.clone()), None);
     plain.uniform.as_mut().expect("a ratio").temperature_ratio = 1.1;
-    assert_eq!(text("", false, plain), None);
+    assert_eq!(text(false, false, Some("No end"), plain.clone()), None);
+
+    // A rate out of a well says so on both sides of the crossover, but not where the input
+    // names the reactants.
+    let walk = Walk {
+        in_well: true,
+        ..Default::default()
+    };
+    for (known, expected) in [(false, true), (true, false)] {
+        let mut rows = [plain.clone()];
+        name_unknown_side(&molecule(""), known, &walk, None, &mut rows);
+        let said = rows[0].warning.as_ref();
+        assert_eq!(
+            said.is_some_and(|text| text.contains("bound in it")),
+            expected
+        );
+    }
+}
+
+/// Two wells of one depth have no higher side, and a path without a bend that ends at no
+/// known level takes nothing from the rows.
+#[test]
+fn a_path_without_a_bend_adds_no_doubt_of_its_own() {
+    let walk = |ends: [PathEnd; 2], over_bend: bool| Walk {
+        sides: Some(Sides {
+            ends: ends.map(|end| Level::of_end(&end)),
+            reactant_end: None,
+        }),
+        over_bend,
+        ..Default::default()
+    };
+    let well = |level: f64| PathEnd {
+        well: true,
+        ..end(level, 0.0)
+    };
+    let (level, lost) = of_walk(None, &walk([well(0.0), well(0.0)], false));
+    assert!(level.is_none() && lost.is_none());
+    let (level, _) = of_walk(None, &walk([well(0.0), well(0.0)], true));
+    assert!(level.expect("today's treatment").bound);
+    let (level, _) = of_walk(None, &walk([well(0.0), well(0.01)], false));
+    assert!(level.expect("the higher well").bound);
+    let ridge = PathEnd {
+        level_bar_hartree: None,
+        ..well(0.01)
+    };
+    let (level, lost) = of_walk(None, &walk([well(0.0), ridge], false));
+    assert!(level.is_none() && lost.is_some());
+    let failed = Walk {
+        refusal: Some("no end".to_string()),
+        ..Default::default()
+    };
+    let (level, lost) = of_walk(None, &failed);
+    assert!(level.is_none());
+    assert_eq!(lost.as_deref(), Some("no end"));
 }
 
 /// Rows at these `T/T_c` for `sech²` on a level that lies `depth/β_c` below its top.
@@ -566,33 +617,52 @@ fn on_a_level(depth: f64, ratios: &[f64]) -> Vec<RateRecord> {
     changed_on_a_level(depth, ratios, |_| {})
 }
 
-/// A level at most 2π below the top leaves no rate that is `ok` below 1.5 times the crossover
-/// temperature. Above that the part of the rate below it decides: 0.45, 0.15 and 0.05 for a
-/// depth of 1.5 at 1.6, 3 and 6 times that temperature, 0.02 for 4.5 at 3 and 0.03 for 6 at 2.
-#[test]
-fn a_level_near_the_top_leaves_no_rate_that_is_ok() {
-    let said = |depth: f64, ratio: f64| {
-        let row = on_a_level(depth, &[ratio]).remove(0);
-        let warning = row.warning.unwrap_or_default();
-        assert_eq!(row.status == UNCERTAIN, warning.contains("is uncertain"));
-        assert_eq!(row.status == UNCERTAIN, warning.contains("one quantum"));
-        row.status
+/// `ln` of the part of the rate over the `sech²` barrier of [`on_a_level`] from energies
+/// above a level `depth` below its top, in `kT_c`, at `ratio` times that temperature.
+fn ln_above(depth: f64, ratio: f64) -> f64 {
+    let barrier = crate::Eckart::from_opacity(40.0, 300.0).expect("barrier");
+    let through = |energy: f64| {
+        crate::quantum_rate::eckart_exact_transmission(&barrier, energy).expect("a part")
     };
-    for depth in [-30.0, -1.0, 1.5, 6.0] {
-        for ratio in [0.95, 1.05, 1.3] {
-            assert_eq!(said(depth, ratio), UNCERTAIN, "{depth} {ratio}");
+    let quantum = super::super::KB_DEFAULT * 300.0;
+    let step = 1.0e-3;
+    let sum = |from: f64| -> f64 {
+        (0..80_000)
+            .map(|i| from + (f64::from(i) + 0.5) * step)
+            .map(|x| through(barrier.barrier + x * quantum) * (-x / ratio).exp() * step)
+            .sum()
+    };
+    (sum(-depth) / sum(-barrier.barrier / quantum + step)).ln()
+}
+
+/// Where most of the rate lies below a level next to the top, no row is `ok`. Elsewhere the
+/// bar holds what lies below it.
+#[test]
+fn a_level_near_the_top_takes_the_ok_where_most_of_the_rate_is_below_it() {
+    let (mut kept, mut lost) = (0, 0);
+    for depth in [-30.0, -1.0, 0.5, 1.5, 3.0, 4.5, 6.0] {
+        for ratio in [0.5, 0.95, 1.05, 1.3, 1.6, 3.0, 6.0] {
+            let plain = on_a_level(20.0, &[ratio]).remove(0);
+            let mut row = on_a_level(depth, &[ratio]).remove(0);
+            let missing = -ln_above(depth, ratio);
+            let what = format!("{depth} {ratio} {missing}");
+            let warning = row.warning.take().unwrap_or_default();
+            assert_eq!(row.status == UNCERTAIN, warning.contains("is uncertain"));
+            let level = row.reactant_level.as_ref().expect("a level");
+            if row.status == UNCERTAIN {
+                assert!(warning.contains("one quantum"), "{what}: {warning}");
+                assert!(missing > 0.25, "{what}: {level:?}");
+                lost += 1;
+            } else {
+                let bar = |row: &RateRecord| row.recommended.as_ref().and_then(|best| best.bar);
+                let more = bar(&row).expect("a bar") - bar(&plain).expect("a bar");
+                assert!(missing < more + 0.15, "{what} {more}: {level:?}");
+                assert!(more < 2.0_f64.ln() + 1.0e-6, "{what} {more}");
+                kept += 1;
+            }
         }
     }
-    for (depth, ratio, status) in [
-        (-30.0, 4.0, UNCERTAIN),
-        (1.5, 1.6, UNCERTAIN),
-        (1.5, 3.0, UNCERTAIN),
-        (1.5, 6.0, "ok"),
-        (4.5, 3.0, "ok"),
-        (6.0, 2.0, "ok"),
-    ] {
-        assert_eq!(said(depth, ratio), status, "{depth} {ratio}");
-    }
+    assert!(kept > 5 && lost > 15, "{kept} {lost}");
 }
 
 #[test]
@@ -602,7 +672,7 @@ fn a_bound_reactant_near_the_top_keeps_its_rate() {
         ..Level::of_reactants(0.0, 0.0)
     };
     for (bound, status) in [(true, "ok"), (false, UNCERTAIN)] {
-        let row = on_that_level(1.5, &[0.95], |_| {}, level(bound)).remove(0);
+        let row = on_that_level(0.5, &[0.95], |_| {}, level(bound)).remove(0);
         assert_eq!(row.status, status);
     }
 }

@@ -2345,7 +2345,7 @@ fn run_generic_monitored<P: Pes + Send>(
     let geometry = settled.as_ref().unwrap_or(geometry);
     let atoms = orbit_atoms(config, geometry);
     let free = free_coordinates(&config.system, geometry);
-    let sides = match &free {
+    let walk = match &free {
         None => run_rows(
             config,
             command,
@@ -2432,7 +2432,7 @@ fn run_generic_monitored<P: Pes + Send>(
     let known = (config.reactant_level_hartree.map(given))
         .or_else(|| found.map(|reaction| reaction.lowest_level(saddle_energy)));
     let is_known = known.is_some();
-    let level = reactant_level::highest(known, sides);
+    let (level, lost) = reactant_level::of_walk(known, &walk);
     if let Some(level) = &level {
         let system = cold_system(config, geometry, free.as_ref(), saddle_energy);
         match &free {
@@ -2447,7 +2447,8 @@ fn run_generic_monitored<P: Pes + Send>(
             ),
         }
     }
-    reactant_level::name_unknown_side(config, is_known, &mut report.results);
+    let lost = lost.as_deref();
+    reactant_level::name_unknown_side(config, is_known, &walk, lost, &mut report.results);
     resonance::charge(report);
     if let Some(reaction) = reaction {
         rate_constant::attach(config, geometry, &left, reaction, pes, report, |pes| {
@@ -2569,7 +2570,7 @@ fn run_rows<P: Pes + Send>(
         Option<&FreeCoordinates>,
     ) -> Result<ProductError, SiError>,
     sample: impl Fn(&mut P, f64, &CosineOrbit<'_>) -> Result<(OrbitFile, u64), SiError>,
-) -> Option<resonance::Sides> {
+) -> resonance::Walk {
     // The noise that shows in the products also leaves the saddle uncertain.
     let mut step_error =
         |system: &ColdSystem<'_>, beta: f64, products: Differenced<'_>, calls: u64, free| {
@@ -2594,7 +2595,7 @@ fn run_rows<P: Pes + Send>(
                 Instant::now(),
             ));
         }
-        return None;
+        return resonance::Walk::default();
     }
     let system = cold_system(config, geometry, free, saddle_energy);
     let noise = match config.strictness {
@@ -3337,7 +3338,7 @@ fn run_rows<P: Pes + Send>(
             }
         }
     }
-    let sides = resonance::check(config, pes, &system, geometry, report, &mut monitor);
+    let walk = resonance::check(config, pes, &system, geometry, report, &mut monitor);
     let coordinates = geometry.coordinates_bohr.len();
     for row in &mut report.results {
         row.total_evaluations = TotalEvaluations::of_row(row, coordinates, &monitor(pes));
@@ -3350,7 +3351,7 @@ fn run_rows<P: Pes + Send>(
         report,
         |pes| monitor(pes).failure,
     );
-    sides
+    walk
 }
 
 /// Integrate the rate of `record` over the soft bend, and return the calls of the

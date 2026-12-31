@@ -11,10 +11,10 @@ use choice::Choice;
 use super::anharmonic;
 use super::crossover::{self, counted, Families, PathSummary};
 use super::rate_constant::HARTREE_TO_WAVENUMBER;
-use super::resonance::Sides;
+use super::resonance::{Sides, Walk};
 use super::{
-    cold_options, integrates_bend, Formula, RateFormula, RateRecord, SurfaceSnapshot,
-    WorkflowConfig, WorkflowReport, UNCERTAIN,
+    cold_options, Formula, RateFormula, RateRecord, SurfaceSnapshot, WorkflowConfig,
+    WorkflowReport, UNCERTAIN,
 };
 use crate::bend::{straight_orbit_over_bend, BendSettings, Pair};
 use crate::bend_channels::PathEnd;
@@ -39,9 +39,8 @@ const WHOLE_WAVE: f64 = 0.05;
 /// `T/T_c` from which a rate whose energies are not known gets no warning. At 1.4 the
 /// part below the level was at most 0.05 in barriers of 16 to 60 `kT_c`.
 const WARM: f64 = 1.5;
-/// Part of a rate above [`WARM`] that can lie below a level next to the saddle or above it
-/// before the row is uncertain.
-const LEFT_IN: f64 = 0.1;
+/// Part of a rate below a level next to the saddle that is not worth a word.
+const UNSEEN: f64 = 1.0e-3;
 
 /// The lowest level at which anything can react, in hartree on the scale of the
 /// surface, and the most that it is known to.
@@ -195,22 +194,47 @@ fn end_of_products(end: &Level) -> Level {
     }
 }
 
-/// Say on every row below the crossover that nobody looked at the other side of the
-/// barrier or at the curvature of the path, which both take the same walk. `known` is
-/// whether the level of the reactants is.
-pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut [RateRecord]) {
+/// The level that the rows are held against, or why the path gives none. A path without a
+/// bend that ends at no known level leaves the rows as they are. Two wells of the same depth
+/// have no higher side.
+pub(super) fn of_walk(known: Option<Level>, walk: &Walk) -> (Option<Level>, Option<String>) {
+    let level = highest(known, walk.sides.clone());
+    if walk.over_bend {
+        return (level, None);
+    }
+    let same = walk.sides.as_ref().is_some_and(|sides| {
+        let [one, other] = &sides.ends;
+        let open = one.bar.zip(other.bar).map_or(0.0, |(a, b)| a + b);
+        (one.energy - other.energy).abs() <= open
+    });
+    match level {
+        // Only a choice that nobody made is a doubt of its own.
+        Some(level)
+            if level.bar.is_none()
+                && (level.choice.as_ref())
+                    .is_none_or(|choice| choice.taken != choice::UNDECIDED) =>
+        {
+            (None, Some(level.unknown()))
+        }
+        Some(level) if level.bound && same && level.choice.is_none() => (None, None),
+        level => (level, walk.refusal.clone()),
+    }
+}
+
+/// Say on every row below the crossover what nobody looked at: the other side of the
+/// barrier, for the reason `lost`, or the curvature of the path. `known` is whether the
+/// level of the reactants is.
+pub(super) fn name_unknown_side(
+    config: &WorkflowConfig,
+    known: bool,
+    walk: &Walk,
+    lost: Option<&str>,
+    rows: &mut [RateRecord],
+) {
     // Both sides of that barrier lie at zero.
     if config.pes.kind() == "eckart" {
         return;
     }
-    let how = if config.internal_rotation.is_some() || !config.system.molecule {
-        "The command follows the path to both sides only for a molecule without \
-         [internal_rotation]"
-    } else if integrates_bend(config) {
-        "The command follows the path to both sides only from a saddle with a degenerate bend"
-    } else {
-        "bend_integral = true follows the path to both sides where the saddle has a degenerate bend"
-    };
     let than = if known {
         "the products lie higher than the reactants"
     } else {
@@ -218,29 +242,37 @@ pub(super) fn name_unknown_side(config: &WorkflowConfig, known: bool, rows: &mut
     };
     for row in rows {
         let ratio = row.uniform.as_ref().map(|own| own.temperature_ratio);
-        if row.recommended.is_none() || ratio.is_some_and(|ratio| ratio >= 1.0) {
+        if row.recommended.is_none() {
             continue;
         }
-        let check = row.resonance.as_ref();
-        let refusal = check.and_then(|check| check.refusal.clone());
-        if check.is_some_and(|check| check.ends.is_some()) {
-            if let Some(refusal) = refusal {
-                row.warn(&format!(
-                    "how strongly the path over the barrier is curved was not looked at. Where it \
-                     is, this rate can be too low, and the bar does not contain that. The rate \
-                     over the states of the bend was refused: {refusal}"
-                ));
-            }
+        if walk.in_well && !walk.over_bend && !known {
+            row.warn(
+                "the path over the barrier ends in a well. The reactants of this rate are the ones \
+                 that are bound in it. Free ones that come from outside the well have another rate, \
+                 from their own level",
+            );
+        }
+        if ratio.is_some_and(|ratio| ratio >= 1.0) {
             continue;
         }
-        let how = refusal.map_or(how.to_string(), |refusal| {
-            format!("The path to both sides was refused: {refusal}")
-        });
+        let refusal = (row.resonance.as_ref()).and_then(|check| check.refusal.clone());
+        if let Some(lost) = lost {
+            row.warn(&format!(
+                "the lowest level on both sides of the barrier is not known. Where {than}, this \
+                 rate has energies at which nothing can react and is too high, and the bar does \
+                 not contain that. {lost}"
+            ));
+        }
+        let how = match refusal {
+            Some(refusal) => format!("The rate over the states of the bend was refused: {refusal}"),
+            None if walk.over_bend => continue,
+            None => "The command looks at it only along a degenerate bend of a molecule without \
+                     [internal_rotation], where bend_integral = true"
+                .to_string(),
+        };
         row.warn(&format!(
-            "the lowest level on both sides of the barrier was not looked at. Where {than}, this \
-             rate has energies at which nothing can react and is too high, and the bar does not \
-             contain that. How strongly the path is curved was not looked at either. Where it \
-             is, this rate can be too low, and the bar does not contain that. {how}"
+            "how strongly the path over the barrier is curved was not looked at. Where it is, \
+             this rate can be too low, and the bar does not contain that. {how}"
         ));
     }
 }
@@ -488,15 +520,27 @@ pub(super) fn cut<P: Pes>(
             }
         };
         // A reactant that is bound has no energies to leave out.
-        let depth = (saddle.as_ref())
-            .and_then(|saddle| saddle.as_ref().err()?.depth)
+        let close = (saddle.as_ref())
+            .and_then(|saddle| saddle.as_ref().err()?.close.as_ref())
             .filter(|_| is_read && !level.bound);
+        let near_top = close.map(|threshold| {
+            let (plain, calls) = counted(pes, &mut monitor, |pes| {
+                Ok(at.plain(config, pes, system, threshold, row, families.as_mut()))
+            });
+            if let Some(crossover) = &mut report.crossover {
+                crossover.count(calls);
+            }
+            NearTop {
+                plain: plain.ok().flatten(),
+                depth: threshold.top() * threshold.beta_c,
+            }
+        });
         match energies {
             Ok(Found::Cut(energies, moved, path)) => {
                 apply(row, &mut summary, energies, moved, path);
             }
-            Ok(Found::Plain(plain, reason)) => leave(row, &mut summary, plain, depth, &reason),
-            Err(reason) => leave(row, &mut summary, None, depth, &reason),
+            Ok(Found::Plain(plain, reason)) => leave(row, &mut summary, plain, near_top, &reason),
+            Err(reason) => leave(row, &mut summary, None, near_top, &reason),
         }
         row.reactant_level = Some(summary);
     }
@@ -596,6 +640,32 @@ impl Behind {
             0.0
         };
         mean < (UNTOUCHED + 1.0 + of_bend) * spread
+    }
+
+    /// The mean energy and the spread of the rate without its integral over a bend. `None`
+    /// where neither its orbit nor the family near the crossover shows them.
+    fn plain<P: Pes>(
+        &self,
+        config: &WorkflowConfig,
+        pes: &mut P,
+        system: &ColdSystem<'_>,
+        threshold: &Threshold,
+        row: &RateRecord,
+        families: Option<&mut Families>,
+    ) -> Option<[f64; 2]> {
+        let is_known = |plain: &[f64; 2]| plain[1] > 0.0 && plain[0].is_finite();
+        let of_orbit = (self.own.as_ref())
+            .and_then(|own| threshold.of_one_orbit(own).ok())
+            .filter(is_known);
+        if of_orbit.is_some() && self.part() == 0.0 {
+            return of_orbit;
+        }
+        let (ratio, families) = self.ratio.zip(families)?;
+        let near = families.source(config, pes, system, row, ratio).ok();
+        near.filter(|(source, _)| ratio <= source.coldest())
+            .and_then(|(source, _)| threshold.of_source(&source, ratio).ok())
+            .filter(is_known)
+            .or(of_orbit)
     }
 
     /// The energies of the rate, or what is known of them and why it keeps them all.
@@ -762,16 +832,15 @@ fn orbit_at<P: Pes>(
 /// Why no energies are read against a level.
 struct Unread {
     reason: String,
-    /// How far the level lies below the top of the barrier, over `kT_c`, where that is too
-    /// little.
-    depth: Option<f64>,
+    /// The barrier on a level that lies too little below its top, or above it.
+    close: Option<Threshold>,
 }
 
 impl From<SiError> for Unread {
     fn from(error: SiError) -> Self {
         Self {
             reason: error.to_string(),
-            depth: None,
+            close: None,
         }
     }
 }
@@ -815,7 +884,7 @@ fn against<P: Pes>(
                 cm(depth.abs()),
                 if depth < 0.0 { "below" } else { "above" }
             ),
-            depth: Some(depth),
+            close: Some(threshold),
         })
     }
 }
@@ -854,18 +923,48 @@ fn beside<P: Pes>(
     Outside::new([&sides[0], &sides[1]], level, scale.quantum)
 }
 
+/// A rate against a level less than a quantum of the crossover below the top of the barrier,
+/// or above it.
+struct NearTop {
+    /// Mean energy and spread of the rate, where they are known.
+    plain: Option<[f64; 2]>,
+    /// How far the level lies below the top, over `kT_c`.
+    depth: f64,
+}
+
+impl NearTop {
+    /// The part of the rate from below the level, for a normal distribution of the energies.
+    /// `None` where that is most of it or not known.
+    fn part_below(&self, ratio: f64, over_bend: bool) -> Option<f64> {
+        let [mean, spread] = self.plain?;
+        let of_bend = if over_bend { BEND_LOWERS } else { 0.0 };
+        let mut part = -ln_share(mean / spread - of_bend).ok()?.exp_m1();
+        if ratio >= WARM {
+            // Most of a warm rate is from above the top, and what lies below falls slowly.
+            let of_parabola = if self.depth > 0.0 {
+                part_below(self.depth, ratio)
+            } else {
+                1.0
+            };
+            part = part.max(of_parabola);
+        }
+        (part < 0.5).then_some(part)
+    }
+}
+
 /// A rate that keeps the energies below the level, for `reason`. `plain` is the
 /// mean energy and the spread of the plain rate. How much too high it is cannot be
-/// said for a level without a bar, nor for one that lies at `depth` in `kT_c` below the top
-/// of the barrier where that is too little, and the row is uncertain then.
+/// said for a level without a bar, nor `near_top` where most of the rate lies below the
+/// level or nobody knows how much, and the row is uncertain then.
 fn leave(
     row: &mut RateRecord,
     summary: &mut LevelSummary,
     plain: Option<[f64; 2]>,
-    depth: Option<f64>,
+    near_top: Option<NearTop>,
     reason: &str,
 ) {
     summary.refusal = Some(reason.to_string());
+    let plain = plain.or(near_top.as_ref().and_then(|near| near.plain));
     if let Some([mean, spread]) = plain {
         summary.mean_energy_hartree = Some(mean);
         summary.spread_hartree = Some(spread);
@@ -875,22 +974,35 @@ fn leave(
     let ratio = (row.uniform.as_ref().map(|own| own.temperature_ratio))
         .or_else(|| orbit_of(row).0.map(|own| 1.0 / own.ratio));
     let nothing_known = plain.is_none() && ratio.is_some_and(|ratio| ratio >= WARM);
-    let near_top = depth.zip(ratio).is_some_and(|(depth, ratio)| {
-        ratio < WARM || depth < 0.0 || part_below(depth, ratio) > LEFT_IN
-    });
-    if !near_top && (warm || nothing_known || ratio.is_none()) {
+    let over_bend = matches!(
+        row.recommended.as_ref().map(|best| best.formula),
+        Some(Formula::BendIntegrated | Formula::UniformBendIntegrated)
+    );
+    let below = near_top
+        .zip(ratio)
+        .map(|(near, ratio)| near.part_below(ratio, over_bend));
+    let unknown = below == Some(None);
+    let quiet = match below {
+        Some(part) => part.is_some_and(|part| part < UNSEEN),
+        None => warm || nothing_known || ratio.is_none(),
+    };
+    if quiet {
         return;
     }
     // An estimate for a normal distribution of the energies.
-    let too_high = plain
-        .filter(|[_, spread]| from_path && *spread > 0.0)
-        .and_then(|[mean, spread]| ln_share(mean / spread).ok());
+    let too_high = match below {
+        Some(part) => part.map(|part| -(-part).ln_1p()),
+        None => plain
+            .filter(|[_, spread]| from_path && *spread > 0.0)
+            .and_then(|[mean, spread]| ln_share(mean / spread).ok())
+            .map(f64::abs),
+    };
     let bar = row.recommended.as_mut().and_then(|best| best.bar.as_mut());
     let bar = match (too_high, bar) {
         (Some(share), Some(bar)) => {
-            *bar += share.abs();
-            summary.bar.orbits = Some(share.abs());
-            format!("the bar has {:.2} for it, an estimate", share.abs())
+            *bar += share;
+            summary.bar.orbits = Some(share);
+            format!("the bar has {share:.2} for it, an estimate")
         }
         _ => "the bar does not contain it".to_string(),
     };
@@ -911,7 +1023,7 @@ fn leave(
          that, and {bar}{of_plain}",
         name(from_path)
     );
-    if summary.level_bar_hartree.is_none() || near_top {
+    if summary.level_bar_hartree.is_none() || unknown {
         warning = format!("this rate is uncertain: {warning}");
         if row.status == "ok" {
             row.status = UNCERTAIN;

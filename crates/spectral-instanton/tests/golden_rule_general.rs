@@ -47,7 +47,7 @@ fn command(name: &str, masses: [f64; 3], tilt: f64, options: &str, format: &str)
     std::fs::create_dir_all(&place).expect("create the directory of the case");
     let write = |file: &str, text: String| std::fs::write(place.join(file), text).expect("write");
     write("minimum.xyz", structure([2.3, 2.3, 3.9]));
-    write("crossing.xyz", structure([2.55, 2.05, 3.9]));
+    write("crossing.xyz", structure([2.68, 2.24, 3.9]));
     write("reactant.txt", format!("reactant {tilt}"));
     write("product.txt", format!("product {tilt}"));
     let engine = engine().display();
@@ -105,7 +105,7 @@ fn it_has_the_rate_of_the_instanton_for_few_calls() {
         let away = number(row, "ln_rate") - number(instanton, "ln_rate");
         let error = number(row, "ln_rate_error");
         assert!(away.abs() < error + 0.1, "{away} and {error}");
-        assert!(error < 1.2, "{row:#}");
+        assert!(error < 2.0, "{row:#}");
         let parts = row["errors"].as_object().unwrap().values();
         let sum: f64 = parts.map(|part| part.as_f64().unwrap()).sum();
         assert!((sum - error).abs() < 1e-12);

@@ -1,29 +1,30 @@
 //! The rate over all closed paths between two surfaces.
 //!
-//! `k = c^2 / Z * integral of C(s + i t) dt`, with the first decay of `C` along the line where
-//! it is smallest. A quadratic pair gives `C0` on a fine grid of times. Paths of this pair give
-//! `ln C / C0` at a few times, and a polynomial of low degree lies between them. The energies
+//! `k = c^2 / Z * integral of C(s + i t) dt`, along the line where `C` is smallest. The energies
 //! of the two states may differ by a window of 1 kcal/mol, since a molecule with sharp levels
-//! has no rate without one. Two references with their own paths show what the pair and the
-//! random numbers do.
+//! has no rate without one, and the integral ends with this window. A quadratic pair gives `C0`
+//! on a fine grid of times. Paths of this pair give `C / C0` at a few times, and a cubic spline
+//! lies between them. The paths go on in time as long as their noise allows. What lies after
+//! them is an error. Two references with their own paths show what the pair and the random
+//! numbers do.
 
-use std::f64::consts::PI;
-
-use faer::prelude::SolveLstsq;
+use faer::prelude::Solve;
 use faer::{c64, Col, Mat};
 use rayon::prelude::*;
 
 use super::quadratic::{Coordinate, Frame, Surfaces};
 use super::reference::{Effort, Reference, Start};
-use super::returns::{first_decay, later, size_of_pair, Later, MOST_TIMES, TIME_STEP, WINDOW_END};
+use super::returns::{later, Later, MOST_CHANGE, MOST_TIMES, TIME_STEP, WINDOW_END};
 use super::ring::{Paths, FEW};
 use super::sampler::{seeded, Sampler, Share, Walkers};
 use crate::error::SiError;
 
 /// Width of the window of energies: 1 kcal/mol, in hartree.
 pub(super) const WINDOW: f64 = 1.0 / 627.509_474_063_1;
-/// Times of the paths, over the width of the decay.
-const NODES: [f64; 7] = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
+/// Time between two nodes, which are the times with paths, over the width of the decay. The next
+/// nodes are made this many at once.
+const NODE_STEP: f64 = 0.5;
+const AT_ONCE: usize = 4;
 const GROUPS: usize = 8;
 /// Walkers of each group: at first, and at most.
 const FIRST: usize = 250;
@@ -31,8 +32,8 @@ const MOST: usize = 2000;
 /// Statistical error of `ln k` that is asked for, and the largest that is a result.
 const GOAL: f64 = 0.03;
 const TOO_NOISY: f64 = 0.15;
-/// Noise from which on a time has no value.
-const NO_VALUE: f64 = 0.3;
+/// Part of the integral after the last node that is not worth another one.
+const NO_REST: f64 = 0.1 * GOAL;
 const TRIES: u64 = 4;
 /// From one deviation to 19 in 20, for a deviation from few samples.
 const COVER: f64 = 2.36;
@@ -79,18 +80,34 @@ struct Value {
     statistical: f64,
     degree: f64,
     beads: f64,
+    /// Size of the integral after the last node over the one before.
+    late: f64,
     /// Values with half and with twice the window.
     windows: [f64; 2],
 }
 
-/// Logarithms of `C / C0` of each group at each time, with all beads and with half of them.
-type Nodes = [Vec<Vec<c64>>; 2];
+/// `C / C0` of each group at each node, over `exp(top)`: with all beads and with half of them.
+struct Nodes {
+    top: f64,
+    fine: Vec<Vec<c64>>,
+    half: Vec<Vec<c64>>,
+}
 
-/// `C0` on the line where it is smallest, to the end of its first decay.
+/// `C0` on the line where it is smallest, to the end of the window.
 struct Curve {
     log_start: f64,
     width: f64,
     log: Vec<c64>,
+}
+
+/// The integral of one crossing with the nodes up to `last`.
+struct Whole {
+    last: usize,
+    log: f64,
+    /// Logarithm of the size of what comes after the nodes.
+    log_rest: f64,
+    /// Whether the noise at the latest node is less than the error, so that more nodes can help.
+    can_improve: bool,
 }
 
 /// One set of references with its own random numbers.
@@ -103,13 +120,14 @@ struct Run<'a, S> {
     returns: Later,
 }
 
-/// Which parts of the samples count, and with which window and degree.
+/// Which parts of the samples count, and with which window.
 #[derive(Clone, Copy)]
 struct Choice {
     without: Option<usize>,
     /// Whether the values with half of the beads show the limit of many.
     limit: bool,
-    lower: usize,
+    /// Whether only every other node counts.
+    skips: bool,
     window: f64,
 }
 
@@ -157,11 +175,10 @@ impl<S: Surfaces> Problem<'_, S> {
         let references = 0.5 * (a.log - b.log).abs();
         let degree = mean(|value| value.degree).abs();
         let beads = 0.5 * mean(|value| value.beads).abs();
-        let pairs = first.0.crossings.iter().chain(&second.0.crossings);
-        let sizes: Vec<f64> = pairs.map(|pair| size_of_pair(pair, self.window)).collect();
-        let of_pairs = sizes.iter().sum::<f64>() / sizes.len() as f64;
+        // What is left out can take away from the integral, which changes its logarithm most.
+        let late = mean(|value| -(-value.late.min(MOST_CHANGE)).ln_1p());
         let on_grid = 0.5 * (first.0.returns.size + second.0.returns.size);
-        let returns = on_grid.max(of_pairs);
+        let returns = on_grid.max(late);
         let [half, _, twice] = first.0.returns.changes;
         let windows = mean(|value| value.windows[0] - value.windows[1]);
         Ok(Rate {
@@ -230,18 +247,17 @@ impl<'a, S: Surfaces> Run<'a, S> {
         let shares = Share::of(self.problem.crossings);
         let mut nodes = Vec::with_capacity(self.crossings.len());
         for (k, (pair, share)) in self.crossings.iter().zip(&shares).enumerate() {
-            nodes.push(self.nodes(
-                pair,
-                share.as_ref(),
-                size,
-                seeded(&[self.seed, k as u64]).bits(),
-            )?);
+            let seed = seeded(&[self.seed, k as u64]).bits();
+            let nodes_of = self.nodes(pair, &self.curves[k], share.as_ref(), size, seed)?;
+            let whole = self.curves[k].whole(&nodes_of, self.problem.window);
+            let whole = whole.ok_or_else(|| none("too few paths reach both surfaces"))?;
+            nodes.push((nodes_of, whole));
         }
         let states = self.states(size)?;
         let whole = Choice {
             without: None,
             limit: true,
-            lower: 0,
+            skips: false,
             window: self.problem.window,
         };
         let total = |choice: Choice| {
@@ -250,30 +266,37 @@ impl<'a, S: Surfaces> Run<'a, S> {
                 .ok_or_else(|| none("too few paths reach both surfaces"))
         };
         let log = total(whole)?;
-        let mut left = Vec::with_capacity(GROUPS);
-        for group in 0..GROUPS {
-            left.push(total(Choice {
+        let left = (0..GROUPS).map(|group| {
+            total(Choice {
                 without: Some(group),
                 ..whole
-            })?);
-        }
-        let mean = left.iter().sum::<f64>() / GROUPS as f64;
-        let squares: f64 = left.iter().map(|value| (value - mean).powi(2)).sum();
+            })
+        });
         let with = |part: f64| {
             total(Choice {
                 window: part * self.problem.window,
                 ..whole
             })
         };
+        let angles = |k: usize| self.crossings[k].log_angles();
+        let known = nodes.iter().enumerate();
+        let known = log_sum(known.map(|(k, (_, whole))| whole.log + angles(k)));
+        let rest = nodes.iter().enumerate();
+        let rest = log_sum(rest.map(|(k, (_, whole))| whole.log_rest + angles(k)));
         Ok(Value {
             log,
-            statistical: ((GROUPS - 1) as f64 / GROUPS as f64 * squares).sqrt(),
-            degree: log - total(Choice { lower: 1, ..whole })?,
+            statistical: jackknife(&left.collect::<Result<Vec<f64>, _>>()?),
+            degree: log
+                - total(Choice {
+                    skips: true,
+                    ..whole
+                })?,
             beads: log
                 - total(Choice {
                     limit: false,
                     ..whole
                 })?,
+            late: (rest - known).exp(),
             windows: [with(0.5)?, with(2.0)?],
         })
     }
@@ -296,10 +319,11 @@ impl<'a, S: Surfaces> Run<'a, S> {
         }
     }
 
-    /// `ln C / C0` at the times of one crossing.
+    /// The nodes of one crossing, as far as they say something.
     fn nodes(
         &self,
         pair: &Reference,
+        curve: &Curve,
         share: Option<&Share>,
         size: usize,
         seed: u64,
@@ -309,38 +333,81 @@ impl<'a, S: Surfaces> Run<'a, S> {
             Complex(Paths<c64>),
         }
         let sampler = self.sampler(pair, share);
-        let mut all = Vec::with_capacity(2 * NODES.len());
+        let walkers = Self::walkers(size);
+        let mut starts = Vec::with_capacity(2);
         for part in [1, 2] {
             let beads = pair.beads().map(|beads| beads / part);
             let real = pair
                 .shape
                 .paths(beads, pair.time)?
                 .ok_or_else(|| none("the paths of the quadratic pair have no finite weight"))?;
-            let mut meaning = real.meaning();
-            let mut complex = Vec::with_capacity(NODES.len());
-            for node in &NODES[1..] {
-                let time = c64::new(pair.time, node / pair.width);
-                let (paths, next) = pair.shape.complex_paths(&real, time, *node, &meaning)?;
-                meaning = next;
-                complex.push((Any::Complex(paths), pair.shape.log_ratio(beads, FEW, time)));
-            }
-            let time = c64::new(pair.time, 0.0);
-            all.push((Any::Real(real), pair.shape.log_ratio(beads, FEW, time)));
-            all.append(&mut complex);
+            let meaning = real.meaning();
+            starts.push((beads, real, meaning));
         }
-        let walkers = Self::walkers(size);
-        let logs: Vec<Vec<c64>> = all
-            .par_iter()
-            .map(|(paths, ratio)| {
-                let groups = match paths {
-                    Any::Real(paths) => sampler.logs(paths, walkers, seed),
-                    Any::Complex(paths) => sampler.logs(paths, walkers, seed),
-                };
-                groups.into_iter().map(|log| log + ratio).collect()
-            })
-            .collect();
-        let (fine, half) = logs.split_at(NODES.len());
-        Ok([fine.to_vec(), half.to_vec()])
+        let mut nodes = Nodes {
+            top: f64::NAN,
+            fine: Vec::new(),
+            half: Vec::new(),
+        };
+        let mut goes_on = true;
+        while goes_on {
+            let first = nodes.fine.len();
+            let mut next = Vec::with_capacity(2 * AT_ONCE);
+            for k in first..first + AT_ONCE {
+                let node = k as f64 * NODE_STEP;
+                let time = c64::new(pair.time, node / pair.width);
+                let mut both = Vec::with_capacity(2);
+                for (beads, real, meaning) in &mut starts {
+                    let paths = if k == 0 {
+                        Any::Real(real.clone())
+                    } else {
+                        let found = pair.shape.complex_paths(real, time, node, meaning);
+                        // Late forms of an unstable pair have no paths.
+                        let Ok((paths, moved)) = found else {
+                            break;
+                        };
+                        *meaning = moved;
+                        Any::Complex(paths)
+                    };
+                    both.push((paths, pair.shape.log_ratio(*beads, FEW, time)));
+                }
+                goes_on = both.len() == 2 && node < curve.end();
+                if !goes_on {
+                    break;
+                }
+                next.append(&mut both);
+            }
+            let logs: Vec<Vec<c64>> = next
+                .par_iter()
+                .map(|(paths, ratio)| {
+                    let groups = match paths {
+                        Any::Real(paths) => sampler.logs(paths, walkers, seed),
+                        Any::Complex(paths) => sampler.logs(paths, walkers, seed),
+                    };
+                    groups.into_iter().map(|log| log + ratio).collect()
+                })
+                .collect();
+            if first == 0 {
+                let sizes = logs.iter().take(1).flatten().map(|log| log.re);
+                nodes.top = sizes.fold(f64::MIN, f64::max);
+            }
+            for both in logs.chunks_exact(2) {
+                let [fine, half] = [&both[0], &both[1]].map(|logs| {
+                    let values = logs.iter().map(|log| (log - nodes.top).exp());
+                    values.collect::<Vec<c64>>()
+                });
+                nodes.fine.push(fine);
+                nodes.half.push(half);
+            }
+            let known = curve.known(&nodes, self.problem.window);
+            goes_on &= known == nodes.fine.len();
+            nodes.fine.truncate(known);
+            nodes.half.truncate(known);
+            let whole = curve.whole(&nodes, self.problem.window);
+            goes_on &= whole
+                .is_none_or(|whole| whole.can_improve && whole.log_rest - whole.log > NO_REST.ln());
+        }
+        Ok(nodes)
     }
 
     /// Logarithm of the sum over states of each group, with all beads and with half of them.
@@ -371,37 +438,23 @@ impl<'a, S: Surfaces> Run<'a, S> {
         Ok(out)
     }
 
-    fn total(&self, nodes: &[Nodes], states: &[Vec<c64>; 2], choice: Choice) -> Option<f64> {
-        let limit = |fine: &[c64], half: &[c64]| {
-            let fine = log_mean(fine, choice.without);
-            if choice.limit {
-                fine + (fine - log_mean(half, choice.without)) / 3.0
-            } else {
-                fine
-            }
-        };
+    fn total(
+        &self,
+        nodes: &[(Nodes, Whole)],
+        states: &[Vec<c64>; 2],
+        choice: Choice,
+    ) -> Option<f64> {
         let mut parts = Vec::with_capacity(nodes.len());
-        for ((pair, curve), [fine, half]) in self.crossings.iter().zip(&self.curves).zip(nodes) {
-            let mut values = Vec::with_capacity(NODES.len());
-            let mut noise = Vec::with_capacity(NODES.len());
-            for (fine, half) in fine.iter().zip(half) {
-                let value = limit(fine, half);
-                let deviation = deviation(fine).hypot(deviation(half) / 3.0);
-                let deviation = deviation / (GROUPS as f64).sqrt();
-                let fits = value.re.is_finite() && value.im.is_finite() && deviation < NO_VALUE;
-                if !fits {
-                    break;
-                }
-                values.push(value);
-                noise.push(deviation);
-            }
-            if values.len() < 2 {
-                return None;
-            }
-            let between = Between::of(&values, &noise, choice.lower)?;
-            parts.push(curve.log_integral(&between, choice.window)? + pair.log_angles());
+        for ((pair, curve), (nodes, whole)) in self.crossings.iter().zip(&self.curves).zip(nodes) {
+            let log = curve.log_integral(nodes, whole.last, choice)?;
+            parts.push(log + pair.log_angles());
         }
-        let states = limit(&states[0], &states[1]).re;
+        let [fine, half] = [0, 1].map(|part| log_mean(&states[part], choice.without).re);
+        let states = if choice.limit {
+            fine + (fine - half) / 3.0
+        } else {
+            fine
+        };
         Some(log_sum(parts.into_iter()) - states)
     }
 }
@@ -413,90 +466,234 @@ impl<S: Surfaces> Sampler<'_, S> {
     }
 }
 
+impl Nodes {
+    /// `C / C0` at each node: the mean over the groups in the limit of many beads.
+    fn ratios(&self, without: Option<usize>, limit: bool) -> Vec<c64> {
+        let mean = |values: &[c64]| {
+            let values = values.iter().enumerate();
+            let values = values.filter(|(k, _)| Some(*k) != without);
+            let (count, sum) = values
+                .fold((0.0, c64::new(0.0, 0.0)), |(count, sum), (_, value)| {
+                    (count + 1.0, sum + value)
+                });
+            sum / count
+        };
+        let nodes = self.fine.iter().zip(&self.half);
+        let ratios = nodes.map(|(fine, half)| {
+            let (fine, half) = (mean(fine), mean(half));
+            if limit {
+                fine + (fine - half) / 3.0
+            } else {
+                fine
+            }
+        });
+        ratios.collect()
+    }
+
+    /// Statistical error of the ratio at one node.
+    fn noise(&self, node: usize) -> f64 {
+        let groups = self.fine[node].iter().zip(&self.half[node]);
+        let groups: Vec<c64> = groups
+            .map(|(fine, half)| fine + (fine - half) / 3.0)
+            .collect();
+        deviation(&groups) / (groups.len() as f64).sqrt()
+    }
+}
+
 impl Curve {
     fn of(pair: &Reference, window: f64) -> Result<Self, SiError> {
         let end = 2.0 * WINDOW_END / window * pair.width / TIME_STEP;
         let count = end.min(MOST_TIMES as f64) as usize + 2;
-        let mut log = pair.shape.along(pair.time, pair.width, TIME_STEP, count);
-        let first = first_decay(log.iter().map(|log| log.re.exp()));
-        log.truncate(first + 1);
         let log_start = pair.shape.log_start(pair.time);
         Ok(Self {
             log_start: log_start.ok_or_else(|| none("the quadratic pair has no value"))?,
             width: pair.width,
-            log,
+            log: pair.shape.along(pair.time, pair.width, TIME_STEP, count),
         })
     }
 
-    /// Logarithm of the integral of `C0 exp(more)` over the time.
-    fn log_integral(&self, more: &Between, window: f64) -> Option<f64> {
+    /// The last time, over the width of the decay.
+    fn end(&self) -> f64 {
+        (self.log.len() - 1) as f64 * TIME_STEP
+    }
+
+    /// Logarithm of the size of `C0` within the window at one time.
+    fn log_size(&self, k: usize, window: f64) -> f64 {
+        let time = k as f64 * TIME_STEP / self.width;
+        self.log[k].re - 0.5 * (window * time).powi(2)
+    }
+
+    /// Nodes before the first one that says nothing. `C` is never larger than at the start, so this
+    /// is one with more noise than that.
+    fn known(&self, nodes: &Nodes, window: f64) -> usize {
+        let ratios = nodes.ratios(None, true);
+        let says = |node: &usize| {
+            let size = self.log_size(steps_to(*node), window).exp();
+            let noise = COVER * size * nodes.noise(*node);
+            ratios[*node].norm().is_finite() && noise < ratios[0].re
+        };
+        (0..ratios.len()).take_while(says).count()
+    }
+
+    /// The integral to the node where its noise and what is left out are smallest together.
+    fn whole(&self, nodes: &Nodes, window: f64) -> Option<Whole> {
+        let choice = Choice {
+            without: None,
+            limit: true,
+            skips: false,
+            window,
+        };
+        let ratios = nodes.ratios(None, true);
+        let sure = ratios.iter().enumerate();
+        let sure = sure.filter(|(k, ratio)| ratio.norm() > COVER * nodes.noise(*k));
+        let largest = sure.map(|(_, ratio)| ratio.norm()).fold(0.0, f64::max);
+        let mut best: Option<(f64, Whole)> = None;
+        let mut noise = 0.0;
+        for last in 2..ratios.len() {
+            let left = (0..GROUPS).map(|group| {
+                let without = Some(group);
+                self.log_integral(nodes, last, Choice { without, ..choice })
+            });
+            let log = self.log_integral(nodes, last, choice);
+            let (Some(log), Some(left)) = (log, left.collect::<Option<Vec<f64>>>()) else {
+                continue;
+            };
+            let size = |k: usize| {
+                let size = largest * self.log_size(k, window).exp();
+                size.min(ratios[0].re)
+            };
+            let end = steps_to(last).min(self.log.len() - 1);
+            let rest = 0.5 * size(end) + (end + 1..self.log.len()).map(size).sum::<f64>();
+            let log_rest = self.log_unit(nodes) + rest.ln();
+            let late = (log_rest - log).exp().min(MOST_CHANGE);
+            noise = COVER * jackknife(&left);
+            let error = noise - (-late).ln_1p();
+            if best.as_ref().is_none_or(|(least, _)| error < *least) {
+                best = Some((
+                    error,
+                    Whole {
+                        last,
+                        log,
+                        log_rest,
+                        can_improve: true,
+                    },
+                ));
+            }
+        }
+        best.map(|(error, whole)| Whole {
+            can_improve: noise < error,
+            ..whole
+        })
+    }
+
+    /// Logarithm of the unit of the integrals over the ratios of `nodes`.
+    fn log_unit(&self, nodes: &Nodes) -> f64 {
+        self.log_start + nodes.top + (2.0 * TIME_STEP / self.width).ln()
+    }
+
+    /// Logarithm of the integral of `C` to the node `last`.
+    fn log_integral(&self, nodes: &Nodes, last: usize, choice: Choice) -> Option<f64> {
+        let mut ratios = nodes.ratios(choice.without, choice.limit);
+        ratios.truncate(last + 1);
+        let between = Between::of(&ratios, choice.skips)?;
         // The window lies around the time where the whole function is smallest.
-        let shift = -more.slope() / self.width;
-        let values = self.log.iter().enumerate().map(|(k, log)| {
+        let shift = -between.slope / self.width;
+        let values = (0..=steps_to(last).min(self.log.len() - 1)).map(|k| {
             let node = k as f64 * TIME_STEP;
             let time = c64::new(-shift, node / self.width);
-            (log + more.at(node) + time * time * (0.5 * window * window))
-                .exp()
-                .re
+            let window = time * time * (0.5 * choice.window * choice.window);
+            ((self.log[k] + window).exp() * between.at(node)).re
         });
         let values: Vec<f64> = values.collect();
         let ends = values[0] + values[values.len() - 1];
         let sum = values.iter().sum::<f64>() - 0.5 * ends;
-        (sum > 0.0).then(|| self.log_start + (2.0 * TIME_STEP / self.width * sum).ln())
+        (sum > 0.0).then(|| self.log_unit(nodes) + sum.ln())
     }
 }
 
-/// `ln C / C0` between the times of the paths: the real part is even in the time, the
-/// imaginary part odd.
+/// Steps of the time to a node.
+fn steps_to(node: usize) -> usize {
+    (node as f64 * NODE_STEP / TIME_STEP).round() as usize
+}
+
+/// `C / C0` between the nodes: a cubic spline whose real part is even in the time and whose
+/// imaginary part is odd, times `exp(i slope t)`.
 struct Between {
-    even: Vec<f64>,
-    odd: Vec<f64>,
-    end: f64,
+    slope: f64,
+    step: f64,
+    values: Vec<c64>,
+    /// Second derivatives.
+    bends: Vec<c64>,
 }
 
 impl Between {
-    fn of(values: &[c64], noise: &[f64], lower: usize) -> Option<Self> {
-        let count = values.len();
-        let mut angles = Vec::with_capacity(count);
-        for value in values {
-            let before = angles.last().copied().unwrap_or(value.im);
-            let turns = ((value.im - before) / (2.0 * PI)).round();
-            angles.push(value.im - 2.0 * PI * turns);
-        }
-        let sizes: Vec<f64> = values.iter().map(|value| value.re).collect();
-        let fitted = |right: &[f64], terms: usize, first: i32| {
-            let weight = |k: usize| 1.0 / noise[k].hypot(0.003);
-            let matrix = Mat::from_fn(count, terms, |i, j| {
-                NODES[i].powi(2 * j as i32 + first) * weight(i)
-            });
-            let right = Col::from_fn(count, |k| right[k] * weight(k));
-            let found = matrix.qr().solve_lstsq(&right);
-            let found: Vec<f64> = (0..terms).map(|k| found[k]).collect();
-            found.iter().all(|part| part.is_finite()).then_some(found)
+    fn of(ratios: &[c64], skips: bool) -> Option<Self> {
+        let slope = (ratios.get(1)? / ratios[0]).ln().im / NODE_STEP;
+        let turned = ratios.iter().enumerate();
+        let turned = turned.map(|(k, ratio)| {
+            let angle = -slope * k as f64 * NODE_STEP;
+            ratio * c64::new(0.0, angle).exp()
+        });
+        let every = if skips && ratios.len() > 4 && ratios.len() % 2 == 1 {
+            2
+        } else {
+            1
         };
-        let even = (count - 1).min(4).max(1 + lower) - lower;
-        let odd = (count - 2).min(3).max(1 + lower) - lower;
-        Some(Self {
-            even: fitted(&sizes, even, 0)?,
-            odd: fitted(&angles, odd, 1)?,
-            end: NODES[count - 1],
+        let step = every as f64 * NODE_STEP;
+        let values: Vec<c64> = turned.step_by(every).collect();
+        let count = values.len();
+        let matrix = |is_even: bool| {
+            Mat::from_fn(count, count, |i, j| match i {
+                0 if is_even => [2.0, 1.0].get(j).copied().unwrap_or(0.0),
+                0 => f64::from(u8::from(j == 0)),
+                // The last two pieces are one polynomial.
+                _ if i + 1 == count && count > 2 => match count - 1 - j {
+                    0 | 2 => 1.0,
+                    1 => -2.0,
+                    _ => 0.0,
+                },
+                _ if i + 1 == count => f64::from(u8::from(i == j)),
+                _ => [4.0, 1.0].get(i.abs_diff(j)).copied().unwrap_or(0.0),
+            })
+        };
+        let right = |is_even: bool| {
+            let part = |k: usize| {
+                if is_even {
+                    values[k].re
+                } else {
+                    values[k].im
+                }
+            };
+            let square = 6.0 / (step * step);
+            Col::from_fn(count, |i| match i {
+                0 if is_even && count > 1 => square * (part(1) - part(0)),
+                _ if i == 0 || i + 1 == count => 0.0,
+                _ => square * (part(i - 1) - 2.0 * part(i) + part(i + 1)),
+            })
+        };
+        let [even, odd] =
+            [true, false].map(|is_even| matrix(is_even).partial_piv_lu().solve(&right(is_even)));
+        let bends: Vec<c64> = (0..count).map(|k| c64::new(even[k], odd[k])).collect();
+        let is_finite = bends.iter().all(|bend| bend.norm().is_finite());
+        is_finite.then_some(Self {
+            slope,
+            step,
+            values,
+            bends,
         })
     }
 
     fn at(&self, node: f64) -> c64 {
-        let node = node.min(self.end);
-        let square = node * node;
-        let sum = |parts: &[f64]| {
-            parts
-                .iter()
-                .rev()
-                .fold(0.0, |sum, part| sum * square + part)
-        };
-        c64::new(sum(&self.even), node * sum(&self.odd))
-    }
-
-    fn slope(&self) -> f64 {
-        self.odd[0]
+        let last = self.values.len() - 1;
+        let place = (node / self.step).min(last as f64);
+        let k = (place as usize).min(last - 1);
+        let (left, right) = (k as f64 + 1.0 - place, place - k as f64);
+        let bend = |share: f64| self.step * self.step * (share.powi(3) - share) / 6.0;
+        let value = self.values[k] * left
+            + self.values[k + 1] * right
+            + self.bends[k] * bend(left)
+            + self.bends[k + 1] * bend(right);
+        value * c64::new(0.0, self.slope * node).exp()
     }
 }
 
@@ -517,6 +714,14 @@ fn log_mean(logs: &[c64], without: Option<usize>) -> c64 {
     (sum / count).ln() + top
 }
 
+/// Statistical error of a value from the values without one group each.
+fn jackknife(left: &[f64]) -> f64 {
+    let count = left.len() as f64;
+    let mean = left.iter().sum::<f64>() / count;
+    let squares: f64 = left.iter().map(|value| (value - mean).powi(2)).sum();
+    ((count - 1.0) / count * squares).sqrt()
+}
+
 fn deviation(logs: &[c64]) -> f64 {
     let count = logs.len() as f64;
     let mean = logs.iter().fold(c64::new(0.0, 0.0), |sum, log| sum + log) / count;
@@ -534,8 +739,8 @@ mod tests {
     use super::super::ring::tests::{pair, UNSTABLE};
     use super::super::ring::Shape;
     use super::*;
-    use faer::prelude::Solve;
     use faer::Side;
+    use std::f64::consts::PI;
 
     /// The integral of the unstable pair is from an independent program, and the sum over
     /// states of the reactant is a formula.
@@ -578,6 +783,64 @@ mod tests {
             "{} and {log}",
             rate.log
         );
+    }
+
+    /// A function that decays as a normal distribution of width one, with paths of no noise.
+    fn decay(ratios: &[c64]) -> (Curve, Nodes) {
+        let log = (0..80).map(|k| c64::new(-0.5 * (f64::from(k) * TIME_STEP).powi(2), 0.0));
+        let curve = Curve {
+            log_start: 0.0,
+            width: 1.0,
+            log: log.collect(),
+        };
+        let groups: Vec<Vec<c64>> = ratios.iter().map(|ratio| vec![*ratio; GROUPS]).collect();
+        let nodes = Nodes {
+            top: 0.0,
+            fine: groups.clone(),
+            half: groups,
+        };
+        (curve, nodes)
+    }
+
+    #[test]
+    fn what_comes_after_the_paths_is_a_part_of_the_integral() {
+        let ones = [c64::new(1.0, 0.0); 9];
+        // Parts of a normal distribution within one, two and four widths.
+        for (count, within) in [(3, 0.682_69), (5, 0.954_50), (9, 0.999_94)] {
+            let (curve, nodes) = decay(&ones[..count]);
+            let whole = curve.whole(&nodes, 1e-6).unwrap();
+            assert_eq!(whole.last, count - 1);
+            let known = whole.log.exp() / (2.0 * PI).sqrt();
+            assert!((known - within).abs() < 0.03, "{known} and {within}");
+            let rest = whole.log_rest.exp() / (2.0 * PI).sqrt();
+            assert!((known + rest - 1.0).abs() < 0.03, "{known} and {rest}");
+        }
+    }
+
+    #[test]
+    fn a_ratio_that_turns_and_changes_its_sign_has_its_integral() {
+        // The factor `cos(a t)` takes `exp(-a a / 2)` from the integral.
+        let turns = 1.2;
+        let ratios: Vec<c64> = (0..11)
+            .map(|k| c64::new((turns * NODE_STEP * f64::from(k)).cos(), 0.0))
+            .collect();
+        let (curve, nodes) = decay(&ratios);
+        let whole = curve.whole(&nodes, 1e-6).unwrap();
+        let log = 0.5 * (2.0 * PI).ln() - 0.5 * turns * turns;
+        assert!((whole.log - log).abs() < 0.01, "{} and {log}", whole.log);
+    }
+
+    #[test]
+    fn a_node_with_more_noise_than_the_start_says_nothing() {
+        let (curve, mut nodes) = decay(&[c64::new(1.0, 0.0); 9]);
+        for (k, group) in nodes.fine[1].iter_mut().enumerate() {
+            *group += if k % 2 == 0 { 4.0 } else { -4.0 };
+        }
+        nodes.half[1] = nodes.fine[1].clone();
+        assert_eq!(curve.known(&nodes, 1e-6), 1);
+        assert!(curve
+            .whole(&nodes, 1e-6)
+            .is_some_and(|whole| whole.last > 1));
     }
 
     /// The product lies so low that the time on it is below zero.
@@ -655,10 +918,11 @@ mod tests {
         const COUNT: usize = 260;
         let (from, step) = (1.0, 0.03);
         let r = |k: usize| from + step * (k + 1) as f64;
-        let times: Vec<f64> = (0..400).map(|k| 4.0 * f64::from(k)).collect();
+        let times: Vec<f64> = (0..700).map(|k| 4.0 * f64::from(k)).collect();
         let mut sums = vec![c64::new(0.0, 0.0); times.len()];
         let mut states = 0.0;
-        let start = 0.12 * beta;
+        // Here the sum over levels is smallest, which is where the window lies.
+        let start = 0.65 * beta;
         for turn in (0..90).map(f64::from) {
             let levels = [0, 1].map(|state| {
                 let matrix = Mat::from_fn(COUNT, COUNT, |i, j| {
@@ -697,9 +961,13 @@ mod tests {
                 }
             }
         }
-        let first = first_decay(sums.iter().map(|sum| sum.norm() / sums[0].re));
-        let sum: f64 = sums[..=first].iter().map(|sum| sum.re).sum();
-        let sum = sum - 0.5 * (sums[0].re + sums[first].re);
+        let sum = sums
+            .iter()
+            .zip(&times)
+            .skip(1)
+            .fold(0.5 * sums[0].re, |sum, (value, time)| {
+                sum + value.re * (-0.5 * (WINDOW * time).powi(2)).exp()
+            });
         (2.0 * 4.0 * sum / states).ln()
     }
 

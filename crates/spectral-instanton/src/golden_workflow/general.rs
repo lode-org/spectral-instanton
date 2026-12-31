@@ -61,11 +61,11 @@ pub struct GeneralErrors {
     /// The random numbers of the paths, or what the choice of the quadratic surfaces that they are
     /// compared with changes, whichever is larger.
     pub paths: f64,
-    /// The curve through the times of the paths.
+    /// The curve between the times of the paths.
     pub curve: f64,
     /// The points that a path consists of.
     pub points: f64,
-    /// Molecules that come back to the crossing.
+    /// Times after the paths and molecules that come back to the crossing.
     pub returns: f64,
     /// The learned surfaces.
     pub surfaces: f64,

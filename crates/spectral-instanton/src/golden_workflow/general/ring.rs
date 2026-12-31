@@ -410,6 +410,7 @@ impl Way {
 }
 
 /// The paths `middle + moves z` for independent normal numbers `z`.
+#[derive(Clone)]
 pub(super) struct Paths<T> {
     pub beads: [usize; 2],
     pub dimension: usize,
@@ -432,6 +433,7 @@ impl Paths<f64> {
 }
 
 /// The part of the weight that the normal numbers do not have.
+#[derive(Clone)]
 struct Rest {
     rows: Mat<f64>,
     forms: Vec<c64>,

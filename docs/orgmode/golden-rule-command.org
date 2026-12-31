@@ -1513,15 +1513,17 @@ Both keys can be left out, but not the name of the table. The rates are for temp
 It is not good for these:
 
 - *An inverted crossing,* where the product takes no time of the path or all of it. The row is refused, and the instanton has [[*The integral over real time][an integral over real time]] for it.
+- *A coupling that is zero near the crossing and changes its sign there.* The two sides take away from each other, and the correlation function decays slowly. The rate has a large error then, often between 0.4 and 1 in $\ln k$.
+- *Two states whose difference hardly changes near the minimum,* as in a molecule with two equal ends where it is largest in the middle. The correlation function turns many times before it is gone, and the error can be larger than 1 in $\ln k$.
 - *A product that holds the molecule with few levels.* See [[*The window of energies][below]].
-- *A molecule that comes back to the crossing.* The rate has the first passage only. What can come back later is a part of the error, and this part can be as large as a factor of 14.
+- *A molecule that comes back to the crossing.* The paths seldom reach the time when it is back. What lies after them is a part of the error, and this part can be as large as a factor of 100. Such a rate is of little use.
 - *Surfaces that are hard to learn.* This happens with four atoms when a group turns nearly freely. The row then has no rate, and =refusal= says that the surfaces do not settle. More =engine_calls= seldom help there.
 - *A minimum that changes into its mirror image while the molecule waits.* The equal crossings are counted for a molecule that stays in its well, see [[*Equivalent crossings][there]].
 
 ** How it works
 The command starts with a few energies and gradients at both structures and one step away from them. A Gaussian process in the inverse distances of the atoms makes a surface of them for each state, and for a coupling that depends on the geometry. Closed paths then run over these surfaces, with the thermal time divided between the two states. The engine is called at places where these paths go and the surfaces are least certain. This is repeated until two rounds one after the other change $\ln k$ by less than 0.04 each. The places of one temperature also serve the next one, so the later rows need fewer calls.
 
-The rate comes from millions of energies on the learned surfaces, and no engine is called for them. The rate is the integral of the correlation function over the time. A pair of quadratic surfaces gives the function in closed form. The paths give the ratio to it at seven times, and a polynomial goes through these. The quadratic pair is only a reference: the paths correct what is wrong about it, and two different pairs are used to see whether they do.
+The rate comes from millions of energies on the learned surfaces, and no engine is called for them. The rate is the integral of the correlation function over the time. A pair of quadratic surfaces gives the function in closed form. The paths give the ratio to it at a row of times, with a cubic spline between them. More times are added until the noise of the paths is larger than what they add, and the integral ends at the time where the noise and what is left out are smallest together. What is left out is a part of the error. The quadratic pair is only a reference: the paths correct what is wrong about it, and two different pairs are used to see whether they do.
 
 The two structures can be near the minimum and near the lowest crossing. The command finds both on the learned surfaces.
 
@@ -1534,9 +1536,9 @@ A molecule whose product has sharp levels has no golden-rule rate in the strict 
 | Part       | What it is                                                                                               |
 |------------+----------------------------------------------------------------------------------------------------------|
 | =paths=    | The random numbers of the paths, or the distance between the two quadratic pairs, whichever is larger.     |
-| =curve=    | What one power more or less in the polynomial changes.                                                   |
+| =curve=    | What the spline through every other time changes.                                                         |
 | =points=   | What fewer points on each path change.                                                                   |
-| =returns=  | How much a molecule that comes back can change. It is an upper end, because the phase is not known.       |
+| =returns=  | How much the times after the last paths can take away, or a molecule that comes back, whichever is larger. It is an upper end, because the phase is not known. |
 | =surfaces= | The larger change of $\ln k$ in the last two rounds of learning, or the deviation in $k_B T$ that a surface expects of its own energies where the paths go. At least 0.04. |
 
 A weak coupling is assumed as for every rate of this command, and nothing about it is in the error.
@@ -1547,7 +1549,7 @@ A weak coupling is assumed as for every rate of this command, and nothing about 
 With rgpot the command measures the noise first. Each state is called at five places of two short lines, the reactant at the minimum and the product at the crossing. What is not smooth there is noise. This takes 20 calls. The surfaces then go past the energies and gradients by as much as the noise is, and don't follow it. Forces with errors of 1e-4 hartree/bohr still give a rate, and above 1e-3 hartree/bohr the command stops with the reason. States from potlibc are formulas, and the command takes them as free of noise.
 
 ** Calls and time
-Three atoms take about 90 to 210 calls for the first temperature, and four atoms 110 to 270 where the surfaces settle. A call is the energy and the gradient of one state, or of the coupling. The rest of the time goes into the paths: from half a minute to half an hour of processor time for each temperature. The limit =engine_calls= ends a row with a refusal, and the points that were learned stay for the next temperature.
+Three atoms take about 90 to 210 calls for the first temperature, and four atoms 110 to 270 where the surfaces settle. A call is the energy and the gradient of one state, or of the coupling. The rest of the time goes into the paths: from half a minute to an hour of processor time for each temperature. It takes longest where the correlation function decays slowly. The limit =engine_calls= ends a row with a refusal, and the points that were learned stay for the next temperature.
 
 ** Fields
 =results= has one row for each temperature. The fields =temperature_k=, =rate_per_s=, =ln_rate=, =engine_calls=, =warning=, =refusal= and =wall_seconds= are those of the [[*Report][report]]. The calls before the first row are in the first row, and =molecule= is left out.

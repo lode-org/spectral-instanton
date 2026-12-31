@@ -1,6 +1,7 @@
 /* An rgpot engine for the states of a molecule A-B-A. The reactant has two equal Morse bonds and a
  * harmonic distance between the ends. The product is lower where one bond is longer than the
- * other, so it crosses the reactant once on each side. The configuration is text: `reactant` or
+ * other, so it crosses the reactant once on each side. It has no force between the ends and
+ * pushes both bonds, so the molecule falls apart there. The configuration is text: `reactant` or
  * `product`, then the energy in hartree/bohr by which both states make a difference between the
  * two ends. */
 #include <math.h>
@@ -17,9 +18,10 @@ static const double range = 1.1;
 static const double rest = 2.3;
 static const double between = 3.9;
 static const double bend = 0.1;
-static const double above = 0.04;
-static const double fall = 0.2;
+static const double above = 0.08;
+static const double fall = 0.3;
 static const double steep = 0.9;
+static const double push = 0.1;
 
 typedef struct {
     int product;
@@ -78,8 +80,9 @@ int rgpot_engine_force(engine *made, long atoms, const double *x, const int *num
         r[k] = sqrt(square);
     }
     double value = morse(r[0], &slope[0]) + morse(r[1], &slope[1]);
-    value += 0.5 * bend * (r[2] - between) * (r[2] - between);
-    slope[2] = bend * (r[2] - between);
+    double stiff = made->product ? 0.0 : bend;
+    value += 0.5 * stiff * (r[2] - between) * (r[2] - between);
+    slope[2] = stiff * (r[2] - between);
     double unequal = r[0] - r[1];
     value += made->tilt * unequal;
     slope[0] += made->tilt;
@@ -87,9 +90,9 @@ int rgpot_engine_force(engine *made, long atoms, const double *x, const int *num
     if (made->product) {
         double left = exp(-steep * unequal * unequal);
         double pull = -2.0 * fall * steep * unequal * left;
-        value += above - fall * (1.0 - left);
-        slope[0] += pull;
-        slope[1] -= pull;
+        value += above - fall * (1.0 - left) - push * (r[0] + r[1] - 2.0 * rest);
+        slope[0] += pull - push;
+        slope[1] -= pull + push;
     }
     *energy = value * hartree;
     memset(forces, 0, 9 * sizeof *forces);

@@ -1,7 +1,7 @@
 //! What comes back to a crossing after the first decay of the correlation function.
 //!
-//! The rate ends the integral over the time with the first decay. Later parts belong to a
-//! molecule that comes back, and a quadratic pair does not show all of them. Here the
+//! The paths do not reach the times when a molecule comes back, and a quadratic pair does not
+//! show all of these returns. Here the
 //! correlation function is computed from levels on a grid in two directions: that of the two
 //! forces against each other, and that into which they turn it. The other directions have the
 //! function of the quadratic pair. The parts have no reliable phase, so they are an error.
@@ -26,6 +26,8 @@ const MOST_POINTS: usize = 1400;
 const MOST_ON_LINE: usize = 800;
 /// Least part of the curvature that turns the forces, for a second direction.
 const TURNING: f64 = 3e-3;
+/// Largest part of an integral that can be taken away from it in an error.
+pub(super) const MOST_CHANGE: f64 = 0.99;
 /// Energy of a point without one, in hartree.
 const HIGH: f64 = 1e3;
 
@@ -704,20 +706,5 @@ pub(super) fn size(values: &[c64], step: f64, window: f64) -> f64 {
         return 9.0;
     }
     let later: f64 = values[first + 1..].iter().map(|value| value.norm()).sum();
-    (later / own).min(0.99).atanh()
-}
-
-/// The same for a quadratic pair.
-pub(super) fn size_of_pair(reference: &Reference, window: f64) -> f64 {
-    let step = TIME_STEP / reference.width;
-    let end = 2.0 * WINDOW_END / window / step;
-    let count = end.min(MOST_TIMES as f64) as usize + 2;
-    let logs = reference
-        .shape
-        .along(reference.time, reference.width, TIME_STEP, count);
-    let values: Vec<c64> = logs
-        .into_iter()
-        .map(|log| c64::new(log.re.min(3.0), log.im).exp())
-        .collect();
-    size(&values, step, window)
+    (later / own).min(MOST_CHANGE).atanh()
 }

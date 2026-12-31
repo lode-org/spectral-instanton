@@ -132,7 +132,8 @@ fn is_large(row: &RateRecord, size: f64) -> bool {
 }
 
 /// Whether the row recommends the plain rate, which has nothing in its bar for the
-/// coupling. The bar of the uniform rate has held on every model with an exact rate.
+/// coupling. The bar of a uniform rate has a part for what the coupling does at the
+/// saddle, see [`crate::zero_point_slope`].
 /// A rate over the channels of the bend already puts the curvature of the path into
 /// the bar.
 pub(super) fn is_open(row: &RateRecord) -> bool {

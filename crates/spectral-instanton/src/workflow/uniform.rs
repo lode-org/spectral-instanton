@@ -128,6 +128,7 @@ pub(super) fn record<P: Pes>(
 mod tests {
     use super::*;
     use crate::pes::CallTally;
+    use crate::zero_point_slope::ZeroPointSlope;
     use crate::{CoupledWell, PesDeriv};
 
     const TEMPERATURES: [f64; 6] = [300.0, 150.0, 100.0, 60.0, 50.0, 45.0];
@@ -661,6 +662,40 @@ mod tests {
                     (found - expected).abs() < 1.0e-6,
                     "{settings}: {found} {expected}"
                 );
+            }
+        }
+    }
+
+    /// The bend is the softest pair here.
+    #[test]
+    fn a_run_that_integrates_the_bend_leaves_it_out_of_the_slope() {
+        let geometry = SoftBend::geometry();
+        let mut pes = SoftBend;
+        let system = ColdSystem {
+            masses: &geometry.masses_au,
+            x_ts: &geometry.coordinates_bohr,
+            e_ts: 0.0,
+            molecule: true,
+            periodic: false,
+        };
+        let motion = crate::spectral::ExternalMotion::Molecule { linear: false };
+        let modes = crate::cbe::saddle_modes(&mut pes, system.x_ts, system.masses, motion);
+        let top = ZeroPointSlope::new(&mut pes, &system, &modes.expect("modes")).expect("a slope");
+        let temperatures = [200.0, 300.0];
+        for (settings, integrates) in [
+            ("bend_integral = false", false),
+            ("bend_integral = true", true),
+        ] {
+            let (report, _) = soft_bend_report(&temperatures, settings);
+            for row in &report.results {
+                let beta = 1.0 / (KB_DEFAULT * row.temperature_k);
+                let [all, without] = [top.change(beta), top.beside_bend(beta).swap_remove(0).1]
+                    .map(|change| change.expect("a change").ln_kappa);
+                let uniform = row.uniform.as_ref().expect("the uniform rate");
+                let found = uniform.zero_point_slope.expect("its size").ln_kappa;
+                let expected = if integrates { without } else { all };
+                println!("{} K: {found} for {all} and {without}", row.temperature_k);
+                assert!((found - expected).abs() < 1e-3 * (all - without).abs());
             }
         }
     }

@@ -1376,6 +1376,40 @@ impl Pair {
         Ok(0.5 * gram(&own, 2, plane, 2).iter().map(|v| v * v).sum::<f64>())
     }
 
+    /// The pairs that can be the bend among the vibrations of a saddle, with the places of
+    /// their two modes and the softest one first. The path rests there on one bead.
+    pub(crate) fn at_saddle(values: &[f64], vectors: &[&[f64]]) -> Vec<([usize; 2], Self)> {
+        let mut order: Vec<usize> = (0..values.len()).collect();
+        order.sort_by(|&i, &j| values[i].total_cmp(&values[j]));
+        let values: Vec<f64> = order.iter().map(|&i| values[i]).collect();
+        (0..values.len())
+            .filter(|&i| is_pair(&values, i) && !is_of_many(&values, i))
+            .map(|i| {
+                let modes = [order[i], order[i + 1]];
+                let [one, two] = modes.map(|mode| vectors[mode]);
+                let plane = one.iter().zip(two).flat_map(|(a, b)| [*a, *b]).collect();
+                (modes, Self { beads: 1, plane })
+            })
+            .collect()
+    }
+
+    /// Which of `pairs` at the saddle has the largest share of this one.
+    pub(crate) fn nearest<'a>(&self, pairs: impl Iterator<Item = &'a Self>) -> Option<usize> {
+        let share = |pair: &Self| self.share_at_rest(pair).unwrap_or(0.0);
+        let best = pairs.map(share).enumerate();
+        let best = best.max_by(|(_, a), (_, b)| a.total_cmp(b));
+        best.filter(|(_, share)| *share > 0.0).map(|(i, _)| i)
+    }
+
+    /// The share of `pair`, which is on one bead, in this one.
+    fn share_at_rest(&self, pair: &Self) -> Result<f64, SiError> {
+        let width = self.plane.len() / self.beads.max(1);
+        if width == 0 || width != pair.plane.len() {
+            return Ok(0.0);
+        }
+        pair.share(&self.plane, width)
+    }
+
     /// Whether both are the same modes. No two other pairs have more than half of
     /// this one.
     pub(crate) fn is(&self, other: &Self) -> bool {
@@ -4161,6 +4195,33 @@ mod tests {
         // A pair past its split is the bend.
         let split = [-7.0, -2.2, -2.2, 1.7, 1.7, 5.0, 9.0, 11.0, 14.0];
         assert_eq!(found(&uncoupled(&split)), [-2.2]);
+    }
+
+    #[test]
+    fn a_pair_of_a_ring_is_found_among_those_of_the_saddle() {
+        let axis = |k: usize| -> Vec<f64> { (0..8).map(|a| f64::from(a == k)).collect() };
+        let axes: Vec<Vec<f64>> = (0..8).map(axis).collect();
+        let vectors: Vec<&[f64]> = axes.iter().map(|axis| &axis[..]).collect();
+        // Two pairs out of order, a level of four modes would not count.
+        let values = [9.0, 4.0, 1.0, 4.0, 1.0, 16.0];
+        let pairs = Pair::at_saddle(&values, &vectors[..6]);
+        let modes: Vec<[usize; 2]> = pairs.iter().map(|(modes, _)| *modes).collect();
+        assert_eq!(modes, [[2, 4], [1, 3]]);
+        assert!(Pair::at_saddle(&[1.0; 4], &vectors[..4]).is_empty());
+        // Most of the ring's pair is in the second one, turned in its plane.
+        let (c, s) = 0.4_f64.sin_cos();
+        let mut plane = Vec::new();
+        for bead in 0..5 {
+            let size = 1.0 + 0.2 * bead as f64;
+            for a in 0..8 {
+                let of = |k: usize| f64::from(a == k);
+                plane.push(size * (c * of(1) + s * of(3)) + 0.3 * of(2));
+                plane.push(size * (c * of(3) - s * of(1)) + 0.3 * of(4));
+            }
+        }
+        let ring = Pair { beads: 5, plane };
+        assert_eq!(ring.nearest(pairs.iter().map(|(_, pair)| pair)), Some(1));
+        assert_eq!(ring.nearest([].into_iter()), None);
     }
 
     #[test]

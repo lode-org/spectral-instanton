@@ -12,11 +12,12 @@ use super::{
     SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
-use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
+use crate::bend::{OtherPairs, Pair, NEAR_SPLIT, UNFINISHED};
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
 use crate::loose_modes::LooseModes;
+use crate::zero_point_slope::{Change, ZeroPointSlope};
 use crate::rotation::angle_slope;
 use crate::uniform_rate::{crossover_beta_of, known_saddle, SolvedOrbit};
 use crate::{
@@ -172,11 +173,28 @@ pub struct UniformSummary {
     /// that rate is all there is to compare with.
     #[serde(skip)]
     pub at_saddle: Option<Result<f64, String>>,
+    /// What the slope of the zero-point energy at the saddle would do to `ln_kappa`,
+    /// which does not have it.
+    pub zero_point_slope: Option<ZeroPointSlopeSummary>,
+    /// The same until [`settle`] puts it into the bars. No formula is chosen by it.
+    #[serde(skip)]
+    pub(crate) slope: Option<Result<Change, String>>,
+    /// `slope` without each pair of modes that can be the bend, in a run that integrates it.
+    #[serde(skip)]
+    pub(crate) slope_beside_bend: Vec<(Pair, Result<Change, String>)>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ZeroPointSlopeSummary {
+    /// Second order of the slope, never positive.
+    pub ln_kappa: f64,
+    /// Its error by the noise of the forces.
+    pub numerical: f64,
 }
 
 /// An estimate, not a bound. Of the anharmonicity of the modes across the path
-/// it has what their zero-point energy does to the path, and what those softer
-/// than the barrier do at the saddle.
+/// it has what their zero-point energy does to the path and to the top of the
+/// barrier, and what those softer than the barrier do at the saddle.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct UniformBar {
     pub total: Option<f64>,
@@ -188,6 +206,9 @@ pub struct UniformBar {
     /// What the potential of the modes softer than the barrier does to `ln κ` at
     /// the saddle, see [`crate::loose_modes`]. `None` where it was refused.
     pub soft_modes: Option<f64>,
+    /// Twice the size of [`UniformSummary::zero_point_slope`] and its error, see
+    /// [`crate::zero_point_slope`].
+    pub zero_point_slope: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -767,6 +788,8 @@ pub(super) fn add_uniform<P: Pes>(
     if report.results.iter().any(wants) {
         let (loose, calls) = counted(pes, monitor, |pes| LooseModes::new(pes, system, &modes));
         summary.count(calls);
+        let (top, calls) = counted(pes, monitor, |pes| ZeroPointSlope::new(pes, system, &modes));
+        summary.count(calls);
         let turn = config.internal_rotation.as_ref();
         let slope = turn.and_then(|turn| angle_slope(turn, system.x_ts));
         for row in report.results.iter_mut().filter(|row| wants(row)) {
@@ -779,6 +802,15 @@ pub(super) fn add_uniform<P: Pes>(
             if let Some(uniform) = &mut row.uniform {
                 if uniform.ln_kappa.is_some() {
                     uniform.soft_modes = Some(read(&|loose| loose.size(beta)));
+                    let change = top.as_ref().map_err(|error| error.to_string());
+                    let change = change.and_then(|top| top.change(beta).map_err(|e| e.to_string()));
+                    uniform.slope = Some(change);
+                    if let (true, Ok(top)) = (integrates_bend(config), &top) {
+                        let changes = top.beside_bend(beta).into_iter();
+                        let changes =
+                            changes.map(|(pair, change)| (pair, change.map_err(|e| e.to_string())));
+                        uniform.slope_beside_bend = changes.collect();
+                    }
                 }
                 if !matches!(uniform.soft_modes, Some(Ok(_))) {
                     uniform.at_saddle = Some(read(&|loose| loose.at_saddle(beta)));
@@ -833,6 +865,7 @@ fn apply(
                 zero_point_push: Some(rate.bar.zero_point_push),
                 numerical: Some(rate.bar.numerical),
                 soft_modes: None,
+                zero_point_slope: None,
             };
             summary.plain_is_wrong = contradicted(row, &rate).is_some();
             row.recommended = Some(recommend(row, &rate, ratio));
@@ -884,6 +917,7 @@ pub(super) fn shares_orbits(row: &RateRecord) -> bool {
 /// Finish the recommendation of a row whose integrals are done, and its warning.
 pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     row.unsettled = row.recommended.take();
+    leave_bend_out_of_slope(row);
     settle_counts(config, row, 0.0);
     if let Some(uniform) = &mut row.uniform {
         let bars = [&mut uniform.bar.total, &mut uniform.bar.numerical];
@@ -894,6 +928,16 @@ pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
         if let Some(size) = &uniform.soft_modes {
             let part = size.as_ref().ok().copied();
             uniform.bar.soft_modes = part;
+            uniform.bar.total = uniform.bar.total.zip(part).map(|(bar, part)| bar + part);
+        }
+        if let Some(change) = &uniform.slope {
+            let change = change.as_ref().ok();
+            uniform.zero_point_slope = change.map(|change| ZeroPointSlopeSummary {
+                ln_kappa: change.ln_kappa,
+                numerical: change.numerical,
+            });
+            let part = change.map(slope_part);
+            uniform.bar.zero_point_slope = part;
             uniform.bar.total = uniform.bar.total.zip(part).map(|(bar, part)| bar + part);
         }
         if let (Some(turn), Some(Ok(part))) = (&mut row.internal_rotation, &uniform.beside_rotation)
@@ -947,6 +991,77 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
         } else if row.stopping_bar.products_failure.is_some() {
             row.status = UNCERTAIN;
         }
+    }
+    charge_slope(row);
+}
+
+/// Most that the slope of the zero-point energy at the saddle may change `ln κ` in an
+/// `ok` row. It is the second order of a series, and the formula has none of it. With a
+/// larger one 18 of 25 rates of models with an exact rate were outside their bar.
+const LARGEST_SLOPE: f64 = 0.5;
+
+/// The change counts twice. The formula has an error of the other sign on some barriers
+/// and of the same sign on others. Once was not enough on models with a strong slope.
+fn slope_part(change: &Change) -> f64 {
+    2.0 * change.size()
+}
+
+/// Put what the slope of the zero-point energy leaves open into the bar of a rate that
+/// rests on the uniform one. A row whose bar reaches to the rate without tunnelling, or
+/// that has none, stays as it is.
+fn charge_slope(row: &mut RateRecord) {
+    if !rests_on_uniform(row) || missing_error(row).is_some() {
+        return;
+    }
+    let slope = (row.uniform.as_ref()).and_then(|uniform| uniform.slope.as_ref());
+    let Some(change) = slope.and_then(|slope| slope.as_ref().ok()).copied() else {
+        return;
+    };
+    let bar = row.recommended.as_mut().and_then(|best| best.bar.as_mut());
+    let held = bar.map_or("", |bar| {
+        *bar += slope_part(&change);
+        ". The bar has twice that"
+    });
+    if change.size() <= LARGEST_SLOPE {
+        return;
+    }
+    let size = if change.ln_kappa.abs() > LARGEST_SLOPE {
+        format!("{:.2}", change.ln_kappa)
+    } else {
+        format!(
+            "{:.2} with an error of {:.2} by the noise of the forces",
+            change.ln_kappa, change.numerical
+        )
+    };
+    let text = format!(
+        "this rate is uncertain: the zero-point energy of the modes across the path changes at the \
+         saddle and moves the top of the barrier. The rate does not have the second order of that, \
+         {size} in ln kappa, and at such a size the higher orders count too{held}"
+    );
+    row.warning = Some(match row.warning.take() {
+        Some(other) => format!("{text}. {other}"),
+        None => text,
+    });
+    if row.status == "ok" {
+        row.status = UNCERTAIN;
+    }
+}
+
+/// The integral over the bend has the share of the bend in the slope of the zero-point energy.
+/// It is out of every row of the run, also of one that recommends the plain uniform rate: a
+/// soft bend does not follow the path as a stiff vibration does, and `soft_modes` or the
+/// estimate of the integral judges it there. Without a bend of its own a row takes the softest
+/// pair of the saddle, so that no row depends on another one.
+fn leave_bend_out_of_slope(row: &mut RateRecord) {
+    let own = (row.bend.as_ref()).and_then(|bend| bend.pair.as_ref());
+    let own = own.or_else(|| row.bend_estimate.as_ref()?.pair.as_ref());
+    let Some(uniform) = &mut row.uniform else {
+        return;
+    };
+    let mut changes = std::mem::take(&mut uniform.slope_beside_bend);
+    let nearest = own.and_then(|own| own.nearest(changes.iter().map(|(pair, _)| pair)));
+    if !changes.is_empty() {
+        uniform.slope = Some(changes.swap_remove(nearest.unwrap_or(0)).1);
     }
 }
 
@@ -1249,6 +1364,13 @@ fn missing_error(row: &RateRecord) -> Option<String> {
              unknown: {reason}"
         ));
     }
+    let slope = (row.uniform.as_ref()).and_then(|uniform| uniform.slope.as_ref());
+    if let Some(Err(reason)) = slope.filter(|_| rests_on_uniform(row)) {
+        return Some(format!(
+            "it can be too high, because how the zero-point energy of the modes across the path \
+             moves the top of the barrier is unknown: {reason}"
+        ));
+    }
     let alone = row.unsettled.as_ref()?;
     if alone.formula != Formula::Plain || alone.bar.is_some() {
         return None;
@@ -1263,6 +1385,10 @@ fn missing_error(row: &RateRecord) -> Option<String> {
 
 pub(super) fn soft_modes(row: &RateRecord) -> Option<f64> {
     row.uniform.as_ref()?.bar.soft_modes
+}
+
+pub(super) fn zero_point_slope(row: &RateRecord) -> Option<f64> {
+    row.uniform.as_ref()?.bar.zero_point_slope
 }
 
 /// The formula of the integral over the soft mode of the row, whatever the row
@@ -2955,6 +3081,126 @@ pub(super) mod tests {
 
     /// The integral on top of the plain rate holds the rotated mode, and has the
     /// others harmonic. On top of the uniform rate the part of every mode counts.
+    #[test]
+    fn the_slope_of_the_zero_point_energy_widens_the_bar_and_can_take_the_ok() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [300.0]
+                bend_integral = false
+                [system]
+                name = "slope"
+                [pes]
+                kind = "rgpot"
+                engine = "libengine.so"
+                config = "none"
+            "#,
+        )
+        .expect("config");
+        let start = |slope, formula| {
+            let mut row = row(2.0, 2.0);
+            row.bend = None;
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(1.5),
+                bar: UniformBar {
+                    total: Some(0.1),
+                    ..UniformBar::default()
+                },
+                temperature_ratio: 0.9,
+                soft_modes: Some(Ok(0.0)),
+                slope: Some(slope),
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(best(formula, 1.5));
+            settle(&config, &mut row);
+            row
+        };
+        let change = |ln_kappa, numerical| {
+            Ok(Change {
+                ln_kappa,
+                numerical,
+            })
+        };
+        let near = |value: Option<f64>, expected: f64| {
+            let value = value.expect("a bar");
+            assert!((value - expected).abs() < 1.0e-12, "{value} {expected}");
+        };
+        for (ln_kappa, numerical, status) in [
+            (-0.2, 0.0, "ok"),
+            (-0.45, 0.04, "ok"),
+            (-0.45, 0.06, UNCERTAIN),
+            (-0.87, 0.0, UNCERTAIN),
+        ] {
+            let mut row = start(change(ln_kappa, numerical), Formula::Uniform);
+            let part = 2.0 * (numerical - ln_kappa);
+            // The counts of a rate constant settle the row again.
+            for _ in 0..2 {
+                let own = row.recommended.as_ref().expect("a rate");
+                assert_eq!(own.ln_kappa.to_bits(), 1.5_f64.to_bits());
+                near(own.bar, 0.1 + part);
+                assert_eq!(row.status, status);
+                let warning = row.warning.as_deref().unwrap_or("");
+                assert_eq!(
+                    warning.matches("zero-point energy").count(),
+                    usize::from(status != "ok")
+                );
+                assert_eq!(warning.contains("noise"), numerical == 0.06, "{warning}");
+                let uniform = row.uniform.as_ref().expect("the uniform rate");
+                near(uniform.bar.total, 0.1 + part);
+                near(uniform.bar.zero_point_slope, part);
+                assert_eq!(uniform.zero_point_slope.expect("a size").ln_kappa, ln_kappa);
+                settle_counts(&config, &mut row, 0.0);
+            }
+        }
+
+        // A run that integrates a bend has the changes without it.
+        let pairs = Pair::at_saddle(
+            &[1.0, 1.0, 2.0, 2.0, 5.0],
+            &[
+                &[1.0, 0.0, 0.0, 0.0, 0.0],
+                &[0.0, 1.0, 0.0, 0.0, 0.0],
+                &[0.0, 0.0, 1.0, 0.0, 0.0],
+                &[0.0, 0.0, 0.0, 1.0, 0.0],
+                &[0.0, 0.0, 0.0, 0.0, 1.0],
+            ],
+        );
+        let [(first, soft), (second, stiff)] = &pairs[..] else {
+            panic!("two pairs");
+        };
+        assert_eq!((first, second), (&[0, 1], &[2, 3]));
+        for (own, left) in [(None, -0.3), (Some(soft), -0.3), (Some(stiff), -0.7)] {
+            let mut row = start(change(-0.87, 0.0), Formula::Uniform);
+            let without = [(soft, -0.3), (stiff, -0.7)];
+            let without = without.map(|(pair, left)| (pair.clone(), change(left, 0.0)));
+            row.bend_estimate = own.map(|pair| BendEstimate {
+                pair: Some(pair.clone()),
+                ..BendEstimate::default()
+            });
+            let uniform = row.uniform.as_mut().expect("the uniform rate");
+            uniform.slope_beside_bend = without.to_vec();
+            leave_bend_out_of_slope(&mut row);
+            let slope = row.uniform.expect("the uniform rate").slope;
+            assert_eq!(slope, Some(change(left, 0.0)));
+        }
+
+        let plain = start(change(-0.87, 0.0), Formula::Plain);
+        assert_eq!(plain.status, "ok");
+        near(plain.recommended.and_then(|best| best.bar), 0.1);
+        near(plain.uniform.and_then(|uniform| uniform.bar.total), 1.84);
+
+        let lost = start(Err("no gradient".to_string()), Formula::Uniform);
+        assert_eq!(lost.status, UNCERTAIN);
+        let warning = lost.warning.expect("a reason");
+        assert!(warning.contains("no gradient"), "{warning}");
+        let uniform = lost.uniform.expect("the uniform rate");
+        assert_eq!(
+            (uniform.bar.total, uniform.bar.zero_point_slope),
+            (None, None)
+        );
+        assert!(uniform.zero_point_slope.is_none());
+        // It reaches to the rate without tunnelling.
+        near(lost.recommended.and_then(|best| best.bar), 1.5);
+    }
+
     #[test]
     fn a_rate_over_a_rotation_has_the_part_of_the_other_soft_modes() {
         let config: WorkflowConfig = toml::from_str(

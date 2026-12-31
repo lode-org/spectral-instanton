@@ -16,6 +16,11 @@ use crate::nonadiabatic_lobatto::{mass_weighted, row_major, LobattoGoldenRate};
 /// higher one only the straight line through the hop is left.
 const HIGHEST: f64 = 0.2;
 
+/// For three or more coordinates, whose rate has nothing that shows what comes back.
+const SENDS_BACK: &str = "the product turns up again behind the crossing, so a part of the system \
+    comes back. The rate is that of the first pass, and nothing says how far it is from the exact \
+    one. In known cases it was up to 1.33 times too high and up to 25 % too low";
+
 impl Diabatic {
     /// Why no rate of the first pass is the rate of these states. `paths` have a part of the rate, with
     /// their wells. Without one the reactant starts from its lowest level at the crossings of the
@@ -45,24 +50,28 @@ impl Diabatic {
                 own.collect()
             }
         };
-        let barriers = starts.into_iter().filter_map(|(well, hop, level)| {
+        let ends = starts.into_iter().filter_map(|(well, hop, level)| {
             let minimum = self.minimum(well);
             let product = Product {
                 surface: &self.states[1],
                 masses: &self.masses,
                 widths: self.widths(well)?,
             };
-            let barrier = match product.way_out(minimum, hop, lowest + HIGHEST) {
-                WayOut::Open => return None,
-                WayOut::Behind(pass) => pass.energy + pass.across - level,
+            match product.way_out(minimum, hop, lowest + HIGHEST) {
+                WayOut::Open => None,
+                WayOut::Behind(pass) => Some(pass.energy + pass.across - level),
                 WayOut::NotFound => {
                     let line = Line::new(self, minimum, hop).ok()?;
-                    line.closing_barrier(level)?
+                    let barrier = line.closing_barrier(level);
+                    barrier.or(line.sends_back().then_some(0.0))
                 }
-            };
-            Some(barrier).filter(|barrier| *barrier > 0.0)
+            }
         });
-        let highest = barriers.max_by(f64::total_cmp)?;
+        // Not positive where the system passes over the barrier.
+        let highest = ends.max_by(f64::total_cmp)?;
+        if !(highest > 0.0) {
+            return (self.masses.len() > 2).then(|| SENDS_BACK.to_string());
+        }
         let from = match paths {
             [] => "the lowest level of the reactant",
             _ => "the energy of the path",
@@ -73,6 +82,19 @@ impl Diabatic {
              it can be wrong by many powers of ten",
             highest / KCAL_MOL
         ))
+    }
+
+    /// The same for a product that is open and turns up again on the lines from the wells to the hops
+    /// of the `paths`, where the coordinates are too many for a search over the whole surface.
+    pub(super) fn sends_back_on_lines(
+        &self,
+        paths: &[(usize, &LobattoGoldenRate)],
+    ) -> Option<String> {
+        let sends_back = paths.iter().any(|(well, path)| {
+            let line = Line::new(self, self.minimum(*well), path.orbit.hop());
+            line.is_ok_and(|line| line.sends_back())
+        });
+        sends_back.then(|| SENDS_BACK.to_string())
     }
 
     /// Mass-weighted Hessian of the reactant in this well, row-major.

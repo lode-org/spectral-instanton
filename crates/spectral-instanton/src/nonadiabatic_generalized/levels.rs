@@ -77,6 +77,10 @@ const LARGEST_UNCERTAIN_ERROR: f64 = 0.125;
 const GROWTH_ERROR: f64 = 0.04;
 const LEAST_ERROR: f64 = 0.01;
 
+/// Logarithm of the ratio of two counts of the decays, see [`GeneralizedNaRate::other_counts`], up
+/// to which there is one exact rate.
+const ONE_RATE: f64 = 0.05;
+
 /// Part of the error for the depth of the lowered well over `1 / beta`, times a quantum over the
 /// gap to the other state. The rate was up to 0.8 times the exact one in the cold by about this.
 const LOWERING_ERROR: f64 = 0.65;
@@ -121,9 +125,9 @@ pub(super) struct LevelSum {
     /// Whether the sum has only the second order of the coupling and no test at a strong one. This
     /// is an open reactant whose product is no mirror image.
     untested: bool,
-    /// Relative error by the second order of the energies and widths and by the lowered wells of an
-    /// open reactant. The levels of a closed one have every order.
-    pub(super) order_error: f64,
+    /// Relative errors of an open reactant, by the second order of the energies and widths and by
+    /// the lowered wells. The levels of a closed one have every order.
+    pub(super) order_errors: [f64; 2],
     /// Relative change of the rate from the last mesh to the limit.
     pub(super) mesh_error: f64,
 }
@@ -454,7 +458,7 @@ impl<'a> Range<'a> {
             number: rate * rate / parts.squares,
             quanta: coupling / self.quantum,
             untested: false,
-            order_error: 0.0,
+            order_errors: [0.0; 2],
             mesh_error: change.abs(),
         })
     }
@@ -490,7 +494,10 @@ impl<'a> Range<'a> {
             number: rate * rate / squares,
             quanta: system.coupling / self.quantum,
             untested: !system.model.is_symmetric(),
-            order_error: GROWTH_ERROR * (rate / golden).ln().abs() + self.lowering_error(),
+            order_errors: [
+                GROWTH_ERROR * (rate / golden).ln().abs(),
+                self.lowering_error(),
+            ],
             mesh_error: 0.0,
         })
     }
@@ -633,7 +640,7 @@ pub fn any_coupling_na_rate(
             Ok(levels)
         }
         Err(refusal) => {
-            let holds = sum.error() < 1.0;
+            let holds = sum.all_errors() < 1.0;
             let Some(mut rate) = holds.then(|| sum.rate(&system, None)).flatten() else {
                 return Err(refusal);
             };
@@ -659,12 +666,30 @@ impl LevelSum {
         }
     }
 
+    fn near_the_top(&self) -> f64 {
+        (UNCERTAIN_ERROR * self.uncertain).min(LARGEST_UNCERTAIN_ERROR)
+    }
+
+    /// The sum of all parts of the error. It decides whether the levels stand in for a path without
+    /// a rate, because a smaller error says nothing new about a coupling that is too strong.
+    fn all_errors(&self) -> f64 {
+        let orders: f64 = self.order_errors.iter().sum();
+        self.near_the_top() + self.unresolved + orders + LEAST_ERROR
+    }
+
     /// Estimated relative error without that of the mesh.
     pub(super) fn error(&self) -> f64 {
-        (UNCERTAIN_ERROR * self.uncertain).min(LARGEST_UNCERTAIN_ERROR)
-            + self.unresolved
-            + self.order_error
-            + LEAST_ERROR
+        let near_the_top = self.near_the_top();
+        let [order, lowering] = self.order_errors;
+        let parts = match self.other_counts {
+            // Such levels are followed at the full coupling, also over the top.
+            Some([fewer, more]) if more - fewer <= ONE_RATE => self.unresolved.max(more - fewer),
+            Some(_) => near_the_top + self.unresolved,
+            None if self.untested => near_the_top + order + lowering,
+            // The three have one cause, the coupling close to the crossing.
+            None => near_the_top.max(order).max(lowering),
+        };
+        parts + LEAST_ERROR
     }
 
     /// The sum as a rate, with what is known of the `path` that it replaces.

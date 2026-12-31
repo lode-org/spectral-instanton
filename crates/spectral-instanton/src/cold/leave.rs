@@ -41,9 +41,10 @@ use std::f64::consts::PI;
 use super::{
     action_jacobian_with_curvatures, correct_seeded_orbit, crossover, dealias_m, dense_order, dot,
     native_cosines, noise, norm, finish, null_direction, opening_map, project_symmetric,
-    sector_det, system_motion, system_rotor_for, BorderedSolver, ColdCurvature, ColdGridMap,
-    ColdOptions, ColdPreconditioner, ColdRate, FinishParams, KrylovTrace, Linear, Local, Machine,
-    Point, QuarterSymmetry, RotorModel, SaddleModes, DEPENDENT_GENERATORS, SEEDED_RETRIES,
+    sector_det, system_motion, system_rotor_for, with_known_shape, BorderedSolver, ColdCurvature,
+    ColdGridMap, ColdOptions, ColdPreconditioner, ColdRate, FinishParams, KrylovTrace, Linear,
+    Local, Machine, Point, QuarterSymmetry, RotorModel, SaddleModes, DEPENDENT_GENERATORS,
+    SEEDED_RETRIES,
 };
 use crate::bend::is_pair;
 use crate::carried::{NodalCurvature, NOISE_MARGIN};
@@ -54,7 +55,9 @@ use crate::pes::{Pes, Phase};
 use crate::spectral::ExternalMotion;
 use crate::{linalg, ColdSystem};
 
+mod same_shape;
 mod straighten;
+pub(crate) use same_shape::{is_near_a_line, soft_bend_shift};
 pub(crate) use straighten::{may_have_another_shape, straightening_shift};
 
 /// Smallest cosine basis of the search. The corrector doubles it where the
@@ -171,23 +174,22 @@ struct Variation {
 
 impl Variation {
     fn of<P: Pes>(
-        machine: &mut Machine<'_, '_, '_, P>,
-        local: &Local,
+        pes: &mut P,
+        masses: &[f64],
+        (grid, path, rigid): (&ChirpGrid, &[f64], &[Vec<f64>]),
+        curvature: Option<&NodalCurvature>,
         k_count: usize,
     ) -> Result<Self, SiError> {
-        let masses = machine.system.masses;
         let d = masses.len();
         let n = dense_order(k_count, d)?;
-        let curvature = local
-            .curvature
-            .as_ref()
-            .ok_or_else(|| SiError::runtime("the path has no Hessians to follow"))?;
+        let curvature =
+            curvature.ok_or_else(|| SiError::runtime("the path has no Hessians to follow"))?;
         let (jacobian, _, _) = action_jacobian_with_curvatures(
-            machine.pes,
+            pes,
             masses,
             k_count,
-            &local.grid,
-            &local.eval.path,
+            grid,
+            path,
             Some(curvature),
             false,
         )?;
@@ -199,8 +201,8 @@ impl Variation {
                 weighted[row * n + column] = mean / (roots[row % d] * roots[column % d]);
             }
         }
-        let mut matrix = project_symmetric(&weighted, n, &local.rigid);
-        raise(&mut matrix, &local.rigid);
+        let mut matrix = project_symmetric(&weighted, n, rigid);
+        raise(&mut matrix, rigid);
         Ok(Self { n, matrix })
     }
 
@@ -558,7 +560,13 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
     }
 
     fn variation(&mut self) -> Result<Variation, SiError> {
-        Variation::of(self.machine, &self.local, self.point.k_count)
+        Variation::of(
+            self.machine.pes,
+            self.machine.system.masses,
+            (&self.local.grid, &self.local.eval.path, &self.local.rigid),
+            self.local.curvature.as_ref(),
+            self.point.k_count,
+        )
     }
 
     /// Whether noise of the forces alone makes steps of this `length` on a path
@@ -670,6 +678,12 @@ impl<P: Pes> Search<'_, '_, '_, '_, P> {
         self.machine.reference.clone_from(&measured);
         self.local.curvature = measured;
         Ok(())
+    }
+
+    /// Takes `hessians` as those of the surface at the nodes of this path.
+    fn know(&mut self, hessians: &NodalCurvature) {
+        self.machine.reference = Some(hessians.clone());
+        self.local.curvature = Some(hessians.clone());
     }
 
     fn at(&self) -> (Point, Option<NodalCurvature>) {
@@ -1023,6 +1037,7 @@ fn machine<'s, P: Pes>(
         last_system_norm: 0.0,
         last_krylov_solver: None,
         solve_guess: None,
+        secant: None,
         linear: Linear {
             solver: BorderedSolver::default(),
             ..Linear::default()
@@ -1171,7 +1186,9 @@ pub(crate) fn rate_from<P: Pes>(
         accuracy,
         SEEDED_RETRIES,
         options.rotors,
+        None,
     )?;
+    let orbit = with_known_shape(pes, system, beta, options, orbit)?;
     let accuracy = accuracy.beside(orbit.force_noise);
     options.noisy_forces |= orbit.force_noise.is_some();
     observe(&orbit.point.coeff, orbit.point.k_count, orbit.point.map)?;
@@ -1203,6 +1220,7 @@ pub(crate) fn rate_from<P: Pes>(
 mod tests {
     use super::super::{found_or_on_the_surface, CertifyOptions};
     use super::*;
+    use crate::error::ContinuationFailure;
     use crate::orbit_hessians::Missed;
     use crate::pes::{DirectionalProduct, PesDeriv};
 
@@ -1486,5 +1504,103 @@ mod tests {
         assert_eq!(with.log_kappa.to_bits(), without.log_kappa.to_bits());
         assert_eq!((with.forces, with.hvps), (without.forces, without.hvps));
         assert!(with.carried_fallback.is_none());
+    }
+
+    /// Two passes at `x = 0`, one behind the other along `y`, with a ridge
+    /// between them. The barrier is narrower towards the second pass, which is
+    /// also lower:
+    /// `-(w + s y) x²/2 + q x⁴/4 + f (y⁴/4 - (b + c) y³/3 + b c y²/2)`.
+    struct TwoPasses;
+
+    impl TwoPasses {
+        const W: f64 = 0.038;
+        const S: f64 = 0.042;
+        const Q: f64 = 0.02;
+        const F: f64 = 0.1;
+        /// The second pass and the ridge.
+        const B: f64 = 1.0;
+        const C: f64 = 0.45;
+
+        fn at(r: &[f64]) -> (f64, [f64; 2], [f64; 4]) {
+            let (x, y) = (r[0], r[1]);
+            let (both, product) = (Self::B + Self::C, Self::B * Self::C);
+            let w = Self::W + Self::S * y;
+            let floor = Self::F * y * y * (y * y / 4.0 - both * y / 3.0 + product / 2.0);
+            let slope = Self::F * y * (y - Self::B) * (y - Self::C);
+            let bend = Self::F * (3.0 * y * y - 2.0 * both * y + product);
+            (
+                x * x * (0.25 * Self::Q * x * x - 0.5 * w) + floor,
+                [x * (Self::Q * x * x - w), slope - 0.5 * Self::S * x * x],
+                [3.0 * Self::Q * x * x - w, -Self::S * x, -Self::S * x, bend],
+            )
+        }
+
+        fn crossover() -> f64 {
+            2.0 * PI * (PROTON / Self::W).sqrt()
+        }
+
+        fn rate(ratio: f64, missed: Missed) -> Result<ColdRate, SiError> {
+            let system = ColdSystem {
+                masses: &[PROTON; 2],
+                x_ts: &[0.0; 2],
+                e_ts: 0.0,
+                molecule: false,
+                periodic: false,
+            };
+            found_or_on_the_surface(
+                &mut Self,
+                &system,
+                ratio * Self::crossover(),
+                ColdOptions::default(),
+                Default::default(),
+                missed,
+                |_, _, _| Ok(()),
+            )
+        }
+    }
+
+    impl Pes for TwoPasses {
+        fn evaluate(&mut self, xs: &[f64], n: usize, n_dof: usize, deriv: u8) -> PesDeriv {
+            let points: Vec<_> = (xs[..n * n_dof].chunks_exact(n_dof))
+                .map(Self::at)
+                .collect();
+            PesDeriv {
+                energy: points.iter().map(|point| point.0).collect(),
+                gradient: (deriv >= 1).then(|| points.iter().flat_map(|p| p.1).collect()),
+                hessian: (deriv >= 2).then(|| points.iter().flat_map(|p| p.2).collect()),
+            }
+        }
+
+        fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
+            let (_, _, h) = Self::at(x);
+            Ok(vec![h[0] * v[0] + h[1] * v[1], h[2] * v[0] + h[3] * v[1]])
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+    }
+
+    /// The orbits of the first pass come to rest on the ridge, at a higher
+    /// temperature than they start from. The colder ones belong to the second
+    /// pass. Their actions are those of a ring of beads of another program.
+    #[test]
+    fn a_branch_that_ends_on_the_ridge_is_left_for_the_orbit_of_the_other_pass() {
+        for (ratio, action) in [(1.15, -55.1863), (1.3, -78.4863), (1.5, -110.0060)] {
+            let refused = TwoPasses::rate(ratio, Missed::Refused).expect_err("closed branch");
+            let SiError::ColdContinuation(ContinuationFailure::AtRestAgain { beta }) = refused
+            else {
+                panic!("{ratio}: {refused}");
+            };
+            assert!(beta < TwoPasses::crossover(), "{ratio}: {beta}");
+            assert!(may_have_missed(&refused));
+            let rate = TwoPasses::rate(ratio, Missed::Searched).expect("orbit");
+            assert_eq!(rate.index_one_count, 1, "{ratio}");
+            assert!(
+                (rate.action - action).abs() < 3e-3,
+                "{ratio}: {}",
+                rate.action
+            );
+        }
     }
 }

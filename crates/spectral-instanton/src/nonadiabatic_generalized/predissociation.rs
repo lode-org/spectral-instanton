@@ -134,6 +134,11 @@ impl Predissociation {
     pub fn crossing(&self) -> f64 {
         self.crossing
     }
+
+    /// Energy of the dissociation of the bound curve above its minimum.
+    pub(super) fn dissociation(&self) -> f64 {
+        self.bound.depth
+    }
 }
 
 impl GeneralizedNaModel for Predissociation {
@@ -177,7 +182,12 @@ impl GeneralizedNaModel for Predissociation {
     }
 }
 
-/// Exact rate `k Z_R` of the decay, from the plateau of the flux-side correlation function.
+/// Rate `k Z_R` of the decay, from the plateau of the flux-side correlation function.
+///
+/// It is exact only for narrow levels. The value is read at [`ExactFluxSideOptions::time`],
+/// and a level of the width `Gamma` has fallen by `exp(-Gamma t / hbar)` then, which the
+/// plateau does not show. [`predissociation_width_rate`](super::predissociation_width_rate)
+/// has no such time.
 ///
 /// The bound state has no particles that come in, so there is no scattering rate. The
 /// plateau lasts from the time at which the fragments have left the crossing until they

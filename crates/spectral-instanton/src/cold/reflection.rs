@@ -229,6 +229,7 @@ fn misfit(swap: &[usize], turn: &[f64; 9], shapes: &[Vec<f64>; 2]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pes::noise_place;
     use crate::cold::{
         cold_ln_kappa_with_options, cold_ln_kappa_with_symmetry, ColdOptions, ColdRate, ColdSystem,
         QuarterSymmetry,
@@ -475,7 +476,7 @@ mod tests {
             }
             if self.noise > 0.0 {
                 let state = x.iter().fold(self.seed, |state, q| {
-                    state.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ q.to_bits()
+                    state.rotate_left(7).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ noise_place(*q)
                 });
                 let noise = with_noise(&[0.0; 81], x, true, self.noise, state)?;
                 for (value, row) in product.iter_mut().zip(noise.chunks_exact(9)) {
@@ -570,20 +571,32 @@ mod tests {
         Ok(())
     }
 
+    /// A draw can also make the bar too wide, and then the rate is refused.
     #[test]
     fn noise_of_the_hessians_leaves_no_error_beyond_the_bar() -> Result<(), SiError> {
         for noise in [1.0e-9, 1.0e-8, 1.0e-7, 1.0e-6] {
-            for seed in 1..=4 {
+            let mut compared = 0;
+            for seed in 1..=10 {
                 let mut pes = Transfer {
                     noise,
                     seed,
                     ..Transfer::new(0.0)
                 };
-                let half = Some(QuarterSymmetry::HalfPeriod);
-                let (half, _) = transfer(&mut pes, HYDROGEN, 200.0, half)?;
-                let (rate, _) = transfer(&mut pes, HYDROGEN, 200.0, None)?;
-                assert!(agree(&rate, &half), "noise {noise:e}, seed {seed}");
+                let mut rate = |symmetry| match transfer(&mut pes, HYDROGEN, 200.0, symmetry) {
+                    Err(SiError::Runtime(reason))
+                        if reason.contains("exceeds certification bar") =>
+                    {
+                        Ok(None)
+                    }
+                    found => found.map(|(rate, _)| Some(rate)),
+                };
+                let half = rate(Some(QuarterSymmetry::HalfPeriod))?;
+                if let (Some(half), Some(rate)) = (half, rate(None)?) {
+                    assert!(agree(&rate, &half), "noise {noise:e}, seed {seed}");
+                    compared += 1;
+                }
             }
+            assert!(compared >= 8, "noise {noise:e}: {compared}");
         }
         Ok(())
     }

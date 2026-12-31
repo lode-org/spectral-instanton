@@ -16,6 +16,7 @@ use rayon::prelude::*;
 use rgsafemath_core::{exact_sum_f64, exp_certified, ln_certified, log_sum_exp_certified};
 use serde::Serialize;
 
+use super::near_line::AlmostStraight;
 use crate::linalg;
 use crate::quad::gauss_legendre_rule;
 use crate::units::EV_TO_HARTREE;
@@ -165,9 +166,26 @@ pub struct StateSum {
     /// Largest projection of the angular momentum in the sum.
     pub largest_projection: usize,
     pub geometries: usize,
+    /// What the rate has in place of the harmonic bend and the turn of a reactant that is almost
+    /// straight.
+    pub reactant: Option<AlmostStraight>,
+    /// Lowest energy of the reactant on the grid, and where it is.
+    #[serde(skip)]
+    pub(super) lowest: (f64, [f64; 9]),
 }
 
 impl StateSum {
+    /// With the `factor` of the partition function of the reactant.
+    pub(super) fn over_reactant(self, factor: Option<AlmostStraight>) -> Self {
+        let own = factor.unwrap_or_default();
+        Self {
+            ln_rate: self.ln_rate - own.ln_factor,
+            ln_rate_error: self.ln_rate_error + own.ln_error,
+            reactant: factor,
+            ..self
+        }
+    }
+
     /// Whether the error is small enough for a rate that is not approximate.
     pub(super) fn is_sure(&self) -> bool {
         self.ln_rate_error <= SURE
@@ -261,6 +279,22 @@ struct Grid {
 }
 
 impl Grid {
+    /// See [`StateSum::lowest`].
+    fn lowest(&self, jacobi: &Jacobi) -> (f64, [f64; 9]) {
+        let columns = self.lengths[1].len();
+        let energies = (self.values.iter().zip(&self.cosines)).flat_map(|(values, cosine)| {
+            let points = values[0].iter().enumerate();
+            points.map(move |(point, energy)| (*energy, point, *cosine))
+        });
+        let lowest = energies.min_by(|a, b| a.0.total_cmp(&b.0));
+        let (energy, point, cosine) = lowest.expect("a grid has points");
+        let lengths = [
+            self.lengths[0][point / columns],
+            self.lengths[1][point % columns],
+        ];
+        (energy, jacobi.geometry(lengths, cosine))
+    }
+
     /// Classical number of the stretch states of both surfaces below `energy`, at every angle.
     fn count(&self, jacobi: &Jacobi, energy: f64) -> f64 {
         let cell = self.steps[0] * self.steps[1];
@@ -573,6 +607,8 @@ struct Pair {
     /// Classical weight of the hop by the potential energy.
     hops: Vec<(f64, f64)>,
     geometries: usize,
+    /// See [`StateSum::lowest`].
+    lowest: (f64, [f64; 9]),
 }
 
 /// The levels of both surfaces for one projection `K` at `J = K`, as the basis of all `J`.
@@ -731,6 +767,7 @@ impl Pair {
             top: self.top.lowered(cutoff, beta),
             hops: self.hops.clone(),
             geometries: self.geometries,
+            lowest: self.lowest,
         }
     }
 }
@@ -1570,6 +1607,7 @@ impl ThreeAtoms<'_> {
             hops,
             top: Top { cutoff, above },
             geometries: grid.values.len() * grid.values[0][0].len(),
+            lowest: grid.lowest(jacobi),
             cosines: grid.cosines,
             weights: grid.weights,
         })
@@ -1616,6 +1654,8 @@ impl ThreeAtoms<'_> {
             coupled_projections: sum.coupled,
             largest_projection: sum.largest,
             geometries: fine.geometries,
+            reactant: None,
+            lowest: fine.lowest,
         })
     }
 }

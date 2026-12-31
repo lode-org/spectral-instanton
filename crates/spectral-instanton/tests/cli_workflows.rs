@@ -354,6 +354,29 @@ fn the_uniform_rate_leaves_the_plain_one_and_the_orbit_command_alone() {
         assert!(report["results"][0]["uniform"].is_null());
         assert!(report["results"][0]["recommended"].is_null());
     }
+
+    let status = |report: &serde_json::Value| report["results"][0]["status"].clone();
+    assert_eq!((status(&with), status(&orbit)), ("ok".into(), "ok".into()));
+    for command in ["rate", "scan"] {
+        let output = run(command, &off, "json");
+        assert_eq!(output.status.code(), Some(3));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("report");
+        assert_eq!(status(&report), "uncertain");
+        let warning = report["results"][0]["warning"].as_str().expect("a warning");
+        assert!(warning.contains("with uniform = true"), "{warning}");
+        assert_eq!(report["results"][0]["stopping_bar"]["target_met"], true);
+    }
+    let text =
+        |command: &str| String::from_utf8(run(command, &off, "text").stdout).expect("a table");
+    let (rate, orbit) = (text("rate"), text("orbit"));
+    assert!(rate.contains("8.161392 (uncertain)"), "{rate}");
+    assert!(rate.contains("with uniform = true"), "{rate}");
+    let only = "The numerical error is that of the calculation only";
+    assert!(
+        orbit.contains(only) && !orbit.contains("(uncertain)"),
+        "{orbit}"
+    );
+    assert!(!rate.contains(only), "{rate}");
     std::fs::remove_dir_all(directory).expect("remove temporary directory");
 }
 
@@ -693,13 +716,19 @@ fn the_uniform_route_is_opt_in_and_agrees_with_the_chirped_one() {
         )
         .expect("write config");
         let output = run("rate", &config, "json");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        // Without a recommended rate no row has a known error.
+        let recommends = !route.contains("uniform");
+        let message = String::from_utf8_lossy(&output.stderr);
+        let expected = if recommends { 0 } else { 3 };
+        assert_eq!(output.status.code(), Some(expected), "{message}");
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
-        report["results"].as_array().expect("rows").clone()
+        let rows = report["results"].as_array().expect("rows").clone();
+        for row in rows.iter().filter(|_| !recommends) {
+            assert_eq!(row["status"], "uncertain");
+            let warning = row["warning"].as_str().expect("a warning");
+            assert!(warning.contains("route = \"chirped\""), "{warning}");
+        }
+        rows
     };
     let default = rows("");
     let chirped = rows(r#"route = "chirped""#);
@@ -967,13 +996,16 @@ fn h_ch4_has_the_first_order_correction_of_a_second_program() {
     let settings = "temperatures = [150.0]\nbend_integral = false\n";
     std::fs::write(&config, format!("{settings}{text}{reactants}")).expect("write config");
     let output = run("rate", &config, "json");
-    assert!(
-        output.status.success(),
+    // The one row is `uncertain`: the first order along the path is above the limit.
+    assert_eq!(
+        output.status.code(),
+        Some(3),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("valid CBE JSON");
     let row = &report["results"][0];
+    assert_eq!(row["status"], "uncertain");
     let own = &row["anharmonic"];
     let correction = own["correction"].as_f64().expect("a correction");
     assert!((correction - CBE_150K_FIRST_ORDER).abs() < 0.004, "{own}");

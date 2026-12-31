@@ -4,8 +4,9 @@
  * a little below the crossing or `deep-bridge` for a steep one with its minimum below that of the
  * reactant, or a curve of its own as below, the number of the call, from 0, that comes from another electronic state, then the standard deviation of the noise of each
  * force in eV/angstrom, and its seed. No number: every call has the right state, and the forces
- * have no noise. The noise is the same whenever a geometry comes again. An engine says on stderr
- * how many calls it had.
+ * have no noise. The noise is the same whenever a geometry comes again to 1e-6 angstrom, so that
+ * the last bits, which differ between machines, do not change it. An engine says on stderr how many
+ * calls it had.
  * A curve of its own is `own-morse` with energy, depth, range and place, or `own-parabola` with
  * energy, place, slope and curvature, in atomic units. */
 #include <math.h>
@@ -108,7 +109,8 @@ static void add_noise(const engine *made, const double *x, double *forces)
     uint64_t state = mix(2 * made->seed + (made->product ? 1 : 0));
     for (int i = 0; i < 6; i++) {
         uint64_t bits;
-        memcpy(&bits, x + i, sizeof bits);
+        double near = round(x[i] * 1e6) + 0.0;
+        memcpy(&bits, &near, sizeof bits);
         state = mix(state ^ bits);
     }
     for (int i = 0; i < 6; i++) {

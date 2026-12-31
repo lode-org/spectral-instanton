@@ -16,8 +16,9 @@ use rgsafemath_core::{exp_certified, ln_certified};
 use super::fixed_energy::NoResult;
 
 /// Most that the logarithm of the ratio and the error of the path lack of the miss. It is chosen
-/// and not derived: in 268 rows of models of three atoms with a known rate it was 0.066.
-const REST: f64 = 0.07;
+/// and not derived: in 268 rows of models of three atoms with a known rate it was 0.066, and at a
+/// fixed energy 0.016 in 232 rows.
+pub(super) const REST: f64 = 0.07;
 /// Factor between the instanton and the integral, in either direction, from which on the instanton
 /// is no rate. On cooling from 80 to 50 K such a one rose by 200 times where the exact rate is flat.
 pub(super) const USELESS: f64 = 10.0;

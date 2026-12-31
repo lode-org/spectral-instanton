@@ -85,24 +85,30 @@ impl WithoutIntegral {
         }
     }
 
-    pub fn warning(self) -> String {
+    /// For a row that `has_error` or has none, because another part of it is unknown.
+    pub fn warning(self, has_error: bool) -> String {
         let error = self.ln_error();
         let factor = if error < ln_certified(1e3) {
             format!("{:.2}", exp_certified(error))
         } else {
             format!("10^{:.1}", error / ln_certified(10.0))
         };
+        let open = if has_error {
+            format!(
+                "The error has the whole difference to the classical rate, a factor of {factor}"
+            )
+        } else {
+            "The row has no error, because another part of it is not known".to_string()
+        };
         match self {
             Self::Instanton(_) => format!(
                 "the integral over the time on the harmonic surfaces converges on another path than \
-                 the instanton of the crossing point. The error has the whole difference to the \
-                 classical rate, a factor of {factor}"
+                 the instanton of the crossing point. {open}"
             ),
             Self::Ended { coldest, .. } => format!(
                 "the crossing point has an instanton only above {:.1} K. The rate is an estimate \
                  from those above that temperature: the rate times the partition function of the \
-                 reactant hardly changes in the cold. It is not a strict bound. The error has the \
-                 whole difference to the classical rate, a factor of {factor}",
+                 reactant hardly changes in the cold. It is not a strict bound. {open}",
                 1.0 / (KB_HARTREE * coldest)
             ),
         }

@@ -138,13 +138,14 @@ const M13: Bent = Bent {
     product: terms(-0.0124, 0.180_378_071_833_648_43, 1.7306, [0.1408, 3.0652]),
     bend: [-0.145, 0.2179],
 };
-/// Only springs, and a product that takes its rate from the integral over the time.
+/// Only springs, and a product that takes its rate from the integral over the time. Its bonds are
+/// so much longer that this integral ends soon.
 const SPRINGS: Bent = Bent {
     name: "c",
     masses: [14.003_074, H, H],
     symbols: ["N", "H"],
     minimum: [0.793_765_816_353, 0.617_121_372_125],
-    crossing: [0.780_724_038_610, 0.569_409_894_711],
+    crossing: [0.745_025_810_086, 0.579_227_954_538],
     reactant: Terms {
         energy: 0.0,
         depth: None,
@@ -152,9 +153,9 @@ const SPRINGS: Bent = Bent {
         between: [0.06, 3.0],
     },
     product: Terms {
-        energy: -0.014,
+        energy: -0.15,
         depth: None,
-        bond: 2.05,
+        bond: 2.5,
         between: [0.06, 3.1],
     },
     bend: [-0.08, 0.08],
@@ -317,7 +318,7 @@ fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
     ] {
         assert_rate(&molecule, temperature, ln_rate, calls);
     }
-    // Rounding on the processor decides which geometries this fit of the surfaces takes, and that
-    // moves the rate. A much tighter fit gives 22.866.
-    assert_rate_within(&SPRINGS, 1000.0, 22.866, 0.03, 80);
+    // Rounding on the processor can decide which geometries this fit of the surfaces takes, and that
+    // moves the rate.
+    assert_rate_within(&SPRINGS, 1000.0, 21.614, 0.03, 81);
 }

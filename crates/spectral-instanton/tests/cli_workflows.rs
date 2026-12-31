@@ -1070,11 +1070,13 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
     let ln_kappa = row["ln_kappa"].as_f64().expect("integrated rate");
     let bar = row["stopping_bar"]["total"].as_f64().expect("bar");
     let referee = CBE_50K_STRAIGHT + CBE_50K_SHIFT;
-    // The bar is wide because of a jump of the force, see the ignored test below, so
-    // the distance has a limit of its own.
+    let jump = row["stopping_bar"]["force_jump"].as_f64().expect("a jump");
+    // The jump of the force makes the bar wide, see the ignored test below. Its part
+    // was 1.29 to 1.36 on different machines: it rests on a few directions that turn
+    // with the molecule. So it has a wide limit, and the rest of the bar has its own.
     assert!(
-        (ln_kappa - referee).abs() <= bar.min(0.05) && bar < 1.4,
-        "integrated {ln_kappa}, referee {referee}, bar {bar}"
+        (ln_kappa - referee).abs() <= bar.min(0.05) && bar - jump < 0.05 && jump < 1.6,
+        "integrated {ln_kappa}, referee {referee}, bar {bar}, jump {jump}"
     );
     let gaussian = bend["gaussian"]["ln_kappa"].as_f64().expect("bent orbit");
     assert!((gaussian - ln_kappa - 4.54).abs() < 0.05, "{gaussian}");
@@ -1106,7 +1108,7 @@ fn h_ch4_below_the_split_returns_the_bend_integrated_rate() {
 }
 
 #[test]
-#[ignore = "not reached: the bar is 1.32 to 1.38, and `force_jump` alone is about 1.3, from the \
+#[ignore = "not reached: the bar is 1.31 to 1.38, and all but 0.02 of it is `force_jump`, from the \
             jump of the force on this surface"]
 fn h_ch4_below_the_split_has_a_bar_below_0_05() {
     let directory = temporary_directory("spectral-instanton-bend-bar");

@@ -306,3 +306,125 @@ fn a_coupling_that_changes_with_the_geometry_has_its_exact_rates() {
     let gain = strongest[1] - strongest[0];
     assert!((gain - 0.061).abs() < 0.02, "{gain}");
 }
+
+/// Three heavy atoms on a circle whose two states are parabolas with the same three vibrations, at
+/// `wavenumbers` in the reactant and in the product. The first one makes the ring wider, and only
+/// it has another place in the product. The minimum of the product is at `well`, and the surfaces
+/// cross at `height`, in kcal/mol over the minimum of the reactant.
+fn heavy_ring(
+    name: &str,
+    wavenumbers: [[f64; 3]; 2],
+    [well, height]: [f64; 2],
+    more: &str,
+) -> PathBuf {
+    const KCAL_MOL: f64 = 1.0 / 627.509_474;
+    const CM1: f64 = 1.0 / 219_474.631_363;
+    const AMU: f64 = 1_822.888_486_209;
+    const MASS: f64 = 1e10;
+    let folder = folder(name);
+    let angles = [0.0, 1.0, 2.0].map(|k| k * std::f64::consts::TAU / 3.0);
+    // The ring grows, and it changes its shape in two directions.
+    let place = |mode: usize, i: usize| {
+        let (sine, cosine) = angles[i / 3].sin_cos();
+        let of_atom = [
+            [cosine, sine, 0.0],
+            [cosine, -sine, 0.0],
+            [sine, cosine, 0.0],
+        ];
+        of_atom[mode][i % 3] / 3.0_f64.sqrt()
+    };
+    let root = (MASS * AMU).sqrt();
+    let squares = wavenumbers.map(|own| own.map(|one| (one * CM1).powi(2)));
+    // Mass-weighted distances of the crossing from both minima along the first vibration.
+    let from_reactant = (2.0 * height * KCAL_MOL / squares[0][0]).sqrt();
+    let from_product = -(2.0 * (height - well) * KCAL_MOL / squares[1][0]).sqrt();
+    let write = |file: &str, moved: f64, energy: f64, slope: f64, squares: [f64; 3]| {
+        let each = |of: &dyn Fn(usize) -> f64| (0..9).map(of).collect::<Vec<_>>();
+        let data = serde_json::json!({
+            "elements": ["Xe", "Xe", "Xe"],
+            "coordinates_bohr": each(&|i| (3.0 * 3.0_f64.sqrt() + moved / root) * place(0, i)),
+            "energy_hartree": energy,
+            "gradient_hartree_bohr": each(&|i| root * slope * place(0, i)),
+            "hessian_hartree_bohr2": (0..81)
+                .map(|ij| {
+                    let of = |k: usize| squares[k] * place(k, ij / 9) * place(k, ij % 9);
+                    root * root * (of(0) + of(1) + of(2))
+                })
+                .collect::<Vec<_>>(),
+        });
+        std::fs::write(folder.join(file), data.to_string()).unwrap();
+    };
+    let [reactant, product] = squares;
+    write("minimum.json", -from_reactant, 0.0, 0.0, reactant);
+    let energy = height * KCAL_MOL;
+    let slope = reactant[0] * from_reactant;
+    write("reactant.json", 0.0, energy, slope, reactant);
+    let slope = product[0] * from_product;
+    write("product.json", 0.0, energy, slope, product);
+    let path = folder.join("config.toml");
+    let text = format!(
+        r#"
+            schema_version = 1
+            {more}
+            [system]
+            name = "heavy ring"
+            [model]
+            kind = "molecule"
+            masses_amu = [{MASS:?}, {MASS:?}, {MASS:?}]
+            coupling_cm1 = 10.0
+            [model.surfaces]
+            kind = "quadratic"
+            minimum = "minimum.json"
+            reactant = "reactant.json"
+            product = "product.json"
+        "#
+    );
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// The minimum of the product is 0.9 kcal/mol above that of the reactant, and its lowest level
+/// 1.1 kcal/mol below. The smooth states are the quadratic surfaces themselves, so both have the
+/// same golden rule when their paths rest in the same well.
+#[test]
+fn the_smooth_states_have_the_order_of_the_lowest_levels() {
+    let path = heavy_ring(
+        "opposite-orders",
+        [[400.0, 1200.0, 1000.0], [400.0, 500.0, 300.0]],
+        [0.9, 6.0],
+        "temperatures = [20, 30, 50, 300]\ncoupling_factors = [0.01, 1.0]",
+    );
+    for row in rows("any-coupling", &path) {
+        let ratio = number(&row, "effective_over_engine");
+        assert!((ratio - 1.0).abs() < 1e-3, "{row}");
+        assert!(row["refusal"].is_null(), "{row}");
+        assert!(number(&row["errors"], "effective_states") < 1e-3, "{row}");
+        if number(&row, "coupling_factor") < 0.1 {
+            let growth = number(&row, "log10_reduced_rate") - number(&row, "log10_golden_rule");
+            assert!(growth.abs() < 1e-3, "{row}");
+        }
+    }
+}
+
+/// With the product at its lowest level the surfaces cross less than `2 k_B T` above the reactant,
+/// where a barrier is low. The real one is three times as high.
+#[test]
+fn the_barrier_is_that_of_the_surfaces_without_the_order_of_the_levels() {
+    let path = heavy_ring(
+        "opposite-orders-low-crossing",
+        [[400.0, 1200.0, 1000.0], [400.0, 400.0, 300.0]],
+        [0.2, 1.3],
+        "temperatures = [120, 150]\ncoupling_factors = [0.01]",
+    );
+    for row in rows("any-coupling", &path) {
+        assert!(
+            (number(&row, "effective_over_engine") - 1.0).abs() < 1e-3,
+            "{row}"
+        );
+        let barrier = number(&row, "barrier_kcal_mol");
+        assert!((barrier - 1.3).abs() < 0.05, "{row}");
+        assert_ne!(row["lower_surface_method"], "low-barrier", "{row}");
+        let growth = number(&row, "log10_reduced_rate") - number(&row, "log10_golden_rule");
+        assert!(growth.abs() < 1e-3, "{row}");
+    }
+}

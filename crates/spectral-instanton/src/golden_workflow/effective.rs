@@ -21,7 +21,7 @@ use crate::fast_modes::{lowest_crossing, minimum_of, Surface};
 use crate::golden::DiabaticPair;
 use crate::linalg::{self, factor_spd, solve_spd_columns};
 use crate::lower_adiabatic::{
-    log_of_sinhs, rounding_at, Local, LowerSurface, TwoStates, LARGEST_ROUNDING,
+    log_of_sinhs, rounding_at, Local, LowerSurface, Raised, TwoStates, LARGEST_ROUNDING,
 };
 use crate::nonadiabatic_lobatto::{
     lobatto_golden_rule_rate, LobattoGoldenOptions, LobattoGoldenRate, LobattoGoldenSeed,
@@ -373,6 +373,9 @@ pub(super) struct Effective {
     turning: [Option<Vec<f64>>; 2],
     /// Largest difference from the engine at the places without a Hessian, over `k_B T`.
     pub left: f64,
+    /// Energy that the path of the engines has the product higher by, and the crossing there.
+    pub raised: f64,
+    pub raised_crossing: Vec<f64>,
     /// Places with a Hessian of the reactant and of the product.
     pub places: [usize; 2],
 }
@@ -398,7 +401,8 @@ impl Places {
         let at = |x: &[f64]| channel.coordinates(x).ok_or_else(lost);
         let turning = [at(orbit.turning_reactant())?, at(orbit.turning_product())?];
         let share = orbit.tau() / beta;
-        let build = || Effective::new(self, channel, beta, share, &turning);
+        let hop = at(orbit.hop())?;
+        let build = || Effective::new(self, channel, beta, share, &turning, &hop);
         self.start(molecule, orbit.turning_reactant())?;
         if !molecule.has_engines() {
             return build();
@@ -449,13 +453,23 @@ impl Places {
             // The saddles move with the states.
             seen.truncate(fixed);
             for factor in couplings {
-                let states = &found;
-                let surface = LowerSurface {
-                    states,
-                    factor: *factor,
+                let ways = [
+                    (0.0, &found.crossing),
+                    (found.raised, &found.raised_crossing),
+                ];
+                let ways = if found.raised == 0.0 {
+                    &ways[..1]
+                } else {
+                    &ways[..]
                 };
-                if let Some(q) = surface.saddle(&found.crossing, beta) {
-                    seen.push(look(&channel.geometry(&q), None)?);
+                for (by, crossing) in ways {
+                    let surface = LowerSurface {
+                        states: &found.raised_by(*by),
+                        factor: *factor,
+                    };
+                    if let Some(q) = surface.saddle(crossing, beta) {
+                        seen.push(look(&channel.geometry(&q), None)?);
+                    }
                 }
             }
             let off = |seen: &Seen, state: usize| found.off(channel, seen, state, beta, largest);
@@ -547,6 +561,7 @@ impl Effective {
         beta: f64,
         share: f64,
         turning: &[Vec<f64>; 2],
+        hop: &[f64],
     ) -> Result<Self, SiError> {
         let metric = channel.metric();
         let smooth = |own: &[(Vec<f64>, State)], unit: f64| -> Result<Expansions, SiError> {
@@ -588,6 +603,8 @@ impl Effective {
             share,
             turning: turning.clone().map(Some),
             left: 0.0,
+            raised: channel.product_shift(beta).unwrap_or(0.0),
+            raised_crossing: Vec::new(),
             places: [places[0].len(), places[1].len()],
         };
         let (minimum, frequencies, _) = minimum_of(&found, &found.minimum, beta)?;
@@ -599,6 +616,12 @@ impl Effective {
             .states
             .iter_mut()
             .for_each(|state| state.mean.energy -= lowest);
+        found.raised_crossing = if found.raised == 0.0 {
+            found.crossing.clone()
+        } else {
+            // The shift moves the crossing, and the hop of the path is on the moved one.
+            lowest_crossing(&found.raised_by(found.raised), hop, beta)?.0
+        };
         Ok(found)
     }
 
@@ -653,9 +676,14 @@ impl Effective {
         }
     }
 
-    /// `ln k` of the golden rule for a coupling of one at the crossing point, with its path.
-    pub fn golden(&self, beta: f64) -> Result<(f64, LobattoGoldenRate), SiError> {
-        let path = instanton(self, beta, 1.0)?;
+    fn raised_by(&self, by: f64) -> Raised<'_, Self> {
+        Raised { states: self, by }
+    }
+
+    /// `ln k` of the golden rule for a coupling of one at the crossing point, with its path. The
+    /// product is higher by `by`, also in the rate.
+    pub fn golden(&self, by: f64, beta: f64) -> Result<(f64, LobattoGoldenRate), SiError> {
+        let path = instanton(&self.raised_by(by), beta, 1.0)?;
         Ok((
             path.log_rate_times_zr + log_of_sinhs(&self.frequencies, beta)?,
             path,
@@ -692,7 +720,7 @@ impl TwoStates for Effective {
     }
 }
 
-impl ThermalPaths for Effective {
+impl ThermalPaths for Raised<'_, Effective> {
     fn options(&self, beta: f64) -> LobattoGoldenOptions {
         let (newton_tolerance, newton_goal) = self.path_tolerance(beta);
         LobattoGoldenOptions {
@@ -714,16 +742,22 @@ impl ThermalPaths for Effective {
             states: self,
             which,
         });
-        let masses = self.masses.clone();
+        let own = self.states;
+        let masses = own.masses.clone();
         let mut pair = DiabaticPair::new(reactant, product, coupling, 1.0, masses, beta)?;
-        if let Some(field) = self.coupling.clone() {
+        if let Some(field) = own.coupling.clone() {
             pair = pair.with_coupling_field(move |hop| Ok(coupling * field.at(hop).energy));
         }
-        let [turning_reactant, turning_product] = self.turning.clone();
+        let [turning_reactant, turning_product] = own.turning.clone();
+        let crossing = if self.by == 0.0 {
+            &own.crossing
+        } else {
+            &own.raised_crossing
+        };
         let seed = LobattoGoldenSeed {
-            hop: self.crossing.clone(),
-            tau: self.share * beta,
-            reactant: self.minimum.clone(),
+            hop: crossing.clone(),
+            tau: own.share * beta,
+            reactant: own.minimum.clone(),
             reactant_energy_override: Some(0.0),
             turning_reactant,
             turning_product,

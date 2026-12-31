@@ -32,9 +32,10 @@ const SAME_HOP: f64 = 1e-3;
 /// Largest difference of the energies of a minimum and its image, in hartree: 0.1 kcal/mol, which
 /// the noise of an engine does not reach.
 const SAME_MINIMUM_ENERGY: f64 = 1.6e-4;
-/// Error of the logarithm of the corrected rate of a bond by its rotation, which the line does not
-/// know.
-const ROTATION: f64 = 0.05;
+/// Error of the logarithm of the exact rate of a bond by its rotation, which the line does not know.
+/// Against sums over the levels it was at most 0.04 for bonds of 60 bohr and 0.145 for 106 bonds of
+/// 1.8 to 5 bohr.
+const ROTATION: f64 = 0.15;
 
 /// Parts of the thermal time that give what the sum over all paths misses, where the exact rate is
 /// lost. The first two that have both rates count.
@@ -530,16 +531,18 @@ impl LineRatio {
 }
 
 impl Molecule {
-    /// What `ln` of the rate loses by the line, and what it adds to the error. A bond has its exact
-    /// rate from the line. With more vibrations the line is a check only, and an instanton that is
-    /// wrong by more than [`USELESS_RATE`] there is no rate.
+    /// What `ln` of the rate loses by the line, and what it adds to the error. An instanton that
+    /// stays the rate has its distance from the exact rate of the line in the error. A bond further
+    /// away has its exact rate from the line. With more vibrations the line is a check only, and an
+    /// instanton that is wrong by more than [`USELESS_RATE`] there is no rate.
     pub(super) fn by_the_line(&self, line: LineRatio) -> Result<[f64; 2], NoResult> {
         let modes = self.modes();
-        if line.is_good(modes) {
-            return Ok([0.0; 2]);
-        }
         if modes == 1 {
-            return Ok([line.log, line.error + ROTATION]);
+            let error = line.error + ROTATION;
+            return Ok(match line.is_good(modes) {
+                true => [0.0, line.log.abs() + error],
+                false => [line.log, error],
+            });
         }
         if !within(USELESS_RATE, line.log) {
             return Err(NoResult::new(

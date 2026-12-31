@@ -1937,14 +1937,16 @@ fn uniform_rate_on_orbit<P: Pes>(
         .as_deref()
         .and_then(|gradient| gradient.get(..nodes * d))
         .ok_or_else(energy_fit::no_gradient)?;
-    let mismatch = energy_fit::along(&energies.energy[..nodes], gradient, &velocity)?;
-    let link_forces = energy_fit::from_saddle(
+    let on_orbit = energy_fit::along(&energies.energy[..nodes], gradient, &velocity)?;
+    let (from_saddle, link_forces) = energy_fit::from_saddle(
         pes,
         (x_ts, e_ts),
         &path[..nodes * d],
         &energies.energy[..nodes],
         gradient,
+        energy_fit::SMALLEST_SHARE * tol / beta,
     )?;
+    let mismatch = on_orbit + from_saddle;
     counter.add(link_forces as usize, 0);
     let mut sum = 0.0;
     for energy in &energies.energy {
@@ -3462,7 +3464,7 @@ mod tests {
         assert_eq!(reused.k_count, 16);
         assert_eq!(reused.nodes, 128);
         assert_eq!(measured.nodes, reused.nodes);
-        assert_eq!(measured.forces, 711);
+        assert_eq!(measured.forces, 718);
         assert_eq!(measured.forces, reused.forces);
         assert_eq!(measured.orbit_hvps, reused.orbit_hvps);
         // Nine nodes bound what the orbit's residual does to the determinant.

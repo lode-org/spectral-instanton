@@ -575,7 +575,7 @@ impl<'a> Vibrations<'a> {
 }
 
 /// Mean square of a harmonic vibration with the mass 1.
-fn mean_square(frequency: f64, beta: f64) -> f64 {
+pub(super) fn mean_square(frequency: f64, beta: f64) -> f64 {
     0.5 / (frequency * (0.5 * beta * frequency).tanh())
 }
 

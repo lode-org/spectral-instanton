@@ -8719,6 +8719,10 @@ impl Pes for CountedPes<'_> {
         self.inner.shorten_a_mixed_step()
     }
 
+    fn product_step(&self) -> Option<f64> {
+        self.inner.product_step()
+    }
+
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let product = self.inner.independent_product(x, v);
         if !matches!(product, Ok(None)) {

@@ -234,6 +234,31 @@ $\kappa_G$ comes from the same solver as every other rate of the command. The tw
 
 The condition for bent stationary points, $9\gamma^2 \ge 16\kappa\lambda$, and the plane integral of the quartic form are those of the soft-doublet section of [[https://arxiv.org/abs/2612.20344][arXiv:2612.20344]].
 
+* A single soft direction across the orbit
+The rate of an orbit is Gaussian in every fluctuation. Where one direction across the path is soft, the ring moves far along it and the action there is no parabola. The =rate= command then integrates over this direction. It is the softest one that does not move the ring along its own path, and it has no partner of equal curvature, which would make it a bend.
+
+Rings are held at places $z$ along the direction with every other motion relaxed. Each gives the rise of the action $\Delta S(z)$ and the determinant $D(z)$ of the other motions. One integral over $z$ is not enough, because a soft direction still has fluctuations along the path when the orbit is long. So the direction becomes a particle that moves in imaginary time on the beads of the ring. With $\lambda$ the eigenvalue of the direction, $a_j$ its amplitude at bead $j$ and $h$ the time step, its own equation gives the curvature that the particle feels there:
+
+\[
+k_j = \lambda + \frac{a_{j+1} - 2a_j + a_{j-1}}{h^2 a_j} .
+\]
+
+What $\Delta S(z)$ has beyond the parabola, and $\tfrac12 \ln D(z)$ without the part of the particle itself, become a potential that is the same at every bead. With $V$ this potential and $V_0$ the harmonic one, the change of the rate is
+
+\[
+\Delta \ln\kappa = \ln \operatorname{Tr} \prod_j e^{-hT} e^{-hV_j} - \ln \operatorname{Tr} \prod_j e^{-hT} e^{-hV_{0,j}} .
+\]
+
+The first trace is taken on a grid and the second one is known. The grid goes on until the lowest wave has fallen by $e^{10}$, which under a steep wall is beyond the last place. Neither calls the surface. For a direction with the same amplitude at every bead they are the quantum partition functions of $V$ and $V_0$.
+
+The first two places on each side decide whether the integral is needed. For the integral, places are added until the integrand has fallen by $e^{10}$ on both sides and no two neighbours are far apart. A ring that is lost on the way is tried again at half the way. The integral needs a fall of at least $e^{5}$ where the way ends. It is made once more on three quarters of the beads, and the difference is an error in the bar.
+
+*What the bar has.* The potential is assigned to the beads by one rule, the same at every bead. That is an approximation, and a quarter of the change goes into the bar for it. The potential of the determinant can be spread over the beads by the square of the amplitude or by its fourth power, and the difference is in the bar too.
+
+*What the motion does to the orbit.* A direction whose motion takes energy from the barrier makes the orbit give way. The uniform rate has this to second order. The plain rate and the integral do not, so with =uniform = false= its size is in the bar and not in the rate.
+
+*Where there is no integral.* A direction that leads over a ridge to another orbit is left out, because its integral would hold part of the rate of that other orbit. The ridge shows when the action falls again by more than 0.05 behind its largest value. Every place is checked for that, also those that are added between two others.
+
 * An orbit that straightens
 A bent molecule has three rotations and a straight one has two, with one vibration more. Where the orbit has another shape than the saddle, each has its own rotations and vibrations in the rate, and the ratio of the rotational partition functions keeps a factor $\sqrt{2\pi/\beta}$ or its inverse.
 

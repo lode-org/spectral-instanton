@@ -812,9 +812,14 @@ When the Hessian shows that a structure a little off its line is really linear, 
 *** A linear molecule from files
 A row from files is never =ok= when the minimum and the crossing point are both linear and the molecule has three or more atoms. The files have no energy between the two structures, so the reactant is quadratic around the crossing point. A straight step of a bend stretches the bonds too, and at a crossing point with a stretched bond this costs energy that the bend of the molecule does not cost. The bends of this surface are too stiff, states of the reactant are missing, and the rate is too small. The error of the row does not have this, and =warning= says so.
 
-In 40 random models of O-C-S and like molecules at 150 to 600 K, 22 rows had been =ok=. The quantum states in both bonds and the bend, with the rotation, gave a rate outside the error for 18 of them. The largest was 4.7 times the one from files, with an error of 0.11 in $\ln k$. The other four were right and are =approximate= now too. The gap closes in the classical limit. In an older set of other linear molecules at 500 to 2000 K, 119 of 120 =ok= rates were right, and these also lose their =ok=. The rate itself does not change.
+In 40 random models of O-C-S and like molecules at 150 to 600 K, 22 rows had been =ok=. The quantum states in both bonds and the bend, with the rotation, gave a rate outside the error for 15 of them, and it was always larger than the one from files:
 
-Engines have the real bends. With surfaces that are quadratic in the two bonds and the angle, O-C-S at 150 K is within 0.08 of the exact $\ln k$ on engines and 0.61 below it from files. Molecules of which only one structure is linear keep the rule for bent ones, and it was not checked for them.
+- In 7 of the 15 the integral over the time settles. The rate from files was up to 0.26 too low in $\ln k$ there, with errors of 0.07 to 0.11.
+- In the other 8, seven of them at 150 K, the molecule comes back to the crossing point before the integral settles, so the exact rate is not sharp. The first pass was 0.2 to 0.5 above the rate from files in seven of them, and 1.4 to 1.8 in one.
+
+The remaining 7 of the 22 were right and are =approximate= now too. The gap closes in the classical limit. In an older set of other linear molecules at 500 to 2000 K, 119 of 120 =ok= rates were right, and these also lose their =ok=. The rate itself does not change.
+
+Engines have the real bends. With surfaces that are quadratic in the two bonds and the angle, O-C-S at 300 K is within 0.01 of the exact $\ln k$ on engines and 0.19 below it from files. Molecules of which only one structure is linear keep the rule for bent ones, and it was not checked for them.
 
 *** The fourth order of the bends
 The rate takes the bends of a linear structure as harmonic. A bend with a fourth order $a r^4$ at the distance $r$ from the line can change the rate much, and the Hessian on the line does not have it.

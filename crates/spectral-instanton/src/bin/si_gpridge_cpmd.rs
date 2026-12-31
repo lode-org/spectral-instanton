@@ -2086,7 +2086,7 @@ fn run_dft_ta_h() -> Result<bool, SiError> {
                 let t_start = Instant::now();
                 let dft_before = pes.oracle().calls();
                 let beta = 1.0 / (KB_DEFAULT * temp);
-                let mut one_row = || -> Result<String, SiError> {
+                let one_row = || -> Result<String, SiError> {
                     let saddle_error = saddle_error?;
 
                     if beta <= beta_c {

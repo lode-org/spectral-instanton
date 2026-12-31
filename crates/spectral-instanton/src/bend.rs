@@ -421,6 +421,15 @@ impl Pes for Counted<'_> {
         self.pes.lengthen_steps(x, v)
     }
 
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        self.pes.force_differences(x, v, widths)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.pes.shorten_a_mixed_step()
     }

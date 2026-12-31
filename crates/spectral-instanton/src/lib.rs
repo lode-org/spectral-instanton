@@ -90,6 +90,7 @@ mod counter;
 mod dct;
 mod fft;
 mod saddle_noise;
+mod saddle_steps;
 mod sector_det;
 mod transverse_gy;
 pub use bordered::{

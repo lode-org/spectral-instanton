@@ -1426,6 +1426,19 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         self.surface.lengthen_steps(x, v)
     }
 
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        let found = self.surface.force_differences(x, v, widths);
+        if !matches!(found, Ok(None)) {
+            self.gradients += 2 * widths.len() as u64;
+        }
+        found
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
     }

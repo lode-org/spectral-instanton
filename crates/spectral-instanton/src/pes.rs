@@ -238,6 +238,21 @@ pub trait Pes {
         Ok(false)
     }
 
+    /// Products with the Hessian at `x` along `v` from the forces on both sides, one for each
+    /// of `widths`: how many times the step of [`Self::product`] both are away from `x`. Their
+    /// error is of second order. There are fewer where the next one reaches too far.
+    ///
+    /// `None` where products are not differences of forces with a step that the run chooses.
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        let _ = (x, v, widths);
+        Ok(None)
+    }
+
     /// Makes the products from now on with a shorter step where some of those
     /// before took another step than the rest. They scatter as noise does.
     ///
@@ -642,6 +657,15 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).lengthen_steps(x, v)
     }
 
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        (**self).force_differences(x, v, widths)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         (**self).shorten_a_mixed_step()
     }
@@ -879,6 +903,15 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.lengthen_steps(x, v)
     }
 
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        self.surface.force_differences(x, v, widths)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
     }
@@ -1089,6 +1122,19 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
         self.surface.lengthen_steps(x, v)
+    }
+
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        let found = self.surface.force_differences(x, v, widths);
+        if !matches!(found, Ok(None)) {
+            self.count(2 * widths.len(), 1);
+        }
+        found
     }
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
@@ -2117,6 +2163,16 @@ mod tests {
             Ok(false)
         }
 
+        fn force_differences(
+            &mut self,
+            _: &[f64],
+            _: &[f64],
+            _: &[f64],
+        ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+            self.hear("force_differences");
+            Ok(None)
+        }
+
         fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
             self.hear("shorten_a_mixed_step");
             Ok(false)
@@ -2271,6 +2327,7 @@ mod tests {
         pes.expect_independent_products(&mut std::iter::empty());
         pes.expect_jumps(&[]);
         let _ = pes.lengthen_steps(&x, &v);
+        let _ = pes.force_differences(&x, &v, &[1.0]);
         let _ = pes.shorten_a_mixed_step();
         pes.product_step();
         pes.noise_is_open();
@@ -2300,7 +2357,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 39);
+        assert_eq!(methods.len(), 40);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();

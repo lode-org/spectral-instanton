@@ -123,6 +123,8 @@ pub struct OwnOrbit {
     pub next_order_here: f64,
     /// Noise of the forces that its search measured.
     pub(crate) force_noise: Option<ForceNoise>,
+    /// Whether its rate has a [`ColdRate::saddle_error`].
+    pub(crate) steadied: bool,
 }
 
 /// Parts of the error estimate of `ln κ`. None is a bound.
@@ -862,6 +864,7 @@ impl OwnOrbit {
             // A family fits this over its orbits, and parts of opposite sign cancel there.
             next_order: own.next_order + growth.copysign(own.next_order),
             force_noise: rate.measured_noise,
+            steadied: rate.saddle_error.is_some(),
             ..own
         })
     }
@@ -947,6 +950,7 @@ impl OwnOrbit {
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
             force_noise: None,
+            steadied: false,
         };
         let read = [
             own.ln_a,

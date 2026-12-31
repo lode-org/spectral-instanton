@@ -59,6 +59,8 @@ pub(crate) const WRONG_STATE: &str = "Either the surface goes over to another el
 const OTHER_STEPS: [f64; 3] = [0.9, 1.1, 0.8];
 
 type Lengthen = Box<dyn FnMut(&[f64], &[f64]) -> Result<bool, SiError> + Send>;
+type Differences =
+    Box<dyn FnMut(&[f64], &[f64], &[f64]) -> Result<Option<Vec<Vec<f64>>>, SiError> + Send>;
 type OrbitCheck = Box<dyn FnMut(&dyn Fn(f64) -> Vec<f64>) -> Result<(), SiError> + Send>;
 
 fn geometry_key(x: &[f64]) -> Vec<u64> {
@@ -111,6 +113,7 @@ pub struct RgpotGate<F> {
     energies: Option<Box<dyn FnMut() -> Vec<[f64; 3]> + Send>>,
     orbit_check: Option<OrbitCheck>,
     lengthen: Option<Lengthen>,
+    differences: Option<Differences>,
     mixed_step: Option<Box<dyn FnMut() -> Result<bool, SiError> + Send>>,
     product_step: Option<Box<dyn Fn() -> Option<f64> + Send>>,
     hessian: Option<Box<dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + Send>>,
@@ -150,6 +153,7 @@ where
             energies: None,
             orbit_check: None,
             lengthen: None,
+            differences: None,
             mixed_step: None,
             product_step: None,
             hessian: None,
@@ -238,6 +242,14 @@ where
         H: FnMut(&[f64], &[f64]) -> Result<bool, SiError> + Send + 'static,
     {
         self.lengthen = Some(Box::new(lengthen));
+    }
+
+    /// Closure for [`Pes::force_differences`]. A later call replaces the one stored here.
+    pub(crate) fn set_differences<H>(&mut self, differences: H)
+    where
+        H: FnMut(&[f64], &[f64], &[f64]) -> Result<Option<Vec<Vec<f64>>>, SiError> + Send + 'static,
+    {
+        self.differences = Some(Box::new(differences));
     }
 
     /// Closure for [`Pes::shorten_a_mixed_step`]. A later call replaces the one stored here.
@@ -516,6 +528,15 @@ where
 
     fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
         (self.lengthen.as_mut()).map_or(Ok(false), |lengthen| lengthen(x, v))
+    }
+
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        (self.differences.as_mut()).map_or(Ok(None), |differences| differences(x, v, widths))
     }
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {

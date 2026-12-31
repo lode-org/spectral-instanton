@@ -458,6 +458,18 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
             .lengthen_steps(&self.free.point(x), &self.free.direction(v))
     }
 
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        let found =
+            self.surface
+                .force_differences(&self.free.point(x), &self.free.direction(v), widths)?;
+        Ok(found.map(|all| all.iter().map(|one| self.free.gradient(one)).collect()))
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
     }

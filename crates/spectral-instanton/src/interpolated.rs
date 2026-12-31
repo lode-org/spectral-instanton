@@ -1389,6 +1389,16 @@ impl<P: Pes> Pes for Interpolating<'_, '_, P> {
         self.0.borrow_mut().surface.check_orbit(at)
     }
 
+    /// Those at the saddle, which no fit answers.
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        (self.0.borrow_mut().surface).force_differences(x, v, widths)
+    }
+
     /// Only for the direct determinant. The caller asks for the one from the fit.
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         let session = &mut *self.0.borrow_mut();

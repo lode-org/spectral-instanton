@@ -497,6 +497,10 @@ pub struct RateRecord {
     /// Why noise of the forces hides the sign of a mode at the saddle.
     #[serde(skip)]
     pub hidden_mode: Option<String>,
+    /// Whether the rate has the vibrations of the saddle from longer steps, see
+    /// [`ColdRate::saddle_error`].
+    #[serde(skip)]
+    pub steadied: bool,
     /// The plain rate of the single orbit at this temperature.
     /// Formula behind `ln_kappa`. `None` on a refused row.
     pub formula: Option<RateFormula>,
@@ -1652,6 +1656,7 @@ fn run_surface(
                         bend_left_out: None,
                         warning: None,
                         hidden_mode: None,
+                        steadied: false,
                         formula: Some(RateFormula::Gaussian),
                         ln_kappa: Some(rate.log_kappa),
                         stopping_bar: StoppingBar {
@@ -3101,6 +3106,7 @@ fn run_rows<P: Pes>(
                         orbit,
                         noise: solved.as_ref().and_then(|rate| rate.force_noise),
                         measured: solved.as_ref().and_then(|rate| rate.measured_noise),
+                        steadied: (solved.as_ref()).is_some_and(|rate| rate.saddle_error.is_some()),
                     }
                 } else {
                     Differenced::of(solved.as_ref(), orbit)
@@ -4233,6 +4239,7 @@ fn record_from_cold(temperature: f64, rate: ColdRate, started: Instant) -> RateR
         bend_left_out: None,
         warning: None,
         hidden_mode: None,
+        steadied: rate.saddle_error.is_some(),
         formula: Some(RateFormula::Gaussian),
         ln_kappa: Some(rate.log_kappa),
         stopping_bar: StoppingBar {
@@ -4304,6 +4311,7 @@ fn refused(temperature: f64, error: SiError, started: Instant) -> RateRecord {
         bend_left_out: None,
         warning: None,
         hidden_mode: None,
+        steadied: false,
         formula: None,
         ln_kappa: None,
         stopping_bar: StoppingBar::default(),
@@ -5223,6 +5231,10 @@ pub(crate) struct EngineSurface {
     beside: Vec<[f64; 3]>,
 }
 
+/// Longest displacement in bohr of [`EngineSurface::force_differences`]: that of a product with
+/// the longest of [`LONGER_STEPS`] and twice of it, with a little room for rounding.
+const FARTHEST_DIFFERENCE: f64 = 4.0 * LONGER_STEPS[0] * FOUR_CALL_STEP_BOHR * (1.0 + 1e-9);
+
 /// The displacements of a differenced product.
 struct Line {
     x: Vec<f64>,
@@ -5701,6 +5713,38 @@ impl EngineSurface {
         self.measured = size <= LARGEST_NOISE;
         let worth_it = self.measured && size >= NOISE_FOR_LONGER_STEPS[1];
         Ok(worth_it && self.take_noise(size))
+    }
+
+    /// See [`Pes::force_differences`]. They end before one that meets another electronic state.
+    fn force_differences(
+        &mut self,
+        source: HvpSource,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        let norm = length(v);
+        let step = source.step_bohr.filter(|_| {
+            source.method == HvpMethod::FourCall && self.own_step && !self.jumped && norm > 0.0
+        });
+        let Some(step) = step.map(|step| self.step_factor() * step) else {
+            return Ok(None);
+        };
+        let unit: Vec<f64> = v.iter().map(|value| value / norm).collect();
+        let widths: Vec<f64> = (widths.iter())
+            .map(|width| width * step)
+            .take_while(|width| *width <= FARTHEST_DIFFERENCE)
+            .collect();
+        let moved = |step: f64| x.iter().zip(&unit).map(|(x, v)| x + step * v).collect();
+        let points: Vec<Vec<f64>> = (widths.iter())
+            .flat_map(|width| [moved(*width), moved(-width)])
+            .collect();
+        let answers = self.many(&points)?;
+        let differences = (answers.chunks_exact(2).zip(&widths))
+            .map(|(sides, width)| central_difference(&sides[0], &sides[1], &unit, *width))
+            .take_while(|one| energies_fit(std::slice::from_ref(one)))
+            .map(|(along, _)| along.iter().map(|value| value * norm).collect());
+        Ok(Some(differences.collect()))
     }
 
     /// How rough the energy and the gradient are on a path, which `at` gives from 0 to 1 and a
@@ -6204,6 +6248,10 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
     gate.set_orbit_check(move |at| lock_engine(&path)?.check_orbit(at));
     let longer = Arc::clone(&handle);
     gate.set_lengthen(move |x, v| lock_engine(&longer)?.lengthen_steps(x, v));
+    let several = Arc::clone(&handle);
+    gate.set_differences(move |x, v, widths| {
+        lock_engine(&several)?.force_differences(source, x, v, widths)
+    });
     let mixed = Arc::clone(&handle);
     gate.set_mixed_step(move || lock_engine(&mixed)?.shorten_a_mixed_step());
     let step = Arc::clone(&handle);
@@ -6266,12 +6314,15 @@ enum Differenced<'a> {
         noise: Option<ForceNoise>,
         /// The noise of the forces, also where the target has room for it.
         measured: Option<ForceNoise>,
+        /// Whether the bar of the rate has the error of the vibrations of the saddle.
+        steadied: bool,
     },
     /// At the saddle only. The determinant along this orbit had whole Hessians.
     Saddle {
         orbit: &'a Orbit,
         noise: Option<ForceNoise>,
         measured: Option<ForceNoise>,
+        steadied: bool,
     },
     /// The determinant did not settle with them, and some had another step.
     Scattered,
@@ -6302,6 +6353,7 @@ impl<'a> Differenced<'a> {
             change,
             noise: rate.and_then(|rate| rate.force_noise),
             measured: rate.and_then(|rate| rate.measured_noise),
+            steadied: rate.is_some_and(|rate| rate.saddle_error.is_some()),
         }
     }
 
@@ -6483,14 +6535,16 @@ fn compared_step_error(
     } = products
     {
         seek_step(handle, beta, refused, certified, |points| {
-            ln_kappa_step_error(system, beta, orbit, order, points, 0.0, &pairs)
+            let along = ln_kappa_step_error(system, beta, orbit, order, points, &pairs)?;
+            Ok(along + saddle_step_error(system, beta, order, 0.0, &pairs)?)
         })
         .map_err(failed)?;
         return Ok(0.0);
     }
     if let Differenced::Settled { orbit, error } = products {
         improve_step(handle, error, |points| {
-            ln_kappa_step_error(system, beta, orbit, order, points, 0.0, &pairs)
+            let along = ln_kappa_step_error(system, beta, orbit, order, points, &pairs)?;
+            Ok(along + saddle_step_error(system, beta, order, 0.0, &pairs)?)
         })
         .map_err(failed)?;
         return Ok(0.0);
@@ -6503,8 +6557,14 @@ fn compared_step_error(
         )
     };
     let noise = noise * product_noise(order) / step;
+    let at_saddle = match products {
+        Differenced::Along { steadied: true, .. } | Differenced::Saddle { steadied: true, .. } => {
+            0.0
+        }
+        _ => saddle_step_error(system, beta, order, noise, pairs).map_err(failed)?,
+    };
     let Differenced::Along { orbit, change, .. } = products else {
-        return saddle_step_error(system, beta, order, noise, pairs).map_err(failed);
+        return Ok(at_saddle);
     };
     // The samples below can miss most of what the failed measurement was for.
     let change = change
@@ -6522,8 +6582,8 @@ fn compared_step_error(
             .find(|points| step_error_products(system.masses.len(), *points) <= budget)
             .unwrap_or(*STEP_ERROR_POINTS.start())
     };
-    let sampled =
-        ln_kappa_step_error(system, beta, orbit, order, points, noise, pairs).map_err(failed)?;
+    let sampled = at_saddle
+        + ln_kappa_step_error(system, beta, orbit, order, points, pairs).map_err(failed)?;
     // The samples miss how errors add up along the propagated columns, and the
     // first grids of the determinant can cancel by accident. Neither has been
     // seen where the other failed.
@@ -6749,6 +6809,18 @@ impl Pes for WorkflowOracle {
         match self {
             Self::Cbe(pes) => pes.lengthen_steps(x, v),
             Self::Rgpot(pes) => pes.lengthen_steps(x, v),
+        }
+    }
+
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<Vec<f64>>>, SiError> {
+        match self {
+            Self::Cbe(pes) => pes.force_differences(x, v, widths),
+            Self::Rgpot(pes) => pes.force_differences(x, v, widths),
         }
     }
 
@@ -7876,6 +7948,7 @@ mod tests {
                 orbit: &orbit,
                 noise: None,
                 measured: None,
+                steadied: false,
             };
             let calls = 1_000_000;
             let error =
@@ -7945,6 +8018,7 @@ mod tests {
                 change: change.as_ref(),
                 noise: None,
                 measured: None,
+                steadied: false,
             };
             engine_step_error(&handle, source, &system, 1000.0, along, 1000, 1e-3, None)
         };
@@ -9334,6 +9408,7 @@ mod tests {
         let mut ok = RateRecord {
             temperature_k: 150.0,
             status: "ok",
+            steadied: false,
             formula: Some(RateFormula::Gaussian),
             ln_kappa: Some(1.0),
             stopping_bar: StoppingBar::default(),
@@ -10089,6 +10164,7 @@ mod tests {
                 1000.0
             },
             status,
+            steadied: false,
             formula: Some(RateFormula::Gaussian),
             ln_kappa: Some(1.25),
             stopping_bar: StoppingBar {

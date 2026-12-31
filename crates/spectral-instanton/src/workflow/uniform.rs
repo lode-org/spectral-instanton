@@ -720,7 +720,9 @@ mod tests {
         // Above the crossover the saddle takes the place of the orbit. A separate
         // program gave -0.5782 for the shift.
         assert_eq!(value(hot).0, Formula::UniformBendIntegrated);
-        assert!(hot.warning.is_none());
+        // Nothing is missing but the returns between the two carbon atoms.
+        let warning = hot.warning.as_ref().expect("two heavy ends");
+        assert!(warning.starts_with("the light atom H1 hops"), "{warning}");
         let bend = hot.bend_estimate.as_ref().expect("an estimate");
         let (shift, error) = bend.shift.zip(bend.bar).expect("a shift");
         assert!(

@@ -77,8 +77,6 @@ const LAGUERRE: [[f64; 2]; 5] = [
 /// Part of the error that is always there: the range of the energies and the constant kinetic
 /// energy.
 const LEAST_ERROR: f64 = 0.05;
-/// Largest error of `ln k` with which a rate is given.
-const LARGEST_ERROR: f64 = 0.2;
 
 /// Energies of the reactant and of the product, from the minimum of the reactant, at the distances
 /// along the axis and the square of the one across it.
@@ -100,12 +98,6 @@ struct OfLevels {
     log: f64,
     /// What fewer levels of the bend, a lower degree and another end of the integral change.
     parts: [f64; 3],
-}
-
-impl OfLevels {
-    fn error(&self) -> f64 {
-        LEAST_ERROR + self.parts.iter().sum::<f64>()
-    }
 }
 
 /// The rate from the levels in a row, with the instanton beside it, or why the row has none.
@@ -877,13 +869,7 @@ impl StraightLevels {
 
     fn at(&self, beta: f64) -> Option<Result<OfLevels, SiError>> {
         let own = self.rates.iter().find(|(own, _)| *own == beta)?;
-        Some(own.1.clone().and_then(|rate| match rate.error() {
-            error if error <= LARGEST_ERROR => Ok(rate),
-            error => Err(SiError::runtime(format!(
-                "the error of ln k from the levels is {error:.2}, and at most {LARGEST_ERROR} is \
-                 accepted"
-            ))),
-        }))
+        Some(own.1.clone())
     }
 }
 
@@ -1088,16 +1074,27 @@ impl Molecule {
 }
 
 impl GoldenRecord {
-    /// The row with the rate from the levels in place of the instanton, or with the reason why the
-    /// levels have none. `log` and the parts of the error are those of [`Molecule::straight_levels`],
-    /// and `more` is what the row adds to both.
+    /// The row with the rate from the levels where its error is smaller than that of the instanton,
+    /// or with the reason why it has the instanton. `log` and the parts of the error are those of
+    /// [`Molecule::straight_levels`], and `more` is what the row adds to both.
     pub(super) fn with_straight_levels(
         self,
         (energies, found): (usize, Result<[f64; 4], SiError>),
         more: [f64; 2],
         warning: Option<String>,
     ) -> Self {
-        let [own, bends, degree, end] = match found {
+        let of_levels = found.and_then(|[own, bends, degree, end]| {
+            let log = own + more[0];
+            let error = LEAST_ERROR + bends + degree + end + more[1];
+            match self.ln_rate_error {
+                Some(known) if known < error => Err(SiError::runtime(format!(
+                    "ln k from the levels is {log:.3} with an error of {error:.3}, and that of the \
+                     instanton has the smaller error"
+                ))),
+                _ => Ok((log, error, [bends, degree, end])),
+            }
+        });
+        let (log, error, [bends, degree, end]) = match of_levels {
             Ok(found) => found,
             Err(error) => {
                 return Self {
@@ -1109,8 +1106,15 @@ impl GoldenRecord {
                 };
             }
         };
-        let log = own + more[0];
         let rate = exp_certified(log);
+        let is_far = error.is_nan() || error > ln_certified(DOUBTFUL_FACTOR);
+        // An error that is not known has its reason in `warning`.
+        let far = (is_far && error.is_finite()).then(|| {
+            format!(
+                "the rate from the levels can be wrong by a factor of {:.1}",
+                exp_certified(error)
+            )
+        });
         let beside = StraightLevelsRecord {
             ln_instanton_rate: self.ln_rate,
             ln_instanton_rate_error: self.ln_rate_error,
@@ -1124,13 +1128,13 @@ impl GoldenRecord {
             refusal: None,
         };
         Self {
-            status: "ok",
+            status: if is_far { "approximate" } else { "ok" },
             rate_per_s: Some(rate),
             ln_rate: Some(log),
-            ln_rate_error: Some(LEAST_ERROR + bends + degree + end + more[1]),
+            ln_rate_error: Some(error).filter(|error| error.is_finite()),
             ln_rate_range: None,
             ratio_to_classical: self.classical_rate_per_s.map(|classical| rate / classical),
-            warning,
+            warning: joined(far.into_iter().chain(warning)),
             refusal: None,
             straight_levels: Some(beside),
             ..self
@@ -1210,5 +1214,46 @@ mod tests {
         assert!(on_axis(&x, Some([0, 1, 2])).is_none());
         let bent = [at(0.0), at(-1.5), [0.3, 0.1, 2.3]].concat();
         assert!(on_axis(&bent, None).is_none());
+    }
+
+    /// The errors are 0.05 and the three changes, and a factor of 1.2 is 0.182.
+    #[test]
+    fn a_row_has_the_rate_with_the_smaller_error() {
+        let model = crate::spin_boson::SpinBoson::debye(4, 67.1, 2.4, 0.0).unwrap();
+        let row = |known: Option<f64>, change: f64| {
+            let instanton = GoldenRecord {
+                ln_rate: Some(3.0),
+                ln_rate_error: known,
+                ..crate::golden_workflow::row(&model, 300.0, 1e-5)
+            };
+            let found = Ok([1.0, change, 0.0, 0.0]);
+            instanton.with_straight_levels((7, found), [1.0, 0.0], None)
+        };
+        for (known, change, status, log) in [
+            (None, 0.25, "approximate", 2.0),
+            (Some(0.4), 0.25, "approximate", 2.0),
+            (Some(0.4), 0.1, "ok", 2.0),
+            (Some(0.29), 0.25, "", 3.0),
+            (Some(0.14), 0.1, "", 3.0),
+        ] {
+            let row = row(known, change);
+            assert_eq!(row.ln_rate, Some(log), "{row:?}");
+            let levels = row.straight_levels.as_ref().unwrap();
+            let has_levels = log == 2.0;
+            assert_eq!(levels.refusal.is_none(), has_levels, "{row:?}");
+            let error = if has_levels {
+                Some(0.05 + change)
+            } else {
+                known
+            };
+            assert!(
+                (row.ln_rate_error.unwrap() - error.unwrap()).abs() < 1e-12,
+                "{row:?}"
+            );
+            if has_levels {
+                assert_eq!(row.status, status, "{row:?}");
+                assert_eq!(row.warning.is_some(), status == "approximate", "{row:?}");
+            }
+        }
     }
 }

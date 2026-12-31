@@ -9146,9 +9146,26 @@ mod tests {
 
                 let best = row.recommended.as_ref().expect("a rate");
                 let uniform = row.uniform.as_ref().and_then(|uniform| uniform.ln_kappa);
-                let gap = (best.ln_kappa - uniform.expect("a rate")).abs();
+                // The path from the saddle finds a level far below, which has its own error.
+                let level = row.reactant_level.as_ref().expect("a level");
+                let of_level = &level.bar;
+                let from_level: f64 = [
+                    of_level.threshold,
+                    of_level.orbits,
+                    of_level.level,
+                    of_level.first_order,
+                ]
+                .into_iter()
+                .flatten()
+                .sum();
+                assert!(from_level < 1.0e-6, "{level:?}");
+                let plain = best.ln_kappa - level.shift.unwrap_or(0.0);
+                let gap = (plain - uniform.expect("a rate")).abs();
                 let bar = best.bar.expect("a bar");
-                assert!((bar - sum - gap).abs() < 1.0e-12, "{bar} {sum} {gap}");
+                assert!(
+                    (bar - sum - gap - from_level).abs() < 1.0e-12,
+                    "{bar} {sum} {gap} {from_level}"
+                );
             }
             assert_eq!(report.results.len(), 2);
         }

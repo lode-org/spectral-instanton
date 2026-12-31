@@ -223,9 +223,20 @@ impl BridgedMolecule {
 
         let factors: Vec<_> = all.iter().filter_map(|one| one.factor.as_ref()).collect();
         let main = factors.first().filter(|_| factors.len() == all.len());
+        // For one vibration the ratio of the harmonic surfaces is the next order of the rate. With
+        // more of them it is only a measure of the error, see [`super::super::miss`], and mostly
+        // `ln_rate_error` has it already.
+        let order = order.unwrap_or(0.0);
+        let (in_rate, next_order) = if self.molecule.modes() == 1 {
+            (order, next_order(&[order], 0.0))
+        } else if channels.iter().flatten().all(Channel::has_miss) {
+            (0.0, 0.0)
+        } else {
+            (0.0, order.abs())
+        };
         let mut errors = BridgeErrors {
             numerical: row.ln_rate_error,
-            next_order: next_order(&[order.unwrap_or(0.0)], 0.0),
+            next_order,
             ..BridgeErrors::default()
         };
         if row.refusal.is_some() {
@@ -267,7 +278,7 @@ impl BridgedMolecule {
                  {LARGEST_ERROR} is accepted"
             ));
         }
-        let correction = order.unwrap_or(0.0) + factor - 2.0 * ln_certified(over_gap);
+        let correction = in_rate + factor - 2.0 * ln_certified(over_gap);
         let found = Mechanisms {
             through_bridge: alone.map(|log| log + correction),
             first_step: step(0),
@@ -294,7 +305,9 @@ impl BridgedMolecule {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{in_opposite_orders, lose_the_noise, pyramid, LIGHT};
+    use super::super::tests::{
+        in_opposite_orders, lose_the_noise, one_is_linear, pyramid, steep_pyramid, LIGHT,
+    };
     use super::*;
     use crate::golden_workflow::bridge::csv_cells;
 
@@ -306,6 +319,29 @@ mod tests {
             molecule,
             bridge,
             couplings: [1e-3, 1e-3],
+        }
+    }
+
+    /// The effective coupling is that of a direct rate which is as fast. With one linear structure
+    /// the error of that rate does not have the ratio.
+    #[test]
+    fn with_several_vibrations_the_harmonic_ratio_is_an_error_and_no_factor() {
+        for (molecule, temperature, is_in_direct) in [
+            (steep_pyramid(1, 1.3), 300.0, true),
+            (one_is_linear(true), 1_000.0, false),
+        ] {
+            let three = bridged(molecule);
+            let row = three.thermal_row(temperature);
+            let coupling = row.effective_coupling_cm1.unwrap() * INVERSE_CM;
+            let direct = three.molecule.thermal_row(temperature, coupling);
+            let ratio = direct.harmonic_ratio_to_exact.unwrap().ln().abs();
+            assert!(ratio > 0.01, "{ratio}");
+            let off = (row.through_bridge_per_s.unwrap() / direct.rate_per_s.unwrap()).ln();
+            assert!(off.abs() < 1e-9, "{off} {ratio}");
+            let parts = row.error_parts.unwrap();
+            assert_eq!(parts.numerical, direct.ln_rate_error);
+            assert_eq!(parts.next_order == 0.0, is_in_direct);
+            assert!(parts.numerical.unwrap() + parts.next_order > ratio);
         }
     }
 

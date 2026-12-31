@@ -7109,11 +7109,16 @@ impl<'a> Channel<'a> {
     /// and when only one of the two structures is linear, because the harmonic surface of the
     /// other one then has another number of bends.
     fn miss(&self, check: &Check) -> Option<Miss> {
-        let [reactant, crossing] = self.moments.map(|moment| moment.is_some());
-        if self.molecule.elements.len() < 3 || reactant != crossing {
+        if !self.has_miss() {
             return None;
         }
         check.quadratic.as_ref().ok().map(QuadraticCheck::miss)
+    }
+
+    /// Whether the error of a rate has what the harmonic surfaces say, see [`Self::miss`].
+    fn has_miss(&self) -> bool {
+        let [reactant, crossing] = self.moments.map(|moment| moment.is_some());
+        self.molecule.elements.len() >= 3 && reactant == crossing
     }
 
     /// Compares the instanton with the integral over the real time on the quadratic surfaces.
@@ -7581,7 +7586,7 @@ mod tests {
     }
 
     /// The pyramid with a state that curves down along its own force.
-    fn steep_pyramid(state: usize, curvature: f64) -> Molecule {
+    pub(super) fn steep_pyramid(state: usize, curvature: f64) -> Molecule {
         let mut molecule = pyramid([LIGHT; 3], false);
         let along = molecule.crossed[state].gradient.clone();
         curve_down(&mut molecule.crossed[state], &along, curvature);
@@ -11538,7 +11543,7 @@ mod tests {
     }
 
     /// A linear reactant with a crossing at 150 degrees, or the other way round.
-    fn one_is_linear(linear_reactant: bool) -> Molecule {
+    pub(super) fn one_is_linear(linear_reactant: bool) -> Molecule {
         let (energies, bottom, crossing): ([Bent; 2], f64, f64) = if linear_reactant {
             let reactant: Bent = |q| springs_of_bonds(q) + 0.06 * (1.0 + q[2]);
             let product: Bent = |[a, b, z]| {

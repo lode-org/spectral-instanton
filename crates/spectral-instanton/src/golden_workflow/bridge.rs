@@ -196,7 +196,9 @@ pub struct BridgeErrors {
     /// the error of the outer two states alone. `None` where that is not known, and then the row
     /// has no error.
     pub numerical: Option<f64>,
-    /// Half of the next order in `hbar`, which is in the rate, and the squares of its parts.
+    /// Half of the next order in `hbar`, which is in the rate, and the squares of its parts. For a
+    /// molecule with several vibrations the rate does not have it. This is then all of it, or 0
+    /// where `numerical` has it.
     pub next_order: f64,
     /// The orders after the second one in each coupling.
     pub coupling: f64,

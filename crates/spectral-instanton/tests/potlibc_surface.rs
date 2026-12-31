@@ -1012,13 +1012,11 @@ fn three_atoms_have_the_sum_over_their_quantum_states() {
     assert!((ratio / number(&both["ratio_to_classical"]) - 1.0).abs() < 1e-12);
     assert_eq!(both["status"], "approximate");
     let warning = both["warning"].as_str().expect("a warning");
-    for part in [
-        "no sharp rate is defined",
-        "the size of this first pass",
-        "the molecule is straight and has three atoms",
-    ] {
+    for part in ["no sharp rate is defined", "the size of this first pass"] {
         assert!(warning.contains(part), "{warning}");
     }
+    assert_eq!(sum["reactant_levels"], true);
+    assert!(!warning.contains("hydrogen"), "{warning}");
 
     let settled = row(6.0, "");
     assert!(
@@ -1033,12 +1031,6 @@ fn three_atoms_have_the_sum_over_their_quantum_states() {
     assert!(
         words.starts_with("what has passed and stays about the same"),
         "{words}"
-    );
-
-    let tritium = row(3.0, "");
-    assert!(
-        !tritium["warning"].to_string().contains("hydrogen"),
-        "{tritium:#}"
     );
 
     let heavy = row(60.0, "");
@@ -1103,7 +1095,8 @@ fn a_reactant_that_is_almost_straight_has_its_own_partition_function_in_the_sum(
 }
 
 /// The way from the crossing goes down to a well 0.0309 hartree below the minimum of the file.
-/// Without the sum the instanton counts from this minimum too.
+/// Without the sum the instanton counts from this minimum too. A reactant with two wells has the
+/// harmonic partition function, and the row of a light molecule says that its error is not sure.
 #[test]
 fn a_lower_well_on_the_way_to_the_crossing_leaves_the_error_open() {
     let atoms = ["C", "O", "S"];
@@ -1115,6 +1108,10 @@ fn a_lower_well_on_the_way_to_the_crossing_leaves_the_error_open() {
         let warning = row["warning"].as_str().expect("a warning");
         for part in ["lower well", "19.40 kcal/mol (16.3 k_B T)", "C 1 and O 2"] {
             assert!(warning.contains(part), "{warning}");
+        }
+        if keys.is_empty() {
+            assert_eq!(row["state_sum"]["reactant_levels"], false, "{row:#}");
+            assert!(warning.contains("hydrogen or deuterium"), "{warning}");
         }
     }
     let output = golden_rule_with(&libraries()[1], "two-wells", &atoms, [1, 2], 2.0, "");

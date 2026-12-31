@@ -842,7 +842,8 @@ pub struct InstantonRecord {
 impl GoldenRecord {
     /// Puts the sum over quantum states in the place of the instanton. A sum without a rate
     /// leaves the row as it is. A rate with the warning of a wide bend of the reactant has no
-    /// error. One of `light` atoms keeps it.
+    /// error. One of `light` atoms over the harmonic partition function of the reactant is not sure
+    /// and keeps its error.
     fn with_state_sum(
         self,
         sum: Option<Result<(StateSum, Option<String>), SiError>>,
@@ -874,7 +875,7 @@ impl GoldenRecord {
         let warning = joined(
             (sum.warning().into_iter())
                 .chain(bend.clone())
-                .chain(light)
+                .chain(light.filter(|_| !sum.reactant_levels))
                 .chain(harmonic.and_then(harmonic_reactant)),
         );
         let ln_rate_error = sum.ln_rate_error.filter(|_| bend.is_none());

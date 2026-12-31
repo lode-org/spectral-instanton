@@ -15,20 +15,12 @@ thread_local! {
     static FORWARD_ARC: RefCell<HashMap<usize, Arc<dyn Fft<f64>>>> = RefCell::new(HashMap::new());
     static INVERSE_ARC: RefCell<HashMap<usize, Arc<dyn Fft<f64>>>> = RefCell::new(HashMap::new());
     static FORWARD_PLAN_ACTIVE: Cell<bool> = const { Cell::new(false) };
-    static INVERSE_PLAN_ACTIVE: Cell<bool> = const { Cell::new(false) };
 }
 
 struct ForwardPlanActive;
 impl Drop for ForwardPlanActive {
     fn drop(&mut self) {
         FORWARD_PLAN_ACTIVE.set(false);
-    }
-}
-
-struct InversePlanActive;
-impl Drop for InversePlanActive {
-    fn drop(&mut self) {
-        INVERSE_PLAN_ACTIVE.set(false);
     }
 }
 
@@ -70,9 +62,6 @@ pub(crate) fn forward_inplace(buf: &mut [Complex<f64>]) -> Result<(), SiError> {
 }
 
 pub(crate) fn inverse_inplace(buf: &mut [Complex<f64>]) -> Result<(), SiError> {
-    if INVERSE_PLAN_ACTIVE.get() {
-        return Err(SiError::runtime("FFT inverse planner is already borrowed"));
-    }
     let n = buf.len();
     inverse_arc(n)?.process(buf);
     Ok(())
@@ -85,16 +74,6 @@ pub(crate) fn with_forward_plan<R>(
     let plan = forward_arc(len)?;
     FORWARD_PLAN_ACTIVE.set(true);
     let _active = ForwardPlanActive;
-    Ok(f(plan))
-}
-
-pub(crate) fn with_inverse_plan<R>(
-    len: usize,
-    f: impl FnOnce(Arc<dyn Fft<f64>>) -> R,
-) -> Result<R, SiError> {
-    let plan = inverse_arc(len)?;
-    INVERSE_PLAN_ACTIVE.set(true);
-    let _active = InversePlanActive;
     Ok(f(plan))
 }
 

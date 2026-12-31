@@ -1,0 +1,1 @@
+`potential_integral`, `galerkin_cc`, `rigid_generators` and the functions of `pulse` count the last cosine in full when a path has one cosine more than the grid has panels. They took half of it. No program uses such a grid.

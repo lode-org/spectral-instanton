@@ -1,6 +1,6 @@
 //! One rounding boundary for every chirp term that enters `ln kappa`.
 //!
-//! A value is a dyadic interval. Products, sums, and quotients keep a
+//! A value is a [`Binary128Interval`]. Products, sums, and quotients keep a
 //! rigorous absolute width, including cancellation, underflow, and
 //! subnormal inputs. The widths meet the cold bar in one place. A
 //! non-finite width refuses with [`NumericRefusal::UncertifiedRate`]. A cold
@@ -15,6 +15,9 @@ use crate::error::{NumericRefusal, SiError};
 #[cfg(test)]
 use crate::hill::LN_KAPPA_CERTIFICATION_BAR;
 use crate::orbit::COSINE_LIMIT;
+use rgsafemath_core::Binary128Interval;
+#[cfg(test)]
+use rgsafemath_core::Binary128;
 
 const NON_FINITE: &str = "a chirp action term";
 
@@ -43,177 +46,32 @@ pub fn requested_cosines(minimum: usize) -> Result<usize, SiError> {
     Ok(k)
 }
 
-/// Exact dyadic interval: every real in `[lo, hi] * 2^exp`.
-#[derive(Clone, Copy, Debug)]
-struct Span {
-    lo: i128,
-    hi: i128,
-    exp: i32,
+/// The interval of one finite `f64`.
+fn exact(value: f64) -> Result<Binary128Interval, SiError> {
+    if !value.is_finite() {
+        return Err(SiError::NonFinite {
+            quantity: NON_FINITE.into(),
+        });
+    }
+    Ok(Binary128Interval::from_f64(value))
 }
 
-impl Span {
-    fn zero() -> Self {
-        Self {
-            lo: 0,
-            hi: 0,
-            exp: 0,
-        }
-    }
-
-    fn point(sig: i128, exp: i32) -> Self {
-        Self {
-            lo: sig,
-            hi: sig,
-            exp,
-        }
-    }
-
-    fn from_f64(value: f64) -> Result<Self, SiError> {
-        if !value.is_finite() {
-            return Err(SiError::NonFinite {
-                quantity: NON_FINITE.into(),
-            });
-        }
-        if value == 0.0 {
-            return Ok(Self::zero());
-        }
-        let bits = value.to_bits();
-        let negative = bits >> 63 == 1;
-        let field = ((bits >> 52) & 0x7ff) as i32;
-        let frac = (bits & ((1u64 << 52) - 1)) as i128;
-        let (mut sig, exp) = if field == 0 {
-            (frac, -1074)
-        } else {
-            (frac | (1i128 << 52), field - 1023 - 52)
-        };
-        if negative {
-            sig = -sig;
-        }
-        Ok(Self::point(sig, exp))
-    }
-
-    fn add(self, rhs: Self) -> Result<Self, SiError> {
-        if self.lo == 0 && self.hi == 0 {
-            return Ok(rhs);
-        }
-        if rhs.lo == 0 && rhs.hi == 0 {
-            return Ok(self);
-        }
-        let fine = self.exp.min(rhs.exp);
-        if let Some(sum) = self.added_at(rhs, fine) {
-            return Ok(sum);
-        }
-        let mut exp = self.exp.max(rhs.exp);
-        for _ in 0..256 {
-            if let Some(sum) = self.added_at(rhs, exp) {
-                return Ok(sum);
-            }
-            exp = exp.checked_add(1).ok_or_else(uncertified)?;
-        }
+/// `value`, refused when an end is infinite or no number.
+fn finite(value: Binary128Interval) -> Result<Binary128Interval, SiError> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
         Err(uncertified())
     }
+}
 
-    fn added_at(self, rhs: Self, exp: i32) -> Option<Self> {
-        let left = self.at_exp(exp).ok()?;
-        let right = rhs.at_exp(exp).ok()?;
-        let lo = left.lo.checked_add(right.lo)?;
-        let hi = left.hi.checked_add(right.hi)?;
-        if lo > hi {
-            return None;
-        }
-        Some(Self { lo, hi, exp })
-    }
-
-    fn neg(self) -> Result<Self, SiError> {
-        let lo = self.hi.checked_neg().ok_or_else(uncertified)?;
-        let hi = self.lo.checked_neg().ok_or_else(uncertified)?;
-        Ok(Self {
-            lo,
-            hi,
-            exp: self.exp,
-        })
-    }
-
-    fn sub(self, rhs: Self) -> Result<Self, SiError> {
-        self.add(rhs.neg()?)
-    }
-
-    fn mul(self, rhs: Self) -> Result<Self, SiError> {
-        let exp = self.exp.checked_add(rhs.exp).ok_or_else(uncertified)?;
-        let mut acc = None;
-        for a in [self.lo, self.hi] {
-            for b in [rhs.lo, rhs.hi] {
-                let (lo, hi, extra) = mul_out(a, b)?;
-                let piece = Self {
-                    lo,
-                    hi,
-                    exp: exp.checked_add(extra).ok_or_else(uncertified)?,
-                };
-                acc = Some(match acc {
-                    None => piece,
-                    Some(have) => union(have, piece)?,
-                });
-            }
-        }
-        acc.ok_or_else(uncertified)
-    }
-
-    fn div(self, rhs: Self) -> Result<Self, SiError> {
-        if rhs.lo <= 0 && rhs.hi >= 0 {
-            return Err(uncertified());
-        }
-        let mut lo = i128::MAX;
-        let mut hi = i128::MIN;
-        let mut exp = i32::MIN;
-        let mut first = true;
-        for a in [self.lo, self.hi] {
-            for b in [rhs.lo, rhs.hi] {
-                let quot = div_out(a, self.exp, b, rhs.exp)?;
-                if first {
-                    lo = quot.lo;
-                    hi = quot.hi;
-                    exp = quot.exp;
-                    first = false;
-                    continue;
-                }
-                let aligned = quot.at_exp(exp.max(quot.exp))?;
-                let have = Self { lo, hi, exp }.at_exp(exp.max(quot.exp))?;
-                exp = exp.max(quot.exp);
-                lo = have.lo.min(aligned.lo);
-                hi = have.hi.max(aligned.hi);
-            }
-        }
-        if first || lo > hi {
-            return Err(uncertified());
-        }
-        Ok(Self { lo, hi, exp })
-    }
-
-    fn at_exp(self, exp: i32) -> Result<Self, SiError> {
-        if exp == self.exp {
-            return Ok(self);
-        }
-        if exp < self.exp {
-            let shift = (self.exp - exp) as u32;
-            let lo = shl_exact(self.lo, shift)?;
-            let hi = shl_exact(self.hi, shift)?;
-            return Ok(Self { lo, hi, exp });
-        }
-        let shift = (exp - self.exp) as u32;
-        Ok(Self {
-            lo: shr_floor(self.lo, shift),
-            hi: shr_ceil(self.hi, shift),
-            exp,
-        })
-    }
-
-    fn bounds(self) -> Result<(f64, f64), SiError> {
-        let lo = endpoint_f64(self.lo, self.exp, false)?;
-        let hi = endpoint_f64(self.hi, self.exp, true)?;
-        if lo > hi {
-            return Err(uncertified());
-        }
-        Ok((lo, hi))
+/// The `f64` ends around `value`.
+fn bounds(value: Binary128Interval) -> Result<(f64, f64), SiError> {
+    let ends = value.to_f64_interval();
+    if ends.lo.is_finite() && ends.hi.is_finite() && ends.lo <= ends.hi {
+        Ok((ends.lo, ends.hi))
+    } else {
+        Err(uncertified())
     }
 }
 
@@ -273,13 +131,13 @@ pub fn node_action_terms(
         }
     }
     let real = node_span(
-        Span::from_f64(density)?,
-        Span::from_f64(potential)?,
-        Span::from_f64(weight)?,
-        Span::from_f64(rate)?,
-        Span::from_f64(extra)?,
+        exact(density)?,
+        exact(potential)?,
+        exact(weight)?,
+        exact(rate)?,
+        exact(extra)?,
     )?;
-    let (lo, hi) = real.bounds()?;
+    let (lo, hi) = bounds(real)?;
     Ok(Priced {
         legacy: legacy_node(density, potential, weight, rate, extra),
         lo,
@@ -293,29 +151,28 @@ fn legacy_node(density: f64, potential: f64, weight: f64, rate: f64, extra: f64)
 }
 
 fn node_span(
-    density: Span,
-    potential: Span,
-    weight: Span,
-    rate: Span,
-    extra: Span,
-) -> Result<Span, SiError> {
-    let half = Span::from_f64(0.5)?;
-    let kinetic = half.mul(density)?.mul(rate)?;
-    let potential_term = potential.div(rate)?;
-    weight.mul(kinetic.add(potential_term)?)?.add(extra)
+    density: Binary128Interval,
+    potential: Binary128Interval,
+    weight: Binary128Interval,
+    rate: Binary128Interval,
+    extra: Binary128Interval,
+) -> Result<Binary128Interval, SiError> {
+    let kinetic = Binary128Interval::from_f64(0.5) * density * rate;
+    // A zero weight would hide a quotient by zero.
+    let potential_term = finite(potential / rate)?;
+    finite(weight * (kinetic + potential_term) + extra)
 }
 
 /// Left fold of `terms`, with an enclosure of the real sum.
 #[cfg(test)]
 pub fn density_sum(terms: &[f64]) -> Result<Priced, SiError> {
-    let mut wide = Span::zero();
+    let mut wide = Binary128Interval::ZERO;
     let mut legacy = 0.0;
     for term in terms {
-        let exact = Span::from_f64(*term)?;
-        wide = wide.add(exact)?;
+        wide = wide + exact(*term)?;
         legacy += *term;
     }
-    let (lo, hi) = wide.bounds()?;
+    let (lo, hi) = bounds(wide)?;
     Ok(Priced { legacy, lo, hi })
 }
 
@@ -348,13 +205,16 @@ pub fn action_of_density(
         );
     }
     let real = node_span(
-        span_from_bounds(density.lo, density.hi)?,
-        Span::from_f64(potential)?,
-        Span::from_f64(weight)?,
-        Span::from_f64(rate)?,
-        Span::from_f64(extra)?,
+        Binary128Interval::new(
+            Binary128::from_f64(density.lo),
+            Binary128::from_f64(density.hi),
+        ),
+        exact(potential)?,
+        exact(weight)?,
+        exact(rate)?,
+        exact(extra)?,
     )?;
-    let (lo, hi) = real.bounds()?;
+    let (lo, hi) = bounds(real)?;
     Ok(Priced {
         legacy: legacy_node(density.legacy, potential, weight, rate, extra),
         lo,
@@ -365,31 +225,24 @@ pub fn action_of_density(
 /// Kinetic density `mass * x * x`, summed on the left.
 #[derive(Clone, Copy, Debug)]
 pub struct Density {
-    wide: Span,
+    wide: Binary128Interval,
     failed: bool,
 }
 
 impl Density {
     pub fn zero() -> Self {
         Self {
-            wide: Span::zero(),
+            wide: Binary128Interval::ZERO,
             failed: false,
         }
     }
 
     pub fn include(&mut self, mass: f64, sample: f64) -> Result<(), SiError> {
-        let term = match (|| {
-            Span::from_f64(mass)?
-                .mul(Span::from_f64(sample)?)?
-                .mul(Span::from_f64(sample)?)
-        })() {
-            Ok(term) => term,
-            Err(error) => {
-                self.failed = true;
-                return Err(error);
-            }
-        };
-        match self.wide.add(term) {
+        let term = (|| {
+            let sample = exact(sample)?;
+            finite(self.wide + exact(mass)? * sample * sample)
+        })();
+        match term {
             Ok(sum) => {
                 self.wide = sum;
                 Ok(())
@@ -405,14 +258,14 @@ impl Density {
 /// Running enclosure of the chirped action.
 #[derive(Clone, Debug)]
 pub struct ActionBound {
-    total: Span,
+    total: Binary128Interval,
     failed: bool,
 }
 
 impl ActionBound {
     pub fn new() -> Self {
         Self {
-            total: Span::zero(),
+            total: Binary128Interval::ZERO,
             failed: false,
         }
     }
@@ -420,7 +273,7 @@ impl ActionBound {
     /// `weight * (0.5 * density * rate + (energy - barrier) / rate)`.
     ///
     /// `energy` and `barrier` enter as exact floating-point values. Their
-    /// difference is formed in the dyadic enclosure.
+    /// difference is formed in the enclosure.
     pub fn include_node(
         &mut self,
         density: &Density,
@@ -433,42 +286,20 @@ impl ActionBound {
             self.failed = true;
             return Ok(());
         }
-        let potential = match (|| -> Result<Span, SiError> {
-            Span::from_f64(energy)?.sub(Span::from_f64(barrier)?)
-        })() {
-            Ok(span) => span,
-            Err(_) => {
-                self.failed = true;
-                return Ok(());
-            }
-        };
-        let term = match node_span(
-            density.wide,
-            potential,
-            match Span::from_f64(weight) {
-                Ok(span) => span,
-                Err(_) => {
-                    self.failed = true;
-                    return Ok(());
-                }
-            },
-            match Span::from_f64(rate) {
-                Ok(span) => span,
-                Err(_) => {
-                    self.failed = true;
-                    return Ok(());
-                }
-            },
-            Span::zero(),
-        ) {
-            Ok(term) => term,
-            Err(_) => {
-                self.failed = true;
-                return Ok(());
-            }
-        };
-        match self.total.add(term) {
-            Ok(sum) => self.total = sum,
+        let total = (|| {
+            finite(
+                self.total
+                    + node_span(
+                        density.wide,
+                        exact(energy)? - exact(barrier)?,
+                        exact(weight)?,
+                        exact(rate)?,
+                        Binary128Interval::ZERO,
+                    )?,
+            )
+        })();
+        match total {
+            Ok(total) => self.total = total,
             Err(_) => self.failed = true,
         }
         Ok(())
@@ -479,7 +310,7 @@ impl ActionBound {
         if self.failed || !legacy.is_finite() {
             return Err(uncertified());
         }
-        let (lo, hi) = self.total.bounds()?;
+        let (lo, hi) = bounds(self.total)?;
         let mut lo = lo;
         let mut hi = hi;
         if legacy < lo {
@@ -719,308 +550,6 @@ pub(crate) fn abs_diff(left: f64, right: f64) -> Result<f64, SiError> {
     Ok(magnitude)
 }
 
-#[cfg(test)]
-fn span_from_bounds(lo: f64, hi: f64) -> Result<Span, SiError> {
-    let left = Span::from_f64(lo)?;
-    let right = Span::from_f64(hi)?;
-    if lo == hi {
-        return Ok(left);
-    }
-    let exp = left.exp.max(right.exp);
-    let left = left.at_exp(exp)?;
-    let right = right.at_exp(exp)?;
-    Ok(Span {
-        lo: left.lo.min(right.lo),
-        hi: left.hi.max(right.hi),
-        exp,
-    })
-}
-
-fn union(left: Span, right: Span) -> Result<Span, SiError> {
-    let exp = left.exp.max(right.exp);
-    let left = left.at_exp(exp)?;
-    let right = right.at_exp(exp)?;
-    let lo = left.lo.min(right.lo);
-    let hi = left.hi.max(right.hi);
-    if lo > hi {
-        return Err(uncertified());
-    }
-    Ok(Span { lo, hi, exp })
-}
-
-fn mul_out(left: i128, right: i128) -> Result<(i128, i128, i32), SiError> {
-    if left == 0 || right == 0 {
-        return Ok((0, 0, 0));
-    }
-    if let Some(prod) = left.checked_mul(right) {
-        return Ok((prod, prod, 0));
-    }
-    let negative = (left < 0) ^ (right < 0);
-    let (hi, lo) = mul_u128(left.unsigned_abs(), right.unsigned_abs());
-    let bits = if hi == 0 {
-        128 - lo.leading_zeros()
-    } else {
-        256 - hi.leading_zeros()
-    };
-    let keep = 120u32;
-    let shift = bits.saturating_sub(keep);
-    let (mag, rem) = shr_u256(hi, lo, shift);
-    let mag = i128::try_from(mag).map_err(|_| uncertified())?;
-    let hi_mag = if rem {
-        mag.checked_add(1).ok_or_else(uncertified)?
-    } else {
-        mag
-    };
-    let (lo, hi) = if negative {
-        (-hi_mag, -mag)
-    } else {
-        (mag, hi_mag)
-    };
-    Ok((lo, hi, i32::try_from(shift).map_err(|_| uncertified())?))
-}
-
-fn div_out(num: i128, num_exp: i32, den: i128, den_exp: i32) -> Result<Span, SiError> {
-    if den == 0 || num_exp.checked_sub(den_exp).is_none() {
-        return Err(uncertified());
-    }
-    if num == 0 {
-        return Ok(Span::zero());
-    }
-    let negative = (num < 0) ^ (den < 0);
-    let num = num.unsigned_abs();
-    let den = den.unsigned_abs();
-    let num_bits = 128 - num.leading_zeros();
-    let den_bits = 128 - den.leading_zeros();
-    let want = 100i32;
-    let room = 256 - num_bits as i32;
-    let mut boost = want + den_bits as i32 - num_bits as i32;
-    if boost > room {
-        boost = room;
-    }
-    let (quot, rem, exp_fix) = if boost >= 0 {
-        let (quot, rem) = div_shifted(num, boost as u32, den)?;
-        (quot, rem, -boost)
-    } else {
-        let drop = (-boost) as u32;
-        let (shifted, lost) = shr_u128_sticky(num, drop);
-        let quot = shifted / den;
-        let rem = shifted % den != 0 || lost;
-        (quot, rem, -boost)
-    };
-    let mut lo = i128::try_from(quot).map_err(|_| uncertified())?;
-    let mut hi = lo;
-    if rem {
-        hi = lo.checked_add(1).ok_or_else(uncertified)?;
-    }
-    if negative {
-        let flipped = -hi;
-        hi = -lo;
-        lo = flipped;
-    }
-    Ok(Span {
-        lo,
-        hi,
-        exp: num_exp
-            .checked_sub(den_exp)
-            .and_then(|exp| exp.checked_add(exp_fix))
-            .ok_or_else(uncertified)?,
-    })
-}
-
-fn div_shifted(num: u128, shift: u32, den: u128) -> Result<(u128, bool), SiError> {
-    if shift == 0 {
-        return Ok((num / den, num % den != 0));
-    }
-    let num_bits = 128 - num.leading_zeros();
-    if num_bits + shift > 256 {
-        return Err(uncertified());
-    }
-    let (hi, lo) = if shift >= 128 {
-        (num << (shift - 128), 0u128)
-    } else {
-        (num >> (128 - shift), num << shift)
-    };
-    let (quot_hi, quot_lo, rem) = div_u256(hi, lo, den)?;
-    if quot_hi != 0 {
-        return Err(uncertified());
-    }
-    Ok((quot_lo, rem != 0))
-}
-
-fn div_u256(hi: u128, lo: u128, den: u128) -> Result<(u128, u128, u128), SiError> {
-    if den == 0 || hi >= den {
-        return Err(uncertified());
-    }
-    let mut rem = 0u128;
-    let mut quot_hi = 0u128;
-    let mut quot_lo = 0u128;
-    for index in (0..256).rev() {
-        let bit = if index >= 128 {
-            (hi >> (index - 128)) & 1
-        } else {
-            (lo >> index) & 1
-        };
-        let top = rem >> 127 == 1;
-        rem = rem << 1 | bit;
-        if top || rem >= den {
-            rem -= den;
-            if index >= 128 {
-                quot_hi |= 1 << (index - 128);
-            } else {
-                quot_lo |= 1 << index;
-            }
-        }
-    }
-    Ok((quot_hi, quot_lo, rem))
-}
-
-fn mul_u128(left: u128, right: u128) -> (u128, u128) {
-    let a0 = left & 0xffff_ffff_ffff_ffff;
-    let a1 = left >> 64;
-    let b0 = right & 0xffff_ffff_ffff_ffff;
-    let b1 = right >> 64;
-    let p00 = a0 * b0;
-    let p01 = a0 * b1;
-    let p10 = a1 * b0;
-    let p11 = a1 * b1;
-    let mid = (p00 >> 64) + (p01 & 0xffff_ffff_ffff_ffff) + (p10 & 0xffff_ffff_ffff_ffff);
-    let lo = (p00 & 0xffff_ffff_ffff_ffff) | (mid << 64);
-    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
-    (hi, lo)
-}
-
-fn shr_u256(hi: u128, lo: u128, shift: u32) -> (u128, bool) {
-    if shift == 0 {
-        return (lo, hi != 0);
-    }
-    if shift >= 256 {
-        return (0, hi != 0 || lo != 0);
-    }
-    if shift >= 128 {
-        let mag = hi >> (shift - 128);
-        let rem = (hi & ((1u128 << (shift - 128)) - 1)) != 0 || lo != 0;
-        return (mag, rem);
-    }
-    let mag = (hi << (128 - shift)) | (lo >> shift);
-    let rem = lo & ((1u128 << shift) - 1) != 0;
-    (mag, rem)
-}
-
-fn shr_u128_sticky(value: u128, shift: u32) -> (u128, bool) {
-    if shift == 0 {
-        return (value, false);
-    }
-    if shift >= 128 {
-        return (0, value != 0);
-    }
-    let rem = value & ((1u128 << shift) - 1) != 0;
-    (value >> shift, rem)
-}
-
-fn shr_floor(sig: i128, shift: u32) -> i128 {
-    if shift == 0 || sig == 0 {
-        return sig;
-    }
-    if shift >= 127 {
-        return if sig > 0 { 0 } else { -1 };
-    }
-    let unit = 1i128 << shift;
-    let quot = sig / unit;
-    if sig < 0 && sig % unit != 0 {
-        quot - 1
-    } else {
-        quot
-    }
-}
-
-fn shr_ceil(sig: i128, shift: u32) -> i128 {
-    if shift == 0 || sig == 0 {
-        return sig;
-    }
-    if shift >= 127 {
-        return if sig < 0 { 0 } else { 1 };
-    }
-    let unit = 1i128 << shift;
-    let quot = sig / unit;
-    if sig > 0 && sig % unit != 0 {
-        quot + 1
-    } else {
-        quot
-    }
-}
-
-fn shl_exact(sig: i128, shift: u32) -> Result<i128, SiError> {
-    if shift == 0 {
-        return Ok(sig);
-    }
-    if shift >= 127 {
-        return Err(uncertified());
-    }
-    // `checked_shl` only rejects a shift past the width. A bit that moves
-    // past bit 127 is a different value, so the alignment has to refuse it.
-    let shifted = sig.checked_shl(shift).ok_or_else(uncertified)?;
-    if shifted >> shift != sig {
-        return Err(uncertified());
-    }
-    Ok(shifted)
-}
-
-fn endpoint_f64(sig: i128, exp: i32, toward_pos_inf: bool) -> Result<f64, SiError> {
-    if sig == 0 {
-        return Ok(0.0);
-    }
-    let negative = sig < 0;
-    let round_mag_up = if negative {
-        !toward_pos_inf
-    } else {
-        toward_pos_inf
-    };
-    let mag = magnitude_f64(sig.unsigned_abs(), exp, round_mag_up)?;
-    if !mag.is_finite() {
-        return Err(uncertified());
-    }
-    Ok(if negative { -mag } else { mag })
-}
-
-fn magnitude_f64(mag: u128, exp: i32, round_up: bool) -> Result<f64, SiError> {
-    if mag == 0 {
-        return Ok(0.0);
-    }
-    let bits = 128 - mag.leading_zeros();
-    let exp_unbiased = exp + bits as i32 - 1;
-    if exp_unbiased > 1023 {
-        return Err(uncertified());
-    }
-    if exp_unbiased < -1022 {
-        return subnormal_f64(mag, exp, round_up);
-    }
-    let shift = bits as i32 - 53;
-    let (mant, rem) = if shift > 0 {
-        let mask = (1u128 << shift) - 1;
-        (mag >> shift, mag & mask != 0)
-    } else {
-        (mag << (-shift) as u32, false)
-    };
-    let mut mant = mant;
-    let mut exp_unbiased = exp_unbiased;
-    if rem && round_up {
-        mant += 1;
-        if mant == 1u128 << 53 {
-            mant >>= 1;
-            exp_unbiased += 1;
-        }
-    }
-    if exp_unbiased > 1023 {
-        return Err(uncertified());
-    }
-    if exp_unbiased < -1022 {
-        return subnormal_f64(mag, exp, round_up);
-    }
-    let frac = (mant as u64) & ((1u64 << 52) - 1);
-    let field = (exp_unbiased + 1023) as u64;
-    Ok(f64::from_bits((field << 52) | frac))
-}
-
 /// Refuse to certify `priced` when reporting its legacy value would pass
 /// the certification bar or the enclosure is not finite.
 #[cfg(test)]
@@ -1030,38 +559,6 @@ pub fn certify_legacy(priced: Priced) -> Result<(), SiError> {
         return Err(uncertified());
     }
     Ok(())
-}
-
-fn subnormal_f64(mag: u128, exp: i32, round_up: bool) -> Result<f64, SiError> {
-    let shift = exp + 1074;
-    let (sig, rem) = if shift >= 0 {
-        if shift >= 128 {
-            return Err(uncertified());
-        }
-        (mag << shift as u32, false)
-    } else {
-        let drop = (-shift) as u32;
-        if drop >= 128 {
-            return Ok(if round_up && mag != 0 {
-                f64::from_bits(1)
-            } else {
-                0.0
-            });
-        }
-        let mask = (1u128 << drop) - 1;
-        (mag >> drop, mag & mask != 0)
-    };
-    let mut sig = sig;
-    if rem && round_up {
-        sig += 1;
-    }
-    if sig == 0 {
-        return Ok(0.0);
-    }
-    if sig >= 1u128 << 52 {
-        return magnitude_f64(sig, -1074, false);
-    }
-    Ok(f64::from_bits(sig as u64))
 }
 
 #[cfg(test)]
@@ -1266,6 +763,73 @@ mod tests {
             summed.to_bits(),
             ((split.det_bar + split.orbit_bar) + split.roundoff_bar).to_bits()
         );
+    }
+
+    fn action_error(nodes: &[Node], legacy: f64) -> Result<f64, SiError> {
+        let mut action = ActionBound::new();
+        for node in nodes {
+            let mut density = Density::zero();
+            for (mass, velocity) in node.density {
+                density.include(mass, velocity)?;
+            }
+            action.include_node(&density, node.energy, 0.0234, node.weight, node.rate)?;
+        }
+        action.error(legacy)
+    }
+
+    struct Node {
+        density: [(f64, f64); 2],
+        energy: f64,
+        weight: f64,
+        rate: f64,
+    }
+
+    #[test]
+    fn the_error_of_a_small_action_keeps_its_bits() {
+        let node = |light, heavy, energy, weight, rate| Node {
+            density: [(1836.0, light), (29156.0, heavy)],
+            energy,
+            weight,
+            rate,
+        };
+        let nodes = [
+            node(0.013, -0.0021, 0.0123, 0.0245, 0.7),
+            node(0.31, -0.017, 0.0191, 0.049, 0.9),
+            node(-0.2, 0.04, 0.0229, 0.0245, 1.3),
+        ];
+        assert_eq!(
+            action_error(&nodes, 5.991846419318966).expect("a small action"),
+            2.0_f64.powi(-50)
+        );
+    }
+
+    #[test]
+    fn an_action_without_a_finite_enclosure_is_refused() {
+        let node = |energy, weight, rate| Node {
+            density: [(1.0, 0.5), (1.0, 0.0)],
+            energy,
+            weight,
+            rate,
+        };
+        // A zero weight does not hide the quotient by a zero rate.
+        for (energy, weight, rate, legacy) in [
+            (1.0, 1.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0),
+            (1.0, 1.0, f64::from_bits(1), 0.0),
+            (f64::MAX, 1.0, 1.0, f64::MAX),
+            (f64::MAX, 2.0, 1.0, 0.0),
+            (f64::NAN, 1.0, 1.0, 0.0),
+            (1.0, f64::INFINITY, 1.0, 0.0),
+        ] {
+            assert!(
+                matches!(
+                    action_error(&[node(energy, weight, rate)], legacy),
+                    Err(SiError::Numeric(NumericRefusal::UncertifiedRate))
+                ),
+                "energy {energy}, weight {weight}, rate {rate} got a bound"
+            );
+        }
+        assert_eq!(action_error(&[node(1.0, 0.0, 1.0)], 0.0).unwrap(), 0.0);
     }
 
     #[test]

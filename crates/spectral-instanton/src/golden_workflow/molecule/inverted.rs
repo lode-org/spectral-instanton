@@ -525,6 +525,7 @@ impl Molecule {
             wells,
             light,
             self.meeting_warning(beta),
+            self.other_wells_warning(beta),
             almost_linear,
         ];
         let warning = joined(warnings.into_iter().flatten());

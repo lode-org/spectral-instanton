@@ -2546,12 +2546,17 @@ impl Molecule {
     /// The same from all other wells of equal atoms: those that share a crossing point, and those
     /// that count as one minimum.
     fn wells_error(&self, beta: f64) -> f64 {
-        self.sharing_error(beta) + self.crossings.ln_of_wells(beta)
+        self.sharing_error(beta) + self.images_error(beta)
+    }
+
+    /// The part of it from the images of the minimum, also of those that count as other wells.
+    fn images_error(&self, beta: f64) -> f64 {
+        self.crossings.ln_of_wells(beta) + self.crossings.ln_of_other_wells(beta).0
     }
 
     /// Whether the images of the minimum can change the rate too much for a row that is `ok`.
     fn wells_may_meet(&self, beta: f64) -> bool {
-        self.crossings.ln_of_wells(beta) > WELLS_THAT_MEET
+        self.images_error(beta) > WELLS_THAT_MEET
     }
 
     /// What a row says about images of the minimum that count as the minimum itself.
@@ -2581,6 +2586,21 @@ impl Molecule {
              or with tighter limits",
             exp_certified(error)
         ))
+    }
+
+    /// What a row says about images of the minimum that count as other wells.
+    fn other_wells_warning(&self, beta: f64) -> Option<String> {
+        let (error, energy) = self.crossings.ln_of_other_wells(beta);
+        (error > WELLS_THAT_ADD).then(|| {
+            format!(
+                "a swap of equal atoms or a reflection takes the minimum to another well, {:.1} \
+                 kcal/mol higher on its harmonic surface. The rate takes the two as separate, but \
+                 they are so close that it can be wrong by a factor of up to {:.2}. The error has \
+                 {error:.2} in ln k for it",
+                energy / KCAL_MOL,
+                exp_certified(error)
+            )
+        })
     }
 
     /// The inverse temperature with the largest of these errors in a row, where it needs a warning.
@@ -4433,6 +4453,7 @@ impl Molecule {
             warnings.push(format!("{doubt} not symmetric, {error}"));
         }
         warnings.extend(self.meeting_warning(coldest));
+        warnings.extend(self.other_wells_warning(coldest));
         joined(warnings)
     }
 
@@ -11026,7 +11047,14 @@ mod tests {
         assert_eq!(count, 3);
         assert!(warning.contains("an image of the minimum is"), "{warning}");
         assert!(warning.contains("up to 3 times too large"), "{warning}");
-        assert_eq!(row(0.1), (1, None));
+        let (count, warning) = row(0.1);
+        let warning = warning.unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            warning.contains("takes the minimum to another well"),
+            "{warning}"
+        );
+        assert!(!warning.contains("times too large"), "{warning}");
     }
 
     /// The deuterium atom is on the long bond, so only the crossing where it leaves is certain. The

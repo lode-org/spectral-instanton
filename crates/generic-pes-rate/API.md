@@ -156,8 +156,9 @@ The negative curvature is kept.
 `continue_beta` repeats that refinement while the period grows.
 The solve and the rate product are cyclic block factorizations.
 A diagonal entry that would be replaced by ±1 is refused.
-The time quasimode is accepted only when its residual error lies well
-below the determinant shift, and block inertia at `±σ` finds exactly one
+When the gradient is below the tolerance, one more step with the last
+curvature is taken.
+The time quasimode is accepted only when block inertia at `±σ` finds exactly one
 eigenvalue in the exclusion window.
 `rgmin::Solver` minimizes and is not called for this saddle.
 
@@ -181,6 +182,11 @@ Atom indices and the orthorhombic cell go to the bond callback.
 transition-state theory.
 `log_k_qr` is `ln(k Q_r)` in atomic units, with `hbar = 1`.
 That call leaves `log_k_au` and `k_per_s` empty.
+
+`uncertainty` is the error bar of `log_kappa` for this number of beads: the
+rounding error and what is left of the gradient of the ring.
+The error of a finite number of beads is not in it.
+It is infinite when the reactant has a coordinate without a restoring force.
 
 `rate_from_well` divides by the harmonic reactant partition at the same
 bead count and the same `beta`.

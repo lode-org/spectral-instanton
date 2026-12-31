@@ -510,7 +510,7 @@ fn cosines_agree_with_beads(masses: [f64; 2]) {
     for (point, &temperature) in points.iter().zip(&temperatures) {
         let beta = beta_from_kelvin(temperature);
         let transverse = (2.0 * (0.5 * beta * (pes.spring / masses[1]).sqrt()).sinh()).ln();
-        let mut shift = 0.0_f64;
+        let mut rounding = 0.0_f64;
         let rings: Vec<f64> = [64, 128, 256]
             .into_iter()
             .map(|beads| {
@@ -521,7 +521,7 @@ fn cosines_agree_with_beads(masses: [f64; 2]) {
                 continue_beta(&mut ring, &mut pes, &[], beta, 1.0e-9).expect("ring");
                 let report = barrier_factor(&ring, &mut pes, 1.0, Jacobian::SqrtS0OverTwoPi)
                     .expect("ring rate");
-                shift = shift.max(report.shift_error_bound);
+                rounding = rounding.max(report.uncertainty);
                 report.log_kappa + transverse
             })
             .collect();
@@ -534,7 +534,7 @@ fn cosines_agree_with_beads(masses: [f64; 2]) {
             .log_kappa
             .unwrap_or_else(|| panic!("{temperature} K: {:?}", point.error));
         let bar = point.uncertainty.expect("bar");
-        let ring_bar = (twice - once[1]).abs() + shift;
+        let ring_bar = (twice - once[1]).abs() + rounding;
         println!(
             "curved {temperature:.1} K: cosines {value:.9} bar {bar:.1e}, beads {rings:?} -> {twice:.9} bar {ring_bar:.1e}"
         );
@@ -810,4 +810,63 @@ fn a_long_rest_in_two_equal_wells_widens_the_bar_and_is_then_refused() {
         matches!(lost.error, Some(GenericPesError::Solver(_))),
         "{lost:?}"
     );
+}
+
+/// The error of a ring falls with the square of the number of beads, but the
+/// entries of its matrix grow with it. A ring of many beads has to keep the
+/// rate, and its bar has to cover the distance.
+#[test]
+fn a_ring_of_many_beads_is_inside_its_own_bar() {
+    let omega = 2.0_f64.sqrt();
+    for masses in [[1.0, 1.0], [1.0, 4.0]] {
+        let mut pes = Curved {
+            spring: 3.0,
+            bend: 0.45,
+        };
+        let station = |x: f64, y: f64| Station {
+            x: vec![x, y],
+            masses: masses.to_vec(),
+        };
+        let saddle = station(0.0, pes.bend);
+        for ratio in [1.3, 2.5] {
+            let temperature = crossover_temperature(omega) / ratio;
+            let beta = beta_from_kelvin(temperature);
+            let points = rate(
+                &mut pes,
+                &saddle,
+                &[station(-14.0, 0.0)],
+                &[temperature],
+                RigidFrame::Internal,
+            )
+            .expect("rate");
+            let cosines = points[0].log_kappa.expect("cosine rate");
+            let transverse = (2.0 * (0.5 * beta * (pes.spring / masses[1]).sqrt()).sinh()).ln();
+            let mut ring_rate = |beads: usize| {
+                let start = 1.3 * 2.0 * PI / omega;
+                let mut ring =
+                    cosine_warm_start(&saddle.x, &[1.0, 0.0], 0.9, start, beads, &saddle.masses);
+                refine_index1(&mut ring, &mut pes, &[], 1.0e-9).expect("first ring");
+                continue_beta(&mut ring, &mut pes, &[], beta, 1.0e-9).expect("ring");
+                let report = barrier_factor(&ring, &mut pes, 1.0, Jacobian::SqrtS0OverTwoPi)
+                    .expect("ring rate");
+                (report.log_kappa + transverse, report.uncertainty)
+            };
+            // value(P) = limit + a P^-2 + b P^-4 through three smaller rings.
+            let [coarse, middle, fine] = [192, 384, 768].map(|beads| ring_rate(beads).0);
+            let once = [(4.0 * middle - coarse) / 3.0, (4.0 * fine - middle) / 3.0];
+            let limit = (16.0 * once[1] - once[0]) / 15.0;
+            let fourth = (once[0] - limit) * 192.0_f64.powi(4) / -0.25;
+            let second = (coarse - limit) * 192.0_f64.powi(2) - fourth / 192.0_f64.powi(2);
+            for beads in [256, 1024, 2048, 4096] {
+                let (value, bar) = ring_rate(beads);
+                let p2 = (beads as f64).powi(-2);
+                let distance = value - (second * p2 + fourth * p2 * p2) - cosines;
+                println!(
+                    "masses {masses:?} T_c/T {ratio} beads {beads}: {distance:.1e} bar {bar:.1e}"
+                );
+                assert!(distance.abs() <= bar + points[0].uncertainty.expect("bar"));
+                assert!(bar < 1.0e-5, "{bar:.1e}");
+            }
+        }
+    }
 }

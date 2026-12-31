@@ -5,10 +5,12 @@
 //! harmonic ring polymer at the reactant minimum. The cosine spectral Hill
 //! determinant is not used here.
 
+use crate::block_score::{score_blocks, BlockScore};
 use crate::instanton::require_morse_index;
 use crate::pes::Pes;
-use crate::ring::{fluctuation, global_translations, time_shift_vector, Ring};
+use crate::ring::{global_translations, max_abs, time_shift_vector, Ring};
 use crate::GenericPesError;
+use rgmin::vecops::nrm2_slice;
 
 // DALTON_IN_ELECTRON_MASSES and ATOMIC_UNIT_OF_TIME_S are not exported by rgpot.
 pub const AU_TIME_S: f64 = 2.4188843265857e-17;
@@ -58,11 +60,12 @@ pub struct RateReport {
     pub time_residual: f64,
     /// Residual-derived `|λ−ρ|` bound under the inertia gap.
     pub eigen_error_bound: f64,
-    /// Certified `|log det' − log det'(M+τI)|` bound, at most `1e-4`.
-    pub shift_error_bound: f64,
+    /// Error bar of `log_kappa` for this number of beads: the rounding of the
+    /// determinants, and what is left of the gradient of the ring. The error of
+    /// a finite number of beads is not in it.
+    pub uncertainty: f64,
     /// Lower bound on the kept spectral gap, from inertia at `±σ`.
     pub certified_gap: f64,
-    pub tau: f64,
     pub jacobian: Jacobian,
     pub turning: Option<f64>,
 }
@@ -117,6 +120,61 @@ fn richardson_prefactor(log_abs_kept: f64, n_kept: usize, beta_n: f64, s0: f64) 
         - 0.5 * log_abs_kept
 }
 
+/// The gradient of the action in the coordinates `√m x`, over `β_N`: what the
+/// ring matrix takes to the step away from the stationary ring.
+fn weighted_force(ring: &Ring, gradient: &[f64]) -> Vec<f64> {
+    gradient
+        .iter()
+        .zip(ring.masses.iter().cycle())
+        .map(|(g, m)| g / (m.sqrt() * ring.beta_n()))
+        .collect()
+}
+
+/// Error bar of `ln κ` at a ring of beads: half the rounding of `ln det'`, and
+/// the change of `½ ln S0 − ½ ln det'` on the way `δ` to the stationary ring.
+/// The action itself changes only in second order.
+///
+/// `ln det'` changes by at most `‖δH‖ Σ 1/|λ|`. How fast the curvature `H`
+/// changes with the coordinates is taken from pairs of neighbor beads.
+fn uncertainty(ring: &Ring, diag: &[Vec<f64>], scored: &BlockScore) -> f64 {
+    let n = ring.dof;
+    let roots: Vec<f64> = ring.masses.iter().map(|m| m.sqrt()).collect();
+    let pairs: Vec<(f64, f64)> = (0..ring.beads)
+        .map(|bead| {
+            let next = (bead + 1) % ring.beads;
+            let path: Vec<f64> = (0..n)
+                .map(|a| roots[a] * (ring.x[ring.index(next, a)] - ring.x[ring.index(bead, a)]))
+                .collect();
+            let curvature: Vec<f64> = diag[next]
+                .iter()
+                .zip(&diag[bead])
+                .map(|(a, b)| a - b)
+                .collect();
+            (nrm2_slice(&path), nrm2_slice(&curvature))
+        })
+        .collect();
+    // Near a turning point the beads are too close for a quotient.
+    let longest = pairs.iter().fold(0.0_f64, |l, pair| l.max(pair.0));
+    let slope = pairs
+        .iter()
+        .filter(|pair| pair.0 > 0.01 * longest)
+        .fold(0.0_f64, |s, pair| s.max(pair.1 / pair.0));
+    let farthest = scored
+        .offset
+        .chunks_exact(n)
+        .fold(0.0_f64, |f, bead| f.max(nrm2_slice(bead)));
+    let mut stationary = ring.clone();
+    for (x, (step, root)) in stationary
+        .x
+        .iter_mut()
+        .zip(scored.offset.iter().zip(roots.iter().cycle()))
+    {
+        *x += step / root;
+    }
+    let kinetic = (stationary.kinetic_s0() / ring.kinetic_s0()).ln().abs();
+    0.5 * (scored.log_det_error_bound + slope * farthest * scored.response + kinetic)
+}
+
 /// Barrier-relative finite-bead factor, the bead analogue of a transmission ratio.
 ///
 /// `v_barrier` is subtracted inside the action. There is no reactant well.
@@ -126,7 +184,8 @@ pub fn barrier_factor<P: Pes>(
     v_barrier: f64,
     jacobian: Jacobian,
 ) -> Result<RateReport, GenericPesError> {
-    let gmax = crate::ring::max_abs(&ring.gradient(pes));
+    let gradient = ring.gradient(pes);
+    let gmax = max_abs(&gradient);
     if gmax > 1e-6 {
         return Err(GenericPesError::NotStationary { grad_norm: gmax });
     }
@@ -134,7 +193,8 @@ pub fn barrier_factor<P: Pes>(
     let s0 = ring.kinetic_s0();
     let (diag, spring) = ring.dynamical_matrix(pes);
     let time = time_shift_vector(ring);
-    let fluct = fluctuation(&diag, ring.dof, spring, &[], Some(&time))?;
+    let force = weighted_force(ring, &gradient);
+    let fluct = score_blocks(&diag, ring.dof, spring, &[], Some(&time), Some(&force))?;
     require_morse_index(1, fluct.n_negative_kept)?;
     let n_tot = ring.beads * ring.dof;
     let n_kept = n_tot - fluct.n_removed;
@@ -152,7 +212,15 @@ pub fn barrier_factor<P: Pes>(
         - ring.beta * v_barrier;
     let _ = jacobian;
     Ok(finish_kappa(
-        ring, action, s0, log_kappa, log_k_qr, gmax, &fluct, None,
+        ring,
+        action,
+        s0,
+        log_kappa,
+        log_k_qr,
+        gmax,
+        &fluct,
+        uncertainty(ring, &diag, &fluct),
+        None,
     ))
 }
 
@@ -175,7 +243,8 @@ pub fn rate_from_well<P: Pes>(
             "reactant and instanton must share P and beta".into(),
         ));
     }
-    let gmax = crate::ring::max_abs(&instanton.projected_gradient(pes, translations_instanton));
+    let gradient = instanton.projected_gradient(pes, translations_instanton);
+    let gmax = max_abs(&gradient);
     if gmax > 1e-6 {
         return Err(GenericPesError::NotStationary { grad_norm: gmax });
     }
@@ -184,16 +253,24 @@ pub fn rate_from_well<P: Pes>(
     let s0 = instanton.kinetic_s0();
     let (diag_i, spring_i) = instanton.dynamical_matrix(pes);
     let time = time_shift_vector(instanton);
-    let fluct_i = fluctuation(
+    let fluct_i = score_blocks(
         &diag_i,
         instanton.dof,
         spring_i,
         translations_instanton,
         Some(&time),
+        Some(&weighted_force(instanton, &gradient)),
     )?;
     require_morse_index(1, fluct_i.n_negative_kept)?;
     let (diag_r, spring_r) = reactant.dynamical_matrix(pes);
-    let fluct_r = fluctuation(&diag_r, reactant.dof, spring_r, translations_reactant, None)?;
+    let fluct_r = score_blocks(
+        &diag_r,
+        reactant.dof,
+        spring_r,
+        translations_reactant,
+        None,
+        None,
+    )?;
     require_morse_index(0, fluct_r.n_negative_kept)?;
     let n_tot = instanton.beads * instanton.dof;
     let kept_i = n_tot - fluct_i.n_removed;
@@ -228,6 +305,7 @@ pub fn rate_from_well<P: Pes>(
         log_k_au,
         gmax,
         &fluct_i,
+        uncertainty(instanton, &diag_i, &fluct_i) + 0.5 * fluct_r.log_det_error_bound,
         turning,
     ))
 }
@@ -239,7 +317,8 @@ fn finish_kappa(
     log_kappa: f64,
     log_k_qr: f64,
     stationarity: f64,
-    fluct: &crate::ring::Fluctuation,
+    fluct: &BlockScore,
+    uncertainty: f64,
     turning: Option<f64>,
 ) -> RateReport {
     RateReport {
@@ -260,9 +339,8 @@ fn finish_kappa(
         time_overlap: fluct.time_overlap,
         time_residual: fluct.time_residual,
         eigen_error_bound: fluct.eigen_error_bound,
-        shift_error_bound: fluct.shift_error_bound,
+        uncertainty,
         certified_gap: fluct.certified_gap,
-        tau: fluct.tau,
         jacobian: Jacobian::SqrtS0OverTwoPi,
         turning,
     }
@@ -276,7 +354,8 @@ fn finish_rate(
     log_k_qr: f64,
     log_k_au: f64,
     stationarity: f64,
-    fluct: &crate::ring::Fluctuation,
+    fluct: &BlockScore,
+    uncertainty: f64,
     turning: Option<f64>,
 ) -> RateReport {
     let log_k_per_s = log_k_au - AU_TIME_S.ln();
@@ -298,9 +377,8 @@ fn finish_rate(
         time_overlap: fluct.time_overlap,
         time_residual: fluct.time_residual,
         eigen_error_bound: fluct.eigen_error_bound,
-        shift_error_bound: fluct.shift_error_bound,
+        uncertainty,
         certified_gap: fluct.certified_gap,
-        tau: fluct.tau,
         jacobian: Jacobian::SqrtS0OverTwoPi,
         turning,
     }

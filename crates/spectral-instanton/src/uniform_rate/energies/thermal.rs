@@ -93,9 +93,9 @@ fn part_above(at: f64, here: &Tilt, level_at: f64, level: &Tilt) -> Result<f64, 
 }
 
 impl Threshold {
-    fn ln_thermal(&self, ratio: f64, ln_kappa: f64) -> Result<f64, SiError> {
+    fn ln_thermal(&self, source: &Source, way: usize, ratio: f64) -> Result<f64, SiError> {
         let beta = ratio * self.beta_c;
-        Ok(self.ln_harmonic(beta)? + ln_kappa - beta.ln())
+        Ok(self.ln_harmonic(beta)? + source.ln_kappa(way, ratio)? - beta.ln())
     }
 
     /// Past the coldest temperature of `source` the mean energy goes on falling as it
@@ -117,20 +117,9 @@ impl Threshold {
         } else {
             ratio.max(1.0 + 2.0 * STEP)
         };
-        self.tilt_about(middle, ratio, |at| source.ln_kappa(way, at))
-    }
-
-    /// From five points of the rate `ln_kappa` about `middle`.
-    fn tilt_about(
-        &self,
-        middle: f64,
-        ratio: f64,
-        ln_kappa: impl Fn(f64) -> Result<f64, SiError>,
-    ) -> Result<Tilt, SiError> {
-        let ln_thermal = |at: f64| self.ln_thermal(at, ln_kappa(at)?);
         let mut at = [0.0; 5];
         for (i, value) in at.iter_mut().enumerate() {
-            *value = ln_thermal(middle + (i as f64 - 2.0) * STEP)?;
+            *value = self.ln_thermal(source, way, middle + (i as f64 - 2.0) * STEP)?;
         }
         let [a, b, c, d, e] = at;
         let [first, second, third, fourth] = [
@@ -141,7 +130,7 @@ impl Threshold {
         ];
         let away = ratio - middle;
         Ok(Tilt {
-            ln: ln_thermal(ratio)?,
+            ln: self.ln_thermal(source, way, ratio)?,
             slopes: [
                 first + away * (second + away * (0.5 * third + away * fourth / 6.0)),
                 second + away * (third + 0.5 * away * fourth),
@@ -153,20 +142,8 @@ impl Threshold {
 
     /// Mean energy above the level of the rate of `source` and its spread.
     pub fn of_source(&self, source: &Source, ratio: f64) -> Result<[f64; 2], SiError> {
-        self.moments_of(&self.tilt(source, 0, ratio)?)
-    }
-
-    /// The same for a rate `ln_kappa` that is known from `ratio` on to the cold.
-    pub fn of_colder(
-        &self,
-        ratio: f64,
-        ln_kappa: impl Fn(f64) -> Result<f64, SiError>,
-    ) -> Result<[f64; 2], SiError> {
-        self.moments_of(&self.tilt_about(ratio + 2.0 * STEP, ratio, ln_kappa)?)
-    }
-
-    fn moments_of(&self, tilt: &Tilt) -> Result<[f64; 2], SiError> {
-        Ok([tilt.mean(), tilt.variance()?.sqrt()].map(|energy| energy / self.beta_c))
+        let here = self.tilt(source, 0, ratio)?;
+        Ok([here.mean(), here.variance()?.sqrt()].map(|energy| energy / self.beta_c))
     }
 
     /// `β₀/β_c`, where the mean energy is the level.
@@ -250,7 +227,7 @@ impl Threshold {
                 Ok((other, _)) => (other - above).abs().max(above.abs()),
                 Err(_) => above.abs(),
             };
-            if way == Source::FLAT {
+            if Some(way) == source.flat() {
                 flat = apart;
             } else {
                 change = change.max(apart);

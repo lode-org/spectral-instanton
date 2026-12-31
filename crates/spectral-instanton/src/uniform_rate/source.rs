@@ -9,6 +9,7 @@
 use super::straight::StraightFamily;
 use super::{derivative, fit_polynomial, horner, CrossoverFamily, Shape};
 use crate::bend::RestIntegral;
+use crate::bend_average::BendPath;
 use crate::cold::ColdSystem;
 use crate::error::SiError;
 use crate::pes::Pes;
@@ -18,6 +19,9 @@ use crate::pes::Pes;
 const BENDS_AT: [f64; 4] = [0.85, 1.03, 1.21, 1.4];
 /// Fewest of them that carry the change with the temperature.
 const LEAST_BENDS: usize = 3;
+/// `β/β_c` at which an average over the bend is taken, for the same reason. Such a rate
+/// is recommended between the first and the last one.
+const AVERAGES_AT: [f64; 4] = [1.0, 1.07, 1.15, CrossoverFamily::OWN_ORBIT_FROM];
 
 /// The bend at the saddle at each temperature of [`BENDS_AT`], up to the coldest one
 /// at which it has an integral.
@@ -28,8 +32,11 @@ pub(crate) struct RestBends(Vec<(f64, RestIntegral)>);
 #[derive(Clone, Debug)]
 pub(crate) struct Source {
     /// The value, then the same with a flat barrier above the crossover, then one for
-    /// each orbit left out.
+    /// each orbit left out. For an average over the bend see [`Self::of_average`].
     ways: Vec<Way>,
+    /// The one of them with a flat barrier above the crossover. What it changes is no
+    /// error of the orbits and adds to theirs.
+    flat: Option<usize>,
     /// See [`Shape::near`]. It is that of the row at every temperature, because a
     /// change of the form is no change of the energies. That holds for the way over to
     /// the form of an orbit alone too, which is therefore left out.
@@ -41,7 +48,7 @@ pub(crate) struct Source {
 struct Way {
     shape: Shape,
     /// The integral over the bend as a polynomial in `β/β_c - 1`, and the range that it
-    /// was fitted in.
+    /// was fitted in. For an average over the bend it has the modes across too.
     bend: Option<(Vec<f64>, [f64; 2])>,
 }
 
@@ -105,9 +112,6 @@ impl RestBends {
 }
 
 impl Source {
-    /// The one of [`Self::ways`] with a flat barrier above the crossover.
-    pub const FLAT: usize = 1;
-
     /// The rate of `family` around `ratio`, with the modes across the path harmonic.
     pub fn of(family: &CrossoverFamily, ratio: f64) -> Result<Self, SiError> {
         let near = family.near(ratio)?;
@@ -119,12 +123,49 @@ impl Source {
                 .chain(family.dropped.iter().cloned())
                 .map(|shape| Way { shape, bend: None })
                 .collect(),
+            flat: Some(1),
             share,
             coldest: if share == 1.0 {
                 farthest
             } else {
                 farthest.min(CrossoverFamily::REPEATED_FROM)
             },
+        })
+    }
+
+    /// The rate averaged over the bend of `path`: that of the straight molecule along one
+    /// coordinate, times a polynomial for the bend and the modes across. The other ways
+    /// are those of [`BendPath::readings`].
+    pub fn of_average(path: &BendPath, beta_c: f64) -> Result<Self, SiError> {
+        let shape = Shape {
+            ln_a: vec![path.ln_a()],
+            h: vec![0.0],
+            flat: false,
+        };
+        let coldest = AVERAGES_AT[AVERAGES_AT.len() - 1];
+        let mut found = [const { Vec::new() }; BendPath::MANNERS];
+        for at in AVERAGES_AT {
+            let alone = shape.near(at, 1.0)?;
+            let readings = path.readings(at * beta_c, coldest * beta_c)?;
+            for (values, ln_kappa) in found.iter_mut().zip(readings) {
+                values.push((at - 1.0, ln_kappa - alone));
+            }
+        }
+        let range = [AVERAGES_AT[0] - 1.0, coldest - 1.0];
+        let ways = (found.iter())
+            .map(|values| {
+                let bend = fit_polynomial(values.len() - 1, values, &[])?;
+                Ok(Way {
+                    shape: shape.clone(),
+                    bend: Some((bend, range)),
+                })
+            })
+            .collect::<Result<_, SiError>>()?;
+        Ok(Self {
+            ways,
+            flat: None,
+            share: 1.0,
+            coldest,
         })
     }
 
@@ -167,6 +208,11 @@ impl Source {
         Ok(self)
     }
 
+    /// The way with a flat barrier above the crossover.
+    pub fn flat(&self) -> Option<usize> {
+        self.flat
+    }
+
     /// Largest `β/β_c` it can answer for.
     pub fn coldest(&self) -> f64 {
         self.coldest
@@ -193,8 +239,16 @@ impl Source {
         };
         Self {
             ways: vec![Way { shape, bend: None }],
+            flat: None,
             share: 1.0,
             coldest: 2.0,
         }
+    }
+
+    /// The same with a second way that says the same and counts as `flat` says.
+    #[cfg(test)]
+    pub fn read_twice(mut self, flat: Option<usize>) -> Self {
+        self.ways.push(self.ways[0].clone());
+        Self { flat, ..self }
     }
 }

@@ -95,7 +95,8 @@ fn an_averaged_rate_from_the_level_up_stays_the_averaged_one() {
 }
 
 #[test]
-fn an_averaged_rate_that_keeps_energies_below_a_given_level_is_uncertain() {
+fn a_rate_that_keeps_energies_below_a_given_level_is_uncertain() {
+    const REASON: &str = "the saddle lies too low";
     let left = |change: fn(&mut RateRecord, &mut LevelSummary), plain: Option<[f64; 2]>| {
         let mut row = row(0.2);
         row.status = "ok";
@@ -103,40 +104,65 @@ fn an_averaged_rate_that_keeps_energies_below_a_given_level_is_uncertain() {
             temperature_ratio: 0.9,
             ..Default::default()
         });
-        row.recommended.as_mut().expect("rate").formula = Formula::BendAveraged;
         let mut summary = LevelSummary::default();
         change(&mut row, &mut summary);
-        leave(&mut row, &mut summary, plain, AVERAGED);
-        let best = row.recommended.as_ref().expect("rate");
-        assert_eq!(best.ln_kappa, 80.0);
+        leave(&mut row, &mut summary, plain, REASON);
+        if let Some(best) = &row.recommended {
+            assert_eq!(best.ln_kappa, 80.0);
+        }
         (row.status, row.warning.unwrap_or_default())
     };
     let near = Some([2.0e-3, 1.0e-3]);
     let far = Some([3.5e-3, 1.0e-3]);
-    for energies in [near, None] {
-        let (status, warning) = left(|_, _| {}, energies);
-        assert_eq!(status, UNCERTAIN);
-        assert!(
-            warning.starts_with("this rate is uncertain: energies below the lowest level")
-                && warning.contains(AVERAGED),
-            "{warning}"
-        );
-        let named = warning.contains("The mean energy of the averaged rate lies 439 cm^-1 above");
-        assert_eq!(named, energies.is_some(), "{warning}");
+    type Change = fn(&mut RateRecord, &mut LevelSummary);
+    let plain: Change = |_, _| {};
+    let averaged: Change = |row, _| of(row, Formula::BendAveraged);
+    let rotation: Change = |row, _| of(row, Formula::RotationIntegrated);
+    for (kind, name) in [
+        (plain, "plain"),
+        (averaged, "averaged"),
+        (rotation, "plain"),
+    ] {
+        for energies in [near, None] {
+            let (status, warning) = left(kind, energies);
+            assert_eq!(status, UNCERTAIN);
+            assert!(
+                warning.starts_with("this rate is uncertain: energies below the lowest level")
+                    && warning.contains(REASON),
+                "{warning}"
+            );
+            let mean = format!("The mean energy of the {name} rate lies 439 cm^-1 above");
+            assert_eq!(warning.contains(&mean), energies.is_some(), "{warning}");
+        }
+        assert_eq!(left(kind, far), ("ok", String::new()));
     }
-    assert_eq!(left(|_, _| {}, far), ("ok", String::new()));
     let unsure = left(|_, level| level.level_bar_hartree = 1.0e-3, far);
     assert_eq!(unsure.0, UNCERTAIN);
     let limited = left(|row, _| row.status = "noise-limited", near);
     assert_eq!(limited.0, "noise-limited");
-    // The bar has an estimate for the end of a path, and other rates are cut.
+    // The bar has an estimate for the end of a path.
     let of_path = left(|_, level| level.from_path = true, near);
     assert!(of_path.0 == "ok" && of_path.1.starts_with("energies below"));
-    let plain = |row: &mut RateRecord, _: &mut LevelSummary| {
-        row.recommended.as_mut().expect("rate").formula = Formula::Plain;
+    let no_rate = left(|row, _| row.recommended = None, near);
+    assert!(no_rate.0 == "ok" && no_rate.1.starts_with("energies below"));
+}
+
+fn of(row: &mut RateRecord, formula: Formula) {
+    row.recommended.as_mut().expect("rate").formula = formula;
+}
+
+/// The averaged rate has its energies only against the level of the reactants.
+#[test]
+fn an_averaged_rate_is_cut_at_the_reactants_and_not_at_the_end_of_a_path() {
+    let mut row = row(0.2);
+    of(&mut row, Formula::BendAveraged);
+    let reactants = Level::of_reactants(0.0, 0.0);
+    assert_eq!(Behind::of(&row, reactants).uniform, Ok(false));
+    let path = Level {
+        free_rotations: Some(1.0),
+        ..reactants
     };
-    let of_plain = left(plain, near);
-    assert!(of_plain.0 == "ok" && of_plain.1.starts_with("energies below"));
+    assert_eq!(Behind::of(&row, path).uniform, Err(OTHER_MODE));
 }
 
 #[test]

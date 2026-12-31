@@ -26,7 +26,7 @@ use crate::rotation::angle_slope;
 use crate::uniform_rate::straight::{may_be_soft, OverBend, SoftBend, StraightFamily};
 use crate::uniform_rate::{
     crossover_beta_of, growth_at_a_meeting, growth_beside_a_corner, known_saddle, RestBends,
-    SolvedOrbit, Source, Threshold,
+    SolvedOrbit, Source,
 };
 use crate::{
     cold_ln_kappa_with_options, ColdOptions, ColdRate, ColdSystem, CrossoverFamily, CrossoverRate,
@@ -93,21 +93,11 @@ pub(super) struct Families {
     bends: [Option<Result<RestBends, String>>; 2],
     /// The bend that the rate next to the crossover is averaged over.
     average: Option<BendPath>,
+    /// That rate over the temperature.
+    averaged: Option<Result<Source, String>>,
 }
 
 impl Families {
-    /// Mean energy above the level of `threshold` and its spread for the rate averaged
-    /// over the bend. `ratio` is the `β/β_c` of the row.
-    pub fn of_average(&self, threshold: &Threshold, ratio: f64) -> Result<[f64; 2], SiError> {
-        let path = (self.average.as_ref())
-            .ok_or_else(|| SiError::runtime("the row has no rate averaged over the bend"))?;
-        // The warmest row is the end of the path, which rounding must not pass.
-        threshold.of_colder(ratio, |at| {
-            let beta = (at * threshold.beta_c).max(path.warmest());
-            Ok(path.ln_kappa(beta)?.ln_kappa)
-        })
-    }
-
     /// The rate of `row` as a function of the temperature. `ratio` is its `β/β_c`. The
     /// orbits that no row has needed so far are solved here, so the other temperatures
     /// of the input change nothing.
@@ -119,6 +109,15 @@ impl Families {
         row: &RateRecord,
         ratio: f64,
     ) -> Result<(Source, Vec<f64>), SiError> {
+        if let (true, Some(path)) = (is_averaged(row), &self.average) {
+            let averaged = self.averaged.get_or_insert_with(|| {
+                crossover_beta_of(&self.modes)
+                    .and_then(|beta_c| Source::of_average(path, beta_c))
+                    .map_err(|error| error.to_string())
+            });
+            let source = averaged.clone().map_err(SiError::runtime)?;
+            return Ok((source, Vec::new()));
+        }
         let of = |family: &CrossoverFamily| -> Result<(Source, Vec<f64>), SiError> {
             let orbits = family.orbits.iter().map(|orbit| orbit.ratio).collect();
             Ok((Source::of(family, ratio)?, orbits))
@@ -1174,6 +1173,7 @@ pub(super) fn add_uniform<P: Pes>(
         straight: straight.map(|(straight, _)| straight),
         bends: [None, None],
         average: average.ok().flatten(),
+        averaged: None,
     });
     summary.wall_seconds = started.elapsed().as_secs_f64();
     report.crossover = Some(summary);

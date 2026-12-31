@@ -117,32 +117,6 @@ fn a_barrier_on_a_level_loses_what_lies_below_on_both_sides_of_the_crossover() {
     }
 }
 
-#[test]
-fn colder_temperatures_alone_give_the_mean_energy_and_the_spread() {
-    let threshold = Threshold {
-        beta_c: 1.0,
-        barrier: 9.0,
-        frequencies: vec![0.7],
-        half_rotations: 1.5,
-    };
-    let source = Source::of_one_coordinate(vec![f64::ln(60.0)]);
-    for ratio in [1.03, 1.1, 1.2] {
-        let both = threshold.of_source(&source, ratio).expect("both sides");
-        let colder = threshold
-            .of_colder(ratio, |at| {
-                assert!(at > ratio - 1.0e-12, "{at} is warmer than {ratio}");
-                source.ln_kappa(0, at)
-            })
-            .expect("one side");
-        for (one, other) in colder.iter().zip(&both) {
-            assert!(
-                (one / other - 1.0).abs() < 1.0e-3,
-                "{ratio}: {colder:?} {both:?}"
-            );
-        }
-    }
-}
-
 /// The orbits end at twice `β_c`, and there the mean energy is still above the level.
 #[test]
 fn a_level_past_the_coldest_orbit_is_reached_as_a_normal_distribution_falls() {
@@ -169,6 +143,16 @@ fn a_level_past_the_coldest_orbit_is_reached_as_a_normal_distribution_falls() {
         "{cold:?} {exact}"
     );
     assert!(cold.rest.orbits >= -cold.shift, "{cold:?}");
+
+    // A second reading of the same orbits knows no less than the first, and a flat
+    // barrier is an error of its own.
+    let with = |flat| {
+        let source = source.clone().read_twice(flat);
+        let energies = threshold.energies_of_source(&source, 1.6, None);
+        energies.expect("energies").rest.orbits
+    };
+    assert_eq!(with(None), cold.rest.orbits);
+    assert!((with(Some(1)) - cold.rest.orbits + cold.shift).abs() < 1.0e-12);
 }
 
 #[test]

@@ -761,11 +761,6 @@ impl BendPath {
         beta * self.straight <= REACH
     }
 
-    /// `1/kT` of the warmest temperature that the path is for.
-    pub fn warmest(&self) -> f64 {
-        self.warmest
-    }
-
     /// The points that a path for `beta` alone would have, and whether they reach [`TOP`].
     fn needed(&self, beta: f64) -> Result<(&[Held], bool), SiError> {
         if beta < self.warmest {
@@ -803,7 +798,46 @@ impl BendPath {
         beta: f64,
         rate: impl Fn(HeldBarrier) -> Result<f64, SiError>,
     ) -> Result<BendAverage, SiError> {
-        let (path, complete) = self.needed(beta)?;
+        let [[ln_kappa, inverse, tail], others @ ..] =
+            self.in_each_manner(self.needed(beta)?, beta, rate)?;
+        let [smearing, sparse, narrow] = others.map(|[other, ..]| (other - ln_kappa).abs());
+        let ratio = beta * self.points[0].omega / (2.0 * PI);
+        Ok(BendAverage {
+            ln_kappa,
+            next_order: NEXT_ORDER * inverse * ratio.min(1.0),
+            smearing,
+            path: sparse + narrow + tail,
+            skew: self.skew.map_or(0.0, |angle| {
+                REAL_TIME * ((SKEWS[1] - angle) / (SKEWS[1] - SKEWS[0])).clamp(0.0, 1.0)
+            }),
+        })
+    }
+
+    /// `ln κ` at `beta` in each manner of [`Self::in_each_manner`], from the points that
+    /// `coldest` needs, so that `beta` can be warmer than the path is for.
+    pub fn readings(&self, beta: f64, coldest: f64) -> Result<[f64; Self::MANNERS], SiError> {
+        let rate = |barrier: HeldBarrier| {
+            quartic_ln_kappa(beta * barrier.omega / (2.0 * PI), barrier.ln_a, barrier.h)
+        };
+        let found = self.in_each_manner(self.needed(coldest)?, beta, rate)?;
+        Ok(found.map(|[ln_kappa, ..]| ln_kappa))
+    }
+
+    /// `ln A` of the barrier of the straight molecule.
+    pub fn ln_a(&self) -> f64 {
+        -self.points[0].inverse().ln()
+    }
+
+    pub const MANNERS: usize = 4;
+
+    /// [`Self::integrate`] as it is, without the smearing, with every second point and
+    /// with narrower barriers.
+    fn in_each_manner(
+        &self,
+        (path, complete): (&[Held], bool),
+        beta: f64,
+        rate: impl Fn(HeldBarrier) -> Result<f64, SiError>,
+    ) -> Result<[[f64; 3]; Self::MANNERS], SiError> {
         let mut held = path.len();
         for widest in [WIDEST_BARRIER, NARROWER] {
             let least = self.least(widest)?;
@@ -821,29 +855,19 @@ impl BendPath {
             ..FULL
         };
         let path = &path[..held];
-        let [ln_kappa, inverse, tail] = self.integrate(path, beta, &rate, full)?;
-        let change = |manner: Manner| -> Result<f64, SiError> {
-            Ok((self.integrate(path, beta, &rate, manner)?[0] - ln_kappa).abs())
-        };
-        let smearing = change(Manner {
-            smeared: false,
-            ..full
-        })?;
-        let sparse = change(Manner { stride: 2, ..full })?;
-        let narrow = change(Manner {
-            widest: NARROWER,
-            ..full
-        })?;
-        let ratio = beta * self.points[0].omega / (2.0 * PI);
-        Ok(BendAverage {
-            ln_kappa,
-            next_order: NEXT_ORDER * inverse * ratio.min(1.0),
-            smearing,
-            path: sparse + narrow + tail,
-            skew: self.skew.map_or(0.0, |angle| {
-                REAL_TIME * ((SKEWS[1] - angle) / (SKEWS[1] - SKEWS[0])).clamp(0.0, 1.0)
-            }),
-        })
+        let integral = |manner: Manner| self.integrate(path, beta, &rate, manner);
+        Ok([
+            integral(full)?,
+            integral(Manner {
+                smeared: false,
+                ..full
+            })?,
+            integral(Manner { stride: 2, ..full })?,
+            integral(Manner {
+                widest: NARROWER,
+                ..full
+            })?,
+        ])
     }
 
     /// Least `1/A` of a point for barriers up to `e^widest` times as wide in `A` as
@@ -1191,6 +1215,7 @@ mod tests {
     use crate::cbe::saddle_modes;
     use crate::cold::leave::Row;
     use crate::pes::PesDeriv;
+    use crate::uniform_rate::Source;
     use crate::KB_DEFAULT;
 
     fn masses(atoms: &[f64]) -> Vec<f64> {
@@ -1409,6 +1434,50 @@ mod tests {
             assert_eq!(places(needed), places(&alone.points));
         }
         assert!(warm.ln_kappa(beta(200.0)).is_err());
+        Ok(())
+    }
+
+    /// Its values at fixed temperatures hold the average between them, warmer than the
+    /// path is for and whatever the path is for.
+    #[test]
+    fn the_average_over_the_temperature_follows_the_path() -> Result<(), SiError> {
+        let masses = masses(&[12.0, 1.0, 12.0]);
+        let saddle = Row::STRAIGHTENS.saddle();
+        let modes = {
+            let mut pes = Row::STRAIGHTENS;
+            let system = ColdSystem {
+                masses: &masses,
+                x_ts: &saddle,
+                e_ts: pes.settled(&saddle)?.0,
+                molecule: true,
+                periodic: false,
+            };
+            saddle_modes(&mut pes, &saddle, &masses, system_motion(&system)?)?
+        };
+        let beta_c = crate::uniform_rate::crossover_beta_of(&modes)?;
+        let source = |warmest: f64| -> Result<(BendPath, Source), SiError> {
+            let mut pes = Row::STRAIGHTENS;
+            let path = path(&mut pes, &masses, &saddle, warmest * beta_c)?.expect("a bend");
+            let source = Source::of_average(&path, beta_c)?;
+            Ok((path, source))
+        };
+        let (path, warm) = source(1.0)?;
+        let (_, cold) = source(1.18)?;
+        assert_eq!(warm.ways(), BendPath::MANNERS);
+        for ratio in [1.02, 1.11, 1.2] {
+            let direct = path.ln_kappa(ratio * beta_c)?;
+            let apart = warm.ln_kappa(0, ratio)? - direct.ln_kappa;
+            assert!(apart.abs() < 2.0e-3, "{ratio}: {apart:e}");
+            let plain = warm.ln_kappa(1, ratio)? - direct.ln_kappa;
+            assert!(
+                (plain.abs() - direct.smearing).abs() < 2.0e-3,
+                "{ratio}: {plain}"
+            );
+            for way in 0..warm.ways() {
+                let apart = warm.ln_kappa(way, ratio)? - cold.ln_kappa(way, ratio)?;
+                assert!(apart.abs() < 1.0e-9, "{ratio}, {way}: {apart:e}");
+            }
+        }
         Ok(())
     }
 

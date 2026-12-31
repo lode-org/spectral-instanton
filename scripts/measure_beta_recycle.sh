@@ -2,7 +2,7 @@
 # Regenerates docs/measurements/beta-recycle-*.csv and the tables in
 # docs/measurements/beta-recycle.md from operation counters only.
 #
-# Needs rustc 1.89 (pinned by crates/spectral-instanton/rust-toolchain.toml),
+# Needs rustc 1.91.1 (pinned by crates/spectral-instanton/rust-toolchain.toml),
 # gfortran and python3 for the CBE surface, and a linkable BLAS/LAPACK. The
 # BLAS in use is recorded from ldd, never chosen here. Run it once per BLAS and
 # keep the CSVs of the one you quote; the counters do not depend on it.

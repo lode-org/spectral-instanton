@@ -6,10 +6,9 @@ all-features = true
 
 [advisories]
 version = 2
-# Both remain because no requirement in either lock accepts the patched release.
+# It remains because no requirement in either lock accepts the patched release.
 ignore = [
     { id = "RUSTSEC-2025-0143", reason = "capnp is patched in 0.24.0. This graph requires ^0.20, through capnp and capnpc, so no repaired version can be selected." },
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek is patched in 5.1.0. ed25519-dalek 2.2.0 requires ^4, so no repaired version can be selected. The affected AVX-512 backend is not built on the stable compiler this crate uses." },
 ]
 
 [licenses]

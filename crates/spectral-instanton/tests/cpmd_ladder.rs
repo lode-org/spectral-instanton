@@ -18,7 +18,7 @@ fn cpmd_ladder_runs_six_serial_samples() {
     let status = Command::new("rustup")
         .args([
             "run",
-            "1.89.0",
+            "1.91.1",
             "cargo",
             "run",
             "--offline",

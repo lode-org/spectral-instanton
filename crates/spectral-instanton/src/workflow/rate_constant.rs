@@ -226,7 +226,7 @@ impl RateConstant {
         uncounted: f64,
     ) -> Result<Self, SiError> {
         Self::new(
-            ln_tst + kappa.ln_kappa + orbits.map_or(0.0, f64::ln),
+            ln_tst + kappa.ln_kappa + orbits.map_or(0.0, rgsafemath_core::ln_certified),
             (kappa.bar)
                 .map(|bar| add_up(add_up(reactants, bar), uncounted))
                 .filter(|bar| bar.is_finite()),

@@ -537,10 +537,10 @@ pub(super) fn level_scatter(
         });
         exact_sum_f64(&terms.collect::<Vec<_>>())
     };
-    let smooth = sum(0..end, f64::cos);
+    let smooth = sum(0..end, rgsafemath_core::cos_certified);
     let levels = rgsafemath_core::hypot_certified(
-        sum(end..count + 1, f64::cos),
-        sum(end..count + 1, f64::sin),
+        sum(end..count + 1, rgsafemath_core::cos_certified),
+        sum(end..count + 1, rgsafemath_core::sin_certified),
     );
     (smooth > 0.0).then(|| levels / (2.0_f64.sqrt() * smooth))
 }

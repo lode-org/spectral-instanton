@@ -173,7 +173,10 @@ impl Rotor {
                 let terms: Vec<f64> = terms.map(|(e, weight)| weight * turn(e * time)).collect();
                 exact_sum_f64(&terms)
             };
-            let (real, imaginary) = (part(f64::cos), -part(f64::sin));
+            let (real, imaginary) = (
+                part(rgsafemath_core::cos_certified),
+                -part(rgsafemath_core::sin_certified),
+            );
             (
                 rgsafemath_core::hypot_certified(real, imaginary) / sum,
                 rgsafemath_core::atan2_certified(imaginary, real),

@@ -652,7 +652,7 @@ impl Shape {
             // `ln R` of the further turns starts as `(h - d ln A/dρ)δ`.
             let factor = turns * weight * h - (turns - 1.0) * slope;
             let argument = root * delta + 0.5 * factor / root;
-            Ok(PI.sqrt() * root * ln_erfcx(-argument)?.exp())
+            Ok(PI.sqrt() * root * rgsafemath_core::exp_certified(ln_erfcx(-argument)?))
         };
         let twice = 1.0 - 0.5 * ratio;
         let sum = exact_sum_f64(&[

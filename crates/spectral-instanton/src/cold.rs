@@ -17236,7 +17236,7 @@ fn read_dtn_record(inp: &mut Get<'_>, bounds: bool) -> Result<DtnDet, SiError> {
     } else {
         let mut log_abs = 0.0;
         for _ in 0..get_usize(inp)? {
-            log_abs += inp.f64()?.abs().ln();
+            log_abs += rgsafemath_core::ln_certified(inp.f64()?.abs());
         }
         log_abs
     };

@@ -1562,7 +1562,7 @@ impl<'a> RealTime<'a> {
             })
             .collect();
         Ok(TimeIntegral {
-            log: points.origin + integral.ln(),
+            log: points.origin + rgsafemath_core::ln_certified(integral),
             start: points.parts[0].path.z.re,
             hop,
             next_order,

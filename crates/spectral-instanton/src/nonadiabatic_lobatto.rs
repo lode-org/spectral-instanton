@@ -704,8 +704,8 @@ impl LobattoGoldenRate {
         let gain = gain / self.orbit.hbar;
         self.log_rate += gain;
         self.log_rate_times_zr += gain;
-        self.rate = self.log_rate.exp();
-        self.rate_times_zr = self.log_rate_times_zr.exp();
+        self.rate = rgsafemath_core::exp_certified(self.log_rate);
+        self.rate_times_zr = rgsafemath_core::exp_certified(self.log_rate_times_zr);
         self
     }
 }

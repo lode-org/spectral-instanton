@@ -785,7 +785,8 @@ impl Threshold {
         let start = 0.5 * slope * scale;
         let stop = start + end.mean / scale;
         let fall = rgsafemath_core::exp_certified(start * start - stop * stop);
-        let area = ln_erfcx(start)?.exp() - fall * ln_erfcx(stop)?.exp();
+        let area = rgsafemath_core::exp_certified(ln_erfcx(start)?)
+            - fall * rgsafemath_core::exp_certified(ln_erfcx(stop)?);
         let plain = 0.5 * PI.sqrt() * scale * area;
         if outside.is_none() {
             return Ok((Factors::default().map(|_| plain), most));
@@ -822,7 +823,7 @@ impl Threshold {
         let warmest = self.moments(&band, ends[0])?;
         let last = self.rough(&range[range.len() - 1])?;
         let mut coldest = self.moments(&band, ends[1]);
-        let [warm, mut cold] = ends.map(f64::ln);
+        let [warm, mut cold] = ends.map(rgsafemath_core::ln_certified);
         // The polynomials can turn beyond the last energy that is needed.
         let past = |here: &Result<Moments, SiError>| match here {
             Ok(here) => here.mean < 0.0,

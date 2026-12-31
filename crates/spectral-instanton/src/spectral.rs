@@ -1586,7 +1586,7 @@ pub fn log_abs_det3(a: &[f64; 9]) -> Result<f64, SiError> {
     if det == 0.0 || det.is_subnormal() {
         return Err(SiError::SingularDeterminant { factor: det });
     }
-    let log_det = det.abs().ln();
+    let log_det = rgsafemath_core::ln_certified(det.abs());
     if !log_det.is_finite() {
         return Err(SiError::SingularDeterminant { factor: det });
     }

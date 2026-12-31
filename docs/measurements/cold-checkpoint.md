@@ -30,7 +30,7 @@ The file is little-endian.
 | 4 | ISO-HDLC CRC-32 of the version bytes followed by the payload |
 | rest | payload |
 
-A short file is truncated. A wrong magic, a version other than 2, 11, 13 or 15, and a
+A short file is truncated. A wrong magic, a version other than 2, 11, 13, 15 or 17, and a
 checksum that does not cover the version word and the payload are refused.
 Flipping the version word without rebuilding the checksum is a checksum
 error. The check value of the ASCII string `123456789` is `0xCBF43926`, a

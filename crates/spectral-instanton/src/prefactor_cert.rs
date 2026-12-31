@@ -1508,7 +1508,7 @@ fn qr_orthonormalize_with_r(
             return Err(prefactor_numerical("propagated Lagrangian frame collapsed"));
         }
         r[j * dim + j] = norm;
-        log_det += rgsafemath_core::ln_certified(TwoFloat::from(norm));
+        log_det += TwoFloat::from(norm).ln();
         let inv = norm.recip();
         for a in 0..m {
             frame[j][a] *= inv;

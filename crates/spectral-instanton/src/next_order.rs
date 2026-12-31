@@ -447,11 +447,9 @@ pub(crate) fn eckart_force(barrier: &Eckart, x: &[Tay]) -> Result<Vec<Tay>, SiEr
     }
     let width = Tay::real(barrier.width);
     let u = x[0] / width;
-    let sech = Tay::real(1.0) / rgsafemath_core::cosh_certified(u)?;
+    let sech = Tay::real(1.0) / u.cosh()?;
     let sech2 = sech * sech;
-    let slope = Tay::real(-2.0 * barrier.barrier / barrier.width)
-        * sech2
-        * rgsafemath_core::tanh_certified(u)?;
+    let slope = Tay::real(-2.0 * barrier.barrier / barrier.width) * sech2 * u.tanh()?;
     Ok(vec![slope])
 }
 

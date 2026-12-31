@@ -581,10 +581,10 @@ fn strip_radius(ellipse: &Ellipse, half_width: f64) -> Result<(f64, f64, f64), S
     let width = exact_interval(half_width);
     let a = exact_interval(ellipse.a.abs());
     let b = exact_interval(ellipse.b.abs());
-    let hyperbolic = rgsafemath_core::exp_certified(width);
+    let hyperbolic = width.exp();
     let radius = interval_upper((a + b) * hyperbolic, "the strip contour radius")?;
     let imaginary = interval_upper(
-        b * rgsafemath_core::cosh_certified(width) + a * rgsafemath_core::sinh_certified(width),
+        b * width.cosh() + a * width.sinh(),
         "the strip imaginary-coordinate bound",
     )?;
     let derivative = interval_upper((a + b) * hyperbolic, "the strip contour derivative")?;
@@ -617,7 +617,7 @@ fn periodic_trapezoid_bound(
         "the trapezoidal strip exponent",
     )?;
     let decay = interval_upper(
-        rgsafemath_core::exp_certified(exact_interval(-exponent)),
+        exact_interval(-exponent).exp(),
         "the trapezoidal strip decay",
     )?;
     let denominator = lower_formed(1.0 - decay, 2, "the trapezoidal strip denominator")?;
@@ -1049,9 +1049,7 @@ fn eckart_local_strip_magnitudes(
             let z = q / barrier.width;
             let (_, cosh) = pinned_complex_sinh_cosh(z);
             let cosh_scale = interval_upper(
-                rgsafemath_core::cosh_certified(
-                    exact_interval(z.re.abs()) + exact_interval(z_radius),
-                ),
+                (exact_interval(z.re.abs()) + exact_interval(z_radius)).cosh(),
                 "the local Eckart cosh scale",
             )?;
             let cosh_margin = summed_bar(
@@ -1074,15 +1072,11 @@ fn eckart_local_strip_magnitudes(
             let (left, _) = pinned_complex_sinh_cosh(z - turn);
             let (right, _) = pinned_complex_sinh_cosh(z + turn);
             let left_scale = interval_upper(
-                rgsafemath_core::cosh_certified(
-                    exact_interval((z - turn).re.abs()) + exact_interval(z_radius),
-                ),
+                (exact_interval((z - turn).re.abs()) + exact_interval(z_radius)).cosh(),
                 "the local Eckart left-factor scale",
             )?;
             let right_scale = interval_upper(
-                rgsafemath_core::cosh_certified(
-                    exact_interval((z + turn).re.abs()) + exact_interval(z_radius),
-                ),
+                (exact_interval((z + turn).re.abs()) + exact_interval(z_radius)).cosh(),
                 "the local Eckart right-factor scale",
             )?;
             let left_margin = summed_bar(
@@ -2625,7 +2619,7 @@ fn gaussian_strip_enclosure(
     let half_width = ellipse_strip_half_width(ellipse, &gaussian_strip_limits(turning, below))?;
     let (radius, imaginary, derivative) = strip_radius(ellipse, half_width)?;
     let value_upper = interval_upper(
-        exact_interval(height) * rgsafemath_core::exp_certified(exact_interval(imaginary).sqr()),
+        exact_interval(height) * exact_interval(imaginary).sqr().exp(),
         "the Gaussian strip potential bound",
     )?;
     let lipschitz = upper_formed(

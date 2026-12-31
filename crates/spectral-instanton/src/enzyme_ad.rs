@@ -447,7 +447,7 @@ impl<const K: usize> IntervalTaylorJet<K> {
         if K == 0 {
             return Self { c: w };
         }
-        w[0] = rgsafemath_core::exp_certified(self.c[0]);
+        w[0] = self.c[0].exp();
         for k in 1..K {
             let mut sum = Interval::ZERO;
             for j in 1..=k {

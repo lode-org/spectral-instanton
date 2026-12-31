@@ -1242,7 +1242,7 @@ impl<'a> Sector<'a> {
             logarithms += rows
                 * rgsafemath_core::ln_certified(0.5 * floor)
                     .abs()
-                    .max(rgsafemath_core::ln_certified(trace).abs());
+                    .max(rgsafemath_core::ln_certified(*trace).abs());
         }
         block += steps * (self.width() as f64).sqrt() * reach * reach;
 

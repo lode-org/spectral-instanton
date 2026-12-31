@@ -4095,7 +4095,7 @@ fn propagation_abs_estimate(
             let growth = if *scale == 0.0 {
                 1.0
             } else {
-                let growth = rgsafemath_core::exp_certified(scale);
+                let growth = rgsafemath_core::exp_certified(*scale);
                 if !growth.is_finite() {
                     return Ok(f64::INFINITY);
                 }

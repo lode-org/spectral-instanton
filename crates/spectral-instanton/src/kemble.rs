@@ -221,11 +221,11 @@ impl Rect {
     }
 
     fn abs(self) -> Interval {
-        rgsafemath_core::hypot_certified(self.re, self.im)
+        self.re.hypot(self.im)
     }
 
     fn arg(self) -> Interval {
-        rgsafemath_core::atan2_certified(self.im, self.re)
+        self.im.atan2(self.re)
     }
 
     fn log(self) -> Self {
@@ -233,11 +233,8 @@ impl Rect {
     }
 
     fn exp(self) -> Self {
-        let magnitude = rgsafemath_core::exp_certified(self.re);
-        Self::new(
-            magnitude * rgsafemath_core::cos_certified(self.im),
-            magnitude * rgsafemath_core::sin_certified(self.im),
-        )
+        let magnitude = self.re.exp();
+        Self::new(magnitude * self.im.cos(), magnitude * self.im.sin())
     }
 
     fn sqrt(self) -> Self {
@@ -977,7 +974,7 @@ fn real_integrand(model: &Model, energy: Interval) -> Option<Interval> {
 
 fn modulus_on(model: &Model, energy: Rect) -> Option<f64> {
     let logged = log_integrand(model, energy)?;
-    let modulus = rgsafemath_core::exp_certified(logged.re);
+    let modulus = logged.re.exp();
     if !modulus.is_bounded() {
         return None;
     }
@@ -1075,10 +1072,7 @@ fn ellipse_point(ellipse: &Ellipse, lower: f64, upper: f64) -> Option<Rect> {
         return None;
     }
     let angle = Interval::new(lower, upper);
-    let t = Rect::new(
-        ellipse.cosh * rgsafemath_core::cos_certified(angle),
-        ellipse.sinh * rgsafemath_core::sin_certified(angle),
-    );
+    let t = Rect::new(ellipse.cosh * angle.cos(), ellipse.sinh * angle.sin());
     if t.is_bounded() {
         Some(t)
     } else {

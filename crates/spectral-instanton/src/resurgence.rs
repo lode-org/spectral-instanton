@@ -1168,17 +1168,13 @@ fn borel_enclosure(c: &[Interval]) -> Result<BorelEnclosure, Refusal> {
 
     let (lower, mut upper, panels) = gauss_jacobi_quad::midpoint_trapezoid_enclosure(
         &BOREL_SEGMENTS,
-        |middle| {
-            borel_convergent(head, lower_fraction, middle) * rgsafemath_core::exp_certified(-middle)
-        },
-        |point| {
-            borel_convergent(head, upper_fraction, point) * rgsafemath_core::exp_certified(-point)
-        },
+        |middle| borel_convergent(head, lower_fraction, middle) * (-middle).exp(),
+        |point| borel_convergent(head, upper_fraction, point) * (-point).exp(),
         exact,
     )
     .map_err(SiError::from)?;
     let tail = exact(BOREL_TAIL);
-    upper += borel_convergent(head, upper_fraction, tail) * rgsafemath_core::exp_certified(-tail);
+    upper += borel_convergent(head, upper_fraction, tail) * (-tail).exp();
     let factor = Interval::new(lower.inf(), upper.sup());
     if !finite(&factor) {
         return Err(Refusal::NotFinite {

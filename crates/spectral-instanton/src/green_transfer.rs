@@ -576,7 +576,7 @@ impl GreenTransfer {
                     .sum::<f64>()
                     - 2. * scales
                         .iter()
-                        .map(|x| rgsafemath_core::ln_certified(x))
+                        .map(|x| rgsafemath_core::ln_certified(*x))
                         .sum::<f64>();
                 anchor_signs = ev.iter().map(|x| x.signum()).collect();
                 (0..w * w)

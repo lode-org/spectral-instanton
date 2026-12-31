@@ -67,7 +67,7 @@ impl RigidSplit {
         let logs: Vec<f64> = basis
             .sigma
             .iter()
-            .map(|sigma| 2.0 * rgsafemath_core::ln_certified(sigma))
+            .map(|sigma| 2.0 * rgsafemath_core::ln_certified(*sigma))
             .collect();
         Ok(Self {
             modes: basis.rank,

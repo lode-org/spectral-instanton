@@ -141,7 +141,7 @@ pub fn eliminate(
     let mut power = linalg::eye(m);
     let mut log_det_high: f64 = k_diag
         .iter()
-        .map(|x| rgsafemath_core::ln_certified(x))
+        .map(|x| rgsafemath_core::ln_certified(*x))
         .sum();
     for j in 1..=terms {
         power = matmul(&power, &e, m, m, m);

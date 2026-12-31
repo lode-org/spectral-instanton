@@ -90,7 +90,7 @@ impl Element {
         };
         let log_bubble_weight = weights[1..degree]
             .iter()
-            .map(|w| rgsafemath_core::ln_certified(w))
+            .map(|w| rgsafemath_core::ln_certified(*w))
             .sum();
         let factors = electronic_factors(&nodes)?;
         Ok(Self {

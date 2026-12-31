@@ -968,7 +968,12 @@ pub fn validated_window_contour(
             let z = x + diff * t01;
             let gz = invert_shifted(a_mat, z)?;
             let exp_arg = -(z - za) * beta;
-            let weight_z = diff * w * rgsafemath_core::exp_certified(exp_arg);
+            let exp_r = rgsafemath_core::exp_certified(exp_arg.re);
+            let exp_val = c64::new(
+                exp_r * rgsafemath_core::cos_certified(exp_arg.im),
+                exp_r * rgsafemath_core::sin_certified(exp_arg.im),
+            );
+            let weight_z = diff * w * exp_val;
             for i in 0..n {
                 for j in 0..n {
                     result[(i, j)] += gz[(i, j)] * weight_z;

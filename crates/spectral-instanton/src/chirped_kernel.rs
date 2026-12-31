@@ -593,7 +593,10 @@ impl ChirpedPhaseSpaceKernel {
         let alpha: Vec<f64> = alpha_s.iter().zip(&scale).map(|(a, s)| a / s).collect();
 
         let quad: f64 = ys.iter().zip(&alpha_s).map(|(yi, ai)| yi * ai).sum();
-        let logdet_scale: f64 = scale.iter().map(|s| rgsafemath_core::ln_certified(s)).sum();
+        let logdet_scale: f64 = scale
+            .iter()
+            .map(|s| rgsafemath_core::ln_certified(*s))
+            .sum();
         let logdet = factor.log_det() + 2.0 * logdet_scale;
         let n_f64 = n_total as f64;
         self.signal_variance = (quad / n_f64).max(1.0e-18);

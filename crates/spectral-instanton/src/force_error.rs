@@ -33,6 +33,11 @@ const REACH: f64 = 0.4;
 const LARGEST_REACH: f64 = 0.3;
 /// Largest displacement of a coordinate in bohr where energy and work are compared.
 const STEP: f64 = 0.02;
+/// How often the step is halved at most, and the share of the part that is left after a
+/// halving where Simpson's rule makes the part. The rule leaves 1/16 on a smooth surface, an
+/// error of the forces all.
+const HALVINGS: usize = 6;
+const OF_THE_RULE: f64 = 0.5;
 /// Points of the half period of the orbit.
 const POINTS: std::ops::RangeInclusive<usize> = 3..=10;
 /// Share of the calls of a row that the comparison may add.
@@ -60,14 +65,15 @@ pub(crate) fn ln_kappa_force_error<P: Pes>(
         return (Ok(0.0), 0);
     }
     let mut asked = 0;
-    let part = part_of_the_error(pes, system, beta, orbit, calls, hessian, &mut asked);
     let least = SMALLEST_PART.max(SMALLEST_SHARE * target);
+    let part = part_of_the_error(pes, system, beta, orbit, calls, hessian, least, &mut asked);
     (
         part.map(|part| if part > least { part } else { 0.0 }),
         asked,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn part_of_the_error<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -75,6 +81,7 @@ fn part_of_the_error<P: Pes>(
     orbit: &Orbit,
     calls: u64,
     hessian: &[f64],
+    least: f64,
     asked: &mut u64,
 ) -> Result<f64, SiError> {
     let masses = system.masses;
@@ -96,22 +103,57 @@ fn part_of_the_error<P: Pes>(
     }
 
     let affordable = (SHARE * calls as f64) as usize;
-    let points =
-        (affordable.saturating_sub(*asked as usize + 3) / 3).clamp(*POINTS.start(), *POINTS.end());
+    let points = (affordable.saturating_sub(*asked as usize + 3 + 4) / 3)
+        .clamp(*POINTS.start(), *POINTS.end());
     let mut places = vec![system.x_ts.to_vec()];
     for i in 0..points {
         places.push(orbit.at(PI * i as f64 / (points - 1) as f64)?);
     }
-    let along = errors_along(pes, &places, &shift, STEP / largest, asked)?;
-    let (saddle, path) = (along[0], &along[1..]);
-    let ends = 0.5 * (path[0] + path[points - 1]);
-    let mean = (path.iter().sum::<f64>() - ends) / (points - 1) as f64;
-    let part = MARGIN * beta * (mean - saddle).abs();
-    if part.is_finite() {
-        Ok(part)
-    } else {
-        Err(not_finite())
+    let slopes = slopes_along(&evaluated(pes, &places, asked)?.1, &shift);
+    let part = |along: &[f64]| {
+        let (saddle, path) = (along[0], &along[1..]);
+        let ends = 0.5 * (path[0] + path[points - 1]);
+        let mean = (path.iter().sum::<f64>() - ends) / (points - 1) as f64;
+        let part = MARGIN * beta * (mean - saddle).abs();
+        if part.is_finite() {
+            Ok(part)
+        } else {
+            Err(not_finite())
+        }
+    };
+    let mut share = STEP / largest;
+    let mut along = errors_along(pes, &places, &slopes, &shift, share, asked)?;
+    // A shift far longer than the step magnifies what Simpson's rule leaves. A shorter step
+    // takes that away and keeps an error of the forces. The saddle and the place that differs
+    // most from it tell which of the two it is.
+    let mut halvings = HALVINGS;
+    while part(&along)? > least {
+        let from_saddle = |i: usize| (along[i] - along[0]).abs();
+        let far = (1..along.len())
+            .max_by(|&i, &j| from_saddle(i).total_cmp(&from_saddle(j)))
+            .unwrap_or(1);
+        let pair = [places[0].clone(), places[far].clone()];
+        let slopes_there = [slopes[0], slopes[far]];
+        let (mut left, mut shorter) = (from_saddle(far), share);
+        while halvings > 0 && MARGIN * beta * left > least {
+            halvings -= 1;
+            let probe = errors_along(pes, &pair, &slopes_there, &shift, 0.5 * shorter, asked)?;
+            let now = (probe[1] - probe[0]).abs();
+            if !now.is_finite() {
+                return Err(not_finite());
+            }
+            if now > OF_THE_RULE * left {
+                break;
+            }
+            (left, shorter) = (now, 0.5 * shorter);
+        }
+        if shorter == share {
+            break;
+        }
+        share = shorter;
+        along = errors_along(pes, &places, &slopes, &shift, share, asked)?;
     }
+    part(&along)
 }
 
 fn not_finite() -> SiError {
@@ -177,28 +219,34 @@ fn shift_of_the_mean<P: Pes>(
     Ok(shift)
 }
 
-/// `−δ · shift` at each of `places`, from the energies and gradients there and at `share`
-/// of the shift to both sides.
+/// `−δ · shift` at each of `places`, from their `slopes` along the shift, and the energies and
+/// gradients at `share` of the shift to both sides.
 fn errors_along<P: Pes>(
     pes: &mut P,
     places: &[Vec<f64>],
+    slopes: &[f64],
     shift: &[f64],
     share: f64,
     asked: &mut u64,
 ) -> Result<Vec<f64>, SiError> {
-    let d = shift.len();
-    let asked_for: Vec<Vec<f64>> = (places.iter())
-        .flat_map(|x| [-share, 0.0, share].map(|by| moved(x, shift, by)))
+    let sides: Vec<Vec<f64>> = (places.iter())
+        .flat_map(|x| [-share, share].map(|by| moved(x, shift, by)))
         .collect();
-    let (energies, gradients) = evaluated(pes, &asked_for, asked)?;
-    let rows = energies.chunks_exact(3).zip(gradients.chunks_exact(3 * d));
-    Ok(rows
-        .map(|(energy, gradient)| {
-            let slope = |at: usize| dot(&gradient[at * d..(at + 1) * d], shift);
-            let work = (slope(0) + 4.0 * slope(1) + slope(2)) / 6.0;
-            (energy[2] - energy[0]) / (2.0 * share) - work
+    let (energies, gradients) = evaluated(pes, &sides, asked)?;
+    let beside = slopes_along(&gradients, shift);
+    let rows = energies.chunks_exact(2).zip(beside.chunks_exact(2));
+    Ok((rows.zip(slopes))
+        .map(|((energy, beside), slope)| {
+            let work = (beside[0] + 4.0 * slope + beside[1]) / 6.0;
+            (energy[1] - energy[0]) / (2.0 * share) - work
         })
         .collect())
+}
+
+fn slopes_along(gradients: &[f64], shift: &[f64]) -> Vec<f64> {
+    (gradients.chunks_exact(shift.len()))
+        .map(|gradient| dot(gradient, shift))
+        .collect()
 }
 
 fn evaluated<P: Pes>(
@@ -234,9 +282,13 @@ mod tests {
 
     /// `V = v₀ sech² x + k/2 (1 − e^{−y})² + k/2 z²` for one atom, whose force along `y` has the
     /// error `steady + growing · tanh² x` that its energy and its products have not.
+    ///
+    /// With `bent` the term in `z` is `(1 + tanh² x)(c w² − 2 c w₀ w)`, `w = 1 − cos z`, which has
+    /// its minimum at `z = bent` and the curvature `k` there.
     struct Barrier {
         steady: f64,
         growing: f64,
+        bent: f64,
         fitted: bool,
         /// How many places [`ln_kappa_force_error`] can ask for before the force is no
         /// longer finite.
@@ -254,11 +306,24 @@ mod tests {
             Self {
                 steady,
                 growing,
+                bent: 0.0,
                 fitted: false,
                 finite: u64::MAX,
                 lost_from: u64::MAX,
                 places: 0,
             }
+        }
+
+        /// The term in `z` without its factor in `x`, with two derivatives.
+        fn bend(&self, z: f64) -> [f64; 3] {
+            let w = |z: f64| 2.0 * (0.5 * z).sin().powi(2);
+            let c = 0.5 * Self::K / self.bent.sin().powi(2);
+            let slope = 2.0 * c * (w(z) - w(self.bent));
+            [
+                c * w(z) * (w(z) - 2.0 * w(self.bent)),
+                slope * z.sin(),
+                slope * z.cos() + 2.0 * c * z.sin().powi(2),
+            ]
         }
     }
 
@@ -276,6 +341,14 @@ mod tests {
                     Self::K * (1.0 - y) * y + self.steady + self.growing * tanh * tanh,
                     Self::K * r[2],
                 ]);
+                if self.bent > 0.0 {
+                    let [bend, slope, _] = self.bend(r[2]);
+                    let at = gradient.len() - d;
+                    *energy.last_mut().expect("an energy") +=
+                        (1.0 + tanh * tanh) * bend - 0.5 * Self::K * r[2] * r[2];
+                    gradient[at] += 2.0 * tanh * bell * bend;
+                    gradient[at + 2] = (1.0 + tanh * tanh) * slope;
+                }
                 if self.places > self.lost_from {
                     gradient.truncate(gradient.len() - d);
                     gradient.extend([f64::NAN; 3]);
@@ -291,11 +364,18 @@ mod tests {
         fn product(&mut self, x: &[f64], v: &[f64]) -> Result<Vec<f64>, SiError> {
             let (tanh, y) = (x[0].tanh(), (-x[1]).exp());
             let bell = 1.0 - tanh * tanh;
-            Ok(vec![
+            let mut product = vec![
                 2.0 * Self::V0 * bell * (2.0 * tanh * tanh - bell) * v[0],
                 Self::K * y * (2.0 * y - 1.0) * v[1],
                 Self::K * v[2],
-            ])
+            ];
+            if self.bent > 0.0 {
+                let [bend, slope, curvature] = self.bend(x[2]);
+                let across = 2.0 * tanh * bell * slope;
+                product[0] += 2.0 * bell * (bell - 2.0 * tanh * tanh) * bend * v[0] + across * v[2];
+                product[2] = across * v[0] + (1.0 + tanh * tanh) * curvature * v[2];
+            }
+            Ok(product)
         }
 
         fn has_directional_second_derivative(&self) -> bool {
@@ -313,7 +393,7 @@ mod tests {
     fn rate(pes: &mut Barrier, calls: u64) -> Result<(ColdRate, f64, u64), SiError> {
         // The saddle as the forces have it.
         let y = 0.5 + (0.25 + pes.steady / Barrier::K).sqrt();
-        let saddle = [0.0, -y.ln(), 0.0];
+        let saddle = [0.0, -y.ln(), pes.bent];
         let system = ColdSystem {
             masses: &MASSES,
             x_ts: &saddle,
@@ -369,13 +449,43 @@ mod tests {
         Ok(())
     }
 
+    /// The shift of a saddle that is bent by less than the step is long, and what Simpson's rule
+    /// leaves along it is no error of the forces.
+    #[test]
+    fn right_forces_have_no_part_where_the_saddle_is_hardly_bent() -> Result<(), SiError> {
+        for bent in [5e-4, 1e-3, 3e-3, 1e-2, 0.1] {
+            let mut barrier = Barrier::new(0.0, 0.0);
+            barrier.bent = bent;
+            let (_, part, asked) = rate(&mut barrier, 1000)?;
+            assert_eq!(part, 0.0, "{bent}: {asked} calls");
+        }
+        Ok(())
+    }
+
+    /// An error of the forces keeps its part there. What is left of Simpson's rule can double it,
+    /// because a shorter step has to take away half of it or more.
+    #[test]
+    fn a_hardly_bent_saddle_does_not_hide_an_error() -> Result<(), SiError> {
+        let (_, straight, _) = rate(&mut Barrier::new(0.0, 1e-4), 1000)?;
+        for bent in [1e-3, 1e-2] {
+            let mut barrier = Barrier::new(0.0, 1e-4);
+            barrier.bent = bent;
+            let (_, part, _) = rate(&mut barrier, 1000)?;
+            assert!(
+                (0.8..2.2).contains(&(part / straight)),
+                "{bent}: {part} {straight}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_short_row_is_compared_at_fewer_points() -> Result<(), SiError> {
         let asked = |calls| rate(&mut Barrier::new(0.0, 1e-4), calls);
         let (_, part, most) = asked(10_000)?;
         let (_, rough, least) = asked(0)?;
         let vibrations = 1 + 2 * 2;
-        assert_eq!((most, least), (vibrations + 33, vibrations + 12));
+        assert_eq!((most, least), (vibrations + 33 + 4, vibrations + 12 + 4));
         assert!((rough / part - 1.0).abs() < 0.3, "{rough} {part}");
         for calls in [500, 700] {
             assert!(asked(calls)?.2 as f64 <= SHARE * calls as f64);

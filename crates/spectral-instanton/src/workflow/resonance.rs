@@ -198,7 +198,9 @@ pub(super) fn look_for_bend<P: Pes>(
         };
         let started = Instant::now();
         let (parts, evaluations) = counted(pes, monitor, |pes| {
-            bend_parts(pes, system, beta, orbit, &modes, &bends)
+            let determinant = (row.components.log_determinant)
+                .ok_or_else(|| crate::SiError::runtime("the row has no determinant of its rate"))?;
+            bend_parts(pes, system, beta, orbit, determinant, &modes, &bends)
         });
         row.bend_parts = Some(match parts {
             Ok(parts) => BendPartsSummary {

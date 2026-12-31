@@ -12,7 +12,7 @@ use super::{
     SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
     FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
-use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
+use crate::bend::{OtherPairs, Pair, NEAR_SPLIT, UNFINISHED};
 use crate::cold::{CountedPes, OTHER_ROTORS};
 use crate::force_jump::ln_kappa_force_jump;
 use crate::held::FreeCoordinates;
@@ -179,6 +179,9 @@ pub struct UniformSummary {
     /// The same until [`settle`] puts it into the bars. No formula is chosen by it.
     #[serde(skip)]
     pub(crate) slope: Option<Result<Change, String>>,
+    /// `slope` without each pair of modes that can be the bend, in a run that integrates it.
+    #[serde(skip)]
+    pub(crate) slope_beside_bend: Vec<(Pair, Result<Change, String>)>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -802,6 +805,12 @@ pub(super) fn add_uniform<P: Pes>(
                     let change = top.as_ref().map_err(|error| error.to_string());
                     let change = change.and_then(|top| top.change(beta).map_err(|e| e.to_string()));
                     uniform.slope = Some(change);
+                    if let (true, Ok(top)) = (integrates_bend(config), &top) {
+                        let changes = top.beside_bend(beta).into_iter();
+                        let changes =
+                            changes.map(|(pair, change)| (pair, change.map_err(|e| e.to_string())));
+                        uniform.slope_beside_bend = changes.collect();
+                    }
                 }
                 if !matches!(uniform.soft_modes, Some(Ok(_))) {
                     uniform.at_saddle = Some(read(&|loose| loose.at_saddle(beta)));
@@ -908,6 +917,7 @@ pub(super) fn shares_orbits(row: &RateRecord) -> bool {
 /// Finish the recommendation of a row whose integrals are done, and its warning.
 pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     row.unsettled = row.recommended.take();
+    leave_bend_out_of_slope(row);
     settle_counts(config, row, 0.0);
     if let Some(uniform) = &mut row.uniform {
         let bars = [&mut uniform.bar.total, &mut uniform.bar.numerical];
@@ -1034,6 +1044,24 @@ fn charge_slope(row: &mut RateRecord) {
     });
     if row.status == "ok" {
         row.status = UNCERTAIN;
+    }
+}
+
+/// The integral over the bend has the share of the bend in the slope of the zero-point energy.
+/// It is out of every row of the run, also of one that recommends the plain uniform rate: a
+/// soft bend does not follow the path as a stiff vibration does, and `soft_modes` or the
+/// estimate of the integral judges it there. Without a bend of its own a row takes the softest
+/// pair of the saddle, so that no row depends on another one.
+fn leave_bend_out_of_slope(row: &mut RateRecord) {
+    let own = (row.bend.as_ref()).and_then(|bend| bend.pair.as_ref());
+    let own = own.or_else(|| row.bend_estimate.as_ref()?.pair.as_ref());
+    let Some(uniform) = &mut row.uniform else {
+        return;
+    };
+    let mut changes = std::mem::take(&mut uniform.slope_beside_bend);
+    let nearest = own.and_then(|own| own.nearest(changes.iter().map(|(pair, _)| pair)));
+    if !changes.is_empty() {
+        uniform.slope = Some(changes.swap_remove(nearest.unwrap_or(0)).1);
     }
 }
 
@@ -3122,6 +3150,36 @@ pub(super) mod tests {
                 assert_eq!(uniform.zero_point_slope.expect("a size").ln_kappa, ln_kappa);
                 settle_counts(&config, &mut row, 0.0);
             }
+        }
+
+        // A run that integrates a bend has the changes without it.
+        let pairs = Pair::at_saddle(
+            &[1.0, 1.0, 2.0, 2.0, 5.0],
+            &[
+                &[1.0, 0.0, 0.0, 0.0, 0.0],
+                &[0.0, 1.0, 0.0, 0.0, 0.0],
+                &[0.0, 0.0, 1.0, 0.0, 0.0],
+                &[0.0, 0.0, 0.0, 1.0, 0.0],
+                &[0.0, 0.0, 0.0, 0.0, 1.0],
+            ],
+        );
+        let [(first, soft), (second, stiff)] = &pairs[..] else {
+            panic!("two pairs");
+        };
+        assert_eq!((first, second), (&[0, 1], &[2, 3]));
+        for (own, left) in [(None, -0.3), (Some(soft), -0.3), (Some(stiff), -0.7)] {
+            let mut row = start(change(-0.87, 0.0), Formula::Uniform);
+            let without = [(soft, -0.3), (stiff, -0.7)];
+            let without = without.map(|(pair, left)| (pair.clone(), change(left, 0.0)));
+            row.bend_estimate = own.map(|pair| BendEstimate {
+                pair: Some(pair.clone()),
+                ..BendEstimate::default()
+            });
+            let uniform = row.uniform.as_mut().expect("the uniform rate");
+            uniform.slope_beside_bend = without.to_vec();
+            leave_bend_out_of_slope(&mut row);
+            let slope = row.uniform.expect("the uniform rate").slope;
+            assert_eq!(slope, Some(change(left, 0.0)));
         }
 
         let plain = start(change(-0.87, 0.0), Formula::Plain);

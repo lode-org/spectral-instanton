@@ -16,13 +16,20 @@
 //! `V‴_sii` is a second difference of the gradient along each vibration. Noise in the
 //! forces would only add to `F²`, so its own share is taken off, and what it leaves open is
 //! the error of the change.
+//!
+//! The integral over a soft bend lets the path follow every place of the bend, so it has the
+//! share of the bend in `F` already. A run that integrates the bend leaves that pair out of
+//! `F`. On models of an atom and a rotor, where only the bend changes along the path, the
+//! change with it was up to 1.6 and the rates were right without it.
 
 use std::f64::consts::PI;
 
+use crate::bend::Pair;
 use crate::cbe::SaddleModes;
-use crate::cold::ColdSystem;
+use crate::cold::{system_motion, ColdSystem};
 use crate::error::SiError;
 use crate::pes::{Pes, Phase};
+use crate::spectral::ExternalMotion;
 
 /// Action of a step over `ħ`, `π ω s²`. On H + CH4 the change is within 1 % of its limit
 /// here, and 6 % too large with a step of 0.25.
@@ -49,6 +56,8 @@ pub(crate) struct ZeroPointSlope {
     /// `Ω²` of the barrier.
     barrier: f64,
     vibrations: Vec<Vibration>,
+    /// The pairs of `vibrations` that an integral over the bend can take, the softest first.
+    bends: Vec<([usize; 2], Pair)>,
 }
 
 /// A change of `ln κ`, never positive, with its error by the noise of the forces.
@@ -80,12 +89,18 @@ impl ZeroPointSlope {
         let mut out = Self {
             barrier: -modes.values[unstable],
             vibrations: Vec::new(),
+            bends: Vec::new(),
         };
         let across: Vec<usize> = (0..modes.values.len())
             .filter(|&k| modes.values[k] > 0.0)
             .collect();
         if across.is_empty() {
             return Ok(out);
+        }
+        if system_motion(system)? == (ExternalMotion::Molecule { linear: false }) {
+            let values: Vec<f64> = across.iter().map(|&k| modes.values[k]).collect();
+            let vectors: Vec<&[f64]> = across.iter().map(|&k| &modes.vectors[k][..]).collect();
+            out.bends = Pair::at_saddle(&values, &vectors);
         }
         let root: Vec<f64> = system.masses.iter().map(|mass| mass.sqrt()).collect();
         let ahead: Vec<f64> = (modes.vectors[unstable].iter().zip(&root))
@@ -134,8 +149,23 @@ impl ZeroPointSlope {
     }
 
     pub fn change(&self, beta: f64) -> Result<Change, SiError> {
+        self.change_without(beta, &[])
+    }
+
+    /// [`Self::change`] of a rate that is integrated over the bend, for each pair that can be
+    /// the bend.
+    pub fn beside_bend(&self, beta: f64) -> Vec<(Pair, Result<Change, SiError>)> {
+        let bends = self.bends.iter();
+        bends
+            .map(|(modes, pair)| (pair.clone(), self.change_without(beta, modes)))
+            .collect()
+    }
+
+    fn change_without(&self, beta: f64, left_out: &[usize]) -> Result<Change, SiError> {
         let (mut slope, mut square) = (0.0, 0.0);
-        for Vibration { omega, pull, noise } in &self.vibrations {
+        let vibrations = self.vibrations.iter().enumerate();
+        for (_, vibration) in vibrations.filter(|(i, _)| !left_out.contains(i)) {
+            let Vibration { omega, pull, noise } = vibration;
             // Half of the mean square of the vibration.
             let half = 0.25 / (omega * (0.5 * beta * omega).tanh());
             slope += pull * half;
@@ -305,6 +335,18 @@ mod tests {
         }
         let mut straight = Valley::new(&SPRINGS.map(|[k, _]| [k, 0.0]), 0.0, 1);
         assert!(of(&mut straight).change(BETA).expect("a change").size() < 1e-12);
+    }
+
+    #[test]
+    fn a_pair_of_vibrations_can_be_left_out_and_takes_only_its_own_share_away() {
+        let mut surface = Valley::new(&SPRINGS, 0.0, 1);
+        let top = of(&mut surface);
+        let change = top.change_without(BETA, &[0, 1]).expect("a change");
+        let others = exact(&SPRINGS[2..]);
+        assert!((change.ln_kappa / others - 1.0).abs() < 1e-9, "{change:?}");
+        assert!(top.change(BETA).expect("a change").size() > 2.0 * change.size());
+        // Only a free molecule has an integral over the bend.
+        assert!(top.beside_bend(BETA).is_empty());
     }
 
     #[test]

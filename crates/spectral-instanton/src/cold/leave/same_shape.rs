@@ -309,6 +309,7 @@ impl Orbit<'_, '_> {
             coeff,
             k_count,
             map,
+            None,
             Some(known),
         )
     }

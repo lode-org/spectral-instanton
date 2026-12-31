@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::crossed_lines::CrossedLines;
 use crate::dft::{AMU_TO_AU, AU_TIME_S, BOHR_PER_ANGSTROM};
-use crate::error::SiError;
+use crate::error::{GoldenRefusal, SiError};
 use crate::nonadiabatic_lobatto::{
     lobatto_golden_rule_rate, ElementLengths, LobattoGoldenOptions, LobattoGoldenRate,
 };
@@ -275,6 +275,12 @@ trait ThermalPaths {
 
     /// Whether the refusal of the path at `beta` stays on every finer mesh.
     fn is_settled(&self, _beta: f64) -> bool {
+        false
+    }
+
+    /// Whether a search without a stationary point on the first mesh is the last one. A finer
+    /// mesh rarely finds it, and takes several times as long.
+    fn gives_up(&self) -> bool {
         false
     }
 
@@ -512,7 +518,8 @@ impl GoldenConfig {
             )));
         }
         config.scales()?;
-        input_range::require(&config)?;
+        let temperatures = config.temperatures.as_deref().unwrap_or_default();
+        input_range::require(temperatures, &config.model)?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));
         match &mut config.model {
             // The files are read once, for the report.
@@ -959,11 +966,14 @@ fn path_on(
 /// ends at [`MOST_ELEMENTS`], or when it no longer helps because the error is one of rounding. A
 /// mesh without a result does not end it, but [`MOST_FAILURES`] of them do once there is a result.
 /// Without any result the refusal is that of the finest mesh, and says how many elements that
-/// has. `solve` returns no other mesh when a finer one has the same refusal.
+/// has. In place of the next mesh `solve` returns why there is none, after the number of elements.
 pub(super) fn on_a_fine_mesh<T>(
     coarsest: ElementLengths,
     enough: f64,
-    mut solve: impl FnMut(&ElementLengths, usize) -> (Result<T, SiError>, Option<ElementLengths>),
+    mut solve: impl FnMut(
+        &ElementLengths,
+        usize,
+    ) -> (Result<T, SiError>, Result<ElementLengths, &'static str>),
     error: impl Fn(&T) -> f64,
 ) -> Result<T, SiError> {
     let mut elements = coarsest;
@@ -975,8 +985,8 @@ pub(super) fn on_a_fine_mesh<T>(
             return best;
         }
         let ends = match &finer {
-            None => Some("more of them give the same path".to_string()),
-            Some(finer) => (finer.count() > MOST_ELEMENTS)
+            Err(why) => Some(why.to_string()),
+            Ok(finer) => (finer.count() > MOST_ELEMENTS)
                 .then(|| format!("the command uses at most {MOST_ELEMENTS}")),
         };
         if let Some(why) = ends {
@@ -1013,6 +1023,7 @@ fn instanton(
     coupling: f64,
 ) -> Result<LobattoGoldenRate, SiError> {
     let options = model.options(beta);
+    let mut may_be_found = false;
     on_a_fine_mesh(
         ElementLengths::of(&options),
         FINE_ENOUGH,
@@ -1022,8 +1033,22 @@ fn instanton(
                 ..options.clone()
             };
             let (found, finer) = path_on(model, beta, coupling, elements, options);
-            let settled = found.is_err() && model.is_settled(beta);
-            (found, (!settled).then_some(finer))
+            let unfound = matches!(
+                found,
+                Err(SiError::Golden(
+                    GoldenRefusal::StationaryTau { .. } | GoldenRefusal::HoppingPoint { .. }
+                ))
+            );
+            // A path that is too coarse for its error is an error too, but finer elements help it.
+            may_be_found |= !unfound;
+            let finer = if found.is_err() && model.is_settled(beta) {
+                Err("more of them give the same path")
+            } else if model.gives_up() && !may_be_found {
+                Err("this search is not repeated on more of them")
+            } else {
+                Ok(finer)
+            };
+            (found, finer)
         },
         |rate| rate.error.of_elements().unwrap_or(f64::INFINITY),
     )
@@ -1200,7 +1225,7 @@ fn energy_rows(
 
 pub fn execute(config: &GoldenConfig) -> Result<GoldenReport, SiError> {
     let scales = config.scales()?;
-    input_range::require(config)?;
+    input_range::require(scales.temperatures.unwrap_or_default(), &config.model)?;
     let (model, coupling) = config.model.build()?;
     input_range::require_warm(scales.temperatures.unwrap_or_default(), &model)?;
     let at_energies = scales
@@ -1429,7 +1454,7 @@ mod tests {
         let solve = |elements: &ElementLengths, steps: usize| {
             let found = errors[solved.len()].ok_or_else(|| SiError::runtime("no path"));
             solved.push(steps > FEW_STEPS);
-            (found, Some(elements.finer(None)))
+            (found, Ok(elements.finer(None)))
         };
         let found = on_a_fine_mesh(coarsest, FINE_ENOUGH, solve, |error| *error);
         (found.ok(), solved)
@@ -1454,6 +1479,98 @@ mod tests {
         ];
         for (errors, best, full) in cases {
             assert_eq!(refined(errors), (best, full.to_vec()));
+        }
+    }
+
+    /// A path whose search has no stationary point on these meshes, and whose first mesh can be too
+    /// coarse for an estimate of its error.
+    struct Unconverged {
+        lines: Lines,
+        meshes: std::ops::Range<usize>,
+        refusal: GoldenRefusal,
+        coarse: bool,
+        gives_up: bool,
+        solved: std::cell::Cell<usize>,
+    }
+
+    impl ThermalPaths for Unconverged {
+        fn options(&self, beta: f64) -> LobattoGoldenOptions {
+            LobattoGoldenOptions {
+                reactant_check: ReactantCheck::NoReactant,
+                ..self.lines.options(beta)
+            }
+        }
+
+        fn path(
+            &self,
+            beta: f64,
+            coupling: f64,
+            options: &LobattoGoldenOptions,
+        ) -> Result<LobattoGoldenRate, SiError> {
+            let solved = self.solved.get();
+            self.solved.set(solved + 1);
+            if self.meshes.contains(&solved) {
+                return Err(SiError::golden(self.refusal));
+            }
+            let mut rate = self.lines.path(beta, coupling, options)?;
+            if self.coarse && solved == 0 {
+                rate.error.path = f64::INFINITY;
+            }
+            Ok(rate)
+        }
+
+        fn gives_up(&self) -> bool {
+            self.gives_up
+        }
+    }
+
+    /// The lowest levels need cold paths, and a search that fails takes several times as long on
+    /// each finer mesh. A rate still has all of them.
+    #[test]
+    fn only_a_path_of_a_rate_is_searched_again_on_finer_elements() {
+        let (residual, tolerance, iterations) = (1.0, 1e-10, 60);
+        let tau = GoldenRefusal::StationaryTau {
+            residual,
+            tolerance,
+            iterations,
+        };
+        // The same search, with its largest residual in the place of the hop.
+        let hop = GoldenRefusal::HoppingPoint {
+            residual,
+            tolerance,
+            iterations,
+        };
+        for (gives_up, coarse, meshes, refusal, solved) in [
+            (false, false, 0..1, tau, 2),
+            (true, false, 0..1, tau, 1),
+            (true, false, 0..1, hop, 1),
+            (true, false, 0..0, tau, 1),
+            (true, true, 1..2, tau, 3),
+        ] {
+            let found_once = !meshes.contains(&0);
+            let model = Unconverged {
+                lines: Lines {
+                    lines: CrossedLines::new(AMU_TO_AU, [0.03, -0.02]).unwrap(),
+                    attempt: None,
+                },
+                meshes,
+                refusal,
+                coarse,
+                gives_up,
+                solved: Default::default(),
+            };
+            let beta = model.lines.start(-5.0 * KCAL_MOL).unwrap();
+            let found = instanton(&model, beta, 5e-5);
+            assert_eq!(model.solved.get(), solved, "{gives_up} {coarse}");
+            match found {
+                Ok(_) => assert!(!gives_up || found_once),
+                Err(error) => {
+                    let reason = error.to_string();
+                    let expected = "elements, and this search is not repeated on more of them: \
+                                    golden_rule_refusal:";
+                    assert!(gives_up && reason.contains(expected), "{reason}");
+                }
+            }
         }
     }
 

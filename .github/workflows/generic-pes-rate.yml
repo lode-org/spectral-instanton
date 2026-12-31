@@ -1,12 +1,13 @@
 name: generic-pes-rate
 
 # The crate reads nothing outside its folder, so a pull request that changes
-# nothing there does not start this. develop and main run it always.
+# nothing there does not start this. develop and main run it always. A draft does
+# not start it until it is marked ready.
 on:
   push:
     branches: [develop, main]
   pull_request:
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
     paths:
       - "crates/generic-pes-rate/**"
       - ".github/workflows/generic-pes-rate.yml"
@@ -36,7 +37,7 @@ env:
 jobs:
   test:
     name: build and test (generic-pes-rate)
-    if: github.event.action != 'closed'
+    if: github.event.action != 'closed' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -62,7 +63,7 @@ jobs:
 
   lint:
     name: fmt and clippy (generic-pes-rate)
-    if: github.event.action != 'closed'
+    if: github.event.action != 'closed' && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     defaults:
       run:

@@ -93,6 +93,7 @@ pub(crate) fn straightening_shift<P: Pes>(
 
 /// [`straightening_shift`], and with `known` the one of a straight orbit beside a
 /// straight saddle.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn searched_shift<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -726,13 +727,12 @@ pub(super) mod tests {
         }
     }
 
+    /// The rate of an orbit with the shape of its saddle, the shift of its bend where
+    /// it matters and where it does not, and the forces that each took.
+    type SoftBend = (f64, Option<f64>, Option<f64>, [u64; 2]);
+
     impl Row {
-        /// The rate of an orbit with the shape of its saddle, the shift of its bend where
-        /// it matters and where it does not, and the forces that each took.
-        fn soft_bend(
-            &self,
-            ratio: f64,
-        ) -> Result<(f64, Option<f64>, Option<f64>, [u64; 2]), SiError> {
+        fn soft_bend(&self, ratio: f64) -> Result<SoftBend, SiError> {
             let masses = [12.0, 1.0, 12.0].map(|mass| [1822.89 * mass; 3]).concat();
             let x_ts = self.saddle();
             let system = ColdSystem {

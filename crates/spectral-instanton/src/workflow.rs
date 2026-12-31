@@ -3252,13 +3252,12 @@ fn run_rows<P: Pes>(
                 previous = monitor(pes);
                 record.wall_seconds = started.elapsed().as_secs_f64();
             }
-            if same_shape {
-                if crate::cold::leave::is_near_a_line(pes, &system, beta, coeff, *k_count, *map)
+            if same_shape
+                && crate::cold::leave::is_near_a_line(pes, &system, beta, coeff, *k_count, *map)
                     .unwrap_or(false)
-                {
-                    let hessians = solved.as_ref().and_then(|rate| rate.at_nodes.0.clone());
-                    soft = orbit.clone().map(|orbit| (orbit, hessians));
-                }
+            {
+                let hessians = solved.as_ref().and_then(|rate| rate.at_nodes.0.clone());
+                soft = orbit.clone().map(|orbit| (orbit, hessians));
             }
         }
         near_a_line.push(soft);

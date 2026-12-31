@@ -287,10 +287,9 @@ impl Soft {
         Self::at_place(values, 0).filter(|soft| soft.pair.is_none())
     }
 
-    /// The third vibration beside such a pair, where it is slower than the barrier too and
-    /// the next one is much faster. Closer to the next one it has no way of its own.
+    /// The third vibration beside such a pair, where it is slower than the barrier too.
     pub fn beside_pair(values: &[f64]) -> Option<Self> {
-        Self::at_place(values, 2).filter(|soft| soft.pair.is_some() && soft.is_alone())
+        Self::at_place(values, 2).filter(|soft| soft.pair.is_some())
     }
 
     fn at_place(values: &[f64], place: usize) -> Option<Self> {
@@ -311,6 +310,12 @@ impl Soft {
     fn pair_at(&self) -> std::ops::Range<usize> {
         let count = if self.pair.is_some() { 2 } else { 0 };
         self.at - count..self.at
+    }
+
+    /// Whether this is the third vibration beside a pair, and the next one is so close that
+    /// it has no way of its own.
+    pub fn is_crowded_third(&self) -> bool {
+        self.pair.is_some() && !self.is_alone()
     }
 
     /// Whether the next vibration is much faster.
@@ -931,11 +936,15 @@ mod tests {
 
     #[test]
     fn the_third_vibration_beside_an_equal_pair_is_found() {
-        let beside =
-            |values: &[f64]| Soft::beside_pair(values).map(|soft| (soft.pair_at(), soft.at));
-        assert_eq!(beside(&[-25.0, 1.0, 1.0, 3.0, 100.0]), Some((1..3, 3)));
-        assert_eq!(beside(&[-25.0, 1.0, 1.0, 3.0]), Some((1..3, 3)));
-        assert_eq!(beside(&[-25.0, 1.0, 1.0, 3.0, 3.0]), None);
+        let beside = |values: &[f64]| {
+            Soft::beside_pair(values).map(|soft| (soft.pair_at(), soft.at, soft.is_crowded_third()))
+        };
+        assert_eq!(
+            beside(&[-25.0, 1.0, 1.0, 3.0, 100.0]),
+            Some((1..3, 3, false))
+        );
+        assert_eq!(beside(&[-25.0, 1.0, 1.0, 3.0]), Some((1..3, 3, false)));
+        assert_eq!(beside(&[-25.0, 1.0, 1.0, 3.0, 3.0]), Some((1..3, 3, true)));
         assert_eq!(beside(&[-2.0, 1.0, 1.0, 3.0, 100.0]), None);
         assert_eq!(beside(&[-25.0, 1.0, 2.0, 3.0, 100.0]), None);
         assert_eq!(beside(&[-25.0, 1.0, 1.0]), None);

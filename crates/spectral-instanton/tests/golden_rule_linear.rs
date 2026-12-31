@@ -449,14 +449,19 @@ fn engines_have_the_fourth_order_of_the_bends_in_the_error() {
             let miss = row["harmonic_ratio_to_exact"].as_f64().unwrap().ln().abs() + 0.07;
             let least = f64::abs(change) + miss;
             assert!(error >= least, "{row}");
-            // The bends are soft, and the part for vibrations that are not harmonic takes the
-            // crossing as flat along them. It is too large here.
-            assert_eq!(row["status"], "approximate", "{row}");
+            // The bends are soft and move on arcs. Only the spring between the outer atoms changes
+            // what is not harmonic.
+            let status = if change == 0.0 { "ok" } else { "approximate" };
+            assert_eq!(row["status"], status, "{row}");
             let found = &row["channels"][0]["fourth_order_of_bends"];
             let sum = ["reactant", "crossing"].map(|place| found[place].as_f64().unwrap());
             assert!((sum[0] + sum[1] - change).abs() < 0.04, "{change}: {found}");
             let says = row["warning"].as_str().unwrap_or_default();
-            assert!(says.contains("vibrations are not harmonic"), "{says}");
+            assert_eq!(
+                says.contains("vibrations are not harmonic"),
+                change != 0.0,
+                "{says}"
+            );
             assert_eq!(
                 says.contains("energies along the bends"),
                 change != 0.0,

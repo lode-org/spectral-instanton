@@ -12,6 +12,12 @@
 //! both surfaces that is flat there. A vibration that is the same in both states cancels in the
 //! difference. That across the crossing has nothing to cancel with and counts in full.
 //!
+//! The crossing is not flat. The coordinate `z` across it follows the vibrations along it,
+//! `z = Z_ab x_a x_b / 2 + Z_abc x_a x_b x_c / 6`, where `Z` comes from the difference of the two
+//! surfaces. Without this a soft bend, which moves on an arc, has a large first order at the
+//! crossing that is not there. `z` is constant in time, because the difference is zero in its mean
+//! over the path and not at each moment. See [`Seam`].
+//!
 //! The difference is no correction of the rate, because the path between the two has a part of its
 //! own. It is put into the error. The derivatives come from gradients of the engines and are the
 //! same at every temperature. A direction that turns the molecule takes none, because the energy
@@ -31,6 +37,8 @@ pub(super) const LARGEST_SHARE: f64 = 0.3;
 /// Step of the gradients in standard deviations of the lowest level of a vibration. Two steps on
 /// each side are taken.
 const STEP: f64 = 0.125;
+/// Shares of the two surfaces in their difference.
+const GAP: [f64; 2] = [1.0, -1.0];
 /// Nodes in each part of [`half_period`].
 const TIMES: usize = 16;
 
@@ -41,17 +49,18 @@ enum Way {
     Single,
 }
 
-/// First-order parts of `ln Z`: the fourth derivatives, both sums over third derivatives, and the
-/// turn of the molecule.
-type Parts = [f64; 4];
+/// First-order parts of `ln Z`: the fourth derivatives, both sums over third derivatives, the turn
+/// of the molecule, and the slope of the difference of the surfaces along the crossing. What an arc
+/// is in straight coordinates is in the first and not in the two sums, see [`arc`].
+type Parts = [f64; 5];
 
 /// What the first order leaves open in `ln k`.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct AnharmonicShare {
     /// What the error of the rate gets.
     pub log_error: f64,
-    /// Whether the reactant curves down along a direction at the crossing point. The vibrations
-    /// at the minimum say little about the surface there.
+    /// Whether the reactant curves down at the crossing point, along the curved crossing or across
+    /// it. The vibrations at the minimum say little about the surface there.
     pub curves_down: bool,
 }
 
@@ -93,7 +102,6 @@ pub(super) struct Anharmonic {
     minimum: Around,
     /// One for each kind of crossing point with masses of its own.
     crossings: Vec<Around>,
-    curves_down: bool,
 }
 
 /// The change of the parts of `ln Z` between two geometries.
@@ -124,7 +132,10 @@ impl Anharmonic {
         }
         Ok(AnharmonicShare {
             log_error,
-            curves_down: self.curves_down,
+            curves_down: self.crossings.iter().any(|crossing| {
+                let seam = crossing.calm.seam.as_ref();
+                seam.is_some_and(|seam| seam.reactant_curves_down)
+            }),
         })
     }
 }
@@ -144,6 +155,97 @@ struct Expansion {
     /// How the turn `a` changes along the vibration `k` while the molecule turns about `b`:
     /// `x[(a * turns + b) * vibrations + k]`.
     turning: Vec<f64>,
+    /// `V3(i, j, .)` for two vibrations as a vector.
+    pairs: Vec<Vec<f64>>,
+    /// Only for two surfaces.
+    seam: Option<Seam>,
+}
+
+/// How the crossing of two surfaces curves away from its plane, and what the mean of both, which
+/// is flat at the crossing point, does across it. The indices are those of [`Expansion`], `z` is
+/// the direction of the slope of the difference `D` of the surfaces. All of `D` is over the size of
+/// that slope.
+struct Seam {
+    /// `V(z, a)` and `V(z, z)` of the mean.
+    slant: Vec<f64>,
+    across: f64,
+    /// `V3(z, a, b)` of the mean.
+    third_across: Vec<f64>,
+    /// `Z_ab = -D(a, b)`.
+    bend: Vec<f64>,
+    /// `D(z, a)` and `D(z, z)`.
+    gap_slant: Vec<f64>,
+    gap_across: f64,
+    /// `D(a, b, b)`, the same two as in [`Expansion::third`], and `D(z, a, a)` for a vibration.
+    gap_third: [Vec<f64>; 2],
+    gap_third_across: Vec<f64>,
+    /// Sum over the turns of how each changes along `z`.
+    turning: f64,
+    reactant_curves_down: bool,
+}
+
+/// Of a term in which a stiff vibration `k` follows two others, the part that an arc has in
+/// straight coordinates. A bend on an arc has a fourth derivative there that the sums over third
+/// derivatives take back.
+fn arc(k: f64, others: [f64; 2]) -> f64 {
+    if k > 0.0 {
+        (1.0 - others[0] / k * (others[1] / k)).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Directions at a geometry and how they turn with the molecule: the vibrations first, then the
+/// turns, whose vectors have a length of their own.
+struct Frame<'a> {
+    modes: &'a [(f64, Vec<f64>)],
+    turns: Vec<(Generator, f64)>,
+    ways: Vec<Vec<f64>>,
+}
+
+impl<'a> Frame<'a> {
+    fn new(x: &[f64], masses: &[f64], modes: &'a [(f64, Vec<f64>)]) -> Result<Self, SiError> {
+        let turns = turns(x, masses)?;
+        let y: Vec<f64> = x.iter().zip(masses).map(|(x, m)| x * m.sqrt()).collect();
+        let ways = turns.iter().map(|(turn, _)| turn.at(&y)).collect();
+        Ok(Self { modes, turns, ways })
+    }
+
+    fn size(&self) -> usize {
+        self.modes.len() + self.turns.len()
+    }
+
+    fn leg(&self, k: usize) -> &[f64] {
+        match k.checked_sub(self.modes.len()) {
+            Some(a) => &self.ways[a],
+            None => &self.modes[k].1,
+        }
+    }
+
+    fn length(&self, k: usize) -> f64 {
+        k.checked_sub(self.modes.len())
+            .map_or(1.0, |a| self.turns[a].1)
+    }
+
+    fn turned(&self, a: usize, v: &[f64]) -> Vec<f64> {
+        self.turns[a].0.turned(v, 1.0).unwrap_or_default()
+    }
+
+    /// The third derivative along the turn `a`, by the derivative of `V(x + e L x) = V(x)`.
+    fn with_turn(&self, hessian: &Array2<f64>, a: usize, b: &[f64], c: &[f64]) -> f64 {
+        -curvature(hessian, &self.turned(a, b), c) - curvature(hessian, b, &self.turned(a, c))
+    }
+
+    /// How the turn `a` changes along `v` while the molecule turns about `b`.
+    fn turning(&self, a: usize, b: usize, v: &[f64]) -> f64 {
+        exact_dot_f64(&self.ways[a], &self.turned(b, v)) / self.turns[a].1.powi(2)
+    }
+}
+
+fn curvature(hessian: &Array2<f64>, b: &[f64], c: &[f64]) -> f64 {
+    let rows = hessian.rows().into_iter();
+    let along: Vec<f64> = rows.map(|row| exact_dot_f64(&row.to_vec(), c)).collect();
+    exact_dot_f64(b, &along)
 }
 
 /// Times from 0 to half of `beta` with their weights. The parts double in length from one period
@@ -207,8 +309,8 @@ impl Expansion {
         slope: &mut Slope,
     ) -> Result<Self, SiError> {
         let n = modes.len();
-        let turns = turns(x, masses)?;
-        let size = n + turns.len();
+        let frame = Frame::new(x, masses, modes)?;
+        let size = frame.size();
         // Each vibration as long as its standard deviation in the lowest level.
         let widths: Vec<f64> = modes.iter().map(|(w, _)| 1.0 / (2.0 * w).sqrt()).collect();
         let mut along = |parts: &[usize]| -> Result<[Vec<f64>; 2], SiError> {
@@ -265,25 +367,8 @@ impl Expansion {
             }
         }
 
-        let y: Vec<f64> = x.iter().zip(masses).map(|(x, m)| x * m.sqrt()).collect();
-        let ways: Vec<Vec<f64>> = turns.iter().map(|(turn, _)| turn.at(&y)).collect();
-        let turned = |a: usize, v: &[f64]| turns[a].0.turned(v, 1.0).unwrap_or_default();
-        let curvature = |b: &[f64], c: &[f64]| {
-            let rows = hessian.rows().into_iter();
-            let along: Vec<f64> = rows.map(|row| exact_dot_f64(&row.to_vec(), c)).collect();
-            exact_dot_f64(b, &along)
-        };
-        // One direction less by the derivative of `V(x + e L x) = V(x)`.
-        let with_turn = |a: usize, b: &[f64], c: &[f64]| {
-            -curvature(&turned(a, b), c) - curvature(b, &turned(a, c))
-        };
-        let leg = |k: usize| -> &[f64] {
-            match k.checked_sub(n) {
-                Some(a) => &ways[a],
-                None => &modes[k].1,
-            }
-        };
-        let length = |k: usize| k.checked_sub(n).map_or(1.0, |a| turns[a].1);
+        let (leg, length) = (|k: usize| frame.leg(k), |k: usize| frame.length(k));
+        let with_turn = |a: usize, b: &[f64], c: &[f64]| frame.with_turn(hessian, a, b, c);
         let mut third = [vec![0.0; size.pow(3)], vec![0.0; size.pow(3)]];
         for i in 0..size {
             for j in 0..=i {
@@ -312,8 +397,8 @@ impl Expansion {
                 }
             }
         }
-        for (a, way) in ways.iter().enumerate() {
-            let twice = turned(a, way);
+        for (a, way) in frame.ways.iter().enumerate() {
+            let twice = frame.turned(a, way);
             for k in 0..size {
                 // `V4(g, g, b, b)` with `b` a vibration or another turn.
                 let b = leg(k);
@@ -321,7 +406,7 @@ impl Expansion {
                     Some(other) => with_turn(other, &twice, b),
                     None => exact_dot_f64(&twice, &pairs[k * n + k]),
                 };
-                let value = -first - 2.0 * with_turn(a, &turned(a, b), b);
+                let value = -first - 2.0 * with_turn(a, &frame.turned(a, b), b);
                 let value = value / (length(n + a) * length(k)).powi(2);
                 for f in &mut fourth {
                     f[(n + a) * size + k] = value;
@@ -329,13 +414,12 @@ impl Expansion {
                 }
             }
         }
-        let count = turns.len();
+        let count = frame.turns.len();
         let mut turning = vec![0.0; count * count * n];
         for a in 0..count {
             for b in 0..count {
                 for (k, (_, mode)) in modes.iter().enumerate() {
-                    turning[(a * count + b) * n + k] =
-                        exact_dot_f64(&ways[a], &turned(b, mode)) / turns[a].1.powi(2);
+                    turning[(a * count + b) * n + k] = frame.turning(a, b, mode);
                 }
             }
         }
@@ -345,7 +429,85 @@ impl Expansion {
             third,
             fourth,
             turning,
+            seam: None,
+            pairs,
         })
+    }
+
+    /// Adds the curved crossing with the slope `normal` of the difference of two surfaces. `gap` is
+    /// this difference in the same directions, and `reactant` the Hessian of the first surface, of
+    /// which the mean has the `share` 1 less that of the second.
+    fn with_seam(
+        mut self,
+        frame: &Frame,
+        gap: &Self,
+        [mean, difference, reactant]: [&Array2<f64>; 3],
+        normal: &[f64],
+        share: f64,
+    ) -> Result<Self, SiError> {
+        let (n, size) = (frame.modes.len(), frame.size());
+        let steep = blue_norm2(normal);
+        let z: Vec<f64> = normal.iter().map(|value| value / steep).collect();
+        let unit = |k: usize| -> Vec<f64> {
+            let length = frame.length(k);
+            frame.leg(k).iter().map(|value| value / length).collect()
+        };
+        let units: Vec<Vec<f64>> = (0..size).map(unit).collect();
+        let table = |of: &dyn Fn(usize, usize) -> f64| -> Vec<f64> {
+            (0..size * size)
+                .map(|at| of(at / size, at % size))
+                .collect()
+        };
+        let row = |hessian: &Array2<f64>| -> Vec<f64> {
+            units
+                .iter()
+                .map(|unit| curvature(hessian, &z, unit))
+                .collect()
+        };
+        let third_across = |hessian: &Array2<f64>, own: &Self, a: usize, b: usize| -> f64 {
+            let turn = [(a, b), (b, a)]
+                .into_iter()
+                .find_map(|(turn, other)| turn.checked_sub(n).map(|turn| (turn, other)));
+            match turn {
+                Some((turn, other)) => {
+                    frame.with_turn(hessian, turn, &z, &units[other]) / frame.turns[turn].1
+                }
+                None => exact_dot_f64(&own.pairs[a * n + b], &z),
+            }
+        };
+        let bend = table(&|a, b| -curvature(difference, &units[a], &units[b]) / steep);
+        // Along the crossing the energy of the reactant follows its own slope across it.
+        let own = |k: usize| if k < n { &units[k] } else { &z };
+        let along: Vec<f64> = (0..(n + 1).pow(2))
+            .map(|at| {
+                let (a, b) = (at / (n + 1), at % (n + 1));
+                let follows = if a < n && b < n {
+                    share * steep * bend[a * size + b]
+                } else {
+                    0.0
+                };
+                curvature(reactant, own(a), own(b)) + follows
+            })
+            .collect();
+        let curvatures = linalg::eigvalsh_values(&along, n + 1)?;
+        self.seam = Some(Seam {
+            slant: row(mean),
+            across: curvature(mean, &z, &z),
+            third_across: table(&|a, b| third_across(mean, &self, a, b)),
+            gap_slant: row(difference).iter().map(|value| value / steep).collect(),
+            gap_across: curvature(difference, &z, &z) / steep,
+            gap_third: [0, 1]
+                .map(|way| table(&|a, b| gap.third[way][(a * size + b) * size + b] / steep)),
+            gap_third_across: (0..n)
+                .map(|a| third_across(difference, gap, a, a) / steep)
+                .collect(),
+            turning: (0..frame.turns.len())
+                .map(|a| frame.turning(a, a, &z))
+                .sum(),
+            bend,
+            reactant_curves_down: curvatures.iter().any(|curvature| *curvature < 0.0),
+        });
+        Ok(self)
     }
 
     fn parts(&self, beta: f64, way: Way) -> Result<Parts, SiError> {
@@ -373,7 +535,13 @@ impl Expansion {
             .map(|i| exact_dot_f64(&fourth[i * size..(i + 1) * size], &widths))
             .collect();
         let quartic = -0.125 * beta * exact_dot_f64(&along, &widths);
-        let pulls: Vec<f64> = (0..n)
+        let soft: Vec<f64> = self.frequencies.iter().map(|w| 1.0 / (w * w)).collect();
+        let frequency = |k: usize| self.frequencies.get(k).copied().unwrap_or(0.0);
+        let row = |of: &[f64], a: usize| of[a * size..(a + 1) * size].to_vec();
+
+        // Both sums over third derivatives, and the parts of them that an arc has. The largest of
+        // three frequencies is the one that follows.
+        let mut pulls: Vec<f64> = (0..n)
             .map(|k| {
                 let own: Vec<f64> = (0..size)
                     .map(|i| third[(i * size + i) * size + k])
@@ -381,25 +549,120 @@ impl Expansion {
                 exact_dot_f64(&own, &widths)
             })
             .collect();
-        let soft: Vec<f64> = self.frequencies.iter().map(|w| 1.0 / (w * w)).collect();
-        let squares: Vec<f64> = pulls.iter().map(|pull| pull * pull).collect();
-        let tadpoles = 0.125 * beta * exact_dot_f64(&squares, &soft);
+        let mut arcs = [0.0; 2];
+        for k in 0..n {
+            let pull: Vec<f64> = (0..size)
+                .map(|i| {
+                    let curved = self.seam.as_ref().map_or(0.0, |seam| {
+                        seam.slant[k] * seam.bend[i * size + i]
+                            + 2.0 * seam.slant[i] * seam.bend[i * size + k]
+                    });
+                    widths[i] * (third[(i * size + i) * size + k] + curved)
+                })
+                .collect();
+            for i in 0..size {
+                for j in 0..size {
+                    let part = arc(frequency(k), [frequency(i), frequency(j)]);
+                    arcs[0] += 0.125 * beta * soft[k] * part * pull[i] * pull[j];
+                }
+            }
+        }
         // All of these are positive.
         let mut sunset = 0.0;
+        // Mean over the time of the product of two propagators.
+        let mut together = vec![0.0; size * size];
         for (at, [_, weight]) in times.iter().enumerate() {
             let g: Vec<f64> = over_time.iter().map(|own| own[at]).collect();
-            let mut sum = 0.0;
+            let (mut sum, mut of_arcs) = (0.0, 0.0);
             for (pair, row) in third.chunks_exact(size).enumerate() {
-                let row: f64 = row.iter().zip(&g).map(|(t, g)| t * t * g).sum();
-                sum += g[pair / size] * g[pair % size] * row;
+                let (i, j) = (pair / size, pair % size);
+                together[pair] += 2.0 / beta * weight * g[i] * g[j];
+                for (k, (t, own)) in row.iter().zip(&g).enumerate() {
+                    let part = t * t * own * g[i] * g[j];
+                    let mut three = [i, j, k].map(frequency);
+                    three.sort_by(f64::total_cmp);
+                    sum += part;
+                    of_arcs += arc(three[2], [three[0], three[1]]) * part;
+                }
             }
             sunset += beta / 6.0 * weight * sum;
+            arcs[1] += beta / 6.0 * weight * of_arcs;
         }
+
+        // What the coordinate across the crossing adds. It is constant in time, so a coordinate
+        // along the crossing meets it with its own mean over the time.
+        let (mut slope, mut bent) = (0.0, [0.0; 2]);
+        if let Some(seam) = &self.seam {
+            let still: Vec<f64> = (0..size)
+                .map(|k| soft.get(k).map_or(0.0, |soft| soft / beta))
+                .collect();
+            let diagonal = |of: &[f64]| (0..size).map(|a| of[a * size + a]).collect::<Vec<_>>();
+            let bends = diagonal(&seam.bend);
+            let height = exact_dot_f64(&bends, &widths);
+            let held: Vec<f64> = seam.slant.iter().zip(&still).map(|(h, g)| h * g).collect();
+            let follow: Vec<f64> = (0..size)
+                .map(|a| exact_dot_f64(&row(&seam.bend, a), &held))
+                .collect();
+            for (k, pull) in pulls.iter_mut().enumerate() {
+                *pull += seam.slant[k] * height + 2.0 * follow[k];
+            }
+            let gap_third = &seam.gap_third[way as usize];
+            let gap_pull: Vec<f64> = (0..size)
+                .map(|a| exact_dot_f64(&row(gap_third, a), &widths))
+                .collect();
+            let over = |left: &[f64], right: &[f64]| -> f64 {
+                let terms = left.iter().zip(right).zip(&together);
+                terms.map(|((left, right), both)| left * right * both).sum()
+            };
+            let square = over(&seam.bend, &seam.bend);
+            let loops = exact_sum_f64(&[
+                -0.125 * beta * seam.across * height * height,
+                -0.25 * beta * height * exact_dot_f64(&diagonal(&seam.third_across), &widths),
+                0.5 * beta * exact_dot_f64(&held, &gap_pull),
+                0.5 * beta * height * exact_dot_f64(&held, &seam.gap_slant),
+            ]);
+            let of_third: f64 = (0..size)
+                .map(|a| {
+                    let own = &third[a * size * size..(a + 1) * size * size];
+                    held[a] * over(own, &seam.bend)
+                })
+                .sum();
+            let followed: f64 = follow.iter().zip(&still).map(|(f, g)| f * f * g).sum();
+            let gap_held: Vec<f64> = (seam.gap_slant.iter().zip(&still))
+                .map(|(c, g)| c * g)
+                .collect();
+            let crossed = exact_sum_f64(&[
+                0.5 * beta * beta * of_third,
+                0.25 * beta * beta * exact_dot_f64(&seam.slant, &held) * square,
+                0.5 * beta * beta * followed,
+                -0.25 * beta * seam.across * square,
+                -0.5 * beta * over(&seam.third_across, &seam.bend),
+                beta * exact_dot_f64(&follow, &gap_held),
+            ]);
+            arcs[0] += loops;
+            arcs[1] += crossed;
+            bent = [loops, crossed];
+
+            // The mean of `-ln` of the slope of the difference across the crossing. A turn does
+            // not change it.
+            let traces: Vec<f64> = (0..n).map(|k| self.trace(k)).collect();
+            let mut terms = vec![-0.5 * seam.gap_across * exact_dot_f64(&bends[..n], &widths[..n])];
+            for k in 0..n {
+                let c = seam.gap_slant[k];
+                terms.push(0.5 * c * pulls[k] * soft[k]);
+                terms.push(-0.5 * seam.gap_third_across[k] * widths[k]);
+                terms.push(c * c * still[k]);
+                terms.push(-traces[k] * c * still[k]);
+            }
+            slope = exact_sum_f64(&terms);
+        }
+        let squares: Vec<f64> = pulls.iter().map(|pull| pull * pull).collect();
+        let tadpoles = 0.125 * beta * exact_dot_f64(&squares, &soft);
+
         let turned = |a: usize, b: usize, k: usize| self.turning[(a * self.turns + b) * n + k];
         let mut turn = Vec::new();
         for k in 0..n {
-            let own: Vec<f64> = (0..self.turns).map(|a| turned(a, a, k)).collect();
-            let trace = exact_sum_f64(&own);
+            let trace = self.trace(k);
             turn.push(-0.5 * trace * pulls[k] * soft[k]);
             turn.push(0.5 * trace * trace * soft[k] / beta);
             for a in 0..self.turns {
@@ -408,7 +671,26 @@ impl Expansion {
                 }
             }
         }
-        Ok([quartic, tadpoles, sunset, exact_sum_f64(&turn)])
+        if let Some(seam) = &self.seam {
+            let bends: Vec<f64> = (0..size).map(|a| seam.bend[a * size + a]).collect();
+            turn.push(0.5 * seam.turning * exact_dot_f64(&bends, &widths));
+        }
+        Ok([
+            exact_sum_f64(&[quartic, arcs[0], arcs[1]]),
+            exact_sum_f64(&[tadpoles, bent[0], -arcs[0]]),
+            exact_sum_f64(&[sunset, bent[1], -arcs[1]]),
+            exact_sum_f64(&turn),
+            slope,
+        ])
+    }
+
+    /// How the moments of inertia change along a vibration.
+    fn trace(&self, k: usize) -> f64 {
+        let n = self.frequencies.len();
+        let own: Vec<f64> = (0..self.turns)
+            .map(|a| self.turning[(a * self.turns + a) * n + k])
+            .collect();
+        exact_sum_f64(&own)
     }
 }
 
@@ -442,31 +724,36 @@ impl Molecule {
         let mut around = |x: &[f64], masses: &[f64], states: &[State], shares: [f64; 2]| {
             let surfaces = |_: &[f64]| Ok(states.to_vec());
             let vibrations = Vibrations::new(x, masses, &surfaces)?;
-            let hessian: Vec<f64> = (0..x.len() * x.len())
-                .map(|k| {
-                    let parts = states.iter().zip(shares);
-                    exact_sum_f64(
-                        &parts
-                            .map(|(s, share)| share * s.hessian[k])
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect();
-            let hessian = mass_weighted(&hessian, masses)?;
-            let mixed = |gradients: &[Vec<f64>], signs: &mut Option<u64>| -> Vec<f64> {
-                (0..x.len())
+            let hessian_of = |shares: [f64; 2]| {
+                let hessian: Vec<f64> = (0..x.len() * x.len())
                     .map(|k| {
-                        let parts = gradients.iter().zip(shares).zip(noise);
-                        let parts: Vec<f64> = parts
-                            .map(|((g, share), noise)| {
-                                let wrong = signs.as_mut().map(|state| random_sign(state, noise));
-                                share * (g[k] + wrong.unwrap_or(0.0))
-                            })
-                            .collect();
-                        exact_sum_f64(&parts) / masses[k].sqrt()
+                        let parts = states.iter().zip(shares);
+                        exact_sum_f64(
+                            &parts
+                                .map(|(s, share)| share * s.hessian[k])
+                                .collect::<Vec<_>>(),
+                        )
                     })
-                    .collect()
+                    .collect();
+                mass_weighted(&hessian, masses)
             };
+            let hessian = hessian_of(shares)?;
+            let mixed =
+                |gradients: &[Vec<f64>], shares: [f64; 2], signs: &mut Option<u64>| -> Vec<f64> {
+                    (0..x.len())
+                        .map(|k| {
+                            let parts = gradients.iter().zip(shares).zip(noise);
+                            let parts: Vec<f64> = parts
+                                .map(|((g, share), noise)| {
+                                    let wrong =
+                                        signs.as_mut().map(|state| random_sign(state, noise));
+                                    share * (g[k] + wrong.unwrap_or(0.0))
+                                })
+                                .collect();
+                            exact_sum_f64(&parts) / masses[k].sqrt()
+                        })
+                        .collect()
+                };
             let rest: Vec<Vec<f64>> = states.iter().map(|state| state.gradient.clone()).collect();
             let mut known: Vec<Vec<Vec<f64>>> = Vec::new();
             let mut slope = |change: &[f64]| {
@@ -478,11 +765,42 @@ impl Molecule {
                     })
                     .collect::<Result<Vec<_>, SiError>>()?;
                 known.push(gradients);
-                Ok(mixed(&known[known.len() - 1], &mut None))
+                Ok(mixed(&known[known.len() - 1], shares, &mut None))
             };
             let modes = vibrations.modes();
-            let exact = mixed(&rest, &mut None);
+            // The gradients of the mean give the difference of the surfaces too, with the same
+            // noise when they are drawn from the same number.
+            let again = |shares: [f64; 2],
+                         hessian: &Array2<f64>,
+                         draw: Option<u64>,
+                         known: &[Vec<Vec<f64>>]| {
+                let (mut signs, mut calls) = (draw, known.iter());
+                let rest = mixed(&rest, shares, &mut signs);
+                let mut slope = |_: &[f64]| match calls.next() {
+                    Some(gradients) => Ok(mixed(gradients, shares, &mut signs)),
+                    None => Err(SiError::runtime("a gradient has not been calculated")),
+                };
+                Expansion::new(x, masses, modes, hessian, &rest, &mut slope)
+            };
+            let curved = |own: Expansion, draw: Option<u64>, known: &[Vec<Vec<f64>>]| {
+                if states.len() < 2 {
+                    return Ok(own);
+                }
+                let [gap, reactant] = [hessian_of(GAP)?, hessian_of([1.0, 0.0])?];
+                let difference = again(GAP, &gap, draw, known)?;
+                let normal = mixed(&rest, GAP, &mut None);
+                let frame = Frame::new(x, masses, modes)?;
+                own.with_seam(
+                    &frame,
+                    &difference,
+                    [&hessian, &gap, &reactant],
+                    &normal,
+                    shares[1],
+                )
+            };
+            let exact = mixed(&rest, shares, &mut None);
             let calm = Expansion::new(x, masses, modes, &hessian, &exact, &mut slope)?;
+            let calm = curved(calm, None, &known)?;
             let draws = if noise == [0.0; 2] {
                 0
             } else {
@@ -490,13 +808,8 @@ impl Molecule {
             };
             let noisy = (0..draws)
                 .map(|draw| {
-                    let (mut signs, mut calls) = (Some(draw << 32), known.iter());
-                    let rest = mixed(&rest, &mut signs);
-                    let mut again = |_: &[f64]| match calls.next() {
-                        Some(gradients) => Ok(mixed(gradients, &mut signs)),
-                        None => Err(SiError::runtime("a gradient has not been calculated")),
-                    };
-                    Expansion::new(x, masses, modes, &hessian, &rest, &mut again)
+                    let draw = Some(draw << 32);
+                    curved(again(shares, &hessian, draw, &known)?, draw, &known)
                 })
                 .collect::<Result<Vec<_>, SiError>>()?;
             Ok::<_, SiError>(Around { calm, noisy })
@@ -511,14 +824,7 @@ impl Molecule {
                 around(&self.crossing, &masses, &self.crossed, [1.0 - share, share])
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let split = RigidSplit::new(&self.crossing, &masses, true)?;
-        let across = split.reduce(&mass_weighted(&self.crossed[0].hessian, &masses)?);
-        let curvatures = linalg::eigvalsh_values(&row_major(&across), across.nrows())?;
-        Ok(Anharmonic {
-            minimum,
-            crossings,
-            curves_down: curvatures.iter().any(|curvature| *curvature < 0.0),
-        })
+        Ok(Anharmonic { minimum, crossings })
     }
 }
 
@@ -592,6 +898,156 @@ mod tests {
                         "{own} {known} {way:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Energy of three atoms and its slopes with their two bonds and the cosine of their angle.
+    type Shape = fn([f64; 3]) -> (f64, [f64; 3]);
+
+    /// The gradient of a shape. The second atom is the middle one.
+    fn slope_of(shape: Shape, x: &[f64]) -> (f64, Vec<f64>) {
+        let bond = |end: usize| -> Vec<f64> { (0..3).map(|k| x[end + k] - x[3 + k]).collect() };
+        let (a, b) = (bond(0), bond(6));
+        let [r, s] = [&a, &b].map(|bond| exact_dot_f64(bond, bond).sqrt());
+        let cosine = exact_dot_f64(&a, &b) / (r * s);
+        let (energy, [along_r, along_s, turn]) = shape([r, s, cosine]);
+        let mut gradient = vec![0.0; 9];
+        for k in 0..3 {
+            let first = along_r * a[k] / r + turn * (b[k] / (r * s) - cosine * a[k] / (r * r));
+            let last = along_s * b[k] / s + turn * (a[k] / (r * s) - cosine * b[k] / (s * s));
+            gradient[k] = first;
+            gradient[6 + k] = last;
+            gradient[3 + k] = -first - last;
+        }
+        (energy, gradient)
+    }
+
+    fn state_of(shape: Shape, x: &[f64]) -> State {
+        let step = 1e-4;
+        let mut hessian = Vec::new();
+        for k in 0..x.len() {
+            let at = |steps: f64| {
+                let mut moved = x.to_vec();
+                moved[k] += steps * step;
+                slope_of(shape, &moved).1
+            };
+            let points = [at(-2.0), at(-1.0), at(1.0), at(2.0)];
+            hessian.extend((0..x.len()).map(|i| {
+                let values = points.each_ref().map(|point| point[i]);
+                exact_dot_f64(&values, &[1.0, -8.0, 8.0, -1.0]) / (12.0 * step)
+            }));
+        }
+        let (energy, gradient) = slope_of(shape, x);
+        State {
+            energy,
+            gradient,
+            hessian,
+        }
+    }
+
+    fn bent_well([r, s, c]: [f64; 3]) -> (f64, [f64; 3]) {
+        let [r, s, c] = [r - 3.3, s - 3.6, c + 0.3];
+        let energy = 0.06 * r * r + 0.05 * s * s + 0.01 * c * c;
+        (energy, [0.12 * r, 0.1 * s, 0.02 * c])
+    }
+
+    /// Heavy atoms, whose first order is that of the classical integral over both bonds and the
+    /// cosine of the angle, with `delta(D)` in the crossing. The numbers are from that integral at
+    /// 20 K, over its harmonic value and times 15, computed without the code of this crate.
+    #[test]
+    fn a_curved_crossing_has_the_first_order_of_the_integral() {
+        let slanted: Shape = |[r, s, c]| {
+            let [r, s, c] = [r - 3.3, s - 3.6, c + 0.3];
+            let energy = 0.03 - 0.1 * s - 0.04 * r - 0.01 * c + 0.045 * r * r + 0.015 * c * c;
+            (energy, [0.09 * r - 0.04, -0.1, 0.03 * c - 0.01])
+        };
+        let curved: Shape = |[r, s, c]| {
+            let [r, s, c] = [r - 3.3, s - 3.6, c + 0.3];
+            let energy = 0.03 - 0.1 * s + 0.03 * s * s + 0.05 * s * c - 0.02 * r
+                + 0.045 * r * r
+                + 0.015 * c * c;
+            let slopes = [
+                0.09 * r - 0.02,
+                0.06 * s + 0.05 * c - 0.1,
+                0.05 * s + 0.03 * c,
+            ];
+            (energy, slopes)
+        };
+        let along_the_bend: Shape = |[r, s, c]| {
+            let [r, s, c] = [r - 3.3, s - 3.6, c + 0.3];
+            let energy = 0.03 - 0.1 * s - 0.05 * c + 0.06 * r * r + 0.025 * c * c;
+            (energy, [0.12 * r, -0.1, 0.05 * c - 0.05])
+        };
+        let beta = 1.0 / (KB_HARTREE * 300.0);
+        let masses: Vec<f64> = [40.0, 2000.0, 60.0]
+            .iter()
+            .flat_map(|m| [m * 1e4 * 1822.888_486; 3])
+            .collect();
+        for (product, [r, s, c], integral) in [
+            (
+                slanted,
+                [3.366_909_373_4, 3.836_302_569_7, -0.212_768_326_2],
+                0.000_595,
+            ),
+            (
+                curved,
+                [3.339_483_018_8, 3.861_795_447_2, -0.431_655_455_5],
+                0.002_256,
+            ),
+            (
+                along_the_bend,
+                [3.299_999_992_7, 3.757_980_710_3, -0.016_870_658_3],
+                0.003_876,
+            ),
+        ] {
+            let height: f64 = 1.0 - c * c;
+            let x = [r, 0.0, 0.0, 0.0, 0.0, 0.0, s * c, s * height.sqrt(), 0.0];
+            let shapes = [bent_well as Shape, product];
+            let states = shapes.map(|shape| state_of(shape, &x));
+            let share = share_of_the_product(&states, &masses);
+            let surfaces = |_: &[f64]| Ok(states.to_vec());
+            let vibrations = Vibrations::new(&x, &masses, &surfaces).unwrap();
+            let modes = vibrations.modes();
+            let mean = |shares: [f64; 2]| {
+                let sum = |of: &dyn Fn(&State) -> Vec<f64>| -> Vec<f64> {
+                    let [first, second] = states.each_ref().map(of);
+                    let parts = first.iter().zip(&second);
+                    parts.map(|(a, b)| shares[0] * a + shares[1] * b).collect()
+                };
+                mass_weighted(&sum(&|state| state.hessian.clone()), &masses).unwrap()
+            };
+            let slope = |x: &[f64], shares: [f64; 2]| -> Vec<f64> {
+                let [first, second] = shapes.map(|shape| slope_of(shape, x).1);
+                (0..9)
+                    .map(|k| (shares[0] * first[k] + shares[1] * second[k]) / masses[k].sqrt())
+                    .collect()
+            };
+            let expansion = |shares: [f64; 2]| {
+                let mut moved = |change: &[f64]| Ok(slope(&vibrations.moved(&x, change), shares));
+                let rest = slope(&x, shares);
+                Expansion::new(&x, &masses, modes, &mean(shares), &rest, &mut moved).unwrap()
+            };
+            let shares = [1.0 - share, share];
+            let frame = Frame::new(&x, &masses, modes).unwrap();
+            let hessians = [shares, GAP, [1.0, 0.0]].map(mean);
+            let flat = expansion(shares);
+            let missed = exact_sum_f64(&flat.parts(beta, Way::Mean).unwrap()) - integral;
+            assert!(missed.abs() > 0.002, "{missed}");
+            let curved = flat
+                .with_seam(
+                    &frame,
+                    &expansion(GAP),
+                    hessians.each_ref(),
+                    &slope(&x, GAP),
+                    share,
+                )
+                .unwrap();
+            assert!(!curved.seam.as_ref().unwrap().reactant_curves_down);
+            for way in [Way::Mean, Way::Single] {
+                let parts = curved.parts(beta, way).unwrap();
+                let sum = exact_sum_f64(&parts);
+                assert!((sum - integral).abs() < 1e-4, "{sum} {integral}: {parts:?}");
             }
         }
     }

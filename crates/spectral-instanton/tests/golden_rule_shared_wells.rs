@@ -140,17 +140,17 @@ fn assert_rates(
         let all = format!("{name}, {temperature} K: {rate} {classical} {error}");
         assert!(classical.abs() < error + 0.03, "{all}");
         assert!((rate - classical).abs() < 0.05, "{all}");
-        assert!(error < 0.65, "{all}");
-        // The wells decide, and the error has the part of the path beside theirs, up to 0.1 here.
+        assert!(error < 0.75, "{all}");
+        // The wells decide, and the error has the parts of the path and of the vibrations beside
+        // theirs, up to 0.13 here.
         let warning = row["warning"].as_str().unwrap_or_default();
         let is_wide = warning.contains("share each crossing point");
         let limit = 1.2_f64.ln();
         assert!(!is_wide || wells > 1 && error > limit, "{all}");
-        assert!(is_wide || wells == 1 || error < limit + 0.1, "{all}");
-        // A crossing between two wells is where the reactant curves down from one to the other.
-        let is_between = warning.contains("the reactant curves down");
-        assert_eq!(is_between, wells > 1, "{warning}");
-        let status = ["ok", "approximate"][usize::from(is_wide || is_between)];
+        assert!(is_wide || wells == 1 || error < limit + 0.13, "{all}");
+        // Between two wells the reactant curves down on a straight line, and not along the crossing.
+        assert!(!warning.contains("the reactant curves down"), "{warning}");
+        let status = ["ok", "approximate"][usize::from(is_wide)];
         assert_eq!(row["status"], status, "{all}: {warning}");
     }
 }

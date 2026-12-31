@@ -1097,6 +1097,10 @@ pub struct ColdRate {
     /// `None` where it is below one hundredth of the rest of `bar`, and on a
     /// rate read from a checkpoint older than the field.
     pub energy_bar: Option<f64>,
+    /// The part of `energy_bar` from the way between the saddle and the orbit. Positive
+    /// where the energies of the orbit are too high. Zero on a rate read from a
+    /// checkpoint older than the field.
+    pub(crate) from_saddle: f64,
     /// The noise of the forces that kept the orbit from the target, and the larger
     /// one that `orbit_bar` holds for it. `None` where the target stands, and on
     /// a rate read from a checkpoint older than the field.
@@ -13687,7 +13691,7 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
     // certificate has to use that target, or a noisy orbit is judged against
     // the share the search was allowed to miss.
     let accuracy = options.accuracy()?.beside(orbit.force_noise);
-    let (mismatch, link_forces) = energy_misfit(
+    let (mismatch, from_saddle, link_forces) = energy_misfit(
         pes,
         system,
         &orbit.point,
@@ -13713,6 +13717,7 @@ pub fn cold_ln_kappa_with_curvature<P: Pes>(
     rate.energy_bar = energy_fit::charge(beta * mismatch, rate.bar);
     if let Some(charge) = rate.energy_bar {
         rate.bar = crate::bound::add_bar(rate.bar, charge);
+        rate.from_saddle = beta * from_saddle;
     }
     Ok(found)
 }
@@ -13808,8 +13813,9 @@ fn uniform_cosines_at(
 }
 
 /// How far the energies along a finished orbit, and that of the saddle, miss the
-/// gradients, in hartree, and the number of gradients that this took. Refused where
-/// one of the two is above [`crate::forcegate::LARGEST_ENERGY_JUMP`].
+/// gradients, in hartree, the signed part of the saddle, and the number of gradients that
+/// this took. Refused where one of the two is above
+/// [`crate::forcegate::LARGEST_ENERGY_JUMP`].
 fn energy_misfit<P: Pes>(
     pes: &mut P,
     system: &ColdSystem<'_>,
@@ -13818,7 +13824,7 @@ fn energy_misfit<P: Pes>(
     beta: f64,
     limit: f64,
     strict: bool,
-) -> Result<(f64, u64), SiError> {
+) -> Result<(f64, f64, u64), SiError> {
     let d = system.masses.len();
     let velocity = chirp::grid_series(&point.coeff, point.k_count, d, &local.grid, 1)?;
     let on_orbit = energy_fit::along(&local.eval.energy, &local.eval.gradient, &velocity)?;
@@ -13837,7 +13843,7 @@ fn energy_misfit<P: Pes>(
         &local.eval.gradient,
         energy_fit::SMALLEST_SHARE * asked / beta,
     )?;
-    Ok((on_orbit + from_saddle, forces))
+    Ok((on_orbit + from_saddle.abs(), from_saddle, forces))
 }
 
 /// One curvature pass on a uniform grid and the bordered Hill determinant.
@@ -14523,6 +14529,7 @@ fn finish_hill_rate(
         continuum_estimate: None,
         product_change: None,
         energy_bar: None,
+        from_saddle: 0.0,
         force_noise: orbit.force_noise,
         measured_noise: orbit.measured_noise,
         orbit_bar: split.orbit_bar,
@@ -14829,7 +14836,8 @@ fn finish_with_hill<P: Pes>(
             return Err(SiError::dtn(DtnRefusal::ShootingControls));
         }
     }
-    let (mismatch, link_forces) = energy_misfit(pes, system, point, local, beta, limit, strict)?;
+    let (mismatch, from_saddle, link_forces) =
+        energy_misfit(pes, system, point, local, beta, limit, strict)?;
     let mut nodal: Option<(NodalCurvature, Vec<f64>)> = None;
     let mut index_margin: Option<(f64, f64)> = None;
     let mut spectrum_bar = 0.0;
@@ -15904,6 +15912,7 @@ fn finish_with_hill<P: Pes>(
         continuum_estimate,
         product_change,
         energy_bar,
+        from_saddle: energy_bar.map_or(0.0, |_| beta * from_saddle),
         force_noise: *force_noise,
         measured_noise: *measured_noise,
         orbit_bar: split.orbit_bar,
@@ -17434,6 +17443,7 @@ fn read_rate(
         continuum_estimate: None,
         product_change: None,
         energy_bar: None,
+        from_saddle: 0.0,
         force_noise: None,
         measured_noise: None,
         orbit_bar,
@@ -23745,6 +23755,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            from_saddle: 0.0,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 1e-8,
@@ -27399,6 +27410,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            from_saddle: 0.0,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 0.0,
@@ -30903,6 +30915,7 @@ pub(crate) mod tests {
                 continuum_estimate,
                 product_change,
                 energy_bar,
+                from_saddle: _,
                 force_noise,
                 measured_noise,
                 orbit_bar,
@@ -34932,6 +34945,7 @@ pub(crate) mod tests {
             continuum_estimate: None,
             product_change: None,
             energy_bar: None,
+            from_saddle: 0.0,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 0.0,

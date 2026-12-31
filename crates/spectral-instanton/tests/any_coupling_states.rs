@@ -689,33 +689,91 @@ fn a_much_lower_well_that_the_file_does_not_list_leaves_no_rate() {
     assert_eq!(row["status"], "refused");
     assert!(row["rate_per_s"].is_null());
     let reason = row["refusal"]["reason"].as_str().unwrap();
-    assert!(
-        reason.contains("a well that the file does not list"),
-        "{reason}"
-    );
+    assert!(reason.contains("also has a well at [2.06"), "{reason}");
 }
 
-/// Only one coordinate has an exact golden rule to put in place of the one of the paths.
-#[test]
-fn paths_that_merge_have_no_rate_with_two_coordinates() {
-    let config = beside_barrier("merging-paths", 0.005, json!([[-2.0, 0.0]]), 315.775);
+/// Adds a vibration `y` to a model with the coordinate `x`. `mixed` is the coefficient of `x y^2` in
+/// the product.
+fn with_vibration(config: &Path, mixed: f64) {
     let states = config.with_file_name("states.json");
     let mut file: Value = serde_json::from_str(&std::fs::read_to_string(&states).unwrap()).unwrap();
     file["coordinates"] = json!(["x", "y"]);
     for state in file["states"].as_array_mut().unwrap() {
         let across = json!({ "coefficient": 0.05, "powers": { "y": 2 } });
         state["energy_hartree"].as_array_mut().unwrap().push(across);
+        if let Some(minima) = state.get_mut("minima_bohr") {
+            minima[0].as_array_mut().unwrap().push(json!(0.0));
+        }
     }
-    file["couplings"][0]["crossings_bohr"] = json!([[0.4, 0.0]]);
+    if mixed != 0.0 {
+        let term = json!({ "coefficient": mixed, "powers": { "x": 1, "y": 2 } });
+        let product = file["states"].as_array_mut().unwrap();
+        let product = product
+            .iter_mut()
+            .find(|state| state.get("minima_bohr").is_none());
+        let terms = product.unwrap()["energy_hartree"].as_array_mut();
+        terms.unwrap().push(term);
+    }
+    let crossing = &mut file["couplings"][0]["crossings_bohr"][0];
+    crossing.as_array_mut().unwrap().push(json!(0.0));
     std::fs::write(&states, file.to_string()).unwrap();
-    let text = std::fs::read_to_string(&config).unwrap();
-    let masses = "masses_amu = [1.0071927";
-    std::fs::write(
-        &config,
-        text.replace(masses, &format!("{masses}, 1.0071927")),
-    )
-    .unwrap();
+    let text = std::fs::read_to_string(config).unwrap();
+    let (before, masses) = text.split_once("masses_amu = [").unwrap();
+    let (mass, after) = masses.split_once(']').unwrap();
+    let text = format!("{before}masses_amu = [{mass}, 1.0071927]{after}");
+    std::fs::write(config, text).unwrap();
+}
 
+/// The file lists the lowest well. The reaction goes over a barrier of 10 kcal/mol to the others
+/// first, and the path from the listed well alone was 5.6 powers of ten too low at the weak coupling.
+#[test]
+fn wells_that_the_reaction_goes_to_first_leave_no_rate() {
+    let reactant = [
+        0.0,
+        -0.043_128_158_027_301_56,
+        -0.078_149_364_383_249_94,
+        0.032_667_251_572_286_02,
+        0.076_606_599_611_872_23,
+        0.032_277_018_669_288_68,
+        0.004_188_246_655_489_461,
+    ];
+    let product = [-0.003_848_285_726_782_342_5, -0.080_374_620_234_557_88];
+    let config = open_product(
+        "wells-before",
+        &reactant,
+        &product,
+        -0.086_981_499_211_436_75,
+    );
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text.replace("[1000.0]", "[300.0]\ncoupling_factors = [1.0, 5000.0]");
+    std::fs::write(&config, text).unwrap();
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let report = report(&output);
+    let [weak, strong] = [0, 1].map(|row| &report["results"][row]);
+    for row in [weak, strong] {
+        assert_eq!(row["status"], "refused", "{row}");
+        assert!(row["rate_per_s"].is_null(), "{row}");
+    }
+    let reason = weak["refusal"]["reason"].as_str().unwrap();
+    for part in [
+        "[-1.553] bohr",
+        "[0.626] bohr",
+        "5.6 powers of ten",
+        "golden-rule command",
+    ] {
+        assert!(reason.contains(part), "{part}: {reason}");
+    }
+    let reason = strong["refusal"]["reason"].as_str().unwrap();
+    assert!(reason.contains("[0.626] bohr"), "{reason}");
+    assert!(!reason.contains("golden-rule command"), "{reason}");
+}
+
+/// Only one coordinate has an exact golden rule to put in place of the one of the paths.
+#[test]
+fn paths_that_merge_have_no_rate_with_two_coupled_coordinates() {
+    let config = beside_barrier("merging-paths", 0.005, json!([[-2.0]]), 315.775);
+    with_vibration(&config, 0.002);
     let output = any_coupling(&config, &[]);
     assert_eq!(output.status.code(), Some(3));
     let report = report(&output);
@@ -724,6 +782,305 @@ fn paths_that_merge_have_no_rate_with_two_coordinates() {
     assert!(row["rate_per_s"].is_null() && row["log10_golden_rule"].is_null());
     let reason = row["refusal"]["reason"].as_str().unwrap();
     assert!(reason.contains("next to the barrier"), "{reason}");
+}
+
+/// The vibration cancels in the rate, so the row is that of one coordinate.
+#[test]
+fn a_vibration_that_is_the_same_in_both_states_changes_no_rate() {
+    let config = beside_barrier("no-vibration", 0.005, json!([[-2.0]]), 315.775);
+    let alone = report(&any_coupling(&config, &[]));
+    let config = beside_barrier("side-vibration", 0.005, json!([[-2.0]]), 315.775);
+    with_vibration(&config, 0.0);
+    let both = report(&any_coupling(&config, &[]));
+    assert_eq!(both["states"]["coordinates"], json!(["x", "y"]));
+    let [alone, both] = [&alone, &both].map(|report| &report["results"][0]);
+    assert_eq!(both["status"], alone["status"], "{both}");
+    for key in ["log10_reduced_rate", "log10_error", "rate_per_s"] {
+        let ratio = number(both, key) / number(alone, key);
+        assert!((ratio - 1.0).abs() < 1e-9, "{key}: {both}");
+    }
+}
+
+/// Three wells of which the file lists the highest, and a line that falls to an open product.
+fn three_wells(name: &str) -> PathBuf {
+    let reactant = [
+        0.0,
+        0.801_324_476_972_303_4,
+        1.480_242_952_181_739_5,
+        1.327_373_461_468_834,
+        0.612_508_997_709_241_7,
+        0.140_200_920_493_685_15,
+        0.012_612_723_779_756_36,
+    ];
+    let product = [-0.217_906_687_406_311_7, -0.052_135_555_603_129_77];
+    open_product(name, &reactant, &product, -1.042_910_929_810_175_5)
+}
+
+/// A reactant and a product in one coordinate by the coefficients of their powers. The file lists the
+/// well at -3, and the coupling is 4e-7 hartree.
+fn open_product(name: &str, reactant: &[f64], product: &[f64], crossing: f64) -> PathBuf {
+    let energy = |coefficients: &[f64]| -> Vec<Value> {
+        let terms = coefficients.iter().enumerate();
+        terms
+            .map(|(power, own)| json!({ "coefficient": own, "powers": { "x": power } }))
+            .collect()
+    };
+    let file = json!({
+        "coordinates": ["x"],
+        "states": [
+            { "name": "a", "energy_hartree": energy(reactant), "minima_bohr": [[-3.0]] },
+            { "name": "b", "energy_hartree": energy(product) },
+        ],
+        "couplings": [{
+            "between": ["a", "b"],
+            "energy_hartree": [{ "coefficient": 4e-7 }],
+            "crossings_bohr": [[crossing]],
+        }],
+    });
+    let folder = folder(name);
+    std::fs::write(folder.join("states.json"), file.to_string()).unwrap();
+    let config = folder.join("config.toml");
+    let text = format!(
+        "temperatures = [1000.0]\n[system]\nname = \"{name}\"\n\
+         [model]\nkind = \"diabatic\"\nmasses_amu = [2.014]\n\
+         [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+         reactant = \"a\"\nproduct = \"b\"\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    config
+}
+
+/// The path from the listed well has 2.4 times the exact rate, which is from the levels of the
+/// reactant on a grid and the continuum functions of the product.
+#[test]
+fn a_far_off_path_next_to_a_vibration_gives_way_to_the_exact_golden_rule() {
+    let config = three_wells("three-wells-exact");
+    with_vibration(&config, 0.0);
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    let row = &report["results"][0];
+    assert_eq!(row["golden_rule_method"], "exact", "{row}");
+    let distance = (number(row, "rate_per_s").ln() - 8.31843).abs();
+    assert!(distance < 0.02, "{row}");
+    assert!(
+        distance / std::f64::consts::LN_10 < number(row, "log10_error"),
+        "{row}"
+    );
+}
+
+/// The well that the file does not list lies between the listed one and the crossing, so the listed
+/// one has a path only with the vibration. The exact rate is from the levels of the reactant on a grid
+/// and the continuum functions of the product.
+#[test]
+fn a_well_on_the_way_to_the_crossing_leaves_the_rate_of_the_golden_rule_row() {
+    let reactant = [
+        0.015_045_048_980_645_407,
+        9.265_375_486_713_146e-5,
+        -0.034_640_534_390_948_97,
+        0.0,
+        0.020_054_377_244_618_525,
+    ];
+    let product = [0.159_489_570_127_207_52, 0.104_202_705_754_965_8];
+    let config = open_product(
+        "well-on-the-way",
+        &reactant,
+        &product,
+        -1.352_004_573_881_704_8,
+    );
+    let states = config.with_file_name("states.json");
+    let file = std::fs::read_to_string(&states).unwrap();
+    let file = file.replace("[[-3.0]]", "[[0.928666474206362]]");
+    std::fs::write(&states, file).unwrap();
+
+    let alone = report(&any_coupling(&config, &[]));
+    assert_eq!(alone["results"][0]["status"], "refused", "{alone}");
+    with_vibration(&config, 0.0);
+    let both = report(&any_coupling(&config, &[]));
+    let row = &both["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    let distance = (number(row, "rate_per_s").ln() - 7.446_80).abs();
+    assert!(
+        distance / std::f64::consts::LN_10 < number(row, "log10_error"),
+        "{row}"
+    );
+}
+
+/// The golden rule of coupled coordinates has no exact rate, so what the command for it says about
+/// the path counts here as well.
+#[test]
+fn a_far_off_path_with_coupled_coordinates_is_marked_as_the_golden_rule_marks_it() {
+    let config = three_wells("three-wells-coupled");
+    with_vibration(&config, 1e-3);
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let report = report(&output);
+    let row = &report["results"][0];
+    assert_eq!(row["golden_rule_method"], "instanton", "{row}");
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert!(number(row, "log10_error") > 2.3_f64.log10(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(!warning.contains("instanton equations alone"), "{warning}");
+}
+
+/// The exact rate of the states without the vibration is 1e-88 times that of the path, and a small
+/// term of the vibration does not hide this.
+#[test]
+fn a_small_term_of_a_vibration_does_not_bring_back_a_refused_rate() {
+    let reactant = [
+        0.010_833_236_407_175_189,
+        -5.761_467_266_436_633e-6,
+        -0.032_657_560_506_266_14,
+        0.0,
+        0.024_622_798_153_279_84,
+    ];
+    let product = [
+        -0.003_403_896_321_994_719,
+        -0.049_662_765_543_574_38,
+        -0.032_657_560_506_266_14,
+        0.0,
+        0.023_336_994_615_213_02,
+        -0.004_484_691_738_547_705,
+    ];
+    let config = open_product(
+        "open-with-a-small-term",
+        &reactant,
+        &product,
+        -0.286_709_458_091_585_6,
+    );
+    let states = config.with_file_name("states.json");
+    let file = std::fs::read_to_string(&states).unwrap();
+    let file = file.replace("[[-3.0]]", "[[-0.8143003954458438]]");
+    std::fs::write(&states, file).unwrap();
+    with_vibration(&config, 1e-3);
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(3));
+    let row = report(&output)["results"][0].clone();
+    assert_eq!(row["status"], "refused", "{row}");
+    let reason = row["refusal"]["reason"].as_str().unwrap();
+    let named = reason.contains("times the exact one of the states without y. The terms of y");
+    assert!(named, "{reason}");
+}
+
+/// A well with the quartic terms `x4` and `y4` that crosses `product` at 0.5 bohr on `x`, where the
+/// product is `[slope, curvature]` along `x`. `mixed` is its term in `x y^2`.
+fn well_and_product(
+    name: &str,
+    [x4, y4]: [f64; 2],
+    [slope, curvature]: [f64; 2],
+    mixed: f64,
+    temperature: f64,
+) -> PathBuf {
+    let crossing = 0.025 + x4 / 16.0;
+    let file = json!({
+        "coordinates": ["x", "y"],
+        "states": [
+            { "name": "a", "minima_bohr": [[0.0, 0.0]], "energy_hartree": [
+                { "coefficient": 0.1, "powers": { "x": 2 } },
+                { "coefficient": 0.05, "powers": { "y": 2 } },
+                { "coefficient": x4, "powers": { "x": 4 } },
+                { "coefficient": y4, "powers": { "y": 4 } },
+            ] },
+            { "name": "b", "energy_hartree": [
+                { "coefficient": crossing - 0.5 * slope - 0.25 * curvature },
+                { "coefficient": slope, "powers": { "x": 1 } },
+                { "coefficient": curvature, "powers": { "x": 2 } },
+                { "coefficient": 0.05, "powers": { "y": 2 } },
+                { "coefficient": mixed, "powers": { "x": 1, "y": 2 } },
+            ] },
+        ],
+        "couplings": [{
+            "between": ["a", "b"],
+            "energy_hartree": [{ "coefficient": 1e-6 }],
+            "crossings_bohr": [[0.5, 0.0]],
+        }],
+    });
+    let folder = folder(name);
+    std::fs::write(folder.join("states.json"), file.to_string()).unwrap();
+    let config = folder.join("config.toml");
+    let text = format!(
+        "temperatures = [{temperature}]\n[system]\nname = \"{name}\"\n\
+         [model]\nkind = \"diabatic\"\nmasses_amu = [1.0071927, 1.0071927]\n\
+         [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+         reactant = \"a\"\nproduct = \"b\"\n"
+    );
+    std::fs::write(&config, text).unwrap();
+    config
+}
+
+/// A cold path that rests in the product, whose lowest point on the line lies above the reactant. This
+/// is all that `golden-rule` has against the rate. `quartic` are terms of the reactant.
+fn resting_path(name: &str, quartic: [f64; 2]) -> PathBuf {
+    well_and_product(name, quartic, [-0.375, 0.234], 0.01, 200.0)
+}
+
+fn first_row(output: &Output) -> Value {
+    report(output)["results"][0].clone()
+}
+
+fn golden_rule_row(config: &Path) -> Value {
+    let output = Command::new(env!("CARGO_BIN_EXE_spectral-instanton"))
+        .arg("golden-rule")
+        .arg(config)
+        .output()
+        .expect("run spectral-instanton");
+    first_row(&output)
+}
+
+/// Nothing says how far the golden-rule rate is from the exact one.
+#[test]
+fn a_path_that_rests_in_the_product_has_a_rate_without_an_error() {
+    let config = resting_path("rests-in-the-product", [0.0, 0.0]);
+    let row = first_row(&any_coupling(&config, &[]));
+    assert!(row["log10_error"].is_null(), "{row}");
+    assert!(row["errors"]["golden_rule"].is_null(), "{row}");
+    assert!(number(&row["errors"], "reactant") > 0.0, "{row}");
+
+    let golden = golden_rule_row(&config);
+    assert!(golden["ln_rate_error"].is_null(), "{golden}");
+    for row in [row, golden] {
+        assert_eq!(row["status"], "approximate", "{row}");
+        assert!(number(&row, "rate_per_s") > 0.0, "{row}");
+        let warning = row["warning"].as_str().unwrap();
+        assert!(warning.contains("the product turns up again"), "{warning}");
+        assert!(warning.contains("6.4 times too low"), "{warning}");
+        assert!(!warning.contains("instanton equations alone"), "{warning}");
+    }
+}
+
+/// The error of the reactant alone is 0.42 and then 0.53, and 0.5 is the largest one of a rate.
+#[test]
+fn a_resting_path_without_an_error_is_refused_for_a_part_that_is_known() {
+    let row = |name: &str, y4: f64| {
+        let config = resting_path(name, [0.1, y4]);
+        first_row(&any_coupling(&config, &[]))
+    };
+    let kept = row("rests-with-a-rate", 0.1);
+    assert_eq!(kept["status"], "approximate", "{kept}");
+    assert!(number(&kept, "rate_per_s") > 0.0, "{kept}");
+    assert!(kept["log10_error"].is_null(), "{kept}");
+    let lost = row("rests-without-a-rate", 0.14);
+    assert_eq!(lost["status"], "refused", "{lost}");
+}
+
+/// The distance of the instanton from the levels is in the error once.
+#[test]
+fn the_golden_rule_of_two_coupled_coordinates_is_the_rate_from_the_levels() {
+    let config = well_and_product("levels", [0.05, 0.0], [-0.15, 0.0], 0.03, 300.0);
+    let golden = golden_rule_row(&config);
+    assert_eq!(golden["status"], "ok", "{golden}");
+    let row = first_row(&any_coupling(&config, &[]));
+    assert_eq!(row["status"], "ok", "{row}");
+    assert_eq!(row["golden_rule_method"], "levels", "{row}");
+    assert!(row["warning"].is_null(), "{row}");
+    let ratio = number(&row, "rate_per_s") / number(&golden, "rate_per_s");
+    assert!((ratio - 1.0).abs() < 1e-5, "{ratio}");
+
+    let instanton = number(&golden["coupled_levels"], "ln_instanton_rate");
+    let away = (number(&golden, "ln_rate") - instanton).abs();
+    assert!(away > 0.02, "{golden}");
+    let error = number(&row["errors"], "golden_rule") * std::f64::consts::LN_10;
+    assert!((error - away - 0.1).abs() < 1e-4, "{error} {away}");
 }
 
 #[test]

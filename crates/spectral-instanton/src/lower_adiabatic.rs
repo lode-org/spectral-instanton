@@ -421,7 +421,7 @@ fn column(matrix: &[f64], d: usize, k: usize) -> Vec<f64> {
 }
 
 /// The harmonic mean square of a vibration in mass-weighted coordinates.
-fn width_squared(curvature: f64, beta: f64) -> f64 {
+pub(crate) fn width_squared(curvature: f64, beta: f64) -> f64 {
     let frequency = curvature.sqrt();
     0.5 / (frequency * (0.5 * beta * frequency).tanh())
 }

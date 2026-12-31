@@ -102,8 +102,10 @@ impl Line {
         (reactant.energy(&[self.hop]) - bottom) / curvature.max(0.0).sqrt()
     }
 
-    /// `ln` of the instanton rate over the exact rate on the line.
-    pub fn log_ratio(&self, beta: f64) -> Result<f64, SiError> {
+    /// `ln` of the instanton rate over the exact rate on the line, or `None` where the path runs
+    /// past the part of the product that the exact rate has. The product of the path turns up
+    /// there, and that of the exact rate goes on falling, so the two are of different states.
+    pub fn log_ratio(&self, beta: f64) -> Result<Option<f64>, SiError> {
         let within = self.kept_product()?;
         let [reactant, product] = &self.model.states;
         let minima = std::iter::once(0.0).chain(self.model.other_minima.iter().map(|x| x[0]));
@@ -119,9 +121,12 @@ impl Line {
             crossing: reactant.energy(&[self.hop]),
             product_within: Some(within),
         };
-        let at = |part: &f64| -> Result<f64, SiError> {
-            let log_rate = self.model.log_rate_of_paths(part * beta)?;
-            Ok(log_rate - exact.log_rate(part * beta)?.log_rate)
+        let at = |part: &f64| -> Result<Option<f64>, SiError> {
+            let (log_rate, turns) = self.model.paths_on_line(part * beta)?;
+            if turns.iter().any(|x| !(within[0]..=within[1]).contains(x)) {
+                return Ok(None);
+            }
+            Ok(Some(log_rate - exact.log_rate(part * beta)?.log_rate))
         };
         let mut warmer = WARMER[1..].iter().map(at);
         at(&WARMER[0]).or_else(|error| warmer.find_map(Result::ok).ok_or(error))
@@ -318,7 +323,7 @@ mod tests {
 
     fn ratio(line: Result<Line, SiError>, temperature: f64) -> f64 {
         let beta = 1.0 / (KB_HARTREE * temperature);
-        line.unwrap().log_ratio(beta).unwrap().exp()
+        line.unwrap().log_ratio(beta).unwrap().unwrap().exp()
     }
 
     /// The exact rate of the first model is that of a grid.

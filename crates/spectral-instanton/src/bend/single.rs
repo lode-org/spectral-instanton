@@ -55,6 +55,9 @@ const FIRST_GAP: f64 = 1.5;
 /// Fall where the integral ends, and the least at which it may.
 const END: f64 = 10.0;
 const LEAST_END: f64 = 5.0;
+/// The least that the action itself has risen there. Beside a steep wall the integrand
+/// falls by its determinant while the particle still moves on beyond the place.
+const RISE: f64 = 4.0;
 /// Most places that are put between two of them at a time.
 const MIDDLES: usize = 6;
 /// Most places on one side.
@@ -84,6 +87,9 @@ const PARTS: usize = 6;
 const GRID: usize = 121;
 /// Fall of the logarithm of the lowest wave at the end of the grid.
 const DECAY: f64 = 10.0;
+/// Times that the step of the particle over one bead is halved. With one step a bead the
+/// change was off by up to 1.3 under a wall of 1 hartree/bohr⁴.
+const HALVINGS: usize = 3;
 
 /// A direction softer than [`SOFT`] or not, and what it changes.
 #[derive(Clone, Debug)]
@@ -170,6 +176,11 @@ impl Place {
 
     fn fall(&self) -> f64 {
         self.action - self.prefactor
+    }
+
+    /// Whether the particle gets no further.
+    fn is_end(&self) -> bool {
+        self.fall() >= END && self.action >= RISE
     }
 
     fn slope_of_z(&self) -> f64 {
@@ -292,13 +303,13 @@ impl Shape {
     }
 
     /// Eigenvalues and vectors of the full ring with these curvatures on one half.
-    fn ring(&self, curvatures: &[f64]) -> Result<(Vec<f64>, Vec<f64>), SiError> {
+    fn ring(curvatures: &[f64], step: f64) -> Result<(Vec<f64>, Vec<f64>), SiError> {
         let n = curvatures.len();
         let beads = 2 * n;
         let mut matrix = vec![0.0; beads * beads];
         for i in 0..beads {
             let k = curvatures[i.min(beads - 1 - i)];
-            matrix[i * beads + i] = 2.0 + self.step.powi(2) * k;
+            matrix[i * beads + i] = 2.0 + step.powi(2) * k;
             let next = (i + 1) % beads;
             matrix[i * beads + next] = -1.0;
             matrix[next * beads + i] = -1.0;
@@ -309,7 +320,7 @@ impl Shape {
     /// `½ ln|det A| + ½ ln|wᵀA⁻¹w|` of the ring with `curvatures` and the direction
     /// `w`: what the determinant with the direction held has of the particle itself.
     fn held(&self, curvatures: &[f64]) -> Result<Option<f64>, SiError> {
-        let (values, vectors) = self.ring(curvatures)?;
+        let (values, vectors) = Self::ring(curvatures, self.step)?;
         let beads = values.len();
         let (mut logarithm, mut sign, mut inverse) = (0.0, 1.0, 0.0);
         for (k, value) in values.iter().enumerate() {
@@ -410,7 +421,11 @@ impl Shape {
         }
         let beside = Potential::new(at[kept.clone()].to_vec(), rest.clone())?;
         let rest = Potential::new(near[kept].to_vec(), rest)?;
-        let (harmonic, _) = self.ring(&curvatures)?;
+        let parts = 1 << HALVINGS;
+        let fine: Vec<f64> = (curvatures.iter())
+            .flat_map(|k| std::iter::repeat_n(*k, parts))
+            .collect();
+        let (harmonic, _) = Self::ring(&fine, self.step / parts as f64)?;
         if harmonic.iter().any(|value| !(*value > 0.0)) {
             return Ok(None);
         }
@@ -454,6 +469,7 @@ impl Shape {
                 break;
             }
         }
+        let step = self.step / f64::from(1 << HALVINGS);
         let spacing = 2.0 * end / (GRID - 1) as f64;
         let grid: Vec<f64> = (0..GRID).map(|i| -end + spacing * i as f64).collect();
         let mut kinetic = vec![0.0; GRID * GRID];
@@ -471,7 +487,7 @@ impl Shape {
         let mut free = vec![0.0; GRID * GRID];
         for i in 0..GRID {
             for (k, value) in values.iter().enumerate() {
-                let left = vectors[i * GRID + k] * (-self.step * value).exp();
+                let left = vectors[i * GRID + k] * (-step * value).exp();
                 for j in 0..GRID {
                     free[i * GRID + j] += left * vectors[j * GRID + k];
                 }
@@ -486,20 +502,15 @@ impl Shape {
         let mut logarithm = 0.0;
         for k in curvatures {
             let weight: Vec<f64> = (grid.iter().zip(&bent))
-                .map(|(x, bent)| (-0.5 * self.step * (0.5 * k * x * x + bent)).exp())
+                .map(|(x, bent)| (-0.5 * step * (0.5 * k * x * x + bent)).exp())
                 .collect();
-            let mut next = vec![0.0; GRID * GRID];
-            for (row, out) in half.chunks_exact(GRID).zip(next.chunks_exact_mut(GRID)) {
-                for ((value, w), free) in row.iter().zip(&weight).zip(free.chunks_exact(GRID)) {
-                    let value = value * w;
-                    for (out, free) in out.iter_mut().zip(free) {
-                        *out += value * free;
-                    }
-                }
-                for (out, w) in out.iter_mut().zip(&weight) {
-                    *out *= w;
-                }
+            let mut bead: Vec<f64> = (free.iter().enumerate())
+                .map(|(at, free)| weight[at / GRID] * free * weight[at % GRID])
+                .collect();
+            for _ in 0..HALVINGS {
+                bead = product(&bead, &bead);
             }
+            let mut next = product(&half, &bead);
             let largest = next.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
             next.iter_mut().for_each(|v| *v /= largest);
             logarithm += largest.ln();
@@ -507,6 +518,19 @@ impl Shape {
         }
         Ok(2.0 * logarithm + dot(&half, &half).ln())
     }
+}
+
+/// Product of two matrices on the grid of the particle.
+fn product(left: &[f64], right: &[f64]) -> Vec<f64> {
+    let mut product = vec![0.0; GRID * GRID];
+    for (row, out) in left.chunks_exact(GRID).zip(product.chunks_exact_mut(GRID)) {
+        for (value, right) in row.iter().zip(right.chunks_exact(GRID)) {
+            for (out, right) in out.iter_mut().zip(right) {
+                *out += value * right;
+            }
+        }
+    }
+    product
 }
 
 /// A part of the potential between the places, which goes on beyond the last ones with
@@ -747,7 +771,7 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
                         last > 0 && way.step_before(last) > WIDE * way.step_before(last - 1);
                     if way.up_to_the_ridge().is_some() {
                         way.end = Some(Halt::Ridge);
-                    } else if way.last().1 >= END {
+                    } else if way.places[last].is_end() {
                         way.end = Some(Halt::Done);
                     }
                     return Ok(());
@@ -810,7 +834,7 @@ impl<'r, 'p, P: Pes> Valley<'r, 'p, P> {
             }
         }
         let places = &mut self.ways[way].places;
-        if let Some(end) = places.iter().position(|place| place.fall() >= END) {
+        if let Some(end) = places.iter().position(Place::is_end) {
             places.truncate(end + 1);
         }
         Ok(())
@@ -1317,11 +1341,27 @@ mod tests {
                 + 6.0 * held * (end * beyond).powi(2)
         };
         let whole = levels(walled) - levels(|x| 0.5 * SQUARE * x * x);
-        let found = change(held, 0.0, 256, 0.15);
-        assert!(
-            (found.whole - whole).abs() < 0.02 * whole.abs(),
-            "{found:?} {whole}"
-        );
+        // With one step a bead the 32 beads are off by 7 % of the change.
+        for beads in [256, 32] {
+            let found = change(held, 0.0, beads, 0.15);
+            assert!(
+                (found.whole - whole).abs() < 0.02 * whole.abs(),
+                "{beads}: {found:?} {whole}"
+            );
+        }
+    }
+
+    /// The integrand falls by the determinant alone while the wall is still low.
+    #[test]
+    fn a_way_goes_on_while_the_action_is_low() {
+        let place = |action: f64, prefactor: f64| Place {
+            action,
+            prefactor,
+            ..Place::orbit()
+        };
+        assert!(!place(0.8, -9.4).is_end());
+        assert!(!place(9.0, 0.0).is_end());
+        assert!(place(4.0, -6.0).is_end());
     }
 
     #[test]

@@ -165,9 +165,14 @@ impl RefusedPaths {
     pub fn settle(&mut self, period: f64, refusal: &SiError) -> bool {
         let settles = self.confirmed > 0 && !self.open;
         if settles {
-            self.settled.push((period, refusal.clone()));
+            self.keep(period, refusal);
         }
         settles
+    }
+
+    /// Keeps `refusal` for this `period`, whatever the searches found.
+    pub fn keep(&mut self, period: f64, refusal: &SiError) {
+        self.settled.push((period, refusal.clone()));
     }
 
     /// The refusal at this `period` that finer elements do not change.

@@ -367,6 +367,8 @@ pub(super) struct SweepMesh {
     pub degree: usize,
     /// Quadrature nodes of an element beyond `degree + 1`.
     pub extra_nodes: usize,
+    /// See [`LobattoGoldenOptions::known_instanton`].
+    pub known_instanton: bool,
 }
 
 impl SweepMesh {
@@ -389,6 +391,7 @@ impl SweepMesh {
             by_coordinate: None,
             degree,
             extra_nodes: options.extra_quad_nodes.max(3),
+            known_instanton: options.known_instanton,
         };
         for alpha in 0..2 {
             let stiffest = stiffest_frequency(&hessians[alpha], masses)?;
@@ -599,7 +602,8 @@ pub(super) struct Fluctuations {
 /// Refused with [`GoldenRefusal::OrbitIndex`] unless every fluctuation is stable and the
 /// action is a maximum in `tau`, or one even fluctuation is unstable and the action is a
 /// minimum in `tau` at the held hop. In the inverted regime the second kind is refused with
-/// [`GoldenRefusal::NonMaximumCurvature`] unless a barrier makes the hop unstable. Refused with
+/// [`GoldenRefusal::NonMaximumCurvature`] unless a barrier makes the hop unstable or the path
+/// is a [`LobattoGoldenOptions::known_instanton`]. Refused with
 /// [`DtnRefusal::InertiaUnresolved`] when the rounding error of `S_+` or `S_-` can
 /// change the sign of an eigenvalue.
 pub(super) fn sweep_path(
@@ -635,7 +639,8 @@ pub(super) fn sweep_path(
 /// The path is given by its `hop`, the signed half `durations` and the Hessians
 /// along it. `time` is its second derivative by `tau`, which has to be known before when
 /// the hop is held. An inverted path that is a minimum in `tau` at the held hop is refused with
-/// [`GoldenRefusal::NonMaximumCurvature`] unless a barrier makes the hop unstable.
+/// [`GoldenRefusal::NonMaximumCurvature`] unless a barrier makes the hop unstable or the path
+/// is a [`LobattoGoldenOptions::known_instanton`].
 pub(super) fn path_fluctuations(
     mesh: &SweepMesh,
     hop: &[f64],
@@ -665,7 +670,7 @@ pub(super) fn path_fluctuations(
     let place = hop;
     let hop = RigidSplit::new(place, masses, free)?;
     let normal = durations[0] * durations[1] > 0.0;
-    if time.value > 0.0 && !normal {
+    if time.value > 0.0 && !normal && !mesh.known_instanton {
         let forward = usize::from(durations[0] < 0.0);
         let order = [&panels[forward], &panels[1 - forward]];
         if !unstable_by_barrier(order, |a| hop.reduce(a))? {

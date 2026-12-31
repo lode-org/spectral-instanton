@@ -75,6 +75,8 @@ const ONLY_NOISE: [f64; 3] = [1.75, -3.0, 1.25];
 /// [`PathDerivatives::redraw`].
 pub(crate) const FROM_HESSIANS: usize = 2;
 pub(crate) const REDRAWN: usize = 3;
+/// Places of the derivatives of a point at rest with twice and with four times both steps.
+pub(crate) const LONGER: [usize; 2] = [4, 5];
 /// Steps of the mapped half period on the first and on the finest grid. A smooth
 /// surface takes 16 to 64. Where a fitted surface joins two forms its fourth
 /// derivative has a peak as narrow as [`STEP`], which takes hundreds.
@@ -112,6 +114,8 @@ struct Higher {
     /// the shorter step alone, the first ones with the third derivatives along the path
     /// from the Hessians, and the first ones with redrawn noise.
     orders: Vec<Orders>,
+    /// Those at [`LONGER`], for a point at rest on a surface that gives products only.
+    longer: Vec<Orders>,
     noise: Option<Noise>,
 }
 
@@ -650,9 +654,10 @@ impl<'m> PathDerivatives<'m> {
         for (((i, (basis, rigid, turns)), (mut towers, size)), wanted) in
             (missing.into_iter().zip(frames).zip(towers)).zip(wanted)
         {
-            let orders = (towers.iter())
+            let mut orders: Vec<Orders> = (towers.iter())
                 .map(|towers| self.orders(&self.times[i].hessian, &basis, &rigid, &turns, towers))
                 .collect();
+            let longer = orders.split_off(orders.len().min(FROM_HESSIANS));
             let noise = size.map(|size| Noise {
                 size,
                 towers: towers.swap_remove(0),
@@ -663,6 +668,7 @@ impl<'m> PathDerivatives<'m> {
                 rigid,
                 turns,
                 orders,
+                longer,
                 noise,
             });
         }
@@ -837,6 +843,7 @@ impl<'m> PathDerivatives<'m> {
                 rigid,
                 turns,
                 orders: vec![orders],
+                longer: Vec::new(),
                 noise: None,
             });
         }
@@ -850,6 +857,11 @@ impl<'m> PathDerivatives<'m> {
     /// step alone at `which = 1`.
     pub(crate) fn has_shorter(&self) -> bool {
         (self.times.iter()).all(|time| time.higher.as_ref().is_some_and(|own| own.orders.len() > 1))
+    }
+
+    /// Whether [`Self::third`] and [`Self::fourth`] have the values at [`LONGER`].
+    pub(crate) fn has_longer(&self) -> bool {
+        self.higher().all(|own| own.longer.len() == LONGER.len())
     }
 
     /// Add noise of the measured size to the derivatives, another one for each
@@ -906,9 +918,7 @@ impl<'m> PathDerivatives<'m> {
     }
 
     pub(crate) fn third(&self, which: usize) -> Vec<&[f64]> {
-        self.higher()
-            .map(|own| &own.orders[which].third[..])
-            .collect()
+        self.higher().map(|own| &own.at(which).third[..]).collect()
     }
 
     /// `V⁗ : a ⊗ b` at every time, for symmetric `a` and `b` of `d × d`. One of
@@ -1016,8 +1026,8 @@ impl<'m> PathDerivatives<'m> {
     }
 
     /// The towers of every direction at every time, one list for each step, and
-    /// the error of one component of the products. That takes more of them, and
-    /// only `noise` asks for it.
+    /// the error of one component of the products. That and the longer steps of a point
+    /// at rest take more of them, and only `noise` asks for both.
     #[allow(clippy::type_complexity)]
     fn towers<P: Pes>(
         &self,
@@ -1048,7 +1058,9 @@ impl<'m> PathDerivatives<'m> {
             ring.hvps += calls as u64;
             return Ok(out);
         }
-        let mut points = Vec::with_capacity(calls * SHIFTS.len() * d);
+        let at_rest = matches!(self.source, Source::Rest);
+        let shifts = &SHIFTS[..if noise && at_rest { SHIFTS.len() } else { 4 }];
+        let mut points = Vec::with_capacity(calls * shifts.len() * d);
         let mut directions = Vec::with_capacity(points.capacity());
         let mut ask = |x: &[f64], unit: &[f64], shift: f64| {
             points.extend(x.iter().zip(unit).map(|(x, v)| x + shift * v));
@@ -1063,7 +1075,7 @@ impl<'m> PathDerivatives<'m> {
             let x = light(&self.times[*time].y);
             for (v, step) in along.iter().zip(steps) {
                 let unit = unit(v).0;
-                (SHIFTS.iter()).for_each(|shift| ask(&x, &unit, shift * step));
+                (shifts.iter()).for_each(|shift| ask(&x, &unit, shift * step));
             }
         }
         // Along the softest vector, where the step errs least.
@@ -1080,8 +1092,8 @@ impl<'m> PathDerivatives<'m> {
         let count = points.len() / d;
         let products = ring.surface().products(&points, &directions, count, d, 1)?;
         ring.hvps += count as u64;
-        let (own, between) = products.split_at(calls * SHIFTS.len() * d);
-        let mut products = own.chunks_exact(SHIFTS.len() * d);
+        let (own, between) = products.split_at(calls * shifts.len() * d);
+        let mut products = own.chunks_exact(shifts.len() * d);
         let mut between = between.chunks_exact(2 * d);
         let mut out = Vec::with_capacity(wanted.len());
         for Wanted {
@@ -1092,21 +1104,30 @@ impl<'m> PathDerivatives<'m> {
         {
             let hessian = &self.times[*time].hessian;
             let of_time: Vec<&[f64]> = products.by_ref().take(along.len()).collect();
-            let (best, short) = (along.iter().zip(own).zip(&of_time))
-                .map(|((v, step), four)| {
-                    let four: Vec<Vec<f64>> = four.chunks_exact(d).map(light).collect();
-                    steps(&combine(hessian, d, v, 1), unit(v).1, *step, &four)
-                })
-                .unzip::<_, _, Vec<_>, Vec<_>>();
+            // The step and the one of twice its length, which are next to each other.
+            let pair_of_steps = |longer: usize| {
+                (along.iter().zip(own).zip(&of_time))
+                    .map(|((v, step), all)| {
+                        let four: Vec<Vec<f64>> = (all.chunks_exact(d).skip(2 * longer).take(4))
+                            .map(light)
+                            .collect();
+                        let step = SHIFTS[2 * longer] * step;
+                        steps(&combine(hessian, d, v, 1), unit(v).1, step, &four)
+                    })
+                    .unzip::<_, _, Vec<_>, Vec<_>>()
+            };
+            let (best, short) = pair_of_steps(0);
+            let mut towers = vec![best, short];
+            towers.extend((1..shifts.len() / 2 - 1).map(|longer| pair_of_steps(longer).0));
             let size = softest.zip(between.next()).map(|(softest, between)| {
                 let size = unit(&along[softest]).1;
                 let here: Vec<f64> = (combine(hessian, d, &along[softest], 1).iter())
                     .zip(&self.root)
                     .map(|(h, root)| h * root / size)
                     .collect();
-                noise_of(&here, of_time[softest], between)
+                noise_of(&here, &of_time[softest][..4 * d], between)
             });
-            out.push((vec![best, short], size));
+            out.push((towers, size));
         }
         Ok(out)
     }
@@ -1190,6 +1211,13 @@ impl<'m> PathDerivatives<'m> {
 }
 
 impl Higher {
+    fn at(&self, which: usize) -> &Orders {
+        match which.checked_sub(LONGER[0]) {
+            Some(longer) => &self.longer[longer],
+            None => &self.orders[which],
+        }
+    }
+
     fn fourth(&self, which: usize, a: &[f64], b: &[f64]) -> f64 {
         let k = self.turns.len();
         let m = self.basis.len() / (self.basis.len() + self.rigid.len()).isqrt();
@@ -1211,7 +1239,7 @@ impl Higher {
 
     /// Every term of `V⁗ : a ⊗ b` but those with four different vectors.
     fn fourth_inside(&self, which: usize, a: &[f64], b: &[f64]) -> f64 {
-        let fourth = &self.orders[which].fourth;
+        let fourth = &self.at(which).fourth;
         let m = a.len().isqrt();
         let mut sum = 0.0;
         for s in 0..m {
@@ -1236,7 +1264,7 @@ impl Higher {
 
     /// `V⁗ : R ⊗ b` with `R` the part of `a` that has a rigid leg.
     fn fourth_rigid(&self, which: usize, a: &[f64], b: &[f64]) -> f64 {
-        let (k, third) = (self.turns.len(), &self.orders[which].third);
+        let (k, third) = (self.turns.len(), &self.at(which).third);
         let d = b.len().isqrt();
         let half = combine(a, d, &self.rigid, k);
         let corner = gram(&self.rigid, k, &half, k);
@@ -1258,7 +1286,7 @@ impl Higher {
 }
 
 /// Displacements of the products of one tower, in units of its shorter step.
-const SHIFTS: [f64; 4] = [1.0, -1.0, 2.0, -2.0];
+const SHIFTS: [f64; 8] = [1.0, -1.0, 2.0, -2.0, 4.0, -4.0, 8.0, -8.0];
 
 /// The tower along a vector that is `size` long as a displacement, and that of the
 /// shorter step alone. `here` is the Hessian times the vector, and `products` are

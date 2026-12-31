@@ -61,6 +61,9 @@ const OF_THE_BAR: PathSettings = PathSettings {
 };
 /// What the bar of a corrected value has no part for.
 const HIGHER_ORDERS: &str = "the orders after the first, which bar.next_order estimates";
+/// Why a first order has no value.
+const NO_STEP: &str = "the first order changes without limit with the difference step of the \
+                       third and fourth derivatives";
 /// Displacement in bohr off the line of a linear run that is still rounding.
 const OFF_LINE: f64 = 1e-6;
 
@@ -193,7 +196,9 @@ struct Through {
     fewer: f64,
     /// Change by each draw of the noise. Infinite where that leaves no rate.
     noise: [f64; NOISE_DRAWS],
-    /// Change with the shorter difference step alone.
+    /// Which of the difference steps the points at rest have, see [`settled`].
+    estimate: usize,
+    /// Error of that choice.
     step: f64,
     /// Largest `beads_bar` of the reactants.
     beads: f64,
@@ -202,7 +207,8 @@ struct Through {
 /// The sums of all reactants at one temperature.
 #[derive(Clone, Copy, Debug, Default)]
 struct Apart {
-    gamma: f64,
+    /// With each of the difference steps, see [`PathSum::with_steps`].
+    gamma: [f64; 3],
     step: f64,
     noise: [f64; NOISE_DRAWS],
     beads: f64,
@@ -212,7 +218,9 @@ impl Apart {
     fn of(terms: &[(String, PathSum)]) -> Self {
         let mut out = Self::default();
         for (_, sum) in terms {
-            out.gamma += sum.gamma;
+            for (estimate, all) in out.gamma.iter_mut().enumerate() {
+                *all += sum.with_steps(estimate);
+            }
             out.step += sum.step;
             out.beads += sum.beads_bar;
             for (all, one) in out.noise.iter_mut().zip(sum.noise) {
@@ -221,6 +229,28 @@ impl Apart {
         }
         out
     }
+}
+
+/// Which of three values to take, and its error by the difference step. The values belong to
+/// one difference step, twice and four times that step, and a missing one is not finite.
+///
+/// Where the derivatives exist, the changes get smaller with the step or are `noise`. The first
+/// value holds then. Where a derivative does not exist, they grow, and the last value has the
+/// smallest change. `None` without a finite change.
+fn settled(values: [f64; 3], noise: f64) -> Option<(usize, f64)> {
+    let change = |one: f64, other: f64| {
+        let change = (one - other).abs();
+        if change.is_finite() {
+            change
+        } else {
+            f64::INFINITY
+        }
+    };
+    let [near, far] = [change(values[0], values[1]), change(values[1], values[2])];
+    if near.is_finite() && (near <= far || near <= noise) {
+        return Some((0, near));
+    }
+    far.is_finite().then_some((2, far))
 }
 
 /// The reactants where [`Crossing`] needs them.
@@ -732,29 +762,56 @@ impl Crossing {
     /// and barrier top. Taken off there, a vibration that the path and the reactants
     /// share cancels at every energy.
     fn through(&self, row: &Shared, reactants: &Reactant) -> Result<Through, SiError> {
-        let net = |sum: &PathSum, off: &Apart| sum.gamma - off.gamma;
-        let ln_kappa = self.terms(row, reactants, &net, None, false)?.ln_kappa()?;
-        let change = |terms: Result<Terms, SiError>| {
-            (terms.and_then(|terms| terms.ln_kappa()))
-                .map_or(f64::INFINITY, |[moved, ..]| moved - ln_kappa[0])
+        let net = |estimate: usize| {
+            move |sum: &PathSum, off: &Apart| sum.with_steps(estimate) - off.gamma[estimate]
         };
-        let mut fewer = change(self.terms(row, reactants, &net, None, true)).abs();
-        for skip in 0..self.orbits.len() {
-            let one = change(self.terms(row, reactants, &net, Some(skip), false));
-            fewer = fewer.max(one.abs());
-        }
-        let shorter = |sum: &PathSum, off: &Apart| net(sum, off) + sum.step - off.step;
-        let of_reactants = reactants.tops.iter().chain(&reactants.orbits);
-        Ok(Through {
-            ln_kappa,
-            path: (self.terms(row, reactants, &|sum, _| sum.gamma, None, false)).ok(),
-            fewer,
-            noise: std::array::from_fn(|draw| {
+        let all: [_; 3] = std::array::from_fn(|estimate| {
+            (self.terms(row, reactants, &net(estimate), None, false))
+                .and_then(|terms| terms.ln_kappa())
+        });
+        let moved = |terms: Result<Terms, SiError>, from: f64| {
+            (terms.and_then(|terms| terms.ln_kappa())).map_or(f64::INFINITY, |[to, ..]| to - from)
+        };
+        let noise = |estimate: usize, from: f64| -> [f64; NOISE_DRAWS] {
+            let net = net(estimate);
+            std::array::from_fn(|draw| {
                 let noisy =
                     |sum: &PathSum, off: &Apart| net(sum, off) + sum.noise[draw] - off.noise[draw];
-                change(self.terms(row, reactants, &noisy, None, false))
-            }),
-            step: change(self.terms(row, reactants, &shorter, None, false)).abs(),
+                moved(self.terms(row, reactants, &noisy, None, false), from)
+            })
+        };
+        let values = [0, 1, 2].map(|at: usize| all[at].as_ref().map_or(f64::NAN, |own| own[0]));
+        let Some((estimate, change)) = settled(values, noise_bar(&noise(0, values[0]))) else {
+            let [first, ..] = all;
+            return Err(first.err().unwrap_or_else(|| SiError::runtime(NO_STEP)));
+        };
+        let [first, _, last] = all;
+        let ln_kappa = if estimate == 0 { first } else { last }?;
+        let change_of = |terms| moved(terms, ln_kappa[0]);
+        let net = net(estimate);
+        let mut fewer = change_of(self.terms(row, reactants, &net, None, true)).abs();
+        for skip in 0..self.orbits.len() {
+            let one = change_of(self.terms(row, reactants, &net, Some(skip), false));
+            fewer = fewer.max(one.abs());
+        }
+        // The orbits have the shorter step in either case.
+        let of_apart = |off: &Apart| if estimate == 0 { off.step } else { 0.0 };
+        let shorter =
+            |sum: &PathSum, off: &Apart| net(sum, off) + sum.step_of(estimate) - of_apart(off);
+        let shorter = change_of(self.terms(row, reactants, &shorter, None, false)).abs();
+        let of_reactants = reactants.tops.iter().chain(&reactants.orbits);
+        let of_path = |sum: &PathSum, _: &Apart| sum.with_steps(estimate);
+        Ok(Through {
+            ln_kappa,
+            path: (self.terms(row, reactants, &of_path, None, false)).ok(),
+            fewer,
+            noise: noise(estimate, ln_kappa[0]),
+            estimate,
+            step: if estimate == 0 {
+                shorter.max(change)
+            } else {
+                shorter + change
+            },
             beads: of_reactants.fold(reactants.row.beads, |most, off| most.max(off.beads)),
         })
     }
@@ -1241,14 +1298,19 @@ pub(super) fn finish(
     if let Some(sum) = of_path {
         summary.add_bars(sum);
     }
-    let apart = Apart::of(&terms).gamma;
-    for (name, sum) in &terms {
-        summary.count(sum);
-        summary.reactants.push(ReactantTerm {
-            name: name.clone(),
-            value: sum.gamma,
-        });
-    }
+    let apart = Apart::of(&terms);
+    let value_of = |estimate: usize| -> Vec<ReactantTerm> {
+        (terms.iter())
+            .map(|(name, sum)| ReactantTerm {
+                name: name.clone(),
+                value: sum.with_steps(estimate),
+            })
+            .collect()
+    };
+    terms.iter().for_each(|(_, sum)| summary.count(sum));
+    // By themselves, for a row that is refused below.
+    let of_apart = settled(apart.gamma, noise_bar(&apart.noise));
+    summary.reactants = of_apart.map_or_else(Vec::new, |(estimate, _)| value_of(estimate));
     let integrated = summary.path_of_integrated_mode.unwrap_or(0.0);
     let (whole, resummation, leading);
     if let Some(row) = &parts.crossing {
@@ -1265,9 +1327,8 @@ pub(super) fn finish(
         let through = at(&tops)
             .and_then(|tops| Ok((tops, at(&orbits)?)))
             .and_then(|(tops, orbits)| {
-                let row_of = Apart::of(&terms);
                 let reactants = Reactant {
-                    row: row_of,
+                    row: apart,
                     tops,
                     orbits,
                 };
@@ -1284,6 +1345,7 @@ pub(super) fn finish(
         summary.bar.orbits = Some(row.crossing.bar + through.fewer);
         summary.bar.noise = Some(noise_bar(&through.noise));
         summary.bar.step = Some(through.step);
+        summary.reactants = value_of(through.estimate);
         summary.bar.beads = Some(summary.bar.beads.unwrap_or(0.0) + through.beads);
         (whole, leading) = (with - base.ln_kappa, without - base.ln_kappa);
         resummation = with - linear;
@@ -1291,11 +1353,21 @@ pub(super) fn finish(
         summary.saddle = through.path.map(|path| path.top_first);
         summary.crossover_shape = Some(leading);
     } else {
+        let Some((estimate, change)) = of_apart else {
+            summary.refusal = Some(format!("the reactants: {NO_STEP}"));
+            return;
+        };
+        let of_path = summary.bar.step;
         for (_, sum) in &terms {
             summary.add_bars(sum);
         }
+        summary.bar.step = if estimate == 0 {
+            summary.bar.step.map(|step| step.max(change))
+        } else {
+            of_path.map(|step| step + change)
+        };
         let gamma = parts.orbit.map_or(0.0, |sum| sum.gamma);
-        (whole, leading, resummation) = (gamma - apart, 0.0, 0.0);
+        (whole, leading, resummation) = (gamma - apart.gamma[estimate], 0.0, 0.0);
         summary.path = Some(gamma);
     }
     let mut numerical = summary.numerical() + parts.of_mode_bar;
@@ -1348,7 +1420,8 @@ pub(super) fn finish(
         .into_iter()
         .fold(0.0_f64, |most, part| most.max(part.abs()))
         + stiff_bar;
-    summary.size = Some(correction);
+    // Without a finite error it says nothing about the recommended rate either.
+    summary.size = Some(correction).filter(|_| numerical.is_finite());
     summary.bar.numerical = Some(numerical);
     summary.bar.next_order = Some(next_order);
     summary.bar.resummation = Some(resummation);
@@ -1933,6 +2006,85 @@ mod tests {
             // By its construction the part is four times the typical error.
             assert!(bars > 2.5 * typical, "{} {bars} {typical}", ratios[k]);
         }
+    }
+
+    #[test]
+    fn a_value_that_grows_as_the_step_gets_shorter_comes_from_the_longest_one() {
+        let none = f64::NAN;
+        // Smooth, and the same with noise.
+        assert_eq!(settled([1.0, 1.0625, 2.0], 0.0), Some((0, 0.0625)));
+        assert_eq!(settled([1.0, 1.25, 1.25], 0.5), Some((0, 0.25)));
+        assert_eq!(settled([0.5; 3], 0.0), Some((0, 0.0)));
+        // A jump of the third derivative halves with twice the step.
+        assert_eq!(settled([9.0, 5.0, 3.0], 0.5), Some((2, 2.0)));
+        // A missing value has no finite change from its neighbour.
+        assert_eq!(settled([none, 5.0, 3.0], f64::INFINITY), Some((2, 2.0)));
+        assert_eq!(settled([1.0, 1.5, none], 0.0), Some((0, 0.5)));
+        assert_eq!(settled([1.0, none, 1.0], 0.0), None);
+        assert_eq!(settled([none; 3], 0.0), None);
+    }
+
+    /// A first order whose numerical error has no limit tells nothing about the bar of
+    /// the recommended rate.
+    #[test]
+    fn a_first_order_without_a_finite_error_does_not_make_the_recommended_bar() {
+        let charged = |step| {
+            let mut row = crossover::tests::row(1.0, 0.8);
+            row.bend = None;
+            row.recommended = Some(crossover::Recommendation {
+                bar: Some(0.125),
+                ..crossover::tests::best(crossover::Formula::Plain, 1.0)
+            });
+            row.anharmonic = Some(AnharmonicSummary {
+                nearest: Some(0.25),
+                parts: Parts {
+                    orbit: Some(PathSum {
+                        gamma: 3.0,
+                        step,
+                        ..PathSum::default()
+                    }),
+                    ..Parts::default()
+                },
+                ..AnharmonicSummary::default()
+            });
+            finish(&mut row, 1.0, &mut |_| Ok(Vec::new()));
+            charge(std::slice::from_mut(&mut row));
+            row.recommended.expect("rate").bar
+        };
+        assert_eq!(charged(0.01), Some(3.0));
+        assert_eq!(charged(f64::INFINITY), Some(0.25));
+    }
+
+    /// A reactant whose first order grows as the step gets shorter has the one of the
+    /// longest steps, and the error of the path stays beside its own.
+    #[test]
+    fn a_reactant_without_fourth_derivatives_has_the_longest_steps() {
+        let mut row = crossover::tests::row(1.0, 0.8);
+        row.bend = None;
+        row.anharmonic = Some(AnharmonicSummary {
+            parts: Parts {
+                orbit: Some(PathSum {
+                    gamma: 0.25,
+                    step: 0.0625,
+                    ..PathSum::default()
+                }),
+                ..Parts::default()
+            },
+            ..AnharmonicSummary::default()
+        });
+        let of_well = PathSum {
+            gamma: 2.0,
+            step: 0.25,
+            longer: Some([-1.0, -1.5]),
+            ..PathSum::default()
+        };
+        finish(&mut row, 1.0, &mut |_| {
+            Ok(vec![("well".to_string(), of_well)])
+        });
+        let own = row.anharmonic.expect("correction");
+        assert_eq!(own.correction, Some(-0.25));
+        assert_eq!(own.bar.step, Some(0.5625));
+        assert_eq!(own.reactants[0].value, 0.5);
     }
 
     /// The rows share the orbits, and each has them with weights of its own.

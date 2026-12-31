@@ -41,7 +41,7 @@ use crate::bead_times::BeadTimes;
 use crate::bend::{beside, combine, dot, gram, is_pair, orthonormal, softest, Pair, Ring};
 use crate::cbe_ring::{Factor, Sector};
 use crate::error::SiError;
-use crate::path_derivatives::{blend, cosine_weights, PathDerivatives, FROM_HESSIANS, REDRAWN};
+use crate::path_derivatives::{blend, cosine_weights, PathDerivatives, FROM_HESSIANS, LONGER, REDRAWN};
 use crate::pes::Pes;
 use crate::rotation::Turn;
 use crate::spectral::{self, ExternalMotion};
@@ -214,6 +214,10 @@ pub(crate) struct PathSum {
     /// larger. Both steps can be too long for the surface and still agree. Zero for a
     /// surface that gives its third and fourth derivatives itself.
     pub step: f64,
+    /// Changes of `gamma` with twice and with four times both difference steps, for a
+    /// point at rest on a surface that gives products only. Where the fourth derivatives
+    /// do not exist, `gamma` grows without limit as the step gets shorter.
+    pub longer: Option<[f64; 2]>,
     /// See [`PathDerivatives::width`].
     pub width: Option<f64>,
     /// Change of `gamma` by each draw of the noise of the products, through the
@@ -256,6 +260,23 @@ pub(crate) struct PathSettings {
     /// The value is then taken with that error, and an orbit whose first ring has a
     /// wrong number of negative modes gets more beads. `None` refuses both.
     pub at_finest: Option<f64>,
+}
+
+impl PathSum {
+    /// `gamma` with the difference steps times `2^estimate`, where it has them.
+    pub(crate) fn with_steps(&self, estimate: usize) -> f64 {
+        let change = estimate.checked_sub(1).zip(self.longer);
+        self.gamma + change.map_or(0.0, |(at, longer)| longer[at])
+    }
+
+    /// `step`, where it is the one of [`Self::with_steps`].
+    pub(crate) fn step_of(&self, estimate: usize) -> f64 {
+        if estimate > 0 && self.longer.is_some() {
+            0.0
+        } else {
+            self.step
+        }
+    }
 }
 
 impl PathSettings {
@@ -462,6 +483,8 @@ pub(crate) fn path_sum_with<P: Pes>(
     let (mut of_times, mut of_beads) = (0.0, 0.0);
     let mut out = PathSum::default();
     let mut step_of_flux = 0.0;
+    let mut longer_of_flux = [0.0; 2];
+    let mut last_longer: Option<[f64; 2]> = None;
     // Change of the sum with the derivatives along the path from the Hessians.
     let mut along_the_path = 0.0_f64;
     let extrapolated = |a: f64, b: f64| b + (b - a) / 3.0;
@@ -527,6 +550,11 @@ pub(crate) fn path_sum_with<P: Pes>(
                 if along.has_shorter() {
                     step_of_flux = ring.frequency_shift(beta, along, &modes, 1)? - out.flux;
                 }
+                if along.has_longer() {
+                    for (change, which) in longer_of_flux.iter_mut().zip(LONGER) {
+                        *change = ring.frequency_shift(beta, along, &modes, which)? - out.flux;
+                    }
+                }
                 out.noise = ring.noise(along, now.total() + out.flux, |along| {
                     ring.frequency_shift(beta, along, &modes, REDRAWN)
                 })?;
@@ -541,6 +569,9 @@ pub(crate) fn path_sum_with<P: Pes>(
                 (out.push, out.push_at_energy) = ring.push(&tensors)?.unzip();
             }
         }
+        let longer = (along.has_longer())
+            .then(|| ring.with_longer_steps(along))
+            .transpose()?;
         out.hvps += ring.ring.hvps;
         out.forces += ring.ring.forces;
         out.beads = 2 * n;
@@ -560,6 +591,11 @@ pub(crate) fn path_sum_with<P: Pes>(
             }
             let value = extrapolated(whole, now.total());
             out.gamma = value + out.flux;
+            out.longer = last_longer.zip(longer).map(|(before, now)| {
+                std::array::from_fn(|at| {
+                    extrapolated(before[at], now[at]) - value + longer_of_flux[at]
+                })
+            });
             if let Some(previous) = previous {
                 let change = (value - previous).abs();
                 of_beads = change;
@@ -585,6 +621,7 @@ pub(crate) fn path_sum_with<P: Pes>(
             previous = Some(value);
         }
         last = Some((now, now.total(), ring.at_rest));
+        last_longer = longer;
         n *= 2;
     }
 }
@@ -1277,6 +1314,17 @@ impl<'m, 'p, P: Pes> Loop<'m, 'p, P> {
         let green = self.green(&self.placed.even.factor()?, &self.placed.odd.factor()?);
         let own = self.own_at_times(along, &green)?;
         self.total(along, FROM_HESSIANS, &own, &green)
+    }
+
+    /// The sums with the derivatives at [`LONGER`].
+    fn with_longer_steps(&self, along: &PathDerivatives<'_>) -> Result<[f64; 2], SiError> {
+        let green = self.green(&self.placed.even.factor()?, &self.placed.odd.factor()?);
+        let own = self.own_at_times(along, &green)?;
+        let mut sums = [0.0; 2];
+        for (sum, which) in sums.iter_mut().zip(LONGER) {
+            *sum = self.total(along, which, &own, &green)?;
+        }
+        Ok(sums)
     }
 
     /// What each draw of the noise changes the sum by. `more` is added to it, and
@@ -2353,6 +2401,92 @@ pub(crate) mod tests {
                 products.step
             );
             assert_eq!(shorter.step, 0.0);
+        }
+    }
+
+    /// `½ c x² + quartic x⁴ + kink |x|³`, which gives products only.
+    struct AtRest {
+        curvature: f64,
+        quartic: f64,
+        kink: f64,
+    }
+
+    impl Pes for AtRest {
+        fn evaluate(&mut self, xs: &[f64], _: usize, _: usize, deriv: u8) -> PesDeriv {
+            let of = |f: &dyn Fn(f64) -> f64| -> Vec<f64> { xs.iter().map(|x| f(*x)).collect() };
+            let Self {
+                curvature: c,
+                quartic: q,
+                kink: k,
+            } = *self;
+            PesDeriv {
+                energy: of(&|x| 0.5 * c * x * x + q * x.powi(4) + k * x.abs().powi(3)),
+                gradient: (deriv > 0)
+                    .then(|| of(&|x| c * x + 4.0 * q * x.powi(3) + 3.0 * k * x * x.abs())),
+                hessian: (deriv > 1).then(|| of(&|x| c + 12.0 * q * x * x + 6.0 * k * x.abs())),
+            }
+        }
+
+        fn directional(&mut self, x: &[f64], v: &[f64]) -> Result<DirectionalProduct, SiError> {
+            let hessian = self.evaluate(x, 1, 1, 2).hessian.expect("asked for");
+            Ok(DirectionalProduct {
+                value: vec![hessian[0] * v[0]],
+                cubic: Vec::new(),
+                quartic: Vec::new(),
+                ops: 1,
+                scale: 1.0,
+            })
+        }
+    }
+
+    /// The fourth derivative of `|x|³` is as large as the step is short. What it adds to
+    /// `Γ` halves with twice the steps, and the shorter step alone shows a seventh of it.
+    #[test]
+    fn a_jump_of_the_third_derivative_at_rest_shows_in_the_longer_steps() {
+        let (mass, omega) = (1837.0, 0.01);
+        let masses = [mass];
+        let system = ColdSystem {
+            masses: &masses,
+            x_ts: &[0.0],
+            e_ts: 0.0,
+            molecule: false,
+            periodic: false,
+        };
+        let motion = crate::cold::system_motion(&system).expect("motion");
+        let motions = generators(&[0.0], &masses, motion).expect("motions");
+        for (sign, path) in [(1.0, Path::Rest(&[0.0])), (-1.0, Path::Saddle(&[0.0], 1))] {
+            let curvature = sign * mass * omega * omega;
+            let sum = |kink: f64| {
+                let mut surface = AtRest {
+                    curvature,
+                    quartic: 0.01 * curvature.abs(),
+                    kink: kink * curvature.abs(),
+                };
+                let beta = 2.0 / omega;
+                let settings = PathSettings::default();
+                path_sum(
+                    &mut surface,
+                    &system,
+                    beta,
+                    omega,
+                    &motions,
+                    &path,
+                    &settings,
+                )
+                .expect("sum")
+            };
+            let (smooth, kinked) = (sum(0.0), sum(0.01));
+            // The difference for a fourth derivative of fourth order is exact.
+            for longer in smooth.longer.expect("products only") {
+                assert!(longer.abs() < 1e-8, "{longer}");
+            }
+            let added = [0, 1, 2].map(|at| kinked.with_steps(at) - smooth.gamma);
+            println!("{sign} {smooth:?} {added:?} {}", kinked.step);
+            assert!(added[0].abs() > 0.004);
+            for pair in added.windows(2) {
+                assert!((pair[1] / pair[0] - 0.5).abs() < 1e-3, "{added:?}");
+            }
+            assert!((kinked.step / added[0] + 1.0 / 7.0).abs() < 1e-3);
         }
     }
 

@@ -5890,6 +5890,11 @@ fn surface_gate(surface: EngineSurface, source: HvpSource) -> (EngineGate, Engin
     gate.set_lengthen(move |x, v| lock_engine(&longer)?.lengthen_steps(x, v));
     let mixed = Arc::clone(&handle);
     gate.set_mixed_step(move || lock_engine(&mixed)?.shorten_a_mixed_step());
+    let step = Arc::clone(&handle);
+    gate.set_product_step(move || {
+        let factor = lock_engine(&step).ok()?.step_factor();
+        source.step_bohr.map(|step| factor * step)
+    });
     // Half the step moves every point of the difference and doubles the noise of
     // the forces in the product.
     let halved = source.step_bohr.map(|step| HvpSource {
@@ -6332,6 +6337,13 @@ impl Pes for WorkflowOracle {
         match self {
             Self::Cbe(pes) => pes.independent_product(x, v),
             Self::Rgpot(pes) => pes.independent_product(x, v),
+        }
+    }
+
+    fn product_step(&self) -> Option<f64> {
+        match self {
+            Self::Cbe(pes) => pes.product_step(),
+            Self::Rgpot(pes) => pes.product_step(),
         }
     }
 

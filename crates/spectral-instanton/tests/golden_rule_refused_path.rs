@@ -319,5 +319,5 @@ fn a_first_path_that_counts_keeps_its_rate_and_its_calls() {
     }
     // Rounding on the processor decides which geometries this fit of the surfaces takes, and that
     // moves the rate. A much tighter fit gives 22.866.
-    assert_rate_within(&SPRINGS, 1000.0, 22.866, 0.03, 128);
+    assert_rate_within(&SPRINGS, 1000.0, 22.866, 0.03, 80);
 }

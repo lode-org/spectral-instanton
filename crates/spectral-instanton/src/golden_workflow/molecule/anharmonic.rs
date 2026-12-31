@@ -129,6 +129,9 @@ impl Anharmonic {
     }
 }
 
+/// The gradient in the mass-weighted coordinates after a change of these.
+type Slope<'a> = dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError> + 'a;
+
 /// Third and fourth derivatives of a surface at one geometry, between directions of length one in
 /// the mass-weighted coordinates: the vibrations first, then the turns.
 struct Expansion {
@@ -194,15 +197,14 @@ fn turns(x: &[f64], masses: &[f64]) -> Result<Vec<(Generator, f64)>, SiError> {
 }
 
 impl Expansion {
-    /// `slope` gives the gradient in the mass-weighted coordinates after a change of these, and
-    /// `rest` is that without a change.
+    /// `rest` is the gradient without a change.
     fn new(
         x: &[f64],
         masses: &[f64],
         modes: &[(f64, Vec<f64>)],
         hessian: &Array2<f64>,
         rest: &[f64],
-        slope: &mut dyn FnMut(&[f64]) -> Result<Vec<f64>, SiError>,
+        slope: &mut Slope,
     ) -> Result<Self, SiError> {
         let n = modes.len();
         let turns = turns(x, masses)?;

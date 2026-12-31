@@ -4443,8 +4443,8 @@ impl Molecule {
         (self.has_light_atoms() && !self.is_straight()).then(|| light_atoms("bent"))
     }
 
-    /// The same for the sum over the quantum states of a straight molecule, with a coupling that
-    /// changes. Of 8 such rates with an error of at most 0.3, 3 had the exact one outside it.
+    /// The same for a straight molecule whose sum over the quantum states is over the harmonic
+    /// partition function of the reactant.
     fn straight_and_light(&self) -> Option<String> {
         (self.has_light_atoms() && self.is_straight()).then(|| light_atoms("straight"))
     }

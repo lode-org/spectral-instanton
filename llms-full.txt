@@ -4777,7 +4777,7 @@ Where the plain rate was refused each of these terms is null.
 | =meeting=        | How close the orbit is to meeting another one: the mean of =−dβ/dE= between the orbit and the top of the barrier, over its value at the orbit. On ordinary barriers it is below 1. It grows without limit where two orbits meet, as beside a sharp corner of the barrier, and the plain =ln κ= then has half its logarithm too much. It takes no engine call. JSON only. |
 | =turning_points= | The two geometries where the orbit turns round, one =[x, y, z]= per atom in ångström. Null for a surface that is not one of atoms. JSON only. |
 
-With =route = "uniform"= the fields =rungs=, =rejected_steps=, =residual_norm= and =meeting= are null. =meeting= is also null for a rate read from a checkpoint and where the index of the orbit is not counted from the matrix of its second variation. Nothing then says that two orbits meet.
+With =route = "uniform"= the fields =rungs=, =rejected_steps=, =residual_norm= and =meeting= are null. =meeting= is also null for a rate read from a checkpoint of an earlier version and where the index of the orbit is not counted from the matrix of its second variation. Nothing then says that two orbits meet.
 
 The orbit can be solved more than once for one rate. The fields of a row, the error of its products and the orbit file then all belong to the orbit of the returned rate.
 

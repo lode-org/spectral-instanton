@@ -1132,7 +1132,7 @@ pub struct ColdRate {
     /// the orbit. Where two orbits meet it grows without limit, and `log_kappa`
     /// does as half its logarithm. `None` on the carried, the
     /// Dirichlet-to-Neumann and the secant route, and on a rate read from a
-    /// checkpoint.
+    /// checkpoint before version 17 (prefix) or 18 (ladder).
     pub meeting: Option<f64>,
     /// Unprojected mass-weighted residual `‖M^{-1/2} R‖_∞`.
     ///
@@ -16859,13 +16859,22 @@ fn seal_encoded((payload, version): (Vec<u8>, u32)) -> Vec<u8> {
 const LADDER_VERSION_CONTINUUM: u32 = 14;
 /// Ladder files whose rates carry [`ColdRate::linear`] too.
 const LADDER_VERSION_LINEAR: u32 = 16;
+/// Ladder files whose rates carry [`ColdRate::meeting`] too.
+const LADDER_VERSION_MEETING: u32 = 18;
 
 /// Version 10 adds the time map and the amplitude, and version 12 the bounds and
 /// residuals of a Dirichlet-to-Neumann record. A ladder that needs neither keeps
 /// version 9. Version 14 stores what version 12 stores and, after each rate,
-/// its continuum estimate, and version 16 also whether its orbit is straight.
-/// Versions 11, 13 and 15 are the prefix checkpoint of the `checkpoint` module.
+/// its continuum estimate, version 16 also whether its orbit is straight, and
+/// version 18 how close that is to another one.
+/// Versions 11, 13, 15 and 17 are the prefix checkpoint of the `checkpoint` module.
 fn ladder_version(options: &ColdOptions, rows: &[Result<ColdRate, SiError>]) -> u32 {
+    if rows
+        .iter()
+        .any(|row| matches!(row, Ok(rate) if rate.meeting.is_some()))
+    {
+        return LADDER_VERSION_MEETING;
+    }
     if rows
         .iter()
         .any(|row| matches!(row, Ok(rate) if rate.linear.is_some()))
@@ -21306,6 +21315,9 @@ fn encode_ladder(
                 if version >= LADDER_VERSION_LINEAR {
                     out.opt_flag(rate.linear);
                 }
+                if version >= LADDER_VERSION_MEETING {
+                    out.opt_f64(rate.meeting);
+                }
             }
             Err(err) => {
                 out.u8(1);
@@ -21461,6 +21473,12 @@ fn decode_ladder(
                 }
                 if version >= LADDER_VERSION_LINEAR {
                     rate.linear = inp.opt_flag()?;
+                }
+                if version >= LADDER_VERSION_MEETING {
+                    rate.meeting = inp.opt_f64()?;
+                    if let Some(value) = rate.meeting {
+                        require_finite_stored(value)?;
+                    }
                 }
                 rows.push(Ok(rate));
             }
@@ -24171,6 +24189,19 @@ pub(crate) mod tests {
             [Ok(rate)] => assert_eq!(rate.dtn.as_ref(), Some(&expected)),
             other => panic!("{other:?}"),
         }
+        // The ratio to another orbit needs version 18, and without it the same rate
+        // keeps version 16.
+        let mut near = blank_rate();
+        near.linear = Some(true);
+        for (meeting, version) in [(Some(1.75), 18), (None, 16)] {
+            near.meeting = meeting;
+            let bytes = sealed(near.clone())?;
+            assert_eq!(open_sealed(&bytes)?.0, version);
+            match decode(&bytes)?.as_slice() {
+                [Ok(rate)] => assert_eq!((rate.meeting, rate.linear), (meeting, Some(true))),
+                other => panic!("{other:?}"),
+            }
+        }
         // A continuum estimate needs version 14, which keeps the panel record.
         let mut separated = blank_rate();
         separated.continuum_estimate = Some(7.0e-9);
@@ -26281,6 +26312,11 @@ pub(crate) mod tests {
             return Err(SiError::runtime(
                 "the resumed ladder does not match the uninterrupted ColdRate",
             ));
+        }
+        for (row, resumed) in ladder.iter().zip(&again) {
+            let meeting = |row: &Result<ColdRate, SiError>| row.as_ref().ok()?.meeting;
+            assert!(meeting(row).is_some(), "{row:?}");
+            assert_eq!(meeting(resumed), meeting(row));
         }
         Ok(())
     }

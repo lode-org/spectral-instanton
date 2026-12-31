@@ -850,6 +850,12 @@ impl Rigid {
     }
 }
 
+/// [`Crossing`] takes the modes across the path at each energy, and the integral over a soft
+/// bend takes them at the temperature. On H + CH4 at 300 K their sum is 0.23 too low.
+const OVER_SOFT_BEND: &str = "the bend is so soft that the rate is integrated over it, and the \
+    first order of the other modes is not known for that integral next to the crossover \
+    temperature. The rate itself holds the bend";
+
 /// Give the rows next to the crossover the orbits that they share. The surface
 /// is the one of the rows, and `failure` tells whether it failed since.
 pub(super) fn near_crossover<P: Pes>(
@@ -860,6 +866,11 @@ pub(super) fn near_crossover<P: Pes>(
     report: &mut WorkflowReport,
     failure: impl FnOnce(&mut P) -> Option<String>,
 ) {
+    for row in &mut report.results {
+        if row.anharmonic.is_some() && crossover::over_bend(row).is_some() {
+            row.anharmonic = Some(AnharmonicSummary::refused(OVER_SOFT_BEND));
+        }
+    }
     let near = |row: &RateRecord| row.anharmonic.as_ref().and_then(|own| own.parts.near);
     if !report.results.iter().any(|row| near(row).is_some()) {
         return;

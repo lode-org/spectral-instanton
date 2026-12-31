@@ -44,6 +44,7 @@ use rgsafemath_core::exact_sum_f64;
 mod energies;
 pub(crate) mod hills;
 mod outside;
+pub(crate) mod straight;
 pub(crate) use energies::{ln_share, Energies, Reach, Threshold, UNTOUCHED};
 pub(crate) use outside::Outside;
 
@@ -812,6 +813,16 @@ fn path_of(rate: &ColdRate) -> Result<Orbit, SiError> {
     Ok(Orbit::new(&rate.coeff, rate.k_count, map))
 }
 
+/// `ln A` of an orbit.
+fn ln_opening(ratio: f64, action_gap: f64) -> f64 {
+    action_gap.ln() + ratio.ln() - 2.0 * (ratio - 1.0).ln()
+}
+
+/// `δh` of an orbit: what the modes across the path add to `ln κ`.
+pub(crate) fn transverse_share(ratio: f64, ln_kappa: f64, action_gap: f64) -> f64 {
+    ln_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_opening(ratio, action_gap))
+}
+
 impl OwnOrbit {
     /// Whether this is the orbit at `ratio`. Its own ratio went through a
     /// temperature, and came back with the rounding of that.
@@ -895,7 +906,7 @@ impl OwnOrbit {
                 "the orbit does not lie below the barrier on the cold side of the crossover",
             ));
         }
-        let ln_a = action_gap.ln() + ratio.ln() - 2.0 * delta.ln();
+        let ln_a = ln_opening(ratio, action_gap);
         pes.check_orbit(&|angle| orbit.at_mapped(angle))?;
         let mut products = 0;
         pes.set_phase(Phase::Orbit);
@@ -930,7 +941,7 @@ impl OwnOrbit {
             action_gap,
             ln_a,
             slope: beta_c * depth / action_gap - (1.0 + ratio) / (ratio * delta),
-            h: (ln_kappa - action_gap - 0.5 * ((4.0 * PI / ratio).ln() + ln_a)) / delta,
+            h: transverse_share(ratio, ln_kappa, action_gap) / delta,
             next_order: mean / 24.0,
             next_order_here: here / 24.0,
             force_noise: None,
@@ -1243,6 +1254,15 @@ impl CrossoverFamily {
                 reasons.join("; ")
             )));
         }
+        Self::of(beta_c, orbits, refused, paths)
+    }
+
+    fn of(
+        beta_c: f64,
+        orbits: Vec<OwnOrbit>,
+        refused: Vec<(f64, String)>,
+        paths: Vec<SolvedOrbit>,
+    ) -> Result<Self, SiError> {
         let fit = Shape::through(&orbits)?;
         let dropped = (0..orbits.len())
             .map(|skip| {
@@ -1303,9 +1323,16 @@ impl CrossoverFamily {
     pub fn uniform(&self, beta: f64) -> Result<CrossoverRate, SiError> {
         let ratio = self.ratio(beta)?;
         if ratio < Self::OWN_ORBIT_FROM {
-            return self.meeting(ratio, Self::near);
+            return self.meeting(ratio, Self::near, self.last_shared());
         }
         self.colder(ratio)
+    }
+
+    /// The orbit at [`CrossoverFamily::OWN_ORBIT_FROM`].
+    fn last_shared(&self) -> Option<&OwnOrbit> {
+        self.orbits
+            .iter()
+            .find(|orbit| orbit.is_at(Self::OWN_ORBIT_FROM))
     }
 
     /// The form of [`OwnOrbit::uniform`] with the orbits of the family.
@@ -1318,18 +1345,18 @@ impl CrossoverFamily {
     }
 
     /// `rate` at `ratio`, moved below the crossover so that it goes over into the
-    /// rate from [`CrossoverFamily::OWN_ORBIT_FROM`] on without a step: that of the
-    /// orbit there, or of the family where that orbit gives none. Nothing moves at
-    /// the crossover.
+    /// rate from [`CrossoverFamily::OWN_ORBIT_FROM`] on without a step: that of `own`,
+    /// the orbit there, or of the family where that orbit gives none. Nothing moves
+    /// at the crossover.
     fn meeting(
         &self,
         ratio: f64,
         rate: impl Fn(&Self, f64) -> Result<CrossoverRate, SiError>,
+        own: Option<&OwnOrbit>,
     ) -> Result<CrossoverRate, SiError> {
         let mut found = rate(self, ratio)?;
         let end = Self::OWN_ORBIT_FROM;
         if ratio > 1.0 && ratio < end {
-            let own = self.orbits.iter().find(|orbit| orbit.is_at(end));
             let colder = match own.map(OwnOrbit::uniform) {
                 Some(Ok(own)) => Ok(own),
                 _ => self.colder(end),
@@ -1397,7 +1424,7 @@ impl CrossoverFamily {
     /// It answers where the factor grows so fast above the crossover that
     /// [`CrossoverFamily::uniform`] gives nothing.
     pub fn bounded(&self, beta: f64) -> Result<CrossoverRate, SiError> {
-        self.meeting(self.ratio(beta)?, Self::alone_under)
+        self.meeting(self.ratio(beta)?, Self::alone_under, self.last_shared())
     }
 
     fn alone_under(&self, ratio: f64) -> Result<CrossoverRate, SiError> {

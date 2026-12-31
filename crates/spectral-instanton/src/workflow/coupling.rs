@@ -220,10 +220,12 @@ fn widen(row: &mut RateRecord) {
     let Some(smaller) = summary.smaller() else {
         return;
     };
-    // The whole has the bend with its own potential, and the estimate of that is in the
-    // bar already.
-    let bend = (summary.smaller_whole()).and(row.bend_left_out);
-    let part = (new_part(row, size(smaller)) - bend.map_or(0.0, f64::abs)).max(0.0);
+    // The whole has the bend and the modes beside a rotation with their own potential,
+    // and what that does is in the bar already.
+    let known = [row.bend_left_out, crossover::soft_mode_shift(row)];
+    let known = known.into_iter().flatten();
+    let known = (summary.smaller_whole()).map_or(0.0, |_| known.map(f64::abs).sum());
+    let part = (new_part(row, size(smaller)) - known).max(0.0);
     if let Some(summary) = &mut row.path_coupling {
         summary.bar = Some(part);
     }
@@ -370,6 +372,9 @@ mod tests {
         for (whole, part) in [(-0.1, 0.059), (-0.02, 0.0), (0.9, 0.386)] {
             let mut row = with(whole);
             row.bend_left_out = Some(-0.03);
+            assert!((widened(row).1.expect("a part") - part).abs() < 1e-12);
+            let mut row = with(whole);
+            row.uniform.as_mut().expect("a summary").soft_mode_shift = Some(-0.03);
             assert!((widened(row).1.expect("a part") - part).abs() < 1e-12);
         }
         let status = |mut row: RateRecord| {

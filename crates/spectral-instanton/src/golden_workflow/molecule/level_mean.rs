@@ -312,7 +312,11 @@ impl Molecule {
                 return (row, paths);
             }
         };
-        let (row, paths) = row(false);
+        let (row, mut paths) = row(false);
+        // The levels of a lower well on the way to the crossing are in the mean.
+        for path in &mut paths {
+            path.is_open = false;
+        }
         let count = self.crossings.kinds[0].count as f64;
         // One that changes along the bond is in the overlaps.
         let coupling = if self.has_coupling() { 1.0 } else { coupling };
@@ -496,8 +500,8 @@ impl Channel<'_> {
 
 impl GoldenRecord {
     /// The row with its instanton, which can miss the rate of two atoms by any factor without a
-    /// sign. Its error does not hold that. An integral over real time has an error that is
-    /// estimated against the exact rate, and keeps it.
+    /// sign. Its error holds that only where the line to the hop has an exact rate. An integral over
+    /// real time has an error that is estimated against the exact rate, and keeps it.
     fn without_levels(self, reason: &str) -> Self {
         if self.refusal.is_some() {
             return self;
@@ -512,7 +516,7 @@ impl GoldenRecord {
                     "the rate is checked on the line to the hop only, where the bond does not \
                      turn, because {no_mean}"
                 ),
-                None,
+                self.ln_rate_error,
             ),
             (None, 0) => (
                 format!(

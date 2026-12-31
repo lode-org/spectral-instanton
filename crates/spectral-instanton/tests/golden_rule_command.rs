@@ -1163,6 +1163,55 @@ fn a_crossing_that_is_not_above_the_minimum_is_an_error_that_names_the_key() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("is -19.18 kcal/mol above"));
 }
 
+/// The crossing point with the energy of the minimum and no force, which looks like a minimum. Its
+/// place and its axes in space do not matter, and neither do the last decimals.
+#[test]
+fn a_minimum_that_is_a_copy_of_the_crossing_point_exits_two_with_what_to_do() {
+    let error = |name: &str, change: &dyn Fn(&mut Vec<f64>, &mut Vec<f64>)| {
+        let copy = changed_point("reactant", name, |point| {
+            let list = |key: &str| serde_json::from_value(point[key].clone()).unwrap();
+            let (mut place, mut slope) = (list("coordinates_bohr"), list("gradient_hartree_bohr"));
+            change(&mut place, &mut slope);
+            point["coordinates_bohr"] = json!(place);
+            point["gradient_hartree_bohr"] = json!(slope);
+            point["energy_hartree"] = json!(0.0);
+        });
+        let shipped = "../../testdata/model_pyramid_minimum.json";
+        let output = golden_rule(&molecule(name, &[(shipped, &copy)]), &[]);
+        assert_eq!(output.status.code(), Some(2), "{name}");
+        assert!(output.stdout.is_empty(), "{name}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let same = "model.surfaces.minimum and model.surfaces.reactant have the same geometry";
+    let texts = [
+        error("copied", &|_, slope| slope.fill(0.0)),
+        error("copied-with-few-decimals", &|place, slope| {
+            place[3] += 1e-4;
+            slope.fill(0.0);
+        }),
+        error("copied-and-turned", &|place, slope| {
+            for atom in place.chunks_mut(3) {
+                atom.rotate_right(1);
+                atom[0] += 2.0;
+            }
+            slope.fill(0.0);
+        }),
+    ];
+    for text in texts {
+        assert!(text.contains(same), "{text}");
+        assert!(text.contains("9.9e-2 in the second"), "{text}");
+        assert!(text.contains("Optimize the geometry"), "{text}");
+    }
+    let own_force = error("copied-with-its-force", &|_, _| {});
+    assert!(!own_force.contains(same), "{own_force}");
+    let elsewhere = error("no-copy", &|place, slope| {
+        place[3] += 1e-2;
+        slope[0] = 0.0;
+        slope[3] = 0.0;
+    });
+    assert!(!elsewhere.contains(same), "{elsewhere}");
+}
+
 /// The rate leaves out what moves or turns the whole molecule.
 #[test]
 fn a_molecule_with_a_net_force_has_a_warning_that_states_its_size() {
@@ -1489,6 +1538,26 @@ fn symmetry_numbers_multiply_every_rate_of_a_crossing_point() {
     let [one, all] =
         [&single, &three].map(|report| number(&report["averages"][0], "weak_coupling_rate_per_s"));
     assert_close("average", all, 3.0 * one, 1e-12);
+}
+
+/// Both hands of a chiral reactant share a planar crossing point.
+#[test]
+fn a_chiral_reactant_halves_every_rate_of_a_crossing_point() {
+    let coupling = "coupling_cm1 = 45.7";
+    let with = |name: &str, isomers: &str| {
+        let changed = format!("{coupling}\n{isomers}");
+        report(&golden_rule(&crossing(name, &[(coupling, &changed)]), &[]))
+    };
+    let one = with("one-form", "");
+    let chiral = with("two-hands", "reactant_optical_isomers = 2");
+    assert_eq!(number(&chiral["crossing_point"], "path_degeneracy"), 0.5);
+    for key in ["weak_coupling_rate_per_s", "landau_zener_rate_per_s"] {
+        let [one, half] = [&one, &chiral].map(|report| number(&report["averages"][0], key));
+        assert_close(key, half, 0.5 * one, 1e-12);
+    }
+    let both = "reactant_optical_isomers = 2\ncrossing_optical_isomers = 2";
+    let both = with("both-chiral", both);
+    assert_eq!(number(&both["crossing_point"], "path_degeneracy"), 1.0);
 }
 
 /// The lines of a CSV report by the names of their columns.

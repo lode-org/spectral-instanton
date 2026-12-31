@@ -141,6 +141,10 @@ pub struct UniformSummary {
     /// where the row has no plain rate whose own orbit was searched for one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub force_jump: Option<f64>,
+    /// How far `recommended` is moved for the potential of the modes softer than the
+    /// barrier, beside the rotation that the configuration names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub soft_mode_shift: Option<f64>,
     /// Temperature over the crossover temperature.
     pub temperature_ratio: f64,
     /// Surface calls of this row beyond `evaluations` and `crossover`.
@@ -176,6 +180,10 @@ pub struct UniformSummary {
     /// The same without the mode of the internal rotation of the configuration.
     #[serde(skip)]
     pub beside_rotation: Option<Result<f64, String>>,
+    /// How far the potential of the other soft modes moves a rate that has them
+    /// harmonic, and its size, where the configuration names a rotation.
+    #[serde(skip)]
+    pub own_potential: Option<Result<[f64; 2], String>>,
     /// The part of [`Self::soft_modes`] that a rate without tunnelling has, where
     /// that rate is all there is to compare with.
     #[serde(skip)]
@@ -451,9 +459,14 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         }
         _ => (row.ln_kappa?, row.stopping_bar.total),
     };
+    let moved = soft_mode_shift(row);
+    let best = row.recommended.as_ref();
     Some(Estimate {
-        ln_kappa,
-        bar: row.recommended.as_ref().and_then(|best| best.bar),
+        ln_kappa: match (moved, best) {
+            (Some(_), Some(best)) => best.ln_kappa,
+            _ => ln_kappa,
+        },
+        bar: best.and_then(|best| best.bar),
         numerical,
     })
 }
@@ -793,6 +806,10 @@ pub(super) fn add_uniform<P: Pes>(
                 }
                 uniform.beside_rotation = (slope.as_ref())
                     .map(|slope| read(&|loose| loose.size_beside(beta, slope, drop)));
+                uniform.own_potential = slope.as_ref().map(|slope| {
+                    let loose = loose.as_ref().map_err(|error| error.to_string())?;
+                    (loose.shift_beside(beta, slope)).map_err(|error| error.to_string())
+                });
             }
         }
     }
@@ -942,6 +959,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
     let warnings: Vec<String> = warnings.into_iter().flatten().collect();
     row.warning = (!warnings.is_empty()).then(|| warnings.join(". "));
     charge_soft_modes(row);
+    move_beside_rotation(row);
     mark_uncertain(config, row);
     let uniform = row.uniform.as_ref();
     let products = uniform.map_or(0.0, |uniform| uniform.products + uniform.charged);
@@ -1039,6 +1057,53 @@ fn charge_soft_modes(row: &mut RateRecord) {
     }
 }
 
+/// How far the potential of the other soft modes moves the rate of a row with a named
+/// rotation, and its size.
+fn own_potential(row: &RateRecord) -> Option<Result<[f64; 2], &str>> {
+    let found = row.uniform.as_ref()?.own_potential.as_ref()?;
+    Some(found.as_ref().copied().map_err(String::as_str))
+}
+
+/// How far the recommended rate is moved for [`own_potential`].
+pub(super) fn soft_mode_shift(row: &RateRecord) -> Option<f64> {
+    row.uniform.as_ref()?.soft_mode_shift
+}
+
+/// Move the rate by what the potential of the soft modes beside a named rotation does,
+/// which every rate of such a row has harmonic. On models with an exact rate it was up
+/// to 8 too high without that. The bar gets the size: the potential is that of the
+/// saddle to fourth order. The bar of the integral over the rotation on top of the plain
+/// rate has it already, and that of a uniform rate the same at a lower order, so there
+/// only the rest is new.
+fn move_beside_rotation(row: &mut RateRecord) {
+    let Some(Ok([shift, size])) = own_potential(row) else {
+        return;
+    };
+    let held = soft_part(row).filter(|_| rests_on_uniform(row));
+    let held = held.and_then(Result::ok).unwrap_or(0.0);
+    let Some(best) = &mut row.recommended else {
+        return;
+    };
+    let new = match best.formula {
+        Formula::Plain => size,
+        Formula::Uniform | Formula::UniformRotationIntegrated => (size - held).max(0.0),
+        Formula::RotationIntegrated => 0.0,
+        _ => return,
+    };
+    best.ln_kappa += shift;
+    best.bar = best.bar.map(|bar| bar + new);
+    if size > 0.0 {
+        let _ = write!(
+            best.reason,
+            ". The potential of the modes softer than the barrier moves ln kappa by {shift:.2} \
+             beside the internal rotation, which is in this rate, and its size in the bar"
+        );
+    }
+    if let Some(uniform) = &mut row.uniform {
+        uniform.soft_mode_shift = Some(shift);
+    }
+}
+
 /// The pairs of modes that can be the bend and that the rate of the row has harmonic.
 fn other_pairs(row: &RateRecord) -> Option<&OtherPairs> {
     let made = (row.bend.as_ref()).and_then(|bend| bend.other_pairs.as_ref());
@@ -1080,6 +1145,9 @@ fn charge_harmonic_modes(row: &mut RateRecord, counts: f64) {
     let beside = other_pairs(row).map(|others| others.shift);
     let at_saddle = soft_part(row).filter(|_| formula == Some(Formula::Uniform));
     let held = at_saddle.and_then(Result::ok).unwrap_or(0.0);
+    // What the other modes beside a rotation took of it is not there twice.
+    let taken = own_potential(row).and_then(Result::ok);
+    let held = (held - taken.map_or(0.0, |[_, size]| size)).max(0.0);
     let Some(best) = &mut row.recommended else {
         return;
     };
@@ -1155,6 +1223,7 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
     let uniform = row.uniform.as_ref();
     let at_saddle = uniform.and_then(|own| own.at_saddle.clone().or(own.soft_modes.clone()));
     let harmonic = row.unsettled.as_ref().map(|best| best.ln_kappa);
+    let shift = soft_mode_shift(row).unwrap_or(0.0);
     // `forget_bar` takes the bar away then, and says so.
     let forgotten = row.stopping_bar.products_failure.is_some();
     // The uniform rate of the own orbit has these two for its first bar.
@@ -1173,7 +1242,8 @@ fn mark_uncertain(config: &WorkflowConfig, row: &mut RateRecord) {
         (None, _) => Some("The bar of this row does not contain that".to_string()),
         (Some(best), Some(Ok(part))) => {
             let moved = harmonic.map_or(0.0, |harmonic| (harmonic - best.ln_kappa).abs());
-            best.bar = Some(best.ln_kappa.abs().max(moved) + part + along);
+            let tunnelling = (best.ln_kappa - shift).abs();
+            best.bar = Some(tunnelling.max(moved) + part + along);
             (!forgotten).then(|| {
                 "The bar is no error estimate: it reaches to the rate without tunnelling, or past \
                  it"
@@ -1215,8 +1285,19 @@ pub(super) fn mark_wide_bars(rows: &mut [RateRecord]) {
         let Some(bar) = best.bar else {
             continue;
         };
-        let why = if bar > best.ln_kappa.abs().max(1.0) {
-            "is larger than ln kappa itself, so it reaches past the rate without tunnelling"
+        // The other soft modes move the rate without tunnelling by the same.
+        let moved = soft_mode_shift(row);
+        let tunnelling = best.ln_kappa - moved.unwrap_or(0.0);
+        let why = if bar > tunnelling.abs().max(1.0) {
+            match moved {
+                None => {
+                    "is larger than ln kappa itself, so it reaches past the rate without tunnelling"
+                }
+                Some(_) => {
+                    "is larger than what tunnelling adds to ln kappa, so it reaches past the rate \
+                     without tunnelling"
+                }
+            }
         } else if bar > WIDEST_BAR {
             "leaves a factor of more than 100 in the rate open"
         } else {
@@ -1298,7 +1379,8 @@ fn missing_error(row: &RateRecord) -> Option<String> {
     if integrated_formula(row).is_some() {
         return Some(ONLY_INTEGRATED.to_string());
     }
-    if let Some(Err(reason)) = needed_part(row) {
+    let own = own_potential(row).and_then(Result::err);
+    if let Some(reason) = needed_part(row).and_then(Result::err).or(own) {
         return Some(format!(
             "it can be far too high, because what the soft modes across the path do to it is \
              unknown: {reason}"
@@ -3346,6 +3428,93 @@ pub(super) mod tests {
             let best = row.recommended.as_ref().expect("a rate");
             assert_eq!((best.formula, row.status), (formula, status));
             assert_eq!(best.bar.is_some(), status == "ok", "{best:?}");
+        }
+    }
+
+    /// Every rate of the row has the other soft modes harmonic. The shift is in the
+    /// recommended one alone, and the bar has its size once.
+    #[test]
+    fn a_rate_beside_a_rotation_moves_with_the_other_soft_modes() {
+        let config: WorkflowConfig = toml::from_str(
+            r#"
+                temperatures = [300.0]
+                [system]
+                name = "turn"
+                molecule = true
+                [internal_rotation]
+                axis = [0, 1]
+                rotor = [2]
+                frame = [3]
+                [pes]
+                kind = "rgpot"
+                engine = "libengine.so"
+                config = "none"
+            "#,
+        )
+        .expect("config");
+        let settled = |formula, turned: f64, own: Option<Result<[f64; 2], String>>| {
+            let mut row = row(2.0, 2.0);
+            row.bend = None;
+            let mut turn = RotationSummary::default();
+            turn.integrated.ln_kappa = Some(turned);
+            turn.integrated.bar.total = Some(0.01);
+            row.internal_rotation = Some(turn);
+            row.uniform = Some(UniformSummary {
+                ln_kappa: Some(2.0),
+                temperature_ratio: 0.5,
+                soft_modes: Some(Ok(0.7)),
+                beside_rotation: Some(Ok(1.1)),
+                own_potential: own,
+                ..UniformSummary::default()
+            });
+            row.recommended = Some(best(formula, 2.0));
+            settle(&config, &mut row);
+            row
+        };
+        let bar = |row: &RateRecord| super::best(row).and_then(|best| best.bar).expect("a bar");
+        for (formula, turned, size, more) in [
+            (Formula::Plain, 2.0, 0.9, 0.9),
+            (Formula::RotationIntegrated, 2.0, 0.9, 0.0),
+            // The bar for the modes at the saddle has 0.7 already.
+            (Formula::UniformRotationIntegrated, 2.0, 0.9, 0.2),
+            (Formula::Uniform, 2.0, 0.9, 0.2),
+            (Formula::Uniform, 2.0, 0.5, 0.0),
+            // A turn that moves the plain rate by 0.05 takes what is left of that.
+            (Formula::Plain, 2.05, 0.9, 0.9),
+            (Formula::Uniform, 2.05, 0.68, 0.03),
+            (Formula::Uniform, 2.05, 0.9, 0.25),
+        ] {
+            let without = settled(formula, turned, None);
+            let mut row = settled(formula, turned, Some(Ok([-0.8, size])));
+            for _ in 0..2 {
+                let found = super::best(&row).expect("a rate");
+                assert!((found.ln_kappa - 1.2).abs() < 1e-12, "{found:?}");
+                let gap = bar(&row) - bar(&without);
+                assert!((gap - more).abs() < 1e-12, "{formula:?} {size}: {gap}");
+                assert_eq!((soft_mode_shift(&row), row.status), (Some(-0.8), "ok"));
+                assert_eq!((row.ln_kappa, without.status), (Some(2.0), "ok"));
+                let plain = plain(&row).expect("the plain rate");
+                assert!((plain.bar.expect("a bar") - 0.8 - bar(&row)).abs() < 1e-12);
+                settle_counts(&config, &mut row, 0.0);
+            }
+        }
+
+        // The rate without tunnelling has the shift too.
+        for (shift, status) in [(-1.9, "ok"), (1.9, "ok")] {
+            let mut rows = [settled(Formula::Plain, 2.0, Some(Ok([shift, 1.9])))];
+            rows[0].recommended.as_mut().expect("a rate").bar = Some(1.95);
+            mark_wide_bars(&mut rows);
+            assert_eq!(rows[0].status, status);
+            rows[0].recommended.as_mut().expect("a rate").bar = Some(2.05);
+            mark_wide_bars(&mut rows);
+            assert_eq!(rows[0].status, UNCERTAIN);
+        }
+
+        for formula in [Formula::Plain, Formula::Uniform] {
+            let row = settled(formula, 2.0, Some(Err("no gradient".to_string())));
+            assert_eq!((row.status, soft_mode_shift(&row)), (UNCERTAIN, None));
+            assert_eq!(super::best(&row).expect("a rate").ln_kappa, 2.0);
+            assert!(row.warning.expect("a reason").contains("no gradient"));
         }
     }
 

@@ -402,6 +402,26 @@ impl LobattoGoldenOrbit {
         self.mesh.turning_point(&self.dofs, 1)
     }
 
+    /// Geometry on a surface at a part of the way in time from the hop to the turning point, and
+    /// its derivative by that part.
+    pub(crate) fn at(&self, alpha: usize, part: f64) -> Result<[Vec<f64>; 2], SiError> {
+        let shares = &self.mesh.shares[alpha];
+        let (mut element, mut first) = (0, 0.0);
+        while element + 1 < shares.len() && part > first + shares[element] {
+            first += shares[element];
+            element += 1;
+        }
+        let rate = 2.0 / shares[element];
+        let xi = (rate * (part - first) - 1.0).clamp(-1.0, 1.0);
+        let shapes = lobatto_shapes_at(self.mesh.element.degree, xi)?;
+        let combine = |shape: &[f64]| self.mesh.combine(&self.dofs, alpha, element, shape);
+        let slope = combine(&shapes.derivatives);
+        Ok([
+            combine(&shapes.values),
+            slope.iter().map(|slope| rate * slope).collect(),
+        ])
+    }
+
     /// Energy that the path keeps, `V - m v^2 / 2` in imaginary time.
     pub(crate) fn energy(&self) -> f64 {
         // Next to the turning point nearly all of it is that of the surface.

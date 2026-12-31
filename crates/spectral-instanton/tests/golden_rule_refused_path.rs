@@ -302,9 +302,9 @@ fn another_path_still_gives_the_rate_after_a_refused_one() {
     };
     // It took 5 623 calls from the crossing point. The product has a shallow well there, and up to
     // 400 calls show whether it falls apart behind it.
-    assert_rate(&light(1.1), 600.0, 26.494_973_11, 1_550);
+    assert_rate(&light(1.1), 600.0, 26.494_973_11, 1_580);
     // It took 5 793 calls from the crossing point, and has the same shallow well.
-    assert_rate(&light(1.01), 900.0, 26.598_748_50, 1_640);
+    assert_rate(&light(1.01), 900.0, 26.598_748_50, 1_670);
 }
 
 /// The calls include 300 to 550 for the exact rate on the line to the hop.

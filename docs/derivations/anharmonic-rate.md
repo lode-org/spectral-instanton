@@ -252,7 +252,8 @@ modes. That quarter is a rounded guess.
 ## When it does not hold
 
 No term of this order measures the next one. The report gives the size of the
-largest part as `next_order`, an estimate. The correction stands in fields of its
+largest part as `next_order`, an estimate. The error of the corrected rate,
+`ln_kappa_bar`, is this and the numerical error together. The correction stands in fields of its
 own, and the recommended rate does not contain it. The bar of the recommended rate is
 at least as large as the correction and as \(\Gamma\) of the reactants. Where the
 orbits give no correction, \(\Gamma\) of the orbit nearest in temperature takes its

@@ -795,14 +795,19 @@ fn the_first_order_correction_gives_the_exact_rate_of_a_barrier_through_the_cros
         assert!((sum - number(&own["ln_kappa"])).abs() < 1e-12, "{own}");
         assert!((sum - exact).abs() < 0.012, "{sum} {exact}");
         assert!((number(&old["recommended"]["ln_kappa"]) - exact).abs() > 0.1);
-        assert!(number(&own["bar"]["next_order"]) > 0.0);
+        let next = number(&own["bar"]["next_order"]);
+        assert!(next > 0.0);
+        let both = number(&own["ln_kappa_numerical_bar"]) + next;
+        assert!((number(&own["ln_kappa_bar"]) - both).abs() < 1e-15, "{own}");
     }
 
     let table = run("rate", &config, "csv");
     let table = String::from_utf8(table.stdout).expect("CSV UTF-8");
     let mut lines = table.lines();
     let header = lines.next().expect("a header");
-    assert!(header.ends_with("anharmonic_ln_kappa_bar,anharmonic_warning,anharmonic_refusal"));
+    assert!(header.ends_with(
+        "anharmonic_ln_kappa_bar,anharmonic_ln_kappa_numerical_bar,anharmonic_warning,anharmonic_refusal"
+    ));
     assert!(lines.all(|line| line.ends_with(",,")), "{table}");
     let table = run("rate", &config, "text");
     let table = String::from_utf8(table.stdout).expect("text UTF-8");

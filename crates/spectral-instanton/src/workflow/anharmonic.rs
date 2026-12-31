@@ -59,8 +59,6 @@ const OF_THE_BAR: PathSettings = PathSettings {
     at_finest: Some(0.1),
     ..PathSettings::USUAL
 };
-/// What the bar of a corrected value has no part for.
-const HIGHER_ORDERS: &str = "the orders after the first, which bar.next_order estimates";
 /// Why a first order has no value.
 const NO_STEP: &str = "the first order changes without limit with the difference step of the \
                        third and fourth derivatives";
@@ -125,10 +123,11 @@ pub struct AnharmonicSummary {
     pub largest_mode: Option<f64>,
     /// The corrected value. Absent where a size is above its limit.
     pub ln_kappa: Option<f64>,
-    /// Numerical bar of `ln_kappa`. The error of the theory is in `bar`.
+    /// Error of `ln_kappa`: `ln_kappa_numerical_bar` and `bar.next_order` together. An
+    /// estimate and no bound. Absent where a part of either was not calculated.
     pub ln_kappa_bar: Option<f64>,
-    /// What `ln_kappa_bar` has no part for. Absent without that bar.
-    pub ln_kappa_bar_leaves_out: Option<&'static str>,
+    /// Error of the calculation of `ln_kappa` alone.
+    pub ln_kappa_numerical_bar: Option<f64>,
     /// Which size is above its limit, or that the row is too cold for the first
     /// order. Its absence does not mean that the first order is enough.
     pub warning: Option<String>,
@@ -1070,16 +1069,37 @@ impl AnharmonicSummary {
         };
         self.ln_kappa = None;
         self.ln_kappa_bar = None;
-        self.ln_kappa_bar_leaves_out = None;
+        self.ln_kappa_numerical_bar = None;
         let cut = "the recommended rate keeps only energies from the lowest level of the reactants \
                    up, and the first order belongs to a rate with the energies below it. So there is \
                    no corrected rate, and the bar of the recommended one contains the size of the \
                    correction";
-        self.warning = Some(match self.warning.take() {
-            Some(other) => format!("{other}. Also, {cut}"),
-            None => cut.to_string(),
-        });
+        self.add_warning(cut);
         (Some(correction.abs()), self.stiff_vibrations.map(f64::abs))
+    }
+
+    fn add_warning(&mut self, text: &str) {
+        self.warning = Some(match self.warning.take() {
+            Some(other) => format!("{other}. Also, {text}"),
+            None => text.to_string(),
+        });
+    }
+
+    /// Add what the orbit can miss of a curved path to the estimate of the next order.
+    pub(super) fn add_curvature(&mut self, part: f64) {
+        for bar in [&mut self.bar.next_order, &mut self.ln_kappa_bar] {
+            *bar = bar.map(|bar| bar + part);
+        }
+    }
+
+    /// Take the error out of a corrected rate for which `missing` was not estimated.
+    pub(super) fn lose_bar(&mut self, missing: &str) {
+        self.ln_kappa_bar = None;
+        if self.ln_kappa.is_some() {
+            self.add_warning(&format!(
+                "the corrected rate has no error, because {missing}"
+            ));
+        }
     }
 }
 
@@ -1141,10 +1161,7 @@ pub(super) fn warn_in_the_cold(results: &mut [RateRecord]) {
              {COLDEST_RATIO} of it the first order failed against exact rates of models with a soft \
              bend, by more than its bar, and the bar does not show it"
         );
-        own.warning = Some(match own.warning.take() {
-            Some(size) => format!("{size}. Also, {cold}"),
-            None => cold,
-        });
+        own.add_warning(&cold);
     }
 }
 
@@ -1403,7 +1420,7 @@ pub(super) fn finish(
         }
         Some(Beyond::Skipped(reason)) => {
             stiff_note = Some(format!(
-                "what the stiff vibrations across the path do beyond the first order was not \
+                "what the stiff vibrations across the path do beyond the first order could not be \
                  calculated: {reason}"
             ));
         }
@@ -1481,9 +1498,14 @@ pub(super) fn finish(
     summary.ln_kappa = Some(base.ln_kappa + integral + correction + stiff);
     // Next to the crossover the value of the formula cancels, and with it its bar.
     let formula_bar = parts.crossing.as_ref().map_or(base.bar, |_| Some(0.0));
-    summary.ln_kappa_bar = (formula_bar.zip(integral_bar)).map(|(bar, own)| bar + own + numerical);
-    summary.ln_kappa_bar_leaves_out = summary.ln_kappa_bar.map(|_| HIGHER_ORDERS);
-    summary.warning = stiff_note;
+    summary.ln_kappa_numerical_bar =
+        (formula_bar.zip(integral_bar)).map(|(bar, own)| bar + own + numerical);
+    summary.ln_kappa_bar = (summary.ln_kappa_numerical_bar)
+        .map(|bar| bar + next_order)
+        .filter(|bar| bar.is_finite());
+    if let Some(missing) = stiff_note {
+        summary.lose_bar(&missing);
+    }
 }
 
 /// The rate that the correction belongs to.
@@ -1585,6 +1607,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
         "anharmonic_largest_mode",
         "anharmonic_ln_kappa",
         "anharmonic_ln_kappa_bar",
+        "anharmonic_ln_kappa_numerical_bar",
         "anharmonic_warning",
         "anharmonic_refusal",
     ]);
@@ -1616,6 +1639,7 @@ pub(super) fn add_columns(report: &WorkflowReport, text: String) -> Result<Strin
             optional(own.largest_mode),
             optional(own.ln_kappa),
             optional(own.ln_kappa_bar),
+            optional(own.ln_kappa_numerical_bar),
             own.warning.unwrap_or_default(),
             own.refusal.unwrap_or_default(),
         ] {
@@ -2053,6 +2077,44 @@ mod tests {
         };
         assert_eq!(charged(0.01), Some(3.0));
         assert_eq!(charged(f64::INFINITY), Some(0.25));
+    }
+
+    /// The error of a corrected rate has the estimate of the next order in it, and there is
+    /// none where a part of that estimate is missing.
+    #[test]
+    fn the_error_of_a_corrected_rate_holds_the_next_order() {
+        let finished = |stiff| {
+            let mut row = crossover::tests::row(1.0, 0.8);
+            row.bend = None;
+            row.stopping_bar.total = Some(0.125);
+            row.anharmonic = Some(AnharmonicSummary {
+                parts: Parts {
+                    orbit: Some(PathSum {
+                        gamma: -0.25,
+                        step: 0.0625,
+                        ..PathSum::default()
+                    }),
+                    stiff,
+                    ..Parts::default()
+                },
+                ..AnharmonicSummary::default()
+            });
+            finish(&mut row, 1.0, &mut |_| Ok(Vec::new()));
+            row.anharmonic.expect("correction")
+        };
+        let own = finished(None);
+        assert_eq!(own.ln_kappa_numerical_bar, Some(0.1875));
+        assert_eq!(own.ln_kappa_bar, Some(0.4375));
+        assert_eq!(own.warning, None);
+        let own = finished(Some(Beyond::Skipped("no answer".to_string())));
+        assert_eq!(own.ln_kappa, Some(0.75));
+        assert_eq!(own.ln_kappa_numerical_bar, Some(0.1875));
+        assert_eq!(own.ln_kappa_bar, None);
+        let warning = own.warning.expect("a reason");
+        assert!(
+            warning.contains("no error") && warning.contains("no answer"),
+            "{warning}"
+        );
     }
 
     /// A reactant whose first order grows as the step gets shorter has the one of the

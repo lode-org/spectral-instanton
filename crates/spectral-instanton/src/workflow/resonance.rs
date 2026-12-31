@@ -180,9 +180,15 @@ fn of_rate(rate: &ChannelRate) -> ResonanceSummary {
 /// Put the resonances and the curvature of the path into the bars of the recommended
 /// rates. A rate that is still moved after this has the wrong bar.
 pub(super) fn charge(report: &mut WorkflowReport) {
-    for row in &mut report.results {
-        widen(row);
-        mark(row);
+    report.results.iter_mut().for_each(charge_row);
+}
+
+fn charge_row(row: &mut RateRecord) {
+    widen(row);
+    mark(row);
+    let known = (row.resonance.as_ref()).is_none_or(|check| check.curvature.is_some());
+    if let Some(own) = row.anharmonic.as_mut().filter(|_| !known) {
+        own.lose_bar("what the orbit misses of a curved path could not be estimated");
     }
 }
 
@@ -218,7 +224,7 @@ fn widen(row: &mut RateRecord) {
     let part = missed(gain);
     summary.curvature = Some(part);
     if let Some(own) = &mut row.anharmonic {
-        own.bar.next_order = own.bar.next_order.map(|bar| bar + part);
+        own.add_curvature(part);
     }
     let held = (row.reactant_level.as_ref()).and_then(|level| level.bar.first_order);
     // The channels have the bend with its own potential and the rate has it harmonic.
@@ -379,6 +385,7 @@ mod tests {
         row.resonance = Some(rate(0.02));
         let mut first = AnharmonicSummary::default();
         first.bar.next_order = Some(0.5);
+        first.ln_kappa_bar = Some(0.75);
         row.anharmonic = Some(first);
         let mut level = LevelSummary::default();
         level.bar.first_order = Some(0.1);
@@ -386,8 +393,35 @@ mod tests {
         widen(&mut row);
         let bar = row.recommended.and_then(|best| best.bar).expect("a bar");
         assert!((bar - 0.4 - 0.22).abs() < 1e-12, "{bar}");
-        let next = row.anharmonic.and_then(|own| own.bar.next_order);
-        assert!((next.expect("a size") - 0.82).abs() < 1e-12);
+        let own = row.anharmonic.expect("a first order");
+        assert!((own.bar.next_order.expect("a size") - 0.82).abs() < 1e-12);
+        assert!((own.ln_kappa_bar.expect("an error") - 1.07).abs() < 1e-12);
+    }
+
+    /// Where a resonance carries the rate, or its check failed, nothing says how much the
+    /// orbit misses of the curved path.
+    #[test]
+    fn a_corrected_rate_without_an_estimate_of_the_curvature_has_no_error() {
+        let error = |check: Option<ResonanceSummary>| {
+            let mut row = recommended(18.5);
+            row.resonance = check;
+            let mut first = AnharmonicSummary::default();
+            first.ln_kappa = Some(18.0);
+            first.ln_kappa_bar = Some(0.75);
+            row.anharmonic = Some(first);
+            charge_row(&mut row);
+            let own = row.anharmonic.expect("a first order");
+            assert_eq!(own.ln_kappa, Some(18.0));
+            assert_eq!(own.warning.is_some(), own.ln_kappa_bar.is_none());
+            own.ln_kappa_bar
+        };
+        assert_eq!(error(None), Some(0.75));
+        assert!(error(Some(rate(0.02))) > Some(0.75));
+        assert_eq!(error(Some(rate(0.9))), None);
+        assert_eq!(
+            error(Some(refused(&crate::SiError::runtime("no path")))),
+            None
+        );
     }
 
     #[test]

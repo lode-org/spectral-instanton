@@ -335,7 +335,7 @@ impl Coordinate {
 
 /// The bonds of a molecule, as the neighbours of every atom. Pieces are joined between their
 /// closest atoms.
-fn neighbours(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
+pub(super) fn neighbours(elements: &[String], x: &[f64]) -> Vec<Vec<usize>> {
     let radius = |element: &String| {
         let number = symbol_to_atomic_number(element) as usize;
         let known = RADII.get(number.wrapping_sub(1));

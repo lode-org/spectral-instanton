@@ -1428,7 +1428,7 @@ impl Pair {
     /// The share of `plane` in this pair, from 0 to 1.
     fn share(&self, plane: &[f64], width: usize) -> Result<f64, SiError> {
         let own = self.spread(plane.len() / width)?;
-        Ok(0.5 * gram(&own, 2, plane, 2).iter().map(|v| v * v).sum::<f64>())
+        Ok(shared(&own, 2, plane))
     }
 
     /// Whether both are the same modes. No two other pairs have more than half of
@@ -1506,6 +1506,70 @@ fn bends_of(sector: &Sector, root: &[f64]) -> Result<Vec<(f64, Vec<f64>)>, SiErr
         None => pairs.push(lowest),
     }
     Ok(pairs)
+}
+
+/// Another mode that vibrates along the orbit, and its size against that mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Vibration {
+    /// Place of the softer mode among the pairs.
+    pub of: usize,
+    /// Shift of `ln κ` over that of the softer mode, for a potential of fourth order.
+    pub ratio: f64,
+}
+
+/// Which of the `pairs` of [`bends_of`] on `beads` beads `step` apart are softer ones
+/// that vibrate along the orbit.
+///
+/// A bend `w` of the molecule comes back on the ring at about `sqrt(w² + (mν)²)`, with
+/// `ν` the frequency of a free ring that vibrates once and `m` a whole number. Its
+/// vectors are those of `w` times `cos(mφ)`, where `φ` goes from 0 to `π` over the
+/// half orbit. A second bend has nothing of that in it, because it moves in another
+/// direction at every bead.
+fn vibrations(
+    pairs: &[(f64, Vec<f64>)],
+    beads: usize,
+    step: f64,
+) -> Result<Vec<Option<Vibration>>, SiError> {
+    let phase = |bead: usize| PI * (bead as f64 + 0.5) / beads as f64;
+    let free = 2.0 / step * (0.5 * PI / beads as f64).sin();
+    let mut found: Vec<Option<Vibration>> = Vec::with_capacity(pairs.len());
+    for (value, plane) in pairs {
+        let mut softer = Vec::new();
+        for (of, (low, vectors)) in pairs[..found.len()].iter().enumerate() {
+            let times = ((value - low).max(0.0).sqrt() / free).round();
+            if found[of].is_some() || times < 1.0 {
+                continue;
+            }
+            let width = vectors.len() / beads;
+            let turned: Vec<f64> = (vectors.chunks_exact(width).enumerate())
+                .flat_map(|(j, bead)| bead.iter().map(move |v| v * (times * phase(j)).cos()))
+                .collect();
+            let own = orthonormal(&turned, 2)?;
+            softer.push((shared(&own, 2, plane), of, turned));
+        }
+        let columns = 2 * softer.len();
+        let share = if columns == 0 {
+            0.0
+        } else {
+            let all: Vec<f64> = (0..plane.len() / 2)
+                .flat_map(|row| {
+                    (softer.iter()).flat_map(move |(.., v)| [v[2 * row], v[2 * row + 1]])
+                })
+                .collect();
+            shared(&orthonormal(&all, columns)?, columns, plane)
+        };
+        let most = softer.iter().max_by(|a, b| a.0.total_cmp(&b.0));
+        found.push(most.filter(|_| share > 0.5).map(|&(_, of, _)| Vibration {
+            of,
+            ratio: 1.5 * (pairs[of].0 / value).powi(2),
+        }));
+    }
+    Ok(found)
+}
+
+/// The share of the orthonormal pair `plane` in the `columns` of `space`, from 0 to 1.
+fn shared(space: &[f64], columns: usize, plane: &[f64]) -> f64 {
+    0.5 * (gram(space, columns, plane, 2).iter().map(|v| v * v)).sum::<f64>()
 }
 
 /// The pairs of equal positive eigenvalues of `sector` among the `width` modes
@@ -2491,6 +2555,8 @@ pub(crate) struct Candidate {
     pub eigenvalue: f64,
     /// The change and its error.
     pub shift: Result<(f64, f64), SiError>,
+    /// Set where the pair is no bend of its own.
+    pub vibration: Option<Vibration>,
 }
 
 /// The pairs of modes that can be the bend and that a rate has harmonic, because the
@@ -2522,11 +2588,24 @@ impl OtherPairs {
 
     /// All `candidates` but the one at `chosen`, and `None` where that is the only
     /// one.
+    ///
+    /// One that vibrates along the orbit needs no integral. Where the softer mode has
+    /// a size, so has it. Where that was refused, the refusal says so already.
     pub(crate) fn beside(candidates: &[Candidate], chosen: usize) -> Option<Self> {
         let left = || candidates.iter().enumerate().filter(|(i, _)| *i != chosen);
         left().next()?;
         let mut others = Self::default();
-        left().for_each(|(_, other)| others.add(other));
+        for (_, other) in left() {
+            let own = other.shift.as_ref().ok().map(|v| v.0.abs() + v.1);
+            match other.vibration {
+                Some(Vibration { of, ratio }) => {
+                    let softer = candidates[of].shift.as_ref().ok();
+                    let softer = softer.map(|v| ratio * (v.0.abs() + v.1));
+                    others.shift += own.unwrap_or(0.0).max(softer.unwrap_or(0.0));
+                }
+                None => others.add(other),
+            }
+        }
         Some(others)
     }
 }
@@ -2534,7 +2613,10 @@ impl OtherPairs {
 /// The candidate that the integral moves the rate by most. A lowest pair without an
 /// estimate can move it by any amount.
 pub(crate) fn softest_candidate(candidates: &[Candidate]) -> usize {
-    let size = |i: usize| candidates[i].shift.as_ref().map_or(0.0, |v| v.0.abs());
+    let size = |i: usize| match (&candidates[i].shift, candidates[i].vibration) {
+        (Ok((shift, _)), None) => shift.abs(),
+        _ => 0.0,
+    };
     if candidates.first().is_some_and(|first| first.shift.is_err()) {
         return 0;
     }
@@ -2936,6 +3018,7 @@ pub(crate) fn estimated_shifts<P: Pes>(
     if pairs.len() == 1 && !lone {
         return Ok(Vec::new());
     }
+    let vibrations = vibrations(&pairs, n, fine.ring.step)?;
     let mut found = Vec::with_capacity(pairs.len());
     for (eigenvalue, plane) in pairs {
         let pair = Pair {
@@ -2951,7 +3034,7 @@ pub(crate) fn estimated_shifts<P: Pes>(
         Unbent::new(thrifty_ring(pes, system, beta, m, free), orbit)
     });
     let mut candidates = Vec::with_capacity(found.len());
-    for (pair, eigenvalue, swing) in found {
+    for ((pair, eigenvalue, swing), vibration) in found.into_iter().zip(vibrations) {
         let shift = match (swing, &mut coarse) {
             (Err(error), _) => Err(error),
             (Ok(_), Some(Err(error))) => Err(error.clone()),
@@ -2964,6 +3047,7 @@ pub(crate) fn estimated_shifts<P: Pes>(
             pair,
             eigenvalue,
             shift,
+            vibration,
         });
     }
     Ok(candidates)
@@ -3039,6 +3123,7 @@ pub(crate) fn shift_at_rest<P: Pes>(
             pair,
             eigenvalue,
             shift,
+            vibration: None,
         });
     }
     let chosen = softest_candidate(&candidates);
@@ -3344,7 +3429,8 @@ pub(crate) fn integrated_rate_watched<P: Pes>(
 /// [`CLOSE`] of the largest one that has an integral, given the errors of both, and
 /// every pair without an estimate, unless further modes are unstable along it already
 /// where the estimate looks. The integral goes farther out. The lowest pair is
-/// integrated then too, to say so.
+/// integrated then too, to say so. A pair that is another one vibrating along the
+/// orbit is no candidate.
 ///
 /// A pair whose integral was refused has no size. The few points of the estimate can
 /// step over the place where the ring becomes unstable.
@@ -3355,11 +3441,11 @@ fn softest_of<S>(
     let mut sizes: Vec<_> = (candidates.iter())
         .map(|candidate| {
             let (shift, error) = candidate.shift.as_ref().ok()?;
-            Some((shift.abs(), *error))
+            candidate.vibration.is_none().then(|| (shift.abs(), *error))
         })
         .collect();
     let mut best: Option<(usize, f64, S)> = None;
-    let mut done = vec![false; sizes.len()];
+    let mut done: Vec<_> = candidates.iter().map(|c| c.vibration.is_some()).collect();
     loop {
         let largest =
             (sizes.iter().flatten()).fold(0.0, |most, (size, error)| f64::max(most, size - error));
@@ -4951,6 +5037,88 @@ mod tests {
         assert!(!Pair::default().is(&pair(16, 0)));
     }
 
+    /// A bend that vibrates once along the orbit is told from a second bend at the same
+    /// wavenumber by its shape.
+    #[test]
+    fn a_bend_that_vibrates_along_the_orbit_is_no_second_bend() {
+        let (beads, step) = (16, 20.0);
+        let free = 2.0 / step * (0.5 * PI / beads as f64).sin();
+        let bend = |atom: usize, times: f64, w: f64| {
+            let mut plane = vec![0.0; beads * 6 * 2];
+            for j in 0..beads {
+                let along = (times * PI * (j as f64 + 0.5) / beads as f64).cos();
+                for column in 0..2 {
+                    plane[(j * 6 + 3 * atom + column) * 2 + column] = along;
+                }
+            }
+            let value = w * w + (times * free).powi(2);
+            (value, orthonormal(&plane, 2).expect("plane"))
+        };
+        let w = 1.2 * free;
+        let second = bend(1, 0.0, (w * w + free * free).sqrt());
+        let pairs = [
+            bend(0, 0.0, w),
+            bend(0, 1.0, w),
+            second,
+            bend(0, 2.0, w),
+            bend(1, 1.0, (w * w + free * free).sqrt()),
+        ];
+        let found = vibrations(&pairs, beads, step).expect("vibrations");
+        let of: Vec<_> = found.iter().map(|v| v.map(|v| v.of)).collect();
+        assert_eq!(of, [None, Some(0), None, Some(0), Some(2)]);
+        let ratio = found[1].expect("a vibration").ratio;
+        assert!((ratio - 1.5 * (1.44_f64 / 2.44).powi(2)).abs() < 1.0e-12);
+        // The same shape at the wavenumber of the softer pair has not vibrated.
+        let still = [bend(0, 0.0, w), (1.1 * w * w, pairs[1].1.clone())];
+        let found = vibrations(&still, beads, step).expect("vibrations");
+        assert_eq!(found, [None, None]);
+    }
+
+    /// A pair that is another one vibrating along the orbit is not integrated, and the
+    /// bar has its size also where its estimate was refused.
+    #[test]
+    fn a_vibration_along_the_orbit_is_in_the_bar_without_an_integral() {
+        let run = |shifts: [Result<(f64, f64), SiError>; 3], first: Option<f64>| {
+            let candidates = shifts.into_iter().enumerate();
+            let candidates = candidates.map(|(beads, shift)| Candidate {
+                pair: Pair {
+                    beads,
+                    plane: Vec::new(),
+                },
+                eigenvalue: 1.0e-5,
+                shift,
+                vibration: (beads == 2).then_some(Vibration { of: 1, ratio: 0.5 }),
+            });
+            let candidates: Vec<_> = candidates.collect();
+            let chosen = softest_candidate(&candidates);
+            let mut made = Vec::new();
+            let found = softest_of(candidates, |pair| {
+                made.push(pair.beads);
+                let second = first.ok_or_else(|| SiError::index(1, 2));
+                let shift = [Ok(0.9), second, Ok(9.0)][pair.beads].clone()?;
+                Ok(((shift, 0.1), pair.beads))
+            });
+            let (taken, others) = found.expect("an integral");
+            (chosen, made, taken, others.expect("others"))
+        };
+        let refused = || Err(SiError::index(1, 3));
+        for (own, size) in [
+            (refused(), 0.4),
+            (Ok((-0.1, 0.1)), 0.4),
+            (Ok((5.0, 1.0)), 6.0),
+        ] {
+            let (chosen, made, taken, others) =
+                run([Ok((0.9, 0.0)), Ok((0.8, 0.1)), own], Some(0.7));
+            assert_eq!((chosen, made, taken), (0, vec![0, 1], 0));
+            assert!((others.shift - 0.8 - size).abs() < 1.0e-12, "{others:?}");
+            assert_eq!(others.refusal, None);
+        }
+        // The refusal of the softer pair is said once.
+        let (_, _, _, others) = run([Ok((0.9, 0.0)), Ok((0.8, 0.1)), refused()], None);
+        let refusal = others.refusal.expect("a refusal");
+        assert_eq!(refusal.matches("cm-1").count(), 1, "{refusal}");
+    }
+
     /// The largest integral counts, a refused one has no size, and the pairs beside it
     /// are added up.
     #[test]
@@ -4965,6 +5133,7 @@ mod tests {
                     },
                     eigenvalue: 1.0e-5,
                     shift: shift.map(|shift| (shift, 0.0)).ok_or_else(unstable),
+                    vibration: None,
                 })
                 .collect();
             let mut made = Vec::new();
@@ -5002,6 +5171,7 @@ mod tests {
                 },
                 eigenvalue: 1.0e-5,
                 shift: Ok(shift),
+                vibration: None,
             });
             let mut made = Vec::new();
             let found = softest_of(candidates.collect(), |pair| {
@@ -5032,6 +5202,7 @@ mod tests {
                 },
                 eigenvalue: 1.0e-5,
                 shift,
+                vibration: None,
             });
             let mut made = Vec::new();
             let found = softest_of(candidates.collect(), |pair| {
@@ -5049,6 +5220,7 @@ mod tests {
             },
             eigenvalue: 1.0e-5,
             shift: Ok((0.3, 0.1)),
+            vibration: None,
         };
         let (beads, others) =
             softest_of(vec![alone], |pair| Ok(((0.4, 0.0), pair.beads))).expect("an integral");

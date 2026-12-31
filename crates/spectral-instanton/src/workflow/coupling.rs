@@ -198,9 +198,18 @@ pub(super) fn measure<P: Pes>(
     rigid
 }
 
-/// What the vibrations across the path of the row do by themselves to first order,
-/// which is the whole about its orbit without the part along the path, and its
-/// numerical error.
+/// The first order about the orbit of a row, in its two parts.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Parts {
+    /// The part with a leg along the path, see [`CouplingSummary::first_order`].
+    pub along: f64,
+    /// What the vibrations across the path do by themselves: the whole without `along`.
+    pub across: f64,
+    /// Numerical error of `across`.
+    pub numerical: f64,
+}
+
+/// The parts for the orbit of the row. `known` are the ones that its bar needed.
 pub(super) fn across<P: Pes>(
     rigid: &mut Option<Rigid>,
     pes: &mut P,
@@ -208,7 +217,7 @@ pub(super) fn across<P: Pes>(
     beta: f64,
     orbit: &Orbit,
     known: Option<&CouplingSummary>,
-) -> Result<(f64, f64), SiError> {
+) -> Result<Parts, SiError> {
     if let Some(reason) = known.and_then(|known| known.refusal.as_ref()) {
         return Err(SiError::runtime(reason.clone()));
     }
@@ -232,9 +241,13 @@ pub(super) fn across<P: Pes>(
         Ok::<_, SiError>((sum.gamma, error))
     };
     let (along, whole) = (sum(along, false)?, sum(whole, true)?);
-    let across = (whole.0 - along.0, whole.1 + along.1);
-    if across.0.is_finite() && across.1.is_finite() {
-        return Ok(across);
+    let parts = Parts {
+        along: along.0,
+        across: whole.0 - along.0,
+        numerical: whole.1 + along.1,
+    };
+    if parts.across.is_finite() && parts.numerical.is_finite() {
+        return Ok(parts);
     }
     Err(SiError::runtime(
         "the first order of the path is not a number",

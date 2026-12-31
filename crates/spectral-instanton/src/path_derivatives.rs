@@ -157,7 +157,7 @@ fn with_a_leg_along(e: &[f64], slope: &[f64]) -> Vec<f64> {
 }
 
 /// `T(a,b,·)`.
-fn contracted(third: &[f64], a: &[f64], b: &[f64]) -> Vec<f64> {
+pub(crate) fn contracted(third: &[f64], a: &[f64], b: &[f64]) -> Vec<f64> {
     let d = a.len();
     let mut out = vec![0.0; d];
     for (a, slab) in a.iter().zip(third.chunks_exact(d * d)) {
@@ -415,6 +415,23 @@ impl<'m> PathDerivatives<'m> {
             }
         }
         Ok(self.times.iter().map(|time| &time.hessian[..]).collect())
+    }
+
+    /// Mass-weighted curvatures of the point at rest across the rigid motions, from the
+    /// lowest one up, and the direction of each.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn modes_at_rest<P: Pes>(
+        &mut self,
+        ring: &mut Ring<'_, P>,
+    ) -> Result<(Vec<f64>, Vec<Vec<f64>>), SiError> {
+        self.hessians(ring)?;
+        let time = &self.times[0];
+        let d = self.root.len();
+        let (basis, _, _) = self.frame(&time.y, &time.hessian)?;
+        let m = basis.len() / d;
+        let inside = gram(&basis, m, &combine(&time.hessian, d, &basis, m), m);
+        let (values, vectors) = linalg::eigh(&inside, m)?;
+        Ok((values, columns(&combine(&basis, m, &vectors, m), d)))
     }
 
     /// Measure the third and fourth derivatives where they are missing. `own` are

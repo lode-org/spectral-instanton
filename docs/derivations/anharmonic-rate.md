@@ -162,13 +162,29 @@ At a barrier top the frequency changes with the step as well as the sum over the
 they are the values at \(\varepsilon=0\) of the functions that the orbits give
 elsewhere. No limit is taken numerically.
 
-The functions are polynomials in \(z=1-\beta_c/\beta\), fitted to eight orbits
-between \(\beta/\beta_c=1.06\) and 2.7. They do not depend on the temperature of
-the row. On a barrier of one to three quanta with a flat foot the energy of the orbits
-levels off at the foot, and \(\Gamma\) of the coldest ones grows without limit. Such
-orbits say nothing about the energies above them, and the polynomials would carry them
-into every row. An orbit past 1.6 with \(|\Gamma|>1\) is therefore left out with every
-colder one, and three at 1.16, 1.29 and 1.45 take their place. This replaces the integral over the amplitude of the soft ring mode,
+The functions are polynomials in the energy \(\varepsilon\). The period is held as
+
+\[
+u(\varepsilon)=1-\frac{\beta_c^2}{\beta^2},\qquad
+W'(\varepsilon)=\frac{\beta_c}{\sqrt{1-u}},
+\]
+
+which is \(\varepsilon/V\) on a symmetric Eckart barrier of height \(V\). \(u/\varepsilon\),
+\(h/\varepsilon\) and \(g\) have the degrees 4, 3 and 2, are fitted to eight orbits between
+\(\beta/\beta_c=1.06\) and 2.7 and begin at the values of the barrier top. They do not
+depend on the temperature of the row. \(W''(0)\) is half the slope of \(u\) there. Where
+it is not positive the orbits begin at an energy below the top. The integral then has no
+such form, and there is no correction.
+
+*A foot.* On a low barrier the path of a cold orbit comes to rest at a flat foot. Its energy
+levels off and \(\Gamma\) grows without limit, which says nothing about the energies
+above. An orbit past 1.6 with \(|\Gamma|>1\) is therefore left out with every colder one,
+and three at 1.16, 1.29 and 1.45 take their place. Over two wells of unequal depth the
+energy levels off sooner and a polynomial through it is wrong everywhere. This is seen
+where \(\varepsilon\) grows, as a power of \(\beta\), by less than 0.013 of its growth at the
+top. Only the orbits up to 1.4 then stay, with six more from 1.02 to 1.29.
+
+This replaces the integral over the amplitude of the soft ring mode,
 \(\tfrac12e^{B_1}\mathrm{erfcx}(\varphi_1)\) in the uniform formula; it is not
 added to it. The path that goes round twice has its pole at \(\rho=2\). It is
 only in \(\pi\rho/\sin\pi\rho\), and from \(\rho=1.5\) on the correction is
@@ -195,11 +211,11 @@ changes with temperature, which the symmetric barrier does not test.
 
 | Barrier | without, \(2.5\,T_c\) to \(0.5\,T_c\) | corrected, largest error | largest step at \(\rho=1.5\) |
 |---|---|---|---|
-| 12, −1 | −0.05 to −0.14 | 0.010 | 0.008 |
-| 22, −3 | −0.02 to −0.05 | 0.003 | 0.003 |
-| 12, 0.5 | −0.10 to −0.27 | 0.027 | 0.021 |
-| 7, −1 | −0.08 to −0.23 | 0.021 | 0.018 |
-| 30, 0.3 | −0.04 to −0.09 | 0.004 | 0.003 |
+| 12, −1 | −0.05 to −0.14 | 0.008 | 0.008 |
+| 22, −3 | −0.02 to −0.05 | 0.002 | 0.001 |
+| 12, 0.5 | −0.10 to −0.27 | 0.026 | 0.026 |
+| 7, −1 | −0.08 to −0.23 | 0.019 | 0.021 |
+| 30, 0.3 | −0.04 to −0.09 | 0.003 | 0.001 |
 
 Two quartic barriers that go on flat beyond their minima, less the exact transmission.
 The coldest rows are above the limits below and have no corrected rate, so the size is
@@ -208,9 +224,79 @@ that of the correction in the warning.
 | Quanta | \(\rho\) = 0.8 | 0.95 | 1.1 | 1.3 | 1.5 |
 |---|---|---|---|---|---|
 | 1.25, without | −0.18 | −0.26 | −0.33 | −0.41 | −0.50 |
-| 1.25, corrected | −0.01 | −0.04 | −0.06 | −0.04 | +0.02 |
+| 1.25, corrected | −0.09 | −0.13 | −0.16 | −0.19 | −0.18 |
 | 2, without | −0.07 | −0.12 | −0.19 | −0.31 | −0.40 |
-| 2, corrected | +0.02 | −0.01 | −0.06 | −0.12 | −0.15 |
+| 2, corrected | −0.02 | −0.05 | −0.10 | −0.19 | −0.25 |
+
+On these two the polynomials in \(1-\beta_c/\beta\) that were here before did better, with
+errors up to 0.06 and 0.15. On proton transfers with vibrations across the path the ones in
+the energy do: their values were nearer the exact rates in the draws below.
+
+## The vibrations across the path next to the crossover
+
+There the first order of a vibration is often not enough. An O–H–O bend at the barrier top
+has a large quartic term. But the path is short, and the vibrations are nearly those of the
+saddle. So their partition function is calculated on the surface, at the saddle and at each
+reactant, and what the first order leaves out is added at the temperature of the row:
+
+\[
+\Delta=\ln Z-\ln Z_\mathrm{harmonic}-\Gamma_\mathrm{same\ cut},\qquad
+\Delta_\mathrm{all}=\sum_\mathrm{pairs}\Delta-(n-2)\sum_\mathrm{singles}\Delta .
+\]
+
+A cut is one vibration or two, with the others at rest. Its levels are those of a grid of
+0.45 zero-point widths out to 5.4. Its own first order is taken off, with the third and
+fourth derivatives that \(\Gamma\) has, so nothing counts twice. Rotation and the motion
+along the path stay at first order, also where they couple to a vibration.
+
+*Arcs.* When a bend moves away from rest, a stretch gets longer. A straight cut climbs out of
+that valley, and a sum over pairs is then wrong. In the dimensionless normal coordinates
+\(q\) a cut follows
+
+\[
+X_l=q_l+\sum_i a_{il}\,c(q_i),\qquad a_{il}=-\frac{k_{iil}}{2\omega_l},\qquad
+c(s)=2S^2\Bigl(\sqrt{1+s^2/S^2}-1\Bigr),\quad S=4 .
+\]
+
+The vibrations have an order, and each bends only those behind it. The change of
+coordinates then has volume one, and the kinetic energy
+\(\tfrac12\sum_i\omega_i\bigl(p_i-\sum_l a_{il}c'(q_i)p_l\bigr)^2\) has no further term. An
+arc inside a pair changes no level of it. One of a vibration that is held adds to the fourth
+derivatives of the cut, and the first order that is taken off has them.
+
+*The mirror.* A well that is not deep has levels that reach over the barrier. The plane across
+the path at the saddle is turned onto the well, and beyond it the energy is that of the mirror
+image. Each level counts with its probability on the near side. So the depth of the other
+well plays no part, and between two equal wells each has half of the levels. Two reactants
+that are far apart need no mirror.
+
+*What the sum over pairs leaves out.* Three vibrations of 30 proton transfers were also solved
+together, on a grid. The sum over pairs misses that by 0.03 in the root mean square and by up
+to 0.08 in \(\ln Z\), most where a slow motion of the heavy atoms follows the stretch.
+
+*With an internal rotation* the turn is one of these vibrations and has an integral of its own
+in the rate, so none are solved there.
+
+**Check.** Proton transfers between two heavy atoms, with exact rates of the two
+coordinates of the proton, drawn after the rule was fixed. \(\ln\kappa\) less the exact value,
+root mean square of the rows with a corrected value:
+
+| Wells | rows | without | corrected |
+|---|---|---|---|
+| equal | 66 of 141 | 0.23 | 0.08 |
+| unequal, below three quanta | 24 of 42 | 0.20 | 0.07 |
+| unequal, three quanta or more | 38 of 107 | 0.23 | 0.07 |
+
+The largest errors are 0.14, 0.17 and 0.13. Without the correction they are up to 0.53. 27 of the
+49 molecules have a corrected value at one temperature or more. Of the others 13 have a size or
+the numerical error above its limit, in eight the orbits begin at an energy below the barrier top,
+and in one too few orbits are found. A first draw had failed. There the energies were fitted as
+before, and the form above was found after it.
+
+One rule was changed after this draw. The limit on the part of one soft mode was to hold for every
+orbit of the table, and it now holds for the orbit nearest in temperature. With every orbit
+collinear D + D\(_2\), below, would have no corrected value next to the crossover, because a mode
+softens in its cold orbits. No value of the draw appears or goes by the change.
 
 ## Stiff vibrations across the path
 
@@ -243,7 +329,9 @@ modes. That quarter is a rounded guess.
 No term of this order measures the next one. The report gives the size of the
 largest part as `next_order`, an estimate. The correction stands in fields of its
 own, and the recommended rate does not contain it. The bar of the recommended rate is
-at least as large as the correction and as \(\Gamma\) of the reactants. Where the
+at least as large as the correction and as \(\Gamma\) of the reactants. Next to the
+crossover the first has its numerical error on top, and the second what the vibrations of the
+reactants add. Where the
 orbits give no correction, \(\Gamma\) of the orbit nearest in temperature takes its
 place. The report leaves the corrected \(\ln\kappa\) out where the numerical error is above 0.1, or where one of
 these sizes is above 0.5:
@@ -253,7 +341,8 @@ these sizes is above 0.5:
 - the correction;
 - the push of the zero-point energy across the path on the path itself,
   \(\tfrac12fGf\) with \(f\) the force along the path that the propagators
-  across it exert.
+  across it exert. Where the vibrations are solved this one has no limit: the integral over
+  the energy takes the push at every energy.
 
 On H + CH\(_4\) the first order of the bend can be compared with the integral
 over the bend. It misses that by 0.03 where it is −0.34, by 0.13 at −0.55 and by
@@ -291,26 +380,27 @@ it is larger than without the correction. A size limit does not help: the larges
 
 **A real surface.** Collinear D + D\(_2\) on the CCI surface has an exact quantum
 rate that uses no orbit: scattering in hyperspherical coordinates, then the
-Boltzmann integral. The crossover is at 243.2 K. \(\ln\kappa\) less the exact value,
-without the correction for the recommended rate:
+Boltzmann integral. The crossover is at 243.2 K. The correction has \(\Gamma\) of D\(_2\), so
+the exact rate is taken over the real D\(_2\) and not over the harmonic one. The two differ
+by 0.033 in \(\ln\kappa\) at 500 K and by 0.081 at 200 K. \(\ln\kappa\) less the exact
+value, without the correction for the recommended rate, which has a harmonic D\(_2\):
 
 | \(T\) (K) | without the correction | with it | bar |
 |---|---|---|---|
-| 500 | +0.250 | −0.009 | 0.29 |
-| 256 | +0.124 | +0.005 | 0.24 |
-| 228 | −0.006 | +0.004 | 0.24 |
-| 200 | −0.254 | +0.028 | 0.34 |
-| 185 | −0.009 | +0.062 | 0.48 |
-| 170 | −0.097 | +0.112 | 0.47 |
-| 120 | −0.161 | −0.282 | 0.49 |
-| 100 | −0.108 | −0.253 | 0.36 |
+| 500 | +0.278 | +0.014 | 0.29 |
+| 256 | +0.187 | +0.067 | 0.23 |
+| 228 | +0.109 | +0.077 | 0.23 |
+| 200 | −0.030 | +0.113 | 0.33 |
+| 120 | −0.026 | −0.147 | 0.49 |
+| 100 | +0.054 | −0.091 | 0.36 |
 
-At 21 of 33 temperatures no part is above the limits, and the exact value is inside
-the bar at all 21. From 120 K down the recommended rate holds \(s\), and the
-correction, which takes its place, is no better: at 100 K the other first-order terms
-are negative and take the rate further from the exact one. It is no test of a bend or a rotation, which a reaction on a
-line does not have. From 164 to 125 K a part is above the limit: the part of the
-mode that softens there is up to 1.2.
+At 22 of 41 temperatures no part is above the limits, and the exact value is inside
+the bar at all 22. The corrected rate is too high at all 17 from 500 to 200 K, and from 210 K
+down it is further off than the recommended one. From 120 K down the recommended rate holds
+\(s\), and the correction, which takes its place, makes it worse: the other first-order terms
+are negative there. It is no test of a bend or a rotation, which a reaction on a
+line does not have. From 198 to 125 K the correction or a part of it is above the limit: the
+part of the mode that softens there is up to 1.3.
 
 The change of the orbit with its energy is not looked at as a soft mode, and the
 others are measured with it held. Next to \(T_c\) it is the softest mode, and the

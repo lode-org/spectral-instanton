@@ -786,7 +786,7 @@ fn the_first_order_correction_gives_the_exact_rate_of_a_barrier_through_the_cros
         let (own, best) = (&row["anharmonic"], &row["recommended"]);
         assert_eq!(best["ln_kappa"], old["recommended"]["ln_kappa"]);
         assert!(own["warning"].is_null(), "{own}");
-        let size = number(&own["correction"]).abs();
+        let size = number(&own["correction"]).abs() + number(&own["bar"]["numerical"]);
         let bar = number(&old["recommended"]["bar"]);
         assert_eq!(number(&best["bar"]), bar.max(size), "{best}");
         assert!((number(&own["bar"]["recommended"]) - (size - bar).max(0.0)).abs() < 1e-15);

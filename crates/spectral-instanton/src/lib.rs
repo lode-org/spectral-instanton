@@ -296,6 +296,7 @@ mod twoloop;
 mod thimble;
 mod uniform_crossover;
 mod uniform_rate;
+mod vibrations;
 mod ward;
 pub use fdjet::{FdJetPes, HessianStepPair};
 pub mod units;

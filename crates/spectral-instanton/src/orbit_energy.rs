@@ -18,6 +18,11 @@
 //! holds on both sides. The poles of `Γ_top` at `ρ = 1` give `W''`, `h'` and `g`
 //! there, and are those of `Γ_end`.
 //!
+//! The period is held as `u = 1 - (β_c/β)²`, a function of `ε`. It is `ε` over the
+//! height of a symmetric Eckart barrier. `W''` at the top is half of its slope there.
+//! Where that is not positive, the orbits begin at an energy below the top and not at
+//! it, and there is no integral.
+//!
 //! The path that goes round twice is in `πρ/sin(πρ)` only, whose next pole is at
 //! `ρ = 2`. See `docs/derivations/anharmonic-rate.md`.
 
@@ -37,16 +42,24 @@ pub(crate) const ORBITS: [f64; 8] = [1.06, 1.12, 1.22, 1.36, 1.55, 1.8, 2.15, 2.
 pub(crate) const LAST_NEEDED: f64 = 1.6;
 pub(crate) const LARGEST_FIRST: f64 = 1.0;
 pub(crate) const CLOSER: [f64; 3] = [1.16, 1.29, 1.45];
+/// The energy of the orbits levels off where it grows by less than this share of its
+/// growth at the top, both as powers of `β`. No polynomial follows it from there on,
+/// so the orbits up to [`LAST_ABOVE_FOOT`] stay, with those at [`NEAR_TOP`].
+pub(crate) const LEVEL: f64 = 0.013;
+pub(crate) const LAST_ABOVE_FOOT: f64 = 1.4;
+pub(crate) const NEAR_TOP: [f64; 6] = [1.02, 1.03, 1.045, 1.09, 1.16, 1.29];
 /// Fewest orbits that fix the table.
 pub(crate) const LEAST_ORBITS: usize = 5;
 /// Largest `β/β_c` at which the second turn is still small.
 pub(crate) const COLDEST: f64 = 1.5;
 /// How far the energy goes on past the coldest orbit, as a multiple of
-/// `1 - β_c/β` there.
+/// `1 - β_c/β` and of the energy there, and the largest `1 - β_c/β`.
 const PAST: f64 = 1.15;
-/// Degrees of `ε/z`, `h/z` and `g` in `z`. Three derivatives of `ε` are used, and
+const PAST_DEPTH: f64 = 1.5;
+const LARGEST_PAST: f64 = 0.995;
+/// Degrees of `u/ε`, `h/ε` and `g` in `ε`. Three derivatives of `u` are used, and
 /// a polynomial through every orbit would take them from the rounding.
-const DEGREES: [usize; 3] = [5, 4, 3];
+const DEGREES: [usize; 3] = [4, 3, 2];
 /// Intervals of Simpson's rule.
 const INTERVALS: usize = 2000;
 
@@ -58,6 +71,24 @@ pub(crate) struct Sample {
     pub depth: f64,
     pub ln_kappa: f64,
     pub gamma: f64,
+}
+
+impl Sample {
+    /// The power of `β` with which the energy grows from this orbit to `other`.
+    fn growth(&self, other: &Sample) -> f64 {
+        (other.depth / self.depth).ln() / (other.ratio / self.ratio).ln()
+    }
+}
+
+/// Whether the energy of the orbits levels off between the coldest one of `samples`,
+/// from the hottest one on, and `cold`. The path then rests at the foot of the barrier.
+pub(crate) fn levels_off(samples: &[Sample], cold: &Sample) -> bool {
+    let ([hottest, next, ..], Some(last)) = (samples, samples.last()) else {
+        return false;
+    };
+    samples.len() > 2
+        && cold.ratio > LAST_NEEDED
+        && last.growth(cold) < LEVEL * hottest.growth(next)
 }
 
 /// What the barrier top gives at the crossover.
@@ -148,84 +179,142 @@ impl Terms {
     }
 }
 
-/// `W`, `h` and `g` as functions of `z = 1 - β_c/β`, with `β` that of the
-/// orbit.
+/// `u = 1 - (β_c/β)²`, `h` and `g` as functions of the energy `ε` below the top.
 #[derive(Clone, Debug)]
 pub(crate) struct Table {
-    depth: Vec<f64>,
+    u: Vec<f64>,
     h: Vec<f64>,
     g: Vec<f64>,
+    /// `ε` and `1 - β_c/β` of the coldest orbit.
     last: f64,
+    coldest: f64,
 }
 
 impl Table {
+    /// `samples` from the hottest orbit to the coldest one.
     pub fn new(samples: &[Sample], top: &Top) -> Result<Self, SiError> {
-        let at = |sample: &Sample| 1.0 - 1.0 / sample.ratio;
+        if !samples.windows(2).all(|pair| pair[1].depth > pair[0].depth) {
+            return Err(SiError::runtime(
+                "a colder orbit does not have the lower energy",
+            ));
+        }
         let fit = |degree: usize, start: f64, values: Vec<f64>| {
             let points: Vec<(f64, f64)> = std::iter::once((0.0, start))
-                .chain(samples.iter().map(at).zip(values))
+                .chain(samples.iter().map(|s| s.depth).zip(values))
                 .collect();
             fit_polynomial(degree.min(points.len() - 1), &points, &[])
         };
-        let times_z = |c: Vec<f64>| -> Vec<f64> { std::iter::once(0.0).chain(c).collect() };
-        let start = 1.0 / top.curvature;
+        let times_depth = |c: Vec<f64>| -> Vec<f64> { std::iter::once(0.0).chain(c).collect() };
         let mut out = Self {
-            depth: times_z(fit(
+            u: times_depth(fit(
                 DEGREES[0],
-                start,
-                samples.iter().map(|s| s.depth / at(s)).collect(),
+                2.0 * top.curvature,
+                (samples.iter())
+                    .map(|s| (1.0 - s.ratio.powi(-2)) / s.depth)
+                    .collect(),
             )?),
             h: Vec::new(),
             g: Vec::new(),
-            last: samples.iter().map(at).fold(0.0, f64::max),
+            last: samples.iter().map(|s| s.depth).fold(0.0, f64::max),
+            coldest: (samples.iter())
+                .map(|s| 1.0 - 1.0 / s.ratio)
+                .fold(0.0, f64::max),
         };
-        let opening = derivative(&out.depth);
-        let action = Action::new(&opening);
+        let opening = derivative(&out.u);
+        if !samples.iter().all(|s| horner(&opening, s.depth) > 0.0) {
+            return Err(SiError::runtime(
+                "the period does not grow from one orbit to the next colder one",
+            ));
+        }
+        if !out.actions(out.last).iter().all(|step| step.is_finite()) {
+            return Err(SiError::runtime(
+                "the period has no limit before the coldest orbit",
+            ));
+        }
         let mut across = Vec::with_capacity(samples.len());
         for sample in samples {
-            let z = at(sample);
-            // `dε/dβ`, the inverse of `W''`.
-            let width = horner(&opening, z) * (1.0 - z).powi(2);
-            if !(width > 0.0) {
-                return Err(SiError::runtime(
-                    "the energy of the orbits does not fall with the temperature",
-                ));
-            }
-            let gap = sample.ratio * horner(&out.depth, z) - action.at(z);
+            let gap = sample.ratio * sample.depth - out.action(sample.depth);
+            let width = 1.0 / out.bends(sample.depth)[0];
             let gaussian = 0.5 * (2.0 * std::f64::consts::PI * width).ln();
-            across.push((sample.ln_kappa - sample.ratio.ln() - gap - gaussian) / z);
+            across.push((sample.ln_kappa - sample.ratio.ln() - gap - gaussian) / sample.depth);
         }
-        out.h = times_z(fit(DEGREES[1], top.slope * start, across)?);
+        out.h = times_depth(fit(DEGREES[1], top.slope, across)?);
         let left = (samples.iter())
-            .map(|sample| sample.gamma - out.first_order(at(sample)))
+            .map(|sample| sample.gamma - out.first_order(sample.depth))
             .collect();
         out.g = fit(DEGREES[2], top.gamma, left)?;
         Ok(out)
     }
 
-    /// The first order in `ħ` of the integral about the orbit at `z`, without
-    /// `g`.
-    fn first_order(&self, z: f64) -> f64 {
-        // Derivatives of the energy and of `h` by `z`.
-        let e1 = derivative(&self.depth);
-        let e2 = derivative(&e1);
-        let (rise, bend, third) = (
-            1.0 / horner(&e1, z),
-            horner(&e2, z),
-            horner(&derivative(&e2), z),
+    /// `W' = β/β_c` at `depth`. Not finite where the period has no limit.
+    fn period(&self, depth: f64) -> f64 {
+        (1.0 - horner(&self.u, depth)).powf(-0.5)
+    }
+
+    /// `W''`, `W'''` and `W''''` at `depth`.
+    fn bends(&self, depth: f64) -> [f64; 3] {
+        let beta = self.period(depth);
+        let u1 = derivative(&self.u);
+        let u2 = derivative(&u1);
+        let (u1, u2, u3) = (
+            horner(&u1, depth),
+            horner(&u2, depth),
+            horner(&derivative(&u2), depth),
         );
+        [
+            0.5 * u1 * beta.powi(3),
+            0.5 * u2 * beta.powi(3) + 0.75 * u1 * u1 * beta.powi(5),
+            0.5 * u3 * beta.powi(3)
+                + 2.25 * u1 * u2 * beta.powi(5)
+                + 1.875 * u1.powi(3) * beta.powi(7),
+        ]
+    }
+
+    /// `W` at the ends of [`INTERVALS`] equal steps from the top to `end`, by
+    /// Simpson's rule on each step.
+    fn actions(&self, end: f64) -> Vec<f64> {
+        let step = end / INTERVALS as f64;
+        let mut sum = Neumaier::new();
+        let mut before = self.period(0.0);
+        let mut out = vec![0.0];
+        for i in 0..INTERVALS {
+            let after = self.period(step * (i + 1) as f64);
+            let middle = self.period(step * (i as f64 + 0.5));
+            sum.add(step / 6.0 * (before + 4.0 * middle + after));
+            out.push(sum.total());
+            before = after;
+        }
+        out
+    }
+
+    fn action(&self, depth: f64) -> f64 {
+        self.actions(depth)[INTERVALS]
+    }
+
+    /// The first order in `ħ` of the integral about the orbit at `depth`, without
+    /// `g`.
+    fn first_order(&self, depth: f64) -> f64 {
+        let [w2, w3, w4] = self.bends(depth);
         let h1 = derivative(&self.h);
-        let (h1, h2) = (horner(&h1, z), horner(&derivative(&h1), z));
-        let beta = 1.0 / (1.0 - z);
-        let period = [beta.powi(2), 2.0 * beta.powi(3), 6.0 * beta.powi(4)];
-        // The same by the energy: `W''`, `W'''`, `W''''`, `h'` and `h''`.
-        let w2 = period[0] * rise;
-        let w3 = period[1] * rise.powi(2) - period[0] * bend * rise.powi(3);
-        let w4 = period[2] * rise.powi(3) - 3.0 * period[1] * bend * rise.powi(4)
-            + period[0] * (3.0 * bend * bend * rise.powi(5) - third * rise.powi(4));
-        let (h1, h2) = (h1 * rise, h2 * rise.powi(2) - h1 * bend * rise.powi(3));
+        let (h1, h2) = (horner(&h1, depth), horner(&derivative(&h1), depth));
         (h2 + h1 * h1) / (2.0 * w2) - h1 * w3 / (2.0 * w2 * w2) - w4 / (8.0 * w2 * w2)
             + 5.0 * w3 * w3 / (24.0 * w2.powi(3))
+    }
+
+    /// Where the integral ends. Past the coldest orbit the period is a guess and
+    /// can turn round.
+    fn end(&self) -> f64 {
+        let opening = derivative(&self.u);
+        let limit = (PAST * self.coldest).min(LARGEST_PAST);
+        let step = 0.002 * self.last;
+        let mut end = self.last;
+        while end < PAST_DEPTH * self.last
+            && horner(&opening, end + step) > 0.0
+            && 1.0 - 1.0 / self.period(end + step) < limit
+        {
+            end += step;
+        }
+        end
     }
 
     /// The rate at `ratio`. With `short` the energy ends at the coldest orbit.
@@ -236,24 +325,17 @@ impl Table {
         own: Option<f64>,
         short: bool,
     ) -> Result<Terms, SiError> {
-        let opening = derivative(&self.depth);
-        let action = Action::new(&opening);
-        let mut end = if short { self.last } else { PAST * self.last };
-        // Past the coldest orbit the energy is a guess and can turn round.
-        while !short && horner(&opening, end) <= 0.0 && end > self.last {
-            end -= 0.01 * self.last;
-        }
+        let end = if short { self.last } else { self.end() };
         let mut sums = [Neumaier::new(), Neumaier::new(), Neumaier::new()];
-        for i in 0..=INTERVALS {
-            let z = end * i as f64 / INTERVALS as f64;
+        for (i, action) in self.actions(end).into_iter().enumerate() {
+            let depth = end * i as f64 / INTERVALS as f64;
             let share = match i {
                 0 | INTERVALS => 1.0,
                 _ if i % 2 == 1 => 4.0,
                 _ => 2.0,
             };
-            let known = z.min(self.last);
-            let exponent = ratio * horner(&self.depth, z) - action.at(z) + horner(&self.h, known);
-            let weight = share * horner(&opening, z) * exponent.exp();
+            let known = depth.min(self.last);
+            let weight = share * (ratio * depth - action + horner(&self.h, known)).exp();
             let g = horner(&self.g, known);
             for (sum, factor) in sums.iter_mut().zip([1.0, g.exp(), g]) {
                 sum.add(weight * factor);
@@ -269,30 +351,6 @@ impl Table {
             top,
             top_first,
         })
-    }
-}
-
-/// `W(z) = ∫₀ ε'(z)/(1-z) dz` in closed form.
-struct Action {
-    whole: Vec<f64>,
-    log: f64,
-}
-
-impl Action {
-    fn new(opening: &[f64]) -> Self {
-        // `ε' = q(z) (1-z) + r` with `r = ε'(1)`.
-        let log: f64 = opening.iter().sum();
-        let mut whole = vec![0.0];
-        let mut left = log;
-        for (k, c) in opening.iter().enumerate().take(opening.len() - 1) {
-            left -= c;
-            whole.push(-left / (k + 1) as f64);
-        }
-        Self { whole, log }
-    }
-
-    fn at(&self, z: f64) -> f64 {
-        horner(&self.whole, z) - self.log * (-z).ln_1p()
     }
 }
 
@@ -318,40 +376,151 @@ fn through(points: &[(f64, f64)]) -> Vec<f64> {
 mod tests {
     use super::*;
 
-    /// The symmetric Eckart barrier has `W = c (1 - √E)` and one constant `g`.
-    #[test]
-    fn a_table_gives_back_its_orbits_and_the_end_of_the_integral() {
-        let height = 9.0;
-        let samples: Vec<Sample> = (ORBITS.iter())
+    const G: f64 = 0.2;
+
+    /// Orbits of the action with `u` as given, without anything across them and with
+    /// `g = 0.2`, and the barrier top that belongs to them.
+    fn made_of(u: &[f64]) -> (Vec<Sample>, Top) {
+        let shape = Table {
+            u: u.to_vec(),
+            h: vec![0.0],
+            g: vec![G],
+            last: 0.0,
+            coldest: 0.0,
+        };
+        let samples = (ORBITS.iter())
             .map(|&ratio| {
-                let energy = 1.0 / (ratio * ratio);
-                let depth = height * (1.0 - energy);
-                let gap = ratio * depth - 2.0 * height * (1.0 - energy.sqrt());
-                // `dε/dβ = 2V/β³`.
-                let width = 2.0 * height / ratio.powi(3);
-                let ln_kappa = ratio.ln() + gap + 0.5 * (2.0 * std::f64::consts::PI * width).ln();
+                // `u` rises between its lowest point and the energy looked for.
+                let (mut low, mut high) = (0.0, 100.0);
+                while high - low > 1e-13 * high {
+                    let middle = 0.5 * (low + high);
+                    if horner(u, middle) < 1.0 - ratio.powi(-2) {
+                        low = middle;
+                    } else {
+                        high = middle;
+                    }
+                }
+                let width = 1.0 / shape.bends(high)[0];
+                let gap = ratio * high - shape.action(high);
                 Sample {
                     ratio,
-                    depth,
-                    ln_kappa,
-                    gamma: 0.2,
+                    depth: high,
+                    ln_kappa: ratio.ln() + gap + 0.5 * (2.0 * std::f64::consts::PI * width).ln(),
+                    gamma: G + shape.first_order(high),
                 }
             })
             .collect();
         let top = Top {
-            curvature: 0.5 / height,
+            curvature: 0.5 * u[1],
             slope: 0.0,
-            gamma: 0.2,
+            gamma: G,
             poles: vec![0.0; 4],
         };
+        (samples, top)
+    }
+
+    /// The symmetric Eckart barrier has `W = 2V (1 - √E)` and one constant `g`.
+    #[test]
+    fn a_table_gives_back_its_orbits_and_the_end_of_the_integral() {
+        let height = 9.0;
+        let (samples, top) = made_of(&[0.0, 1.0 / height]);
+        for sample in &samples {
+            let energy = sample.ratio.powi(-2);
+            assert!((sample.depth - height * (1.0 - energy)).abs() < 1e-9);
+            // `dε/dβ = 2V/β³`.
+            let width = 2.0 * height / sample.ratio.powi(3);
+            let gap = sample.ratio * sample.depth - 2.0 * height * (1.0 - energy.sqrt());
+            let known = sample.ratio.ln() + gap + 0.5 * (2.0 * std::f64::consts::PI * width).ln();
+            assert!((sample.ln_kappa - known).abs() < 1e-9);
+            assert!((sample.gamma - G).abs() < 1e-9);
+        }
         let table = Table::new(&samples, &top).unwrap();
-        for z in [0.0, 0.2, 0.5] {
-            assert!(horner(&table.h, z).abs() < 1e-9, "h {z}");
-            assert!((horner(&table.g, z) - 0.2).abs() < 1e-9, "g {z}");
+        for depth in [0.0, 2.0, 7.0] {
+            assert!(horner(&table.h, depth).abs() < 1e-9, "h {depth}");
+            assert!((horner(&table.g, depth) - G).abs() < 1e-9, "g {depth}");
         }
         // Far above the crossover the integral is its end.
         let terms = table.terms(&top, 0.2, Some(0.0), false).unwrap();
         let first = 1.0 - top.curvature / 0.8_f64.powi(2);
         assert!((terms.orbits / (0.2 / 0.8 * first) - 1.0).abs() < 0.03);
+    }
+
+    /// Next to a foot the energy levels off and the period grows without limit.
+    #[test]
+    fn a_foot_gives_back_its_orbits() {
+        let u = [0.0, 0.1, 0.0, 0.0, 0.0, 2.6e-4];
+        let (samples, top) = made_of(&u);
+        let table = Table::new(&samples, &top).unwrap();
+        for sample in &samples {
+            let depth = sample.depth;
+            assert!((horner(&table.u, depth) - horner(&u, depth)).abs() < 1e-8);
+            assert!(horner(&table.h, depth).abs() < 1e-6, "h {depth}");
+            assert!((horner(&table.g, depth) - G).abs() < 1e-5, "g {depth}");
+        }
+        let terms = table.terms(&top, 1.3, None, false).unwrap();
+        assert!((terms.orbits_whole / terms.orbits - G.exp()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn only_a_foot_levels_the_energy_off() {
+        let coldest = |u: &[f64]| {
+            let (samples, _) = made_of(u);
+            let (known, cold) = samples.split_at(5);
+            levels_off(known, &cold[0])
+        };
+        // An Eckart barrier, and one whose energy has an end.
+        let mut steep = [0.0; 25];
+        (steep[1], steep[24]) = (0.1, 3e-8);
+        assert!(!coldest(&[0.0, 0.1]));
+        assert!(coldest(&steep));
+        let (samples, _) = made_of(&[0.0, 0.1]);
+        assert!(!levels_off(&samples[..2], &samples[7]));
+        // Above the crossover range every barrier is taken as it is.
+        let flat = Sample {
+            depth: samples[3].depth,
+            ..samples[4]
+        };
+        assert!(flat.ratio < LAST_NEEDED && !levels_off(&samples[..4], &flat));
+    }
+
+    #[test]
+    fn the_bends_of_the_action_are_its_derivatives() {
+        let table = Table {
+            u: vec![0.0, 0.1, -0.02, 0.003],
+            h: vec![0.0],
+            g: vec![0.0],
+            last: 0.0,
+            coldest: 0.0,
+        };
+        let (at, step) = (3.0, 1e-3);
+        let [far, near] = [2.0, 1.0].map(|n| {
+            let [low, high] = [at - n * step, at + n * step];
+            (
+                table.bends(low),
+                table.bends(high),
+                table.period(high) - table.period(low),
+            )
+        });
+        let slope = |far: f64, near: f64| (8.0 * near - far) / (12.0 * step);
+        let [w2, w3, w4] = table.bends(at);
+        assert!((slope(far.2, near.2) - w2).abs() < 1e-8);
+        for (order, known) in [(0, w3), (1, w4)] {
+            let found = slope(far.1[order] - far.0[order], near.1[order] - near.0[order]);
+            assert!((found - known).abs() < 1e-8, "{found} {known}");
+        }
+    }
+
+    #[test]
+    fn orbits_that_fix_no_energy_are_refused() {
+        let (samples, top) = made_of(&[0.0, 0.1]);
+        let refused = |samples: &[Sample]| Table::new(samples, &top).unwrap_err().to_string();
+        let mut other = samples.clone();
+        other[3].depth = other[2].depth;
+        assert!(refused(&other).contains("lower energy"));
+        // The coldest orbit far below the others.
+        let mut other = samples;
+        other[7].depth = 80.0;
+        let reason = refused(&other);
+        assert!(reason.contains("period"), "{reason}");
     }
 }

@@ -649,10 +649,13 @@ fn two_atoms(name: &str, length: f64, bridge: f64, product: f64) -> Value {
 }
 
 #[test]
-fn a_molecule_from_files_has_the_exact_rate_inside_its_error() {
+fn two_atoms_from_files_have_the_rate_of_their_surfaces_and_no_error() {
     let row = two_atoms("files", 400.0, 0.0525, -0.06);
-    assert_eq!(row["status"], "ok", "{row:#}");
-    assert_holds(&row, 1.210_815e-2);
+    assert_eq!(row["status"], "approximate", "{row:#}");
+    assert!((number(&row, "ln_rate") - 1.210_815e-2_f64.ln()).abs() < 0.2);
+    assert!(row["ln_rate_error"].is_null(), "{row:#}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("Engines for both states"), "{warning}");
 }
 
 #[test]

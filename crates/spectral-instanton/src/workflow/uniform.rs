@@ -872,6 +872,19 @@ mod tests {
         let [soft, uniform, hot] = &used.results[..] else {
             panic!("three rows");
         };
+        // Both sides of the barrier count above the crossover without a colder row too.
+        let (alone, _) = soft_bend_report(&temperatures[2..], "");
+        let level = |row: &RateRecord| {
+            let level = row.reactant_level.as_ref().expect("the higher side");
+            [level.level_hartree, level.shift.unwrap_or(0.0)]
+        };
+        let [alone, hot_level] = [&alone.results[0], hot].map(|row| {
+            let (_, ln_kappa, bar) = value(row);
+            [level(row), [ln_kappa, bar.expect("a bar")]].concat()
+        });
+        for (alone, beside_colder) in alone.iter().zip(&hot_level) {
+            assert!((alone - beside_colder).abs() < 1.0e-6, "{alone}");
+        }
         // The harmonic bend on the orbits, each moved by its integral, gives nearly the
         // same rate. The plain rate is 8.973 and 4.230 at the colder two.
         for (row, harmonic) in [(soft, 7.4286), (uniform, 3.3530), (hot, 0.7008)] {

@@ -44,9 +44,11 @@ use rgsafemath_core::exact_sum_f64;
 mod energies;
 pub(crate) mod hills;
 mod outside;
+mod source;
 pub(crate) mod straight;
 pub(crate) use energies::{ln_share, Energies, Reach, Threshold, UNTOUCHED};
 pub(crate) use outside::Outside;
+pub(crate) use source::{RestBends, Source};
 
 /// Distances `β/β_c - 1` of the orbits behind the values next to the
 /// crossover. Orbits closer in have an action gap below one: they see only the

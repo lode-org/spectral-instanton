@@ -164,7 +164,11 @@ elsewhere. No limit is taken numerically.
 
 The functions are polynomials in \(z=1-\beta_c/\beta\), fitted to eight orbits
 between \(\beta/\beta_c=1.06\) and 2.7. They do not depend on the temperature of
-the row. This replaces the integral over the amplitude of the soft ring mode,
+the row. On a barrier of one to three quanta with a flat foot the energy of the orbits
+levels off at the foot, and \(\Gamma\) of the coldest ones grows without limit. Such
+orbits say nothing about the energies above them, and the polynomials would carry them
+into every row. An orbit past 1.6 with \(|\Gamma|>1\) is therefore left out with every
+colder one, and three at 1.16, 1.29 and 1.45 take their place. This replaces the integral over the amplitude of the soft ring mode,
 \(\tfrac12e^{B_1}\mathrm{erfcx}(\varphi_1)\) in the uniform formula; it is not
 added to it. The path that goes round twice has its pole at \(\rho=2\). It is
 only in \(\pi\rho/\sin\pi\rho\), and from \(\rho=1.5\) on the correction is
@@ -197,6 +201,17 @@ changes with temperature, which the symmetric barrier does not test.
 | 7, −1 | −0.08 to −0.23 | 0.021 | 0.018 |
 | 30, 0.3 | −0.04 to −0.09 | 0.004 | 0.003 |
 
+Two quartic barriers that go on flat beyond their minima, less the exact transmission.
+The coldest rows are above the limits below and have no corrected rate, so the size is
+that of the correction in the warning.
+
+| Quanta | \(\rho\) = 0.8 | 0.95 | 1.1 | 1.3 | 1.5 |
+|---|---|---|---|---|---|
+| 1.25, without | −0.18 | −0.26 | −0.33 | −0.41 | −0.50 |
+| 1.25, corrected | −0.01 | −0.04 | −0.06 | −0.04 | +0.02 |
+| 2, without | −0.07 | −0.12 | −0.19 | −0.31 | −0.40 |
+| 2, corrected | +0.02 | −0.01 | −0.06 | −0.12 | −0.15 |
+
 ## Stiff vibrations across the path
 
 Let \(X\) be the vibrations in which the path never moves, by symmetry those that are not
@@ -227,8 +242,10 @@ modes. That quarter is a rounded guess.
 
 No term of this order measures the next one. The report gives the size of the
 largest part as `next_order`, an estimate. The correction stands in fields of its
-own, and the recommended rate does not contain it. The report leaves the
-corrected \(\ln\kappa\) out where the numerical error is above 0.1, or where one of
+own, and the recommended rate does not contain it. The bar of the recommended rate is
+at least as large as the correction and as \(\Gamma\) of the reactants. Where the
+orbits give no correction, \(\Gamma\) of the orbit nearest in temperature takes its
+place. The report leaves the corrected \(\ln\kappa\) out where the numerical error is above 0.1, or where one of
 these sizes is above 0.5:
 
 - the part of one soft mode, also where the sum is small. Near a temperature at

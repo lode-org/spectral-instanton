@@ -23,8 +23,8 @@ use serde::Serialize;
 use super::anharmonic::Rigid;
 use super::crossover::{self, counted, Formula, UniformCalls};
 use super::{
-    effective_temperature, row_is_refused, RateRecord, SurfaceSnapshot, WorkflowCommand,
-    WorkflowConfig, WorkflowReport, UNCERTAIN,
+    effective_temperature, row_is_refused, soft_direction, RateRecord, SurfaceSnapshot,
+    WorkflowCommand, WorkflowConfig, WorkflowReport, UNCERTAIN,
 };
 use crate::anharmonic::{noise_bar, PathSum};
 use crate::step_error::Orbit;
@@ -142,13 +142,22 @@ fn is_large(row: &RateRecord, size: f64) -> bool {
 /// Whether the row recommends the plain rate, which has nothing in its bar for the
 /// coupling. The bar of the uniform rate has held on every model with an exact rate.
 /// A rate over the channels of the bend already puts the curvature of the path into
-/// the bar.
+/// the bar. The integral over the softest direction is a plain rate with the coupling to
+/// that direction in it, and to no other one that is nearly as soft.
 pub(super) fn is_open(row: &RateRecord) -> bool {
     let checked = (row.resonance.as_ref()).is_some_and(|check| check.ln_kappa.is_some());
     !checked
         && !row_is_refused(row.status, row.refusal.is_some())
-        && (row.recommended.as_ref())
-            .is_some_and(|best| best.formula == Formula::Plain && best.bar.is_some())
+        && (row.recommended.as_ref()).is_some_and(|best| {
+            let plain = match best.formula {
+                Formula::Plain => true,
+                Formula::DirectionIntegrated => {
+                    row.uniform.is_some() && soft_direction::is_beside_another(row)
+                }
+                _ => false,
+            };
+            plain && best.bar.is_some()
+        })
 }
 
 /// Whether the row can end as `ok`. The symmetry numbers of a rate constant can still

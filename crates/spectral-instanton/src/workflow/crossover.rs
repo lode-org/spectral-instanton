@@ -74,6 +74,9 @@ pub struct CrossoverSummary {
     pub(super) saddle: Option<SaddleModes>,
     #[serde(skip)]
     pub(super) families: Option<Families>,
+    /// The vibrations of the saddle that are softer than the barrier.
+    #[serde(skip)]
+    pub(super) loose: Option<Result<LooseModes, String>>,
 }
 
 /// The orbits next to the crossover, kept for the energies behind the rates.
@@ -273,6 +276,9 @@ pub struct UniformSummary {
     /// That orbit, or the nearest one of the family.
     #[serde(skip)]
     pub near: Option<OwnOrbit>,
+    /// [`CrossoverRate::orbit`] of the rate.
+    #[serde(skip)]
+    pub orbit: Option<[f64; 2]>,
     /// Whether the rate comes from the orbits of the crossover and not from the
     /// orbit of the row alone.
     #[serde(skip)]
@@ -1074,6 +1080,7 @@ pub(super) fn add_uniform<P: Pes>(
                 });
             }
         }
+        summary.loose = Some(loose.map_err(|error| error.to_string()));
     }
     summary.saddle = Some(modes.clone());
     summary.families = Some(Families {
@@ -1140,6 +1147,7 @@ fn apply(
             }
             summary.ln_kappa = Some(rate.ln_kappa);
             summary.zero_point_push = Some(rate.zero_point_push);
+            summary.orbit = Some(rate.orbit);
             summary.bar = UniformBar {
                 total: Some(rate.bar.total()),
                 next_order: Some(rate.bar.next_order),
@@ -2471,6 +2479,7 @@ pub(in crate::workflow) mod tests {
                 bar,
                 zero_point_push: 0.0,
                 neighbours_plain: None,
+                orbit: [0.0, 8.0],
             };
             recommend(&row(-21.75, 0.0), &rate, 3.0)
         };
@@ -3042,6 +3051,7 @@ pub(in crate::workflow) mod tests {
                     },
                     zero_point_push: 0.0,
                     neighbours_plain: None,
+                    orbit: [0.0, 8.0],
                 },
                 shift: (-0.3, 0.02),
                 beyond_orbit,

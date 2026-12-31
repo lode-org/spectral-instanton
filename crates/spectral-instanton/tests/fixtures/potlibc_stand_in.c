@@ -70,6 +70,10 @@ static const surface surfaces[] = {
     {"stiff-saddle", 1, {1}},
     {"creased-saddle", 1, {1}},
     {"second-valley", 1, {1}},
+    {"walled", 1, {1}},
+    {"walled-beside-soft", 1, {1}},
+    {"walled-creased", 1, {1}},
+    {"rotor", 1, {1}},
     {"stepped-saddle", 1, {1}},
     {"dropped-saddle", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
@@ -476,10 +480,54 @@ static void softens_product(const double *x, const double *v, double *product)
     product[2] = across * v[2];
 }
 
+/* "walled": the barrier with a softer mode along y that ends at a wall of y^4. It is as stiff at
+ * the saddle as on every orbit. In "walled-beside-soft" the mode along z is softer still, and
+ * harmonic, so the exact rate over the harmonic saddle is the same. In "walled-creased" the
+ * stiffness of the mode along z has two corners on one side, and the determinant does not
+ * converge there. */
+static const double soft = 0.008200134287403255;
+
+static double fence(const surface *s)
+{
+    return strncmp(s->id, "walled", 6) == 0 ? 0.05 : 0.0;
+}
+
+static double stiffness_along_z(const surface *s, double x, double *slope)
+{
+    *slope = 0.0;
+    if (!is(s, "walled-creased")) {
+        return is(s, "walled-beside-soft") ? 0.7 * soft : across;
+    }
+    *slope = x > 0.1 && x < 0.3 ? -0.05 : 0.0;
+    return across - 0.05 * fmin(fmax(x - 0.1, 0.0), 0.2);
+}
+
+/* "rotor": beside the barrier the atom goes round in the plane of y and z, 2 bohr from a point
+ * below the saddle, with a hindrance of a fifth of kT at 233 K. */
+static const double radius = 2.0, hindrance = 1.5e-4;
+
+static double complex round_gradient(double complex y, double complex z, double complex *by_z)
+{
+    double complex up = z + radius, r = csqrt(y * y + up * up);
+    double complex pull = across * (r - radius) / r, turn = 0.5 * hindrance / (r * r * r);
+    *by_z = pull * up - turn * y * y;
+    return pull * y + turn * up * y;
+}
+
+static double round_energy(double y, double z)
+{
+    double up = z + radius, r = sqrt(y * y + up * up);
+    return 0.5 * across * (r - radius) * (r - radius) + 0.5 * hindrance * (1.0 - up / r);
+}
+
 /* The stiffness along y. In "ripples" it changes along x faster than the points on an orbit can
  * follow. */
 static double stiffness(const surface *s, double x, double *slope, double *curvature)
 {
+    if (fence(s) > 0.0) {
+        *slope = *curvature = 0.0;
+        return soft;
+    }
     double wave = 41.0 / width(), high = is(s, "ripples") ? 0.02 * across : 0.0;
     *slope = high * wave * cos(wave * x);
     *curvature = -high * wave * wave * sin(wave * x);
@@ -489,6 +537,7 @@ static double stiffness(const surface *s, double x, double *slope, double *curva
 int potlibc_evaluate(const surface *s, size_t count, const double *x, double *energy, double *force)
 {
     double slope, bent, stiff_y = stiffness(s, x[0], &slope, &bent);
+    double bends_z, stiff_z = stiffness_along_z(s, x[0], &bends_z), y2 = x[1] * x[1];
     double sech = 1.0 / cosh(x[0] / width());
     (void)count;
     if (turns(s)) {
@@ -533,14 +582,21 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
             return NONFINITE_RESULT;
         }
     }
-    *energy = height() * sech * sech + 0.5 * (stiff_y * x[1] * x[1] + across * x[2] * x[2]);
+    *energy = height() * sech * sech + 0.5 * (stiff_y * y2 + stiff_z * x[2] * x[2])
+              + fence(s) * y2 * y2;
     if (is(s, "no-energy")) {
         *energy = 0.0;
     }
     force[0] = 2.0 * height() / width() * sech * sech * tanh(x[0] / width())
-               - 0.5 * slope * x[1] * x[1];
-    force[1] = -stiff_y * x[1];
-    force[2] = -across * x[2];
+               - 0.5 * (slope * y2 + bends_z * x[2] * x[2]);
+    force[1] = -stiff_y * x[1] - 4.0 * fence(s) * y2 * x[1];
+    force[2] = -stiff_z * x[2];
+    if (is(s, "rotor")) {
+        double complex by_z;
+        *energy = height() * sech * sech + round_energy(x[1], x[2]);
+        force[1] = -creal(round_gradient(x[1], x[2], &by_z));
+        force[2] = -creal(by_z);
+    }
     return SUCCESS;
 }
 
@@ -551,6 +607,7 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
     double curvature =
         height() / (width() * width()) * sech * sech * (4.0 - 6.0 * sech * sech);
     double slope, bent, stiff_y = stiffness(s, x[0], &slope, &bent);
+    double bends_z, stiff_z = stiffness_along_z(s, x[0], &bends_z), y2 = x[1] * x[1];
     (void)count;
     if (turns(s)) {
         double at[12], ahead[12], behind[12], largest = 1e-300;
@@ -598,9 +655,16 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
            last digits of the place. */
         curvature *= 1.0 + (is(s, "noisy") ? 1e-2 : 1.0) * sin(1e9 * x[0]);
     }
-    product[0] = (curvature + 0.5 * bent * x[1] * x[1]) * v[0] + slope * x[1] * v[1];
-    product[1] = slope * x[1] * v[0] + stiff_y * v[1];
-    product[2] = across * v[2];
+    product[0] = (curvature + 0.5 * bent * y2) * v[0] + slope * x[1] * v[1]
+                 + bends_z * x[2] * v[2];
+    product[1] = slope * x[1] * v[0] + (stiff_y + 12.0 * fence(s) * y2) * v[1];
+    product[2] = bends_z * x[2] * v[0] + stiff_z * v[2];
+    if (is(s, "rotor")) {
+        double complex y = x[1] + 1e-30 * I * v[1], z = x[2] + 1e-30 * I * v[2], by_z;
+        double complex by_y = round_gradient(y, z, &by_z);
+        product[1] = cimag(by_y) / 1e-30;
+        product[2] = cimag(by_z) / 1e-30;
+    }
     return SUCCESS;
 }
 

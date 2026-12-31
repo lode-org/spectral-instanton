@@ -187,6 +187,9 @@ pub struct CrossoverRate {
     /// it. `None` at and above the crossover, and where the orbit itself was
     /// used.
     pub neighbours_plain: Option<f64>,
+    /// `h` without what the changing shape of the barrier puts into it, and `A`,
+    /// at the orbit of this temperature. The bar has their `h²/4A`.
+    pub orbit: [f64; 2],
 }
 
 impl CrossoverRate {
@@ -521,6 +524,10 @@ impl Shape {
     fn push(&self, ratio: f64) -> f64 {
         let across = self.across(ratio);
         0.25 * across * across * (-self.at(ratio - 1.0).0[0]).exp()
+    }
+
+    fn orbit(&self, ratio: f64) -> [f64; 2] {
+        [self.across(ratio), self.at(ratio - 1.0).0[0].exp()]
     }
 
     /// Least part of the bar for the push where a mode stiffens along the orbit.
@@ -1023,6 +1030,7 @@ impl OwnOrbit {
                 .checked(change)?,
             zero_point_push,
             neighbours_plain: None,
+            orbit: shape.orbit(self.ratio),
         })
     }
 
@@ -1076,6 +1084,7 @@ impl OwnOrbit {
             bar: self.part(change, open).checked(change)?,
             zero_point_push: (1.0 - kept) * share,
             neighbours_plain: None,
+            orbit: shape.orbit(self.ratio),
         })
     }
 }
@@ -1107,6 +1116,7 @@ fn faded(
         },
         zero_point_push: mean(held.zero_point_push, colder.zero_point_push),
         neighbours_plain: held.neighbours_plain,
+        orbit: held.orbit,
     })
 }
 
@@ -1533,6 +1543,7 @@ impl CrossoverFamily {
             },
             zero_point_push: 0.0,
             neighbours_plain: (delta > 0.0).then(|| self.fit.plain(ratio)),
+            orbit: self.fit.orbit(ratio),
         }
     }
 

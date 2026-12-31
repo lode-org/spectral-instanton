@@ -274,7 +274,7 @@ $\kappa_G$ comes from the same solver as every other rate of the command. The tw
 The condition for bent stationary points, $9\gamma^2 \ge 16\kappa\lambda$, and the plane integral of the quartic form are those of the soft-doublet section of [[https://arxiv.org/abs/2612.20344][arXiv:2612.20344]].
 
 * A single soft direction across the orbit
-The rate of an orbit is Gaussian in every fluctuation. Where one direction across the path is soft, the ring moves far along it and the action there is no parabola. The =rate= command then integrates over this direction. It is the softest one that does not move the ring along its own path, and it has no partner of equal curvature, which would make it a bend.
+The rate of an orbit is Gaussian in every fluctuation. Where one direction across the path is soft, the ring moves far along it and the action there is no parabola. A wall beside a stiffer direction does the same. The =rate= command then integrates over this direction. It is the softest one that does not move the ring along its own path, and it has no partner of equal curvature, which would make it a bend.
 
 Rings are held at places $z$ along the direction with every other motion relaxed. Each gives the rise of the action $\Delta S(z)$ and the determinant $D(z)$ of the other motions. One integral over $z$ is not enough, because a soft direction still has fluctuations along the path when the orbit is long. So the direction becomes a particle that moves in imaginary time on the beads of the ring. With $\lambda$ the eigenvalue of the direction, $a_j$ its amplitude at bead $j$ and $h$ the time step, its own equation gives the curvature that the particle feels there:
 
@@ -295,6 +295,8 @@ The first two places on each side decide whether the integral is needed. For the
 *What the bar has.* The potential is assigned to the beads by one rule, the same at every bead. That is an approximation, and a quarter of the change goes into the bar for it. The potential of the determinant can be spread over the beads by the square of the amplitude or by its fourth power, and the difference is in the bar too.
 
 *What the motion does to the orbit.* A direction whose motion takes energy from the barrier makes the orbit give way. The uniform rate has this to second order. The plain rate and the integral do not, so with =uniform = false= its size is in the bar and not in the rate.
+
+*Two directions.* The next direction is taken into account where its eigenvalue is below twice that of the softest one. There is one integral, over the direction that needs it, and the two are taken as independent. The other one keeps its Gaussian factor.
 
 *Where there is no integral.* A direction that leads over a ridge to another orbit is left out, because its integral would hold part of the rate of that other orbit. The ridge shows when the action falls again by more than 0.05 behind its largest value. Every place is checked for that, also those that are added between two others.
 

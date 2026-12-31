@@ -44,6 +44,8 @@ use crate::pes::{Pes, Phase};
 use crate::soft_mode::ln_erfcx;
 use crate::spectral::{principal_inertia, ExternalMotion};
 
+/// Least part of the motion of a mode that lies beside an integrated coordinate.
+const ALONG_THE_INTEGRAL: f64 = 1e-9;
 /// Action of a step over `ħ`, `π ω s²`.
 const STEP: f64 = 0.25;
 /// Actions of the steps on a surface whose derivatives have an error of their own.
@@ -441,6 +443,10 @@ impl LooseModes {
             .map(|drop| (ratio - 1.0).powi(2) / (ratio * drop) * self.quartic_scale());
         let mut sum = 0.0;
         for (mode, share) in self.modes.iter().zip(shares) {
+            // The size of the integrated mode itself can be without a bound.
+            if share < ALONG_THE_INTEGRAL {
+                continue;
+            }
             let taken = share * mode.taken;
             let left = on_path.map_or(left, |path| left.max(path.min(taken)));
             let of_path = self.of_path(left, taken, beta)?;

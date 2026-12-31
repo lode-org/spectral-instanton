@@ -545,7 +545,7 @@ fn a_high_barrier_at_a_coupling_of_about_one_has_a_good_rate() {
 /// The rate changes from that of a surface, which is too small, to that of the levels. The warning
 /// of the first one is about the growth of the golden rule, which is 15 % larger.
 #[test]
-fn the_step_from_a_surface_is_in_the_error_on_both_sides() {
+fn the_step_from_a_surface_is_in_its_error() {
     let change = [
         ("x0 = 4.0", "x0 = 4.0676382250033765"),
         ("[6.0]", "[2.34302, 2.34308]"),
@@ -560,9 +560,10 @@ fn the_step_from_a_surface_is_in_the_error_on_both_sides() {
     );
     let step = number(levels, "rate_zr") / number(surface, "rate_zr");
     assert!(close(step, 1.085, 0.01), "{step}");
-    for (row, change) in [(surface, step - 1.0), (levels, 1.0 / step - 1.0)] {
-        assert!(number(row, "rate_error") > change.abs(), "{row}");
-    }
+    assert!(number(surface, "rate_error") > step - 1.0, "{surface}");
+    // The levels are the better rate, and their error holds the exact one only.
+    let distance = (number(levels, "ratio_to_exact") - 1.0).abs();
+    assert!(number(levels, "rate_error") > 5.0 * distance, "{levels}");
     assert!(close(number(surface, "surface_error"), 0.15, 0.05));
     let warning = surface["warning"].as_str().unwrap();
     assert!(

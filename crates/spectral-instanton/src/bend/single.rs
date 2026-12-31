@@ -1238,10 +1238,10 @@ mod tests {
         };
         let whole = levels(walled) - levels(|x| 0.5 * SQUARE * x * x);
         // With one step a bead the 32 beads are off by 7 % of the change.
-        for (beads, most) in [(256, 0.02), (32, 0.02)] {
+        for beads in [256, 32] {
             let found = change(held, 0.0, beads, 0.15);
             assert!(
-                (found.whole - whole).abs() < most * whole.abs(),
+                (found.whole - whole).abs() < 0.02 * whole.abs(),
                 "{beads}: {found:?} {whole}"
             );
         }

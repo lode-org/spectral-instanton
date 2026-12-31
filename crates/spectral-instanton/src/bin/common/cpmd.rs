@@ -1,8 +1,7 @@
 //! Shared pieces of the CPMD hosts: eOn .con frames, units, rgpot's CPMD
-//! potential through gpridge's engine ABI, and a Slurm array oracle that
+//! potential through its engine ABI, and a Slurm array oracle that
 //! spreads one batch of geometries over the cluster.
 #![allow(dead_code)]
-use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,7 +9,6 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use std::{error::Error, fmt};
 
-use libloading::Library;
 use minimage::Cell;
 use readcon_core::error::ParseError;
 use readcon_core::helpers::symbol_to_atomic_number;
@@ -18,6 +16,7 @@ use readcon_core::iterators::ConFrameIterator;
 use readcon_core::storage_dtype::ElementKind;
 use readcon_core::types::{ConFrame, ConFrameBuilder};
 use readcon_core::writer::{write_frames_to_vec, WriteError};
+use rgpot_core::engine::{EngineError, EnginePotential, EngineRequest};
 use spectral_instanton::{box_cell, con_box, SiError};
 
 pub const BOHR_PER_ANGSTROM: f64 = spectral_instanton::units::ANGSTROM_TO_BOHR;
@@ -53,6 +52,10 @@ pub enum ConError {
     MissingNitrogen,
     Cell(minimage::Error),
     CellVectors(SiError),
+    Engine {
+        call: u64,
+        source: EngineError,
+    },
 }
 
 impl fmt::Display for ConError {
@@ -78,6 +81,7 @@ impl fmt::Display for ConError {
             Self::MissingNitrogen => write!(f, "reaction coordinate requires nitrogen"),
             Self::Cell(source) => write!(f, "invalid CON cell: {source}"),
             Self::CellVectors(source) => write!(f, "{source}"),
+            Self::Engine { call, source } => write!(f, "engine call {call}: {source}"),
         }
     }
 }
@@ -88,6 +92,7 @@ impl Error for ConError {
             Self::Io { source, .. } => Some(source),
             Self::Parse(source) => Some(source),
             Self::Cell(source) => Some(source),
+            Self::Engine { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -105,8 +110,8 @@ impl From<minimage::Error> for ConError {
     }
 }
 
-pub fn atomic_number(symbol: &str) -> c_int {
-    symbol_to_atomic_number(symbol) as c_int
+pub fn atomic_number(symbol: &str) -> i32 {
+    symbol_to_atomic_number(symbol) as i32
 }
 
 /// One eOn .con frame.
@@ -289,108 +294,40 @@ pub fn reaction_coordinate(f: &Con) -> Result<f64, ConError> {
     Ok(best - dist(o, h))
 }
 
-type EngineCreate = unsafe extern "C" fn(*const c_void, usize, *mut c_char, usize) -> *mut c_void;
-type EngineDestroy = unsafe extern "C" fn(*mut c_void);
-type EngineForce = unsafe extern "C" fn(
-    *mut c_void,
-    c_long,
-    *const f64,
-    *const c_int,
-    *mut f64,
-    *mut f64,
-    *mut f64,
-    *const f64,
-    *const c_void,
-    *mut c_void,
-) -> c_int;
-
-/// rgpot's CPMD potential through gpridge's engine ABI. Full frames in
+/// rgpot's CPMD potential through its engine ABI. Full frames in
 /// Angstrom in, energy in eV and forces in eV/Angstrom out.
 pub struct CpmdEngine {
-    _lib: Library,
-    pot: *mut c_void,
-    destroy: EngineDestroy,
-    force: EngineForce,
+    engine: EnginePotential,
     pub calls: u64,
 }
 
 impl CpmdEngine {
     pub fn open(engine: &Path, params: &Path) -> Self {
-        let lib = unsafe { Library::new(engine) }
-            .unwrap_or_else(|e| panic!("engine {}: {e}", engine.display()));
-        let create: EngineCreate = unsafe {
-            *lib.get::<EngineCreate>(b"rgpot_engine_create\0")
-                .expect("rgpot_engine_create")
-        };
-        let destroy: EngineDestroy = unsafe {
-            *lib.get::<EngineDestroy>(b"rgpot_engine_destroy\0")
-                .expect("rgpot_engine_destroy")
-        };
-        let force: EngineForce = unsafe {
-            *lib.get::<EngineForce>(b"rgpot_engine_force\0")
-                .expect("rgpot_engine_force")
-        };
         let blob = fs::read(params).unwrap_or_else(|e| panic!("params {}: {e}", params.display()));
-        let mut err = vec![0 as c_char; 1024];
-        let pot = unsafe {
-            create(
-                blob.as_ptr() as *const c_void,
-                blob.len(),
-                err.as_mut_ptr(),
-                err.len(),
-            )
-        };
-        if pot.is_null() {
-            let msg = unsafe { CStr::from_ptr(err.as_ptr()) }
-                .to_string_lossy()
-                .into_owned();
-            panic!("rgpot_engine_create: {msg}");
-        }
-        Self {
-            _lib: lib,
-            pot,
-            destroy,
-            force,
-            calls: 0,
-        }
+        // SAFETY: the user names an rgpot engine library and the parameter file of that engine.
+        let engine = unsafe { EnginePotential::load(engine, &blob) }
+            .unwrap_or_else(|e| panic!("engine: {e}"));
+        Self { engine, calls: 0 }
     }
 
-    /// Energy (eV) and forces (eV/Angstrom, 3N) of one full frame. A cell that
-    /// is none is refused before the engine is called.
+    /// Energy (eV) and forces (eV/Angstrom, 3N) of one full frame, all of them
+    /// finite. A cell that is none is refused before the engine is called.
     pub fn force(&mut self, frame: &Con) -> Result<(f64, Vec<f64>), ConError> {
-        let n = frame.symbols.len();
-        let atomic_nrs: Vec<c_int> = frame.symbols.iter().map(|s| atomic_number(s)).collect();
-        let box9 = box_cell(frame.box_a, frame.angles_deg).map_err(ConError::CellVectors)?;
-        let mut forces = vec![0.0; 3 * n];
-        let mut energy = 0.0;
-        let rc = unsafe {
-            (self.force)(
-                self.pot,
-                n as c_long,
-                frame.positions_a.as_ptr(),
-                atomic_nrs.as_ptr(),
-                forces.as_mut_ptr(),
-                &mut energy,
-                std::ptr::null_mut(),
-                box9.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            panic!(
-                "rgpot_engine_force returned {rc} on call {}",
-                self.calls + 1
-            );
-        }
+        let atomic_numbers: Vec<i32> = frame.symbols.iter().map(|s| atomic_number(s)).collect();
+        let box_matrix = box_cell(frame.box_a, frame.angles_deg).map_err(ConError::CellVectors)?;
+        let evaluation = self
+            .engine
+            .force(&EngineRequest {
+                positions: &frame.positions_a,
+                atomic_numbers: &atomic_numbers,
+                box_matrix: &box_matrix,
+            })
+            .map_err(|source| ConError::Engine {
+                call: self.calls + 1,
+                source,
+            })?;
         self.calls += 1;
-        Ok((energy, forces))
-    }
-}
-
-impl Drop for CpmdEngine {
-    fn drop(&mut self) {
-        unsafe { (self.destroy)(self.pot) };
+        Ok((evaluation.energy, evaluation.forces))
     }
 }
 

@@ -210,6 +210,11 @@ path = "src/bin/si_c1_bench/main.rs"
 required-features = ["gpridge"]
 
 [[test]]
+name = "cpmd_point"
+path = "tests/cpmd_point.rs"
+required-features = ["con"]
+
+[[test]]
 name = "nq_max_cli"
 path = "tests/nq_max_cli.rs"
 required-features = ["con", "gpridge"]

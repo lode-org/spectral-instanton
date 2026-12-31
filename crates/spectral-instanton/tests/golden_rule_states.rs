@@ -2507,6 +2507,44 @@ fn an_instanton_in_the_rate_is_checked_on_the_line() {
     assert!(number(row, "ln_rate_error") > least, "{row}");
 }
 
+/// The product has a well behind the crossing and is open only behind a barrier. The levels do not get
+/// there, and at 150 K no instanton says so. The exact rate, from the flux of outgoing waves in both
+/// coordinates, is 3.786e-16 per second, and that of the levels is 3.7e-26.
+#[test]
+fn the_levels_of_a_product_that_a_barrier_closes_have_no_known_error() {
+    let model = Model {
+        reactant: vec![
+            term(0.097_109_049_962_881_78, "x", 2),
+            term(0.020_268_821_792_537_976, "x", 4),
+        ],
+        product: vec![
+            constant(0.115_642_568_068_292_43),
+            term(-0.243_494_359_678_049_05, "x", 1),
+            term(0.234_151_092_791_765_96, "x", 2),
+            term(-0.065_428_896_466_601_06, "x", 3),
+        ],
+        coupling: vec![constant(1e-5)],
+        minima: json!([[0.0]]),
+        crossings: json!([[0.612_662_674_078_447_9]]),
+        ..Model::shipped()
+    };
+    let mut both = with_a_vibration(model, None);
+    both.product
+        .push(json!({ "coefficient": 0.01, "powers": { "x": 1, "y": 2 } }));
+    let masses = [1.399_869_622_360_485_6, 2.0];
+    let row = &both.run("levels-behind-a-barrier", &masses, &[150.0])["results"][0];
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert_eq!(
+        row["coupled_levels"]["instanton_status"], "refused",
+        "{row}"
+    );
+    assert!(row["ln_rate_error"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    let named =
+        "a barrier of 33.7 kcal/mol above the lowest level of the reactant closes the product";
+    assert!(warning.contains(named), "{warning}");
+}
+
 /// The well of the product next to the crossing is open only behind a barrier. The integral over
 /// real time was 1.7e31 per second where the exact rate is 7e-3. The exact rates are sums over the
 /// levels of the reactant with a power series for the product.

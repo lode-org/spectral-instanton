@@ -1050,6 +1050,57 @@ fn a_missing_well_without_a_known_error_leaves_the_rate_without_one() {
     }
 }
 
+/// Both coordinates are coupled in the product, and its valley bends away from the straight line
+/// through the crossing. The barrier in it closes the product. The exact golden rule, from the flux
+/// of outgoing waves in both coordinates, is 7.81e-19 per second, and that of the levels is 1.9e-7.
+#[test]
+fn a_barrier_beside_the_straight_line_leaves_the_rate_without_an_error() {
+    let term = |coefficient: f64, x: i32, y: i32| json!({ "coefficient": coefficient, "powers": { "x": x, "y": y } });
+    let reactant = json!([
+        term(0.146_575_690_662_462_04, 2, 0),
+        term(0.060_198_110_025_074_1, 4, 0),
+        term(0.041_768_188_264_038_254, 0, 2),
+    ]);
+    let product = json!([
+        term(0.174_444_684_822_997_6, 0, 0),
+        term(-0.481_307_110_654_834_67, 1, 0),
+        term(0.499_526_837_292_040_84, 2, 0),
+        term(-0.150_101_167_045_596_42, 3, 0),
+        term(0.041_768_188_264_038_254, 0, 2),
+        term(-0.017_963_142_414_740_552, 1, 1),
+        term(0.016_057_194_387_177_863, 0, 1),
+        term(0.009_346_063_654_413_884, 2, 2),
+    ]);
+    let states = json!({
+        "coordinates": ["x", "y"],
+        "states": [
+            { "name": "a", "energy_hartree": reactant, "minima_bohr": [[0.0, 0.0]] },
+            { "name": "b", "energy_hartree": product },
+        ],
+        "couplings": [{
+            "between": ["a", "b"],
+            "energy_hartree": [{ "coefficient": 1e-5 }],
+            "crossings_bohr": [[0.498_170_008_041_437_46, 0.0]],
+        }],
+    });
+    let folder = folder("bent-behind-a-barrier");
+    std::fs::write(folder.join("states.json"), states.to_string()).unwrap();
+    let config = folder.join("config.toml");
+    let text = "temperatures = [300.0]\n[system]\nname = \"bent\"\n\
+                [model]\nkind = \"diabatic\"\nmasses_amu = [2.695470924706985, 4.761909250648848]\n\
+                [model.states]\nkind = \"polynomial\"\nfile = \"states.json\"\n\
+                reactant = \"a\"\nproduct = \"b\"\n";
+    std::fs::write(&config, text).unwrap();
+    let output = any_coupling(&config, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let row = report(&output)["results"][0].clone();
+    assert_eq!(row["status"], "approximate", "{row}");
+    assert_eq!(row["golden_rule_method"], "levels", "{row}");
+    assert!(row["log10_error"].is_null(), "{row}");
+    let warning = row["warning"].as_str().unwrap();
+    assert!(warning.contains("closes the product"), "{warning}");
+}
+
 /// A well with the quartic terms `x4` and `y4` that crosses `product` at 0.5 bohr on `x`, where the
 /// product is `[slope, curvature]` along `x`. `mixed` is its term in `x y^2`.
 fn well_and_product(

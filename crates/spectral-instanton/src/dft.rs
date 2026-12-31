@@ -2052,49 +2052,6 @@ pub fn verified_hill_ratio<P: Pes>(
     }
 }
 
-/// Empirical Ta-route monotonicity policy (not a general mathematical certificate):
-/// along a descending (warm-to-cold) temperature ladder, instanton rate `ln_k_s`
-/// must remain finite and non-increasing within `tol`.
-pub fn enforce_monotonic_instanton_policy(
-    prev: Option<(f64, f64)>,
-    temp_k: f64,
-    ln_k_s: f64,
-    tol: f64,
-) -> Result<(f64, f64), SiError> {
-    if !temp_k.is_finite() || temp_k <= 0.0 {
-        return Err(SiError::value(format!(
-            "non-finite or non-positive temperature {temp_k}"
-        )));
-    }
-    if !ln_k_s.is_finite() {
-        return Err(SiError::NonFiniteCurvature);
-    }
-    if !tol.is_finite() || tol < 0.0 {
-        return Err(SiError::value(format!(
-            "invalid monotonicity tolerance {tol}"
-        )));
-    }
-    if let Some((prev_t, prev_ln_k)) = prev {
-        if !prev_t.is_finite() || !prev_ln_k.is_finite() {
-            return Err(SiError::NonFiniteCurvature);
-        }
-        if temp_k >= prev_t {
-            return Err(SiError::value(format!(
-                "temperature ladder must be strictly descending: got {temp_k} after {prev_t}"
-            )));
-        }
-        if ln_k_s > prev_ln_k + tol {
-            return Err(SiError::NonMonotonicInstantonRate {
-                temperature_k: temp_k,
-                ln_k_s,
-                prev_temperature_k: prev_t,
-                prev_ln_k_s: prev_ln_k,
-            });
-        }
-    }
-    Ok((temp_k, ln_k_s))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

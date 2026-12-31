@@ -3509,10 +3509,18 @@ The surrogate loop (=surrogate_orbit=) returns its last orbit together with the 
 
 - Above the crossover temperature the rate is the harmonic one without tunnelling. Its error =ln_k_bar= holds what is not known about the learned curvatures and the noise of the forces. The error of the formula is not in it, so every row has the =status= =uncertain=. Where the bar itself is too wide for a rate, =warning= says that too.
 - Below the crossover temperature the rate has the orbit through the barrier and its determinant. The bar then also holds what is not known about the curvatures along that orbit, from three of its points, and how far the forces for the orbit moved the curvatures at the saddle. A move larger than their error is refused.
-- The bar follows the noise. For hydrogen at 100 to 155 K over barriers of 0.16 to 0.4 eV it was 2 to 10 in ln k with the default noise, which is too wide for a rate, 0.5 to 1.8 with 1e-5 and 0.1 to 0.5 with 1e-6. Tighten the engine and give =--gradient-noise= what it then reaches.
+- The bar follows the noise of the forces. For hydrogen at 100 to 155 K over barriers of 0.16 to 0.4 eV it was:
+
+  | =--gradient-noise= in hartree/bohr | =ln_k_bar= | What the rate is good for              |
+  |------------------------------------+------------+----------------------------------------|
+  | 1.94469e-4, the default            | 2 to 10    | nothing: a factor of 7 or more is open |
+  | 1e-5                               | 0.5 to 1.8 | a rough rate, to a factor of 1.6 to 6  |
+  | 1e-6                               | 0.1 to 0.5 | a rate to a factor of 1.1 to 1.7       |
+
+  The number has to be the noise that the forces of the DFT program really have, not the one you would like. Measure it, for example from the forces of one geometry with tighter settings, and tighten the program first. With a smaller number than the real noise the bars are too small, and the true rate can lie outside.
 - About one temperature in five was refused in those tests, mostly because the search for the orbit left the region that the learned surface knows.
-- A temperature without a rate has a row with the =status= =refused= and the reason in =refusal=, and the other temperatures keep theirs. The exit status is 0 when at least one temperature has a rate, 3 when every one was refused, and 2 when the run fails before its first temperature. With =--samples= above 1 such a failure in a later sample still loses the rows of the earlier ones.
-- A rate that rises on cooling is refused. In a symmetric double well it does rise far below the crossover temperature, so ask for such a temperature in a run of its own.
+- A temperature without a rate has a row with the =status= =refused= and the reason in =refusal=, and the other temperatures keep theirs. The exit status is 0 when at least one temperature has a rate, 3 when every one was refused, and 2 when the run fails before its first temperature. When a later sample of =--samples= fails that early, each of its temperatures gets such a row, and the earlier samples keep theirs.
+- Below the crossover temperature a rate can rise on cooling. When it is above a warmer one of the same sample by more than both bars, =warning= says so. Either the learned surface is wrong, or it is the instanton formula itself: in a symmetric double well its rate does rise far below the crossover temperature. Forces with less noise show which: they move the rate of a wrong surface, but not the rise that comes from the formula.
 - A noise of 1e-10 hartree/bohr or less is refused as unsettled. The variance of the learned surface is then a difference of two nearly equal numbers and is lost to rounding, so more forces do not help. In the test the same surface had a rate with 1e-8. The default is 1.94469e-4.
 - A moving atom needs others around it. The learned surface is one of distances, so it knows nothing about an atom alone, and the program refuses that.
 

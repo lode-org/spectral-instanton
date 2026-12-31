@@ -13,14 +13,12 @@ use std::process::Command;
 #[cfg(feature = "gpridge")]
 use spectral_instanton::dft::active_curvature_refine;
 use spectral_instanton::dft::{
-    enforce_monotonic_instanton_policy, verified_hill_ratio, CrystalFrame, CrystalLayout,
-    HillVerifyOrbit, AMU_TO_AU, BOHR_PER_ANGSTROM,
+    verified_hill_ratio, CrystalFrame, CrystalLayout, HillVerifyOrbit, AMU_TO_AU, BOHR_PER_ANGSTROM,
 };
 #[cfg(feature = "gpridge")]
-use spectral_instanton::{GpAtomsSpec, GpCurvaturePes, HillPolicy, Pes, PesDeriv, Phase};
+use spectral_instanton::{GpAtomsSpec, GpCurvaturePes, HillPolicy, Pes, PesDeriv, Phase, SiError};
 use spectral_instanton::{
-    coupled_masses, solved_coupled_orbit, CallCounter, CoupledWell, ExternalMotion, SiError,
-    KB_DEFAULT,
+    coupled_masses, solved_coupled_orbit, CallCounter, CoupledWell, ExternalMotion, KB_DEFAULT,
 };
 
 struct CrystalFixture {
@@ -328,29 +326,6 @@ fn ta_h_verified_hill_ratio_accepts_analytic_double_well_instanton() {
     assert!(verified.ratio.raw.is_finite());
     assert!(verified.grid_gap.is_finite() && verified.grid_gap <= 1e-4);
     assert!(verified.orbit_response.charge() <= 1e-4);
-    let err = enforce_monotonic_instanton_policy(Some((120.0, 20.5 + 5.0e-4)), 100.0, 25.0, 1.0e-3)
-        .expect_err("cooling inversion");
-    match err {
-        SiError::NonMonotonicInstantonRate {
-            temperature_k,
-            ln_k_s,
-            prev_temperature_k,
-            prev_ln_k_s,
-        } => {
-            assert_eq!(temperature_k, 100.0);
-            assert_eq!(ln_k_s, 25.0);
-            assert_eq!(prev_temperature_k, 120.0);
-            assert_eq!(prev_ln_k_s, 20.5 + 5.0e-4);
-            assert_eq!(
-                err.to_string(),
-                format!(
-                    "non-monotonic instanton rate at 100.00 K: ln_k_s=25.000000 exceeds previous 120.00 K rate ln_k_s={:.6}",
-                    20.5 + 5.0e-4
-                )
-            );
-        }
-        other => panic!("expected NonMonotonicInstantonRate, got {other}"),
-    }
 }
 
 #[test]

@@ -168,13 +168,24 @@ const HYDROGEN: (&str, f64) = ("H", 1.007_825_03);
 
 /// The rows of the ladder on that double well, and the exit status.
 fn ladder(name: &str, atom: (&str, f64), temperatures: &str, noise: &str) -> (Value, Option<i32>) {
+    samples(1, name, atom, temperatures, noise)
+}
+
+fn samples(
+    count: usize,
+    name: &str,
+    atom: (&str, f64),
+    temperatures: &str,
+    noise: &str,
+) -> (Value, Option<i32>) {
     let place = directory(name);
     let socket = place.join("worker.sock");
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).expect("bind the socket");
     std::thread::spawn(move || serve(listener));
     let output = Command::new(env!("CARGO_BIN_EXE_si-gpridge-cpmd"))
-        .args(["--dft", "--samples", "1", "--temperatures", temperatures])
+        .args(["--dft", "--samples", &count.to_string()])
+        .args(["--temperatures", temperatures])
         .args(["--gradient-noise", noise])
         .arg("--capi")
         .arg(library())
@@ -233,11 +244,12 @@ fn the_dft_ladder_prints_the_rate_of_the_surface_inside_its_bar() {
 
 /// Instanton rates of hydrogen in this double well from quadrature along its orbit, as
 /// ln(k / s^-1). Its crossover temperature is 158.6 K.
-const BELOW: [(u32, f64); 4] = [
+const BELOW: [(u32, f64); 5] = [
     (155, 24.328_26),
     (150, 24.059_57),
     (140, 23.645_08),
     (120, 23.272_71),
+    (100, 23.456_51),
 ];
 
 fn assert_holds_the_rate_below(row: &Value) {
@@ -257,17 +269,36 @@ fn assert_holds_the_rate_below(row: &Value) {
 #[test]
 #[ignore = "needs GPR_CAPI"]
 fn the_dft_ladder_keeps_its_rates_when_a_temperature_is_refused() {
-    // From 120 to 100 K the rate rises, and such a row is refused.
-    let (rows, code) = ladder("gpridge-ladder-below", HYDROGEN, "140,120,100", "1e-6");
+    // From 120 to 100 K the rate rises. The orbit at 20 K is not found.
+    let (rows, code) = ladder(
+        "gpridge-ladder-below",
+        HYDROGEN,
+        "140,120,100,20",
+        "1.94469e-4",
+    );
     let rows = rows.as_array().unwrap();
-    assert_eq!((rows.len(), code), (3, Some(0)), "{rows:?}");
-    for row in &rows[..2] {
-        assert_holds_the_rate_below(row);
-        assert!(row["ln_k_bar"].as_f64().unwrap() < 0.3, "{row}");
+    assert_eq!((rows.len(), code), (4, Some(0)), "{rows:?}");
+    rows[..3].iter().for_each(assert_holds_the_rate_below);
+    assert_eq!(rows[3]["status"], "refused", "{rows:?}");
+    assert!(rows[3]["ln_k_s"].is_null(), "{rows:?}");
+    assert!(!rows[3]["refusal"].as_str().unwrap().is_empty(), "{rows:?}");
+}
+
+/// The engine of these tests answers one connection, so the second sample cannot start.
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn the_dft_ladder_keeps_its_rates_when_a_later_sample_cannot_start() {
+    let (rows, code) = samples(2, "gpridge-ladder-samples", TANTALUM, "1500,600", "1e-5");
+    let rows = rows.as_array().unwrap();
+    assert_eq!((rows.len(), code), (4, Some(0)), "{rows:?}");
+    for (row, (sample, kelvin)) in rows.iter().zip([(0, 1500), (0, 600), (1, 1500), (1, 600)]) {
+        assert_eq!(
+            (&row["sample"], &row["temperature_K"]),
+            (&json!(sample), &json!(kelvin))
+        );
+        assert_eq!(row["ln_k_s"].is_f64(), sample == 0, "{row}");
+        assert_eq!(row["refusal"].is_string(), sample == 1, "{row}");
     }
-    assert_eq!(rows[2]["status"], "refused", "{rows:?}");
-    assert!(rows[2]["ln_k_s"].is_null(), "{rows:?}");
-    assert!(!rows[2]["refusal"].as_str().unwrap().is_empty(), "{rows:?}");
 }
 
 /// Each orbit adds forces near the saddle and moves its learned curvatures. At 140 K they

@@ -1368,7 +1368,8 @@ pub enum SiError {
         bar: f64,
     },
     /// A colder instanton stage produced a higher rate than the warmer instanton stage
-    /// under the empirical Ta-route monotonicity policy.
+    /// under the empirical Ta-route monotonicity policy. Nothing returns it any more: the
+    /// ladder prints such a row and names the rise in its warning.
     NonMonotonicInstantonRate {
         temperature_k: f64,
         ln_k_s: f64,

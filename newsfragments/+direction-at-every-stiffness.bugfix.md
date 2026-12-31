@@ -7,3 +7,6 @@ integral gets it, and the size of the other one is in the bar. The new fields
 `second_ratio`, `other_shift` and `integrates_second` of `soft_direction` say so.
 A direction that turns like an internal rotation is not integrated, and such a row is
 mostly `uncertain`. The fields `turns` and `other_turns` say so. Most rows take more calls of the surface.
+Where the integral moves the rate by so much that the size of the orbit changes with it,
+the bar has that beside the uniform rate too. Very steep walls had `ok` rates outside
+their bar without it.

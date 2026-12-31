@@ -50,7 +50,8 @@ pub struct SoftDirection {
     /// What the bar of the row has for the direction.
     pub bar: Option<f64>,
     /// Part of `bar` for what the motion along the direction does to the size of the
-    /// orbit. Only without the uniform rate, whose bar has it already.
+    /// orbit. The bar of the uniform rate has that of a harmonic motion already. Beside
+    /// it this is only what the integral adds beyond a quarter of the shift.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub back_action: Option<f64>,
     /// Whether `recommended` holds the integral.
@@ -258,6 +259,21 @@ fn back_action(row: &RateRecord, over: f64, shift: f64) -> Option<f64> {
     Some(across * across / (4.0 * drop * over)).filter(|size| size.is_finite())
 }
 
+/// What the integral adds to `h²/4A` beside a uniform rate, beyond the `covered` part of
+/// the bar. Beside a steep wall a shift of 15 in `ln κ` adds 11. The size of the push for
+/// a harmonic motion is in the bar of the uniform rate.
+fn grown_push(row: &RateRecord, over: f64, shift: f64, covered: f64) -> Option<f64> {
+    let grown = match row.uniform.as_ref().and_then(|uniform| uniform.orbit) {
+        Some([across, a]) => {
+            // `ln κ` has `h` times `β/β_c - 1`.
+            let more = shift / (over - 1.0);
+            more * (2.0 * across + more) / (4.0 * a)
+        }
+        None => back_action(row, over, shift)?,
+    };
+    Some(grown - covered).filter(|beyond| *beyond > 0.0)
+}
+
 fn which(found: &Along) -> &'static str {
     if found.of_next {
         "a direction across the orbit that is nearly as soft as the softest one"
@@ -283,11 +299,17 @@ fn integrate(row: &mut RateRecord, own: &mut SoftDirection, found: &Along) {
     );
     let best = match row.recommended.take() {
         Some(best) => {
-            let _ = write!(
-                reason,
-                ". The bar has {bar:.2} for that. The rate that it moves: {}",
-                best.reason
-            );
+            own.back_action =
+                grown_push(row, found.over, shift.whole, OF_INTEGRATED * shift.size());
+            bar += own.back_action.unwrap_or(0.0);
+            let _ = write!(reason, ". The bar has {bar:.2} for that");
+            if let Some(back) = own.back_action {
+                let _ = write!(
+                    reason,
+                    ". Of this, {back:.2} is for what the motion does to the size of the orbit"
+                );
+            }
+            let _ = write!(reason, ". The rate that it moves: {}", best.reason);
             Recommendation {
                 formula: match best.formula {
                     Formula::Uniform => Formula::UniformDirectionIntegrated,
@@ -533,6 +555,36 @@ mod tests {
         assert!(near(alone.stopping_bar.total, OWN));
         let given = crossover::best(&alone).expect("a rate");
         assert!(near(Some(given.ln_kappa), PLAIN - 0.2) && near(given.numerical, OWN + 0.03));
+    }
+
+    #[test]
+    fn beside_a_uniform_rate_the_bar_has_what_a_large_shift_adds_to_the_size_of_the_orbit() {
+        // With `h = 1`, `A = 6` and `β` half above that of the crossover, shifts of -2
+        // and -6 make `h` -3 and -11. That adds 1/3 and 5 to `h²/4A`.
+        for (shift, added, status) in [(-2.0, None, "ok"), (-6.0, Some(5.0 - 1.5), UNCERTAIN)] {
+            let mut row = with(found(false, 0.0, 0.0), Some(0.4));
+            row.uniform = Some(crossover::UniformSummary {
+                temperature_ratio: 0.5,
+                ln_kappa: Some(11.5),
+                orbit: Some([1.0, 6.0]),
+                ..Default::default()
+            });
+            let found = Along {
+                error: Some(0.0),
+                over: 1.5,
+                ..self::found(true, shift, shift)
+            };
+            row.soft_direction = SoftDirection::new(Ok(Some(found)), UniformCalls::default(), true);
+            apply(&mut row);
+            crossover::mark_wide_bars(std::slice::from_mut(&mut row));
+            let own = row.soft_direction.as_ref().expect("the direction");
+            assert_eq!(own.back_action, added, "{shift}");
+            let best = row.recommended.as_ref().expect("a rate");
+            let part = 0.25 * f64::abs(shift) + 0.02 + added.unwrap_or(0.0);
+            assert!(near(best.bar, 0.4 + part), "{:?}", best.bar);
+            assert_eq!(best.reason.contains("size of the orbit"), added.is_some());
+            assert_eq!(row.status, status, "{shift}");
+        }
     }
 
     #[test]

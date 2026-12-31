@@ -161,6 +161,9 @@ pub struct UniformSummary {
     /// The orbit of the row, where it has one.
     #[serde(skip)]
     pub own: Option<OwnOrbit>,
+    /// [`CrossoverRate::orbit`] of the rate.
+    #[serde(skip)]
+    pub orbit: Option<[f64; 2]>,
     /// Whether the rate comes from the orbits of the crossover and not from the
     /// orbit of the row alone.
     #[serde(skip)]
@@ -843,6 +846,7 @@ fn apply(
             }
             summary.ln_kappa = Some(rate.ln_kappa);
             summary.zero_point_push = Some(rate.zero_point_push);
+            summary.orbit = Some(rate.orbit);
             summary.bar = UniformBar {
                 total: Some(rate.bar.total()),
                 next_order: Some(rate.bar.next_order),
@@ -1965,6 +1969,7 @@ pub(in crate::workflow) mod tests {
                 bar,
                 zero_point_push: 0.0,
                 neighbours_plain: None,
+                orbit: [0.0, 8.0],
             };
             recommend(&row(-21.75, 0.0), &rate, 3.0)
         };

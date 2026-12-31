@@ -18,11 +18,13 @@ const COSINE: f64 = -0.2;
 /// is a line in the difference and a parabola in the sum. The bend is the same in both.
 ///
 /// The exact `ln k` is that of the levels of both stretches: the reactant on a grid, the product as
-/// Airy functions times oscillators. It is the same to 1e-9 on grids of 5720 and 10384 points, and
-/// was computed without the code of this crate.
+/// Airy functions times oscillators. Rotation and bend are a weight `(a b)^2 u / sinh u` of the
+/// bond lengths `a` and `b`, with `u` half of the quantum of the bend at these lengths over `k T`.
+/// Without them it is 16.1307. It is the same to 1e-9 on grids of 5720 and 10384 points, and was
+/// computed without the code of this crate.
 #[test]
 fn a_flat_stretch_is_in_the_error() {
-    let exact = 16.130_669_5;
+    let exact = 16.173_164_2;
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("flat-well");
     std::fs::create_dir_all(&folder).expect("create the directory");
     let library = folder.join("two-stretches.so");
@@ -110,6 +112,6 @@ fn a_flat_stretch_is_in_the_error() {
     };
     let [off, error] = [number("ln_rate") - exact, number("ln_rate_error")];
     assert_eq!(row["status"], "ok", "{row:#}");
-    assert!((off - 0.269).abs() < 0.01, "{off}");
+    assert!((off - 0.227).abs() < 0.01, "{off}");
     assert!(off < error && error < 0.4, "{off} {error}");
 }

@@ -10122,7 +10122,7 @@ mod tests {
     /// A bond of oxygen with engines. `at` has the energy, the slope and the curvature of the
     /// reactant or the product at a length, and the two lengths are those of the minimum and of the
     /// crossing point.
-    fn bond_with_engines(
+    pub(super) fn bond_with_engines(
         masses: [f64; 2],
         [rest, bond]: [f64; 2],
         at: impl Fn(f64, bool) -> [f64; 3] + Copy + Send + 'static,

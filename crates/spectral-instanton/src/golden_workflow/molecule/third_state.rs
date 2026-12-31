@@ -4,7 +4,7 @@
 //! factor. That comes from the integral over the times on the bridge, over the same without the
 //! bridge, see [`super::bridge_factor`].
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::time::Instant;
 
 use rgsafemath_core::{exp_certified, ln_certified};
@@ -23,6 +23,7 @@ use crate::golden_workflow::bridge::{
     coupling_order, next_order, BridgeErrors, BridgeRecord, BridgeSummary, BridgeSurfaceConfig,
     Mechanisms, ABOVE_MOLECULE,
 };
+use crate::golden_workflow::bond::level_rates::ProductLimit;
 use crate::golden_workflow::{INVERSE_CM, KCAL_MOL};
 use crate::units::KB_HARTREE;
 use crate::workflow::FOUR_CALL_STEP_BOHR;
@@ -40,6 +41,8 @@ pub(in crate::golden_workflow) struct BridgedMolecule {
     engine: Option<RefCell<EngineGate>>,
     /// Of the bridge to the reactant and to the product.
     couplings: [f64; 2],
+    /// Where the bridge of two atoms lets their bond go, once a row asked for it.
+    limit: OnceCell<Option<ProductLimit>>,
 }
 
 impl BridgedMolecule {
@@ -98,6 +101,7 @@ impl BridgedMolecule {
             bridge,
             engine: own_engine,
             couplings: couplings.map(f64::abs),
+            limit: OnceCell::new(),
         })
     }
 
@@ -136,6 +140,46 @@ impl BridgedMolecule {
         let masses = coordinate_masses(&self.molecule.masses_amu);
         all.push((self.bridge.hessian.clone(), masses));
         all
+    }
+
+    /// What a row of two atoms says of a step whose last state holds their bond at the energy of
+    /// its hop. A step without a rate in the row has nothing to say.
+    fn bound_steps(&self, found: &AtKind) -> Option<String> {
+        let [first, second] = found.steps.map(|step| step.is_some());
+        let has_both = first && second && found.second_unknown.is_none();
+        let below = |limit: Option<ProductLimit>, hop: Option<f64>| {
+            Some(limit?.energy - hop?).filter(|below| *below > 0.0)
+        };
+        let bridge = || {
+            let limit = || self.molecule.limit_of(self.engine.as_ref()?);
+            *self.limit.get_or_init(limit)
+        };
+        let held = [
+            first.then(|| below(bridge(), found.hops[0])).flatten(),
+            has_both
+                .then(|| below(self.molecule.product_limit(), found.hops[1]))
+                .flatten(),
+        ];
+        let rates = match held {
+            [None, None] => return None,
+            [Some(_), _] if has_both => "first_step_rate_per_s and two_step_rate_per_s hold",
+            [Some(_), _] => "first_step_rate_per_s holds",
+            [None, Some(_)] => "two_step_rate_per_s holds",
+        };
+        let names = [("bridge", "first"), ("product", "second")];
+        let places = names.iter().zip(held).filter_map(|((state, step), below)| {
+            let place = format!("the {state} holds the bond at the energy of the {step} step");
+            below.map(|below| match below.is_finite() {
+                true => format!("{place}, {:.1} kcal/mol below its limit", below / KCAL_MOL),
+                false => place,
+            })
+        });
+        let places: Vec<String> = places.collect();
+        Some(format!(
+            "{}. Without a width the rate between bound levels is not defined, so {rates} only for \
+             an average over them",
+            places.join(", and ")
+        ))
     }
 
     pub fn thermal_row(&self, temperature: f64) -> BridgeRecord {
@@ -309,6 +353,7 @@ impl BridgedMolecule {
             reasons,
             notes: (all.first().and_then(|one| one.note).into_iter())
                 .map(String::from)
+                .chain(all.first().and_then(|one| self.bound_steps(one)))
                 .chain(choice.map(|orders| orders.warning()))
                 .collect(),
             above: ABOVE_MOLECULE,
@@ -324,8 +369,8 @@ impl BridgedMolecule {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        bond_with_a_bound_product, in_opposite_orders, lose_the_noise, one_is_linear, pyramid,
-        steep_pyramid, LIGHT,
+        bond_with_a_bound_product, bond_with_engines, in_opposite_orders, lose_the_noise,
+        one_is_linear, pyramid, steep_pyramid, LIGHT,
     };
     use super::*;
     use crate::golden_workflow::bridge::csv_cells;
@@ -339,6 +384,7 @@ mod tests {
             bridge,
             engine: None,
             couplings: [1e-3, 1e-3],
+            limit: OnceCell::new(),
         }
     }
 
@@ -413,6 +459,99 @@ mod tests {
             warning.contains("the product holds the bond at"),
             "{warning}"
         );
+    }
+
+    /// A bond of 1.83 bohr with a bridge, each state on an engine. A Morse curve has its lowest
+    /// energy, depth, range and length.
+    fn bonds_over_a_bridge(product: [f64; 4], bridge: [f64; 4]) -> BridgedMolecule {
+        let morse = |[low, deep, wide, rest]: [f64; 4], r: f64| {
+            let part = (-wide * (r - rest)).exp();
+            let slope = 2.0 * deep * wide * part * (1.0 - part);
+            let curvature = 2.0 * deep * wide * wide * part * (2.0 * part - 1.0);
+            [low + deep * (1.0 - part).powi(2), slope, curvature]
+        };
+        let reactant = [0.0, 0.17, 1.2, 1.83];
+        let gap = |r: f64| morse(product, r)[0] - morse(reactant, r)[0];
+        let mut ends = [1.83, 3.0];
+        for _ in 0..60 {
+            let middle = 0.5 * (ends[0] + ends[1]);
+            ends[usize::from(gap(middle) < 0.0)] = middle;
+        }
+        let bond = [1.83, ends[0]];
+        let masses = [15.994_914_62, 1.007_825_03];
+        let of = |last: [f64; 4]| {
+            bond_with_engines(masses, bond, move |r, is_product| {
+                morse(if is_product { last } else { reactant }, r)
+            })
+        };
+        // The second state of another molecule is the bridge.
+        let mut other = of(bridge);
+        let bridge = other.crossed[1].clone();
+        let engine = other.engines.take().map(|engines| {
+            let [_, engine] = engines.states;
+            engine
+        });
+        BridgedMolecule {
+            molecule: of(product),
+            bridge,
+            engine,
+            couplings: [1e-4, 1e-4],
+            limit: OnceCell::new(),
+        }
+    }
+
+    #[test]
+    fn a_step_into_bound_levels_is_named() {
+        let bound = [[-0.02, 0.15, 1.2, 2.7], [0.03, 0.15, 1.2, 2.3]];
+        // Walls that fall to their limit.
+        let [product, near, far] =
+            [[-0.02, 4.0], [-0.02, 3.4], [0.01, 4.2]].map(|[low, rest]| [low, 0.002, 1.2, rest]);
+        let first = "the bridge holds the bond at the energy of the first step, ";
+        let second = "the product holds the bond at the energy of the second step, ";
+        for (states, named, end) in [
+            (
+                bound,
+                [true, true],
+                "so first_step_rate_per_s and two_step_rate_per_s hold only for an average",
+            ),
+            (
+                [product, bound[1]],
+                [true, false],
+                "so first_step_rate_per_s and two_step_rate_per_s hold only for an average",
+            ),
+            (
+                [bound[0], near],
+                [false, true],
+                "so two_step_rate_per_s holds only for an average",
+            ),
+            ([product, far], [false, false], ""),
+        ] {
+            let row = bonds_over_a_bridge(states[0], states[1]).thermal_row(500.0);
+            assert!(row.first_step_rate_per_s.is_some(), "{row:?}");
+            assert_eq!(
+                row.two_step_rate_per_s.is_some(),
+                named != [false, false],
+                "{row:?}"
+            );
+            let warning = row.warning.unwrap();
+            let found = [first, second].map(|text| warning.contains(text));
+            assert_eq!(found, named, "{warning}");
+            assert!(warning.contains(end), "{warning}");
+        }
+    }
+
+    /// The product holds the bond, but the second step is not known.
+    #[test]
+    fn a_step_without_a_rate_is_not_named() {
+        let three = bonds_over_a_bridge([-0.02, 0.15, 1.2, 2.7], [0.01, 0.002, 1.2, 4.2]);
+        let row = three.thermal_row(500.0);
+        assert_eq!(row.two_step_rate_per_s, None);
+        let warning = row.warning.unwrap();
+        assert!(
+            warning.contains("the second step from the bridge is not known"),
+            "{warning}"
+        );
+        assert!(!warning.contains("of the second step"), "{warning}");
     }
 
     #[test]

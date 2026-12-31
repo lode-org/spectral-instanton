@@ -395,24 +395,29 @@ impl Molecule {
     }
 
     /// Energy of the lowest level of two atoms on their quadratic surface.
-    fn lowest_of_bond(&self) -> f64 {
+    pub(super) fn lowest_of_bond(&self) -> f64 {
         0.5 * self.frequencies[0]
     }
 
     /// Where the product of two atoms on engines lets their bond go. `None` when it is not known.
     pub(super) fn product_limit(&self) -> Option<ProductLimit> {
+        let engines = self.engines.as_ref()?;
+        let limit = || self.limit_of(&engines.states[1]);
+        *engines.limit.get_or_init(limit)
+    }
+
+    /// The same for the state of this engine.
+    pub(super) fn limit_of(&self, engine: &RefCell<EngineGate>) -> Option<ProductLimit> {
         let engines = self.engines.as_ref().filter(|_| self.modes() == 1)?;
-        *engines.limit.get_or_init(|| {
-            let channels = self.channels(Rotation::Without).ok()?;
-            let channel = channels.first()?;
-            let along = channel.displacement(&[1.0]);
-            let mut product = |distance: f64| {
-                let geometry = channel.geometry(&[distance]);
-                let (value, slope) = engines.states[1].borrow_mut().one(&geometry).ok()?;
-                Some([value - engines.zero, exact_dot_f64(&slope, &along)])
-            };
-            ProductLimit::find(&mut product, self.frequencies[0], channel.bond_turning())
-        })
+        let channels = self.channels(Rotation::Without).ok()?;
+        let channel = channels.first()?;
+        let along = channel.displacement(&[1.0]);
+        let mut state = |distance: f64| {
+            let geometry = channel.geometry(&[distance]);
+            let (value, slope) = engine.borrow_mut().one(&geometry).ok()?;
+            Some([value - engines.zero, exact_dot_f64(&slope, &along)])
+        };
+        ProductLimit::find(&mut state, self.frequencies[0], channel.bond_turning())
     }
 
     /// Whether a level of the reactant is below the limit of the product.

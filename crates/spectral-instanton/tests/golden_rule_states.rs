@@ -2505,7 +2505,8 @@ fn an_instanton_in_the_rate_is_checked_on_the_line() {
 
 /// The product has a well behind the crossing and is open only behind a barrier. The levels do not get
 /// there, and at 150 K no instanton says so. The exact rate, from the flux of outgoing waves in both
-/// coordinates, is 3.786e-16 per second, and that of the levels is 3.7e-26.
+/// coordinates, is 3.786e-16 per second, and that of the levels is 3.7e-26. The row has the exact one
+/// unless the outgoing waves are switched off.
 #[test]
 fn the_levels_of_a_product_that_a_barrier_closes_have_no_known_error() {
     let model = Model {
@@ -2528,7 +2529,15 @@ fn the_levels_of_a_product_that_a_barrier_closes_have_no_known_error() {
     both.product
         .push(json!({ "coefficient": 0.01, "powers": { "x": 1, "y": 2 } }));
     let masses = [1.399_869_622_360_485_6, 2.0];
-    let row = &both.run("levels-behind-a-barrier", &masses, &[150.0])["results"][0];
+    let config = states("levels-behind-a-barrier", &both.file(), &masses, &[150.0]);
+    let first = |config: &Path| report(&golden_rule(config, &[]))["results"][0].clone();
+    let row = first(&config);
+    assert_eq!(row["status"], "ok", "{row}");
+    let away = (number(&row, "rate_per_s") / 3.786e-16).ln();
+    assert!(away.abs() < number(&row, "ln_rate_error"), "{away} {row}");
+
+    without_outgoing_waves(&config);
+    let row = first(&config);
     assert_eq!(row["status"], "approximate", "{row}");
     assert_eq!(
         row["coupled_levels"]["instanton_status"], "refused",
@@ -2598,10 +2607,10 @@ fn a_crossing_below_that_of_the_file_is_named() {
     }
 }
 
-/// Rounding leaves a coupling of 0 or of 1e-26 at the hop, and neither is a rate. The levels have
-/// the coupling at every place.
+/// Rounding leaves a coupling of 0 or of 1e-26 at the hop, and neither is a rate. The outgoing waves
+/// have the coupling at every place.
 #[test]
-fn a_coupling_that_vanishes_at_the_crossing_has_the_rate_of_the_levels() {
+fn a_coupling_that_vanishes_at_the_crossing_has_the_exact_rate() {
     for power in [1, 2] {
         let mut model = Model::shipped();
         model.coordinates = json!(["x", "y"]);
@@ -2626,13 +2635,10 @@ fn a_coupling_that_vanishes_at_the_crossing_has_the_rate_of_the_levels() {
 }
 
 fn has_no_coupling_at_the_hop(row: &Value) {
-    let beside = &row["coupled_levels"];
-    assert!(beside["ln_instanton_rate"].is_null(), "{row}");
-    names_the_width(&beside["instanton_refusal"]);
-}
-
-fn names_the_width(refusal: &Value) {
-    let reason = refusal["reason"].as_str().unwrap();
+    assert_eq!(row["known_rate"]["source"], "outgoing-waves", "{row}");
+    let instanton = &row["known_rate"]["instanton"];
+    assert!(instanton["ln_rate"].is_null(), "{row}");
+    let reason = instanton["refusal"]["reason"].as_str().unwrap();
     assert!(
         reason.contains("over the width of the reactant"),
         "{reason}"
@@ -2663,12 +2669,11 @@ fn exact_rate_beside_a_line(stiffness: f64, mass: f64, temperature: f64) -> f64 
 }
 
 /// The coupling is zero in a plane that is tilted against the coordinates. Rounding then leaves
-/// exactly zero on one mesh and 1e-19 on another one, which is no change of the path. The colder
-/// row has the rate of the levels, and the other one keeps the refusal, as its correlation function
-/// comes back.
+/// exactly zero on one mesh and 1e-19 on another one, which is no change of the path. The instanton
+/// is refused for the coupling then, and the row has the exact rate.
 #[test]
-fn a_coupling_that_vanishes_in_a_tilted_plane_is_refused_for_the_coupling() {
-    let exact = exact_rate_beside_a_line(0.13, 12.0, 300.0).ln();
+fn a_coupling_that_vanishes_in_a_tilted_plane_has_the_exact_rate() {
+    let exact = [600.0, 300.0].map(|own| exact_rate_beside_a_line(0.13, 12.0, own).ln());
     let mixed = |coefficient: f64| json!({"coefficient": coefficient, "powers": {"x": 1, "y": 1}});
     for tilt in [0.0457_f64, 0.0971, 0.2513, 0.3027] {
         let (sin, cos) = tilt.sin_cos();
@@ -2713,15 +2718,11 @@ fn a_coupling_that_vanishes_in_a_tilted_plane_is_refused_for_the_coupling() {
             &[600.0, 300.0],
         );
         let report = report(&golden_rule(&config, &[]));
-        let [warm, cold] = [0, 1].map(|row| &report["results"][row]);
-        assert!(warm["ln_rate"].is_null(), "{warm}");
-        names_the_width(&warm["refusal"]);
-        has_no_coupling_at_the_hop(cold);
-        let away = number(cold, "ln_rate") - exact;
-        assert!(
-            away.abs() < number(cold, "ln_rate_error"),
-            "{exact}: {cold}"
-        );
+        for (row, exact) in report["results"].as_array().unwrap().iter().zip(exact) {
+            has_no_coupling_at_the_hop(row);
+            let away = number(row, "ln_rate") - exact;
+            assert!(away.abs() < number(row, "ln_rate_error"), "{exact}: {row}");
+        }
     }
 }
 
@@ -2970,14 +2971,18 @@ fn an_open_product_that_sends_a_part_back_has_the_exact_rate() {
     assert!(row["outgoing_waves"]["refusal"].is_null(), "{row}");
 }
 
+fn without_outgoing_waves(config: &Path) {
+    let text = std::fs::read_to_string(config).unwrap();
+    let text = text.replace("[model.states]", "outgoing_waves = false\n[model.states]");
+    std::fs::write(config, text).unwrap();
+}
+
 /// Without the outgoing waves the row has the instanton, and says what nothing has looked at.
 #[test]
 fn outgoing_waves_can_be_switched_off() {
     let model = open_behind_a_well();
     let config = states("waves-off", &model.file(), &MASSES_BEHIND_A_WELL, &[300.0]);
-    let text = std::fs::read_to_string(&config).unwrap();
-    let text = text.replace("[model.states]", "outgoing_waves = false\n[model.states]");
-    std::fs::write(&config, text).unwrap();
+    without_outgoing_waves(&config);
     let row = &report(&golden_rule(&config, &[]))["results"][0];
     assert!(row["known_rate"].is_null(), "{row}");
     assert!(row["outgoing_waves"].is_null(), "{row}");

@@ -1078,6 +1078,8 @@ fn the_error_at_a_fixed_energy_holds_what_the_instanton_misses() {
             r#"
 schema_version = 1
 energies_kcal_mol = [18.455777288065146]
+[system]
+name = "heavy"
 [model]
 kind = "molecule"
 rotation = true

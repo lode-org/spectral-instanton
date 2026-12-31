@@ -282,7 +282,7 @@ fn takes(row: &RateRecord) -> bool {
         .is_some_and(|best| matches!(best.formula, Formula::Plain | Formula::FromReactantLevel))
 }
 
-fn apply(row: &mut RateRecord) {
+pub(super) fn apply(row: &mut RateRecord) {
     if !takes(row) {
         return;
     }

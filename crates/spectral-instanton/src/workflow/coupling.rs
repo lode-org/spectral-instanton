@@ -26,7 +26,7 @@ use serde::Serialize;
 
 use super::anharmonic::Rigid;
 use super::crossover::{self, counted, Formula, UniformCalls};
-use super::turn;
+use super::{soft_motion, turn};
 use super::{
     effective_temperature, row_is_refused, RateRecord, SurfaceSnapshot, WorkflowCommand,
     WorkflowConfig, WorkflowReport, UNCERTAIN,
@@ -278,7 +278,8 @@ pub(super) fn measure<P: Pes>(
                 out.whole_from = whole.map(|(_, from)| from);
             }
             // The part of the reactants comes later and can still make a large one small.
-            let open = out.harmonic_turn.is_some() && config.anharmonic.is_some();
+            // So does the integral over the soft motion, which takes the turn out of the bar.
+            let open = out.harmonic_turn.is_some();
             let small = open || out.first().is_some_and(|first| size(first) <= LARGEST);
             if can_be_ok(config, row) && small && out.whole_from != Some(CROSSOVER) {
                 let known = (&sum, &mut along);
@@ -328,9 +329,26 @@ pub(super) fn charge(report: &mut WorkflowReport) {
         if report.command == WorkflowCommand::Rate {
             name_unmeasured(row);
         }
-        take_off_the_reactants(row);
-        widen(row);
-        mark(row);
+        settle(row);
+    }
+}
+
+fn settle(row: &mut RateRecord) {
+    leave_to_the_soft_motion(row);
+    take_off_the_reactants(row);
+    widen(row);
+    mark(row);
+}
+
+/// A rate that is integrated over the soft motion has the turn in it. The whole first order
+/// would count it a second time.
+fn leave_to_the_soft_motion(row: &mut RateRecord) {
+    if !soft_motion::moved(row) {
+        return;
+    }
+    if let Some(summary) = (row.path_coupling.as_mut()).filter(|own| own.harmonic_turn.is_some()) {
+        summary.harmonic_turn = None;
+        (summary.whole, summary.whole_numerical, summary.whole_from) = (None, None, None);
     }
 }
 
@@ -1042,6 +1060,34 @@ mod tests {
         });
         known.anharmonic = Some(own);
         assert_eq!(marked(known), ("ok", None));
+    }
+
+    #[test]
+    fn a_turn_that_the_soft_motion_integrates_counts_once() {
+        let after = |change: Option<f64>| {
+            let mut row = with_harmonic_turn(Some(0.52));
+            row.soft_motion = Some(super::super::SoftMotionSummary {
+                frequency_cm1: 442.0,
+                next_frequency_cm1: Some(1259.0),
+                change,
+                other_vibrations: change.map(|_| 0.1),
+                refusal: change.is_none().then(|| "the way breaks off".to_string()),
+                ..super::super::SoftMotionSummary::default()
+            });
+            let before = row.recommended.as_ref().and_then(|best| best.bar);
+            soft_motion::apply(&mut row);
+            settle(&mut row);
+            let after = row.recommended.as_ref().and_then(|best| best.bar);
+            let added = after.expect("a bar") - before.expect("a bar");
+            (added, row.status)
+        };
+        // A tenth of the change and the first order of the other vibrations.
+        let (added, status) = after(Some(-0.3));
+        assert!((added - 0.13).abs() < 0.02, "{added}");
+        assert_eq!(status, "ok");
+        let (added, status) = after(None);
+        assert!((added - 0.52).abs() < 0.02, "{added}");
+        assert_eq!(status, UNCERTAIN);
     }
 
     #[test]

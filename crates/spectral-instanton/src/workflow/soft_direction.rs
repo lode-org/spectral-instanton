@@ -73,7 +73,7 @@ pub struct SoftDirection {
     /// The size of the other soft vibrations of the saddle beside the integral.
     #[serde(skip)]
     others: Option<Result<f64, String>>,
-    /// One of them has no size, also not from energies.
+    /// One of them has no size.
     #[serde(skip)]
     unheld: bool,
     /// The key of the input keeps the direction from being integrated.
@@ -244,15 +244,16 @@ fn is_harmonic(row: &RateRecord) -> bool {
 }
 
 /// Measure what the vibrations of the saddle beside an integrated direction do, for the
-/// bar of a plain rate. A uniform rate has its own part for them, so there no vibration
-/// is measured with energies.
+/// bar of a plain rate. A uniform rate has its own part for them.
 pub(super) fn measure_others<P: Pes>(
     row: &mut RateRecord,
     loose: Option<&Result<LooseModes, String>>,
     (pes, system): (&mut P, &ColdSystem<'_>),
     beta: f64,
 ) {
-    let uniform = (row.recommended.as_ref()).is_some_and(|best| best.formula == Formula::Uniform);
+    if (row.recommended.as_ref()).is_some_and(|best| best.formula == Formula::Uniform) {
+        return;
+    }
     let drop = row.components.action.map(|action| -action);
     let Some(own) = &mut row.soft_direction else {
         return;
@@ -261,11 +262,6 @@ pub(super) fn measure_others<P: Pes>(
     let slope = found.and_then(|found| found.gradient.as_ref());
     own.others = loose.zip(slope).map(|(loose, slope)| {
         let loose = loose.as_ref().map_err(String::clone)?;
-        if uniform {
-            return loose
-                .larger(&|loose| loose.size_beside(beta, slope, drop))
-                .map_err(|error| error.to_string());
-        }
         let found = loose.measured_beside(pes, system, beta, slope, drop);
         own.unheld = matches!(found, Err(Missing::Size(_)));
         found.map_err(|(Missing::Size(why) | Missing::Other(why))| why)

@@ -25,6 +25,8 @@ struct Molecule<'a> {
     product: [f64; 25],
     minimum: [f64; 2],
     crossing: [f64; 2],
+    /// In 1/cm.
+    bend: f64,
 }
 
 fn engine() -> &'static str {
@@ -54,7 +56,7 @@ fn row(molecule: &Molecule) -> Value {
     let [end, middle] = [MASSES[0], MASSES[1]].map(|mass| 1.0 / (mass * ELECTRON_MASSES));
     let along = (end + middle * (1.0 - COSINE)).sqrt().recip();
     let both = (end + middle * (1.0 + COSINE)).sqrt().recip();
-    let bend = (450.0 * WAVENUMBER).powi(2) * LENGTH * LENGTH
+    let bend = (molecule.bend * WAVENUMBER).powi(2) * LENGTH * LENGTH
         / (2.0 * (1.0 - COSINE * COSINE) * (end + middle - middle * COSINE));
     let start = both * LENGTH * std::f64::consts::SQRT_2;
     for (file, numbers) in [
@@ -149,6 +151,7 @@ fn a_flat_stretch_is_in_the_error() {
         product,
         minimum: [0.0; 2],
         crossing: [seam, 0.0],
+        bend: 450.0,
     });
     let [off, error] = [
         number(&row, "ln_rate") - exact,
@@ -196,6 +199,7 @@ fn two_wells_with_one_crossing_have_the_first_order_in_the_rate() {
             product,
             minimum: [apart.sqrt(), 0.0],
             crossing: [0.0, seam],
+            bend: 450.0,
         });
         assert_eq!(row["channels"][0]["wells_at_a_crossing"], 2, "{row:#}");
         let [off, error] = [
@@ -210,4 +214,45 @@ fn two_wells_with_one_crossing_have_the_first_order_in_the_rate() {
         let ratio = number(&row, "rate_per_s") / number(&row, "classical_rate_per_s");
         assert!((ratio - tunnelling).abs() < 0.01, "{ratio}");
     }
+}
+
+/// Harmonic stretches and a soft bend, which is the same in both states. In straight steps the
+/// bend also has the pull on the bonds. This is far more than its own curvature and another amount
+/// in each state, and the instanton of those surfaces is 1.65 times their integral over the time.
+///
+/// The exact `ln k` is that of the levels of the oscillator and of the Airy functions, with the
+/// mean of `(r1 r2)^2` over the levels for the rotation and the bend.
+#[test]
+fn a_soft_bend_is_compared_without_the_pull_on_its_bonds() {
+    let exact = 12.603_1;
+    let thermal = HARTREE_PER_KELVIN * KELVIN;
+    let [slow, fast] = [400.0, 640.0].map(|w| w * WAVENUMBER);
+    let (height, share) = (8.0 * thermal, 0.2);
+    let seam = -(2.0 * height).sqrt() / slow;
+    let steep = -slow * slow * seam * (1.0 - share) / share;
+    let mut reactant = [0.0; 25];
+    reactant[10] = 0.5 * slow * slow;
+    reactant[2] = 0.5 * fast * fast;
+    let mut product = [0.0; 25];
+    product[0] = height - steep * seam;
+    product[5] = steep;
+    product[2] = 0.5 * fast * fast;
+
+    let row = row(&Molecule {
+        name: "soft-bend",
+        ends: ["O", "F"],
+        reactant,
+        product,
+        minimum: [0.0; 2],
+        crossing: [seam, 0.0],
+        bend: 25.0,
+    });
+    assert_eq!(row["status"], "ok", "{row:#}");
+    let ratio = number(&row, "harmonic_ratio_to_exact");
+    assert!((ratio - 1.0).abs() < 0.01, "{ratio}");
+    let [off, error] = [
+        (number(&row, "ln_rate") - exact).abs(),
+        number(&row, "ln_rate_error"),
+    ];
+    assert!(off < 0.06 && off < error && error < 0.35, "{off} {error}");
 }

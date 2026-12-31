@@ -10,6 +10,7 @@ mod bridge_factor;
 mod engine_line;
 pub(super) mod third_state;
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::f64::consts::PI;
@@ -46,7 +47,9 @@ use super::reach::{Around, ReachRecord, Vibrations};
 use super::shared_wells::{SharedWells, WayToImage};
 use super::three_atoms::{StateSum, ThreeAtoms};
 use super::turning::{turned_hessian, turned_vector, Frame, Turning};
-use super::valence::{self, curved_hessians, point_behind, vibrations_without_point, Behind, Doubted};
+use super::valence::{
+    self, curved_hessians, point_behind, vibrations_without_point, Behind, Doubted, Shape,
+};
 use super::wide_bend::{AngleForces, Bend};
 use super::{
     instanton, is_normal, joined, start_share, within, GoldenRecord, ThermalPaths,
@@ -451,6 +454,18 @@ impl Quadratic {
         let energy = self.energy - 0.5 * exact_dot_f64(&self.gradient, &shift);
         Some((shift.iter().map(|value| -value).collect(), energy))
     }
+}
+
+/// The energies, gradients and Hessians of both states.
+fn parts(surfaces: &[Quadratic; 2]) -> [(f64, &[f64], &[f64]); 2] {
+    surfaces.each_ref().map(|surface| {
+        let Quadratic {
+            energy,
+            gradient,
+            hessian,
+        } = surface;
+        (*energy, &gradient[..], &hessian[..])
+    })
 }
 
 /// Surface of an engine with its energies from `zero`.
@@ -6073,7 +6088,7 @@ impl<'a> Channel<'a> {
     /// another order or be missing.
     fn zero_point_shift(&self) -> Option<f64> {
         let Some(engines) = &self.molecule.engines else {
-            return self.quadratic_shift();
+            return self.quadratic_shift(&self.internal);
         };
         if !is_normal(start_share(self.normal().1)) {
             return None;
@@ -6112,11 +6127,11 @@ impl<'a> Channel<'a> {
     }
 
     /// [`Self::zero_point_shift`] of the quadratic surfaces.
-    fn quadratic_shift(&self) -> Option<f64> {
+    fn quadratic_shift(&self, surfaces: &[Quadratic; 2]) -> Option<f64> {
         if !is_normal(start_share(self.normal().1)) {
             return None;
         }
-        let states = self.internal.each_ref().map(|surface| {
+        let states = surfaces.each_ref().map(|surface| {
             let zero_point = 0.5 * exact_sum_f64(&surface.frequencies()?);
             Some([surface.bottom()?.1, zero_point])
         });
@@ -6128,8 +6143,12 @@ impl<'a> Channel<'a> {
     }
 
     /// The path of the quadratic surfaces with the product higher by `shift`.
-    fn raised_path(&self, shift: f64, beta: f64) -> Result<QuadraticPath, SiError> {
-        let [reactant, (energy, gradient, hessian)] = self.surfaces();
+    fn raised_path(
+        surfaces: &[Quadratic; 2],
+        shift: f64,
+        beta: f64,
+    ) -> Result<QuadraticPath, SiError> {
+        let [reactant, (energy, gradient, hessian)] = parts(surfaces);
         let product = (energy + shift, gradient, hessian);
         Correlation::new([reactant, product], beta)?.convergent_path()
     }
@@ -6167,18 +6186,18 @@ impl<'a> Channel<'a> {
     fn needed_shift(&self, beta: f64) -> Option<f64> {
         let shift = self.zero_point_shift()?;
         let Some(engines) = &self.molecule.engines else {
-            return self.needed_by_quadratic(shift, beta);
+            return self.needed_by_quadratic(&self.internal, shift, beta);
         };
         let between = (engines.product.get()?.as_ref()?.energy + shift).abs();
         (beta * between > ln_certified(LARGEST_EXCESS)).then_some(shift)
     }
 
     /// `shift` where the path of the quadratic surfaces without it has a rate that is too large.
-    fn needed_by_quadratic(&self, shift: f64, beta: f64) -> Option<f64> {
-        let correlation = self.correlation(beta).ok()?;
+    fn needed_by_quadratic(&self, surfaces: &[Quadratic; 2], shift: f64, beta: f64) -> Option<f64> {
+        let correlation = Correlation::new(parts(surfaces), beta).ok()?;
         let log = |path: QuadraticPath| correlation.log_leading(path.time);
         let without = log(self.stationary_path(&correlation).ok()?)?;
-        let excess = without - log(self.raised_path(shift, beta).ok()?)?;
+        let excess = without - log(Self::raised_path(surfaces, shift, beta).ok()?)?;
         (excess > ln_certified(LARGEST_EXCESS)).then_some(shift)
     }
 
@@ -6451,14 +6470,7 @@ impl<'a> Channel<'a> {
     }
 
     fn surfaces(&self) -> [(f64, &[f64], &[f64]); 2] {
-        self.internal.each_ref().map(|surface| {
-            let Quadratic {
-                energy,
-                gradient,
-                hessian,
-            } = surface;
-            (*energy, &gradient[..], &hessian[..])
-        })
+        parts(&self.internal)
     }
 
     fn correlation(&self, beta: f64) -> Result<Correlation, SiError> {
@@ -6469,7 +6481,7 @@ impl<'a> Channel<'a> {
     fn harmonic_path(&self, correlation: &Correlation) -> Result<QuadraticPath, SiError> {
         let beta = correlation.beta();
         match self.product_shift(beta) {
-            Some(shift) => self.raised_path(shift, beta),
+            Some(shift) => Self::raised_path(&self.internal, shift, beta),
             None => self.stationary_path(correlation),
         }
     }
@@ -6478,17 +6490,28 @@ impl<'a> Channel<'a> {
     /// to engines these are another molecule, whose levels can have another order. A rate at an
     /// energy has this path at every temperature, for a comparison without a step.
     fn compared_path(&self, correlation: &Correlation) -> Result<QuadraticPath, SiError> {
+        self.compared_path_on(&self.internal, correlation)
+    }
+
+    /// [`Self::compared_path`] on `surfaces`, which `correlation` belongs to.
+    fn compared_path_on(
+        &self,
+        surfaces: &[Quadratic; 2],
+        correlation: &Correlation,
+    ) -> Result<QuadraticPath, SiError> {
         if self.molecule.engines.is_none() {
             return self.harmonic_path(correlation);
         }
         let beta = correlation.beta();
-        let shift = self.quadratic_shift();
+        let shift = self.quadratic_shift(surfaces);
         let shift = match self.shifted.get() {
-            Shifted::WhereNeeded => shift.and_then(|shift| self.needed_by_quadratic(shift, beta)),
+            Shifted::WhereNeeded => {
+                shift.and_then(|shift| self.needed_by_quadratic(surfaces, shift, beta))
+            }
             Shifted::Always | Shifted::Never => shift,
         };
         match shift {
-            Some(shift) => self.raised_path(shift, beta),
+            Some(shift) => Self::raised_path(surfaces, shift, beta),
             None => self.stationary_path(correlation),
         }
     }
@@ -6953,10 +6976,13 @@ impl<'a> Channel<'a> {
     }
 
     /// What the integral over the time belongs to when a singularity separates it from a path.
-    fn other_crossing(&self, correlation: &Correlation) -> Option<Integral> {
+    fn other_crossing(
+        &self,
+        [reactant, product]: &[Quadratic; 2],
+        correlation: &Correlation,
+    ) -> Option<Integral> {
         let QuadraticPath { time, hop, .. } = correlation.convergent_path().ok()?;
         let log_integral = correlation.behaviour(time)?.log_integral?;
-        let [reactant, product] = &self.internal;
         if let Some(engines) = &self.molecule.engines {
             let gap = |x: &[f64]| product.value(x) - reactant.value(x);
             if !self.has_crossing(engines, &hop, gap).unwrap_or(true) {
@@ -7032,6 +7058,7 @@ impl<'a> Channel<'a> {
             &molecule.crossing,
             &molecule.crossed,
             &self.masses,
+            Shape::Softening,
         );
         let hessians = hessians.ok()??;
         let (curvatures, _) = linalg::eigh(&hessians[1], self.internal[1].gradient.len()).ok()?;
@@ -7255,9 +7282,76 @@ impl<'a> Channel<'a> {
         }
     }
 
+    /// The quadratic surfaces on which an instanton is compared with its integral over the time.
+    ///
+    /// A straight step of a bend also stretches the bonds, so the pull on them is a part of its
+    /// curvature. A soft bend has much more of this than of its own, and another amount on each
+    /// state, so the integral sees two very unequal bends that the molecule does not have.
+    /// Between engines, a vibration that is classical at `beta` therefore has its curvature with
+    /// bonds and angles as coordinates here. This ends at `kT / hbar`, where the vibration is no
+    /// longer classical. A quantum one keeps the straight steps, because they show better what
+    /// the instanton of a light atom misses.
+    ///
+    /// A reactant that still curves down has no levels, and the integral over them says nothing.
+    fn compared_surfaces(&self, beta: f64) -> Cow<'_, [Quadratic; 2]> {
+        self.with_curved_bends(beta)
+            .map_or(Cow::Borrowed(&self.internal), Cow::Owned)
+    }
+
+    /// `None` where nothing changes.
+    fn with_curved_bends(&self, beta: f64) -> Option<[Quadratic; 2]> {
+        let molecule = self.molecule;
+        if molecule.engines.is_none() || molecule.elements.len() < 3 {
+            return None;
+        }
+        let curved = curved_hessians(
+            &molecule.elements,
+            &molecule.crossing,
+            &molecule.crossed,
+            &self.masses,
+            Shape::Plain,
+        );
+        let curved: [Vec<f64>; 2] = curved.ok()??.try_into().ok()?;
+        let n = self.internal[0].gradient.len();
+        let (curvatures, columns) = linalg::eigh(&curved[0], n).ok()?;
+        let curvature = |hessian: &[f64], [a, b]: [&[f64]; 2]| {
+            let force: Vec<f64> = (hessian.chunks_exact(n))
+                .map(|row| exact_dot_f64(row, b))
+                .collect();
+            exact_dot_f64(a, &force)
+        };
+        let is_classical = |curvature: f64| curvature.abs() * beta * beta < 1.0;
+        let soft: Vec<Vec<f64>> = (0..n)
+            .map(|k| columns.iter().skip(k).step_by(n).copied().collect())
+            .zip(&curvatures)
+            .filter(|(mode, own): &(Vec<f64>, &f64)| {
+                is_classical(**own) && is_classical(curvature(&curved[1], [mode, mode]))
+            })
+            .map(|(mode, _)| mode)
+            .collect();
+        if soft.is_empty() {
+            return None;
+        }
+        let mut surfaces = self.internal.clone();
+        for (surface, curved) in surfaces.iter_mut().zip(&curved) {
+            let straight = surface.hessian.clone();
+            for (a, b) in soft.iter().flat_map(|a| soft.iter().map(move |b| (a, b))) {
+                let change = curvature(curved, [a, b]) - curvature(&straight, [a, b]);
+                for (row, a) in surface.hessian.chunks_exact_mut(n).zip(a) {
+                    for (cell, b) in row.iter_mut().zip(b) {
+                        *cell += change * a * b;
+                    }
+                }
+            }
+        }
+        surfaces[0].frequencies()?;
+        Some(surfaces)
+    }
+
     fn quadratic_check(&self, beta: f64, cost: &mut Cost) -> Result<QuadraticCheck, SiError> {
-        let correlation = self.correlation(beta)?;
-        let time = self.compared_path(&correlation)?.time;
+        let surfaces = self.compared_surfaces(beta);
+        let correlation = Correlation::new(parts(&surfaces), beta)?;
+        let time = self.compared_path_on(&surfaces, &correlation)?.time;
         let behaviour = correlation.behaviour(time);
         let returned = behaviour.and_then(|behaviour| behaviour.returned);
         let with_bends = return_only_in_straight_steps(returned, || {
@@ -7276,7 +7370,7 @@ impl<'a> Channel<'a> {
                     Integral::OfPath(behaviour.log_integral.filter(|_| with_bends.is_none()))
                 }
                 None => self
-                    .other_crossing(&correlation)
+                    .other_crossing(&surfaces, &correlation)
                     .unwrap_or(Integral::Unknown),
             },
             log_leading: correlation.log_leading(time),
@@ -10137,7 +10231,9 @@ mod tests {
         let log = |k: usize| correlation.log_leading(cold * k as f64 / 4000.0);
         let smallest = (1..4000).filter_map(log).fold(f64::INFINITY, f64::min);
         let [with, without] = [shift, 0.0].map(|shift| {
-            let time = channel.raised_path(shift, cold).unwrap().time;
+            let time = Channel::raised_path(&channel.internal, shift, cold)
+                .unwrap()
+                .time;
             correlation.log_leading(time).unwrap() - smallest
         });
         assert!(with.abs() < 0.1 && without > 5.0, "{with} {without}");
@@ -10191,7 +10287,7 @@ mod tests {
             engines.frequencies = own.clone();
             engines.crossed[1] = crossed;
             let channel = &engines.channels(Rotation::Without).unwrap()[0];
-            assert_eq!(channel.quadratic_shift(), None);
+            assert_eq!(channel.quadratic_shift(&channel.internal), None);
             let found = shift_and_rate(channel);
             assert_eq!(found.0, shift);
             assert!((found.1 - rate).abs() < 1e-3, "{} {rate}", found.1);
@@ -10203,7 +10299,7 @@ mod tests {
         engines.crossed[1] = files.crossed[1].clone();
         let channel = &engines.channels(Rotation::Without).unwrap()[0];
         assert_eq!(channel.zero_point_shift(), None);
-        assert_eq!(channel.quadratic_shift(), of_files);
+        assert_eq!(channel.quadratic_shift(&channel.internal), of_files);
         let correlation = channel.correlation(cold).unwrap();
         let [compared, path] = [
             channel.compared_path(&correlation),
@@ -11702,6 +11798,35 @@ mod tests {
         let (_, second) = three_atoms(energies[1], crossing);
         let well = (elements.clone(), minimum, reactant);
         Molecule::new(masses_amu, well, (elements, x, [first, second]), None).unwrap()
+    }
+
+    /// The bend has 100 per centimetre in both states and the crossing pulls on the bonds. It gets
+    /// its own curvature in the comparison where it is classical, which starts at 144 K.
+    #[test]
+    fn only_a_classical_bend_is_compared_without_the_pull_on_its_bonds() {
+        let reactant: Bent =
+            |[a, b, z]| 0.05 * (a - 4.4).powi(2) + 0.05 * (b - 5.0).powi(2) + 0.047_5 * z * z;
+        let product: Bent =
+            |[a, b, z]| 0.004_5 - 0.05 * (a - 4.7) + 0.05 * (b - 5.0).powi(2) + 0.047_5 * z * z;
+        let places = [[4.4, 5.0, 0.0], [4.7, 5.0, 0.0]];
+        let files = of_three_atoms(&[16.0, 2000.0, 35.0], [reactant, product], places);
+        let beta = |kelvin: f64| 1.0 / (KB_HARTREE * kelvin);
+        let compared = |molecule: &Molecule, kelvin: f64| {
+            let channel = &molecule.channels(Rotation::Without).unwrap()[0];
+            let surfaces = channel.with_curved_bends(beta(kelvin))?;
+            Some(surfaces.each_ref().map(|surface| {
+                let values = linalg::eigvalsh_values(&surface.hessian, 3).unwrap();
+                let wavenumber = |value: &f64| value.signum() * value.abs().sqrt() * 219_474.63;
+                values.iter().map(wavenumber).collect::<Vec<_>>()
+            }))
+        };
+        assert!(compared(&files, 300.0).is_none());
+        let engines = turning_engines(files);
+        assert!(compared(&engines, 50.0).is_none());
+        let [reactant, product] = compared(&engines, 300.0).unwrap();
+        assert!((reactant[0] - 100.4).abs() < 1.0, "{reactant:?}");
+        assert!((product[1] - 100.4).abs() < 1.0, "{product:?}");
+        assert!(product[0].abs() < 1.0, "{product:?}");
     }
 
     /// The product pulls on its bonds at the crossing, so a straight step of its bend goes down and

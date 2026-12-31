@@ -1,6 +1,6 @@
 //! Proton transfer in a periodic cell with CPMD forces and gpridge curvature.
 //!
-//! The true surface is rgpot's CPMD potential behind gpridge's engine C ABI
+//! The true surface is rgpot's CPMD potential behind its engine C ABI
 //! (`libcpmd_engine.so`, which loads `libcpmdc.so` named in the CPMDParams
 //! blob). The mobile atoms of the saddle .con are the degrees of freedom; the
 //! fixed atoms stay where the file puts them. All arithmetic inside the solver
@@ -15,7 +15,7 @@
 //! does; the engine call is the collective.
 //!
 //! ```
-//! si-gpridge-cpmd --engine libcpmd_engine.so --params asin_tls.params.bin \
+//! si-gpridge-cpmd --engine ./libcpmd_engine.so --params asin_tls.params.bin \
 //!     --capi libgpr_optim.so --saddle saddle.con --temperature 5 --hill gp \
 //!     --out run5k [--hessian saddle_hessian_eva2.f64] [--refine 1e-3] \
 //!     [--reactant reactant.con --reactant-hessian well_hessian_eva2.f64] \

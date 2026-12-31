@@ -1,7 +1,7 @@
 //! One CPMD energy and force on one .con frame through rgpot's engine library.
 //!
 //! ```text
-//! mpirun -np 32 si-cpmd-point --engine libcpmd_engine.so --params asin_tls.params.bin \
+//! mpirun -np 32 si-cpmd-point --engine ./libcpmd_engine.so --params asin_tls.params.bin \
 //!     --frame geom.con --out result.txt
 //! ```
 //! The result file holds the energy in eV and one force row per atom in
@@ -87,7 +87,10 @@ fn main() {
 
 fn con_or_exit<T>(result: Result<T, cpmd::ConError>) -> T {
     result.unwrap_or_else(|error| {
-        eprintln!("CON error: {error}");
+        match error {
+            cpmd::ConError::Engine { .. } => eprintln!("{error}"),
+            _ => eprintln!("CON error: {error}"),
+        }
         std::process::exit(2);
     })
 }

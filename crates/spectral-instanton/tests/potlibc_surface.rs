@@ -411,6 +411,23 @@ fn a_soft_direction_is_integrated_where_its_motion_is_not_harmonic() {
     }
 }
 
+/// The potential that is only for the bar leads down beyond the last place here. The exact rate is
+/// the flux over every state on a grid.
+#[test]
+fn a_potential_of_the_bar_that_leads_down_does_not_widen_it() {
+    const EXACT: f64 = 6.4118;
+    for uniform in [false, true] {
+        let options = format!("temperatures = [216.0973645051547]\nuniform = {uniform}");
+        let name = format!("down-{uniform}");
+        let row = rows(&soft_saddle("bonded-saddle", &name, &options, "")).remove(0);
+        assert_eq!(row["status"], "ok", "{row}");
+        assert_eq!(row["soft_direction"]["integrated"], true, "{row}");
+        let [rate, bar] = ["ln_kappa", "bar"].map(|name| row["recommended"][name].as_f64());
+        let (rate, bar) = (rate.expect("a rate"), bar.expect("a bar"));
+        assert!((rate - EXACT).abs() < bar && bar < 0.7, "{rate} {bar}");
+    }
+}
+
 /// The energy moves beside the path, and the forces do not. The rate moves with it.
 #[test]
 fn a_step_of_the_energy_along_a_soft_direction_is_in_the_bar_or_refuses_the_integral() {

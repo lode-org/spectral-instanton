@@ -80,6 +80,7 @@ static const surface surfaces[] = {
     {"rotor", 1, {1}},
     {"stepped-saddle", 1, {1}},
     {"dropped-saddle", 1, {1}},
+    {"bonded-saddle", 1, {1}},
     {"short-bend", 3, {6, 8, 16}},
     {"creased-turn", 4, {1, 6, 8, 1}},
     {"stepped-turn", 4, {1, 6, 8, 1}},
@@ -110,7 +111,7 @@ static int is(const surface *s, const char *id)
 static int is_stiff_saddle(const surface *s)
 {
     return is(s, "stiff-saddle") || is(s, "creased-saddle") || is(s, "second-valley")
-           || is(s, "stepped-saddle") || is(s, "dropped-saddle");
+           || is(s, "stepped-saddle") || is(s, "dropped-saddle") || is(s, "bonded-saddle");
 }
 
 static int turns(const surface *s)
@@ -423,23 +424,36 @@ static double stepped(const surface *s)
  * stiffness has two corners on one side, and the determinant does not converge there. In
  * "second-valley" a hole of the surface along y gives the orbit another one beside it. The energy
  * of "stepped-saddle", and not its force, rises by energy_step where y is more than 0.12 bohr. That
- * of "dropped-saddle" falls there by 1e-3 hartree. */
+ * of "dropped-saddle" falls there by 1e-3 hartree. "bonded-saddle" has a higher barrier, a stiffer
+ * mode along y that softens more, a weaker wall, and along z a bond of 3750 per cm whose frequency
+ * rises by up to 7 % with y. h2 has xx, xy, yy, zz and yz. */
 static void stiff_saddle(const surface *s, const double *x, double *energy, double *g1, double *h2)
 {
-    int creased = is(s, "creased-saddle");
-    double top = 18.0 * kelvin * 300.0, a = sqrt(2.0 * top / mass) / (2.0 * acos(-1.0) * kelvin * 300.0);
-    double t = tanh(x[0] / a), c = 1.0 - t * t, y = x[1], rigid = 0.012, held = 0.005;
+    int creased = is(s, "creased-saddle"), bonded = is(s, "bonded-saddle");
+    double top = (bonded ? 22.359899447721567 : 18.0) * kelvin * 300.0;
+    double a = sqrt(2.0 * top / mass) / (2.0 * acos(-1.0) * kelvin * 300.0);
+    double t = tanh(x[0] / a), c = 1.0 - t * t, y = x[1];
+    double rigid = bonded ? 0.02644786792982519 : 0.012, held = bonded ? 0.002221035225062265 : 0.005;
+    double less = bonded ? 0.7761029143009139 : 0.7, dip = bonded ? 3.5728237037384068 : 2.8;
     double c1 = -2.0 * t * c / a, c2 = (4.0 - 6.0 * c) * c / (a * a);
-    double k = rigid * (1.0 - 0.7 * (1.0 - c) - 2.8 * c * (1.0 - c));
-    double by_c = rigid * (0.7 - 2.8 * (1.0 - 2.0 * c));
-    double k1 = by_c * c1, k2 = by_c * c2 + 5.6 * rigid * c1 * c1;
-    *energy = top * c + 0.5 * (k * y * y + across * x[2] * x[2]) + held * y * y * y * y;
+    double k = rigid * (1.0 - less * (1.0 - c) - dip * c * (1.0 - c));
+    double by_c = rigid * (less - dip * (1.0 - 2.0 * c));
+    double k1 = by_c * c1, k2 = by_c * c2 + 2.0 * dip * rigid * c1 * c1;
+    double q = y / 0.3, e = 1.0 + q * q, more = 0.06758825781986383, z = x[2];
+    double f = 1.0 + more * q * q / e, f1 = more * 2.0 * q / (e * e) / 0.3;
+    double f2 = more * (2.0 - 6.0 * q * q) / (e * e * e) / 0.09;
+    double bond = mass * 0.017108201202315404 * 0.017108201202315404;
+    double kz = bonded ? bond * f * f : across, kz1 = bonded ? 2.0 * bond * f * f1 : 0.0;
+    double kz2 = bonded ? 2.0 * bond * (f1 * f1 + f * f2) : 0.0;
+    *energy = top * c + 0.5 * (k * y * y + kz * z * z) + held * y * y * y * y;
     g1[0] = top * c1 + 0.5 * k1 * y * y;
-    g1[1] = k * y + 4.0 * held * y * y * y;
-    g1[2] = across * x[2];
+    g1[1] = k * y + 4.0 * held * y * y * y + 0.5 * kz1 * z * z;
+    g1[2] = kz * z;
     h2[0] = top * c2 + 0.5 * k2 * y * y;
     h2[1] = k1 * y;
-    h2[2] = k + 12.0 * held * y * y;
+    h2[2] = k + 12.0 * held * y * y + 0.5 * kz2 * z * z;
+    h2[3] = kz;
+    h2[4] = kz1 * z;
     for (int i = 0; creased && i < 2; ++i) {
         double slope = i ? 0.02 : -0.02, u = x[0] - (i ? 0.3 : 0.1);
         if (u > 0.0) {
@@ -577,7 +591,7 @@ int potlibc_evaluate(const surface *s, size_t count, const double *x, double *en
         return SUCCESS;
     }
     if (is_stiff_saddle(s)) {
-        double g1[3], h2[3];
+        double g1[3], h2[5];
         stiff_saddle(s, x, energy, g1, h2);
         if (fabs(x[1]) > 0.12) {
             *energy += is(s, "stepped-saddle") ? energy_step : is(s, "dropped-saddle") ? -1e-3 : 0.0;
@@ -664,11 +678,11 @@ int potlibc_hessian_vector_product(const surface *s, size_t count, const double 
         return SUCCESS;
     }
     if (is_stiff_saddle(s)) {
-        double energy, g1[3], h2[3];
+        double energy, g1[3], h2[5];
         stiff_saddle(s, x, &energy, g1, h2);
         product[0] = h2[0] * v[0] + h2[1] * v[1];
-        product[1] = h2[1] * v[0] + h2[2] * v[1];
-        product[2] = across * v[2];
+        product[1] = h2[1] * v[0] + h2[2] * v[1] + h2[4] * v[2];
+        product[2] = h2[4] * v[1] + h2[3] * v[2];
         return SUCCESS;
     }
     if (is(s, "softens")) {

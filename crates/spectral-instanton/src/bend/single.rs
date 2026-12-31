@@ -572,14 +572,18 @@ impl Shape {
         let potential = |x: f64| potential.iter().map(|part| part.at(x)).sum::<f64>();
         let top = 30.0 / beta + 3.0 * stiffest.sqrt();
         let height = |x: f64| 0.5 * softest * x * x + potential(x).min(potential(-x));
-        // Under a steep wall the potential is high long before the wave has died out.
-        let (mut end, mut decay) = (0.0, 0.0);
+        // Under a steep wall the potential is high long before the wave has died out. One that
+        // leads down has no such place, and going on would only make the grid coarser.
+        let (mut end, mut decay, mut last) = (0.0, 0.0, f64::INFINITY);
         for i in 1..=2000 {
             end = 0.1 * f64::from(i) * range;
-            decay += 0.1 * range * (2.0 * height(end).max(0.0)).sqrt();
-            if i >= 10 && height(end) >= top && decay >= DECAY {
+            let here = height(end);
+            decay += 0.1 * range * (2.0 * here.max(0.0)).sqrt();
+            let falls = i >= 60 && here < 0.0 && here < last;
+            if falls || (i >= 10 && here >= top && decay >= DECAY) {
                 break;
             }
+            last = here;
         }
         let step = self.step / f64::from(1 << HALVINGS);
         let spacing = 2.0 * end / (GRID - 1) as f64;

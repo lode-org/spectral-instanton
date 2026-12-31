@@ -5,6 +5,7 @@
 //! minimum often reaches several crossing points that are rearrangements of the one in the
 //! file. The rate is the sum over them, and isotopes can make some of them different.
 
+mod anharmonic;
 mod bridge_factor;
 mod engine_line;
 pub(super) mod third_state;
@@ -94,6 +95,7 @@ mod narrow;
 mod nearest_image;
 mod uphill;
 
+use anharmonic::AnharmonicShare;
 use engine_line::{KnownLine, LineRatio};
 use inverted::FittedMolecule;
 use lower_well::LowerWell;
@@ -1270,6 +1272,8 @@ struct Engines {
     /// What the energies along the vibrations of the reactant have beside smooth curves, once a
     /// row needed them.
     narrow: OnceCell<Result<Vec<narrow::Rest>, SiError>>,
+    /// Third and fourth derivatives at the minimum and in the crossing, once a row needed them.
+    anharmonic: OnceCell<Result<anharmonic::Anharmonic, SiError>>,
     /// The surfaces around the minimum of the reactant for an inverted crossing, once a row
     /// needed them.
     fit: RefCell<Option<FittedMolecule>>,
@@ -1296,6 +1300,7 @@ impl Engines {
             opening: Cell::new(f64::INFINITY),
             behind_the_rim: OnceCell::new(),
             narrow: OnceCell::new(),
+            anharmonic: OnceCell::new(),
             fit: RefCell::new(None),
             lines: RefCell::new(Vec::new()),
         }
@@ -2924,6 +2929,13 @@ impl Molecule {
                 Ok(rates)
             });
         }
+        let anharmonic = (total.as_ref().ok().filter(|_| check))
+            .and_then(|_| self.anharmonic_share(beta, &mut cost));
+        let anharmonic_error = match &anharmonic {
+            None => 0.0,
+            Some(Ok(share)) => share.log_error,
+            Some(Err(_)) => f64::INFINITY,
+        };
         for solved in solved.iter_mut().flatten().flatten() {
             let (factor, error) = match bend {
                 Some(bend) => {
@@ -2937,7 +2949,7 @@ impl Molecule {
             solved.fourth_orders =
                 FourthOrders::new(&self.fourth_orders, &solved.near_line, beta, bend.is_some());
             let error = error + solved.near_line.ln_error() + solved.fourth_orders.ln_error;
-            let error = error + self.wells_error(beta);
+            let error = error + self.wells_error(beta) + anharmonic_error;
             solved.error = (solved.error.map(|known| known + error)).filter(|sum| sum.is_finite());
             // The error of a rate whose molecule comes back stays unknown.
             if let Some(reach) = reach.as_ref().filter(|_| !solved.comes_back()) {
@@ -2954,6 +2966,9 @@ impl Molecule {
         let opening = found.and_then(|_| self.next_to_the_opening(beta, &mut cost));
         let narrow = (found.filter(|_| check)).and_then(|_| self.narrow_feature(beta, &mut cost));
         let may_be_far = opening.is_some() || narrow.is_some();
+        let is_harmonic = anharmonic
+            .as_ref()
+            .is_none_or(|share| share.as_ref().is_ok_and(AnharmonicShare::is_small));
         let best = unknown.as_ref().filter(|_| found.is_none());
         let best = best.and_then(|unsure| {
             let exact = check.then(|| self.exact_of_bond(beta, coupling, &mut cost));
@@ -2981,6 +2996,16 @@ impl Molecule {
             Some(unsure) => Some(unsure.error(total.log).max(total.error.unwrap_or(0.0))),
             None => total.error.map(|error| error.max(total.least_error)),
         });
+        let known_error = error
+            .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved) && !may_be_far)
+            .filter(|_| !has_unknown_error(&solved));
+        let not_harmonic = anharmonic.and_then(|share| match share {
+            Ok(share) => share.warning(known_error.is_some()),
+            Err(error) => Some(format!(
+                "how far the vibrations are from harmonic is not known, so the rate has no error: \
+                 {error}"
+            )),
+        });
         let single = self.single(&solved);
         let rate = found.map(|total| exp_certified(total.log));
         let classical_rate = classical.as_ref().ok().copied();
@@ -3006,6 +3031,7 @@ impl Molecule {
                 Some(_) if self.is_doubtful(1.0, beta) || large_bends(&solved) => "approximate",
                 Some(_) if !self.inverted_is_right(&solved) => "approximate",
                 Some(_) if !self.is_right_on_the_line(&solved) => "approximate",
+                Some(_) if !is_harmonic => "approximate",
                 Some(_) => "ok",
             },
             integral_over_leading: None,
@@ -3020,9 +3046,7 @@ impl Molecule {
             exact_rate_per_s: None,
             classical_rate_per_s: classical_rate,
             ln_rate: found.map(|total| total.log),
-            ln_rate_error: error
-                .filter(|_| !comes_back(&solved) && !is_unconfirmed(&solved) && !may_be_far)
-                .filter(|_| !has_unknown_error(&solved)),
+            ln_rate_error: known_error,
             noise_bar: found.and_then(|total| total.noise),
             action: single.map(|solved| solved.path.orbit.action()),
             product_time_fraction: single.map(Solved::product_share),
@@ -3045,6 +3069,7 @@ impl Molecule {
                     .into_iter())
                 .chain(opening)
                 .chain(narrow)
+                .chain(not_harmonic)
                 .chain(self.almost_linear(&solved)),
             ),
             refusal: total.as_ref().err().cloned(),
@@ -8243,9 +8268,14 @@ mod tests {
         let mut molecule = pyramid([LIGHT; 3], true);
         molecule.crossed = without_instanton();
         let row = molecule.thermal_row(300.0, 1e-4);
-        assert_eq!(row.status, "ok", "{:?}", row.refusal);
-        assert_eq!(row.harmonic_ratio_to_exact, None);
+        // The Hessians of the crossing curve down along it, so nothing is known of its vibrations.
+        assert_eq!(row.status, "approximate", "{:?}", row.refusal);
+        assert_eq!(
+            (row.ln_rate_error, row.harmonic_ratio_to_exact),
+            (None, None)
+        );
         let warning = row.warning.unwrap();
+        assert!(warning.contains("from harmonic is not known"), "{warning}");
         assert!(warning.contains("is not checked"), "{warning}");
         assert!(warning.contains("have no instanton"), "{warning}");
     }
@@ -9493,7 +9523,6 @@ mod tests {
         let expected = molecule.thermal_row(4_000.0, 1e-4);
         let at_energy = molecule.energy_row(9.0, None, 1e-4);
         assert!(expected.noise_bar.is_none() && expected.ln_rate_error.is_some());
-        assert_eq!(expected.status, "ok");
         lose_the_noise(&mut molecule);
         let says_why = |text: &str| {
             text.contains("could not be measured, so no error")
@@ -10457,27 +10486,42 @@ mod tests {
             } else {
                 molecule.engines = None;
             }
-            molecule.thermal_row(600.0, 1e-4)
+            molecule
         };
-        for row in [molecule(0.05, false), molecule(0.05, true)] {
+        let row = |molecule: &Molecule| molecule.thermal_row(600.0, 1e-4);
+        for engines in [false, true] {
+            let row = row(&molecule(0.05, engines));
             assert_eq!(row.status, "approximate", "{:?}", row.refusal);
             assert!(row.correlation_return.unwrap() > 0.5);
             let warning = row.warning.unwrap();
+            let (warning, harmonic) = match warning.split_once("; the vibrations are not harmonic")
+            {
+                Some((warning, rest)) => {
+                    assert!(!rest.contains("The error has"), "{rest}");
+                    (warning, false)
+                }
+                None => (warning.as_str(), true),
+            };
+            assert_eq!(harmonic, !engines);
             assert!(warning.contains("can come back"), "{warning}");
             assert!(
                 warning.split_once("; ").is_none_or(only_of_first_pass),
                 "{warning}"
             );
         }
-        let open = molecule(0.0, true);
-        // On its harmonic surfaces the instanton is 2.1 times the integral, and the error has that
-        // and the distance on the line.
+        let molecule = molecule(0.0, true);
+        let open = row(&molecule);
+        let beta = 1.0 / (KB_HARTREE * 600.0);
+        let share = molecule.anharmonic_share(beta, &mut Cost::default());
+        let share = share.unwrap().unwrap().log_error;
+        // On its harmonic surfaces the instanton is 2.1 times the integral, and the error has that,
+        // the distance on the line and what the vibrations change.
         assert_eq!(open.status, "approximate", "{:?}", open.refusal);
         let on_line = open.channels.as_ref().unwrap()[0].instanton_over_exact_on_line;
         let error = open.ln_rate_error.unwrap();
         let of_line = on_line.unwrap().ln().abs();
         assert!(
-            (error - of_line - 0.81).abs() < 0.02,
+            (error - of_line - share - 0.81).abs() < 0.02,
             "{error}, {on_line:?}"
         );
         assert!(open
@@ -10502,9 +10546,13 @@ mod tests {
         assert!(warned.warning.unwrap().contains("can come back"));
         for (bond, engines) in [(held, false), (falling, false), (falling, true)] {
             let row = row(bond, engines);
-            assert_eq!(row.status, "ok", "{:?} {:?}", row.refusal, row.warning);
+            // Only the engines have vibrations that are not harmonic.
+            let status = if engines { "approximate" } else { "ok" };
+            assert_eq!(row.status, status, "{:?} {:?}", row.refusal, row.warning);
             assert!(row.ln_rate_error.is_some());
-            assert!(!warns_of_a_return(&row.warning.unwrap_or_default()));
+            let warning = row.warning.unwrap_or_default();
+            assert_eq!(warning.contains("The error has this factor"), engines);
+            assert!(!warns_of_a_return(&warning));
         }
     }
 
@@ -10847,15 +10895,16 @@ mod tests {
             [(falling, false), (falling, true), (closed, true)].map(|(bond, engines)| {
                 pyramid_with([LIGHT; 3], bond, engines).thermal_row(600.0, 1e-4)
             });
-        for row in [&quadratic, &second] {
-            assert_eq!(row.status, "ok", "{:?}", row.refusal);
+        // The vibrations of the engines are not harmonic, and those of the others are.
+        for (row, status) in [(&quadratic, "ok"), (&second, "approximate")] {
+            assert_eq!(row.status, status, "{:?}", row.refusal);
             let warning = row.warning.as_ref().unwrap();
             assert!(warning.contains("have a second crossing"), "{warning}");
             assert!(warning.contains("kcal/mol lower"), "{warning}");
             assert!(warning.contains("10^"), "{warning}");
             assert_eq!(row.harmonic_ratio_to_exact, None);
         }
-        assert_eq!(only.status, "ok", "{:?}", only.refusal);
+        assert_eq!(only.status, "approximate", "{:?}", only.refusal);
         assert_eq!(only.harmonic_ratio_to_exact, None);
         assert_eq!(only.correlation_return, None);
         let warning = only.warning.unwrap();

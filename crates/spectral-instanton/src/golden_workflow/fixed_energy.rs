@@ -67,9 +67,9 @@ pub struct EnergyRecord {
     pub ln_cumulative_probability: Option<f64>,
     /// Estimated distance of `ln k(E)` from the exact golden-rule rate over smooth densities of
     /// states: the errors of the equations, the logarithm of `time_integral_factor`, and what
-    /// steepest descent leaves of `N(E)` and of the density of states. The density of a molecule is
-    /// that of its harmonic levels, smooth or counted, and its distance from the one of steepest
-    /// descent takes the place of that. Two atoms with engines have the density of their real bond.
+    /// steepest descent leaves of `N(E)` and of the density of states. One vibration has the exact
+    /// density of its levels, and its distance from the one of steepest descent takes the place of
+    /// that. Two atoms with engines have the density of their real bond.
     /// That the vibrations of a larger molecule are not harmonic is not in the error. `None` when one
     /// of them is not known. The separate levels of a small molecule are not in it, see
     /// `level_scatter`.
@@ -94,8 +94,7 @@ pub struct EnergyRecord {
     /// Next order of steepest descent in the logarithm of `N(E)`. A negative one is contained
     /// in `N(E)`, see [`crate::laplace_inversion`].
     pub next_order: Option<f64>,
-    /// The same for the density of states. `None` for a molecule, unless it has so many vibrations
-    /// that its own density is lost in the rounding.
+    /// The same for the density of states. `None` for a molecule with one vibration.
     pub reactant_next_order: Option<f64>,
     /// Temperature at which the thermal instanton has this energy.
     pub stationary_temperature_k: Option<f64>,
@@ -390,7 +389,7 @@ pub(super) struct Density {
     pub log: f64,
     pub error: f64,
     pub next_order: Option<f64>,
-    /// What steepest descent leaves of `log`, or how far it is from that of the harmonic levels.
+    /// What steepest descent leaves of `log`, or how far that is from the exact density of one vibration.
     pub remainder: f64,
 }
 
@@ -1097,7 +1096,7 @@ pub(super) fn row(model: &dyn FixedEnergy, energy_kcal_mol: f64, coupling: f64) 
     .with_a_number()
 }
 
-pub(super) const CSV_COLUMNS: [&str; 34] = [
+pub(super) const CSV_COLUMNS: [&str; 36] = [
     "energy_kcal_mol",
     "status",
     "cumulative_probability",
@@ -1132,6 +1131,8 @@ pub(super) const CSV_COLUMNS: [&str; 34] = [
     "ln_error_without_lowest_levels",
     "average_widths_kcal_mol",
     "average_ratios_to_exact",
+    "lowest_level_energy_errors_kcal_mol",
+    "lowest_level_ln_weight_errors",
 ];
 
 pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
@@ -1183,6 +1184,8 @@ pub(super) fn csv_cells(row: &EnergyRecord) -> Vec<String> {
         optional(smooth.and_then(|part| part.ln_error)),
         averages(|average| average.widths_kcal_mol.iter().copied().map(Some).collect()),
         averages(|average| average.ratios_to_exact.clone()),
+        levels(&|level| level.energy_error_kcal_mol),
+        levels(&|level| level.ln_weight_error),
     ];
     cells.into()
 }
@@ -1334,6 +1337,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Steepest descent follows the partition function, which knows that a fast vibration stays in its
+    /// lowest level. The polynomial density is an average over its quanta too, and is wrong there. The
+    /// levels count in a window of the thermal width with their Boltzmann factors.
+    #[test]
+    fn steepest_descent_has_the_density_below_the_quanta_of_the_fast_vibrations() {
+        let soft = [51.0, 60.0, 92.0, 113.0, 182.0, 447.0, 665.0, 839.0, 3253.0];
+        let softer = [
+            65.0, 117.0, 131.0, 165.0, 235.0, 237.0, 1369.0, 2852.0, 3085.0,
+        ];
+        let frozen = [300.0, 1600.0, 1900.0, 3400.0];
+        let distances = |molecule: &[f64], energy: f64| {
+            let omega: Vec<f64> = molecule.iter().map(|one| one / 219_474.63).collect();
+            let energy = energy * KCAL_MOL;
+            let found = vibrational_density(&omega, energy).unwrap();
+            let beta = found.beta;
+            let in_window = |level: &f64| {
+                let above = beta * (level - energy);
+                let window = (1.5 - 0.5 * above * above) * (-0.5 * above * above).exp();
+                window * (-above).exp() * beta / (2.0 * PI).sqrt()
+            };
+            let levels = levels(&omega, energy + 9.0 / beta);
+            let counted = levels.iter().map(in_window).sum::<f64>().ln();
+            let polynomial = log_smooth_density(&omega, energy);
+            (found.log - counted, polynomial - counted, found.next_order)
+        };
+        for (molecule, energy, apart) in [
+            (&soft[..], 1.5, 0.716),
+            (&softer[..], 1.5, -1.639),
+            (&frozen[..], 20.0, -0.008),
+            (&SMALL_MOLECULE[..], 20.0, 0.0),
+        ] {
+            let (descent, polynomial, next_order) = distances(molecule, energy);
+            assert!(descent.abs() < 0.02, "{energy}: {descent}");
+            assert!((polynomial - apart).abs() < 0.01, "{energy}: {polynomial}");
+            assert!(descends(Some(next_order)), "{energy}: {next_order}");
+        }
+        // Two levels below the energy are too few for steepest descent, and its next order says so.
+        let (descent, _, next_order) = distances(&frozen, 1.0);
+        assert!((descent + 0.359).abs() < 0.01, "{descent}");
+        assert!(!descends(Some(next_order)), "{next_order}");
     }
 
     /// The levels themselves in a Gaussian average against the smooth density, over an interval of

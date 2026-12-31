@@ -1020,25 +1020,28 @@ mod tests {
     }
 
     #[test]
-    fn many_returns_in_space_are_reported_and_change_nothing() {
-        let (plain, _) = MANY_RETURNS.rows(false, &[530.705], "");
-        let (counted, _) = MANY_RETURNS.rows(false, &[530.705], "returns_by_trajectories = true");
-        let returns = counted[0]
-            .heavy_ends
-            .clone()
-            .and_then(|ends| ends.returns)
-            .expect("counted");
-        assert!(
-            returns.share.expect("share") < SMALLEST_SHARE,
-            "{returns:?}"
-        );
-        assert!(returns.bar.is_none());
-        assert_eq!(plain[0].status, "ok", "{:?}", plain[0].warning);
-        assert_eq!(counted[0].status, "ok", "{:?}", counted[0].warning);
-        let bars = [&plain, &counted].map(|rows| rows[0].recommended.as_ref().expect("rate").bar);
-        assert_eq!(bars[0], bars[1]);
-        let warning = counted[0].warning.as_deref().expect("a warning");
-        assert!(warning.contains("of 100 came back, which"), "{warning}");
+    fn returns_in_space_are_reported_and_change_nothing() {
+        let heavier = Leps {
+            masses: [127.0, 1.008, 127.0],
+            ..MANY_RETURNS
+        };
+        for (atoms, temperature, many) in [(MANY_RETURNS, 530.705, false), (heavier, 700.0, true)] {
+            let (plain, _) = atoms.rows(false, &[temperature], "");
+            let (counted, _) = atoms.rows(false, &[temperature], "returns_by_trajectories = true");
+            let (plain, counted) = (&plain[0], &counted[0]);
+            let returns = (counted.heavy_ends.clone())
+                .and_then(|ends| ends.returns)
+                .expect("counted");
+            let share = returns.share.expect("share");
+            assert!(share < 1.0 && (share < SMALLEST_SHARE) == many, "{share}");
+            assert_eq!(returns.bar, None);
+            assert_eq!(plain.status, "ok", "{:?}", plain.warning);
+            assert_eq!(counted.status, "ok", "{:?}", counted.warning);
+            let bar = |row: &RateRecord| row.recommended.as_ref().and_then(|best| best.bar);
+            assert_eq!(bar(plain), bar(counted));
+            let warning = counted.warning.as_deref().expect("a warning");
+            assert!(warning.contains("of 100 came back, which"), "{warning}");
+        }
     }
 
     #[test]

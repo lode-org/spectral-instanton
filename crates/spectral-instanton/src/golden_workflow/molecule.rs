@@ -2529,12 +2529,17 @@ impl Molecule {
     /// The same from all other wells of equal atoms: those that share a crossing point, and those
     /// that count as one minimum.
     fn wells_error(&self, beta: f64) -> f64 {
-        self.sharing_error(beta) + self.crossings.ln_of_wells(beta)
+        self.sharing_error(beta) + self.images_error(beta)
+    }
+
+    /// The part of it from the images of the minimum, also of those that count as other wells.
+    fn images_error(&self, beta: f64) -> f64 {
+        self.crossings.ln_of_wells(beta) + self.crossings.ln_of_other_wells(beta).0
     }
 
     /// Whether the images of the minimum can change the rate too much for a row that is `ok`.
     fn wells_may_meet(&self, beta: f64) -> bool {
-        self.crossings.ln_of_wells(beta) > WELLS_THAT_MEET
+        self.images_error(beta) > WELLS_THAT_MEET
     }
 
     /// What a row says about images of the minimum that count as the minimum itself.
@@ -2564,6 +2569,21 @@ impl Molecule {
              or with tighter limits",
             exp_certified(error)
         ))
+    }
+
+    /// What a row says about other wells that a stiff vibration joins with the reactant.
+    fn tunneling_warning(&self, beta: f64) -> Option<String> {
+        let (error, energy) = self.crossings.ln_of_other_wells(beta);
+        (error > WELLS_THAT_ADD).then(|| {
+            format!(
+                "a swap of equal atoms or a reflection takes the minimum to another well, {:.1} \
+                 kcal/mol higher on its harmonic surface. A stiff vibration leads there, so both \
+                 wells together can have lower levels than one of them, and the rate is up to \
+                 {:.2} times too large. The error has {error:.2} in ln k for it",
+                energy / KCAL_MOL,
+                exp_certified(error)
+            )
+        })
     }
 
     /// The inverse temperature with the largest of these errors in a row, where it needs a warning.
@@ -4373,6 +4393,7 @@ impl Molecule {
             warnings.push(format!("{doubt} not symmetric, {error}"));
         }
         warnings.extend(self.meeting_warning(coldest));
+        warnings.extend(self.tunneling_warning(coldest));
         joined(warnings)
     }
 

@@ -22,10 +22,13 @@
 //! along single vibrations add to it is in the error too, see [`levels`].
 //!
 //! The difference is no correction of the rate, because the path between the two has a part of its
-//! own. It is put into the error. The derivatives come from gradients of the engines and are the
-//! same at every temperature. A direction that turns the molecule takes none, because the energy
-//! does not change with the turn. The energies along the vibrations go further at a higher
-//! temperature.
+//! own. It is put into the error. Only where wells of the reactant share a crossing point is it both.
+//! The top between two wells changes their levels by far more than what the path has of its own, see
+//! [`Molecule::first_order_of_shared_wells`].
+//!
+//! The derivatives come from gradients of the engines and are the same at every temperature. A
+//! direction that turns the molecule takes none, because the energy does not change with the turn.
+//! The energies along the vibrations go further at a higher temperature.
 
 use ndarray::Array2;
 
@@ -41,6 +44,8 @@ use crate::spectral::molecule_is_linear;
 
 /// Largest share of an `ok` row: a factor of 1.35 in the rate.
 pub(super) const LARGEST_SHARE: f64 = 0.3;
+/// A first order in `ln Z` of this size says that the change is not small, and not how large it is.
+const FIRST_ORDER: f64 = 1.0;
 /// Step of the gradients in standard deviations of the lowest level of a vibration. Two steps on
 /// each side are taken.
 const STEP: f64 = 0.125;
@@ -62,10 +67,13 @@ enum Way {
 type Parts = [f64; 5];
 
 /// What the first order leaves open in `ln k`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct AnharmonicShare {
     /// What the error of the rate gets.
     pub log_error: f64,
+    /// The first order in `ln Z` at the minimum less that at the crossing, for each kind of
+    /// crossing point. A rate with it is smaller by this.
+    pub first_order: Vec<f64>,
     /// Whether the reactant curves down at the crossing point, along the curved crossing or across
     /// it. The vibrations at the minimum say little about the surface there.
     pub curves_down: bool,
@@ -159,6 +167,7 @@ impl Anharmonic {
         cost: &mut Cost,
     ) -> Result<AnharmonicShare, SiError> {
         let mut log_error = 0.0_f64;
+        let mut first_order = Vec::with_capacity(self.crossings.len());
         let at_minimum = self.minimum.added(beta, engines, cost)?;
         for crossing in &self.crossings {
             let change = |way| changed(&self.minimum.calm, &crossing.calm, beta, way);
@@ -179,12 +188,14 @@ impl Anharmonic {
             let of_levels =
                 noise_bar(&[(at_minimum.noise + at_crossing.noise).sqrt(); NOISE_DRAWS]);
             log_error = log_error.max(share + open + noise_bar(&moved) + of_levels);
+            first_order.push(whole);
         }
         if !log_error.is_finite() {
             return Err(SiError::runtime("the derivatives have no finite sum"));
         }
         Ok(AnharmonicShare {
             log_error,
+            first_order,
             curves_down: self.crossings.iter().any(|crossing| {
                 let seam = crossing.calm.seam.as_ref();
                 seam.is_some_and(|seam| seam.reactant_curves_down)
@@ -766,6 +777,19 @@ impl Molecule {
             Ok(known) => known.share(beta, engines, cost),
             Err(error) => Err(error.clone()),
         })
+    }
+
+    /// How much smaller the first order makes the logarithm of the rate through each kind of crossing
+    /// point that wells of the reactant share. Zero for all other molecules, where it is no better
+    /// than the harmonic rate, and from [`FIRST_ORDER`] on. The error keeps the whole share, because
+    /// the first order is not the whole change.
+    pub(super) fn first_order_of_shared_wells(&self, share: &AnharmonicShare) -> Vec<f64> {
+        let is_shared = self.crossings.wells > 1;
+        let counts = |own: f64| is_shared && own.abs() < FIRST_ORDER;
+        let of_kinds = share.first_order.iter();
+        of_kinds
+            .map(|own| if counts(*own) { *own } else { 0.0 })
+            .collect()
     }
 
     fn expansions(&self, engines: &Engines, cost: &mut Cost) -> Result<Anharmonic, SiError> {

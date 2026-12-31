@@ -140,6 +140,8 @@ fn assert_rates(
         let all = format!("{name}, {temperature} K: {rate} {classical} {error}");
         assert!(classical.abs() < error + 0.03, "{all}");
         assert!((rate - classical).abs() < 0.05, "{all}");
+        // The first order takes the top between two wells into the rate, which is 0.2 too high without.
+        assert!(classical.abs() < 0.05, "{all}");
         assert!(error < 0.75, "{all}");
         // The wells decide, and the error has the parts of the path and of the vibrations beside
         // theirs, up to 0.13 here.

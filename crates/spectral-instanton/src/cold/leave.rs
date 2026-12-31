@@ -41,10 +41,10 @@ use std::f64::consts::PI;
 use super::{
     action_jacobian_with_curvatures, correct_seeded_orbit, crossover, dealias_m, dense_order, dot,
     native_cosines, noise, norm, finish, null_direction, opening_map, project_symmetric,
-    sector_det, system_motion, system_rotor_for, with_known_shape, BorderedSolver, ColdCurvature,
-    ColdGridMap, ColdOptions, ColdPreconditioner, ColdRate, FinishParams, KrylovTrace, Linear,
-    Local, Machine, Point, QuarterSymmetry, RotorModel, SaddleModes, DEPENDENT_GENERATORS,
-    SEEDED_RETRIES,
+    sector_det, symmetry_of, system_motion, system_rotor_for, with_known_shape, BorderedSolver,
+    ColdCurvature, ColdGridMap, ColdOptions, ColdPreconditioner, ColdRate, FinishParams,
+    KrylovTrace, Linear, Local, Machine, Point, QuarterSymmetry, RotorModel, SaddleModes,
+    DEPENDENT_GENERATORS, SEEDED_RETRIES,
 };
 use crate::bend::is_pair;
 use crate::carried::{NodalCurvature, NOISE_MARGIN};
@@ -53,6 +53,7 @@ use crate::counter::CallCounter;
 use crate::error::SiError;
 use crate::pes::{Pes, Phase};
 use crate::spectral::ExternalMotion;
+use crate::step_error::Orbit;
 use crate::{linalg, ColdSystem};
 
 mod same_shape;
@@ -149,6 +150,16 @@ pub(crate) struct NearOrbit {
     pub coeff: Vec<f64>,
     pub k_count: usize,
     pub map: ChirpMap,
+}
+
+impl From<&Orbit> for NearOrbit {
+    fn from(orbit: &Orbit) -> Self {
+        Self {
+            coeff: orbit.coeff.clone(),
+            k_count: orbit.k_count,
+            map: orbit.map,
+        }
+    }
 }
 
 /// Whether the refusal of an orbit search leaves open that an orbit of index one
@@ -1173,6 +1184,54 @@ pub(crate) fn rate_from<P: Pes>(
     sector_options: sector_det::SectorOptions,
     observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
 ) -> Result<ColdRate, SiError> {
+    let symmetry = QuarterSymmetry::HalfPeriod;
+    rate_beside(
+        pes,
+        system,
+        beta,
+        options,
+        start,
+        sector_options,
+        symmetry,
+        observe,
+    )
+}
+
+/// [`rate_from`] an orbit that [`super::orbit_rate`] has found already. The
+/// forces are the same, so this only measures its determinant again.
+pub(crate) fn rate_again<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &mut ColdOptions<'_>,
+    orbit: &NearOrbit,
+    sector_options: sector_det::SectorOptions,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
+    let symmetry = symmetry_of(system, options);
+    rate_beside(
+        pes,
+        system,
+        beta,
+        options,
+        orbit,
+        sector_options,
+        symmetry,
+        observe,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rate_beside<P: Pes>(
+    pes: &mut P,
+    system: &ColdSystem<'_>,
+    beta: f64,
+    options: &mut ColdOptions<'_>,
+    start: &NearOrbit,
+    sector_options: sector_det::SectorOptions,
+    symmetry: QuarterSymmetry,
+    observe: impl FnOnce(&[f64], usize, ChirpMap) -> Result<(), SiError>,
+) -> Result<ColdRate, SiError> {
     options.curvature = ColdCurvature::Surface;
     let accuracy = options.accuracy()?;
     let orbit = correct_seeded_orbit(
@@ -1207,7 +1266,7 @@ pub(crate) fn rate_from<P: Pes>(
                 noisy_forces: sector_options.noisy_forces || options.noisy_forces,
                 ..sector_options
             },
-            symmetry: QuarterSymmetry::HalfPeriod,
+            symmetry,
             determinant: options.determinant,
             fluctuation: options.fluctuation,
             curvature: options.curvature,

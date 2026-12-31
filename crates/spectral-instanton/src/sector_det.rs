@@ -1375,6 +1375,13 @@ struct Jump {
     most: f64,
 }
 
+impl Jump {
+    /// Whether the orbit between its turning points has both sides of the jump.
+    fn is_inside(&self, half: f64) -> bool {
+        self.before > 0.0 && self.after < half
+    }
+}
+
 /// The curvature at the nodes of one stretch, in the order of its steps.
 struct StretchNodes {
     stretch: Stretch,
@@ -5813,6 +5820,11 @@ struct DiagonalGaps {
 /// certificate rests on.
 const CERTIFYING_RATIOS: usize = 3;
 
+/// How many tolerances the later levels of a strict table may move away from the
+/// one that [`DiagonalGaps::foreseen`] gave a bar. The rounding of H + H2 on the
+/// CCI surface moves them by up to 3.
+const ROOM_FOR_ROUNDING: f64 = 10.0;
+
 /// Last level of a table.
 ///
 /// Two kinds of table would go on without it. Gaps that fall at every level,
@@ -6072,6 +6084,29 @@ impl DiagonalGaps {
                 gap * factor
             })
             .fold(0.0, f64::max)
+    }
+
+    /// The bar of the newest extrapolant where `gap` is inside `tol` and the
+    /// table may still have to go on.
+    ///
+    /// The contractions of the gaps ask for further levels, but the products of
+    /// a surface have more rounding than [`extrapolation_roundoff_floor`] knows
+    /// of, and in it they say nothing. This bar takes none of them. It holds
+    /// [`DiagonalGaps::next_gap`] and, for what follows, the contraction
+    /// `((k − 1)/k)²` of the second-order rule without any extrapolation. The
+    /// caller adds what the later levels move by.
+    ///
+    /// Where the determinant itself rounds by more than `tol` there is no such
+    /// bar: another form of the matrix can round less.
+    fn foreseen(&self, gap: f64, roundoff: f64, tol: f64) -> Option<f64> {
+        let inside = 0.5 * gap <= tol && roundoff <= tol;
+        if !inside || self.previous.len() < CERTIFYING_RATIOS {
+            return None;
+        }
+        let level = (self.previous.len() + 2) as f64;
+        let q = ((level - 1.0) / level).powi(2);
+        let left = (gap + 2.0 * roundoff) * q / (1.0 - q);
+        Some(left.max(self.next_gap(gap)).max(roundoff))
     }
 
     /// [`geometric_tail_of_newest`], and never less than `gap` once the table
@@ -7790,6 +7825,7 @@ where
         known: &[Jump],
         tol: f64,
     ) -> Result<Vec<Jump>, SiError> {
+        let half = 0.5 * self.problem.beta;
         // The legs then meet at a jump that the grid already has.
         let parted = known.iter().any(|jump| jump.at == self.problem.tau_star);
         let Some(stretches) = record.and_then(|record| record.nodes.as_ref()) else {
@@ -7827,7 +7863,11 @@ where
                 }
                 let length = row.spacing * sides.span;
                 let whole = whole * sides.span;
-                let jump = self.locate_jump(from, length, &sides, &response, whole, tol)?;
+                // Noise can show one at a turning point, where the grid has
+                // nothing to divide.
+                let jump = self
+                    .locate_jump(from, length, &sides, &response, whole, tol)?
+                    .filter(|jump| jump.is_inside(half));
                 found[at..at + span].fill(jump.is_some());
                 misses += usize::from(jump.is_none());
                 // The mirrored half repeats the jumps of the other one.
@@ -9559,6 +9599,7 @@ where
         let mut jump_shows = false;
         let mut along_axes: Option<AlongAxes> = None;
         let mut passed: Option<(usize, f64)> = None;
+        let mut foreseen: Vec<(usize, f64)> = Vec::new();
         let mut of_this_grid = false;
         let mut level = 0usize;
         let mut judged = false;
@@ -9653,6 +9694,10 @@ where
                     .all(|value| value.is_finite())
                     .then_some(roundoff);
                 let before = gaps.last;
+                if let Some(roundoff) = roundoff.filter(|_| problem.precise) {
+                    let bar = gaps.foreseen(gap, roundoff, tol);
+                    foreseen.extend(bar.map(|bar| (level, bar)));
+                }
                 let step = gaps.observe(gap, tol, level);
                 let bar = match step {
                     DiagonalStep::Continue => {
@@ -9885,6 +9930,7 @@ where
                         let stored = !smooth && prop.pes.redraw_noise(1);
                         let asks = fallback.is_none()
                             && !smooth
+                            && foreseen.is_empty()
                             && if stored {
                                 !problem.precise && !jump_shows && rises(1)
                             } else {
@@ -9923,7 +9969,14 @@ where
                                 Err(error) => return Err(error),
                             }
                         }
-                        gaps.refine_past(gap, roundoff, tol)
+                        // The products of a surface have more rounding than the
+                        // determinant knows of. A strict table can get into it
+                        // before its prediction is inside the tolerance.
+                        if !foreseen.is_empty() && rises(2) {
+                            PastGap::Spent
+                        } else {
+                            gaps.refine_past(gap, roundoff, tol)
+                        }
                     }
                     _ => PastGap::Spent,
                 };
@@ -9970,9 +10023,20 @@ where
             continue;
         }
         let nodes: Vec<f64> = h2.iter().map(|h| precise(*h)).collect();
+        let moved_since = |at: usize| {
+            (levels[at..].iter())
+                .map(|later| (later.extrapolant - levels[at - 1].extrapolant).abs())
+                .fold(0.0, f64::max)
+        };
         // No later level certified. The one whose gap did keeps what the gaps
-        // before it predict, and what the later ones moved by.
-        if let (false, Some((at, bar))) = (of_this_grid, passed) {
+        // before it predict, and what the later ones moved by. Where that is far
+        // more than predicted the products have noise, which is measured below.
+        let kept = (foreseen.into_iter())
+            .filter(|(at, bar)| moved_since(*at) <= bar.max(ROOM_FOR_ROUNDING * tol))
+            .chain(passed)
+            .map(|(at, bar)| (at, bar.max(moved_since(at))))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let (false, Some((at, bar))) = (of_this_grid, kept) {
             let mut axes = AlongAxes::default();
             let matter = prop.directions_matter(newest.as_ref())?;
             let used = if matter {
@@ -9991,10 +10055,7 @@ where
                 error_of_jumps_inside(&nodes[..at], *finest, &more)
             });
             let taken = &levels[at - 1];
-            let moved = (levels[at..].iter())
-                .map(|later| (later.extrapolant - taken.extrapolant).abs())
-                .fold(0.0, f64::max);
-            let bar = bar.max(moved).max(defect).max(inside);
+            let bar = bar.max(defect).max(inside);
             if bar <= tol.max(crate::hill::LN_KAPPA_CERTIFICATION_BAR) && fell(defect) {
                 let [dirichlet, neumann, kink] = taken.conditions;
                 let det = SectorDet {
@@ -11565,6 +11626,37 @@ mod tests {
             assert_eq!(level, 7);
             assert!(left <= bar && bar <= 5e-8, "{bar:e} {left:e}");
         }
+    }
+
+    /// The gaps of H + H2 on the CCI surface at 145 K. The surface has rounding of
+    /// about 1e-8 in them from level 6 on.
+    #[test]
+    fn a_gap_inside_the_tolerance_has_a_bar_before_the_table_ends_in_rounding() {
+        let gaps = [
+            1.069, 2.555e-2, 2.583e-4, 4.893e-6, 1.530e-8, 1.370e-8, 1.872e-8, 1.459e-9, 8.852e-8,
+        ];
+        let (roundoff, tol) = (1e-12, 5e-8);
+        let mut watch = DiagonalGaps::periodic(false);
+        let bars: Vec<Option<f64>> = (gaps.iter().enumerate())
+            .map(|(i, &gap)| {
+                let bar = watch.foreseen(gap, roundoff, tol);
+                watch.observe(gap, tol, i + 2);
+                bar
+            })
+            .collect();
+        // Level 5 is not there yet, and level 6 is.
+        assert_eq!(bars[..4], [None; 4]);
+        for (bar, gap) in bars[4..8].iter().zip(&gaps[4..]) {
+            let bar = bar.expect("a bar");
+            assert!(bar >= *gap && bar < 3e-7, "{bar:e} {gap:e}");
+        }
+        assert_eq!(watch.foreseen(3.0 * tol, roundoff, tol), None);
+        assert_eq!(watch.foreseen(1e-9, 2.0 * tol, tol), None);
+        // Too few gaps say nothing.
+        assert_eq!(
+            DiagonalGaps::periodic(false).foreseen(1e-9, roundoff, tol),
+            None
+        );
     }
 
     /// The gaps of `exp(−x² − 3.91x⁴)` with opacity 4.69 at 160 K. Three rises use up
@@ -16615,6 +16707,56 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// The products of a surface have more rounding than the determinant knows of,
+    /// and the gaps of a strict table then end in it. A level whose gap met the
+    /// tolerance gives the value, and what the later ones move is in its bar.
+    #[test]
+    fn a_strict_table_that_ends_in_rounding_keeps_its_value() -> Result<(), SiError> {
+        let problem = noisy_problem(true);
+        let tol = 5.0e-8;
+        let exact = sector_ratio(&problem, &mut NoisyPair::quiet(), tol)?;
+        let mut kept = 0;
+        for seed in 0..60 {
+            let mut surface = NoisyPair {
+                seed,
+                noise: 1.0e-7,
+                ..NoisyPair::quiet()
+            };
+            match sector_ratio(&problem, &mut surface, tol) {
+                Ok(det) => {
+                    let error = (det.raw - exact.raw).abs();
+                    assert!(error <= det.bar + exact.bar, "{seed}: {error:e}");
+                    kept += 1;
+                }
+                Err(SiError::Sector(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        assert!(kept >= 30, "{kept}");
+        Ok(())
+    }
+
+    /// Noise right behind a turning point can pass for a jump whose smear begins
+    /// before it, where the orbit has no geometry.
+    #[test]
+    fn a_jump_at_a_turning_point_does_not_divide_the_grid() {
+        let inside = |before: f64, at: f64, after: f64| {
+            let jump = Jump {
+                at,
+                before,
+                after,
+                clear: 0.0,
+                error: 0.0,
+                most: 0.0,
+            };
+            jump.is_inside(2.0)
+        };
+        assert!(inside(0.9, 1.0, 1.1));
+        assert!(!inside(-5e-10, 0.0, 5e-10));
+        assert!(!inside(-8e-11, 1e-10, 3e-10));
+        assert!(!inside(1.9, 1.99, 2.01));
     }
 
     /// A jump beside noise is divided out, refused, or inside the bar.

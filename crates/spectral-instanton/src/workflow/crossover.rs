@@ -8,9 +8,9 @@ use serde::Serialize;
 use super::saddle::Left;
 use super::{
     effective_temperature, integrates_bend, optional, reactant_level, row_is_refused,
-    surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal, SurfaceSnapshot,
-    SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport, BEND_UNFINISHED,
-    FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
+    soft_direction, surface_takes_bend, BendEstimate, RateFormula, RateRecord, RateRoute, Refusal,
+    SurfaceSnapshot, SystemConfig, WorkflowCommand, WorkflowConfig, WorkflowReport,
+    BEND_UNFINISHED, FORCE_JUMP_SHARE, FORCE_NOISE, REFUSED_TOO, UNCERTAIN,
 };
 use crate::bend::{OtherPairs, NEAR_SPLIT, UNFINISHED};
 use crate::cold::{CountedPes, OTHER_ROTORS};
@@ -212,6 +212,9 @@ pub enum Formula {
     /// The uniform rate with the shift that the integral over the bend gives.
     UniformBendIntegrated,
     UniformRotationIntegrated,
+    /// The plain rate with the integral over the softest direction across the orbit.
+    DirectionIntegrated,
+    UniformDirectionIntegrated,
     /// The plain or the uniform rate without the energies below the lowest
     /// level of the reactants.
     FromReactantLevel,
@@ -228,6 +231,8 @@ impl Formula {
             Self::RotationIntegrated => "rotation-integrated",
             Self::UniformBendIntegrated => "uniform-bend-integrated",
             Self::UniformRotationIntegrated => "uniform-rotation-integrated",
+            Self::DirectionIntegrated => "direction-integrated",
+            Self::UniformDirectionIntegrated => "uniform-direction-integrated",
             Self::FromReactantLevel => "from-reactant-level",
             Self::BendIntegratedFromReactantLevel => "bend-integrated-from-reactant-level",
         }
@@ -357,7 +362,9 @@ pub(super) fn counted<P: Pes, T>(
 /// The uniform route returns no orbit that this rate could use, so each row
 /// would solve the chirped one as well.
 pub(super) fn is_asked(config: &WorkflowConfig) -> bool {
-    config.uniform.unwrap_or(config.route == RateRoute::Chirped)
+    config
+        .uniform
+        .unwrap_or(config.route == RateRoute::Chirped && config.surrogate.is_none())
 }
 
 /// The formula of a row whose `ln_kappa` is integrated over a soft mode. The
@@ -373,7 +380,7 @@ pub(super) fn integrated_formula(row: &RateRecord) -> Option<Formula> {
 
 /// `ln κ` integrated over the soft mode of the row, with its formula and bar.
 /// The bar is `None` where a part of it is unknown.
-fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, Option<f64>)> {
+pub(super) fn over_soft_mode(row: &RateRecord) -> Option<(Formula, f64, Option<f64>)> {
     let bend = row.bend.as_ref().map(|bend| {
         let rate = &bend.integrated;
         (Formula::BendIntegrated, rate.ln_kappa, rate.bar.total)
@@ -415,13 +422,22 @@ pub(super) fn best(row: &RateRecord) -> Option<Estimate> {
         return None;
     }
     let formula = row.recommended.as_ref().map(|best| best.formula);
-    if let (Some(best), Some(_)) = (&row.recommended, straightening_shift(row)) {
+    let along = matches!(
+        formula,
+        Some(Formula::DirectionIntegrated | Formula::UniformDirectionIntegrated)
+    );
+    let moved = along || straightening_shift(row).is_some();
+    if let Some(best) = row.recommended.as_ref().filter(|_| moved) {
         let numerical = match (best.formula, &row.uniform) {
-            (Formula::Uniform | Formula::UniformBendIntegrated, Some(uniform)) => {
-                uniform.bar.numerical
-            }
+            (
+                Formula::Uniform
+                | Formula::UniformBendIntegrated
+                | Formula::UniformDirectionIntegrated,
+                Some(uniform),
+            ) => uniform.bar.numerical,
             _ => row.stopping_bar.total,
         };
+        let numerical = numerical.map(|own| own + soft_direction::numerical(row));
         return Some(Estimate {
             ln_kappa: best.ln_kappa,
             bar: best.bar,
@@ -909,6 +925,7 @@ pub(super) fn shares_orbits(row: &RateRecord) -> bool {
 pub(super) fn settle(config: &WorkflowConfig, row: &mut RateRecord) {
     row.unsettled = row.recommended.take();
     settle_counts(config, row, 0.0);
+    soft_direction::charge(row);
     if let Some(uniform) = &mut row.uniform {
         let bars = [&mut uniform.bar.total, &mut uniform.bar.numerical];
         uniform.charged = std::mem::take(&mut uniform.products);
@@ -973,6 +990,7 @@ pub(super) fn settle_counts(config: &WorkflowConfig, row: &mut RateRecord, count
             row.status = UNCERTAIN;
         }
     }
+    soft_direction::apply(row);
 }
 
 /// Why the integral over the soft mode of the row was begun and has no end.
@@ -1017,7 +1035,10 @@ fn rests_on_uniform(row: &RateRecord) -> bool {
     best.is_some_and(|best| {
         matches!(
             best.formula,
-            Formula::Uniform | Formula::UniformBendIntegrated | Formula::UniformRotationIntegrated
+            Formula::Uniform
+                | Formula::UniformBendIntegrated
+                | Formula::UniformRotationIntegrated
+                | Formula::UniformDirectionIntegrated
         )
     })
 }
@@ -1333,7 +1354,8 @@ pub(super) fn mark_wide_bars(rows: &mut [RateRecord]) {
 
 /// A run without the uniform rate recommends none and has no error of the formula.
 /// Its rows are not `ok`, however small their numerical error is. The uniform rate
-/// does not help a row that is integrated over a soft mode.
+/// does not help a row that is integrated over a soft mode, and one that is integrated
+/// over a single soft direction has a recommendation all the same.
 ///
 /// This comes after the rate constants and every other warning.
 pub(super) fn mark_without_recommendation(
@@ -1345,14 +1367,16 @@ pub(super) fn mark_without_recommendation(
         return;
     }
     // The uniform rate reads chirped orbits, so with the other route it takes both.
-    let keys = if config.uniform.is_none() {
+    let keys = if config.surrogate.is_some() {
+        "uniform = true, which needs a run without [surrogate]"
+    } else if config.uniform.is_none() {
         "route = \"chirped\", or with uniform = true, which solves the orbit a second time"
     } else {
         "uniform = true"
     };
     for row in rows {
         let has_rate = !row_is_refused(row.status, row.refusal.is_some());
-        if !has_rate || integrated_formula(row).is_some() {
+        if !has_rate || integrated_formula(row).is_some() || row.recommended.is_some() {
             continue;
         }
         row.warn(&format!(
@@ -1472,6 +1496,13 @@ pub(super) fn shift_that_moves(row: &RateRecord) -> Option<f64> {
     let best = (row.recommended.as_ref()).filter(|best| best.formula == Formula::Plain)?;
     best.bar?;
     Some(LEFT_IN_THE_BAR * allowed(Some(best)))
+}
+
+/// Whether the integral over a bend moves the recommended rate of a row with the
+/// shape of its saddle.
+pub(super) fn is_moved(row: &RateRecord) -> bool {
+    let shift = row.straightening.as_ref().and_then(|own| own.shift);
+    (shift.zip(shift_that_moves(row))).is_some_and(|(shift, enough)| shift.abs() > enough)
 }
 
 /// The part of `shift` that belongs into the uniform rate. That rate can come from
@@ -1830,6 +1861,10 @@ fn soft_mode_warning(config: &WorkflowConfig, row: &RateRecord, counts: f64) -> 
     let missing = match refusal {
         Some(reason) => format!("was refused: {reason}"),
         None if wanted => "needs the plain orbit, which was refused".to_string(),
+        None if config.surrogate.is_some() => {
+            "is not computed with [surrogate] (bend_integral = true gives it without that table)"
+                .to_string()
+        }
         None if surface_takes_bend(&config.pes) => {
             "is not computed (bend_integral = true gives it for a free nonlinear molecule whose \
              straight orbit has a threefold axis)"
@@ -2003,7 +2038,7 @@ fn recommend(row: &RateRecord, rate: &CrossoverRate, ratio: f64) -> Recommendati
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::workflow) mod tests {
     use super::super::{refused, BendSummary, RotationSummary, StraighteningSummary, NOISE_LIMITED};
     use crate::CrossoverBar;
     use super::*;
@@ -2140,6 +2175,10 @@ pub(super) mod tests {
                 "route = \"uniform\"",
                 "with route = \"chirped\", or with uniform = true",
             ),
+            (
+                "surrogate = { library = \"libgpridge.so\" }",
+                "with uniform = true, which needs a run without [surrogate]",
+            ),
         ] {
             for command in [WorkflowCommand::Rate, WorkflowCommand::Scan] {
                 let (status, warning) = marked(keys, command, &plain);
@@ -2162,6 +2201,18 @@ pub(super) mod tests {
         let mut integrated = plain.clone();
         integrated.formula = Some(RateFormula::BendIntegrated);
         let kept = marked(off, WorkflowCommand::Rate, &integrated);
+        assert_eq!(kept, ("ok", String::new()));
+        let mut directed = plain.clone();
+        assert!(directed.recommended.is_none());
+        directed.recommended = Some(Recommendation {
+            formula: Formula::DirectionIntegrated,
+            ln_kappa: 80.0,
+            bar: Some(0.5),
+            reason: String::new(),
+            zero_point_push: 0.0,
+            numerical: 0.0,
+        });
+        let kept = marked(off, WorkflowCommand::Rate, &directed);
         assert_eq!(kept, ("ok", String::new()));
     }
 
@@ -2620,6 +2671,17 @@ pub(super) mod tests {
             assert_eq!(rate.bar, recommended.bar);
             (recommended, row.warning)
         };
+        for (shift, moves) in [(Some(-0.5), true), (Some(-0.04), false), (None, false)] {
+            let mut row = row(2.0, 2.0);
+            row.bend = None;
+            row.straightening = Some(StraighteningSummary {
+                same_shape: true,
+                shift,
+                ..StraighteningSummary::default()
+            });
+            row.recommended = Some(best(Formula::Plain, 2.0));
+            assert_eq!(is_moved(&row), moves, "{shift:?}");
+        }
         let (moved, warning) = settled(best(Formula::Plain, 2.0), Some(-0.5));
         assert_eq!(
             (moved.formula, moved.ln_kappa),
@@ -3180,6 +3242,9 @@ pub(super) mod tests {
                 "{text}"
             );
         }
+        let process = "[surrogate]\nlibrary = \"libgpridge.so\"";
+        let text = warning(process, &with(None, None)).expect("off");
+        assert!(text.contains("is not computed with [surrogate]"), "{text}");
         let refused = with(Some(BendSummary::refused("no path".to_string())), None);
         let text = warning("", &refused).expect("refused");
         assert!(text.contains("was refused: no path"), "{text}");

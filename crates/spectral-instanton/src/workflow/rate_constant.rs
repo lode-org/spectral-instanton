@@ -869,7 +869,14 @@ impl Reaction {
             ) => (one, 0.0),
             Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => (turned, 0.0),
             _ if crossover::plain(row).is_some() => (own, excess),
-            Some(Formula::Plain | Formula::Uniform | Formula::FromReactantLevel) | None => {
+            Some(
+                Formula::Plain
+                | Formula::Uniform
+                | Formula::DirectionIntegrated
+                | Formula::UniformDirectionIntegrated
+                | Formula::FromReactantLevel,
+            )
+            | None => {
                 let colder = (rows.iter())
                     .filter(|other| other.temperature_k < row.temperature_k)
                     .filter(|other| crossover::plain(other).is_some())

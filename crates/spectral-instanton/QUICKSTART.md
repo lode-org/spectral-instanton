@@ -414,11 +414,30 @@ the reason.
 Any rgpot engine that implements the registered generic engine ABI can
 replace xtb by changing only `pes.engine` and `pes.config`.
 
+## Optional: a rate from few forces and Hessians
+
+**Needs:** the C library of [gpridge](https://github.com/TheochemUI/gpridge)
+2.0.0 to 2.2.0, and the H + CH4 surface of the section above. Set
+`surrogate.library` in the configuration to the path of the gpridge library.
+It is loaded when the run starts, so the crate needs no feature.
+
+```sh
+cargo run --release --bin spectral-instanton -- \
+  rate examples/config/h-ch4-cbe-surrogate.toml
+```
+
+The orbit and its determinant are solved on a Gaussian process that learns
+forces and Hessians, for surfaces where each of them is expensive. This run
+asks for 27 forces and 10 Hessians. `target` is the largest accepted error of
+`ln κ`. The row is `uncertain` and the run ends with exit status 3, because the
+error of the formula is not in it. The page `docs/orgmode/config.org` describes
+both settings.
+
 ## Optional: gpridge curvature
 
 **Needs:** the crate built with `--features gpridge`, and the gpridge C API
-shared library (`libgpr_optim.so`), which is a separate project and is not
-built or fetched by this repository.
+shared library (`libgpridge.so`) of version 1.0.0 to 2.2.0, which is a
+separate project and is not built or fetched by this repository.
 
 ```sh
 cargo build --release --bin spectral-instanton --features gpridge

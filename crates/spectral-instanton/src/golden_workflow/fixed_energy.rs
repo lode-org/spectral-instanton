@@ -821,10 +821,41 @@ impl FixedEnergy for Lines {
     }
 }
 
+/// `N(E)` at an energy on the scale of the surfaces.
+///
+/// Where the crossing point has two paths, the search can take some temperatures from each and
+/// then finds no stationary one. It starts again on the path of `start` alone. Where that one ends
+/// too early, or so close that its flux grows without limit, the path beyond the end has the flux.
+pub(super) fn flux(
+    model: &(impl ThermalPaths + ?Sized),
+    surface_energy: f64,
+    start: f64,
+    coupling: f64,
+    cost: &mut Cost,
+) -> Result<Flux, SiError> {
+    let found = flux_from(model, surface_energy, start, coupling, cost);
+    if found.is_ok() || !model.keeps_to_one_path(true) {
+        return found;
+    }
+    let left_out = |flux: &Result<Flux, SiError>| {
+        (flux.as_ref()).map_or(f64::INFINITY, |flux| flux.at.next_order.abs())
+    };
+    let mut again = flux_from(model, surface_energy, start, coupling, cost);
+    if let (true, Some(beyond)) = (left_out(&again) > 1.0, model.beyond_the_end()) {
+        model.keeps_to_one_path(true);
+        let other = flux_from(model, surface_energy, beyond, coupling, cost);
+        if left_out(&other) < left_out(&again) {
+            again = other;
+        }
+    }
+    model.keeps_to_one_path(false);
+    again.or(found)
+}
+
 /// `N(E)` at an energy on the scale of the surfaces, from paths on a mesh that is the same at
 /// all temperatures, since a mesh that changes would leave a step in `ln(k Z)`. The next mesh
 /// is finer where the last path needs it.
-pub(super) fn flux(
+fn flux_from(
     model: &(impl ThermalPaths + ?Sized),
     surface_energy: f64,
     start: f64,

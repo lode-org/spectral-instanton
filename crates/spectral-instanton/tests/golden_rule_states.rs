@@ -999,7 +999,7 @@ fn a_crossing_behind_an_inverted_one_does_not_count_again() {
         let report = model(crossings).run(name, &[2.014_101_78], &[1000.0, 300.0]);
         report["results"].as_array().unwrap().clone()
     };
-    let one = rows("one-crossing", json!([[0.423_982_782]]));
+    let one = rows("crossing-alone", json!([[0.423_982_782]]));
     let both = rows("crossing-behind", json!([[0.423_982_782], [0.881_853_611]]));
     for (one, both) in one.iter().zip(&both) {
         // The second crossing only changes the elements.
@@ -1647,7 +1647,7 @@ fn the_check_on_the_line_finds_a_deep_well_far_behind_the_crossing() {
         ]),
         0.506_482_447_146_310_5,
     );
-    let one = model.run("far-deep-well", &[12.0], &[300.0]);
+    let one = model.run("far-deep-well-one", &[12.0], &[300.0]);
     let exact = number(&one["results"][0], "exact_rate_per_s");
     let two = with_a_vibration(model, None).run("far-deep-well-two", &[12.0; 2], &[300.0]);
     let row = &two["results"][0];
@@ -1831,7 +1831,8 @@ fn a_rate_over_real_time_has_no_check_of_the_instanton() {
     let one = steep_soft_well().run("soft", &[1.0071927], &[526.3]);
     let one = &one["results"][0];
     let exact = number(one, "exact_rate_per_s");
-    let two = with_a_vibration(steep_soft_well(), None).run("soft-two", &[1.0071927; 2], &[526.3]);
+    let two =
+        with_a_vibration(steep_soft_well(), None).run("steep-soft-two", &[1.0071927; 2], &[526.3]);
     let two = &two["results"][0];
     for row in [one, two] {
         let path = &row["paths"][0];

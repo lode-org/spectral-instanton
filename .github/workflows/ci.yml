@@ -150,6 +150,7 @@ jobs:
           cargo test --release --locked --no-fail-fast
           --features con,gpridge,cbe-surface
           --bins --examples --test nq_max_cli --test ta_h
+          --test gpridge_versions
 
   lint:
     name: fmt and clippy (spectral-instanton)

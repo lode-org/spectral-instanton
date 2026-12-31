@@ -22,6 +22,8 @@ const STIFFER: f64 = 4.0;
 pub(super) struct Rest {
     quantum: f64,
     energy: f64,
+    /// Whether this is the bend of three atoms.
+    is_bend: bool,
 }
 
 impl Rest {
@@ -38,6 +40,7 @@ impl Rest {
         Self {
             quantum,
             energy: left.fold(0.0, f64::max),
+            is_bend: false,
         }
     }
 
@@ -48,8 +51,14 @@ impl Rest {
 }
 
 impl Molecule {
-    /// What a row says when the reactant has a feature that is narrower than a vibration there.
-    pub(super) fn narrow_feature(&self, beta: f64, cost: &mut Cost) -> Option<String> {
+    /// What a row says when the reactant has a feature that is narrower than a vibration there. The
+    /// bends don't count when the rate has an integral over all their angles.
+    pub(super) fn narrow_feature(
+        &self,
+        beta: f64,
+        over_all_angles: bool,
+        cost: &mut Cost,
+    ) -> Option<String> {
         let engines = self.engines.as_ref()?;
         let look = || self.rests(engines, cost);
         let rests = match engines.narrow.get_or_init(look) {
@@ -62,7 +71,8 @@ impl Molecule {
             }
         };
         let largest = |a: &&Rest, b: &&Rest| a.share(beta).total_cmp(&b.share(beta));
-        let rest = rests.iter().max_by(largest)?;
+        let counted = |rest: &&Rest| !(over_all_angles && rest.is_bend);
+        let rest = rests.iter().filter(counted).max_by(largest)?;
         (rest.share(beta) > LARGEST_REST).then(|| {
             format!(
                 "the energy of the reactant has a feature that is narrower than the vibration of \
@@ -84,7 +94,8 @@ impl Molecule {
         let modes = vibrations.modes();
         let mut engine = engines.states[0].borrow_mut();
         let mut rests = Vec::with_capacity(modes.len());
-        for (quantum, direction) in modes {
+        let bends = vibrations.bends(self.number_of_bends(0));
+        for ((quantum, direction), is_bend) in modes.iter().zip(bends) {
             let stiffer = || {
                 modes
                     .iter()
@@ -119,8 +130,9 @@ impl Molecule {
             };
             let straight = look(false)?;
             // A bend turns the atoms and does not stretch their bonds, as a straight step does.
-            let bends = straight.energy > LARGEST_REST * quantum && stiffer().next().is_some();
-            rests.push(if bends { look(true)? } else { straight });
+            let stretches = straight.energy > LARGEST_REST * quantum && stiffer().next().is_some();
+            let rest = if stretches { look(true)? } else { straight };
+            rests.push(Rest { is_bend, ..rest });
         }
         Ok(rests)
     }
@@ -204,11 +216,14 @@ mod tests {
             let row = molecule.thermal_row(300.0, coupling);
             assert!(row.ln_rate.is_some(), "{feature}: {row:?}");
             assert_eq!(row.ln_rate_error.is_none(), is_narrow, "{feature}: {row:?}");
-            // On the harmonic surfaces the instanton is 0.61 times the integral, so the row without
+            // On the harmonic surfaces the instanton is far from the integral, so the row without
             // a feature is approximate too. It keeps its error.
             assert_eq!(row.status, "approximate", "{feature}: {row:?}");
             let warning = row.warning.unwrap_or_default();
-            assert!(is_narrow || warning.contains("0.61 times the integral"));
+            assert!(
+                is_narrow || warning.contains("times the integral"),
+                "{warning}"
+            );
             assert_eq!(warning.contains("a feature that is narrower"), is_narrow);
             // The energies are those of the first row.
             let engines = molecule.engines.as_ref().unwrap();

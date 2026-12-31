@@ -377,7 +377,9 @@ fn missed_target(row: &RateRecord, target: f64, bar: f64) -> Option<String> {
         Some(
             Formula::BendIntegrated
             | Formula::UniformBendIntegrated
-            | Formula::BendIntegratedFromReactantLevel,
+            | Formula::BendIntegratedFromReactantLevel
+            | Formula::DirectionIntegrated
+            | Formula::UniformDirectionIntegrated,
         ) => Some(RateFormula::BendIntegrated),
         Some(Formula::RotationIntegrated | Formula::UniformRotationIntegrated) => {
             Some(RateFormula::RotationIntegrated)

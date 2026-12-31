@@ -1,0 +1,1 @@
+`golden-rule` refused a molecule with a very soft bend when noise of the forces left the logarithm of its rate uncertain by more than 0.05 through the place of the minimum. The row now has its rate. `noise_bar` contains that uncertainty, and a warning gives its size.

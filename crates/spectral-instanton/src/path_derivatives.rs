@@ -32,7 +32,7 @@
 //! along it, and their change the fourth ones. [`PathDerivatives::coupling_only`]
 //! takes no others, so it asks the surface for the Hessians alone.
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, SQRT_2};
 
 use crate::anharmonic::Generator;
 use crate::bead_times::BeadTimes;
@@ -51,16 +51,30 @@ enum Source<'m> {
     Ring(Vec<f64>),
 }
 
-/// Displacement in bohr of the shorter step for surfaces that give products
+/// Largest displacement in bohr of the shorter step for surfaces that give products
 /// only. Third and fourth derivatives are then differences of products.
 pub(crate) const STEP: f64 = 0.02;
+/// Largest part of the width of the barrier that the shorter step goes along the path,
+/// see [`PathDerivatives::width`], and of the amplitude of the fluctuations along its
+/// own direction.
+const OF_WIDTH: f64 = 0.15;
+const OF_AMPLITUDE: f64 = 0.5;
+/// Smallest part of [`STEP`]. The noise of a fourth derivative grows with the inverse
+/// square of the step.
+const SMALLEST: f64 = 1.0 / 32.0;
+/// Smallest multiple of the displacement of the forces that a product is a difference of. Such
+/// products have an error that is another one in every direction, and a shorter step shows
+/// that in place of the surface.
+const OF_PRODUCT: f64 = 4.0;
 /// One more pair of products at every time shows their noise. With this multiple
 /// of [`STEP`] between the other two, the weights below take a slope or a
 /// curvature and its error of second order out of the three values.
 const BETWEEN: f64 = 1.5;
 const ONLY_NOISE: [f64; 3] = [1.75, -3.0, 1.25];
-/// Place of the derivatives of [`PathDerivatives::redraw`].
-pub(crate) const REDRAWN: usize = 2;
+/// Places of the derivatives of [`PathDerivatives::along_from_hessians`] and of
+/// [`PathDerivatives::redraw`].
+pub(crate) const FROM_HESSIANS: usize = 2;
+pub(crate) const REDRAWN: usize = 3;
 /// Steps of the mapped half period on the first and on the finest grid. A smooth
 /// surface takes 16 to 64. Where a fitted surface joins two forms its fourth
 /// derivative has a peak as narrow as [`STEP`], which takes hundreds.
@@ -70,7 +84,16 @@ const MOST: usize = 1024;
 /// path is not known better with more times where the Hessians have noise.
 const MOST_OF_COUPLING: usize = 256;
 
+/// The vectors along which one time takes its derivatives, and the shorter step in bohr
+/// along each.
+struct Wanted {
+    time: usize,
+    along: Vec<Vec<f64>>,
+    steps: Vec<f64>,
+}
+
 /// Third derivatives and `V⁗(s,s,t,u)` at one time.
+#[derive(Clone)]
 struct Orders {
     third: Vec<f64>,
     /// `m³` values in the basis of the time.
@@ -86,7 +109,8 @@ struct Higher {
     /// `L` of every column of `rigid`.
     turns: Vec<Vec<f64>>,
     /// The derivatives. For a surface that gives products only then come those of
-    /// the shorter step alone, and the first ones with redrawn noise.
+    /// the shorter step alone, the first ones with the third derivatives along the path
+    /// from the Hessians, and the first ones with redrawn noise.
     orders: Vec<Orders>,
     noise: Option<Noise>,
 }
@@ -95,8 +119,9 @@ struct Higher {
 struct Noise {
     /// Error of one component.
     size: f64,
-    /// What [`Higher::orders`] is made from.
+    /// What [`Higher::orders`] is made from, and the shorter step of each.
     towers: Vec<Tower>,
+    steps: Vec<f64>,
 }
 
 struct Time {
@@ -104,6 +129,8 @@ struct Time {
     at: usize,
     y: Vec<f64>,
     hessian: Vec<f64>,
+    /// See [`Ring::asymmetry`].
+    asymmetry: Vec<f64>,
     higher: Option<Higher>,
 }
 
@@ -195,6 +222,27 @@ pub(crate) struct PathDerivatives<'m> {
     steps: usize,
     times: Vec<Time>,
     coupling_only: bool,
+    /// See [`Self::width`].
+    width: Option<f64>,
+    /// The Hessians as measured, where [`Self::keep`] or [`Self::redraw_hessians`] has put
+    /// others in their place.
+    measured: Vec<Vec<f64>>,
+    /// Order at which the cosines of `φ` in the Hessians have faded out, where they do.
+    cosines: Option<usize>,
+}
+
+/// Weight of the cosine of order `k` where those below `most` are kept. Where the third
+/// derivatives of the surface jump, a series with an edge gives wrong second derivatives at the
+/// turning points, by nearly as much with twice the times. One that fades out does not.
+fn faded(k: usize, most: usize) -> f64 {
+    let place = 2.0 * k as f64 / most as f64 - 1.0;
+    if place <= 0.0 {
+        1.0
+    } else if place >= 1.0 {
+        0.0
+    } else {
+        1.0 / (1.0 + (1.0 / (1.0 - place) - 1.0 / place).exp())
+    }
 }
 
 impl<'m> PathDerivatives<'m> {
@@ -210,9 +258,13 @@ impl<'m> PathDerivatives<'m> {
                 at: 0,
                 y,
                 hessian: Vec::new(),
+                asymmetry: Vec::new(),
                 higher: None,
             }],
             coupling_only: false,
+            width: None,
+            measured: Vec::new(),
+            cosines: None,
         }
     }
 
@@ -235,6 +287,9 @@ impl<'m> PathDerivatives<'m> {
             steps: FEWEST,
             times: Vec::new(),
             coupling_only: false,
+            width: None,
+            measured: Vec::new(),
+            cosines: None,
         };
         out.fill();
         out
@@ -250,6 +305,135 @@ impl<'m> PathDerivatives<'m> {
 
     pub(crate) fn has_coupling_only(&self) -> bool {
         self.coupling_only
+    }
+
+    /// Take as many times as `other` has.
+    pub(crate) fn with_the_steps_of(mut self, other: &Self) -> Self {
+        self.steps = other.steps;
+        self.cosines = other.cosines;
+        self.fill();
+        self
+    }
+
+    pub(crate) fn times(&self) -> usize {
+        self.steps
+    }
+
+    /// Order at which the cosines of the Hessians end.
+    pub(crate) fn kept(&self) -> usize {
+        self.cosines.unwrap_or(self.steps)
+    }
+
+    /// Noise of one component of a Hessian in Cartesian coordinates. The displacement of the
+    /// products makes the Hessians asymmetric too, but smoothly in time, and that is no noise.
+    /// The eighth differences between neighbouring times leave most of it out. What is left
+    /// falls with the distance of the times, and noise does not.
+    pub(crate) fn error_of_hessians(&self) -> f64 {
+        /// The square of a smooth part grows by more than this with twice the distance.
+        const FALLS: f64 = 16.0;
+        let near = self.eighth_differences(1);
+        let square = match self.eighth_differences(2) {
+            Some(far) => near.map(|near| (FALLS * near - far) / (FALLS - 1.0)),
+            None => near,
+        };
+        square.unwrap_or(0.0).max(0.0).sqrt()
+    }
+
+    /// Mean square of the eighth differences of the asymmetry between every `stride`-th time,
+    /// for noise that of one component. `None` where the times are too few.
+    fn eighth_differences(&self, stride: usize) -> Option<f64> {
+        const WEIGHTS: [f64; 9] = [1.0, -8.0, 28.0, -56.0, 70.0, -56.0, 28.0, -8.0, 1.0];
+        const SQUARES: f64 = 12_870.0;
+        let (mut squares, mut count) = (0.0, 0_usize);
+        for times in self.times.windows((WEIGHTS.len() - 1) * stride + 1) {
+            for i in 0..times[0].asymmetry.len() {
+                let difference: f64 = (times.iter().step_by(stride).zip(WEIGHTS))
+                    .map(|(time, weight)| weight * time.asymmetry[i])
+                    .sum();
+                squares += difference.powi(2) / SQUARES;
+                count += 1;
+            }
+        }
+        (count > 0).then(|| squares / count as f64)
+    }
+
+    /// Let the cosines of `φ` in the Hessians fade out between half the order `cosines` and
+    /// that. Noise is in all of them, and a second derivative along the path takes the high
+    /// ones by the fourth power of the order.
+    pub(crate) fn keep(&mut self, cosines: usize) {
+        self.cosines = Some(cosines);
+        self.put_hessians(None);
+    }
+
+    /// Keep all cosines again.
+    pub(crate) fn keep_all(&mut self) {
+        self.cosines = None;
+        self.put_hessians(None);
+    }
+
+    /// The Hessians with another error of the measured size on top, one for each `draw`.
+    pub(crate) fn redraw_hessians(&mut self, draw: u64) {
+        self.put_hessians(Some(draw));
+    }
+
+    /// Take the noise of [`Self::redraw_hessians`] away.
+    pub(crate) fn as_measured(&mut self) {
+        self.put_hessians(None);
+    }
+
+    fn put_hessians(&mut self, draw: Option<u64>) {
+        let (d, last) = (self.root.len(), self.steps);
+        if self.measured.is_empty() {
+            self.measured = self.times.iter().map(|time| time.hessian.clone()).collect();
+        }
+        let mut values = self.measured.clone();
+        if let Some(draw) = draw {
+            let size = self.error_of_hessians();
+            for (value, time) in values.iter_mut().zip(&self.times) {
+                let mut state = size.to_bits() ^ (draw << 32) ^ time.at as u64;
+                for a in 0..d {
+                    for b in 0..=a {
+                        // One product alone gives a diagonal value, and two the others.
+                        let own = if a == b { SQRT_2 * size } else { size };
+                        let error = random_sign(&mut state, own) / (self.root[a] * self.root[b]);
+                        value[a * d + b] += error;
+                        if a != b {
+                            value[b * d + a] += error;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(most) = self.cosines {
+            let end = |m: usize| if m == 0 || m == last { 0.5 } else { 1.0 };
+            let cosines: Vec<f64> = (0..2 * last)
+                .map(|m| (PI * m as f64 / last as f64).cos())
+                .collect();
+            let views: Vec<&[f64]> = values.iter().map(|value| &value[..]).collect();
+            values = (0..=last)
+                .map(|i| {
+                    let weights: Vec<f64> = (0..=last)
+                        .map(|j| {
+                            let sum: f64 = (0..=most)
+                                .map(|k| {
+                                    let at = |m: usize| cosines[k * m % (2 * last)];
+                                    (if k == 0 || k == last { 0.5 } else { 1.0 })
+                                        * faded(k, most)
+                                        * at(i)
+                                        * at(j)
+                                })
+                                .sum();
+                            2.0 * end(j) * sum / last as f64
+                        })
+                        .collect();
+                    weighted(&weights, &views)
+                })
+                .collect();
+        }
+        for (time, value) in self.times.iter_mut().zip(values) {
+            time.hessian = value;
+            time.higher = None;
+        }
     }
 
     /// Mass-weighted positions of the distinct beads of a ring on the path.
@@ -318,23 +502,29 @@ impl<'m> PathDerivatives<'m> {
                 at,
                 y,
                 hessian: Vec::new(),
+                asymmetry: Vec::new(),
                 higher: None,
             });
         }
         self.times.sort_by_key(|time| time.at);
     }
 
-    /// Halve the steps. `false` where they are the finest.
-    pub(crate) fn refine(&mut self) -> bool {
+    pub(crate) fn can_refine(&self) -> bool {
         let most = if self.coupling_only {
             MOST_OF_COUPLING
         } else {
             MOST
         };
-        if matches!(self.source, Source::Rest) || 2 * self.steps > most {
+        !matches!(self.source, Source::Rest) && 2 * self.steps <= most
+    }
+
+    /// Halve the steps. `false` where they are the finest.
+    pub(crate) fn refine(&mut self) -> bool {
+        if !self.can_refine() {
             return false;
         }
         self.steps *= 2;
+        self.measured.clear();
         self.fill();
         true
     }
@@ -410,8 +600,13 @@ impl<'m> PathDerivatives<'m> {
                 .flat_map(|&i| self.times[i].y.clone())
                 .collect();
             let found = ring.hessians(&ring.cartesian(&y), missing.len())?;
-            for (i, hessian) in missing.into_iter().zip(found) {
+            let asymmetry = std::mem::take(&mut ring.asymmetry);
+            for ((i, hessian), asymmetry) in missing.into_iter().zip(found).zip(asymmetry) {
                 self.times[i].hessian = hessian;
+                self.times[i].asymmetry = asymmetry;
+            }
+            if self.cosines.is_some() {
+                self.put_hessians(None);
             }
         }
         Ok(self.times.iter().map(|time| &time.hessian[..]).collect())
@@ -432,15 +627,28 @@ impl<'m> PathDerivatives<'m> {
             .filter(|&i| self.times[i].higher.is_none())
             .collect();
         let mut frames = Vec::with_capacity(missing.len());
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let of_product = ring.surface().product_step();
+        if self.width.is_none() {
+            self.width = self.width_from_hessians()?;
+        }
         let mut wanted = Vec::with_capacity(missing.len());
         for &i in &missing {
             let frame = self.frame(&self.times[i].y, &own[i])?;
-            wanted.push((i, sums_of_pairs(&columns(&frame.0, self.root.len()))));
+            let along = sums_of_pairs(&columns(&frame.0, self.root.len()));
+            let steps = self.steps_of(i, &along, Some(&own[i]), of_product)?;
+            wanted.push(Wanted {
+                time: i,
+                along,
+                steps,
+            });
             frames.push(frame);
         }
         let towers = self.towers(ring, &wanted, true)?;
-        for ((i, (basis, rigid, turns)), (mut towers, size)) in
-            missing.into_iter().zip(frames).zip(towers)
+        for (((i, (basis, rigid, turns)), (mut towers, size)), wanted) in
+            (missing.into_iter().zip(frames).zip(towers)).zip(wanted)
         {
             let orders = (towers.iter())
                 .map(|towers| self.orders(&self.times[i].hessian, &basis, &rigid, &turns, towers))
@@ -448,6 +656,7 @@ impl<'m> PathDerivatives<'m> {
             let noise = size.map(|size| Noise {
                 size,
                 towers: towers.swap_remove(0),
+                steps: wanted.steps,
             });
             self.times[i].higher = Some(Higher {
                 basis,
@@ -457,6 +666,142 @@ impl<'m> PathDerivatives<'m> {
                 noise,
             });
         }
+        if self.has_shorter() {
+            self.along_from_hessians()?;
+        }
+        Ok(())
+    }
+
+    /// Unit tangents of the path and its length for each unit of `cos φ`, at the times.
+    fn tangents(&self, slopes: &[f64]) -> Result<Vec<(Vec<f64>, f64)>, SiError> {
+        let positions: Vec<&[f64]> = self.times.iter().map(|time| &time.y[..]).collect();
+        (slopes.chunks_exact(positions.len()))
+            .map(|weights| {
+                let mut tangent = weighted(weights, &positions);
+                let speed = length(&tangent);
+                if speed == 0.0 {
+                    return Err(SiError::runtime("the path has no direction at one time"));
+                }
+                tangent.iter_mut().for_each(|v| *v /= speed);
+                Ok((tangent, speed))
+            })
+            .collect()
+    }
+
+    /// The length over which the curvature of the surface along the path changes, in
+    /// mass-weighted coordinates: `√(|V″|/|V⁗|)` with the largest of each on the path.
+    /// It is 0.35 of the width `a` of a barrier `1/cosh²(s/a)`. `None` at rest.
+    pub(crate) fn width(&self) -> Option<f64> {
+        self.width
+    }
+
+    /// A point at rest takes the width of a path over it.
+    pub(crate) fn set_width(&mut self, width: Option<f64>) {
+        self.width = width;
+    }
+
+    fn width_from_hessians(&self) -> Result<Option<f64>, SiError> {
+        if matches!(self.source, Source::Rest) {
+            return Ok(None);
+        }
+        let d = self.root.len();
+        let slopes = slopes_in_cosine(self.times.len());
+        let tangents = self.tangents(&slopes)?;
+        let slope = |values: &[f64]| -> Vec<f64> {
+            (slopes.chunks_exact(values.len()).zip(&tangents))
+                .map(|(weights, (_, speed))| dot(weights, values) / speed)
+                .collect()
+        };
+        let most = |values: &[f64]| values.iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+        let curvature: Vec<f64> = (self.times.iter().zip(&tangents))
+            .map(|(time, (e, _))| dot(e, &combine(&time.hessian, d, e, 1)))
+            .collect();
+        let fourth = most(&slope(&slope(&curvature)));
+        let width = (most(&curvature) / fourth).sqrt();
+        Ok(width.is_finite().then_some(width))
+    }
+
+    /// The shorter step in bohr along each vector `along` at one time. `own` is the
+    /// propagator of the time to itself, where it is known, and `of_product` the
+    /// [`Pes::product_step`].
+    fn steps_of(
+        &self,
+        at: usize,
+        along: &[Vec<f64>],
+        own: Option<&[f64]>,
+        of_product: Option<f64>,
+    ) -> Result<Vec<f64>, SiError> {
+        let d = self.root.len();
+        let tangent = match self.width {
+            None => None,
+            Some(_) if matches!(self.source, Source::Rest) => {
+                let vectors = linalg::eigh(&self.times[at].hessian, d)?.1;
+                Some(vectors.iter().step_by(d).copied().collect())
+            }
+            Some(_) => {
+                let slopes = slopes_in_cosine(self.times.len());
+                Some(self.tangents(&slopes)?.swap_remove(at).0)
+            }
+        };
+        let step = |v: &Vec<f64>| {
+            let bohr = length(&self.light(v)).max(f64::MIN_POSITIVE);
+            let mut step = STEP;
+            if let Some((width, tangent)) = self.width.zip(tangent.as_ref()) {
+                let part: f64 = dot(v, tangent);
+                step = step.min(OF_WIDTH * width * bohr / part.abs().max(f64::MIN_POSITIVE));
+            }
+            if let Some(own) = own {
+                let square = dot(v, &combine(own, d, v, 1)) / dot(v, v);
+                if square > 0.0 {
+                    let amplitude = square.sqrt() * bohr / length(v);
+                    step = step.min(OF_AMPLITUDE * amplitude);
+                }
+            }
+            let least = of_product.map_or(0.0, |own| OF_PRODUCT * own);
+            step.max(least).clamp(SMALLEST * STEP, STEP)
+        };
+        Ok(along.iter().map(step).collect())
+    }
+
+    /// Put the third derivatives along the path as the change of the Hessians gives
+    /// them beside those of the difference steps. A step that is long for the surface
+    /// shows in what the sum changes by.
+    fn along_from_hessians(&mut self) -> Result<(), SiError> {
+        let d = self.root.len();
+        if matches!(self.source, Source::Rest) {
+            for higher in self
+                .times
+                .iter_mut()
+                .filter_map(|time| time.higher.as_mut())
+            {
+                let same = higher.orders[0].clone();
+                higher.orders.truncate(FROM_HESSIANS);
+                higher.orders.push(same);
+            }
+            return Ok(());
+        }
+        let slopes = slopes_in_cosine(self.times.len());
+        let tangents = self.tangents(&slopes)?;
+        let hessians: Vec<&[f64]> = self.times.iter().map(|time| &time.hessian[..]).collect();
+        let of_hessians: Vec<Vec<f64>> = (slopes.chunks_exact(self.times.len()))
+            .map(|weights| weighted(weights, &hessians))
+            .collect();
+        for ((time, mut slope), (e, speed)) in self.times.iter_mut().zip(of_hessians).zip(tangents)
+        {
+            let Some(higher) = time.higher.as_mut() else {
+                continue;
+            };
+            let best = &higher.orders[0];
+            for (slope, slab) in slope.iter_mut().zip(0..d * d) {
+                let own: f64 = (0..d).map(|a| e[a] * best.third[a * d * d + slab]).sum();
+                *slope = *slope / speed - own;
+            }
+            let mut orders = best.clone();
+            (orders.third.iter_mut().zip(with_a_leg_along(&e, &slope)))
+                .for_each(|(third, change)| *third += change);
+            higher.orders.truncate(FROM_HESSIANS);
+            higher.orders.push(orders);
+        }
         Ok(())
     }
 
@@ -465,36 +810,20 @@ impl<'m> PathDerivatives<'m> {
     fn couple(&mut self, own: &[Vec<f64>]) -> Result<(), SiError> {
         let (d, n) = (self.root.len(), self.times.len());
         let slopes = slopes_in_cosine(n);
-        let change = |values: &[&[f64]], i: usize| -> Vec<f64> {
-            let mut out = vec![0.0; values[0].len()];
-            for (weight, values) in slopes[i * n..(i + 1) * n].iter().zip(values) {
-                (out.iter_mut().zip(*values)).for_each(|(o, v)| *o += weight * v);
-            }
-            out
-        };
-        let positions: Vec<&[f64]> = self.times.iter().map(|time| &time.y[..]).collect();
+        let change = |values: &[&[f64]], i: usize| weighted(&slopes[i * n..(i + 1) * n], values);
+        let path = self.tangents(&slopes)?;
         let hessians: Vec<&[f64]> = self.times.iter().map(|time| &time.hessian[..]).collect();
-        let mut speeds = Vec::with_capacity(n);
-        let mut tangents = Vec::with_capacity(n);
         let mut thirds = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut tangent = change(&positions, i);
-            let speed = length(&tangent);
-            if speed == 0.0 {
-                return Err(SiError::runtime("the path has no direction at one time"));
-            }
-            tangent.iter_mut().for_each(|v| *v /= speed);
+        for (i, (tangent, speed)) in path.iter().enumerate() {
             let mut slope = change(&hessians, i);
             slope.iter_mut().for_each(|v| *v /= speed);
-            thirds.push(with_a_leg_along(&tangent, &slope));
-            tangents.push(tangent);
-            speeds.push(speed);
+            thirds.push(with_a_leg_along(tangent, &slope));
         }
         let views: Vec<&[f64]> = thirds.iter().map(|third| &third[..]).collect();
         let mut found = Vec::with_capacity(n);
-        for (i, tangent) in tangents.iter().enumerate() {
+        for (i, (tangent, speed)) in path.iter().enumerate() {
             let mut slope = change(&views, i);
-            slope.iter_mut().for_each(|v| *v /= speeds[i]);
+            slope.iter_mut().for_each(|v| *v /= speed);
             let (basis, rigid, turns) = self.frame(&self.times[i].y, &own[i])?;
             let towers: Vec<Tower> = (sums_of_pairs(&columns(&basis, d)).iter())
                 .map(|v| Tower {
@@ -546,13 +875,13 @@ impl<'m> PathDerivatives<'m> {
                 })
                 .collect();
             let towers: Vec<Tower> = (sums_of_pairs(&columns(&own.basis, d)).iter())
-                .zip(&noise.towers)
-                .map(|(v, known)| {
+                .zip(noise.towers.iter().zip(&noise.steps))
+                .map(|(v, (known, step))| {
                     let products: [Vec<f64>; 4] =
                         std::array::from_fn(|_| self.root.iter().map(|r| sign() / r).collect());
                     let here = combine(&hessian, d, v, 1);
                     let size = length(&self.light(v)).max(f64::MIN_POSITIVE);
-                    let mut noisy = steps(&here, size, &products).0;
+                    let mut noisy = steps(&here, size, *step, &products).0;
                     let all = noisy.cubic.iter_mut().chain(&mut noisy.quartic);
                     all.zip(known.cubic.iter().chain(&known.quartic))
                         .for_each(|(v, known)| *v += known);
@@ -596,6 +925,7 @@ impl<'m> PathDerivatives<'m> {
         ring: &mut Ring<'_, P>,
         vectors: &[Vec<Vec<f64>>],
     ) -> Result<Vec<Vec<f64>>, SiError> {
+        let of_product = ring.surface().product_step();
         let mut sizes = Vec::with_capacity(vectors.len());
         let mut wanted = Vec::with_capacity(vectors.len());
         for (i, vectors) in vectors.iter().enumerate() {
@@ -604,12 +934,18 @@ impl<'m> PathDerivatives<'m> {
                 .map(|(v, s)| v.iter().map(|v| v / s.max(f64::MIN_POSITIVE)).collect())
                 .collect();
             sizes.push(size);
-            wanted.push((i, sums_of_pairs(&units)));
+            let along = sums_of_pairs(&units);
+            let steps = self.steps_of(i, &along, None, of_product)?;
+            wanted.push(Wanted {
+                time: i,
+                along,
+                steps,
+            });
         }
         let towers = self.towers(ring, &wanted, false)?;
         let mut out = Vec::with_capacity(vectors.len());
-        for ((size, (_, along)), towers) in sizes.iter().zip(&wanted).zip(&towers) {
-            let (p, towers) = (size.len(), &towers.0[0]);
+        for ((size, wanted), towers) in sizes.iter().zip(&wanted).zip(&towers) {
+            let (p, towers, along) = (size.len(), &towers.0[0], &wanted.along);
             let mut value = vec![0.0; p * p];
             for s in 0..p {
                 value[s * p + s] = dot(&towers[s].quartic, &along[s]) * size[s].powi(4);
@@ -686,19 +1022,19 @@ impl<'m> PathDerivatives<'m> {
     fn towers<P: Pes>(
         &self,
         ring: &mut Ring<'_, P>,
-        wanted: &[(usize, Vec<Vec<f64>>)],
+        wanted: &[Wanted],
         noise: bool,
     ) -> Result<Vec<(Vec<Vec<Tower>>, Option<f64>)>, SiError> {
         let d = self.root.len();
-        let Some((first, _)) = wanted.first() else {
+        let Some(first) = wanted.first() else {
             return Ok(Vec::new());
         };
         let light = |v: &[f64]| self.light(v);
-        let calls: usize = wanted.iter().map(|(_, along)| along.len()).sum();
-        if gives_jets(ring.surface(), &light(&self.times[*first].y)) {
+        let calls: usize = wanted.iter().map(|wanted| wanted.along.len()).sum();
+        if gives_jets(ring.surface(), &light(&self.times[first.time].y)) {
             let mut out = Vec::with_capacity(wanted.len());
-            for (i, along) in wanted {
-                let x = light(&self.times[*i].y);
+            for Wanted { time, along, .. } in wanted {
+                let x = light(&self.times[*time].y);
                 let mut towers = Vec::with_capacity(along.len());
                 for v in along {
                     let jet = ring.surface().directional(&x, &light(v))?;
@@ -723,21 +1059,21 @@ impl<'m> PathDerivatives<'m> {
             let size = length(&v).max(f64::MIN_POSITIVE);
             (v.iter().map(|v| v / size).collect(), size)
         };
-        for (i, along) in wanted {
-            let x = light(&self.times[*i].y);
-            for v in along {
+        for Wanted { time, along, steps } in wanted {
+            let x = light(&self.times[*time].y);
+            for (v, step) in along.iter().zip(steps) {
                 let unit = unit(v).0;
-                SHIFTS.iter().for_each(|shift| ask(&x, &unit, *shift));
+                (SHIFTS.iter()).for_each(|shift| ask(&x, &unit, shift * step));
             }
         }
         // Along the softest vector, where the step errs least.
         let softest = (d - self.motions.len()).checked_sub(1).filter(|_| noise);
         if let Some(softest) = softest {
-            for (i, along) in wanted {
-                let x = light(&self.times[*i].y);
+            for Wanted { time, along, steps } in wanted {
+                let x = light(&self.times[*time].y);
                 let unit = unit(&along[softest]).0;
-                for shift in [BETWEEN * STEP, -BETWEEN * STEP] {
-                    ask(&x, &unit, shift);
+                for shift in [BETWEEN, -BETWEEN] {
+                    ask(&x, &unit, shift * steps[softest]);
                 }
             }
         }
@@ -745,16 +1081,21 @@ impl<'m> PathDerivatives<'m> {
         let products = ring.surface().products(&points, &directions, count, d, 1)?;
         ring.hvps += count as u64;
         let (own, between) = products.split_at(calls * SHIFTS.len() * d);
-        let mut own = own.chunks_exact(SHIFTS.len() * d);
+        let mut products = own.chunks_exact(SHIFTS.len() * d);
         let mut between = between.chunks_exact(2 * d);
         let mut out = Vec::with_capacity(wanted.len());
-        for (i, along) in wanted {
-            let hessian = &self.times[*i].hessian;
-            let of_time: Vec<&[f64]> = own.by_ref().take(along.len()).collect();
-            let (best, short) = (along.iter().zip(&of_time))
-                .map(|(v, four)| {
+        for Wanted {
+            time,
+            along,
+            steps: own,
+        } in wanted
+        {
+            let hessian = &self.times[*time].hessian;
+            let of_time: Vec<&[f64]> = products.by_ref().take(along.len()).collect();
+            let (best, short) = (along.iter().zip(own).zip(&of_time))
+                .map(|((v, step), four)| {
                     let four: Vec<Vec<f64>> = four.chunks_exact(d).map(light).collect();
-                    steps(&combine(hessian, d, v, 1), unit(v).1, &four)
+                    steps(&combine(hessian, d, v, 1), unit(v).1, *step, &four)
                 })
                 .unzip::<_, _, Vec<_>, Vec<_>>();
             let size = softest.zip(between.next()).map(|(softest, between)| {
@@ -916,13 +1257,13 @@ impl Higher {
     }
 }
 
-/// Displacements of the products of one tower.
-const SHIFTS: [f64; 4] = [STEP, -STEP, 2.0 * STEP, -2.0 * STEP];
+/// Displacements of the products of one tower, in units of its shorter step.
+const SHIFTS: [f64; 4] = [1.0, -1.0, 2.0, -2.0];
 
 /// The tower along a vector that is `size` long as a displacement, and that of the
 /// shorter step alone. `here` is the Hessian times the vector, and `products` are
-/// those along the unit displacement at [`SHIFTS`].
-fn steps(here: &[f64], size: f64, products: &[Vec<f64>]) -> (Tower, Tower) {
+/// those along the unit displacement at [`SHIFTS`] of `step`.
+fn steps(here: &[f64], size: f64, step: f64, products: &[Vec<f64>]) -> (Tower, Tower) {
     let tower = |plus: &[f64], minus: &[f64], step: f64| {
         let cubic = (plus.iter().zip(minus)).map(|(p, m)| size * size * (p - m) / (2.0 * step));
         let quartic = (plus.iter().zip(minus).zip(here))
@@ -932,8 +1273,8 @@ fn steps(here: &[f64], size: f64, products: &[Vec<f64>]) -> (Tower, Tower) {
             quartic: quartic.collect(),
         }
     };
-    let short = tower(&products[0], &products[1], STEP);
-    let long = tower(&products[2], &products[3], 2.0 * STEP);
+    let short = tower(&products[0], &products[1], step);
+    let long = tower(&products[2], &products[3], 2.0 * step);
     let better = |a: &[f64], b: &[f64]| -> Vec<f64> {
         a.iter().zip(b).map(|(a, b)| a + (a - b) / 3.0).collect()
     };
@@ -945,7 +1286,7 @@ fn steps(here: &[f64], size: f64, products: &[Vec<f64>]) -> (Tower, Tower) {
 }
 
 /// Error of one component of a product, from those at the displacements 1, −1, 2,
-/// −2, [`BETWEEN`] and −[`BETWEEN`] times [`STEP`]. `here` is the one without a
+/// −2, [`BETWEEN`] and −[`BETWEEN`] times the shorter step. `here` is the one without a
 /// displacement, from two Hessian entries each.
 fn noise_of(here: &[f64], four: &[f64], between: &[f64]) -> f64 {
     let d = here.len();
@@ -1001,6 +1342,14 @@ fn barycentric(angle: f64, nodes: impl Iterator<Item = (f64, f64)> + Clone) -> V
         .collect();
     let total: f64 = out.iter().sum();
     out.iter_mut().for_each(|w| *w /= total);
+    out
+}
+
+fn weighted(weights: &[f64], values: &[&[f64]]) -> Vec<f64> {
+    let mut out = vec![0.0; values[0].len()];
+    for (weight, values) in weights.iter().zip(values) {
+        (out.iter_mut().zip(*values)).for_each(|(o, v)| *o += weight * v);
+    }
     out
 }
 

@@ -462,6 +462,10 @@ impl<P: Pes> Pes for FreeSurface<'_, P> {
         self.surface.shorten_a_mixed_step()
     }
 
+    fn product_step(&self) -> Option<f64> {
+        self.surface.product_step()
+    }
+
     fn independent_product(&mut self, x: &[f64], v: &[f64]) -> Result<Option<Vec<f64>>, SiError> {
         let product = self
             .surface

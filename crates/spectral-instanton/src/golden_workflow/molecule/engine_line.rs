@@ -578,7 +578,7 @@ impl Molecule {
     ///
     /// With more vibrations the line has one of them, and an instanton that is wrong by more than
     /// [`USELESS_RATE`] there is no rate. The other vibrations can add as much again on the same
-    /// side, which the error has there. The rate stays: moving it by the line left 4 of 28 rates of
+    /// side, which the error has there. The rate stays: moving it by the line left 5 of 28 rates of
     /// bent molecules of three light atoms outside their error, and nothing checks it for more atoms.
     pub(super) fn by_the_line(&self, line: LineRatio) -> Result<ByTheLine, NoResult> {
         let modes = self.modes();

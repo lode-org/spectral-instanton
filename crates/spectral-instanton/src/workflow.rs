@@ -104,8 +104,8 @@ pub use anharmonic::{
 };
 pub use coupling::CouplingSummary;
 pub use crossover::{
-    CrossoverSummary, FailedOrbit, Formula, Recommendation, UniformBar, UniformCalls,
-    UniformSummary,
+    status_of_a_numerical_bar, CrossoverSummary, FailedOrbit, Formula, Recommendation, UniformBar,
+    UniformCalls, UniformSummary,
 };
 pub use further_hill::{HillBar, HillRecord, HillSearch, HillSummary, WellRate};
 pub use heavy_ends::{HeavyEnds, Returns};

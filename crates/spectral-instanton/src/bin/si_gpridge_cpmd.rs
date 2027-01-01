@@ -46,16 +46,19 @@ use spectral_instanton::{
     action_tolerance, cbe_masses, cell_motion, cold_ln_kappa_with_options, cosine_path,
     cosine_velocity, coupled_masses,
     dft::{
-        active_curvature_refine, certify_production_saddle, enforce_monotonic_instanton_policy,
-        ln_kappa_from_ts_product, probe_displacement_bohr, reactant_log_2sinh,
-        reactant_rigid_count, spectrum_log_2sinh, verified_hill_ratio, CrystalFrame, CrystalLayout,
-        DftPes, HillVerifyOrbit, VerifiedHill, TA_H_DIFFUSION_FACTOR_CM2,
+        active_curvature_refine, certify_production_saddle, learn_curvature_along_orbit,
+        learned_log_2sinh_error, ln_kappa_from_ts_product, probe_displacement_bohr,
+        reactant_log_2sinh, reactant_rigid_count, spectrum_log_2sinh, verified_hill_ratio,
+        CrystalFrame, CrystalLayout, DftPes, HillVerifyOrbit, VerifiedHill,
+        TA_H_DIFFUSION_FACTOR_CM2,
     },
     dealias_m, fluctuation_nq, hill_grid, imaginary_mode, kinetic_integrals, potential_integral,
     production_prefactor_with_limit, solve_orbit_with, surrogate_orbit, thermal_phase,
-    vibrational_spectrum, AmplitudeRoot, CallCounter, CbePes, ColdGridMap, ColdOptions, ColdSystem,
-    CoupledWell, GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions, OrbitSeed, Pes,
-    PesDeriv, Phase, PrefactorLimit, ProductionPrefactor, SiError, KB_DEFAULT,
+    vibrational_spectrum,
+    workflow::status_of_a_numerical_bar,
+    AmplitudeRoot, CallCounter, CbePes, ColdGridMap, ColdOptions, ColdSystem, CoupledWell,
+    GpCurvaturePes, HillPolicy, Instanton, OrbitFrame, OrbitOptions, OrbitSeed, Pes, PesDeriv,
+    Phase, PrefactorLimit, ProductionPrefactor, SiError, VibrationalSpectrum, KB_DEFAULT,
 };
 
 fn arg(name: &str) -> Option<String> {
@@ -1725,12 +1728,12 @@ fn live_reactant_log_2sinh<P: Pes>(
     masses: &[f64],
     beta: f64,
     motion: spectral_instanton::ExternalMotion,
-) -> Result<(f64, u64), SiError> {
+) -> Result<(f64, VibrationalSpectrum), SiError> {
     pes.set_phase(Phase::Surrogate);
     let spec = vibrational_spectrum(pes, x_r, masses, true)?;
     let rigid = reactant_rigid_count(motion, masses.len())?;
     let sum = reactant_log_2sinh(&spec.eigenvalues, beta, rigid)?;
-    Ok((sum, spec.products))
+    Ok((sum, spec))
 }
 
 fn orbit_artifact_stem(sample: usize, temp_k: f64) -> String {
@@ -1762,7 +1765,29 @@ fn con_atomic_numbers(con: &Con) -> Result<Vec<i32>, SiError> {
     Ok(out)
 }
 
-fn run_dft_ta_h() -> Result<(), SiError> {
+/// A rate below the crossover temperature, as `ln k` with its bar.
+struct LadderRate {
+    kelvin: f64,
+    ln_k: f64,
+    bar: f64,
+}
+
+/// What `warning` says about a `rate` that is above a rate of the same ladder at a higher
+/// temperature by more than both bars. Of several it names the one that is exceeded most.
+fn rise_on_cooling(warmer: &[LadderRate], rate: &LadderRate) -> Option<String> {
+    let beyond = |other: &LadderRate| rate.ln_k - other.ln_k - other.bar - rate.bar;
+    let other = warmer
+        .iter()
+        .filter(|other| beyond(other) > 0.0)
+        .max_by(|a, b| beyond(a).total_cmp(&beyond(b)))?;
+    Some(format!(
+        "ln k is {:.2} above the one at {} K, more than both bars: the learned surface is wrong, or it is the instanton formula itself, whose rate can rise on cooling far below the crossover temperature when both wells are equally deep",
+        rate.ln_k - other.ln_k,
+        other.kelvin
+    ))
+}
+
+fn run_dft_ta_h() -> Result<bool, SiError> {
     let capi = PathBuf::from(arg("--capi").ok_or_else(|| SiError::value("--capi required"))?);
     let reactant_path =
         PathBuf::from(arg("--reactant").ok_or_else(|| SiError::value("--reactant required"))?);
@@ -1868,112 +1893,115 @@ fn run_dft_ta_h() -> Result<(), SiError> {
         .ok_or_else(|| SiError::value("no temperatures specified"))?;
     let beta_coldest = 1.0 / (KB_DEFAULT * t_min);
 
-    let mut rows_json = String::from("[\n");
-    let mut row_count = 0usize;
+    let mut rows: Vec<String> = Vec::new();
+    let mut rates = 0usize;
 
     for sample in 0..samples {
         let started = Instant::now();
-        let log_path = out.join(format!("dft-calls-s{sample}.jsonl"));
-        let truth = match (&dft_cmd, &dft_sock) {
-            (Some(cmd), _) => {
-                let sock = out.join(format!("dft-worker-s{sample}.sock"));
-                DftPes::spawn_command(cmd, &sock, layout.clone(), Some(&log_path))?
+        let mut one_sample = || -> Result<(), SiError> {
+            let log_path = out.join(format!("dft-calls-s{sample}.jsonl"));
+            let truth = match (&dft_cmd, &dft_sock) {
+                (Some(cmd), _) => {
+                    let sock = out.join(format!("dft-worker-s{sample}.sock"));
+                    DftPes::spawn_command(cmd, &sock, layout.clone(), Some(&log_path))?
+                }
+                (None, Some(sock)) => {
+                    DftPes::connect_socket(Path::new(sock), layout.clone(), Some(&log_path))?
+                }
+                (None, None) => {
+                    return Err(SiError::runtime("--dft-cmd or --dft-sock is required"))
+                }
+            };
+
+            let mut mid1 = vec![0.0; d];
+            let mut mid2 = vec![0.0; d];
+            for ((m1, m2), ((&xr, &xts), &xp)) in mid1
+                .iter_mut()
+                .zip(&mut mid2)
+                .zip(x_r.iter().zip(&x_ts).zip(&x_p))
+            {
+                *m1 = 0.5 * (xr + xts);
+                *m2 = 0.5 * (xts + xp);
             }
-            (None, Some(sock)) => {
-                DftPes::connect_socket(Path::new(sock), layout.clone(), Some(&log_path))?
+            let mut init_xs = Vec::with_capacity(5 * d);
+            init_xs.extend_from_slice(&x_r);
+            init_xs.extend_from_slice(&mid1);
+            init_xs.extend_from_slice(&x_ts);
+            init_xs.extend_from_slice(&mid2);
+            init_xs.extend_from_slice(&x_p);
+
+            let mut truth_mut = truth;
+            let init_eval = truth_mut.try_evaluate(&init_xs, 5, d, 1)?;
+            let e_r = init_eval.energy[0];
+            let e_ts = init_eval.energy[2];
+            let barrier_ha = e_ts - e_r;
+            if !barrier_ha.is_finite() || barrier_ha <= 0.0 {
+                return Err(SiError::runtime(
+                    "saddle energy is not above reactant energy",
+                ));
             }
-            (None, None) => return Err(SiError::runtime("--dft-cmd or --dft-sock is required")),
-        };
+            let hop_dist_bohr: f64 = x_ts
+                .iter()
+                .zip(&x_r)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+                .sqrt();
+            if !hop_dist_bohr.is_finite() || hop_dist_bohr <= 0.0 {
+                return Err(SiError::runtime("saddle and reactant geometries coincide"));
+            }
 
-        let mut mid1 = vec![0.0; d];
-        let mut mid2 = vec![0.0; d];
-        for ((m1, m2), ((&xr, &xts), &xp)) in mid1
-            .iter_mut()
-            .zip(&mut mid2)
-            .zip(x_r.iter().zip(&x_ts).zip(&x_p))
-        {
-            *m1 = 0.5 * (xr + xts);
-            *m2 = 0.5 * (xts + xp);
-        }
-        let mut init_xs = Vec::with_capacity(5 * d);
-        init_xs.extend_from_slice(&x_r);
-        init_xs.extend_from_slice(&mid1);
-        init_xs.extend_from_slice(&x_ts);
-        init_xs.extend_from_slice(&mid2);
-        init_xs.extend_from_slice(&x_p);
+            let gp_sigma2 = gradient_noise * gradient_noise;
+            let gp_jitter = gp_sigma2 * f64::EPSILON.sqrt();
+            let mut pes = GpCurvaturePes::without_saddle_hessian(
+                truth_mut,
+                &capi,
+                &x_ts,
+                e_ts,
+                &layout.gp_spec(),
+                HillPolicy::Gp,
+                |cfg| {
+                    cfg.max_iter = gp_max_iter;
+                    cfg.sigma2 = gp_sigma2;
+                    cfg.jitter_sigma2 = gp_jitter;
+                },
+            )?;
+            pes.set_full_gradient_hook(|oracle, x| oracle.full_gradient_for(x));
+            let (major, minor) = pes.abi_version()?;
+            let gpridge_abi = format!("{major}.{minor}");
 
-        let mut truth_mut = truth;
-        let init_eval = truth_mut.try_evaluate(&init_xs, 5, d, 1)?;
-        let e_r = init_eval.energy[0];
-        let e_ts = init_eval.energy[2];
-        let barrier_ha = e_ts - e_r;
-        if !barrier_ha.is_finite() || barrier_ha <= 0.0 {
-            return Err(SiError::runtime(
-                "saddle energy is not above reactant energy",
-            ));
-        }
-        let hop_dist_bohr: f64 = x_ts
-            .iter()
-            .zip(&x_r)
-            .map(|(a, b)| (a - b) * (a - b))
-            .sum::<f64>()
-            .sqrt();
-        if !hop_dist_bohr.is_finite() || hop_dist_bohr <= 0.0 {
-            return Err(SiError::runtime("saddle and reactant geometries coincide"));
-        }
+            let mut init_full_g = Vec::with_capacity(5 * layout.n_total_dof());
+            for i in 0..5 {
+                let fg = pes
+                    .oracle()
+                    .full_gradient_for(&init_xs[i * d..(i + 1) * d])?;
+                init_full_g.extend_from_slice(&fg);
+            }
+            pes.learn_full_points(&init_xs, 5, &init_eval.energy, &init_full_g)?;
+            pes.stats.true_energy_calls += 5;
+            pes.stats.true_gradient_calls += 5;
 
-        let gp_sigma2 = gradient_noise * gradient_noise;
-        let gp_jitter = gp_sigma2 * f64::EPSILON.sqrt();
-        let mut pes = GpCurvaturePes::without_saddle_hessian(
-            truth_mut,
-            &capi,
-            &x_ts,
-            e_ts,
-            &layout.gp_spec(),
-            HillPolicy::Gp,
-            |cfg| {
-                cfg.max_iter = gp_max_iter;
-                cfg.sigma2 = gp_sigma2;
-                cfg.jitter_sigma2 = gp_jitter;
-            },
-        )?;
-        pes.set_full_gradient_hook(|oracle, x| oracle.full_gradient_for(x));
-        let (major, minor) = pes.abi_version()?;
-        let gpridge_abi = format!("{major}.{minor}");
+            let delta_probe = probe_displacement_bohr(gradient_noise, hop_dist_bohr, barrier_ha)?;
 
-        let mut init_full_g = Vec::with_capacity(5 * layout.n_total_dof());
-        for i in 0..5 {
-            let fg = pes
-                .oracle()
-                .full_gradient_for(&init_xs[i * d..(i + 1) * d])?;
-            init_full_g.extend_from_slice(&fg);
-        }
-        pes.learn_full_points(&init_xs, 5, &init_eval.energy, &init_full_g)?;
-        pes.stats.true_energy_calls += 5;
-        pes.stats.true_gradient_calls += 5;
-
-        let delta_probe = probe_displacement_bohr(gradient_noise, hop_dist_bohr, barrier_ha)?;
-
-        // An unsettled refinement is `Err`. No temperature row is written after that.
-        let refine_ts = active_curvature_refine(
-            &mut pes,
-            &x_ts,
-            &masses,
-            delta_probe,
-            gradient_noise,
-            beta_coldest,
-            Some(1),
-        )?;
-        let refine_r = active_curvature_refine(
-            &mut pes,
-            &x_r,
-            &masses,
-            delta_probe,
-            gradient_noise,
-            beta_coldest,
-            Some(0),
-        )?;
-        eprintln!(
+            // An unsettled refinement is `Err`. No temperature row is written after that.
+            let refine_ts = active_curvature_refine(
+                &mut pes,
+                &x_ts,
+                &masses,
+                delta_probe,
+                gradient_noise,
+                beta_coldest,
+                Some(1),
+            )?;
+            let refine_r = active_curvature_refine(
+                &mut pes,
+                &x_r,
+                &masses,
+                delta_probe,
+                gradient_noise,
+                beta_coldest,
+                Some(0),
+            )?;
+            eprintln!(
             "sample {sample}: initial 5 bridge + {} TS probes (settled={}, passes={}, ratio={:.3}) + {} reactant probes (settled={}, passes={}, ratio={:.3}) -> {} DFT calls",
             refine_ts.probes_added,
             refine_ts.settled,
@@ -1986,339 +2014,417 @@ fn run_dft_ta_h() -> Result<(), SiError> {
             pes.oracle().calls()
         );
 
-        pes.set_phase(Phase::Surrogate);
-        let spec_ts = vibrational_spectrum(&mut pes, &x_ts, &masses, true)?;
-        let spec_r = vibrational_spectrum(&mut pes, &x_r, &masses, true)?;
-        let mut hvp_total: u64 = spec_ts
-            .products
-            .checked_add(spec_r.products)
-            .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
+            pes.set_phase(Phase::Surrogate);
+            let spec_ts = vibrational_spectrum(&mut pes, &x_ts, &masses, true)?;
+            let spec_r = vibrational_spectrum(&mut pes, &x_r, &masses, true)?;
+            let mut hvp_total: u64 = spec_ts
+                .products
+                .checked_add(spec_r.products)
+                .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
 
-        let (_, unstable_opt) = spectrum_log_2sinh(&spec_ts.eigenvalues, beta_coldest, 1)?;
-        let lambda_0 =
-            unstable_opt.ok_or_else(|| SiError::runtime("missing unstable saddle eigenvalue"))?;
-        let rigid = reactant_rigid_count(motion, masses.len())?;
-        let _ = reactant_log_2sinh(&spec_r.eigenvalues, beta_coldest, rigid)?;
+            let (_, unstable_opt) = spectrum_log_2sinh(&spec_ts.eigenvalues, beta_coldest, 1)?;
+            let lambda_0 = unstable_opt
+                .ok_or_else(|| SiError::runtime("missing unstable saddle eigenvalue"))?;
+            let rigid = reactant_rigid_count(motion, masses.len())?;
+            let _ = reactant_log_2sinh(&spec_r.eigenvalues, beta_coldest, rigid)?;
 
-        let mut mode = vec![0.0; d];
-        let mut norm_mode = 0.0_f64;
-        for ((slot, &ev), &m) in mode
-            .iter_mut()
-            .zip(&spec_ts.eigenvectors_mw[0])
-            .zip(&masses)
-        {
-            *slot = ev / m.sqrt();
-            norm_mode += *slot * *slot;
-        }
-        norm_mode = norm_mode.sqrt();
-        if !norm_mode.is_finite() || norm_mode <= 0.0 {
-            return Err(SiError::runtime("unstable mode norm vanished"));
-        }
-        for v in &mut mode {
-            *v /= norm_mode;
-        }
-        let jet = pes.directional(&x_ts, &mode)?;
-        hvp_total = hvp_total
-            .checked_add(1)
-            .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
-        let rayleigh: f64 = mode.iter().zip(&jet.value).map(|(c, p)| c * p).sum();
-        if !rayleigh.is_finite() || rayleigh >= 0.0 {
-            return Err(SiError::runtime(format!(
-                "unstable saddle Rayleigh quotient is not negative: {rayleigh:.6e}"
-            )));
-        }
-        let beta_c = (2.0 * std::f64::consts::PI) / (-lambda_0).sqrt();
-        let t_cross = 1.0 / (KB_DEFAULT * beta_c);
-        eprintln!(
-            "sample {sample}: barrier={:.6} eV, Tc={t_cross:.2} K, DFT calls={}",
-            barrier_ha / HARTREE_PER_EV,
-            pes.oracle().calls()
-        );
+            let mut mode = vec![0.0; d];
+            let mut norm_mode = 0.0_f64;
+            for ((slot, &ev), &m) in mode
+                .iter_mut()
+                .zip(&spec_ts.eigenvectors_mw[0])
+                .zip(&masses)
+            {
+                *slot = ev / m.sqrt();
+                norm_mode += *slot * *slot;
+            }
+            norm_mode = norm_mode.sqrt();
+            if !norm_mode.is_finite() || norm_mode <= 0.0 {
+                return Err(SiError::runtime("unstable mode norm vanished"));
+            }
+            for v in &mut mode {
+                *v /= norm_mode;
+            }
+            let jet = pes.directional(&x_ts, &mode)?;
+            hvp_total = hvp_total
+                .checked_add(1)
+                .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
+            let rayleigh: f64 = mode.iter().zip(&jet.value).map(|(c, p)| c * p).sum();
+            if !rayleigh.is_finite() || rayleigh >= 0.0 {
+                return Err(SiError::runtime(format!(
+                    "unstable saddle Rayleigh quotient is not negative: {rayleigh:.6e}"
+                )));
+            }
+            let beta_c = (2.0 * std::f64::consts::PI) / (-lambda_0).sqrt();
+            let t_cross = 1.0 / (KB_DEFAULT * beta_c);
+            eprintln!(
+                "sample {sample}: barrier={:.6} eV, Tc={t_cross:.2} K, DFT calls={}",
+                barrier_ha / HARTREE_PER_EV,
+                pes.oracle().calls()
+            );
 
-        let mut prev_inst: Option<(Vec<f64>, usize, f64)> = None;
-        let mut prev_hill_nodes = 8usize;
-        let mut prev_inst_rate: Option<(f64, f64)> = None;
+            let mut prev_inst: Option<(Vec<f64>, usize, f64)> = None;
+            let mut prev_hill_nodes = 8usize;
+            let mut warmer: Vec<LadderRate> = Vec::new();
 
-        for &temp in &temperatures {
-            let t_start = Instant::now();
-            let dft_before = pes.oracle().calls();
-            let beta = 1.0 / (KB_DEFAULT * temp);
+            // How well the saddle is known before an orbit adds forces to the surface.
+            let mut saddle_errors = Vec::with_capacity(temperatures.len());
+            for &temp in &temperatures {
+                let beta = 1.0 / (KB_DEFAULT * temp);
+                saddle_errors.push(learned_log_2sinh_error(
+                    &mut pes,
+                    &x_ts,
+                    &masses,
+                    &spec_ts,
+                    beta,
+                    1,
+                    gradient_noise,
+                    delta_probe,
+                ));
+            }
 
-            if beta <= beta_c {
-                let (log_2sinh_ts, _) = spectrum_log_2sinh(&spec_ts.eigenvalues, beta, 1)?;
-                let (log_2sinh_r, products) =
-                    live_reactant_log_2sinh(&mut pes, &x_r, &masses, beta, motion)?;
-                hvp_total = hvp_total
-                    .checked_add(products)
-                    .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
-                let ln_k_qtst = -(2.0 * std::f64::consts::PI * beta).ln() + log_2sinh_r
-                    - log_2sinh_ts
-                    - beta * barrier_ha;
-                let ln_k_s = ln_k_qtst - AU_TIME_S.ln();
-                let diff_cm2_s = diffusion_cm2_s_from_ln_k_s(ln_k_s)?;
-                let dft_total = pes.oracle().calls();
-                let dft_delta = dft_total - dft_before;
-                if row_count > 0 {
-                    rows_json.push_str(",\n");
-                }
-                row_count += 1;
-                rows_json.push_str(&format!(
-                    "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"regime\":\"qtst\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"ln_k_qtst_s\":{ln_k_s:.9},\"ln_kappa\":0.0,\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0}}",
+            for (&temp, saddle_error) in temperatures.iter().zip(saddle_errors) {
+                let t_start = Instant::now();
+                let dft_before = pes.oracle().calls();
+                let beta = 1.0 / (KB_DEFAULT * temp);
+                let one_row = || -> Result<String, SiError> {
+                    let saddle_error = saddle_error?;
+
+                    if beta <= beta_c {
+                        let (log_2sinh_ts, _) = spectrum_log_2sinh(&spec_ts.eigenvalues, beta, 1)?;
+                        let (log_2sinh_r, spec_r) =
+                            live_reactant_log_2sinh(&mut pes, &x_r, &masses, beta, motion)?;
+                        hvp_total = hvp_total
+                            .checked_add(spec_r.products)
+                            .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
+                        let ln_k_qtst = -(2.0 * std::f64::consts::PI * beta).ln() + log_2sinh_r
+                            - log_2sinh_ts
+                            - beta * barrier_ha;
+                        let ln_k_s = ln_k_qtst - AU_TIME_S.ln();
+                        let ln_k_bar = saddle_error
+                            + learned_log_2sinh_error(
+                                &mut pes,
+                                &x_r,
+                                &masses,
+                                &spec_r,
+                                beta,
+                                rigid,
+                                gradient_noise,
+                                delta_probe,
+                            )?;
+                        let (status, warning) = status_of_a_numerical_bar(0.0, ln_k_bar);
+                        let diff_cm2_s = diffusion_cm2_s_from_ln_k_s(ln_k_s)?;
+                        let dft_total = pes.oracle().calls();
+                        let dft_delta = dft_total - dft_before;
+                        return Ok(format!(
+                    "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"regime\":\"qtst\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"ln_k_qtst_s\":{ln_k_s:.9},\"ln_kappa\":0.0,\"ln_k_s\":{ln_k_s:.9},\"ln_k_bar\":{ln_k_bar:.3e},\"status\":\"{status}\",\"warning\":\"{warning}\",\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0}}",
                     barrier_ha / HARTREE_PER_EV,
                     t_start.elapsed().as_secs_f64(),
                     started.elapsed().as_secs_f64(),
                 ));
-                continue;
-            }
+                    }
 
-            let noise_floor = beta * gradient_noise / m_min.sqrt();
-            let tol = action_tolerance() + noise_floor;
-            let mut counter = CallCounter::default();
+                    let noise_floor = beta * gradient_noise / m_min.sqrt();
+                    let tol = action_tolerance() + noise_floor;
+                    let mut counter = CallCounter::default();
 
-            pes.set_phase(Phase::Surrogate);
-            let surr_seed = match &prev_inst {
-                None => OrbitSeed::Saddle {
-                    x_ts: &x_ts,
-                    rayleigh,
-                    mode: &mode,
-                },
-                Some((coeff, k_prev, beta_prev)) => OrbitSeed::OrbitAt {
-                    coeff,
-                    k: *k_prev,
-                    beta_from: *beta_prev,
-                },
-            };
-            let initial_inst = solve_orbit_with(
-                &surr_seed,
-                &OrbitFrame {
-                    masses: &masses,
-                    motion,
-                },
-                e_ts,
-                beta,
-                &mut pes,
-                &mut counter,
-                action_tolerance(),
-                &OrbitOptions::default(),
-            )?;
-            let seed_orbit = OrbitSeed::Orbit {
-                coeff: &initial_inst.coeff,
-                k: initial_inst.k_count,
-            };
-            let (inst, gmax) = surrogate_orbit(
-                &seed_orbit,
-                &masses,
-                motion,
-                e_ts,
-                beta,
-                &mut pes,
-                &mut counter,
-                tol,
-                surrogate_passes,
-                &OrbitOptions::default(),
-                |pass, orbit, res| {
-                    eprintln!(
-                        "Ta+H {temp} K pass {pass}: k={} true_res={res:.3e} tol={tol:.3e}",
-                        orbit.k_count
-                    );
-                },
-            )?;
-            let final_inst = if gmax <= tol {
-                inst
-            } else {
-                pes.set_freeze_learning(true);
-                pes.set_phase(Phase::Orbit);
-                let direct_res = solve_orbit_with(
-                    &OrbitSeed::Orbit {
-                        coeff: &inst.coeff,
-                        k: inst.k_count,
-                    },
-                    &OrbitFrame {
-                        masses: &masses,
+                    pes.set_phase(Phase::Surrogate);
+                    let surr_seed = match &prev_inst {
+                        None => OrbitSeed::Saddle {
+                            x_ts: &x_ts,
+                            rayleigh,
+                            mode: &mode,
+                        },
+                        Some((coeff, k_prev, beta_prev)) => OrbitSeed::OrbitAt {
+                            coeff,
+                            k: *k_prev,
+                            beta_from: *beta_prev,
+                        },
+                    };
+                    let initial_inst = solve_orbit_with(
+                        &surr_seed,
+                        &OrbitFrame {
+                            masses: &masses,
+                            motion,
+                        },
+                        e_ts,
+                        beta,
+                        &mut pes,
+                        &mut counter,
+                        action_tolerance(),
+                        &OrbitOptions::default(),
+                    )?;
+                    let seed_orbit = OrbitSeed::Orbit {
+                        coeff: &initial_inst.coeff,
+                        k: initial_inst.k_count,
+                    };
+                    let (inst, gmax) = surrogate_orbit(
+                        &seed_orbit,
+                        &masses,
                         motion,
-                    },
-                    e_ts,
-                    beta,
-                    &mut pes,
-                    &mut counter,
-                    tol,
-                    &OrbitOptions::default(),
-                );
-                pes.set_freeze_learning(false);
-                direct_res?
-            };
+                        e_ts,
+                        beta,
+                        &mut pes,
+                        &mut counter,
+                        tol,
+                        surrogate_passes,
+                        &OrbitOptions::default(),
+                        |pass, orbit, res| {
+                            eprintln!(
+                                "Ta+H {temp} K pass {pass}: k={} true_res={res:.3e} tol={tol:.3e}",
+                                orbit.k_count
+                            );
+                        },
+                    )?;
+                    let final_inst = if gmax <= tol {
+                        inst
+                    } else {
+                        pes.set_freeze_learning(true);
+                        pes.set_phase(Phase::Orbit);
+                        let direct_res = solve_orbit_with(
+                            &OrbitSeed::Orbit {
+                                coeff: &inst.coeff,
+                                k: inst.k_count,
+                            },
+                            &OrbitFrame {
+                                masses: &masses,
+                                motion,
+                            },
+                            e_ts,
+                            beta,
+                            &mut pes,
+                            &mut counter,
+                            tol,
+                            &OrbitOptions::default(),
+                        );
+                        pes.set_freeze_learning(false);
+                        direct_res?
+                    };
 
-            let k = final_inst.k_count;
+                    let k = final_inst.k_count;
 
-            // Heuristic active variance probing at turning points [0, beta/2] and beta/4.
-            let probe_times = [0.0, 0.25 * beta, 0.5 * beta];
-            let probe_geoms = cosine_path(&final_inst.coeff, k, d, beta, &probe_times);
-            let mut refinement_err_u = vec![refine_ts.err_u_sum, refine_r.err_u_sum];
-            for (idx, tau) in probe_times.iter().enumerate() {
-                let node_x = &probe_geoms[idx * d..(idx + 1) * d];
-                let refine_node = active_curvature_refine(
-                    &mut pes,
-                    node_x,
-                    &masses,
-                    delta_probe,
-                    gradient_noise,
-                    beta,
-                    None,
-                )?;
-                refinement_err_u.push(refine_node.err_u_sum);
-                eprintln!(
-                    "Ta+H {temp} K tau={tau:.1} active probes: {} (settled={}, passes={}, ratio={:.3})",
-                    refine_node.probes_added,
-                    refine_node.settled,
-                    refine_node.passes_run,
-                    refine_node.worst_ratio
-                );
-            }
+                    let mut refinement_err_u = vec![refine_ts.err_u_sum];
+                    let min_nq =
+                        hill_grid(&final_inst.coeff, k, d, &masses, beta, action_tolerance())?
+                            .max(prev_hill_nodes);
+                    let hill_verify_tol = action_tolerance() + noise_floor;
+                    let hill_orbit = HillVerifyOrbit {
+                        coeff: &final_inst.coeff,
+                        correction: &final_inst.correction,
+                        k_count: k,
+                        beta,
+                        masses: &masses,
+                        min_nq,
+                        tol: hill_verify_tol,
+                        motion,
+                    };
+                    let orbit_curvature = learn_curvature_along_orbit(
+                        &mut pes,
+                        &hill_orbit,
+                        gradient_noise,
+                        delta_probe,
+                        &mut counter,
+                    )?;
+                    refinement_err_u.push(orbit_curvature.error);
+                    eprintln!(
+                        "Ta+H {temp} K curvature along the orbit: error {:.3e} = deviation {:.3e} + noise {:.3e} + beside the slope {:.3e}, {} forces",
+                        orbit_curvature.error,
+                        orbit_curvature.deviation,
+                        orbit_curvature.noise,
+                        orbit_curvature.beside,
+                        orbit_curvature.forces
+                    );
 
-            // Orbit training changed the surface. The product taken before
-            // solve_orbit cancels in ln k and is not the product in ln κ.
-            pes.set_freeze_learning(true);
-            pes.set_phase(Phase::Surrogate);
-            let spec_ts_live = vibrational_spectrum(&mut pes, &x_ts, &masses, true)?;
-            hvp_total = hvp_total
-                .checked_add(spec_ts_live.products)
-                .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
-            let (log_2sinh_ts, _) = spectrum_log_2sinh(&spec_ts_live.eigenvalues, beta, 1)?;
-            let (log_2sinh_r, products) =
-                live_reactant_log_2sinh(&mut pes, &x_r, &masses, beta, motion)?;
-            hvp_total = hvp_total
-                .checked_add(products)
-                .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
-            let ln_k_qtst = -(2.0 * std::f64::consts::PI * beta).ln() + log_2sinh_r
-                - log_2sinh_ts
-                - beta * barrier_ha;
+                    // Orbit training changed the surface. The product taken before
+                    // solve_orbit cancels in ln k and is not the product in ln κ.
+                    pes.set_freeze_learning(true);
+                    pes.set_phase(Phase::Surrogate);
+                    let spec_ts_live = vibrational_spectrum(&mut pes, &x_ts, &masses, true)?;
+                    hvp_total = hvp_total
+                        .checked_add(spec_ts_live.products)
+                        .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
+                    let (log_2sinh_ts, _) = spectrum_log_2sinh(&spec_ts_live.eigenvalues, beta, 1)?;
+                    let (log_2sinh_r, spec_r) =
+                        live_reactant_log_2sinh(&mut pes, &x_r, &masses, beta, motion)?;
+                    // The rate has the well of this surface, so the bar has its error.
+                    refinement_err_u.push(learned_log_2sinh_error(
+                        &mut pes,
+                        &x_r,
+                        &masses,
+                        &spec_r,
+                        beta,
+                        rigid,
+                        gradient_noise,
+                        delta_probe,
+                    )?);
+                    hvp_total = hvp_total
+                        .checked_add(spec_r.products)
+                        .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
+                    let ln_k_qtst = -(2.0 * std::f64::consts::PI * beta).ln() + log_2sinh_r
+                        - log_2sinh_ts
+                        - beta * barrier_ha;
 
-            let (kinetic, b_int) = kinetic_integrals(&final_inst.coeff, k, d, beta, &masses);
-            pes.set_phase(Phase::Hill);
-            let min_nq = hill_grid(&final_inst.coeff, k, d, &masses, beta, action_tolerance())?
-                .max(prev_hill_nodes);
-            let hill_verify_tol = action_tolerance() + noise_floor;
-            let hill_orbit = HillVerifyOrbit {
-                coeff: &final_inst.coeff,
-                correction: &final_inst.correction,
-                k_count: k,
-                beta,
-                masses: &masses,
-                min_nq,
-                tol: hill_verify_tol,
-                motion,
-            };
-            let VerifiedHill {
-                ratio,
-                products: hill_hvps,
-                nodes: hill_nodes,
-                grid_gap: hill_grid_gap,
-                orbit_response,
-                ..
-            } = verified_hill_ratio(&mut pes, &hill_orbit, &mut counter)?;
-            // `spec_ts` is the spectrum taken before orbit training. The
-            // published bar includes that product's shift against the surface
-            // Hill just used, and what the residual of the orbit that was
-            // kept does to the action, the determinant and the phase.
-            let orbit_charge = final_inst
-                .action_change
-                .map(|change| change.abs() + orbit_response.charge());
-            let (certification, published) = certify_production_saddle(
-                hill_grid_gap,
-                hill_verify_tol,
-                &refinement_err_u,
-                hill_verify_tol,
-                beta,
-                &spec_ts.eigenvalues,
-                &spec_ts_live.eigenvalues,
-                orbit_charge,
-            )?;
-            pes.set_freeze_learning(false);
-            let accepted = certification.accepted();
-            let certification_status = certification.status();
-            prev_hill_nodes = hill_nodes;
-            hvp_total = hvp_total
-                .checked_add(counter.hessian)
-                .and_then(|v| v.checked_add(hill_hvps))
-                .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
+                    let (kinetic, b_int) =
+                        kinetic_integrals(&final_inst.coeff, k, d, beta, &masses);
+                    pes.set_phase(Phase::Hill);
+                    let VerifiedHill {
+                        ratio,
+                        products: hill_hvps,
+                        nodes: hill_nodes,
+                        grid_gap: hill_grid_gap,
+                        orbit_response,
+                        ..
+                    } = verified_hill_ratio(&mut pes, &hill_orbit, &mut counter)?;
+                    // `spec_ts` is the spectrum taken before orbit training. The
+                    // published bar includes that product's shift against the surface
+                    // Hill just used, which has to lie inside its error, and what the
+                    // residual of the orbit that was kept does to the action, the
+                    // determinant and the phase.
+                    let orbit_charge = final_inst
+                        .action_change
+                        .map(|change| change.abs() + orbit_response.charge());
+                    let (certification, published) = certify_production_saddle(
+                        hill_grid_gap,
+                        hill_verify_tol,
+                        &refinement_err_u,
+                        hill_verify_tol,
+                        beta,
+                        &spec_ts.eigenvalues,
+                        &spec_ts_live.eigenvalues,
+                        saddle_error,
+                        orbit_charge,
+                    )?;
+                    pes.set_freeze_learning(false);
+                    let accepted = certification.accepted();
+                    let certification_status = certification.status();
+                    prev_hill_nodes = hill_nodes;
+                    hvp_total = hvp_total
+                        .checked_add(counter.hessian)
+                        .and_then(|v| v.checked_add(hill_hvps))
+                        .ok_or_else(|| SiError::runtime("HVP count overflowed"))?;
 
-            pes.set_phase(Phase::Orbit);
-            let m = dealias_m(k);
-            let action =
-                potential_integral(&final_inst.coeff, k, beta, &mut pes, &mut counter, e_ts, m)?
-                    + kinetic;
-            let phase = thermal_phase(b_int)?;
-            let ln_kappa = ln_kappa_from_ts_product(ratio.raw, phase, log_2sinh_ts, action)?;
-            let ln_k_au = ln_k_qtst + ln_kappa;
-            let ln_k_s = ln_k_au - AU_TIME_S.ln();
-            if !action.is_finite()
-                || !phase.is_finite()
-                || !ln_kappa.is_finite()
-                || !ln_k_s.is_finite()
-            {
-                return Err(SiError::NonFiniteCurvature);
-            }
-            prev_inst_rate = Some(enforce_monotonic_instanton_policy(
-                prev_inst_rate,
-                temp,
-                ln_k_s,
-                hill_verify_tol,
-            )?);
-            let diff_cm2_s = diffusion_cm2_s_from_ln_k_s(ln_k_s)?;
+                    pes.set_phase(Phase::Orbit);
+                    let m = dealias_m(k);
+                    let action = potential_integral(
+                        &final_inst.coeff,
+                        k,
+                        beta,
+                        &mut pes,
+                        &mut counter,
+                        e_ts,
+                        m,
+                    )? + kinetic;
+                    let phase = thermal_phase(b_int)?;
+                    let ln_kappa =
+                        ln_kappa_from_ts_product(ratio.raw, phase, log_2sinh_ts, action)?;
+                    let ln_k_au = ln_k_qtst + ln_kappa;
+                    let ln_k_s = ln_k_au - AU_TIME_S.ln();
+                    if !action.is_finite()
+                        || !phase.is_finite()
+                        || !ln_kappa.is_finite()
+                        || !ln_k_s.is_finite()
+                    {
+                        return Err(SiError::NonFiniteCurvature);
+                    }
+                    let diff_cm2_s = diffusion_cm2_s_from_ln_k_s(ln_k_s)?;
 
-            // Persist orbit artifacts after bordered-Hill verification and the
-            // empirical monotonicity check. `accepted` is the 1e-4 certification
-            // bar. A gap inside the noise allowance only is not certified.
-            let orbit_stem = orbit_artifact_stem(sample, temp);
-            save_f64_or_exit(
-                &out.join(format!("{orbit_stem}_coeff_bohr.f64")),
-                &final_inst.coeff,
-            );
-            let mut coeff_csv = String::from("mode,dof,coeff_bohr\n");
-            for mode_idx in 0..k {
-                for dof_idx in 0..d {
-                    coeff_csv.push_str(&format!(
-                        "{mode_idx},{dof_idx},{:.17e}\n",
-                        final_inst.coeff[mode_idx * d + dof_idx]
-                    ));
-                }
-            }
-            fs::write(out.join(format!("{orbit_stem}_coeff_bohr.csv")), coeff_csv)
-                .map_err(|err| SiError::runtime(format!("write orbit csv: {err}")))?;
-            fs::write(out.join(format!("{orbit_stem}_k.txt")), format!("{k}\n"))
-                .map_err(|err| SiError::runtime(format!("write orbit k: {err}")))?;
-            let orbit_meta = format!(
-                "{{\"sample\":{sample},\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"k_count\":{k},\"n_dof\":{d},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"hill_grid_gap\":{hill_grid_gap:.6e},\"published_bar\":{published:.6e},\"rate_policy\":\"empirical_non_increasing_cooling\",\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}\n",
+                    // Persist orbit artifacts after bordered-Hill verification. `accepted`
+                    // is the 1e-4 certification bar. A gap inside the noise allowance only
+                    // is not certified.
+                    let orbit_stem = orbit_artifact_stem(sample, temp);
+                    save_f64_or_exit(
+                        &out.join(format!("{orbit_stem}_coeff_bohr.f64")),
+                        &final_inst.coeff,
+                    );
+                    let mut coeff_csv = String::from("mode,dof,coeff_bohr\n");
+                    for mode_idx in 0..k {
+                        for dof_idx in 0..d {
+                            coeff_csv.push_str(&format!(
+                                "{mode_idx},{dof_idx},{:.17e}\n",
+                                final_inst.coeff[mode_idx * d + dof_idx]
+                            ));
+                        }
+                    }
+                    fs::write(out.join(format!("{orbit_stem}_coeff_bohr.csv")), coeff_csv)
+                        .map_err(|err| SiError::runtime(format!("write orbit csv: {err}")))?;
+                    fs::write(out.join(format!("{orbit_stem}_k.txt")), format!("{k}\n"))
+                        .map_err(|err| SiError::runtime(format!("write orbit k: {err}")))?;
+                    let orbit_meta = format!(
+                "{{\"sample\":{sample},\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"k_count\":{k},\"n_dof\":{d},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"hill_grid_gap\":{hill_grid_gap:.6e},\"published_bar\":{published:.6e},\"rate_policy\":\"rise_on_cooling_is_a_warning\",\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}\n",
                 ratio.modes, ratio.n_negative_kept
             );
-            fs::write(out.join(format!("{orbit_stem}_meta.json")), orbit_meta)
-                .map_err(|err| SiError::runtime(format!("write orbit meta: {err}")))?;
+                    fs::write(out.join(format!("{orbit_stem}_meta.json")), orbit_meta)
+                        .map_err(|err| SiError::runtime(format!("write orbit meta: {err}")))?;
 
-            let dft_total = pes.oracle().calls();
-            let dft_delta = dft_total - dft_before;
-            if row_count > 0 {
-                rows_json.push_str(",\n");
-            }
-            row_count += 1;
-            rows_json.push_str(&format!(
-                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"empirical_non_increasing_cooling\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
+                    let (status, mut warning) = status_of_a_numerical_bar(ln_kappa, published);
+                    let rate = LadderRate {
+                        kelvin: temp,
+                        ln_k: ln_k_s,
+                        bar: published,
+                    };
+                    if let Some(rise) = rise_on_cooling(&warmer, &rate) {
+                        warning = format!("{warning}; {rise}");
+                    }
+                    let dft_total = pes.oracle().calls();
+                    let dft_delta = dft_total - dft_before;
+                    let row = format!(
+                "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"orbit_stem\":\"{orbit_stem}\",\"regime\":\"instanton\",\"rate_policy\":\"rise_on_cooling_is_a_warning\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"cosines\":{k},\"hill_nodes\":{hill_nodes},\"hill_modes\":{},\"n_negative_kept\":{},\"ln_k_qtst_s\":{:.9},\"ln_kappa\":{ln_kappa:.9},\"action\":{action:.9},\"ln_det\":{:.9},\"hill_bar\":{published:.3e},\"orbit_curvature_bar\":{:.3e},\"hill_third_order\":{:.3e},\"phase\":{phase:.9},\"ln_k_s\":{ln_k_s:.9},\"ln_k_bar\":{published:.3e},\"status\":\"{status}\",\"warning\":\"{warning}\",\"D_cm2_s\":{diff_cm2_s:.9e},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6},\"hessian_entries\":0,\"accepted\":{accepted},\"certification\":\"{certification_status}\"}}",
                 barrier_ha / HARTREE_PER_EV,
                 ratio.modes,
                 ratio.n_negative_kept,
                 ln_k_qtst - AU_TIME_S.ln(),
                 ratio.raw,
+                orbit_curvature.error,
                 ratio.third_order.abs(),
                 t_start.elapsed().as_secs_f64(),
                 started.elapsed().as_secs_f64(),
-            ));
-            prev_inst = Some((final_inst.coeff, k, beta));
+            );
+                    warmer.push(rate);
+                    prev_inst = Some((final_inst.coeff, k, beta));
+                    Ok(row)
+                };
+                match one_row() {
+                    Ok(row) => {
+                        rates += 1;
+                        rows.push(row);
+                    }
+                    Err(error) => {
+                        pes.set_freeze_learning(false);
+                        eprintln!("sample {sample}: {temp} K refused: {error}");
+                        let dft_total = pes.oracle().calls();
+                        let dft_delta = dft_total - dft_before;
+                        let regime = if beta <= beta_c { "qtst" } else { "instanton" };
+                        let refusal = serde_json::Value::from(error.to_string());
+                        rows.push(format!(
+                        "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"gpridge_abi\":\"{gpridge_abi}\",\"temperature_K\":{temp},\"regime\":\"{regime}\",\"t_cross_K\":{t_cross:.4},\"barrier_ev\":{:.6},\"ln_k_s\":null,\"ln_k_bar\":null,\"status\":\"refused\",\"refusal\":{refusal},\"dft_calls_total\":{dft_total},\"dft_calls_stage\":{dft_delta},\"hvps_total\":{hvp_total},\"wall_s\":{:.6},\"total_wall_s\":{:.6}}}",
+                        barrier_ha / HARTREE_PER_EV,
+                        t_start.elapsed().as_secs_f64(),
+                        started.elapsed().as_secs_f64(),
+                    ));
+                    }
+                }
+            }
+            Ok(())
+        };
+        // An error here comes from before the first temperature of the sample.
+        match one_sample() {
+            Err(error) if sample > 0 => {
+                eprintln!("sample {sample} refused: {error}");
+                let refusal = serde_json::Value::from(error.to_string());
+                for temp in &temperatures {
+                    rows.push(format!(
+                        "  {{\"sample\":{sample},\"n_samples\":{samples},\"repetition_mode\":\"serial\",\"temperature_K\":{temp},\"ln_k_s\":null,\"ln_k_bar\":null,\"status\":\"refused\",\"refusal\":{refusal}}}",
+                    ));
+                }
+            }
+            result => result?,
         }
     }
-    rows_json.push_str("\n]\n");
+    let rows_json = format!("[\n{}\n]\n", rows.join(",\n"));
     fs::write(out.join("ta_h_results.json"), &rows_json)
         .map_err(|err| SiError::runtime(format!("write ta_h_results.json: {err}")))?;
     println!("{rows_json}");
-    Ok(())
+    Ok(rates > 0)
 }
 
 /// `--hill-modes` and `--hill-tol` change only the CPMD path. `--nq-max` is
@@ -2607,9 +2713,17 @@ fn main() -> Result<(), SiError> {
         return Ok(());
     }
     if std::env::args().any(|item| item == "--dft") {
-        if let Err(err) = run_dft_ta_h() {
-            eprintln!("dft ta-h: {err}");
-            std::process::exit(2);
+        match run_dft_ta_h() {
+            Ok(true) => {}
+            // The report is written, but no temperature has a rate.
+            Ok(false) => {
+                eprintln!("dft ta-h: every temperature was refused");
+                std::process::exit(3);
+            }
+            Err(err) => {
+                eprintln!("dft ta-h: {err}");
+                std::process::exit(2);
+            }
         }
         return Ok(());
     }
@@ -3663,60 +3777,19 @@ mod dft_policy_tests {
     }
 
     #[test]
-    fn production_monotonic_policy_rejects_nan_and_inversions() {
-        let tol = 1.0e-3;
-        let state = enforce_monotonic_instanton_policy(None, 160.0, 21.0, tol)
-            .expect("initial finite point");
-        let state = enforce_monotonic_instanton_policy(Some(state), 140.0, 20.5, tol)
-            .expect("non-increasing on cooling");
-        // Small noise within tolerance is allowed.
-        let state = enforce_monotonic_instanton_policy(Some(state), 120.0, 20.5 + 5.0e-4, tol)
-            .expect("within policy tolerance");
-        // Inverted rate above tolerance is rejected with NonMonotonicInstantonRate.
-        let err = enforce_monotonic_instanton_policy(Some(state), 100.0, 25.0, tol)
-            .expect_err("large cooling inversion must fail");
-        match err {
-            SiError::NonMonotonicInstantonRate {
-                temperature_k,
-                ln_k_s,
-                prev_temperature_k,
-                prev_ln_k_s,
-            } => {
-                assert_eq!(temperature_k, 100.0);
-                assert_eq!(ln_k_s, 25.0);
-                assert_eq!(prev_temperature_k, 120.0);
-                assert_eq!(prev_ln_k_s, 20.5 + 5.0e-4);
-                assert_eq!(
-                    err.to_string(),
-                    format!(
-                        "non-monotonic instanton rate at 100.00 K: ln_k_s=25.000000 exceeds previous 120.00 K rate ln_k_s={:.6}",
-                        20.5 + 5.0e-4
-                    )
-                );
-            }
-            other => panic!("expected NonMonotonicInstantonRate, got {other}"),
-        }
-
-        // Non-finite rates are explicitly rejected (never NaN fail-open).
-        assert!(matches!(
-            enforce_monotonic_instanton_policy(Some(state), 100.0, f64::NAN, tol),
-            Err(SiError::NonFiniteCurvature)
-        ));
-        assert!(matches!(
-            enforce_monotonic_instanton_policy(None, 160.0, f64::INFINITY, tol),
-            Err(SiError::NonFiniteCurvature)
-        ));
-        // Non-descending temperature order is rejected.
-        assert!(matches!(
-            enforce_monotonic_instanton_policy(Some(state), 120.0, 20.0, tol),
-            Err(SiError::Value(ref msg))
-                if msg == "temperature ladder must be strictly descending: got 120 after 120"
-        ));
-        assert!(matches!(
-            enforce_monotonic_instanton_policy(Some(state), 130.0, 20.0, tol),
-            Err(SiError::Value(ref msg))
-                if msg == "temperature ladder must be strictly descending: got 130 after 120"
-        ));
+    fn a_rise_on_cooling_is_named_beyond_both_bars() {
+        let rate = |kelvin, ln_k, bar| LadderRate { kelvin, ln_k, bar };
+        let warmer = [rate(155.0, 16.0, 0.1), rate(140.0, 16.2, 0.1)];
+        assert!(rise_on_cooling(&[], &rate(155.0, 16.0, 0.1)).is_none());
+        assert!(rise_on_cooling(&warmer, &rate(120.0, 15.0, 0.1)).is_none());
+        assert!(rise_on_cooling(&warmer, &rate(120.0, 16.19, 0.1)).is_none());
+        // Within the bars of its neighbour, but not of the row before that.
+        let text = rise_on_cooling(&warmer, &rate(120.0, 16.35, 0.1)).expect("a rise");
+        assert!(
+            text.starts_with("ln k is 0.35 above the one at 155 K"),
+            "{text}"
+        );
+        assert!(text.contains("learned surface") && text.contains("formula itself"));
     }
 
     struct OneMode {

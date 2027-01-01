@@ -1,7 +1,7 @@
 //! Persistent DFT PES adapter (GPAW over Unix socket via `RgpotGate`),
 //! generic minimum-image crystal unwrapping via `minimage`, heuristic
-//! Hessian-free active curvature probing via `gpr_model_predict_variance_checked`
-//! and `Pes::directional` (ABI 1.12), and bordered Hill verification.
+//! Hessian-free active curvature probing via `gpr_model_posterior_covariance_batch_checked`
+//! (ABI 1.27) and `Pes::directional`, and bordered Hill verification.
 
 use std::collections::HashMap;
 #[cfg(feature = "gpridge")]
@@ -28,7 +28,11 @@ use crate::hill::{hill_log_ratio_on_orbit, logdet_tolerance, translation_level, 
 use crate::outward::add_up;
 #[cfg(feature = "gpridge")]
 use crate::index::vibrational_spectrum;
+#[cfg(feature = "gpridge")]
+use crate::linalg;
 use crate::orbit_response::{orbit_response, HillSamples, OrbitResponse};
+#[cfg(feature = "gpridge")]
+use crate::orbit_response::{curvature_weights, nodes_for_weights, period_mean};
 use crate::pbc::{displacement, prepare_cell};
 #[cfg(feature = "gpridge")]
 use crate::pes::Phase;
@@ -1090,6 +1094,314 @@ pub fn reactant_log_2sinh(eigenvalues: &[f64], beta: f64, rigid: usize) -> Resul
     Ok(sum)
 }
 
+/// How far the learned curvature `curvature` at `x` along the unit vector `u` is from the
+/// slope of the learned force between `x - step u` and `x + step u`.
+///
+/// Forces bought at both ends fix that slope. The curvature between them is the choice of
+/// the fit, and it can be off by several posterior deviations, because these take the
+/// fitted lengths of the kernel for known.
+#[cfg(feature = "gpridge")]
+fn curvature_beside_its_slope<O: Pes>(
+    pes: &mut GpCurvaturePes<O>,
+    x: &[f64],
+    u: &[f64],
+    step: f64,
+    curvature: f64,
+) -> Result<f64, SiError> {
+    let d = x.len();
+    let ends: Vec<f64> = [-step, step]
+        .iter()
+        .flat_map(|side| x.iter().zip(u).map(move |(&c, &a)| c + side * a))
+        .collect();
+    pes.set_phase(Phase::Surrogate);
+    let forces = pes.try_evaluate(&ends, 2, d, 1)?;
+    let gradient = forces
+        .gradient
+        .as_ref()
+        .ok_or_else(|| SiError::runtime("the learned surface gave no gradient"))?;
+    let rise: f64 = (0..d).map(|a| u[a] * (gradient[d + a] - gradient[a])).sum();
+    let beside = (curvature - rise / (2.0 * step)).abs();
+    if !beside.is_finite() {
+        return Err(SiError::NonFiniteCurvature);
+    }
+    Ok(beside)
+}
+
+/// Error of `Σ ln(2 sinh(β ω / 2))` over the stable motions of a learned Hessian at `x`,
+/// to first order: its posterior deviation, and in each motion the noise of a curvature
+/// from forces `step` away, `gradient_noise / step`, and what the learned curvature is
+/// beside the slope of the force over that step. The first `skipped` motions are left out.
+#[cfg(feature = "gpridge")]
+pub fn learned_log_2sinh_error<O: Pes>(
+    pes: &mut GpCurvaturePes<O>,
+    x: &[f64],
+    masses: &[f64],
+    spectrum: &crate::index::VibrationalSpectrum,
+    beta: f64,
+    skipped: usize,
+    gradient_noise: f64,
+    step: f64,
+) -> Result<f64, SiError> {
+    let d = x.len();
+    let mut weight = vec![0.0; d * d];
+    let mut beside = 0.0;
+    let motions = spectrum
+        .eigenvalues
+        .iter()
+        .zip(&spectrum.eigenvectors_mw)
+        .skip(skipped);
+    for (&eigenvalue, mode) in motions {
+        let omega = eigenvalue.sqrt();
+        let slope = 0.25 * beta / (omega * (0.5 * beta * omega).tanh());
+        if !(slope.is_finite() && slope > 0.0) {
+            return Err(SiError::NonFiniteCurvature);
+        }
+        for a in 0..d {
+            for b in 0..d {
+                weight[a * d + b] += slope * mode[a] * mode[b] / (masses[a] * masses[b]).sqrt();
+            }
+        }
+        let mut along: Vec<f64> = mode.iter().zip(masses).map(|(v, m)| v / m.sqrt()).collect();
+        let length = along.iter().map(|v| v * v).sum::<f64>().sqrt();
+        along.iter_mut().for_each(|v| *v /= length);
+        let square = length * length;
+        beside +=
+            slope * square * curvature_beside_its_slope(pes, x, &along, step, eigenvalue / square)?;
+    }
+    let trace: f64 = weight.iter().step_by(d + 1).sum();
+    let error =
+        pes.hessian_trace_variance(x, &weight)?.sqrt() + trace * gradient_noise / step + beside;
+    if !error.is_finite() {
+        return Err(SiError::NonFiniteCurvature);
+    }
+    Ok(error)
+}
+
+/// How many steps away the next pair of forces along the column `axis` of `axes` goes: one
+/// more than the farthest pair in `bought`, a direction and its steps, that lies closest to
+/// that column. New forces turn the axes and change their order, so neither an index nor a
+/// number of pairs says which places are taken.
+#[cfg(any(test, feature = "gpridge"))]
+fn next_reach(bought: &[(Vec<f64>, usize)], axes: &[f64], axis: usize) -> usize {
+    let overlap = |u: &[f64], column: usize| -> f64 {
+        let along = axes.iter().skip(column).step_by(u.len());
+        u.iter().zip(along).map(|(a, b)| a * b).sum::<f64>().abs()
+    };
+    let closest = |u: &[f64]| {
+        (0..u.len()).max_by(|&a, &b| overlap(u, a).total_cmp(&overlap(u, b))) == Some(axis)
+    };
+    let farthest = bought
+        .iter()
+        .filter(|(u, _)| closest(u))
+        .map(|&(_, steps)| steps);
+    1 + farthest.max().unwrap_or(0)
+}
+
+/// What [`learn_curvature_along_orbit`] reached.
+#[cfg(feature = "gpridge")]
+#[derive(Debug, Clone, Copy)]
+pub struct OrbitCurvature {
+    /// Error of `-(1/2) ln|det|` from the learned curvatures along the whole orbit.
+    pub error: f64,
+    /// The part of it that is the posterior deviation of the surface.
+    pub deviation: f64,
+    /// The part that the noise of the forces has in a curvature from one pair.
+    pub noise: f64,
+    /// The part that the learned curvature has beside the slope of the learned force.
+    pub beside: f64,
+    /// Geometries where forces were bought.
+    pub forces: usize,
+}
+
+/// Buy forces beside the orbit until its determinant is known within their noise, and
+/// return the error that is left.
+///
+/// Forces on the orbit say little about the curvature across it. To first order a change
+/// `dH` of the Hessian moves `-(1/2) ln|det|` by the mean over the period of `tr(A dH)`,
+/// with the weight `A` of the orbit's fluctuations. The posterior deviation of that trace,
+/// averaged over the period, is the deviation of the determinant if all times err
+/// together, and is above it otherwise.
+///
+/// Forces are bought in pairs, `step` to both sides of the orbit, at the time where the
+/// deviation is largest and along the axis of `A` that has most of it. The rule for the
+/// end is that of [`active_curvature_refine`]: the deviation is at most what the noise
+/// of the forces does to a curvature from such a pair.
+///
+/// The error is the deviation, that noise, and what the learned curvature is beside the
+/// slope of the learned force over a step, as in [`learned_log_2sinh_error`].
+///
+/// # Errors
+///
+/// A curvature that is not known gives no error but a refusal:
+///
+/// - a place on the orbit, or a step beside it, that is outside what the surface knows;
+/// - a motion on which the learned surface does not depend, so that its deviation is zero
+///   and means nothing;
+/// - [`SiError::UnsettledCurvature`] when the deviation is still above the noise after as
+///   many pairs as the nodes of the determinant have axes.
+#[cfg(feature = "gpridge")]
+pub fn learn_curvature_along_orbit<O: Pes>(
+    pes: &mut GpCurvaturePes<O>,
+    orbit: &HillVerifyOrbit<'_>,
+    gradient_noise: f64,
+    step: f64,
+    counter: &mut CallCounter,
+) -> Result<OrbitCurvature, SiError> {
+    let d = orbit.masses.len();
+    if !(gradient_noise.is_finite() && gradient_noise >= 0.0 && step.is_finite() && step > 0.0) {
+        return Err(SiError::value(
+            "the curvature along an orbit needs a finite noise and a positive step",
+        ));
+    }
+    let hill_orbit = HillOrbit {
+        coeff: orbit.coeff,
+        k_count: orbit.k_count,
+        masses: orbit.masses,
+        beta: orbit.beta,
+        n_remove: hill_n_remove(orbit.motion, d)?,
+    };
+    let noise = gradient_noise / step;
+    let mut nq = orbit.min_nq.max(8);
+    let mut pairs: HashMap<Vec<u64>, Vec<(Vec<f64>, usize)>> = HashMap::new();
+    let mut forces = 0;
+    let mut depends_on_every_motion = false;
+    loop {
+        pes.set_phase(Phase::Surrogate);
+        let mut sample = |pes: &mut GpCurvaturePes<O>, nq: usize| {
+            fluctuation_samples(
+                orbit.coeff,
+                orbit.k_count,
+                orbit.beta,
+                orbit.masses,
+                pes,
+                counter,
+                nq,
+            )
+        };
+        let (mut w, mut path) = sample(pes, nq)?;
+        // A finer grid can find a stiffer place, which needs a finer one again.
+        loop {
+            let needed = nodes_for_weights(&w, nq, d, orbit.beta)?.next_power_of_two();
+            if needed <= nq {
+                break;
+            }
+            nq = needed;
+            (w, path) = sample(pes, nq)?;
+        }
+        if !depends_on_every_motion {
+            for (x, block) in path
+                .chunks_exact(d)
+                .zip(w.chunks_exact(d * d))
+                .take(nq / 2 + 1)
+            {
+                let hessian: Vec<f64> = (0..d * d)
+                    .map(|cell| {
+                        block[cell] * (orbit.masses[cell / d] * orbit.masses[cell % d]).sqrt()
+                    })
+                    .collect();
+                let (_, vectors) = linalg::eigh(&hessian, d)?;
+                for axis in 0..d {
+                    let along: Vec<f64> = (0..d * d)
+                        .map(|cell| vectors[cell / d * d + axis] * vectors[cell % d * d + axis])
+                        .collect();
+                    if pes.hessian_trace_variance(x, &along)? <= 0.0 {
+                        return Err(SiError::runtime(
+                            "the learned surface has no variance of the curvature along one direction beside the orbit: it does not depend on that motion, or the noise is too small for its arithmetic",
+                        ));
+                    }
+                }
+            }
+            depends_on_every_motion = true;
+        }
+        let weights = curvature_weights(&hill_orbit, &w, nq)?;
+        let mut deviations = Vec::with_capacity(weights.len());
+        let mut noises = Vec::with_capacity(weights.len());
+        let mut axes = Vec::with_capacity(weights.len());
+        for (x, weight) in path.chunks_exact(d).zip(&weights) {
+            deviations.push(pes.hessian_trace_variance(x, weight)?.sqrt());
+            let (sizes, vectors) = linalg::eigh(weight, d)?;
+            noises.push(noise * sizes.iter().map(|size| size.abs()).sum::<f64>());
+            axes.push((sizes, vectors));
+        }
+        let axis_of = |t: usize, axis: usize| -> Vec<f64> {
+            (0..d).map(|row| axes[t].1[row * d + axis]).collect()
+        };
+        let deviation = period_mean(&deviations);
+        let allowed = period_mean(&noises);
+        if !(deviation.is_finite() && allowed.is_finite()) {
+            return Err(SiError::NonFiniteCurvature);
+        }
+        let limit = action_tolerance() + allowed;
+        if deviation <= limit {
+            let mut besides = Vec::with_capacity(weights.len());
+            for (t, x) in path.chunks_exact(d).take(weights.len()).enumerate() {
+                let mut beside = 0.0;
+                for (axis, size) in axes[t].0.iter().enumerate() {
+                    let u = axis_of(t, axis);
+                    let curvature: f64 = pes
+                        .directional(x, &u)?
+                        .value
+                        .iter()
+                        .zip(&u)
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    beside += size.abs() * curvature_beside_its_slope(pes, x, &u, step, curvature)?;
+                }
+                besides.push(beside);
+            }
+            let beside = period_mean(&besides);
+            let error = deviation + allowed + beside;
+            if !error.is_finite() {
+                return Err(SiError::NonFiniteCurvature);
+            }
+            return Ok(OrbitCurvature {
+                error,
+                deviation,
+                noise: allowed,
+                beside,
+                forces,
+            });
+        }
+        // One pair for each axis of each node is more than a surface can need.
+        if forces >= 2 * d * weights.len() {
+            return Err(SiError::UnsettledCurvature {
+                worst_ratio: deviation / limit,
+                passes_run: forces / 2,
+                probes_added: forces,
+            });
+        }
+        let widest = |values: &[f64]| {
+            (0..values.len())
+                .max_by(|&a, &b| values[a].total_cmp(&values[b]))
+                .unwrap_or(0)
+        };
+        let t = widest(&deviations);
+        let x = &path[t * d..][..d];
+        let mut parts = Vec::with_capacity(d);
+        for (axis, size) in axes[t].0.iter().enumerate() {
+            let u = axis_of(t, axis);
+            let along: Vec<f64> = (0..d * d)
+                .map(|cell| size * u[cell / d] * u[cell % d])
+                .collect();
+            parts.push(pes.hessian_trace_variance(x, &along)?);
+        }
+        let axis = widest(&parts);
+        let u = axis_of(t, axis);
+        let bought = pairs
+            .entry(x.iter().map(|c| c.to_bits()).collect())
+            .or_default();
+        let steps = next_reach(bought, &axes[t].1, axis);
+        let reach = steps as f64 * step;
+        let places: Vec<f64> = [reach, -reach]
+            .iter()
+            .flat_map(|side| x.iter().zip(&u).map(move |(c, a)| c + side * a))
+            .collect();
+        bought.push((u, steps));
+        pes.acquire(&places, 2)?;
+        forces += 2;
+    }
+}
+
 /// Rigid-mode count of `motion` for a coordinate vector of length `dof`.
 ///
 /// [`crate::spectral::ExternalMotion::None`] is zero, including when `dof`
@@ -1309,8 +1621,9 @@ fn reduced_hyperbolic(arg: f64, positive: bool) -> Result<f64, SiError> {
 ///
 /// `settled` is true only when the loop met its ratio. Exhaustion is
 /// [`SiError::UnsettledCurvature`], not an Ok report that forces `settled`.
-/// `err_u_sum` adds every direction's GP curvature uncertainty and the
-/// finite-difference force noise `slope * sigma / delta` on that pass.
+/// `err_u_sum` adds every direction's deviation of the learned force slope, the
+/// finite-difference force noise `slope * sigma / delta`, and what the learned curvature
+/// is beside that slope, on that pass.
 #[cfg(feature = "gpridge")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ActiveRefineOutcome {
@@ -1321,6 +1634,15 @@ pub struct ActiveRefineOutcome {
     pub err_u_sum: f64,
 }
 
+/// Buy gradients around `center` until the learned curvature is known there.
+///
+/// The stop reads the slope of the learned force over `delta_step`, with the posterior
+/// variance of the surface itself. A predicted variance also contains the noise of an
+/// observation: with it the ratio never falls below `sqrt(2)` where that noise makes the
+/// tolerance, however many gradients are bought.
+///
+/// Each direction is probed in pairs, at `center ± k delta_step` with `k = 1, 2, ...`,
+/// because the third derivative cancels in a pair.
 #[cfg(feature = "gpridge")]
 pub fn active_curvature_refine<O: Pes>(
     pes: &mut GpCurvaturePes<O>,
@@ -1342,7 +1664,8 @@ pub fn active_curvature_refine<O: Pes>(
     {
         return Err(SiError::value("active_curvature_refine invalid inputs"));
     }
-    let mut visited_probes: HashSet<Vec<u64>> = HashSet::new();
+    let bits = |x: &[f64]| -> Vec<u64> { x.iter().map(|v| v.to_bits()).collect() };
+    let mut probed: HashSet<Vec<u64>> = HashSet::new();
     let mut added = 0usize;
     let mut settled = false;
     let mut last_worst_ratio = 0.0_f64;
@@ -1371,35 +1694,11 @@ pub fn active_curvature_refine<O: Pes>(
             break;
         }
 
-        let center_var_g = match pes.predict_variance_at(center) {
-            Ok((_, vg)) => Some(vg),
-            Err(SiError::OutsidePredictionSupport(_)) => None,
-            Err(err) => return Err(err),
-        };
-
         let mut scored: Vec<(f64, f64, Vec<f64>)> = Vec::with_capacity(complement.len());
         let mut worst_ratio = 0.0_f64;
         let mut worst_err = 0.0_f64;
         let mut err_u_sum = 0.0_f64;
         for u in complement {
-            let Some(ref vg0) = center_var_g else {
-                worst_ratio = f64::INFINITY;
-                scored.push((f64::INFINITY, f64::INFINITY, u));
-                continue;
-            };
-            let mut probe_x = Vec::with_capacity(d);
-            for (&c, &dir) in center.iter().zip(&u) {
-                probe_x.push(c + delta_step * dir);
-            }
-            let probe_var_g = match pes.predict_variance_at(&probe_x) {
-                Ok((_, vg)) => vg,
-                Err(SiError::OutsidePredictionSupport(_)) => {
-                    worst_ratio = f64::INFINITY;
-                    scored.push((f64::INFINITY, f64::INFINITY, u));
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
             let mean_c = match pes.directional(center, &u) {
                 Ok(prod) => {
                     let c: f64 = u.iter().zip(&prod.value).map(|(a, b)| a * b).sum();
@@ -1415,13 +1714,28 @@ pub fn active_curvature_refine<O: Pes>(
                 }
                 Err(err) => return Err(err),
             };
-            let var_g_dir: f64 = u
-                .iter()
-                .zip(vg0.iter().zip(&probe_var_g))
-                .map(|(&u_a, (&v0, &vp))| u_a * u_a * (v0 + vp))
-                .sum();
-            if !(var_g_dir.is_finite() && var_g_dir >= 0.0) {
+            let mut ends = center.to_vec();
+            ends.extend(center.iter().zip(&u).map(|(&c, &a)| c + delta_step * a));
+            let covariance = pes.posterior_covariance(&ends, 2)?;
+            let order = 2 * (1 + d);
+            let mut var_g_dir = 0.0;
+            for end in 0..2 {
+                for a in 0..d {
+                    for b in 0..d {
+                        let cell = (2 * (1 + a) + end) * order + 2 * (1 + b) + end;
+                        var_g_dir += u[a] * u[b] * covariance[cell];
+                    }
+                }
+            }
+            if !var_g_dir.is_finite() {
                 return Err(SiError::NonFiniteCurvature);
+            }
+            // With a noise above zero the exact variance is above zero too, unless the
+            // surface does not depend on this direction at all.
+            if var_g_dir <= 0.0 {
+                return Err(SiError::runtime(
+                    "the learned surface has no variance of the force along one direction: it does not depend on that motion, or the noise is too small for its arithmetic",
+                ));
             }
             let std_c = var_g_dir.sqrt() / delta_step;
             let m_eff: f64 = masses.iter().zip(&u).map(|(m, c)| m * c * c).sum();
@@ -1431,7 +1745,8 @@ pub fn active_curvature_refine<O: Pes>(
             // sum: a zero GP residual is not a zero Hill tail.
             let gp_err = slope * std_c;
             let force_noise = hill_force_noise(slope, gradient_noise, delta_step)?;
-            let err_u = gp_err + force_noise;
+            let beside = curvature_beside_its_slope(pes, center, &u, delta_step, mean_c)?;
+            let err_u = gp_err + force_noise + slope * beside;
             let tol_u = action_tolerance() / (d as f64) + force_noise;
             let ratio = gp_err / tol_u;
             if !(err_u.is_finite() && ratio.is_finite()) {
@@ -1477,22 +1792,26 @@ pub fn active_curvature_refine<O: Pes>(
         let mut batch_xs = Vec::new();
         let mut batch_count = 0usize;
         for dir in &candidates {
-            let mut probe_x = Vec::with_capacity(d);
-            for (&c, &d_a) in center.iter().zip(dir) {
-                probe_x.push(c + delta_step * d_a);
+            let mut step = delta_step;
+            loop {
+                let mut bought = false;
+                for side in [step, -step] {
+                    let probe_x: Vec<f64> = center
+                        .iter()
+                        .zip(dir)
+                        .map(|(&c, &a)| c + side * a)
+                        .collect();
+                    if probed.insert(bits(&probe_x)) {
+                        batch_xs.extend(probe_x);
+                        batch_count += 1;
+                        bought = true;
+                    }
+                }
+                if bought {
+                    break;
+                }
+                step += delta_step;
             }
-            let key: Vec<u64> = probe_x.iter().map(|v| v.to_bits()).collect();
-            if visited_probes.insert(key) {
-                batch_xs.extend_from_slice(&probe_x);
-                batch_count += 1;
-            }
-        }
-        if batch_count == 0 {
-            eprintln!(
-                "heuristic active curvature exhausted unique probes at center: n_neg={:?}, ratio={worst_ratio:.3}, passes={passes_run}/{max_passes}",
-                n_neg.map(|(c, _)| c)
-            );
-            break;
         }
         pes.set_phase(Phase::Orbit);
         pes.try_evaluate(&batch_xs, batch_count, d, 1)?;
@@ -1552,13 +1871,7 @@ pub fn certify_hill_gap(gap: f64, noise_allowance: f64) -> Result<HillCertificat
     if !gap.is_finite() {
         return Err(SiError::NonFiniteCurvature);
     }
-    let bar = crate::hill::LN_KAPPA_CERTIFICATION_BAR;
-    if gap < 0.0
-        || !bar.is_finite()
-        || bar <= 0.0
-        || !noise_allowance.is_finite()
-        || noise_allowance <= 0.0
-    {
+    if gap < 0.0 || !noise_allowance.is_finite() || noise_allowance <= 0.0 {
         return Err(SiError::value(
             "hill certification received a negative gap or an unusable allowance",
         ));
@@ -1568,11 +1881,7 @@ pub fn certify_hill_gap(gap: f64, noise_allowance: f64) -> Result<HillCertificat
             "Hill grid gap exceeds the surrogate noise allowance",
         ));
     }
-    if gap <= bar {
-        Ok(HillCertification::Certified)
-    } else {
-        Ok(HillCertification::SurrogateNoiseLimited)
-    }
+    Ok(certification_of(gap))
 }
 
 /// `trained − stale`. Both products have to be finite.
@@ -1610,14 +1919,16 @@ fn published_ln_kappa_bar_with_shift(
 /// `stale_log_2sinh` is the product from before orbit training.
 /// `trained_log_2sinh` is the product on the Hill surface. They cancel in
 /// ln k, so a Hill gap of zero does not see the difference. The absolute
-/// shift is added to the published bar. A shift whose magnitude exceeds
-/// [`crate::hill::LN_KAPPA_CERTIFICATION_BAR`] is
-/// [`SiError::InconsistentTsProduct`]. At β = 3157.75 one stable eigenvalue
-/// moving from `1e-4` to `1.21e-4` shifts ln κ by `1.578875`. That split is
-/// the refusal, including when every `err_u` is zero, the Hill gap is zero,
-/// and `--gradient-noise 0` would make [`certify_hill_gap`] return
-/// [`HillCertification::Certified`] on a bar of `5e-8` that omits the shift.
-/// A smaller shift stays in the bar and can still certify.
+/// shift is added to the published bar.
+///
+/// More forces move the product, by about what was not known of it:
+/// `saddle_error`, the error of the product from before training
+/// ([`learned_log_2sinh_error`]). A larger shift is
+/// [`SiError::InconsistentTsProduct`], because that error was then too small.
+///
+/// `noise_allowance` is for the gap of the Hill grids. The published bar also
+/// holds what is not known of the curvatures, and decides only between
+/// [`HillCertification::Certified`] and [`HillCertification::SurrogateNoiseLimited`].
 pub fn certify_ts_surface(
     hill_gap: f64,
     noise_allowance: f64,
@@ -1625,14 +1936,29 @@ pub fn certify_ts_surface(
     krylov_allowance: f64,
     stale_log_2sinh: f64,
     trained_log_2sinh: f64,
+    saddle_error: f64,
 ) -> Result<(HillCertification, f64), SiError> {
+    if !(saddle_error.is_finite() && saddle_error >= 0.0) {
+        return Err(SiError::value(
+            "the error of the saddle product is not a finite number from zero up",
+        ));
+    }
     let shift = saddle_product_shift(stale_log_2sinh, trained_log_2sinh)?;
-    if shift.abs() > crate::hill::LN_KAPPA_CERTIFICATION_BAR {
+    if shift.abs() > saddle_error {
         return Err(SiError::InconsistentTsProduct { shift });
     }
+    certify_hill_gap(hill_gap, noise_allowance)?;
     let published =
         published_ln_kappa_bar_with_shift(hill_gap, refinement_err_u, krylov_allowance, shift)?;
-    Ok((certify_hill_gap(published, noise_allowance)?, published))
+    Ok((certification_of(published), published))
+}
+
+fn certification_of(bar: f64) -> HillCertification {
+    if bar <= crate::hill::LN_KAPPA_CERTIFICATION_BAR {
+        HillCertification::Certified
+    } else {
+        HillCertification::SurrogateNoiseLimited
+    }
 }
 
 /// Instanton certification from the pre-orbit spectrum and the trained one.
@@ -1657,6 +1983,7 @@ pub fn certify_production_saddle(
     beta: f64,
     pre_eigenvalues: &[f64],
     trained_eigenvalues: &[f64],
+    saddle_error: f64,
     orbit_charge: Option<f64>,
 ) -> Result<(HillCertification, f64), SiError> {
     let (stale, _) = spectrum_log_2sinh(pre_eigenvalues, beta, 1)?;
@@ -1668,6 +1995,7 @@ pub fn certify_production_saddle(
         krylov_allowance,
         stale,
         trained,
+        saddle_error,
     )?;
     let Some(charge) = orbit_charge else {
         return Ok((HillCertification::Incomplete, published));
@@ -1681,7 +2009,7 @@ pub fn certify_production_saddle(
     if !grown.is_finite() {
         return Err(SiError::NonFiniteCurvature);
     }
-    Ok((certify_hill_gap(grown, noise_allowance)?, grown))
+    Ok((certification_of(grown), grown))
 }
 
 /// Published ln κ bar: the Hill grid gap, every refinement `err_u`, and the
@@ -1951,49 +2279,6 @@ pub fn verified_hill_ratio<P: Pes>(
             Err(err) => return Err(err),
         }
     }
-}
-
-/// Empirical Ta-route monotonicity policy (not a general mathematical certificate):
-/// along a descending (warm-to-cold) temperature ladder, instanton rate `ln_k_s`
-/// must remain finite and non-increasing within `tol`.
-pub fn enforce_monotonic_instanton_policy(
-    prev: Option<(f64, f64)>,
-    temp_k: f64,
-    ln_k_s: f64,
-    tol: f64,
-) -> Result<(f64, f64), SiError> {
-    if !temp_k.is_finite() || temp_k <= 0.0 {
-        return Err(SiError::value(format!(
-            "non-finite or non-positive temperature {temp_k}"
-        )));
-    }
-    if !ln_k_s.is_finite() {
-        return Err(SiError::NonFiniteCurvature);
-    }
-    if !tol.is_finite() || tol < 0.0 {
-        return Err(SiError::value(format!(
-            "invalid monotonicity tolerance {tol}"
-        )));
-    }
-    if let Some((prev_t, prev_ln_k)) = prev {
-        if !prev_t.is_finite() || !prev_ln_k.is_finite() {
-            return Err(SiError::NonFiniteCurvature);
-        }
-        if temp_k >= prev_t {
-            return Err(SiError::value(format!(
-                "temperature ladder must be strictly descending: got {temp_k} after {prev_t}"
-            )));
-        }
-        if ln_k_s > prev_ln_k + tol {
-            return Err(SiError::NonMonotonicInstantonRate {
-                temperature_k: temp_k,
-                ln_k_s,
-                prev_temperature_k: prev_t,
-                prev_ln_k_s: prev_ln_k,
-            });
-        }
-    }
-    Ok((temp_k, ln_k_s))
 }
 
 #[cfg(test)]
@@ -2322,16 +2607,15 @@ mod tests {
             certify_hill_gap(0.0, allowance).expect("gap alone"),
             HillCertification::Certified
         ));
-        let split = certify_ts_surface(0.0, allowance, &err_u, allowance, stale, trained);
+        let split = certify_ts_surface(0.0, allowance, &err_u, allowance, stale, trained, 0.5);
         assert!(matches!(
             split,
             Err(SiError::InconsistentTsProduct { shift }) if (shift - 1.578875).abs() < 1.0e-9
         ));
-        assert!(!matches!(split, Ok((HillCertification::Certified, _))));
         // Equal products are one surface. Production passes the pre-orbit
         // spectrum and the trained spectrum, not this pair.
         let (same, published) =
-            certify_ts_surface(0.0, allowance, &err_u, allowance, trained, trained)
+            certify_ts_surface(0.0, allowance, &err_u, allowance, trained, trained, 0.0)
                 .expect("one surface");
         assert!(same.accepted());
         let bare = published_ln_kappa_bar(0.0, &err_u, allowance).expect("no shift");
@@ -2355,13 +2639,29 @@ mod tests {
             beta,
             &pre,
             &trained,
+            1.5,
             Some(0.0),
         );
         assert!(matches!(
             split,
             Err(SiError::InconsistentTsProduct { shift }) if (shift - 1.578875).abs() < 1.0e-9
         ));
-        assert!(!matches!(split, Ok((HillCertification::Certified, _))));
+
+        // The same shift is what more forces can do where so much was open before.
+        let (cert, published) = certify_production_saddle(
+            0.0,
+            allowance,
+            &err_u,
+            allowance,
+            beta,
+            &pre,
+            &trained,
+            1.6,
+            Some(0.0),
+        )
+        .expect("inside the error of the saddle");
+        assert_eq!(cert, HillCertification::SurrogateNoiseLimited);
+        assert!((published - bare - 1.578875).abs() < 1.0e-9, "{published}");
 
         let nudged = [-1.0, 1.0e-4 + 1.27e-14];
         let (stale, _) = spectrum_log_2sinh(&pre, beta, 1).expect("pre");
@@ -2377,6 +2677,7 @@ mod tests {
             beta,
             &pre,
             &nudged,
+            1.0e-6,
             Some(0.0),
         )
         .expect("tiny shift");
@@ -2784,9 +3085,13 @@ mod tests {
         assert!((krylov - 1.44e-2).abs() < 5.0e-4, "krylov {krylov}");
         assert!((published - 5.9e-2).abs() < 1.0e-3, "published {published}");
         assert!(published > crate::hill::LN_KAPPA_CERTIFICATION_BAR);
-        let alone = certify_hill_gap(hill_gap, krylov).expect("gap alone");
-        assert!(alone.accepted());
-        let err = certify_hill_gap(published, krylov).expect_err("sum exceeds the allowance");
+        let (cert, bar) =
+            certify_ts_surface(hill_gap, krylov, &[err_u], krylov, 0.0, 0.0, 0.0).expect("a bar");
+        assert_eq!(cert, HillCertification::SurrogateNoiseLimited);
+        assert_eq!(bar, published);
+        // The gap of the grids has the allowance to itself.
+        let err = certify_ts_surface(krylov + krylov, krylov, &[err_u], krylov, 0.0, 0.0, 0.0)
+            .expect_err("the grids disagree");
         assert!(matches!(
             err,
             SiError::Runtime(ref msg)
@@ -2795,7 +3100,7 @@ mod tests {
     }
 
     #[test]
-    fn proton_force_noise_in_the_published_bar_is_refused() {
+    fn proton_force_noise_in_the_published_bar_is_not_certified() {
         let mass = 1822.8885;
         let sigma = 1.0816637158050408e-6;
         let beta = 1.0 / (crate::KB_DEFAULT * 100.0);
@@ -2814,6 +3119,7 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            0.0,
             Some(0.0),
         )
         .expect("gap 0 and err_u 0");
@@ -2823,7 +3129,7 @@ mod tests {
         assert!((published - (force + krylov)).abs() <= 1.0e-18);
         assert!(published > crate::hill::LN_KAPPA_CERTIFICATION_BAR);
         assert!(published > krylov);
-        let err = certify_production_saddle(
+        let (cert, bar) = certify_production_saddle(
             0.0,
             krylov,
             &[force],
@@ -2831,14 +3137,12 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            0.0,
             Some(0.0),
         )
-        .expect_err("force noise exceeds the allowance");
-        assert!(matches!(
-            err,
-            SiError::Runtime(ref msg)
-                if msg == "Hill grid gap exceeds the surrogate noise allowance"
-        ));
+        .expect("a bar above the allowance is no refusal");
+        assert_eq!(cert, HillCertification::SurrogateNoiseLimited);
+        assert_eq!(bar, published);
     }
 
     #[test]
@@ -2895,6 +3199,7 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            0.0,
             Some(0.0),
         )
         .expect("bar without the orbit");
@@ -2906,6 +3211,7 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            0.0,
             Some(charge),
         )
         .expect("bar with the orbit");
@@ -2919,6 +3225,7 @@ mod tests {
             beta,
             &eigenvalues,
             &eigenvalues,
+            0.0,
             None,
         )
         .expect("no residual");
@@ -2938,6 +3245,7 @@ mod tests {
                 1.0,
                 &[-1.0, 1.0],
                 &[-1.0, 1.0],
+                0.0,
                 Some(charge),
             )
             .expect_err("certificate");
@@ -3038,5 +3346,24 @@ mod tests {
         );
         assert!(change.abs() <= charge, "{change:e} against {charge:e}");
         assert!(response.products > 0);
+    }
+
+    #[test]
+    fn the_next_pair_goes_past_the_farthest_one_along_its_direction() {
+        let (c, s) = (0.1_f64.cos(), 0.1_f64.sin());
+        // The first pair along the first axis was nearer to the second one.
+        let bought = [
+            (vec![s, c, 0.0], 1),
+            (vec![1.0, 0.0, 0.0], 2),
+            (vec![0.0, 1.0, 0.0], 2),
+        ];
+        // Columns: the second axis first, the third one, then the first one with its sign
+        // turned, all a little off.
+        let axes = [-s, 0.0, -c, c, 0.0, -s, 0.0, 1.0, 0.0];
+        assert_eq!(
+            [0, 1, 2].map(|axis| next_reach(&bought, &axes, axis)),
+            [3, 1, 3]
+        );
+        assert_eq!(next_reach(&[], &axes, 0), 1);
     }
 }

@@ -244,12 +244,13 @@ fn the_dft_ladder_prints_the_rate_of_the_surface_inside_its_bar() {
 
 /// Instanton rates of hydrogen in this double well from quadrature along its orbit, as
 /// ln(k / s^-1). Its crossover temperature is 158.6 K.
-const BELOW: [(u32, f64); 5] = [
+const BELOW: [(u32, f64); 6] = [
     (155, 24.328_26),
     (150, 24.059_57),
     (140, 23.645_08),
     (120, 23.272_71),
     (100, 23.456_51),
+    (75, 24.463_90),
 ];
 
 fn assert_holds_the_rate_below(row: &Value) {
@@ -283,6 +284,16 @@ fn the_dft_ladder_keeps_its_rates_when_a_temperature_is_refused() {
     assert_eq!(rows[3]["status"], "refused", "{rows:?}");
     assert!(rows[3]["ln_k_s"].is_null(), "{rows:?}");
     assert!(!rows[3]["refusal"].as_str().unwrap().is_empty(), "{rows:?}");
+}
+
+/// A little below half the crossover temperature the search starts from a very small orbit,
+/// right beside the crossover.
+#[test]
+#[ignore = "needs GPR_CAPI"]
+fn the_dft_ladder_has_a_rate_a_little_below_half_the_crossover_temperature() {
+    let (rows, code) = ladder("gpridge-ladder-half", HYDROGEN, "75", "1e-5");
+    assert_eq!(code, Some(0), "{rows}");
+    assert_holds_the_rate_below(&rows[0]);
 }
 
 /// A colder temperature comes after the warmer ones and buys its forces then. So it leaves

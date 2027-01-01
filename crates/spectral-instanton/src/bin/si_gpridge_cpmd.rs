@@ -2152,7 +2152,12 @@ fn run_dft_ta_h() -> Result<bool, SiError> {
                         &mut pes,
                         &mut counter,
                         action_tolerance(),
-                        &OrbitOptions::default(),
+                        // A straight step in beta from an orbit close to the crossover
+                        // leaves the region that the learned surface knows.
+                        &OrbitOptions {
+                            root_predictor: true,
+                            ..OrbitOptions::default()
+                        },
                     )?;
                     let seed_orbit = OrbitSeed::Orbit {
                         coeff: &initial_inst.coeff,

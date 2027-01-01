@@ -25,7 +25,7 @@ fn checked_interval(value: Interval, what: &str) -> Result<Interval, SiError> {
 
 #[cfg(test)]
 pub(crate) fn exp(value: Interval, what: &str) -> Result<Interval, SiError> {
-    checked_interval(rgsafemath_core::exp_certified(value), what)
+    checked_interval(value.exp(), what)
 }
 
 #[cfg(test)]

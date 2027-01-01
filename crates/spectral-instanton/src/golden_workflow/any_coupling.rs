@@ -32,7 +32,7 @@ use super::diabatic::{unreliable, Diabatic, Doubts, StatesSummary, APPROXIMATE};
 use super::effective::{Effective, Places};
 use super::harmonic_orders::HarmonicOrders;
 use super::molecule::{Crossed, Molecule, MoleculeSummary};
-use super::outgoing_waves::{ByWaves, WaveRate};
+use super::outgoing_waves::{AllOrders, ByWaves, OutgoingWavesRecord, WaveRate};
 use super::{
     input_range, instanton, refused, schema_version, GoldenRecord, GoldenSystem, Model,
     ModelConfig, ThermalPaths, INVERSE_CM, KCAL_MOL,
@@ -93,8 +93,14 @@ const MOVED_LINES: [f64; 2] = [FRAC_1_SQRT_2, SQRT_2];
 /// Largest change of `ln k` by wells that the file does not list for a row with `ok`.
 const SMALL_UNLISTED: f64 = 0.1;
 /// Largest weight of the lower surface up to which the golden rule from the outgoing waves is the
-/// rate. The lower surface has no barrier of the product, so it cannot be joined with that one.
+/// rate of three coordinates. The lower surface has no barrier of the product, so it cannot be joined
+/// with that one.
 const WEAK: f64 = 0.01;
+/// What the error of a rate from levels does not hold. How far the other rate is depends on how the
+/// well is opened, which the file does not say, so every such row has this.
+const CLOSED_WELL: &str = "the rate is that of the levels of a closed well of the reactant; from \
+    scattering, with a well that is open to reactants, it can be lower than the error says, by 9 to \
+    11 % in a test with a strong coupling";
 /// Parts of the error of `ln k` of this golden rule: over the weight, and over the next order in the
 /// coupling.
 const ERROR_OVER_WEIGHT: f64 = 10.0;
@@ -249,6 +255,9 @@ pub struct JoinedRecord {
     /// The same over `k_B T`.
     pub coupling_over_kt: Option<f64>,
     pub rate_per_s: Option<f64>,
+    /// `outgoing-waves` with the coupling to all orders, `golden-rule` with it to the lowest order,
+    /// or `joined` from the golden rule and the lower surface.
+    pub rate_method: Option<&'static str>,
     /// `log10(k beta hbar)`.
     pub log10_reduced_rate: Option<f64>,
     /// Estimated error of `log10_reduced_rate`, with that of the theory. Null where the golden
@@ -263,6 +272,10 @@ pub struct JoinedRecord {
     /// row and comes from the outgoing waves.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_order_in_coupling: Option<f64>,
+    /// The rate with the coupling to all orders, or why there is none. Its parts of the error are
+    /// those of `ln k`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outgoing_waves: Option<OutgoingWavesRecord>,
     /// The part of the correlation function of two diabatic states that comes back, for their
     /// harmonic surfaces.
     pub correlation_return: Option<f64>,
@@ -273,7 +286,8 @@ pub struct JoinedRecord {
     pub log10_lower_surface_limit: Option<f64>,
     /// `k_GR / (k_GR + k_BO(0))`: zero for the golden rule and one for the adiabatic limit.
     pub adiabatic_weight: Option<f64>,
-    /// Parts of `log10_error`, which add up in squares.
+    /// Parts of `log10_error`, which add up in squares. Null where the rate has the coupling to all
+    /// orders.
     pub errors: Option<JoinedErrors>,
     /// Barrier on the lower adiabatic surface.
     pub barrier_kcal_mol: Option<f64>,
@@ -787,11 +801,11 @@ impl<'a> Reaction<'a, Bath<'a>> {
 
 impl<'a> Reaction<'a, Diabatic> {
     /// `states` has the wells that the file lists, and `all` also those that it does not. `waves` are
-    /// those of `all`.
+    /// those of `all`, or `None` when they are switched off.
     fn new(
         states: &'a Diabatic,
         all: &Diabatic,
-        waves: &ByWaves,
+        waves: Option<&ByWaves>,
         temperature: f64,
     ) -> Result<Self, SiError> {
         let beta = 1.0 / (KB_HARTREE * temperature);
@@ -883,8 +897,7 @@ impl<'a> Reaction<'a, Diabatic> {
                     .to_string()
             });
             let warnings = golden.warning.into_iter().chain(further);
-            let unchecked = matches!(waves, ByWaves::SwitchedOff);
-            let unchecked = unchecked.then(|| ByWaves::NOT_CHECKED.to_string());
+            let unchecked = waves.is_none().then(|| ByWaves::NOT_CHECKED.to_string());
             let warnings = warnings.chain(without_error).chain(flat).chain(unchecked);
             let warnings: Vec<String> = warnings.collect();
             Ok(Golden {
@@ -892,7 +905,7 @@ impl<'a> Reaction<'a, Diabatic> {
                 unlisted,
                 is_unknown: golden.is_unknown || !is_known,
                 is_doubtful: golden.is_doubtful || !is_known,
-                waves: (waves.rate(temperature)).and_then(|rate| rate.ok()),
+                waves: (waves.and_then(|waves| waves.rate(temperature))).and_then(|rate| rate.ok()),
                 ..golden
             })
         });
@@ -1085,6 +1098,7 @@ impl JoinedRecord {
             true => "approximate",
             false => status_of(error / LN_10),
         };
+        self.rate_method = Some("golden-rule");
         self.next_order_in_coupling = Some(next_order);
         self.golden_rule_method = Some(exact.known().source);
         self.log10_golden_rule = Some(reduced);
@@ -1099,6 +1113,68 @@ impl JoinedRecord {
                  the lowest order"
             )
         });
+    }
+
+    /// Takes the rate with the coupling to all orders. When its error is too large to say anything,
+    /// the row keeps its own rate, which is `ok` only if its error holds that one. Levels of the
+    /// reactant that were not found are in the warning in both cases.
+    pub(super) fn take_all_orders(&mut self, found: &Result<WaveRate, SiError>) {
+        let mut record = OutgoingWavesRecord::to_all_orders(found);
+        if let Ok(rate) = found {
+            let beta = 1.0 / (KB_HARTREE * self.temperature_k);
+            let reduced = (rate.log + ln_certified(beta)) / LN_10;
+            let error = rate.log_error() / LN_10;
+            let in_error = |levels| format!("{levels}; the error has all that they can add");
+            let not_found = rate.not_found.map(in_error);
+            if error <= LARGEST_ERROR {
+                self.status = "ok";
+                self.rate_method = Some(rate.known().source);
+                self.rate_per_s = Some(exp_certified(rate.log - ln_certified(AU_TIME_S)));
+                self.log10_reduced_rate = Some(reduced);
+                self.log10_error = Some(error);
+                self.errors = None;
+                let warnings = [CLOSED_WELL.to_string()].into_iter().chain(not_found);
+                self.warning = Some(warnings.collect::<Vec<_>>().join("; "));
+                self.refusal = None;
+            } else {
+                let error = format!(
+                    "the estimated error of the log10 of the rate is {error:.2}, and above \
+                     {LARGEST_ERROR} the rate would say too little"
+                );
+                let reasons = [error].into_iter().chain(not_found);
+                let reasons = reasons.collect::<Vec<_>>().join("; ");
+                record.refusal = Some(refused(&SiError::value(reasons)));
+                self.compare_with(reduced);
+                if let Some(levels) = rate.not_found {
+                    self.warn(format!(
+                        "the outgoing waves have no rate for this row: {levels}"
+                    ));
+                }
+            }
+        }
+        self.outgoing_waves = Some(record);
+    }
+
+    /// Marks an `ok` row whose error does not hold the rate from the outgoing waves.
+    fn compare_with(&mut self, waves: f64) {
+        let Some(own) = self.log10_reduced_rate.filter(|_| self.status == "ok") else {
+            return;
+        };
+        let away = waves - own;
+        if self.log10_error.is_some_and(|error| away.abs() <= error) {
+            return;
+        }
+        self.status = "approximate";
+        self.log10_error = None;
+        self.warn(format!(
+            "the outgoing waves have 10^{away:.1} times the rate of this row, which its error does \
+             not hold, and their own error is too large to take their rate"
+        ));
+    }
+
+    fn warn(&mut self, warning: String) {
+        let warnings = self.warning.take().into_iter().chain([warning]);
+        self.warning = Some(warnings.collect::<Vec<_>>().join("; "));
     }
 }
 
@@ -1412,6 +1488,7 @@ impl<S: TwoStates + Sync> Reaction<'_, S> {
             let warnings = row.warning.take().into_iter().chain([beside]);
             row.warning = Some(warnings.collect::<Vec<_>>().join("; "));
         }
+        row.rate_method = Some("joined");
         row.rate_per_s = Some(exp_certified(ln_rate - ln_certified(AU_TIME_S)));
         row.log10_reduced_rate = Some(reduced(ln_rate));
         row.log10_error = errors.total().map(|error| error / LN_10);
@@ -1506,6 +1583,30 @@ fn rows<S: TwoStates + Sync>(
     factors
         .map(|factor| reaction.row(temperature, *factor, config.keep_fast_modes))
         .collect()
+}
+
+/// The outgoing waves of two states: with the coupling to all orders for two coordinates, and to the
+/// lowest order for three.
+struct WavesOfStates {
+    all_orders: ByWaves<Vec<AllOrders>>,
+    lowest: ByWaves,
+}
+
+impl WavesOfStates {
+    fn new(states: &Diabatic, config: &JoinedConfig, is_on: bool) -> Self {
+        let (temperatures, factors) = (&config.temperatures, &config.coupling_factors);
+        Self {
+            all_orders: ByWaves::to_all_orders(states, temperatures, factors, is_on),
+            lowest: ByWaves::of_one_well(states, temperatures, is_on),
+        }
+    }
+
+    /// `None` when the waves are switched off.
+    fn lowest_order(&self) -> Option<&ByWaves> {
+        let is_off = matches!(self.all_orders, ByWaves::SwitchedOff)
+            || matches!(self.lowest, ByWaves::SwitchedOff);
+        (!is_off).then_some(&self.lowest)
+    }
 }
 
 /// The rows of a molecule at one temperature.
@@ -1661,7 +1762,7 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
     let with_waves = config.model.has_waves();
     let waves = match &model {
         Model::Diabatic(states) => {
-            let of = |states| ByWaves::of_one_well(states, &config.temperatures, with_waves);
+            let of = |states| WavesOfStates::new(states, config, with_waves);
             [Some(of(states)), moving.as_ref().map(of)]
         }
         _ => [None, None],
@@ -1685,14 +1786,21 @@ pub fn execute(config: &JoinedConfig) -> Result<JoinedReport, SiError> {
                 let all = left_out.unwrap_or(states);
                 let listed = all.as_listed()?;
                 let waves = waves[usize::from(left_out.is_some())].as_ref();
-                let waves = waves.unwrap_or(&ByWaves::NotThese);
-                let mut reaction = Reaction::<Diabatic>::new(&listed, all, waves, temperature)?;
+                let lowest = waves.and_then(WavesOfStates::lowest_order);
+                let mut reaction = Reaction::<Diabatic>::new(&listed, all, lowest, temperature)?;
                 if moving.is_some() && left_out.is_none() {
                     if let Ok(golden) = &mut reaction.golden {
                         golden.is_doubtful = true;
                     }
                 }
-                rows(&reaction, config, temperature)
+                let mut rows = rows(&reaction, config, temperature);
+                for (number, row) in rows.iter_mut().enumerate() {
+                    let rate = waves.and_then(|waves| waves.all_orders.rate(temperature, number));
+                    if let Some(rate) = rate {
+                        row.take_all_orders(&rate);
+                    }
+                }
+                rows
             }
             Model::Molecule(molecule) => {
                 molecule_rows(molecule, &places, config, (temperature, coupling))
@@ -1740,6 +1848,7 @@ const CSV_COLUMNS: &[&str] = &[
     "coupling_cm1",
     "coupling_over_kt",
     "rate_per_s",
+    "rate_method",
     "log10_reduced_rate",
     "log10_error",
     "log10_golden_rule",
@@ -1799,6 +1908,7 @@ fn render_csv(report: &JoinedReport) -> Result<String, SiError> {
             optional(row.coupling_cm1),
             optional(row.coupling_over_kt),
             optional(row.rate_per_s),
+            row.rate_method.unwrap_or_default().to_string(),
             optional(row.log10_reduced_rate),
             optional(row.log10_error),
             optional(row.log10_golden_rule),
@@ -1882,6 +1992,28 @@ mod tests {
             barrier: 5.0,
         };
         join(ln_golden, Some(0.0), lower).errors.lower_surface_limit
+    }
+
+    /// The waves can have a rate whose error is too large, and the row then has its own one.
+    #[test]
+    fn a_row_that_does_not_hold_the_outgoing_waves_has_no_error() {
+        let row = |waves: f64| {
+            let mut row = JoinedRecord {
+                status: "ok",
+                log10_reduced_rate: Some(-3.0),
+                log10_error: Some(0.4),
+                ..JoinedRecord::default()
+            };
+            row.compare_with(waves);
+            row
+        };
+        let holds = row(-3.3);
+        assert_eq!((holds.status, holds.log10_error), ("ok", Some(0.4)));
+        for waves in [-3.5, 1.0, f64::NAN] {
+            let row = row(waves);
+            assert_eq!((row.status, row.log10_error), ("approximate", None));
+            assert!(row.warning.is_some());
+        }
     }
 
     #[test]

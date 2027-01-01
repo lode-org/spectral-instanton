@@ -19,6 +19,8 @@
 //!
 //! Three runs show the error: one with a shorter step and more vibrations, and one with the line
 //! farther out, a longer end and the axis turned.
+//!
+//! [`coupled`] has the rate with the coupling to all orders on the same grid.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
@@ -40,6 +42,12 @@ use crate::error::SiError;
 use crate::linalg;
 use crate::units::KB_HARTREE;
 use crate::workflow::Refusal;
+
+mod coupled;
+
+pub(super) use coupled::AllOrders;
+pub use coupled::LevelsNotFound;
+use coupled::Both;
 
 /// Largest error of `ln k` with which a rate is given.
 const LARGEST_ERROR: f64 = 0.02;
@@ -64,13 +72,40 @@ const THETA: f64 = 0.5;
 /// Decay of the wave until the grid ends, as an exponent.
 const DECAY: f64 = 9.0;
 
-/// Energies above the levels at which a slice ends, and at which it is cut off.
+/// Energy above the levels at which a slice ends, in hartree.
 const CEILING: f64 = 0.25;
-const LID: f64 = 0.2;
 /// What a vibration along the third axis can have above the vibrations of its slice, in hartree.
 const ABOVE_LINE: f64 = 0.02;
-/// Least vibrations of a slice of the reactant.
-const LEAST_OF_REACTANT: usize = 16;
+
+/// What the slices have of a state that lies far above the levels.
+#[derive(Clone, Copy)]
+struct High {
+    /// Energy above the levels at which a slice is cut off, in hartree.
+    lid: f64,
+    /// Least vibrations of a slice of the reactant.
+    least: usize,
+}
+
+/// The same in each of the three runs.
+const LOWEST_ORDER: [High; 3] = [High {
+    lid: 0.2,
+    least: 16,
+}; 3];
+/// The product now takes a part of every vibration of the reactant, with one over its height. A lower
+/// lid would send waves back, and fewer vibrations would leave out those near the product. So the
+/// second run has more of both, and the error shows whether they were enough.
+const ALL_ORDERS: [High; 3] = {
+    let few = High {
+        lid: 1.0,
+        least: 24,
+    };
+    let many = High {
+        lid: 2.0,
+        least: 40,
+    };
+    [few, many, few]
+};
+
 /// Decay of a level behind which it is less than its rounding error, as an exponent.
 const NOTHING: f64 = 25.0;
 /// Part of the largest value of a level below which its tail comes from the equation itself.
@@ -102,13 +137,13 @@ const SOME: usize = 16;
 const COLDER: f64 = 0.8;
 
 /// What a file says about the outgoing waves of its states, or what they gave.
-pub(super) enum ByWaves {
+pub(super) enum ByWaves<T = AllWidths> {
     /// The states have another number of coordinates, or a rate that is known without the waves. For
     /// `any-coupling` they can also have several wells.
     NotThese,
     SwitchedOff,
     /// With the highest temperature that they hold for.
-    Widths(Vec<(f64, Result<AllWidths, SiError>)>),
+    Widths(Vec<(f64, Result<T, SiError>)>),
 }
 
 impl ByWaves {
@@ -116,17 +151,62 @@ impl ByWaves {
         "outgoing_waves is off, so nothing has checked what comes back from the product";
 
     pub fn new(states: &Diabatic, temperatures: &[f64], is_on: bool) -> Self {
-        Self::when(Diabatic::can_have_waves, states, temperatures, is_on)
+        Self::when(
+            Diabatic::can_have_waves,
+            lowest_order,
+            states,
+            temperatures,
+            is_on,
+        )
     }
 
-    /// The same for one well only.
+    /// The same for three coordinates and one well only.
     pub fn of_one_well(states: &Diabatic, temperatures: &[f64], is_on: bool) -> Self {
-        let can = |own: &Diabatic| own.has_one_well() && own.can_have_waves();
-        Self::when(can, states, temperatures, is_on)
+        let can =
+            |own: &Diabatic| own.masses.len() == 3 && own.has_one_well() && own.can_have_waves();
+        Self::when(can, lowest_order, states, temperatures, is_on)
     }
 
+    /// The rate at `temperature`, or `None` when the waves were not looked at.
+    pub fn rate(&self, temperature: f64) -> Option<Result<WaveRate, SiError>> {
+        let widths = self.at(temperature)?;
+        Some(match widths {
+            Ok(widths) => widths.rate(1.0 / (KB_HARTREE * temperature)),
+            Err(error) => Err(error),
+        })
+    }
+}
+
+impl ByWaves<Vec<AllOrders>> {
+    /// With the coupling to all orders for each of its `factors`, for two coordinates and one well.
+    pub fn to_all_orders(
+        states: &Diabatic,
+        temperatures: &[f64],
+        factors: &[f64],
+        is_on: bool,
+    ) -> Self {
+        let can =
+            |own: &Diabatic| own.masses.len() == 2 && own.has_one_well() && own.can_have_waves();
+        // The functions for the levels lie around one minimum, so all runs miss levels at another.
+        let lacks = states.flat_minima("the set of levels of the outgoing waves");
+        let widths = |waves: &Waves, way: &Way, hottest: f64| match &lacks {
+            Some(reason) => Err(no_rate(reason)),
+            None => waves.all_orders(way, hottest, factors),
+        };
+        Self::when(can, widths, states, temperatures, is_on)
+    }
+
+    /// The rate at `temperature` with the factor `number`, or `None` when the waves were not looked at.
+    pub fn rate(&self, temperature: f64, number: usize) -> Option<Result<WaveRate, SiError>> {
+        let levels = self.at(temperature)?;
+        Some(levels.map(|levels| levels[number].rate(1.0 / (KB_HARTREE * temperature))))
+    }
+}
+
+impl<T> ByWaves<T> {
     fn when(
         can: impl Fn(&Diabatic) -> bool,
+        find: impl Fn(&Waves, &Way, f64) -> Result<T, SiError>,
         states: &Diabatic,
         temperatures: &[f64],
         is_on: bool,
@@ -147,13 +227,13 @@ impl ByWaves {
             Ok(way) => way,
             Err(error) => return Self::Widths(vec![(f64::INFINITY, Err(error))]),
         };
-        let mut found: Vec<(f64, Result<AllWidths, SiError>)> = Vec::new();
+        let mut found: Vec<(f64, Result<T, SiError>)> = Vec::new();
         for hottest in left {
-            let is_near = |(last, _): &(f64, _)| hottest > COLDER * last;
+            let is_near = |(last, _): &(f64, Result<T, SiError>)| hottest > COLDER * last;
             if found.last().is_some_and(is_near) {
                 continue;
             }
-            let widths = waves.widths(&way, 1.0 / (KB_HARTREE * hottest));
+            let widths = find(&waves, &way, 1.0 / (KB_HARTREE * hottest));
             let is_done = widths.is_ok();
             found.push((hottest, widths));
             if is_done {
@@ -163,8 +243,8 @@ impl ByWaves {
         Self::Widths(found)
     }
 
-    /// The rate at `temperature`, or `None` when the waves were not looked at.
-    pub fn rate(&self, temperature: f64) -> Option<Result<WaveRate, SiError>> {
+    /// What holds for the `temperature`, or `None` when the waves were not looked at.
+    fn at(&self, temperature: f64) -> Option<Result<&T, SiError>> {
         let Self::Widths(found) = self else {
             return None;
         };
@@ -172,11 +252,13 @@ impl ByWaves {
             .iter()
             .rev()
             .find(|(hottest, _)| temperature <= *hottest)?;
-        Some(match widths {
-            Ok(widths) => widths.rate(1.0 / (KB_HARTREE * temperature)),
-            Err(error) => Err(no_rate(&error.to_string())),
-        })
+        Some(widths.as_ref().map_err(|error| no_rate(&error.to_string())))
     }
+}
+
+/// The rates of the levels to the lowest order in the coupling.
+fn lowest_order(waves: &Waves, way: &Way, hottest: f64) -> Result<AllWidths, SiError> {
+    waves.widths(way, hottest)
 }
 
 impl WaveRate {
@@ -343,13 +425,25 @@ pub(super) struct WaveRate {
     step: f64,
     end: f64,
     top: f64,
-    /// Sum of the sizes of all parts of the next order in the coupling, over the rate.
+    /// Sum of the sizes of all parts of the next order in the coupling, over the rate. Zero with the
+    /// coupling to all orders.
     pub next_order: f64,
+    /// With the coupling to all orders: what is not known of the levels, and how much larger the rate
+    /// is than that of particles that cross once in a vibration.
+    passes: f64,
+    once: f64,
+    /// By how much the rate changes when a level that is in several solutions counts in each of them.
+    shared: f64,
+    pub not_found: Option<LevelsNotFound>,
 }
 
 impl WaveRate {
     pub fn log_error(&self) -> f64 {
-        (self.step + self.end + self.top).max(LEAST_ERROR)
+        let error = self.step + self.end + self.top + self.passes + self.once + self.shared;
+        match error <= LEAST_ERROR {
+            true => LEAST_ERROR,
+            false => error,
+        }
     }
 }
 
@@ -365,6 +459,18 @@ pub struct OutgoingWavesRecord {
     pub ln_end_change: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_of_highest: Option<f64>,
+    /// With the coupling to all orders, three more parts: what is not known of levels that did not
+    /// settle, that were lost or that empty within a vibration, how far the sum over the levels is above
+    /// the rate of particles that cross once in a vibration, and how much the rate changes when a level
+    /// that is shared with the product counts in each solution that it is in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub share_of_unsettled: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_sum_over_once: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ln_shared_levels: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub levels_not_found: Option<LevelsNotFound>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
 }
@@ -376,12 +482,23 @@ impl OutgoingWavesRecord {
                 ln_step_change: Some(rate.step),
                 ln_end_change: Some(rate.end),
                 share_of_highest: Some(rate.top),
-                refusal: None,
+                ..Self::default()
             },
             Err(error) => Self {
                 refusal: Some(super::refused(error)),
                 ..Self::default()
             },
+        }
+    }
+
+    pub(super) fn to_all_orders(found: &Result<WaveRate, SiError>) -> Self {
+        let rate = found.as_ref().ok();
+        Self {
+            share_of_unsettled: rate.map(|rate| rate.passes),
+            ln_sum_over_once: rate.map(|rate| rate.once),
+            ln_shared_levels: rate.map(|rate| rate.shared),
+            levels_not_found: rate.and_then(|rate| rate.not_found),
+            ..Self::new(found)
         }
     }
 }
@@ -482,6 +599,10 @@ impl AllWidths {
             next_order: (self.runs.iter())
                 .map(|run| run.next_order(beta))
                 .fold(0.0, f64::max),
+            passes: 0.0,
+            once: 0.0,
+            shared: 0.0,
+            not_found: None,
         };
         let error = rate.log_error();
         // Also refuses one that is not a number.
@@ -988,7 +1109,47 @@ impl Waves<'_> {
     }
 
     /// The rates of the levels of the reactant that count up to `1 / hottest`.
-    pub fn widths(&self, way: &Way, hottest: f64) -> Result<AllWidths, SiError> {
+    fn widths(&self, way: &Way, hottest: f64) -> Result<AllWidths, SiError> {
+        let runs = self.three_runs(way, hottest, LOWEST_ORDER, Grid::widths)?;
+        Ok(AllWidths {
+            runs,
+            is_continued: self.method().is_continued,
+            hottest,
+        })
+    }
+
+    /// The same with the coupling to all orders, for each of its `factors`.
+    fn all_orders(
+        &self,
+        way: &Way,
+        hottest: f64,
+        factors: &[f64],
+    ) -> Result<Vec<AllOrders>, SiError> {
+        let crossings = coupled::crossings(self.frequencies);
+        let runs = self.three_runs(way, hottest, ALL_ORDERS, |grid, levels| {
+            let own = factors.iter();
+            own.map(|factor| Both::new(grid, levels, *factor, crossings)?.decaying())
+                .collect::<Result<Vec<_>, _>>()
+        })?;
+        let number = 0..factors.len();
+        Ok(number
+            .map(|k| AllOrders {
+                runs: runs.each_ref().map(|run| run[k].clone()),
+                hottest,
+                crossings,
+            })
+            .collect())
+    }
+
+    /// What `find` has for the levels of the reactant that count up to `1 / hottest`, on the grids of
+    /// the three runs.
+    fn three_runs<T>(
+        &self,
+        way: &Way,
+        hottest: f64,
+        high: [High; 3],
+        find: impl Fn(&Grid, &ReactantLevels) -> Result<T, SiError>,
+    ) -> Result<[T; 3], SiError> {
         let method = self.method();
         let frequencies = self.frequencies;
         let zero_point = 0.5 * frequencies.iter().sum::<f64>();
@@ -1026,7 +1187,8 @@ impl Waves<'_> {
         }
         // `least` is the energy along the axis when the other vibrations keep the most of it.
         let first = Frame::smallest(self, way, least, top)?;
-        let run = |settings: &Settings, levels: &ReactantLevels| -> Result<Widths, SiError> {
+        let run = |number: usize, levels: &ReactantLevels| -> Result<T, SiError> {
+            let settings = &runs[number];
             let own = match settings.turn == 0.0 {
                 true => None,
                 false => {
@@ -1035,17 +1197,12 @@ impl Waves<'_> {
                 }
             };
             let frame = own.as_ref().unwrap_or(&first);
-            Grid::new(self, frame, zero_point, settings, levels)?.widths(levels)
+            find(
+                &Grid::new(self, frame, zero_point, settings, levels, high[number])?,
+                levels,
+            )
         };
-        Ok(AllWidths {
-            runs: [
-                run(&runs[0], &main)?,
-                run(&runs[1], &step)?,
-                run(&runs[2], &main)?,
-            ],
-            is_continued: method.is_continued,
-            hottest,
-        })
+        Ok([run(0, &main)?, run(1, &step)?, run(2, &main)?])
     }
 }
 
@@ -1489,6 +1646,8 @@ struct Limits {
     /// Energy above the levels up to which a slice has points, and how many it has beyond.
     inside: f64,
     margin: usize,
+    /// Energy above the levels at which a slice is cut off.
+    lid: f64,
 }
 
 impl Limits {
@@ -1500,7 +1659,7 @@ impl Limits {
     /// The vibrations of a slice with the energies `surface`, which are cut off high above the levels.
     fn slice(&self, surface: &mut [f64], cut: f64, least: usize) -> Result<Slice, SiError> {
         let lowest = surface.iter().copied().fold(f64::INFINITY, f64::min);
-        let down = (lowest - self.top - LID).max(0.0);
+        let down = (lowest - self.top - self.lid).max(0.0);
         let lowest = lowest - down;
         let ceiling = self.top.max(lowest);
         for own in surface.iter_mut() {
@@ -1663,6 +1822,7 @@ impl Grid {
         zero_point: f64,
         settings: &Settings,
         levels: &ReactantLevels,
+        high: High,
     ) -> Result<Self, SiError> {
         let method = waves.method();
         let top = levels.top;
@@ -1715,6 +1875,7 @@ impl Grid {
             grid: across.each_ref().map(Vec::len),
             inside: method.inside,
             margin: (method.margin / step_across).ceil() as usize,
+            lid: high.lid,
         };
         let on_grid = |of: &Turned, u: f64| of.across(u).on(&across);
         let mut from = c64::new(line, 0.0);
@@ -1726,8 +1887,7 @@ impl Grid {
                 (*u, from)
             })
             .collect();
-        let of_reactant =
-            |u: &f64| limits.slice(&mut on_grid(a, *u), settings.cut, LEAST_OF_REACTANT);
+        let of_reactant = |u: &f64| limits.slice(&mut on_grid(a, *u), settings.cut, high.least);
         let of_product = |u: &f64| limits.slice(&mut on_grid(b, *u), settings.cut, settings.least);
         let of_behind = |(u, z): &(f64, c64)| -> Result<(Slice, Behind), SiError> {
             let own = b.across_complex(*z).on(&across);
@@ -1990,7 +2150,7 @@ impl Grid {
             let i = last + 1 + k;
             let overlap = &self.of_product[i - 1];
             let n = self.product[i].len();
-            let mut matrix = behind.matrix(level, self.twelfth);
+            let mut matrix = behind.matrix(c64::new(level, 0.0), self.twelfth);
             inverses.push(matrix.clone());
             let before = waves.last().unwrap_or(&real);
             let right = real_times(overlap.transpose(), before.as_ref());
@@ -2159,17 +2319,25 @@ impl Behind {
         }
     }
 
-    /// `12 (1 - T)^-1 - 10` of Numerov's formula.
-    fn matrix(&self, level: f64, twelfth: f64) -> Mat<c64> {
+    /// `1 - T` of Numerov's formula.
+    fn weight(&self, level: c64, twelfth: f64) -> Mat<c64> {
         let n = self.matrix.nrows();
         let one = |i: usize, k: usize| f64::from(u8::from(i == k));
-        let weight = Mat::from_fn(n, n, |i, k| {
-            let own = c64::new(level * one(i, k), 0.0) - self.matrix[(i, k)];
+        Mat::from_fn(n, n, |i, k| {
+            let own = level * one(i, k) - self.matrix[(i, k)];
             let own = self.square * own * 2.0 + self.extra * one(i, k);
             own * twelfth + one(i, k)
+        })
+    }
+
+    /// `12 (1 - T)^-1 - 10`.
+    fn matrix(&self, level: c64, twelfth: f64) -> Mat<c64> {
+        let n = self.matrix.nrows();
+        let twelve = Mat::from_fn(n, n, |i, k| match i == k {
+            true => c64::new(12.0, 0.0),
+            false => c64::new(0.0, 0.0),
         });
-        let twelve = Mat::from_fn(n, n, |i, k| c64::new(12.0 * one(i, k), 0.0));
-        let mut matrix = solve(&weight, twelve);
+        let mut matrix = solve(&self.weight(level, twelfth), twelve);
         for i in 0..n {
             matrix[(i, i)] -= c64::new(10.0, 0.0);
         }

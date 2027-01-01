@@ -13,7 +13,7 @@ use faer::{c64, Col, Mat};
 use rayon::prelude::*;
 
 use super::quadratic::{Coordinate, Frame, Surfaces};
-use super::reference::{Effort, Reference, Start};
+use super::reference::{Effort, Pairs, Reference, Start};
 use super::returns::{later, Later, MOST_CHANGE, MOST_TIMES, TIME_STEP, WINDOW_END};
 use super::ring::{Paths, FEW};
 use super::sampler::{seeded, Sampler, Share, Walkers};
@@ -37,10 +37,9 @@ const NO_REST: f64 = 0.1 * GOAL;
 const TRIES: u64 = 4;
 /// From one deviation to 19 in 20, for a deviation from few samples.
 const COVER: f64 = 2.36;
+const TOO_FEW: &str = "too few paths reach both surfaces";
 /// Change of `ln k` with half and twice the window that is worth a warning.
 const DEPENDS: f64 = 0.2;
-/// Least share of the thermal time that a path has on each surface.
-const SHORTEST: f64 = 1e-3;
 const REFERENCE: Effort = Effort {
     rounds: 4,
     groups: 4,
@@ -56,6 +55,9 @@ pub(super) struct Problem<'a, S> {
     pub crossings: &'a [Vec<f64>],
     pub beta: f64,
     pub window: f64,
+    /// Good references of nearly the same surfaces, the best first. Each set of references starts
+    /// from one of them, or from the curvatures at the structures.
+    pub known: &'a [Pairs],
 }
 
 /// Logarithm of a rate in atomic units, for the coupling one.
@@ -140,7 +142,8 @@ impl<S: Surfaces> Problem<'_, S> {
             if runs.len() == 2 {
                 break;
             }
-            let run = Run::new(self, seeded(&[seed, k]).bits());
+            let known = self.known.get(k as usize % self.known.len().max(1));
+            let run = Run::new(self, known, seeded(&[seed, k]).bits());
             match run.and_then(|run| Ok((run.value(FIRST)?, run))) {
                 Ok((value, run)) => runs.push((run, value)),
                 Err(error) => last = Some(error),
@@ -168,9 +171,17 @@ impl<S: Surfaces> Problem<'_, S> {
         let mean = |of: fn(&Value) -> f64| 0.5 * (of(&a) + of(&b));
         let statistical = 0.5 * a.statistical.hypot(b.statistical);
         if statistical > TOO_NOISY {
-            return Err(none(&format!(
-                "the statistical error of ln k is {statistical:.2} and may be {TOO_NOISY} at most"
-            )));
+            let noisier = if a.statistical > b.statistical {
+                &first.0
+            } else {
+                &second.0
+            };
+            return Err(none_with(
+                noisier.farthest(),
+                &format!(
+                    "the statistical error of ln k is {statistical:.2} and may be {TOO_NOISY} at most"
+                ),
+            ));
         }
         let references = 0.5 * (a.log - b.log).abs();
         let degree = mean(|value| value.degree).abs();
@@ -199,25 +210,33 @@ impl<S: Surfaces> Problem<'_, S> {
 }
 
 impl<'a, S: Surfaces> Run<'a, S> {
-    fn new(problem: &'a Problem<'a, S>, seed: u64) -> Result<Self, SiError> {
-        let start = |structures, pair| Start {
+    fn new(
+        problem: &'a Problem<'a, S>,
+        known: Option<&'a Pairs>,
+        seed: u64,
+    ) -> Result<Self, SiError> {
+        let start = |structures, pair, known| Start {
             surfaces: problem.surfaces,
             frame: problem.frame,
             structures,
             pair,
             beta: problem.beta,
+            known,
         };
         let of = |number| seeded(&[seed, number]).bits();
-        let crossings = start(problem.crossings, true).references(REFERENCE, of(1))?;
-        let wells = start(problem.wells, false).references(REFERENCE, of(2))?;
+        let of_crossings = known.map(|known| &known.crossings[..]);
+        let crossings = start(problem.crossings, true, of_crossings);
+        let crossings = crossings.references(REFERENCE, of(1))?;
+        let of_wells = known.map(|known| &known.wells[..]);
+        let wells = start(problem.wells, false, of_wells).references(REFERENCE, of(2))?;
         let mut curves = Vec::with_capacity(crossings.len());
         let mut returns: Option<Later> = None;
         for (pair, structure) in crossings.iter().zip(problem.crossings) {
-            let share = pair.time / problem.beta;
-            if pair.width == 0.0 || share.min(1.0 - share) < SHORTEST {
-                return Err(none(
-                    "the time on the product is not between zero and the thermal time. The crossing is \
-                     inverted, or it is next to a minimum",
+            if !pair.crosses(problem.beta) {
+                return Err(none_with(
+                    pair,
+                    "the time on the product is not between zero and the thermal time. The crossing \
+                     is inverted, or it is next to a minimum",
                 ));
             }
             curves.push(Curve::of(pair, problem.window)?);
@@ -250,7 +269,7 @@ impl<'a, S: Surfaces> Run<'a, S> {
             let seed = seeded(&[self.seed, k as u64]).bits();
             let nodes_of = self.nodes(pair, &self.curves[k], share.as_ref(), size, seed)?;
             let whole = self.curves[k].whole(&nodes_of, self.problem.window);
-            let whole = whole.ok_or_else(|| none("too few paths reach both surfaces"))?;
+            let whole = whole.ok_or_else(|| none_with(pair, TOO_FEW))?;
             nodes.push((nodes_of, whole));
         }
         let states = self.states(size)?;
@@ -263,7 +282,7 @@ impl<'a, S: Surfaces> Run<'a, S> {
         let total = |choice: Choice| {
             self.total(&nodes, &states, choice)
                 .filter(|value| value.is_finite())
-                .ok_or_else(|| none("too few paths reach both surfaces"))
+                .ok_or_else(|| none_with(self.farthest(), TOO_FEW))
         };
         let log = total(whole)?;
         let left = (0..GROUPS).map(|group| {
@@ -299,6 +318,13 @@ impl<'a, S: Surfaces> Run<'a, S> {
             late: (rest - known).exp(),
             windows: [with(0.5)?, with(2.0)?],
         })
+    }
+
+    /// The reference whose paths have the least equal weights.
+    fn farthest(&self) -> &Reference {
+        let all = self.crossings.iter().chain(&self.wells);
+        all.max_by(|a, b| a.spread.total_cmp(&b.spread))
+            .expect("there is a crossing")
     }
 
     fn walkers(size: usize) -> Walkers {
@@ -729,6 +755,19 @@ fn deviation(logs: &[c64]) -> f64 {
     (squares / (count - 1.0)).sqrt()
 }
 
+/// The reason `what` for no rate, which needs paths of `pair` that have weights on the real
+/// surfaces. For a normal distribution of their logarithms, `exp(-spread^2)` of the paths carry
+/// the weight of all. Where this is less than one path, the pair itself is the reason.
+fn none_with(pair: &Reference, what: &str) -> SiError {
+    if REFERENCE.reaches(pair) {
+        return none(what);
+    }
+    none(
+        "no pair of quadratic surfaces was found whose paths go where those of the molecule go. \
+         Fewer than one in a thousand of them would count",
+    )
+}
+
 pub(super) fn none(what: &str) -> SiError {
     SiError::runtime(format!("the general method gives no rate: {what}"))
 }
@@ -776,6 +815,7 @@ mod tests {
             crossings: &[vec![0.0, 0.0]],
             beta,
             window: WINDOW,
+            known: &[],
         };
         let rate = problem.rate(1).unwrap();
         assert!(
@@ -862,6 +902,7 @@ mod tests {
             crossings: &[vec![0.0]],
             beta: 1000.0,
             window: WINDOW,
+            known: &[],
         };
         let refused = problem.rate(1).unwrap_err().to_string();
         assert!(refused.contains("inverted"), "{refused}");
@@ -982,6 +1023,7 @@ mod tests {
             crossings: &[vec![0.0, 0.0, 2.41, 0.0, 0.0, 0.0]],
             beta,
             window: WINDOW,
+            known: &[],
         };
         let rate = problem.rate(1).unwrap();
         let log = exact(beta);

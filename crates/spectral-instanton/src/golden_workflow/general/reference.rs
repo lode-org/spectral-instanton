@@ -1,15 +1,17 @@
 //! The pair of quadratic surfaces from which the paths come.
 //!
-//! It starts with the curvatures at a crossing. Paths of the pair are then brought to the real
-//! surfaces, and the pair is fitted to the energies where these paths go. A few rounds of this
-//! give a pair that is closest to the real surfaces where they matter for the rate.
+//! It starts with the curvatures at a crossing, or with a pair from before. Paths of the pair are
+//! then brought to the real surfaces, and the pair is fitted to the energies where these paths
+//! go. A few rounds of this give a pair that is closest to the real surfaces where they matter
+//! for the rate. How close it is shows in the weights of its paths: they would all be equal for a
+//! pair that is the same as the surfaces.
 
 use faer::prelude::Solve;
 use faer::{Col, ColRef, Mat, Side};
 
 use super::quadratic::{failed, Expansion, Frame, Quadratic, Surfaces};
-use super::ring::Shape;
-use super::sampler::{seeded, Sampler, Share, Walkers};
+use super::ring::{Paths, Shape};
+use super::sampler::{seeded, Group, Sampler, Share, Walkers};
 use crate::error::SiError;
 
 /// Longest step of a path, over the period of the fastest vibration in `2 pi`.
@@ -22,6 +24,8 @@ const FITTED: usize = 12_000;
 const RIDGE: f64 = 1e-3;
 /// Spread of the logarithms of the weights at which a pair is as good as the real surfaces.
 const EQUAL: f64 = 0.02;
+/// Least part of the thermal time on a surface.
+const SHORTEST: f64 = 1e-3;
 /// Smallest width of the decay times beta, for a smallest value that is one.
 const NARROW: f64 = 1e-3;
 
@@ -41,9 +45,24 @@ pub(super) struct Reference {
     /// decay from there. Both are zero for the reactant alone.
     pub time: f64,
     pub width: f64,
+    /// Spread of the logarithms of the weights that its paths have on the real surfaces.
+    pub spread: f64,
+}
+
+/// References at the crossings and at the minima.
+#[derive(Clone)]
+pub(super) struct Pairs {
+    pub crossings: Vec<Reference>,
+    pub wells: Vec<Reference>,
 }
 
 impl Reference {
+    /// Whether the paths have a time on both surfaces.
+    pub fn crosses(&self, beta: f64) -> bool {
+        let share = self.time / beta;
+        self.width > 0.0 && share.min(1.0 - share) >= SHORTEST
+    }
+
     pub fn log_angles(&self) -> f64 {
         self.shape
             .turns
@@ -78,6 +97,35 @@ pub(super) struct Start<'a, S> {
     pub structures: &'a [Vec<f64>],
     pub pair: bool,
     pub beta: f64,
+    /// References of the same structures from before.
+    pub known: Option<&'a [Reference]>,
+}
+
+impl Effort {
+    /// Whether some of the paths of `reference` carry the weight of all. For a normal
+    /// distribution of the logarithms these are `exp(-spread^2)` of them.
+    pub fn reaches(self, reference: &Reference) -> bool {
+        reference.spread.powi(2) < ((self.groups * self.size) as f64).ln()
+    }
+
+    /// Whether `a` is the better one. Paths that stay on one surface have equal weights and say
+    /// nothing, so a pair that crosses in time is better, if its paths reach the surfaces.
+    fn prefers(self, a: &Reference, b: &Reference, beta: f64) -> bool {
+        let crosses = |pair: &Reference| pair.crosses(beta) && self.reaches(pair);
+        match (crosses(a), crosses(b)) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => a.spread < b.spread,
+        }
+    }
+}
+
+/// Walkers of a reference on the real surfaces.
+struct Tried {
+    reference: Reference,
+    beads: [usize; 2],
+    paths: Paths<f64>,
+    groups: Vec<Group>,
 }
 
 impl<S: Surfaces> Start<'_, S> {
@@ -116,67 +164,121 @@ impl<S: Surfaces> Start<'_, S> {
         let mut out = Vec::with_capacity(self.structures.len());
         for (k, (structure, share)) in self.structures.iter().zip(&shares).enumerate() {
             let seed = seeded(&[seed, k as u64]).bits();
-            out.push(self.fitted(structure, share.as_ref(), effort, seed)?);
+            let known = self.known.map(|known| &known[k]);
+            out.push(self.fitted(structure, known, share.as_ref(), effort, seed)?);
         }
         Ok(out)
     }
 
+    /// Fits the better one of two starts, and returns the reference of all rounds whose paths have
+    /// the most equal weights.
     fn fitted(
         &self,
         structure: &[f64],
+        known: Option<&Reference>,
         share: Option<&Share>,
         effort: Effort,
         seed: u64,
     ) -> Result<Reference, SiError> {
-        let mut now = self.plain(structure)?;
-        let mut best: Option<(f64, Reference)> = None;
-        for round in 0..effort.rounds as u64 {
-            let whole = beads(&now.shape, now.time, 0.0);
-            let beads = [
-                (whole[0] / 2).max(6),
-                if self.pair { (whole[1] / 2).max(4) } else { 0 },
-            ];
-            let paths = now
-                .shape
-                .paths(beads, now.time)?
-                .ok_or_else(|| failed("a pair of quadratic surfaces with a finite rate"))?;
-            let sampler = Sampler {
-                surfaces: self.surfaces,
-                frame: self.frame,
-                shape: &now.shape,
-                share,
-            };
-            let walkers = Walkers {
-                groups: effort.groups,
-                size: effort.size,
-                moves: 5,
-                last: 1,
-            };
-            let groups = sampler.anneal(&paths, walkers, seeded(&[seed, round]).bits());
-            let spread = spread(
-                groups
-                    .iter()
-                    .flat_map(|group| &group.first)
-                    .copied()
-                    .collect(),
-            );
-            let points = groups
-                .iter()
-                .map(|group| paths.of(&group.numbers))
-                .collect::<Vec<_>>();
-            let next = self.fit(&now.shape, beads, &paths.weights, &points)?;
-            let next = towards(&now, &next, beads)?;
-            if best.as_ref().is_none_or(|(least, _)| spread < *least) {
-                best = Some((spread, now));
+        let number = |round: usize| seeded(&[seed, round as u64]).bits();
+        // A well has one surface, and its paths have no time to cross.
+        let better = |a: &Reference, b: &Reference| {
+            if self.pair {
+                effort.prefers(a, b, self.beta)
+            } else {
+                a.spread < b.spread
             }
-            now = next;
-            if spread < EQUAL {
+        };
+        let first = self
+            .plain(structure)
+            .and_then(|plain| self.tried(plain, share, effort, number(0)));
+        let mut now = match known {
+            None => first?,
+            Some(known) => {
+                let known = self.tried(known.clone(), share, effort, number(0));
+                match (first, known) {
+                    (Ok(first), Ok(known)) if better(&first.reference, &known.reference) => first,
+                    (_, Ok(known)) => known,
+                    (first, Err(_)) => first?,
+                }
+            }
+        };
+        let mut best = now.reference.clone();
+        for round in 1..=effort.rounds {
+            let is_equal = now.reference.spread < EQUAL;
+            if !is_equal && round == effort.rounds {
                 break;
             }
+            // A fit that goes astray leaves the best one before it.
+            let Ok(next) = self.fitted_to(&now) else {
+                break;
+            };
+            if is_equal {
+                let spread = now.reference.spread;
+                return Ok(Reference { spread, ..next });
+            }
+            let Ok(next) = self.tried(next, share, effort, number(round)) else {
+                break;
+            };
+            now = next;
+            if better(&now.reference, &best) {
+                best = now.reference.clone();
+            }
         }
-        Ok(match best {
-            Some((spread, best)) if spread >= EQUAL => best,
-            _ => now,
+        Ok(best)
+    }
+
+    /// The reference that is closest to the surfaces where the walkers of another one are.
+    fn fitted_to(&self, tried: &Tried) -> Result<Reference, SiError> {
+        let Tried {
+            reference,
+            beads,
+            paths,
+            groups,
+        } = tried;
+        let points = groups.iter().map(|group| paths.of(&group.numbers));
+        let points = points.collect::<Vec<_>>();
+        let next = self.fit(&reference.shape, *beads, &paths.weights, &points)?;
+        towards(reference, &next, *beads)
+    }
+
+    /// Sends walkers of a reference over the real surfaces.
+    fn tried(
+        &self,
+        mut reference: Reference,
+        share: Option<&Share>,
+        effort: Effort,
+        seed: u64,
+    ) -> Result<Tried, SiError> {
+        let whole = beads(&reference.shape, reference.time, 0.0);
+        let beads = [
+            (whole[0] / 2).max(6),
+            if self.pair { (whole[1] / 2).max(4) } else { 0 },
+        ];
+        let paths = reference
+            .shape
+            .paths(beads, reference.time)?
+            .ok_or_else(|| failed("a pair of quadratic surfaces with a finite rate"))?;
+        let sampler = Sampler {
+            surfaces: self.surfaces,
+            frame: self.frame,
+            shape: &reference.shape,
+            share,
+        };
+        let walkers = Walkers {
+            groups: effort.groups,
+            size: effort.size,
+            moves: 5,
+            last: 1,
+        };
+        let groups = sampler.anneal(&paths, walkers, seed);
+        let logs = groups.iter().flat_map(|group| &group.first);
+        reference.spread = spread(logs.copied().collect());
+        Ok(Tried {
+            reference,
+            beads,
+            paths,
+            groups,
         })
     }
 
@@ -321,7 +423,12 @@ fn settled(shape: Shape, time: f64) -> Reference {
     } else {
         0.0
     };
-    Reference { shape, time, width }
+    Reference {
+        shape,
+        time,
+        width,
+        spread: f64::NAN,
+    }
 }
 
 /// The surfaces with a reactant that is stiff enough for a finite weight of the paths.
@@ -359,4 +466,38 @@ fn spread(mut values: Vec<f64>) -> f64 {
         return 1e9;
     }
     (values[count * 9 / 10] - values[count / 10]) / 2.563
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pair_without_a_hop_does_not_win_with_equal_weights() {
+        const BETA: f64 = 1000.0;
+        let effort = Effort {
+            rounds: 1,
+            groups: 4,
+            size: 100,
+        };
+        let pair = |share: f64, width: f64, spread: f64| Reference {
+            shape: Shape {
+                states: Vec::new(),
+                turns: None,
+                beta: BETA,
+            },
+            time: share * BETA,
+            width,
+            spread,
+        };
+        let wins = |a: &Reference, b: &Reference| effort.prefers(a, b, BETA);
+        let (near, far) = (pair(0.2, 0.02, 1.5), pair(0.2, 0.02, 9.0));
+        for stays in [pair(1.0, 0.02, 0.5), pair(0.4, 0.0, 0.5)] {
+            assert!(wins(&near, &stays) && !wins(&stays, &near));
+            // The paths of a pair that is far off show nothing about the time.
+            assert!(wins(&stays, &far) && !wins(&far, &stays));
+        }
+        assert!(wins(&near, &far));
+        assert!(wins(&pair(0.3, 0.02, 1.0), &near));
+    }
 }

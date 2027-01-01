@@ -229,6 +229,7 @@ impl<'a> LearnedMolecule<'a> {
             crossings: &learning.crossings,
             beta,
             window: WINDOW,
+            known: &settled.pairs,
         };
         let (ways, doubts) = self.ways()?;
         let rate = problem.rate(self.seed)?;

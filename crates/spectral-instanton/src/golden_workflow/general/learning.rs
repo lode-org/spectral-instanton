@@ -10,7 +10,7 @@ use faer::{c64, Col, ColRef, Mat, Side};
 
 use super::quadratic::{failed, Coordinate, Expansion, Frame, Surfaces};
 use super::rate::{none, WINDOW};
-use super::reference::{Effort, Reference, Start};
+use super::reference::{Effort, Pairs, Reference, Start};
 use super::returns::{later, low_places};
 use super::ring::Paths;
 use super::sampler::{seeded, Sampler, Share, Walkers};
@@ -110,6 +110,8 @@ pub(super) struct Given {
 pub(super) struct Settled {
     /// Part of the error of `ln k` that the surfaces have.
     pub error: f64,
+    /// References of the last two rounds whose paths were good, the last one first.
+    pub pairs: Vec<Pairs>,
 }
 
 pub(super) struct Learning<'a> {
@@ -129,12 +131,6 @@ pub(super) struct Learning<'a> {
     most_calls: usize,
     signs: Signs,
     seed: u64,
-}
-
-/// References of the last round whose paths were good.
-struct Pairs {
-    crossings: Vec<Reference>,
-    wells: Vec<Reference>,
 }
 
 /// Walkers on one set of surfaces, on which another set is compared with it.
@@ -493,6 +489,7 @@ impl<'a> Learning<'a> {
             structures: if pair { &self.crossings } else { &self.wells },
             pair,
             beta,
+            known: None,
         }
     }
 
@@ -517,9 +514,8 @@ impl<'a> Learning<'a> {
                 return Ok((pairs, true));
             }
         }
-        if let Some(Pairs { crossings, wells }) = last {
-            let (crossings, wells) = (crossings.clone(), wells.clone());
-            return Ok((Pairs { crossings, wells }, false));
+        if let Some(last) = last {
+            return Ok((last.clone(), false));
         }
         let plain = |start: &Start<Known>| -> Result<Vec<Reference>, SiError> {
             let structures = start.structures.iter();
@@ -664,13 +660,13 @@ impl<'a> Learning<'a> {
             self.thermal(beta, count, 1.0)?;
         }
         let batch = (5 * free / 2).max(8);
-        let mut last: Option<Pairs> = None;
+        let mut good: Vec<Pairs> = Vec::new();
         let mut agree = vec![false; self.known.0.len()];
         let (mut lost, mut calm) = (0, 0);
         let mut moves: Vec<f64> = Vec::new();
         for round in 0..MOST_ROUNDS {
             self.move_structures(beta)?;
-            let seen = match self.look(last.as_ref(), beta, round as u64) {
+            let seen = match self.look(good.first(), beta, round as u64) {
                 Ok(seen) => seen,
                 Err(error) => {
                     lost += 1;
@@ -697,15 +693,17 @@ impl<'a> Learning<'a> {
             let moved = moved_by(&seen.walks, &before, &after);
             moves.push(moved);
             // References from surfaces that were far off would keep out better ones.
-            last = seen.pairs.or(last).filter(|_| moved.abs() < FAR_OFF);
-            let is_calm = last.is_some() && all_known && moved.abs() < STILL;
+            good.splice(0..0, seen.pairs);
+            good.truncate(if moved.abs() < FAR_OFF { 2 } else { 0 });
+            let is_calm = !good.is_empty() && all_known && moved.abs() < STILL;
             calm = if is_calm { calm + 1 } else { 0 };
             if calm >= 2 {
-                let open = self.learn_returns(beta)?;
+                let open = self.learn_returns(&good[0].crossings)?;
                 let two = moves.iter().rev().take(2);
                 let moved = two.fold(STILL, |most, moved| most.max(moved.abs()));
                 return Ok(Settled {
                     error: moved.max(deviation) + open,
+                    pairs: good,
                 });
             }
         }
@@ -775,10 +773,7 @@ impl<'a> Learning<'a> {
 
     /// Learns the places from which a molecule comes back to the crossing, until the size of what
     /// comes back stands still. Returns by how much it still moves otherwise.
-    fn learn_returns(&mut self, beta: f64) -> Result<f64, SiError> {
-        let start = self.from(true, beta);
-        let number = seeded(&[self.seed, 6]).bits();
-        let references = start.references(EFFORT, number)?;
+    fn learn_returns(&mut self, references: &[Reference]) -> Result<f64, SiError> {
         let mut before: Option<Vec<f64>> = None;
         let mut apart = f64::INFINITY;
         for _ in 0..RETURN_ROUNDS {
@@ -1080,6 +1075,7 @@ mod tests {
                 crossings,
                 beta: BETA,
                 window: WINDOW,
+                known: &settled.pairs,
             };
             let log = learned.rate(1).unwrap().log + 2.0 * learning.coupling.ln();
             let exact = Problem {
@@ -1089,6 +1085,7 @@ mod tests {
                 crossings,
                 beta: BETA,
                 window: WINDOW,
+                known: &[],
             };
             let exact = exact.rate(1).unwrap().log;
             assert!((log - exact).abs() < 0.04, "{log} and {exact}");

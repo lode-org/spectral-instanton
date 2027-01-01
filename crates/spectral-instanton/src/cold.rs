@@ -57,6 +57,7 @@ use crate::newton::{
 };
 use crate::nonadiabatic_lobatto::CurvatureLevel;
 use crate::pes::{unit_directions, Pes, Phase};
+use crate::saddle_steps;
 use crate::sector_det::{self, SectorModes, SectorProblem};
 use crate::sector_dtn::{self, DtnDet, DtnModes, DtnProblem};
 use crate::spectral::{self, PI};
@@ -1101,6 +1102,10 @@ pub struct ColdRate {
     /// where the energies of the orbit are too high. Zero on a rate read from a
     /// checkpoint older than the field.
     pub(crate) from_saddle: f64,
+    /// Error of `log_2sinh` where longer steps gave its vibrations, because the noise of the
+    /// forces was more than the target in those from the step of the run. `bar` has it. `None`
+    /// where they stayed, and on a rate read from a checkpoint older than the field.
+    pub saddle_error: Option<f64>,
     /// The noise of the forces that kept the orbit from the target, and the larger
     /// one that `orbit_bar` holds for it. `None` where the target stands, and on
     /// a rate read from a checkpoint older than the field.
@@ -8744,6 +8749,19 @@ impl Pes for CountedPes<'_> {
         self.inner.lengthen_steps(x, v)
     }
 
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
+        let found = self.inner.force_differences(x, v, widths);
+        if let Some(forces) = crate::pes::forces_of_differences(&found, widths.len()) {
+            self.counter.add(forces, 1);
+        }
+        found
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.inner.shorten_a_mixed_step()
     }
@@ -14534,6 +14552,7 @@ fn finish_hill_rate(
         product_change: None,
         energy_bar: None,
         from_saddle: 0.0,
+        saddle_error: None,
         force_noise: orbit.force_noise,
         measured_noise: orbit.measured_noise,
         orbit_bar: split.orbit_bar,
@@ -15687,17 +15706,31 @@ fn finish_with_hill<P: Pes>(
     };
     // The saddle is one more measurement with that noise.
     let mut assumed = assumed.unwrap_or(noise_bar);
-    let (det_bar, noise_bar) = match pes.product_noise() {
+    let of_the_saddle = match pes.product_noise() {
         Some(size) => {
             let spread = saddle_spread(&saddle.values, &saddle.vectors, masses, beta)?;
             let of_the_saddle = sector_det::NOISE_ROOM * size * spread;
             assumed = assumed.hypot(of_the_saddle);
             sector_det::within_noise_limit(det_levels, assumed, sector_options.noise_limit())?;
-            let noise = noise_bar.hypot(of_the_saddle);
-            (det_bar + (noise - noise_bar), noise)
+            of_the_saddle
         }
-        None => (det_bar, noise_bar),
+        None => 0.0,
     };
+    // Every decision above has the products that the search had. Forces without noise that the
+    // search, the determinant or the surface knows of are not asked again.
+    let noisy = measured_noise.is_some() || noise_bar.max(of_the_saddle) > tol;
+    // Noise of the forces can have lifted the target, and the saddle needs no such room.
+    let asked = match orbit.force_noise {
+        Some(_) => tol.min(Accuracy::PRODUCTION.share()),
+        None => tol,
+    };
+    let steadied = noisy
+        .then(|| saddle_steps::steadied(pes, system.x_ts, masses, saddle, beta, asked))
+        .flatten();
+    let of_the_saddle = (steadied.as_ref()).map_or(of_the_saddle, |found| found.error);
+    let noise = noise_bar.hypot(of_the_saddle);
+    let (det_bar, noise_bar) = (det_bar + (noise - noise_bar), noise);
+    let log_2sinh = log_2sinh + steadied.as_ref().map_or(0.0, |found| found.change);
     let of_the_bend = match rotor.as_ref().and_then(|rotor| rotor.shape) {
         Some(KnownShape::Bent { error }) => error,
         _ => 0.0,
@@ -15709,6 +15742,8 @@ fn finish_with_hill<P: Pes>(
     let product_change = match product_change {
         None => None,
         Some(Err(reason)) => Some(Err(reason)),
+        // The error of the saddle is known.
+        Some(Ok(determinant)) if steadied.is_some() => Some(Ok(determinant.size(0.0))),
         Some(Ok(determinant)) => {
             pes.set_phase(Phase::Saddle);
             let mut counted = CountedPes::new(pes);
@@ -15929,6 +15964,7 @@ fn finish_with_hill<P: Pes>(
         product_change,
         energy_bar,
         from_saddle: energy_bar.map_or(0.0, |_| beta * from_saddle),
+        saddle_error: steadied.map(|steadied| steadied.error),
         force_noise: *force_noise,
         measured_noise: *measured_noise,
         orbit_bar: split.orbit_bar,
@@ -17460,6 +17496,7 @@ fn read_rate(
         product_change: None,
         energy_bar: None,
         from_saddle: 0.0,
+        saddle_error: None,
         force_noise: None,
         measured_noise: None,
         orbit_bar,
@@ -23772,6 +23809,7 @@ pub(crate) mod tests {
             product_change: None,
             energy_bar: None,
             from_saddle: 0.0,
+            saddle_error: None,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 1e-8,
@@ -27427,6 +27465,7 @@ pub(crate) mod tests {
             product_change: None,
             energy_bar: None,
             from_saddle: 0.0,
+            saddle_error: None,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 0.0,
@@ -30932,6 +30971,7 @@ pub(crate) mod tests {
                 product_change,
                 energy_bar,
                 from_saddle: _,
+                saddle_error,
                 force_noise,
                 measured_noise,
                 orbit_bar,
@@ -31011,6 +31051,7 @@ pub(crate) mod tests {
             }
             assert_eq!(*product_change, None);
             assert_eq!(*energy_bar, None);
+            assert_eq!(*saddle_error, None);
             assert_eq!(*force_noise, None);
             assert_eq!(*measured_noise, None);
             let continuum = continuum_estimate.expect("a sector route separates its remainder");
@@ -34964,6 +35005,7 @@ pub(crate) mod tests {
             product_change: None,
             energy_bar: None,
             from_saddle: 0.0,
+            saddle_error: None,
             force_noise: None,
             measured_noise: None,
             orbit_bar: 0.0,

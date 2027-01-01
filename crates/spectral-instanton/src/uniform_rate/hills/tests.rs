@@ -15,6 +15,7 @@ fn eckart(height: f64) -> (OwnOrbit, f64) {
         next_order: 0.0,
         next_order_here: 0.0,
         force_noise: None,
+        steadied: false,
     };
     (orbit, beta_c)
 }

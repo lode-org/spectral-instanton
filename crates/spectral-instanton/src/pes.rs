@@ -135,6 +135,30 @@ pub struct PesDeriv {
     pub hessian: Option<Vec<f64>>,
 }
 
+/// One of [`Pes::force_differences`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForceDifference {
+    /// The product with the Hessian.
+    pub product: Vec<f64>,
+    /// How far the change of the energy between the two sides is from the integral of their
+    /// forces. It grows with the cube of the step where the surface is smooth.
+    pub misfit: f64,
+}
+
+/// Forces that [`Pes::force_differences`] took for what it `found`, where `asked` were asked
+/// for: two for each difference, and none for those that reach too far. After a failure it is
+/// the most that it can have taken. `None` where the surface has no such differences.
+pub(crate) fn forces_of_differences(
+    found: &Result<Option<Vec<ForceDifference>>, SiError>,
+    asked: usize,
+) -> Option<usize> {
+    match found {
+        Ok(None) => None,
+        Ok(Some(found)) => Some(2 * found.len()),
+        Err(_) => Some(2 * asked),
+    }
+}
+
 /// Python `pes(xs, deriv)` with `xs` of shape `(n_geom, n_dof)` and `deriv` in {0, 1, 2}.
 ///
 /// A thread-local surface plugs in here. An rgpot CPMD evaluator and a gpridge
@@ -236,6 +260,22 @@ pub trait Pes {
     fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
         let _ = (x, v);
         Ok(false)
+    }
+
+    /// Products with the Hessian at `x` along `v` from the forces on both sides, one for each
+    /// of `widths`: how many times the step of [`Self::product`] both are away from `x`. Their
+    /// error is of second order. There are fewer where the next one reaches too far. None is
+    /// checked for a jump of the energy, see [`ForceDifference::misfit`].
+    ///
+    /// `None` where products are not differences of forces with a step that the run chooses.
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<ForceDifference>>, SiError> {
+        let _ = (x, v, widths);
+        Ok(None)
     }
 
     /// Makes the products from now on with a shorter step where some of those
@@ -642,6 +682,15 @@ impl Pes for &mut (dyn Pes + '_) {
         (**self).lengthen_steps(x, v)
     }
 
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<ForceDifference>>, SiError> {
+        (**self).force_differences(x, v, widths)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         (**self).shorten_a_mixed_step()
     }
@@ -879,6 +928,15 @@ impl<P: Pes> Pes for FreeCartesian<P> {
         self.surface.lengthen_steps(x, v)
     }
 
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<ForceDifference>>, SiError> {
+        self.surface.force_differences(x, v, widths)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
     }
@@ -1089,6 +1147,19 @@ impl<P: Pes + ?Sized> Pes for CallTally<'_, P> {
 
     fn lengthen_steps(&mut self, x: &[f64], v: &[f64]) -> Result<bool, SiError> {
         self.surface.lengthen_steps(x, v)
+    }
+
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<ForceDifference>>, SiError> {
+        let found = self.surface.force_differences(x, v, widths);
+        if let Some(forces) = forces_of_differences(&found, widths.len()) {
+            self.count(forces, 1);
+        }
+        found
     }
 
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
@@ -2117,6 +2188,16 @@ mod tests {
             Ok(false)
         }
 
+        fn force_differences(
+            &mut self,
+            _: &[f64],
+            _: &[f64],
+            _: &[f64],
+        ) -> Result<Option<Vec<ForceDifference>>, SiError> {
+            self.hear("force_differences");
+            Ok(None)
+        }
+
         fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
             self.hear("shorten_a_mixed_step");
             Ok(false)
@@ -2271,6 +2352,7 @@ mod tests {
         pes.expect_independent_products(&mut std::iter::empty());
         pes.expect_jumps(&[]);
         let _ = pes.lengthen_steps(&x, &v);
+        let _ = pes.force_differences(&x, &v, &[1.0]);
         let _ = pes.shorten_a_mixed_step();
         pes.product_step();
         pes.noise_is_open();
@@ -2300,7 +2382,7 @@ mod tests {
         let mut direct = Listener::default();
         ask_everything(&mut direct as &mut dyn Pes);
         let methods = direct.0.into_inner();
-        assert_eq!(methods.len(), 39);
+        assert_eq!(methods.len(), 40);
 
         let unheard = |surface: Listener| -> Vec<&'static str> {
             let heard = surface.0.into_inner();
@@ -2407,5 +2489,54 @@ mod tests {
             let more = noisy.det_bar - quiet.det_bar;
             assert!((more - charged).abs() < 1.0e-12, "{more:e} {charged:e}");
         }
+    }
+
+    /// Differences up to twice the step. Farther ones are left out.
+    struct NearOnly {
+        forces: u64,
+    }
+
+    impl Pes for NearOnly {
+        fn evaluate(&mut self, _: &[f64], _: usize, _: usize, _: u8) -> PesDeriv {
+            unreachable!("only differences are asked for")
+        }
+
+        fn has_directional_second_derivative(&self) -> bool {
+            false
+        }
+
+        fn force_differences(
+            &mut self,
+            _: &[f64],
+            v: &[f64],
+            widths: &[f64],
+        ) -> Result<Option<Vec<ForceDifference>>, SiError> {
+            let near = widths.iter().take_while(|width| **width <= 2.0).count();
+            self.forces += 2 * near as u64;
+            let one = ForceDifference {
+                product: v.to_vec(),
+                misfit: 0.0,
+            };
+            Ok(Some(vec![one; near]))
+        }
+    }
+
+    #[test]
+    fn a_difference_that_reaches_too_far_counts_no_forces() {
+        let mut surface = NearOnly { forces: 0 };
+        let mut tally = CallTally::new(&mut surface);
+        let mut nodes = crate::node_hessians::NodeHessians::new(&mut tally, false, true);
+        let mut counted = crate::cold::CountedPes::new(&mut nodes);
+        for (widths, left) in [(&[1.0, 2.0, 4.0][..], 2), (&[8.0], 0), (&[1.0], 1)] {
+            let found = counted.force_differences(&[0.0], &[1.0], widths);
+            assert_eq!(found.expect("differences").expect("some").len(), left);
+        }
+        assert_eq!(counted.counter.gradient, 6);
+        assert_eq!(nodes.gradients, 6);
+        assert_eq!((tally.gradients, tally.geometries), (6, 6));
+        assert_eq!(surface.forces, 6);
+        let failed = Err(SiError::runtime("no convergence"));
+        assert_eq!(forces_of_differences(&failed, 3), Some(6));
+        assert_eq!(forces_of_differences(&Ok(None), 3), None);
     }
 }

@@ -144,14 +144,12 @@ pub(crate) fn ln_kappa_step_error(
     orbit: &Orbit,
     order: i32,
     points: usize,
-    noise: f64,
     mut pairs: impl FnMut(&[Row]) -> Result<Vec<Row>, SiError>,
 ) -> Result<f64, SiError> {
     let d = system.masses.len();
     let root: Vec<f64> = system.masses.iter().map(|m| m.sqrt()).collect();
     let extrapolate = extrapolation(order);
     let motion = system_motion(system)?;
-    let at_saddle = saddle_step_error(system, beta, order, noise, &mut pairs)?;
     let places = orbit.places(points);
     let along = measure(system.masses, &places, order, &mut pairs)?;
     let response = Response::new(system, beta, orbit, motion, &along, None)?;
@@ -178,7 +176,7 @@ pub(crate) fn ln_kappa_step_error(
         }
     }
     let size = |groups: &[f64]| groups.iter().map(|g| g.abs()).sum::<f64>();
-    finite(size(&axes) + size(&soft) + at_saddle)
+    finite(size(&axes) + size(&soft))
 }
 
 /// Points of the orbit where [`measured_step_error`] reads the Hessian.
@@ -329,8 +327,8 @@ fn place(path: &Path, x: &[f64]) -> Result<f64, SiError> {
         .ok_or_else(|| SiError::runtime("step error of the products: the orbit has no length"))
 }
 
-/// The part of [`ln_kappa_step_error`] from the vibrations of the saddle, which
-/// is all of it when the determinant has exact Hessians. It asks for one
+/// What [`ln_kappa_step_error`] leaves out: the part from the vibrations of the saddle, which
+/// is all of the error when the determinant has exact Hessians. It asks for one
 /// product for each coordinate.
 ///
 /// All products add up to one number here, so the noise of the forces can cancel
@@ -1144,13 +1142,9 @@ mod tests {
             };
             Ok(asked.iter().map(both).collect())
         };
-        let error = ln_kappa_step_error(&system, BETA, &orbit, 4, 16, noise, pairs);
-        let saddle = saddle_step_error(&system, BETA, 4, noise, pairs);
-        (
-            error.expect("estimate"),
-            saddle.expect("estimate"),
-            vibration,
-        )
+        let along = ln_kappa_step_error(&system, BETA, &orbit, 4, 16, pairs).expect("estimate");
+        let saddle = saddle_step_error(&system, BETA, 4, noise, pairs).expect("estimate");
+        (along + saddle, saddle, vibration)
     }
 
     /// Two products that agree by accident do not say that the noise is gone.

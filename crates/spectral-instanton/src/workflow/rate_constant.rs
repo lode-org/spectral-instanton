@@ -29,7 +29,8 @@ use super::{
     RateRecord, WorkflowCommand, WorkflowConfig, WorkflowReport,
 };
 use crate::cartesian::canonical_minimum;
-use crate::cbe::{saddle_log_2sinh, saddle_modes};
+use crate::cbe::{saddle_log_2sinh, saddle_modes, SaddleModes};
+use crate::saddle_steps;
 use crate::line::{self, straighten, MolecularLine, Shape};
 use crate::outward::{add_up, sub_down};
 use crate::pbc::face_distances;
@@ -470,6 +471,7 @@ pub(super) fn attach<P: Pes>(
     };
     let unit = settings.unit();
     let constants = solved.and_then(|mut reaction| {
+        reaction.steady(config, report, pes)?;
         let mut excess = Vec::new();
         for row in &mut report.results {
             let mut found = reaction.excess(config, geometry, row, pes);
@@ -661,9 +663,40 @@ pub(super) struct Reaction {
     moved: [f64; 2],
     /// Magnitude of the energies whose difference is the barrier.
     energy_scale: f64,
+    /// The curvatures of the saddle from longer steps, see [`Self::steady`].
+    steadied: Option<Vec<f64>>,
 }
 
 impl Reaction {
+    /// Take the vibrations of the saddle as the orbits of `report` have them. What the saddle
+    /// gives to the harmonic rate leaves the instanton rate again, and so does its error.
+    fn steady<P: Pes>(
+        &mut self,
+        config: &WorkflowConfig,
+        report: &WorkflowReport,
+        pes: &mut P,
+    ) -> Result<(), SiError> {
+        let longer = report.results.iter().any(|row| row.steadied)
+            || (report.crossover.as_ref()).is_some_and(|summary| summary.steadied);
+        let Some(row) = report.results.first().filter(|_| longer) else {
+            return Ok(());
+        };
+        let beta = 1.0 / (KB_DEFAULT * effective_temperature(config, row.temperature_k));
+        let modes = SaddleModes {
+            mode: Vec::new(),
+            values: self.saddle.curvatures.clone(),
+            vectors: self.saddle.modes.clone(),
+            products: 0,
+            enclosure: None,
+        };
+        let mut surface = CountedPes::new(pes);
+        let (x, masses) = (&self.saddle.x, &self.saddle.masses);
+        self.steadied = saddle_steps::steadied(&mut surface, x, masses, &modes, beta, 0.0)
+            .map(|new| new.values);
+        self.summary.forces += surface.counter.gradient;
+        Ok(())
+    }
+
     /// `accuracy` is the energy between two reactants that is small enough to
     /// be left in the error bar.
     fn solve<P: Pes + Send>(
@@ -764,6 +797,7 @@ impl Reaction {
             // An extrapolated energy has twice one of them and once another.
             energy_scale: saddle_energy.abs()
                 + if apart.extrapolated { 3.0 } else { 1.0 } * energy.abs(),
+            steadied: None,
         })
     }
 
@@ -940,7 +974,10 @@ impl Reaction {
             self.summary.electronic_factor.ln(),
             -(2.0 * PI * beta).ln(),
             -beta * self.summary.barrier_hartree,
-            -saddle_log_2sinh(&self.saddle.curvatures, beta)?,
+            -saddle_log_2sinh(
+                (self.steadied.as_ref()).unwrap_or(&self.saddle.curvatures),
+                beta,
+            )?,
             self.saddle.log_rotation(beta)?,
             -ATOMIC_UNIT_OF_TIME_S.ln(),
         ];

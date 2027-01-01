@@ -467,6 +467,15 @@ impl<P: Pes> Pes for MemoPes<'_, P> {
         self.inner.lengthen_steps(x, v)
     }
 
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
+        self.inner.force_differences(x, v, widths)
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.inner.shorten_a_mixed_step()
     }

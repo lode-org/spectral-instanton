@@ -1426,6 +1426,19 @@ impl<P: Pes + ?Sized> Pes for NodeHessians<'_, P> {
         self.surface.lengthen_steps(x, v)
     }
 
+    fn force_differences(
+        &mut self,
+        x: &[f64],
+        v: &[f64],
+        widths: &[f64],
+    ) -> Result<Option<Vec<crate::pes::ForceDifference>>, SiError> {
+        let found = self.surface.force_differences(x, v, widths);
+        if let Some(forces) = crate::pes::forces_of_differences(&found, widths.len()) {
+            self.gradients += forces as u64;
+        }
+        found
+    }
+
     fn shorten_a_mixed_step(&mut self) -> Result<bool, SiError> {
         self.surface.shorten_a_mixed_step()
     }

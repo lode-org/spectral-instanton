@@ -90,6 +90,7 @@ mod counter;
 mod dct;
 mod fft;
 mod saddle_noise;
+mod saddle_steps;
 mod sector_det;
 mod transverse_gy;
 pub use bordered::{
@@ -449,8 +450,8 @@ pub use pbc::{
 };
 pub use pes::{
     dense_hessian, cartesian_rigid_symmetry, CallbackPes, CurvatureBudget, DirectionalProduct,
-    BernsteinOrbit, EnclosedProduct, FreeCartesian, Pes, PesDeriv, Phase, RigidSymmetry,
-    TaylorRefusal,
+    BernsteinOrbit, EnclosedProduct, ForceDifference, FreeCartesian, Pes, PesDeriv, Phase,
+    RigidSymmetry, TaylorRefusal,
 };
 pub use kemble::{
     kemble_barrier_ln_kappa, kemble_ln_kappa, KembleCurvature, KembleQuery, KembleRate,

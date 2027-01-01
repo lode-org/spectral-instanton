@@ -74,6 +74,9 @@ pub struct CrossoverSummary {
     pub(super) saddle: Option<SaddleModes>,
     #[serde(skip)]
     pub(super) families: Option<Families>,
+    /// Whether an orbit has a [`ColdRate::saddle_error`].
+    #[serde(skip)]
+    pub(super) steadied: bool,
 }
 
 /// The orbits next to the crossover, kept for the energies behind the rates.
@@ -195,6 +198,7 @@ impl CrossoverSummary {
         let orbits = family.orbits.iter().map(|orbit| orbit.ratio);
         self.orbits_at.extend(orbits);
         self.orbits_at.sort_by(f64::total_cmp);
+        self.steadied |= family.orbits.iter().any(|orbit| orbit.steadied);
         self.orbits_at.dedup();
         for (at, reason) in &family.refused {
             if self.failed_orbits.iter().all(|failed| failed.at != *at) {

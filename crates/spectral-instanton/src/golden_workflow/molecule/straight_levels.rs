@@ -889,7 +889,10 @@ impl StraightLevels {
 
 /// The axis of three atoms, their order along it and the distances between them. `None` when they
 /// are not on a line.
-fn on_axis(x: &[f64], order: Option<[usize; 3]>) -> Option<([f64; 3], [usize; 3], [f64; 2])> {
+pub(super) fn on_axis(
+    x: &[f64],
+    order: Option<[usize; 3]>,
+) -> Option<([f64; 3], [usize; 3], [f64; 2])> {
     let atom = |i: usize| [0, 1, 2].map(|k| x[3 * i + k]);
     let between = |i: usize, j: usize| -> [f64; 3] {
         let (a, b) = (atom(i), atom(j));

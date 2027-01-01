@@ -1756,6 +1756,7 @@ impl Diabatic {
             level_mean: None,
             ln_rate_range: None,
             straight_levels: None,
+            linear_bonds: None,
             reach: None,
             state_sum: None,
             level_average: checked.levels.map(|(levels, _)| levels),

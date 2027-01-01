@@ -92,6 +92,7 @@ use crate::workflow::{
 
 mod inverted;
 mod level_mean;
+mod linear_bonds;
 mod lower_well;
 mod narrow;
 mod nearest_image;
@@ -106,6 +107,8 @@ use lower_well::LowerWell;
 use real_well::{RealWell, Shell};
 pub use inverted::SurfaceFitRecord;
 pub use level_mean::LevelMeanRecord;
+use linear_bonds::LinearBonds;
+pub use linear_bonds::LinearBondsRecord;
 use own_path::{OwnPath, WithoutIntegral};
 use straight_levels::StraightLevels;
 pub use straight_levels::StraightLevelsRecord;
@@ -1418,6 +1421,8 @@ pub(super) struct Molecule {
     bends: Option<BendPlane>,
     /// See [`Self::lower_well`], once a row asked for it.
     lower: OnceCell<Option<LowerWell>>,
+    /// See [`Self::row_on_bonds`], once a row asked for it.
+    bonds: OnceCell<Result<Box<LinearBonds>, String>>,
     /// Whether a third state is between the two, whose steps have the harmonic bends.
     has_bridge: bool,
 }
@@ -2219,6 +2224,7 @@ impl Molecule {
             fourth_orders,
             bends: None,
             lower: OnceCell::new(),
+            bonds: OnceCell::new(),
             has_bridge: false,
         };
         molecule.bends = plane_of_minimum(&molecule.minimum, &molecule.reactant.hessian, &masses)?;
@@ -3558,6 +3564,7 @@ impl Molecule {
             time_integral: unknown.map(|unsure| TimeIntegralRecord::new(&Err(unsure), None, beta)),
             level_mean: None,
             straight_levels: None,
+            linear_bonds: None,
             reach,
             state_sum: None,
             level_average: None,

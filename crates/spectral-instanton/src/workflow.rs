@@ -6996,19 +6996,22 @@ fn compared_step_error(
         )
     };
     let noise = noise * product_noise(order) / step;
+    // The samples below can miss most of what the failed measurement was for.
+    let change = match &products {
+        Differenced::Along { change, .. } => change
+            .map(|change| change.as_ref().map_err(SiError::runtime))
+            .transpose()?,
+        _ => None,
+    };
     let at_saddle = match products {
         Differenced::Along { steadied: true, .. } | Differenced::Saddle { steadied: true, .. } => {
             0.0
         }
         _ => saddle_step_error(system, beta, order, noise, pairs).map_err(failed)?,
     };
-    let Differenced::Along { orbit, change, .. } = products else {
+    let Differenced::Along { orbit, .. } = products else {
         return Ok(at_saddle);
     };
-    // The samples below can miss most of what the failed measurement was for.
-    let change = change
-        .map(|change| change.as_ref().map_err(SiError::runtime))
-        .transpose()?;
     let budget = (STEP_ERROR_SHARE * calls as f64 / each as f64) as usize;
     // A barrier that needs a shorter step is so narrow that few samples meet or
     // miss it by chance. They then have to suffice where nothing else was measured.

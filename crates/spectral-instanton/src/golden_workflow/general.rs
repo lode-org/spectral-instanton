@@ -146,6 +146,16 @@ struct LearnedMolecule<'a> {
     seed: u64,
 }
 
+/// Crossings of one shape.
+struct EqualCrossings {
+    /// Their number for each well.
+    ways: f64,
+    /// Places of all but the first one.
+    images: Vec<Vec<f64>>,
+    /// What is open about their count.
+    doubts: Vec<String>,
+}
+
 /// A rate with its count of crossings.
 struct Counted {
     rate: Rate,
@@ -232,13 +242,13 @@ impl<'a> LearnedMolecule<'a> {
     fn rate(&mut self, beta: f64) -> Result<Counted, SiError> {
         let settled = self.learning.settle(beta)?;
         let learning = &self.learning;
-        let (ways, images, doubts) = self.ways()?;
+        let equal = self.equal_crossings()?;
         let problem = Problem {
             surfaces: learning.surfaces(),
             frame: &learning.frame,
             wells: &learning.wells,
             crossings: &learning.crossings,
-            images: &images,
+            images: &equal.images,
             beta,
             window: WINDOW,
             known: &settled.pairs,
@@ -246,17 +256,16 @@ impl<'a> LearnedMolecule<'a> {
         let rate = problem.rate(self.seed)?;
         let coupling = self.coupling.unwrap_or(learning.coupling);
         Ok(Counted {
-            log: rate.log + 2.0 * coupling.ln() - AU_TIME_S.ln() + ways.ln(),
+            log: rate.log + 2.0 * coupling.ln() - AU_TIME_S.ln() + equal.ways.ln(),
             surfaces: settled.error,
             rate,
-            ways,
-            doubts,
+            ways: equal.ways,
+            doubts: equal.doubts,
         })
     }
 
-    /// Crossings of the shape of this one for each well, the places of the others, and what is
-    /// open about their count. The paths start at one crossing and in one well.
-    fn ways(&self) -> Result<(f64, Vec<Vec<f64>>, Vec<String>), SiError> {
+    /// The paths start at one crossing and in one well.
+    fn equal_crossings(&self) -> Result<EqualCrossings, SiError> {
         let learning = &self.learning;
         let at = |state: usize, place: &[f64]| {
             let point = learning.frame.coordinates(place);
@@ -305,7 +314,11 @@ impl<'a> LearnedMolecule<'a> {
                     .to_string(),
             );
         }
-        Ok((found.ways(kind), found.images, doubts))
+        Ok(EqualCrossings {
+            ways: found.ways(kind),
+            images: found.images,
+            doubts,
+        })
     }
 }
 
